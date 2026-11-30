@@ -46,7 +46,7 @@ export function shown(value: string): string {
  */
 export function refusalText(err: unknown, denying = false): string {
   if (denying && isApiError(err, "auth.approval.consumed")) return t("approve.denied_late");
-  const own = isApiError(err) && (err.is("auth.approval") || err.is("tls.no_internal_ca")) && hasErrorMessage(err.code);
+  const own = isApiError(err) && (err.is("auth.approval") || err.is("tls.no_internal_ca") || err.is("migrate.run.site")) && hasErrorMessage(err.code);
   return own ? errorMessage(err) : t("approve.error.other");
 }
 
@@ -90,7 +90,7 @@ function Facts(props: { found: Found }) {
         {formatDateTime(v().expires_at)} <span class="muted">({formatRelative(v().expires_at)})</span>
       </>,
     ],
-    ["controllers", t("approve.field.controllers", { count: plan().controllers.length }), <List items={plan().controllers.map((c) => c.name)} />],
+    ["controllers", t("approve.field.controllers", { count: plan().controllers.length }), <List items={plan().controllers.map((c) => `${c.name} (${c.addresses.join(", ")})`)} />],
     ["zones", t("approve.field.zones", { count: plan().zones.length }), <List items={plan().zones} />],
     ["dhcp-servers", t("approve.field.dhcp_servers", { count: plan().dhcp_servers.length }), <List items={plan().dhcp_servers.map(named)} />],
     ["scopes", t("approve.field.scopes", { count: plan().scopes.length }), <List items={plan().scopes} />],
@@ -117,6 +117,16 @@ function Facts(props: { found: Found }) {
           )}
         </For>
       </dl>
+      <Show when={v().unsigned_transfers?.hardened && v().unsigned_transfers}>
+        {(u) => (
+          <Notice kind="warn" testid="approve-unsigned">
+            <p>{t("approve.unsigned.hardened")}</p>
+            <Show when={u().off_site.length > 0}>
+              <p>{t("approve.unsigned.off_site", { addresses: u().off_site.join(", ") })}</p>
+            </Show>
+          </Notice>
+        )}
+      </Show>
     </div>
   );
 }

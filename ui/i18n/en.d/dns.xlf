@@ -1119,6 +1119,14 @@
       <unit id="errors.dns.acl.in_use">
         <segment><source>The access list is in use by a zone or a view.</source></segment>
       </unit>
+      <unit id="errors.dns.acl.run_list">
+        <notes><note category="description">Error: the access list lets a takeover run's domain controllers transfer the zones (zones, comma-separated) without a TSIG key, so an entry cannot be added to it.</note></notes>
+        <segment><source>This list lets a takeover run's domain controllers transfer {zones} without a TSIG key, so it can only lose entries. Remove an entry instead, or remove the list from those zones first.</source></segment>
+      </unit>
+      <unit id="errors.dns.zone.run_list">
+        <notes><note category="description">Error: only a takeover run's flip may attach the run's access list to a zone with transfers without a TSIG key.</note></notes>
+        <segment><source>Only a takeover run's flip lets its domain controllers transfer this zone without a TSIG key. Attach another access list, or keep Require a TSIG key for transfers on.</source></segment>
+      </unit>
       <unit id="errors.dns.key.not_found">
         <segment><source>The key does not exist (any more).</source></segment>
       </unit>

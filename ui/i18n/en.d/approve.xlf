@@ -115,8 +115,8 @@
         <segment><source>Prepare the scopes, without handing out addresses yet</source></segment>
       </unit>
       <unit id="approve.op.flip">
-        <notes><note category="description">A step the script may take: the zones become primary zones on Tenko.</note></notes>
-        <segment><source>Answer queries for the zones instead of Windows</source></segment>
+        <notes><note category="description">A step the script may take: the zones become primary zones on Tenko, and the domain controllers listed above may copy them without a TSIG signature and are notified of changes.</note></notes>
+        <segment><source>Answer queries for the zones instead of Windows, and let the domain controllers at the addresses above copy them from Tenko without a signature, notified of each change</source></segment>
       </unit>
       <unit id="approve.op.takeover">
         <notes><note category="description">A step the script may take: Tenko hands out the addresses.</note></notes>
@@ -125,6 +125,14 @@
       <unit id="approve.op.release">
         <notes><note category="description">A step the script may take: names that were frozen during the takeover may change again.</note></notes>
         <segment><source>Release the frozen names of the zones</source></segment>
+      </unit>
+      <unit id="approve.unsigned.hardened">
+        <notes><note category="description">Notice under the request when the Hardened security profile is in force and the plan flips the zones: the domain controllers' transfers without a TSIG key are a named exception to that profile.</note></notes>
+        <segment><source>Under the Hardened profile these transfers without a TSIG key are a named exception: they go to the addresses of the domain controllers above only, until you remove the run's access list from the zones.</source></segment>
+      </unit>
+      <unit id="approve.unsigned.off_site">
+        <notes><note category="description">Second line of that notice: addresses lists the domain controllers' addresses outside the networks of the site, whose transfers the Hardened profile refuses.</note></notes>
+        <segment><source>Transfers to {addresses} are refused, since they leave the networks of the site and Windows DNS cannot use XoT.</source></segment>
       </unit>
       <unit id="approve.action.approve">
         <notes><note category="description">Button that approves the request.</note></notes>
@@ -219,6 +227,10 @@
       <unit id="errors.tls.no_internal_ca">
         <notes><note category="description">Error: the address in the browser does not serve the certificate of the internal certificate authority of Tenko, which approvals need.</note></notes>
         <segment><source>Approvals need Tenko to use its own certificate on this address (internal certificate authority). This node uses another TLS mode, so no script can be approved here. Open the address that the script shows.</source></segment>
+      </unit>
+      <unit id="errors.migrate.run.site">
+        <notes><note category="description">Error: under the Hardened profile a domain controller of the plan (controller) has no address inside the networks of the site, so the approval is refused and the request still waits.</note></notes>
+        <segment><source>Under the Hardened profile the domain controller {controller} has no address inside the networks of the site, so it could not copy the zones from Tenko. Add its network under Zone transfers in the security settings, or use the Standard profile, then approve again. The request still waits.</source></segment>
       </unit>
     </group>
   </file>

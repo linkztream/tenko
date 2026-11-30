@@ -172,6 +172,11 @@ describe("the request", () => {
     expect(screen.getByTestId("approve-user").textContent).toBe("CORP\\admin");
     expect(screen.getByTestId("approve-source").textContent).toBe("192.0.2.40");
     expect(screen.getByTestId("approve-label-controllers").textContent).toBe("Domain controllers (2)");
+    // Each controller with the addresses that may copy the zones unsigned after the flip.
+    expect([...screen.getByTestId("approve-controllers").querySelectorAll("li")].map((li) => li.textContent)).toEqual([
+      "dc1.corp.example.test (192.0.2.11)",
+      "dc2.corp.example.test (192.0.2.12)",
+    ]);
     expect(screen.getByTestId("approve-label-zones").textContent).toBe("DNS zones (3)");
     expect(screen.getByTestId("approve-dhcp-servers").textContent).toBe("dhcp1.corp.example.test (192.0.2.21)");
     expect(screen.getByTestId("approve-mirror-host").textContent).toBe("mgmt1.corp.example.test (192.0.2.30)");
@@ -199,7 +204,7 @@ describe("the request", () => {
     view.reported = { machine: "ADM1\u202Eexe.", user: `a${"\u0333".repeat(19)}`, version: "0.1.0\u000ASource: 198.51.100.1" };
     view.source = "192.0.2.40\u2028Domain: other.example.test";
     view.plan.domain = lookalike;
-    view.plan.controllers = [{ name: `dc1${markup}`, addresses: [] }];
+    view.plan.controllers = [{ name: `dc1${markup}`, addresses: ["192.0.2.11"] }];
     view.plan.zones = ["zone\u2066x"];
     view.plan.dhcp_servers = [{ name: "dhcp1\u0007", address: "192.0.2.21\u000D\u000A" }];
     view.plan.scopes = ["192.0.2.0/24\u2029"];
@@ -209,7 +214,7 @@ describe("the request", () => {
     openPage();
     const request = await lookedUp();
     expect(request.querySelector("img")).toBeNull();
-    expect(screen.getByTestId("approve-controllers").textContent).toBe(`dc1${markup}`);
+    expect(screen.getByTestId("approve-controllers").textContent).toBe(`dc1${markup} (192.0.2.11)`);
     for (const row of ROWS) {
       expect(screen.getByTestId(`approve-${row}`).textContent, row).not.toMatch(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]|\p{M}{3}/u);
     }
@@ -220,6 +225,33 @@ describe("the request", () => {
     expect(screen.getByTestId("approve-domain").textContent).toBe(lookalike);
     expect(within(request).getByRole("heading", { level: 2 }).textContent).toBe(lookalike);
     expect(shown("a\u202Eb\u000Ac\u2028d")).toBe("a\uFFFDb\uFFFDc\uFFFDd");
+  });
+
+  it("under Hardened names the exception and the addresses outside the site", async () => {
+    const cases = [
+      [{ off_site: ["203.0.113.5"], hardened: true }, 2],
+      [{ off_site: [], hardened: true }, 1],
+      [{ off_site: [], hardened: false }, 0],
+      [undefined, 0],
+    ] as const;
+    for (const [transfers, lines] of cases) {
+      const view = approval();
+      view.plan.operations = [...view.plan.operations, "flip"];
+      if (transfers) view.unsigned_transfers = { off_site: [...transfers.off_site], hardened: transfers.hardened };
+      answer({ view });
+      const page = openPage();
+      const request = await lookedUp();
+      // The notice is no row: the rows keep their order.
+      expect([...request.querySelectorAll("dd")].map((dd) => dd.dataset.testid)).toEqual(ROWS.map((row) => `approve-${row}`));
+      const notice = screen.queryByTestId("approve-unsigned");
+      expect(notice?.querySelectorAll("p").length ?? 0, JSON.stringify(transfers)).toBe(lines);
+      if (lines > 0) {
+        expect(notice?.classList.contains("warn")).toBe(true);
+        expect(notice?.textContent).toContain("Under the Hardened profile these transfers without a TSIG key are a named exception");
+      }
+      if (lines > 1) expect(notice?.textContent).toContain("Transfers to 203.0.113.5 are refused, since they leave the networks of the site");
+      page.unmount();
+    }
   });
 });
 
@@ -272,6 +304,20 @@ describe("the decision", () => {
     const notice = await screen.findByTestId("error-notice");
     expect(notice.textContent).toBe("Tenko did not answer as expected, and this page cannot tell whether your decision was made. Type the code again: a request that still waits is shown again.");
     await waitFor(() => expect(button("approve-approve").disabled).toBe(false));
+  });
+
+  it("a refusal by the networks of the site names the controller and leaves the request open", async () => {
+    answer({ approve: refuse(409, "migrate.run.site", { controller: "dc1.corp.example.test" }) });
+    openPage();
+    await lookedUp();
+    fireEvent.click(button("approve-approve"));
+    const notice = await screen.findByTestId("error-notice");
+    expect(notice.dataset.code).toBe("migrate.run.site");
+    expect(notice.textContent).toContain("the domain controller dc1.corp.example.test has no address inside the networks of the site");
+    expect(notice.textContent).toContain("The request still waits.");
+    expect(notice.textContent).not.toContain("detail from the node");
+    await waitFor(() => expect(button("approve-approve").disabled).toBe(false));
+    expect(button("approve-deny").disabled).toBe(false);
   });
 
   it("a double click approves once", async () => {
