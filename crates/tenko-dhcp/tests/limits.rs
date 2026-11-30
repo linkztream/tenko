@@ -231,6 +231,67 @@ fn a_reserved_client_is_never_limited() {
     assert_eq!(reply_of(&reserved, &scratch).yiaddr(), ip("192.0.2.20"));
 }
 
+/// While another client holds the reserved address, a client that matches the reservation
+/// by its MAC address is served from the pool and limited like any client (IPAM-23): 17
+/// client identifiers of the reserved MAC get 16 leases. Once that lease has ended, the
+/// reserved client gets its reservation without the limit.
+#[test]
+fn a_reserved_mac_served_from_the_pool_is_limited() {
+    let mut world = World::limited(
+        DhcpProfile::Home,
+        DhcpLimits {
+            renew_cache_percent: Some(0),
+            ..DhcpLimits::default()
+        },
+    );
+    // Client 0x20 has the reservation 192.0.2.20; client 0x21 holds it until `at(3_600)`.
+    let reserved = ip("192.0.2.20");
+    world.lease(0x21, true, reserved, BindingState::Active, 3_600);
+    let mut scratch = Scratch::new();
+    let mut leases = 0;
+    for n in 0..17u8 {
+        let mut discover = Ask::new(MessageType::Discover, 0x20);
+        discover.id = Some(id(n));
+        let mut request = Ask {
+            kind: MessageType::Request,
+            server_id: Some(engine_world::SERVER),
+            ..discover.clone()
+        };
+        let answer = world.run(&discover.bytes(), at(60), &mut scratch);
+        if n == 16 {
+            assert_eq!(answer.action, Action::Drop(DropReason::Limited));
+            request.requested = (105..200)
+                .map(|last| Ipv4Addr::new(192, 0, 2, last))
+                .find(|addr| world.leases.lease(world.vrf, *addr).is_none());
+            let selecting = world.run(&request.bytes(), at(60), &mut scratch);
+            assert_eq!(selecting.action, Action::Drop(DropReason::Limited));
+            continue;
+        }
+        request.requested = Some(reply_of(&answer, &scratch).yiaddr());
+        assert_ne!(request.requested, Some(reserved));
+        let answer = world.run(&request.bytes(), at(60), &mut scratch);
+        assert!(
+            matches!(answer.action, Action::CommitThenReply { .. }),
+            "{n}: {answer:?}"
+        );
+        let change = scratch.change.clone();
+        world.commit(&change);
+        leases += 1;
+    }
+    assert_eq!(leases, 16);
+    let mut own = Ask::new(MessageType::Discover, 0x20);
+    let answer = world.run(&own.bytes(), at(3_601), &mut scratch);
+    assert_eq!(reply_of(&answer, &scratch).yiaddr(), reserved);
+    own.kind = MessageType::Request;
+    own.requested = Some(reserved);
+    own.server_id = Some(engine_world::SERVER);
+    let answer = world.run(&own.bytes(), at(3_601), &mut scratch);
+    assert!(
+        matches!(answer.action, Action::CommitThenReply { .. }),
+        "{answer:?}"
+    );
+}
+
 /// A renewal of client 0x10's lease of 192.0.2.110 (granted at `t0` for an hour) at `now`.
 fn renew(world: &World, now: Timestamp, scratch: &mut Scratch) -> Answer {
     let mut renew = Ask::new(MessageType::Request, 0x10);

@@ -1,7 +1,8 @@
 //! Address allocation (plan sections 2.3 and 2.12): which address a client gets.
 //!
-//! The order is fixed by the plan: the client's reservation wins; then its unexpired lease;
-//! then the address it asks for (option 50 or `ciaddr`) when that one is free; then a free
+//! The order is fixed by the plan: the client's reservation wins while no other client's lease
+//! or offer holds it ([`Request::free_reservation`]); then its unexpired lease; then the
+//! address it asks for (option 50 or `ciaddr`) when that one is free; then a free
 //! address of a pool. An address is free when it lies in a pool of the scope, is not
 //! excluded, is not reserved for another client, no committed lease of another client
 //! blocks it, no unexpired offer holds it for another client ([`OfferHold`]) and this node
@@ -161,14 +162,7 @@ impl<'a> Request<'a> {
         {
             return false;
         }
-        if self.leases.get(scope.vrf, addr).is_some_and(|lease| {
-            lease.blocks(reuse_now(self.now, lease.cltt)) && !is_client(&lease, self.identity)
-        }) {
-            return false;
-        }
-        !self
-            .offers
-            .held_for_other(scope.prefix, addr, self.identity, self.now)
+        !self.taken(scope, addr)
             && self.ownership.owns(scope.prefix, addr, self.identity)
             // WP8.4: the classes and the policy ranges.
             && self.admission.admits(scope, addr)
@@ -180,6 +174,28 @@ impl<'a> Request<'a> {
     pub fn reservation(&self) -> Option<&'a ReservationImage> {
         self.image
             .client_reservation(self.scope, self.identity, self.hardware)
+    }
+
+    /// The client's reservation while no other client's lease (or abandoned row) or offer
+    /// holds its address, as the DHCPv6 allocator takes it; until then the client is served
+    /// from the pools like a dynamic one (IPAM-23).
+    pub fn free_reservation(&self) -> Option<&'a ReservationImage> {
+        let reservation = self.reservation()?;
+        let home = self
+            .image
+            .siblings(self.scope)
+            .find(|s| s.prefix == reservation.scope)?;
+        (!self.taken(home, reservation.addr)).then_some(reservation)
+    }
+
+    /// Whether another client's blocking lease (or an abandoned row) or unexpired offer holds
+    /// `addr` of `scope`.
+    fn taken(&self, scope: &ScopeImage, addr: Ipv4Addr) -> bool {
+        self.leases.get(scope.vrf, addr).is_some_and(|lease| {
+            lease.blocks(reuse_now(self.now, lease.cltt)) && !is_client(&lease, self.identity)
+        }) || self
+            .offers
+            .held_for_other(scope.prefix, addr, self.identity, self.now)
     }
 
     /// Whether `reservation` is the client's own.
@@ -236,7 +252,7 @@ impl Allocator for ReferenceAllocator {
     fn pick(&self, request: &Request<'_>) -> Option<Choice> {
         let image = request.image;
         // WP8.4: by client identity, then by hardware address.
-        if let Some(reservation) = request.reservation() {
+        if let Some(reservation) = request.free_reservation() {
             return Some(Choice::Reservation(reservation.addr));
         }
         for scope in image.siblings(request.scope) {

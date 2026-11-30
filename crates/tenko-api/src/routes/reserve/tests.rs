@@ -7,7 +7,10 @@ use serde_json::{Value, json};
 use tenko_core::{
     Action, ObjectKind, PrefixId, Principal, SystemComponent, Timestamp,
     audit::AuditRecord,
-    dhcp::{DdnsPolicy, LeaseTimes, Scope, tables::SCOPES},
+    dhcp::{
+        DdnsPolicy, Lease, LeaseTimes, Scope,
+        tables::{LEASES, SCOPES},
+    },
     ipam::{RangeRole, Stamp},
 };
 use tenko_store::{KeyRange, ReadConsistency, ReadViewExt, WriteBatch, tables};
@@ -275,8 +278,37 @@ async fn an_address_another_reserved_host_holds_is_a_409() {
     assert_eq!(reply.body["params"]["address"], "192.0.2.27");
 }
 
+/// Writes a lease row of `state` at `addr` for the MAC `chaddr` (hexadecimal), ending in a day.
+async fn lease_at(api: &Api, prefix: PrefixId, addr: &str, chaddr: &str, state: &str) -> Timestamp {
+    let view = api
+        .store()
+        .read(ReadConsistency::Local)
+        .await
+        .expect("view");
+    let (row, _) = view
+        .get_typed(&tenko_ipam::tables::PREFIXES, &prefix)
+        .expect("read")
+        .expect("the prefix");
+    let vrf = row.vrf;
+    let now = Timestamp::now();
+    let ends = now
+        .checked_add(std::time::Duration::from_secs(86_400))
+        .expect("a time");
+    let lease: Lease = serde_json::from_value(json!({
+        "addr": addr, "vrf": vrf, "scope": prefix, "client": { "htype": 1, "chaddr": chaddr },
+        "state": state, "cltt": now, "ends": ends, "node": 1
+    }))
+    .expect("a lease");
+    let mut batch = WriteBatch::new(Principal::system(SystemComponent::Dhcp), now);
+    batch
+        .put_typed(&LEASES, &(lease.vrf, lease.addr), &lease)
+        .expect("lease");
+    api.store().propose(batch).await.expect("commit");
+    ends
+}
+
 #[tokio::test]
-async fn an_address_inside_a_dhcp_pool_is_refused_and_nothing_is_written() {
+async fn an_address_inside_a_pool_is_reserved_and_a_live_lease_warns() {
     let (api, prefix) = network(true).await;
     api.make_range(prefix, "192.0.2.100", "192.0.2.199", RangeRole::DhcpPool)
         .await;
@@ -286,15 +318,42 @@ async fn an_address_inside_a_dhcp_pool_is_refused_and_nothing_is_written() {
         &json!({ "ip": "192.0.2.150", "interface": interface }),
     )
     .await;
-    let before = audit_count(&api).await;
-    reserve(&api, &id, &json!({ "mac": "02:00:5e:10:00:08" }))
-        .await
-        .assert_problem(409, "ipam.address.in_dhcp_pool");
-    assert_eq!(audit_count(&api).await, before);
+    // IPAM-23: another client holds the address; the reservation is written and says until when.
+    let ends = lease_at(&api, prefix, "192.0.2.150", "00005e005399", "active").await;
+    let reply = reserve(&api, &id, &json!({ "mac": "02:00:5e:10:00:08" })).await;
+    reply.assert_json(200);
+    let warnings = reply.body["warnings"].as_array().expect("warnings");
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert_eq!(warnings[0]["code"], "dhcp.reservation.leased");
+    assert_eq!(warnings[0]["requires_ack"], false);
+    assert_eq!(warnings[0]["params"]["ip"], "192.0.2.150");
+    assert_eq!(warnings[0]["params"]["until"], ends.to_string());
     assert_eq!(
         api.get(&format!("/hosts/{host_id}")).await.body["mode"],
-        "static"
+        "reserved"
     );
+    // The client's own lease warns of nothing; an abandoned row blocks every client.
+    for (ip, chaddr, state, warned) in [
+        ("192.0.2.151", "02005e100009", "active", false),
+        ("192.0.2.152", "02005e10000a", "abandoned", true),
+    ] {
+        lease_at(&api, prefix, ip, chaddr, state).await;
+        let reply = api
+            .post(
+                "/addresses/reserve",
+                &json!({ "ip": ip, "new_host": format!("dev{}", &ip[10..]), "mac": format!("02:00:5e:10:00:{}", &chaddr[10..]) }),
+            )
+            .await;
+        reply.assert_json(200);
+        assert_eq!(
+            !reply.body["warnings"]
+                .as_array()
+                .expect("warnings")
+                .is_empty(),
+            warned,
+            "{ip}"
+        );
+    }
 }
 
 #[tokio::test]

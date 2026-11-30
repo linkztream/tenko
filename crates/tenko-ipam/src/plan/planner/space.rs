@@ -691,7 +691,11 @@ impl Planner<'_> {
                 .field("first", codes::RANGE_OVERLAP));
             }
         }
-        if matches!(range.role, RangeRole::DhcpPool | RangeRole::DhcpPdPool) {
+        // IPAM-23: a delegation pool never covers a reservation; an address pool may, unless
+        // automation puts it there.
+        if range.role == RangeRole::DhcpPdPool
+            || (range.role == RangeRole::DhcpPool && self.automation())
+        {
             let family = Family::of(range.first);
             for (ip, address) in self.addresses_between(prefix.vrf, family, first, last)? {
                 let (address, _) = self.load::<Address>(address)?;
@@ -906,7 +910,9 @@ impl Planner<'_> {
         Ok(prefix)
     }
 
-    /// The DHCP pool rule of IPAM-23 for one address.
+    /// The DHCP pool rule of IPAM-23 for one address: a reservation may lie inside an address
+    /// pool, which keeps it for its client, but not inside a delegation pool, and automation
+    /// may not put one inside any pool.
     pub(super) fn check_pool(
         &mut self,
         prefix: &Prefix,
@@ -924,16 +930,20 @@ impl Planner<'_> {
             }
             let label = format!("{}-{}", range.first, range.last);
             match range.role {
-                RangeRole::DhcpPool if mode == Some(AssignmentMode::Reserved) => {
-                    return Err(IpamError::new(
-                        codes::ADDRESS_IN_DHCP_POOL,
-                        409,
-                        format!("{ip} is a reservation inside the DHCP pool {label}"),
-                    )
-                    .titled("Reservation inside a DHCP pool")
-                    .param("ip", ip)
-                    .param("range", label)
-                    .field("ip", codes::ADDRESS_IN_DHCP_POOL));
+                RangeRole::DhcpPool | RangeRole::DhcpPdPool
+                    if mode == Some(AssignmentMode::Reserved) =>
+                {
+                    if range.role == RangeRole::DhcpPdPool || self.automation() {
+                        return Err(IpamError::new(
+                            codes::ADDRESS_IN_DHCP_POOL,
+                            409,
+                            format!("{ip} is a reservation inside the DHCP pool {label}"),
+                        )
+                        .titled("Reservation inside a DHCP pool")
+                        .param("ip", ip)
+                        .param("range", label)
+                        .field("ip", codes::ADDRESS_IN_DHCP_POOL));
+                    }
                 }
                 RangeRole::DhcpPool => self.warn(
                     codes::ADDRESS_IN_DHCP_POOL,
@@ -950,7 +960,7 @@ impl Planner<'_> {
                     false,
                 ),
                 // WP9.2: an address inside a delegation pool takes its delegated prefix out
-                // of the pool; a reservation there is refused by the range rule above.
+                // of the pool; a reservation there is refused above.
                 RangeRole::DhcpPdPool => self.warn(
                     codes::WARN_ADDRESS_IN_RANGE,
                     format!("{ip} lies inside the delegation pool {label}"),

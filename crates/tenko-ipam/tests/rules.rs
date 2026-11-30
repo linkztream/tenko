@@ -1114,9 +1114,14 @@ async fn ranges_refuse_overlap_supernets_and_space_outside_the_network() {
     run_err(&service, vec![restore(pool_id)], codes::RANGE_OVERLAP).await;
 }
 
+/// The warnings of `code` in an outcome.
+fn warned(applied: &tenko_ipam::Applied, code: &str) -> usize {
+    applied.warnings.iter().filter(|w| w.code == code).count()
+}
+
 #[tokio::test]
 #[allow(clippy::too_many_lines)] // One scenario from setup to the last check.
-async fn dhcp_pools_and_reservations_exclude_each_other() {
+async fn a_reservation_may_lie_inside_a_dhcp_pool() {
     let (service, _) = service();
     let network = prefix(None, "192.0.2.0/24");
     let network_id = network.id.expect("id");
@@ -1128,42 +1133,22 @@ async fn dhcp_pools_and_reservations_exclude_each_other() {
     let (nas, nas_eth) = host("nas01", AssignmentMode::Static, Some("00-00-5E-00-53-11"));
     let mut reservation = address(None, "192.0.2.50");
     reservation.interface = Some(printer_if);
-    let created = run(
+    let mut later = address(None, "192.0.2.95");
+    later.interface = Some(printer_if);
+    run(
         &service,
         vec![
             IpamCommand::CreatePrefix(network),
             IpamCommand::CreateHost(printer),
             IpamCommand::CreateHost(nas),
             IpamCommand::CreateAddress(reservation),
-            IpamCommand::CreateRange(range(
-                network_id,
-                "192.0.2.40",
-                "192.0.2.60",
-                RangeRole::Reserved,
-            )),
+            IpamCommand::CreateAddress(later),
         ],
     )
     .await;
-    let held_id: RangeId = id_of(created.results[4]);
 
-    // A reserved-role range may cover the reservation; turning it into a pool may not.
-    let error = run_err(
-        &service,
-        vec![update_range(
-            held_id,
-            RangePatch {
-                role: Some(RangeRole::DhcpPool),
-                ..RangePatch::default()
-            },
-        )],
-        codes::RANGE_COVERS_RESERVATION,
-    )
-    .await;
-    assert_eq!(status_of(&error), 409);
-    assert_eq!(error.coded().params["host"], "printer");
-    assert_eq!(error.coded().params["ip"], "192.0.2.50");
-    run(&service, vec![delete(held_id, false)]).await;
-    run_err(
+    // IPAM-23: a pool made over a reservation keeps it for its client, without a warning.
+    let applied = run(
         &service,
         vec![IpamCommand::CreateRange(range(
             network_id,
@@ -1171,11 +1156,9 @@ async fn dhcp_pools_and_reservations_exclude_each_other() {
             "192.0.2.60",
             RangeRole::DhcpPool,
         ))],
-        codes::RANGE_COVERS_RESERVATION,
     )
     .await;
-
-    // A pool beside the reservation is fine, but may not grow over it.
+    assert_eq!(warned(&applied, codes::ADDRESS_IN_DHCP_POOL), 0);
     let created = run(
         &service,
         vec![IpamCommand::CreateRange(range(
@@ -1187,32 +1170,29 @@ async fn dhcp_pools_and_reservations_exclude_each_other() {
     )
     .await;
     let pool_id: RangeId = id_of(created.results[0]);
-    run_err(
+    // A pool widened over a reservation.
+    run(
         &service,
         vec![update_range(
             pool_id,
             RangePatch {
-                first: Some(ip("192.0.2.45")),
+                first: Some(ip("192.0.2.90")),
                 ..RangePatch::default()
             },
         )],
-        codes::RANGE_COVERS_RESERVATION,
     )
     .await;
 
-    // A reserved host's address inside the pool is refused.
+    // A reservation made inside the pool, then moved inside it.
     let mut inside = address(None, "192.0.2.110");
     inside.interface = Some(printer_if);
-    let error = run_err(
-        &service,
-        vec![IpamCommand::CreateAddress(inside)],
-        codes::ADDRESS_IN_DHCP_POOL,
-    )
-    .await;
-    assert_eq!(status_of(&error), 409);
+    let inside_id = inside.id.expect("id");
+    let applied = run(&service, vec![IpamCommand::CreateAddress(inside)]).await;
+    assert_eq!(warned(&applied, codes::ADDRESS_IN_DHCP_POOL), 0);
+    run(&service, vec![renumber(inside_id, "192.0.2.111")]).await;
 
-    // A static host or an address without a host only warns.
-    let mut static_inside = address(None, "192.0.2.111");
+    // A static host's address inside the pool warns; rebound to the reserved host it does not.
+    let mut static_inside = address(None, "192.0.2.112");
     static_inside.interface = Some(nas_eth);
     let static_id = static_inside.id.expect("id");
     let applied = run(&service, vec![IpamCommand::CreateAddress(static_inside)]).await;
@@ -1224,18 +1204,11 @@ async fn dhcp_pools_and_reservations_exclude_each_other() {
     assert!(!warning.requires_ack);
     let applied = run(
         &service,
-        vec![IpamCommand::CreateAddress(address(None, "192.0.2.112"))],
+        vec![IpamCommand::CreateAddress(address(None, "192.0.2.113"))],
     )
     .await;
-    assert!(
-        applied
-            .warnings
-            .iter()
-            .any(|w| w.code == codes::ADDRESS_IN_DHCP_POOL)
-    );
-
-    // Assigning an address inside the pool to the reserved host is refused as well.
-    run_err(
+    assert_eq!(warned(&applied, codes::ADDRESS_IN_DHCP_POOL), 1);
+    let applied = run(
         &service,
         vec![update_address(
             static_id,
@@ -1244,9 +1217,37 @@ async fn dhcp_pools_and_reservations_exclude_each_other() {
                 ..AddressPatch::default()
             },
         )],
-        codes::ADDRESS_IN_DHCP_POOL,
     )
     .await;
+    assert_eq!(warned(&applied, codes::ADDRESS_IN_DHCP_POOL), 0);
+
+    // A host with an address inside the pool becomes reserved.
+    let (backup, backup_eth) = host("nas02", AssignmentMode::Static, Some("00-00-5E-00-53-12"));
+    let backup_id = backup.id.expect("id");
+    let mut backup_address = address(None, "192.0.2.114");
+    backup_address.interface = Some(backup_eth);
+    run(
+        &service,
+        vec![
+            IpamCommand::CreateHost(backup),
+            IpamCommand::CreateAddress(backup_address),
+        ],
+    )
+    .await;
+    run(
+        &service,
+        vec![IpamCommand::SetMode {
+            host: backup_id,
+            mode: AssignmentMode::Reserved,
+            expected: None,
+        }],
+    )
+    .await;
+    assert_eq!(
+        fetch::<Host>(&service, backup_id).await.mode,
+        AssignmentMode::Reserved
+    );
+
     // Reserved-role ranges only warn about addresses inside them.
     run(
         &service,
@@ -1263,29 +1264,102 @@ async fn dhcp_pools_and_reservations_exclude_each_other() {
         vec![IpamCommand::CreateAddress(address(None, "192.0.2.205"))],
     )
     .await;
-    assert!(
-        applied
-            .warnings
-            .iter()
-            .any(|w| w.code == codes::WARN_ADDRESS_IN_RANGE)
-    );
+    assert_eq!(warned(&applied, codes::WARN_ADDRESS_IN_RANGE), 1);
 }
 
 #[tokio::test]
-async fn switching_a_host_to_reserved_inside_a_pool_is_refused() {
+async fn a_delegation_pool_still_refuses_a_reservation() {
     let (service, _) = service();
-    let network = prefix(None, "192.0.2.0/24");
+    let network = prefix(None, "2001:db8:1::/48");
     let network_id = network.id.expect("id");
-    let (nas, nas_eth) = host("nas01", AssignmentMode::Static, Some("00-00-5E-00-53-11"));
-    let nas_id = nas.id.expect("id");
-    let mut inside = address(None, "192.0.2.111");
-    inside.interface = Some(nas_eth);
+    let (cpe, cpe_if) = host("cpe", AssignmentMode::Reserved, Some("00-00-5E-00-53-20"));
+    let (gw, gw_eth) = host("router", AssignmentMode::Static, Some("00-00-5E-00-53-21"));
+    let gw_id = gw.id.expect("id");
+    let mut reservation = address(None, "2001:db8:1:100::5");
+    reservation.interface = Some(cpe_if);
+    let mut static_address = address(None, "2001:db8:1:200::5");
+    static_address.interface = Some(gw_eth);
     run(
         &service,
         vec![
             IpamCommand::CreatePrefix(network),
+            IpamCommand::CreateHost(cpe),
+            IpamCommand::CreateHost(gw),
+            IpamCommand::CreateAddress(reservation),
+            IpamCommand::CreateAddress(static_address),
+        ],
+    )
+    .await;
+    let delegation = |first: &str, last: &str| {
+        IpamCommand::CreateRange(tenko_ipam::command::RangeInput {
+            delegated_len: Some(56),
+            ..range(network_id, first, last, RangeRole::DhcpPdPool)
+        })
+    };
+    // A delegation pool over a reservation.
+    let error = run_err(
+        &service,
+        vec![delegation(
+            "2001:db8:1:100::",
+            "2001:db8:1:1ff:ffff:ffff:ffff:ffff",
+        )],
+        codes::RANGE_COVERS_RESERVATION,
+    )
+    .await;
+    assert_eq!(error.coded().params["host"], "cpe");
+    // A reservation made inside a delegation pool, and a host there switched to reserved.
+    run(
+        &service,
+        vec![delegation(
+            "2001:db8:1:200::",
+            "2001:db8:1:2ff:ffff:ffff:ffff:ffff",
+        )],
+    )
+    .await;
+    let mut inside = address(None, "2001:db8:1:200::6");
+    inside.interface = Some(cpe_if);
+    run_err(
+        &service,
+        vec![IpamCommand::CreateAddress(inside)],
+        codes::ADDRESS_IN_DHCP_POOL,
+    )
+    .await;
+    run_err(
+        &service,
+        vec![IpamCommand::SetMode {
+            host: gw_id,
+            mode: AssignmentMode::Reserved,
+            expected: None,
+        }],
+        codes::ADDRESS_IN_DHCP_POOL,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn automation_may_not_put_a_reservation_inside_a_dhcp_pool() {
+    let (service, _) = service();
+    let network = prefix(None, "192.0.2.0/24");
+    let network_id = network.id.expect("id");
+    let (printer, printer_if) = host(
+        "printer",
+        AssignmentMode::Reserved,
+        Some("00-00-5E-00-53-10"),
+    );
+    let (nas, nas_eth) = host("nas01", AssignmentMode::Static, Some("00-00-5E-00-53-11"));
+    let nas_id = nas.id.expect("id");
+    let mut reservation = address(None, "192.0.2.50");
+    reservation.interface = Some(printer_if);
+    let mut static_inside = address(None, "192.0.2.111");
+    static_inside.interface = Some(nas_eth);
+    run(
+        &service,
+        vec![
+            IpamCommand::CreatePrefix(network),
+            IpamCommand::CreateHost(printer),
             IpamCommand::CreateHost(nas),
-            IpamCommand::CreateAddress(inside),
+            IpamCommand::CreateAddress(reservation),
+            IpamCommand::CreateAddress(static_inside),
             IpamCommand::CreateRange(range(
                 network_id,
                 "192.0.2.101",
@@ -1295,21 +1369,40 @@ async fn switching_a_host_to_reserved_inside_a_pool_is_refused() {
         ],
     )
     .await;
-    // IPAM-23: a reservation that overlaps a dynamic pool is a conflict, however it arises.
-    run_err(
+    // IPAM-23: discovery, connectors, imports and the reconciler never pin an address of a pool.
+    let bot = automation();
+    let mut inside = address(None, "192.0.2.110");
+    inside.interface = Some(printer_if);
+    run_err_as(
+        &service,
+        vec![IpamCommand::CreateAddress(inside)],
+        &bot,
+        codes::ADDRESS_IN_DHCP_POOL,
+    )
+    .await;
+    run_err_as(
+        &service,
+        vec![IpamCommand::CreateRange(range(
+            network_id,
+            "192.0.2.40",
+            "192.0.2.60",
+            RangeRole::DhcpPool,
+        ))],
+        &bot,
+        codes::RANGE_COVERS_RESERVATION,
+    )
+    .await;
+    run_err_as(
         &service,
         vec![IpamCommand::SetMode {
             host: nas_id,
             mode: AssignmentMode::Reserved,
             expected: None,
         }],
+        &bot,
         codes::ADDRESS_IN_DHCP_POOL,
     )
     .await;
-    assert_eq!(
-        fetch::<Host>(&service, nas_id).await.mode,
-        AssignmentMode::Static
-    );
 }
 
 // ----- VLANs and sites ----------------------------------------------------------------------

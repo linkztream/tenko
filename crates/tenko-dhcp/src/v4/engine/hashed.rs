@@ -33,7 +33,7 @@ impl Allocator for HashedAllocator {
     fn pick(&self, request: &Request<'_>) -> Option<Choice> {
         let image = request.image;
         // WP8.4: by client identity, then by hardware address.
-        if let Some(reservation) = request.reservation() {
+        if let Some(reservation) = request.free_reservation() {
             return Some(Choice::Reservation(reservation.addr));
         }
         for scope in image.siblings(request.scope) {

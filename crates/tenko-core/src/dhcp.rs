@@ -214,6 +214,10 @@ pub mod codes {
     /// Two reservations claim one address or one client in a scope (409, IPAM-23).
     /// Params: `address` or `client`, `hosts`.
     pub const RESERVATION_CONFLICT: &str = "dhcp.reservation.conflict";
+    /// A warning: another client's lease, or an abandoned row, holds the reserved address
+    /// until `until`; the reserved client is served from the pool until then (IPAM-23).
+    /// Params: `ip`, `until`.
+    pub const RESERVATION_LEASED: &str = "dhcp.reservation.leased";
     /// The store refused the lease write (503, P3-Q14): the client is not answered with a
     /// promise that is not durable. Params: `reason`.
     pub const STORE_REFUSED: &str = "dhcp.store_refused";
@@ -225,7 +229,7 @@ pub mod codes {
     pub const EXPORT_FORMAT: &str = "dhcp.export.format";
 
     /// Every code of the namespace, for the contracts document and its test.
-    pub const ALL: [&str; 39] = [
+    pub const ALL: [&str; 40] = [
         SCOPE_NOT_FOUND,
         SCOPE_EXISTS,
         SCOPE_NOT_NETWORK,
@@ -261,6 +265,7 @@ pub mod codes {
         LEASE_STATE,
         RESERVATION_NO_IDENTITY,
         RESERVATION_CONFLICT,
+        RESERVATION_LEASED,
         STORE_REFUSED,
         NODE_NOT_DHCP,
         MODULE_DISABLED,

@@ -995,9 +995,10 @@ async fn list_prefix_ranges(
 /// infrastructure addresses.
 ///
 /// The range lies inside the prefix (`ipam.range.outside_prefix`), does not overlap another
-/// range of the prefix (`ipam.range.overlap`) and a DHCP pool must not cover the address of
-/// a host with a DHCP reservation (`ipam.range.covers_reservation`). Ranges belong to
-/// network prefixes only (`ipam.range.not_in_network`).
+/// range of the prefix (`ipam.range.overlap`) and a delegation pool must not cover the
+/// address of a host with a DHCP reservation (`ipam.range.covers_reservation`); an address
+/// pool may, and keeps it for its client (IPAM-23). Ranges belong to network prefixes only
+/// (`ipam.range.not_in_network`).
 #[utoipa::path(
     post,
     path = "/prefixes/{id}/ranges",

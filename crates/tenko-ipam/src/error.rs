@@ -52,8 +52,8 @@ pub mod codes {
     pub const RANGE_OUTSIDE_PREFIX: &str = "ipam.range.outside_prefix";
     /// Ranges belong to network prefixes only (409). Params: `cidr`.
     pub const RANGE_NOT_IN_NETWORK: &str = "ipam.range.not_in_network";
-    /// A DHCP pool would cover the address of a `reserved` host (409, IPAM-23).
-    /// Params: `ip`, `host`.
+    /// A delegation pool, or an address pool that automation writes, would cover the address
+    /// of a `reserved` host (409, IPAM-23). Params: `ip`, `host`.
     pub const RANGE_COVERS_RESERVATION: &str = "ipam.range.covers_reservation";
     /// The address exists in the VRF already (409, IPAM-23). Params: `ip`.
     pub const ADDRESS_DUPLICATE: &str = "ipam.address.duplicate";
@@ -61,8 +61,9 @@ pub mod codes {
     pub const ADDRESS_NO_PREFIX: &str = "ipam.address.no_prefix";
     /// The network or broadcast address of an IPv4 network (409). Params: `ip`, `cidr`.
     pub const ADDRESS_NETWORK_OR_BROADCAST: &str = "ipam.address.network_or_broadcast";
-    /// The address of a `reserved` host lies in a DHCP pool (409, IPAM-23); a warning for
-    /// other addresses. Params: `ip`, `range`.
+    /// The address of a `reserved` host lies in a delegation pool, or automation puts it in
+    /// an address pool (409, IPAM-23); a warning for an address of a host that is not
+    /// `reserved`. Params: `ip`, `range`.
     pub const ADDRESS_IN_DHCP_POOL: &str = "ipam.address.in_dhcp_pool";
     /// No free address in the prefix or range (409). Params: `cidr`.
     pub const ADDRESS_FULL: &str = "ipam.address.full";

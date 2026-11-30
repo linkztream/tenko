@@ -261,8 +261,8 @@ impl Planner<'_> {
         Ok(reference)
     }
 
-    /// A host that becomes `reserved` must not have an address inside a DHCP pool
-    /// (IPAM-23): its reservations would collide with the pool.
+    /// A host that becomes `reserved` takes the pool rule of IPAM-23 for each of its addresses
+    /// ([`Self::check_pool`]).
     fn check_host_pools(&mut self, host: HostId) -> IpamResult<()> {
         for interface in self.interfaces_of(host, false)? {
             for address in self.addresses_of(interface.id, false)? {

@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 5e522b8e4ab9dfbb8d4309524a264bb533ea006e9fbd9206608ca9eab99fd7a8 # shrinks to specs = [ScopeSpec { pool_a: (38, 38), pool_b: None, excluded: [], shared: false }], reservations = [(0, 0, 40)], foreign = [], steps = [Step { client: 0, scope: 0, requested: None, advance: 0, lease_secs: 60 }], hold = Some((2, 1))

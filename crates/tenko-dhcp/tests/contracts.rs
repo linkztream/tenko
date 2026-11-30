@@ -1117,14 +1117,26 @@ fn free_for(
             .image
             .reserved_at(scope.prefix, addr)
             .is_none_or(|r| r.identity == identity)
-        && table
-            .get(world.vrf, addr)
-            .is_none_or(|l| !l.blocks(now) || l.client.is(identity))
-        && hold.is_none_or(|(held, owner)| *held != addr || owner == identity)
+        && !held_by_other(world, table, hold, addr, identity, now)
 }
 
-/// The plan's order: reservation, unexpired lease, the address asked for, the first free
-/// pool address.
+/// Whether another client's blocking lease, or an offer held for another client, holds `addr`.
+fn held_by_other(
+    world: &World,
+    table: &MemLeaseTable,
+    hold: Option<&(Ipv4Addr, Vec<u8>)>,
+    addr: Ipv4Addr,
+    identity: &[u8],
+    now: Timestamp,
+) -> bool {
+    table
+        .get(world.vrf, addr)
+        .is_some_and(|l| l.blocks(now) && !l.client.is(identity))
+        || hold.is_some_and(|(held, owner)| *held == addr && owner != identity)
+}
+
+/// The plan's order: reservation (while no other client holds its address, IPAM-23),
+/// unexpired lease, the address asked for, the first free pool address.
 fn expected_choice(
     world: &World,
     table: &MemLeaseTable,
@@ -1137,6 +1149,7 @@ fn expected_choice(
     if let Some(reservation) = siblings
         .iter()
         .find_map(|s| world.image.reservation(s.prefix, identity))
+        && !held_by_other(world, table, hold, reservation.addr, identity, now)
     {
         return Some(Choice::Reservation(reservation.addr));
     }
@@ -1258,9 +1271,18 @@ fn run_allocation(
         );
         prop_assert_eq!(choice, expected, "client {} at {}", step.client, elapsed);
 
-        // A client with a reservation always gets it.
-        if let Some(reservation) = reservation {
-            prop_assert_eq!(choice, Some(Choice::Reservation(reservation.addr)));
+        // A client with a reservation gets it unless another client holds its address.
+        if let Some(reservation) = reservation
+            && choice != Some(Choice::Reservation(reservation.addr))
+        {
+            prop_assert!(held_by_other(
+                &world,
+                &table,
+                hold.as_ref(),
+                reservation.addr,
+                &identity,
+                now
+            ));
         }
         let Some(choice) = choice else { continue };
         let addr = choice.addr();

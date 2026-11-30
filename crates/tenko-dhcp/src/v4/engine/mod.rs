@@ -36,7 +36,7 @@
 //!   there is dropped (`limited`), and a scope offers to at most `offers_per_second` new
 //!   clients a second. A renewal of a bound lease within `renew_cache_percent` of its lease
 //!   time, counted from its last commit, is answered with an ACK for the time it has left
-//!   and nothing is written. A reserved client is never limited.
+//!   and nothing is written. A client that gets its reservation is never limited.
 //! - **Moves** (ADR 0027, [`crate::moving`]): a client a move job moves gets at most the
 //!   job's short lease for its old address (T1 and T2 derived from it as for any grant),
 //!   and its messages are noted for the job.
@@ -88,7 +88,7 @@ use super::{BOOTREQUEST, Message, MessageBuilder, MessageType, RelayAgentInfo};
 // WP8.4: the classes and policies of the request.
 use crate::class::{Decision, Facts};
 use crate::{
-    allocator::{Allocator, Choice, PoolOwnership, Request, grant_time},
+    allocator::{Allocator, Choice, Choice::Reservation, PoolOwnership, Request, grant_time},
     image::{ConfigImage, PoolImage, ScopeImage},
     lease::{InlineBytes, LeaseTable, LeaseView, PendingChange, PendingFingerprint, PendingRelay},
 };
@@ -747,8 +747,10 @@ fn discover(
     scope: &ScopeImage,
     scratch: &mut Scratch,
 ) -> Action {
-    // The limits on new clients: the MAC address's bindings, then the scope's offer rate.
-    if !client.reserved && !holds_lease(ctx, client, scope) {
+    // The limits on new clients: the MAC address's bindings, then the scope's offer rate. A
+    // reserved client is exempt only while it gets its reservation, as in DHCPv6 (IPAM-23).
+    let own = || matches!(allocate(ctx, client, scope, None), Some(Reservation(_)));
+    if !(holds_lease(ctx, client, scope) || (client.reserved && own())) {
         let limits = ctx.guard.limits(ctx.image);
         if !new_binding_allowed(ctx, client, scope, &limits)
             || !ctx
@@ -946,6 +948,8 @@ fn request(
     // comes back soon after the move changes its network.
     let granted = shortened(ctx, home.vrf, target, message, granted);
     let limits = ctx.guard.limits(ctx.image);
+    // A client that gets its reservation is exempt from the limits (IPAM-23).
+    let reservation = matches!(choice, Reservation(_));
     match &bound {
         // The renewal cache: an early renewal of the client's lease is answered from the
         // stored row for the time it has left; nothing is written.
@@ -967,12 +971,12 @@ fn request(
                 );
             }
         }
-        None if !client.reserved && !new_binding_allowed(ctx, client, scope, &limits) => {
+        None if !reservation && !new_binding_allowed(ctx, client, scope, &limits) => {
             return Action::Drop(DropReason::Limited);
         }
         // A new binding without an offer of its own (a REQUEST that skipped the DISCOVER)
         // counts in the scope's offer rate as a DISCOVER would.
-        None if !client.reserved
+        None if !reservation
             && !ctx
                 .offers
                 .held_for(home.prefix, target, client.identity, ctx.now)

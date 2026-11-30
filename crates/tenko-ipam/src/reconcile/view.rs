@@ -875,7 +875,25 @@ fn build(read: &ViewRead) -> Vec<ReconcileRow> {
             && macs
                 .iter()
                 .all(|mac| intent.interfaces_by_mac.contains_key(mac));
-        if (macs.len() > 1 && !one_host) || picture.abandoned {
+        // A lease of a MAC address none of the reserved host's interfaces carries, at the
+        // reservation of an interface with a MAC address (IPAM-23).
+        let foreign_lease = address.zip(held).is_some_and(|(address, host)| {
+            host.mode == AssignmentMode::Reserved
+                && matches!(address.status, Status::Active | Status::Planned)
+                && address
+                    .interface
+                    .and_then(|id| intent.interfaces.get(&id))
+                    .is_some_and(|interface| interface.mac.is_some())
+                && picture.lease.macs.iter().any(|mac| {
+                    !intent
+                        .interfaces_by_mac
+                        .get(mac)
+                        .into_iter()
+                        .flatten()
+                        .any(|id| intent.host_of(*id).is_some_and(|owner| owner.id == host.id))
+                })
+        });
+        if (macs.len() > 1 && !one_host) || picture.abandoned || foreign_lease {
             conflicted.insert((vrf, ip));
             rows.push(row(
                 snapshot,

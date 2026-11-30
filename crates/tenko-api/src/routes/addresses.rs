@@ -149,7 +149,7 @@ async fn list_addresses(
         (status = 200, description = "The plan of a dry run, or the first result again for a repeated `Idempotency-Key` (`replayed` is true)", body = WriteResponse<Address>),
         (status = 400, description = "Invalid body or parameter (`ipam.validation`, `sys.invalid_request`, `sys.invalid_query`)", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 403, description = "Not allowed (`auth.forbidden`)", body = ProblemDetails, content_type = "application/problem+json"),
-        (status = 409, description = "The address exists in the VRF, no prefix contains it, it is a network or broadcast address, a DHCP pool covers it for a reserved host, the VRF or interface is missing, or the identifier is in use (`ipam.address.duplicate`, `ipam.address.no_prefix`, `ipam.address.network_or_broadcast`, `ipam.address.in_dhcp_pool`, `ipam.reference_missing`, `ipam.id_taken`)", body = ProblemDetails, content_type = "application/problem+json"),
+        (status = 409, description = "The address exists in the VRF, no prefix contains it, it is a network or broadcast address, a delegation pool covers it for a reserved host, the VRF or interface is missing, or the identifier is in use (`ipam.address.duplicate`, `ipam.address.no_prefix`, `ipam.address.network_or_broadcast`, `ipam.address.in_dhcp_pool`, `ipam.reference_missing`, `ipam.id_taken`)", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 422, description = "The `Idempotency-Key` was used for a different request (`ipam.idempotency_mismatch`)", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 423, description = "The host of the interface is locked against automation (`ipam.host.locked`)", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 415, description = "The body is not JSON (`sys.invalid_request`)", body = ProblemDetails, content_type = "application/problem+json"),
@@ -1073,7 +1073,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_reservation_inside_a_dhcp_pool_is_refused() {
+    async fn a_reservation_inside_a_dhcp_pool_is_written_without_a_warning() {
         let (api, prefix) = api_with_network().await;
         let prefix_id = prefix.parse().expect("prefix id");
         api.make_range(prefix_id, "192.0.2.100", "192.0.2.199", RangeRole::DhcpPool)
@@ -1085,7 +1085,7 @@ mod tests {
             plain.body["warnings"][0]["code"],
             "ipam.address.in_dhcp_pool"
         );
-        // A reserved host may not have its address there.
+        // IPAM-23: a reserved host's address there is kept for its client, without a warning.
         let reserved = json!({
             "name": label("host", 1),
             "mode": "reserved",
@@ -1097,15 +1097,10 @@ mod tests {
             .await;
         let interface = interfaces.ids()[0].clone();
         let inside = json!({ "ip": ip4(160), "interface": interface });
-        let refused = api.post("/addresses", &inside).await;
-        refused.assert_problem(409, "ipam.address.in_dhcp_pool");
-        assert_eq!(refused.body["params"]["ip"], "192.0.2.160");
-        assert_eq!(refused.body["params"]["range"], "192.0.2.100-192.0.2.199");
-        let outside = json!({ "ip": ip4(50), "interface": interface });
-        let created = api.post("/addresses", &outside).await;
+        let created = api.post("/addresses", &inside).await;
         created.assert_write(201);
         assert_eq!(created.body["warnings"], json!([]));
-        // Moving it into the pool is refused as well.
+        // Moving it inside the pool as well.
         let id = created.item_id();
         api.patch(
             &format!("/addresses/{id}"),
@@ -1113,7 +1108,7 @@ mod tests {
             &json!({ "ip": ip4(170) }),
         )
         .await
-        .assert_problem(409, "ipam.address.in_dhcp_pool");
+        .assert_write(200);
     }
 
     // Deletes.

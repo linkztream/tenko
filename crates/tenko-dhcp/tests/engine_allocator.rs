@@ -325,3 +325,77 @@ fn a_forward_hold_keeps_a_binding_from_before_the_jump() {
     );
     assert_eq!(HashedAllocator.pick(&returning), Some(Choice::Pool(addr)));
 }
+
+/// A reservation inside a pool whose address another client's lease or offer holds counts
+/// for neither allocator until that lease ends (IPAM-23): its client keeps its own lease, or
+/// gets a pool address like a dynamic client; afterwards it gets the reservation.
+#[test]
+fn a_reservation_another_client_holds_waits_for_its_end() {
+    let spec = Spec {
+        pools: vec![(10, 12)],
+        excluded: Vec::new(),
+    };
+    let (image, vrf) = build(&[spec], false, &[(1, 0, 11)]);
+    let scope = &image.scopes()[0];
+    let (reserved, current) = (host(scope.network, 11), host(scope.network, 12));
+    let lease = |owner: u8, addr| {
+        PendingChange::new(
+            LeaseEventKind::Granted,
+            vrf,
+            scope.prefix,
+            addr,
+            1,
+            &identity(owner)[2..],
+            None,
+            BindingState::Active,
+            t0(),
+            t0().checked_add(Duration::from_secs(3_600)).expect("time"),
+        )
+        .to_lease(NodeId(1), None)
+    };
+    let mut table = MemLeaseTable::default();
+    table.apply(lease(2, reserved));
+    let id = identity(1);
+    let request = Request {
+        image: &image,
+        scope,
+        identity: &id,
+        hardware: &id,
+        admission: &AdmitAll,
+        requested: None,
+        leases: &table,
+        offers: &NoOffers,
+        ownership: &SingleNode,
+        now: t0().checked_add(Duration::from_secs(100)).expect("time"),
+    };
+    let mut renewing = MemLeaseTable::default();
+    renewing.apply(lease(2, reserved));
+    renewing.apply(lease(1, current));
+    let offered = Held(reserved, identity(2));
+    let ended = t0().checked_add(Duration::from_secs(3_601)).expect("time");
+    for allocator in [&ReferenceAllocator as &dyn Allocator, &HashedAllocator] {
+        assert!(
+            matches!(allocator.pick(&request), Some(Choice::Pool(addr)) if addr != reserved),
+            "a new device gets a pool address"
+        );
+        let renewal = Request {
+            leases: &renewing,
+            ..request
+        };
+        assert_eq!(allocator.pick(&renewal), Some(Choice::Lease(current)));
+        let held = Request {
+            leases: &MemLeaseTable::default(),
+            offers: &offered,
+            ..request
+        };
+        assert!(!matches!(
+            allocator.pick(&held),
+            Some(Choice::Reservation(_))
+        ));
+        let after = Request {
+            now: ended,
+            ..request
+        };
+        assert_eq!(allocator.pick(&after), Some(Choice::Reservation(reserved)));
+    }
+}

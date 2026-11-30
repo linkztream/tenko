@@ -663,6 +663,34 @@ async fn a_lease_and_a_probe_with_two_mac_addresses_on_one_address_are_a_conflic
 }
 
 #[tokio::test]
+async fn a_foreign_lease_at_a_reservation_is_a_conflict() {
+    let lab = Lab::new().await;
+    // The printer's own lease at its reservation is quiet.
+    lab.lease("192.0.2.20", 0x20, None).await;
+    let page = lab.view(ReconcileQuery::default()).await;
+    assert!(
+        page.items
+            .iter()
+            .all(|row| row.kind != ReconcileKind::Conflict),
+        "{:?}",
+        kinds(&page)
+    );
+    // IPAM-23: another client's lease there collides with the reservation's intent.
+    lab.lease("192.0.2.20", 0x21, None).await;
+    let page = lab.view(ReconcileQuery::default()).await;
+    let conflict = row(&page, ReconcileKind::Conflict);
+    assert_eq!(conflict.address.to_string(), "192.0.2.20");
+    assert_eq!(
+        (conflict.rule_id, conflict.winner),
+        (WinRule::NeverAutomatic, None)
+    );
+    let view = lab.world.service.view(None).await.expect("view");
+    let conflicts =
+        lease_conflicts(view.as_ref(), Some(lab.world.service.leases()), later(1)).expect("rows");
+    assert_eq!(conflicts.len(), 1);
+}
+
+#[tokio::test]
 async fn a_lease_of_an_address_without_intent_is_a_discovered_host() {
     let lab = Lab::new().await;
     let mut leased = lab.lease_row("192.0.2.55", 0x55, Some("MSFT 5.0"));
