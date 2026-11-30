@@ -1436,12 +1436,8 @@ describe("ranges", () => {
       409,
       "ipam.range.not_in_network",
     );
-    const covers = expectProblem(
-      await post(`${V}/prefixes/${P.lan}/ranges`, { first: "192.0.2.40", last: "192.0.2.45", role: "dhcp_pool" }),
-      409,
-      "ipam.range.covers_reservation",
-    );
-    expect(covers.params).toEqual({ ip: "192.0.2.41", host: "thermostat-1" });
+    // IPAM-23: a DHCP pool may cover thermostat-1's reservation .41; the pool keeps it for its client.
+    expect((await post(`${V}/prefixes/${P.lan}/ranges`, { first: "192.0.2.40", last: "192.0.2.45", role: "dhcp_pool" })).status).toBe(201);
     const backwards = expectProblem(
       await post(`${V}/prefixes/${P.lan}/ranges`, { first: "192.0.2.70", last: "192.0.2.65", role: "reserved" }),
       400,
@@ -1631,18 +1627,16 @@ describe("addresses", () => {
     expect(quiet.body.warnings).toEqual([]);
   });
 
-  it("refuses the reservation of a host inside a DHCP pool", async () => {
-    const pool = expectProblem(
-      await post(`${V}/addresses`, { ip: "192.0.2.150", interface: INTERFACE_IDS.nas }),
-      409,
-      "ipam.address.in_dhcp_pool",
-    );
-    expect(pool.params).toEqual({ ip: "192.0.2.150", range: "192.0.2.100-192.0.2.199" });
-    const allowed = await post<Write<Address>>(`${V}/addresses`, { ip: "192.0.2.150", interface: INTERFACE_IDS.gw });
-    expect(allowed.status).toBe(201);
-    expect(allowed.body.warnings.map((w) => w.code)).toEqual(["ipam.address.in_dhcp_pool"]);
-    // gw is static; making it reserved now would put a reservation into the pool.
-    expectProblem(await patch(`${V}/hosts/${HOST_IDS.gw}`, { mode: "reserved" }), 409, "ipam.address.in_dhcp_pool");
+  it("admits the reservation of a host inside a DHCP pool without a warning", async () => {
+    // IPAM-23: the pool keeps a reserved address for its client.
+    const reserved = await post<Write<Address>>(`${V}/addresses`, { ip: "192.0.2.150", interface: INTERFACE_IDS.nas });
+    expect(reserved.status).toBe(201);
+    expect(reserved.body.warnings).toEqual([]);
+    const fixed = await post<Write<Address>>(`${V}/addresses`, { ip: "192.0.2.151", interface: INTERFACE_IDS.gw });
+    expect(fixed.status).toBe(201);
+    expect(fixed.body.warnings.map((w) => w.code)).toEqual(["ipam.address.in_dhcp_pool"]);
+    // gw is static; it may become reserved with its address in the pool.
+    expect((await patch(`${V}/hosts/${HOST_IDS.gw}`, { mode: "reserved" })).status).toBe(200);
   });
 
   it("renumbers, reassigns and clears an address", async () => {

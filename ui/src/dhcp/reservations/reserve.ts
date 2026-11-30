@@ -98,17 +98,6 @@ export function namePrefill(sources: { dnsName?: string | null; leaseHostname?: 
     .slice(0, 63);
 }
 
-/** Whether the address lies in one of the pools; the pool when it does. */
-export function poolOf<R extends { first: string; last: string }>(ip: string, pools: readonly R[]): R | undefined {
-  const at = parseIp(ip);
-  if (!at) return undefined;
-  return pools.find((pool) => {
-    const lo = parseIp(pool.first);
-    const hi = parseIp(pool.last);
-    return !!lo && !!hi && lo.version === at.version && lo.value <= at.value && at.value <= hi.value;
-  });
-}
-
 /** The status the dialog starts with: an active or planned address keeps its own, any other becomes active. */
 export function statusPrefill(status: Status | undefined): ReserveStatus {
   return status === "planned" ? "planned" : "active";

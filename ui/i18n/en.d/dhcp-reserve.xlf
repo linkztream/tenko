@@ -70,18 +70,6 @@
         <notes><note category="description">The typed address is outside the scope's network.</note></notes>
         <segment><source>{ip} lies outside the network {cidr} of the lease's scope.</source></segment>
       </unit>
-      <unit id="dhcp.reserve.in_pool">
-        <notes><note category="description">The address lies inside a DHCP pool; IPAM refuses a reservation there.</note></notes>
-        <segment><source>{ip} lies in the DHCP pool {first}–{last}. IPAM keeps reservations out of the pools: move the address out of the pool, or shrink the pool, before you reserve it.</source></segment>
-      </unit>
-      <unit id="dhcp.reserve.in_pool_lease">
-        <notes><note category="description">The lease's address lies inside a DHCP pool; the dialog offers another address.</note></notes>
-        <segment><source>{ip} lies in the DHCP pool {first}–{last}. IPAM keeps reservations out of the pools: reserve an address outside the pool for this client. It keeps its lease until it ends and then gets the reserved address.</source></segment>
-      </unit>
-      <unit id="dhcp.reserve.use_free">
-        <notes><note category="description">Button: use the next free address outside the pools.</note></notes>
-        <segment><source>Use {ip}, the next free address</source></segment>
-      </unit>
       <unit id="dhcp.reserve.field.host">
         <notes><note category="description">Label: the host the reservation belongs to.</note></notes>
         <segment><source>Host</source></segment>

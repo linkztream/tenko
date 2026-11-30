@@ -1,8 +1,8 @@
 // Reserving an address in DHCP (DHCP-01, IPAM-18, IPAM-23): from the IPAM address page and the
 // address list's row menu, and from the lease list; the prefill (host, interface, MAC address,
 // client identifier, name), the sentences before the save, the save in one request with one audit
-// record, the reservation shown afterwards, the address inside a pool, the lease that already is a
-// reservation, and who is offered the action.
+// record, the reservation shown afterwards, the address inside a pool, the warning of another
+// client's lease, the lease that already is a reservation, and who is offered the action.
 import { fireEvent, screen, waitFor, within } from "@solidjs/testing-library";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { api } from "../../api/client";
@@ -15,7 +15,7 @@ import { renderRoute } from "../../app/testing/render";
 import { signInAlex } from "../../auth/account/testkit";
 import { signInWithRoles } from "../../auth/scope-testkit";
 import { setSessionForTest } from "../../auth/session";
-import { loadPacks, setLocale } from "../../i18n";
+import { formatDateTime, loadPacks, setLocale } from "../../i18n";
 import AddressesView from "../../ipam/address/AddressesView";
 import AddressView from "../../ipam/address/AddressView";
 import { chooseVrf } from "../../ipam/scope";
@@ -232,7 +232,7 @@ describe("from the address list", () => {
 });
 
 describe("from the lease list", () => {
-  it("prefills the lease's client and offers the next free address outside the pool", async () => {
+  it("prefills the lease's client and reserves its address inside the pool", async () => {
     openLeases();
     await waitFor(() => expect(rows(LEASES).length).toBeGreaterThan(0));
     // The lease of laptop-ak's MAC address: IPAM knows its host.
@@ -243,20 +243,32 @@ describe("from the lease list", () => {
     expect(field(d, "reserve-host").value).toBe(HOST_IDS["laptop-ak"]);
     expect(field(d, "reserve-mac").value).toBe("00:00:5e:00:53:14");
     expect(field(d, "reserve-client-id").value).toBe("01:00:00:5e:00:53:14");
-    // The address lies in the pool: the save waits for another address.
-    expect(within(d).getByTestId("reserve-in-pool").textContent).toContain("192.0.2.100–192.0.2.199");
-    expect((within(d).getByTestId("form-submit") as HTMLButtonElement).disabled).toBe(true);
-    const use = await within(d).findByTestId("reserve-use-free");
-    const next = /Use (\S+),/.exec(use.textContent ?? "")?.[1] ?? "";
-    fireEvent.click(use);
-    expect(field(d, "reserve-ip").value).toBe(next);
-    await waitFor(() => expect(within(d).queryByTestId("reserve-in-pool")).toBeNull());
-    expect(sentence(d, "dhcp.reserve.will.address_new")).toBe(`The address ${next} is created in IPAM on interface eth0, status active.`);
+    // The address lies in the pool .100 to .199, which keeps it for its client (IPAM-23); the
+    // save waits only for the host's interfaces.
+    await waitFor(() => expect(field(d, "reserve-iface").value).toBe(INTERFACE_IDS["laptop-ak"]));
     expect(sentence(d, "dhcp.reserve.will.host_mode")).toBe("Host laptop-ak becomes reserved (it is dynamic now).");
+    expect((within(d).getByTestId("form-submit") as HTMLButtonElement).disabled).toBe(false);
     fireEvent.click(within(d).getByTestId("form-submit"));
-    await within(d).findByTestId("reserve-done");
-    const created = [...ipamState().data.address.values()].find((a) => a.ip === next && !a.meta.deleted);
+    const done = await within(d).findByTestId("reserve-done");
+    // The lease is the client's own: nothing to warn of.
+    expect(within(done).queryByTestId("reserve-warning")).toBeNull();
+    const created = [...ipamState().data.address.values()].find((a) => a.ip === "192.0.2.104" && !a.meta.deleted);
     expect(created?.interface).toBe(INTERFACE_IDS["laptop-ak"]);
+  });
+
+  it("says until when another client's lease holds the reserved address", async () => {
+    const lease = grantMockLease({ mac: "00:00:5e:00:53:77", addr: "192.0.2.30" });
+    openAddress("192.0.2.30");
+    const page = await addressPage("192.0.2.30");
+    fireEvent.click(await within(page).findByTestId("address-reserve", {}, { timeout: READ_TIMEOUT }));
+    const d = await dialog();
+    await waitFor(() => expect(field(d, "reserve-iface").value).toBe(INTERFACE_IDS["printer-1"]));
+    fireEvent.click(within(d).getByTestId("form-submit"));
+    const done = await within(d).findByTestId("reserve-done");
+    expect(within(done).getByTestId("reserve-warning").textContent).toBe(
+      `192.0.2.30 is in use by another device until ${formatDateTime(lease.ends)}. Until then the reserved device keeps or gets another address from the pool. After that it moves to 192.0.2.30 at its next renewal, or when its current lease ends if the scope is not authoritative.`,
+    );
+    expect(ipamState().data.host.get(HOST_IDS["printer-1"] as string)?.mode).toBe("reserved");
   });
 
   it("names a new host after the lease's host name", async () => {

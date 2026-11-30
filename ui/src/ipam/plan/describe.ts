@@ -3,7 +3,7 @@
 // a write (`dry_run`, `acknowledge`).
 import type { Query } from "../../api/client";
 import type { CodedError, IpamObject, PlanWarning, PlannedChange } from "../../api/types";
-import { tDynamic } from "../../i18n";
+import { formatDateTime, tDynamic } from "../../i18n";
 
 /** The identifier a person knows the object by: a network, an address, a name. */
 export function objectLabel(obj: IpamObject | null | undefined): string {
@@ -34,7 +34,7 @@ export function changeLabel(change: PlannedChange): string {
 /** The translated text of a warning or coded error (`errors.<code>`), else the server's English. */
 export function warningText(w: PlanWarning | CodedError): string {
   const params = Object.fromEntries(
-    Object.entries(w.params ?? {}).map(([k, v]) => [k, /^-?\d+(\.\d+)?$/.test(v) ? Number(v) : v]),
+    Object.entries(w.params ?? {}).map(([k, v]) => [k, k === "until" ? formatDateTime(v) : /^-?\d+(\.\d+)?$/.test(v) ? Number(v) : v]),
   );
   const own = tDynamic(`errors.${w.code}`, params);
   if (own !== undefined) return own;

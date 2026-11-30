@@ -485,15 +485,8 @@ export class Workspace {
       const last = ipOf(range.last);
       if (first.version !== value.version || value.value < first.value || value.value > last.value) continue;
       const label = `${range.first}-${range.last}`;
-      if (range.role === "dhcp_pool") {
-        if (mode === "reserved") {
-          throw new Problem("ipam.address.in_dhcp_pool", {
-            status: 409,
-            detail: `${ip} is a reservation inside the DHCP pool ${label}`,
-            params: { ip, range: label },
-            errors: [fieldError("ip", "ipam.address.in_dhcp_pool")],
-          });
-        }
+      // A reservation inside a pool is kept for its client and not warned of.
+      if (range.role === "dhcp_pool" && mode !== "reserved") {
         this.warn("ipam.address.in_dhcp_pool", `${ip} lies inside the DHCP pool ${label}`, object, { ip, range: label });
       } else if (range.role === "reserved") {
         this.warn("ipam.address.in_range", `${ip} lies inside the reserved range ${label}`, object, { ip, range: label });

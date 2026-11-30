@@ -499,7 +499,8 @@ function checkRange(ws: Workspace, prefix: Prefix, range: Range): void {
       });
     }
   }
-  if (range.role === "dhcp_pool") {
+  // IPAM-23: a delegation pool never covers a reservation; an address pool may.
+  if (range.role === "dhcp_pd_pool") {
     for (const address of ws.live("address")) {
       if (address.vrf !== prefix.vrf) continue;
       const ip = ipOf(address.ip);

@@ -5,9 +5,9 @@
 // observations saw), the interface (one of the host's, or a new one), the MAC address (prefilled
 // from the interface, the lease on the address or the observations) and an optional client
 // identifier, and the status (an active address stays active). Before the save it says in
-// sentences what will change; an address inside a DHCP pool cannot be reserved (IPAM keeps
-// reservations out of the pools), and from a lease the dialog offers the next free address
-// outside the pools instead. The save is one request (`POST /addresses/{id}/reserve`, or
+// sentences what will change. An address inside a DHCP pool is reserved as any other: the pool
+// keeps it for its client (IPAM-23), and after the save the dialog shows the plan's warnings, such
+// as another client's lease that holds the address until it ends. The save is one request (`POST /addresses/{id}/reserve`, or
 // `POST /addresses/reserve` for an address IPAM does not hold yet) that writes every row in one
 // batch, so a refusal changes nothing. Afterwards the dialog shows the reservation as the host
 // page does, with the scope and the host. Callers show the dialog only to principals who may
@@ -17,7 +17,7 @@ import { createEffect, createMemo, createResource, createSignal, For, on, Show }
 import { api } from "../../api/client";
 import { fetchAll } from "../../api/paginate";
 import { ApiError } from "../../api/problem";
-import type { AddressRow, Host, Interface, Range } from "../../api/types";
+import type { AddressRow, Host, Interface } from "../../api/types";
 import { paths } from "../../app/paths";
 import { Dialog } from "../../components/Dialog";
 import { ErrorNotice, Notice } from "../../components/Notice";
@@ -25,6 +25,7 @@ import { toast } from "../../components/toast";
 import { getSubject } from "../../discovery/api";
 import { t, tDynamic } from "../../i18n";
 import { containsIp, parseCidr, parseIp } from "../../ipam/ip";
+import { warningText } from "../../ipam/plan/describe";
 import { listScopes, type Scope } from "../api";
 import type { Lease } from "../leases/model";
 import { clientIdOf, macOf } from "../leases/model";
@@ -36,7 +37,6 @@ import {
   draftProblems,
   macPrefill,
   namePrefill,
-  poolOf,
   preview,
   reserveRequest,
   statusChoices,
@@ -65,7 +65,6 @@ interface Loaded {
   address: AddressRow | undefined;
   scope: Scope | undefined;
   serving: boolean;
-  pools: Range[];
   hosts: HostChoice[];
   leaseMac: string | undefined;
   leaseClientId: string | undefined;
@@ -105,10 +104,9 @@ async function load(source: ReserveSource): Promise<Loaded> {
   const address = source.address ?? (await optional(findAddress(ip, vrf)));
   const prefix = address?.prefix ?? lease?.scope ?? "";
   const signal = new AbortController().signal;
-  const [scopes, serving, ranges, current, observed, leaseHost] = await Promise.all([
+  const [scopes, serving, current, observed, leaseHost] = await Promise.all([
     listScopes(),
     optional(roleServes(signal)),
-    optional(fetchAll<Range>("/api/v1/prefixes/{id}/ranges", { path: { id: prefix } })),
     lease ? Promise.resolve(lease) : optional(api.get("/api/v1/dhcp/leases/{addr}", { path: { addr: ip }, query: { vrf } })),
     optional(getSubject(ip)),
     lease?.host ? optional(api.get("/api/v1/hosts/{id}", { path: { id: lease.host } })) : Promise.resolve(undefined),
@@ -123,7 +121,6 @@ async function load(source: ReserveSource): Promise<Loaded> {
     address,
     scope: scopes.items.find((s) => s.prefix === prefix),
     serving: serving ?? false,
-    pools: (ranges?.items ?? []).filter((r) => r.role === "dhcp_pool" && !r.meta.deleted),
     hosts,
     leaseMac: current ? macOf(current.client) : undefined,
     leaseClientId: lease ? clientIdOf(lease.client) : undefined,
@@ -187,6 +184,13 @@ function Reserved(props: { result: ReserveResponse; onClose: () => void }) {
           ? t("dhcp.reserve.saved_unchanged", { ip: props.result.address?.ip ?? "", host: host()?.name ?? "" })
           : t("dhcp.reserve.saved", { ip: props.result.address?.ip ?? "", host: host()?.name ?? "" })}
       </Notice>
+      <For each={props.result.warnings}>
+        {(w) => (
+          <Notice kind="warn" role="status" testid="reserve-warning">
+            {warningText(w)}
+          </Notice>
+        )}
+      </For>
       <Show when={host() && iface() && props.result.address}>
         <HostReservations host={host() as Host} interfaces={[iface() as Interface]} addresses={[props.result.address as NonNullable<ReserveResponse["address"]>]} />
       </Show>
@@ -278,12 +282,6 @@ function ReserveForm(props: { data: Loaded; fromLease: boolean; onClose: () => v
     const at = parseIp(ipNow());
     return !!net && !!at && !containsIp(net, at);
   };
-  const pool = () => poolOf(ipNow(), data.pools);
-  const [candidate] = createResource(
-    () => (props.fromLease && pool() && data.scope ? data.scope.prefix : undefined),
-    (prefix) =>
-      optional(api.post("/api/v1/prefixes/{id}/next-free-address", { path: { id: prefix }, query: { dry_run: true } })).then((r) => r?.item?.ip ?? undefined),
-  );
   const problems = createMemo(() => {
     const c = ctx();
     return c ? draftProblems(draft(), c) : {};
@@ -294,7 +292,7 @@ function ReserveForm(props: { data: Loaded; fromLease: boolean; onClose: () => v
     const c = ctx();
     return c ? preview(draft(), c) : [];
   });
-  const blocked = () => !ctx() || !!pool() || outside() || (draft().host !== "new" && interfaces.loading);
+  const blocked = () => !ctx() || outside() || (draft().host !== "new" && interfaces.loading);
 
   const save = async (event: Event) => {
     event.preventDefault();
@@ -360,28 +358,6 @@ function ReserveForm(props: { data: Loaded; fromLease: boolean; onClose: () => v
         <Notice kind="warn" role="status" testid="reserve-outside">
           {t("dhcp.reserve.outside", { ip: ipNow(), cidr: scope()?.cidr ?? "" })}
         </Notice>
-      </Show>
-      <Show when={pool()}>
-        {(p) => (
-          <Notice kind="warn" role="status" testid="reserve-in-pool">
-            <p>{t(props.fromLease ? "dhcp.reserve.in_pool_lease" : "dhcp.reserve.in_pool", { ip: ipNow(), first: p().first, last: p().last })}</p>
-            <Show when={props.fromLease && candidate()}>
-              {(next) => (
-                <button
-                  type="button"
-                  class="btn"
-                  data-testid="reserve-use-free"
-                  onClick={() => {
-                    set("ip", next());
-                    setCommittedIp(next());
-                  }}
-                >
-                  {t("dhcp.reserve.use_free", { ip: next() })}
-                </button>
-              )}
-            </Show>
-          </Notice>
-        )}
       </Show>
 
       <Field id="reserve-host" label={t("dhcp.reserve.field.host")}>

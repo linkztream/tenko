@@ -5,7 +5,6 @@ import {
   identity,
   macPrefill,
   namePrefill,
-  poolOf,
   preview,
   reserveRequest,
   statusChoices,
@@ -60,13 +59,6 @@ describe("the prefill", () => {
     expect(statusChoices("active")).toEqual(["active"]);
     expect(statusChoices("planned")).toEqual(["active", "planned"]);
     expect(statusChoices(undefined)).toEqual(["active", "planned"]);
-  });
-
-  it("finds the pool an address lies in", () => {
-    const pools = [{ first: "192.0.2.100", last: "192.0.2.199" }];
-    expect(poolOf("192.0.2.150", pools)).toEqual(pools[0]);
-    expect(poolOf("192.0.2.99", pools)).toBeUndefined();
-    expect(poolOf("2001:db8::1", pools)).toBeUndefined();
   });
 });
 

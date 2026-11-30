@@ -317,7 +317,7 @@
     {"rule":"list-type","file":"ui/src/dhcp/leases/LeasesPage.tsx","scope":"createListSource","text":"createListSource<"},
     {"rule":"object-cache","file":"ui/src/dhcp/leases/LeasesPage.tsx","scope":"hostNames","text":"const hostNames = new Map<string, Promise<"},
     {"rule":"read-guard","file":"ui/src/dhcp/leases/NodeStrip.tsx","scope":"","text":".error ? undefined : status.latest"},
-    {"rule":"list-type","file":"ui/src/dhcp/reservations/ReserveDialog.tsx","scope":"fetchAll","text":"fetchAll<","count":2},
+    {"rule":"list-type","file":"ui/src/dhcp/reservations/ReserveDialog.tsx","scope":"fetchAll","text":"fetchAll<"},
     {"rule":"read-guard","file":"ui/src/dhcp/settings/DhcpSettingsPage.tsx","scope":"","text":".error ? undefined : node.latest","count":2},
     {"rule":"list-type","file":"ui/src/discovery/ConflictLead.tsx","scope":"fetchAll","text":"fetchAll<"},
     {"rule":"list-type","file":"ui/src/discovery/FindingPanel.tsx","scope":"fetchAll","text":"fetchAll<"},

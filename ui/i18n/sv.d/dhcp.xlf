@@ -1564,6 +1564,9 @@
       <unit id="errors.dhcp.reservation.conflict">
         <segment><source>This address or this client is reserved twice.</source><target>Adressen eller klienten är reserverad två gånger.</target></segment>
       </unit>
+      <unit id="errors.dhcp.reservation.leased">
+        <segment><source>{ip} is in use by another device until {until}. Until then the reserved device keeps or gets another address from the pool. After that it moves to {ip} at its next renewal, or when its current lease ends if the scope is not authoritative.</source><target>{ip} används av en annan enhet till {until}. Till dess behåller eller får den reserverade enheten en annan adress ur poolen. Efter det flyttar den till {ip} vid nästa förnyelse, eller när det nuvarande lånet går ut om omfånget inte är auktoritativt.</target></segment>
+      </unit>
       <unit id="errors.dhcp.store_refused">
         <segment><source>The store refused the lease write. Try again shortly.</source><target>Lagret nekade skrivningen av lånet. Försök igen om en stund.</target></segment>
       </unit>
