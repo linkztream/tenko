@@ -1229,6 +1229,8 @@ fn serve_until_stopped(
     };
     // A restart request (exit status 12) relies on the failure actions below.
     crate::upgrade::restart::set_windows_service();
+    // The installer's records (`prepared-roles`, `local-stop`) lie beside this file.
+    crate::prepared::remember_config_file(Some(args.config.clone()));
     let path = log_path(&resolved);
     let controller = resolved.roles.contains(tenko_core::Role::Controller);
     // A controller's runtime comes first: the trace exporter's channel runs on it, so the
