@@ -6,6 +6,7 @@
 //! |---|---|
 //! | `dns.transfer.profile_refuses` | Hardened: the profile refuses what the zone's own settings would allow. Transfers without TSIG (`require_tsig` off), transfers over plain TCP to addresses outside the site (`xot` off and an access list admits such addresses), or a NOTIFY from a primary without a TSIG key (the zone is refreshed on its timers) |
 //! | `dns.transfer.weaker_than_profile` | Home, Standard and Lab: a zone transfers without TSIG (`require_tsig` off) although its lists allow transfers. Information: the zone's setting applies, and the Hardened profile would refuse those transfers |
+//! | `dns.transfer.profile_exception` | Hardened: a takeover run's domain controllers transfer the run's served zones without TSIG, the named exception of [`access::run_exception`]; one per run's list, naming the list, the run, the zones and the addresses, and those outside the site, whose plain TCP transfers are refused. Such a zone raises no `profile_refuses` for `tsig`, nor for `xot` while the run's list is its only one |
 //! | `dns.acl.deny_wins` | A `deny` entry of one of a zone's transfer or update access lists overrides an allowing entry of another list of the same zone: a client both match was let in before "deny wins" and is refused now. A warning: the operator looks once. It stands while such an overlap exists; there is no acknowledgment, so it goes when the lists no longer hold an allow that a deny overrides |
 //!
 //! Every finding names the zone; the access-list finding also names the field
@@ -31,6 +32,9 @@ pub const WEAKER_THAN_PROFILE: &str = "dns.transfer.weaker_than_profile";
 
 /// A deny in one access list overrides another list's allow.
 pub const DENY_WINS: &str = "dns.acl.deny_wins";
+
+/// Hardened: a takeover run's domain controllers transfer the run's zones without TSIG.
+pub const PROFILE_EXCEPTION: &str = "dns.transfer.profile_exception";
 
 /// One finding, naming the zone.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -236,8 +240,11 @@ pub fn findings<'a>(
         && matches!(zone.kind, ZoneKind::Primary | ZoneKind::Secondary);
     if transfers {
         let rules = access::effective(zone, profile);
+        // The run's exception has a finding per list of its own ([`all`]).
+        let exception = access::run_exception(zone)
+            .filter(|id| acl(*id).is_some_and(|l| access::run_hosts(l).next().is_some()));
         if rules.tsig == access::Rule::Profile {
-            out.push(finding(
+            out.extend(exception.is_none().then(|| finding(
                 PROFILE_REFUSES,
                 zone,
                 format!(
@@ -245,7 +252,7 @@ pub fn findings<'a>(
                     zone.name
                 ),
                 &[("profile", profile_name.to_owned()), ("rule", "tsig".to_owned())],
-            ));
+            )));
         } else if !zone.transfer.require_tsig {
             out.push(finding(
                 WEAKER_THAN_PROFILE,
@@ -257,7 +264,10 @@ pub fn findings<'a>(
                 &[("profile", profile_name.to_owned()), ("rule", "tsig".to_owned())],
             ));
         }
-        if rules.xot == access::Rule::Profile && admits_off_site(&transfer, site) {
+        if rules.xot == access::Rule::Profile
+            && admits_off_site(&transfer, site)
+            && exception.is_none_or(|id| zone.transfer.allow != [id])
+        {
             out.push(finding(
                 PROFILE_REFUSES,
                 zone,
@@ -366,10 +376,56 @@ pub fn all(
         .map(|(id, acl, _)| (id, acl))
         .collect();
     let mut out = Vec::new();
+    let hardened = profile == UpdateProfile::Hardened;
+    let mut runs: BTreeMap<dns::AclId, Vec<Zone>> = BTreeMap::new();
     for (_, zone, _) in view.scan_typed(&ZONES, KeyRange::all(), usize::MAX, false)? {
         out.extend(findings(&zone, |id| acls.get(&id), profile, site));
+        if let Some(id) = access::run_exception(&zone).filter(|_| hardened && zone.served) {
+            runs.entry(id).or_default().push(zone);
+        }
+    }
+    for (id, zones) in &runs {
+        let list = acls
+            .get(id)
+            .filter(|l| access::run_hosts(l).next().is_some());
+        out.extend(list.map(|list| exception(list, zones, site)));
     }
     Ok(out)
+}
+
+/// The finding of the run's list `list` (its id is the run's) that lets the run's controllers
+/// transfer `zones` without TSIG under Hardened.
+fn exception(list: &Acl, zones: &[Zone], site: &access::Site) -> Finding {
+    let (name, run) = (&list.name, list.id);
+    let addresses: Vec<String> = access::run_hosts(list).map(|h| h.to_string()).collect();
+    let off_site = access::run_hosts(list).filter(|h| !site.contains(*h));
+    let off_site: Vec<String> = off_site.map(|h| h.to_string()).collect();
+    let (addresses, off_site) = (addresses.join(", "), off_site.join(", "));
+    let names: Vec<&str> = zones.iter().map(|zone| zone.name.as_str()).collect();
+    let more = (names.len() > 5).then(|| format!(" and {} more", names.len() - 5));
+    let refused = (!off_site.is_empty()).then(|| {
+        format!(" Transfers to {off_site} leave the site and are refused, since Windows DNS cannot use XoT.")
+    });
+    let detail = format!(
+        "Under the Hardened profile, the domain controllers at {addresses} (access list {name}) may transfer {}{} without a TSIG key, a named exception for their secondary copies (takeover run {run}). Every other transfer of these zones still needs a key. Once the controllers hold no copies (their secondary zones deleted or their DNS Server role removed), remove {name} from these zones' transfer settings; the finding then goes. A retired controller's address is removed from {name} itself.{}",
+        names[..names.len().min(5)].join(", "),
+        more.unwrap_or_default(),
+        refused.unwrap_or_default()
+    );
+    let params = [
+        ("list", name.clone()),
+        ("run", run.to_string()),
+        ("zones", names.join(", ")),
+        ("addresses", addresses),
+        ("off_site", off_site),
+        ("profile", UpdateProfile::Hardened.name().to_owned()),
+    ];
+    let params = params.map(|(key, value)| (key.to_owned(), value)).into();
+    Finding {
+        code: PROFILE_EXCEPTION,
+        detail,
+        params,
+    }
 }
 
 #[cfg(test)]

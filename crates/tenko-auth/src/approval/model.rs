@@ -5,7 +5,7 @@ use std::net::IpAddr;
 use serde::{Deserialize, Serialize};
 use tenko_core::{
     ApprovalId, AuthStrength, DelegationId, SessionId, Timestamp, UserId,
-    dns::{DnsName, is_host_label},
+    dns::{DnsName, in_site, is_host_label, parse_transfer_site},
     migrate::{plan::TakeoverPlan, run::RunSummary},
     table::TableDef,
 };
@@ -13,6 +13,7 @@ use utoipa::ToSchema;
 
 use super::PENDING_LIFETIME;
 use crate::service::SecretString;
+use crate::settings::{Profile, SecuritySettings};
 
 /// Approvals by id: what is counted and compared, without the plan.
 pub const APPROVALS: TableDef<ApprovalId, ApprovalRecord> = TableDef::new("auth.approvals");
@@ -248,16 +249,19 @@ impl ApprovalRecord {
         matches!(self.state, ApprovalState::Pending) && !self.expired(now)
     }
 
-    /// What the person reads, with the approval's plan and the open run it would join.
+    /// What the person reads, with the approval's plan, the open run it would join and the
+    /// unsigned transfers its flip lets in under `settings`.
     pub fn view(
         &self,
         plan: TakeoverPlan,
         run: Option<RunSummary>,
         now: Timestamp,
+        settings: &SecuritySettings,
     ) -> ApprovalView {
         ApprovalView {
             id: self.id,
             purpose: self.purpose,
+            unsigned_transfers: UnsignedTransfers::of(&plan, settings),
             plan,
             run,
             reported: self.client.clone(),
@@ -295,6 +299,10 @@ pub struct ApprovalView {
     /// absent when the domain has none and the approval starts a new run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run: Option<RunSummary>,
+    /// The transfers without TSIG that the plan's flip lets the domain controllers fetch;
+    /// absent for a plan without the flip.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unsigned_transfers: Option<UnsignedTransfers>,
     /// The machine, the Windows user and the version, as the script reported them: shown
     /// labeled as reported, as text.
     pub reported: ApprovalClient,
@@ -308,4 +316,34 @@ pub struct ApprovalView {
     pub expires_at: Timestamp,
     /// `pending`, `approved`, `denied`, `consumed` or `expired`.
     pub state: String,
+}
+
+/// The transfers without TSIG that a plan's flip lets the domain controllers fetch, at the
+/// addresses of the plan's controllers: the run's access list `takeover-<run>` and the NOTIFY
+/// targets hold these addresses.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct UnsignedTransfers {
+    /// Under Hardened, those outside the transfer site: Windows DNS cannot use XoT, so their
+    /// transfers are refused. Empty under the other profiles.
+    #[schema(value_type = Vec<String>)]
+    pub off_site: Vec<IpAddr>,
+    /// Whether the Hardened profile is in force, to which these transfers are a named
+    /// exception.
+    pub hardened: bool,
+}
+
+impl UnsignedTransfers {
+    /// The transfers of `plan` under `settings`; `None` for a plan without the flip.
+    pub fn of(plan: &TakeoverPlan, settings: &SecuritySettings) -> Option<Self> {
+        let flip = tenko_core::migrate::plan::PlanOperation::Flip;
+        if !plan.operations.contains(&flip) {
+            return None;
+        }
+        let hardened = settings.profile == Profile::Hardened;
+        // The settings' own check keeps the stored site readable.
+        let site = parse_transfer_site(&settings.transfer_site()).unwrap_or_default();
+        let all = plan.controllers.iter().flat_map(|c| &c.addresses).copied();
+        let off_site = all.filter(|&a| hardened && !in_site(&site, a)).collect();
+        Some(Self { off_site, hardened })
+    }
 }

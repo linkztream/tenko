@@ -183,6 +183,7 @@ pub(super) async fn get_dns_acl(
         (status = 401, description = "No valid session or token", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 403, description = "The principal lacks the scope `dns.write`, or names a TSIG key without `dns.keys`", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 404, description = "No such access list (`dns.acl.not_found`), or a named TSIG key does not exist (`dns.key.not_found`)", body = ProblemDetails, content_type = "application/problem+json"),
+        (status = 409, description = "The change adds an entry to a takeover run's access list while it lets the run's zones transfer without TSIG to the run's domain controllers; removing entries, a new name and a new description pass (`dns.acl.run_list`, parameter `zones`)", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 412, description = "The access list changed since it was read (`If-Match`)", body = ProblemDetails, content_type = "application/problem+json")
     )
 )]

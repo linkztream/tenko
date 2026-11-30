@@ -11,7 +11,7 @@ use tenko_core::{
     migrate::{
         audit::{RUN_CLOSE, RUN_WINDOW},
         codes,
-        plan::{PlanOperation, TakeoverPlan},
+        plan::TakeoverPlan,
         run::{RunRecord, RunWindow, WindowEntry, WindowMirror},
         tables::{MIRRORS, RUN_DOMAINS, RUN_PLANS, RUNS},
     },
@@ -20,11 +20,11 @@ use tenko_store::{KeyRange, ReadViewExt, WriteBatch};
 
 use super::AuthService;
 use crate::{
-    approval::actions,
+    approval::{UnsignedTransfers, actions},
     delegation::{self, Object},
     error::AuthError,
     model::USERS,
-    settings::Profile,
+    settings::SecuritySettings,
 };
 
 /// The answer for a run that does not exist and, to a delegated session, for another run.
@@ -257,9 +257,9 @@ impl AuthService {
     ///
     /// # Errors
     ///
-    /// [`AuthError::NoObject`] (`migrate.run.not_found`), [`AuthError::RunProfile`],
-    /// [`AuthError::RunBinding`] in this order: `missing` (a server without its run mirror,
-    /// without an entry for it in `mirrors`, or whose mirror the caller did not find), `hash`
+    /// [`AuthError::NoObject`] (`migrate.run.not_found`), [`AuthError::RunBinding`] in this
+    /// order: `missing` (a server without its run mirror, without an entry for it in
+    /// `mirrors`, or whose mirror the caller did not find), `hash`
     /// (the bound hash is not the stored one or not the newest push's, which is none when this
     /// controller took no push of it), `losses`, `extra` (an entry that names no run mirror of
     /// the plan's servers, or a second entry for one), `pair` (two mirrors not paired with
@@ -275,7 +275,6 @@ impl AuthService {
         let view = self.view().await?;
         let (mut run, revision) = view.get_typed(&RUNS, &id)?.ok_or(NO_RUN)?;
         let (plan, _) = view.get_typed(&RUN_PLANS, &id)?.ok_or(NO_RUN)?;
-        self.refuse_profile(&plan)?;
         let refuse = |reason, key, name: &str| AuthError::RunBinding(reason, key, name.to_owned());
         let (mut rows, mut window) = (Vec::new(), Vec::new());
         for server in &plan.dhcp_servers {
@@ -331,21 +330,24 @@ impl AuthService {
         Ok(())
     }
 
-    /// Refuses (409 `migrate.run.profile`) a plan that flips the domain's zones to Tenko under
-    /// the Hardened profile, which refuses the domain controllers' unsigned transfers: at the
-    /// approval of a new run, before the script changes anything on Windows, at the window,
-    /// and at the run's flip of a zone to primary.
+    /// Refuses (409 `migrate.run.site`) under the Hardened profile a plan that flips whose domain
+    /// controller has no address inside the transfer site: Windows DNS cannot use XoT, so the
+    /// controller could pull none of the run's zones. At the approval of a new run, before the
+    /// script changes anything on Windows.
     ///
     /// # Errors
     ///
-    /// [`AuthError::RunProfile`].
-    pub fn refuse_profile(&self, plan: &TakeoverPlan) -> Result<(), AuthError> {
-        if self.settings().profile == Profile::Hardened
-            && plan.operations.contains(&PlanOperation::Flip)
-        {
-            return Err(AuthError::RunProfile);
-        }
-        Ok(())
+    /// [`AuthError::RunSite`].
+    pub(super) fn refuse_site(
+        plan: &TakeoverPlan,
+        settings: &SecuritySettings,
+    ) -> Result<(), AuthError> {
+        let Some(off) = UnsignedTransfers::of(plan, settings).filter(|t| t.hardened) else {
+            return Ok(());
+        };
+        let mut controllers = plan.controllers.iter();
+        let found = controllers.find(|c| c.addresses.iter().all(|a| off.off_site.contains(a)));
+        found.map_or(Ok(()), |c| Err(AuthError::RunSite(c.name.to_string())))
     }
 }
 

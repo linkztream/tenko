@@ -25,7 +25,9 @@
 //!
 //! A takeover run's flip ([`ZoneService::flip`] with `run`) to primary also writes the run's
 //! access list and the zone's transfer settings to the domain controllers, never over a
-//! person's; its flip to secondary unserves the zone again.
+//! person's, audited as `dns.transfer.exception_start` when the zone starts to let them
+//! transfer it without TSIG ([`crate::xfr::access::run_exception`]); its flip to secondary
+//! unserves the zone again.
 //!
 //! Both directions refuse a catalog zone (`dns.zone.flip.catalog`), a zone of the other
 //! kind (`dns.zone.flip.not_secondary`, `dns.zone.flip.not_primary`), a zone with scopes
@@ -53,6 +55,8 @@ use tenko_core::{
     ipam::Stamp,
 };
 use tenko_store::{ReadView, ReadViewExt, WriteBatch};
+
+use crate::xfr::access::run_exception;
 
 use super::{
     JournalLimits, Planned, ZoneError, ZoneResult, ZoneService, internal_nothing_written,
@@ -432,8 +436,13 @@ fn plan_flip(
         ZoneFlip::Primary { soa, ns } => {
             check_kind(&before, ZoneKind::Secondary)?;
             if let Some(run) = run {
-                let name = super::acl::stage_run(view, cx, &mut batch, (&mut zone, run))?;
-                draft = draft.with_context("transfer", name);
+                let fresh = before.updated == before.created;
+                let list = super::acl::stage_run(view, cx, &mut batch, (&mut zone, run), fresh)?;
+                if run_exception(&before).is_none() && run_exception(&zone).is_some() {
+                    let start = audit::TRANSFER_EXCEPTION_START;
+                    super::acl::stage_exception(cx, &mut batch, &zone, &list, start);
+                }
+                draft = draft.with_context("transfer", list.name);
             }
             // A primary is always served: the flip serves a takeover run's unserved copy.
             if !before.served {
@@ -671,8 +680,9 @@ impl ZoneService {
     /// signed or partly written copy, a setting a secondary cannot keep, a zone past the
     /// bounds), `dns.zone.flip.not_secondary`, `dns.zone.flip.not_primary`,
     /// `dns.zone.flip.catalog`, [`FLIP_BUSY`], or a store or job error; for a run's flip
-    /// `migrate.run.transfer` when a person changed the zone's transfer settings and
-    /// `migrate.run.acl` when the run's list holds other entries or a person's list its name.
+    /// `migrate.run.transfer` when a person changed the zone and its transfer settings are not
+    /// the run's, and `migrate.run.acl` when the run's list holds other entries or a person's
+    /// list its name.
     pub async fn flip(
         &self,
         cx: &RequestCtx,

@@ -144,7 +144,8 @@ impl AuthService {
         match (found.next(), found.next()) {
             (Some(record), None) => {
                 let run = open_run(view.as_ref(), &record.domain)?.map(|(run, _)| run.summary());
-                Ok(record.view(plan_of(view.as_ref(), record.id)?, run, ctx.now))
+                let plan = plan_of(view.as_ref(), record.id)?;
+                Ok(record.view(plan, run, ctx.now, &self.settings()))
             }
             (Some(_), Some(_)) => Err(Refusal::Ambiguous.into()),
             (None, _) => Err(self.wrong_code(ctx, user, session).await),
@@ -160,7 +161,7 @@ impl AuthService {
     ///
     /// [`Refusal::NotFound`], [`Refusal::Expired`], [`Refusal::Code`], [`Refusal::Denied`],
     /// [`Refusal::Consumed`], [`Refusal::Limit`], [`AuthError::RunPlan`],
-    /// [`AuthError::RunProfile`] for a new run, and the errors of the approver's checks.
+    /// [`AuthError::RunSite`] for a new run, and the errors of the approver's checks.
     pub async fn approve(
         &self,
         ctx: &RequestCtx,
@@ -200,10 +201,10 @@ impl AuthService {
         }
         let plan = plan_of(view.as_ref(), id)?;
         let run = open_run(view.as_ref(), &record.domain)?.map(|(run, _)| run);
-        // A joining sitting, a reverse's included, passes: the window keeps its own refusal.
+        // A joining sitting, a reverse's included, passes, so that a run can always go back.
         match &run {
             Some(run) => same_plan(view.as_ref(), run.id, &plan)?,
-            None => self.refuse_profile(&plan)?,
+            None => Self::refuse_site(&plan, &settings)?,
         }
         let strength = ctx.principal.strength().ok_or(AuthError::Unauthenticated)?;
         let (account, _) = view
@@ -233,7 +234,7 @@ impl AuthService {
                 .with_context("scopes", plan.scopes.len().to_string()),
         );
         self.commit(batch).await?;
-        Ok(record.view(plan, run.map(|run| run.summary()), ctx.now))
+        Ok(record.view(plan, run.map(|run| run.summary()), ctx.now, &settings))
     }
 
     /// `POST /auth/approvals/{id}/deny`: an administrator refuses a waiting request, or

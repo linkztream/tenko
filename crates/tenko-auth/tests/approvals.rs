@@ -664,11 +664,13 @@ async fn tokens_and_weak_sessions_never_approve() {
     assert_eq!(tenko_core::Coded::code(&refused), "auth.step_up_required");
 }
 
-/// Under Hardened, which refuses the domain controllers' unsigned transfers, a plan that flips
-/// the domain's zones is not approved, by a passkey session either, so that the script changes
-/// nothing on Windows; the detail says what to do.
+/// Under Hardened a new run of a plan that flips is refused while a domain controller has no
+/// address inside the transfer site, since it could pull none of the zones, so that the script
+/// changes nothing on Windows; the approval stays pending and the detail says what to do. A
+/// controller with one address inside the site passes, and the approval names every
+/// controller address that gets unsigned transfers and those outside the site.
 #[tokio::test]
-async fn a_plan_that_flips_is_not_approved_under_hardened() {
+async fn hardened_refuses_a_plan_whose_controller_cannot_pull_in_the_site() {
     let (env, session) = TestEnv::installed(Profile::Hardened).await;
     let secret = SecretString::new(session.secret.expose().to_owned());
     rewrite_session(&env, &secret, |record| {
@@ -676,22 +678,88 @@ async fn a_plan_that_flips_is_not_approved_under_hardened() {
     })
     .await;
     let ctx = env.session_ctx(&session).await.expect("a session");
-    let refused = env
-        .delegate(
-            &ctx,
-            &Script::default(),
-            CLIENT.parse().expect("an address"),
-        )
-        .await
-        .expect_err("refused");
-    assert_eq!(tenko_core::Coded::code(&refused), "migrate.run.profile");
+    let script = Script::default();
+    let approve = async |plan: &Value, last: u8| {
+        let body = script.request_for(plan);
+        let from = env.public_ctx().with_source_ip([192, 0, 2, last].into());
+        let request = env.service.request_approval(&from, body.as_bytes()).await;
+        let ticket = request.expect("a request");
+        let code = SecretString::new(script.code(&body, ticket.id));
+        let approved = env
+            .service
+            .approve(&ctx, ticket.id, &code, &ROOT_SHA256)
+            .await;
+        (ticket.id, approved)
+    };
+    // The reference plan's controllers have documentation addresses, outside the default site.
+    let (id, refused) = approve(&plan(), 81).await;
+    let refused = refused.expect_err("refused");
+    assert_eq!(tenko_core::Coded::code(&refused), "migrate.run.site");
     assert_eq!(tenko_core::Coded::http_status(&refused), 409);
-    assert!(refused.to_string().contains("Set the profile to Standard"));
+    let params = tenko_core::Coded::params(&refused);
+    assert_eq!(params["controller"], "dc1.corp.example.test");
+    assert!(refused.to_string().contains("transfer site"), "{refused}");
+    let view = env.store.read(ReadConsistency::Local).await.expect("view");
+    let (record, _) = view.get_typed(&APPROVALS, &id).expect("read").expect("it");
+    assert_eq!(record.state, ApprovalState::Pending);
+    env.service.deny_approval(&ctx, id).await.expect("denied");
+    let mut reachable = plan();
+    reachable["controllers"][0]["addresses"] = serde_json::json!(["203.0.113.5", "10.0.0.5"]);
+    reachable["controllers"][1]["addresses"] = serde_json::json!(["10.0.0.6"]);
+    let (_, approved) = approve(&reachable, 82).await;
+    let shown = approved.expect("approved").unsigned_transfers;
+    let shown = shown.expect("a plan that flips");
+    let addresses = |list: &[&str]| -> Vec<std::net::IpAddr> {
+        list.iter()
+            .map(|a| a.parse().expect("an address"))
+            .collect()
+    };
+    assert!(shown.hardened);
+    assert_eq!(shown.off_site, addresses(&["203.0.113.5"]));
 }
 
-/// Under Hardened only a new run of a plan that flips is refused at the approval: a plan
-/// without the flip is approved, and so is a sitting that joins an open run of a plan that
-/// flips, so that the run can still be reversed.
+/// The approval names the unsigned transfers of a plan that flips under every profile: under
+/// Standard with `hardened` false and nothing outside the site, and nothing for a plan without
+/// the flip.
+#[tokio::test]
+async fn the_approval_names_the_controllers_unsigned_transfers() {
+    let (env, session) = TestEnv::installed(Profile::Standard).await;
+    let secret = SecretString::new(session.secret.expose().to_owned());
+    rewrite_session(&env, &secret, |record| {
+        record.strength = tenko_core::AuthStrength::Passkey;
+    })
+    .await;
+    let ctx = env.session_ctx(&session).await.expect("a session");
+    let script = Script::default();
+    let mut plain = plan();
+    let operations = plain["operations"].as_array_mut().expect("operations");
+    operations.retain(|operation| operation != "flip");
+    let mut shown = Vec::new();
+    for (plan, last) in [(plan(), 84), (plain, 85)] {
+        let body = script.request_for(&plan);
+        let from = env.public_ctx().with_source_ip([192, 0, 2, last].into());
+        let request = env.service.request_approval(&from, body.as_bytes()).await;
+        let ticket = request.expect("a request");
+        let code = SecretString::new(script.code(&body, ticket.id));
+        let looked_up = env
+            .service
+            .look_up_approval(&ctx, &code, &ROOT_SHA256)
+            .await;
+        shown.push(looked_up.expect("found").unsigned_transfers);
+        env.service
+            .deny_approval(&ctx, ticket.id)
+            .await
+            .expect("denied");
+    }
+    let flips = shown[0].as_ref().expect("a plan that flips");
+    assert!(!flips.hardened);
+    assert_eq!(flips.off_site, Vec::<std::net::IpAddr>::new());
+    assert_eq!(shown[1], None);
+}
+
+/// Under Hardened only a new run of a plan that flips can be refused at the approval
+/// (`migrate.run.site`): a plan without the flip is approved, and so is a sitting that joins an
+/// open run of a plan that flips, so that the run can still be reversed.
 #[tokio::test]
 async fn under_hardened_a_plan_without_the_flip_and_a_joining_sitting_are_approved() {
     let (env, session) = TestEnv::installed(Profile::Hardened).await;

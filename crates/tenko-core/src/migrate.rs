@@ -607,9 +607,10 @@ pub mod codes {
     /// to do. Params: `reason` (`missing`, `hash`, `losses`, `pair`, `zones`, `extra`) and
     /// `server`, `zone` or, for `extra`, `servers`.
     pub const RUN_BINDING: &str = "migrate.run.binding";
-    /// The security profile refuses a plan that serves its zones from Tenko (409).
-    pub const RUN_PROFILE: &str = "migrate.run.profile";
-    /// The run's access list `takeover-<run>` holds other entries than the addresses of the
+    /// Under the Hardened profile a domain controller of a plan that flips has no address inside
+    /// the transfer site, so it could not pull the zones (409). Params: `controller`.
+    pub const RUN_SITE: &str = "migrate.run.site";
+    /// The run's access list `takeover-<run>` holds an entry that is not an address of the
     /// plan's domain controllers, or a person's list holds its name, so the run's flip does not
     /// use it (409); the detail says what to do. Params: `name`.
     pub const RUN_ACL: &str = "migrate.run.acl";
@@ -652,7 +653,7 @@ pub mod codes {
         RUN_NOT_FOUND,
         RUN_BUSY,
         RUN_BINDING,
-        RUN_PROFILE,
+        RUN_SITE,
         RUN_ACL,
         RUN_TRANSFER,
     ];

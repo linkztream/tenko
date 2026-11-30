@@ -8,7 +8,7 @@
 
 use tenko_core::{
     ObjectRef, RequestCtx, Revision,
-    audit::AuditDraft,
+    audit::{AuditAction, AuditDraft},
     dns::{
         Acl, AclEntry, AclId, TransferPolicy, View, Zone, audit, codes,
         tables::{ACLS, VIEWS, ZONES},
@@ -19,6 +19,7 @@ use tenko_core::{
 use tenko_store::{KeyRange, ReadView, ReadViewExt, WriteBatch};
 
 use super::{Planned, Written, ZoneError, ZoneResult, ZoneService, check_expect};
+use crate::xfr::access::{run_exception, run_hosts};
 
 /// Entries one list holds at most.
 pub const MAX_ENTRIES: usize = 1_000;
@@ -99,6 +100,11 @@ fn not_found(id: AclId) -> ZoneError {
 
 fn names_acl(zone: &Zone, id: AclId) -> bool {
     zone.transfer.allow.contains(&id) || zone.update.allowed.contains(&id)
+}
+
+/// Whether `new` holds an entry `old` does not.
+fn adds(new: &[AclEntry], old: &[AclEntry]) -> bool {
+    new.iter().any(|entry| !old.contains(entry))
 }
 
 impl ZoneService {
@@ -185,12 +191,14 @@ impl ZoneService {
         Ok((acl, written.ok_or_else(super::internal_nothing_written)?))
     }
 
-    /// Changes an access list; with `expect`, only the row at that revision.
+    /// Changes an access list; with `expect`, only the row at that revision. A takeover run's
+    /// list that lets the run's zones transfer without TSIG ([`run_exception`]) only loses
+    /// entries.
     ///
     /// # Errors
     ///
-    /// `dns.acl.not_found`, `sys.invalid_value`, 412 when `expect` is stale, or a store or
-    /// job error.
+    /// `dns.acl.not_found`, `sys.invalid_value`, `dns.acl.run_list` for an entry added to such
+    /// a list, 412 when `expect` is stale, or a store or job error.
     pub async fn update_acl(
         &self,
         cx: &RequestCtx,
@@ -215,6 +223,19 @@ impl ZoneService {
             check(&acl)?;
             if acl == before {
                 return Ok(Planned::nothing(acl));
+            }
+            // A run's list in force only narrows: an added entry would widen its exception.
+            if adds(&acl.entries, &before.entries) {
+                let zones = view.scan_typed(&ZONES, KeyRange::all(), usize::MAX, false)?;
+                let zones = zones
+                    .iter()
+                    .filter(|(_, zone, _)| run_exception(zone) == Some(id));
+                let zones: Vec<String> = zones.map(|(_, zone, _)| zone.name.to_string()).collect();
+                if !zones.is_empty() {
+                    let detail = RUN_LIST.replace("{name}", &before.name);
+                    let refused = ZoneError::new(codes::ACL_RUN_LIST, 409, detail);
+                    return Err(refused.param("zones", zones.join(",")));
+                }
             }
             unique_name(view, &acl)?;
             let mut batch = WriteBatch::for_request(cx);
@@ -323,26 +344,55 @@ fn recursion_views(view: &dyn ReadView) -> ZoneResult<Vec<View>> {
         .collect())
 }
 
-/// The refusal of a run's flip whose zone holds a person's transfer settings.
-const CHANGED: &str = "a person changed the transfer settings of this zone, which the takeover run's flip does not write over: set them back to no access lists, no notify targets and signed transfers, then run the script again";
+/// The refusal of a run's flip of a zone a person changed.
+const CHANGED: &str = "a person changed this zone since the takeover run created it, so the run's flip does not set its transfer settings and the domain controllers cannot copy the zone from Tenko: if you ended the run's exception, flip the zone in Tenko yourself, which keeps the settings as they are; otherwise run the script's reverse and start the takeover again, since only a new run's flip sets them";
 
 /// The refusal of a run's flip whose list holds a person's entries.
-const OTHER_ENTRIES: &str = "the takeover run's access list holds other entries than the addresses of the plan's domain controllers: set its entries back to those addresses, then run the script again";
+const OTHER_ENTRIES: &str = "the takeover run's access list holds an entry that is not an address of the plan's domain controllers: remove that entry, then run the script again";
+
+/// The refusal of an edit that adds an entry to a run's list in force; `{name}` is its name.
+const RUN_LIST: &str = "the access list {name} can only lose entries while its run's zones transfer to it without TSIG";
+
+/// Stages the audit record `action` (`dns.transfer.exception_start` or `_end`) of `zone` and
+/// the run's list `list`, by which its run's domain controllers transfer it without TSIG
+/// ([`run_exception`]); the list's id is the run's.
+pub(super) fn stage_exception(
+    cx: &RequestCtx,
+    batch: &mut WriteBatch,
+    zone: &Zone,
+    list: &Acl,
+    action: AuditAction,
+) {
+    let addresses: Vec<String> = run_hosts(list).map(|host| host.to_string()).collect();
+    let objects = vec![ObjectRef::from(zone.id), ObjectRef::from(list.id)];
+    batch.audit(
+        AuditDraft::success(action, objects)
+            .with_source_ip(cx.source_ip)
+            .with_context("run", list.id.to_string())
+            .with_context("list", list.name.clone())
+            .with_context("zone", zone.name.as_str())
+            .with_context("addresses", addresses.join(",")),
+    );
+}
 
 /// The refusal of a run's flip whose list's name a person's list holds; `{name}` is the name.
 const TAKEN: &str = "a person's access list has the name {name}, which the takeover run's flip gives its own list: rename that list, then run the script again";
 
 /// Stages into a takeover run's flip to primary ([`super::flip`]) the run's list and the zone's
 /// transfer settings `run`: the list is created with its audit record when absent, else read
-/// with the run's entries and expected as read; the zone's settings replace only the ones its
-/// create gave it, or the run's own. Returns the list's name as stored.
+/// with entries among the run's (a person may have removed some) and put again as read, so
+/// that an edit planned meanwhile fails its revision; the zone's settings replace only the
+/// ones its create gave it while it is `fresh` (no write since), or the run's own. Returns the
+/// list as stored.
 pub(super) fn stage_run(
     view: &dyn ReadView,
     cx: &RequestCtx,
     batch: &mut WriteBatch,
     (zone, (acl, transfer)): (&mut Zone, &(Acl, TransferPolicy)),
-) -> ZoneResult<String> {
-    if ![TransferPolicy::default(), transfer.clone()].contains(&zone.transfer) {
+    fresh: bool,
+) -> ZoneResult<Acl> {
+    // A person's write ends the exception, the defaults included: only the run's create counts.
+    if zone.transfer != *transfer && !(fresh && zone.transfer == TransferPolicy::default()) {
         let refused = ZoneError::new(RUN_TRANSFER, 409, CHANGED);
         return Err(refused.param("zone", zone.name.as_str()));
     }
@@ -354,13 +404,14 @@ pub(super) fn stage_run(
             return Err(refused.param("name", acl.name.clone()));
         }
         stage_create(cx, batch, acl)?;
-        return Ok(acl.name.clone());
+        return Ok(acl.clone());
     };
-    if stored.entries != acl.entries {
+    if adds(&stored.entries, &acl.entries) {
         return Err(ZoneError::new(RUN_ACL, 409, OTHER_ENTRIES).param("name", stored.name));
     }
     batch.expect_typed(&ACLS, &acl.id, Some(revision));
-    Ok(stored.name)
+    batch.put_typed(&ACLS, &acl.id, &stored)?;
+    Ok(stored)
 }
 
 /// Stages the creation of `acl` with its audit record.

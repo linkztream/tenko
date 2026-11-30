@@ -290,9 +290,15 @@ pub mod codes {
     /// principal or SID (400). Params: `field`, `reason`.
     pub const OWNER_INVALID: &str = "dns.owner.invalid";
     // WP13.4: end.
+    /// A zone write would let a takeover run's domain controllers transfer the zone without
+    /// TSIG, which only the run's flip does (409). Params: `list`.
+    pub const ZONE_RUN_LIST: &str = "dns.zone.run_list";
+    /// An edit would add an entry to a takeover run's access list while its run's zones
+    /// transfer to it without TSIG (409). Params: `zones`.
+    pub const ACL_RUN_LIST: &str = "dns.acl.run_list";
 
     /// Every code of the namespace, for the contracts document and its test.
-    pub const ALL: [&str; 52] = [
+    pub const ALL: [&str; 54] = [
         ZONE_NOT_FOUND,
         ZONE_EXISTS,
         ZONE_INVALID,
@@ -352,6 +358,8 @@ pub mod codes {
         OWNER_OFF,
         OWNER_PROTECTED,
         OWNER_INVALID,
+        ZONE_RUN_LIST,
+        ACL_RUN_LIST,
     ];
 }
 
@@ -1033,6 +1041,13 @@ pub fn parse_transfer_site(entries: &[String]) -> Result<Vec<IpNet>, String> {
                 })
         })
         .collect()
+}
+
+/// Whether `address` is inside the site `site` (a list [`parse_transfer_site`] read); an
+/// IPv4-mapped IPv6 address counts as its IPv4 address.
+pub fn in_site(site: &[IpNet], address: IpAddr) -> bool {
+    let address = address.to_canonical();
+    site.iter().any(|network| network.contains(&address))
 }
 
 /// The most extra NSEC3 iterations a zone may be signed with, and the most the
@@ -2718,9 +2733,17 @@ pub mod audit {
     /// An administrator released a name from its owner: the name is claimable again.
     pub const OWNER_RELEASE: AuditAction = AuditAction::from_static("dns.owner.release");
     // WP13.4: end.
+    /// A takeover run's zone started to let the run's domain controllers transfer it without
+    /// TSIG: the run, the list, the zone, the addresses.
+    pub const TRANSFER_EXCEPTION_START: AuditAction =
+        AuditAction::from_static("dns.transfer.exception_start");
+    /// A takeover run's zone stopped letting the run's domain controllers transfer it without
+    /// TSIG: the run, the list, the zone, the addresses.
+    pub const TRANSFER_EXCEPTION_END: AuditAction =
+        AuditAction::from_static("dns.transfer.exception_end");
 
     /// Every action of the module, for the contracts document and its test.
-    pub const ALL: [&AuditAction; 64] = [
+    pub const ALL: [&AuditAction; 66] = [
         &ZONE_CREATE,
         &ZONE_UPDATE,
         &ZONE_DELETE,
@@ -2791,6 +2814,8 @@ pub mod audit {
         // WP13.4
         &OWNER_ASSIGN,
         &OWNER_RELEASE,
+        &TRANSFER_EXCEPTION_START,
+        &TRANSFER_EXCEPTION_END,
     ];
 }
 

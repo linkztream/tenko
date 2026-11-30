@@ -323,7 +323,9 @@ pub fn run_lists(plan: &TakeoverPlan, run: DelegationId) -> Option<(Acl, Transfe
         .map(|a| json!({ "kind": "prefix", "prefix": IpNet::from(**a).to_string() }))
         .collect();
     let notify: Vec<_> = addresses.iter().map(|a| json!({ "address": a })).collect();
-    let acl = serde_json::from_value(json!({ "id": id, "name": name, "entries": entries }));
+    let description = format!("Domain controllers of takeover run {run}");
+    let acl = json!({ "id": id, "name": name, "entries": entries, "description": description });
+    let acl = serde_json::from_value(acl);
     let transfer = json!({ "allow": [id], "notify": notify, "require_tsig": false });
     Some((acl.ok()?, serde_json::from_value(transfer).ok()?))
 }

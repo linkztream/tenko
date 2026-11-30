@@ -873,3 +873,87 @@ async fn a_refusal_is_audited_with_its_code_and_reason() {
     assert!(draft.contains("unsigned"), "{draft}");
     assert!(draft.contains("need a TSIG key"), "{draft}");
 }
+
+/// Under Hardened a zone of a takeover run that names the run's list `takeover-<run>` goes to
+/// the list's address unsigned, AXFR and IXFR, and the record of the transfer names the list;
+/// another address the zone's other list allows is refused unsigned.
+#[tokio::test]
+async fn a_controller_pulls_a_run_zone_unsigned_under_hardened() {
+    let run = tenko_core::DelegationId::generate();
+    let host = |prefix: &str| AclEntry::Prefix {
+        prefix: prefix.parse().expect("prefix"),
+        deny: false,
+    };
+    let controllers = Acl {
+        id: AclId::from_uuid(run.uuid()),
+        name: format!("takeover-{run}"),
+        entries: vec![host("127.0.0.1/32")],
+        description: None,
+    };
+    let loopback = Acl {
+        id: AclId::generate(),
+        name: "loopback".to_owned(),
+        entries: vec![host("127.0.0.0/8")],
+        description: None,
+    };
+    let mut zone = zone("example.test");
+    zone.created.by = tenko_core::Principal::User {
+        id: tenko_core::UserId::generate(),
+        session: tenko_core::SessionId::generate(),
+        strength: tenko_core::AuthStrength::Password,
+        delegation: Some(run),
+    };
+    zone.transfer = TransferPolicy {
+        allow: vec![controllers.id, loopback.id],
+        notify: Vec::new(),
+        require_tsig: false,
+        xot: false,
+    };
+    let mut data = DnsData::at(Revision(10));
+    for set in [
+        rrset(
+            &zone,
+            &ScopeName::DEFAULT,
+            "example.test",
+            &[soa_at("example.test", 3)],
+        ),
+        rrset(
+            &zone,
+            &ScopeName::DEFAULT,
+            "example.test",
+            &[support::ns("ns1.example.test")],
+        ),
+    ] {
+        data.rrsets.insert(set.key(), set);
+    }
+    data.zones.insert(zone.id, zone.clone());
+    data.acls.insert(controllers.id, controllers.clone());
+    data.acls.insert(loopback.id, loopback);
+    let audit = Arc::new(Audit::default());
+    let path = Arc::new(
+        XfrOut::new(
+            CatalogHandle::new(Catalog::build(&data)),
+            Arc::new(Directory::new([zone], [key()])),
+            Arc::new(Journal::default()),
+            Arc::clone(&audit) as Arc<dyn TransferAudit>,
+            None,
+        )
+        .with_profile(Arc::new(ProfileCell::new(UpdateProfile::Hardened))),
+    );
+    for (qtype, serial) in [(TYPE_AXFR, None), (TYPE_IXFR, Some(1))] {
+        let (unsigned, _) = request(qtype, serial, false);
+        let tcp = |client| conn_at(client, [127, 0, 0, 1], QueryTransport::Tcp);
+        let answer = collect(&path, unsigned.clone(), tcp([127, 0, 0, 1]), false).await;
+        assert_eq!(rcode(&answer[0]), 0, "the controller, {qtype}");
+        let record = format!(
+            "{:?}",
+            audit.0.lock().expect("audit").last().expect("a record")
+        );
+        assert!(
+            record.contains(&format!("\"exception\": \"{}\"", controllers.name)),
+            "{record}"
+        );
+        let answer = collect(&path, unsigned, tcp([127, 0, 0, 2]), false).await;
+        assert_eq!(rcode(&answer[0]), 5, "another allowed address, {qtype}");
+    }
+}

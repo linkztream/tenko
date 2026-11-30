@@ -11,7 +11,9 @@
 //!    ([`tenko_core::dns::lists_allow`]): a list whose first matching entry is a `deny`
 //!    refuses whatever another list allows;
 //! 4. a signature: when the zone has `require_tsig`, and under Hardened always, the request
-//!    is signed with a key that an allowing `key` entry of the lists names.
+//!    is signed with a key that an allowing `key` entry of the lists names. The one exception
+//!    under Hardened is a takeover run's zone and its run's access list ([`run_exception`]):
+//!    an unsigned request that list allows passes, since Windows DNS cannot sign a transfer.
 //!
 //! The profile sets a floor, never a ceiling: under Hardened the zone's own `require_tsig`
 //! and `xot` can add to the rule but not take away from it; under Home, Standard and Lab
@@ -25,7 +27,7 @@
 use std::net::IpAddr;
 
 use ipnet::IpNet;
-use tenko_core::dns::{self, Acl, AclEntry, KeyName, Zone, ZoneId, ZoneKind};
+use tenko_core::dns::{self, Acl, AclEntry, AclId, KeyName, Zone, ZoneId, ZoneKind};
 
 use crate::update::policy::UpdateProfile;
 
@@ -69,11 +71,7 @@ impl Site {
     /// Whether `client` is inside the site; an IPv4-mapped IPv6 address counts as its
     /// IPv4 address.
     pub fn contains(&self, client: IpAddr) -> bool {
-        let client = canonical(client);
-        self.0
-            .load()
-            .iter()
-            .any(|network| network.contains(&client))
+        dns::in_site(&self.0.load(), client)
     }
 
     /// Whether every address of `network` is inside the site.
@@ -170,10 +168,29 @@ pub fn effective(zone: &Zone, profile: UpdateProfile) -> Effective {
     }
 }
 
+/// The access list of a takeover run whose domain controllers may transfer `zone` without
+/// TSIG under Hardened: the zone was created by the run's delegated session, names the
+/// run's list (`takeover-<run>`, whose id is the run's) and has `require_tsig` off. Only the
+/// run's flip writes that list into a zone.
+pub fn run_exception(zone: &Zone) -> Option<AclId> {
+    let id = AclId::from_uuid(zone.created.by.delegation()?.uuid());
+    (!zone.transfer.require_tsig && zone.transfer.allow.contains(&id)).then_some(id)
+}
+
+/// The addresses a run's list lets in: its allowing prefixes, one host each as the run's flip
+/// writes them, by their first address.
+pub fn run_hosts(list: &Acl) -> impl Iterator<Item = IpAddr> + '_ {
+    list.entries.iter().filter_map(|entry| match entry {
+        AclEntry::Prefix { prefix, deny } if !deny => Some(prefix.addr()),
+        _ => None,
+    })
+}
+
 /// Whether a request from `client`, signed with `key` if any, over TLS ended by this node
 /// when `tls`, may transfer `zone` (AXFR, IXFR, or the signed SOA query of a secondary)
 /// under `profile` with the site `site`; `lists` are the zone's `transfer.allow` lists
-/// that exist.
+/// that exist. Admitted, the run's list when it let an unsigned request in under Hardened
+/// ([`run_exception`]).
 ///
 /// # Errors
 ///
@@ -186,7 +203,7 @@ pub fn transfer(
     client: IpAddr,
     key: Option<&KeyName>,
     tls: bool,
-) -> Result<(), Refusal> {
+) -> Result<Option<AclId>, Refusal> {
     if zone.transfer.allow.is_empty() {
         return Err(refusal(
             codes::NO_ACCESS_LIST,
@@ -220,6 +237,14 @@ pub fn transfer(
     }
     if rules.tsig != Rule::Off {
         let Some(key) = key else {
+            // The exception's zone has `require_tsig` off: only Hardened asks for a key here.
+            if let Some(id) = run_exception(zone)
+                && lists
+                    .iter()
+                    .any(|list| list.id == id && list.allows(client, None))
+            {
+                return Ok(Some(id));
+            }
             return Err(if rules.tsig == Rule::Profile {
                 refusal(
                     codes::PROFILE_UNSIGNED,
@@ -244,7 +269,7 @@ pub fn transfer(
             ));
         }
     }
-    Ok(())
+    Ok(None)
 }
 
 /// Whether a NOTIFY from `from`, signed with `key` if any, for `zone` is accepted under

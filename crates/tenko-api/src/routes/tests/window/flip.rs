@@ -229,10 +229,10 @@ async fn a_run_flips_its_own_zones_only() {
 }
 
 /// The run's flip writes over no person's setting: a zone whose transfer settings a person
-/// changed is refused (`migrate.run.transfer`) and the failing flip writes no list; a person's
-/// list of the run's list's name and a list a person gave other entries are refused
-/// (`migrate.run.acl`), a list a person only renamed is not; under Hardened the flip to
-/// primary is refused (`migrate.run.profile`) and the flip back is not.
+/// changed is refused (`migrate.run.transfer`), also once set back to the defaults, and the
+/// failing flip writes no list; a person's list of the run's list's name is refused
+/// (`migrate.run.acl`), a list a person only renamed is not; an entry added to the list while it
+/// is in force is refused (`dns.acl.run_list`); under Hardened both flips pass.
 #[tokio::test]
 async fn a_run_flip_writes_over_no_persons_settings() {
     let run = copied(true).await;
@@ -253,6 +253,9 @@ async fn a_run_flip_writes_over_no_persons_settings() {
     run.person("PATCH", &path, Some(&defaults))
         .await
         .assert_status(200);
+    let reply = run.flip(0, &to_primary()).await;
+    reply.assert_problem(409, "migrate.run.transfer");
+    assert!(run.list().await.is_none());
     // A person's list that holds the run's list's name is named in the refusal.
     let name = format!("takeover-{}", run.run);
     let theirs =
@@ -261,7 +264,7 @@ async fn a_run_flip_writes_over_no_persons_settings() {
         .person("POST", "/dns/acls", Some(&theirs.to_string()))
         .await;
     created.assert_status(201);
-    let reply = run.flip(0, &to_primary()).await;
+    let reply = run.flip(1, &to_primary()).await;
     reply.assert_problem(409, "migrate.run.acl");
     assert_eq!(reply.body["params"]["name"], name);
     let detail = reply.body["detail"].as_str().expect("a detail");
@@ -269,7 +272,7 @@ async fn a_run_flip_writes_over_no_persons_settings() {
     assert!(run.list().await.is_none());
     let theirs = format!("/dns/acls/{}", created.body["id"].as_str().expect("an id"));
     run.person("DELETE", &theirs, None).await.assert_status(204);
-    run.flip(0, &to_primary()).await.assert_status(200);
+    run.flip(1, &to_primary()).await.assert_status(200);
     // A run's list a person renamed serves the run, named as stored in the flip's record.
     let list = format!("/dns/acls/{}", AclId::from_uuid(run.run.uuid()));
     let renamed = json!({ "name": "dc-transfers" }).to_string();
@@ -285,23 +288,16 @@ async fn a_run_flip_writes_over_no_persons_settings() {
     );
     let entries = json!({ "entries": [{ "kind": "prefix", "prefix": "203.0.113.9/32" }] });
     let edited = run.person("PATCH", &list, Some(&entries.to_string())).await;
-    edited.assert_status(200);
-    let reply = run.flip(1, &to_primary()).await;
-    reply.assert_problem(409, "migrate.run.acl");
-    assert_eq!(reply.body["params"]["name"], "dc-transfers");
-    assert_eq!(
-        zone(&run.env, &run.zones[1]).await.kind,
-        ZoneKind::Secondary
-    );
+    edited.assert_problem(409, "dns.acl.run_list");
     run.profile(Profile::Hardened).await;
-    let reply = run.flip(1, &to_primary()).await;
-    reply.assert_problem(409, "migrate.run.profile");
-    run.flip(0, &back()).await.assert_status(200);
+    run.flip(2, &back()).await.assert_status(200);
+    run.flip(2, &to_primary()).await.assert_status(200);
 }
 
 /// The run's flip back unserves the zone, with the plan's primary only, so that its session
-/// deletes the copy; a flip forward after it writes over the run's own transfer settings and
-/// takes the run's list as it is.
+/// deletes the copy; a flip forward after it writes over the run's own transfer settings, takes
+/// the run's list as it is and puts it again, so that its revision moves, and does not start
+/// again the exception that never ended.
 #[tokio::test]
 async fn a_run_flips_its_zones_back_unserved() {
     let run = copied(true).await;
@@ -322,7 +318,8 @@ async fn a_run_flips_its_zones_back_unserved() {
     let again = zone(&run.env, &run.zones[0]).await;
     assert!(again.served);
     assert_eq!(again.transfer, transfer);
-    assert_eq!(run.list().await.expect("the run's list").1, revision);
+    assert_ne!(run.list().await.expect("the run's list").1, revision);
+    assert_eq!(run.audited("dns.transfer.exception_start").await.len(), 1);
     assert_eq!(run.audited("dns.acl.create").await.len(), 1);
     run.flip(0, &back()).await.assert_status(200);
     let path = format!("/dns/zones/{}", run.zones[0]);
@@ -373,3 +370,5 @@ async fn a_run_reads_records_snapshots_and_transfers_after_the_window_only() {
     let reply = run.script("GET", &path, None).await;
     reply.assert_problem(404, "dns.zone.not_found");
 }
+
+mod exception;

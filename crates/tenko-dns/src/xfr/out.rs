@@ -22,9 +22,10 @@
 //!   after the same check as a transfer, from the scope of the client's view.
 //!
 //! Every transfer is audited as `dns.zone.transfer_out` with the client, the key and the
-//! serials; a refusal is audited and logged with its reason when it is the client's first
-//! in the hour, a bounded number a minute in all, and counted in the minute's summary
-//! otherwise ([`TransferAudit::refused`]).
+//! serials, and `exception` with the run list that let an unsigned one in under
+//! Hardened ([`access::run_exception`]); a refusal is audited and logged with its reason
+//! when it is the client's first in the hour, a bounded number a minute in all, and counted
+//! in the minute's summary otherwise ([`TransferAudit::refused`]).
 
 use std::{
     sync::{
@@ -37,7 +38,7 @@ use std::{
 use tenko_core::{
     ObjectRef,
     audit::AuditDraft,
-    dns::{KeyName, Rtype, Zone, audit},
+    dns::{AclId, KeyName, Rtype, Zone, audit},
 };
 use tokio::sync::mpsc;
 
@@ -142,6 +143,8 @@ struct Plan {
     conn: Conn,
     signed: Signed,
     kind: Kind,
+    /// The run list that let it in unsigned under Hardened (`access::run_exception`).
+    exception: Option<AclId>,
 }
 
 /// Why `conn` may not transfer `zone` under `profile` ([`access::transfer`] over the lists
@@ -154,7 +157,7 @@ fn refusal(
     conn: &Conn,
     key: Option<&KeyName>,
     tls: bool,
-) -> Result<(), Refusal> {
+) -> Result<Option<AclId>, Refusal> {
     let lists: Vec<_> = zone
         .transfer
         .allow
@@ -267,7 +270,7 @@ impl XfrOut {
         drop(zones);
         let catalog = self.catalog.load_full();
         let key = signed.key_name();
-        if let Err(refused) = refusal(
+        let checked = refusal(
             &zone,
             &catalog,
             self.profile.get(),
@@ -275,7 +278,8 @@ impl XfrOut {
             conn,
             key.as_ref(),
             tls,
-        ) {
+        );
+        if let Err(refused) = checked {
             match kind {
                 Kind::Ixfr => count(MetricKind::IxfrOut, Outcome::Refused),
                 Kind::Axfr => count(MetricKind::AxfrOut, Outcome::Refused),
@@ -295,6 +299,7 @@ impl XfrOut {
             conn: *conn,
             signed,
             kind,
+            exception: checked.unwrap_or_default(),
         }))
     }
 
@@ -435,6 +440,7 @@ impl XfrOut {
             conn,
             signed,
             kind,
+            exception,
         } = plan;
         let client = conn.client.ip();
         let conn_scope = scope_for(&catalog, &conn, &request);
@@ -545,6 +551,9 @@ impl XfrOut {
             .with_context("messages", stream.messages.to_string());
         if let Some(from) = from_serial {
             draft = draft.with_context("from_serial", from.to_string());
+        }
+        if let Some(list) = exception.and_then(|id| catalog.acl(id)) {
+            draft = draft.with_context("exception", list.name.clone());
         }
         self.audit.record(draft);
     }
@@ -710,6 +719,7 @@ impl TransferSink for XfrOut {
                     conn,
                     signed,
                     kind,
+                    ..
                 } = *plan;
                 if kind == Kind::Axfr {
                     *out = Self::reply(short_answer(&message, &request, 5), &signed);

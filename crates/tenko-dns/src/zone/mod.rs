@@ -79,13 +79,15 @@ use tenko_core::{
     dns::{
         DnsName, DnssecPolicy, JournalEntry, JournalRecord, Origin, Rdata, RecordData, RrSet,
         Rtype, ScopeName, SecondarySource, SerialPolicy, SoaDefaults, TransferPolicy, UpdatePolicy,
-        Zone, ZoneId, ZoneKind, ZoneScope, audit, check_apex,
-        tables::{JOURNAL, JOURNAL_BYTES, NAME_OWNERS, RRSETS, TRANSFER_STATE, ZONES},
+        Zone, ZoneId, ZoneKind, ZoneScope, audit, check_apex, codes,
+        tables::{ACLS, JOURNAL, JOURNAL_BYTES, NAME_OWNERS, RRSETS, TRANSFER_STATE, ZONES},
     },
     ipam::Stamp,
 };
 use tenko_store::{KeyRange, ReadConsistency, ReadView, ReadViewExt, Store, WriteBatch};
 use tenko_vault::Vault;
+
+use crate::xfr::access::run_exception;
 
 pub use error::{ZoneError, ZoneResult};
 pub use import::ImportStaging;
@@ -840,12 +842,14 @@ impl ZoneService {
         })
     }
 
-    /// Changes a zone. With `expect`, only the row at that revision changes.
+    /// Changes a zone. With `expect`, only the row at that revision changes. A change that
+    /// ends a takeover run's exception ([`run_exception`]) is audited as
+    /// `dns.transfer.exception_end`; none starts it.
     ///
     /// # Errors
     ///
-    /// `dns.zone.not_found`, `dns.zone.invalid`, 412 when `expect` is stale, or a store
-    /// or job error.
+    /// `dns.zone.not_found`, `dns.zone.invalid`, `dns.zone.run_list` for a change that would
+    /// start the exception, 412 when `expect` is stale, or a store or job error.
     #[allow(clippy::too_many_lines, reason = "one plan of a zone change")]
     pub async fn update(
         &self,
@@ -908,8 +912,20 @@ impl ZoneService {
                 if zone == before {
                     return Ok(Planned::nothing(zone));
                 }
+                if run_exception(&before).is_none()
+                    && let Some(list) = run_exception(&zone)
+                {
+                    let refused = ZoneError::new(codes::ZONE_RUN_LIST, 409, "only a takeover run's flip lets the run's domain controllers transfer the zone without TSIG: attach another access list, or keep `require_tsig` on");
+                    return Err(refused.param("list", list.to_string()));
+                }
                 zone.updated = stamp.clone();
                 let mut batch = WriteBatch::for_request(cx);
+                if let Some(id) = run_exception(&before).filter(|_| run_exception(&zone).is_none())
+                    && let Some((list, _)) = view.get_typed(&ACLS, &id)?
+                {
+                    let end = audit::TRANSFER_EXCEPTION_END;
+                    acl::stage_exception(cx, &mut batch, &before, &list, end);
+                }
                 stage_acl_refs(&mut batch, view, &zone)?;
                 // WP6.4: a scope a view names is not removed.
                 views::stage_zone_refs(&mut batch, view, &before, Some(&zone))?;
@@ -1036,7 +1052,8 @@ impl ZoneService {
         Ok(())
     }
 
-    /// Deletes a zone with its RRsets and journal.
+    /// Deletes a zone with its RRsets and journal; a zone that held a takeover run's exception
+    /// is audited as `dns.transfer.exception_end` too.
     ///
     /// # Errors
     ///
@@ -1054,6 +1071,12 @@ impl ZoneService {
                 check_expect(expect, row.revision)?;
                 let zone = row.zone;
                 let mut batch = WriteBatch::for_request(cx);
+                if let Some(id) = run_exception(&zone)
+                    && let Some((list, _)) = view.get_typed(&ACLS, &id)?
+                {
+                    let end = audit::TRANSFER_EXCEPTION_END;
+                    acl::stage_exception(cx, &mut batch, &zone, &list, end);
+                }
                 batch.expect_typed(&ZONES, &id, Some(row.revision));
                 batch.delete_typed(&ZONES, &id);
                 batch.delete_typed(&TRANSFER_STATE, &id);

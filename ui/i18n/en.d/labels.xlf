@@ -646,6 +646,14 @@
         <notes><note category="description">What the audit action dns.recursion.unwanted_flush is called in the audit log, on a record page and on the dashboard.</note></notes>
         <segment><source>Flush the answer cache after unwanted answers</source></segment>
       </unit>
+      <unit id="audit.action.dns.transfer.exception_end">
+        <notes><note category="description">What the audit action dns.transfer.exception_end is called in the audit log, on a record page and on the dashboard.</note></notes>
+        <segment><source>End unsigned transfers to a takeover run's domain controllers</source></segment>
+      </unit>
+      <unit id="audit.action.dns.transfer.exception_start">
+        <notes><note category="description">What the audit action dns.transfer.exception_start is called in the audit log, on a record page and on the dashboard.</note></notes>
+        <segment><source>Start unsigned transfers to a takeover run's domain controllers</source></segment>
+      </unit>
       <unit id="audit.action.dns.transfer.trigger">
         <notes><note category="description">What the audit action dns.transfer.trigger is called in the audit log, on a record page and on the dashboard.</note></notes>
         <segment><source>Start a zone transfer</source></segment>

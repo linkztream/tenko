@@ -319,26 +319,6 @@ async fn the_window_is_refused_until_the_run_is_ready() {
     run.person("DELETE", &zone, None).await.assert_status(204);
     let reply = run.bind(Cookie(&run.admin), &shown).await;
     refused(reply, "zones", "zone", "2.0.192.in-addr.arpa");
-    // Under Hardened the domain controllers' unsigned transfers would be refused.
-    let settings = &tenko_auth::model::SETTINGS;
-    let (mut stored, _) = (run.view().await.get_typed(settings, &()).expect("read")).expect("it");
-    let profile = std::mem::replace(&mut stored.profile, Profile::Hardened);
-    let put = |stored: &tenko_auth::settings::SecuritySettings| {
-        let mut batch = WriteBatch::new(Principal::system(SystemComponent::Auth), Timestamp::now());
-        batch.put_typed(settings, &(), stored).expect("encode");
-        run.env.store.propose(batch)
-    };
-    put(&stored).await.expect("commit");
-    let reply = run.bind(Cookie(&run.admin), &shown).await;
-    reply.assert_problem(409, "migrate.run.profile");
-    assert!(
-        reply.body["detail"]
-            .as_str()
-            .expect("a detail")
-            .contains("Standard")
-    );
-    stored.profile = profile;
-    put(&stored).await.expect("commit");
     // Open losses, of a run otherwise ready.
     let lossy = ready(true, 2).await;
     let reply = lossy.bind(Cookie(&lossy.admin), &lossy.shown().await).await;

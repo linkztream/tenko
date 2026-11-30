@@ -214,3 +214,100 @@ fn a_deny_that_overrides_another_lists_allow_is_named_with_both_entries() {
         &Site::default(),
     ));
 }
+
+/// Under Hardened the served zones of one run give one `profile_exception` finding with the
+/// list, the run, the zones, the addresses and those outside the site, and no
+/// `profile_refuses` for `tsig`, nor for `xot` while the run's list is a zone's only one; a
+/// person's zone keeps its findings, an unserved run zone is not named, and under Standard
+/// nothing changes.
+#[tokio::test]
+async fn one_profile_exception_finding_per_run() {
+    use tenko_core::{DelegationId, Principal, SystemComponent, Timestamp};
+    use tenko_store::{MemStore, ReadConsistency, Store, WriteBatch};
+
+    use crate::xfr::access::tests::{run_list, run_zone};
+
+    let run = DelegationId::generate();
+    let hosts: [IpAddr; 2] = [
+        "10.0.0.5".parse().expect("a"),
+        "203.0.113.5".parse().expect("b"),
+    ];
+    let controllers = run_list(run, &hosts);
+    let any = list(vec![AclEntry::Any { deny: false }]);
+    let forward = run_zone("corp.example.test", run, &[&controllers]);
+    let reverse = run_zone("0.0.10.in-addr.arpa", run, &[&controllers]);
+    let mixed = run_zone("_msdcs.corp.example.test", run, &[&controllers, &any]);
+    let mut unserved = run_zone("1.0.10.in-addr.arpa", run, &[&controllers]);
+    unserved.served = false;
+    let mut persons = zone("person.example.test");
+    persons.transfer = run_zone("person.example.test", run, &[&any]).transfer;
+    let store = MemStore::default();
+    let mut batch = WriteBatch::new(Principal::system(SystemComponent::Dns), Timestamp::now());
+    for acl in [&controllers, &any] {
+        batch.put_typed(&ACLS, &acl.id, acl).expect("encode");
+    }
+    for zone in [&forward, &reverse, &mixed, &unserved, &persons] {
+        batch.put_typed(&ZONES, &zone.id, zone).expect("encode");
+    }
+    store.propose(batch).await.expect("commit");
+    let view = store.read(ReadConsistency::Local).await.expect("a view");
+    let found = all(view.as_ref(), UpdateProfile::Hardened, &Site::default()).expect("findings");
+    let mut found_codes = codes(&found);
+    found_codes.sort();
+    let refuses = |rule: &str| (PROFILE_REFUSES, rule.to_owned());
+    let mut expected = vec![
+        refuses("tsig"),
+        refuses("xot"),
+        refuses("xot"),
+        (PROFILE_EXCEPTION, String::new()),
+    ];
+    expected.sort();
+    assert_eq!(found_codes, expected);
+    let exception = found
+        .iter()
+        .find(|f| f.code == PROFILE_EXCEPTION)
+        .expect("one");
+    let mut zones: Vec<&str> = exception.params["zones"].split(", ").collect();
+    zones.sort_unstable();
+    assert_eq!(
+        zones,
+        [
+            "0.0.10.in-addr.arpa",
+            "_msdcs.corp.example.test",
+            "corp.example.test"
+        ]
+    );
+    assert_eq!(exception.params["list"], controllers.name);
+    assert_eq!(exception.params["run"], run.to_string());
+    assert_eq!(exception.params["addresses"], "10.0.0.5, 203.0.113.5");
+    assert_eq!(exception.params["off_site"], "203.0.113.5");
+    assert_eq!(exception.params["profile"], "hardened");
+    assert!(
+        exception
+            .detail
+            .contains("Transfers to 203.0.113.5 leave the site")
+    );
+    // Under Standard the zones are reported as before.
+    let standard = all(view.as_ref(), UpdateProfile::Standard, &Site::default()).expect("found");
+    let weaker = (WEAKER_THAN_PROFILE, "tsig".to_owned());
+    assert_eq!(codes(&standard), vec![weaker; 5]);
+    // A list a person emptied exempts no client, so no finding names it.
+    let mut emptied = controllers.clone();
+    emptied.entries.clear();
+    let mut batch = WriteBatch::new(Principal::system(SystemComponent::Dns), Timestamp::now());
+    batch
+        .put_typed(&ACLS, &emptied.id, &emptied)
+        .expect("encode");
+    store.propose(batch).await.expect("commit");
+    let view = store.read(ReadConsistency::Local).await.expect("a view");
+    let found = all(view.as_ref(), UpdateProfile::Hardened, &Site::default()).expect("findings");
+    assert!(
+        found
+            .iter()
+            .all(|finding| finding.code != PROFILE_EXCEPTION)
+    );
+    // The zones then show the profile's own refusal again, a person's list beside it included.
+    assert!(found.iter().any(|f| f.code == PROFILE_REFUSES
+        && f.params["rule"] == "tsig"
+        && f.params["zone"] == mixed.name.to_string()));
+}

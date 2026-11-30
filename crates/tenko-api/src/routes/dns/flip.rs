@@ -64,7 +64,7 @@ type Auth = Option<Extension<Arc<AuthService>>>;
         (status = 401, description = "No valid session", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 403, description = "The principal lacks the scope `dns.write` (or `dns.keys` for a key it names), or a token was used (`auth.forbidden`), or the sign-in is older than five minutes (`auth.step_up_required`); a takeover script's delegated session (`auth.delegation.refused`, `params.reason`): `condition` before the run's window, `plan` for another body or a plan without `flip`", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 404, description = "No such zone or key (`dns.zone.not_found`, `dns.key.not_found`)", body = ProblemDetails, content_type = "application/problem+json"),
-        (status = 409, description = "The zone is not of the kind the flip starts from, or is a catalog zone (`dns.zone.flip.not_secondary`, `dns.zone.flip.not_primary`, `dns.zone.flip.catalog`); for a takeover script's delegated session, a zone whose transfer settings a person changed (`migrate.run.transfer`, `params.zone`), the run's access list holding other entries, or a person's list holding its name (`migrate.run.acl`, `params.name`), or a flip to primary under the Hardened profile (`migrate.run.profile`); each `detail` says what to do", body = ProblemDetails, content_type = "application/problem+json"),
+        (status = 409, description = "The zone is not of the kind the flip starts from, or is a catalog zone (`dns.zone.flip.not_secondary`, `dns.zone.flip.not_primary`, `dns.zone.flip.catalog`); for a takeover script's delegated session, a zone a person changed since the run created it whose transfer settings are not the run's (`migrate.run.transfer`, `params.zone`), the run's access list holding an entry that is not an address of the plan's domain controllers, or a person's list holding its name (`migrate.run.acl`, `params.name`); each `detail` says what to do", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 429, description = "A flip or a release runs on this node (`dns.zone.flip.busy`)", body = ProblemDetails, content_type = "application/problem+json")
     )
 )]
@@ -85,9 +85,6 @@ pub(super) async fn flip_dns_zone(
         let refused = || ApiError::from(AuthError::DelegationRefused { reason: "plan" });
         let auth = auth.ok_or_else(refused)?;
         let plan = auth.delegation_plan(&cx).await?;
-        if matches!(body, ZoneFlip::Primary { .. }) {
-            auth.refuse_profile(&plan)?;
-        }
         if !delegation::flip_in_plan(&plan, &body) {
             return Err(refused());
         }

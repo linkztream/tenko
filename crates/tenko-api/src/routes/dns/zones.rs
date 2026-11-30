@@ -321,7 +321,7 @@ pub(super) async fn get_dns_zone(
         (status = 401, description = "No valid session or token", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 403, description = "The principal lacks the scope `dns.write`, or names a TSIG key without `dns.keys`", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 404, description = "No such zone (`dns.zone.not_found`), or a named TSIG key does not exist (`dns.key.not_found`)", body = ProblemDetails, content_type = "application/problem+json"),
-        (status = 409, description = "A view names a scope the change removes (`dns.view.in_use`, parameters `scope` and `by`)", body = ProblemDetails, content_type = "application/problem+json"),
+        (status = 409, description = "A view names a scope the change removes (`dns.view.in_use`, parameters `scope` and `by`), or the change would let a takeover run's domain controllers transfer the zone without TSIG, which only the run's flip does (`dns.zone.run_list`, parameter `list`)", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 412, description = "The zone changed since it was read (`If-Match`, `sys.store.precondition_failed`)", body = ProblemDetails, content_type = "application/problem+json")
     )
 )]

@@ -67,7 +67,7 @@ pub use code::{
 pub use model::{
     APPROVAL_PLANS, APPROVALS, ApprovalClient, ApprovalRecord, ApprovalRequest, ApprovalState,
     ApprovalTicket, ApprovalView, ClearApprovals, ClearedApprovals, CodeEntry, CollectRequest,
-    Decision, DelegatedSession, Purpose,
+    Decision, DelegatedSession, Purpose, UnsignedTransfers,
 };
 pub(crate) use pace::Paces;
 pub use plan::check_plan;

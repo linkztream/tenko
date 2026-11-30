@@ -219,11 +219,12 @@ pub enum AuthError {
     /// detail is one sentence per reason that says what to do.
     #[error("{}", binding_detail(.0))]
     RunBinding(&'static str, &'static str, String),
-    /// The Hardened profile refuses a takeover that serves the domain's zones from Tenko.
+    /// Under the Hardened profile a domain controller of a plan that flips has no address
+    /// inside the transfer site: the controller named.
     #[error(
-        "The security profile is Hardened, which refuses unsigned zone transfers, and the domain controllers cannot sign theirs: after the DNS window they would lose their zones. Set the profile to Standard for the takeover."
+        "Under the Hardened profile the domain controller {0} has no address inside the transfer site, so its zone transfers would come over plain TCP from outside the site and be refused; Windows DNS cannot use XoT. Add its network to the transfer site in the security settings, or use the Standard profile for the takeover."
     )]
-    RunProfile,
+    RunSite(String),
     /// An approval of a takeover script was refused (ADR 0038).
     #[error("{0}")]
     Approval(crate::approval::Refusal),
@@ -338,7 +339,7 @@ impl Coded for AuthError {
             Self::RunPlan { .. } => tenko_core::migrate::codes::RUN_PLAN,
             Self::RunBusy { .. } => tenko_core::migrate::codes::RUN_BUSY,
             Self::RunBinding(..) => tenko_core::migrate::codes::RUN_BINDING,
-            Self::RunProfile => tenko_core::migrate::codes::RUN_PROFILE,
+            Self::RunSite(_) => tenko_core::migrate::codes::RUN_SITE,
             Self::Approval(refusal) => refusal.code(),
             Self::Unavailable(_) => "auth.unavailable",
             Self::Store(error) => error.code(),
@@ -386,7 +387,7 @@ impl Coded for AuthError {
             | Self::RunPlan { .. }
             | Self::RunBusy { .. }
             | Self::RunBinding(..)
-            | Self::RunProfile => 409,
+            | Self::RunSite(_) => 409,
             Self::PreferenceTooLarge { .. } => 413,
             Self::BreachCheckUnavailable | Self::Unavailable(_) | Self::ScopeUnavailable => 503,
             Self::Store(error) => error.http_status(),
@@ -412,6 +413,7 @@ impl Coded for AuthError {
                 BTreeMap::from([("reason", (*reason).to_owned())])
             }
             Self::RunPlan { run } => BTreeMap::from([("run", run.to_string())]),
+            Self::RunSite(controller) => BTreeMap::from([("controller", controller.clone())]),
             Self::RunBusy { mirrors, zones } => {
                 BTreeMap::from([("mirrors", mirrors.clone()), ("zones", zones.clone())])
             }

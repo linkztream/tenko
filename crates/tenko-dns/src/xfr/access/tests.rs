@@ -119,7 +119,7 @@ fn the_site_follows_the_setting() {
     assert!(site.contains(listed) && !site.contains(private));
     assert_eq!(
         transfer(&zone, &lists, hardened, &site, listed, Some(&key()), false),
-        Ok(())
+        Ok(None)
     );
     assert_eq!(
         transfer(&zone, &lists, hardened, &site, private, Some(&key()), false)
@@ -133,7 +133,7 @@ fn the_site_follows_the_setting() {
     );
     assert_eq!(
         transfer(&zone, &lists, hardened, &site, listed, Some(&key()), true),
-        Ok(()),
+        Ok(None),
         "over XoT"
     );
 }
@@ -154,7 +154,7 @@ fn the_hardened_floor_holds_whatever_the_zone_stores() {
     ] {
         assert_eq!(
             transfer(&zone, &lists, profile, &site, public, None, false),
-            Ok(())
+            Ok(None)
         );
     }
     let hardened = UpdateProfile::Hardened;
@@ -163,7 +163,7 @@ fn the_hardened_floor_holds_whatever_the_zone_stores() {
     assert_eq!(refused.code, codes::PROFILE_UNSIGNED);
     assert_eq!(
         transfer(&zone, &lists, hardened, &site, private, Some(&key()), false),
-        Ok(()),
+        Ok(None),
         "signed, inside the site, over TCP"
     );
     let refused = transfer(&zone, &lists, hardened, &site, public, Some(&key()), false)
@@ -171,7 +171,7 @@ fn the_hardened_floor_holds_whatever_the_zone_stores() {
     assert_eq!(refused.code, codes::PROFILE_XOT);
     assert_eq!(
         transfer(&zone, &lists, hardened, &site, public, Some(&key()), true),
-        Ok(()),
+        Ok(None),
         "signed over XoT"
     );
     // A key the lists do not name is refused under the floor too.
@@ -257,7 +257,7 @@ fn a_deny_in_any_transfer_list_wins() {
             None,
             false
         ),
-        Ok(())
+        Ok(None)
     );
     let mapped = IpAddr::V6(Ipv4Addr::new(192, 0, 2, 66).to_ipv6_mapped());
     assert!(
@@ -324,4 +324,183 @@ fn a_notify_comes_from_a_primary_and_under_hardened_is_signed() {
         notify(&zone, standard, v4(192, 0, 2, 53), None).map_err(|r| r.code),
         Err(codes::NOT_SECONDARY)
     );
+}
+
+/// The run `run`'s access list `takeover-<run>`, allowing the controllers `addresses`.
+pub(crate) fn run_list(run: tenko_core::DelegationId, addresses: &[IpAddr]) -> Acl {
+    let entries = addresses.iter().map(|address| AclEntry::Prefix {
+        prefix: ipnet::IpNet::from(*address),
+        deny: false,
+    });
+    Acl {
+        id: AclId::from_uuid(run.uuid()),
+        name: format!("takeover-{run}"),
+        entries: entries.collect(),
+        description: None,
+    }
+}
+
+/// A zone `apex` created by the delegated session of run `run` that names `lists`, unsigned,
+/// as the run's flip leaves it.
+pub(crate) fn run_zone(apex: &str, run: tenko_core::DelegationId, lists: &[&Acl]) -> Zone {
+    let mut zone = zone(apex);
+    zone.created.by = tenko_core::Principal::User {
+        id: tenko_core::UserId::generate(),
+        session: tenko_core::SessionId::generate(),
+        strength: tenko_core::AuthStrength::Password,
+        delegation: Some(run),
+    };
+    zone.transfer = TransferPolicy {
+        allow: lists.iter().map(|list| list.id).collect(),
+        notify: Vec::new(),
+        require_tsig: false,
+        xot: false,
+    };
+    zone
+}
+
+/// The site of the controllers below, `192.0.2.0/24`.
+fn controllers_site() -> Site {
+    Site::of(&["192.0.2.0/24".to_owned()])
+}
+
+/// The code of a refused unsigned transfer to `client` over TCP, or the list that let it in.
+fn unsigned(
+    zone: &Zone,
+    lists: &[&Acl],
+    profile: UpdateProfile,
+    client: IpAddr,
+) -> Result<Option<AclId>, &'static str> {
+    let site = controllers_site();
+    transfer(zone, lists, profile, &site, client, None, false).map_err(|refused| refused.code)
+}
+
+/// Under Hardened a zone of run R that names `takeover-R` transfers unsigned to the list's
+/// addresses only, and says which list let it in; another list's client still needs a key.
+#[test]
+fn hardened_admits_an_unsigned_transfer_to_its_runs_controllers_only() {
+    let run = tenko_core::DelegationId::generate();
+    let controllers = run_list(run, &[v4(192, 0, 2, 5), v4(192, 0, 2, 6)]);
+    let any = list(vec![AclEntry::Any { deny: false }]);
+    let zone = run_zone("corp.example.test", run, &[&controllers, &any]);
+    let (lists, hardened) = ([&controllers, &any], UpdateProfile::Hardened);
+    for client in [v4(192, 0, 2, 5), v4(192, 0, 2, 6)] {
+        assert_eq!(
+            unsigned(&zone, &lists, hardened, client),
+            Ok(Some(controllers.id))
+        );
+    }
+    assert_eq!(
+        unsigned(&zone, &lists, hardened, v4(192, 0, 2, 7)),
+        Err(codes::PROFILE_UNSIGNED)
+    );
+    let hosts: Vec<IpAddr> = run_hosts(&controllers).collect();
+    assert_eq!(hosts, [v4(192, 0, 2, 5), v4(192, 0, 2, 6)]);
+}
+
+/// The exception needs both halves: the run's own zone and the run's own list, with the
+/// zone's `require_tsig` off.
+#[test]
+fn the_exception_needs_its_own_run_zone_and_list() {
+    let (run, other) = (
+        tenko_core::DelegationId::generate(),
+        tenko_core::DelegationId::generate(),
+    );
+    let controllers = run_list(run, &[v4(192, 0, 2, 5)]);
+    let hardened = UpdateProfile::Hardened;
+    let client = v4(192, 0, 2, 5);
+    // The run's list on a zone a person created.
+    let mut persons = zone("person.example.test");
+    persons.transfer = run_zone("person.example.test", run, &[&controllers]).transfer;
+    assert_eq!(run_exception(&persons), None);
+    assert_eq!(
+        unsigned(&persons, &[&controllers], hardened, client),
+        Err(codes::PROFILE_UNSIGNED)
+    );
+    // The run's list on a zone of another run.
+    let others = run_zone("other.example.test", other, &[&controllers]);
+    assert_eq!(
+        unsigned(&others, &[&controllers], hardened, client),
+        Err(codes::PROFILE_UNSIGNED)
+    );
+    // The run's zone with its own `require_tsig` on.
+    let mut signed = run_zone("corp.example.test", run, &[&controllers]);
+    signed.transfer.require_tsig = true;
+    assert_eq!(run_exception(&signed), None);
+    assert_eq!(
+        unsigned(&signed, &[&controllers], hardened, client),
+        Err(codes::UNSIGNED)
+    );
+    // A list of the run's list's name under another id.
+    let mut named = list(controllers.entries.clone());
+    named.name.clone_from(&controllers.name);
+    let zone = run_zone("corp.example.test", run, &[&named]);
+    assert_eq!(
+        unsigned(&zone, &[&named], hardened, client),
+        Err(codes::PROFILE_UNSIGNED)
+    );
+    // The run's zone and list.
+    let zone = run_zone("corp.example.test", run, &[&controllers]);
+    assert_eq!(run_exception(&zone), Some(controllers.id));
+    assert_eq!(
+        unsigned(&zone, &[&controllers], hardened, client),
+        Ok(Some(controllers.id))
+    );
+}
+
+/// The exception lifts the signature only: a controller outside the site over plain TCP is
+/// refused for XoT, and a deny in another list of the zone wins.
+#[test]
+fn the_exception_keeps_xot_and_deny_wins() {
+    let run = tenko_core::DelegationId::generate();
+    let controllers = run_list(run, &[v4(192, 0, 2, 5), v4(198, 51, 100, 5)]);
+    let deny = list(vec![AclEntry::Prefix {
+        prefix: "192.0.2.5/32".parse().expect("prefix"),
+        deny: true,
+    }]);
+    let hardened = UpdateProfile::Hardened;
+    let zone = run_zone("corp.example.test", run, &[&controllers]);
+    assert_eq!(
+        unsigned(&zone, &[&controllers], hardened, v4(198, 51, 100, 5)),
+        Err(codes::PROFILE_XOT)
+    );
+    let zone = run_zone("corp.example.test", run, &[&controllers, &deny]);
+    assert_eq!(
+        unsigned(&zone, &[&controllers, &deny], hardened, v4(192, 0, 2, 5)),
+        Err(codes::NOT_ALLOWED)
+    );
+}
+
+/// Under Home, Standard and Lab a run's zone is decided as an equal zone a person created.
+#[test]
+fn under_standard_the_run_zone_is_decided_as_today() {
+    let run = tenko_core::DelegationId::generate();
+    let controllers = run_list(run, &[v4(192, 0, 2, 5), v4(198, 51, 100, 5)]);
+    let any = list(vec![AclEntry::Any { deny: false }]);
+    let deny = list(vec![AclEntry::Prefix {
+        prefix: "192.0.2.6/32".parse().expect("prefix"),
+        deny: true,
+    }]);
+    let lists = [&controllers, &any, &deny];
+    let runs = run_zone("corp.example.test", run, &lists);
+    let mut persons = zone("corp.example.test");
+    persons.transfer = runs.transfer.clone();
+    for profile in [
+        UpdateProfile::Home,
+        UpdateProfile::Standard,
+        UpdateProfile::Lab,
+    ] {
+        for client in [
+            v4(192, 0, 2, 5),
+            v4(192, 0, 2, 6),
+            v4(192, 0, 2, 7),
+            v4(198, 51, 100, 5),
+        ] {
+            assert_eq!(
+                unsigned(&runs, &lists, profile, client),
+                unsigned(&persons, &lists, profile, client),
+                "{profile:?} {client}"
+            );
+        }
+    }
 }
