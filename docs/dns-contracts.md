@@ -144,6 +144,7 @@ The node routes sit beside the node's other routes, as the scan configuration of
 | `dns.view.in_use` | 409 | A view named by a forwarding rule, or a zone or zone scope named by a view (`id`, `by`; WP6.4) |
 | `dns.forwarder.not_found`, `dns.forwarder.invalid` | 404, 400 | Forwarding rules |
 | `dns.acl.not_found`, `dns.acl.in_use` | 404, 409 | Access lists |
+| `dns.acl.run_list`, `dns.zone.run_list` | 409 | An entry added to a takeover run's list while it lets the run's zones transfer without TSIG (`zones`); a zone write that would attach that list or turn `require_tsig` off beside it, which only the run's flip does (`list`) |
 | `dns.key.not_found`, `dns.key.exists` | 404, 409 | TSIG keys |
 | `dns.list.not_found`, `dns.list.invalid` | 404, 400 | Block lists |
 | `dns.update.refused` | 403 | A dynamic update was refused (key, ACL, prerequisite). WP6.2: carried by the audit record `dns.update.refuse` of a refusal by the policy, the TSIG key or an origin rule; on the wire the client gets REFUSED with the reason in the extended error (a failed prerequisite answers its own RCODE and is not audited) |

@@ -51,7 +51,7 @@ The goal is that nothing in the domain depends on the DNS Server or DHCP Server 
 
 The directory partitions `DomainDnsZones` and `ForestDnsZones` remain, because Microsoft does not let a DNS server leave them (section 6, step 9).
 
-Every profile can host an AD zone this way, Hardened included: the zones take secure updates only, and Hardened enforces that and the ownership rules on every zone with Kerberos settings (section 4).
+Every profile can host an AD zone this way, Hardened included: the zones take secure updates only, and Hardened enforces that and the ownership rules on every zone with Kerberos settings (section 4). The scripted takeover keeps the controllers as secondaries of Tenko's zones until a second Tenko node exists; since Windows DNS cannot sign a transfer, under Hardened those transfers are a named exception for the run's controllers only, shown as the warning `dns.transfer.profile_exception` until you remove the access list the warning names (created as `takeover-<run>`) from the zones ([SECURITY-PROFILES.md](SECURITY-PROFILES.md), TGL-10). Each controller needs an address inside the transfer site, since Windows DNS cannot use XoT.
 
 ## 2. What Active Directory needs from DNS
 
