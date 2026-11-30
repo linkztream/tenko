@@ -60,8 +60,19 @@ fn client_id(k: u8) -> Option<Vec<u8>> {
 }
 
 fn identity_of(k: u8) -> Vec<u8> {
+    identity_in(k, client_id(k).as_deref())
+}
+
+/// Option 61 of client `k` in its other identity form: an even client sends one of type 1
+/// with its MAC address, an odd one none (a network boot, then the operating system).
+fn other_id(k: u8) -> Option<Vec<u8>> {
+    client_id(k).is_none().then(|| [&[1][..], &mac(k)].concat())
+}
+
+/// The identity of client `k` with option 61 `id`; `None` gives its hardware identity.
+fn identity_in(k: u8, id: Option<&[u8]>) -> Vec<u8> {
     let mut out = [0u8; MAX_IDENTITY];
-    let len = write_identity(1, &mac(k), client_id(k).as_deref(), &mut out);
+    let len = write_identity(1, &mac(k), id, &mut out);
     out[..len].to_vec()
 }
 
@@ -1001,6 +1012,8 @@ fn scope_spec() -> impl Strategy<Value = ScopeSpec> {
 #[derive(Debug, Clone)]
 struct Step {
     client: u8,
+    /// The client's other identity form ([`other_id`]).
+    other: bool,
     scope: usize,
     requested: Option<(usize, u8)>,
     advance: u64,
@@ -1009,19 +1022,22 @@ struct Step {
 
 fn step() -> impl Strategy<Value = Step> {
     (
-        0u8..5,
+        (0u8..5, any::<bool>()),
         0usize..3,
         prop::option::of((0usize..3, 1u8..=254)),
         0u64..300,
         60u64..500,
     )
-        .prop_map(|(client, scope, requested, advance, lease_secs)| Step {
-            client,
-            scope,
-            requested,
-            advance,
-            lease_secs,
-        })
+        .prop_map(
+            |((client, other), scope, requested, advance, lease_secs)| Step {
+                client,
+                other,
+                scope,
+                requested,
+                advance,
+                lease_secs,
+            },
+        )
 }
 
 /// An offer held for one client.
@@ -1092,6 +1108,25 @@ fn world(specs: &[ScopeSpec], reservations: &[(u8, usize, u8)]) -> World {
     }
 }
 
+/// The client a pick is for: its identity, its hardware identity and its reservation (by
+/// identity in the scope or a sibling, else by hardware identity).
+struct Asker<'a> {
+    identity: &'a [u8],
+    hardware: &'a [u8],
+    own: Option<&'a ReservationImage>,
+}
+
+impl Asker<'_> {
+    /// The hardware identity when the client's reservation is keyed by its MAC address: then
+    /// a row or offer of that hardware address at the reserved address is the client's, in
+    /// any identity form (RFC 4361 section 6.3).
+    fn mac(&self) -> Option<&[u8]> {
+        self.own
+            .filter(|own| own.identity == self.hardware)
+            .map(|_| self.hardware)
+    }
+}
+
 /// The rules of the plan, written out again: whether `addr` may go to the client.
 fn free_for(
     world: &World,
@@ -1099,7 +1134,7 @@ fn free_for(
     hold: Option<&(Ipv4Addr, Vec<u8>)>,
     scope: &ScopeImage,
     addr: Ipv4Addr,
-    identity: &[u8],
+    asker: &Asker<'_>,
     now: Timestamp,
 ) -> bool {
     let in_pool = scope
@@ -1116,23 +1151,27 @@ fn free_for(
         && world
             .image
             .reserved_at(scope.prefix, addr)
-            .is_none_or(|r| r.identity == identity)
-        && !held_by_other(world, table, hold, addr, identity, now)
+            .is_none_or(|r| r.identity == asker.identity || asker.own == Some(r))
+        && !held_by_other(world, table, hold, addr, asker.identity, None, now)
 }
 
-/// Whether another client's blocking lease, or an offer held for another client, holds `addr`.
+/// Whether another client's blocking lease, or an offer held for another client, holds `addr`;
+/// with `mac` (a reservation by MAC at its address) a row of that hardware address is the
+/// client's, and the offer is held under it.
 fn held_by_other(
     world: &World,
     table: &MemLeaseTable,
     hold: Option<&(Ipv4Addr, Vec<u8>)>,
     addr: Ipv4Addr,
     identity: &[u8],
+    mac: Option<&[u8]>,
     now: Timestamp,
 ) -> bool {
-    table
-        .get(world.vrf, addr)
-        .is_some_and(|l| l.blocks(now) && !l.client.is(identity))
-        || hold.is_some_and(|(held, owner)| *held == addr && owner != identity)
+    table.get(world.vrf, addr).is_some_and(|l| {
+        let mut row = [0u8; MAX_IDENTITY];
+        let len = write_identity(l.client.htype(), l.client.chaddr(), None, &mut row);
+        l.blocks(now) && !l.client.is(identity) && mac != Some(&row[..len])
+    }) || hold.is_some_and(|(held, owner)| *held == addr && owner != mac.unwrap_or(identity))
 }
 
 /// The plan's order: reservation (while no other client holds its address, IPAM-23),
@@ -1142,14 +1181,21 @@ fn expected_choice(
     table: &MemLeaseTable,
     hold: Option<&(Ipv4Addr, Vec<u8>)>,
     siblings: &[&ScopeImage],
-    identity: &[u8],
+    asker: &Asker<'_>,
     requested: Option<Ipv4Addr>,
     now: Timestamp,
 ) -> Option<Choice> {
-    if let Some(reservation) = siblings
-        .iter()
-        .find_map(|s| world.image.reservation(s.prefix, identity))
-        && !held_by_other(world, table, hold, reservation.addr, identity, now)
+    let identity = asker.identity;
+    if let Some(reservation) = asker.own
+        && !held_by_other(
+            world,
+            table,
+            hold,
+            reservation.addr,
+            identity,
+            asker.mac(),
+            now,
+        )
     {
         return Some(Choice::Reservation(reservation.addr));
     }
@@ -1157,14 +1203,14 @@ fn expected_choice(
         if let Some(lease) = table.by_client(scope.prefix, identity)
             && lease.state == BindingState::Active
             && lease.ends > now
-            && free_for(world, table, hold, scope, lease.addr, identity, now)
+            && free_for(world, table, hold, scope, lease.addr, asker, now)
         {
             return Some(Choice::Lease(lease.addr));
         }
     }
     if let Some(asked) = requested
         && siblings.iter().any(|s| {
-            s.network.contains(&asked) && free_for(world, table, hold, s, asked, identity, now)
+            s.network.contains(&asked) && free_for(world, table, hold, s, asked, asker, now)
         })
     {
         return Some(Choice::Requested(asked));
@@ -1173,7 +1219,7 @@ fn expected_choice(
         for pool in &scope.pools {
             for raw in u32::from(pool.first)..=u32::from(pool.last) {
                 let addr = Ipv4Addr::from(raw);
-                if free_for(world, table, hold, scope, addr, identity, now) {
+                if free_for(world, table, hold, scope, addr, asker, now) {
                     return Some(Choice::Pool(addr));
                 }
             }
@@ -1217,13 +1263,14 @@ fn run_allocation(
             .to_lease(NodeId(1), None),
         );
     }
-    // The offer held for one client: the first pool address of the first scope plus a shift.
+    // The offer held for one client: the first pool address of the first scope plus a shift,
+    // or from shift 5 on the first reservation's address.
     let hold = hold.map(|(shift, owner)| {
         let first = image.scopes()[0].pools[0].first;
-        (
-            Ipv4Addr::from(u32::from(first) + u32::from(shift % 5)),
-            identity_of(owner % 6),
-        )
+        let pool = Ipv4Addr::from(u32::from(first) + u32::from(shift % 5));
+        let reserved = image.reservations().first().map(|r| r.addr);
+        let addr = reserved.filter(|_| shift >= 5).unwrap_or(pool);
+        (addr, identity_of(owner % 6))
     });
     let held_for = hold.as_ref().map(|(addr, owner)| HeldFor {
         addr: *addr,
@@ -1236,7 +1283,13 @@ fn run_allocation(
         elapsed += step.advance;
         let now = at(elapsed);
         let scope = &image.scopes()[step.scope % specs.len()];
-        let identity = identity_of(step.client);
+        let id = if step.other {
+            other_id(step.client)
+        } else {
+            client_id(step.client)
+        };
+        let identity = identity_in(step.client, id.as_deref());
+        let hardware = identity_in(step.client, None);
         let requested = step
             .requested
             .map(|(index, last)| host_addr(image.scopes()[index % specs.len()].network, last));
@@ -1244,7 +1297,7 @@ fn run_allocation(
             image,
             scope,
             identity: &identity,
-            hardware: &identity,
+            hardware: &hardware,
             admission: &AdmitAll,
             requested,
             leases: &table,
@@ -1257,22 +1310,28 @@ fn run_allocation(
         prop_assert_eq!(choice, ReferenceAllocator.pick(&request));
 
         let siblings: Vec<&ScopeImage> = image.siblings(scope).collect();
-        let reservation = siblings
-            .iter()
-            .find_map(|s| image.reservation(s.prefix, &identity));
+        let asker = Asker {
+            identity: &identity,
+            hardware: &hardware,
+            own: [&identity, &hardware].iter().find_map(|key| {
+                siblings
+                    .iter()
+                    .find_map(|s| image.reservation(s.prefix, key))
+            }),
+        };
         let expected = expected_choice(
             &world,
             &table,
             hold.as_ref(),
             &siblings,
-            &identity,
+            &asker,
             requested,
             now,
         );
         prop_assert_eq!(choice, expected, "client {} at {}", step.client, elapsed);
 
         // A client with a reservation gets it unless another client holds its address.
-        if let Some(reservation) = reservation
+        if let Some(reservation) = asker.own
             && choice != Some(Choice::Reservation(reservation.addr))
         {
             prop_assert!(held_by_other(
@@ -1281,6 +1340,7 @@ fn run_allocation(
                 hold.as_ref(),
                 reservation.addr,
                 &identity,
+                asker.mac(),
                 now
             ));
         }
@@ -1298,7 +1358,7 @@ fn run_allocation(
                 prop_assert!(
                     image
                         .reserved_at(sibling.prefix, addr)
-                        .is_none_or(|r| r.identity == identity)
+                        .is_none_or(|r| r.identity == identity || asker.own == Some(r))
                 );
             }
             // Not held by another client's lease.
@@ -1324,14 +1384,17 @@ fn run_allocation(
             .iter()
             .find(|s| s.network.contains(&addr))
             .expect("a scope holds the address");
-        let granted = change(
+        let granted = PendingChange::new(
+            LeaseEventKind::Granted,
             world.vrf,
             home.prefix,
             addr,
-            step.client,
+            1,
+            &mac(step.client),
+            id.as_deref(),
             BindingState::Active,
-            elapsed,
-            elapsed + step.lease_secs,
+            at(elapsed),
+            at(elapsed + step.lease_secs),
         )
         .to_lease(NodeId(1), table.lease(world.vrf, addr).as_ref());
         table.apply(granted);
@@ -1348,7 +1411,7 @@ proptest! {
         reservations in prop::collection::vec((0u8..5, 0usize..3, 1u8..=254), 0..5),
         foreign in prop::collection::vec((0usize..3, 1u8..=254, 0u8..3, 0u64..700), 0..8),
         steps in prop::collection::vec(step(), 1..25),
-        hold in prop::option::of((0u8..5, 0u8..6)),
+        hold in prop::option::of((0u8..8, 0u8..6)),
     ) {
         run_allocation(&specs, &reservations, &foreign, &steps, hold)?;
     }

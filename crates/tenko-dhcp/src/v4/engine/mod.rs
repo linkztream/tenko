@@ -333,6 +333,9 @@ struct Inbound<'m, 'i> {
     source: Ipv4Addr,
     /// Whether the client has a reservation in the scope or its shared network.
     reserved: bool,
+    /// Whether that reservation is keyed by its MAC address
+    /// ([`crate::image::ReservationImage::by_mac`]).
+    by_mac: bool,
     /// Whether its `ciaddr` selected a scope of another network than the listener's: a
     /// renewal routed to the server, which acts only on a lease the client holds.
     remote: bool,
@@ -415,10 +418,8 @@ pub fn handle(ctx: &Context<'_>, received: &Received<'_>, scratch: &mut Scratch)
     // ADR 0027: the activity of a client a move job is moving (two relaxed stores).
     note_moving(ctx, &message, scope);
     // WP8.4: a reservation by client identity or by hardware address.
-    let reserved = ctx
-        .image
-        .client_reservation(scope, identity, hardware)
-        .is_some();
+    let reservation = ctx.image.client_reservation(scope, identity, hardware);
+    let by_mac = reservation.is_some_and(|reservation| reservation.by_mac(hardware));
     // WP8.4: the policies of the scope, and its class allow list (a scope that names
     // classes serves only their clients; a sibling of its shared network may admit the
     // client instead). A reserved client is always served; a restricted scope serves only
@@ -427,7 +428,7 @@ pub fn handle(ctx: &Context<'_>, received: &Received<'_>, scratch: &mut Scratch)
         .image
         .matcher()
         .decide(scope.prefix, facts_of(&message, trusted));
-    if !reserved
+    if reservation.is_none()
         && ((scope.restricted && verdict != FilterVerdict::Allowed)
             || !ctx
                 .image
@@ -451,7 +452,8 @@ pub fn handle(ctx: &Context<'_>, received: &Received<'_>, scratch: &mut Scratch)
         echo,
         server_id,
         source: *received.source.ip(),
-        reserved,
+        reserved: reservation.is_some(),
+        by_mac,
         remote,
     };
     let action = match kind {
@@ -703,13 +705,14 @@ pub fn is_holder(lease: &LeaseView<'_>, identity: &[u8]) -> bool {
     lease.client.is(identity)
 }
 
-fn allocate(
-    ctx: &Context<'_>,
-    client: &Inbound<'_, '_>,
-    scope: &ScopeImage,
+/// The allocator's request for the client.
+fn ask<'a>(
+    ctx: &'a Context<'_>,
+    client: &'a Inbound<'_, '_>,
+    scope: &'a ScopeImage,
     requested: Option<Ipv4Addr>,
-) -> Option<Choice> {
-    ctx.allocator.pick(&Request {
+) -> Request<'a> {
+    Request {
         image: ctx.image,
         scope,
         identity: client.identity,
@@ -721,7 +724,17 @@ fn allocate(
         offers: ctx.offers,
         ownership: ctx.ownership,
         now: ctx.now,
-    })
+    }
+}
+
+/// The identity an offer of `choice` is held under: a reservation by MAC holds its offer for
+/// every identity form of the hardware address.
+fn offer_key<'i>(client: &Inbound<'_, 'i>, choice: Choice) -> &'i [u8] {
+    if client.by_mac && matches!(choice, Reservation(_)) {
+        client.hardware
+    } else {
+        client.identity
+    }
 }
 
 /// The reservation's options when the choice is the client's reservation.
@@ -749,7 +762,7 @@ fn discover(
 ) -> Action {
     // The limits on new clients: the MAC address's bindings, then the scope's offer rate. A
     // reserved client is exempt only while it gets its reservation, as in DHCPv6 (IPAM-23).
-    let own = || matches!(allocate(ctx, client, scope, None), Some(Reservation(_)));
+    let own = || ask(ctx, client, scope, None).free_reservation().is_some();
     if !(holds_lease(ctx, client, scope) || (client.reserved && own())) {
         let limits = ctx.guard.limits(ctx.image);
         if !new_binding_allowed(ctx, client, scope, &limits)
@@ -765,7 +778,7 @@ fn discover(
     // A claim fails only when another worker held the address for another client after
     // the pick; the next pick skips it.
     for _ in 0..4 {
-        let Some(choice) = allocate(ctx, client, scope, requested) else {
+        let Some(choice) = ctx.allocator.pick(&ask(ctx, client, scope, requested)) else {
             return Action::Drop(DropReason::PoolFull);
         };
         let addr = choice.addr();
@@ -777,7 +790,7 @@ fn discover(
         }
         if !ctx
             .offers
-            .hold(home.prefix, addr, client.identity, until, ctx.now)
+            .hold(home.prefix, addr, offer_key(client, choice), until, ctx.now)
         {
             continue;
         }
@@ -880,9 +893,8 @@ fn request(
         }
     };
     let home = home(ctx.image, scope, target);
-    let bound = home
-        .and_then(|home| ctx.leases.get(home.vrf, target))
-        .filter(|lease| lease.is_bound(ctx.now) && is_holder(lease, client.identity));
+    let row = home.and_then(|home| ctx.leases.get(home.vrf, target));
+    let bound = row.filter(|lease| lease.is_bound(ctx.now) && is_holder(lease, client.identity));
     // A renewal routed from another network than the listener's renews only the client's
     // own lease: anything else waits for its rebinding through the relay of its link. A NAK
     // would be broadcast on the listener's link, which the client is not on.
@@ -907,7 +919,7 @@ fn request(
             return Action::Ignore(IgnoreReason::NoRecord);
         }
     }
-    let Some(choice) = allocate(ctx, client, scope, Some(target)) else {
+    let Some(choice) = ctx.allocator.pick(&ask(ctx, client, scope, Some(target))) else {
         return refuse(scratch, b"the address is not available");
     };
     if choice.addr() != target {
@@ -948,8 +960,12 @@ fn request(
     // comes back soon after the move changes its network.
     let granted = shortened(ctx, home.vrf, target, message, granted);
     let limits = ctx.guard.limits(ctx.image);
-    // A client that gets its reservation is exempt from the limits (IPAM-23).
+    // A client that gets its reservation is exempt from the limits (IPAM-23), except that
+    // replacing a row of another identity at it, in any state (a takeover), takes one offer
+    // token, also under a held offer: a reservation by MAC admits any option 61, and this
+    // keeps a loop of REQUEST and RELEASE under new identifiers within the offer rate.
     let reservation = matches!(choice, Reservation(_));
+    let takeover = reservation && row.is_some_and(|lease| !is_holder(&lease, client.identity));
     match &bound {
         // The renewal cache: an early renewal of the client's lease is answered from the
         // stored row for the time it has left; nothing is written.
@@ -976,10 +992,11 @@ fn request(
         }
         // A new binding without an offer of its own (a REQUEST that skipped the DISCOVER)
         // counts in the scope's offer rate as a DISCOVER would.
-        None if !reservation
-            && !ctx
-                .offers
-                .held_for(home.prefix, target, client.identity, ctx.now)
+        None if (takeover
+            || (!reservation
+                && !ctx
+                    .offers
+                    .held_for(home.prefix, target, client.identity, ctx.now)))
             && !ctx
                 .guard
                 .take_offer(scope.prefix, limits.offers_per_second, ctx.now) =>
@@ -989,10 +1006,8 @@ fn request(
         None => {}
     }
     let until = later(ctx.now, ctx.settings.offer_secs);
-    if !ctx
-        .offers
-        .hold(home.prefix, target, client.identity, until, ctx.now)
-    {
+    let key = offer_key(client, choice);
+    if !ctx.offers.hold(home.prefix, target, key, until, ctx.now) {
         return refuse(scratch, b"the address is not available");
     }
     let kind = match (bound.is_some(), state) {
@@ -1013,6 +1028,7 @@ fn request(
         later(ctx.now, granted),
     );
     describe(client, &mut scratch.change);
+    scratch.change.reserved_by_mac = client.by_mac && takeover;
     // Slice 8 follow-ups: the DDNS settings the reply's option 81 uses go to the row, so
     // that the DDNS worker writes the names by the same decision.
     scratch.change.ddns_policy = client.decision.ddns().cloned();

@@ -138,6 +138,15 @@ pub struct ReservationImage {
     pub options: Vec<OptionValue>,
 }
 
+impl ReservationImage {
+    /// Whether the reservation is keyed by the MAC address of `hardware` (`0`, `htype`,
+    /// `chaddr`, not all zeros): then it holds every identity form of that hardware address,
+    /// its leases and offers included (RFC 4361 section 6.3).
+    pub fn by_mac(&self, hardware: &[u8]) -> bool {
+        self.identity == hardware && hardware.iter().skip(2).any(|&octet| octet != 0)
+    }
+}
+
 /// Why a scope was selected for a request (logged at debug level, risk R60).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Selection {
@@ -562,5 +571,27 @@ mod tests {
             addr(image.client_reservation(first, &other_id, &hardware)),
             Some("192.0.2.20".to_owned())
         );
+    }
+
+    /// Only a reservation keyed by a MAC address that is not all zeros holds the other
+    /// identity forms of that hardware address.
+    #[test]
+    fn a_reservation_by_mac_is_keyed_by_a_hardware_address_that_is_not_zero() {
+        let reservation = |identity: &[u8]| ReservationImage {
+            scope: PrefixId::generate(),
+            addr: "192.0.2.20".parse().expect("an address"),
+            host: HostId::generate(),
+            interface: InterfaceId::generate(),
+            identity: identity.to_vec(),
+            options: Vec::new(),
+        };
+        let (mac, zero) = (
+            [0, 1, 0x00, 0x00, 0x5e, 0x00, 0x53, 0x20],
+            [0, 1, 0, 0, 0, 0, 0, 0],
+        );
+        assert!(reservation(&mac).by_mac(&mac));
+        assert!(!reservation(&zero).by_mac(&zero));
+        let by_client_id = [1, 1, 0x00, 0x00, 0x5e, 0x00, 0x53, 0x20];
+        assert!(!reservation(&by_client_id).by_mac(&mac));
     }
 }

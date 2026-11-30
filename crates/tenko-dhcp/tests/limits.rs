@@ -8,7 +8,7 @@ mod engine_world;
 
 use std::net::Ipv4Addr;
 
-use engine_world::{Ask, World, at, ip, mac, t0};
+use engine_world::{Ask, SERVER, World, at, ip, mac, t0};
 use tenko_core::{
     NodeId, Timestamp,
     dhcp::{BindingState, DhcpLimits, LeaseEventKind},
@@ -461,4 +461,119 @@ fn a_client_releases_at_most_ten_times_an_hour() {
             assert_eq!(answer.action, Action::Drop(DropReason::RateLimited));
         }
     }
+}
+
+/// A REQUEST of client :20 (reserved by its MAC address at 192.0.2.20) for that address, with
+/// the shared MAC's option 61 `n` in place of its own.
+fn reserved_request(n: u8) -> Ask {
+    let mut ask = Ask::new(MessageType::Request, 0x20);
+    ask.id = Some(id(n));
+    ask.requested = Some(ip("192.0.2.20"));
+    ask.server_id = Some(SERVER);
+    ask
+}
+
+/// Every REQUEST that takes the reserved address over from the machine's own row under another
+/// option 61 pays one offer token, also under the offer its DISCOVER holds for the hardware
+/// address: one DISCOVER, then REQUESTs alternating two identifiers commit the bucket's ten,
+/// and the eleventh is limited. The first binding (no row of another form), the DISCOVER and a
+/// renewal of the holding form pay nothing.
+#[test]
+fn each_takeover_of_a_reserved_address_takes_an_offer_token() {
+    let mut world = World::limited(
+        DhcpProfile::Standard,
+        DhcpLimits {
+            offers_per_second: Some(1),
+            renew_cache_percent: Some(0),
+            ..DhcpLimits::default()
+        },
+    );
+    let mut scratch = Scratch::new();
+    let mut commit = |world: &mut World, ask: &Ask| {
+        let answer = world.run(&ask.bytes(), at(60), &mut scratch);
+        let committed = matches!(answer.action, Action::CommitThenReply { .. });
+        if committed {
+            world.commit(&scratch.change.clone());
+        } else {
+            assert_eq!(answer.action, Action::Drop(DropReason::Limited));
+        }
+        committed
+    };
+    assert!(commit(&mut world, &reserved_request(0)));
+    let mut discover = reserved_request(1);
+    discover.kind = MessageType::Discover;
+    assert!(matches!(
+        world
+            .run(&discover.bytes(), at(60), &mut Scratch::new())
+            .action,
+        Action::Reply { .. }
+    ));
+    let takeovers = (0..11u8)
+        .filter(|step| commit(&mut world, &reserved_request(1 + step % 2)))
+        .count();
+    assert_eq!(takeovers, 10);
+    let mut rebind = reserved_request(2);
+    (rebind.requested, rebind.server_id, rebind.ciaddr) = (None, None, Some(ip("192.0.2.20")));
+    assert!(commit(&mut world, &rebind), "the holding form renews");
+    assert!(
+        !scratch.change.reserved_by_mac,
+        "a renewal of the client's own row may replace no other row"
+    );
+}
+
+/// A REQUEST that replaces a row of another identity at the reserved address takes one offer
+/// token whatever the row's state: rounds of a REQUEST and a RELEASE, each under a new option
+/// 61, commit the first binding and the bucket's ten, and the twelfth REQUEST is limited.
+#[test]
+fn a_released_reserved_address_taken_under_a_new_option_61_takes_an_offer_token() {
+    let mut world = World::limited(
+        DhcpProfile::Standard,
+        DhcpLimits {
+            offers_per_second: Some(1),
+            renew_cache_percent: Some(0),
+            ..DhcpLimits::default()
+        },
+    );
+    let mut scratch = Scratch::new();
+    let rounds = (0..12u8)
+        .take_while(|&n| {
+            let answer = world.run(&reserved_request(n).bytes(), at(60), &mut scratch);
+            if answer.action == Action::Drop(DropReason::Limited) {
+                return false;
+            }
+            assert!(
+                matches!(answer.action, Action::CommitThenReply { .. }),
+                "{n}"
+            );
+            world.commit(&scratch.change.clone());
+            let mut release = Ask::new(MessageType::Release, 0x20);
+            (release.id, release.giaddr) = (Some(id(n)), None);
+            release.ciaddr = Some(ip("192.0.2.20"));
+            let answer = world.run(&release.bytes(), at(60), &mut scratch);
+            assert_eq!(answer.action, Action::Commit, "{n}");
+            world.commit(&scratch.change.clone());
+            true
+        })
+        .count();
+    assert_eq!(rounds, 11);
+}
+
+/// A takeover replaces a row and does not count in `leases_per_mac`: at a limit of one, the
+/// operating system's form takes the reserved address from its network boot's row.
+#[test]
+fn a_takeover_of_a_reserved_address_is_not_a_new_binding_of_the_mac() {
+    let mut world = World::limited(DhcpProfile::Standard, limits(1));
+    let mut scratch = Scratch::new();
+    let answer = world.run(&reserved_request(0).bytes(), at(60), &mut scratch);
+    assert!(matches!(answer.action, Action::CommitThenReply { .. }));
+    world.commit(&scratch.change.clone());
+    let mut discover = reserved_request(1);
+    discover.kind = MessageType::Discover;
+    let answer = world.run(&discover.bytes(), at(60), &mut scratch);
+    assert_eq!(reply_of(&answer, &scratch).yiaddr(), ip("192.0.2.20"));
+    let answer = world.run(&reserved_request(1).bytes(), at(60), &mut scratch);
+    assert!(
+        matches!(answer.action, Action::CommitThenReply { .. }),
+        "{answer:?}"
+    );
 }

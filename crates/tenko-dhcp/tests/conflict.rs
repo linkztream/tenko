@@ -495,7 +495,8 @@ fn a_reservation_is_probed_until_its_owner_uses_it_and_offered_even_when_it_answ
     assert_eq!(lab.server.conflicts().stats().reserved, 1);
     lab.server.stop();
 
-    // Once the owner holds it, it is never probed.
+    // Once the owner holds it, it is never probed, also not for the owner's other identity
+    // form (the reservation is keyed by its MAC address).
     let fake = Fake::new(|_, _| Answer::Never);
     let lab = lab_with(
         Some(fake.clone()),
@@ -521,6 +522,9 @@ fn a_reservation_is_probed_until_its_owner_uses_it_and_offered_even_when_it_answ
     let (offer, took) = lab.exchange(&discover).expect("an offer");
     assert_eq!(offer.yiaddr(), reserved);
     assert!(took < Duration::from_millis(100), "{took:?}");
+    discover.with_id = true;
+    let (offer, _) = lab.exchange(&discover).expect("an offer");
+    assert_eq!(offer.yiaddr(), reserved, "the operating system's form");
     assert_eq!(fake.calls(), Vec::<Ipv4Addr>::new());
     lab.server.stop();
 }

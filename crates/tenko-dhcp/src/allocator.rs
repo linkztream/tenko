@@ -1,7 +1,8 @@
 //! Address allocation (plan sections 2.3 and 2.12): which address a client gets.
 //!
 //! The order is fixed by the plan: the client's reservation wins while no other client's lease
-//! or offer holds it ([`Request::free_reservation`]); then its unexpired lease; then the
+//! or offer holds it ([`Request::free_reservation`], where a reservation by MAC counts every
+//! identity form of its hardware address as the client); then its unexpired lease; then the
 //! address it asks for (option 50 or `ciaddr`) when that one is free; then a free
 //! address of a pool. An address is free when it lies in a pool of the scope, is not
 //! excluded, is not reserved for another client, no committed lease of another client
@@ -162,7 +163,7 @@ impl<'a> Request<'a> {
         {
             return false;
         }
-        !self.taken(scope, addr)
+        !self.taken(scope, addr, None)
             && self.ownership.owns(scope.prefix, addr, self.identity)
             // WP8.4: the classes and the policy ranges.
             && self.admission.admits(scope, addr)
@@ -178,24 +179,33 @@ impl<'a> Request<'a> {
 
     /// The client's reservation while no other client's lease (or abandoned row) or offer
     /// holds its address, as the DHCPv6 allocator takes it; until then the client is served
-    /// from the pools like a dynamic one (IPAM-23).
+    /// from the pools like a dynamic one (IPAM-23). For a reservation by MAC, a row or offer
+    /// of the same hardware address is the client's whatever its option 61 (RFC 4361 section
+    /// 6.3); at every other address the identity alone decides (RFC 2131 section 4.2).
     pub fn free_reservation(&self) -> Option<&'a ReservationImage> {
         let reservation = self.reservation()?;
         let home = self
             .image
             .siblings(self.scope)
             .find(|s| s.prefix == reservation.scope)?;
-        (!self.taken(home, reservation.addr)).then_some(reservation)
+        let mac = reservation.by_mac(self.hardware).then_some(self.hardware);
+        (!self.taken(home, reservation.addr, mac)).then_some(reservation)
     }
 
     /// Whether another client's blocking lease (or an abandoned row) or unexpired offer holds
-    /// `addr` of `scope`.
-    fn taken(&self, scope: &ScopeImage, addr: Ipv4Addr) -> bool {
+    /// `addr` of `scope`. With `mac` (the reserved address of a reservation by MAC) a row of
+    /// that hardware address is the client's whatever its option 61, and the offer is held
+    /// under it.
+    fn taken(&self, scope: &ScopeImage, addr: Ipv4Addr, mac: Option<&[u8]>) -> bool {
         self.leases.get(scope.vrf, addr).is_some_and(|lease| {
-            lease.blocks(reuse_now(self.now, lease.cltt)) && !is_client(&lease, self.identity)
+            lease.blocks(reuse_now(self.now, lease.cltt))
+                && !is_client(&lease, self.identity)
+                && !mac.is_some_and(|mac| {
+                    mac[1] == lease.client.htype() && mac[2..] == *lease.client.chaddr()
+                })
         }) || self
             .offers
-            .held_for_other(scope.prefix, addr, self.identity, self.now)
+            .held_for_other(scope.prefix, addr, mac.unwrap_or(self.identity), self.now)
     }
 
     /// Whether `reservation` is the client's own.

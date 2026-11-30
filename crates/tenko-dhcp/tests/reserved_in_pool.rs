@@ -18,12 +18,13 @@ use std::{
     sync::Arc,
 };
 
-use engine_world::{Ask, SERVER, at, ip, source_of};
+use engine_world::{Ask, SERVER, at, ip, mac, source_of};
 use tenko_core::{
     AddressId, HostId, InterfaceId, NodeId, PrefixId, Principal, RequestCtx, SessionId, Timestamp,
     UserId, VrfId,
-    dhcp::LeaseTimes,
+    dhcp::{BindingState, LeaseEventKind, LeaseTimes, lease::MAX_IDENTITY, write_identity},
     ipam::{AssignmentMode, RangeRole},
+    serde_util::HexBytes,
 };
 use tenko_dhcp::{
     allocator::SingleNode,
@@ -37,8 +38,8 @@ use tenko_dhcp::{
     v4::{
         Message, MessageType,
         engine::{
-            self, Action, Answer, Context, EngineSettings, HashedAllocator, ListenMode, OfferTable,
-            Received, Scratch,
+            self, Action, Answer, Context, EngineSettings, HashedAllocator, IgnoreReason,
+            ListenMode, OfferTable, Received, Scratch,
         },
     },
 };
@@ -64,71 +65,83 @@ fn mac_text(k: u8) -> tenko_core::MacAddr {
 }
 
 /// The rows: `192.0.2.0/24` with the four-address pool .100 to .103, an authoritative scope
-/// with one-hour leases, and the address of client :20 reserved at .101, inside the pool.
+/// with one-hour leases, and the address of client :20 reserved by its MAC address at .101,
+/// inside the pool. With `shared`, a second link `203.0.113.0/24` (pool .100 to .103) shares
+/// one network with it.
 struct Rows {
     store: Arc<dyn Store>,
     ipam: Arc<IpamService>,
 }
 
 impl Rows {
-    async fn new() -> (Self, AddressId) {
+    async fn new(shared: bool) -> (Self, AddressId) {
         let store: Arc<dyn Store> = Arc::new(MemStore::default());
         let ipam = IpamService::with_direct_jobs(Arc::clone(&store)).expect("ipam");
-        let prefix = PrefixId::generate();
-        let network = PrefixInput {
-            id: Some(prefix),
-            vrf: None,
-            cidr: "192.0.2.0/24".parse().expect("cidr"),
-            role: None,
-            status: None,
-            vlan: None,
-            site: None,
-            alarm: None,
-            alloc: None,
-            tags: BTreeSet::new(),
-            custom: BTreeMap::new(),
-            description: None,
-        };
-        let pool = RangeInput {
-            id: None,
-            prefix,
-            first: "192.0.2.100".parse().expect("ip"),
-            last: "192.0.2.103".parse().expect("ip"),
-            role: RangeRole::DhcpPool,
-            status: None,
-            lease_secs: None,
-            delegated_len: None,
-            tags: BTreeSet::new(),
-            custom: BTreeMap::new(),
-            description: None,
-        };
         let rows = Self { store, ipam };
-        rows.write(vec![
-            IpamCommand::CreatePrefix(network),
-            IpamCommand::CreateRange(pool),
-        ])
-        .await;
         let config = ConfigService::with_direct_jobs(Arc::clone(&rows.store));
-        config
-            .create_scope(
-                &person(),
-                NewScope {
-                    prefix,
-                    enabled: Some(true),
-                    lease: Some(LeaseTimes::fixed(3_600)),
-                    authoritative: Some(true),
-                    server_id: None,
-                    ddns: None,
-                    shared_network: None,
-                    restricted: false,
-                    classes: Vec::new(),
+        let network = if shared {
+            let (network, _) = config
+                .create_shared_network(&person(), "site".to_owned(), None, None)
+                .await
+                .expect("a shared network");
+            Some(network.id)
+        } else {
+            None
+        };
+        let links = [("192.0.2.0/24", "192.0.2"), ("203.0.113.0/24", "203.0.113")];
+        for (cidr, net) in &links[..=usize::from(shared)] {
+            let prefix = PrefixId::generate();
+            rows.write(vec![
+                IpamCommand::CreatePrefix(PrefixInput {
+                    id: Some(prefix),
+                    vrf: None,
+                    cidr: cidr.parse().expect("cidr"),
+                    role: None,
+                    status: None,
+                    vlan: None,
+                    site: None,
+                    alarm: None,
+                    alloc: None,
+                    tags: BTreeSet::new(),
+                    custom: BTreeMap::new(),
                     description: None,
-                    v6: None,
-                },
-            )
-            .await
-            .expect("scope");
-        let reserved = rows.reserve("printer", 0x20, "192.0.2.101").await;
+                }),
+                IpamCommand::CreateRange(RangeInput {
+                    id: None,
+                    prefix,
+                    first: format!("{net}.100").parse().expect("ip"),
+                    last: format!("{net}.103").parse().expect("ip"),
+                    role: RangeRole::DhcpPool,
+                    status: None,
+                    lease_secs: None,
+                    delegated_len: None,
+                    tags: BTreeSet::new(),
+                    custom: BTreeMap::new(),
+                    description: None,
+                }),
+            ])
+            .await;
+            config
+                .create_scope(
+                    &person(),
+                    NewScope {
+                        prefix,
+                        enabled: Some(true),
+                        lease: Some(LeaseTimes::fixed(3_600)),
+                        authoritative: Some(true),
+                        server_id: None,
+                        ddns: None,
+                        shared_network: network,
+                        restricted: false,
+                        classes: Vec::new(),
+                        description: None,
+                        v6: None,
+                    },
+                )
+                .await
+                .expect("scope");
+        }
+        let reserved = rows.reserve("printer", 0x20, "192.0.2.101", None).await;
         (rows, reserved)
     }
 
@@ -139,8 +152,14 @@ impl Rows {
             .expect("a person's write");
     }
 
-    /// A reserved host with client `k`'s MAC address and the address `addr`.
-    async fn reserve(&self, name: &str, k: u8, addr: &str) -> AddressId {
+    /// A reserved host with client `k`'s MAC address, `client_id` and the address `addr`.
+    async fn reserve(
+        &self,
+        name: &str,
+        k: u8,
+        addr: &str,
+        client_id: Option<Vec<u8>>,
+    ) -> AddressId {
         let interface = InterfaceId::generate();
         let address = AddressId::generate();
         self.write(vec![
@@ -157,7 +176,7 @@ impl Rows {
                     name: "eth0".to_owned(),
                     mac: Some(mac_text(k)),
                     duid: None,
-                    client_id: None,
+                    client_id: client_id.map(HexBytes),
                     tags: BTreeSet::new(),
                     custom: BTreeMap::new(),
                     description: None,
@@ -250,6 +269,12 @@ impl Server {
         Ok(())
     }
 
+    /// The identity of the row at `addr`.
+    fn holder(&self, addr: Ipv4Addr) -> Vec<u8> {
+        let row = self.leases.lease(self.vrf(), addr).expect("a row");
+        row.client.identity()
+    }
+
     /// The end of the lease at `addr`.
     fn ends(&self, addr: Ipv4Addr) -> Timestamp {
         self.leases.lease(self.vrf(), addr).expect("a lease").ends
@@ -296,11 +321,28 @@ fn dora(
     now: Timestamp,
     scratch: &mut Scratch,
 ) -> Option<Ipv4Addr> {
-    let answer = server.run(&discover(k, requested), now, scratch);
+    let requested = requested.map(ip);
+    let shape = |ask: Ask| Ask {
+        requested: ask.requested.or(requested),
+        ..ask
+    };
+    dora_with(server, k, &shape, now, scratch)
+}
+
+/// DISCOVER and REQUEST of client `k` at `now`, each shaped by `shape`: the address
+/// committed, if any.
+fn dora_with(
+    server: &mut Server,
+    k: u8,
+    shape: &dyn Fn(Ask) -> Ask,
+    now: Timestamp,
+    scratch: &mut Scratch,
+) -> Option<Ipv4Addr> {
+    let answer = server.run(&shape(Ask::new(MessageType::Discover, k)), now, scratch);
     let (MessageType::Offer, offered) = reply(&answer, scratch)? else {
         return None;
     };
-    let answer = server.run(&select(k, offered), now, scratch);
+    let answer = server.run(&shape(select(k, offered)), now, scratch);
     assert_eq!(reply(&answer, scratch), Some((MessageType::Ack, offered)));
     let change = scratch.change.clone();
     server.commit(&change, now).expect("the commit");
@@ -310,7 +352,7 @@ fn dora(
 #[tokio::test]
 #[allow(clippy::too_many_lines)] // The four cases, one after the other on one set of rows.
 async fn a_reserved_address_inside_a_pool_goes_to_its_client_only() {
-    let (rows, reserved) = Rows::new().await;
+    let (rows, reserved) = Rows::new(false).await;
     let mut scratch = Scratch::new();
     let reserved_ip = ip("192.0.2.101");
 
@@ -359,7 +401,7 @@ async fn a_reserved_address_inside_a_pool_goes_to_its_client_only() {
     }
     let current = dora(&mut server, 0x21, None, at(0), &mut scratch).expect("a dynamic lease");
     let old_end = server.ends(held);
-    rows.reserve("scanner", 0x21, "192.0.2.102").await;
+    rows.reserve("scanner", 0x21, "192.0.2.102", None).await;
     server.image = rows.image().await;
     fresh.image = rows.image().await;
     let answer = server.run(&renew(0x21, current), at(1_800), &mut scratch);
@@ -436,4 +478,271 @@ async fn a_reserved_address_inside_a_pool_goes_to_its_client_only() {
         reply(&answer, &scratch),
         Some((MessageType::Offer, reserved_ip))
     );
+}
+
+/// The identity forms of one machine: a network boot without option 61, the operating system
+/// with option 61 of type 1 and its MAC address, and one with a DUID-style option 61 (RFC 4361
+/// section 6.1: type 255, an IAID and a DUID-LL).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Form {
+    Boot,
+    Os,
+    Duid,
+}
+
+const FORMS: [Form; 3] = [Form::Boot, Form::Os, Form::Duid];
+
+impl Form {
+    /// Option 61 of client `k` in this form.
+    fn id(self, k: u8) -> Option<Vec<u8>> {
+        match self {
+            Self::Boot => None,
+            Self::Os => Some([&[1][..], &mac(k)].concat()),
+            Self::Duid => Some([&[0xff, 0, 0, 0, 1, 0, 3, 0, 1][..], &mac(k)].concat()),
+        }
+    }
+
+    /// `ask` in this form.
+    fn shape(self, ask: Ask) -> Ask {
+        Ask {
+            with_id: false,
+            id: self.id(ask.client),
+            ..ask
+        }
+    }
+
+    /// The identity of client `k` in this form.
+    fn identity(self, k: u8) -> Vec<u8> {
+        let mut out = [0u8; MAX_IDENTITY];
+        let len = write_identity(1, &mac(k), self.id(k).as_deref(), &mut out);
+        out[..len].to_vec()
+    }
+}
+
+/// A machine reserved by its MAC address keeps its address when it changes its identity
+/// form, in every order (a network boot, then the operating system; the reverse; a DUID-style
+/// identifier), relayed, inside the offer the first form holds and after it: the new form's
+/// commit replaces the row, and the old form's index entry goes with it.
+#[tokio::test]
+async fn a_reservation_by_mac_follows_its_machine_across_identity_forms() {
+    let (rows, _) = Rows::new(false).await;
+    let image = rows.image().await;
+    let mut scratch = Scratch::new();
+    let reserved = ip("192.0.2.101");
+    for old in FORMS {
+        for new in FORMS.into_iter().filter(|new| *new != old) {
+            for later in [1, 30] {
+                let mut server = Server::new(image.clone());
+                let first = dora_with(
+                    &mut server,
+                    0x20,
+                    &|ask| old.shape(ask),
+                    at(0),
+                    &mut scratch,
+                );
+                assert_eq!(first, Some(reserved));
+                let next = dora_with(
+                    &mut server,
+                    0x20,
+                    &|ask| new.shape(ask),
+                    at(later),
+                    &mut scratch,
+                );
+                assert_eq!(next, Some(reserved), "{old:?}, then {new:?} at {later}");
+                assert_eq!(server.holder(reserved), new.identity(0x20));
+                let scope = server
+                    .image
+                    .select(ip("192.0.2.1"))
+                    .expect("the scope")
+                    .prefix;
+                assert!(
+                    server
+                        .leases
+                        .by_client(scope, &old.identity(0x20))
+                        .is_none()
+                );
+            }
+        }
+    }
+}
+
+/// After a takeover the old form's REBIND takes the row back, and the new form's INIT-REBOOT
+/// takes it again: both are acknowledged, as in a dual boot. The old form's unicast RENEW
+/// routed from another network, without a row of its own, waits for that REBIND.
+#[tokio::test]
+async fn the_other_form_takes_the_reserved_address_back() {
+    let (rows, _) = Rows::new(false).await;
+    let mut server = Server::new(rows.image().await);
+    let mut scratch = Scratch::new();
+    let reserved = ip("192.0.2.101");
+    for (form, secs) in [(Form::Boot, 0), (Form::Os, 30)] {
+        let got = dora_with(
+            &mut server,
+            0x20,
+            &|ask| form.shape(ask),
+            at(secs),
+            &mut scratch,
+        );
+        assert_eq!(got, Some(reserved));
+    }
+    let answer = server.run(
+        &Form::Boot.shape(renew(0x20, reserved)),
+        at(60),
+        &mut scratch,
+    );
+    assert_eq!(answer.action, Action::Ignore(IgnoreReason::NoRecord));
+    let rebind = Ask {
+        ciaddr: Some(reserved),
+        ..Ask::new(MessageType::Request, 0x20)
+    };
+    let reboot = Ask {
+        requested: Some(reserved),
+        ..Ask::new(MessageType::Request, 0x20)
+    };
+    for (form, ask, now) in [(Form::Boot, rebind, at(60)), (Form::Os, reboot, at(90))] {
+        let answer = server.run(&form.shape(ask), now, &mut scratch);
+        assert_eq!(
+            reply(&answer, &scratch),
+            Some((MessageType::Ack, reserved)),
+            "{form:?}"
+        );
+        let change = scratch.change.clone();
+        server.commit(&change, now).expect("the takeover back");
+        assert_eq!(server.holder(reserved), form.identity(0x20));
+    }
+}
+
+/// The rule holds at the reserved address only, and for the reserved MAC address only: pool
+/// leases are never merged by MAC; option 61 alone (another MAC sending the reserved one in
+/// it) gets nothing; a row of another MAC keeps the reserved address from every form; and a
+/// reservation by client identifier is not touched by the rule.
+#[tokio::test]
+async fn the_rule_holds_only_at_the_reserved_address_and_for_its_mac() {
+    let (rows, _) = Rows::new(false).await;
+    let mut scratch = Scratch::new();
+    let reserved = ip("192.0.2.101");
+    let mut server = Server::new(rows.image().await);
+    let boot = |ask| Form::Boot.shape(ask);
+    let pool = dora_with(&mut server, 0x30, &boot, at(0), &mut scratch).expect("a pool address");
+    let asked = Form::Os.shape(discover(0x30, Some(&pool.to_string())));
+    let answer = server.run(&asked, at(1), &mut scratch);
+    let (_, offered) = reply(&answer, &scratch).expect("an offer");
+    assert_ne!(offered, pool, "pool leases");
+    let spoof = Ask {
+        id: Form::Os.id(0x20),
+        ..discover(0x50, Some("192.0.2.101"))
+    };
+    let answer = server.run(&spoof, at(2), &mut scratch);
+    let (_, offered) = reply(&answer, &scratch).expect("an offer");
+    assert_ne!(offered, reserved);
+
+    // :50 holds .102 and :22's boot form holds .103 before .102 is reserved for :21's MAC and
+    // .103 for :22's client identifier: no form of :21, and not :22's operating system, gets
+    // them while those rows last.
+    let mut server = Server::new(rows.image().await);
+    assert_eq!(
+        dora(&mut server, 0x50, Some("192.0.2.102"), at(0), &mut scratch),
+        Some(ip("192.0.2.102"))
+    );
+    let asked = |ask: Ask| {
+        Form::Boot.shape(Ask {
+            requested: ask.requested.or(Some(ip("192.0.2.103"))),
+            ..ask
+        })
+    };
+    assert_eq!(
+        dora_with(&mut server, 0x22, &asked, at(0), &mut scratch),
+        Some(ip("192.0.2.103"))
+    );
+    rows.reserve("scanner", 0x21, "192.0.2.102", None).await;
+    rows.reserve("camera", 0x22, "192.0.2.103", Form::Os.id(0x22))
+        .await;
+    server.image = rows.image().await;
+    let asks = FORMS
+        .map(|form| form.shape(discover(0x21, None)))
+        .into_iter()
+        .chain([Form::Os.shape(discover(0x22, None))]);
+    for ask in asks {
+        let answer = server.run(&ask, at(20), &mut scratch);
+        let offered = reply(&answer, &scratch).map(|r| r.1);
+        assert!(
+            ![ip("192.0.2.102"), ip("192.0.2.103")]
+                .map(Some)
+                .contains(&offered),
+            "{:?} {:?}",
+            ask.client,
+            ask.id
+        );
+    }
+}
+
+/// A DECLINE row at the reserved address belongs to no MAC and keeps it from every form until
+/// its hold ends; a conflict mark that carries the reserved MAC is that machine's, and its
+/// commit replaces it.
+#[tokio::test]
+async fn a_declined_address_blocks_every_form_and_a_conflict_mark_of_the_mac_does_not() {
+    let (rows, _) = Rows::new(false).await;
+    let mut scratch = Scratch::new();
+    let reserved = ip("192.0.2.101");
+    let mut server = Server::new(rows.image().await);
+    let boot = |ask| Form::Boot.shape(ask);
+    let got = dora_with(&mut server, 0x20, &boot, at(0), &mut scratch);
+    assert_eq!(got, Some(reserved));
+    let decline = Ask {
+        requested: Some(reserved),
+        server_id: Some(SERVER),
+        ..Ask::new(MessageType::Decline, 0x20)
+    };
+    let answer = server.run(&Form::Boot.shape(decline), at(1), &mut scratch);
+    assert_eq!(answer.action, Action::Commit);
+    let change = scratch.change.clone();
+    server.commit(&change, at(1)).expect("the decline");
+    for form in FORMS {
+        let answer = server.run(&form.shape(discover(0x20, None)), at(20), &mut scratch);
+        let (_, offered) = reply(&answer, &scratch).expect("an offer");
+        assert_ne!(offered, reserved, "{form:?}");
+    }
+
+    let mut server = Server::new(rows.image().await);
+    let scope = server
+        .image
+        .select(ip("192.0.2.1"))
+        .expect("the scope")
+        .prefix;
+    let mark = PendingChange::new(
+        LeaseEventKind::Conflict,
+        server.vrf(),
+        scope,
+        reserved,
+        1,
+        &mac(0x20),
+        None,
+        BindingState::Abandoned,
+        at(0),
+        at(86_400),
+    );
+    server.leases.apply(mark.to_lease(NodeId(1), None));
+    let os = |ask| Form::Os.shape(ask);
+    let got = dora_with(&mut server, 0x20, &os, at(1), &mut scratch);
+    assert_eq!(got, Some(reserved));
+}
+
+/// In a shared network the takeover reads the row in the reservation's own scope: the
+/// operating system relayed from the other link takes the boot form's row there.
+#[tokio::test]
+async fn a_takeover_works_from_another_link_of_the_shared_network() {
+    let (rows, _) = Rows::new(true).await;
+    let mut server = Server::new(rows.image().await);
+    let mut scratch = Scratch::new();
+    let reserved = ip("192.0.2.101");
+    let boot = |ask| Form::Boot.shape(ask);
+    let got = dora_with(&mut server, 0x20, &boot, at(0), &mut scratch);
+    assert_eq!(got, Some(reserved));
+    let other_link = |ask| Ask {
+        giaddr: Some(ip("203.0.113.1")),
+        ..Form::Os.shape(ask)
+    };
+    let got = dora_with(&mut server, 0x20, &other_link, at(30), &mut scratch);
+    assert_eq!(got, Some(reserved));
+    assert_eq!(server.holder(reserved), Form::Os.identity(0x20));
 }

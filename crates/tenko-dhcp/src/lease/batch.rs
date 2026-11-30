@@ -134,6 +134,14 @@ pub fn held_by_other(change: &PendingChange, previous: Option<&Lease>, now: Time
     {
         return false;
     }
+    // RFC 4361 section 6.3: a reservation by MAC replaces its own hardware address's row
+    // under another identity form; the flag alone never replaces another one's.
+    if change.reserved_by_mac
+        && previous.client.htype == change.htype
+        && previous.client.chaddr.0 == change.chaddr.as_slice()
+    {
+        return false;
+    }
     let mut identity = [0u8; tenko_core::dhcp::lease::MAX_IDENTITY];
     let len = change.identity(&mut identity);
     previous.client.identity() != identity[..len]
@@ -245,6 +253,23 @@ mod tests {
         // Any amount: the time saturates instead of wrapping or panicking.
         let _far = hold_jump(i64::MAX, now);
         assert_eq!(reuse_now(now, Timestamp::UNIX_EPOCH), Timestamp::UNIX_EPOCH);
+    }
+
+    /// A reservation by MAC replaces the row of its own hardware address under another
+    /// option 61 only with the flag, and never a row of another hardware address.
+    #[test]
+    fn only_a_flagged_change_replaces_a_row_of_its_own_hardware_address() {
+        let (scope, now) = (PrefixId::generate(), Timestamp::now());
+        let row = change(scope, 1, now, at(now, 3_600)).to_lease(NodeId(1), None);
+        let mut os = change(scope, 1, now, at(now, 3_600));
+        os.client_id =
+            Some(crate::lease::InlineBytes::new(&[1, 0x00, 0x00, 0x5e, 0x00, 0x53, 1]).0);
+        assert!(held_by_other(&os, Some(&row), now), "no flag");
+        os.reserved_by_mac = true;
+        assert!(!held_by_other(&os, Some(&row), now));
+        let mut other = change(scope, 2, now, at(now, 3_600));
+        other.reserved_by_mac = true;
+        assert!(held_by_other(&other, Some(&row), now), "another chaddr");
     }
 
     /// A new client at the address carries the DDNS outcome recorded for the last one, so

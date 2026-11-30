@@ -122,10 +122,15 @@ pub fn candidate(
     let home = image
         .siblings(scope)
         .find(|sibling| sibling.network.contains(&addr))?;
-    if leases
-        .get(home.vrf, addr)
-        .is_some_and(|lease| engine::is_holder(&lease, who))
-    {
+    // The client's own row, also under another identity form of its hardware address (the
+    // only blocking row of that hardware address an offer can pass is at its reservation by
+    // MAC): the same machine, so an answer would be its own.
+    if leases.get(home.vrf, addr).is_some_and(|lease| {
+        engine::is_holder(&lease, who)
+            || (lease.blocks(now)
+                && lease.client.htype() == message.htype()
+                && lease.client.chaddr() == chaddr)
+    }) {
         return None;
     }
     if image.siblings(scope).any(|sibling| {

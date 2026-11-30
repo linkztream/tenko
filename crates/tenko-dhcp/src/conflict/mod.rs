@@ -7,7 +7,7 @@
 //! only an address with no lease history for this client, which no probe found clean within
 //! the probe cache's time (`[dhcp.probe] cache_secs`, 10 minutes). A renewal is a REQUEST
 //! and never reaches this point; the client's own lease, its previous address and a
-//! reservation it already holds are never probed. When a probe is due the worker parks the
+//! reservation it already holds, under any identity form of its MAC address, are never probed. When a probe is due the worker parks the
 //! request and the OFFER it built in the [`pending`] table and goes on with the next
 //! datagram: the DISCOVER waits there, not in a worker. The table is fixed at start
 //! (`[dhcp.probe] pending` slots, 1,024) and parking copies into a free slot without

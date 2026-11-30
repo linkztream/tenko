@@ -349,6 +349,10 @@ pub struct PendingChange {
     pub relay: Option<PendingRelay>,
     /// The fingerprint.
     pub fingerprint: Option<PendingFingerprint>,
+    /// A reservation by MAC takes its address ([`crate::image::ReservationImage::by_mac`]):
+    /// the commit may replace a row of the same hardware type and address under another
+    /// identity form, and never a row of another hardware address.
+    pub reserved_by_mac: bool,
 }
 
 impl PendingChange {
@@ -388,6 +392,7 @@ impl PendingChange {
             ddns_policy: None,
             relay: None,
             fingerprint: None,
+            reserved_by_mac: false,
         }
     }
 

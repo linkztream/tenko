@@ -7,7 +7,10 @@
 //!   `addresses_per_duid` `IA_NA` and `prefixes_per_duid` `IA_PD` bindings across its IAIDs
 //!   and messages. A client over a limit gets no new binding (a DISCOVER or SOLICIT gets no
 //!   address, a REQUEST for a new one is dropped) and the bindings it holds keep renewing; a
-//!   client with a reservation is never limited.
+//!   client that gets its reservation is never limited, except that a DHCPv4 REQUEST that
+//!   replaces a row of another identity at its reserved address takes one offer-rate token,
+//!   and one served from the pool while another client holds its reserved address is limited
+//!   like any client (IPAM-23).
 //! - **Per scope.** A scope offers an address to at most `offers_per_second` new clients a
 //!   second (a client without a lease there), with a burst of [`BURST_SECS`] seconds' worth,
 //!   in a token bucket per scope ([`OfferRate`], fixed at start, one atomic word each). A
