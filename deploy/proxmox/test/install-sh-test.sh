@@ -70,6 +70,107 @@ unit_checks() {
     has "$prof" 'if [ "$(id -u)" -ne 0 ] && id -Gn | tr' "profile.d: the command line only for members of tenko-cli, never root"
     has "$prof" 'PATH="${PATH}:/opt/tenko/cli"' "profile.d: appended, never ahead of the system's commands"
     lacks "$prof" "secure_path" "profile.d: sudo's secure_path is not touched"
+    # Root's command (ADR 0040), a POSIX shell script. As another account, a role verb is
+    # refused with root's form and every other call runs the command line, with the caller's
+    # PATH. Root's own branch writes /etc/tenko, so deploy/systemd/smoke.sh proves it.
+    rc="$(mktemp -d)"
+    root_command_text | sed "s#/opt/tenko/cli/tenko#${rc}/cli#" >"${rc}/tenko"
+    printf '#!/bin/sh\necho "cli $* PATH=$PATH"\n' >"${rc}/cli" && chmod 0755 "${rc}/cli"
+    expect "root command: POSIX sh syntax" "0" "$(sh -n "${rc}/tenko"; echo $?)"
+    out="$(root_command_text | sed "s#/usr/bin/id -ru#echo 0#; s#/usr/bin/id -u#echo 1000#; s#/opt/tenko/cli/tenko#${rc}/cli#" | sh -s zone list 2>&1)"
+    expect "root command: a mixed user id is refused" "2" "$?"
+    has "$out" "not with a mixed user id" "root command: a mixed user id runs no command line"
+    if [[ "$(id -u)" != 0 ]]; then
+      out="$(sh "${rc}/tenko" dhcp start 2>&1)"
+      expect "root command: a role verb of another account is refused" "2" "$?"
+      expect "root command: the refusal names root's form" \
+        "tenko dhcp start: [node.local_stop.privilege] run it as root: sudo /usr/local/sbin/tenko dhcp start" "$out"
+      expect "root command: another call runs the command line as the caller" \
+        "cli zone list PATH=/caller/bin:/usr/bin:/bin" "$(PATH=/caller/bin:/usr/bin:/bin sh "${rc}/tenko" zone list)"
+      expect "root command: a role verb with another word is not one" \
+        "cli dns start --now PATH=/usr/bin:/bin" "$(PATH=/usr/bin:/bin sh "${rc}/tenko" dns start --now)"
+      chmod 0644 "${rc}/cli"
+      out="$(sh "${rc}/tenko" zone list 2>&1)"
+      expect "root command: a caller outside tenko-cli is refused" "2" "$?"
+      has "$out" "the command line is for the members of the group tenko-cli" "root command: with a sentence"
+    else
+      echo "SKIP  the root command's checks as another account (this runs as root)"
+    fi
+    # Root's branch, on a copy whose uid, /etc/tenko and service manager are stand-ins: the
+    # file it writes, what it restarts and what it refuses. The smoke runs the real one.
+    mkdir "${rc}/etc" && chmod 0755 "${rc}/etc"
+    # The state is read once as written, then reads "active"; "broken" makes the read fail. Every
+    # read is logged beside the restarts, so the checks see the order of reads and restart.
+    printf '#!/bin/sh\n[ "$1" = show ] && { s=$(cat %s/state 2>/dev/null || echo active); echo active >%s/state; [ "$s" != broken ] || exit 1; echo "show $s" >>%s/restarts; echo "$s"; exit 0; }\necho "$*" >>%s/restarts\n[ ! -e %s/fail ] || { echo "Job failed."; exit 1; }\n' \
+      "$rc" "$rc" "$rc" "$rc" "$rc" >"${rc}/systemctl" && chmod 0755 "${rc}/systemctl"
+    root_command_text | sed "s#/usr/bin/id -ru#echo 0#; s#/usr/bin/id -u#echo 0#; s#/etc/tenko/#${rc}/etc/#g; s#/usr/bin/systemctl#${rc}/systemctl#g" >"${rc}/root"
+    as_root() { sh "${rc}/root" "$@" 2>&1; }
+    stop_file() { if [[ -e "${rc}/etc/local-stop" ]]; then stat -c '%a' "${rc}/etc/local-stop" | tr '\n' ' ' && paste -sd, "${rc}/etc/local-stop"; else echo none; fi; }
+    has "$(as_root dns shutdown)" "dns: stopped on this machine;" "root command: dns shutdown"
+    expect "root command: the stop file, mode 0644" "644 dns" "$(stop_file)"
+    has "$(as_root dns shutdown)" "dns: already stopped on this machine; nothing changed." "root command: shutdown twice"
+    expect "root command: shutdown twice restarts once" "show active try-restart tenko.service" "$(paste -sd' ' "${rc}/restarts")"
+    as_root dhcp shutdown >/dev/null
+    expect "root command: both stopped" "644 dhcp,dns" "$(stop_file)"
+    out="$(as_root dns restart)"
+    expect "root command: restart of a stopped role is refused" "2" "$?"
+    has "$out" "[node.local_stop.stopped]" "root command: with its code"
+    has "$(as_root dns start)" "still stopped: dhcp" "root command: start lifts its role alone"
+    as_root dhcp start >/dev/null
+    expect "root command: the last start removes the file" "none" "$(stop_file)"
+    printf 'dns \n' >"${rc}/etc/local-stop"
+    out="$(as_root dns start)"
+    has "$out" "still stopped: dhcp" "root command: an unreadable stop reads as both stopped"
+    has "$out" "cannot be trusted, so the service keeps both dns and dhcp off" "root command: and says why"
+    chmod 0664 "${rc}/etc/local-stop"
+    has "$(as_root dhcp start)" "still stopped: dns" "root command: a group-writable stop reads as both stopped"
+    chmod 0775 "${rc}/etc"
+    out="$(as_root dns start)"
+    expect "root command: a group-writable directory is refused" "1 644 dns" "$? $(stop_file)"
+    has "$out" "run the installer again" "root command: the installer repairs it"
+    chmod 0755 "${rc}/etc" && echo kept >"${rc}/target" && ln -sf "${rc}/target" "${rc}/etc/.local-stop-lock"
+    out="$(as_root dns start)"
+    expect "root command: a lock that is a link is refused" "1 kept 644 dns" "$? $(cat "${rc}/target") $(stop_file)"
+    has "$out" "its lock is a link" "root command: says so"
+    rm "${rc}/etc/.local-stop-lock" && as_root dns start >/dev/null
+    out="$(as_root zone list)"
+    expect "root command: root's other calls are refused" "2" "$?"
+    has "$out" "from an account in tenko-cli" "root command: naming an account in tenko-cli"
+    echo inactive >"${rc}/state"
+    has "$(as_root dhcp shutdown)" "the service is not running, so this applies at its next start" "root command: a stopped service"
+    echo activating >"${rc}/state" && : >"${rc}/restarts"
+    out="$(as_root dhcp start)"
+    expect "root command: a starting service is restarted once its start has ended" "show activating show active try-restart tenko.service" "$(paste -sd' ' "${rc}/restarts")"
+    has "$out" "dhcp: the service is starting; waiting for its start to end before the restart" "root command: says that it waits"
+    echo broken >"${rc}/state"
+    out="$(as_root dhcp shutdown)"
+    expect "root command: a state that cannot be read" "1" "$?"
+    has "$out" "[node.local_stop.manager] the stop is written; the state of the service could not be read" "root command: says so"
+    as_root dhcp start >/dev/null
+    rm -f "${rc}/state" && touch "${rc}/fail"
+    out="$(as_root dns shutdown)"
+    expect "root command: a failed restart" "1" "$?"
+    has "$out" "[node.local_stop.manager] the stop is written; the service did not restart: Job failed.; systemctl status tenko" "root command: says so"
+    expect "root command: the stop stays" "644 dns" "$(stop_file)"
+    rm -f "${rc}/fail"
+    if [[ "$(id -u)" != 0 ]]; then
+      chmod 0555 "${rc}/etc"
+      out="$(as_root dhcp shutdown)"
+      expect "root command: a failed write" "1" "$?"
+      has "$out" "[node.local_stop.write]" "root command: with its code"
+      expect "root command: the stop and the directory unchanged" "644 dns .local-stop-lock local-stop" "$(stop_file) $(LC_ALL=C ls -A "${rc}/etc" | paste -sd' ')"
+      chmod 0755 "${rc}/etc"
+    else
+      echo "SKIP  the root command's failed write (root writes a read-only directory)"
+    fi
+    # The fixed PATH: no command of the caller's PATH runs as root.
+    mkdir "${rc}/evil"
+    for c in grep sort mktemp mv rm find wc chmod flock sync cat; do
+      printf '#!/bin/sh\ntouch %s/planted\nexit 1\n' "$rc" >"${rc}/evil/$c" && chmod 0755 "${rc}/evil/$c"
+    done
+    PATH="${rc}/evil:$PATH" sh "${rc}/root" dhcp shutdown >/dev/null 2>&1
+    expect "root command: a fixed PATH" "absent 644 dhcp,dns" "$([[ -e ${rc}/planted ]] && echo present || echo absent) $(stop_file)"
+    rm -rf "$rc"
     # The memory cap: the prepared roles' budgets, never above nine tenths of the host.
     expect "memory budget of controller" "2048" "$(memory_budget_mib controller)"
     expect "memory budget of every role" "7936" "$(memory_budget_mib controller,dns,dhcp,probe)"
@@ -767,6 +868,7 @@ check "no binary on root's PATH" test ! -e /usr/local/bin/tenko
 [ "$(readlink /opt/tenko/cli/tenko)" = "$current" ] && pass "/opt/tenko/cli/tenko -> ${current}" || fail "command line: $(readlink /opt/tenko/cli/tenko)"
 [ "$(mode /opt/tenko/cli)" = "755 root:root" ] && pass "/opt/tenko/cli 0755 root" || fail "/opt/tenko/cli: $(mode /opt/tenko/cli)"
 [ "$(mode /etc/profile.d/tenko-cli.sh)" = "644 root:root" ] && pass "profile.d entry 0644 root" || fail "profile.d: $(mode /etc/profile.d/tenko-cli.sh)"
+[ "$(mode /usr/local/sbin/tenko)" = "755 root:root" ] && pass "root's command 0755 root" || fail "root's command: $(mode /usr/local/sbin/tenko)"
 check "the group tenko-cli" getent group tenko-cli
 [ "$(mode /var/lib/tenko/updates)" = "750 tenko:tenko-cli" ] && pass "updates/ 0750 tenko:tenko-cli (the gate)" || fail "updates/: $(mode /var/lib/tenko/updates)"
 [ "$(stat -Lc '%a %U' /var/lib/tenko/updates/current)" = "755 tenko" ] && pass "the running version 0755 below the gate" || fail "version directory: $(stat -Lc '%a %U' /var/lib/tenko/updates/current)"
@@ -861,7 +963,7 @@ out="$(bash /i/install.sh --yes --uninstall 2>&1)"; rc=$?
 [ "$rc" = 0 ] && pass "uninstall exit 0" || { fail "uninstall exit ${rc}"; printf '%s\n' "$out" | sed 's/^/      /'; }
 check "updates/ removed" test ! -e /var/lib/tenko/updates
 printf '%s\n' "$out" | grep -q 'Removed /var/lib/tenko/updates' && pass "the closing lines say so" || fail "no updates line in the output"
-check "command line removed" test ! -e /opt/tenko/cli/tenko -a ! -e /etc/profile.d/tenko-cli.sh
+check "command line removed" test ! -e /opt/tenko/cli/tenko -a ! -e /etc/profile.d/tenko-cli.sh -a ! -e /usr/local/sbin/tenko
 check "unit removed" test ! -e /etc/systemd/system/tenko.service
 check "drop-ins removed" test ! -e /etc/systemd/system/tenko.service.d
 check "data kept" test -d /var/lib/tenko/store
@@ -922,12 +1024,13 @@ done
 echo
 echo "== (2) dry run in ubuntu:24.04"
 out="$(docker run --rm -v "${work}:/i:ro" ubuntu:24.04 bash -c \
-  'bash /i/install.sh --dry-run --yes --no-start --binary /i/tenko --host-name tenko.example.test 2>&1; echo "EXIT=$?"; for p in /etc/tenko /opt/tenko /var/lib/tenko /etc/profile.d/tenko-cli.sh /etc/systemd/system/tenko.service; do [ -e "$p" ] && echo "EXISTS $p"; done; id tenko >/dev/null 2>&1 && echo "EXISTS user"; true')"
+  'bash /i/install.sh --dry-run --yes --no-start --binary /i/tenko --host-name tenko.example.test 2>&1; echo "EXIT=$?"; for p in /etc/tenko /opt/tenko /var/lib/tenko /etc/profile.d/tenko-cli.sh /usr/local/sbin/tenko /etc/systemd/system/tenko.service; do [ -e "$p" ] && echo "EXISTS $p"; done; id tenko >/dev/null 2>&1 && echo "EXISTS user"; true')"
 printf '%s\n' "$out" | grep -E '\[dry-run\]|EXIT|EXISTS' | sed 's/^/      /'
 has "$out" "EXIT=0" "dry run exit 0"
 has "$out" "[dry-run] useradd --system" "dry run: the account"
 has "$out" "upgrade layout --data-dir /var/lib/tenko (as tenko)" "dry run: the binary, laid out by the account"
 has "$out" "[dry-run] ln -sfn /var/lib/tenko/updates/current/tenko /opt/tenko/cli/tenko" "dry run: the command line"
+has "$out" "[dry-run] write /usr/local/sbin/tenko (mode 0755, root:root" "dry run: root's command"
 has "$out" "[dry-run] write /etc/tenko/tenko.toml" "dry run: the configuration"
 has "$out" "[dry-run] create the key-encryption key: /etc/tenko/kek.key" "dry run: the key"
 has "$out" "[dry-run] write /etc/systemd/system/tenko.service" "dry run: the unit"

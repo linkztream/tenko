@@ -42,7 +42,8 @@
 # does not), installs the unit of deploy/systemd/tenko.service (embedded below) with its
 # drop-ins, puts the command line in place (the group tenko-cli, the link
 # /opt/tenko/cli/tenko to the version `current` names, /etc/profile.d/tenko-cli.sh, which adds
-# it to the PATH of the members of tenko-cli, never root's), starts the unit, waits for `tenko health`,
+# it to the PATH of the members of tenko-cli, never root's) and root's command
+# /usr/local/sbin/tenko for the local stop of the dns and dhcp roles, starts the unit, waits for `tenko health`,
 # optionally completes first-run setup, and prints the URL, the setup token, and where the
 # data and the key are. The node runs one version: the server, the command line and the
 # unit's start-up step all run the binary `current` names.
@@ -112,6 +113,8 @@ readonly CLI_GROUP=tenko-cli
 readonly CLI_DIR=/opt/tenko/cli
 readonly CLI_LINK=/opt/tenko/cli/tenko
 readonly PROFILE_D=/etc/profile.d/tenko-cli.sh
+# Root's command for the local stop of the dns and dhcp roles (root_command_text, ADR 0040).
+readonly ROOT_CMD=/usr/local/sbin/tenko
 readonly ETC=/etc/tenko
 readonly CONFIG=/etc/tenko/tenko.toml
 readonly KEK_CRED=/etc/tenko/kek.cred
@@ -1795,6 +1798,58 @@ fi
 PROFILE_END
 }
 
+# root_command_text: /usr/local/sbin/tenko, root's command for the local stop of the dns and
+# dhcp roles (docs/cluster.md, section 13.6; ADR 0040). It knows six fixed word pairs, runs
+# root's own tools by absolute path or a fixed PATH, reads and writes only
+# /etc/tenko/local-stop under its lock (root's 0600, so no other account can hold it), and
+# never executes a file of the layout as root: any other call by another account runs the
+# command line as that account.
+root_command_text() {
+  cat <<'ROOT_COMMAND_END'
+#!/bin/sh -p
+# Written by the Tenko installer: root's command for the local stop of the dns and dhcp roles
+# of this machine (docs/cluster.md, section 13.6). Any other call runs the command line.
+caller_path=$PATH
+PATH=/usr/sbin:/usr/bin:/sbin:/bin && export PATH
+role='' verb='' new='' said='' t='' w=''
+case "$#/${1-}/${2-}" in
+2/dns/shutdown | 2/dns/start | 2/dns/restart | 2/dhcp/shutdown | 2/dhcp/start | 2/dhcp/restart) role=$1 verb=$2 ;;
+esac
+fail() { printf '%s\n' "tenko${role:+ $role $verb}: $2" >&2; exit "$1"; }
+uid=$(/usr/bin/id -u) && [ "$uid" = "$(/usr/bin/id -ru)" ] || fail 2 "run it as root or as one account, not with a mixed user id"
+if [ "$uid" != 0 ]; then
+  [ -n "$role" ] || [ -x /opt/tenko/cli/tenko ] || fail 2 "the command line is for the members of the group tenko-cli"
+  [ -n "$role" ] || PATH=$caller_path exec /opt/tenko/cli/tenko "$@"
+  fail 2 "[node.local_stop.privilege] run it as root: sudo /usr/local/sbin/tenko $role $verb"
+fi
+[ -n "$role" ] || fail 2 "as root this command only stops, starts and restarts the dns or dhcp role of this machine (tenko dns shutdown); run every other command from an account in tenko-cli, or with the client on your workstation"
+f=/etc/tenko/local-stop
+[ "$(find "${f%/*}" -maxdepth 0 ! -perm /022)" = "${f%/*}" ] && [ ! -L /etc/tenko/.local-stop-lock ] || fail 1 "[node.local_stop.write] group or others may write /etc/tenko, or its lock is a link; remove /etc/tenko/.local-stop-lock if it is one and run the installer again, which repairs the directory; nothing changed"
+umask 077 && command exec 9>/etc/tenko/.local-stop-lock && flock 9 || fail 1 "[node.local_stop.write] /etc/tenko/.local-stop-lock could not be locked; nothing changed"
+if [ ! -e "$f" ] && [ ! -L "$f" ]; then now=''
+elif [ -f "$f" ] && [ ! -L "$f" ] && [ -s "$f" ] && [ "$(wc -c <"$f")" -le 4096 ] && [ "$(find "$f" ! -perm /022)" = "$f" ] && ! grep -qvx -e dns -e dhcp "$f"; then now=$(sort -u "$f")
+else now='dhcp dns'; printf '%s\n' "tenko: $f cannot be trusted, so the service keeps both dns and dhcp off; \"start\" of a role rewrites it" >&2; fi
+case " $(echo $now) " in *" $role "*) stopped=already ;; *) stopped=not ;; esac
+case $verb/$stopped in
+shutdown/already | start/not) echo "$role: $stopped stopped on this machine; nothing changed."; exit 0 ;;
+restart/already) fail 2 "[node.local_stop.stopped] the $role role is stopped on this machine; \"/usr/local/sbin/tenko $role start\" lifts the stop and starts it" ;;
+shutdown/not) new="$now $role" && said="stopped on this machine; nothing the controllers store or send starts it again, and \"/usr/local/sbin/tenko $role start\" lifts the stop; " ;;
+start/already) new=$(printf '%s\n' $now | grep -vx "$role") ; said="the local stop is lifted (still stopped: $(echo ${new:-none})); the role runs if the node's role set has it (the Nodes page); " ;;
+esac
+if [ "$verb" != restart ]; then
+  if [ -z "$new" ]; then rm -f "$f"; else t=$(mktemp /etc/tenko/.local-stop.XXXXXX) && chmod 0644 "$t" && printf '%s\n' $new | sort -u >"$t" && sync "$t" && mv -fT "$t" "$f"; fi ||
+    { [ -z "$t" ] || rm -f "$t"; fail 1 "[node.local_stop.write] $f could not be written; nothing changed"; }
+fi
+while state=$(/usr/bin/systemctl show -p ActiveState --value tenko.service) || fail 1 "[node.local_stop.manager] ${said:+the stop is written; }the state of the service could not be read; systemctl status tenko shows whether it runs (journalctl -u tenko)"; [ "$state" = activating ]; do [ -n "$w" ] || echo "$role: the service is starting; waiting for its start to end before the restart"; w=1; sleep 1; done
+case $state in active | reloading | refreshing) ;; *)
+  [ "$verb" != restart ] || fail 2 "the service is not running; start it with: systemctl start tenko"
+  echo "$role: ${said}the service is not running, so this applies at its next start."; exit 0 ;;
+esac
+out=$(/usr/bin/systemctl try-restart tenko.service 2>&1) || fail 1 "[node.local_stop.manager] ${said:+the stop is written; }the service did not restart: $out; systemctl status tenko shows whether it runs (journalctl -u tenko)"
+echo "$role: ${said}the service restarted."
+ROOT_COMMAND_END
+}
+
 # step_cli: one version on the node. The group tenko-cli; the data directory passable (0711);
 # its updates/ open to that group alone (group tenko-cli, 0750: the gate); the versions that
 # `current` and `previous` name open below the gate (0755, for a running version older than
@@ -1852,6 +1907,9 @@ step_cli() {
   fi
   if profile_text | put "$PROFILE_D" 0644 root:root; then
     ok "Wrote ${PROFILE_D} (${CLI_DIR} on the PATH of the members of ${CLI_GROUP}, never root's)"
+  fi
+  if root_command_text | put "$ROOT_CMD" 0755 root:root; then
+    ok "Wrote ${ROOT_CMD}: root stops a role of this machine with sudo ${ROOT_CMD} dns shutdown (or dhcp; start lifts it)"
   fi
   if ((OLD_BOOTSTRAP)); then
     old_version="$(version_of "$OLD_BIN" || true)"
@@ -3325,7 +3383,8 @@ uninstall() {
   [[ -d "$CLI_DIR" && -z "$(ls -A "$CLI_DIR")" ]] && run rmdir "$CLI_DIR"
   [[ -d /opt/tenko && -z "$(ls -A /opt/tenko)" ]] && run rmdir /opt/tenko
   [[ -f "$PROFILE_D" ]] && run rm -f "$PROFILE_D"
-  ok "Removed the service and the command line (${CLI_LINK}, ${PROFILE_D})"
+  [[ -f "$ROOT_CMD" ]] && run rm -f "$ROOT_CMD"
+  ok "Removed the service and the command line (${CLI_LINK}, ${PROFILE_D}, ${ROOT_CMD})"
   close_firewall_ports
   # The record describes the drop-ins and the ports, which are gone now.
   [[ -f "$PREPARED_FILE" ]] && run rm -f "$PREPARED_FILE"

@@ -230,7 +230,13 @@ impl fmt::Display for Refusal {
                 self.as_owner()
             )
         } else {
-            write!(f, "run it as that account: {}", self.as_owner())
+            // Root's own command for the local stop of a role (ADR 0040).
+            let hint = self.binary.then_some(
+                "; to stop or start a role on this machine, root runs its own command: sudo \
+                 /usr/local/sbin/tenko dns shutdown",
+            );
+            let (owner, hint) = (self.as_owner(), hint.unwrap_or_default());
+            write!(f, "run it as that account: {owner}{hint}")
         }
     }
 }
@@ -1301,7 +1307,14 @@ mod tests {
             refusal.path,
             Path::new("/var/lib/tenko/updates/0.0.12/tenko")
         );
-        assert!(refusal.to_string().contains("this executable"));
+        let line = refusal.to_string();
+        assert!(line.contains("this executable"));
+        // Root on Linux is pointed at its own command for the local role verbs.
+        assert_eq!(
+            line.contains("sudo /usr/local/sbin/tenko dns shutdown"),
+            cfg!(not(windows)),
+            "{line}"
+        );
     }
 
     #[test]

@@ -48,7 +48,11 @@
 #      its roles in the store (docs/cluster.md section 13.1), so steps 9 and 10 change the
 #      stored set through PUT /nodes/1/roles, as an administrator does, and the node restarts
 #      itself with exit status 12 to apply it;
-#  11. records `systemd-analyze security` (in $GITHUB_STEP_SUMMARY when set) and fails when
+#  11. stops the running dns role with root's command of the installer,
+#      /usr/local/sbin/tenko, and proves it is off: the node reports the local stop, the stop
+#      file is root:root 0644, the service account cannot write it or /etc/tenko, a member of
+#      tenko-cli is refused, and `start` lifts it and the role runs again;
+#  12. records `systemd-analyze security` (in $GITHUB_STEP_SUMMARY when set) and fails when
 #      the exposure is 2.5 or higher.
 # Each step prints "==> step". On failure the script prints the journal of the unit and the
 # tenko log and exits non-zero. Unless KEEP=1 is set it stops and disables the unit, removes
@@ -901,8 +905,41 @@ step_installer() {
   info "--reconfigure --roles controller keeps every role prepared (Home); the controller runs alone"
 }
 
+step_local_stop() {
+  step "11. root's command /usr/local/sbin/tenko: the local stop of the dns role"
+  local stop=/etc/tenko/local-stop status=0 out path
+  # The dns role answers on the loopback address step 10 wrote into tenko.toml.
+  grep -q '"127.0.0.1:53"' "$CONFIG_FILE" || die "$CONFIG_FILE lost the dns listen address of step 10"
+  api_set_roles controller,dns
+  [[ "$(api GET /system/status | jget node.roles)" == '["controller", "dns"]' ]] || die "the dns role does not run before the stop"
+  systemctl reset-failed "$UNIT_NAME" 2> /dev/null || true
+  out="$(/usr/local/sbin/tenko dns shutdown)" || die "/usr/local/sbin/tenko dns shutdown failed: $out"
+  info "$out"
+  [[ "$(cat "$stop")" == dns ]] || die "$stop does not name dns"
+  [[ "$(stat -c '%a %U:%G' "$stop")" == "644 root:root" ]] || die "$stop is not root:root 0644"
+  wait_ready 120
+  : > "$COOKIE_JAR"
+  api_login
+  api GET /nodes/1/roles | grep -q node.roles.stopped_locally || die "the role answer lacks node.roles.stopped_locally"
+  [[ "$(api GET /system/status | jget node.roles)" == '["controller"]' ]] || die "the dns role runs although it is stopped"
+  for path in "$stop" /etc/tenko; do
+    if runuser -u tenko -- test -w "$path" < /dev/null; then die "the service account can write $path"; fi
+  done
+  runuser -u "$MEMBER" -- /usr/local/sbin/tenko dns start < /dev/null > /dev/null 2>&1 || status=$?
+  [[ "$status" == 2 && -f "$stop" ]] || die "a member of tenko-cli lifted the stop or was not refused (exit $status)"
+  systemctl reset-failed "$UNIT_NAME" 2> /dev/null || true
+  out="$(/usr/local/sbin/tenko dns start)" || die "/usr/local/sbin/tenko dns start failed: $out"
+  info "$out"
+  [[ ! -e "$stop" ]] || die "/usr/local/sbin/tenko dns start left $stop"
+  wait_ready 120
+  : > "$COOKIE_JAR"
+  api_login
+  [[ "$(api GET /system/status | jget node.roles)" == '["controller", "dns"]' ]] || die "the dns role does not run again after start"
+  api_set_roles controller
+}
+
 step_security() {
-  step "11. systemd-analyze security"
+  step "12. systemd-analyze security"
   local report="$WORK_DIR/security.txt" line score
   systemd-analyze security --no-pager "$UNIT_NAME.service" > "$report"
   cat "$report"
@@ -946,6 +983,7 @@ main() {
   step_readers
   step_probe
   step_installer
+  step_local_stop
   step_security
   printf '\n==> the systemd smoke passed\n'
 }
