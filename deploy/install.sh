@@ -356,7 +356,9 @@ as_tenko() {
     export TENKO_CREDENTIALS="${TMP}/no-credentials"
     # Root's environment stays root's: only these names reach the account's process, and no
     # exported function (main refuses a name that is not a shell name, which bash cannot drop).
+    # shellcheck disable=SC2163 # "$name" holds the name whose export goes.
     for name in $(compgen -e); do [[ " PATH TENKO_CREDENTIALS TENKO_SETUP_TOKEN " == *" $name "* ]] || export -n "$name"; done
+    # shellcheck disable=SC2046 # One word for each function name.
     export -fn $(compgen -A function)
     if have runuser; then
       setsid -w runuser -u tenko "${runuser_opts[@]}" -- "$@" <"$in"
