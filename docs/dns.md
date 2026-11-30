@@ -429,7 +429,7 @@ The `dns` role answers queries for the zones in the store. It runs in the contro
 
 ### Start and stop
 
-The role is start step 14 of `tenko serve`'s 15, `dns`, after the API is up; the `dhcp` role follows as step 15. On a node without the role the step logs why it has nothing to do (the role is not on the node, or the DNS module is off). Otherwise, in this order:
+The role is start step 14 of `tenko serve`'s 15, `dns`, after the API is up; the `dhcp` role follows as step 15. On a node without the role the step logs why it has nothing to do (the role is not on the node, or the DNS module is off). On a node where root stopped the role (`sudo /usr/local/sbin/tenko dns shutdown`, [cluster.md](cluster.md) section 13.6) the step starts nothing and logs why. Zone transfers in and NOTIFY out go on as leader services of the DNS module, so `sudo /usr/local/sbin/tenko dns start` serves current zones at once; the resolver's cache starts empty. Otherwise, in this order:
 
 1. The engine's metric families join the process registry (`tenko_dns_queries_total`, `tenko_dns_query_duration_seconds`).
 2. The role's derived index joins the store (below): the store builds the first image of the `dns` tables from a local read, and the catalog (the index, the views and the forwarding rules, section 12.3) is built from it off the async threads.

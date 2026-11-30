@@ -307,7 +307,7 @@ fn a_kept_fence_for_an_older_copy_keeps_the_dns_and_dhcp_roles_off() {
     server.stop().assert_code(0);
 }
 
-/// A local stop beside `tenko.toml` keeps its role off over `--roles` and over the stored
+/// A local stop beside `tenko.toml` (OPS-31) keeps its role off over `--roles` and over the stored
 /// set, and schedules no restart; a stop that cannot be trusted keeps both data-plane roles
 /// off while the controller answers. The dhcp role is the one stopped.
 #[test]

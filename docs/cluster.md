@@ -788,6 +788,8 @@ Each node has a stored role set: one row of the table `nodes.roles`, keyed by it
 2. **Otherwise the stored set decides** over `roles` of the file (and `TENKO_ROLES`). A controller reads it from its store; a node without the controller role reads the row it received from the controllers through the configuration stream ([node-sync.md](node-sync.md), section 2.1), which every node receives whatever its roles. The `controller` role is always the file's: it follows the cluster membership.
 3. **Without a stored set, the file's `roles` apply**, and a controller writes them as its stored set at its first start (origin `seed`), so the editor starts from what the node runs. A node without the controller role shows the roles of its enrollment until a set is stored for it.
 
+Above all three stands the local stop of section 13.6: a role root stopped on its machine does not start, whatever `--roles`, the stored set or the file says.
+
 The start log names the source: `roles controller,dns (the node's stored set)`, `(set in tenko.toml)` or `(pinned by --roles)`. `roles` stays required in the file: it is what a node runs before it has a stored set, and what it falls back to when the set cannot be read.
 
 ### 13.2 What a change may do
@@ -842,7 +844,7 @@ The node's panel on the nodes page, and the section "This controller" for the co
 | `GET /api/v1/nodes/{id}/roles` | `get_node_roles` | `read` on the node. Returns an `ETag` once a set is stored |
 | `PUT /api/v1/nodes/{id}/roles` | `put_node_roles` | `update` on the node: administrators. Body `{"roles": ["controller", "dns"]}`, `If-Match` optional |
 
-The answer has `configured` (the stored set, else what the node runs), `running` (for the controller that answers), `stored`, `origin`, `revision`, `pinned`, `controller`, `restart` (`none`, `scheduled`, `required` or `on_node`), `findings` and `prepared` (for the controller that answers, when the installer recorded it; section 13.4). `tenko node roles show` prints `prepared` as one `machine` line per role.
+The answer has `configured` (the stored set, else what the node runs), `running` (for the controller that answers), `stopped` (the roles the local stop of that controller's machine keeps off, section 13.6; left out when none), `stored`, `origin`, `revision`, `pinned`, `controller`, `restart` (`none`, `scheduled`, `required` or `on_node`), `findings` and `prepared` (for the controller that answers, when the installer recorded it; section 13.4). `tenko node roles show` prints `prepared` as one `machine` line per role.
 
 ```sh
 tenko node roles show 1
@@ -850,6 +852,36 @@ tenko node roles set 1 --roles controller,dns,dhcp
 ```
 
 `set` reads the roles first and sends their revision as `If-Match`, so a change made meanwhile is refused instead of overwritten. Both take `--json`.
+
+### 13.6 Stopping a role on its machine
+
+Root on the machine of a node keeps its `dns` or `dhcp` role off with the installer's root command, `/usr/local/sbin/tenko` ([ADR 0040](adr/0040-root-command-for-the-local-stop.md)), whatever `--roles`, the stored set or `tenko.toml` says:
+
+```sh
+sudo /usr/local/sbin/tenko dns shutdown   # stop dns on this machine until start lifts it
+sudo /usr/local/sbin/tenko dns start      # lift the stop
+sudo /usr/local/sbin/tenko dns restart    # restart the service, with every role it runs
+```
+
+The same three take `dhcp`. Give the full path: the default `secure_path` of `sudo` on RHEL and its compatibles does not search `/usr/local/sbin`, while Debian's and Ubuntu's do, and so does a root login shell (`sudo -i`).
+
+| Verb | Does |
+|---|---|
+| `shutdown` | Adds the role to the stop and restarts a running service. A second `shutdown` changes nothing. |
+| `start` | Removes the role from the stop and restarts a running service. The role then runs if the node's role set has it (the Nodes page). |
+| `restart` | Restarts a running service. Refused with exit status 2 and `node.local_stop.stopped` while the role is stopped. |
+
+"A running service" includes one that is reloading. While the service is starting, the command waits until the start has ended, because a start in progress may have read the file already and a restart of an update's first start would switch the update back; it then restarts the service if it runs. A service that is stopped, stopping or failed is not started: the stop applies at its next start. Every restart counts toward the unit's start limit (five starts in 300 s, the service's own restarts included); when the service's state cannot be read or a restart fails, the command prints the service manager's own text, names `systemctl status tenko`, which shows whether the service runs, and `journalctl -u tenko`, and exits 1, and the stop it wrote stays. After the limit, `systemctl reset-failed tenko` and `systemctl start tenko` start the service again. Two calls at the same time take turns on the lock `/etc/tenko/.local-stop-lock` (root's, 0600), so neither loses the other's stop.
+
+**Who can.** Only root. Another account gets exit status 2 and `node.local_stop.privilege` with the `sudo` form for the role verbs; every other call of `tenko` reaches the command line `/opt/tenko/cli/tenko` as that account, unchanged, because `/usr/local/sbin` comes before it on the `PATH` of ordinary users on some distributions. An account outside `tenko-cli` is told that the command line is for the members of that group, and a caller whose real and effective user ids differ is refused. As root the command runs nothing else: any other call is refused and names the two ways of ADR 0023, an account in `tenko-cli` or the client on a workstation. There is no `status` verb; the findings below and `cat /etc/tenko/local-stop` show the stop.
+
+**The file.** The stop is `/etc/tenko/local-stop`, `root:root 0644` inside `/etc/tenko` (`root:tenko 0750`), one role name per line, `dns` or `dhcp`, and nothing else. It exists only while a role is stopped. The command replaces it in one step (a temporary file in `/etc/tenko`, mode 0644 before the rename) and removes it after the last `start`. The service account cannot write the file or its directory, and the service never writes it. On Windows the service reads the same file beside its configuration.
+
+**At start.** The service reads the file once, after every other source of roles, and does not start a role it names; the line of the role's start step names the stop as the reason. The controller role, the API and the store start as usual. A file that cannot be trusted stops both `dns` and `dhcp`: an empty file, a blank line, a space or a carriage return, another word, more than 4 KiB, a path that is not a regular file, or a file or a directory that group or others may write. The command reads such a file the same way and says so. It changes nothing while group or others may write `/etc/tenko` or its lock is a symbolic link: remove the link, if there is one, and run the installer again, which repairs the directory. Fix or remove a file that cannot be trusted as root, or run `start` for a role, which rewrites the file from what the command can read (both roles stopped).
+
+**What the node reports.** A notice in `GET /api/v1/system/status` and a finding of the node's own answer of `GET /api/v1/nodes/{id}/roles`: `node.roles.stopped_locally` (Warning; parameters `roles` and `since`, the file's modification time) or `node.roles.local_stop_unreadable` (Error; parameters `file` and `problem`). The answer's `running` leaves the stopped roles out and `stopped` lists them, so the roles editor does not wait for them after a change. A stored set that names a stopped role starts nothing; a change that adds one restarts the service once, and the editor waits while `restart` is `scheduled`. A stop of the `dns` role on a host whose resolver the installer pointed at the node (`--use-self`) also raises `node.roles.dns_resolver` (section 13.4): the host resolves no names while the role is stopped.
+
+**A node you do not trust.** The stop binds a service that obeys it, and a compromised service does not obey a file it reads itself. To take a node you do not trust off the network, stop the whole service through the service manager: `systemctl stop tenko`, and `systemctl disable tenko` to keep it off across a reboot.
 
 ## 14. What comes next
 

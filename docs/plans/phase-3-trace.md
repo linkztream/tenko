@@ -7,7 +7,7 @@ This file is generated. It lists every Phase 3 requirement of `docs/REQUIREMENTS
 - Regenerate: `node scripts/requirement-trace.mjs --phase 3`
 - Check that the committed file is current: `node scripts/requirement-trace.mjs --phase 3 --check`
 
-26 Phase 3 requirements; 14 named by at least one test, 12 not; 0 named by no test, measurement or document.
+27 Phase 3 requirements; 15 named by at least one test, 12 not; 0 named by no test, measurement or document.
 
 ## Requirements
 
@@ -39,6 +39,7 @@ This file is generated. It lists every Phase 3 requirement of `docs/REQUIREMENTS
 | IPAM-21 | Must | `crates/tenko-ipam/src/findings/tests.rs::a_ghost_is_info_until_the_review_age_then_review_with_decommission`<br>`crates/tenko-ipam/src/findings/tests.rs::the_counts_are_per_severity_area_and_source_and_info_is_never_a_problem`<br>`crates/tenko-ipam/src/findings/tests.rs::the_counts_of_ten_thousand_proposals_stay_within_budget`<br>`crates/tenko-ipam/src/findings/tests.rs::the_rows_of_the_view_get_their_severities_and_proposals_are_not_listed_twice`<br>`crates/tenko-ipam/tests/findings.rs`<br>and 3 more | - | `crates/tenko-api/src/routes/dhcp.rs`<br>`crates/tenko-api/src/routes/dhcp/reconcile.rs`<br>`crates/tenko-api/src/routes/findings.rs`<br>`crates/tenko-ipam/src/findings/mod.rs`<br>`crates/tenko-ipam/src/findings/model.rs`<br>and 15 more |
 | MIG-16 | Must | `crates/tenko-api/tests/dhcp_export.rs`<br>`crates/tenko/tests/acceptance_kea_export.rs` | - | `crates/tenko-api/src/routes/dhcp.rs`<br>`crates/tenko-api/src/routes/dhcp/export.rs`<br>`crates/tenko-api/src/routes/dhcp/model.rs`<br>`crates/tenko-core/src/dhcp.rs`<br>`crates/tenko-dhcp/src/export.rs`<br>and 9 more |
 | OPS-17 | Should | - | - | `docs/ARCHITECTURE.md`<br>`docs/ROADMAP.md`<br>`docs/plans/ha-plan.md`<br>`docs/plans/phase-2-exit.md`<br>`docs/plans/phase-2-plan.md` |
+| OPS-31 | Must | `crates/tenko/tests/node_roles.rs::a_local_stop_wins_over_roles_and_the_stored_set` | - | `crates/tenko/src/local_role.rs`<br>`docs/adr/0040-root-command-for-the-local-stop.md` |
 
 ## Exit criteria
 

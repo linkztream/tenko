@@ -75,7 +75,7 @@ The date is the date the ADR was written or last changed status.
 | [0020](0020-ddns-from-dhcp.md) | DDNS from DHCP | Proposed | 2026-10-21 |
 | [0021](0021-recursive-resolution-and-validation.md) | Recursive resolution and validation | Accepted | 2026-10-22 |
 | [0022](0022-licensing-model.md) | Licensing model: BSL 1.1 with an internal-use grant, AGPL as the Change License, a CLA | Accepted | 2026-10-22 |
-| [0023](0023-no-root-after-installation.md) | No root after the first installation | Accepted | 2026-10-24 |
+| [0023](0023-no-root-after-installation.md) | No root after the first installation | Accepted (root's command for the local stop added by ADR 0040) | 2026-10-24 |
 | [0025](0025-dhcp-failover-and-data-plane-ha.md) | DHCP failover and data-plane high availability | Accepted | 2026-10-25 |
 | [0026](0026-kerberos-and-directory-identity.md) | Kerberos and directory identity | Accepted | 2026-10-25 |
 | [0027](0027-moving-clients-and-the-short-lease.md) | Moving clients and the short lease before a move | Proposed | 2026-10-26 |
@@ -88,3 +88,4 @@ The date is the date the ADR was written or last changed status.
 | [0034](0034-zone-flip-and-adoption.md) | The flip of a zone in place and the adoption of mirrored leases and names | Proposed | 2026-11-05 |
 | [0035](0035-integration-client-certificates.md) | Client certificates for integrations: a separate integration CA, a dedicated mutual-TLS listener, enrollment with an HMAC proof, service-account tokens bound to a certificate lineage | Accepted | 2026-11-19 |
 | [0038](0038-takeover-script-and-delegated-session.md) | A takeover script from the release, approved in the UI: a delegated session bound to one run | Proposed | 2026-11-20 |
+| [0040](0040-root-command-for-the-local-stop.md) | Root's command for the local stop of a role: a root-owned script that writes one file and restarts the service | Proposed | 2026-11-30 |

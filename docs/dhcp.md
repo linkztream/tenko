@@ -456,7 +456,7 @@ The `dhcp` role runs in the controller's process, as the `dns` role does (ADR 00
 
 ### 10.1 The start order
 
-The step `dhcp` is the fifteenth of `tenko serve`, after the API and the `dns` role, before the leader services start:
+The step `dhcp` is the fifteenth of `tenko serve`, after the API and the `dns` role, before the leader services start. On a node where root stopped the role (`sudo /usr/local/sbin/tenko dhcp shutdown`, [cluster.md](cluster.md) section 13.6) the step starts nothing. No lease is released; expiry, the history purge and the DDNS worker wait with the role, and at `sudo /usr/local/sbin/tenko dhcp start` the role rebuilds its table from the rows and expiry ends what ran out meanwhile. Otherwise:
 
 1. The role's metric families join the process registry (section 10.6).
 2. The in-process feed registers with the store (`tenko_dhcp::store_feed`, the derived index `dhcp.serving` over the tables of `NODE_TABLES` and `NODE_IPAM_TABLES`) and gives the first image of the rows: the configuration, the leases and the IPAM prefixes, ranges, hosts, interfaces and addresses.

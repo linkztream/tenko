@@ -1,6 +1,6 @@
 # ADR 0023: No root after the first installation
 
-- Status: Accepted
+- Status: Accepted (root's command for the local stop of a role added by ADR 0040)
 - Date: 2026-10-24
 
 ## Context
