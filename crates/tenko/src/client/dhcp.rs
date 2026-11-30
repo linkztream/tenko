@@ -44,7 +44,7 @@ use tenko_core::{
 use uuid::Uuid;
 
 use super::{ClientOpts, Failure, Output, Target, table};
-use crate::exit;
+use crate::{exit, local_role::Verb};
 
 /// Subcommands of `tenko dhcp`.
 #[derive(Debug, Clone, Subcommand)]
@@ -120,6 +120,9 @@ pub enum DhcpCommand {
     History(HistoryArgs),
     /// Export the DHCP configuration and leases for another server (MIG-16).
     Export(ExportArgs),
+    /// The dhcp role on this machine: shutdown, start, restart.
+    #[command(flatten)]
+    Local(Verb),
 }
 
 /// Subcommands of `tenko dhcp settings`.
@@ -1056,6 +1059,7 @@ impl DhcpCommand {
             },
             Self::History(a) => &a.client,
             Self::Export(a) => &a.client,
+            Self::Local(_) => super::NO_CLIENT,
         }
     }
 
@@ -1134,6 +1138,9 @@ impl DhcpCommand {
             },
             Self::History(_) => "dhcp history",
             Self::Export(_) => "dhcp export",
+            Self::Local(Verb::Shutdown) => "dhcp shutdown",
+            Self::Local(Verb::Start) => "dhcp start",
+            Self::Local(Verb::Restart) => "dhcp restart",
         }
     }
 }
@@ -1334,6 +1341,7 @@ impl DhcpCommand {
             Self::Lease { action } => lease(action),
             Self::History(args) => history(args),
             Self::Export(args) => Ok(export(args)),
+            Self::Local(_) => Err(usage("the local role verbs use no API")),
         }
     }
 }

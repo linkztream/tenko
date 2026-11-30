@@ -9,14 +9,33 @@
 //! carriage return, more than 4 KiB, a path that is not a regular file, and on Unix a file
 //! or a directory that group or others may write. The service reads it once at start, after
 //! every other source of roles, and never writes it.
+//!
+//! On Windows an elevated administrator writes it with `tenko dns|dhcp shutdown|start|restart`
+//! of the MSI's binary in `Program Files`: beside the configuration file the service is
+//! registered with, in the folder only Administrators and SYSTEM write, atomically, and
+//! removed when nothing is stopped; a running service then restarts through the Service
+//! Control Manager. Nothing talks to the running service. On Linux this binary refuses the
+//! verbs and names root's command.
 
-use std::{collections::BTreeMap, io::Read as _, path::Path, sync::OnceLock};
+use std::{
+    collections::BTreeMap,
+    io::{Read as _, Write},
+    path::{Path, PathBuf},
+    sync::OnceLock,
+};
 
+use clap::Subcommand;
 use tenko_api::{
     dto::system::StatusWarning,
     routes::node_roles::{LOCAL_STOP_UNREADABLE, STOPPED_LOCALLY},
 };
 use tenko_core::{Role, RoleSet, Timestamp};
+use tenko_store::fs::write_private;
+
+use crate::{
+    exec::{Facts as _, Host, Privilege},
+    exit, platform, prepared,
+};
 
 /// The name of the file, beside `tenko.toml`.
 pub const FILE_NAME: &str = "local-stop";
@@ -49,12 +68,23 @@ fn parse(text: &str) -> Result<RoleSet, String> {
     Ok(roles)
 }
 
+/// Where and how the account that may change the stop runs `tenko <name>`.
+fn elevated(name: &str) -> (&'static str, String) {
+    if cfg!(windows) {
+        let command = format!(r#"& "C:\Program Files\Tenko\tenko.exe" {name}"#);
+        ("in an elevated PowerShell", command)
+    } else {
+        ("as root", format!("sudo /usr/local/sbin/tenko {name}"))
+    }
+}
+
 /// How root lifts the stop of `role`.
 fn lift(role: Role) -> String {
+    let (_, command) = elevated(&format!("{role} start"));
     if cfg!(windows) {
-        format!("an administrator lifts it by removing the line {role} from the file")
+        format!("an elevated administrator lifts it in PowerShell: {command}")
     } else {
-        format!("root lifts it with `sudo /usr/local/sbin/tenko {role} start`")
+        format!("root lifts it with `{command}`")
     }
 }
 
@@ -117,7 +147,8 @@ pub fn read(path: &Path) -> Option<LocalStop> {
                 code: LOCAL_STOP_UNREADABLE.to_owned(),
                 detail: format!(
                     "{file} cannot be read ({problem}), so the dns and dhcp roles do not run on \
-                     this machine: fix or remove the file as root"
+                     this machine: fix or remove the file {}",
+                    elevated("").0
                 ),
                 params: BTreeMap::from([
                     ("file".to_owned(), file),
@@ -141,6 +172,163 @@ pub fn reason(role: Role) -> String {
         "the {role} role is stopped on this machine by its administrator; {}",
         lift(role)
     )
+}
+
+/// A verb of `tenko dns` and `tenko dhcp` for the role on this machine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Subcommand)]
+pub enum Verb {
+    /// Stop this role on this machine until `start` lifts it, whatever the controllers store
+    /// or send (an elevated administrator on Windows; root on Linux runs `sudo
+    /// /usr/local/sbin/tenko <role> shutdown`)
+    Shutdown,
+    /// Lift this machine's local stop of the role and restart the service
+    Start,
+    /// Restart the service on this machine, with every role it runs
+    Restart,
+}
+
+/// What a verb does: the file's new text (`Some(None)` removes the file, `None` leaves it),
+/// whether a running service restarts (without a restart the message is the whole line),
+/// and the message so far.
+pub type Change = (Option<Option<String>>, bool, String);
+
+/// Decides `verb` for `role` against the stop as [`read`] found it; a file that cannot be
+/// trusted reads as both roles stopped, so `start` of one rewrites it with the other.
+///
+/// # Errors
+///
+/// The exit status and the line of a refused verb: `restart` of a stopped role.
+pub fn apply(role: Role, verb: Verb, stop: Option<&LocalStop>) -> Result<Change, (u8, String)> {
+    let now = stop.map_or(RoleSet::EMPTY, |stop| stop.roles);
+    let new: RoleSet = match verb {
+        Verb::Shutdown => now.roles().chain([role]).collect(),
+        Verb::Start | Verb::Restart => now.roles().filter(|other| *other != role).collect(),
+    };
+    let lines: String = new.roles().flat_map(|role| [role.as_str(), "\n"]).collect();
+    let text = (new != now).then(|| Some(lines).filter(|lines| !lines.is_empty()));
+    let still = new.to_string() + if new.is_empty() { "none" } else { "" };
+    let (_, start) = elevated(&format!("{role} start"));
+    let said = match (verb, now.contains(role)) {
+        (Verb::Restart, true) => {
+            let line = format!(
+                "the {role} role is stopped on this machine; {start} lifts the stop and starts it"
+            );
+            return Err((exit::USAGE, format!("[node.local_stop.stopped] {line}")));
+        }
+        (Verb::Restart, false) => String::new(),
+        (Verb::Shutdown, false) => format!(
+            "stopped on this machine; nothing the controllers store or send starts it again, and \
+             {start} lifts the stop; "
+        ),
+        (Verb::Start, true) => format!(
+            "the local stop is lifted (still stopped: {still}); the role runs if the node's role \
+             set has it (the Nodes page); "
+        ),
+        (Verb::Shutdown, true) => "already stopped on this machine; nothing changed (a service \
+             that started before the stop still runs the role: Restart-Service tenko applies it)."
+            .to_owned(),
+        (Verb::Start, false) => "not stopped on this machine; nothing changed.".to_owned(),
+    };
+    Ok((text.clone(), verb == Verb::Restart || text.is_some(), said))
+}
+
+/// `tenko dns|dhcp shutdown|start|restart`; `name` is the command as typed (`dns start`).
+pub fn command(
+    role: Role,
+    verb: Verb,
+    name: &str,
+    out: &mut impl Write,
+    err: &mut impl Write,
+) -> u8 {
+    let (privilege, service) = (Host.privilege(), crate::platform::DEFAULT_SERVICE_NAME);
+    let result = run(role, verb, name, &privilege, service, out, err);
+    let _ = match &result {
+        Ok(line) => writeln!(out, "{line}"),
+        Err((_, line)) => writeln!(err, "tenko {name}: {line}"),
+    };
+    result.map_or_else(|(status, _)| status, |_| exit::OK)
+}
+
+/// The stop file service `service` reads on Windows, by the reader's own rule: beside the
+/// configuration file the Service Control Manager starts it with.
+fn stop_file(service: &str) -> Result<PathBuf, String> {
+    let config = platform::service_config(service)?;
+    Ok(prepared::beside(Some(&config), prepared::Platform::current()).with_file_name(FILE_NAME))
+}
+
+/// The folder of the stop file of this machine's service on Windows.
+pub fn folder() -> Option<PathBuf> {
+    let file = stop_file(platform::DEFAULT_SERVICE_NAME).ok()?;
+    file.parent().map(Path::to_path_buf)
+}
+
+/// The verb on Windows, for a process with `privilege` and the service named `service`; on
+/// Linux root runs the installer's command (ADR 0040), never this.
+fn run(
+    role: Role,
+    verb: Verb,
+    name: &str,
+    privilege: &Privilege,
+    service: &str,
+    out: &mut impl Write,
+    err: &mut impl Write,
+) -> Result<String, (u8, String)> {
+    if cfg!(not(windows)) || !matches!(privilege, Privilege::Privileged { .. }) {
+        let (way, command) = elevated(name);
+        let why = match privilege {
+            Privilege::Unreadable { why } => format!("{why}; "),
+            _ => String::new(),
+        };
+        let line = format!("[node.local_stop.privilege] {why}run it {way}: {command}");
+        return Err((exit::USAGE, line));
+    }
+    let failed = |message: String| (exit::FAILURE, message);
+    let path = stop_file(service).map_err(|why| (exit::USAGE, why))?;
+    let stop = read(&path);
+    for stop in stop
+        .iter()
+        .filter(|s| s.finding.code == LOCAL_STOP_UNREADABLE)
+    {
+        let _ = writeln!(err, "tenko: {}", stop.finding.detail);
+    }
+    let (text, restart, said) = apply(role, verb, stop.as_ref())?;
+    if !restart {
+        return Ok(format!("{role}: {said}"));
+    }
+    // shortcut: no lock, so two administrators who change the stop at the same instant can
+    // lose one change; add a lock file once the uninstall removes it with the stop.
+    match &text {
+        Some(Some(text)) => write_private(&path, text.as_bytes()).map_err(|e| e.to_string()),
+        Some(None) => std::fs::remove_file(&path).map_err(|e| format!("{}: {e}", path.display())),
+        None => Ok(()),
+    }
+    .map_err(|error| failed(format!("[node.local_stop.write] {error}; nothing changed")))?;
+    let waiting = || {
+        let _ = writeln!(
+            out,
+            "{role}: the service is starting; waiting for its start to end before the restart"
+        );
+    };
+    let written = text.as_ref().map_or("", |_| "the stop is written; ");
+    match platform::restart_if_running(service, waiting) {
+        Ok(true) => Ok(format!("{role}: {said}the service restarted.")),
+        Ok(false) if verb == Verb::Restart => {
+            let (_, start) = elevated("service start");
+            Err((
+                exit::USAGE,
+                format!("the service is not running; start it with: {start}"),
+            ))
+        }
+        Ok(false) => Ok(format!(
+            "{role}: {said}the service is not running, so this applies at its next start."
+        )),
+        Err(error) => Err(failed(format!(
+            "[node.local_stop.manager] {written}the service did not restart: {error}; Get-Service \
+             {service} shows whether it runs: Start-Service {service} starts a stopped one, and \
+             Restart-Service {service} applies the stop to a running one (the Application log, \
+             source {service}, has the reason)"
+        ))),
+    }
 }
 
 #[cfg(test)]
@@ -261,5 +449,211 @@ pub(crate) mod tests {
         std::fs::write(dir.join("elsewhere"), "dns\n").expect("file");
         std::os::unix::fs::symlink(dir.join("elsewhere"), dir.join(FILE_NAME)).expect("link");
         assert_eq!(stopped(&dir.join(FILE_NAME)), set("dns,dhcp"));
+    }
+
+    /// The verb on the file whose bytes are `before` (`None`: no file), as the command reads
+    /// it: the new bytes, or `Some(None)` for removal, whether a running service restarts,
+    /// and the message.
+    fn on(before: Option<&str>, role: Role, verb: Verb) -> Result<Change, (u8, String)> {
+        let dir = TempDir::new("local-stop-apply");
+        let path = dir.join(FILE_NAME);
+        if let Some(text) = before {
+            put(&path, text);
+        }
+        apply(role, verb, read(&path).as_ref())
+    }
+
+    /// Every rule of the file: a stop adds its role, a start removes it and removes the file
+    /// with the last one, a second shutdown or a start of a role that is not stopped writes
+    /// and restarts nothing, and a restart of a stopped role is refused.
+    #[test]
+    fn the_verbs_follow_the_rules_of_the_file() {
+        let written = |text: &str| Some(Some(text.to_owned()));
+        let (dns, dhcp) = (Role::Dns, Role::Dhcp);
+        let (shutdown, start, restart) = (Verb::Shutdown, Verb::Start, Verb::Restart);
+        for (before, role, verb, text, restarts, said) in [
+            (
+                None,
+                dns,
+                shutdown,
+                written("dns\n"),
+                true,
+                "stopped on this machine;",
+            ),
+            (
+                Some("dns\n"),
+                dhcp,
+                shutdown,
+                written("dns\ndhcp\n"),
+                true,
+                "lifts the stop",
+            ),
+            (Some("dns\n"), dns, shutdown, None, false, "already stopped"),
+            (
+                Some("dhcp\ndns\n"),
+                dns,
+                start,
+                written("dhcp\n"),
+                true,
+                "still stopped: dhcp",
+            ),
+            (
+                Some("dhcp\n"),
+                dhcp,
+                start,
+                Some(None),
+                true,
+                "still stopped: none",
+            ),
+            (
+                None,
+                dns,
+                start,
+                None,
+                false,
+                "not stopped on this machine; nothing changed.",
+            ),
+            (Some("dhcp\n"), dns, restart, None, true, ""),
+            (None, dhcp, restart, None, true, ""),
+            // A file that cannot be trusted reads as both stopped; a start keeps the other.
+            (
+                Some("dns \n"),
+                dns,
+                start,
+                written("dhcp\n"),
+                true,
+                "still stopped: dhcp",
+            ),
+        ] {
+            let case = format!("{before:?} {role} {verb:?}");
+            let (new, restart_now, line) = on(before, role, verb).expect(&case);
+            assert_eq!((new, restart_now), (text, restarts), "{case}");
+            assert!(line.contains(said), "{case}: {line}");
+        }
+        for before in [Some("dns\n"), Some("dns\ndhcp\n"), Some("controller\n")] {
+            let (status, line) = on(before, dns, restart).expect_err("refused");
+            assert_eq!(status, exit::USAGE);
+            assert!(line.starts_with("[node.local_stop.stopped]"), "{line}");
+        }
+    }
+
+    /// What the command writes is what the service reads, for every stop it can write.
+    #[test]
+    fn the_written_stop_reads_back() {
+        let dir = TempDir::new("local-stop-round-trip");
+        let path = dir.join(FILE_NAME);
+        for (role, verb, roles) in [
+            (Role::Dns, Verb::Shutdown, "dns"),
+            (Role::Dhcp, Verb::Shutdown, "dns,dhcp"),
+            (Role::Dns, Verb::Start, "dhcp"),
+        ] {
+            let (text, ..) = apply(role, verb, read(&path).as_ref()).expect("applied");
+            put(&path, &text.flatten().expect("a stop"));
+            let stop = read(&path).expect("a stop");
+            assert_eq!(stop.roles, set(roles), "{role} {verb:?}");
+            assert_eq!(stop.finding.code, STOPPED_LOCALLY, "{role} {verb:?}");
+        }
+        let (text, ..) = apply(Role::Dhcp, Verb::Start, read(&path).as_ref()).expect("start");
+        assert_eq!(text, Some(None), "the last start removes the file");
+    }
+
+    /// A process that is not elevated, or whose elevation is not known or cannot be read,
+    /// gets exit 2 and the command to run instead, with why when its elevation cannot be
+    /// read, before the stop is read or written; on Linux an elevated one too, since root
+    /// runs the installer's command there.
+    #[test]
+    fn the_verbs_refuse_a_caller_that_is_not_elevated() {
+        let unreadable = Privilege::Unreadable {
+            why: "its token could not be read (the test says so)".to_owned(),
+        };
+        let refused = [Privilege::Unprivileged, Privilege::Unknown, unreadable];
+        let root = Privilege::Privileged {
+            why: "the test says so".to_owned(),
+            advice: None,
+        };
+        for privilege in refused
+            .into_iter()
+            .chain(cfg!(not(windows)).then_some(root))
+        {
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let service = "tenko-test-never-registered";
+            let result = run(
+                Role::Dns,
+                Verb::Shutdown,
+                "dns shutdown",
+                &privilege,
+                service,
+                &mut out,
+                &mut err,
+            );
+            let (status, line) = result.expect_err("refused");
+            assert_eq!(status, exit::USAGE, "{privilege:?}");
+            let way = if cfg!(windows) {
+                r#"run it in an elevated PowerShell: & "C:\Program Files\Tenko\tenko.exe" dns shutdown"#
+            } else {
+                "run it as root: sudo /usr/local/sbin/tenko dns shutdown"
+            };
+            let why = match privilege {
+                Privilege::Unreadable { .. } => "its token could not be read (the test says so); ",
+                _ => "",
+            };
+            assert_eq!(
+                line,
+                format!("[node.local_stop.privilege] {why}{way}"),
+                "{privilege:?}"
+            );
+            assert!(out.is_empty() && err.is_empty(), "{privilege:?}");
+        }
+    }
+
+    /// An elevated process on a machine without the service refuses with exit 2 and says
+    /// so; it does not fall back to a default folder.
+    #[cfg(windows)]
+    #[test]
+    fn an_elevated_verb_without_the_service_refuses() {
+        let elevated = Privilege::Privileged {
+            why: "the test says so".to_owned(),
+            advice: None,
+        };
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let service = "tenko-test-never-registered";
+        let result = run(
+            Role::Dhcp,
+            Verb::Start,
+            "dhcp start",
+            &elevated,
+            service,
+            &mut out,
+            &mut err,
+        );
+        let (status, line) = result.expect_err("refused");
+        assert_eq!(status, exit::USAGE);
+        assert!(line.contains("the service is not installed"), "{line}");
+        assert!(out.is_empty() && err.is_empty());
+    }
+
+    /// A member of tenko-cli who types the verbs gets root's command, not a parser error.
+    #[cfg(not(windows))]
+    #[test]
+    fn this_binary_names_roots_command_on_linux() {
+        use clap::Parser as _;
+        for (args, line) in [
+            (
+                ["tenko", "dns", "shutdown"],
+                "tenko dns shutdown: [node.local_stop.privilege] run it as root: sudo \
+                 /usr/local/sbin/tenko dns shutdown\n",
+            ),
+            (
+                ["tenko", "dhcp", "restart"],
+                "tenko dhcp restart: [node.local_stop.privilege] run it as root: sudo \
+                 /usr/local/sbin/tenko dhcp restart\n",
+            ),
+        ] {
+            let cli = crate::Cli::try_parse_from(args).expect("the verbs parse");
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            assert_eq!(crate::execute(&cli, &mut out, &mut err), exit::USAGE);
+            assert_eq!(String::from_utf8(err).expect("text"), line);
+            assert_eq!(out, b"");
+        }
     }
 }

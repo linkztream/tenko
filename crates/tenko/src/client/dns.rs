@@ -52,7 +52,7 @@ use tenko_dns::zone::import::HeldReason;
 use uuid::Uuid;
 
 use super::{ClientOpts, Failure, Output, Target, table};
-use crate::exit;
+use crate::{exit, local_role::Verb};
 
 // WP6.4: `tenko dns view`.
 #[path = "dns_view.rs"]
@@ -183,6 +183,9 @@ pub enum DnsCommand {
         #[command(subcommand)]
         action: kerberos::KerberosCommand,
     },
+    /// The dns role on this machine: shutdown, start, restart.
+    #[command(flatten)]
+    Local(Verb),
 }
 
 /// Subcommands of `tenko dns list`.
@@ -646,6 +649,7 @@ impl DnsCommand {
             // WP13.0
             Self::Kerberos { action } => action.client(),
             // WP10.0: end.
+            Self::Local(_) => super::NO_CLIENT,
         }
     }
 
@@ -718,6 +722,9 @@ impl DnsCommand {
             // WP13.0
             Self::Kerberos { action } => action.name(),
             // WP10.0: end.
+            Self::Local(Verb::Shutdown) => "dns shutdown",
+            Self::Local(Verb::Start) => "dns start",
+            Self::Local(Verb::Restart) => "dns restart",
         }
     }
 }
@@ -1243,6 +1250,7 @@ pub async fn run(command: &DnsCommand) -> Result<Output, Failure> {
         // WP10.0: end.
         // WP13.0
         DnsCommand::Kerberos { action } => kerberos::run(&target, action).await,
+        DnsCommand::Local(_) => Err(usage("the local role verbs use no API")),
     }
 }
 

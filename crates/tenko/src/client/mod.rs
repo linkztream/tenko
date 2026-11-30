@@ -89,6 +89,13 @@ pub const CREDENTIALS_ENV: &str = "TENKO_CREDENTIALS";
 /// Request timeout of the client commands.
 const TIMEOUT: Duration = Duration::from_secs(60);
 
+/// The options of a command that uses no API: the local role verbs.
+pub(crate) const NO_CLIENT: &ClientOpts = &ClientOpts {
+    url: None,
+    ca_file: None,
+    json: false,
+};
+
 /// Options every client command takes.
 #[derive(Debug, Clone, Default, Args)]
 pub struct ClientOpts {

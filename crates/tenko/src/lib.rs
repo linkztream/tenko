@@ -460,6 +460,12 @@ pub fn execute(cli: &Cli, out: &mut impl Write, err: &mut impl Write) -> u8 {
             err,
             client::ipam::run(action),
         ),
+        Command::Dns {
+            action: client::dns::DnsCommand::Local(verb),
+        } => local_role::command(tenko_core::Role::Dns, *verb, name, out, err),
+        Command::Dhcp {
+            action: client::dhcp::DhcpCommand::Local(verb),
+        } => local_role::command(tenko_core::Role::Dhcp, *verb, name, out, err),
         Command::Dns { action } => client_run(
             name,
             action.client().json,

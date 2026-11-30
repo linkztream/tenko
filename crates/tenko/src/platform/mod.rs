@@ -7,6 +7,21 @@ pub mod service_policy;
 mod systemd;
 #[cfg(windows)]
 mod windows;
+#[cfg(windows)]
+pub(crate) use windows::{restart_if_running, service_config};
+
+/// Elsewhere no Service Control Manager registers the service; root's own command writes
+/// the local stop there (ADR 0040).
+#[cfg(not(windows))]
+pub(crate) fn service_config(_: &str) -> Result<PathBuf, String> {
+    Err("there is no Windows service on this machine".to_owned())
+}
+
+/// Elsewhere there is no Windows service to restart.
+#[cfg(not(windows))]
+pub(crate) fn restart_if_running(_: &str, _: impl FnOnce()) -> Result<bool, String> {
+    Err("there is no Windows service on this machine".to_owned())
+}
 
 use std::{io::Write, path::PathBuf};
 

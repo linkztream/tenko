@@ -21,8 +21,9 @@
 //! offline store commands (`backup restore`, `backup create` of a stopped node, `backup
 //! verify` with its work directory, `kek rotate`, `user unlock`, `upgrade check`, `upgrade
 //! layout`), the node's own commands (`node enroll`, `status`, `renew`, `inject`, `node
-//! scan …`), `cluster join`, `setup token`, `plugin list` and `plugin test` (the plugin it
-//! executes) are covered. The unit and a container run `serve` as the owner of its files,
+//! scan …`), `cluster join`, `setup token`, `plugin list`, `plugin test` (the plugin it
+//! executes) and the local stop's `dns|dhcp shutdown|start|restart` (the folder of the stop
+//! file on Windows) are covered. The unit and a container run `serve` as the owner of its files,
 //! which passes; `service run` is started by the Service Control Manager as the service's
 //! virtual account only.
 
@@ -206,6 +207,15 @@ impl fmt::Display for Refusal {
         }
         if let Some(advice) = &self.advice {
             f.write_str(advice)
+        // The folder of the local stop: the only directory the verbs of `dns` and `dhcp` check.
+        } else if !self.binary && matches!(self.command.split(' ').next(), Some("dns" | "dhcp")) {
+            f.write_str(
+                "only SYSTEM and Administrators may own and write it: give it and its tenko.toml \
+                 to Administrators (icacls <folder> /setowner *S-1-5-32-544, and the same for \
+                 <folder>\\tenko.toml), remove every other entry that writes (icacls <folder> \
+                 lists them; icacls <folder> /remove:g <account>), check tenko.toml, then repair \
+                 the installation (msiexec /fa <package>) and run the command again",
+            )
         } else if written_by_others {
             f.write_str(
                 "an elevated process does not work in a directory the service account can \
@@ -421,6 +431,13 @@ pub fn guarded_paths(cli: &Cli) -> Option<Vec<PathBuf>> {
             action: RolesCommand::List,
         }
         | Command::Openapi => return None,
+        // The local stop of a role: the folder of the stop file, and the binary on Windows too.
+        Command::Dns {
+            action: crate::client::dns::DnsCommand::Local(_),
+        }
+        | Command::Dhcp {
+            action: crate::client::dhcp::DhcpCommand::Local(_),
+        } => crate::local_role::folder().into_iter().collect(),
         // API clients, whose modules under `client/` open no file of the data directory but
         // the node's CA root: they read the caller's own credentials and write where their
         // flags say.
@@ -1474,6 +1491,35 @@ mod tests {
                 .is_none(),
                 "{args:?}"
             );
+        }
+    }
+
+    /// The local stop's verbs are covered, so Windows checks the binary too: an elevated
+    /// administrator who runs the copy the service account writes is refused, the copy in
+    /// `Program Files` runs.
+    #[test]
+    fn the_local_role_verbs_check_the_binary_everywhere() {
+        let (_dir, data) = data_dir();
+        for args in [["dns", "shutdown"], ["dhcp", "start"], ["dns", "restart"]] {
+            let cli = parse(&args);
+            assert!(guarded_paths(&cli).is_some(), "{args:?}");
+            let facts = facts(Some(true), account(), &data, account());
+            let refusal = check_with(&cli, &facts, &arguments(&args), false)
+                .unwrap_or_else(|| panic!("{args:?}: the binary is the account's"));
+            assert!(refusal.binary, "{args:?}");
+            assert_eq!(refusal.command, args.join(" "));
+            // The folder of the stop gets its own way back; the binary keeps the usual one.
+            assert!(!refusal.to_string().contains("icacls"), "{args:?}");
+            let folder = Refusal {
+                binary: false,
+                ..refusal
+            };
+            assert!(
+                folder.to_string().contains("(icacls <folder> /setowner"),
+                "{args:?}"
+            );
+            let facts = self::facts(Some(true), root(), &data, account());
+            assert!(check_with(&cli, &facts, &arguments(&args), false).is_none());
         }
     }
 

@@ -390,6 +390,20 @@ pub fn registered_executable(image_path: &str) -> PathBuf {
     PathBuf::from(executable)
 }
 
+/// The value of `--config` among the arguments after the executable of such an image path
+/// (read as [`registered_executable`] reads it): one word, or one quoted string, as the
+/// Service Control Manager stores the arguments (a path holds no `"`). Only a file on a
+/// drive counts: the service starts in the system directory, a command elsewhere.
+pub fn registered_config(image_path: &str) -> Option<PathBuf> {
+    let (_, arguments) = image_path.split_once(registered_executable(image_path).to_str()?)?;
+    let value = arguments.split_once(" --config ")?.1;
+    let (quoted, end) = value
+        .strip_prefix('"')
+        .map_or((value, ' '), |quoted| (quoted, '"'));
+    let value = quoted.split(end).next()?;
+    (value.get(1..3) == Some(":\\") && !value.ends_with('\\')).then(|| PathBuf::from(value))
+}
+
 /// The data directory of a service whose executable is the layout's
 /// `<data_dir>\updates\current\<binary>`; `None` for an executable registered as itself.
 /// The path is read as text with either separator, so the rule reads the same on every
@@ -754,5 +768,46 @@ mod tests {
             "{refused}"
         );
         assert!(refused.contains("Application log"), "{refused}");
+    }
+
+    /// The configuration file of the image path the Service Control Manager holds: one word,
+    /// or one quoted string with spaces; a relative path, a missing value or no `--config`
+    /// is none, so the local stop is never written beside a guess.
+    #[test]
+    fn the_image_path_names_the_configuration_file() {
+        let exe =
+            r#""C:\Program Files\Tenko\data\updates\current\tenko.exe" service run --name tenko"#;
+        for (rest, config) in [
+            (
+                r" --config C:\ProgramData\Tenko\tenko.toml",
+                Some(r"C:\ProgramData\Tenko\tenko.toml"),
+            ),
+            (
+                r#" --config "D:\Tenko Config\tenko.toml" --data-dir "D:\Tenko Data" --payload x"#,
+                Some(r"D:\Tenko Config\tenko.toml"),
+            ),
+            (
+                r" --config C:\Tenko\tenko.toml --data-dir D:\data",
+                Some(r"C:\Tenko\tenko.toml"),
+            ),
+            (r" --config tenko.toml", None),
+            (r" --config C:\ --data-dir D:\data", None),
+            (r" --config conf\tenko.toml --data-dir D:\data", None),
+            (r#" --config "" --data-dir D:\data"#, None),
+            (" --config ", None),
+            (" --config", None),
+            (r" --data-dir D:\data", None),
+        ] {
+            let image = format!("{exe}{rest}");
+            assert_eq!(
+                registered_config(&image),
+                config.map(PathBuf::from),
+                "{image}"
+            );
+        }
+        // The executable's own path is no argument, whatever its folder is named.
+        let image = r#""D:\x --config C:\y\tenko.exe" service run --config C:\Tenko\tenko.toml"#;
+        let config = PathBuf::from(r"C:\Tenko\tenko.toml");
+        assert_eq!(registered_config(image), Some(config), "{image}");
     }
 }

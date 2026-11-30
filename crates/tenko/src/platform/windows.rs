@@ -352,6 +352,49 @@ fn stop_and_wait(service: &Service, name: &str) -> Result<bool, Failure> {
     }
 }
 
+/// The configuration file service `name` is registered with: `--config` of its image path,
+/// which only Administrators and SYSTEM change. The local stop lies beside it.
+pub(crate) fn service_config(name: &str) -> Result<PathBuf, String> {
+    let manager = connect(ServiceManagerAccess::CONNECT).map_err(|failure| failure.message)?;
+    let service = open(&manager, name, ServiceAccess::QUERY_CONFIG).map_err(|f| f.message)?;
+    let what = format!("cannot read the configuration of `{name}`");
+    let image = service.query_config().map_err(|e| scm_message(&what, &e))?;
+    service_policy::registered_config(&image.executable_path.to_string_lossy()).ok_or_else(|| {
+        format!("service `{name}` names no --config file; reinstall it with the MSI")
+    })
+}
+
+/// Restarts service `name` if it runs, for the local stop (`crate::local_role`). A start
+/// under way ends first, with `waiting` called once: a stop sent to a starting service fails,
+/// and that process may have read the old stop. Returns whether it ran.
+pub(crate) fn restart_if_running(name: &str, waiting: impl FnOnce()) -> Result<bool, String> {
+    let restart = || -> Result<bool, Failure> {
+        let manager = connect(ServiceManagerAccess::CONNECT)?;
+        let access = ServiceAccess::QUERY_STATUS | ServiceAccess::STOP | ServiceAccess::START;
+        let service = open(&manager, name, access)?;
+        let query = || service.query_status();
+        let queried = query().map_err(|e| Failure::scm(&format!("cannot query `{name}`"), &e));
+        match queried?.current_state {
+            ServiceState::Running => {}
+            ServiceState::StartPending => {
+                waiting();
+                // A start that fails leaves it stopped, which stop_and_wait reports as not running.
+                let _ = wait_started(query, name, START_TIMEOUT, RESTART_WAIT, POLL_INTERVAL);
+            }
+            _ => return Ok(false),
+        }
+        if !stop_and_wait(&service, name)? {
+            return Ok(false);
+        }
+        service
+            .start::<&str>(&[])
+            .map_err(|error| Failure::scm(&format!("cannot start service `{name}`"), &error))?;
+        wait_started(query, name, START_TIMEOUT, RESTART_WAIT, POLL_INTERVAL)?;
+        Ok(true)
+    };
+    restart().map_err(|failure| failure.message)
+}
+
 // ---------------------------------------------------------------------------------------
 // service install
 // ---------------------------------------------------------------------------------------
@@ -1609,6 +1652,58 @@ mod tests {
             run.payload.as_deref(),
             Some(Path::new(r"C:\Program Files\Tenko\tenko.exe"))
         );
+    }
+
+    /// The service and the local stop's command find the stop at one path: the service
+    /// remembers the `--config` it is started with, the command reads the same value from the
+    /// image path the Service Control Manager holds (each argument quoted when it holds a
+    /// space), and both put the file beside it with the reader's rule.
+    #[test]
+    fn the_service_and_the_command_find_the_stop_at_one_path() {
+        use crate::{local_role::FILE_NAME, prepared};
+        for config in [
+            r"C:\ProgramData\Tenko\tenko.toml",
+            r"D:\Tenko Config\tenko.toml",
+        ] {
+            let arguments = launch_arguments(
+                "tenko",
+                Path::new(config),
+                Some(Path::new(r"D:\Tenko Data")),
+                Some(Path::new(r"C:\Program Files\Tenko\tenko.exe")),
+            );
+            let quote = |word: String| {
+                if word.contains(' ') {
+                    format!("\"{word}\"")
+                } else {
+                    word
+                }
+            };
+            let exe = r"D:\Tenko Data\updates\current\tenko.exe".to_owned();
+            let image: Vec<String> = std::iter::once(exe)
+                .chain(text(&arguments))
+                .map(quote)
+                .collect();
+            let cli = crate::Cli::try_parse_from(
+                std::iter::once(OsString::from("tenko")).chain(arguments),
+            )
+            .expect("the launch arguments parse");
+            let crate::Command::Service {
+                action: ServiceCommand::Run(run),
+            } = cli.command
+            else {
+                panic!("not `service run`");
+            };
+            let beside = |config: &Path| {
+                prepared::beside(Some(config), prepared::Platform::Windows)
+                    .with_file_name(FILE_NAME)
+            };
+            let written = service_policy::registered_config(&image.join(" ")).expect("--config");
+            assert_eq!(beside(&written), beside(&run.config), "{config}");
+            assert_eq!(
+                beside(&run.config),
+                Path::new(config).with_file_name(FILE_NAME)
+            );
+        }
     }
 
     #[test]
