@@ -2432,8 +2432,6 @@ export type MessageKey =
   | "dhcp.reserve.field.status"
   | "dhcp.reserve.host_new"
   | "dhcp.reserve.host_option"
-  | "dhcp.reserve.in_pool"
-  | "dhcp.reserve.in_pool_lease"
   | "dhcp.reserve.interface_new"
   | "dhcp.reserve.loading"
   | "dhcp.reserve.mode.dynamic"
@@ -2455,7 +2453,6 @@ export type MessageKey =
   | "dhcp.reserve.status.active"
   | "dhcp.reserve.status.planned"
   | "dhcp.reserve.title"
-  | "dhcp.reserve.use_free"
   | "dhcp.reserve.will.address_bound"
   | "dhcp.reserve.will.address_kept"
   | "dhcp.reserve.will.address_new"
@@ -4576,6 +4573,7 @@ export type MessageKey =
   | "errors.dhcp.pool.not_pool"
   | "errors.dhcp.pool.outside"
   | "errors.dhcp.reservation.conflict"
+  | "errors.dhcp.reservation.leased"
   | "errors.dhcp.reservation.no_identity"
   | "errors.dhcp.scope.attached"
   | "errors.dhcp.scope.exists"
@@ -9127,8 +9125,6 @@ export interface MessageArgs {
   "dhcp.reservations.lease_ends": { when: string | number };
   "dhcp.reservations.lease_other": { client: string | number };
   "dhcp.reserve.host_option": { mode: string | number; name: string | number };
-  "dhcp.reserve.in_pool": { first: string | number; ip: string | number; last: string | number };
-  "dhcp.reserve.in_pool_lease": { first: string | number; ip: string | number; last: string | number };
   "dhcp.reserve.no_scope": { ip: string | number };
   "dhcp.reserve.open_host": { host: string | number };
   "dhcp.reserve.outside": { cidr: string | number; ip: string | number };
@@ -9138,7 +9134,6 @@ export interface MessageArgs {
   "dhcp.reserve.scope_not_serving": { cidr: string | number };
   "dhcp.reserve.scope_served": { cidr: string | number };
   "dhcp.reserve.title": { ip: string | number };
-  "dhcp.reserve.use_free": { ip: string | number };
   "dhcp.reserve.will.address_bound": { ip: string | number; name: string | number };
   "dhcp.reserve.will.address_kept": { ip: string | number; status: string | number };
   "dhcp.reserve.will.address_new": { ip: string | number; name: string | number; status: string | number };
@@ -9544,6 +9539,7 @@ export interface MessageArgs {
   "errors.dhcp.lease_times.invalid": { field: string | number };
   "errors.dhcp.option_def.in_use": { by: string | number };
   "errors.dhcp.policy.invalid": { field: string | number };
+  "errors.dhcp.reservation.leased": { ip: string | number; until: string | number };
   "errors.dhcp.scope.invalid": { field: string | number };
   "errors.dhcp.settings.invalid": { field: string | number };
   "errors.dhcp.shared_network.in_use": { count: number };
@@ -12865,8 +12861,6 @@ export const messageKeys: readonly MessageKey[] = [
   "dhcp.reserve.field.status",
   "dhcp.reserve.host_new",
   "dhcp.reserve.host_option",
-  "dhcp.reserve.in_pool",
-  "dhcp.reserve.in_pool_lease",
   "dhcp.reserve.interface_new",
   "dhcp.reserve.loading",
   "dhcp.reserve.mode.dynamic",
@@ -12888,7 +12882,6 @@ export const messageKeys: readonly MessageKey[] = [
   "dhcp.reserve.status.active",
   "dhcp.reserve.status.planned",
   "dhcp.reserve.title",
-  "dhcp.reserve.use_free",
   "dhcp.reserve.will.address_bound",
   "dhcp.reserve.will.address_kept",
   "dhcp.reserve.will.address_new",
@@ -15009,6 +15002,7 @@ export const messageKeys: readonly MessageKey[] = [
   "errors.dhcp.pool.not_pool",
   "errors.dhcp.pool.outside",
   "errors.dhcp.reservation.conflict",
+  "errors.dhcp.reservation.leased",
   "errors.dhcp.reservation.no_identity",
   "errors.dhcp.scope.attached",
   "errors.dhcp.scope.exists",

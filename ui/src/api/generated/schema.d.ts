@@ -4933,9 +4933,10 @@ export interface paths {
         /**
          * Create a range in a prefix
          * @description The range lies inside the prefix (`ipam.range.outside_prefix`), does not overlap another
-         *     range of the prefix (`ipam.range.overlap`) and a DHCP pool must not cover the address of
-         *     a host with a DHCP reservation (`ipam.range.covers_reservation`). Ranges belong to
-         *     network prefixes only (`ipam.range.not_in_network`).
+         *     range of the prefix (`ipam.range.overlap`) and a delegation pool must not cover the
+         *     address of a host with a DHCP reservation (`ipam.range.covers_reservation`); an address
+         *     pool may, and keeps it for its client (IPAM-23). Ranges belong to network prefixes only
+         *     (`ipam.range.not_in_network`).
          */
         post: operations["create_range"];
         delete?: never;
@@ -28284,7 +28285,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
-            /** @description The address exists in the VRF, no prefix contains it, it is a network or broadcast address, a DHCP pool covers it for a reserved host, the VRF or interface is missing, or the identifier is in use (`ipam.address.duplicate`, `ipam.address.no_prefix`, `ipam.address.network_or_broadcast`, `ipam.address.in_dhcp_pool`, `ipam.reference_missing`, `ipam.id_taken`) */
+            /** @description The address exists in the VRF, no prefix contains it, it is a network or broadcast address, a delegation pool covers it for a reserved host, the VRF or interface is missing, or the identifier is in use (`ipam.address.duplicate`, `ipam.address.no_prefix`, `ipam.address.network_or_broadcast`, `ipam.address.in_dhcp_pool`, `ipam.reference_missing`, `ipam.id_taken`) */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -28898,7 +28899,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
-            /** @description Another reserved host holds the address or presents the client identity in the scope (`dhcp.reservation.conflict`, IPAM-23), the interface has no MAC address or client identifier (`dhcp.reservation.no_identity`, IPAM-18), the address lies in a DHCP pool (`ipam.address.in_dhcp_pool`), or another IPAM conflict (`ipam.name_taken`, `ipam.reference_missing`, `ipam.object_deleted`, `ipam.status.transition`, `ipam.plan.unacknowledged`) */
+            /** @description Another reserved host holds the address or presents the client identity in the scope (`dhcp.reservation.conflict`, IPAM-23), the interface has no MAC address or client identifier (`dhcp.reservation.no_identity`, IPAM-18), the address lies in a DHCPv6 delegation pool (`ipam.address.in_dhcp_pool`), or another IPAM conflict (`ipam.name_taken`, `ipam.reference_missing`, `ipam.object_deleted`, `ipam.status.transition`, `ipam.plan.unacknowledged`) */
             409: {
                 headers: {
                     [name: string]: unknown;
