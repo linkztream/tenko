@@ -6,7 +6,11 @@
   Installs the MSI unattended with the controller and dns roles (DNS on a high loopback
   port), checks the running service, the health probe, the setup token, the layout, the
   privileges of the service token (sc.exe qprivs: SeChangeNotifyPrivilege alone), the
-  firewall rules and that they are bound to the service, upgrades to a second package of a
+  firewall rules and that they are bound to the service, the local stop of the dns role
+  (refused for a standard user created for that call and removed again; the role off while
+  stopped; only SYSTEM and Administrators write the stop file and its folder; refused while
+  Authenticated Users may create in that folder; lifted again),
+  upgrades to a second package of a
   higher version (or reinstalls the same package when -UpgradeMsi is not given), checks that
   the installer ran nothing against the data directory, that the service looked at the new
   tenko.exe at its start and runs again with the data kept, uninstalls and checks that the
@@ -103,6 +107,41 @@ function Invoke-MsiexecOk([string]$Name, [string[]]$Arguments) {
 function Invoke-Tenko([string[]]$Arguments) {
     $output = & $Exe @Arguments 2>&1 | Out-String
     [pscustomobject]@{ Code = $LASTEXITCODE; Output = $output.TrimEnd() }
+}
+
+# Runs tenko.exe as a standard user created for this call, whose token is not elevated, and
+# removes the user again.
+function Invoke-TenkoUnelevated([string[]]$Arguments) {
+    $name = 'tenko-smoke-' + [guid]::NewGuid().ToString('N').Substring(0, 8)
+    $password = ConvertTo-SecureString ([guid]::NewGuid().ToString() + 'aA1!') -AsPlainText -Force
+    New-LocalUser -Name $name -Password $password | Out-Null
+    $errFile = Join-Path $LogDir "msi-smoke-$name.err"
+    try {
+        $credential = [pscredential]::new(".\$name", $password)
+        $process = Start-Process -FilePath $Exe -ArgumentList $Arguments -Credential $credential `
+            -WorkingDirectory $env:SystemRoot -RedirectStandardError $errFile -Wait -PassThru
+        [pscustomobject]@{ Code = $process.ExitCode; Output = (Get-Content -LiteralPath $errFile -Raw) }
+    }
+    finally {
+        Remove-LocalUser -Name $name
+        Remove-Item -LiteralPath $errFile -ErrorAction SilentlyContinue
+    }
+}
+
+# Only SYSTEM and Administrators may write, delete or change the access list of $Path; the
+# service account (through Users) reads it.
+function Assert-NoOtherWriter([string]$Path) {
+    # The generic rights (GENERIC_ALL, GENERIC_WRITE) show as raw numbers in Get-Acl.
+    $write = [long][Security.AccessControl.FileSystemRights]'Write, Delete, DeleteSubdirectoriesAndFiles, ChangePermissions, TakeOwnership' -bor 0x50000000
+    $acl = Get-Acl -LiteralPath $Path
+    foreach ($rule in $acl.Access) {
+        $sid = $rule.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value
+        $writes = $rule.AccessControlType -eq 'Allow' -and ([long]$rule.FileSystemRights -band $write)
+        Assert-That (-not $writes -or $sid -in 'S-1-5-18', 'S-1-5-32-544') "$Path lets $($rule.IdentityReference) write it"
+    }
+    $owner = (New-Object Security.Principal.NTAccount $acl.Owner).Translate([Security.Principal.SecurityIdentifier]).Value
+    Assert-That ($owner -in 'S-1-5-18', 'S-1-5-32-544') "$Path belongs to $($acl.Owner)"
+    Write-Host "$Path`: only SYSTEM and Administrators write it"
 }
 
 # The installed products named Tenko DDI, from the uninstall registry.
@@ -218,7 +257,7 @@ $installArgs = @(
 $failed = $false
 try {
     # -----------------------------------------------------------------------------------
-    Write-Step '1/7 silent install'
+    Write-Step '1/8 silent install'
     $script:Installed = $true
     Invoke-MsiexecOk 'install' (@('/i', "`"$Msi`"") + $installArgs)
     Assert-That (Test-Path -LiteralPath $Exe) "$Exe is missing"
@@ -244,7 +283,7 @@ try {
     Assert-That ($record -match 'roles=controller,dns,dhcp,probe') "prepared-roles does not name every role: $record"
 
     # -----------------------------------------------------------------------------------
-    Write-Step '2/7 service running, health, setup token'
+    Write-Step '2/8 service running, health, setup token'
     Assert-Running 'after the install'
     $token = Invoke-Tenko @('setup', 'token', '--config', $ConfigFile)
     Assert-That ($token.Code -eq 0 -and $token.Output.Trim().Length -gt 0) "tenko setup token failed (status $($token.Code)): $($token.Output)"
@@ -253,13 +292,50 @@ try {
     $configHash = (Get-FileHash -LiteralPath $ConfigFile).Hash
 
     # -----------------------------------------------------------------------------------
+    Write-Step '3/8 local stop of the dns role'
+    $stopFile = Join-Path (Split-Path -Parent $ConfigFile) 'local-stop'
+    $plain = Invoke-TenkoUnelevated @('dns', 'shutdown')
+    Assert-That ($plain.Code -eq 2 -and $plain.Output -match '\[node\.local_stop\.privilege\]') "a process that is not elevated was not refused (status $($plain.Code)): $($plain.Output)"
+    Assert-That (-not (Test-Path -LiteralPath $stopFile)) 'a refused call wrote the stop'
+    $stop = Invoke-Tenko @('dns', 'shutdown')
+    Assert-That ($stop.Code -eq 0 -and $stop.Output -match 'the service restarted') "tenko dns shutdown failed (status $($stop.Code)): $($stop.Output)"
+    Assert-That ((Get-Content -LiteralPath $stopFile -Raw) -eq "dns`n") "local-stop does not name dns alone: $(Get-Content -LiteralPath $stopFile -Raw)"
+    $plainStart = Invoke-TenkoUnelevated @('dns', 'start')
+    Assert-That ($plainStart.Code -eq 2 -and $plainStart.Output -match '\[node\.local_stop\.privilege\]') "a process that is not elevated lifted or tried to lift the stop (status $($plainStart.Code)): $($plainStart.Output)"
+    Assert-That ((Get-Content -LiteralPath $stopFile -Raw) -eq "dns`n") 'a refused call changed the stop'
+    Assert-NoOtherWriter $stopFile
+    Assert-NoOtherWriter (Split-Path -Parent $stopFile)
+    Wait-Until -TimeoutSec 120 -What 'service running with dns stopped' -Test { (Get-ServiceState) -eq 'Running' } | Out-Null
+    Assert-That ($null -eq (Get-NetTCPConnection -LocalPort $DnsPort -State Listen -ErrorAction SilentlyContinue)) "TCP $DnsPort still listens after the stop"
+    # A configuration folder that another account may write is refused, and the stop stays.
+    $folder = Split-Path -Parent $stopFile
+    try {
+        & icacls.exe $folder /grant '*S-1-5-11:(AD)' | Out-Null
+        Assert-That ($LASTEXITCODE -eq 0) "icacls could not grant Authenticated Users a create right on $folder"
+        $open = Invoke-Tenko @('dns', 'start')
+        Assert-That ($open.Code -eq 2 -and $open.Output -match '\[exec\.unsafe_owner\]') "a configuration folder that Authenticated Users may write was not refused (status $($open.Code)): $($open.Output)"
+        Assert-That ((Get-Content -LiteralPath $stopFile -Raw) -eq "dns`n") 'a refused call changed the stop'
+    }
+    finally {
+        & icacls.exe $folder /remove:g '*S-1-5-11' | Out-Null
+    }
+    Assert-NoOtherWriter $folder
+    $again = Invoke-Tenko @('dns', 'shutdown')
+    Assert-That ($again.Code -eq 0 -and $again.Output -match 'already stopped') "a second shutdown changed something (status $($again.Code)): $($again.Output)"
+    $restart = Invoke-Tenko @('dns', 'restart')
+    Assert-That ($restart.Code -eq 2 -and $restart.Output -match '\[node\.local_stop\.stopped\]') "restart of a stopped role was not refused (status $($restart.Code)): $($restart.Output)"
+    $lift = Invoke-Tenko @('dns', 'start')
+    Assert-That ($lift.Code -eq 0 -and -not (Test-Path -LiteralPath $stopFile)) "tenko dns start did not remove the stop (status $($lift.Code)): $($lift.Output)"
+    Assert-Running 'after the stop was lifted'
+
+    # -----------------------------------------------------------------------------------
     if ($UpgradeMsi) {
-        Write-Step '3/7 silent upgrade to the second package'
+        Write-Step '4/8 silent upgrade to the second package'
         Invoke-MsiexecOk 'upgrade' @('/i', "`"$UpgradeMsi`"")
         Assert-That (@(Get-TenkoProducts).Count -eq 1) "after the upgrade $(@(Get-TenkoProducts).Count) products named $ProductName are installed"
         $current = $UpgradeMsi
     } else {
-        Write-Step '3/7 silent reinstall of the same package'
+        Write-Step '4/8 silent reinstall of the same package'
         Invoke-MsiexecOk 'reinstall' @('/i', "`"$Msi`"", 'REINSTALL=ALL', 'REINSTALLMODE=vomus')
         $current = $Msi
     }
@@ -280,7 +356,7 @@ try {
     Assert-That ((Get-FirewallPorts 'Tenko DDI DNS (UDP)') -eq "$DnsPort") 'the upgrade lost the DNS firewall rule'
 
     # -----------------------------------------------------------------------------------
-    Write-Step '4/7 silent uninstall keeps the configuration and the data'
+    Write-Step '5/8 silent uninstall keeps the configuration and the data'
     Invoke-MsiexecOk 'uninstall' @('/x', "`"$current`"")
     $script:Installed = $false
     Assert-That ($null -eq (Get-ServiceState)) 'the service is still registered after the uninstall'
@@ -294,7 +370,7 @@ try {
 
     # -----------------------------------------------------------------------------------
     # No properties: the remembered ones apply, the data directory among them.
-    Write-Step '5/7 install again over the kept configuration and data'
+    Write-Step '6/8 install again over the kept configuration and data'
     $script:Installed = $true
     Invoke-MsiexecOk 'reinstall-kept' @('/i', "`"$current`"")
     Assert-Running 'over the kept data'
@@ -310,7 +386,7 @@ try {
     Assert-Privileges 'over the kept data'
 
     # -----------------------------------------------------------------------------------
-    Write-Step '6/7 silent uninstall with TENKO_PURGE=1'
+    Write-Step '7/8 silent uninstall with TENKO_PURGE=1'
     Invoke-MsiexecOk 'purge' @('/x', "`"$current`"", 'TENKO_PURGE=1')
     $script:Installed = $false
     Assert-That ($null -eq (Get-ServiceState)) 'the service is still registered after the purge'
@@ -318,7 +394,7 @@ try {
     Assert-That (-not (Test-Path -LiteralPath $ConfigFile)) "$ConfigFile is still there after the purge"
 
     # -----------------------------------------------------------------------------------
-    Write-Step '7/7 nothing left'
+    Write-Step '8/8 nothing left'
     Assert-That (@(Get-TenkoProducts).Count -eq 0) "$ProductName is still registered as installed"
     Assert-That (-not (Test-Path -LiteralPath 'HKLM:\SOFTWARE\Tenko\Installer')) 'the remembered properties are still in the registry'
     Write-Host 'msi-smoke: all steps passed'
