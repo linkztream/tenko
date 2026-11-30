@@ -476,7 +476,7 @@ export interface paths {
         put?: never;
         /**
          * Find the approval of a typed code
-         * @description An administrator's own session that signed in within the last five minutes (a passkey under Hardened). The code is compared in constant time with the code of every pending approval over this node's root; the answer is the request in full: the plan, the machine, user and version as the script reported them, and the source address. Five wrong codes from one browser session within ten minutes lock its lookups for ten minutes. A wrong code is audited as `auth.approval.refuse`, at most once a minute per session.
+         * @description An administrator's own session that signed in within the last five minutes (a passkey under Hardened). The code is compared in constant time with the code of every pending approval over this node's root; the answer is the request in full: the plan, the machine, user and version as the script reported them, and the source address; for a plan that flips, `unsigned_transfers` says whether the Hardened profile is in force, to which the domain controllers' transfers of the run's zones without TSIG are a named exception, and under Hardened names their addresses outside the transfer site, whose transfers are refused. Five wrong codes from one browser session within ten minutes lock its lookups for ten minutes. A wrong code is audited as `auth.approval.refuse`, at most once a minute per session.
          */
         post: operations["look_up_approval"];
         delete?: never;
@@ -4144,7 +4144,7 @@ export interface paths {
         put?: never;
         /**
          * Start a takeover run's window
-         * @description Scope: `migrate.write`, an interactive session that signed in within five minutes. A person starts the window of a takeover run (ADR 0038): for each DHCP server of the plan the run's mirror and the configuration hash the person was shown, which must be the stored one and the newest push this controller took since its start, with no open loss entry; the two mirrors of a two-server plan paired with each other; and every zone of the plan created by the run. From then on the run's delegated session creates no mirror and no zone; the script's phase 4 checks the bound configurations before any change. A later call replaces the window; the run's close ends it. Refused under the Hardened profile for a plan that flips the zones. Audited as `migrate.run.window`.
+         * @description Scope: `migrate.write`, an interactive session that signed in within five minutes. A person starts the window of a takeover run (ADR 0038): for each DHCP server of the plan the run's mirror and the configuration hash the person was shown, which must be the stored one and the newest push this controller took since its start, with no open loss entry; the two mirrors of a two-server plan paired with each other; and every zone of the plan created by the run. From then on the run's delegated session creates no mirror and no zone; the script's phase 4 checks the bound configurations before any change. A later call replaces the window; the run's close ends it. Audited as `migrate.run.window`.
          */
         post: operations["start_run_window"];
         delete?: never;
@@ -7073,6 +7073,7 @@ export interface components {
             source: string;
             /** @description `pending`, `approved`, `denied`, `consumed` or `expired`. */
             state: string;
+            unsigned_transfers?: components["schemas"]["UnsignedTransfers"] | null;
         };
         /**
          * @description The body of an approval: for a proposal that offers names (`choices`), which one the
@@ -16131,7 +16132,9 @@ export interface components {
             controller: boolean;
             /**
              * @description What the node should know about the set, which does not refuse it:
-             *     `node.roles.privileges`, `node.roles.unprepared`, `node.roles.dns_resolver`.
+             *     `node.roles.privileges`, `node.roles.unprepared`, `node.roles.dns_resolver`, and a
+             *     role root stopped on the machine, `node.roles.stopped_locally` or
+             *     `node.roles.local_stop_unreadable`.
              */
             findings: components["schemas"]["StatusWarning"][];
             /**
@@ -16157,8 +16160,16 @@ export interface components {
              * @description The revision of the stored set, also the `ETag`.
              */
             revision?: number | null;
-            /** @description The roles the node runs now; known for the node of the controller that answers. */
+            /**
+             * @description The roles the node runs now, without a role its local stop keeps off; known for the
+             *     node of the controller that answers.
+             */
             running?: string[] | null;
+            /**
+             * @description The roles the local stop of the node keeps off (`docs/cluster.md` section 13.6);
+             *     known for the node of the controller that answers.
+             */
+            stopped?: string[];
             /** @description Whether a set is stored for the node. */
             stored: boolean;
         };
@@ -25522,6 +25533,23 @@ export interface components {
             /** @description How many tokens. */
             count: number;
         };
+        /**
+         * @description The transfers without TSIG that a plan's flip lets the domain controllers fetch, at the
+         *     addresses of the plan's controllers: the run's access list `takeover-<run>` and the NOTIFY
+         *     targets hold these addresses.
+         */
+        UnsignedTransfers: {
+            /**
+             * @description Whether the Hardened profile is in force, to which these transfers are a named
+             *     exception.
+             */
+            hardened: boolean;
+            /**
+             * @description Under Hardened, those outside the transfer site: Windows DNS cannot use XoT, so their
+             *     transfers are refused. Empty under the other profiles.
+             */
+            off_site: string[];
+        };
         /** @description Updates an address. */
         UpdateAddress: {
             /**
@@ -29487,7 +29515,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
-            /** @description The approval was decided before (`auth.approval.consumed`), the domain has an open run with another plan; `params.run` names it (`migrate.run.plan`); or, for a new run, the Hardened profile refuses a plan that flips the zones, since the domain controllers cannot sign their transfers; `detail` says what to do (`migrate.run.profile`) */
+            /** @description The approval was decided before (`auth.approval.consumed`), the domain has an open run with another plan; `params.run` names it (`migrate.run.plan`); or, for a new run under the Hardened profile, a plan that flips the zones whose domain controller has no address inside the transfer site, since Windows DNS cannot use XoT; `params.controller` names it and `detail` says what to do (`migrate.run.site`) */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -37472,6 +37500,15 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
+            /** @description The change adds an entry to a takeover run's access list while it lets the run's zones transfer without TSIG to the run's domain controllers; removing entries, a new name and a new description pass (`dns.acl.run_list`, parameter `zones`) */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
             /** @description The access list changed since it was read (`If-Match`) */
             412: {
                 headers: {
@@ -40176,7 +40213,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
-            /** @description A view names a scope the change removes (`dns.view.in_use`, parameters `scope` and `by`) */
+            /** @description A view names a scope the change removes (`dns.view.in_use`, parameters `scope` and `by`), or the change would let a takeover run's domain controllers transfer the zone without TSIG, which only the run's flip does (`dns.zone.run_list`, parameter `list`) */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -40388,7 +40425,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
-            /** @description The zone is not of the kind the flip starts from, or is a catalog zone (`dns.zone.flip.not_secondary`, `dns.zone.flip.not_primary`, `dns.zone.flip.catalog`); for a takeover script's delegated session, a zone whose transfer settings a person changed (`migrate.run.transfer`, `params.zone`), the run's access list holding other entries, or a person's list holding its name (`migrate.run.acl`, `params.name`), or a flip to primary under the Hardened profile (`migrate.run.profile`); each `detail` says what to do */
+            /** @description The zone is not of the kind the flip starts from, or is a catalog zone (`dns.zone.flip.not_secondary`, `dns.zone.flip.not_primary`, `dns.zone.flip.catalog`); for a takeover script's delegated session, a zone a person changed since the run created it whose transfer settings are not the run's (`migrate.run.transfer`, `params.zone`), the run's access list holding an entry that is not an address of the plan's domain controllers, or a person's list holding its name (`migrate.run.acl`, `params.name`); each `detail` says what to do */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -46727,7 +46764,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
-            /** @description The run is not ready, `detail` says what to do (`migrate.run.binding`, `params.reason`: `missing` a server without its run mirror or without an entry for it; `hash` a hash that is not the stored one, or not that of the newest push this controller took since its start and within the mirror's stale time; `losses` open loss entries; `pair` mirrors not paired with each other; each with `params.server`; `extra` an entry that names no run mirror of the plan, or a second entry for one, with the plan's number of DHCP servers in `params.servers`; `zones` a plan zone the run did not create, `params.zone`); the Hardened profile refuses the domain controllers' unsigned transfers, `detail` says what to do (`migrate.run.profile`); or the run changed meanwhile (`auth.conflict`) */
+            /** @description The run is not ready, `detail` says what to do (`migrate.run.binding`, `params.reason`: `missing` a server without its run mirror or without an entry for it; `hash` a hash that is not the stored one, or not that of the newest push this controller took since its start and within the mirror's stale time; `losses` open loss entries; `pair` mirrors not paired with each other; each with `params.server`; `extra` an entry that names no run mirror of the plan, or a second entry for one, with the plan's number of DHCP servers in `params.servers`; `zones` a plan zone the run did not create, `params.zone`); or the run changed meanwhile (`auth.conflict`) */
             409: {
                 headers: {
                     [name: string]: unknown;

@@ -383,6 +383,8 @@ export type MessageKey =
   | "approve.step_up.sign_in"
   | "approve.step_up.title"
   | "approve.title"
+  | "approve.unsigned.hardened"
+  | "approve.unsigned.off_site"
   | "audit.action.auth.access.denied"
   | "audit.action.auth.approval.approve"
   | "audit.action.auth.approval.collect"
@@ -545,6 +547,8 @@ export type MessageKey =
   | "audit.action.dns.record.import"
   | "audit.action.dns.recursion.prime"
   | "audit.action.dns.recursion.unwanted_flush"
+  | "audit.action.dns.transfer.exception_end"
+  | "audit.action.dns.transfer.exception_start"
   | "audit.action.dns.transfer.trigger"
   | "audit.action.dns.trust_anchor.add"
   | "audit.action.dns.trust_anchor.refresh"
@@ -4586,6 +4590,7 @@ export type MessageKey =
   | "errors.dhcp.store_refused"
   | "errors.dns.acl.in_use"
   | "errors.dns.acl.not_found"
+  | "errors.dns.acl.run_list"
   | "errors.dns.blocking.log_off"
   | "errors.dns.default_zone.invalid"
   | "errors.dns.forwarder.invalid"
@@ -4628,6 +4633,7 @@ export type MessageKey =
   | "errors.dns.zone.exists"
   | "errors.dns.zone.invalid"
   | "errors.dns.zone.not_found"
+  | "errors.dns.zone.run_list"
   | "errors.dns.zone.secondary"
   | "errors.dns.zonefile.invalid"
   | "errors.findings.not_found"
@@ -4757,6 +4763,7 @@ export type MessageKey =
   | "errors.ipam.vlan.controllers_unavailable"
   | "errors.ipam.vlan.duplicate"
   | "errors.ipam.vlan.invalid_request"
+  | "errors.migrate.run.site"
   | "errors.modules.conflict"
   | "errors.modules.pinned"
   | "errors.modules.store"
@@ -6801,7 +6808,9 @@ export type MessageKey =
   | "nodes.roles.confirm_restart"
   | "nodes.roles.confirm_title"
   | "nodes.roles.finding.dns_resolver"
+  | "nodes.roles.finding.local_stop_unreadable"
   | "nodes.roles.finding.privileges"
+  | "nodes.roles.finding.stopped_locally"
   | "nodes.roles.finding.unprepared"
   | "nodes.roles.hint.controller"
   | "nodes.roles.hint.dhcp"
@@ -8789,6 +8798,7 @@ export interface MessageArgs {
   "approve.field.dhcp_servers": { count: string | number };
   "approve.field.scopes": { count: string | number };
   "approve.field.zones": { count: string | number };
+  "approve.unsigned.off_site": { addresses: string | number };
   "audit.chain.broken": { seq: string | number };
   "audit.chain.checked": { time: string | number };
   "audit.chain.detail": { detail: string | number };
@@ -9538,6 +9548,7 @@ export interface MessageArgs {
   "errors.dhcp.settings.invalid": { field: string | number };
   "errors.dhcp.shared_network.in_use": { count: number };
   "errors.dhcp.shared_network.invalid": { field: string | number };
+  "errors.dns.acl.run_list": { zones: string | number };
   "errors.dns.default_zone.invalid": { reason: string };
   "errors.dns.import.claimable_invalid": { field: string | number };
   "errors.dns.record.conflict": { name: string | number };
@@ -9583,6 +9594,7 @@ export interface MessageArgs {
   "errors.ipam.status.transition": { from: string | number; to: string | number };
   "errors.ipam.topology.invalid": { field: string | number };
   "errors.ipam.vlan.duplicate": { vid: string | number };
+  "errors.migrate.run.site": { controller: string | number };
   "errors.sys.clock.other_node": { node: string | number };
   "errors.vault.pin_coupling": { accounts: string | number };
   "errors.vault.reveal.rate_limited": { retry_after: string | number };
@@ -10082,7 +10094,9 @@ export interface MessageArgs {
   "nodes.roles.confirm_off": { roles: string | number };
   "nodes.roles.confirm_on": { roles: string | number };
   "nodes.roles.finding.dns_resolver": { file: string | number };
+  "nodes.roles.finding.local_stop_unreadable": { file: string | number; problem: string | number };
   "nodes.roles.finding.privileges": { capability: string | number; command: string | number; dropins: string | number; roles: string | number };
+  "nodes.roles.finding.stopped_locally": { roles: string | number; since: string | number };
   "nodes.roles.finding.unprepared": { command: string | number; missing: string | number; roles: string | number };
   "nodes.roles.pinned": { roles: string | number };
   "nodes.roles.restart.back": { roles: string | number };
@@ -10802,6 +10816,8 @@ export const messageKeys: readonly MessageKey[] = [
   "approve.step_up.sign_in",
   "approve.step_up.title",
   "approve.title",
+  "approve.unsigned.hardened",
+  "approve.unsigned.off_site",
   "audit.action.auth.access.denied",
   "audit.action.auth.approval.approve",
   "audit.action.auth.approval.collect",
@@ -10964,6 +10980,8 @@ export const messageKeys: readonly MessageKey[] = [
   "audit.action.dns.record.import",
   "audit.action.dns.recursion.prime",
   "audit.action.dns.recursion.unwanted_flush",
+  "audit.action.dns.transfer.exception_end",
+  "audit.action.dns.transfer.exception_start",
   "audit.action.dns.transfer.trigger",
   "audit.action.dns.trust_anchor.add",
   "audit.action.dns.trust_anchor.refresh",
@@ -15005,6 +15023,7 @@ export const messageKeys: readonly MessageKey[] = [
   "errors.dhcp.store_refused",
   "errors.dns.acl.in_use",
   "errors.dns.acl.not_found",
+  "errors.dns.acl.run_list",
   "errors.dns.blocking.log_off",
   "errors.dns.default_zone.invalid",
   "errors.dns.forwarder.invalid",
@@ -15047,6 +15066,7 @@ export const messageKeys: readonly MessageKey[] = [
   "errors.dns.zone.exists",
   "errors.dns.zone.invalid",
   "errors.dns.zone.not_found",
+  "errors.dns.zone.run_list",
   "errors.dns.zone.secondary",
   "errors.dns.zonefile.invalid",
   "errors.findings.not_found",
@@ -15176,6 +15196,7 @@ export const messageKeys: readonly MessageKey[] = [
   "errors.ipam.vlan.controllers_unavailable",
   "errors.ipam.vlan.duplicate",
   "errors.ipam.vlan.invalid_request",
+  "errors.migrate.run.site",
   "errors.modules.conflict",
   "errors.modules.pinned",
   "errors.modules.store",
@@ -17220,7 +17241,9 @@ export const messageKeys: readonly MessageKey[] = [
   "nodes.roles.confirm_restart",
   "nodes.roles.confirm_title",
   "nodes.roles.finding.dns_resolver",
+  "nodes.roles.finding.local_stop_unreadable",
   "nodes.roles.finding.privileges",
+  "nodes.roles.finding.stopped_locally",
   "nodes.roles.finding.unprepared",
   "nodes.roles.hint.controller",
   "nodes.roles.hint.dhcp",
