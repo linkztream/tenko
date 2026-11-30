@@ -1582,7 +1582,7 @@ The marker line is `tenko-data-format N`. The log of the new version has the lin
 | The format was raised | The previous binary refuses the directory (`upgrade.format_newer`, exit status 3). Switch back and restore the store from `upgrade-backups/<name>/store` or from your own backup. Changes made after the upgrade are lost. On a member of a controller cluster do not restore a copy (below). |
 | The new version never became ready and the service manager gave up | Clear the failure state of the service manager first (section 9.7), then as above. |
 
-**A local stop.** A version from before the local stop of a role ([cluster.md](cluster.md) section 13.6) does not read `/etc/tenko/local-stop`: after a rollback to such a version, and after the switch back of an update to it (section 8.6), a role root stopped on the machine runs again. While the previous version is such a version, keep a node whose role must stay off down with `systemctl stop tenko` instead of rolling back.
+**A local stop.** A version from before the local stop of a role ([cluster.md](cluster.md) section 13.6) does not read `/etc/tenko/local-stop`, or `local-stop` beside `tenko.toml` on Windows: after a rollback to such a version, and after the switch back of an update to it (section 8.6), a role root, or an administrator on Windows, stopped on the machine runs again. While the previous version is such a version, keep a node whose role must stay off down with `systemctl stop tenko` (on Windows `Stop-Service tenko`) instead of rolling back.
 
 **Controller cluster.** Putting a store copy back is for a single controller only. Never put
 `upgrade-backups/<name>/store`, or any other copy, back on one member of a cluster
