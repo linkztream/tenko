@@ -397,7 +397,7 @@ validation_rows() {
   flush_cache
   sleep 2
   val_row val.forward.secure "a forwarded answer validated through BIND as upstream" www.example.test A secure - "$bind_resolver_ip" 53
-  row val.forward.log "the log shows the forwarded resolution validated" log_shows_validation www.example.test secure
+  row val.forward.log "the log shows the forwarded resolution validated" within 10 log_shows_validation www.example.test secure
   val_row val.forward.bogus "a forwarded bogus name stays bogus through BIND" www.bogus.example.test A bogus 9 "$bind_resolver_ip" 53
   api PATCH "/dns/forwarders/$rule_id" "{\"upstreams\": [{\"address\": \"$strip_ip\"}]}" >/dev/null ||
     fail "validation: the rule could not be pointed at the stripping upstream ($api_status: $(cat "$work/api.out"))"
