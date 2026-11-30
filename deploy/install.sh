@@ -20,11 +20,14 @@
 # nothing the account can write, never opens a path inside the data directory and follows no
 # link there (it reads the metadata of a path there with stat, which does not follow links,
 # and the name `current` points at with readlink). What must happen there (tenko upgrade
-# check and tenko upgrade layout from root's copy of the release, the setup token, the copy of
-# the CA root, the modes and the group of the command line's gate, the removal of the updates
-# layout) is run as the account in a session of its own, without root's terminal and with
-# /dev/null as standard input (as_tenko); what root prints of such output
-# passes through `clean`, which keeps printable ASCII only, and a setup token is kept only
+# check and tenko upgrade layout from root's copy of the release, the setup token, the CA
+# root's fingerprint, the modes and the group of the command line's gate, the removal of the
+# updates layout) and every call to the running node (tenko health and tenko setup, from the
+# same copy, with the CA root of the data directory) is run as the account in a session of
+# its own, without root's terminal, with /dev/null as standard input, or a pipe for the
+# setup password, and with only three names of root's environment (as_tenko; ADR 0041). Root
+# runs its copy only for --version and config check, which read nothing the account can write. What root prints of the account's output passes
+# through `clean`, which keeps printable ASCII only, and a setup token is kept only
 # in the token's own shape. An existing --data-dir is taken only when it is empty or already
 # the account's own (owner tenko, mode 0711 or the 0700 of older installers). Release files travel over HTTPS only (plain
 # http is accepted for a loopback address, a test server); every curl call restricts the
@@ -322,30 +325,47 @@ put() {
 }
 
 # ── The service account's processes ─────────────────────────────────────────────────────────
-# Root runs nothing the account can influence (docs/adr/0023-no-root-after-installation.md,
-# I1 and I2), and what it runs as the account gets no hold on root's session: as_tenko starts
-# the command in a session of its own, with no controlling terminal and /dev/null as standard
-# input. Its standard output and error are the caller's, which are never the terminal: every
-# caller sends them to a file of TMP or reads them into a variable, and prints what it needs
-# through `clean`.
+# Root executes nothing the account can write (docs/adr/0023-no-root-after-installation.md,
+# I1 and I2; docs/adr/0041-installer-clients-as-the-account.md for the calls to the running
+# node). Of a process it runs as the account, root reads the exit status and the output
+# through `clean`, nothing else. That process gets no hold on root's session: as_tenko starts
+# it in a session of its own, with no controlling terminal, /dev/null (or the caller's pipe)
+# as standard input, and only PATH, TENKO_SETUP_TOKEN and TENKO_CREDENTIALS of root's
+# environment. PATH finds the system tools; TENKO_SETUP_TOKEN is the setup token of `tenko
+# setup`; TENKO_CREDENTIALS names a file that TMP never holds, so a client reads no stored
+# credentials whatever HOME it gets. Its standard output and error are the caller's, which are
+# never the terminal: every caller sends them to a file of TMP or reads them into a variable,
+# and prints what it needs through `clean`.
 
-# as_tenko [--cli-group] <command>...: runs the command as the service account, in a session
-# of its own. With --cli-group the process also holds the group tenko-cli, which the account
-# is not a member of: only the command that gives updates/ that group needs it.
+# as_tenko [--cli-group | --stdin] <command>...: runs the command as the service account, in
+# a session of its own. With --cli-group the process also holds the group tenko-cli, which
+# the account is not a member of: only the command that gives updates/ that group needs it.
+# With --stdin it reads the caller's standard input, which must be a pipe, never a terminal.
 as_tenko() {
-  local runuser_opts=() setpriv_groups=(--init-groups) su_opts=()
+  local runuser_opts=() setpriv_groups=(--init-groups) su_opts=() in=/dev/null
   if [[ "$1" == --cli-group ]]; then
     runuser_opts=(-g tenko -G "$CLI_GROUP") setpriv_groups=(--groups "$CLI_GROUP") su_opts=(-g tenko -G "$CLI_GROUP")
     shift
+  elif [[ "$1" == --stdin ]]; then
+    [[ ! -t 0 ]] || die "$E_FAIL" "as_tenko --stdin reads a pipe, never a terminal"
+    in=/dev/stdin
+    shift
   fi
   have setsid || die "$E_HOST" "setsid is missing (the util-linux package)"
-  if have runuser; then
-    setsid -w runuser -u tenko "${runuser_opts[@]}" -- "$@" </dev/null
-  elif have setpriv; then
-    setsid -w setpriv --reuid=tenko --regid=tenko "${setpriv_groups[@]}" -- "$@" </dev/null
-  else
-    setsid -w su "${su_opts[@]}" -s /bin/sh tenko -c "$(printf '%q ' "$@")" </dev/null
-  fi
+  (
+    export TENKO_CREDENTIALS="${TMP}/no-credentials"
+    # Root's environment stays root's: only these names reach the account's process, and no
+    # exported function (main refuses a name that is not a shell name, which bash cannot drop).
+    for name in $(compgen -e); do [[ " PATH TENKO_CREDENTIALS TENKO_SETUP_TOKEN " == *" $name "* ]] || export -n "$name"; done
+    export -fn $(compgen -A function)
+    if have runuser; then
+      setsid -w runuser -u tenko "${runuser_opts[@]}" -- "$@" <"$in"
+    elif have setpriv; then
+      setsid -w setpriv --reuid=tenko --regid=tenko "${setpriv_groups[@]}" -- "$@" <"$in"
+    else
+      setsid -w su "${su_opts[@]}" -s /bin/sh tenko -c "$(printf '%q ' "$@")" <"$in"
+    fi
+  )
 }
 
 # clean [<lines>]: standard input reduced to what root prints of an account process's output:
@@ -355,7 +375,8 @@ clean() { LC_ALL=C tr -cd '\n[:print:]' | cut -c1-400 | head -n "${1:-40}"; }
 
 # admin_secret_problem <secret>: what is wrong with the first administrator's password, or
 # nothing. An administrator's password has at least 12 characters and is not digits only, in
-# every profile (an administrator never signs in with a PIN). This is checked before anything
+# every profile (an administrator never signs in with a PIN), and no line break or carriage
+# return, because `tenko setup` reads it as one line from a pipe. This is checked before anything
 # is installed; the server stays the authority for the rest (a breached password, a simple
 # pattern) and refuses those at setup. The secret itself is never printed.
 readonly ADMIN_MIN_LENGTH=12
@@ -364,6 +385,8 @@ admin_secret_problem() {
     printf "it is digits only: an administrator's password is never a PIN (at least %d characters, not digits only)" "$ADMIN_MIN_LENGTH"
   elif ((${#1} < ADMIN_MIN_LENGTH)); then
     printf "it is too short: an administrator's password has at least %d characters" "$ADMIN_MIN_LENGTH"
+  elif [[ "$1" == *[$'\n\r']* ]]; then
+    printf "it has a line break or a carriage return: tenko setup reads the password as one line"
   fi
 }
 
@@ -379,23 +402,6 @@ read_setup_token() {
   token="$(as_tenko cat "${DATA_DIR}/setup-token" 2>/dev/null | clean 1 || true)"
   valid_setup_token "$token" && printf '%s' "$token"
   return 0
-}
-
-# ca_copy: a root-owned copy of the node's CA root in TMP, written from what the account
-# reads out of the data directory (root opens no path under it), kept only when it is a PEM
-# certificate; CA_COPY names it. False until the server has written the certificate.
-CA_COPY=""
-ca_copy() {
-  [[ -n "$CA_COPY" && -f "$CA_COPY" ]] && return 0
-  local part="${TMP}/ca-root.part"
-  as_tenko cat "${DATA_DIR}/tls/ca-root.pem" 2>/dev/null | clean 200 >"$part" || true
-  if grep -qx -- '-----BEGIN CERTIFICATE-----' "$part" && grep -qx -- '-----END CERTIFICATE-----' "$part"; then
-    mv -f "$part" "${TMP}/ca-root.pem"
-    CA_COPY="${TMP}/ca-root.pem"
-    return 0
-  fi
-  rm -f "$part"
-  return 1
 }
 
 # ca_fingerprint: the SHA-256 fingerprint of the CA root, computed by the account with
@@ -1707,8 +1713,12 @@ step_dirs() {
 
 # stage_for_account: the account runs NEW_BIN itself, root's verified copy in TMP, which root
 # owns and the account may pass but not list (0711): the account runs a file it cannot
-# change, and root runs nothing the account can write.
-stage_for_account() { chmod 0711 "$TMP"; }
+# change, and root runs nothing the account can write. It proves that the account can run the
+# copy, so that a TMP the account cannot reach stops here, not in a wait for the node.
+stage_for_account() {
+  chmod 0711 "$TMP"
+  as_tenko test -x "$NEW_BIN" || die "$E_HOST" "The account tenko cannot run ${NEW_BIN}: a directory above ${TMP} is closed to it, or its file system is mounted noexec. Choose another temporary directory with TMPDIR, for example: TMPDIR=/var/tmp bash install.sh ..."
+}
 
 # step_layout: the account copies NEW_BIN into its layout, <data_dir>/updates/<version>/, and
 # points `current` at it when it is newer (tenko upgrade layout from NEW_BIN). The unit
@@ -1720,7 +1730,6 @@ step_layout() {
     printf '  [dry-run] %s upgrade layout --data-dir %s (as tenko)\n' "$NEW_BIN" "$DATA_DIR"
     return 0
   fi
-  stage_for_account
   as_tenko "$NEW_BIN" upgrade layout --data-dir "$DATA_DIR" >"${TMP}/layout.out" 2>&1 || rc=$?
   if ((rc != 0)); then
     clean 20 <"${TMP}/layout.out" | sed 's/^/      /' >&2
@@ -1729,7 +1738,10 @@ step_layout() {
   ok "Tenko ${NEW_VERSION} is in the version layout: $(clean 1 <"${TMP}/layout.out")"
 }
 
+# step_binary: the account proves first that it can run NEW_BIN (stage_for_account), before
+# anything changes the service: the upgrade's stop, the layout, the unit, the start.
 step_binary() {
+  ((OPT_DRY)) || stage_for_account
   if [[ -z "$OLD_VERSION" ]]; then
     step_layout
     return 0
@@ -1761,7 +1773,6 @@ step_upgrade() {
     if ((OPT_DRY)); then
       printf '  [dry-run] %s upgrade check --config %s --data-dir %s (as tenko)\n' "$NEW_BIN" "$CONFIG" "$DATA_DIR"
     else
-      stage_for_account
       # The account's report lands in a file of root's and is shown through the filter.
       as_tenko "$NEW_BIN" upgrade check --config "$CONFIG" --data-dir "$DATA_DIR" \
         >"${TMP}/check.out" 2>&1 || rc=$?
@@ -3118,11 +3129,13 @@ step_start() {
   wait_ready
 }
 
-# wait_ready: until `tenko health` answers. Root talks to the node over loopback with the
-# CA root's copy of ca_copy (the account reads the certificate out of the data directory;
-# root opens nothing there), and shows the node's answer and the journal through `clean`.
+# wait_ready: until `tenko health` answers. The account runs the client, root's copy of the
+# release, over loopback with the CA root of its data directory (as_tenko), so root parses
+# neither the certificate nor the node's answers; it shows the answer and the journal through
+# `clean`.
 wait_ready() {
-  local deadline=$((SECONDS + ${TENKO_READY_SECONDS:-180})) state status
+  local deadline=$((SECONDS + ${TENKO_READY_SECONDS:-180})) state status ca="${DATA_DIR}/tls/ca-root.pem"
+  stage_for_account
   info "Waiting for the node to become ready (tenko health)"
   while ((SECONDS < deadline)); do
     state="$(systemctl show -p ActiveState --value tenko 2>/dev/null || true)"
@@ -3131,9 +3144,9 @@ wait_ready() {
       start_failed "$status"
       return 0
     fi
-    if [[ "$state" == active ]] && ca_copy &&
-      "$NEW_BIN" health --url "https://localhost:${API_PORT}" --ca-file "$CA_COPY" >/dev/null 2>&1; then
-      ok "The node is ready: $("$NEW_BIN" health --live --url "https://localhost:${API_PORT}" --ca-file "$CA_COPY" 2>/dev/null | clean 1)"
+    if [[ "$state" == active ]] &&
+      as_tenko "$NEW_BIN" health --url "https://localhost:${API_PORT}" --ca-file "$ca" >/dev/null 2>&1; then
+      ok "The node is ready: $(as_tenko "$NEW_BIN" health --live --url "https://localhost:${API_PORT}" --ca-file "$ca" 2>/dev/null | clean 1 || true)"
       return 0
     fi
     sleep 2
@@ -3185,9 +3198,10 @@ start_failed() {
 }
 
 # step_setup: the setup token, read as the account (read_setup_token: nothing when setup is
-# complete already), and with --admin first-run setup by root's copy of the release over
-# loopback (NEW_BIN in TMP, never the layout's binary), with
-# the CA root's copy; the command's output is shown through the filter.
+# complete already), and with --admin first-run setup over loopback by root's copy of the
+# release (NEW_BIN in TMP, never the layout's binary), run as the account like wait_ready's
+# client: the password through a pipe, the token in the environment, never in an argument;
+# the command's output lands in a file of root's and is shown through the filter.
 SETUP_TOKEN="" SETUP_DONE=0
 step_setup() {
   ((OPT_NO_START || OPT_DRY)) && return 0
@@ -3195,15 +3209,9 @@ step_setup() {
   [[ -n "$SETUP_TOKEN" && -n "$ADMIN" ]] || return 0
   info "Completing first-run setup with the administrator ${ADMIN}"
   local rc=0
-  if ca_copy; then
-    printf '%s\n' "$PASSWORD" | TENKO_SETUP_TOKEN="$SETUP_TOKEN" "$NEW_BIN" setup \
-      --url "https://localhost:${API_PORT}" --ca-file "$CA_COPY" \
-      --admin "$ADMIN" --host-name "$HOST_NAME" --profile "$PROFILE" --language "$LANGUAGE" \
-      --password-stdin >"${TMP}/setup.log" 2>&1 || rc=$?
-  else
-    rc=1
-    echo "the node's CA root could not be read" >"${TMP}/setup.log"
-  fi
+  printf '%s\n' "$PASSWORD" | TENKO_SETUP_TOKEN="$SETUP_TOKEN" as_tenko --stdin "$NEW_BIN" setup \
+    --url "https://localhost:${API_PORT}" --ca-file "${DATA_DIR}/tls/ca-root.pem" --admin "$ADMIN" \
+    --host-name "$HOST_NAME" --profile "$PROFILE" --language "$LANGUAGE" --password-stdin >"${TMP}/setup.log" 2>&1 || rc=$?
   PASSWORD=""
   if ((rc != 0)); then
     clean <"${TMP}/setup.log" | sed 's/^/      /' >&2
@@ -3593,6 +3601,9 @@ parse_args() {
 
 main() {
   parse_args "$@"
+  # A name that is not a shell name cannot be removed from the environment as_tenko hands on.
+  bad="$(env -0 | tr '\n\0' ' \n' | sed 's/=.*//' | grep -vxE '[A-Za-z_][A-Za-z0-9_]*|BASH_FUNC_.+%%' | head -n 1 || true)"
+  [[ -z "$bad" ]] || die "$E_HOST" "Root's environment holds '$(printf '%s' "$bad" | clean 1)', which is not a shell name, so the installer cannot keep it from the service account: run the installer without it (for example under env -i, or with sudo)"
   ((OPT_SETUP_TOKEN)) && print_setup_token
   # --check and --repair ask nothing.
   if ((!OPT_YES && !OPT_CHECK && !OPT_REPAIR)); then

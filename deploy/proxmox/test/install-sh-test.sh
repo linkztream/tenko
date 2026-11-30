@@ -66,6 +66,11 @@ unit_checks() {
     expect "root executes nothing in the layout or through the link" "" \
       "$(grep -nE '(^[[:space:]]*|\$\(|; |&& |\|\| |\| )(run )?"?\$\{?(CLI_LINK|DATA_DIR|updates)\b' "$installer" |
         grep -vE '(die|warn|ok|info) "|>"\$TTY"$')"
+    # Root runs its copy only for --version and config check (ADR 0041): every other command
+    # of it, a call to the node among them, runs as the account.
+    expect "root runs its copy only for --version and config check" "" \
+      "$(grep -nE '\$\{?NEW_BIN\}?"? +([a-z-]|\\$)' "$installer" |
+        sed -E 's/as_tenko( --[a-z-]+)? "?\$\{?NEW_BIN|\$\{?NEW_BIN\}?"? (--version|config check)//g' | grep -E '\$\{?NEW_BIN\}?"? +([a-z-]|\\$)')"
     prof="$(profile_text)"
     has "$prof" 'if [ "$(id -u)" -ne 0 ] && id -Gn | tr' "profile.d: the command line only for members of tenko-cli, never root"
     has "$prof" 'PATH="${PATH}:/opt/tenko/cli"' "profile.d: appended, never ahead of the system's commands"
@@ -698,6 +703,8 @@ CFG_END
     out="$(TENKO_ADMIN_PASSWORD=Example-pass-4821 parse_case --yes --admin admin)"
     has "$out" "rc=0" "an administrator password of 12 characters or more, not digits only: accepted"
     expect "admin_secret_problem of a good password" "" "$(admin_secret_problem 'Example-pass-4821')"
+    expect "admin_secret_problem: a carriage return" "it has a line break or a carriage return: tenko setup reads the password as one line" \
+      "$(admin_secret_problem $'Example-pass-4821\r')"
     out="$(printf '\n' | parse_case --yes --token-stdin)"
     has "$out" "rc=2" "--token-stdin without a line: exit 2"
     out="$(export TENKO_INSTALL_TOKEN=tok-from-env GITHUB_TOKEN=other; parse_args --yes 2>&1; printf 'token=%s env=%s\n' "$OPT_TOKEN" "${TENKO_INSTALL_TOKEN:-unset}")"
@@ -727,8 +734,8 @@ CFG_END
     has "$out" "rc=2" "data dir: a symbolic link: exit 2"
     has "$out" "is a symbolic link" "data dir: says so"
     has "$(data_case "${work}/dd/file")" "exists and is not a directory" "data dir: a file is refused"
-    # What root reads of the account's output: the token in its shape, the CA root as a copy
-    # in TMP made from what the account printed, the fingerprint the account computed.
+    # What root reads of the account's output: the token in its shape, the fingerprint the
+    # account computed.
     # The account's process is stood in for: whatever `tenko setup token` printed.
     TOKEN_FILE="${work}/token.txt"
     as_tenko() { cat "$TOKEN_FILE"; }
@@ -745,24 +752,15 @@ CFG_END
     as_tenko() { "$@"; }
     DATA_DIR="${work}/data"
     mkdir -p "${DATA_DIR}/tls"
-    CA_COPY=""
-    expect "ca_copy: nothing before the certificate exists" 1 "$(ca_copy; echo $?)"
-    printf 'junk\n' >"${DATA_DIR}/tls/ca-root.pem"
-    expect "ca_copy: not a PEM certificate: refused" 1 "$(ca_copy; echo $?)"
-    expect "ca_copy: no copy of junk" "none" "$(test -e "${TMP}/ca-root.pem" && echo copy || echo none)"
     if command -v openssl >/dev/null 2>&1; then
       openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -subj /CN=tenko.example.test \
         -keyout "${work}/ca.key" -out "${DATA_DIR}/tls/ca-root.pem" -days 1 >/dev/null 2>&1
-      expect "ca_copy: a PEM certificate" 0 "$(ca_copy; echo $?)"
-      ca_copy
-      expect "ca_copy: the copy is in TMP" "${TMP}/ca-root.pem" "$CA_COPY"
-      expect "ca_copy: the copy is the certificate" "same" "$(cmp -s "$CA_COPY" "${DATA_DIR}/tls/ca-root.pem" && echo same || echo differs)"
       want="$(openssl x509 -in "${DATA_DIR}/tls/ca-root.pem" -noout -fingerprint -sha256 | sed 's/.*=//; s/://g' | tr 'A-F' 'a-f')"
       expect "ca_fingerprint: the account's computation, lower-case hex" "$want" "$(ca_fingerprint)"
       as_tenko() { echo "sha256 Fingerprint=not:a:fingerprint"; }
       expect "ca_fingerprint: anything else is nothing" "" "$(ca_fingerprint)"
     else
-      echo "SKIP  openssl is not installed here: the CA root copy and the fingerprint"
+      echo "SKIP  openssl is not installed here: the fingerprint"
     fi
     # The updates layout goes as the account, and only when it is the account's own.
     DATA_DIR="${work}/data2"
@@ -773,6 +771,58 @@ CFG_END
     expect "remove_updates: and stays" "present" "$(test -d "${DATA_DIR}/updates" && echo present)"
     out="$(remove_updates "4242" 2>&1)"
     has "$out" "Processes of the account tenko are still running (pid 4242)" "remove_updates: a running process of the account leaves it"
+    rm -rf "$work"
+    exit "$failures"
+  )
+  failures=$((failures + $?))
+  echo "== (1e) the calls to the running node, as the account"
+  (
+    # shellcheck source=../../install.sh
+    source "$installer"
+    set +eE
+    trap - ERR
+    # They go through the real as_tenko on each of its branches: stand-ins for setsid and the
+    # three tools mark the process as the account's when they are asked for the account, and
+    # a stand-in for the release records how it was started. The container stage runs the
+    # tools themselves.
+    work="$(mktemp -d)"
+    TMP="$work" DATA_DIR="${work}/data" log="${work}/client.log" NEW_BIN="${work}/client" ca="${work}/data/tls/ca-root.pem"
+    printf '#!/bin/sh\nIFS= read -r line\nprintf "%%s args=%%s stdin=%%s token=%%s credentials=%%s leak=%%s\\n" "${ACCOUNT:-root}" "$*" "$line" "${TENKO_SETUP_TOKEN-}" "${TENKO_CREDENTIALS-}" "${TENKO_TOKEN-}${HTTPS_PROXY-}$(tr "\\0" "\\n" </proc/$$/environ | grep BASH_FUNC_)" >>"%s"\necho ready\n' \
+      "$log" >"$NEW_BIN" && chmod 0755 "$NEW_BIN"
+    setsid() { shift && "$@"; }
+    runuser() { [[ "$1 $2" == "-u tenko" ]] || return 99; shift 3 && ACCOUNT=tenko "$@"; }
+    setpriv() { [[ "$1 $2" == "--reuid=tenko --regid=tenko" ]] || return 99; shift 4 && ACCOUNT=tenko "$@"; }
+    su() { [[ "$3" == tenko ]] || return 99; ACCOUNT=tenko /bin/sh -c "$5"; }
+    # Secrets in root's environment, which the account's process must not see.
+    export TENKO_TOKEN=root-token HTTPS_PROXY=http://user:secret@proxy.example.test:3128
+    leakfn() { echo function-secret; } && export -f leakfn
+    have() { [[ " $hidden " != *" $1 "* ]] && command -v "$1" >/dev/null 2>&1; }
+    systemctl() { echo active; }
+    read_setup_token() { echo ABCDE-FGHIJ-KLMNO-PQRST; }
+    API_PORT=8443 TENKO_READY_SECONDS=10 ADMIN=admin HOST_NAME=tenko.example.test PROFILE=home LANGUAGE=en OPT_NO_START=0 OPT_DRY=0
+    # The tools ahead of the branch under test are hidden from as_tenko.
+    hidden=""
+    for branch in runuser setpriv su; do
+      : >"$log" && PASSWORD=pw-from-the-pipe
+      has "$(wait_ready 2>&1)" "The node is ready: ready" "wait_ready (${branch}): ready from the account's client"
+      step_setup >/dev/null 2>&1
+      expect "health, health --live and setup run as the account (${branch})" "tenko tenko tenko" "$(cut -d' ' -f1 "$log" | paste -sd' ')"
+      has "$(cat "$log")" "tenko args=health --url https://localhost:8443 --ca-file ${ca} stdin= token= credentials=${TMP}/no-credentials" \
+        "health (${branch}): the account's CA root, /dev/null as input, no stored credentials"
+      has "$(cat "$log")" "--password-stdin stdin=pw-from-the-pipe token=ABCDE-FGHIJ-KLMNO-PQRST credentials=${TMP}/no-credentials" \
+        "setup (${branch}): the password through the pipe, the token in the environment"
+      lacks "$(sed 's/ stdin=.*//' "$log")" "ABCDE-FGHIJ-KLMNO-PQRST" "setup (${branch}): the token is in no argument"
+      lacks "$(cat "$log")" "root-token" "root's environment stays root's (${branch}): no TENKO_TOKEN"
+      lacks "$(cat "$log")" "user:secret" "root's environment stays root's (${branch}): no proxy password"
+      lacks "$(cat "$log")" "function-secret" "root's environment stays root's (${branch}): no exported function"
+      hidden+=" ${branch}"
+    done
+    # A copy the account cannot run stops the installer before it waits for the node.
+    chmod 0644 "$NEW_BIN"
+    out="$(wait_ready 2>&1)"
+    has "$out" "The account tenko cannot run ${NEW_BIN}" "wait_ready: a copy the account cannot run is named"
+    has "$out" "TMPDIR" "wait_ready: the refusal says how to choose another directory"
+    lacks "$out" "Waiting for the node" "wait_ready: the refusal comes before the wait"
     rm -rf "$work"
     exit "$failures"
   )
@@ -827,6 +877,18 @@ parent_sid="$(awk '{print $6}' /proc/self/stat)"
 printf 'parent tty=%s\n' "$(awk '{print $7}' /proc/self/stat)"
 as_tenko /bin/sh -c 'set -- $(cat /proc/$$/stat); printf "child tty=%s stdin=%s sid=%s\n" "$7" "$(readlink /proc/$$/fd/0)" "$6"' 2>&1 |
   sed "s/ sid=${parent_sid}\$/ session=inherited/; s/ sid=[0-9]*\$/ session=own/"
+# With --stdin, on each branch of as_tenko this image has (the tools ahead of it hidden): the
+# caller's pipe is the input and the setup token reaches the account's process, root's other
+# variables do not, still with no terminal. A terminal as input is refused.
+hidden=""
+have() { [[ " $hidden " != *" $1 "* ]] && command -v "$1" >/dev/null 2>&1; }
+for tool in runuser setpriv su; do
+  command -v "$tool" >/dev/null 2>&1 && printf 'pw\n' | TENKO_SETUP_TOKEN=tok HTTPS_PROXY=http://user:secret@proxy.example.test:3128 \
+    as_tenko --stdin /bin/sh -c 'set -- $(cat /proc/$$/stat); echo "line=$(cat) token=${TENKO_SETUP_TOKEN-} proxy=${HTTPS_PROXY-} user=$(id -un) tty=$7"' 2>&1 |
+    sed "s/^/stdin ${tool} /"
+  hidden+=" ${tool}"
+done
+(as_tenko --stdin true) 2>&1 | sed 's/^/terminal /'
 TTY_END
 
 # The script that runs in each container: POSIX tools only (the minimal images lack most).
@@ -922,6 +984,12 @@ if command -v script >/dev/null 2>&1; then
   printf '%s\n' "$out" | grep -q 'child tty=0 ' && pass "as_tenko: the account's process has no controlling terminal" || fail "the account's process has a tty: ${out}"
   printf '%s\n' "$out" | grep -q 'stdin=/dev/null' && pass "as_tenko: standard input is /dev/null" || fail "stdin: ${out}"
   printf '%s\n' "$out" | grep -q 'session=own' && pass "as_tenko: the account's process is in a session of its own" || fail "session: ${out}"
+  for tool in runuser setpriv su; do
+    if ! command -v "$tool" >/dev/null 2>&1; then echo "SKIP  as_tenko --stdin through ${tool}: not in this image"; continue; fi
+    printf '%s\n' "$out" | grep -qx "stdin ${tool} line=pw token=tok proxy= user=tenko tty=0" &&
+      pass "as_tenko --stdin through ${tool}: the pipe and the token reach the account, root's proxy does not, no terminal" || fail "--stdin through ${tool}: ${out}"
+  done
+  printf '%s\n' "$out" | grep -q 'terminal .*reads a pipe, never a terminal' && pass "as_tenko --stdin refuses a terminal" || fail "--stdin on a terminal: ${out}"
 else
   echo "SKIP  script is not installed here: the terminal check"
 fi

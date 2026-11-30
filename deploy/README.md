@@ -185,11 +185,15 @@ What it does, in this order:
 6. With `--admin`, completes first-run setup with `tenko setup`; otherwise it reads the
    setup token. The closing lines name the URL, the CA root and its SHA-256, the setup
    token or the administrator, the data directory, the key and how to back it up. Root
-   opens no path under the data directory for any of it: the account reads the CA root
-   out and computes its fingerprint, root keeps a copy of the certificate in its own
-   temporary directory for `tenko health` and `tenko setup` over loopback (run from root's
-   own copy of the release), the token is read out of its file as the account, and each value is shown through a filter
-   that keeps printable characters only (the token only in the token's shape).
+   opens no path under the data directory for any of it and runs no client of the node: the
+   account computes the CA root's fingerprint, runs `tenko health` and `tenko setup` over
+   loopback from root's own copy of the release with the CA root of its data directory (the
+   password through a pipe, the token in the environment, and of root's environment only
+   `PATH`, the token and the path of the credentials file, no exported function), and reads
+   the token out of its file (ADR 0041). A name in root's environment that is not a shell
+   name stops the installer before it changes anything. Root reads the exit statuses, the journal and what the account prints,
+   and shows each value through a filter that keeps printable characters only (the token
+   only in the token's shape).
 7. With `--use-self` (or a yes to the question in interactive mode) and the dns role
    answering on `127.0.0.1`, once the node accepts connections there: points the host's
    resolver at Tenko. With systemd-resolved running, `DNS=127.0.0.1` and `Domains=~.` go
@@ -1217,19 +1221,25 @@ systemctl stop tenko
 cp -a /var/lib/tenko /srv/backup/tenko-20261009                  # and keep the key apart
 d="$(mktemp -d)" && chmod 0711 "$d"                              # root-owned, the account may pass
 install -m 0755 tenko-0.2.0-linux-x86_64 "$d/tenko"
-setsid -w runuser -u tenko -- "$d/tenko" upgrade check \
-  --config /etc/tenko/tenko.toml --data-dir /var/lib/tenko </dev/null   # 0 or 10 means go on
-setsid -w runuser -u tenko -- "$d/tenko" upgrade layout \
-  --data-dir /var/lib/tenko </dev/null                            # switch `current`, set `previous`
+env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin setsid -w runuser -u tenko -- "$d/tenko" upgrade check \
+  --config /etc/tenko/tenko.toml --data-dir /var/lib/tenko </dev/null >"$d/check.txt" 2>&1
+echo "exit status $?"                                             # 0 or 10 means go on
+tr -cd '\n[:print:]' <"$d/check.txt"
+env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin setsid -w runuser -u tenko -- "$d/tenko" upgrade layout \
+  --data-dir /var/lib/tenko </dev/null 2>&1 | tr -cd '\n[:print:]'  # switch `current`, set `previous`
 systemctl start tenko
 journalctl -u tenko --since '10 minutes ago' | grep -E 'data format|migrat'
-setsid -w runuser -u tenko -- cat /var/lib/tenko/tls/ca-root.pem </dev/null >"$d/ca.pem"
-"$d/tenko" health --live --url https://ddi.example.org:8443 --ca-file "$d/ca.pem"
+env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin TENKO_CREDENTIALS=/nonexistent setsid -w runuser -u tenko -- \
+  "$d/tenko" health --live --url https://ddi.example.org:8443 --ca-file /var/lib/tenko/tls/ca-root.pem \
+  </dev/null 2>&1 | tr -cd '\n[:print:]' | head -n 20
 rm -rf "$d"
 ```
 
 `$d/tenko` is the new binary, verified against `SHA256SUMS` of the release, in a directory
-root owns and the account may only pass; root runs that copy, never the layout's. To roll back, stop the unit and move the link back as the account:
+root owns and the account may only pass. The account runs that copy for every step, with
+the CA root of its own directory, and its output reaches the terminal only through `tr`.
+`env -i` in front of `setsid` keeps root's environment, a `TENKO_TOKEN` included, from
+every process of the account; root runs neither that copy nor the layout's (ADR 0041). To roll back, stop the unit and move the link back as the account:
 `runuser -u tenko -- ln -sfn 0.1.0 /var/lib/tenko/updates/current.new` and
 `runuser -u tenko -- mv -T /var/lib/tenko/updates/current.new /var/lib/tenko/updates/current`. When the new
 version migrated the data (`store/format` names a newer format than the old binary
