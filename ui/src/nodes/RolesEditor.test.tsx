@@ -61,6 +61,9 @@ describe("the rules", () => {
     expect(nextPhase("waiting", wanted, undefined, false)).toBe("down");
     expect(nextPhase("down", wanted, undefined, true)).toBe("late");
     expect(nextPhase("down", wanted, { running: ["dhcp", "controller"] }, false)).toBe("back");
+    // A role the local stop keeps off does not run, and the node is back without it.
+    expect(nextPhase("down", wanted, { running: ["controller"], stopped: ["dhcp"] }, false)).toBe("back");
+    expect(nextPhase("waiting", wanted, { running: ["controller"], stopped: ["dhcp"], restart: "scheduled" }, false)).toBe("waiting");
   });
 });
 

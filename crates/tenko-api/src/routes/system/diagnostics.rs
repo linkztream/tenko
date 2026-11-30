@@ -90,6 +90,8 @@ const ERRORS: &[&str] = &[
     super::DNS_ROLE_NOT_SERVING,
     super::DHCP_ROLE_NOT_SERVING,
     super::DHCP_ROLE_STORE_REFUSED,
+    // A local stop file that cannot be read keeps both data-plane roles off.
+    crate::routes::node_roles::LOCAL_STOP_UNREADABLE,
     super::LEADER_SERVICE_FAILING,
     "audit.export.failing",
     // ADR 0028: a switch port a bounce left down cuts its client off.
@@ -464,9 +466,14 @@ mod tests {
     fn severities_follow_the_code() {
         use tenko_store::FenceReason as Fence;
 
+        use crate::routes::node_roles::{LOCAL_STOP_UNREADABLE, STOPPED_LOCALLY};
+
         assert_eq!(severity_of("sys.ui.stub"), FindingSeverity::Info);
         assert_eq!(severity_of("dns.role.not_serving"), FindingSeverity::Error);
         assert_eq!(severity_of("dns.role.lagging"), FindingSeverity::Warning);
+        // A local stop that cannot be trusted keeps both data-plane roles off.
+        assert_eq!(severity_of(LOCAL_STOP_UNREADABLE), FindingSeverity::Error);
+        assert_eq!(severity_of(STOPPED_LOCALLY), FindingSeverity::Warning);
         // The fences that stop the dns and dhcp roles are to act on; the others to review.
         for (fence, severity) in [
             (Fence::Reverted, FindingSeverity::Error),

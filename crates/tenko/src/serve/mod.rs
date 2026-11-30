@@ -1918,11 +1918,14 @@ async fn start(
             )
         })
     };
+    // The local stop root wrote on this machine keeps a role off after every source of roles.
+    let local_off = crate::local_role::at_start().map_or(RoleSet::EMPTY, |stop| stop.roles);
     // The dns role starts after the API (step `dns`); the API reaches it through the slot.
-    let dns_on = dns::runs(resolved, modules) && fenced.is_none();
+    let dns_on = dns::runs(resolved, modules) && fenced.is_none() && !local_off.contains(Role::Dns);
     let dns_slot = tenko_api::routes::dns::DnsNodeSlot::default();
     // WP7.5: the dhcp role starts after the dns role (step `dhcp`), reached the same way.
-    let dhcp_on = dhcp::runs(resolved, modules) && fenced.is_none();
+    let dhcp_on =
+        dhcp::runs(resolved, modules) && fenced.is_none() && !local_off.contains(Role::Dhcp);
     let dhcp_slot = tenko_api::routes::dhcp::DhcpNodeSlot::default();
     let metrics_stop = running.stop.subscribe();
     // U1: the findings index follows the store from the start of the API.
@@ -2080,6 +2083,7 @@ async fn start(
                     id: resolved.node_id,
                     running: resolved.roles,
                     pinned: resolved.roles_pinned,
+                    stopped: local_off,
                 },
                 file: file_roles,
                 host: crate::node_roles::ServeHost::of(resolved),
@@ -2248,7 +2252,9 @@ async fn start(
     let dns_role = steps
         .run("dns", async {
             if !dns_on {
-                let why = if let Some(why) = fenced_off("dns", dns::runs(resolved, modules)) {
+                let why = if local_off.contains(Role::Dns) {
+                    crate::local_role::reason(Role::Dns)
+                } else if let Some(why) = fenced_off("dns", dns::runs(resolved, modules)) {
                     why
                 } else if resolved.roles.contains(Role::Dns) {
                     format!(
@@ -2294,7 +2300,9 @@ async fn start(
     let dhcp_role = steps
         .run("dhcp", async {
             if !dhcp_on {
-                let why = if let Some(why) = fenced_off("dhcp", dhcp::runs(resolved, modules)) {
+                let why = if local_off.contains(Role::Dhcp) {
+                    crate::local_role::reason(Role::Dhcp)
+                } else if let Some(why) = fenced_off("dhcp", dhcp::runs(resolved, modules)) {
                     why
                 } else if resolved.roles.contains(Role::Dhcp) {
                     format!(

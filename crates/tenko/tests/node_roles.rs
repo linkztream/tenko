@@ -3,7 +3,8 @@
 //! status 12 and the next start runs the stored set, an unsupervised server waits for a
 //! restart by hand, `--roles` pins the roles, the probe role switched on at runtime is
 //! in the system status once the restart applies it, and a kept fence for an older copy of
-//! the store keeps the dns and dhcp roles off until a start without it.
+//! the store keeps the dns and dhcp roles off until a start without it, and so does a local
+//! stop beside `tenko.toml`, over `--roles` and over the stored set.
 //!
 //! The servers run without the variables a service manager passes on (`INVOCATION_ID`,
 //! `JOURNAL_STREAM`, `NOTIFY_SOCKET`), so that only `TENKO_SUPERVISED=1` decides whether a
@@ -303,5 +304,105 @@ fn a_kept_fence_for_an_older_copy_keeps_the_dns_and_dhcp_roles_off() {
     for role in ["dns", "dhcp"] {
         assert!(status_roles(&api).contains(&json!(role)), "{role}");
     }
+    server.stop().assert_code(0);
+}
+
+/// A local stop beside `tenko.toml` keeps its role off over `--roles` and over the stored
+/// set, and schedules no restart; a stop that cannot be trusted keeps both data-plane roles
+/// off while the controller answers. The dhcp role is the one stopped.
+#[test]
+fn a_local_stop_wins_over_roles_and_the_stored_set() {
+    let mut node = Node::new();
+    let stop = node.config_path().with_file_name("local-stop");
+    put_stop(&stop, "dhcp\n");
+    let mut server = start(&mut node, false, &["--roles", "controller,dhcp"]);
+    let mut api = Api::new(&node);
+    api.setup(&wait_for_setup_token(&server));
+    let cookie = api.cookie().map(str::to_owned);
+    let id = own_id(&api);
+    assert_eq!(status_roles(&api), [json!("controller")]);
+    assert!(warning_codes(&api).contains(&"node.roles.stopped_locally".to_owned()));
+    server
+        .stop()
+        .assert_code(0)
+        .assert_stderr_contains("the dhcp role is stopped on this machine by its administrator");
+
+    // Without the stop, unpinned: the stored set gains dhcp for the next start.
+    std::fs::remove_file(&stop).expect("lift the stop");
+    let mut server = start(&mut node, false, &[]);
+    let mut api = Api::new(&node);
+    api.set_cookie(cookie.clone());
+    seeded(&api, id);
+    let changed = api
+        .put(
+            &format!("/nodes/{id}/roles"),
+            &json!({ "roles": ["controller", "dhcp"] }),
+        )
+        .ok();
+    assert_eq!(changed["restart"], "required");
+    server.stop().assert_code(0);
+
+    // The stored set names dhcp; the stop keeps it off, and nothing is due to restart.
+    put_stop(&stop, "dhcp\n");
+    let mut server = start(&mut node, false, &[]);
+    let mut api = Api::new(&node);
+    api.set_cookie(cookie.clone());
+    let roles = api.get(&format!("/nodes/{id}/roles")).ok();
+    assert_eq!(
+        roles["configured"],
+        json!(["controller", "dhcp"]),
+        "{roles}"
+    );
+    assert_eq!(roles["running"], json!(["controller"]), "{roles}");
+    assert_eq!(roles["restart"], "none", "{roles}");
+    assert_eq!(status_roles(&api), [json!("controller")]);
+    server.stop().assert_code(0);
+
+    // A stop that cannot be trusted: the controller is ready, dhcp is off, the Error finding.
+    put_stop(&stop, "dhcp \n");
+    let mut server = start(&mut node, false, &[]);
+    let mut api = Api::new(&node);
+    api.set_cookie(cookie);
+    assert_eq!(status_roles(&api), [json!("controller")]);
+    assert!(warning_codes(&api).contains(&"node.roles.local_stop_unreadable".to_owned()));
+    server.stop().assert_code(0);
+}
+
+/// Writes a local stop as root's command leaves it, mode 0644 whatever the umask of the test.
+fn put_stop(path: &std::path::Path, text: &str) {
+    std::fs::write(path, text).expect("the stop");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644)).expect("chmod");
+    }
+}
+
+/// A local stop of dns over `--roles`: the dns role does not run while dhcp does, and a stop
+/// that cannot be trusted keeps both off.
+#[test]
+fn a_local_dns_stop_keeps_the_dns_role_off() {
+    let dns = tenko_core::testing::free_port().release();
+    let mut node = Node::new().with_config(&format!(
+        "[dns]\nlisten = [\"127.0.0.1:{dns}\"]\nworkers = 1\n"
+    ));
+    let stop = node.config_path().with_file_name("local-stop");
+    put_stop(&stop, "dns\n");
+    let roles = ["--roles", "controller,dns,dhcp"];
+    let mut server = start(&mut node, false, &roles);
+    let mut api = Api::new(&node);
+    api.setup(&wait_for_setup_token(&server));
+    let cookie = api.cookie().map(str::to_owned);
+    assert_eq!(status_roles(&api), [json!("controller"), json!("dhcp")]);
+    server
+        .stop()
+        .assert_code(0)
+        .assert_stderr_contains("the dns role is stopped on this machine by its administrator");
+
+    put_stop(&stop, "dns \n");
+    let mut server = start(&mut node, false, &roles);
+    let mut api = Api::new(&node);
+    api.set_cookie(cookie);
+    assert_eq!(status_roles(&api), [json!("controller")]);
     server.stop().assert_code(0);
 }

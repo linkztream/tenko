@@ -66991,7 +66991,7 @@
             "items": {
               "$ref": "#/components/schemas/StatusWarning"
             },
-            "description": "What the node should know about the set, which does not refuse it:\n`node.roles.privileges`, `node.roles.unprepared`, `node.roles.dns_resolver`."
+            "description": "What the node should know about the set, which does not refuse it:\n`node.roles.privileges`, `node.roles.unprepared`, `node.roles.dns_resolver`, and a\nrole root stopped on the machine, `node.roles.stopped_locally` or\n`node.roles.local_stop_unreadable`."
           },
           "node": {
             "type": "integer",
@@ -67042,7 +67042,14 @@
             "items": {
               "type": "string"
             },
-            "description": "The roles the node runs now; known for the node of the controller that answers."
+            "description": "The roles the node runs now, without a role its local stop keeps off; known for the\nnode of the controller that answers."
+          },
+          "stopped": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The roles the local stop of the node keeps off (`docs/cluster.md` section 13.6);\nknown for the node of the controller that answers."
           },
           "stored": {
             "type": "boolean",

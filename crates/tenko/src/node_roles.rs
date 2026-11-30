@@ -54,6 +54,7 @@ use tokio::sync::watch;
 
 use crate::{
     config::Resolved,
+    local_role::LocalStop,
     prepared::Machine,
     upgrade::restart::{self, Restart},
 };
@@ -184,6 +185,8 @@ pub struct ServeHost {
     pub machine: Machine,
     /// The installer's state file, when the platform has one.
     pub installer_state: Option<PathBuf>,
+    /// The local stop of this start ([`crate::local_role`]).
+    pub local_stop: Option<LocalStop>,
 }
 
 impl ServeHost {
@@ -193,6 +196,7 @@ impl ServeHost {
             supervised: restart::supervised(),
             machine: Machine::of(resolved),
             installer_state: cfg!(target_os = "linux").then(|| PathBuf::from(INSTALLER_STATE)),
+            local_stop: crate::local_role::at_start(),
         }
     }
 }
@@ -211,7 +215,9 @@ impl RoleHost for ServeHost {
             let mut findings = Vec::new();
             findings.extend(self.machine.privilege_gaps(configured));
             findings.extend(self.machine.unprepared(configured));
-            if !configured.contains(Role::Dns)
+            findings.extend(self.local_stop.as_ref().map(|stop| stop.finding.clone()));
+            let stopped = self.local_stop.as_ref().map(|stop| stop.roles);
+            if (!configured.contains(Role::Dns) || stopped.is_some_and(|s| s.contains(Role::Dns)))
                 && let Some(path) = &self.installer_state
             {
                 let text = tokio::fs::read_to_string(path).await.unwrap_or_default();
@@ -269,7 +275,13 @@ pub fn start(parts: Parts) -> (Arc<NodeRoleService>, tokio::task::JoinHandle<()>
         );
         state.set_notice(warning);
     }
-    if let Some(warning) = host.machine.unprepared(own.running) {
+    let local = host.local_stop.as_ref().map(|stop| stop.finding.clone());
+    for warning in host
+        .machine
+        .unprepared(own.running)
+        .into_iter()
+        .chain(local)
+    {
         tracing::warn!(code = %warning.code, "{}", warning.detail);
         state.set_notice(warning);
     }
@@ -576,11 +588,13 @@ mod tests {
                 ..Machine::bare(false)
             },
             installer_state: None,
+            local_stop: None,
         }
     }
 
     #[tokio::test]
     async fn the_start_raises_the_privileges_and_the_preparation() {
+        let dir = tenko_core::testing::TempDir::new("start-notices");
         let store: Arc<dyn Store> = Arc::new(MemStore::default());
         let state = AppState::new(Arc::clone(&store));
         let (stop_tx, stop) = watch::channel(false);
@@ -591,9 +605,13 @@ mod tests {
                 id: NodeId(1),
                 running: roles("controller,dns,probe"),
                 pinned: true,
+                stopped: roles("dns"),
             },
             file: roles("controller,dns,probe"),
-            host: hardened_host(),
+            host: ServeHost {
+                local_stop: Some(dns_stop(&dir)),
+                ..hardened_host()
+            },
             restart: Restart::new(),
             stop,
         });
@@ -613,6 +631,12 @@ mod tests {
             .find(|warning| warning.code == "node.roles.unprepared")
             .expect("the health row of the preparation");
         assert_eq!(unprepared.params["missing"], "probe.conf");
+        assert!(
+            notices
+                .iter()
+                .any(|warning| warning.code == "node.roles.stopped_locally"),
+            "the notice of the local stop: {notices:?}"
+        );
         // The answer of the role routes says the same per role.
         let answer = service.get(NodeId(1)).await.expect("roles");
         let prepared = answer.prepared.expect("the record");
@@ -636,6 +660,7 @@ mod tests {
             id: NodeId(1),
             running: roles("controller,dns"),
             pinned: false,
+            stopped: RoleSet::EMPTY,
         };
         let restart = Restart::new();
         let unsupervised = Follower {
@@ -670,6 +695,7 @@ mod tests {
             id: NodeId(1),
             running: roles("controller,dns"),
             pinned: false,
+            stopped: RoleSet::EMPTY,
         };
         let restart = Restart::new();
         let (stop_tx, stop) = watch::channel(false);
@@ -682,6 +708,7 @@ mod tests {
                 supervised: true,
                 machine: Machine::bare(true),
                 installer_state: None,
+                local_stop: None,
             },
             restart: restart.clone(),
             stop,
@@ -714,5 +741,63 @@ mod tests {
         assert!(reason.contains("controller,dhcp"), "{reason}");
         let _ = stop_tx.send(true);
         let _ = tokio::time::timeout(Duration::from_secs(5), task).await;
+    }
+
+    /// A stop of the dns role, read from a file in `dir` as the service reads it.
+    fn dns_stop(dir: &tenko_core::testing::TempDir) -> LocalStop {
+        let path = dir.join(crate::local_role::FILE_NAME);
+        crate::local_role::tests::put(&path, "dns\n");
+        crate::local_role::read(&path).expect("a stop")
+    }
+
+    /// A dns stop on a host whose resolver the installer pointed at the node: the role
+    /// answer says that the host resolves no names, as for a node without the role.
+    #[tokio::test]
+    async fn a_local_dns_stop_on_a_self_resolving_host_raises_dns_resolver() {
+        let dir = tenko_core::testing::TempDir::new("local-stop-resolver");
+        let state = dir.join("installer.state");
+        std::fs::write(&state, "use_self=resolved\n").expect("state");
+        let host = ServeHost {
+            supervised: false,
+            machine: Machine::bare(true),
+            installer_state: Some(state),
+            local_stop: Some(dns_stop(&dir)),
+        };
+        let all = roles("controller,dns,dhcp");
+        let codes: Vec<String> = host
+            .findings(all, all)
+            .await
+            .into_iter()
+            .map(|finding| finding.code)
+            .collect();
+        assert_eq!(
+            codes,
+            ["node.roles.stopped_locally", "node.roles.dns_resolver"]
+        );
+        let host = ServeHost {
+            local_stop: None,
+            ..host
+        };
+        assert_eq!(host.findings(all, all).await, Vec::new());
+    }
+
+    /// The follower compares the stored set with the roles the start ran, which a local stop
+    /// leaves as they are: a stopped role the stored set names restarts nothing.
+    #[test]
+    fn a_local_stop_schedules_no_restart() {
+        let store: Arc<dyn Store> = Arc::new(MemStore::default());
+        let follower = Follower {
+            state: AppState::new(Arc::clone(&store)),
+            store,
+            own: OwnNode {
+                id: NodeId(1),
+                running: roles("controller,dns,dhcp"),
+                pinned: false,
+                stopped: roles("dns"),
+            },
+            supervised: true,
+            restart: Restart::new(),
+        };
+        assert!(!follower.apply(Some(roles("controller,dns,dhcp"))));
     }
 }

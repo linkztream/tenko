@@ -194,6 +194,7 @@ mod tests {
             node: NodeId(1),
             configured: vec![Role::Controller, Role::Dns, Role::Dhcp],
             running: Some(vec![Role::Controller, Role::Dns]),
+            stopped: Vec::new(),
             stored: true,
             origin: None,
             changed_at: None,

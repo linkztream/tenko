@@ -69,10 +69,14 @@ export function unpreparedOn(draft: readonly string[], configured: readonly stri
  */
 export type RestartPhase = "waiting" | "down" | "back" | "late";
 
-/** The next phase after a poll: `answer` is the roles the node reported, or undefined when it did not answer. */
-export function nextPhase(phase: RestartPhase, wanted: readonly string[], answer: Pick<NodeRoles, "running"> | undefined, late: boolean): RestartPhase {
+/**
+ * The next phase after a poll: `answer` is the roles the node reported, or undefined when it did
+ * not answer. A role the node's local stop keeps off is not waited for, and a restart the node
+ * still has to make is.
+ */
+export function nextPhase(phase: RestartPhase, wanted: readonly string[], answer: Pick<NodeRoles, "running" | "stopped"> & Partial<Pick<NodeRoles, "restart">> | undefined, late: boolean): RestartPhase {
   if (phase === "back") return phase;
-  if (answer?.running && sameRoles(answer.running, wanted)) return "back";
+  if (answer?.running && answer.restart !== "scheduled" && sameRoles(answer.running, wanted.filter((role) => !answer.stopped?.includes(role)))) return "back";
   if (late) return "late";
   return answer ? phase : "down";
 }

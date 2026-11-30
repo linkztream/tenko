@@ -104,6 +104,12 @@ pub const UNPREPARED: &str = "node.roles.unprepared";
 /// The finding of the `dns` role leaving a node that is its host's resolver.
 pub const DNS_RESOLVER: &str = "node.roles.dns_resolver";
 
+/// The finding of a role root stopped on its machine (`docs/cluster.md` section 13.6).
+pub const STOPPED_LOCALLY: &str = "node.roles.stopped_locally";
+
+/// The finding of a local stop file that cannot be trusted, which stops `dns` and `dhcp`.
+pub const LOCAL_STOP_UNREADABLE: &str = "node.roles.local_stop_unreadable";
+
 /// The status warning while a change of this node's roles waits for a restart.
 pub const RESTART_NOTICE: &str = "node.roles.restart_required";
 
@@ -132,10 +138,16 @@ pub struct NodeRoles {
     /// now.
     #[schema(value_type = Vec<String>)]
     pub configured: Vec<Role>,
-    /// The roles the node runs now; known for the node of the controller that answers.
+    /// The roles the node runs now, without a role its local stop keeps off; known for the
+    /// node of the controller that answers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schema(value_type = Option<Vec<String>>)]
     pub running: Option<Vec<Role>>,
+    /// The roles the local stop of the node keeps off (`docs/cluster.md` section 13.6);
+    /// known for the node of the controller that answers.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schema(value_type = Vec<String>)]
+    pub stopped: Vec<Role>,
     /// Whether a set is stored for the node.
     pub stored: bool,
     /// Where the stored set came from: `seed` (the node's `tenko.toml` at its first start)
@@ -157,7 +169,9 @@ pub struct NodeRoles {
     /// How the node applies the stored set.
     pub restart: RoleRestart,
     /// What the node should know about the set, which does not refuse it:
-    /// `node.roles.privileges`, `node.roles.unprepared`, `node.roles.dns_resolver`.
+    /// `node.roles.privileges`, `node.roles.unprepared`, `node.roles.dns_resolver`, and a
+    /// role root stopped on the machine, `node.roles.stopped_locally` or
+    /// `node.roles.local_stop_unreadable`.
     pub findings: Vec<StatusWarning>,
     /// What the installer prepared the machine for, per role; known for the node of the
     /// controller that answers when an installer recorded it.
@@ -193,10 +207,14 @@ pub trait RoleHost: Send + Sync + 'static {
 pub struct OwnNode {
     /// Its node id.
     pub id: NodeId,
-    /// The roles it runs now.
+    /// The roles it started with. A local stop leaves them as they are, so that the follower
+    /// of the stored set sees no difference to restart for.
     pub running: RoleSet,
     /// Whether `--roles` pins them.
     pub pinned: bool,
+    /// The roles its local stop keeps off, which the answer leaves out of `running` and lists
+    /// in `stopped`.
+    pub stopped: RoleSet,
 }
 
 /// The service behind `/nodes/{id}/roles`: reads and writes `nodes.roles`.
@@ -327,10 +345,17 @@ impl NodeRoleService {
         } else {
             (None, RoleRestart::OnNode, Vec::new(), false)
         };
+        let stopped = running.map_or(RoleSet::EMPTY, |_| self.own.stopped);
         NodeRoles {
             node,
             configured: configured.roles().collect(),
-            running: running.map(|roles| roles.roles().collect()),
+            running: running.map(|roles| {
+                roles
+                    .roles()
+                    .filter(|role| !stopped.contains(*role))
+                    .collect()
+            }),
+            stopped: stopped.roles().collect(),
             stored: stored.is_some(),
             origin: stored.as_ref().map(|(record, _)| record.origin),
             changed_at: stored.as_ref().map(|(record, _)| record.changed_at),

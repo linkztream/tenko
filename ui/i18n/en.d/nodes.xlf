@@ -886,6 +886,14 @@
         <notes><note category="description">Warning: the dns role leaves a node that is its host's resolver; the argument is the installer's state file.</note></notes>
         <segment><source>The installer pointed this host's resolver at the node (recorded in {file}). Without the dns role the host resolves no names: run the installer with --reconfigure and without --use-self first, or keep the dns role.</source></segment>
       </unit>
+      <unit id="nodes.roles.finding.stopped_locally">
+        <notes><note category="description">Warning: root on the node's machine stopped roles there; the arguments are role names and the time of the stop.</note></notes>
+        <segment><source>The administrator of this machine stopped the role(s) {roles} at {since}. Nothing the controllers store or send lifts the stop; only the administrator of the machine can.</source></segment>
+      </unit>
+      <unit id="nodes.roles.finding.local_stop_unreadable">
+        <notes><note category="description">Error: the file of the local stop cannot be trusted, so the dns and dhcp roles do not run; the arguments are the file and why it cannot be read.</note></notes>
+        <segment><source>The local stop {file} cannot be read ({problem}), so the dns and dhcp roles do not run on this machine. Fix or remove the file as root.</source></segment>
+      </unit>
       <unit id="nodes.roles.self_title">
         <notes><note category="description">Heading of the section with the roles of the controller that serves the page.</note></notes>
         <segment><source>This controller</source></segment>

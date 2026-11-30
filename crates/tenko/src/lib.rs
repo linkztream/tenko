@@ -14,6 +14,7 @@
 //! | [`backup`] | `tenko backup`: create, verify and restore backups (Slice 3) |
 //! | [`modules`] | the module switch of OPS-25 |
 //! | [`prepared`] | what the installer prepared the machine for, per role (`prepared-roles` beside `tenko.toml`) |
+//! | [`local_role`] | the local stop of the `dns` and `dhcp` roles (`local-stop` beside `tenko.toml`) |
 //! | [`node`] | `tenko node`: enroll, status, renew, enrollment tokens; the cluster step of `tenko serve` and the data-plane node process |
 //! | [`user`] | `tenko user unlock`: lifts the sign-in locks of an account with the server stopped |
 //! | [`upgrade`] | `tenko upgrade`, the data-directory format and its migrations, in-app updates (OPS-23, OPS-24) |
@@ -39,6 +40,7 @@ pub mod exec;
 pub mod exit;
 pub mod kek;
 pub mod local_node;
+pub mod local_role;
 pub mod logging;
 pub mod modules;
 pub mod node;

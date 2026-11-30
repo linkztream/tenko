@@ -71,6 +71,10 @@ fn roles(text: &str) -> RoleSet {
 
 impl Api {
     fn new(running: &str, pinned: bool, supervised: bool) -> Self {
+        Self::stopped(running, pinned, supervised, RoleSet::EMPTY)
+    }
+
+    fn stopped(running: &str, pinned: bool, supervised: bool, stopped: RoleSet) -> Self {
         let store = Arc::new(MemStore::default());
         let host = Arc::new(Host {
             supervised,
@@ -82,6 +86,7 @@ impl Api {
                 id: NodeId(OWN),
                 running: roles(running),
                 pinned,
+                stopped,
             },
             host,
         ));
@@ -396,4 +401,23 @@ async fn without_the_service_the_routes_are_stubs() {
     Api::send_to(&router, "GET", "/nodes/1/roles", &[], None)
         .await
         .assert_problem(501, "sys.not_implemented");
+}
+
+/// The own answer leaves a role the local stop keeps off out of `running`, and the stored
+/// set that still names it schedules no restart: the start already ran without it.
+#[tokio::test]
+async fn the_own_answer_subtracts_the_local_stop() {
+    let api = Api::stopped("controller,dns,dhcp", false, true, roles("dns"));
+    api.put(OWN, None, &["controller", "dns", "dhcp"])
+        .await
+        .assert_json(200);
+    let answer = api.get(OWN).await;
+    answer.assert_json(200);
+    assert_eq!(
+        answer.body["configured"],
+        json!(["controller", "dns", "dhcp"])
+    );
+    assert_eq!(answer.body["running"], json!(["controller", "dhcp"]));
+    assert_eq!(answer.body["stopped"], json!(["dns"]));
+    assert_eq!(answer.body["restart"], "none", "{}", answer.body);
 }
