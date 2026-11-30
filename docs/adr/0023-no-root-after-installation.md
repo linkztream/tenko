@@ -1,6 +1,6 @@
 # ADR 0023: No root after the first installation
 
-- Status: Accepted (root's command for the local stop of a role added by ADR 0040)
+- Status: Accepted (root's command for the local stop of a role added by ADR 0040; the installer's calls to the running node run as the service account by ADR 0041)
 - Date: 2026-10-24
 
 ## Context

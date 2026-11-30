@@ -1298,10 +1298,10 @@ key, and the data backup, off the host that is being upgraded.
 ### 7.3 Linux with systemd
 
 The commands are for the shipped unit, the data directory `/var/lib/tenko` and the
-configuration `/etc/tenko/tenko.toml`. Run them as root. Root runs only the copy of the new
-release that it staged in step 1 and owns; what reads or writes the data directory runs as
-the service account (steps 4 and 5). The new version is 0.2.0 and the running one is 0.1.0.
-The installer does the same work (see the end of this section).
+configuration `/etc/tenko/tenko.toml`. Run them as root. Root stages a copy of the new
+release in step 1 and owns it; the service account runs that copy, and everything that reads
+or writes the data directory (steps 4, 5 and 7). The new version is 0.2.0 and the running
+one is 0.1.0. The installer does the same work (see the end of this section).
 
 **1. Get the files and verify them.**
 
@@ -1333,13 +1333,16 @@ cp -a /etc/tenko/tenko.toml /srv/backup/tenko-20261009.toml
 **4. Check with the new binary.** Run it as the service account, so that nothing it
 creates in the data directory belongs to root, and name the data directory: the unit sets
 `TENKO_DATA_DIR`, a shell does not. A process of the service account runs in a session of
-its own, detached from root's terminal (`setsid`), with `/dev/null` as its standard input
-and its output read from a file, never shown to the terminal directly. The same holds for
-every command run as the account from root's prompt in this document ([ADR
-0023](adr/0023-no-root-after-installation.md), I1 and I2).
+its own, detached from root's terminal (`setsid`), with `/dev/null` as its standard input,
+a clean environment (`env -i` in front of `setsid` keeps root's environment, a `TENKO_TOKEN`
+included, from every process of the account) and its output read from a file or through a
+filter, never shown to the terminal directly. The
+same holds for every command run as the account from root's prompt in this document ([ADR
+0023](adr/0023-no-root-after-installation.md), I1 and I2, and [ADR
+0041](adr/0041-installer-clients-as-the-account.md)).
 
 ```
-setsid -w runuser -u tenko -- "$d/tenko" upgrade check \
+env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin setsid -w runuser -u tenko -- "$d/tenko" upgrade check \
   --config /etc/tenko/tenko.toml --data-dir /var/lib/tenko </dev/null >/root/upgrade-check.txt 2>&1
 echo "exit status $?"
 tr -cd '\n[:print:]' </root/upgrade-check.txt
@@ -1360,7 +1363,7 @@ configuration that names the same `node.id`), and then repeat steps 2 and 3 for 
 at the new one. The shipped unit runs from the layout, so this is the whole switch:
 
 ```
-setsid -w runuser -u tenko -- "$d/tenko" upgrade layout \
+env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin setsid -w runuser -u tenko -- "$d/tenko" upgrade layout \
   --data-dir /var/lib/tenko </dev/null >/root/upgrade-layout.txt 2>&1
 tr -cd '\n[:print:]' </root/upgrade-layout.txt
 ```
@@ -1385,14 +1388,19 @@ systemctl start tenko
 ```
 systemctl status tenko
 journalctl -u tenko --since '10 minutes ago' | grep -E 'data format|migrat'
-setsid -w runuser -u tenko -- cat /var/lib/tenko/tls/ca-root.pem </dev/null >"$d/ca.pem"
-"$d/tenko" health --live --url https://ddi.example.org:8443 --ca-file "$d/ca.pem"
-"$d/tenko" health --url https://ddi.example.org:8443 --ca-file "$d/ca.pem"
+for live in --live ""; do
+  env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin TENKO_CREDENTIALS=/nonexistent setsid -w runuser -u tenko -- \
+    "$d/tenko" health $live --url https://ddi.example.org:8443 --ca-file /var/lib/tenko/tls/ca-root.pem \
+    </dev/null 2>&1 | tr -cd '\n[:print:]' | head -n 20
+done
 rm -rf "$d"
 ```
 
-`$d/tenko` is root's own copy of the release, so root may run it; the account copies the CA
-root out of its directory for it, and root opens nothing there. `rm -rf "$d"` deletes it afterwards. A member of `tenko-cli` sees the same
+`$d/tenko` is root's own copy of the release; the service account runs it, with the CA root
+of its own directory, so root opens nothing there and parses no answer of the node, and
+shows the output only through the filter. `env -i` in front of `setsid` keeps root's
+environment, a `TENKO_TOKEN` included, from every process of the account. `rm -rf "$d"` deletes the copy
+afterwards. A member of `tenko-cli` sees the same
 version with `/opt/tenko/cli/tenko health --live …` and a CA root of its own (deploy/README.md,
 "Configure and check").
 
