@@ -30,7 +30,7 @@ I1, I2 and I10 hold as they are: root executes only its own script and system to
 - Each verb that changes the stop, and `restart`, restarts the whole service, and each restart counts toward the unit's start limit; the command prints the service manager's text when a restart fails.
 - The default `secure_path` of `sudo` on RHEL and its compatibles does not search `/usr/local/sbin`, so the documents give the full path.
 - A version from before the local stop does not read the file: a rollback to it runs a stopped role ([upgrades.md](../upgrades.md) section 7.6).
-- On Windows the service reads the same file beside its configuration; nothing in Tenko writes it there.
+- On Windows the service reads the same file beside its configuration. It is written there by the MSI's `tenko.exe`, run elevated by an administrator, which does not depend on this script ([cluster.md](../cluster.md) section 13.6).
 
 ## Alternatives considered
 
