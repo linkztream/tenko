@@ -1612,3 +1612,86 @@ async fn another_runs_mirror_is_never_read() {
     .await;
     assert_eq!(at(&found, IP).as_deref(), Some("create"));
 }
+
+// Fix round 2 of the reservations' rows.
+
+/// A: a row that names a MAC address and a client identifier `01` and another MAC address
+/// names two clients; the exporter sends one field only, so such a row is forged, and it
+/// must not hide a person's device behind the second MAC address.
+#[tokio::test]
+async fn a_row_naming_two_mac_addresses_is_refused() {
+    let (mut tenko, _, _) = scoped();
+    tenko.host("nas01", AssignmentMode::Static, Some(mac(1)), None, None);
+    let forged = vec![reserved(IP, Some(mac(0x99)), Some("0100005e005301"), None)];
+    let found = rows(tenko, None, forged).await;
+    assert_eq!(at(&found, IP).as_deref(), Some("decide (13)"));
+}
+
+/// A's sibling in case 14: a row with a client identifier and a MAC address in one scope and
+/// a row of that MAC address in another are grouped by the MAC address too.
+#[tokio::test]
+async fn a_rows_mac_address_groups_it_with_the_same_mac_in_another_scope() {
+    let (mut tenko, _, other) = scoped();
+    let mirror = tenko.run(&[SCOPE, OTHER]);
+    tenko.by = stamp();
+    tenko.host(
+        "nas01",
+        AssignmentMode::Static,
+        None,
+        None,
+        Some((&other, "198.51.100.10")),
+    );
+    let scopes = vec![
+        (
+            SCOPE,
+            vec![reserved(IP, Some(mac(1)), Some("ff0102"), None)],
+        ),
+        (
+            OTHER,
+            vec![reserved("198.51.100.10", Some(mac(1)), None, None)],
+        ),
+    ];
+    let found = rows_by_scope(tenko, Some(mirror), scopes).await;
+    assert_eq!(at(&found[0], IP).as_deref(), Some("decide (14)"));
+    assert_eq!(
+        at(&found[1], "198.51.100.10").as_deref(),
+        Some("decide (14)")
+    );
+}
+
+/// D: a case 11 refusal names the host that failed the check, here the holder, not the host
+/// at the address.
+#[tokio::test]
+async fn a_case_11_refusal_names_the_host_that_failed() {
+    let (mut tenko, prefix, _) = scoped();
+    let eth0 = tenko.host("nas01", AssignmentMode::Static, Some(mac(1)), None, None);
+    tenko.edit_host(eth0, |host| host.lock = true);
+    tenko.host(
+        "nas02",
+        AssignmentMode::Static,
+        None,
+        None,
+        Some((&prefix, IP)),
+    );
+    let found = rows(tenko, None, vec![reserved(IP, Some(mac(1)), None, None)]).await;
+    let row = found.iter().find(|row| row.item == IP).expect("a row");
+    assert_eq!(at(&found, IP).as_deref(), Some("decide (11)"));
+    assert_eq!(row.tenko.as_deref(), Some("host nas01"));
+}
+
+/// The spread check keeps two addresses per host and scope: when the row's own address is one
+/// of them, the other still refuses the attach (case 12).
+#[tokio::test]
+async fn the_rows_own_address_never_hides_another_scoped_address_of_the_host() {
+    let (mut tenko, prefix, _) = scoped();
+    let eth0 = tenko.host(
+        "nas01",
+        AssignmentMode::Static,
+        Some(mac(1)),
+        None,
+        Some((&prefix, IP)),
+    );
+    tenko.address(&prefix, "192.0.2.11", Some(eth0));
+    let found = rows(tenko, None, vec![reserved(IP, Some(mac(1)), None, None)]).await;
+    assert_eq!(at(&found, IP).as_deref(), Some("decide (12)"));
+}
