@@ -11,15 +11,15 @@ on:
       - "**/*.md"
   pull_request:
   schedule:
-    # Weekly, Sunday 03:17 UTC: the Windows matrix, the cluster lab and the service
-    # smoke run here instead of on every push or every night, because Windows runner
-    # minutes count double on private repositories and the lab takes up to 90 minutes;
-    # run them by hand (workflow_dispatch) when a change needs them sooner.
+    # Weekly, Sunday 03:17 UTC: the cluster lab and the service smokes run here instead of
+    # on every push or every night, because the lab takes up to 90 minutes; run them by
+    # hand (workflow_dispatch) when a change needs them sooner. The Windows Rust job also
+    # runs on every push to main.
     - cron: "17 3 * * 0"
   workflow_dispatch:
     inputs:
       windows:
-        description: "Also run the Windows jobs (hosted minutes; otherwise they run on the weekly schedule only)"
+        description: "Also run the Windows jobs (otherwise the Rust job runs on a push to main and the service smoke on the weekly schedule)"
         type: boolean
         default: false
 
@@ -98,9 +98,11 @@ jobs:
         run: cargo test --doc --workspace --locked
 
   rust-windows:
-    name: Rust (windows-latest, weekly schedule)
-    # Hosted minutes: on the weekly schedule, and by hand only with the `windows` input.
-    if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.windows)
+    name: Rust (windows-latest)
+    # On every push to main, so a failure only the elevated runner shows is seen the same
+    # day (the weekly run was red for three weeks unread); not on a pull request, where the
+    # Linux jobs answer first. Also weekly, and by hand with the `windows` input.
+    if: github.event_name == 'push' || github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.windows)
     runs-on: windows-latest
     env:
       # Rust-only builds use a placeholder UI page; release builds refuse it.
@@ -142,7 +144,7 @@ jobs:
           Add-Content -Path $env:GITHUB_ENV -Value "TMP=$dir", "TEMP=$dir"
       # nextest, as the lead's gate: one process per test, so a test that touches a
       # process-wide static cannot see another test's additions. Doctests are not nextest's
-      # and run separately. The weekly run shows every failure, not only the first.
+      # and run separately. A run shows every failure, not only the first.
       - name: Test
         run: cargo nextest run --workspace --locked --no-fail-fast
       - name: Keep the test report
