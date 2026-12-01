@@ -1695,3 +1695,41 @@ async fn the_rows_own_address_never_hides_another_scoped_address_of_the_host() {
     let found = rows(tenko, None, vec![reserved(IP, Some(mac(1)), None, None)]).await;
     assert_eq!(at(&found, IP).as_deref(), Some("decide (12)"));
 }
+
+/// The spread check is read twice for one host: each row's own address is one of the two
+/// kept, and the other still refuses it (case 12).
+#[tokio::test]
+async fn two_rows_on_one_host_each_see_the_others_address() {
+    let (mut tenko, prefix, _) = scoped();
+    let eth0 = tenko.host(
+        "nas01",
+        AssignmentMode::Static,
+        Some(mac(1)),
+        None,
+        Some((&prefix, IP)),
+    );
+    let eth1 = tenko.interface(eth0, "eth1", Some(mac(2)));
+    tenko.address(&prefix, "192.0.2.11", Some(eth1));
+    let both = vec![
+        reserved(IP, Some(mac(1)), None, None),
+        reserved("192.0.2.11", Some(mac(2)), None, None),
+    ];
+    let found = rows(tenko, None, both).await;
+    assert_eq!(at(&found, IP).as_deref(), Some("decide (12)"));
+    assert_eq!(at(&found, "192.0.2.11").as_deref(), Some("decide (12)"));
+}
+
+/// A client identifier of seven octets whose first is not 1 names no MAC address: against a
+/// person's interface keyed by that MAC address it is another client, and a new host.
+#[tokio::test]
+async fn a_client_id_that_is_not_01_mac_is_another_client_than_the_mac() {
+    let (mut tenko, _, _) = scoped();
+    tenko.host("nas01", AssignmentMode::Static, Some(mac(1)), None, None);
+    let found = rows(
+        tenko,
+        None,
+        vec![reserved(IP, None, Some("ff00005e005301"), None)],
+    )
+    .await;
+    assert_eq!(at(&found, IP).as_deref(), Some("create"));
+}

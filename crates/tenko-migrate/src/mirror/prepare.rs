@@ -1,13 +1,16 @@
 //! The prepare of a mirrored scope for a takeover run (plan section 2.5, ADR 0038): Tenko's
 //! own copy of the scope, switched off. In the default VRF, the IPAM network of the scope with
 //! its one pool range, then in one DHCP batch the scope, disabled and not authoritative, with
-//! the snapshot's lease time and DDNS flags and its distinct exclusions. Nothing is served and
-//! no lease is touched; options, reservations and filters are not written.
+//! the snapshot's lease time and DDNS flags and its distinct exclusions. Then the reservations
+//! that touch only the run's own objects ([`writes`]): a new reserved host per new
+//! reservation, and the run's hosts follow the mirror; an attach to a person's host is not
+//! written. Nothing is served and no lease is touched; options and filters are not written.
 //!
 //! The snapshot is a push, so everything taken from it is checked first: the scope is in the
 //! run's plan (the route's check), no loss of the scope is open and no row needs a decision,
-//! it has exactly one range, a lease time and DDNS settings Tenko accepts; no free text of it
-//! is written. IPAM refuses a network at, around or inside one of the VRF. A scope at the
+//! it has exactly one range, a lease time and DDNS settings Tenko accepts. Its only free text
+//! written is a reservation's name and description, on a host the run creates: the name is a
+//! valid host name, and the push refuses a control or format character in the description. IPAM refuses a network at, around or inside one of the VRF. A scope at the
 //! network that the run did not create is refused.
 //!
 //! A run's scope is the prefix and scope the run's session created. While it is disabled and
@@ -26,17 +29,21 @@ use tenko_core::{
     auth::Delegated,
     dhcp::{DdnsPolicy, LeaseTimes, OptionOwner, Scope, tables::SCOPES},
     ipam::{Prefix, PrefixRole, RangeRole, Stamp},
-    migrate::codes,
+    ir::dhcp::IrScope,
+    migrate::{Snapshot, codes},
 };
 use tenko_dhcp::config::{ConfigError, ConfigService, load, scopes::NewScope};
 use tenko_ipam::{
     IpamCommand, IpamService, PlanOptions,
     command::{PrefixInput, RangeInput},
-    tables::PREFIXES,
+    tables::{HOSTS, INTERFACES, PREFIXES},
 };
 use tenko_store::{ReadView, ReadViewExt};
 
-use super::{DiffAction, DiffKind, MirrorError, MirrorService, ScopePrepared, diff::prefix_of};
+use super::{
+    DiffAction, DiffKind, MirrorError, MirrorService, ScopePrepared, diff::prefix_of, reservations,
+    writes,
+};
 
 /// The kinds of row the prepare writes.
 const WRITTEN: [DiffKind; 5] = [
@@ -104,8 +111,19 @@ pub(super) fn touched(
         return Ok(Some("range"));
     }
     // An address the prefix adopted carries the run's stamp of the move.
-    if (load::addresses_of(view, prefix)?.iter()).any(|address| !own(&address.meta.updated)) {
-        return Ok(Some("address"));
+    for address in load::addresses_of(view, prefix)? {
+        if !own(&address.meta.updated) {
+            return Ok(Some("address"));
+        }
+        // A run host that someone else changed is no longer the run's to delete.
+        let interface = address.interface.map(|id| view.get_typed(&INTERFACES, &id));
+        if let Some(Some((interface, _))) = interface.transpose()?
+            && let Some((host, _)) = view.get_typed(&HOSTS, &interface.host)?
+            && own(&host.meta.created)
+            && !own(&host.meta.updated)
+        {
+            return Ok(Some("host"));
+        }
     }
     let Some((scope, _)) = view.get_typed(&SCOPES, &prefix.id)? else {
         return Ok(None);
@@ -188,16 +206,15 @@ impl MirrorService {
         id: MirrorId,
         cidr: IpNet,
     ) -> Result<ScopePrepared, MirrorError> {
-        let (view, diff, ir, server_ddns) = {
+        let (view, diff, ir, snapshot) = {
             let _reading = self.reading().await?;
             let view = self.view().await?;
             let (diff, snapshot) = self.diff_in(view.as_ref(), id, cidr)?;
-            let dhcp = snapshot.envelope.dhcp;
-            let ir = (dhcp.scopes.into_iter())
-                .find(|scope| scope.cidr == cidr)
+            let ir = (snapshot.envelope.scope(&cidr).cloned())
                 .ok_or(MirrorError::ScopeNotFound(id, cidr))?;
-            (view, diff, ir, dhcp.server_ddns)
+            (view, diff, ir, snapshot)
         };
+        let server_ddns = snapshot.envelope.dhcp.server_ddns.clone();
         if diff.losses_open > 0 {
             let count = diff.losses_open;
             return Err(MirrorError::Losses { scope: cidr, count });
@@ -216,7 +233,7 @@ impl MirrorService {
             return Err(refused(codes::TAKEOVER_DIFF, &"lease_secs"));
         }
         // The forward zone and the TTL are Tenko's own settings, never the push's.
-        let ddns = ir.ddns.or(server_ddns).map(|policy| DdnsPolicy {
+        let ddns = ir.ddns.clone().or(server_ddns).map(|policy| DdnsPolicy {
             forward_zone: None,
             ttl: None,
             ..policy
@@ -242,6 +259,8 @@ impl MirrorService {
                     return Err(refused(codes::TAKEOVER_SCOPE_ENABLED, &cidr));
                 }
                 if !diff.rows.iter().any(|row| WRITTEN.contains(&row.kind)) {
+                    drop(view);
+                    self.reserve(cx, ipam, &snapshot, &ir, prefix.id).await?;
                     return Ok(ScopePrepared { prefix: prefix.id });
                 }
             }
@@ -307,7 +326,41 @@ impl MirrorService {
             v6: None,
         };
         config.create_scope_with(cx, scope, &exclusions).await?;
+        self.reserve(cx, ipam, &snapshot, &ir, prefix).await?;
         Ok(ScopePrepared { prefix })
+    }
+
+    /// Writes the reservations of the run's scope at `prefix`: classified ([`reservations`])
+    /// against IPAM as it is after the scope write, refused while a row needs a decision, and
+    /// the run's own changes written in chunks ([`writes`]). An attach row is not written.
+    async fn reserve(
+        &self,
+        cx: &RequestCtx,
+        ipam: &IpamService,
+        snapshot: &Snapshot,
+        ir: &IrScope,
+        prefix: PrefixId,
+    ) -> Result<(), MirrorError> {
+        let (planned, writes) = {
+            let _reading = self.reading().await?;
+            let view = ipam.view(None).await?;
+            let data = load::scope_data(view.as_ref(), prefix)?;
+            let mut planned = reservations::planned(view.as_ref(), snapshot, ir, &data)?;
+            let mut writes = Vec::new();
+            for planned in &mut planned {
+                let reservation = planned.index.and_then(|i| ir.reservations.get(i));
+                if let Some(change) = planned.change.take() {
+                    writes.push(writes::write(view.as_ref(), reservation, change)?);
+                }
+            }
+            (planned, writes)
+        };
+        let mut rows = planned.iter().filter_map(|planned| planned.row.as_ref());
+        if let Some(row) = rows.find(|row| row.action == DiffAction::Decide) {
+            return Err(refused(codes::TAKEOVER_DIFF, &row.item));
+        }
+        writes::apply(cx, ipam, writes).await?;
+        Ok(())
     }
 
     /// Removes the run's scope of `cidr` (`DELETE /migrate/runs/{id}/scopes/{cidr}`): its

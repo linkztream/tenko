@@ -2,22 +2,25 @@
 //! session prepares a scope of its plan from its run's mirror as Tenko's own copy, switched
 //! off, rebuilds it while nobody else touched it, and removes it within five minutes of an
 //! approval; everything a push names is checked as a stranger's input, and a sitting never
-//! removes or rebuilds what it prepared itself.
+//! removes or rebuilds what it prepared itself. Its reservations touch only the run's own
+//! objects: new reserved hosts, the run's hosts following the mirror, and their deletion
+//! without cascade; an attach to a person's host stays a row.
 
 use std::{fmt::Debug, net::IpAddr, sync::Arc};
 
 use serde::{Serialize, de::DeserializeOwned};
 use tenko_core::{
-    AddressId, Credentials, DelegationId, InterfaceId, PrefixId, Principal, RequestCtx, Revision,
-    SystemComponent,
+    AddressId, Credentials, DelegationId, HostId, InterfaceId, PrefixId, Principal, RequestCtx,
+    Revision, SystemComponent,
     codec::key::KeyCodec,
     dhcp::{
         Condition, ExclusionId, ExclusionRange, Join, LeaseTimes, Match, OptionData, OptionOwner,
         OptionSpace, PolicyAction, Term,
         tables::{EXCLUSIONS, FILTERS, LEASES, OPTION_SETS, SCOPES, SETTINGS},
     },
-    ipam::{PrefixRole, RangeRole, Stamp},
+    ipam::{Address, Host, Interface, PrefixRole, RangeRole, Stamp},
     migrate::tables::SNAPSHOTS,
+    net::HostName,
     table::TableDef,
 };
 use tenko_dhcp::config::{
@@ -30,7 +33,10 @@ use tenko_dhcp::config::{
 };
 use tenko_ipam::{
     IpamCommand, PlanOptions,
-    tables::{ADDRESSES, HOSTS, PREFIXES, RANGES},
+    tables::{
+        ADDRESSES, HOST_INTERFACES, HOST_NAMES, HOSTS, INTERFACE_ADDRESSES, INTERFACES, PREFIXES,
+        RANGES, TENANT_NAMES,
+    },
 };
 use tenko_store::{KeyRange, ReadConsistency, ReadView, ReadViewExt as _, WriteBatch};
 
@@ -546,36 +552,464 @@ async fn a_second_prepare_of_the_same_snapshot_writes_nothing() {
     assert_eq!((again, run.revision()), (first, before));
 }
 
-/// Until the preparation writes reservations, it writes nothing for one: the scope is
-/// prepared, no host or address is made, and the reservation's row still stands in the diff
-/// after the prepare, so a takeover, which needs a diff without rows, waits for it.
+/// A reservation of the snapshot's scope by MAC address.
+fn reservation(ip: &str, last: u8, name: Option<&str>) -> Value {
+    let mac = format!("00:00:5e:00:53:{last:02x}");
+    json!({ "ip": ip, "client": { "mac": mac }, "name": name })
+}
+
+/// A host of the default tenant, live, with its live interfaces and their live addresses.
+type Held = (Host, Vec<(Interface, Vec<Address>)>);
+
+impl Run {
+    /// Stores the scope with `reservations` as the mirror's snapshot at `sequence`.
+    async fn reserve(&self, sequence: u64, reservations: Value) {
+        self.store(envelope(sequence, |envelope| {
+            envelope["dhcp"]["scopes"][0]["reservations"] = reservations;
+        }))
+        .await;
+    }
+
+    /// The live host `name` of the default tenant.
+    async fn host(&self, name: &str) -> Option<Held> {
+        let view = self.view().await;
+        let (tenant, _) = view
+            .get_typed(&TENANT_NAMES, &"default".to_owned())
+            .expect("read")?;
+        let name = HostName::new(name).expect("a name");
+        let (id, _) = view
+            .get_typed(&HOST_NAMES, &(tenant, name))
+            .expect("read")?;
+        let (host, _) = view.get_typed(&HOSTS, &id).expect("read")?;
+        let mut interfaces = Vec::new();
+        let range = KeyRange::prefix(tenko_core::codec::encode_key(&id));
+        for ((_, id), (), _) in view
+            .scan_typed(&HOST_INTERFACES, range, usize::MAX, false)
+            .expect("read")
+        {
+            let (interface, _): (Interface, _) = view.get_typed(&INTERFACES, &id).expect("read")?;
+            if interface.meta.is_deleted() {
+                continue;
+            }
+            let range = KeyRange::prefix(tenko_core::codec::encode_key(&interface.id));
+            let mut addresses = Vec::new();
+            for ((_, id), (), _) in view
+                .scan_typed(&INTERFACE_ADDRESSES, range, usize::MAX, false)
+                .expect("read")
+            {
+                let (address, _): (Address, _) = view.get_typed(&ADDRESSES, &id).expect("read")?;
+                if !address.meta.is_deleted() {
+                    addresses.push(address);
+                }
+            }
+            interfaces.push((interface, addresses));
+        }
+        Some((host, interfaces))
+    }
+
+    /// The reservation rows of the mirror's diff, as (item, action).
+    async fn reservation_rows(&self) -> Vec<(String, String)> {
+        let path = format!("/migrate/mirrors/{}/scopes/{CIDR}/diff", self.mirror);
+        let diff = send(
+            &self.app,
+            from(SCRIPT, "GET", &path, Cookie(&self.admin), None),
+        )
+        .await;
+        diff.assert_status(200);
+        (diff.body["rows"].as_array().expect("rows").iter())
+            .filter(|row| row["kind"] == "reservation")
+            .map(|row| {
+                let text = |field: &str| row[field].as_str().unwrap_or_default().to_owned();
+                (text("item"), text("action"))
+            })
+            .collect()
+    }
+
+    /// A person's host `name` with `eth0` of `mac` (none: no identity) and, when given, its
+    /// address `ip`; the host's and the interface's ids.
+    async fn person_host(
+        &self,
+        name: &str,
+        mac: Option<&str>,
+        ip: Option<&str>,
+    ) -> (HostId, InterfaceId) {
+        let (host, interface) = (HostId::generate(), InterfaceId::generate());
+        let eth0 = json!({ "id": interface, "name": "eth0", "mac": mac });
+        let args = json!({ "id": host, "name": name, "mode": "static", "interfaces": [eth0] });
+        let mut commands = vec![json!({ "op": "create_host", "args": args })];
+        if let Some(ip) = ip {
+            let args = json!({ "ip": ip, "interface": interface });
+            commands.push(json!({ "op": "create_address", "args": args }));
+        }
+        self.person_ipam(Value::Array(commands)).await;
+        (host, interface)
+    }
+}
+
+/// An interface as a test compares it: its name, its MAC address, its addresses with status.
+type Shaped = (String, Option<String>, Vec<String>);
+
+/// The host, its one interface's MAC address and its addresses with their status.
+fn shape((host, interfaces): &Held) -> (String, Vec<Shaped>) {
+    let interfaces = (interfaces.iter())
+        .map(|(interface, addresses)| {
+            let addresses = addresses
+                .iter()
+                .map(|a| format!("{} {:?}", a.ip, a.status))
+                .collect();
+            (
+                interface.name.clone(),
+                interface.mac.map(|mac| mac.to_string()),
+                addresses,
+            )
+        })
+        .collect();
+    (format!("{} {:?}", host.name, host.mode), interfaces)
+}
+
+/// C1: before the run's prefix exists, a person's address at a reservation's IP is seen: a
+/// person's address on an interface with another MAC address is the operator's decision,
+/// and a person's address on no interface is an attach, which this preparation never
+/// writes; neither is rebound.
 #[tokio::test]
-async fn a_reservation_row_stands_after_a_prepare_that_writes_nothing_for_it() {
+async fn a_first_prepare_never_rebinds_a_persons_address() {
     let run = run().await;
-    run.store(envelope(2, |envelope| {
-        envelope["dhcp"]["scopes"][0]["reservations"] = json!([{
-            "ip": "192.0.2.10", "client": { "mac": "00:00:5e:00:53:01" }, "name": "printer01"
-        }]);
-    }))
-    .await;
+    run.person_prefix("192.0.2.0/23", PrefixRole::Supernet)
+        .await;
+    run.person_host("nas01", Some("00:00:5e:00:53:02"), Some("192.0.2.10"))
+        .await;
+    run.reserve(2, json!([reservation("192.0.2.10", 1, None)]))
+        .await;
+    let before = run.revision();
+    run.prepare()
+        .await
+        .assert_problem(409, "migrate.takeover.diff");
+    assert_eq!(run.revision(), before, "nothing is written");
+
+    let run = self::run().await;
+    run.person_prefix("192.0.2.0/23", PrefixRole::Supernet)
+        .await;
+    let loose = json!({ "op": "create_address", "args": { "ip": "192.0.2.10" } });
+    run.person_ipam(json!([loose])).await;
+    run.reserve(2, json!([reservation("192.0.2.10", 1, Some("printer01"))]))
+        .await;
     prefix_of(&run.prepare().await);
+    assert!(
+        run.host("printer01").await.is_none(),
+        "an attach is not written"
+    );
+    assert_eq!(
+        run.reservation_rows().await,
+        [("192.0.2.10".to_owned(), "attach".to_owned())]
+    );
     let view = run.view().await;
-    let hosts = view.scan_typed(&HOSTS, KeyRange::all(), usize::MAX, false);
-    assert_eq!(hosts.expect("read").len(), 0, "no host is made");
-    let addresses = view.scan_typed(&ADDRESSES, KeyRange::all(), usize::MAX, false);
-    assert_eq!(addresses.expect("read").len(), 0, "no address is made");
-    let path = format!("/migrate/mirrors/{}/scopes/{CIDR}/diff", run.mirror);
-    let diff = send(
-        &run.app,
-        from(SCRIPT, "GET", &path, Cookie(&run.admin), None),
+    let addresses = view
+        .scan_typed(&ADDRESSES, KeyRange::all(), usize::MAX, false)
+        .expect("read");
+    assert!(
+        addresses
+            .iter()
+            .all(|(_, address, _)| address.interface.is_none())
+    );
+}
+
+/// A new reservation becomes a host of mode `reserved` with `eth0` of the MAC address and
+/// the address active, the run's own; switched on, the scope's image serves it.
+#[tokio::test]
+async fn the_prepare_creates_a_reserved_host_per_new_reservation_and_the_image_serves_it() {
+    let run = run().await;
+    let reservations = json!([
+        reservation("192.0.2.10", 1, Some("printer01")),
+        reservation("192.0.2.11", 2, None)
+    ]);
+    run.reserve(2, reservations).await;
+    let prefix = prefix_of(&run.prepare().await);
+    let printer = run.host("printer01").await.expect("a host");
+    let expected = (
+        "printer01 Reserved".to_owned(),
+        vec![(
+            "eth0".to_owned(),
+            Some("00:00:5e:00:53:01".to_owned()),
+            vec!["192.0.2.10 Active".to_owned()],
+        )],
+    );
+    assert_eq!(shape(&printer), expected);
+    assert_eq!(
+        printer.0.meta.created.by.delegation(),
+        Some(run.id),
+        "the run's own"
+    );
+    assert!(run.host("dhcp-192-0-2-11").await.is_some());
+    assert_eq!(run.reservation_rows().await, Vec::<(String, String)>::new());
+    run.person_changes(prefix, switched(true)).await;
+    let view = run.view().await;
+    let data = load::data(view.as_ref(), false).expect("rows");
+    let image = tenko_dhcp::config::image::build(&data).image;
+    let served = image.reserved_at(prefix, "192.0.2.10".parse().expect("an address"));
+    assert_eq!(served.map(|r| r.host), Some(printer.0.id));
+}
+
+/// A reservation inside the pool is the reserved client's: the allocator never gives its
+/// address to another client.
+#[tokio::test]
+async fn a_reservation_inside_the_pool_is_never_offered_to_another_client() {
+    use tenko_dhcp::{
+        allocator::{AdmitAll, NoOffers, Request, SingleNode},
+        lease::MemLeaseTable,
+    };
+    let run = run().await;
+    run.reserve(2, json!([reservation("192.0.2.150", 3, Some("tv"))]))
+        .await;
+    let prefix = prefix_of(&run.prepare().await);
+    run.person_changes(prefix, switched(true)).await;
+    let view = run.view().await;
+    let image =
+        tenko_dhcp::config::image::build(&load::data(view.as_ref(), false).expect("rows")).image;
+    let scope = image.scope(prefix).expect("served");
+    let (leases, other) = (MemLeaseTable::default(), [1, 0, 0, 0x5e, 0, 0x53, 0x77]);
+    let request = Request {
+        image: &image,
+        scope,
+        identity: &other,
+        hardware: &other,
+        admission: &AdmitAll,
+        requested: Some("192.0.2.150".parse().expect("an address")),
+        leases: &leases,
+        offers: &NoOffers,
+        ownership: &SingleNode,
+        now: Timestamp::now(),
+    };
+    assert!(!request.is_free(scope, "192.0.2.150".parse().expect("an address")));
+    assert!(
+        request.is_free(scope, "192.0.2.151".parse().expect("an address")),
+        "the pool serves"
+    );
+}
+
+/// A second prepare of an unchanged snapshot writes nothing.
+#[tokio::test]
+async fn a_second_prepare_of_an_unchanged_snapshot_writes_nothing() {
+    let run = run().await;
+    run.reserve(2, json!([reservation("192.0.2.10", 1, Some("printer01"))]))
+        .await;
+    let first = prefix_of(&run.prepare().await);
+    let before = run.revision();
+    let again = prefix_of(&run.prepare().await);
+    assert_eq!((again, run.revision()), (first, before));
+}
+
+/// Names arrive lowercased from the exporter; an underscore survives and a fully qualified
+/// name stays whole, no zone added.
+#[tokio::test]
+async fn an_underscore_name_survives_lowercased_and_an_fqdn_stays_whole() {
+    let run = run().await;
+    let reservations = json!([
+        reservation("192.0.2.10", 1, Some("esp_3a1f2b")),
+        reservation("192.0.2.11", 2, Some("nas01.corp.example.test"))
+    ]);
+    run.reserve(2, reservations).await;
+    prefix_of(&run.prepare().await);
+    assert!(run.host("esp_3a1f2b").await.is_some());
+    assert!(run.host("nas01.corp.example.test").await.is_some());
+    assert!(run.host("nas01").await.is_none(), "the name is not cut");
+}
+
+/// M4: two reservations with one name: the lower address takes it, the other the fallback.
+#[tokio::test]
+async fn two_reservations_with_one_name_get_the_fallback_in_address_order() {
+    let run = run().await;
+    run.reserve(
+        2,
+        json!([
+            reservation("192.0.2.11", 2, Some("printer01")),
+            reservation("192.0.2.10", 1, Some("printer01"))
+        ]),
     )
     .await;
-    diff.assert_status(200);
-    let rows: Vec<_> = (diff.body["rows"].as_array().expect("rows").iter())
-        .filter(|row| row["kind"] == "reservation")
-        .map(|row| (row["item"].clone(), row["action"].clone()))
-        .collect();
-    assert_eq!(rows, [(json!("192.0.2.10"), json!("create"))]);
+    prefix_of(&run.prepare().await);
+    let addresses = |held: Held| shape(&held).1[0].2.clone();
+    assert_eq!(
+        addresses(run.host("printer01").await.expect("a host")),
+        ["192.0.2.10 Active"]
+    );
+    assert_eq!(
+        addresses(run.host("dhcp-192-0-2-11").await.expect("a host")),
+        ["192.0.2.11 Active"]
+    );
+}
+
+/// A name never moves: a lower address that Windows adds later with a run host's name gets
+/// the fallback, and the run host keeps its name.
+#[tokio::test]
+async fn a_lower_address_with_a_run_hosts_name_gets_the_fallback_and_no_name_moves() {
+    let run = run().await;
+    run.reserve(2, json!([reservation("192.0.2.20", 2, Some("nas01"))]))
+        .await;
+    prefix_of(&run.prepare().await);
+    run.reserve(
+        3,
+        json!([
+            reservation("192.0.2.10", 1, Some("nas01")),
+            reservation("192.0.2.20", 2, Some("nas01"))
+        ]),
+    )
+    .await;
+    prefix_of(&run.prepare().await);
+    let addresses = |held: Held| shape(&held).1[0].2.clone();
+    assert_eq!(
+        addresses(run.host("nas01").await.expect("a host")),
+        ["192.0.2.20 Active"]
+    );
+    assert_eq!(
+        addresses(run.host("dhcp-192-0-2-10").await.expect("a host")),
+        ["192.0.2.10 Active"]
+    );
+}
+
+/// H2: the reservation the mirror dropped is deleted without cascade. Its address goes; the
+/// run's interface stays while it holds another address (a person's, in another network, as
+/// another scope's would), and the run's host stays while it holds a person's interface,
+/// which a person may add without changing the host.
+#[tokio::test]
+async fn an_own_deletion_keeps_the_other_scopes_address_and_a_persons_interface() {
+    let run = run().await;
+    run.reserve(
+        2,
+        json!([
+            reservation("192.0.2.10", 1, Some("nas01")),
+            reservation("192.0.2.11", 2, Some("nas02"))
+        ]),
+    )
+    .await;
+    prefix_of(&run.prepare().await);
+    run.person_prefix("198.51.100.0/24", PrefixRole::Network)
+        .await;
+    let (nas01, _) = run.host("nas01").await.expect("a host");
+    let eth0 = run.host("nas01").await.expect("a host").1[0].0.id;
+    let elsewhere =
+        json!({ "op": "create_address", "args": { "ip": "198.51.100.10", "interface": eth0 } });
+    run.person_ipam(json!([elsewhere])).await;
+    let (nas02, _) = run.host("nas02").await.expect("a host");
+    let eth1 = json!({ "op": "create_interface", "args": { "host": nas02.id, "name": "eth1" } });
+    run.person_ipam(json!([eth1])).await;
+    run.reserve(3, json!([])).await;
+    prefix_of(&run.prepare().await);
+    let kept = run.host("nas01").await.expect("the run's host stays");
+    assert_eq!(kept.0.id, nas01.id);
+    assert_eq!(
+        shape(&kept).1,
+        [(
+            "eth0".to_owned(),
+            Some("00:00:5e:00:53:01".to_owned()),
+            vec!["198.51.100.10 Active".to_owned()]
+        )]
+    );
+    let kept = run.host("nas02").await.expect("the run's host stays");
+    assert_eq!(
+        shape(&kept).1,
+        [("eth1".to_owned(), None, Vec::new())],
+        "eth0 goes with its last address, eth1 stays"
+    );
+}
+
+/// A reservation the mirror dropped whose interface and host the run made and nobody else
+/// changed goes whole: the address, the interface and the host.
+#[tokio::test]
+async fn an_own_deletion_removes_the_runs_empty_interface_and_host() {
+    let run = run().await;
+    run.reserve(2, json!([reservation("192.0.2.10", 1, Some("nas01"))]))
+        .await;
+    prefix_of(&run.prepare().await);
+    run.reserve(3, json!([])).await;
+    prefix_of(&run.prepare().await);
+    assert!(run.host("nas01").await.is_none());
+    assert_eq!(run.reservation_rows().await, Vec::<(String, String)>::new());
+}
+
+/// A missing name, an invalid one (the exporter sends none) and one another host holds fall
+/// back to the address.
+#[tokio::test]
+async fn a_missing_invalid_or_taken_name_falls_back_to_the_address() {
+    let run = run().await;
+    run.person_host("nas01", None, None).await;
+    run.reserve(
+        2,
+        json!([
+            reservation("192.0.2.10", 1, None),
+            reservation("192.0.2.11", 2, Some("nas01"))
+        ]),
+    )
+    .await;
+    prefix_of(&run.prepare().await);
+    assert!(run.host("dhcp-192-0-2-10").await.is_some());
+    assert!(run.host("dhcp-192-0-2-11").await.is_some());
+    let (person, interfaces) = run.host("nas01").await.expect("the person's host");
+    assert_eq!(
+        (person.mode, interfaces[0].1.len()),
+        (tenko_core::ipam::AssignmentMode::Static, 0)
+    );
+}
+
+/// The Windows description goes to a host the run creates.
+#[tokio::test]
+async fn the_description_goes_to_a_new_host() {
+    let run = run().await;
+    let mut printer = reservation("192.0.2.10", 1, Some("printer01"));
+    printer["description"] = json!("rack 2, second floor");
+    run.reserve(2, json!([printer])).await;
+    prefix_of(&run.prepare().await);
+    let (host, _) = run.host("printer01").await.expect("a host");
+    assert_eq!(
+        host.meta.description.as_deref(),
+        Some("rack 2, second floor")
+    );
+}
+
+/// The run's own host follows Windows: a changed name (free), description and MAC address.
+#[tokio::test]
+async fn own_rows_follow_a_changed_name_description_and_mac() {
+    let run = run().await;
+    run.reserve(2, json!([reservation("192.0.2.10", 1, Some("printer01"))]))
+        .await;
+    prefix_of(&run.prepare().await);
+    let (before, _) = run.host("printer01").await.expect("a host");
+    let mut changed = reservation("192.0.2.10", 9, Some("printer02"));
+    changed["description"] = json!("moved to rack 3");
+    run.reserve(3, json!([changed])).await;
+    prefix_of(&run.prepare().await);
+    assert!(run.host("printer01").await.is_none());
+    let after = run.host("printer02").await.expect("renamed");
+    assert_eq!(after.0.id, before.id, "the same host");
+    assert_eq!(after.0.meta.description.as_deref(), Some("moved to rack 3"));
+    assert_eq!(
+        shape(&after).1,
+        [(
+            "eth0".to_owned(),
+            Some("00:00:5e:00:53:09".to_owned()),
+            vec!["192.0.2.10 Active".to_owned()]
+        )]
+    );
+    assert_eq!(run.reservation_rows().await, Vec::<(String, String)>::new());
+}
+
+/// An attach to a person's host is a row only: the prepare changes nothing of the person's
+/// host, interface or address.
+#[tokio::test]
+async fn a_link_row_is_never_written_by_2a() {
+    let run = run().await;
+    prefix_of(&run.prepare().await);
+    run.person_host("nas01", None, Some("192.0.2.10")).await;
+    let before = run.host("nas01").await.expect("a host");
+    run.reserve(2, json!([reservation("192.0.2.10", 1, Some("nas01"))]))
+        .await;
+    prefix_of(&run.prepare().await);
+    let after = run.host("nas01").await.expect("a host");
+    assert_eq!(shape(&after), shape(&before));
+    assert_eq!(after.0.meta.revision, before.0.meta.revision);
+    assert_eq!(
+        run.reservation_rows().await,
+        [("192.0.2.10".to_owned(), "attach".to_owned())]
+    );
 }
 
 /// A person's network at, around or inside the plan's network, the run's scope a person

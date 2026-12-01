@@ -69,7 +69,9 @@ fn key_of(interface: &Interface) -> Option<Key> {
 }
 
 /// The clients a row or an interface names, for case 14: its key (`01` and a MAC address as
-/// that MAC address), and its MAC address beside a client identifier.
+/// that MAC address), and its MAC address beside a client identifier. A known deviation, in
+/// the safe direction: a row with both fields is grouped, and refused in cases 3, 8, 9 and 13,
+/// more widely than the design note's cases require; the exporter sends one field only.
 fn clients(key: Option<&Key>, mac: Option<MacAddr>) -> BTreeSet<Key> {
     key.cloned()
         .map(client)
@@ -124,6 +126,29 @@ pub(super) struct Planned {
     pub index: Option<usize>,
     /// The interface whose option set the reservation's options compare with.
     pub interface: Option<InterfaceId>,
+    /// What the prepare writes for it ([`super::writes`]): only objects the run created and
+    /// nobody else changed, never an attach.
+    pub change: Option<Change>,
+}
+
+/// A change of the run's own objects that a row stands for.
+pub(super) enum Change {
+    /// A new host of mode `reserved`, named so, with `eth0` and the reservation's address.
+    Create(HostName),
+    /// The run's host and interface follow the reservation: its identity, its address, its
+    /// description, and the Windows name when it changed and is free.
+    Own {
+        host: Box<Host>,
+        interface: InterfaceId,
+        rename: Option<HostName>,
+    },
+    /// The run's reservation the mirror no longer holds, deleted without cascade: the
+    /// address, then the interface and the host when they are the run's and left empty.
+    Delete {
+        address: Box<Address>,
+        interface: Option<Box<Interface>>,
+        host: Option<Box<Host>>,
+    },
 }
 
 enum Class {
@@ -175,10 +200,12 @@ struct Context {
     scoped: RefCell<HashMap<PrefixId, bool>>,
 }
 
+/// A live object with its revision: IPAM stores `meta.revision` as zero and fills it from
+/// the row's version when it reads, so the commands built from it are pinned to what was read.
 fn live<T: Entity>(found: Option<(T, Revision)>) -> Option<T> {
-    found
-        .map(|(object, _)| object)
-        .filter(|object| !object.meta().is_deleted())
+    let (mut object, revision) = found?;
+    object.meta_mut().revision = revision;
+    (!object.meta().is_deleted()).then_some(object)
 }
 
 fn reserves(status: Status) -> bool {
@@ -705,7 +732,7 @@ impl Context {
         item: &str,
         class: Class,
         taken: &mut BTreeSet<HostName>,
-    ) -> Result<Option<DiffRow>, MirrorError> {
+    ) -> Result<(Option<DiffRow>, Option<Change>), MirrorError> {
         let mine = Some(identity(reservation));
         let row = |action| row(DiffKind::Reservation, item, action);
         let decide = |why, tenko: Option<HostName>| {
@@ -714,7 +741,7 @@ impl Context {
                 .because(why)
         };
         let untaken = "the name and its fallback are taken (16)";
-        Ok(match class {
+        let row = match class {
             Class::Keep => None,
             Class::Refuse(why, tenko) => Some(decide(why, tenko)),
             Class::Attach(_, tenko, mirror) => {
@@ -729,13 +756,14 @@ impl Context {
                     row(DiffAction::Attach).values(Some(after), Some(before))
                 }
             }),
-            Class::Create => Some(match self.name(view, reservation, taken)? {
-                None => decide(untaken, None),
-                Some(name) => row(DiffAction::Create).values(
-                    Some(format!("host {name}: {}", identity(reservation))),
-                    None,
-                ),
-            }),
+            Class::Create => {
+                let Some(name) = self.name(view, reservation, taken)? else {
+                    return Ok((Some(decide(untaken, None)), None));
+                };
+                let shown = format!("host {name}: {}", identity(reservation));
+                let row = row(DiffAction::Create).values(Some(shown), None);
+                return Ok((Some(row), Some(Change::Create(name))));
+            }
             Class::Own(own, changed) => {
                 let (host, interface) = *own;
                 // A changed Windows name only when it is free: a name never moves.
@@ -753,11 +781,59 @@ impl Context {
                         .mac
                         .is_some_and(|mac| interface.mac != Some(mac));
                 let shown = format!("host {name}: {}", identity(reservation));
-                changed.then(|| {
-                    row(DiffAction::Update).values(Some(shown), Some(format!("host {}", host.name)))
-                })
+                if !changed {
+                    return Ok((None, None));
+                }
+                let tenko = format!("host {}", host.name);
+                let row = row(DiffAction::Update).values(Some(shown), Some(tenko));
+                let interface = interface.id;
+                let host = Box::new(host);
+                return Ok((
+                    Some(row),
+                    Some(Change::Own {
+                        host,
+                        interface,
+                        rename,
+                    }),
+                ));
             }
-        })
+        };
+        Ok((row, None))
+    }
+
+    /// The deletion of the run's reservation at `address` that the mirror no longer holds
+    /// (finding H2 of the design note): the address; its interface when the run made it and
+    /// the address is its last; the host when the run made it and the interface is its last.
+    /// A person's address or interface on a run host, or another scope's address, keeps
+    /// them. `delete_host` without cascade still deletes interfaces that hold no address, so
+    /// the interfaces left are counted here.
+    fn deletion(
+        &self,
+        view: &dyn ReadView,
+        address: &Address,
+        host: &Host,
+    ) -> Result<Option<Change>, MirrorError> {
+        // The objects as IPAM reads them, with their revisions (the scope's data has none).
+        let Some(host) = live(view.get_typed(&HOSTS, &host.id)?) else {
+            return Ok(None);
+        };
+        let facts = self.contents(view, host.id)?;
+        let Some((interface, addresses)) = (facts.contents.iter())
+            .find(|(_, addresses)| addresses.iter().any(|a| a.id == address.id))
+        else {
+            return Ok(None);
+        };
+        let Some(address) = addresses.iter().find(|a| a.id == address.id) else {
+            return Ok(None);
+        };
+        let last = addresses.len() == 1;
+        let interface = (self.own(&interface.meta) && last).then(|| Box::new(interface.clone()));
+        let alone = interface.is_some() && facts.contents.len() == 1;
+        Ok(Some(Change::Delete {
+            address: Box::new(address.clone()),
+            host: (alone && self.own(&host.meta)).then(|| Box::new(host.clone())),
+            interface,
+        }))
     }
 
     /// Whether no host of the default tenant but `own` holds `name`, and no earlier new host
@@ -947,25 +1023,21 @@ pub(super) fn planned(
         } else {
             class
         };
-        let row = cx.row(
-            view,
-            reservation,
-            &reservation.ip.to_string(),
-            class,
-            &mut taken,
-        )?;
+        let item = reservation.ip.to_string();
+        let (row, change) = cx.row(view, reservation, &item, class, &mut taken)?;
         out.push(Planned {
             row,
             index: Some(i),
             interface,
+            change,
         });
     }
 
     for address in data.addresses.values().filter(|a| !ours.contains(&a.ip)) {
         let interface = address.interface.and_then(|id| data.interfaces.get(&id));
-        if let Some(host) = interface
-            .and_then(|i| data.hosts.get(&i.host))
-            .filter(|h| h.mode == AssignmentMode::Reserved)
+        let host = interface.and_then(|i| data.hosts.get(&i.host));
+        if let (Some(interface), Some(host)) = (interface, host)
+            && host.mode == AssignmentMode::Reserved
         {
             let row = row(
                 DiffKind::Reservation,
@@ -973,10 +1045,17 @@ pub(super) fn planned(
                 DiffAction::Remove,
             );
             let row = row.values(None, Some(format!("host {}", host.name)));
+            // Only a reservation the run made and nobody changed is deleted; a person's stays.
+            let own = cx.own(&address.meta) && cx.own(&interface.meta) && cx.own(&host.meta);
+            let change = own
+                .then(|| cx.deletion(view, address, host))
+                .transpose()?
+                .flatten();
             out.push(Planned {
                 row: Some(row),
                 index: None,
                 interface: None,
+                change,
             });
         }
     }
@@ -998,8 +1077,10 @@ mod tests {
             .filter(|c| is_hidden(*c));
         let mut checked = 0;
         for c in hidden {
-            let text = quoted(&c.to_string());
-            assert!(!text.contains(c), "{c:?} passes through as {text:?}");
+            // Alone and between letters: `escape_debug` treats a leading combining mark apart.
+            for text in [quoted(&c.to_string()), quoted(&format!("a{c}b"))] {
+                assert!(!text.contains(c), "{c:?} passes through as {text:?}");
+            }
             checked += 1;
         }
         // The quote and the backslash are escaped themselves, so a value cannot end early.

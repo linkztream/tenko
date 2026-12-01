@@ -18,6 +18,7 @@ pub mod diff;
 pub mod prepare;
 mod reservations;
 pub mod service;
+mod writes;
 
 use std::{collections::BTreeMap, fmt};
 
@@ -216,7 +217,8 @@ pub enum DiffAction {
     /// Change Tenko's to the mirror's; for a reservation, only objects the run created and
     /// nobody else changed.
     Update,
-    /// Remove it from Tenko's scope.
+    /// Remove it from Tenko's scope; for a reservation, the prepare deletes only what the run
+    /// created and nobody else changed, and never with a cascade.
     Remove,
     /// Attach to the IPAM host that already holds the reservation's MAC address, client
     /// identifier or address: a host, interface or address a person made, never changed by
