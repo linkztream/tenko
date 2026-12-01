@@ -559,6 +559,16 @@ Describe 'A value from Tenko that Windows contradicts' {
         @($script:world.tenkoCalls | Where-Object { $_ -match 'flip$' }) | Should -BeNullOrEmpty
     }
 
+    It 'phase 4 makes the other controller a secondary of Tenko by <step> when it <holds> after the PDC emulator''s conversion' -ForEach @(
+        @{ unloaded = ''; step = 'convert'; holds = 'still holds its loaded directory copy' }
+        @{ unloaded = 'dc2'; step = 'add'; holds = 'holds no copy' }
+    ) {
+        $script:world.unloadedOn = $unloaded
+        Invoke-FakeRun -Answers $script:FirstSitting | Should -Be 3 -Because $script:lastError
+        @($script:world.calls | Where-Object { $_ -match '\|(convert|add)$' }) | Should -Be (@('dc1|convert', "dc2|$step") * 3)
+        foreach ($zone in @($script:world.zones.Keys)) { $script:world.zones[$zone].dc2.Type | Should -Be 'Secondary' -Because $zone }
+    }
+
     It 'phase 4 reads the PDC emulator''s serial anew each round, so Tenko''s copy of a zone that changed meanwhile is taken' {
         $script:world.serialMoves = $true
         Invoke-FakeRun -Answers $script:FirstSitting | Should -Be 3 -Because $script:lastError

@@ -6,6 +6,7 @@
 # start; the fake installer takes only the parameters of the installer the payload carries.
 # Nothing reaches a real server.
 [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSReviewUnusedParameter', '', Justification = 'mocks bind the parameters of the functions they replace')]
+[Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSAvoidOverwritingBuiltInCmdlets', '', Justification = 'blocks of the script run here against stubs of the commands they call')]
 param()
 
 $script:FakeDomain = 'corp.example.test'
@@ -121,7 +122,7 @@ function Get-FakeWorld {
         # again, or always one more (cursorForm 'malformed', 'repeated', 'endless'); a serial
         # that moves on the PDC emulator once it was read, which Tenko's copy follows
         # (serialMoves).
-        tenkoData = @{}; txtUnread = $false; dhcidUnread = $false; cursorForm = ''; serialMoves = $false; pdcSerial = 7; lateRegistration = $null
+        tenkoData = @{}; txtUnread = $false; dhcidUnread = $false; cursorForm = ''; serialMoves = $false; pdcSerial = 7; lateRegistration = $null; unloadedOn = ''
         locator = @{ name = "dc1.$($script:FakeDomain)"; address = '192.0.2.11' }
         addresses = @{ "dc1.$($script:FakeDomain)" = @('192.0.2.11'); "dc2.$($script:FakeDomain)" = @('192.0.2.12') }
         nameUse = @{ Sid = ''; Spns = 0 }
@@ -340,11 +341,16 @@ function Invoke-FakeRemote {
             @{ Mname = $(if ($w.soaUnread) { '' } else { $w.soa[$a[0]][0] }); Rname = $w.soa[$a[0]][1]; Serial = [string]$serial; Timers = $(if ($w.timersTamper -and $w.fixed.ContainsKey($a[0])) { '1 600 86400 3600 3600' } else { '900 600 86400 3600 3600' }) }
         }
         'ConvertToSecondary' {
+            # The script's own block against Windows' zone cmdlets: a controller keeps its
+            # loaded directory copy after the PDC emulator's conversion deleted the object, and
+            # converts it (lab, 2026-12-01); one that unloaded the zone holds none (unloadedOn).
             $z = $w.zones[$a[0]][$s]
-            if ($a[3]) { $z.Type = 'Secondary'; $z.Ds = $false; $w.directory = @($w.directory | Where-Object { $_ -ne $a[0] }) }
-            elseif ($z.Type -ne 'Secondary') { $z.Type = 'Secondary'; $z.Ds = $false }
-            $z.Registry = @{ Transfer = 3; Notify = 0 }
-            @{ Type = $z.Type; Transfer = 3; Notify = 0 }
+            function Get-DnsServerZone { [CmdletBinding()] param([string]$Name) if (-not ($w.unloadedOn -eq $s -and $z.Ds)) { [pscustomobject]@{ ZoneType = $z.Type } } }
+            function ConvertTo-DnsServerSecondaryZone { param([string]$Name, [string[]]$MasterServers, [string]$ZoneFile, [switch]$Force) [void]$w.calls.Add("$s|convert"); $z.Type = 'Secondary'; $z.Ds = $false; $w.directory = @($w.directory | Where-Object { $_ -ne $Name }) }
+            function Add-DnsServerSecondaryZone { param([string]$Name, [string[]]$MasterServers, [string]$ZoneFile) [void]$w.calls.Add("$s|add"); $z.Type = 'Secondary'; $z.Ds = $false }
+            function dnscmd { $z.Registry = @{ Transfer = 3; Notify = 0 } }
+            function Get-ItemProperty { param([string]$Path) [pscustomobject]@{ SecureSecondaries = $z.Registry.Transfer; NotifyLevel = $z.Registry.Notify } }
+            & $script:TkRemote.ConvertToSecondary $a[0] $a[1] $a[2] $a[3]
         }
         'RegisterDns' { 0 }
         'FreezeZone' {

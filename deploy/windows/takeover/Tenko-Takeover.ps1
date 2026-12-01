@@ -1671,11 +1671,14 @@ $script:TkRemote = @{
         }
     }
     ConvertToSecondary    = {
+        # The PDC emulator's directory copy is converted (Convert); another controller still
+        # holds its loaded directory copy for minutes after that, which converts too and so
+        # serves on without a gap (lab, 2026-12-01); one without the zone gets it added.
         param([string]$Zone, [string]$Master, [string]$File, [bool]$Convert)
         $found = Get-DnsServerZone -Name $Zone -ErrorAction SilentlyContinue
-        if ($Convert) {
-            if ($null -ne $found -and [string]$found.ZoneType -ne 'Secondary') { ConvertTo-DnsServerSecondaryZone -Name $Zone -MasterServers $Master -ZoneFile $File -Force }
-        } elseif ($null -eq $found) {
+        if ($null -ne $found -and [string]$found.ZoneType -ne 'Secondary') {
+            ConvertTo-DnsServerSecondaryZone -Name $Zone -MasterServers $Master -ZoneFile $File -Force
+        } elseif ($null -eq $found -and -not $Convert) {
             Add-DnsServerSecondaryZone -Name $Zone -MasterServers $Master -ZoneFile $File
         }
         $null = dnscmd /ZoneResetSecondaries $Zone /NoXfr /NoNotify
