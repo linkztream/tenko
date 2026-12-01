@@ -1679,6 +1679,9 @@ $script:TkRemote = @{
         $found = Get-DnsServerZone -Name $Zone -ErrorAction SilentlyContinue
         if ($null -ne $found -and [string]$found.ZoneType -ne 'Secondary') {
             ConvertTo-DnsServerSecondaryZone -Name $Zone -MasterServers $Master -ZoneFile $File -Force
+            # The converted copy keeps its own serial, and one above Tenko's keeps its old data
+            # until Tenko's next NOTIFY; a full transfer takes Tenko's at once (lab, 2026-12-01).
+            Start-DnsServerZoneTransfer -Name $Zone -FullTransfer
         } elseif ($null -eq $found -and -not $Convert) {
             Add-DnsServerSecondaryZone -Name $Zone -MasterServers $Master -ZoneFile $File
         }
@@ -1738,7 +1741,9 @@ $script:TkRemote = @{
         if ($Mname) {
             $old = Get-DnsServerResourceRecord -ZoneName $Zone -RRType Soa -Name '@' | Select-Object -First 1
             # The conversion already named this server, and Windows refuses a write that
-            # changes nothing (WIN32 9711, lab 2026-12-01): write only names that differ.
+            # changes nothing (WIN32 9711, lab 2026-12-01): write only names that differ. A
+            # case-only difference is left alone on purpose: Windows would accept the write, but
+            # the names are equal as DNS names.
             if ([string]$old.RecordData.PrimaryServer -ne $Mname -or [string]$old.RecordData.ResponsiblePerson -ne $Rname) {
                 $new = $old.Clone()
                 $new.RecordData.PrimaryServer = $Mname

@@ -6,7 +6,6 @@
 # start; the fake installer takes only the parameters of the installer the payload carries.
 # Nothing reaches a real server.
 [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSReviewUnusedParameter', '', Justification = 'mocks bind the parameters of the functions they replace')]
-[Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSAvoidOverwritingBuiltInCmdlets', '', Justification = 'blocks of the script run here against stubs of the commands they call')]
 param()
 
 $script:FakeDomain = 'corp.example.test'
@@ -197,6 +196,7 @@ function ConvertFrom-FakeWire {
 }
 
 function Invoke-FakeRemote {
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSAvoidOverwritingBuiltInCmdlets', '', Justification = 'blocks of the script run here against stubs of the commands they call')]
     param([string]$Server, [string]$Name, [object[]]$Arguments)
     $w = $script:world
     [void]$w.calls.Add("$(Get-FakeShort $Server)|$Name")
@@ -370,6 +370,7 @@ function Invoke-FakeRemote {
             function Get-DnsServerZone { [CmdletBinding()] param([string]$Name) if (-not ($w.unloadedOn -eq $s -and $z.Ds)) { [pscustomobject]@{ ZoneType = $z.Type } } }
             function ConvertTo-DnsServerSecondaryZone { param([string]$Name, [string[]]$MasterServers, [string]$ZoneFile, [switch]$Force) [void]$w.calls.Add("$s|convert"); $z.Type = 'Secondary'; $z.Ds = $false; $w.directory = @($w.directory | Where-Object { $_ -ne $Name }) }
             function Add-DnsServerSecondaryZone { param([string]$Name, [string[]]$MasterServers, [string]$ZoneFile) [void]$w.calls.Add("$s|add"); $z.Type = 'Secondary'; $z.Ds = $false }
+            function Start-DnsServerZoneTransfer { [CmdletBinding(SupportsShouldProcess)] param([string]$Name, [switch]$FullTransfer) if ($PSCmdlet.ShouldProcess($Name) -and $FullTransfer) { [void]$w.calls.Add("$s|full-transfer") } }
             function dnscmd { $z.Registry = @{ Transfer = 3; Notify = 0 } }
             function Get-ItemProperty { param([string]$Path) [pscustomobject]@{ SecureSecondaries = $z.Registry.Transfer; NotifyLevel = $z.Registry.Notify } }
             & $script:TkRemote.ConvertToSecondary $a[0] $a[1] $a[2] $a[3]
