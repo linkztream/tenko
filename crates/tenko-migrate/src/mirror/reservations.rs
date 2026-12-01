@@ -1,28 +1,21 @@
-//! The reservations of a mirrored scope (plan section 2.5): each one classified against
-//! IPAM by its address and its client identity, as a row of the diff.
+//! The reservations of a mirrored scope (plan section 2.5, its amendment of 2026-12-01 holds
+//! the collision table): each one classified against IPAM by its address in the default VRF
+//! and by its client identity, as a row of the diff.
 //!
-//! - The address is looked up in the default VRF whether the network has a scope or not, an
-//!   unbound address included, so a first prepare sees a person's address.
-//! - The identity is the client identifier when the row has one, else the MAC address. An
-//!   interface holds it when its own key (the same rule) equals it. An interface that carries
-//!   the MAC address or the client identifier under another key, more than one holder, a host
-//!   that is locked, unmanaged, decommissioned or outside the default tenant or VRF, an address or an
-//!   identity that would move between interfaces or hosts, and `reserved` on a host whose other
-//!   addresses lie in a scope are the operator's decision (`decide`).
-//! - Nothing in IPAM: a new host of mode `reserved` with `eth0` and the address (`create`).
-//!   Only objects the run created and nobody else changed: they follow the mirror (`update`).
-//!   A person's object involved: an `attach` row naming every value before and after.
-//! - An identity in more than one reservation of the run (every scope of its plan in every
-//!   mirror it created) is refused when one of them is an attach or two are in one scope, and so
-//!   is a person's host that two reservations of the run would attach: the outcome would depend
-//!   on which scope runs first.
-//! - A new host takes the mirror's name, kept whole, unless another host holds it or an earlier
-//!   new host of the scope (in address order) took it; then `dhcp-` and the address. A name
-//!   never moves from one host to another.
+//! - An interface holds the identity when its own key equals the row's: the client
+//!   identifier when there is one, else the MAC address; `01` and a MAC address is that MAC
+//!   address wherever two keys are compared.
+//! - Free text from the mirror or from IPAM enters a row only through [`quoted`].
+//! - Only this scope's reservations are classified in full. The run's other reservations
+//!   (every plan scope in every mirror the run created) are read as their address and
+//!   identity only, and classified only when they can change one of this scope's rows (case
+//!   14): when they share an identity with this scope, or lie on a host this scope attaches.
 
 use std::{
+    cell::RefCell,
     collections::{BTreeMap, BTreeSet, HashMap},
     net::IpAddr,
+    rc::Rc,
 };
 
 use ipnet::{IpNet, Ipv4Net};
@@ -39,7 +32,6 @@ use tenko_core::{
     },
     net::HostName,
     serde_util::{HexBytes, to_hex},
-    text::is_hidden,
 };
 use tenko_dhcp::feed::DhcpData;
 use tenko_ipam::{
@@ -57,6 +49,10 @@ use super::{DiffAction, DiffKind, DiffRow, MirrorError, diff::row};
 /// The interfaces read at once while looking for client identifiers.
 const PAGE: usize = 1_024;
 
+/// The reason of case 11, for the host at the address and for the holder.
+const OUTSIDE: &str =
+    "the host is locked, unmanaged, decommissioned or outside the default tenant or VRF (11)";
+
 /// A client identity as Tenko keys a reservation.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum Key {
@@ -72,6 +68,27 @@ fn key_of(interface: &Interface) -> Option<Key> {
     key(interface.mac, interface.client_id.as_ref())
 }
 
+/// One client however it is keyed: `01` and a MAC address is that MAC address.
+fn client(key: Key) -> Key {
+    match key {
+        Key::Id(id) => mac_in(Some(&id)).map_or(Key::Id(id), Key::Mac),
+        mac @ Key::Mac(_) => mac,
+    }
+}
+
+/// The client identifier `01` and six octets names a MAC address.
+fn mac_in(client_id: Option<&HexBytes>) -> Option<MacAddr> {
+    match client_id.map(|id| id.0.as_slice()) {
+        Some([1, octets @ ..]) => Some(MacAddr::new(<[u8; 6]>::try_from(octets).ok()?)),
+        _ => None,
+    }
+}
+
+/// The client identifier `01` and the MAC address.
+fn id_of(mac: MacAddr) -> HexBytes {
+    HexBytes([&[1][..], &mac.octets()[..]].concat())
+}
+
 /// The reservation's identity as the diff shows it.
 pub(super) fn identity(reservation: &IrReservation) -> String {
     match key(
@@ -82,6 +99,12 @@ pub(super) fn identity(reservation: &IrReservation) -> String {
         Some(Key::Mac(mac)) => format!("mac {mac}"),
         None => String::new(),
     }
+}
+
+/// Free text as a row shows it: quoted, with every quote, backslash, control and format
+/// character escaped, so it cannot pass for the row's own words or reorder them.
+fn quoted(text: &str) -> String {
+    format!("\"{}\"", text.escape_debug())
 }
 
 /// One reservation of the scope, or one of Tenko's the mirror no longer holds.
@@ -99,9 +122,12 @@ enum Class {
     /// The run's own host and interface follow the mirror; `true` when the address or the
     /// identity changes, whatever the name and the description do.
     Own(Box<(Host, Interface)>, bool),
-    /// A person's host (none: a new one for an unbound address), Tenko's values and after.
-    Attach(Option<HostId>, String, String),
-    Refuse(&'static str),
+    /// A person's host and interface, Tenko's values and after.
+    Attach(HostId, String, String),
+    /// A person's address on no interface: a new host and `eth0` take it.
+    AttachNew(Box<Address>),
+    /// The reason, and the host at the address when there is one.
+    Refuse(&'static str, Option<HostName>),
 }
 
 /// A live host's interfaces with their live addresses.
@@ -115,6 +141,8 @@ struct Context {
     vrf: Option<VrfId>,
     /// The live interfaces holding each client identifier of the run's reservations.
     ids: HashMap<HexBytes, Vec<Interface>>,
+    /// The contents of each host read so far.
+    contents: RefCell<HashMap<HostId, Rc<Contents>>>,
 }
 
 fn live<T: Entity>(found: Option<(T, Revision)>) -> Option<T> {
@@ -135,30 +163,20 @@ fn word(value: impl Serialize) -> String {
         .unwrap_or_default()
 }
 
-/// A host, one interface and one address as a row shows them. The interface name is a
-/// person's free text: every hidden character is written as an escape (`\u{202e}`), so it
-/// cannot reorder or hide the row.
+/// A host, one interface and one address as a row shows them.
 fn shown(
     host: &str,
     mode: AssignmentMode,
     interface: (&str, Option<MacAddr>, Option<&HexBytes>),
     address: &str,
 ) -> String {
-    let name: String = (interface.0.chars())
-        .map(|c| {
-            if is_hidden(c) {
-                format!("\\u{{{:x}}}", u32::from(c))
-            } else {
-                c.to_string()
-            }
-        })
-        .collect();
     let mac = interface
         .1
         .map_or_else(|| "none".to_owned(), |mac| mac.to_string());
     let id = interface
         .2
         .map_or_else(|| "none".to_owned(), |id| to_hex(&id.0));
+    let name = quoted(interface.0);
     format!(
         "host {host}: mode {}; {name} mac {mac}, client-id {id}; {address}",
         word(mode)
@@ -175,8 +193,10 @@ fn after(
     address: Option<&Address>,
 ) -> String {
     let described = match (&reservation.description, host.1) {
-        (Some(text), None) => format!("; description {text}"),
-        (Some(text), Some(ours)) if ours != text => format!("; description not carried: {text}"),
+        (Some(text), None) => format!("; description {}", quoted(text)),
+        (Some(text), Some(ours)) if ours != text => {
+            format!("; description not carried: {}", quoted(text))
+        }
         _ => String::new(),
     };
     let (name, mac, id) = interface.map_or((DEFAULT_INTERFACE, None, None), |i| {
@@ -184,28 +204,34 @@ fn after(
     });
     let client = &reservation.client;
     let interface = (name, client.mac.or(mac), client.client_id.as_ref().or(id));
-    let status = address.map_or(Status::Active, |a| {
-        if a.status == Status::Planned {
-            a.status
-        } else {
-            Status::Active
-        }
-    });
+    let planned = address.is_some_and(|a| a.status == Status::Planned);
+    let status = if planned {
+        Status::Planned
+    } else {
+        Status::Active
+    };
     let address = format!("{} {}", reservation.ip, word(status));
     shown(host.0, AssignmentMode::Reserved, interface, &address) + &described
-}
-
-/// The client identifiers of the IR that name a MAC address: `01` and six octets.
-fn mac_in(client_id: Option<&HexBytes>) -> Option<MacAddr> {
-    match client_id.map(|id| id.0.as_slice()) {
-        Some([1, octets @ ..]) => Some(MacAddr::new(<[u8; 6]>::try_from(octets).ok()?)),
-        _ => None,
-    }
 }
 
 /// The name of a new host when the mirror's is missing or taken: `dhcp-` and its address.
 fn fallback(ip: IpAddr) -> Option<HostName> {
     HostName::new(&format!("dhcp-{}", ip.to_string().replace(['.', ':'], "-"))).ok()
+}
+
+/// A reservation of another scope or mirror of the run, as case 14 needs it: its address
+/// and identity, nothing of its text.
+fn slim(reservation: &IrReservation) -> IrReservation {
+    IrReservation {
+        ip: reservation.ip,
+        client: reservation.client.clone(),
+        name: None,
+        source_name: None,
+        description: None,
+        bootp: false,
+        options: Vec::new(),
+        origin: tenko_core::ir::SourceLocation::default(),
+    }
 }
 
 impl Context {
@@ -217,27 +243,23 @@ impl Context {
     fn read(view: &dyn ReadView, snapshot: &Snapshot) -> Result<Self, MirrorError> {
         let default = "default".to_owned();
         let tenant = view.get_typed(&TENANT_NAMES, &default)?.map(|(id, _)| id);
-        let vrf = match tenant {
-            Some(tenant) => view
-                .get_typed(&VRF_NAMES, &(tenant, default))?
-                .map(|(id, _)| id),
-            None => None,
-        };
+        let vrf = tenant.map(|tenant| view.get_typed(&VRF_NAMES, &(tenant, default)));
+        let vrf = vrf.transpose()?.flatten().map(|(id, _)| id);
         let run = (view.get_typed(&MIRRORS, &snapshot.mirror)?)
             .and_then(|(mirror, _)| mirror.created.by.delegation());
-        let networks = match run {
-            Some(run) => view
-                .get_typed(&RUN_PLANS, &run)?
-                .map(|(plan, _)| plan.scopes),
-            None => None,
-        };
-        let networks = networks.unwrap_or_default();
+        let plan = run
+            .map(|run| view.get_typed(&RUN_PLANS, &run))
+            .transpose()?
+            .flatten();
+        let networks = plan.map(|(plan, _)| plan.scopes).unwrap_or_default();
+        let (ids, contents) = (HashMap::new(), RefCell::default());
         Ok(Self {
             run,
             networks,
             tenant,
             vrf,
-            ids: HashMap::new(),
+            ids,
+            contents,
         })
     }
 
@@ -252,7 +274,7 @@ impl Context {
     fn client_ids(
         &mut self,
         view: &dyn ReadView,
-        wanted: &BTreeSet<&HexBytes>,
+        wanted: &BTreeSet<HexBytes>,
     ) -> Result<(), MirrorError> {
         let mut range = KeyRange::all();
         while !wanted.is_empty() {
@@ -287,8 +309,11 @@ impl Context {
         Ok(live(view.get_typed(&HOSTS, &interface.host)?).map(|host| (interface, host)))
     }
 
-    /// A host's live interfaces with their live addresses.
-    fn contents(view: &dyn ReadView, host: HostId) -> Result<Contents, MirrorError> {
+    /// A host's live interfaces with their live addresses, read once per diff.
+    fn contents(&self, view: &dyn ReadView, host: HostId) -> Result<Rc<Contents>, MirrorError> {
+        if let Some(found) = self.contents.borrow().get(&host) {
+            return Ok(Rc::clone(found));
+        }
         let mut out = Vec::new();
         let range = KeyRange::prefix(encode_key(&host));
         for ((_, id), (), _) in view.scan_typed(&HOST_INTERFACES, range, usize::MAX, false)? {
@@ -303,38 +328,52 @@ impl Context {
             }
             out.push((interface, addresses));
         }
+        let out = Rc::new(out);
+        self.contents.borrow_mut().insert(host, Rc::clone(&out));
         Ok(out)
     }
 
-    /// Whether `reserved` on the host would also reserve another of its addresses (case 12):
-    /// one on an interface with an identity, active or planned, in a network with a scope or
-    /// in the run's plan.
+    /// The reason to refuse an attach that would also make another address of the host a
+    /// reservation: of `gains`, the interface that takes the identity, another address in
+    /// `scope` (5) or in another scope or network of the plan (12); of the host's interfaces
+    /// with an identity, when `reserved` is new to the host (12).
     fn spreads(
         &self,
         view: &dyn ReadView,
         host: &Host,
+        gains: Option<InterfaceId>,
         except: Option<AddressId>,
-    ) -> Result<bool, MirrorError> {
-        if host.mode == AssignmentMode::Reserved {
-            return Ok(false);
-        }
-        for (interface, addresses) in Self::contents(view, host.id)? {
-            let others = addresses
+        scope: IpNet,
+    ) -> Result<Option<&'static str>, MirrorError> {
+        let new_mode = host.mode != AssignmentMode::Reserved;
+        for (interface, addresses) in self.contents(view, host.id)?.iter() {
+            let gaining = Some(interface.id) == gains;
+            if !(gaining || new_mode && key_of(interface).is_some()) {
+                continue;
+            }
+            for address in addresses
                 .iter()
-                .filter(|a| Some(a.id) != except && reserves(a.status));
-            for address in others.filter(|_| key_of(&interface).is_some()) {
+                .filter(|a| Some(a.id) != except && reserves(a.status))
+            {
+                if gaining && scope.contains(&address.ip) {
+                    return Ok(Some(
+                        "the interface already holds another address of this scope, which would become a second reservation of the client (5)",
+                    ));
+                }
                 let planned = matches!(address.ip, IpAddr::V4(ip) if self.networks.iter().any(|net| net.contains(&ip)));
                 if planned || view.get_typed(&SCOPES, &address.prefix)?.is_some() {
-                    return Ok(true);
+                    return Ok(Some(
+                        "reserved applies to the whole host, and another of its addresses lies in a scope (12)",
+                    ));
                 }
             }
         }
-        Ok(false)
+        Ok(None)
     }
 
     /// The class of one reservation of `scope` (the cases of the design note's table, its
-    /// number in brackets), with the interface its options compare with; `mirrored` holds every
-    /// reservation of the run by scope and address.
+    /// number in brackets), with the interface its options compare with; `wanted` is its
+    /// key, `mirrored` every reservation of the run by scope and address.
     #[allow(
         clippy::too_many_lines,
         reason = "one match over the facts, the cases of the table in its order"
@@ -342,29 +381,39 @@ impl Context {
     fn classify(
         &self,
         view: &dyn ReadView,
-        mirrored: &BTreeMap<(IpNet, IpAddr), IrReservation>,
+        mirrored: &BTreeSet<(IpNet, IpAddr)>,
         scope: IpNet,
         reservation: &IrReservation,
+        wanted: Option<&Key>,
     ) -> Result<(Class, Option<InterfaceId>), MirrorError> {
-        let refuse = |why| Ok((Class::Refuse(why), None));
+        let refuse = |why| Ok((Class::Refuse(why, None), None));
         let (ip, IrClientId { mac, client_id }) = (reservation.ip, &reservation.client);
-        let (IpAddr::V4(_), Some(wanted)) = (ip, key(*mac, client_id.as_ref())) else {
+        let (IpAddr::V4(_), Some(wanted)) = (ip, wanted) else {
             return refuse("an IPv6 reservation; the mirror serves DHCPv4 (15)");
         };
         // The facts, each read once: every live interface with the MAC address or the client
-        // identifier in either field, the live address at the IP and its interface.
+        // identifier in either field (a MAC address also as `01` and that address), the live
+        // address at the IP and its interface.
         let mut found = BTreeMap::new();
-        if let Some(mac) = mac.or_else(|| mac_in(client_id.as_ref())) {
+        let mac = mac.or_else(|| mac_in(client_id.as_ref()));
+        if let Some(mac) = mac {
             let range = KeyRange::prefix(encode_key(&(mac,)));
             for ((_, id), (), _) in view.scan_typed(&INTERFACE_MACS, range, usize::MAX, false)? {
                 found.extend(live(view.get_typed(&INTERFACES, &id)?).map(|i| (id, i)));
             }
         }
-        let ids = client_id.as_ref().and_then(|id| self.ids.get(id));
-        found.extend(ids.into_iter().flatten().map(|i| (i.id, i.clone())));
+        for id in client_id.iter().cloned().chain(mac.map(id_of)) {
+            found.extend(
+                self.ids
+                    .get(&id)
+                    .into_iter()
+                    .flatten()
+                    .map(|i| (i.id, i.clone())),
+            );
+        }
         if found
             .values()
-            .any(|interface| key_of(interface).as_ref() != Some(&wanted))
+            .any(|interface| key_of(interface).as_ref() != Some(wanted))
         {
             return refuse(
                 "an interface has the client's MAC address or identifier under another key, so Tenko would serve another key than Windows (13)",
@@ -385,47 +434,44 @@ impl Context {
             .and_then(|a| a.interface)
             .map(|id| view.get_typed(&INTERFACES, &id));
         let bound = Self::with_host(view, live(bound.transpose()?.flatten()))?;
+        let at_ip = bound.as_ref().map(|(_, host)| host.name.clone());
+        let refuse_at = |why| Ok((Class::Refuse(why, at_ip.clone()), None));
         if (holder.iter().chain(&bound)).any(|(_, h)| {
             h.lock
                 || h.mode == AssignmentMode::Unmanaged
                 || h.decommissioned.is_some()
                 || Some(h.tenant) != self.tenant
         }) {
-            return refuse(
-                "the host is locked, unmanaged, decommissioned or outside the default tenant or VRF (11)",
-            );
+            return refuse_at(OUTSIDE);
         }
-        // A holder whose addresses all lie in another VRF is a host a person keeps there: an
-        // attach would add an address of the default VRF to it.
-        if let Some((_, host)) = &holder {
-            let contents = Self::contents(view, host.id)?;
+        let own = |h: &Host, i: &Interface, a: Option<&Address>| {
+            self.own(&h.meta) && self.own(&i.meta) && a.is_none_or(|a| self.own(&a.meta))
+        };
+        if let Some((interface, host)) = &holder {
+            // A host a person keeps in another VRF: an attach would add an address of the
+            // default VRF to it.
+            let contents = self.contents(view, host.id)?;
             let mut addresses = contents
                 .iter()
                 .flat_map(|(_, addresses)| addresses)
                 .peekable();
             if addresses.peek().is_some() && addresses.all(|a| Some(a.vrf) != self.vrf) {
-                return refuse(
-                    "the host is locked, unmanaged, decommissioned or outside the default tenant or VRF (11)",
+                return refuse_at(OUTSIDE);
+            }
+            // F159: an attach never replaces a MAC address a person set.
+            let replaced = interface
+                .mac
+                .zip(reservation.client.mac)
+                .is_some_and(|(ours, theirs)| ours != theirs);
+            if replaced && !own(host, interface, None) {
+                return refuse_at(
+                    "the interface holds the client identifier with another MAC address, which an attach would replace (13)",
                 );
             }
         }
-        let own = |h: &Host, i: &Interface, a: Option<&Address>| {
-            self.own(&h.meta) && self.own(&i.meta) && a.is_none_or(|a| self.own(&a.meta))
-        };
         Ok(match (address, bound, holder) {
             (None, _, None) => (Class::Create, None),
-            (Some(address), None, None) => {
-                // A person's unbound address (2): a new host and `eth0`, bound to it.
-                let before = format!("{ip} {}, on no interface", word(address.status));
-                let name = reservation
-                    .name
-                    .clone()
-                    .or_else(|| fallback(ip))
-                    .map(|n| n.to_string())
-                    .unwrap_or_default();
-                let after = after(reservation, (&name, None), None, Some(&address));
-                (Class::Attach(None, before, after), None)
-            }
+            (Some(address), None, None) => (Class::AttachNew(Box::new(address)), None), // (2)
             (Some(address), Some((bound, owner)), Some((interface, _)))
                 if bound.id == interface.id =>
             {
@@ -437,29 +483,42 @@ impl Context {
                 } else if owner.mode == AssignmentMode::Reserved && reserves(address.status) {
                     (Class::Keep, Some(interface.id))
                 } else {
-                    self.attach(view, reservation, &owner, &bound, Some(&address))? // (3)
+                    self.attach(
+                        view,
+                        scope,
+                        reservation,
+                        (&owner, &bound, false),
+                        Some(&address),
+                    )? // (3)
                 }
             }
             (Some(_), Some((_, owner)), Some((_, host))) if owner.id == host.id => {
-                return refuse(
+                return refuse_at(
                     "the address and the client's identity are on two interfaces of one host (9)",
                 );
             }
             (Some(_), Some(_), Some(_)) => {
-                return refuse("the address and the client's identity are on two hosts (8)");
+                return refuse_at("the address and the client's identity are on two hosts (8)");
             }
             (Some(address), Some((bound, owner)), None) if key_of(&bound).is_none() => {
-                self.attach(view, reservation, &owner, &bound, Some(&address))? // (6)
+                self.attach(
+                    view,
+                    scope,
+                    reservation,
+                    (&owner, &bound, true),
+                    Some(&address),
+                )? // (6)
             }
             (Some(address), Some((bound, owner)), None) => {
                 // The run's own interface with this one address follows the new identity.
-                let alone = || -> Result<bool, MirrorError> {
-                    Ok(Self::contents(view, owner.id)?
-                        .iter()
-                        .all(|(i, a)| i.id != bound.id || a.len() == 1))
-                };
-                if !own(&owner, &bound, Some(&address)) || !alone()? {
-                    return refuse("the address is held by an interface with another identity (7)");
+                let contents = self.contents(view, owner.id)?;
+                let alone = contents
+                    .iter()
+                    .all(|(i, a)| i.id != bound.id || a.len() == 1);
+                if !own(&owner, &bound, Some(&address)) || !alone {
+                    return refuse_at(
+                        "the address is held by an interface with another identity (7)",
+                    );
                 }
                 let id = bound.id;
                 (Class::Own(Box::new((owner, bound)), true), Some(id))
@@ -467,14 +526,15 @@ impl Context {
             (address, _, Some((interface, host))) => {
                 // (5): another reservation of this client in the scope that stays, unless it
                 // is the run's own one the mirror dropped.
-                let twice = (Self::contents(view, host.id)?.into_iter())
+                let contents = self.contents(view, host.id)?;
+                let twice = (contents.iter())
                     .filter(|(i, _)| i.id == interface.id)
                     .flat_map(|(_, addresses)| addresses)
                     .any(|a| {
                         host.mode == AssignmentMode::Reserved
                             && reserves(a.status)
                             && scope.contains(&a.ip)
-                            && (mirrored.contains_key(&(scope, a.ip)) || !self.own(&a.meta))
+                            && (mirrored.contains(&(scope, a.ip)) || !self.own(&a.meta))
                     });
                 if twice {
                     return refuse(
@@ -485,25 +545,32 @@ impl Context {
                     let id = interface.id;
                     (Class::Own(Box::new((host, interface)), true), Some(id))
                 } else {
-                    self.attach(view, reservation, &host, &interface, address.as_ref())? // (4)
+                    self.attach(
+                        view,
+                        scope,
+                        reservation,
+                        (&host, &interface, false),
+                        address.as_ref(),
+                    )? // (4)
                 }
             }
         })
     }
 
-    /// An attach to a person's host and interface (cases 3, 4 and 6), refused when `reserved`
-    /// would also reserve another of the host's addresses (12).
+    /// An attach to a person's host and interface (cases 3, 4 and 6; `gains` when the
+    /// interface takes the identity), refused when it would make another address a
+    /// reservation too (5, 12).
     fn attach(
         &self,
         view: &dyn ReadView,
+        scope: IpNet,
         reservation: &IrReservation,
-        host: &Host,
-        interface: &Interface,
+        (host, interface, gains): (&Host, &Interface, bool),
         address: Option<&Address>,
     ) -> Result<(Class, Option<InterfaceId>), MirrorError> {
-        if self.spreads(view, host, address.map(|a| a.id))? {
-            let why = "reserved applies to the whole host, and another of its addresses lies in a scope (12)";
-            return Ok((Class::Refuse(why), None));
+        let gains = gains.then_some(interface.id);
+        if let Some(why) = self.spreads(view, host, gains, address.map(|a| a.id), scope)? {
+            return Ok((Class::Refuse(why, Some(host.name.clone())), None));
         }
         let ip = reservation.ip;
         let before = match address {
@@ -523,10 +590,29 @@ impl Context {
             Some(interface),
             address,
         );
-        Ok((
-            Class::Attach(Some(host.id), before, after),
-            Some(interface.id),
-        ))
+        Ok((Class::Attach(host.id, before, after), Some(interface.id)))
+    }
+
+    /// The name of a new host: the mirror's when free, else the fallback when free (case 16
+    /// when neither is); it is then taken for the rest of the scope.
+    fn name(
+        &self,
+        view: &dyn ReadView,
+        reservation: &IrReservation,
+        taken: &mut BTreeSet<HostName>,
+    ) -> Result<Option<HostName>, MirrorError> {
+        for name in reservation
+            .name
+            .iter()
+            .cloned()
+            .chain(fallback(reservation.ip))
+        {
+            if self.free(view, &name, taken, None)? {
+                taken.insert(name.clone());
+                return Ok(Some(name));
+            }
+        }
+        Ok(None)
     }
 
     /// The row of one reservation of the scope; `taken` holds the names earlier new hosts of
@@ -541,35 +627,34 @@ impl Context {
     ) -> Result<Option<DiffRow>, MirrorError> {
         let mine = Some(identity(reservation));
         let row = |action| row(DiffKind::Reservation, item, action);
+        let decide = |why, tenko: Option<HostName>| {
+            row(DiffAction::Decide)
+                .values(mine.clone(), tenko.map(|h| format!("host {h}")))
+                .because(why)
+        };
+        let untaken = "the name and its fallback are taken (16)";
         Ok(match class {
             Class::Keep => None,
-            Class::Refuse(why) => Some(row(DiffAction::Decide).values(mine, None).because(why)),
+            Class::Refuse(why, tenko) => Some(decide(why, tenko)),
             Class::Attach(_, tenko, mirror) => {
                 Some(row(DiffAction::Attach).values(Some(mirror), Some(tenko)))
             }
-            Class::Create => {
-                let mut name = None;
-                for wanted in reservation
-                    .name
-                    .iter()
-                    .cloned()
-                    .chain(fallback(reservation.ip))
-                {
-                    if name.is_none() && self.free(view, &wanted, taken, None)? {
-                        name = Some(wanted);
-                    }
+            Class::AttachNew(address) => Some(match self.name(view, reservation, taken)? {
+                None => decide(untaken, None),
+                Some(name) => {
+                    let ip = reservation.ip;
+                    let before = format!("{ip} {}, on no interface", word(address.status));
+                    let after = after(reservation, (name.as_str(), None), None, Some(&address));
+                    row(DiffAction::Attach).values(Some(after), Some(before))
                 }
-                Some(match name {
-                    None => row(DiffAction::Decide)
-                        .values(mine, None)
-                        .because("the name and its fallback are taken (16)"),
-                    Some(name) => {
-                        let shown = format!("host {name}: {}", identity(reservation));
-                        taken.insert(name);
-                        row(DiffAction::Create).values(Some(shown), None)
-                    }
-                })
-            }
+            }),
+            Class::Create => Some(match self.name(view, reservation, taken)? {
+                None => decide(untaken, None),
+                Some(name) => row(DiffAction::Create).values(
+                    Some(format!("host {name}: {}", identity(reservation))),
+                    None,
+                ),
+            }),
             Class::Own(own, changed) => {
                 let (host, interface) = *own;
                 // A changed Windows name only when it is free: a name never moves.
@@ -611,57 +696,136 @@ impl Context {
     }
 }
 
-/// Every reservation of the run by scope and address: `ir`'s, then those of each plan scope
-/// in `snapshot` and in the snapshots of the run's other mirrors, read one at a time (the
-/// caller holds the node's one read of a stored snapshot).
-fn run_reservations(
+/// The run's other reservations by scope and address, slim: each plan scope of `snapshot`
+/// but `ir`, and of the snapshots of the run's other mirrors, read one at a time (the
+/// caller holds the node's one read of a stored snapshot). An address of `ir` is `ir`'s. A
+/// mirror of the run without a snapshot holds no reservation yet: its conflict with this
+/// scope becomes a row once it pushes, and the prepare writes nothing of it meanwhile.
+fn others(
     view: &dyn ReadView,
     snapshot: &Snapshot,
     ir: &IrScope,
     cx: &Context,
 ) -> Result<BTreeMap<(IpNet, IpAddr), IrReservation>, MirrorError> {
-    let mut mirrored = BTreeMap::new();
-    let mut keep = |scope: &IrScope| {
-        for reservation in &scope.reservations {
-            mirrored
-                .entry((scope.cidr, reservation.ip))
-                .or_insert_with(|| reservation.clone());
+    let (mut out, networks) = (BTreeMap::new(), &cx.networks);
+    let ours: BTreeSet<IpAddr> = ir.reservations.iter().map(|r| r.ip).collect();
+    let mut keep = |scopes: &[IrScope]| {
+        let planned = scopes
+            .iter()
+            .filter(|scope| matches!(scope.cidr, IpNet::V4(net) if networks.contains(&net)));
+        for scope in planned {
+            for reservation in &scope.reservations {
+                if scope.cidr != ir.cidr || !ours.contains(&reservation.ip) {
+                    out.entry((scope.cidr, reservation.ip))
+                        .or_insert_with(|| slim(reservation));
+                }
+            }
         }
     };
-    keep(ir);
-    let networks = &cx.networks;
-    let planned =
-        |scope: &&IrScope| matches!(scope.cidr, IpNet::V4(net) if networks.contains(&net));
-    snapshot
-        .envelope
-        .dhcp
-        .scopes
-        .iter()
-        .filter(planned)
-        .for_each(&mut keep);
+    keep(&snapshot.envelope.dhcp.scopes);
     for (id, mirror, _) in view.scan_typed(&MIRRORS, KeyRange::all(), usize::MAX, false)? {
         if cx.run.is_some()
             && id != snapshot.mirror
             && mirror.created.by.delegation() == cx.run
             && let Some((other, _)) = view.get_typed(&SNAPSHOTS, &id)?
         {
-            other
-                .envelope
-                .dhcp
-                .scopes
-                .iter()
-                .filter(planned)
-                .for_each(&mut keep);
+            keep(&other.envelope.dhcp.scopes);
         }
     }
-    Ok(mirrored)
+    Ok(out)
+}
+
+/// This scope's classes in full, then each other reservation of the run that shares a
+/// client with it or lies on a host it attaches; and the reservations case 14 refuses: a
+/// client in an attach and another reservation of the run or twice in one scope, a person's
+/// host two reservations attach. `keys` holds the key of each of `ir`'s reservations, then of
+/// each of `others`.
+#[allow(
+    clippy::type_complexity,
+    reason = "the two results of one pass, used once"
+)]
+fn classes(
+    cx: &Context,
+    view: &dyn ReadView,
+    ir: &IrScope,
+    others: &BTreeMap<(IpNet, IpAddr), IrReservation>,
+    keys: &[Option<Key>],
+    mirrored: &BTreeSet<(IpNet, IpAddr)>,
+) -> Result<
+    (
+        Vec<(usize, Class, Option<InterfaceId>)>,
+        BTreeSet<(IpNet, IpAddr)>,
+    ),
+    MirrorError,
+> {
+    let (mut groups, mut hosts) = (
+        BTreeMap::<Key, Vec<_>>::new(),
+        BTreeMap::<HostId, Vec<_>>::new(),
+    );
+    let mut note = |at, key: &Option<Key>, class: &Class| {
+        if let Some(key) = key {
+            groups
+                .entry(client(key.clone()))
+                .or_default()
+                .push((at, matches!(class, Class::Attach(..) | Class::AttachNew(_))));
+        }
+        if let Class::Attach(host, ..) = class {
+            hosts.entry(*host).or_default().push(at);
+        }
+    };
+    let mut classes = Vec::new();
+    for (i, reservation) in ir.reservations.iter().enumerate() {
+        let (class, interface) =
+            cx.classify(view, mirrored, ir.cidr, reservation, keys[i].as_ref())?;
+        note((ir.cidr, reservation.ip), &keys[i], &class);
+        classes.push((i, class, interface));
+    }
+    let (mut near_keys, mut near_ips) = (BTreeSet::new(), BTreeSet::new());
+    near_keys.extend(
+        keys[..ir.reservations.len()]
+            .iter()
+            .flatten()
+            .cloned()
+            .map(client),
+    );
+    for (_, class, _) in &classes {
+        if let Class::Attach(host, ..) = class {
+            for (interface, addresses) in cx.contents(view, *host)?.iter() {
+                near_keys.extend(key_of(interface).map(client));
+                near_ips.extend(addresses.iter().map(|a| a.ip));
+            }
+        }
+    }
+    for ((&(scope, ip), reservation), key) in others.iter().zip(&keys[ir.reservations.len()..]) {
+        if key
+            .clone()
+            .map(client)
+            .is_some_and(|key| near_keys.contains(&key))
+            || near_ips.contains(&ip)
+        {
+            let (class, _) = cx.classify(view, mirrored, scope, reservation, key.as_ref())?;
+            note((scope, ip), key, &class);
+        }
+    }
+    let mut ambiguous: BTreeSet<_> = hosts
+        .into_values()
+        .filter(|found| found.len() > 1)
+        .flatten()
+        .collect();
+    for found in groups.into_values() {
+        let scopes: BTreeSet<_> = found.iter().map(|((scope, _), _)| scope).collect();
+        if found.len() > 1
+            && (scopes.len() < found.len() || found.iter().any(|(_, attach)| *attach))
+        {
+            ambiguous.extend(found.into_iter().map(|(at, _)| at));
+        }
+    }
+
+    Ok((classes, ambiguous))
 }
 
 /// The reservations of `ir`, a scope of `snapshot`, against IPAM in `view`, and Tenko's
 /// reservations in `data` (the scope's own data, empty without a scope) the mirror lacks.
-/// The caller holds the node's one read of a stored snapshot: the run's other snapshots (at
-/// most one per mirror of the run) are read here one at a time, and only the reservations of
-/// their plan scopes are kept.
 ///
 /// # Errors
 ///
@@ -673,70 +837,49 @@ pub(super) fn planned(
     data: &DhcpData,
 ) -> Result<Vec<Planned>, MirrorError> {
     let mut cx = Context::read(view, snapshot)?;
-    let mirrored = run_reservations(view, snapshot, ir, &cx)?;
-    let wanted = mirrored
-        .values()
-        .filter_map(|r| r.client.client_id.as_ref())
+    let others = others(view, snapshot, ir, &cx)?;
+    let all = || {
+        ir.reservations
+            .iter()
+            .map(|r| (ir.cidr, r))
+            .chain(others.iter().map(|((scope, _), r)| (*scope, r)))
+    };
+    let keys: Vec<_> = all()
+        .map(|(_, r)| key(r.client.mac, r.client.client_id.as_ref()))
         .collect();
-    cx.client_ids(view, &wanted)?;
+    let mac_ids = all().filter_map(|(_, r)| {
+        r.client
+            .mac
+            .or_else(|| mac_in(r.client.client_id.as_ref()))
+            .map(id_of)
+    });
+    let wanted = keys.iter().flatten().filter_map(|key| match key {
+        Key::Id(id) => Some(id.clone()),
+        Key::Mac(_) => None,
+    });
+    cx.client_ids(view, &wanted.chain(mac_ids).collect())?;
+    let mirrored: BTreeSet<_> = all().map(|(scope, r)| (scope, r.ip)).collect();
 
-    // Case 14: an identity twice in one scope, or in an attach and another reservation of the
-    // run; a person's host that two reservations of the run would attach.
-    let mut classes = BTreeMap::new();
-    let (mut keys, mut hosts) = (
-        BTreeMap::<Key, Vec<_>>::new(),
-        BTreeMap::<HostId, Vec<_>>::new(),
-    );
-    for (&(scope, ip), reservation) in &mirrored {
-        let (class, interface) = cx.classify(view, &mirrored, scope, reservation)?;
-        if let Some(key) = key(
-            reservation.client.mac,
-            reservation.client.client_id.as_ref(),
-        ) {
-            keys.entry(key)
-                .or_default()
-                .push(((scope, ip), matches!(class, Class::Attach(..))));
-        }
-        if let Class::Attach(Some(host), ..) = class {
-            hosts.entry(host).or_default().push((scope, ip));
-        }
-        if scope == ir.cidr {
-            classes.insert(ip, (class, interface));
-        }
-    }
-    let mut ambiguous: BTreeSet<_> = hosts
-        .into_values()
-        .filter(|found| found.len() > 1)
-        .flatten()
-        .collect();
-    for found in keys.into_values() {
-        let scopes: BTreeSet<_> = found.iter().map(|((scope, _), _)| scope).collect();
-        if found.len() > 1
-            && (scopes.len() < found.len() || found.iter().any(|(_, attach)| *attach))
-        {
-            ambiguous.extend(found.into_iter().map(|(at, _)| at));
-        }
-    }
-
-    let index: BTreeMap<IpAddr, usize> = ir
-        .reservations
-        .iter()
-        .enumerate()
-        .map(|(i, r)| (r.ip, i))
-        .collect();
+    let (mut classes, ambiguous) = classes(&cx, view, ir, &others, &keys, &mirrored)?;
+    classes.sort_by_key(|(i, _, _)| ir.reservations[*i].ip);
     let (mut taken, mut out) = (BTreeSet::new(), Vec::new());
-    for (ip, (class, interface)) in classes {
-        let i = index[&ip];
+    for (i, class, interface) in classes {
         let reservation = &ir.reservations[i];
-        let item = ip.to_string();
-        let class = if ambiguous.contains(&(ir.cidr, ip)) {
+        let class = if ambiguous.contains(&(ir.cidr, reservation.ip)) {
             Class::Refuse(
                 "the client's identity or its host is in more than one reservation of the run, so the outcome would depend on which scope runs first (14)",
+                None,
             )
         } else {
             class
         };
-        let row = cx.row(view, reservation, &item, class, &mut taken)?;
+        let row = cx.row(
+            view,
+            reservation,
+            &reservation.ip.to_string(),
+            class,
+            &mut taken,
+        )?;
         out.push(Planned {
             row,
             index: Some(i),
@@ -744,11 +887,8 @@ pub(super) fn planned(
         });
     }
 
-    for address in data
-        .addresses
-        .values()
-        .filter(|a| !index.contains_key(&a.ip))
-    {
+    let ours: BTreeSet<IpAddr> = ir.reservations.iter().map(|r| r.ip).collect();
+    for address in data.addresses.values().filter(|a| !ours.contains(&a.ip)) {
         let interface = address.interface.and_then(|id| data.interfaces.get(&id));
         if let Some(host) = interface
             .and_then(|i| data.hosts.get(&i.host))
