@@ -122,7 +122,7 @@ function Get-FakeWorld {
         # again, or always one more (cursorForm 'malformed', 'repeated', 'endless'); a serial
         # that moves on the PDC emulator once it was read, which Tenko's copy follows
         # (serialMoves).
-        tenkoData = @{}; txtUnread = $false; dhcidUnread = $false; cursorForm = ''; serialMoves = $false; pdcSerial = 7; lateRegistration = $null; unloadedOn = ''
+        tenkoData = @{}; txtUnread = $false; dhcidUnread = $false; cursorForm = ''; serialMoves = $false; pdcSerial = 7; lateRegistration = $null; unloadedOn = ''; windowsWrite = $null
         locator = @{ name = "dc1.$($script:FakeDomain)"; address = '192.0.2.11' }
         addresses = @{ "dc1.$($script:FakeDomain)" = @('192.0.2.11'); "dc2.$($script:FakeDomain)" = @('192.0.2.12') }
         nameUse = @{ Sid = ''; Spns = 0 }
@@ -337,6 +337,10 @@ function Invoke-FakeRemote {
                 $held = @($held) + $late.Record
                 if (--$late.Reads -eq 0) { $w.records[$a[0]] = @($w.records[$a[0]]) + $late.Record; $w.lateRegistration = $null }
             }
+            # A record written on a controller's still-writable copy after Tenko's flip of the
+            # zone, which Tenko's copy lacks (windowsWrite = @{ Zone; Record }).
+            $write = $w.windowsWrite
+            if ($write -and $write.Zone -eq $a[0] -and $z.Type -ne 'Secondary' -and @($w.tzones.Values | Where-Object { $_.name -eq $a[0] -and $_.kind -eq 'primary' }).Count -gt 0) { $held = @($held) + $write.Record }
             # A TXT string Windows holds as octets (Wire, hex per string) reads as the lab
             # measured; each TXT answer carries the server cmdlet's first strings of its name.
             $held = @($held | Where-Object { $null -ne $_ })

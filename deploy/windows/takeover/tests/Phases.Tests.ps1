@@ -439,6 +439,8 @@ Describe 'A value from Tenko that Windows contradicts' {
         $script:world.tenkoRecordsDiffer = $true
         Invoke-FakeRun -Answers $script:FirstSitting | Should -Be 4
         $script:lastError | Should -Match 'differs from dc1'
+        # A difference from the PDC emulator, whose serial Tenko's copy holds, is no lag: no wait.
+        Should -Invoke Start-Sleep -ParameterFilter { $Seconds -eq 30 } -Exactly 0
         @($script:world.tenkoCalls | Where-Object { $_ -match 'flip$' }) | Should -BeNullOrEmpty
         $script:world.zones['corp.example.test'].dc1.Type | Should -Be 'Primary'
     }
@@ -559,13 +561,22 @@ Describe 'A value from Tenko that Windows contradicts' {
         @($script:world.tenkoCalls | Where-Object { $_ -match 'flip$' }).Count | Should -Be $script:world.tzones.Count
     }
 
-    It 'phase 4 refuses the flip with exit 4 when a controller still differs after one directory polling interval and a minute, and names the next step' {
-        $script:world.lateRegistration = @{ Zone = 'corp.example.test'; Record = [pscustomobject]@{ Name = 'pc9'; Type = 'A'; Data = '192.0.2.129' }; Reads = 1000 }
+    It 'phase 4 flips no zone and stops with exit 4 when a later zone still differs on a controller after one directory polling interval and a minute, and names the next step' {
+        # The reverse zone comes after the domain zone, which agrees at once.
+        $script:world.lateRegistration = @{ Zone = '2.0.192.in-addr.arpa'; Record = [pscustomobject]@{ Name = '129'; Type = 'PTR'; Data = 'pc9.corp.example.test' }; Reads = 1000 }
         Invoke-FakeRun -Answers $script:FirstSitting | Should -Be 4
-        $script:lastError | Should -Match "^Tenko's copy of corp\.example\.test differs from dc2\.corp\.example\.test in 1 records .*after 240 seconds of waiting for the controllers' directory poll \(180 seconds\); the flip is refused and nothing changed on Windows: run the script again once the controllers agree"
+        $script:lastError | Should -Match "^Tenko's copy of 2\.0\.192\.in-addr\.arpa differs from dc2\.corp\.example\.test in 1 records .*after 240 seconds of waiting for the controllers' directory poll \(180 seconds\); no zone is flipped and nothing changed on Windows: run the script again once the controllers agree"
         # One interval and a minute of waits, 30 seconds each, between nine comparisons.
         Should -Invoke Start-Sleep -ParameterFilter { $Seconds -eq 30 } -Exactly 8
         @($script:world.tenkoCalls | Where-Object { $_ -match 'flip$' }) | Should -BeNullOrEmpty
+    }
+
+    It 'phase 4 converts no zone that a controller wrote to after Tenko''s flip, and names the records Tenko lacks' {
+        $script:world.windowsWrite = @{ Zone = 'corp.example.test'; Record = [pscustomobject]@{ Name = 'pc8'; Type = 'A'; Data = '192.0.2.128' } }
+        Invoke-FakeRun -Answers $script:FirstSitting | Should -Be 4
+        $script:lastError | Should -Match "^dc1\.corp\.example\.test holds 1 records of corp\.example\.test that Tenko's copy lacks \(first: pc8\.corp\.example\.test\|A\|192\.0\.2\.128\), written after Tenko's flip; its conversion would drop them"
+        $script:world.calls | Should -Not -Contain 'dc1|convert'
+        $script:world.zones['corp.example.test'].dc1.Type | Should -Be 'Primary'
     }
 
     It 'phase 4 makes the other controller a secondary of Tenko by <step> when it <holds> after the PDC emulator''s conversion' -ForEach @(
