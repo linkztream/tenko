@@ -12,10 +12,9 @@
 //!   operator's decision. An option the source sets for a vendor or user class is the
 //!   operator's decision too: Tenko's option sets carry no class (it sets such options
 //!   through a class and a policy), and it never takes part in the matching of the plain code.
-//! - A reservation is found in Tenko by its address and by its identity (the MAC address and
-//!   the client identifier, wherever IPAM holds them). The identity on a host at another
-//!   address is attached; an address on a host with another identity, and the address and
-//!   the identity on two hosts, are the operator's decision.
+//! - A reservation is found in Tenko by its address in the default VRF and by its identity
+//!   (the MAC address and the client identifier, wherever IPAM holds them): see
+//!   [`super::reservations`] for the cases and what the prepare writes.
 //! - The lease time compares with Tenko's effective one: the scope's, else the server's.
 //! - The MAC filters: the scope's restriction to the allow list and the source's entries
 //!   against Tenko's server-wide filters, so that a takeover is never silently less
@@ -25,28 +24,28 @@
 //!   operator decides each. Differences are normal: Windows copies a scope's settings to
 //!   its partner only when its replication is run.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 
 use ipnet::IpNet;
 use tenko_core::{
-    InterfaceId, MirrorId, PrefixId,
+    MirrorId, PrefixId,
     dhcp::{
         DhcpSettings, Filter, FilterKind, MacPattern, OptionData, OptionDef, OptionOwner,
         OptionValue, SERVER_MANAGED_V4,
         tables::{FILTERS, OPTION_SETS, SCOPES},
     },
-    ipam::{AssignmentMode, Host, Interface, RangeRole},
-    ir::dhcp::{IrOption, IrReservation, IrScope},
+    ipam::RangeRole,
+    ir::dhcp::{IrOption, IrScope},
     migrate::Snapshot,
-    serde_util::{HexBytes, to_hex},
+    serde_util::to_hex,
 };
 use tenko_dhcp::config::{load, options::describe};
-use tenko_ipam::tables::{INTERFACE_MACS, INTERFACES, PREFIX_CIDRS, TENANT_NAMES, VRF_NAMES};
+use tenko_ipam::tables::{PREFIX_CIDRS, TENANT_NAMES, VRF_NAMES};
 use tenko_store::{KeyRange, ReadView, ReadViewExt};
 
-use super::{DiffAction, DiffKind, DiffRow, MirrorError, ScopeDiff};
+use super::{DiffAction, DiffKind, DiffRow, MirrorError, ScopeDiff, reservations::identity};
 
-fn row(kind: DiffKind, item: impl Into<String>, action: DiffAction) -> DiffRow {
+pub(super) fn row(kind: DiffKind, item: impl Into<String>, action: DiffAction) -> DiffRow {
     DiffRow {
         kind,
         item: item.into(),
@@ -59,13 +58,13 @@ fn row(kind: DiffKind, item: impl Into<String>, action: DiffAction) -> DiffRow {
 }
 
 impl DiffRow {
-    fn values(mut self, mirror: Option<String>, tenko: Option<String>) -> Self {
+    pub(super) fn values(mut self, mirror: Option<String>, tenko: Option<String>) -> Self {
         self.mirror = mirror;
         self.tenko = tenko;
         self
     }
 
-    fn because(mut self, reason: &str) -> Self {
+    pub(super) fn because(mut self, reason: &str) -> Self {
         self.reason = Some(reason.to_owned());
         self
     }
@@ -355,87 +354,6 @@ fn partner_rows(
     }
 }
 
-fn identity(reservation: &IrReservation) -> String {
-    match (&reservation.client.client_id, &reservation.client.mac) {
-        (Some(id), _) => format!("client-id {}", to_hex(&id.0)),
-        (None, Some(mac)) => format!("mac {mac}"),
-        (None, None) => String::new(),
-    }
-}
-
-fn holds(interface: &Interface, reservation: &IrReservation) -> bool {
-    match (&reservation.client.client_id, &reservation.client.mac) {
-        (Some(id), _) => interface.client_id.as_ref() == Some(id),
-        (None, Some(mac)) => interface.mac.as_ref() == Some(mac),
-        (None, None) => false,
-    }
-}
-
-/// The interfaces read at once while the diff looks for client identifiers.
-const PAGE: usize = 1_024;
-
-/// The interfaces that hold one of the client identifiers `wanted`, wherever IPAM keeps
-/// them: IPAM has no index of them, so every interface is read, a page at a time, and only
-/// the holders are kept. Nothing is read when `wanted` is empty.
-fn client_ids(
-    view: &dyn ReadView,
-    wanted: &BTreeSet<&HexBytes>,
-) -> Result<HashMap<HexBytes, Interface>, MirrorError> {
-    let mut found = HashMap::new();
-    let mut range = KeyRange::all();
-    while !wanted.is_empty() {
-        let page = view.scan_typed(&INTERFACES, range, PAGE, false)?;
-        let full = page.len() == PAGE;
-        let Some((last, _, _)) = page.last() else {
-            break;
-        };
-        range = KeyRange::all().after(INTERFACES.key(last));
-        found.extend(
-            page.into_iter()
-                .filter(|(_, interface, _)| !interface.meta.is_deleted())
-                .filter_map(|(_, interface, _)| {
-                    let id = interface
-                        .client_id
-                        .clone()
-                        .filter(|id| wanted.contains(id))?;
-                    Some((id, interface))
-                }),
-        );
-        if !full {
-            break;
-        }
-    }
-    Ok(found)
-}
-
-/// The interface that holds the reservation's identity: by client identifier among `ids`,
-/// else by MAC address through IPAM's index.
-fn holder(
-    view: &dyn ReadView,
-    ids: &HashMap<HexBytes, Interface>,
-    reservation: &IrReservation,
-) -> Result<Option<Interface>, MirrorError> {
-    if let Some(id) = &reservation.client.client_id {
-        return Ok(ids.get(id).cloned());
-    }
-    let Some(mac) = reservation.client.mac else {
-        return Ok(None);
-    };
-    for ((_, interface), (), _) in view.scan_typed(
-        &INTERFACE_MACS,
-        KeyRange::prefix(tenko_core::codec::encode_key(&(mac,))),
-        usize::MAX,
-        false,
-    )? {
-        if let Some((interface, _)) = view.get_typed(&INTERFACES, &interface)?
-            && !interface.meta.is_deleted()
-        {
-            return Ok(Some(interface));
-        }
-    }
-    Ok(None)
-}
-
 /// The values of an owner's option set; none when it has none.
 fn set_of(
     view: &dyn ReadView,
@@ -564,84 +482,18 @@ pub fn diff(
         false,
     );
 
-    // Reservations: Tenko's at each address, and the interfaces that hold each identity.
-    let by_ip: BTreeMap<std::net::IpAddr, (&Host, &Interface)> = data
-        .addresses
-        .values()
-        .filter_map(|address| {
-            let interface = data.interfaces.get(&address.interface?)?;
-            let host = data.hosts.get(&interface.host)?;
-            Some((address.ip, (host, interface)))
-        })
-        .collect();
-    let wanted = ir
-        .reservations
-        .iter()
-        .filter_map(|reservation| reservation.client.client_id.as_ref())
-        .collect();
-    let ids = client_ids(view, &wanted)?;
-    let mut mirrored = BTreeSet::new();
-    for reservation in &ir.reservations {
-        mirrored.insert(reservation.ip);
-        let item = reservation.ip.to_string();
-        let holder = holder(view, &ids, reservation)?;
-        let at_ip = by_ip.get(&reservation.ip);
-        let mine = Some(identity(reservation));
-        let theirs = at_ip.map(|(host, interface)| {
-            format!(
-                "host {} ({})",
-                host.name,
-                interface
-                    .mac
-                    .map_or_else(String::new, |mac| format!("mac {mac}"))
-            )
-        });
-        let decide = |reason: &str| {
-            row(DiffKind::Reservation, item.clone(), DiffAction::Decide)
-                .values(mine.clone(), theirs.clone())
-                .because(reason)
-        };
-        let (action, interface): (Option<DiffAction>, Option<InterfaceId>) = match (at_ip, &holder)
-        {
-            (None, None) => (Some(DiffAction::Create), None),
-            (Some((host, interface)), _) if holds(interface, reservation) => (
-                (host.mode != AssignmentMode::Reserved).then_some(DiffAction::Update),
-                Some(interface.id),
-            ),
-            (Some((host, _)), Some(other)) if other.host != host.id => {
-                rows.push(decide(
-                    "the address and the client's identity are on two hosts",
-                ));
-                continue;
-            }
-            (Some((_, interface)), None)
-                if interface.mac.is_some() || interface.client_id.is_some() =>
-            {
-                rows.push(decide(
-                    "the address is held by a host with another identity",
-                ));
-                continue;
-            }
-            (Some((_, interface)), _) => (Some(DiffAction::Attach), Some(interface.id)),
-            (None, Some(other)) => (Some(DiffAction::Attach), Some(other.id)),
-        };
-        if let Some(action) = action {
-            rows.push(row(DiffKind::Reservation, item.clone(), action).values(mine, theirs));
-        }
-        options(
-            &mut rows,
-            &item,
-            &reservation.options,
-            &set_of(view, interface.map(OptionOwner::Host))?,
-            &defs,
-            false,
-        );
-    }
-    for (ip, (host, _)) in &by_ip {
-        if host.mode == AssignmentMode::Reserved && !mirrored.contains(ip) {
-            rows.push(
-                row(DiffKind::Reservation, ip.to_string(), DiffAction::Remove)
-                    .values(None, Some(format!("host {}", host.name))),
+    // Reservations (`super::reservations`), each compared with the options of the interface
+    // that holds it.
+    for planned in super::reservations::planned(view, snapshot, ir, &data)? {
+        rows.extend(planned.row);
+        if let Some(reservation) = planned.index.map(|index| &ir.reservations[index]) {
+            options(
+                &mut rows,
+                &reservation.ip.to_string(),
+                &reservation.options,
+                &set_of(view, planned.interface.map(OptionOwner::Host))?,
+                &defs,
+                false,
             );
         }
     }

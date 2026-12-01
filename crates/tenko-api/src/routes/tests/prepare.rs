@@ -30,7 +30,7 @@ use tenko_dhcp::config::{
 };
 use tenko_ipam::{
     IpamCommand, PlanOptions,
-    tables::{ADDRESSES, PREFIXES, RANGES},
+    tables::{ADDRESSES, HOSTS, PREFIXES, RANGES},
 };
 use tenko_store::{KeyRange, ReadConsistency, ReadView, ReadViewExt as _, WriteBatch};
 
@@ -544,6 +544,38 @@ async fn a_second_prepare_of_the_same_snapshot_writes_nothing() {
     let before = run.revision();
     let again = prefix_of(&run.prepare().await);
     assert_eq!((again, run.revision()), (first, before));
+}
+
+/// Until the preparation writes reservations, it writes nothing for one: the scope is
+/// prepared, no host or address is made, and the reservation's row still stands in the diff
+/// after the prepare, so a takeover, which needs a diff without rows, waits for it.
+#[tokio::test]
+async fn a_reservation_row_stands_after_a_prepare_that_writes_nothing_for_it() {
+    let run = run().await;
+    run.store(envelope(2, |envelope| {
+        envelope["dhcp"]["scopes"][0]["reservations"] = json!([{
+            "ip": "192.0.2.10", "client": { "mac": "00:00:5e:00:53:01" }, "name": "printer01"
+        }]);
+    }))
+    .await;
+    prefix_of(&run.prepare().await);
+    let view = run.view().await;
+    let hosts = view.scan_typed(&HOSTS, KeyRange::all(), usize::MAX, false);
+    assert_eq!(hosts.expect("read").len(), 0, "no host is made");
+    let addresses = view.scan_typed(&ADDRESSES, KeyRange::all(), usize::MAX, false);
+    assert_eq!(addresses.expect("read").len(), 0, "no address is made");
+    let path = format!("/migrate/mirrors/{}/scopes/{CIDR}/diff", run.mirror);
+    let diff = send(
+        &run.app,
+        from(SCRIPT, "GET", &path, Cookie(&run.admin), None),
+    )
+    .await;
+    diff.assert_status(200);
+    let rows: Vec<_> = (diff.body["rows"].as_array().expect("rows").iter())
+        .filter(|row| row["kind"] == "reservation")
+        .map(|row| (row["item"].clone(), row["action"].clone()))
+        .collect();
+    assert_eq!(rows, [(json!("192.0.2.10"), json!("create"))]);
 }
 
 /// A person's network at, around or inside the plan's network, the run's scope a person

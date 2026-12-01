@@ -198,8 +198,9 @@ pub struct IrReservation {
     // WP14.0: the name a source writes that is not a host name (Windows takeover plan
     // section 2.9, WT-Q10); additive, with a serde default.
     /// The name as the source writes it when it does not parse as a host name (`Living
-    /// Room TV`); the prepare keeps it as the IPAM host's name and derives no record from
-    /// it. Absent when [`IrReservation::name`] holds the name.
+    /// Room TV`). The takeover's preparation never uses it as a host name, which cannot hold
+    /// a space: the host gets the fallback name of the address instead. Absent when
+    /// [`IrReservation::name`] holds the name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_name: Option<String>,
     /// Free text.
