@@ -16,10 +16,20 @@ Read before changing anything substantial:
 
 ## Non-negotiable rules
 
-When two choices stand against each other, this order decides: **security, then
-performance, then usability, then features**. A change that improves a later item at the
-cost of an earlier one is refused; a review or a design question that weighs options says
-where each option stands in this order. The rules below are that order applied.
+The goal is clean code you can trust. When two choices stand against each other, this order
+decides: **correctness, then security, then performance, then usability, then features**. A
+change that improves a later item at the cost of an earlier one is refused; a review or a
+design question that weighs options says where each option stands in this order. Only the
+maintainers make an exception, case by case. The rules below are that order applied.
+
+Correctness comes first because security built on wrong behavior protects nothing: an
+authorization check that counts wrong is a hole. Correct means the behavior the requirements
+and the standards define, for every input, edge case, failure and restart; no wrong answer that
+looks right; no silent loss or corruption of data; no status or test result that claims more
+than is true; and no fact defined in one place and redefined differently in another. Tenko
+follows the RFCs. Where an RFC behavior would leave a vulnerability, the maintainers choose the
+smallest deviation that closes it and record it in `docs/CONFORMANCE.md`; a vulnerable
+behavior is never left in place.
 
 1. **No tooling banners or attribution trailers.** Commit messages and pull requests carry
    no co-author or generator trailers of any kind. The author recorded by git and the
