@@ -1394,7 +1394,20 @@ Describe 'The DNS reverse' {
         ($out -join "`n") | Should -Match '!\+ _tcp\.corp\.example\.test NS ns\.evil\.example\.test'
         ($out -join "`n") | Should -Match 'corp\.example\.test: A \+1 -0, NS \+1 -0; 1 marked !'
         @($script:world.records['corp.example.test'] | Where-Object { $_.Type -eq 'NS' }).Count | Should -Be 0
-        $script:world.soaSet['corp.example.test'] | Should -Be 'dc1.corp.example.test. hostmaster.corp.example.test.'
+        # The conversion already named the PDC emulator, so nothing was written: Windows refuses a write that changes nothing.
+        $script:world.soa['corp.example.test'] | Should -Be @('dc1.corp.example.test.', 'hostmaster.corp.example.test.')
+        $script:world.soaSet.Count | Should -Be 0
+    }
+
+    It 'writes the start of authority back where its flip-time responsible person differs from the one Tenko served' {
+        $path = Join-Path (Get-TkStateDir 'corp.example.test') 'state.json'
+        $data = ConvertFrom-TkJson -Chars ([System.IO.File]::ReadAllText($path)).ToCharArray()
+        $data.values['soa.corp.example.test'].rname = 'admin.corp.example.test.'
+        [System.IO.File]::WriteAllBytes($path, (ConvertTo-TkJsonByte $data))
+        Invoke-FakeRun -Reverse -Answers @('corp.example.test', 'no') | Should -Be 5 -Because $script:lastError
+        $script:world.soaSet['corp.example.test'] | Should -Be 'dc1.corp.example.test. admin.corp.example.test.'
+        $script:world.soa['corp.example.test'] | Should -Be @('dc1.corp.example.test.', 'admin.corp.example.test.')
+        $script:world.soaSet.Count | Should -Be 1
     }
 
     It 'restores the export of a zone whose name listed apart differs in a type the script cannot write back' {

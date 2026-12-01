@@ -61,7 +61,11 @@ function ConvertTo-FakeSecure {
 
 function Get-FakeWorld {
     $zones = [ordered]@{}
+    # The PDC emulator's start of authority names per zone: the creating server, and the
+    # responsible person Windows gives every new zone (lab, 2026-12-01).
+    $soa = @{}
     foreach ($name in $script:FakeDomain, "_msdcs.$($script:FakeDomain)", '2.0.192.in-addr.arpa') {
+        $soa[$name] = @("dc1.$($script:FakeDomain).", "hostmaster.$($script:FakeDomain).")
         $zones[$name] = [ordered]@{}
         foreach ($dc in 'dc1', 'dc2') {
             $zones[$name][$dc] = @{ Type = 'Primary'; Ds = $true; Update = 'NonsecureAndSecure'; Scope = $(if ($name.StartsWith('_msdcs')) { 'Forest' } else { 'Domain' }); Partition = ''; Transfer = 'NoTransfer'; Notify = 'NoNotify'; Secondaries = @(); NotifyServers = @(); Registry = @{ Transfer = 3; Notify = 0 } }
@@ -84,8 +88,9 @@ function Get-FakeWorld {
         nextRid = 1400
         gpo = ''; gpoMark = ''
         # The PDC emulator's file-backed copies, records Tenko adds once read (lateAdds), a
-        # restore that stops after the removal, a fix-up that writes nothing.
-        copies = @{}; lateAdds = @{}; restoreBreaks = $false; restoreBroken = $false; fixIgnored = $false; soaIgnored = $false; soaUnread = $false; soaSet = @{}
+        # restore that stops after the removal, a fix-up that writes nothing, the zones a
+        # fix-up ran on (fixed) and the start of authority names written there (soaSet).
+        copies = @{}; lateAdds = @{}; restoreBreaks = $false; restoreBroken = $false; fixIgnored = $false; soaIgnored = $false; soaUnread = $false; soaSet = @{}; soa = $soa; fixed = @{}
         twoScopes = $false; staleReads = 0; staleList = @(); restartFailsOn = ''
         reverts = 0; revertFailAt = 0; resumeFails = ''; resumeCalls = 0
         tenkoAcl = ''; srvDelegation = $false
@@ -322,9 +327,9 @@ function Invoke-FakeRemote {
         'ReadSoa' {
             $serial = $w.pdcSerial
             if ($w.serialMoves -and $w.pdcSerial -lt 8) { $w.pdcSerial++ }
-            # A set of the start of authority's names that leaves Tenko's in place (soaIgnored); a
-            # read that answers no primary server (soaUnread).
-            @{ Mname = $(if ($w.soaUnread) { '' } elseif ($w.soaIgnored -and $w.soaSet.ContainsKey($a[0])) { "tenko.$domain." } else { "dc1.$domain." }); Rname = "hostmaster.$domain."; Serial = [string]$serial; Timers = $(if ($w.timersTamper -and $w.soaSet.ContainsKey($a[0])) { '1 600 86400 3600 3600' } else { '900 600 86400 3600 3600' }) }
+            # A read that answers no primary server (soaUnread); timers an administrator
+            # changed after the fix-up (timersTamper).
+            @{ Mname = $(if ($w.soaUnread) { '' } else { $w.soa[$a[0]][0] }); Rname = $w.soa[$a[0]][1]; Serial = [string]$serial; Timers = $(if ($w.timersTamper -and $w.fixed.ContainsKey($a[0])) { '1 600 86400 3600 3600' } else { '900 600 86400 3600 3600' }) }
         }
         'ConvertToSecondary' {
             $z = $w.zones[$a[0]][$s]
@@ -337,7 +342,9 @@ function Invoke-FakeRemote {
         'FreezeZone' {
             $z = $w.zones[$a[0]][$s]
             if ($z.Type -eq 'Missing') { return @{ Type = 'Missing'; Ds = $false; Update = '' } }
-            if ($z.Type -eq 'Secondary') { $w.copies[$a[0]] = @(Get-FakeLive $a[0]); $z.Type = 'Primary'; $z.Ds = $false }
+            # Windows' conversion names the converting server as the primary server and keeps
+            # Tenko's responsible person (lab, 2026-12-01); one that keeps Tenko's names too (soaIgnored).
+            if ($z.Type -eq 'Secondary') { $w.copies[$a[0]] = @(Get-FakeLive $a[0]); $z.Type = 'Primary'; $z.Ds = $false; $w.soa[$a[0]] = @($(if ($w.soaIgnored) { "tenko.$domain." } else { "$s.$domain." }), "hostmaster.$domain.") }
             if (-not $z.Ds) { $z.Update = 'None' }
             @{ Type = $z.Type; Ds = $z.Ds; Update = $z.Update }
         }
@@ -349,7 +356,25 @@ function Invoke-FakeRemote {
             }
             # An administrator of the PDC emulator may change a time to live meanwhile (ttlTamper).
             if ($w.ttlTamper) { $w.copies[$a[0]] = @($w.copies[$a[0]] | ForEach-Object { if ($_.Name -eq 'pc1') { [pscustomobject]@{ Name = $_.Name; Type = $_.Type; Data = $_.Data; Ttl = '1' } } else { $_ } }) }
-            $w.soaSet[$a[0]] = "$($a[2]) $($a[3])"
+            $w.fixed[$a[0]] = $true
+            # The start of authority through the script's own block, against Windows' record
+            # cmdlets as the lab measured them: a write that changes nothing fails with WIN32
+            # 9711; one that soaIgnored drops is accepted without an error.
+            function Get-DnsServerResourceRecord {
+                param([string]$ZoneName, [string]$RRType, [string]$Name)
+                $record = [pscustomobject]@{ RecordData = [pscustomobject]@{ PrimaryServer = $script:world.soa[$ZoneName][0]; ResponsiblePerson = $script:world.soa[$ZoneName][1] } }
+                $record | Add-Member -MemberType ScriptMethod -Name Clone -Value { [pscustomobject]@{ RecordData = [pscustomobject]@{ PrimaryServer = $this.RecordData.PrimaryServer; ResponsiblePerson = $this.RecordData.ResponsiblePerson } } } -PassThru
+            }
+            function Set-DnsServerResourceRecord {
+                [CmdletBinding(SupportsShouldProcess)]
+                param([string]$ZoneName, [object]$OldInputObject, [object]$NewInputObject)
+                $names = @([string]$NewInputObject.RecordData.PrimaryServer, [string]$NewInputObject.RecordData.ResponsiblePerson)
+                if (($names -join ' ') -eq ($script:world.soa[$ZoneName] -join ' ')) { throw "Failed to update record @ in zone $ZoneName`: ResourceExists, WIN32 9711 (DNS_ERROR_RECORD_ALREADY_EXISTS)" }
+                if (-not $PSCmdlet.ShouldProcess($ZoneName)) { return }
+                $script:world.soaSet[$ZoneName] = $names -join ' '
+                if (-not $script:world.soaIgnored) { $script:world.soa[$ZoneName] = $names }
+            }
+            & $script:TkRemote.ApplyZoneFix $a[0] @() $a[2] $a[3]
         }
         'RestoreZone' {
             $z = $w.zones[$a[0]][$s]

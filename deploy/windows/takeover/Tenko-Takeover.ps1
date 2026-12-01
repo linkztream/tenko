@@ -1731,10 +1731,14 @@ $script:TkRemote = @{
         }
         if ($Mname) {
             $old = Get-DnsServerResourceRecord -ZoneName $Zone -RRType Soa -Name '@' | Select-Object -First 1
-            $new = $old.Clone()
-            $new.RecordData.PrimaryServer = $Mname
-            $new.RecordData.ResponsiblePerson = $Rname
-            Set-DnsServerResourceRecord -ZoneName $Zone -OldInputObject $old -NewInputObject $new
+            # The conversion already named this server, and Windows refuses a write that
+            # changes nothing (WIN32 9711, lab 2026-12-01): write only names that differ.
+            if ([string]$old.RecordData.PrimaryServer -ne $Mname -or [string]$old.RecordData.ResponsiblePerson -ne $Rname) {
+                $new = $old.Clone()
+                $new.RecordData.PrimaryServer = $Mname
+                $new.RecordData.ResponsiblePerson = $Rname
+                Set-DnsServerResourceRecord -ZoneName $Zone -OldInputObject $old -NewInputObject $new
+            }
         }
     }
     RestoreZone           = {
