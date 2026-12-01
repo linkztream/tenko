@@ -3958,7 +3958,7 @@ export interface paths {
         };
         /**
          * The diff of a mirrored scope against Tenko's scope
-         * @description Scope: `migrate.read`. The pool ranges, the exclusions, the lease time, the options at each level, the reservations (by MAC address or client identifier and address), the DDNS settings, the MAC filters (the scope's restriction to the allow list and the source's entries) and the IPAM prefix of the network in the default VRF, each row saying what the prepare would do (plan section 2.5); only differences are rows, and what the prepare cannot write is the operator's decision. For a paired mirror, rows of kind `partner` name every configuration difference of the scope between the mirror's latest snapshot and its partner's (`partner_sequence`), each for the operator to decide.
+         * @description Scope: `migrate.read`. The pool ranges, the exclusions, the lease time, the options at each level, the reservations (found by their address in the default VRF and by their client identity: `create` for a new reserved host, `update` for the run's own host, `attach` for a person's host, address or interface with every value before in `tenko` and after in `mirror`, `decide` with the case in `reason`), the DDNS settings, the MAC filters (the scope's restriction to the allow list and the source's entries) and the IPAM prefix of the network in the default VRF, each row saying what the prepare would do (plan section 2.5); only differences are rows, and what the prepare cannot write is the operator's decision. For a paired mirror, rows of kind `partner` name every configuration difference of the scope between the mirror's latest snapshot and its partner's (`partner_sequence`), each for the operator to decide.
          */
         get: operations["get_mirror_scope_diff"];
         put?: never;
@@ -12684,8 +12684,9 @@ export interface components {
             origin?: components["schemas"]["SourceLocation"];
             /**
              * @description The name as the source writes it when it does not parse as a host name (`Living
-             *     Room TV`); the prepare keeps it as the IPAM host's name and derives no record from
-             *     it. Absent when [`IrReservation::name`] holds the name.
+             *     Room TV`). The takeover's preparation never uses it as a host name, which cannot hold
+             *     a space: the host gets the fallback name of the address instead. Absent when
+             *     [`IrReservation::name`] holds the name.
              */
             source_name?: string | null;
         };
