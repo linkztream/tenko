@@ -121,7 +121,7 @@ function Get-FakeWorld {
         # again, or always one more (cursorForm 'malformed', 'repeated', 'endless'); a serial
         # that moves on the PDC emulator once it was read, which Tenko's copy follows
         # (serialMoves).
-        tenkoData = @{}; txtUnread = $false; dhcidUnread = $false; cursorForm = ''; serialMoves = $false; pdcSerial = 7
+        tenkoData = @{}; txtUnread = $false; dhcidUnread = $false; cursorForm = ''; serialMoves = $false; pdcSerial = 7; lateRegistration = $null
         locator = @{ name = "dc1.$($script:FakeDomain)"; address = '192.0.2.11' }
         addresses = @{ "dc1.$($script:FakeDomain)" = @('192.0.2.11'); "dc2.$($script:FakeDomain)" = @('192.0.2.12') }
         nameUse = @{ Sid = ''; Spns = 0 }
@@ -303,6 +303,7 @@ function Invoke-FakeRemote {
         }
         'RemoveGpo' { $w.gpo = '' }
         'Replicate' { @{ Exit = 0; Text = 'SyncAll terminated with no errors.' } }
+        'ReadPolling' { 180 }
         'ReadDhcpConfiguration' {
             Assert-FakeServiceRunning $s
             $raw = $w.raw
@@ -318,6 +319,13 @@ function Invoke-FakeRemote {
             # Every record answers its time to live, 3600 unless it names its own.
             $z = $w.zones[$a[0]][$s]
             $held = $(if ($z.Type -eq 'Secondary') { Get-FakeLive $a[0] } elseif (-not $z.Ds) { @($w.copies[$a[0]]) } else { @($w.records[$a[0]]) })
+            # A registration on dc2 that dc1, and so Tenko's copy, holds only from dc1's
+            # directory poll on, after Reads reads of dc2 (lateRegistration = @{ Zone; Record; Reads }).
+            $late = $w.lateRegistration
+            if ($s -eq 'dc2' -and $late -and $late.Zone -eq $a[0] -and $z.Ds) {
+                $held = @($held) + $late.Record
+                if (--$late.Reads -eq 0) { $w.records[$a[0]] = @($w.records[$a[0]]) + $late.Record; $w.lateRegistration = $null }
+            }
             @($held | Where-Object { $null -ne $_ }) | ForEach-Object { [pscustomobject]@{ Name = $_.Name; Type = $_.Type; Data = $_.Data; Ttl = $(if ($_.PSObject.Properties['Ttl']) { $_.Ttl } else { '3600' }); Unread = (($w.txtUnread -and $_.Type -eq 'TXT') -or ($w.dhcidUnread -and $_.Type -eq 'DHCID')) } }
             if ($s -eq 'dc1' -and -not $z.Ds -and $w.lateAdds.ContainsKey($a[0])) {
                 $w.tenkoAdds[$a[0]] = @(@($(if ($w.tenkoAdds.ContainsKey($a[0])) { $w.tenkoAdds[$a[0]] })) + @($w.lateAdds[$a[0]]) | Where-Object { $null -ne $_ })

@@ -541,6 +541,24 @@ Describe 'A value from Tenko that Windows contradicts' {
         $script:world.calls | Should -Not -Contain 'dc2|ConvertToSecondary'
     }
 
+    It 'phase 4 takes and compares a zone again while a controller has not polled the directory yet, and flips once the copies agree' {
+        $script:world.lateRegistration = @{ Zone = 'corp.example.test'; Record = [pscustomobject]@{ Name = 'pc9'; Type = 'A'; Data = '192.0.2.129' }; Reads = 3 }
+        $out = @(Invoke-FakeRun -Answers $script:FirstSitting 6>&1)
+        $out[-1] | Should -Be 3 -Because $script:lastError
+        ($out -join "`n") | Should -Match 'differs from dc2\.corp\.example\.test in 1 records .*a controller may not have read the directory yet: the copy is taken and compared again in 30 seconds \(1 of 8\)'
+        @((Read-State).values['records.corp.example.test']) | Should -Contain 'pc9.corp.example.test|A|192.0.2.129'
+        @($script:world.tenkoCalls | Where-Object { $_ -match 'flip$' }).Count | Should -Be $script:world.tzones.Count
+    }
+
+    It 'phase 4 refuses the flip with exit 4 when a controller still differs after one directory polling interval and a minute, and names the next step' {
+        $script:world.lateRegistration = @{ Zone = 'corp.example.test'; Record = [pscustomobject]@{ Name = 'pc9'; Type = 'A'; Data = '192.0.2.129' }; Reads = 1000 }
+        Invoke-FakeRun -Answers $script:FirstSitting | Should -Be 4
+        $script:lastError | Should -Match "^Tenko's copy of corp\.example\.test differs from dc2\.corp\.example\.test in 1 records .*after 240 seconds of waiting for the controllers' directory poll \(180 seconds\); the flip is refused and nothing changed on Windows: run the script again once the controllers agree"
+        # One interval and a minute of waits, 30 seconds each, between nine comparisons.
+        Should -Invoke Start-Sleep -ParameterFilter { $Seconds -eq 30 } -Exactly 8
+        @($script:world.tenkoCalls | Where-Object { $_ -match 'flip$' }) | Should -BeNullOrEmpty
+    }
+
     It 'phase 4 reads the PDC emulator''s serial anew each round, so Tenko''s copy of a zone that changed meanwhile is taken' {
         $script:world.serialMoves = $true
         Invoke-FakeRun -Answers $script:FirstSitting | Should -Be 3 -Because $script:lastError

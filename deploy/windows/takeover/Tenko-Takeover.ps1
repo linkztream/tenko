@@ -1629,6 +1629,8 @@ $script:TkRemote = @{
         $out = @(repadmin /syncall /AdeP)
         @{ Exit = $LASTEXITCODE; Text = ($out -join "`n") }
     }
+    # How often this DNS server reads the directory for changes, in seconds.
+    ReadPolling           = { [int](Get-DnsServerDsSetting).PollingInterval }
     ReadRecords           = {
         # Every record of a zone as type and presentation data, SOA left out, each name
         # lowercased without its final dot. A TXT record's object holds its first string only,
@@ -2953,8 +2955,10 @@ function Wait-TkZoneCopy {
 function Compare-TkZoneCopy {
     # Tenko's copy of a zone, every page of its typed records, against every controller's
     # records, type by type; the record set is kept in the state file, for the reverse to
-    # compare with. A zone the flip takes holds at most 20,000 RRsets, at 1,000 a page: a page
-    # past the 21st, or a cursor named twice, stops the run.
+    # compare with. A difference from the PDC emulator stops the run; one from another
+    # controller is returned, since it may pass at that controller's next directory poll. A
+    # zone the flip takes holds at most 20,000 RRsets, at 1,000 a page: a page past the 21st,
+    # or a cursor named twice, stops the run.
     param([hashtable]$State, [string]$Zone, [string]$ZoneId)
     $lines = [System.Collections.Generic.List[string]]::new()
     $cursors = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
@@ -2980,7 +2984,10 @@ function Compare-TkZoneCopy {
         if ($diff.Count -eq 0) { continue }
         $types = @($diff | ForEach-Object { ([string]$_.InputObject).Split('|')[1] } | Where-Object { $rendered -cnotcontains $_ } | Sort-Object -Unique -CaseSensitive)
         $unrendered = $(if ($types.Count -gt 0) { "; of a type this script does not compare: $(ConvertTo-TkSafeText ($types -join ', '))" })
-        Exit-TkTakeover 4 "Tenko's copy of $Zone differs from $($controller.name) in $($diff.Count) records (first: $(ConvertTo-TkSafeText $diff[0].InputObject)$unrendered); the flip is refused"
+        $text = "Tenko's copy of $Zone differs from $($controller.name) in $($diff.Count) records (first: $(ConvertTo-TkSafeText $diff[0].InputObject)$unrendered)"
+        # Tenko's copy holds the PDC emulator's serial, so only another controller can lag.
+        if ($controller.pdc) { Exit-TkTakeover 4 "$text; the flip is refused" }
+        return $text
     }
     $State.Data.values["records.$Zone"] = $theirs
     # The start of authority's names as the PDC emulator holds them, for the way back.
@@ -3090,14 +3097,28 @@ function Get-TkPhase4 {
         @{ Name = 'replicate'; Do = { $out = Invoke-TkRemote -Server $pdc -Name Replicate | Select-Object -Last 1; if ($out.Exit -ne 0) { throw "repadmin /syncall failed: $(ConvertTo-TkSafeText $out.Text)" } } }
         @{ Name = 'tenko-flip'
             Do = {
+                # A registration of the last minutes reaches another controller's DNS service
+                # only at that server's next directory poll (DsPollingInterval, 180 s by default:
+                # https://learn.microsoft.com/troubleshoot/windows-server/networking/dns-zone-transfer-options-reset;
+                # the lab saw 63 to 126 s), so a copy that differs from one is taken and compared again
+                # for the longest controller's interval and a minute.
+                $poll = (@($r.controllers | ForEach-Object { [int](Invoke-TkRemote -Server $_.name -Name ReadPolling | Select-Object -Last 1) }) | Measure-Object -Maximum).Maximum
+                if ($poll -lt 30) { $poll = 180 }
+                $tries = 1 + [math]::Ceiling(($poll + 60) / 30)
                 foreach ($zone in $ordered) {
                     $item = Get-TkZoneId $zone.name -Item
                     if (-not $item) { Exit-TkTakeover 4 "Tenko holds no zone $($zone.name)" }
                     if ([string](Get-TkField $item 'kind') -eq 'primary') { continue }
                     $id = [string]$item.id
-                    [void](Invoke-Tenko -Method POST -Path "/dns/zones/$id/transfer")
-                    Wait-TkZoneCopy -State $State -Zone $zone.name -ZoneId $id
-                    Compare-TkZoneCopy -State $State -Zone $zone.name -ZoneId $id
+                    for ($try = 1; $true; $try++) {
+                        [void](Invoke-Tenko -Method POST -Path "/dns/zones/$id/transfer")
+                        Wait-TkZoneCopy -State $State -Zone $zone.name -ZoneId $id
+                        $differs = Compare-TkZoneCopy -State $State -Zone $zone.name -ZoneId $id
+                        if (-not $differs) { break }
+                        if ($try -ge $tries) { Exit-TkTakeover 4 "$differs after $(30 * ($tries - 1)) seconds of waiting for the controllers' directory poll ($poll seconds); the flip is refused and nothing changed on Windows: run the script again once the controllers agree" }
+                        Write-TkNote "$differs; a controller may not have read the directory yet: the copy is taken and compared again in 30 seconds ($try of $($tries - 1))"
+                        Start-Sleep -Seconds 30
+                    }
                     # Tenko's flip also lets the domain controllers transfer the zone from it.
                     [void](Invoke-Tenko -Method POST -Path "/dns/zones/$id/flip" -Body ([ordered]@{ to = 'primary'; soa = [ordered]@{ mname = $node; rname = "hostmaster.$($r.domain)" }; ns = @($node) }))
                 }
