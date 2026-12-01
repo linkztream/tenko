@@ -186,6 +186,16 @@ function Get-FakeLive {
     return @(@($w.records[$Zone]) + @($(if ($w.tenkoAdds.ContainsKey($Zone)) { $w.tenkoAdds[$Zone] })) | Where-Object { $null -ne $_ })
 }
 
+function ConvertFrom-FakeWire {
+    # A TXT string's octets as Windows reads them (lab, 2026-12-01): Resolve-DnsName as UTF-8
+    # when they are UTF-8 and otherwise one character per octet, never U+FFFD; the server
+    # cmdlet (Cmdlet) as UTF-8 with U+FFFD for an octet it cannot read.
+    param([string]$Hex, [switch]$Cmdlet)
+    $bytes = [byte[]]@($Hex.Split(' ') | ForEach-Object { [Convert]::ToByte($_, 16) })
+    if ($Cmdlet) { return [System.Text.Encoding]::UTF8.GetString($bytes) }
+    try { return [System.Text.UTF8Encoding]::new($false, $true).GetString($bytes) } catch { return [System.Text.Encoding]::GetEncoding(28591).GetString($bytes) }
+}
+
 function Invoke-FakeRemote {
     param([string]$Server, [string]$Name, [object[]]$Arguments)
     $w = $script:world
@@ -327,7 +337,15 @@ function Invoke-FakeRemote {
                 $held = @($held) + $late.Record
                 if (--$late.Reads -eq 0) { $w.records[$a[0]] = @($w.records[$a[0]]) + $late.Record; $w.lateRegistration = $null }
             }
-            @($held | Where-Object { $null -ne $_ }) | ForEach-Object { [pscustomobject]@{ Name = $_.Name; Type = $_.Type; Data = $_.Data; Ttl = $(if ($_.PSObject.Properties['Ttl']) { $_.Ttl } else { '3600' }); Unread = (($w.txtUnread -and $_.Type -eq 'TXT') -or ($w.dhcidUnread -and $_.Type -eq 'DHCID')) } }
+            # A TXT string Windows holds as octets (Wire, hex per string) reads as the lab
+            # measured; each TXT answer carries the server cmdlet's first strings of its name.
+            $held = @($held | Where-Object { $null -ne $_ })
+            $firsts = @{}
+            foreach ($record in @($held | Where-Object { $_.Type -eq 'TXT' })) {
+                if (-not $firsts.ContainsKey($record.Name)) { $firsts[$record.Name] = @() }
+                $firsts[$record.Name] += $(if ($record.PSObject.Properties['Wire']) { ConvertFrom-FakeWire $record.Wire[0] -Cmdlet } else { [string]@($record.Data)[0] })
+            }
+            $held | ForEach-Object { [pscustomobject]@{ Name = $_.Name; Type = $_.Type; Data = $(if ($_.PSObject.Properties['Wire']) { @($_.Wire | ForEach-Object { ConvertFrom-FakeWire $_ }) } else { $_.Data }); First = $firsts[$_.Name]; Ttl = $(if ($_.PSObject.Properties['Ttl']) { $_.Ttl } else { '3600' }); Unread = (($w.txtUnread -and $_.Type -eq 'TXT') -or ($w.dhcidUnread -and $_.Type -eq 'DHCID')) } }
             if ($s -eq 'dc1' -and -not $z.Ds -and $w.lateAdds.ContainsKey($a[0])) {
                 $w.tenkoAdds[$a[0]] = @(@($(if ($w.tenkoAdds.ContainsKey($a[0])) { $w.tenkoAdds[$a[0]] })) + @($w.lateAdds[$a[0]]) | Where-Object { $null -ne $_ })
                 $w.lateAdds.Remove($a[0])

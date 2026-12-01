@@ -507,7 +507,9 @@ Describe 'A value from Tenko that Windows contradicts' {
             [pscustomobject]@{ Name = 'note'; Type = 'TXT'; Data = @('first part', 'second part') }
             [pscustomobject]@{ Name = 'path'; Type = 'TXT'; Data = @('back\slash', "tab`there") }
             [pscustomobject]@{ Name = 'pc2'; Type = 'AAAA'; Data = '2001:db8:0:0:1:0:0:1' }
+            [pscustomobject]@{ Name = 'cafe'; Type = 'TXT'; Wire = @('61 c3 a9 62') }
         )
+        $script:world.tenkoData['cafe|TXT'] = @("a$([char]0xE9)b")
         $script:world.tenkoData['path|TXT'] = @('back\\slash', 'tab\009here')
         $script:world.tenkoData['pc2|AAAA'] = '2001:db8::1:0:0:1'
         Invoke-FakeRun -Answers $script:FirstSitting | Should -Be 3 -Because $script:lastError
@@ -515,13 +517,20 @@ Describe 'A value from Tenko that Windows contradicts' {
         $kept | Should -Contain 'note.corp.example.test|TXT|["first part","second part"]'
         $kept | Should -Contain 'path.corp.example.test|TXT|["back\\slash","tab\u0009here"]'
         $kept | Should -Contain 'pc2.corp.example.test|AAAA|2001:db8::1:0:0:1'
+        $kept | Should -Contain 'cafe.corp.example.test|TXT|["a\u00e9b"]'
     }
 
     It 'phase 4 stops with exit 4 before any change when <case>' -ForEach @(
         @{ case = 'a TXT record differs in case only'; records = @([pscustomobject]@{ Name = 'note'; Type = 'TXT'; Data = @('v=spf1 -all') }); tenko = @{ 'note|TXT' = @('V=spf1 -all') }; knob = ''; cursor = ''; text = 'differs from dc1\.corp\.example\.test in 2 records' }
         @{ case = 'a TXT record differs in where its strings end only'; records = @([pscustomobject]@{ Name = 'note'; Type = 'TXT'; Data = @('ab', 'c') }); tenko = @{ 'note|TXT' = @('a', 'bc') }; knob = ''; cursor = ''; text = 'differs from dc1\.corp\.example\.test in 2 records' }
-        @{ case = 'Tenko''s TXT string is not UTF-8 and would read as Windows'' text once its octets were replaced'; records = @([pscustomobject]@{ Name = 'bin'; Type = 'TXT'; Data = @("a$([char]0xFFFD)") }); tenko = @{ 'bin|TXT' = @('a\255') }; knob = ''; cursor = ''; text = 'in 2 records \(first: bin\.corp\.example\.test\|TXT\|unrendered: octets' }
-        @{ case = 'Tenko''s TXT string holds the character Windows shows for an octet it cannot read'; records = @([pscustomobject]@{ Name = 'bin'; Type = 'TXT'; Data = @("a$([char]0xFFFD)") }); tenko = @{ 'bin|TXT' = @("a$([char]0xFFFD)") }; knob = ''; cursor = ''; text = 'in 2 records \(first: bin\.corp\.example\.test\|TXT\|unrendered: octets' }
+        @{ case = 'Tenko''s TXT string is not UTF-8'; records = @([pscustomobject]@{ Name = 'bin'; Type = 'TXT'; Wire = @('6f 6b', '61 e2 82 ac') }); tenko = @{ 'bin|TXT' = @('ok', 'a\255') }; knob = ''; cursor = ''; text = 'in 2 records \(first: bin\.corp\.example\.test\|TXT\|unrendered: octets' }
+        @{ case = 'Tenko''s TXT string holds the character the server cmdlet shows for an octet it cannot read'; records = @([pscustomobject]@{ Name = 'bin'; Type = 'TXT'; Wire = @('6f 6b', '61 ef bf bd') }); tenko = @{ 'bin|TXT' = @('ok', "a$([char]0xFFFD)") }; knob = ''; cursor = ''; text = 'in 2 records \(first: bin\.corp\.example\.test\|TXT\|unrendered: octets' }
+        # Resolve-DnsName answers an octet that is not UTF-8 as the character of its value; the
+        # server cmdlet shows it as U+FFFD in a record's first string (lab, 2026-12-01).
+        @{ case = 'Windows holds the octets 61 AD 62, the same as Tenko'; records = @([pscustomobject]@{ Name = 'bin'; Type = 'TXT'; Wire = @('61 ad 62') }); tenko = @{ 'bin|TXT' = @('a\173b') }; knob = ''; cursor = ''; text = 'the TXT record at bin\.corp\.example\.test on dc1\.corp\.example\.test cannot be read in full or exactly' }
+        @{ case = 'Windows holds the octets 61 C3 62, the same as Tenko'; records = @([pscustomobject]@{ Name = 'bin'; Type = 'TXT'; Wire = @('61 c3 62') }); tenko = @{ 'bin|TXT' = @('a\195b') }; knob = ''; cursor = ''; text = 'the TXT record at bin\.corp\.example\.test on dc1\.corp\.example\.test cannot be read in full or exactly' }
+        @{ case = 'Windows holds the octets 61 E9 62 and Tenko 61 C3 A9 62, which Resolve-DnsName answers alike'; records = @([pscustomobject]@{ Name = 'bin'; Type = 'TXT'; Wire = @('61 e9 62') }); tenko = @{ 'bin|TXT' = @("a$([char]0xE9)b") }; knob = ''; cursor = ''; text = 'the TXT record at bin\.corp\.example\.test on dc1\.corp\.example\.test cannot be read in full or exactly' }
+        @{ case = 'a later TXT string reads as octets that are not UTF-8, which the server cmdlet does not show'; records = @([pscustomobject]@{ Name = 'bin'; Type = 'TXT'; Wire = @('6f 6b', '61 e9 62') }); tenko = @{ 'bin|TXT' = @('ok', "a$([char]0xE9)b") }; knob = ''; cursor = ''; text = 'the TXT record at bin\.corp\.example\.test on dc1\.corp\.example\.test cannot be read in full or exactly' }
         @{ case = 'the PDC emulator answers no start of authority names'; records = @(); tenko = @{}; knob = 'soaUnread'; cursor = ''; text = 'the start of authority of \S+ on dc1\.corp\.example\.test cannot be read; the flip is refused' }
         @{ case = 'a controller cannot answer a TXT record''s strings'; records = @([pscustomobject]@{ Name = 'note'; Type = 'TXT'; Data = @('v=spf1 -all') }); tenko = @{}; knob = 'txtUnread'; cursor = ''; text = 'the TXT record at note\.corp\.example\.test on dc1\.corp\.example\.test cannot be read in full' }
         @{ case = 'a controller''s DHCID record cannot be read'; records = @([pscustomobject]@{ Name = 'pc1'; Type = 'DHCID'; Data = 'AAIBY2/AuCccgoJbsaxcQc9TUapptP69lOjxfNuVAA2kjEA=' }); tenko = @{}; knob = 'dhcidUnread'; cursor = ''; text = 'the DHCID record at pc1\.corp\.example\.test on dc1\.corp\.example\.test cannot be read in full' }

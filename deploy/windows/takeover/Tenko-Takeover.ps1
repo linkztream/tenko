@@ -1635,17 +1635,18 @@ $script:TkRemote = @{
         # Every record of a zone as type and presentation data, SOA left out, each name
         # lowercased without its final dot. A TXT record's object holds its first string only,
         # so a name's TXT records are its strings as this server answers them, as many as the
-        # records it lists. A record whose data no known property or answer gives comes with
-        # Unread.
+        # records it lists, each with the first strings the objects of its name hold (First).
+        # A record whose data no known property or answer gives comes with Unread.
         param([string]$Zone)
         $txt = @{}
+        $first = @{}
         $ttls = @{}
         Get-DnsServerResourceRecord -ZoneName $Zone -ErrorAction Stop | Where-Object { $_.RecordType -ne 'SOA' } | ForEach-Object {
             $data = $_.RecordData
             $owner = ([string]$_.HostName).ToLowerInvariant()
             $type = ([string]$_.RecordType).ToUpperInvariant()
             $ttl = [string][int]$_.TimeToLive.TotalSeconds
-            if ($type -eq 'TXT') { $txt[$owner] = 1 + [int]$txt[$owner]; $ttls[$owner] = $ttl; return }
+            if ($type -eq 'TXT') { $txt[$owner] = 1 + [int]$txt[$owner]; $first[$owner] += , [string]$data.DescriptiveText; $ttls[$owner] = $ttl; return }
             $text = switch ($type) {
                 'A' { [string]$data.IPv4Address }
                 'AAAA' { [string]$data.IPv6Address }
@@ -1667,7 +1668,7 @@ $script:TkRemote = @{
             # So does an answer for another owner, such as a DNAME's target.
             try { $answers = @(Resolve-DnsName -Name $fqdn -Type TXT -Server 127.0.0.1 -DnsOnly -ErrorAction Stop | Where-Object { [string]$_.Section -eq 'Answer' -and [string]$_.Type -eq 'TXT' -and ([string]$_.Name -replace '\.\z') -eq $fqdn }) } catch { $answers = @() }
             if ($answers.Count -ne $txt[$owner]) { @{ Name = $owner; Type = 'TXT'; Data = @(); Ttl = $ttls[$owner]; Unread = $true }; continue }
-            foreach ($answer in $answers) { @{ Name = $owner; Type = 'TXT'; Data = @($answer.Strings); Ttl = $ttls[$owner]; Unread = $false } }
+            foreach ($answer in $answers) { @{ Name = $owner; Type = 'TXT'; Data = @($answer.Strings); First = @($first[$owner]); Ttl = $ttls[$owner]; Unread = $false } }
         }
     }
     ConvertToSecondary    = {
@@ -2891,10 +2892,26 @@ function ConvertFrom-TkEscapedText {
         else { $bytes.AddRange([System.Text.Encoding]::UTF8.GetBytes($part)) }
     }
     $text = [System.Text.UTF8Encoding]::new($false, $true).GetString($bytes.ToArray())
-    # Windows answers an octet it cannot read as U+FFFD, so a string that holds it, a lone
-    # surrogate's encoding included, compares as nothing.
+    # Windows' server cmdlet shows an octet it cannot read as U+FFFD, so a string that holds
+    # one, a lone surrogate's encoding included, compares as nothing.
     if ($text.Contains([char]0xFFFD)) { throw 'a TXT string holds U+FFFD' }
     return $text
+}
+
+function Test-TkTextExact {
+    # Whether a TXT record's strings as Resolve-DnsName answers them name their octets. It
+    # reads a string as UTF-8 when it is UTF-8, else one character per octet, never as U+FFFD
+    # (lab, 2026-12-01), so 61 E9 62 and 61 C3 A9 62 both read 'a', U+00E9, 'b'. The server
+    # cmdlet shows such an octet as U+FFFD in each record's first string (First): with none
+    # there, the first strings are UTF-8. A later string is exact unless all its characters
+    # are below U+0100 and, read as those octets, are not UTF-8.
+    param([string[]]$Strings, [string[]]$First)
+    if (@($First | Where-Object { $_.Contains([char]0xFFFD) }).Count -gt 0) { return $false }
+    foreach ($text in @($Strings | Select-Object -Skip 1)) {
+        if ($text -cnotmatch '[\x80-\xFF]' -or $text -cmatch '[^\x00-\xFF]') { continue }
+        try { [void][System.Text.UTF8Encoding]::new($false, $true).GetString([System.Text.Encoding]::GetEncoding(28591).GetBytes($text)) } catch { return $false }
+    }
+    return $true
 }
 
 function Get-TkWindowsRecord {
@@ -2905,7 +2922,7 @@ function Get-TkWindowsRecord {
     $lines = [System.Collections.Generic.List[string]]::new()
     foreach ($record in @(Invoke-TkRemote -Server $Server -Name ReadRecords -Arguments @($Zone))) {
         $name = $(if ($record.Name -eq '@') { $Zone } else { "$($record.Name).$Zone" })
-        if ($record.Unread) { Exit-TkTakeover 4 "the $(ConvertTo-TkSafeText $record.Type) record at $(ConvertTo-TkSafeText $name) on $Server cannot be read in full, so this script cannot compare it; it stops here" }
+        if ($record.Unread -or ($record.Type -eq 'TXT' -and -not (Test-TkTextExact -Strings @($record.Data) -First @($record.First)))) { Exit-TkTakeover 4 "the $(ConvertTo-TkSafeText $record.Type) record at $(ConvertTo-TkSafeText $name) on $Server cannot be read in full or exactly, so this script cannot compare it; it stops here" }
         $data = switch -CaseSensitive ([string]$record.Type) {
             'TXT' { ConvertTo-TkTextList @($record.Data) }
             'A' { ConvertTo-TkAddressText $record.Data }
