@@ -1250,8 +1250,12 @@ impl ImportService {
             blockers.push(codes::CREDENTIALS_VAULT_REQUIRED.to_owned());
         }
         let chunks = job::cut_chunks(
-            &evaluation.items,
-            &translation.model,
+            (evaluation.items.iter()).map(|item| {
+                (
+                    item.estimated_bytes(&translation.model),
+                    item.estimated_commands(&translation.model),
+                )
+            }),
             self.config.chunk_bytes,
             self.config.max_chunk_commands,
         )
@@ -1390,8 +1394,8 @@ impl ImportService {
             })
             .collect();
         let chunks = job::cut_chunks(
-            &evaluation.items,
-            model,
+            (evaluation.items.iter())
+                .map(|item| (item.estimated_bytes(model), item.estimated_commands(model))),
             self.config.chunk_bytes,
             self.config.max_chunk_commands,
         );

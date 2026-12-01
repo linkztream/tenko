@@ -47,8 +47,7 @@ use tenko_vault::{
 
 use super::{
     codes, connectors,
-    model::ImportModel,
-    reconcile::{self, CredentialOp, HOST_CREDENTIALS, HostCredential, WorkItem},
+    reconcile::{self, CredentialOp, HOST_CREDENTIALS, HostCredential},
     service::{ImportService, Prepared},
 };
 use crate::{
@@ -162,30 +161,30 @@ pub fn register_steps(engine: &mut JobEngine, service: Weak<ImportService>) {
     engine.register(Arc::new(FinishStep { service }));
 }
 
-/// Cuts the work items into chunks: contiguous, each under half of `chunk_bytes` by
-/// estimate and at most `max_commands` commands. Always at least one chunk.
+/// Cuts items, given as (estimated bytes, commands) pairs, into chunks: contiguous, each
+/// under half of `chunk_bytes` by estimate and at most `max_commands` commands. Always at
+/// least one chunk. The importer and the takeover's prepare both cut their writes here.
 pub fn cut_chunks(
-    items: &[WorkItem],
-    model: &ImportModel,
+    items: impl IntoIterator<Item = (usize, usize)>,
     chunk_bytes: usize,
     max_commands: usize,
 ) -> Vec<Range<usize>> {
     let budget = (chunk_bytes / 2).max(64 * 1024);
     let max_commands = max_commands.max(1);
     let mut chunks = Vec::new();
-    let (mut start, mut bytes, mut commands) = (0, 0, 0);
-    for (index, item) in items.iter().enumerate() {
-        let (b, c) = (item.estimated_bytes(model), item.estimated_commands(model));
-        if index > start && (bytes + b > budget || commands + c > max_commands) {
-            chunks.push(start..index);
-            start = index;
+    let (mut start, mut end, mut bytes, mut commands) = (0, 0, 0, 0);
+    for (b, c) in items {
+        if end > start && (bytes + b > budget || commands + c > max_commands) {
+            chunks.push(start..end);
+            start = end;
             bytes = 0;
             commands = 0;
         }
         bytes += b;
         commands += c;
+        end += 1;
     }
-    chunks.push(start..items.len());
+    chunks.push(start..end);
     chunks
 }
 
@@ -854,4 +853,26 @@ pub fn host_credential(view: &dyn ReadView, host: HostId) -> IpamResult<Option<H
     Ok(view
         .get_typed(&HOST_CREDENTIALS, &host)?
         .map(|(row, _)| row))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::cut_chunks;
+
+    /// The pairs cut as the work items did: by half of the batch bytes (at least 64 KiB), by
+    /// the command limit, never an empty chunk unless there is nothing, and an item larger
+    /// than the budget alone in its chunk.
+    #[test]
+    fn cut_chunks_cuts_pairs_as_it_cut_work_items() {
+        let kib = 1_024;
+        let bytes = [(40 * kib, 1); 4];
+        assert_eq!(cut_chunks(bytes, 128 * kib, 100), [0..1, 1..2, 2..3, 3..4]);
+        assert_eq!(cut_chunks(bytes, 512 * kib, 100), vec![(0..4)]);
+        assert_eq!(cut_chunks([(1, 3); 4], 128 * kib, 6), [0..2, 2..4]);
+        assert_eq!(
+            cut_chunks([(200 * kib, 1), (1, 1)], 128 * kib, 6),
+            [0..1, 1..2]
+        );
+        assert_eq!(cut_chunks([], 128 * kib, 6), vec![(0..0)]);
+    }
 }

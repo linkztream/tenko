@@ -200,7 +200,7 @@ async fn reserve(
         authorize(app, &cx, action, object)?;
     }
     let mut options = args.options.clone();
-    options.reservation = Some(reservation.check);
+    options.reservation = vec![reservation.check];
     options.audit_as = Some(RESERVE_ACTION);
     if args.dry_run {
         let plan = ipam.preview(&cx, &reservation.commands, &options).await?;

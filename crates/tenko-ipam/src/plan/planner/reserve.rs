@@ -7,10 +7,10 @@
 //! plan stale and the service plans again. The lease row at the address is read untracked: it
 //! only warns, and the `dhcp` role commits leases all the time.
 
-use std::{net::IpAddr, ops::Bound};
+use std::{collections::HashMap, net::IpAddr, ops::Bound};
 
 use tenko_core::{
-    HostId,
+    AddressId, HostId, PrefixId,
     dhcp::{
         BindingState, ClientKey, codes as dhcp_codes,
         tables::{LEASES, SCOPES},
@@ -28,12 +28,22 @@ use crate::{
     tables::{ADDRESS_IPS, alloc_counter},
 };
 
+/// The client identities of each prefix a plan checked, from [`Planner::clients_of`].
+pub(in crate::plan) type Clients = HashMap<PrefixId, Holders>;
+
+/// The reserved hosts presenting each client identity in one prefix, with the address.
+type Holders = HashMap<Vec<u8>, Vec<(Host, AddressId)>>;
+
 impl Planner<'_> {
     /// Fails unless the address is a reservation the `dhcp` role derives on its own: a live
     /// address of status `active` or `planned` on a live interface with a client identity of
     /// a live `reserved` host, in a prefix with a scope, and no other `reserved` host
     /// presenting that identity in the scope.
-    pub(super) fn check_reservation(&mut self, check: &ReservationCheck) -> IpamResult<()> {
+    pub(super) fn check_reservation(
+        &mut self,
+        check: &ReservationCheck,
+        clients: &mut Clients,
+    ) -> IpamResult<()> {
         let address = self.load_live::<Address>(check.address, "address")?;
         let prefix = self.load_live::<Prefix>(address.prefix, "prefix")?;
         if self.ws.get_typed(&SCOPES, &prefix.id, true)?.is_none() {
@@ -81,7 +91,12 @@ impl Planner<'_> {
             ));
         }
         self.ws.expect(&alloc_counter(prefix.id))?;
-        if let Some(other) = self.client_taken(&prefix, &address, host.id, &key)? {
+        if let std::collections::hash_map::Entry::Vacant(slot) = clients.entry(prefix.id) {
+            slot.insert(self.clients_of(&prefix)?);
+        }
+        let other = (clients[&prefix.id].get(&key).into_iter().flatten())
+            .find(|(other, at)| other.id != host.id && *at != address.id);
+        if let Some((other, _)) = other {
             return Err(IpamError::new(
                 dhcp_codes::RESERVATION_CONFLICT,
                 409,
@@ -114,55 +129,46 @@ impl Planner<'_> {
         Ok(())
     }
 
-    /// Another live `reserved` host whose interface presents `key` on an active or planned
-    /// address of the prefix, if any.
-    fn client_taken(
-        &mut self,
-        prefix: &Prefix,
-        address: &Address,
-        host: HostId,
-        key: &[u8],
-    ) -> IpamResult<Option<Host>> {
-        let family = Family::of(address.ip);
+    /// The live `reserved` hosts that present each client identity on an active or planned
+    /// address of the prefix, with that address: read once per prefix and plan through the
+    /// tracked scan, so a list of checks reads the prefix once and a concurrent change still
+    /// makes the plan stale.
+    fn clients_of(&mut self, prefix: &Prefix) -> IpamResult<Holders> {
+        let family = Family::of(prefix.cidr.addr());
         let (first, last) = bounds(&prefix.cidr);
         let range = KeyRange {
-            start: Bound::Included(ADDRESS_IPS.key(&(address.vrf, u128_to_ip(family, first)))),
-            end: Bound::Included(ADDRESS_IPS.key(&(address.vrf, u128_to_ip(family, last)))),
+            start: Bound::Included(ADDRESS_IPS.key(&(prefix.vrf, u128_to_ip(family, first)))),
+            end: Bound::Included(ADDRESS_IPS.key(&(prefix.vrf, u128_to_ip(family, last)))),
         };
-        let ids: Vec<_> = self
-            .ws
-            .scan_typed(&ADDRESS_IPS, &range)?
-            .into_iter()
-            .map(|(_, id)| id)
-            .filter(|id| *id != address.id)
-            .collect();
-        for id in ids {
-            let Some((other, _)) = self.try_load::<Address>(id)? else {
+        let mut out = Holders::new();
+        for (_, id) in self.ws.scan_typed(&ADDRESS_IPS, &range)? {
+            let Some((address, _)) = self.try_load::<Address>(id)? else {
                 continue;
             };
-            if other.meta.is_deleted() || other.prefix != prefix.id || !reserves(other.status) {
+            if address.meta.is_deleted() || address.prefix != prefix.id || !reserves(address.status)
+            {
                 continue;
             }
-            let Some(interface_id) = other.interface else {
+            let Some(interface_id) = address.interface else {
                 continue;
             };
             let Some((interface, _)) = self.try_load::<Interface>(interface_id)? else {
                 continue;
             };
-            if interface.meta.is_deleted() || interface.host == host {
-                continue;
-            }
             let Some((owner, _)) = self.try_load::<Host>(interface.host)? else {
                 continue;
             };
-            if owner.meta.is_deleted() || owner.mode != AssignmentMode::Reserved {
+            if interface.meta.is_deleted()
+                || owner.meta.is_deleted()
+                || owner.mode != AssignmentMode::Reserved
+            {
                 continue;
             }
-            if identity(&interface, family).as_deref() == Some(key) {
-                return Ok(Some(owner));
+            if let Some(key) = identity(&interface, family) {
+                out.entry(key).or_default().push((owner, address.id));
             }
         }
-        Ok(None)
+        Ok(out)
     }
 }
 
@@ -186,4 +192,147 @@ fn reserves(status: Status) -> bool {
 fn sorted_pair(a: HostId, b: HostId) -> String {
     let (first, second) = if a <= b { (a, b) } else { (b, a) };
     format!("{first},{second}")
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use serde_json::json;
+    use tenko_core::{
+        PrefixId, Principal, RequestCtx, SessionId, SystemComponent, Timestamp, UserId,
+        dhcp::{DdnsPolicy, Scope, codes as dhcp_codes, tables::SCOPES},
+    };
+    use tenko_store::{MemStore, Store, StoreError, WriteBatch};
+
+    use crate::{
+        IpamCommand, IpamService, PlanOptions,
+        reserve::{self, ReserveInput, ReserveTarget},
+    };
+
+    fn person() -> RequestCtx {
+        RequestCtx::new(Principal::User {
+            id: UserId::generate(),
+            session: SessionId::generate(),
+            strength: tenko_core::AuthStrength::Passkey,
+            delegation: None,
+        })
+    }
+
+    /// A new reserved host `name` with the MAC address ending in `last`, at `ip`.
+    fn new_host(
+        view: &dyn tenko_store::ReadView,
+        ip: &str,
+        name: &str,
+        last: u8,
+    ) -> reserve::Reservation {
+        let input = ReserveInput {
+            ip: Some(ip.parse().expect("ip")),
+            new_host: Some(name.parse().expect("name")),
+            mac: Some(tenko_core::MacAddr::new([0, 0, 0x5e, 0, 0x53, last])),
+            ..ReserveInput::default()
+        };
+        reserve::commands(view, ReserveTarget::ByValue, &input).expect("commands")
+    }
+
+    /// Every listed check runs, each prefix's identities are read once per plan through the
+    /// tracked scan, and a reservation committed meanwhile makes a planned list stale.
+    #[tokio::test]
+    async fn a_plan_checks_every_listed_reservation_with_one_tracked_scan() {
+        let store = MemStore::default();
+        let ipam = IpamService::with_direct_jobs(Arc::new(store.clone()) as Arc<dyn Store>)
+            .expect("service");
+        let cx = person();
+        let (scoped, bare) = (PrefixId::generate(), PrefixId::generate());
+        let prefixes: Vec<IpamCommand> = serde_json::from_value(json!([
+            { "op": "create_prefix", "args": { "id": scoped, "cidr": "192.0.2.0/24" } },
+            { "op": "create_prefix", "args": { "id": bare, "cidr": "198.51.100.0/24" } }
+        ]))
+        .expect("commands");
+        ipam.execute(&prefixes, &cx, &PlanOptions::default())
+            .await
+            .expect("prefixes");
+        let mut batch = WriteBatch::new(Principal::system(SystemComponent::Api), Timestamp::now());
+        let stamp =
+            tenko_core::ipam::Stamp::new(Timestamp::now(), Principal::system(SystemComponent::Api));
+        let scope = Scope {
+            prefix: scoped,
+            enabled: false,
+            lease: None,
+            authoritative: None,
+            server_id: None,
+            ddns: DdnsPolicy::default(),
+            shared_network: None,
+            restricted: false,
+            classes: Vec::new(),
+            description: None,
+            v6: None,
+            created: stamp.clone(),
+            updated: stamp,
+        };
+        batch.put_typed(&SCOPES, &scoped, &scope).expect("scope");
+        store.propose(batch).await.expect("commit");
+
+        // The second check alone sees that 198.51.100.10 has no scope: the list is checked.
+        let view = ipam.view(None).await.expect("view");
+        let (first, second) = (
+            new_host(view.as_ref(), "192.0.2.10", "a", 1),
+            new_host(view.as_ref(), "198.51.100.10", "b", 2),
+        );
+        let commands: Vec<_> = first
+            .commands
+            .iter()
+            .chain(&second.commands)
+            .cloned()
+            .collect();
+        let options = PlanOptions {
+            reservation: vec![first.check, second.check],
+            ..PlanOptions::default()
+        };
+        let refused = ipam
+            .execute(&commands, &cx, &options)
+            .await
+            .expect_err("refused");
+        assert!(refused.is(dhcp_codes::SCOPE_NOT_FOUND), "{refused:?}");
+
+        // Two reservations of one scope in one plan, then a third of the same client planned
+        // from that view: another plan's reservation of the client makes it stale.
+        let (third, fourth) = (
+            new_host(view.as_ref(), "192.0.2.11", "c", 3),
+            new_host(view.as_ref(), "192.0.2.12", "d", 4),
+        );
+        let commands: Vec<_> = third
+            .commands
+            .iter()
+            .chain(&fourth.commands)
+            .cloned()
+            .collect();
+        let options = PlanOptions {
+            reservation: vec![third.check, fourth.check],
+            ..PlanOptions::default()
+        };
+        ipam.execute(&commands, &cx, &options)
+            .await
+            .expect("both reserved");
+        let view = ipam.view(None).await.expect("view");
+        let fifth = new_host(view.as_ref(), "192.0.2.13", "e", 5);
+        let options = PlanOptions {
+            reservation: vec![fifth.check],
+            ..PlanOptions::default()
+        };
+        let planned = crate::plan(view.as_ref(), &cx, &options, &fifth.commands).expect("planned");
+        let other = new_host(view.as_ref(), "192.0.2.14", "f", 5);
+        let options = PlanOptions {
+            reservation: vec![other.check],
+            ..PlanOptions::default()
+        };
+        ipam.execute(&other.commands, &cx, &options)
+            .await
+            .expect("the other plan");
+        let stale = store.propose(planned.to_batch()).await;
+        assert!(
+            matches!(stale, Err(StoreError::PreconditionFailed(_))),
+            "{stale:?}"
+        );
+    }
 }

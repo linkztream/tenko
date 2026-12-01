@@ -168,8 +168,9 @@ impl<'v> Planner<'v> {
             results.push(result);
         }
         self.check_reservations()?;
-        if let Some(check) = self.options.reservation {
-            self.check_reservation(&check)?;
+        let mut clients = std::collections::HashMap::new();
+        for check in self.options.reservation.clone() {
+            self.check_reservation(&check, &mut clients)?;
         }
 
         if let Some(key) = receipt_key
