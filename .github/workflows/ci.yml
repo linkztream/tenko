@@ -127,11 +127,24 @@ jobs:
         run: cargo fmt --all -- --check
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      # The runner runs the tests elevated, and an elevated `tenko serve` refuses a data
+      # directory that an account other than SYSTEM and Administrators may write
+      # (crates/tenko/src/exec.rs); the runner's own temporary directory lets the runner
+      # account write. TMP and TEMP name a directory with the list of an installed node's
+      # data directory instead: nothing inherited, full control for SYSTEM and Administrators
+      # only, named by security identifier (SID) so the display language does not matter.
+      # Cargo and the tests still write there: they run as an elevated administrator.
+      - name: A temporary directory only SYSTEM and Administrators may write
+        run: |
+          $dir = (New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP 'tenko-tmp')).FullName
+          icacls $dir /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Add-Content -Path $env:GITHUB_ENV -Value "TMP=$dir", "TEMP=$dir"
       # nextest, as the lead's gate: one process per test, so a test that touches a
       # process-wide static cannot see another test's additions. Doctests are not nextest's
-      # and run separately.
+      # and run separately. The weekly run shows every failure, not only the first.
       - name: Test
-        run: cargo nextest run --workspace --locked
+        run: cargo nextest run --workspace --locked --no-fail-fast
       - name: Keep the test report
         # spelling: alias (the GitHub Actions status function)
         if: ${{ !cancelled() }}
