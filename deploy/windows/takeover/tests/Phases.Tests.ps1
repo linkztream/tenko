@@ -1412,6 +1412,15 @@ Describe 'The DNS reverse' {
         @($script:world.records['_msdcs.corp.example.test'] | Where-Object { $_.Data -match 'evil' }).Count | Should -Be 0
     }
 
+    It 'shows a TXT record it cannot read as a difference to keep or restore, rather than stopping the way back' {
+        $script:world.tenkoAdds['corp.example.test'] += [pscustomobject]@{ Name = 'note'; Type = 'TXT'; Data = @('v=spf1 -all') }
+        $script:world.txtUnread = $true
+        $out = @(Invoke-FakeRun -Reverse -Answers @('corp.example.test', 'no') 6>&1)
+        $out[-1] | Should -Be 5 -Because $script:lastError
+        ($out -join "`n") | Should -Match ' \+ note\.corp\.example\.test TXT unrendered: not read'
+        @($script:world.records['corp.example.test'] | Where-Object { $_.Name -eq 'note' }).Count | Should -Be 1
+    }
+
     It 'restores the export of phase 2 when the domain''s name is not typed' {
         Invoke-FakeRun -Reverse -Answers @('no') | Should -Be 5 -Because $script:lastError
         @($script:world.restoredFromBackup) | Should -Contain 'corp.example.test'

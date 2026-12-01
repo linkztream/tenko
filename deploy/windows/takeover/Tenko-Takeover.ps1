@@ -2922,12 +2922,15 @@ function Test-TkTextExact {
 function Get-TkWindowsRecord {
     # A zone's records on one server as 'name|type|data', the name absolute, SOA left out, in
     # the form ConvertTo-TkRecordText gives Tenko's; with -Ttl each line ends in a tab and the
-    # record's time to live. A record whose data cannot be read stops the run.
-    param([string]$Server, [string]$Zone, [switch]$Ttl)
+    # record's time to live. A record whose data cannot be read stops the run; on the way back
+    # (WayBack) it reads 'unrendered', a difference shown at the question to keep or restore.
+    param([string]$Server, [string]$Zone, [switch]$Ttl, [switch]$WayBack)
     $lines = [System.Collections.Generic.List[string]]::new()
     foreach ($record in @(Invoke-TkRemote -Server $Server -Name ReadRecords -Arguments @($Zone))) {
         $name = $(if ($record.Name -eq '@') { $Zone } else { "$($record.Name).$Zone" })
-        if ($record.Unread -or ($record.Type -eq 'TXT' -and -not (Test-TkTextExact -Strings @($record.Data) -First @($record.First)))) { Exit-TkTakeover 4 "the $(ConvertTo-TkSafeText $record.Type) record at $(ConvertTo-TkSafeText $name) on $Server cannot be read in full or exactly, so this script cannot compare it; it stops here" }
+        $unread = $record.Unread -or ($record.Type -eq 'TXT' -and -not (Test-TkTextExact -Strings @($record.Data) -First @($record.First)))
+        if ($unread -and $WayBack) { $lines.Add("$name|$($record.Type)|unrendered: not read$(if ($Ttl) { "`t$([string]$record.Ttl)" })"); continue }
+        if ($unread) { Exit-TkTakeover 4 "the $(ConvertTo-TkSafeText $record.Type) record at $(ConvertTo-TkSafeText $name) on $Server cannot be read in full or exactly, so this script cannot compare it; it stops here" }
         $data = switch -CaseSensitive ([string]$record.Type) {
             'TXT' { ConvertTo-TkTextList @($record.Data) }
             'A' { ConvertTo-TkAddressText $record.Data }
@@ -3077,7 +3080,7 @@ function Get-TkZoneReturn {
     foreach ($zone in $Zones) {
         # The copy as shown, with every time to live and the start of authority's timers, for
         # the check before the integration.
-        $shown = Get-TkWindowsRecord -Server $r.pdc -Zone $zone.name -Ttl
+        $shown = Get-TkWindowsRecord -Server $r.pdc -Zone $zone.name -Ttl -WayBack
         $now = @($shown | ForEach-Object { $_.Split("`t")[0] } | Sort-Object -Unique -CaseSensitive)
         $flip = @(Get-TkField $State.Data.values "records.$($zone.name)")
         $soa = Invoke-TkRemote -Server $r.pdc -Name ReadSoa -Arguments @($zone.name) | Select-Object -Last 1
@@ -3238,7 +3241,7 @@ function Get-TkPhase4 {
                         $plan = $return[$zone.name]
                         [void](Invoke-TkRemote -Server $pdc -Name ApplyZoneFix -Arguments @($zone.name, [object[]]$plan.Fix, $mname, $rname))
                         # Record by record, and every time to live and timer kept as shown.
-                        $after = Get-TkWindowsRecord -Server $pdc -Zone $zone.name -Ttl
+                        $after = Get-TkWindowsRecord -Server $pdc -Zone $zone.name -Ttl -WayBack
                         $diff = @(Compare-Object -CaseSensitive -ReferenceObject @($plan.Expected) -DifferenceObject @($after | ForEach-Object { $_.Split("`t")[0] } | Sort-Object -Unique -CaseSensitive))
                         if ($diff.Count -eq 0) {
                             $setBack = @($plan.Fix | ForEach-Object { $fix = $_; $fix.Types | ForEach-Object { "$($fix.Owner)|$_" } })
