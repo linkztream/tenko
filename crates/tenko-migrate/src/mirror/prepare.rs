@@ -14,7 +14,8 @@
 //! network that the run did not create is refused.
 //!
 //! A run's scope is the prefix and scope the run's session created. While it is disabled and
-//! untouched ([`touched`]), a newer snapshot rebuilds it: removed, then created again; a
+//! untouched ([`touched`]), a newer snapshot rebuilds it: removed (the run's own
+//! reservations first, so they are created again as new hosts), then created again; a
 //! scope someone else touched answers 409. A sitting never removes or rebuilds what it
 //! prepared itself ([`delegation::made_by_sitting`]). A repeat of an unchanged snapshot
 //! writes nothing. Every write is an inline job under the caller's principal, so its stamps
@@ -148,10 +149,12 @@ pub(super) fn touched(
     })
 }
 
-/// Deletes the run's scope of `prefix` at the revision read (none: it has none), then in one
-/// IPAM batch the ranges the run created and the prefix, without cascade: an address of
-/// someone else moves to the parent prefix or refuses (`ipam.in_use`), and then the scope is
-/// gone and the prefix stays, which serves nothing.
+/// Deletes the run's own reservations of `prefix` by the rule of the prepare's deletions
+/// ([`reservations::removal`]), in chunks; then the run's scope of `prefix` at the revision
+/// read (none: it has none); then in one IPAM batch the ranges the run created and the
+/// prefix, without cascade: an address of someone else moves to the parent prefix or refuses
+/// (`ipam.in_use`), and then the scope is gone and the prefix stays, which serves nothing. A
+/// chunk that fails leaves the scope and fewer reservations, and a rerun deletes the rest.
 async fn remove_writes(
     cx: &RequestCtx,
     (ipam, config): (&IpamService, &ConfigService),
@@ -159,6 +162,14 @@ async fn remove_writes(
     (prefix, revision): (&Prefix, Revision),
     scope: Option<Revision>,
 ) -> Result<(), MirrorError> {
+    let view = config.view(None).await?;
+    let addresses = load::addresses_of(view.as_ref(), prefix)?;
+    let mut deletions = Vec::new();
+    for change in reservations::removal(view.as_ref(), run, &addresses)? {
+        deletions.push(writes::write(view.as_ref(), None, change)?);
+    }
+    drop(view);
+    writes::apply(cx, ipam, deletions).await?;
     if let Some(scope) = scope {
         config.delete_scope(cx, prefix.id, Some(scope)).await?;
     }

@@ -142,13 +142,9 @@ pub(super) enum Change {
         interface: InterfaceId,
         rename: Option<HostName>,
     },
-    /// The run's reservation the mirror no longer holds, deleted without cascade: the
-    /// address, then the interface and the host when they are the run's and left empty.
-    Delete {
-        address: Box<Address>,
-        interface: Option<Box<Interface>>,
-        host: Option<Box<Host>>,
-    },
+    /// One object of the run's reservations that go ([`removal`]), deleted without cascade;
+    /// the addresses come first, then the interfaces, then the hosts.
+    Delete(tenko_core::ObjectRef, Revision),
 }
 
 enum Class {
@@ -298,12 +294,17 @@ impl Context {
     /// (`tenko_auth` `close_run`). A mirror a person created has no run, and the diff then
     /// classifies against its own scope alone.
     fn read(view: &dyn ReadView, snapshot: &Snapshot) -> Result<Self, MirrorError> {
+        let run = (view.get_typed(&MIRRORS, &snapshot.mirror)?)
+            .and_then(|(mirror, _)| mirror.created.by.delegation());
+        Self::of(view, run)
+    }
+
+    /// The context of `run` (none: a mirror a person created).
+    fn of(view: &dyn ReadView, run: Option<DelegationId>) -> Result<Self, MirrorError> {
         let default = "default".to_owned();
         let tenant = view.get_typed(&TENANT_NAMES, &default)?.map(|(id, _)| id);
         let vrf = tenant.map(|tenant| view.get_typed(&VRF_NAMES, &(tenant, default)));
         let vrf = vrf.transpose()?.flatten().map(|(id, _)| id);
-        let run = (view.get_typed(&MIRRORS, &snapshot.mirror)?)
-            .and_then(|(mirror, _)| mirror.created.by.delegation());
         let plan = run
             .map(|run| view.get_typed(&RUN_PLANS, &run))
             .transpose()?
@@ -801,39 +802,62 @@ impl Context {
         Ok((row, None))
     }
 
-    /// The deletion of the run's reservation at `address` that the mirror no longer holds
-    /// (finding H2 of the design note): the address; its interface when the run made it and
-    /// the address is its last; the host when the run made it and the interface is its last.
-    /// A person's address or interface on a run host, or another scope's address, keeps
-    /// them. `delete_host` without cascade still deletes interfaces that hold no address, so
-    /// the interfaces left are counted here.
-    fn deletion(
+    /// The deletion of the run's reservations at `gone` (by host, the addresses that go),
+    /// decided over all of them at once (finding H2 of the design note): each address; an
+    /// interface the run made when every live address on it goes; a host the run made when
+    /// every interface on it goes. A person's address or interface on a run host, or an
+    /// address that stays, keeps them. (`delete_host` without cascade still deletes the
+    /// interfaces that hold no address, so the interfaces left are counted here.)
+    fn deletions(
         &self,
         view: &dyn ReadView,
+        gone: &BTreeMap<HostId, BTreeSet<AddressId>>,
+    ) -> Result<Vec<Change>, MirrorError> {
+        let delete =
+            |object: tenko_core::ObjectRef, meta: &Meta| Change::Delete(object, meta.revision);
+        let (mut addresses, mut interfaces, mut hosts) = (Vec::new(), Vec::new(), Vec::new());
+        for (host, ids) in gone {
+            // The objects as IPAM reads them, with their revisions.
+            let Some(host) = live(view.get_typed(&HOSTS, host)?) else {
+                continue;
+            };
+            let mut left = 0;
+            for (interface, held) in &self.contents(view, host.id)?.contents {
+                let going = held.iter().filter(|a| ids.contains(&a.id));
+                addresses.extend(going.map(|a| delete(a.id.into(), &a.meta)));
+                if self.own(&interface.meta) && held.iter().all(|a| ids.contains(&a.id)) {
+                    interfaces.push(delete(interface.id.into(), &interface.meta));
+                } else {
+                    left += 1;
+                }
+            }
+            if left == 0 && self.own(&host.meta) {
+                hosts.push(delete(host.id.into(), &host.meta));
+            }
+        }
+        Ok(addresses
+            .into_iter()
+            .chain(interfaces)
+            .chain(hosts)
+            .collect())
+    }
+
+    /// Adds `address` to `gone` when it is a reservation the run made and nobody else
+    /// changed: the run's address on the run's interface of the run's reserved host.
+    fn going(
+        &self,
+        gone: &mut BTreeMap<HostId, BTreeSet<AddressId>>,
         address: &Address,
+        interface: &Interface,
         host: &Host,
-    ) -> Result<Option<Change>, MirrorError> {
-        // The objects as IPAM reads them, with their revisions (the scope's data has none).
-        let Some(host) = live(view.get_typed(&HOSTS, &host.id)?) else {
-            return Ok(None);
-        };
-        let facts = self.contents(view, host.id)?;
-        let Some((interface, addresses)) = (facts.contents.iter())
-            .find(|(_, addresses)| addresses.iter().any(|a| a.id == address.id))
-        else {
-            return Ok(None);
-        };
-        let Some(address) = addresses.iter().find(|a| a.id == address.id) else {
-            return Ok(None);
-        };
-        let last = addresses.len() == 1;
-        let interface = (self.own(&interface.meta) && last).then(|| Box::new(interface.clone()));
-        let alone = interface.is_some() && facts.contents.len() == 1;
-        Ok(Some(Change::Delete {
-            address: Box::new(address.clone()),
-            host: (alone && self.own(&host.meta)).then(|| Box::new(host.clone())),
-            interface,
-        }))
+    ) {
+        if host.mode == AssignmentMode::Reserved
+            && self.own(&address.meta)
+            && self.own(&interface.meta)
+            && self.own(&host.meta)
+        {
+            gone.entry(host.id).or_default().insert(address.id);
+        }
     }
 
     /// Whether no host of the default tenant but `own` holds `name`, and no earlier new host
@@ -1033,6 +1057,7 @@ pub(super) fn planned(
         });
     }
 
+    let mut gone = BTreeMap::new();
     for address in data.addresses.values().filter(|a| !ours.contains(&a.ip)) {
         let interface = address.interface.and_then(|id| data.interfaces.get(&id));
         let host = interface.and_then(|i| data.hosts.get(&i.host));
@@ -1046,20 +1071,48 @@ pub(super) fn planned(
             );
             let row = row.values(None, Some(format!("host {}", host.name)));
             // Only a reservation the run made and nobody changed is deleted; a person's stays.
-            let own = cx.own(&address.meta) && cx.own(&interface.meta) && cx.own(&host.meta);
-            let change = own
-                .then(|| cx.deletion(view, address, host))
-                .transpose()?
-                .flatten();
+            cx.going(&mut gone, address, interface, host);
             out.push(Planned {
                 row: Some(row),
                 index: None,
                 interface: None,
-                change,
+                change: None,
             });
         }
     }
+    let deletions = cx.deletions(view, &gone)?.into_iter();
+    out.extend(deletions.map(|change| Planned {
+        row: None,
+        index: None,
+        interface: None,
+        change: Some(change),
+    }));
     Ok(out)
+}
+
+/// The deletion of the run's own reservations among `addresses` (a prefix's, when the run
+/// removes or rebuilds its scope), by the rule of [`Context::deletions`].
+///
+/// # Errors
+///
+/// A store error.
+pub(super) fn removal(
+    view: &dyn ReadView,
+    run: DelegationId,
+    addresses: &[Address],
+) -> Result<Vec<Change>, MirrorError> {
+    let cx = Context::of(view, Some(run))?;
+    let mut gone = BTreeMap::new();
+    for address in addresses {
+        let interface = address.interface.map(|id| view.get_typed(&INTERFACES, &id));
+        let Some(interface) = live(interface.transpose()?.flatten()) else {
+            continue;
+        };
+        if let Some(host) = live(view.get_typed(&HOSTS, &interface.host)?) {
+            cx.going(&mut gone, address, &interface, &host);
+        }
+    }
+    cx.deletions(view, &gone)
 }
 
 #[cfg(test)]

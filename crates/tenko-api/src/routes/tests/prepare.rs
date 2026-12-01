@@ -1417,3 +1417,301 @@ async fn a_sitting_never_rebuilds_or_removes_the_scope_its_session_prepared() {
     run.sit_again().await;
     assert_ne!(prefix_of(&run.prepare().await), prefix);
 }
+
+impl Run {
+    /// The run's own host `name`, reserved, with one interface per `(name, mac, addresses)`,
+    /// written as the run's session writes.
+    async fn run_host(&self, name: &str, interfaces: &[(&str, &str, &[&str])]) {
+        let host = HostId::generate();
+        let mut commands = vec![
+            json!({ "op": "create_host", "args": { "id": host, "name": name, "mode": "reserved" } }),
+        ];
+        for (interface_name, mac, addresses) in interfaces {
+            let interface = InterfaceId::generate();
+            let args = json!({ "id": interface, "host": host, "name": interface_name, "mac": mac });
+            commands.push(json!({ "op": "create_interface", "args": args }));
+            for ip in *addresses {
+                let args = json!({ "ip": ip, "interface": interface, "status": "active" });
+                commands.push(json!({ "op": "create_address", "args": args }));
+            }
+        }
+        let commands: Vec<IpamCommand> =
+            serde_json::from_value(Value::Array(commands)).expect("commands");
+        self.ipam(&self.own().await, &commands).await;
+    }
+}
+
+/// H2 over the whole plan: the run's interface whose every address Windows dropped goes, and
+/// so does its host, though no single dropped reservation was the interface's last.
+#[tokio::test]
+async fn two_dropped_reservations_on_one_run_interface_take_the_interface_and_the_host() {
+    let run = run().await;
+    prefix_of(&run.prepare().await);
+    run.run_host(
+        "nas01",
+        &[("eth0", "00:00:5e:00:53:01", &["192.0.2.10", "192.0.2.11"])],
+    )
+    .await;
+    assert_eq!(run.reservation_rows().await.len(), 2, "two removals");
+    prefix_of(&run.prepare().await);
+    assert!(
+        run.host("nas01").await.is_none(),
+        "no host, interface or address is left"
+    );
+    let view = run.view().await;
+    let addresses = view
+        .scan_typed(&ADDRESSES, KeyRange::all(), usize::MAX, false)
+        .expect("read");
+    assert!(
+        addresses
+            .iter()
+            .all(|(_, address, _)| address.meta.is_deleted())
+    );
+}
+
+/// The sibling: two interfaces of one run host, each losing its reservation in one diff.
+#[tokio::test]
+async fn dropped_reservations_on_two_run_interfaces_take_the_host() {
+    let run = run().await;
+    prefix_of(&run.prepare().await);
+    let interfaces: [(&str, &str, &[&str]); 2] = [
+        ("eth0", "00:00:5e:00:53:01", &["192.0.2.10"]),
+        ("eth1", "00:00:5e:00:53:02", &["192.0.2.11"]),
+    ];
+    run.run_host("nas01", &interfaces).await;
+    prefix_of(&run.prepare().await);
+    assert!(
+        run.host("nas01").await.is_none(),
+        "no host, interface or address is left"
+    );
+}
+
+impl Run {
+    /// The run's scope with the reservations a (192.0.2.10) and b (192.0.2.150) prepared, in a
+    /// later sitting; the prefix.
+    async fn reserved_scope(&self) -> PrefixId {
+        self.reserve(
+            2,
+            json!([
+                reservation("192.0.2.10", 1, Some("a")),
+                reservation("192.0.2.150", 2, Some("b"))
+            ]),
+        )
+        .await;
+        let prefix = prefix_of(&self.prepare().await);
+        self.sit_again().await;
+        prefix
+    }
+
+    /// A newer snapshot with another pool and the same reservations, which rebuilds the scope.
+    async fn new_pool(&self, sequence: u64) {
+        self.store(envelope(sequence, |envelope| {
+            pool(envelope, "192.0.2.100", "192.0.2.189");
+            envelope["dhcp"]["scopes"][0]["reservations"] = json!([
+                reservation("192.0.2.10", 1, Some("a")),
+                reservation("192.0.2.150", 2, Some("b"))
+            ]);
+        }))
+        .await;
+    }
+
+    /// The reservations the image of the scope serves, switched on, as (address, host name).
+    async fn served(&self, prefix: PrefixId) -> Vec<(String, String)> {
+        self.person_changes(prefix, switched(true)).await;
+        let view = self.view().await;
+        let data = load::data(view.as_ref(), false).expect("rows");
+        let image = tenko_dhcp::config::image::build(&data).image;
+        let mut served: Vec<_> = (image.reservations().iter())
+            .filter(|r| r.scope == prefix)
+            .map(|r| (r.addr.to_string(), data.hosts[&r.host].name.to_string()))
+            .collect();
+        served.sort();
+        served
+    }
+}
+
+/// The rebuild of a run scope that holds the run's reservations, with no prefix around it:
+/// the run's reservations are deleted before the prefix and created again from the
+/// snapshot, as new hosts, and the rebuilt scope serves the same reservations once each.
+/// Before, the prefix's deletion refused (`ipam.in_use`) after the scope was gone, and every
+/// rerun failed the same way.
+#[tokio::test]
+async fn a_rebuild_without_a_parent_prefix_recreates_the_runs_reservations() {
+    let run = run().await;
+    let first = run.reserved_scope().await;
+    let (old, _) = run.host("a").await.expect("a host");
+    run.new_pool(3).await;
+    let rebuilt = prefix_of(&run.prepare().await);
+    assert_ne!(rebuilt, first);
+    let (new, _) = run.host("a").await.expect("a host");
+    assert_ne!(new.id, old.id, "a new host, its history starting again");
+    let hosts = run
+        .view()
+        .await
+        .scan_typed(&HOSTS, KeyRange::all(), usize::MAX, false)
+        .expect("read");
+    assert_eq!(
+        hosts
+            .iter()
+            .filter(|(_, host, _)| !host.meta.is_deleted())
+            .count(),
+        2,
+        "nothing duplicated"
+    );
+    assert_eq!(run.reservation_rows().await, Vec::<(String, String)>::new());
+    let before = run.revision();
+    prefix_of(&run.prepare().await);
+    assert_eq!(run.revision(), before, "a second prepare writes nothing");
+    let expected = [
+        ("192.0.2.10".to_owned(), "a".to_owned()),
+        ("192.0.2.150".to_owned(), "b".to_owned()),
+    ];
+    assert_eq!(run.served(rebuilt).await, expected);
+}
+
+/// With a person's prefix around the scope the rebuild ends the same: the run's reservations
+/// created again, not moved, while a person's address of the scope moves to the parent and
+/// back into the rebuilt prefix as before.
+#[tokio::test]
+async fn a_rebuild_with_a_parent_prefix_recreates_the_runs_reservations_and_keeps_a_persons_address()
+ {
+    let run = run().await;
+    run.person_prefix("192.0.0.0/16", PrefixRole::Supernet)
+        .await;
+    let address = AddressId::generate();
+    run.person_ipam(
+        json!([{ "op": "create_address", "args": { "id": address, "ip": "192.0.2.70" } }]),
+    )
+    .await;
+    run.reserved_scope().await;
+    run.new_pool(3).await;
+    let rebuilt = prefix_of(&run.prepare().await);
+    let view = run.view().await;
+    let (theirs, _) = view
+        .get_typed(&ADDRESSES, &address)
+        .expect("read")
+        .expect("a row");
+    assert_eq!((theirs.prefix, theirs.meta.is_deleted()), (rebuilt, false));
+    let expected = [
+        ("192.0.2.10".to_owned(), "a".to_owned()),
+        ("192.0.2.150".to_owned(), "b".to_owned()),
+    ];
+    assert_eq!(run.served(rebuilt).await, expected);
+}
+
+/// The removal of a run scope deletes the run's reservations first: no run host or address
+/// is left in the parent prefix; a person's address still moves to the parent.
+#[tokio::test]
+async fn a_removal_deletes_the_runs_reservations_and_moves_a_persons_address() {
+    let run = run().await;
+    let supernet = run
+        .person_prefix("192.0.0.0/16", PrefixRole::Supernet)
+        .await;
+    let address = AddressId::generate();
+    run.person_ipam(
+        json!([{ "op": "create_address", "args": { "id": address, "ip": "192.0.2.70" } }]),
+    )
+    .await;
+    run.reserved_scope().await;
+    run.remove(Cookie(&run.admin)).await.assert_status(204);
+    assert!(run.host("a").await.is_none() && run.host("b").await.is_none());
+    let view = run.view().await;
+    let (theirs, _) = view
+        .get_typed(&ADDRESSES, &address)
+        .expect("read")
+        .expect("a row");
+    assert_eq!(theirs.prefix, supernet);
+    let live = view
+        .scan_typed(&ADDRESSES, KeyRange::all(), usize::MAX, false)
+        .expect("read");
+    assert_eq!(
+        live.iter().filter(|(_, a, _)| !a.meta.is_deleted()).count(),
+        1,
+        "only the person's"
+    );
+
+    let run = self::run().await;
+    run.reserved_scope().await;
+    run.remove(Cookie(&run.admin)).await.assert_status(204);
+    assert!(run.host("a").await.is_none(), "without a parent prefix too");
+}
+
+/// The deletions go in chunks before the scope: a failure after some of them leaves fewer
+/// reservations and the scope, and one after all of them leaves the scope alone; from each
+/// state the rerun completes (here the run's session deletes what a chunk would have).
+#[tokio::test]
+async fn a_rebuild_completes_after_a_failure_between_the_deletions_and_the_scope() {
+    for gone in [&["b"][..], &["a", "b"][..]] {
+        let run = run().await;
+        run.reserved_scope().await;
+        let mut commands = Vec::new();
+        for name in gone {
+            let (host, interfaces) = run.host(name).await.expect("a host");
+            for (interface, addresses) in &interfaces {
+                commands.extend(addresses.iter().map(|a| json!({ "op": "delete", "args": { "object": { "kind": "address", "id": a.id } } })));
+                commands.push(json!({ "op": "delete", "args": { "object": { "kind": "interface", "id": interface.id } } }));
+            }
+            commands.push(
+                json!({ "op": "delete", "args": { "object": { "kind": "host", "id": host.id } } }),
+            );
+        }
+        let commands: Vec<IpamCommand> =
+            serde_json::from_value(Value::Array(commands)).expect("commands");
+        run.ipam(&run.own().await, &commands).await;
+        run.new_pool(3).await;
+        let rebuilt = prefix_of(&run.prepare().await);
+        let expected = [
+            ("192.0.2.10".to_owned(), "a".to_owned()),
+            ("192.0.2.150".to_owned(), "b".to_owned()),
+        ];
+        assert_eq!(run.served(rebuilt).await, expected, "{gone:?}");
+    }
+}
+
+/// A run host that keeps a person's interface survives the rebuild's deletion (H2), with the
+/// person's interface untouched. The recreated reservation then finds its Windows name held
+/// by that host and takes the fallback: a second host beside the run's surviving one.
+#[tokio::test]
+async fn a_run_host_kept_by_a_persons_interface_survives_and_the_recreated_reservation_falls_back()
+{
+    let run = run().await;
+    run.reserved_scope().await;
+    let (kept, _) = run.host("a").await.expect("a host");
+    let eth1 = json!({ "op": "create_interface", "args": { "host": kept.id, "name": "eth1" } });
+    run.person_ipam(json!([eth1])).await;
+    run.new_pool(3).await;
+    prefix_of(&run.prepare().await);
+    let survivor = run.host("a").await.expect("the run's host stays");
+    assert_eq!(survivor.0.id, kept.id);
+    assert_eq!(shape(&survivor).1, [("eth1".to_owned(), None, Vec::new())]);
+    let fallback = run
+        .host("dhcp-192-0-2-10")
+        .await
+        .expect("the recreated reservation");
+    assert_eq!(
+        shape(&fallback).1,
+        [(
+            "eth0".to_owned(),
+            Some("00:00:5e:00:53:01".to_owned()),
+            vec!["192.0.2.10 Active".to_owned()]
+        )]
+    );
+}
+
+/// `touched` still refuses a rebuild over a run host someone else changed, before anything
+/// is deleted.
+#[tokio::test]
+async fn a_rebuild_over_a_run_host_a_person_changed_is_refused_before_any_deletion() {
+    let run = run().await;
+    run.reserved_scope().await;
+    let (host, _) = run.host("a").await.expect("a host");
+    let rename =
+        json!({ "op": "update_host", "args": { "id": host.id, "patch": { "name": "a2" } } });
+    run.person_ipam(json!([rename])).await;
+    run.new_pool(3).await;
+    let before = run.revision();
+    let reply = run.prepare().await;
+    reply.assert_problem(409, "migrate.takeover.diff");
+    assert_eq!(reply.body["params"]["item"], "host", "{}", reply.text);
+    assert_eq!(run.revision(), before, "nothing is deleted");
+}

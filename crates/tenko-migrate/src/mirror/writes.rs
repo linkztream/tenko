@@ -97,23 +97,13 @@ pub(super) fn write(
                 Some(made.check),
             )
         }
-        (
-            Change::Delete {
-                address,
-                interface,
-                host,
-            },
-            _,
-        ) => {
-            let delete = |object: tenko_core::ObjectRef, expected| IpamCommand::Delete {
+        (Change::Delete(object, expected), _) => {
+            let delete = IpamCommand::Delete {
                 object,
                 expected: Some(expected),
                 cascade: false,
             };
-            let mut commands = vec![delete(address.id.into(), address.meta.revision)];
-            commands.extend(interface.map(|i| delete(i.id.into(), i.meta.revision)));
-            commands.extend(host.map(|h| delete(h.id.into(), h.meta.revision)));
-            (commands, None)
+            (vec![delete], None)
         }
         (Change::Create(_) | Change::Own { .. }, None) => (Vec::new(), None),
     };
