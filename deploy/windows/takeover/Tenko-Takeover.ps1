@@ -1638,7 +1638,7 @@ $script:TkRemote = @{
         param([string]$Zone)
         $txt = @{}
         $ttls = @{}
-        Get-DnsServerResourceRecord -ZoneName $Zone | Where-Object { $_.RecordType -ne 'SOA' } | ForEach-Object {
+        Get-DnsServerResourceRecord -ZoneName $Zone -ErrorAction Stop | Where-Object { $_.RecordType -ne 'SOA' } | ForEach-Object {
             $data = $_.RecordData
             $owner = ([string]$_.HostName).ToLowerInvariant()
             $type = ([string]$_.RecordType).ToUpperInvariant()

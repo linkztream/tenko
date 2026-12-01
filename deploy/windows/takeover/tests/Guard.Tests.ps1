@@ -311,6 +311,18 @@ Describe 'The name resolution policy' {
     }
 }
 
+Describe 'The record read block' {
+    It 'stops on a server that does not hold the zone, before any query, whatever the session''s error preference' {
+        # A remote session's preference is Continue, and the cmdlet's failure is not terminating.
+        $ErrorActionPreference = 'Continue'
+        function Get-DnsServerResourceRecord { [CmdletBinding()] param([string]$ZoneName) Write-Error "The zone $ZoneName was not found on server dc2 (WIN32 9601)" }
+        $script:queried = 0
+        function Resolve-DnsName { $script:queried++ }
+        { & $script:TkRemote.ReadRecords 'corp.example.test' } | Should -Throw '*WIN32 9601*'
+        $script:queried | Should -Be 0
+    }
+}
+
 Describe 'The restore block' {
     # Run here against a test folder for the DNS server's own: the export is staged under its
     # own name and checked by its SHA-256 before the zone is touched.
