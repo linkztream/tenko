@@ -327,7 +327,7 @@ describe("the apply step", skipWithoutGit, () => {
 });
 
 // gate.sh runs against a clone whose base holds stand-ins for the project's scripts, with stub
-// cargo, npm, npx, wsl and wslpath on PATH. Every stub call is logged; STUB_FAIL fails the call whose
+// cargo, npm, npx, wsl, wslpath and df on PATH. Every stub call is logged; STUB_FAIL fails the call whose
 // command line holds it, and STUB_DO runs in the call whose command line holds STUB_AT.
 const gateScript = path.join(here, "gate", "gate.sh");
 const bashAvailable = spawnSync("bash", ["--version"], { encoding: "utf8" }).status === 0;
@@ -335,16 +335,26 @@ const skipWithoutBash = { skip: gitAvailable && bashAvailable ? false : "git or 
 const STUB = `#!/usr/bin/env bash
 cmd="$(basename "$0") $*"
 echo "$cmd" >> "$STUB_LOG"
-# wsl runs its command line here, so that a failure inside its pipe is the gate's to catch.
-if [[ $cmd == "wsl "* ]]; then exec bash -c "\${@: -1}"; fi
+# wsl runs its command line here as wsl.exe does: the line after -- is joined, quoted as the
+# Windows command line quotes it, and expanded by a default shell before the bash it names runs
+# it. -lc becomes -c so that a login profile keeps the stubs on PATH.
+if [[ $cmd == "wsl "* ]]; then
+  shift 3
+  raw=""
+  for a in "$@"; do [ "$a" = -lc ] && a=-c; a=\${a//\\\\/\\\\\\\\}; a=\${a//\\"/\\\\\\"}; raw+=" \\"$a\\""; done
+  exec bash -c "$raw"
+fi
 if [[ $cmd == "wslpath "* ]]; then echo "$2"; exit 0; fi
 if [ -n "\${STUB_AT:-}" ] && [[ $cmd == *"$STUB_AT"* ]]; then eval "$STUB_DO"; fi
 if [ -n "\${STUB_FAIL:-}" ] && [[ $cmd == *"$STUB_FAIL"* ]]; then echo "stub failure"; exit 1; fi
 case $cmd in
   "cargo run "*) echo "\${STUB_OPENAPI:-base}" ;;
   "cargo nextest run "*) echo "     Summary [   1.000s] \${STUB_TESTS:-10} tests run: \${STUB_TESTS:-10} passed, 0 skipped" ;;
-  "npm run -s test") printf ' Test Files  1 passed (1)\\n      Tests  5 passed (5)\\n' ;;
-  "npm run -s e2e") echo "  3 passed (1.0s)" ;;
+  "npm run -s test")
+    if [ -n "\${STUB_UI:-}" ]; then printf '%s\\n' "$STUB_UI"; exit 1; fi
+    printf ' Test Files  1 passed (1)\\n      Tests  %s passed (%s)\\n' "\${STUB_UI_TESTS:-5}" "\${STUB_UI_TESTS:-5}" ;;
+  "npm run -s e2e") echo "  \${STUB_E2E_TESTS:-3} passed (1.0s)" ;;
+  "df "*) printf 'Avail\\n%s\\n' "\${STUB_DF:- 500G}" ;;
 esac
 `;
 const NODE_STUB = `const call = process.argv.slice(1).join(" ").replaceAll("\\\\", "/");
@@ -373,7 +383,7 @@ function gateFixture() {
   const stubs = tempDir();
   const linuxCheckout = tempDir(); // the clone "inside WSL"
   git(linuxCheckout, "clone", "-q", clone, ".");
-  for (const name of ["cargo", "npm", "npx", "wsl", "wslpath"]) writeFileSync(path.join(stubs, name), STUB, { mode: 0o755 });
+  for (const name of ["cargo", "npm", "npx", "wsl", "wslpath", "df"]) writeFileSync(path.join(stubs, name), STUB, { mode: 0o755 });
   const out = fwd(tempDir());
   const log = `${out}/stub.log`;
   const resultFile = `${out}/gate-test-result.txt`;
@@ -403,7 +413,7 @@ function gateFixture() {
     const read = (/** @type {string} */ f) => (existsSync(f) ? readFileSync(f, "utf8") : "");
     return { status: r.status, stdout: r.stdout, stderr: r.stderr, result: read(resultFile), calls: read(log) };
   };
-  return { clone, commits, out, resultFile, run };
+  return { clone, commits, linuxCheckout, out, resultFile, run };
 }
 
 /**
@@ -449,7 +459,9 @@ describe("the gate script", skipWithoutBash, () => {
     ["cargo clippy", "clippy"],
     ["cargo clippy --workspace --all-targets --locked", "clippy-linux"], // the clippy inside wsl
     ["cargo nextest run", "nextest"],
+    ["cargo test --locked -p tenko-store", "cluster"],
     ["cargo test --locked -p tenko-cluster", "cluster"],
+    ["cargo test --locked -p tenko --test node_cluster", "cluster"],
   ]) {
     test(`a failure inside a pipe stops the gate (${step})`, () => {
       const { commits, run } = gateFixture();
@@ -498,6 +510,60 @@ describe("the gate script", skipWithoutBash, () => {
     for (const id of STEPS) assert.match(r.result, new RegExp(`^step ${id} pass$`, "m"));
   });
 
+  test("--continue-from does not count steps that passed on a HEAD that was amended later", () => {
+    const { commits, run } = gateFixture();
+    const amend = "echo x > extra.txt && git add extra.txt && git commit -q --amend --no-edit";
+    const first = run(commits, { STUB_AT: "cargo fmt", STUB_DO: amend });
+    assertRedAt(first, "clippy");
+    assert.match(first.result, /guard: HEAD moved/);
+    const r = run(["--continue-from", "clippy"]);
+    assert.equal(r.status, 1, r.stdout);
+    assert.doesNotMatch(r.stdout, /GATE_GREEN/);
+    assert.match(r.result, /\nGATE_RED done: steps that did not run or pass on this HEAD: apply regenerate spelling test-lint ui ui-build fmt\n$/);
+  });
+
+  test("a UI test file that fails outside src/ is run again alone too", () => {
+    const { commits, run } = gateFixture();
+    const r = run(commits, {
+      STUB_UI: " FAIL  src/a.test.ts > a > flaky\n FAIL  scripts/b.test.mjs > b > broken\n Test Files  2 failed | 3 passed (5)\n      Tests  2 failed | 8 passed (10)",
+      STUB_FAIL: "npx vitest run scripts/b.test.mjs",
+    });
+    assertRedAt(r, "ui");
+    assert.match(r.result, /failed alone too: scripts\/b\.test\.mjs/);
+    assert.match(r.calls, /npx vitest run src\/a\.test\.ts/);
+  });
+
+  test("more failed UI test files in the summary than named in the output fail the step", () => {
+    const { commits, run } = gateFixture();
+    const r = run(commits, { STUB_UI: " FAIL  src/a.test.ts > a > flaky\n Test Files  2 failed | 3 passed (5)\n      Tests  2 failed | 8 passed (10)" });
+    assertRedAt(r, "ui");
+    assert.match(r.result, /the summary counts 2 failed files, the output names 1/);
+  });
+
+  test("the WSL checkout is forced to the merge commit, and a checkout elsewhere fails the step", () => {
+    const { clone, commits, linuxCheckout, run } = gateFixture();
+    writeFileSync(path.join(linuxCheckout, "README.md"), "changed in the WSL clone\n");
+    writeFileSync(path.join(linuxCheckout, "left-over.txt"), "x\n");
+    const green = run(commits);
+    assert.equal(green.status, 0, green.stdout);
+    assert.equal(git(linuxCheckout, "rev-parse", "HEAD"), git(clone, "rev-parse", "HEAD"));
+    assert.equal(git(linuxCheckout, "status", "--porcelain"), "");
+    const r = run(commits, { STUB_AT: "cargo clippy --workspace --all-targets --locked", STUB_DO: "git checkout -q --detach HEAD~1" });
+    assertRedAt(r, "clippy-linux");
+    assert.match(r.result, /the WSL checkout is at \w+, not \w+/);
+  });
+
+  test("the free space is checked by default and parsed from df", () => {
+    const { run } = gateFixture();
+    const low = run(["--continue-from", "clippy"], { STUB_DF: "   84G", TENKO_GATE_TESTS_TARGET_DIR: "F:/tenko-build/verify-tests" });
+    assert.equal(low.status, 2);
+    assert.match(low.stderr, /the drive of F:\/tenko-build\/verify-tests has 84 GB free, TENKO_GATE_MIN_FREE_GB asks for 150/);
+    assert.match(low.calls, /^df -BG --output=avail /m);
+    const off = run(["--continue-from", "clippy"], { STUB_DF: "   84G", TENKO_GATE_MIN_FREE_GB: "0" });
+    assert.doesNotMatch(off.stderr, /GB free/);
+    assert.doesNotMatch(off.calls, /^df /m);
+  });
+
   test("--continue-from keeps the guards", () => {
     const { clone, commits, run } = gateFixture();
     assertRedAt(run(commits, { STUB_FAIL: "cargo clippy" }), "clippy");
@@ -524,12 +590,18 @@ describe("the gate script", skipWithoutBash, () => {
     assert.match(r.stderr, /unknown step lint/);
   });
 
-  test("fewer tests than the last green gate fail it", () => {
+  test("fewer tests than the last green gate fail it, unless a lower floor is set and recorded", () => {
     const { commits, out, run } = gateFixture();
     assert.equal(run(commits).status, 0);
     assert.match(readFileSync(`${out}/gate-last-green.txt`, "utf8"), /10 tests run/);
-    const r = run(commits, { STUB_TESTS: "9" });
-    assertRedAt(r, "nextest");
-    assert.match(r.result, /nextest ran 9 tests, fewer than the 10 of the last green gate/);
+    const fewer = run(commits, { STUB_TESTS: "9" });
+    assertRedAt(fewer, "nextest");
+    assert.match(fewer.result, /nextest ran 9 tests, fewer than the floor of 10 \(.*gate-last-green\.txt\)/);
+    const lowered = run(commits, { STUB_TESTS: "9", TENKO_GATE_MIN_TESTS: "9" });
+    assert.equal(lowered.status, 0, lowered.stdout);
+    assert.match(lowered.result, /^floor-nextest 9 \(TENKO_GATE_MIN_TESTS\)$/m);
+    assert.match(lowered.result, /^floor-ui 5 \(.*gate-last-green\.txt\)$/m);
+    assertRedAt(run(commits, { STUB_TESTS: "9", STUB_UI_TESTS: "4" }), "ui");
+    assertRedAt(run(commits, { STUB_TESTS: "9", STUB_E2E_TESTS: "2" }), "e2e");
   });
 });

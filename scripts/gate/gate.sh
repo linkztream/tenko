@@ -58,7 +58,7 @@ step() {
   tell "=== $1 ($(date +%H:%M:%S)) ==="
   STEP_START=$(($(wc -l < "$LOG") + 1))
 }
-# The tests that passed only alone, kept across the runs of one name (--from adds to them).
+# The tests that passed only alone, kept across the runs of one name (--continue-from adds to them).
 note() {
   echo "$1" >> "$NOTES"
   tell "  $1"
@@ -79,21 +79,44 @@ fail() {
   finish "RED at step $CURRENT ($1)" "GATE_RED $CURRENT: $1"
   exit 1
 }
-# The result file: one line per step with its status, the test counts, the branch, HEAD and
-# the verdict, GATE_GREEN only when every step passed on this HEAD.
+# The result file: one line per step with its status, the test counts and their floors, the
+# branch, HEAD and the verdict, GATE_GREEN only when every step passed on this HEAD. The HEAD
+# is the one the passed steps ran on (pinned after apply and regenerate), not one a step or
+# something beside the gate moved to.
 write_result() {
   local id
   {
     for id in "${IDS[@]}"; do echo "step $id ${STATUS[$id]:-not-run}"; done
     for id in nextest ui e2e; do echo "tests-$id ${INFO[tests-$id]:-}"; done
+    for id in nextest ui e2e; do echo "floor-$id ${INFO[floor-$id]:-}"; done
     echo "branch $(git rev-parse --abbrev-ref HEAD 2>/dev/null)"
-    echo "head $(git rev-parse HEAD 2>/dev/null)"
+    echo "head ${CHECK_HEAD:-$(git rev-parse HEAD 2>/dev/null)}"
     echo "$1"
   } > "$RESULT"
 }
-# The number of tests a nextest Summary line on standard input names.
+# The test count of a tests-<kind> line on standard input: the tests nextest ran, the UI tests
+# in total, the end-to-end tests that passed (flaky ones included).
 test_count() {
-  grep -oE '[0-9]+ tests? run' | head -1 | grep -oE '^[0-9]+'
+  case $1 in
+    nextest) grep -oE '[0-9]+ tests? run' | grep -oE '^[0-9]+' ;;
+    ui) grep -oE '\([0-9]+\)' | tail -1 | tr -d '()' ;;
+    e2e) grep -oE '[0-9]+ (passed|flaky)' | awk '{ s += $1 } END { if (NR) print s }' ;;
+  esac | head -1
+}
+# Fewer tests than the floor means tests were lost, not that they pass. The floor is the count
+# of the last green gate, or the number in TENKO_GATE_MIN_TESTS (nextest),
+# TENKO_GATE_MIN_UI_TESTS or TENKO_GATE_MIN_E2E_TESTS after a deliberate removal of tests.
+check_floor() { # <kind> <environment variable>
+  local count min source
+  count=$(test_count "$1" <<< "${INFO[tests-$1]:-}")
+  [ -n "$count" ] || fail "$1 (no test count in its output)"
+  if [ -n "${!2:-}" ]; then
+    min=${!2} source=$2
+  else
+    min=$(grep "^tests-$1 " "$LAST_GREEN" 2>/dev/null | test_count "$1") source=$LAST_GREEN
+  fi
+  INFO[floor-$1]=${min:+"$min ($source)"}
+  [ -z "$min" ] || [ "$count" -ge "$min" ] || fail "$1 ran $count tests, fewer than the floor of $min ($source)"
 }
 
 # What the guard holds HEAD to, recorded by the first step: the base, then the subject of every
@@ -166,18 +189,23 @@ step_test_lint() {
 # A UI test file that fails in the full run is run again alone: one that passes alone is named
 # in the result, one that fails alone too fails the step.
 step_ui() {
-  local out="$P-ui-tests.txt" rc files f failed=""
+  local out="$P-ui-tests.txt" rc files f counted failed=""
   (cd ui && npm run -s typecheck && npm run -s lint) || fail ui
   (cd ui && npm run -s test) > "$out" 2>&1
   rc=$?
   grep -E "×|FAIL |Test Files|Tests |Errors " "$out" | head -40
   grep -E "^\s*(Test Files|Tests|Errors) " "$out" >&3
   INFO[tests-ui]=$(grep -m1 -E '^\s*Tests ' "$out" | sed -E 's/^\s+//')
+  check_floor ui TENKO_GATE_MIN_UI_TESTS
   [ "$rc" = 0 ] && return 0
   # An error outside a test names no file to run alone; a rerun of the failed files would hide it.
   ! grep -qE "Unhandled (Error|Rejection)|^\s*Errors\s+[0-9]+ error" "$out" || fail "ui (errors outside the tests in $out)"
-  files=$(grep -oE "FAIL +src/[^ ]+" "$out" | awk '{print $2}' | sort -u)
+  files=$(grep -oE "FAIL +[^ >]+" "$out" | awk '{print $2}' | sort -u)
   [ -n "$files" ] || fail "ui (no failed test file named in $out)"
+  # A failed file the list missed would never be rerun: the summary's count must be covered.
+  counted=$(grep -m1 -E '^\s*Test Files ' "$out" | grep -oE '[0-9]+ failed' | grep -oE '^[0-9]+')
+  [ -n "$counted" ] && [ "$counted" -le "$(wc -w <<< "$files")" ] ||
+    fail "ui (the summary counts ${counted:-no} failed files, the output names $(wc -w <<< "$files"))"
   tell "the UI tests failed in the full run; each failed file alone:"
   for f in $files; do
     if (cd ui && npx vitest run "$f" 2>&1 | grep -E "Test Files|Tests |×"; exit "${PIPESTATUS[0]}"); then
@@ -209,17 +237,19 @@ step_clippy() {
 # pipefail carries a failure out: wsl.exe hands the command line to a shell that expands it
 # once more, so a `${PIPESTATUS[0]}` in it is empty before the pipeline has run.
 step_clippy_linux() {
-  local sha common
+  local sha common linted
   sha=$(git rev-parse HEAD)
   common=$(git rev-parse --path-format=absolute --git-common-dir)
-  (wsl -d "$DISTRO" -- bash -lc "set -o pipefail; cd $WSL_CHECKOUT && git fetch -q \"\$(wslpath -u '$common')\" merge-$NAME && git checkout -q --detach $sha && TENKO_UI_STUB=1 CARGO_INCREMENTAL=0 cargo clippy --workspace --all-targets --locked -- -D warnings 2>&1 | { grep -vE '^\s*(Compiling|Checking)' || true; } | tail -20" 2>&1 |
+  (wsl -d "$DISTRO" -- bash -lc "set -o pipefail; cd $WSL_CHECKOUT && git fetch -q \"\$(wslpath -u '$common')\" merge-$NAME && git checkout -q -f --detach $sha && git clean -fdq && TENKO_UI_STUB=1 CARGO_INCREMENTAL=0 cargo clippy --workspace --all-targets --locked -- -D warnings 2>&1 | { grep -vE '^\s*(Compiling|Checking)' || true; } | tail -20" 2>&1 |
     grep -v "Failed to translate"; exit "${PIPESTATUS[0]}") || fail clippy-linux
+  linted=$(wsl -d "$DISTRO" -- bash -lc "cd $WSL_CHECKOUT && git rev-parse HEAD" 2>/dev/null | tr -d '\r')
+  [ "$linted" = "$sha" ] || fail "clippy-linux (the WSL checkout is at ${linted:-an unknown commit}, not $sha)"
 }
 
 # Every test runs; the tests that fail in the full run run again alone, on one thread. One that
 # passes alone is named in the result, one that fails alone too fails the step.
 step_nextest() {
-  local out="$P-nextest.txt" alone="$P-nextest-alone.txt" rc names filter status test count min
+  local out="$P-nextest.txt" alone="$P-nextest-alone.txt" rc names filter status test
   CARGO_TARGET_DIR="$T_TESTS" cargo nextest run --workspace --all-features --locked --test-threads "$THREADS" --no-fail-fast 2>&1 |
     grep -v "^\s*Compiling\|^\s*Checking\|^\s*Blocking\|^\s*Finished\|^\s*PASS\|^\s*SLOW" > "$out"
   rc=${PIPESTATUS[0]}
@@ -228,18 +258,13 @@ step_nextest() {
   grep -E '^\s*Summary' "$out" >&3
   cp target/nextest/default/junit.xml "$P-junit.xml" 2>/dev/null || true
   INFO[tests-nextest]=$(grep -m1 -E '^\s*Summary' "$out" | sed -E 's/^\s+//')
-  count=$(test_count <<< "${INFO[tests-nextest]}")
-  [ -n "$count" ] || fail "nextest (no Summary line in $out)"
-  # Fewer tests than the last green gate means tests were lost, not that they pass.
-  min=$(grep '^tests-nextest ' "$LAST_GREEN" 2>/dev/null | test_count)
-  [ -z "$min" ] || [ "$count" -ge "$min" ] ||
-    fail "nextest ran $count tests, fewer than the $min of the last green gate ($LAST_GREEN)"
+  check_floor nextest TENKO_GATE_MIN_TESTS
   [ "$rc" = 0 ] && return 0
   names=$(grep -E "^\s*($NOT_PASSED) \[" "$out" | sed -E "s/^\s*($NOT_PASSED) \[[^]]*\] \([^)]*\) \S+ //" | sort -u)
   [ -n "$names" ] || fail "nextest (no failed test named in $out)"
   filter=$(printf '%s\n' "$names" | sed -E 's/^(.*)$/test(=\1)/' | paste -sd'|' -)
   tell "nextest failed in the full run; the failed tests alone, one thread:"
-  CARGO_TARGET_DIR="$T_TESTS" cargo nextest run --workspace --all-features --locked --test-threads 1 --no-fail-fast -E "$filter" 2>&1 |
+  CARGO_TARGET_DIR="$T_TESTS" cargo nextest run --workspace --all-features --locked --test-threads 1 --no-fail-fast --no-tests=fail -E "$filter" 2>&1 |
     grep -E "^\s*(Summary|PASS|$NOT_PASSED) \[" > "$alone"
   rc=${PIPESTATUS[0]}
   cat "$alone"
@@ -249,9 +274,14 @@ step_nextest() {
   [ "$rc" = 0 ] || fail "nextest (also alone)"
 }
 
-# The cluster's tests as CI runs them: one process per test binary, where its tests share state.
+# The tests of the CI cluster job (.github/workflows/ci.yml), as it runs them: one process per
+# test binary, where its tests share state.
 step_cluster() {
-  CARGO_TARGET_DIR="$T_TESTS" cargo test --locked -p tenko-cluster --tests 2>&1 |
+  local smoke=() f
+  for f in crates/tenko/tests/cluster_smoke*.rs; do [ -e "$f" ] && smoke+=(--test "$(basename "$f" .rs)"); done
+  { CARGO_TARGET_DIR="$T_TESTS" cargo test --locked -p tenko-store --test conformance_mem --test conformance_raft &&
+    CARGO_TARGET_DIR="$T_TESTS" cargo test --locked -p tenko-cluster --tests &&
+    CARGO_TARGET_DIR="$T_TESTS" cargo test --locked -p tenko --test node_cluster "${smoke[@]}"; } 2>&1 |
     grep -E "^test result|\.\.\. FAILED|panicked at" | tail -30
   [ "${PIPESTATUS[0]}" = 0 ] || fail "cargo test in one process"
 }
@@ -293,6 +323,7 @@ step_e2e() {
   tail -15 "$out"
   INFO[tests-e2e]=$(grep -E '^\s*[0-9]+ (passed|failed|flaky|skipped|did not run)' "$out" | sed -E 's/^\s+//' | paste -sd, -)
   [ "$rc" = 0 ] || fail e2e
+  check_floor e2e TENKO_GATE_MIN_E2E_TESTS
 }
 
 # ---------------------------------------------------------------------------------------------
@@ -339,14 +370,17 @@ for v in "${REQUIRED[@]}"; do [ -n "${!v:-}" ] || missing+=("$v"); done
 WT=$TENKO_GATE_WORKTREE OUT=$TENKO_GATE_OUT_DIR
 T_MAIN=$TENKO_GATE_TARGET_DIR T_TESTS=$TENKO_GATE_TESTS_TARGET_DIR T_FUZZ=$TENKO_GATE_FUZZ_TARGET_DIR
 DISTRO=$TENKO_GATE_WSL_DISTRO WSL_CHECKOUT=$TENKO_GATE_WSL_CHECKOUT
-THREADS=${TENKO_GATE_TEST_THREADS:-6} JOBS=${TENKO_GATE_BUILD_JOBS:-6} MIN_FREE=${TENKO_GATE_MIN_FREE_GB:-0}
-[[ "$THREADS" =~ ^[1-9][0-9]*$ && "$JOBS" =~ ^[1-9][0-9]*$ && "$MIN_FREE" =~ ^[0-9]+$ ]] ||
-  die "TENKO_GATE_TEST_THREADS and TENKO_GATE_BUILD_JOBS are positive numbers, TENKO_GATE_MIN_FREE_GB a number"
+THREADS=${TENKO_GATE_TEST_THREADS:-6} JOBS=${TENKO_GATE_BUILD_JOBS:-6} MIN_FREE=${TENKO_GATE_MIN_FREE_GB:-150}
+[[ "$THREADS" =~ ^[1-9][0-9]*$ && "$JOBS" =~ ^[1-9][0-9]*$ ]] ||
+  die "TENKO_GATE_TEST_THREADS and TENKO_GATE_BUILD_JOBS are positive numbers"
+for v in TENKO_GATE_MIN_FREE_GB TENKO_GATE_MIN_TESTS TENKO_GATE_MIN_UI_TESTS TENKO_GATE_MIN_E2E_TESTS; do
+  [[ "${!v:-0}" =~ ^[0-9]+$ ]] || die "$v is a number: ${!v}"
+done
 # Relative paths would land inside the worktree or, for the fuzz package, under fuzz/.
 for v in TENKO_GATE_WORKTREE TENKO_GATE_OUT_DIR TENKO_GATE_TARGET_DIR TENKO_GATE_TESTS_TARGET_DIR TENKO_GATE_FUZZ_TARGET_DIR; do
   [[ "${!v}" =~ ^([A-Za-z]:)?/ ]] || die "$v is not an absolute path: ${!v}"
 done
-# The outputs of a run; a run with --from keeps its own beside those of the full run.
+# The outputs of a run; a run with --continue-from keeps its own beside those of the full run.
 P="$OUT/gate-$NAME$([ "$START" -gt 0 ] && echo "-from-$FROM")"
 NOTES="$OUT/gate-$NAME-alone.txt"
 # Shared by the runs of one name: the requested commits and the result a --continue-from run
@@ -394,9 +428,12 @@ case "$GATE_DIR/" in
   "$WT_REAL"/*) die "run the gate from another checkout than TENKO_GATE_WORKTREE: its first step resets that worktree" ;;
 esac
 cd "$WT" || die "cannot enter $WT"
+# A full drive kills builds and the store under test halfway; 0 turns the check off.
 if [ "$MIN_FREE" -gt 0 ]; then
-  mkdir -p "$T_TESTS" || die "cannot create $T_TESTS"
-  free=$(df -BG --output=avail "$T_TESTS" | tail -1 | tr -dc 0-9)
+  d=$T_TESTS
+  while [ ! -d "$d" ]; do d=$(dirname "$d"); done
+  free=$(df -BG --output=avail "$d") || die "cannot read the free space of $d"
+  free=$(tail -1 <<< "$free" | tr -dc 0-9)
   [ "${free:-0}" -ge "$MIN_FREE" ] || die "the drive of $T_TESTS has ${free:-0} GB free, TENKO_GATE_MIN_FREE_GB asks for $MIN_FREE"
 fi
 if [ "$START" -gt 0 ]; then
@@ -407,12 +444,12 @@ if [ "$START" -gt 0 ]; then
     while read -r key val; do
       case $key in
         step) STATUS[${val%% *}]=${val#* } ;;
-        tests-*) INFO[$key]=$val ;;
+        tests-* | floor-*) INFO[$key]=$val ;;
       esac
     done < "$RESULT"
   fi
-  for ((i = START; i < ${#IDS[@]}; i++)); do unset "STATUS[${IDS[$i]}]" "INFO[tests-${IDS[$i]}]"; done
-  [ "$START" -lt 2 ] || CHECK_HEAD=$(git rev-parse HEAD)
+  for ((i = START; i < ${#IDS[@]}; i++)); do unset "STATUS[${IDS[$i]}]" "INFO[tests-${IDS[$i]}]" "INFO[floor-${IDS[$i]}]"; done
+  CHECK_HEAD=$(git rev-parse HEAD)
 fi
 LOG="$P.log"
 : > "$LOG" || die "cannot write $LOG"
@@ -426,7 +463,7 @@ for ((i = START; i < ${#IDS[@]}; i++)); do
   [ "$CURRENT" = apply ] || guard
   "step_${CURRENT//-/_}" || fail "the step ended with status $?"
   STATUS[$CURRENT]=pass
-  [ "$CURRENT" != regenerate ] || CHECK_HEAD=$(git rev-parse HEAD)
+  case $CURRENT in apply | regenerate) CHECK_HEAD=$(git rev-parse HEAD) ;; esac
 done
 CURRENT=done
 step "done"

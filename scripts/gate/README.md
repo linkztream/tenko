@@ -50,7 +50,8 @@ the names of all missing ones.
 | `TENKO_GATE_WSL_CHECKOUT` | yes | The clone inside that distribution, as its shell writes it (`'~/tenko'`, quoted). |
 | `TENKO_GATE_TEST_THREADS` | no, 6 | Test threads of the full nextest run. |
 | `TENKO_GATE_BUILD_JOBS` | no, 6 | `CARGO_BUILD_JOBS` of every cargo command. |
-| `TENKO_GATE_MIN_FREE_GB` | no, 0 | The gate does not start when the drive of `TENKO_GATE_TESTS_TARGET_DIR` has fewer GB free. |
+| `TENKO_GATE_MIN_FREE_GB` | no, 150 | The gate does not start when the drive of `TENKO_GATE_TESTS_TARGET_DIR` has fewer GB free; `0` turns the check off. |
+| `TENKO_GATE_MIN_TESTS`, `TENKO_GATE_MIN_UI_TESTS`, `TENKO_GATE_MIN_E2E_TESTS` | no | The floor of the nextest, UI and end-to-end counts instead of the last green gate's (see The result file). |
 | `TENKO_GATE_GITHUB_REPO` | for `watch-ci.sh` | The repository on GitHub, `<owner>/<repository>`. |
 
 Keep the target directories between runs: a run then builds only what changed.
@@ -96,7 +97,8 @@ refuses (a red step named `guard: ...`) when:
 - the worktree has a change or an untracked file;
 - HEAD is not exactly the requested commits, in order, on the recorded base, plus at most the
   regeneration commit (a commit too many or too few, or a different base);
-- HEAD moved after the regeneration step;
+- HEAD moved after the apply or the regeneration step (the result then names the HEAD the
+  passed steps ran on, so a `--continue-from` on the moved HEAD does not count them);
 - there is no record of the requested commits (a `--continue-from` without a first run).
 
 The terminal shows each step's heading as it starts, the test summaries, the reruns and the
@@ -142,7 +144,7 @@ its Unreleased section names a work package (`WP` and a digit).
 
 ## The steps
 
-`--list` prints them with their identifiers, which `--from` takes and the result line names.
+`--list` prints them with their identifiers, which `--continue-from` takes and the result line names.
 
 | Step | Heading | What it runs | What a green step proves |
 |---|---|---|---|
@@ -154,9 +156,9 @@ its Unreleased section names a work package (`WP` and a digit).
 | `ui-build` | ui build + size | `npm run build`, `npm run size` | The UI builds and stays within its size budget. |
 | `fmt` | fmt | `cargo fmt --all -- --check` | The Rust code is formatted. |
 | `clippy` | clippy | `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings` | No clippy warning on Windows, all features. |
-| `clippy-linux` | clippy (linux, wsl) | the same clippy (without `--all-features`) on the merge commit in the WSL clone | No warning in the Linux-only code. |
+| `clippy-linux` | clippy (linux, wsl) | the same clippy (without `--all-features`) on the merge commit in the WSL clone, checked out with `-f` and cleaned first; the step fails when that clone is not at the merge commit afterwards | No warning in the Linux-only code. |
 | `nextest` | nextest | `cargo nextest run --workspace --all-features --locked --no-fail-fast` | Every Rust test passes (see Reruns), and no fewer run than in the last green gate. |
-| `cluster` | cargo test, one process per test binary | `cargo test --locked -p tenko-cluster --tests`, as the CI cluster job | The cluster's tests pass with the tests of one binary in one process. |
+| `cluster` | cargo test, one process per test binary | what the CI cluster job runs: `cargo test --locked` of `tenko-store`'s `conformance_mem` and `conformance_raft`, of `-p tenko-cluster --tests`, and of `tenko`'s `node_cluster` and `cluster_smoke*` | The cluster's tests pass with the tests of one binary in one process. |
 | `trace` | trace check, script tests | `requirement-trace.mjs --check` for phases 1 to 4, `node --test "scripts/*.test.mjs"` | The committed traces are current and the scripts' tests pass. |
 | `changelog` | changelog | `changelog.mjs validate`, `changelog.mjs check --base <recorded base> --head HEAD` | The changelog parses, and a product change comes with an entry or `Changelog: none`. |
 | `deny` | deny | `cargo deny check` | Advisories, bans, licenses and sources pass `deny.toml`. |
@@ -173,10 +175,13 @@ Every cargo command runs with `CARGO_BUILD_JOBS` from the configuration,
 A test that fails in the full run, on a machine loaded by everything else the gate does, is
 run again alone to tell load from a defect:
 
-- `ui`: each failed test file again alone (`npx vitest run <file>`). An error outside the
-  tests (an unhandled error or rejection) names no file to rerun and fails the step at once.
+- `ui`: each failed test file again alone (`npx vitest run <file>`), wherever it lives
+  (`src/`, `scripts/`, `e2e/support/`). An error outside the tests (an unhandled error or
+  rejection) names no file to rerun and fails the step at once, and so does a summary that
+  counts more failed files than the output names.
 - `nextest`: every test that did not pass (failed, timed out, leaked a process or ended on a
-  signal) again, together on one thread (`--test-threads 1`, a filter of their names).
+  signal) again, together on one thread (`--test-threads 1`, a filter of their names,
+  `--no-tests=fail` so that a filter that matches nothing fails).
 
 When every rerun passes, the step is green, and the result names each test that passed only
 alone above the last line. When one fails alone too, the step is red. The names are kept in
@@ -217,16 +222,22 @@ step test-lint not-run
 tests-nextest Summary [ 812.004s] 4321 tests run: 4321 passed, 12 skipped
 tests-ui Tests  1234 passed (1234)
 tests-e2e 78 passed (6.1m)
+floor-nextest 4321 (F:/gate-out/gate-last-green.txt)
+floor-ui 1234 (F:/gate-out/gate-last-green.txt)
+floor-e2e 78 (F:/gate-out/gate-last-green.txt)
 branch merge-batch
 head 0a1b2c3d...
 GATE_RED spelling: spelling
 ```
 
 One line per step (`pass`, `fail` or `not-run`), the nextest Summary line, the UI and
-end-to-end counts, the branch, HEAD, and the verdict on the last line: `GATE_GREEN` only when
-every step passed on this HEAD, else `GATE_RED <step>: <reason>`. The nextest step fails when
-the full run counts fewer tests than `gate-last-green.txt`: tests lost are not tests passed.
-After a deliberate removal of tests, remove that file and say so in the batch report.
+end-to-end counts with their floors, the branch, the HEAD the passed steps ran on, and the
+verdict on the last line: `GATE_GREEN` only when every step passed on this HEAD, else
+`GATE_RED <step>: <reason>`. A step fails when its count is below its floor: tests lost are
+not tests passed. The floor is the count in `gate-last-green.txt` (the tests nextest ran, the
+UI tests in total, the end-to-end tests passed or flaky). After a deliberate removal of tests,
+set `TENKO_GATE_MIN_TESTS`, `TENKO_GATE_MIN_UI_TESTS` or `TENKO_GATE_MIN_E2E_TESTS` to the
+new count for that run; the result records the floor and where it came from.
 
 ## `watch-ci.sh`
 
