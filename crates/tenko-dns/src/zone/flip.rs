@@ -515,6 +515,7 @@ fn plan_flip(
     };
     batch.expect_typed(&ZONES, &id, Some(row.revision));
     batch.put_typed(&ZONES, &id, &zone)?;
+    batch.bump(super::zone_set());
     let origins: Vec<FlipOriginCount> = counts.0.into_values().collect();
     draft = draft.with_context("serial", serial.to_string());
     for item in &origins {

@@ -1874,3 +1874,299 @@ async fn a_fenced_batch_after_a_new_leader_took_office_writes_nothing() {
             .expect("the current epoch writes");
     }
 }
+
+// ----- the zone set and staging into a caller's batch ------------------------------------
+
+async fn zone_set(store: &MemStore) -> u64 {
+    let view = store.read(ReadConsistency::Local).await.expect("view");
+    view.counter(&super::zone_set()).expect("counter")
+}
+
+fn ns(owner: &str, host: &str) -> Change {
+    Change {
+        rtype: Rtype::NS,
+        records: vec![RecordData::Ns { host: name(host) }],
+        ..a(owner, &[])
+    }
+}
+
+fn stage_on(
+    view: &dyn tenko_store::ReadView,
+    zone: &tenko_core::dns::Zone,
+    changes: &[Change],
+    batch: &mut WriteBatch,
+) -> (Vec<super::records::Diff>, Vec<super::records::SerialStep>) {
+    let limits = JournalLimits::default();
+    super::records::stage_records(view, zone, changes, &cx(), limits, usize::MAX, batch)
+        .expect("staged")
+}
+
+/// The zone set moves with what answers: zones, their kind and scopes, and NS data; an
+/// address record leaves it as it is. `served` changes only in a flip, the step tested here.
+#[tokio::test]
+async fn the_zone_set_moves_with_zones_scopes_kinds_and_ns_only() {
+    let (service, store) = new_service();
+    let mut last = zone_set(&store).await;
+    let mut moved = async |what: &str| {
+        let now = zone_set(&store).await;
+        assert_eq!(now != last, !what.starts_with("no:"), "{what}");
+        last = now;
+    };
+    let zone = service
+        .create(&cx(), new_zone("example.test"))
+        .await
+        .expect("create")
+        .zone;
+    moved("a zone create").await;
+    let write = |changes: Vec<Change>| {
+        let service = Arc::clone(&service);
+        async move {
+            service
+                .change_records(&cx(), zone.id, &changes, false)
+                .await
+                .expect("write");
+        }
+    };
+    write(vec![a("www.example.test", &["192.0.2.1"])]).await;
+    moved("no: an A record").await;
+    write(vec![ns("sub.example.test", "ns1.sub.example.test")]).await;
+    moved("a delegation NS").await;
+    write(vec![ns("example.test", "ns2.example.test")]).await;
+    moved("an apex NS (the accepted over-bump)").await;
+
+    let mut scoped = new_zone("two.test");
+    scoped.scopes = vec![tenko_core::dns::ZoneScope {
+        name: ScopeName::new("inside").expect("scope"),
+        description: None,
+    }];
+    let two = service.create(&cx(), scoped).await.expect("create").zone;
+    moved("a second zone").await;
+    let only_default = super::ZoneChange {
+        scopes: Some(vec![tenko_core::dns::ZoneScope::default_scope()]),
+        ..super::ZoneChange::default()
+    };
+    service
+        .update(&cx(), two.id, only_default, None)
+        .await
+        .expect("a scope removed");
+    moved("a scope removal").await;
+    let description = super::ZoneChange {
+        description: Some("lab".to_owned()),
+        ..super::ZoneChange::default()
+    };
+    service
+        .update(&cx(), two.id, description, None)
+        .await
+        .expect("a description");
+    moved("no: a description").await;
+
+    let flip = tenko_core::dns::ZoneFlip::Secondary {
+        primaries: vec![tenko_core::dns::PrimaryServer {
+            address: "192.0.2.53".parse().expect("address"),
+            port: 53,
+            key: None,
+            xot: false,
+            tls_name: None,
+        }],
+    };
+    service
+        .flip(&cx(), zone.id, &flip, None)
+        .await
+        .expect("the flip");
+    moved("a flip (kind, served)").await;
+    service.delete(&cx(), two.id, None).await.expect("delete");
+    moved("a zone delete").await;
+}
+
+/// Two services on one store share no lock: the batch planned second on the same view is
+/// stale, and its service plans it again. This passes without any lock by design: the
+/// preconditions, not a lock, keep the writes correct.
+#[tokio::test]
+async fn two_services_one_store_cannot_both_commit_one_view() {
+    let (first, store) = new_service();
+    let second = ZoneService::with_direct_jobs(
+        Arc::clone(&store) as Arc<dyn Store>,
+        None,
+        ZoneConfig::default(),
+    );
+    let zone = first
+        .create(&cx(), new_zone("example.test"))
+        .await
+        .expect("create")
+        .zone;
+    let one = [a("one.example.test", &["192.0.2.1"])];
+    let two = [a("two.example.test", &["192.0.2.2"])];
+    let (view_one, view_two) = (
+        first.view(None).await.expect("view"),
+        second.view(None).await.expect("view"),
+    );
+    assert_eq!(view_one.revision(), view_two.revision());
+    let (mut batch_one, mut batch_two) = (
+        WriteBatch::for_request(&cx()),
+        WriteBatch::for_request(&cx()),
+    );
+    stage_on(view_one.as_ref(), &zone, &one, &mut batch_one);
+    stage_on(view_two.as_ref(), &zone, &two, &mut batch_two);
+    store.propose(batch_one).await.expect("the first commits");
+    store
+        .propose(batch_two)
+        .await
+        .expect_err("the second, planned on the same view, is stale");
+    second
+        .change_records(&cx(), zone.id, &two, false)
+        .await
+        .expect("the second service plans again");
+    let summary = summary(&first, zone.id).await;
+    assert_eq!((summary.rrsets, summary.soa_serial), (4, 3));
+}
+
+/// A records change staged into a caller's batch commits with the caller's rows or not at
+/// all; an empty diff stages nothing, and the service then writes nothing.
+#[tokio::test]
+async fn stage_records_commits_with_the_callers_rows_and_an_empty_diff_writes_nothing() {
+    let (service, store) = new_service();
+    let zone = service
+        .create(&cx(), new_zone("example.test"))
+        .await
+        .expect("create")
+        .zone;
+    let caller = tenko_core::CounterKey::new("dns.test_caller");
+    let host = [a("host.example.test", &["192.0.2.7"])];
+    let view = service.view(None).await.expect("view");
+    let mut batch = WriteBatch::for_request(&cx());
+    let (diff, serials) = stage_on(view.as_ref(), &zone, &host, &mut batch);
+    assert_eq!((diff.len(), serials.len()), (1, 1));
+    batch.bump(caller.clone());
+    let mut refused = batch.clone();
+    refused.expect_counter(caller.clone(), 5);
+    store
+        .propose(refused)
+        .await
+        .expect_err("the caller's precondition fails");
+    let view = service.view(None).await.expect("view");
+    assert_eq!(view.counter(&caller).expect("counter"), 0);
+    assert_eq!(
+        summary(&service, zone.id).await.rrsets,
+        2,
+        "nothing written"
+    );
+    store.propose(batch).await.expect("both commit");
+    let view = service.view(None).await.expect("view");
+    assert_eq!(view.counter(&caller).expect("counter"), 1);
+    assert_eq!(summary(&service, zone.id).await.rrsets, 3);
+
+    let mut again = WriteBatch::for_request(&cx());
+    let (diff, serials) = stage_on(view.as_ref(), &zone, &host, &mut again);
+    assert!(diff.is_empty() && serials.is_empty());
+    assert!(again.mutations.is_empty() && again.preconditions.is_empty() && again.audit.is_empty());
+    let outcome = service
+        .change_records(&cx(), zone.id, &host, false)
+        .await
+        .expect("no change");
+    assert!(outcome.written.is_none(), "no revision, no job");
+}
+
+/// A store that commits one other batch just before the first batch proposed through it,
+/// and counts the batches that write a zone row.
+struct Interloper {
+    inner: Arc<MemStore>,
+    first: std::sync::Mutex<Option<WriteBatch>>,
+    zone_writes: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl Store for Interloper {
+    async fn propose(
+        &self,
+        batch: WriteBatch,
+    ) -> Result<tenko_store::Committed, tenko_store::StoreError> {
+        let other = self.first.lock().expect("first").take();
+        if let Some(other) = other {
+            self.inner.propose(other).await.expect("the other write");
+        }
+        let zones = tenko_core::dns::tables::ZONES.name();
+        if batch
+            .mutations
+            .iter()
+            .any(|m| matches!(m, tenko_store::Mutation::Put { table, .. } if table == zones))
+        {
+            self.zone_writes
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        self.inner.propose(batch).await
+    }
+
+    async fn read(
+        &self,
+        consistency: ReadConsistency,
+    ) -> Result<Arc<dyn tenko_store::ReadView>, tenko_store::StoreError> {
+        self.inner.read(consistency).await
+    }
+
+    fn watch(
+        &self,
+        from: Option<tenko_core::Revision>,
+        filter: tenko_store::WatchFilter,
+    ) -> Result<tenko_store::ChangeStream, tenko_store::StoreError> {
+        self.inner.watch(from, filter)
+    }
+
+    fn register_index(
+        &self,
+        index: Arc<dyn tenko_store::DerivedIndex>,
+    ) -> Result<(), tenko_store::StoreError> {
+        self.inner.register_index(index)
+    }
+
+    fn status(&self) -> tenko_store::StoreStatus {
+        self.inner.status()
+    }
+
+    fn leadership(&self) -> tokio::sync::watch::Receiver<Option<tenko_store::Leadership>> {
+        self.inner.leadership()
+    }
+}
+
+/// A delegation written between a zone create's plan and its commit moves the zone set:
+/// the create is stale, plans once more, and both writes stand.
+#[tokio::test]
+async fn a_zone_create_beside_an_ns_write_plans_again_and_both_commit() {
+    let (service, store) = new_service();
+    let zone = service
+        .create(&cx(), new_zone("example.test"))
+        .await
+        .expect("create")
+        .zone;
+    let view = service.view(None).await.expect("view");
+    let mut delegation = WriteBatch::for_request(&cx());
+    let delegate = [ns("sub.example.test", "ns1.sub.example.test")];
+    stage_on(view.as_ref(), &zone, &delegate, &mut delegation);
+    let interloper = Arc::new(Interloper {
+        inner: Arc::clone(&store),
+        first: std::sync::Mutex::new(Some(delegation)),
+        zone_writes: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let creating = ZoneService::with_direct_jobs(
+        Arc::clone(&interloper) as Arc<dyn Store>,
+        None,
+        ZoneConfig::default(),
+    );
+    creating
+        .create(&cx(), new_zone("other.test"))
+        .await
+        .expect("the create plans again and commits");
+    assert_eq!(
+        interloper
+            .zone_writes
+            .load(std::sync::atomic::Ordering::SeqCst),
+        2,
+        "one stale attempt, one commit"
+    );
+    let view = service.view(None).await.expect("view");
+    assert_eq!(ZoneService::zones(view.as_ref()).expect("zones").len(), 2);
+    assert_eq!(
+        summary(&service, zone.id).await.rrsets,
+        3,
+        "the delegation stands"
+    );
+}

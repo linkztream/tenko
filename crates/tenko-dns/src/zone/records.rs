@@ -246,8 +246,35 @@ pub(crate) fn plan(
     limits: JournalLimits,
     max_changes: usize,
 ) -> ZoneResult<BatchPlan> {
+    let mut batch = WriteBatch::for_request(cx);
+    let (diff, serials) = stage_records(view, zone, changes, cx, limits, max_changes, &mut batch)?;
+    let batch = (!diff.is_empty()).then_some(batch);
+    Ok(BatchPlan {
+        diff,
+        serials,
+        batch,
+    })
+}
+
+/// Stages `changes` into a caller's `batch` planned on `view`: [`check`], then the RRsets
+/// with the revisions they were read at, the serial step and journal entry of each scope,
+/// and the audit record. An empty diff stages nothing. One zone is staged once per batch:
+/// a second staging would step the serial again from the same SOA.
+///
+/// # Errors
+///
+/// As [`plan`].
+pub fn stage_records(
+    view: &dyn ReadView,
+    zone: &Zone,
+    changes: &[Change],
+    cx: &RequestCtx,
+    limits: JournalLimits,
+    max_changes: usize,
+    batch: &mut WriteBatch,
+) -> ZoneResult<(Vec<Diff>, Vec<SerialStep>)> {
     let checked = check(view, zone, changes, cx, max_changes)?;
-    stage(view, zone, changes, cx, limits, checked)
+    stage(view, zone, changes, cx, limits, checked, batch)
 }
 
 /// What [`check`] found: the diff, the revisions of the RRsets it read, and the RRsets
@@ -522,8 +549,8 @@ pub(crate) fn check(
     })
 }
 
-/// Stages what [`check`] found: the RRsets, the serial step and the journal entry of each
-/// scope, and the audit record (none when nothing changes).
+/// Stages what [`check`] found into `batch`: the RRsets, the serial step and the journal
+/// entry of each scope, and the audit record (nothing when nothing changes).
 fn stage(
     view: &dyn ReadView,
     zone: &Zone,
@@ -531,27 +558,23 @@ fn stage(
     cx: &RequestCtx,
     limits: JournalLimits,
     checked: Checked,
-) -> ZoneResult<BatchPlan> {
+    batch: &mut WriteBatch,
+) -> ZoneResult<(Vec<Diff>, Vec<SerialStep>)> {
     let Checked {
         diff,
         before,
         taken_over,
     } = checked;
     if diff.is_empty() {
-        return Ok(BatchPlan {
-            diff,
-            serials: Vec::new(),
-            batch: None,
-        });
+        return Ok((diff, Vec::new()));
     }
     let stamp = Stamp::new(cx.now, cx.principal.clone());
-    let mut batch = WriteBatch::for_request(cx);
     for item in &diff {
         let revision = before.get(&item.key).copied();
         batch.expect_typed(&RRSETS, &item.key, revision);
         match (&item.before, &item.after) {
-            (before, Some(after)) => stage_put(&mut batch, before.as_ref(), after)?,
-            (Some(before), None) => stage_delete(&mut batch, before),
+            (before, Some(after)) => stage_put(batch, before.as_ref(), after)?,
+            (Some(before), None) => stage_delete(batch, before),
             (None, None) => {}
         }
     }
@@ -560,9 +583,7 @@ fn stage(
     scopes.dedup();
     for scope in scopes {
         let (removed, added) = journal_diff(diff.iter().filter(|item| &item.key.scope == scope));
-        let step = stage_serial_step(
-            &mut batch, view, zone, scope, &stamp, limits, removed, added,
-        )?;
+        let step = stage_serial_step(batch, view, zone, scope, &stamp, limits, removed, added)?;
         serials.push(step);
     }
     let action = if changes.iter().any(|change| change.origin == Origin::Ipam) {
@@ -581,11 +602,7 @@ fn stage(
         draft = draft.with_context("take_over", taken_over.join(", "));
     }
     batch.audit(draft);
-    Ok(BatchPlan {
-        diff,
-        serials,
-        batch: Some(batch),
-    })
+    Ok((diff, serials))
 }
 
 /// Plans `changes` against `view` as a batch would, the serial step, the stored rows and the

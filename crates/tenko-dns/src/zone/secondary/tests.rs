@@ -599,3 +599,37 @@ fn a_root_zone_does_not_refuse_every_member() {
         Ok(vec![name("member.example.test")])
     );
 }
+
+/// A transfer whose NS set is unchanged leaves the zone set as it is; one that changes the
+/// NS set bumps it, as every other NS writer does.
+#[test]
+fn a_transfer_bumps_the_zone_set_only_when_its_ns_changes() {
+    let zone = secondary();
+    let before = copy_of(&zone, &full(7, &[1]));
+    let bumps = |fetched: &Fetched| {
+        let after = target(&zone, &before, fetched, &stamp()).expect("target");
+        let mut batch = WriteBatch::new(Principal::system(SystemComponent::Dns), Timestamp::now());
+        stage_changes(&mut batch, &diff(&before, &after)).expect("staged");
+        let zone_set = super::super::zone_set();
+        batch
+            .mutations
+            .iter()
+            .filter(
+                |m| matches!(m, tenko_store::Mutation::Bump { counter } if *counter == zone_set),
+            )
+            .count()
+    };
+    assert_eq!(bumps(&full(8, &[1, 2])), 0, "an A changed, the NS set kept");
+    let Fetched::Full { mut records, .. } = full(9, &[1]) else {
+        unreachable!()
+    };
+    records[1] = record(
+        "example.test",
+        60,
+        &RecordData::Ns {
+            host: name("ns2.example.test"),
+        },
+    );
+    let changed = Fetched::Full { records, bytes: 0 };
+    assert_eq!(bumps(&changed), 1, "the NS set changed");
+}

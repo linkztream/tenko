@@ -177,6 +177,8 @@ Zone transfers, dynamic updates and signing ([dns.md](dns.md)), registered when 
 | `tenko_dns_xfr_bytes_total` | counter | `direction` | Octets of transfer messages, `in` or `out` |
 | `tenko_dns_updates_total` | counter | `outcome`, `auth` | Dynamic updates (RFC 2136), by outcome (`ok`, `prerequisite`, `refused`, `notauth`, `formerr`, `failed`) and signature (`none`, `tsig`, `gss`) |
 | `tenko_dns_update_duration_seconds` | histogram | | Time from the arrival of an update to its answer |
+| `tenko_dns_zone_write_retries_total` | counter | | Zone writes planned again because the zone changed meanwhile |
+| `tenko_dns_zone_write_exhausted_total` | counter | | Zone writes refused because the zone kept changing over every attempt |
 | `tenko_dns_tkey_total` | counter | `outcome` | TKEY negotiations (GSS-TSIG): `established`, `continue`, `deleted`, `mechanism`, `token`, `skew`, `kvno`, `limit`, `unknown_context` |
 | `tenko_dns_gss_contexts` | gauge | `state` | GSS-TSIG security contexts the node holds: `negotiating`, `established` |
 | `tenko_dns_gss_establish_seconds` | histogram | | Time from a TKEY query's arrival to the established context |

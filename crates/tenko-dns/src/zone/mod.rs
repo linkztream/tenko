@@ -83,6 +83,7 @@ use tenko_core::{
         tables::{ACLS, JOURNAL, JOURNAL_BYTES, NAME_OWNERS, RRSETS, TRANSFER_STATE, ZONES},
     },
     ipam::Stamp,
+    metrics::{Counter, Desc, Registry},
 };
 use tenko_store::{KeyRange, ReadConsistency, ReadView, ReadViewExt, Store, WriteBatch};
 use tenko_vault::Vault;
@@ -249,10 +250,31 @@ fn origin_removed(zone: ZoneId, origin: Origin) -> CounterKey {
     CounterKey::with("dns.rrsets.removed", &(zone, origin_index(origin)))
 }
 
-/// The counter every zone create and delete bumps, so that two creates of one name cannot
-/// both commit.
-fn zone_names() -> CounterKey {
+/// The version of the zone set: every zone create and delete bumps it (so that two creates
+/// of one name cannot both commit), and so do a change of a zone's scopes, kind or `served`
+/// and every NS RRset written ([`stage_put`], [`stage_delete`]). A batch that expects it was
+/// planned on the zones and delegations that answer now. An absent counter reads 0; the key
+/// keeps its first name, which stored data holds.
+pub fn zone_set() -> CounterKey {
     CounterKey::new("dns.zones.names")
+}
+
+/// `tenko_dns_zone_write_retries_total`: zone writes planned again after a stale commit.
+pub static WRITE_RETRIES: Counter = Counter::new(Desc::counter(
+    "tenko_dns_zone_write_retries",
+    "Zone writes planned again because the zone changed meanwhile",
+));
+
+/// `tenko_dns_zone_write_exhausted_total`: zone writes refused when every attempt was stale.
+pub static WRITE_EXHAUSTED: Counter = Counter::new(Desc::counter(
+    "tenko_dns_zone_write_exhausted",
+    "Zone writes refused because the zone kept changing over every attempt",
+));
+
+/// Registers the zone write families with `registry`.
+pub fn register_metrics(registry: &Registry) {
+    registry.register(&WRITE_RETRIES);
+    registry.register(&WRITE_EXHAUSTED);
 }
 
 /// Adds the write of `new` over `old` (or a new RRset) to `batch`, with its counters.
@@ -266,6 +288,11 @@ pub(crate) fn stage_put(
     new: &RrSet,
 ) -> ZoneResult<()> {
     batch.put_typed(&RRSETS, &new.key(), new)?;
+    // shortcut: an apex NS write bumps the zone set too (an RRset does not know its apex);
+    // tell the two apart when the retry metric shows apex NS edits replanning other writes.
+    if new.rtype == Rtype::NS {
+        batch.bump(zone_set());
+    }
     match old {
         Some(old) if old.origin == new.origin => {}
         Some(old) => {
@@ -283,6 +310,9 @@ pub(crate) fn stage_put(
 pub(crate) fn stage_delete(batch: &mut WriteBatch, old: &RrSet) {
     batch.delete_typed(&RRSETS, &old.key());
     batch.bump(origin_removed(old.zone, old.origin));
+    if old.rtype == Rtype::NS {
+        batch.bump(zone_set());
+    }
 }
 
 /// The key range of a zone's RRsets, of one scope, or of one owner name in a scope.
@@ -555,6 +585,9 @@ impl ZoneService {
     {
         let mut last = None;
         for attempt in 0..self.config.max_attempts {
+            if attempt > 0 {
+                WRITE_RETRIES.inc();
+            }
             let view = self.fresh_view(attempt).await?;
             let planned = plan(view).await?;
             let Some(write) = planned.write else {
@@ -596,6 +629,7 @@ impl ZoneService {
                 }
             }
         }
+        WRITE_EXHAUSTED.inc();
         Err(last.unwrap_or_else(|| {
             ZoneError::new(
                 tenko_store::StoreError::PRECONDITION_FAILED,
@@ -814,8 +848,8 @@ impl ZoneService {
                 secondary::check_catalog_unique(view, &zone)?;
                 let mut batch = WriteBatch::for_request(cx);
                 stage_acl_refs(&mut batch, view, &zone)?;
-                batch.expect_counter(zone_names(), view.counter(&zone_names())?);
-                batch.bump(zone_names());
+                batch.expect_counter(zone_set(), view.counter(&zone_set())?);
+                batch.bump(zone_set());
                 batch.expect_typed(&ZONES, &zone.id, None);
                 batch.put_typed(&ZONES, &zone.id, &zone)?;
                 for rrset in &apex_sets {
@@ -934,6 +968,9 @@ impl ZoneService {
                 views::stage_zone_refs(&mut batch, view, &before, Some(&zone))?;
                 batch.expect_typed(&ZONES, &id, Some(row.revision));
                 batch.put_typed(&ZONES, &id, &zone)?;
+                if zone.scopes != before.scopes {
+                    batch.bump(zone_set());
+                }
                 if holds_data(zone.kind) {
                     Self::stage_scope_changes(&mut batch, view, &before, &zone, &stamp, limits)?;
                 }
@@ -1085,8 +1122,8 @@ impl ZoneService {
                 batch.delete_typed(&TRANSFER_STATE, &id);
                 // WP6.4: a zone a view names is not deleted.
                 views::stage_zone_refs(&mut batch, view, &zone, None)?;
-                batch.expect_counter(zone_names(), view.counter(&zone_names())?);
-                batch.bump(zone_names());
+                batch.expect_counter(zone_set(), view.counter(&zone_set())?);
+                batch.bump(zone_set());
                 let rows =
                     view.scan_typed(&RRSETS, rrset_range(id, None, None), chunk + 1, false)?;
                 let complete = rows.len() <= chunk;
