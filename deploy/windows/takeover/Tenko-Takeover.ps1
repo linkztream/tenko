@@ -2773,7 +2773,8 @@ function Write-TkZoneUpdate {
     }
     if ($Thaw -and $null -eq $held) { $held = @($r.zones | Where-Object { Get-TkField $State.Data.values "flipped.$($_.name)" } | ForEach-Object { $_.name }) }
     if ($Thaw -and $Reverse -and $script:TkOffline) {
-        foreach ($name in $held) { Write-Warning "$name takes updates on Windows again while Tenko may still hold it as primary: once Tenko answers, flip $name back to a secondary of the PDC emulator in Tenko's UI (Tenko's half of this reverse is pending in the state file)." }
+        $primary = ($r.controllers | Where-Object { $_.pdc } | Select-Object -First 1).addresses[0]
+        foreach ($name in $held) { Write-Warning "$name takes updates on Windows again while Tenko may still hold it as primary: once Tenko answers, flip it back to a secondary of the PDC emulator in an administrator's session with: tenko dns zone flip $name --to secondary --primary $primary" }
         $held = @()
     }
     $failed = 0
@@ -4235,7 +4236,14 @@ function Invoke-Takeover {
             $data.plan = Get-TkPlan -Readings $readings -NodeName $data.tenko.node
         } else {
             $script:TkConn.Pinned = [string]$data.tenko.fingerprint
-            if ([string]$script:TkConn.Address -ne [string]$data.tenko.address) { Exit-TkTakeover 4 "Tenko answers at $($script:TkConn.Address), not at $($data.tenko.address), the address the run put into the controllers' transfer lists; nothing was changed" }
+            # Forward, a list naming the old address would refuse Tenko; the way back only writes
+            # the recorded address back, so a reverse warns and goes on. The check needs the
+            # connection, which comes after the barrier's read: hence "of the window".
+            if ([string]$script:TkConn.Address -ne [string]$data.tenko.address) {
+                $moved = "Tenko answers at $($script:TkConn.Address), not at $($data.tenko.address), the address the run put into the controllers' transfer lists"
+                if (-not $Reverse) { Exit-TkTakeover 4 "$moved; nothing of the window was changed" }
+                Write-Warning "$moved; the reverse goes on with the recorded address"
+            }
             Write-TkNote "Domain $domain, Tenko at $($data.tenko.host):$($data.tenko.port) (from the state file)."
         }
         # The run marker before the approval, read back: two machines never both pass it.

@@ -812,6 +812,18 @@ Describe 'Every controller: the transfer lists and the freeze' {
         if ($case -eq 'not an address') { $script:world.calls | Should -BeNullOrEmpty } else { Get-WindowsChange | Should -BeNullOrEmpty }
     }
 
+    It '-Reverse with a state file whose address of Tenko is not the one Tenko answers at warns and completes' {
+        Invoke-FakeRun -Answers @('corp.example.test', 'y', '1', 'tenko.corp.example.test', 'corp.example.test', 'no') | Should -Be 3
+        $path = Join-Path (Get-TkStateDir 'corp.example.test') 'state.json'
+        $data = Read-State
+        $data.tenko.address = '203.0.113.9'
+        [System.IO.File]::WriteAllBytes($path, (ConvertTo-TkJsonByte $data))
+        $out = @(Invoke-FakeRun -Reverse 3>&1)
+        $out[-1] | Should -Be 5 -Because $script:lastError
+        @($out | Where-Object { "$_" -eq "Tenko answers at 192.0.2.53, not at 203.0.113.9, the address the run put into the controllers' transfer lists; the reverse goes on with the recorded address" }).Count | Should -Be 1
+        (Read-State).phases['3'] | Should -Be 'reversed'
+    }
+
     It '-Reverse after a stop inside the freeze leaves every zone on its update setting and flips nothing' {
         $script:world.failAt = 'SetZoneUpdate'
         $script:world.failOn = 'dc2'
@@ -1801,7 +1813,7 @@ Describe 'Without Tenko' {
         $out = @(Invoke-FakeRun -Reverse -Answers @('corp.example.test') 3>&1)
         $out[-1] | Should -Be 5 -Because $script:lastError
         foreach ($zone in @($script:world.zones.Keys)) { foreach ($dc in 'dc1', 'dc2') { $script:world.zones[$zone][$dc].Update | Should -Be 'NonsecureAndSecure' -Because "$zone on $dc" } }
-        @($out | Where-Object { "$_" -like 'corp.example.test takes updates on Windows again while Tenko may still hold it as primary*' }).Count | Should -Be 1
+        @($out | Where-Object { "$_" -like 'corp.example.test takes updates on Windows again while Tenko may still hold it as primary*with: tenko dns zone flip corp.example.test --to secondary --primary 192.0.2.11' }).Count | Should -Be 1
         $out = @(Invoke-FakeRun -Reverse -Answers @('corp.example.test') 3>&1)
         $out[-1] | Should -Be 5 -Because $script:lastError
         @($out | Where-Object { "$_" -like '*stays frozen*' }) | Should -BeNullOrEmpty
