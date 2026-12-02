@@ -352,7 +352,7 @@ case $cmd in
   "cargo nextest run "*) echo "     Summary [   1.000s] \${STUB_TESTS:-10} tests run: \${STUB_TESTS:-10} passed, 0 skipped" ;;
   "npm run -s test")
     if [ -n "\${STUB_UI:-}" ]; then printf '%s\\n' "$STUB_UI"; exit 1; fi
-    printf ' Test Files  1 passed (1)\\n      Tests  %s passed (%s)\\n' "\${STUB_UI_TESTS:-5}" "\${STUB_UI_TESTS:-5}" ;;
+    printf ' Test Files  1 passed (1)\\n      %s\\n' "\${STUB_UI_LINE:-Tests  5 passed (5)}" ;;
   "npm run -s e2e") echo "  \${STUB_E2E_TESTS:-3} passed (1.0s)" ;;
   "df "*) printf 'Avail\\n%s\\n' "\${STUB_DF:- 500G}" ;;
 esac
@@ -409,7 +409,7 @@ function gateFixture() {
       ...extra,
     });
     rmSync(log, { force: true });
-    const r = spawnSync("bash", [script, "test", ...args], { cwd, env, encoding: "utf8" });
+    const r = spawnSync("bash", [script, "test", ...args], { cwd, env, encoding: "utf8", timeout: 120_000 });
     const read = (/** @type {string} */ f) => (existsSync(f) ? readFileSync(f, "utf8") : "");
     return { status: r.status, stdout: r.stdout, stderr: r.stderr, result: read(resultFile), calls: read(log) };
   };
@@ -522,6 +522,41 @@ describe("the gate script", skipWithoutBash, () => {
     assert.match(r.result, /\nGATE_RED done: steps that did not run or pass on this HEAD: apply regenerate spelling test-lint ui ui-build fmt\n$/);
   });
 
+  test("a change to HEAD during the regeneration fails it", () => {
+    const { commits, run } = gateFixture();
+    const amend = "echo x > extra.txt && git add extra.txt && git commit -q --amend --no-edit";
+    const r = run(commits, { STUB_AT: "cargo run", STUB_DO: amend });
+    assertRedAt(r, "regenerate");
+    assert.match(r.result, /HEAD moved during the regeneration/);
+  });
+
+  test("a regeneration commit that touches a file that is not generated fails it", () => {
+    const { commits, run } = gateFixture();
+    const r = run(commits, { STUB_OPENAPI: "changed", STUB_AT: "cargo run", STUB_DO: "echo x > README.md && git add README.md" });
+    assertRedAt(r, "regenerate");
+  });
+
+  test("counts carried by --continue-from meet the floor, and only a full run sets it", () => {
+    const { commits, out, run } = gateFixture();
+    assert.equal(run(commits).status, 0);
+    const lowered = { STUB_TESTS: "9", TENKO_GATE_MIN_TESTS: "9" };
+    assertRedAt(run(commits, { ...lowered, STUB_FAIL: "cargo test --locked -p tenko-store" }), "cluster");
+    const r = run(["--continue-from", "cluster"]);
+    assert.equal(r.status, 1, r.stdout);
+    assert.match(r.result, /\nGATE_RED done: nextest ran 9 tests, fewer than the floor of 10 [^\n]*\n$/);
+    assert.equal(run(["--continue-from", "cluster"], lowered).status, 0);
+    assert.match(readFileSync(`${out}/gate-last-green.txt`, "utf8"), /10 tests run/);
+  });
+
+  test("the cluster step runs what the CI cluster job runs", () => {
+    const tests = (/** @type {string} */ text) => [...text.matchAll(/cargo test --locked (-p [^\n;&]+?)\s*(?:&&|;|$)/gm)].map((m) => m[1]);
+    const gate = /^step_cluster\(\) \{\n[\s\S]*?\n\}/m.exec(readFileSync(gateScript, "utf8"));
+    const ci = /- name: Cluster tests\n[\s\S]*?(?=\n\s*- name:|\n\n)/.exec(readFileSync(path.join(here, "..", ".github", "workflows", "ci.yml"), "utf8"));
+    assert.ok(gate && ci, "the gate's step_cluster or CI's Cluster tests step is gone");
+    assert.deepEqual(tests(gate[0]), tests(ci[0]));
+    assert.equal(tests(ci[0]).length, 3);
+  });
+
   test("a UI test file that fails outside src/ is run again alone too", () => {
     const { commits, run } = gateFixture();
     const r = run(commits, {
@@ -554,10 +589,14 @@ describe("the gate script", skipWithoutBash, () => {
   });
 
   test("the free space is checked by default and parsed from df", () => {
-    const { run } = gateFixture();
-    const low = run(["--continue-from", "clippy"], { STUB_DF: "   84G", TENKO_GATE_TESTS_TARGET_DIR: "F:/tenko-build/verify-tests" });
+    const { out, run } = gateFixture();
+    const target = `${out}/not-yet/verify-tests`;
+    const low = run(["--continue-from", "clippy"], { STUB_DF: "   84G", TENKO_GATE_TESTS_TARGET_DIR: target });
     assert.equal(low.status, 2);
-    assert.match(low.stderr, /the drive of F:\/tenko-build\/verify-tests has 84 GB free, TENKO_GATE_MIN_FREE_GB asks for 150/);
+    assert.ok(low.stderr.includes(`the drive of ${target} has 84 GB free, TENKO_GATE_MIN_FREE_GB asks for 150`), low.stderr);
+    const nowhere = run(["--continue-from", "clippy"], { TENKO_GATE_TESTS_TARGET_DIR: "Q:/no-such-drive/verify-tests" });
+    assert.equal(nowhere.status, 2);
+    assert.match(nowhere.stderr, /cannot measure the free space of Q:\/no-such-drive\/verify-tests: no directory of its path exists/);
     assert.match(low.calls, /^df -BG --output=avail /m);
     const off = run(["--continue-from", "clippy"], { STUB_DF: "   84G", TENKO_GATE_MIN_FREE_GB: "0" });
     assert.doesNotMatch(off.stderr, /GB free/);
@@ -601,7 +640,9 @@ describe("the gate script", skipWithoutBash, () => {
     assert.equal(lowered.status, 0, lowered.stdout);
     assert.match(lowered.result, /^floor-nextest 9 \(TENKO_GATE_MIN_TESTS\)$/m);
     assert.match(lowered.result, /^floor-ui 5 \(.*gate-last-green\.txt\)$/m);
-    assertRedAt(run(commits, { STUB_TESTS: "9", STUB_UI_TESTS: "4" }), "ui");
+    assertRedAt(run(commits, { STUB_TESTS: "9", STUB_UI_LINE: "Tests  4 passed (4)" }), "ui");
+    // Skipped tests do not count, as nextest counts the tests it ran.
+    assertRedAt(run(commits, { STUB_TESTS: "9", STUB_UI_LINE: "Tests  4 passed | 1 skipped (5)" }), "ui");
     assertRedAt(run(commits, { STUB_TESTS: "9", STUB_E2E_TESTS: "2" }), "e2e");
   });
 });

@@ -95,11 +95,12 @@ write_result() {
   } > "$RESULT"
 }
 # The test count of a tests-<kind> line on standard input: the tests nextest ran, the UI tests
-# in total, the end-to-end tests that passed (flaky ones included).
+# that ran (passed or failed, skipped ones left out), the end-to-end tests that passed (flaky
+# ones included).
 test_count() {
   case $1 in
     nextest) grep -oE '[0-9]+ tests? run' | grep -oE '^[0-9]+' ;;
-    ui) grep -oE '\([0-9]+\)' | tail -1 | tr -d '()' ;;
+    ui) awk '{ t = 0; for (i = 2; i <= NF; i++) if ($i ~ /^(passed|failed)$/) t += $(i - 1); if (t) print t }' ;;
     e2e) grep -oE '[0-9]+ (passed|flaky)' | awk '{ s += $1 } END { if (NR) print s }' ;;
   esac | head -1
 }
@@ -170,7 +171,7 @@ step_regenerate() {
   node scripts/requirement-trace.mjs >/dev/null && node scripts/requirement-trace.mjs --phase 2 >/dev/null &&
     node scripts/requirement-trace.mjs --phase 3 >/dev/null && node scripts/requirement-trace.mjs --phase 4 >/dev/null ||
     fail trace-regen
-  git add -A docs/api/openapi.json ui/src/api/generated ui/src/i18n/generated docs/plans
+  git add -A "${GENERATED[@]}"
   git diff --cached --stat | tail -3
   git commit -q -m "$REGEN_SUBJECT" 2>/dev/null || echo "nothing to regenerate"
 }
@@ -387,6 +388,7 @@ NOTES="$OUT/gate-$NAME-alone.txt"
 # builds on. The last green result holds the test count a later gate must reach.
 EXPECT="$OUT/gate-$NAME-expect.txt" RESULT="$OUT/gate-$NAME-result.txt" LAST_GREEN="$OUT/gate-last-green.txt"
 REGEN_SUBJECT="chore: regenerate the OpenAPI document, the UI types and the traces"
+GENERATED=(docs/api/openapi.json ui/src/api/generated ui/src/i18n/generated docs/plans)
 BASE=origin/main CHECK_HEAD="" CURRENT=setup
 declare -A STATUS=() INFO=()
 mkdir -p "$OUT" || die "cannot create $OUT"
@@ -431,7 +433,10 @@ cd "$WT" || die "cannot enter $WT"
 # A full drive kills builds and the store under test halfway; 0 turns the check off.
 if [ "$MIN_FREE" -gt 0 ]; then
   d=$T_TESTS
-  while [ ! -d "$d" ]; do d=$(dirname "$d"); done
+  while [ ! -d "$d" ]; do
+    [ "$(dirname "$d")" != "$d" ] && [ "$(dirname "$d")" != . ] || die "cannot measure the free space of $T_TESTS: no directory of its path exists"
+    d=$(dirname "$d")
+  done
   free=$(df -BG --output=avail "$d") || die "cannot read the free space of $d"
   free=$(tail -1 <<< "$free" | tr -dc 0-9)
   [ "${free:-0}" -ge "$MIN_FREE" ] || die "the drive of $T_TESTS has ${free:-0} GB free, TENKO_GATE_MIN_FREE_GB asks for $MIN_FREE"
@@ -463,6 +468,11 @@ for ((i = START; i < ${#IDS[@]}; i++)); do
   [ "$CURRENT" = apply ] || guard
   "step_${CURRENT//-/_}" || fail "the step ended with status $?"
   STATUS[$CURRENT]=pass
+  # The regeneration may add one commit of generated files on the pinned HEAD, nothing else.
+  [ "$CURRENT" != regenerate ] || [ "$(git rev-parse HEAD)" = "$CHECK_HEAD" ] ||
+    { [ "$(git rev-parse HEAD^)" = "$CHECK_HEAD" ] && [ "$(git log -1 --format=%s)" = "$REGEN_SUBJECT" ] &&
+      git diff --quiet HEAD^ HEAD -- . "${GENERATED[@]/#/:!}"; } ||
+    fail "HEAD moved during the regeneration to more than a commit of the generated files"
   case $CURRENT in apply | regenerate) CHECK_HEAD=$(git rev-parse HEAD) ;; esac
 done
 CURRENT=done
@@ -471,6 +481,13 @@ guard
 not_passed=""
 for id in "${IDS[@]}"; do [ "${STATUS[$id]:-}" = pass ] || not_passed="$not_passed $id"; done
 [ -z "$not_passed" ] || fail "steps that did not run or pass on this HEAD:$not_passed"
+# Counts carried from an earlier run meet the floor as it stands now.
+if [ "$START" -gt 0 ]; then
+  check_floor nextest TENKO_GATE_MIN_TESTS
+  check_floor ui TENKO_GATE_MIN_UI_TESTS
+  check_floor e2e TENKO_GATE_MIN_E2E_TESTS
+fi
 tell "GATE_GREEN"
 finish GREEN GATE_GREEN
-cp "$RESULT" "$LAST_GREEN" || tell "cannot copy the result to $LAST_GREEN"
+# Only a full run sets the floors: a continued one may carry counts of an earlier run.
+[ "$START" -gt 0 ] || cp "$RESULT" "$LAST_GREEN" || tell "cannot copy the result to $LAST_GREEN"
