@@ -216,9 +216,6 @@ struct Context {
     /// without a run or without a recorded sitting (then the gate holds every write: fail
     /// closed).
     sitting: Option<(Delegated, SessionId)>,
-    /// Every address some reservation of the run names, set once per diff by [`planned`]:
-    /// the candidates of [`Context::owns`].
-    reserved: BTreeSet<IpAddr>,
 }
 
 /// The reason on every reservation row of a scope whose writes wait (F163, the gate of
@@ -385,7 +382,6 @@ impl Context {
             contents: RefCell::default(),
             scoped: RefCell::default(),
             sitting,
-            reserved: BTreeSet::new(),
         })
     }
 
@@ -503,18 +499,21 @@ impl Context {
 
     /// Whether the reservation at `ip` owns the run host's name and description: the one on
     /// the host's oldest live address (by creation stamp, then by address, so the order is
-    /// total) among those that stay after this plan ([`Context::goes`]) and that some
-    /// reservation of the run names, so every row compares the same set and a person's older
-    /// address on the run's interface never leaves the text without an owner. A new address is
-    /// created after all of them, so it owns the text only when no other address stays (a
-    /// move). Stable across sittings and rebuilds: a deleted address hands the text to the
-    /// next oldest; on a host one client's reservations in two scopes share, the other
-    /// scope's Windows text is never written.
+    /// total) among the candidates: the run's own addresses ([`Context::own`]) that some
+    /// reservation of the run names (`reserved`) and that stay after this plan
+    /// ([`Context::goes`]), plus the row's own address. The test reads the address alone, so
+    /// every row compares the same set, and an address a person made or edited (whose row is
+    /// kept and carries no text) owns nothing. A new address is created after all of them, so
+    /// it owns the text only when no other address stays (a move). Stable across sittings and
+    /// rebuilds: a deleted address hands the text to the next oldest; on a host one client's
+    /// reservations in two scopes share, the other scope's Windows text is never written. Open:
+    /// a host made by an attach to a person's address (part 2b); once 2b writes such hosts,
+    /// the candidates must still be exactly the addresses whose rows can carry text.
     fn owns(
         &self,
         view: &dyn ReadView,
         host: &Host,
-        (scope, mirrored): (IpNet, &BTreeSet<(IpNet, IpAddr)>),
+        (scope, mirrored, reserved): (IpNet, &BTreeSet<(IpNet, IpAddr)>, &BTreeSet<IpAddr>),
         ip: IpAddr,
     ) -> Result<bool, MirrorError> {
         let mut oldest = None;
@@ -522,7 +521,8 @@ impl Context {
             for a in addresses {
                 let removed = scope.contains(&a.ip) && !mirrored.contains(&(scope, a.ip));
                 if a.ip == ip
-                    || (self.reserved.contains(&a.ip)
+                    || (reserved.contains(&a.ip)
+                        && self.own(&a.meta)
                         && !self.goes(view, removed, (a, interface, host))?)
                 {
                     let key = (a.meta.created.at, a.ip);
@@ -621,7 +621,8 @@ impl Context {
 
     /// The class of one reservation of `scope` (the cases of the design note's table, its
     /// number in brackets), with the interface its options compare with; `wanted` is its
-    /// key, `mirrored` every reservation of the run by scope and address.
+    /// key, `mirrored` every reservation of the run by scope and address, `reserved` their
+    /// addresses.
     #[allow(
         clippy::too_many_lines,
         reason = "one match over the facts, the cases of the table in its order"
@@ -629,7 +630,7 @@ impl Context {
     fn classify(
         &self,
         view: &dyn ReadView,
-        mirrored: &BTreeSet<(IpNet, IpAddr)>,
+        (mirrored, reserved): (&BTreeSet<(IpNet, IpAddr)>, &BTreeSet<IpAddr>),
         scope: IpNet,
         reservation: &IrReservation,
         wanted: Option<&Key>,
@@ -736,7 +737,7 @@ impl Context {
                 if bound.id == interface.id =>
             {
                 if own(&owner, &bound, Some(&address)) {
-                    let creator = self.owns(view, &owner, (scope, mirrored), ip)?;
+                    let creator = self.owns(view, &owner, (scope, mirrored, reserved), ip)?;
                     (
                         Class::Own(Box::new((owner, bound)), false, creator),
                         Some(interface.id),
@@ -779,7 +780,10 @@ impl Context {
                         "the address is held by an interface with another identity (7)",
                     );
                 }
-                let (id, creator) = (bound.id, self.owns(view, &owner, (scope, mirrored), ip)?);
+                let (id, creator) = (
+                    bound.id,
+                    self.owns(view, &owner, (scope, mirrored, reserved), ip)?,
+                );
                 (
                     Class::Own(Box::new((owner, bound)), true, creator),
                     Some(id),
@@ -795,7 +799,7 @@ impl Context {
                 }
                 if address.is_none() && own(&host, &interface, None) {
                     let id = interface.id;
-                    let creator = self.owns(view, &host, (scope, mirrored), ip)?;
+                    let creator = self.owns(view, &host, (scope, mirrored, reserved), ip)?;
                     (
                         Class::Own(Box::new((host, interface)), true, creator),
                         Some(id),
@@ -1087,7 +1091,7 @@ fn classes(
     ir: &IrScope,
     others: &BTreeMap<(IpNet, IpAddr), IrReservation>,
     keys: &[Option<Key>],
-    mirrored: &BTreeSet<(IpNet, IpAddr)>,
+    mirrored: (&BTreeSet<(IpNet, IpAddr)>, &BTreeSet<IpAddr>),
 ) -> Result<
     (
         Vec<(usize, Class, Option<InterfaceId>)>,
@@ -1190,9 +1194,11 @@ pub(super) fn planned(
         .collect();
     cx.client_ids(view, &wanted)?;
     let mirrored: BTreeSet<_> = all().map(|(scope, r)| (scope, r.ip)).collect();
-    cx.reserved = mirrored.iter().map(|&(_, ip)| ip).collect();
+    // Addresses without their VRF, as `mirrored` holds them: one IP in two VRFs on one host
+    // counts as reserved in both (a corner the earlier check shared).
+    let reserved: BTreeSet<_> = mirrored.iter().map(|&(_, ip)| ip).collect();
 
-    let (mut classes, ambiguous) = classes(&cx, view, ir, &others, &keys, &mirrored)?;
+    let (mut classes, ambiguous) = classes(&cx, view, ir, &others, &keys, (&mirrored, &reserved))?;
     classes.sort_by_key(|(i, _, _)| ir.reservations[*i].ip);
     let (mut taken, mut out) = (BTreeSet::new(), Vec::new());
     // A run without a recorded sitting writes no reservation (fail closed).

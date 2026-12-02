@@ -2620,12 +2620,21 @@ impl Run {
         id
     }
 
-    /// The person binds `address` to the first interface of the run's host `name`.
-    async fn person_binds(&self, address: AddressId, name: &str) {
+    /// The person binds `address` to the first interface of the run's host `name`; the
+    /// address as bound.
+    async fn person_binds(&self, address: AddressId, name: &str) -> Address {
         let (_, interfaces) = self.host(name).await.expect("the run's host");
         let args = json!({ "id": address, "patch": { "interface": interfaces[0].0.id } });
         self.person_ipam(json!([{ "op": "update_address", "args": args }]))
             .await;
+        self.address(address).await
+    }
+
+    /// The stored address `id`.
+    async fn address(&self, id: AddressId) -> Address {
+        let view = self.view().await;
+        let (address, _) = (view.get_typed(&ADDRESSES, &id).expect("read")).expect("a row");
+        address
     }
 }
 
@@ -2638,7 +2647,7 @@ async fn a_persons_older_address_on_the_run_interface_does_not_drop_the_rename()
     run.reserve(2, json!([with_text("192.0.2.10", 1, "a", "one")]))
         .await;
     prefix_of(&run.prepare().await);
-    run.person_binds(older, "a").await;
+    let bound = run.person_binds(older, "a").await;
     run.sit_again().await;
     run.reserve(3, json!([with_text("192.0.2.10", 1, "b", "two")]))
         .await;
@@ -2652,6 +2661,8 @@ async fn a_persons_older_address_on_the_run_interface_does_not_drop_the_rename()
     let revision = run.revision();
     prefix_of(&run.prepare().await);
     assert_eq!(run.revision(), revision, "nothing more is written");
+    // Whole: its interface and its last change stay the person's.
+    assert_eq!(run.address(older).await, bound, "the person's address");
 }
 
 /// A run host shared by two scopes, with a person's older address on its interface: exactly
@@ -2671,7 +2682,7 @@ async fn two_scopes_sharing_a_run_host_with_an_older_persons_address_keep_one_ow
     run.reserve_both(2, first, second).await;
     prefix_of(&run.prepare().await);
     prefix_of(&run.prepare_at(SECOND).await);
-    run.person_binds(older, "a").await;
+    let bound = run.person_binds(older, "a").await;
     run.sit_again().await;
     let (first, second) = both("b", "b2", "two");
     run.reserve_both(3, first, second).await;
@@ -2679,6 +2690,49 @@ async fn two_scopes_sharing_a_run_host_with_an_older_persons_address_keep_one_ow
     prefix_of(&run.prepare_at(SECOND).await);
     assert!(run.host("b").await.is_some(), "the oldest renames");
     assert!(run.host("a").await.is_none() && run.host("b2").await.is_none());
+    let revision = run.revision();
+    for _ in 0..2 {
+        prefix_of(&run.prepare().await);
+        prefix_of(&run.prepare_at(SECOND).await);
+    }
+    assert_eq!(run.revision(), revision, "both clean, nothing rewritten");
+    // Whole: its interface and its last change stay the person's.
+    assert_eq!(run.address(older).await, bound, "the person's address");
+}
+
+/// A run host shared by two scopes whose older address a person edited: that address's row
+/// is kept and carries no text, so the other scope's reservation owns the host's text, and a
+/// Windows rename is written from there once, with no back and forth.
+#[tokio::test]
+async fn a_persons_edit_of_the_older_shared_address_hands_the_text_to_the_other_scope() {
+    let run = Run::two_scopes().await;
+    let both = |first: &str, second: &str| {
+        (
+            json!([with_text("192.0.2.10", 1, first, "one")]),
+            json!([with_text("198.51.100.10", 1, second, "one")]),
+        )
+    };
+    let (first, second) = both("a", "a2");
+    run.reserve_both(2, first, second).await;
+    prefix_of(&run.prepare().await);
+    prefix_of(&run.prepare_at(SECOND).await);
+    let (_, interfaces) = run.host("a").await.expect("the run's host");
+    let older = (interfaces[0].1.iter())
+        .find(|a| a.ip == ip("192.0.2.10"))
+        .expect("the first scope's address");
+    let args = json!({ "id": older.id, "patch": { "dns_name": "a.corp.example.test" } });
+    run.person_ipam(json!([{ "op": "update_address", "args": args }]))
+        .await;
+    run.sit_again().await;
+    let (first, second) = both("b", "b2");
+    run.reserve_both(3, first, second).await;
+    let rows = run.rows_at(SECOND).await.into_iter();
+    let rows: Vec<_> = rows.map(|(item, action, _)| (item, action)).collect();
+    assert_eq!(rows, [("198.51.100.10".to_owned(), "update".to_owned())]);
+    prefix_of(&run.prepare().await);
+    prefix_of(&run.prepare_at(SECOND).await);
+    assert!(run.host("b2").await.is_some(), "the other scope renames");
+    assert!(run.host("a").await.is_none() && run.host("b").await.is_none());
     let revision = run.revision();
     for _ in 0..2 {
         prefix_of(&run.prepare().await);
