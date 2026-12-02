@@ -667,10 +667,11 @@ mod tests {
         let dir = temp_dir("newer");
         std::fs::create_dir_all(dir.join("store")).expect("store dir");
         std::fs::write(dir.join("store/log.redb"), b"not even a database").expect("log");
-        format::write_marker(&dir.join("store"), &Marker::new(9, "9.0.0")).expect("marker");
+        let newer = Registry::builtin().current + 1;
+        format::write_marker(&dir.join("store"), &Marker::new(newer, "99.0.0")).expect("marker");
         let report = check(&dir, &options(), Registry::builtin()).await;
         assert_eq!(report.verdict, Verdict::Refused);
-        assert_eq!(report.found_format, Some(9));
+        assert_eq!(report.found_format, Some(newer));
         let problem = report.problem.expect("problem");
         assert_eq!(problem.code, "upgrade.format_newer");
         let json = serde_json::to_value(&report_of(&dir).await).expect("json");

@@ -10,14 +10,15 @@
 //!   protocol majors, Raft wire version, the formats it knows; `Peers::announce`);
 //! * the leader runs the leader service [`SERVICE_NAME`] ([`Migrator`]): every
 //!   [`CHECK_INTERVAL`] it compares the stored format with the newest format of its own
-//!   binary and runs the migrations once every voter's binary knows that format, each
+//!   binary and runs the migrations once every member's binary knows that format, each
 //!   batch fenced with the leader epoch, so a deposed leader cannot migrate twice;
 //! * every member runs [`Follower`]: it moves its local format marker after a migration
 //!   the leader committed and keeps the [`DataFormatStatus`] that `GET /system/status`
-//!   shows, with the voters that block a pending migration.
+//!   shows, with the members that block a pending migration.
 //!
-//! A voter without a member record, or one whose record names no formats and an older
-//! data format, blocks the migration: the gate errs on the side of keeping the old format.
+//! A gating member (a voter or a learner) without a member record, or one whose record names
+//! no formats and an older data format, blocks the migration: the gate errs on the side of
+//! keeping the old format.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -48,7 +49,8 @@ pub const SERVICE_NAME: &str = "upgrade.migrate";
 /// refreshes its format status and its marker.
 pub const CHECK_INTERVAL: Duration = Duration::from_secs(10);
 
-/// The voters of the Raft group, read when needed (they change with membership changes).
+/// The members whose binaries gate a migration, read when needed (they change with
+/// membership changes): the server passes the voters and the learners of the Raft group.
 pub type Voters = Arc<dyn Fn() -> BTreeSet<NodeId> + Send + Sync>;
 
 /// The stored format record and the member records.
@@ -82,7 +84,7 @@ pub async fn read(
 }
 
 /// The format status of the cluster for a binary that knows formats up to `binary`: a
-/// pending migration when the stored data is older, with every voter whose binary does not
+/// pending migration when the stored data is older, with every gating member whose binary does not
 /// know `binary` yet.
 pub fn gate(
     stored: u32,
@@ -128,7 +130,7 @@ pub enum Step {
 }
 
 /// One look of the leader: runs the migrations to the newest format of `registry` when
-/// every voter knows it, each batch fenced with `epoch`.
+/// every member knows it, each batch fenced with `epoch`.
 ///
 /// # Errors
 ///
@@ -240,7 +242,7 @@ impl LeaderService for Migrator {
                         tracing::info!(
                             target = self.registry.current,
                             blocked_by = %blocker_list(&blockers),
-                            "the data format migration waits until every voter runs a binary \
+                            "the data format migration waits until every member runs a binary \
                              that knows the format"
                         );
                         reported = Some(blockers);
@@ -249,7 +251,7 @@ impl LeaderService for Migrator {
                 Step::Migrated(formats) => {
                     tracing::info!(
                         ?formats,
-                        "every voter knows the new data format; the leader migrated the data"
+                        "every member knows the new data format; the leader migrated the data"
                     );
                     reported = None;
                 }
@@ -487,7 +489,8 @@ mod tests {
             record(1, "0.2.0", 3),
             record(1001, "0.2.0", 3),
             record(1002, "0.1.0", 2),
-            // A learner with an old binary does not vote and does not block.
+            // A record outside the gating members (the server passes voters and learners)
+            // does not block.
             record(1004, "0.1.0", 2),
         ]
         .into_iter()

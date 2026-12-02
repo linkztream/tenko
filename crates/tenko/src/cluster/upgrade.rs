@@ -12,7 +12,7 @@
 //! * it knows the format the cluster's data is in.
 //!
 //! A newer data format of this binary is not a problem: the cluster keeps the old format
-//! until every voter runs a binary that knows the new one, and the leader migrates then
+//! until every member runs a binary that knows the new one, and the leader migrates then
 //! (`crate::upgrade::rolling`). Exit status 0 when this binary fits, 11 when it does not.
 
 use std::fmt::Write as _;

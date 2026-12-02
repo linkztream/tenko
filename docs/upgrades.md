@@ -19,7 +19,7 @@ before it touches anything. The operator checks a new binary against a copy of t
 installed and the store is copied before it is migrated. An installation that runs from the
 version layout can do the same from the web UI, with a verified download, a dry run, and an
 automatic switch back when the new version does not become ready. A controller cluster is
-upgraded by hand, one member at a time, and migrates its data once every voter runs the new
+upgraded by hand, one member at a time, and migrates its data once every member runs the new
 binary.
 
 ## Conventions
@@ -266,7 +266,7 @@ records. `tenko upgrade check` reports such a directory with `"legacy": true`.
 The members of a controller cluster share one replicated store, so the format of its data is
 one number for the whole cluster. A migration is a write to that store. While a voter still
 runs a binary that does not know the new format, the cluster must not migrate: that voter
-would read data it does not understand. The migration therefore waits for the last voter
+would read data it does not understand. The migration therefore waits for the last member
 (OPS-08, R26).
 
 A member of a controller cluster (a node with more than one Raft member) behaves as follows
@@ -276,7 +276,7 @@ when its binary knows a newer format than the store holds:
    and opens the store at the old format. It does not migrate. The `store` step line says:
 
    ```
-   step 2/13 store ready in 88 ms: opened at revision 15, audit head 17, data format 2, the migration to format 3 waits until every voter runs a binary that knows it; the leader runs it then, ...
+   step 2/13 store ready in 88 ms: opened at revision 15, audit head 17, data format 2, the migration to format 3 waits until every member runs a binary that knows it; the leader runs it then, ...
    ```
 
 2. After each start it reports its binary in its member record: the version, the protocol
@@ -284,11 +284,12 @@ when its binary knows a newer format than the store holds:
    knows. The audit record `cluster.member.announce` is written when the record changed.
 3. The leader runs the leader service `upgrade.migrate`, which `GET /api/v1/system/status`
    lists under `leader.services`. Every 10 seconds it compares the stored format with the
-   newest format of its own binary. When the member record of every voter lists that format,
+   newest format of its own binary. When the member record of every member, voters and learners, lists that format,
    it runs the migrations, each in one batch fenced with the leader epoch, so a leader that
    was deposed cannot migrate. The audit records are the same `sys.upgrade.migrate` records
-   as on a single node. Otherwise it logs once which voters block the migration. Learners do
-   not block it. A voter without a member record does.
+   as on a single node. Otherwise it logs once which members block the migration. Learners
+   block it as voters do, because a learner's writes reach the data as well. A member without
+   a member record blocks it.
 4. Every member refreshes every 10 seconds. Its local marker follows a migration that the
    leader committed, so that an older binary on that member refuses the directory before it
    opens the store (section 3.3).
@@ -309,13 +310,22 @@ when its binary knows a newer format than the store holds:
 ```
 
 `stored` is the format of the data and `binary` the newest format of the binary that
-answers. `pending` is absent when nothing waits. `blocked_by` names the voters whose binary
+answers. `pending` is absent when nothing waits. `blocked_by` names the members whose binary
 does not know `target` yet; it is empty while the leader is about to migrate. While a
 migration waits, the status carries the warning `upgrade.migration_blocked` with the
 parameters `stored`, `target` and `nodes`.
 
 A joining controller whose binary does not know the format the cluster stores is refused
 with `cluster.join.format_newer`. The procedure for the whole cluster is section 7.7.
+
+A known limit, for the cluster track: nothing stops a member that already runs an older
+binary from writing after the migration. A member that was down while the leader migrated
+and starts again on the older binary finds its marker and the stored record at the old
+format (they move only while it runs), so it starts and writes as the older release does.
+On a single node this cannot happen: the older binary reads the marker and refuses the
+directory before it opens the store (section 3.3). The fix, that the leader refuses
+forwarded writes from a member whose record does not list the stored format, is not built.
+Until it is, upgrade every member of a cluster while all of them run.
 
 A member never skips a committed entry of the replicated log, and never applies one it can
 read only in part. If its binary cannot read one (a write of a newer release, with a value or
@@ -460,6 +470,12 @@ pub trait Migration: Send + Sync {
     /// The mutations that turn the data of `view` (at format `to() - 1`) into format
     /// `to()`. The runner commits them in one batch with the bump of the stored format.
     fn plan(&self, view: &dyn ReadView) -> Result<Vec<Mutation>, MigrationError>;
+
+    /// The next chunk of work to commit while the data is still at `to() - 1`; `None` when
+    /// nothing is left. Empty by default.
+    fn chunk(&self, view: &dyn ReadView) -> Result<Option<Chunk>, MigrationError> {
+        Ok(None)
+    }
 }
 ```
 
@@ -719,7 +735,7 @@ The rules for fixtures:
   missing.
 - Fixtures use documentation data only: addresses from RFC 5737 and RFC 3849, MAC addresses
   from RFC 7042, host names under `example.com`, `example.net`, `example.org` or `.test`.
-- Fixtures stay small. The test fails when all fixtures together exceed 8 MiB, and each
+- Fixtures stay small. The test fails when all fixtures together exceed 10 MiB, and each
   fixture should stay under 1.5 MiB. The limit is a total over all formats and earlier
   fixtures cannot be regenerated, so a new fixture should hold only as much data as it
   needs. The limit was 4 MiB until format 4 (WP7.0): the fixtures of formats 1 to 3 held
@@ -730,15 +746,34 @@ The rules for fixtures:
   (`tenko_store::format::compact_closed_store`), which leaves about 0.4 MiB instead of
   1.2 MiB; the fixtures of formats 1 to 6 stay as their binaries wrote them, since a
   compaction by a newer redb would no longer prove that the files of the older one open.
+  The limit went from 8 MiB to 10 MiB at format 9: formats 1 to 8 held 7.86 MiB and the
+  fixture of format 9 adds 0.4 MiB, so the old limit had no room for any new format.
 
 ### 4.6 Migrations larger than one batch
 
 The runner commits the plan of a migration as one write batch, and the store limits a batch
-to 16 MiB. A migration whose batch would exceed the limit must split its work into
-idempotent batches and leave the bump of the format to the last one, so that a stop
-between two batches is resumed by running the migration again. The `Migration` trait yields
-one batch today and no existing migration needs more; the first migration that does extends
-the trait and the runner in the same change.
+to 16 MiB. A migration whose work can exceed the limit returns it in chunks
+(`Migration::chunk`, a `Chunk` of mutations and preconditions). The runner commits each chunk
+in a batch of its own, fenced like the rest, and asks again from a fresh view until the
+migration returns `None`; then it commits `plan` with the bump. The rules for chunks:
+
+- A chunk is committed below the new format, so nothing may read its rows before the bump.
+- A chunk is idempotent: it is computed as the difference between what the data wants and
+  what it holds, so a stop between two chunks is resumed by running the migration again,
+  and a migration that runs on finished work returns `None`.
+- A chunk expects the versions of the rows it was planned from. A row that changed meanwhile
+  makes the chunk fail and the migration fail; the next start, or the leader's next look in
+  a cluster, plans again.
+
+Format 9 (`v9.rs`, the name index of IPAM addresses) is the first migration with chunks: at
+most 10,000 changes each, about 3.5 MB with the longest names.
+
+A migration file is frozen once it is merged to `main`: a later change of stored data takes
+the next format, never an edit of a step that some data directory may already have run.
+For the same reason a build of format N must never open a directory that a later build of
+format N wrote: between the merge of a format step and the release that ships it, no tag is
+cut and no build is installed on a data directory that is kept (a lab node is wiped before
+the release instead).
 
 ### 4.7 Changes to the files of the store
 
@@ -910,7 +945,7 @@ This binary fits when all of these hold:
 - It knows the format that the cluster's data is in.
 
 A newer data format of this binary is not a reason to refuse: the cluster keeps the old
-format until every voter runs a binary that knows the new one (section 3.7).
+format until every member runs a binary that knows the new one (section 3.7).
 
 | Status | Meaning |
 |---|---|
@@ -1653,7 +1688,7 @@ binary when you report the failure.
 A controller cluster is upgraded one member at a time, with the new binary installed by hand
 on each member. The UI installs nothing on a cluster (section 8.10). The cluster keeps its
 quorum and accepts writes during the whole procedure, because one member out of three is
-down at a time. The data keeps its old format until the last voter runs the new binary; the
+down at a time. The data keeps its old format until the last member runs the new binary; the
 leader then migrates it (section 3.7).
 
 **Before the first member.**
@@ -1686,7 +1721,7 @@ the leader last.
 A cluster of three voters keeps its quorum of two while one member is down. On Windows, use
 the commands of section 7.4 for the stop, the check, the switch and the start.
 
-**After the last voter.** The leader finds that every voter's record lists the new format and
+**After the last member.** The leader finds that every member's record lists the new format and
 migrates, within about 10 seconds. Watch `GET /api/v1/system/status` on any member:
 `data_format.pending` shrinks as voters are upgraded, `blocked_by` empties when the last one
 is done, and `pending` disappears when the migration has been committed; `stored` then equals
@@ -1921,7 +1956,7 @@ Every action of an update is attributable and recorded in the audit log, which i
 | `sys.update.upload` | When an uploaded release file matched the manifest | `version`, `sha256`, the source address |
 | `sys.update.install` | When an install is accepted, before its job is submitted; an install whose record cannot be written does not start | `version`, `from` (`source` or `upload`), `url` (from the source: the release file's URL, resolved), `sha256` (the digest the file must have), `backup` (`recent` with `backup_age_seconds`, `run`, or `skipped`), the source address; the actor is the administrator who decided |
 | `sys.update.download` | When the fetch step of an install from the source has downloaded the release file; a download whose record cannot be written fails | `version`, `url` (the URL the manifest named), `final_url` (the URL the file came from after the redirects), `size`, `sha256` (of what arrived; the verify step compares it with the manifest), `job` |
-| `sys.upgrade.migrate` | At start, for each migration step; in a controller cluster by the leader, once every voter knows the format (section 3.7) | `from`, `to`, `summary`, `binary` |
+| `sys.upgrade.migrate` | At start, for each migration step; in a controller cluster by the leader, once every member knows the format (section 3.7) | `from`, `to`, `summary`, `binary` |
 | `cluster.member.announce` | After a start of a cluster member, when its member record changed | The version, protocol majors, Raft wire version and data formats of its binary (section 3.7) |
 | `sys.update.confirm` | Once, by the new version, when the attempt is confirmed | `from`, `to`, `job` |
 | `sys.update.rollback` | Once, by the previous version, after a switch back | `from`, `to`, `reason`, `job` |
@@ -1993,7 +2028,7 @@ safe are these:
 - **What the new binary must share with the old.** The Raft wire version and a protocol
   major. A change of the Raft wire is not rolling: it needs a planned stop of the whole
   cluster (R19). `tenko cluster upgrade-check` tests both.
-- **The data format.** The cluster keeps the old format until every voter runs a binary that
+- **The data format.** The cluster keeps the old format until every member runs a binary that
   knows the new one, and the leader migrates then (section 3.7). The members announce their
   binaries in their member records for this purpose.
 - **The way back.** Until the leader migrates, a member goes back by switching its link.
@@ -2518,6 +2553,6 @@ reserved.
 | Signed releases | Signatures for the binaries and the image that a node checks, and Authenticode for the Windows binary (the SBOMs and the build provenance attestations exist, section 6.2). The manifest field `signature` is reserved and the build feature `release-signatures` is wired into the install job and off. Until it exists the checksum comes from the same origin as the file (section 8.11). | API-19 |
 | Conversion of redb files | A step that runs offline, before the store is opened, for a release that moves to a redb version with another file format. A `Migration` cannot do it (section 4.7). A release should not move across such a change before the step exists. | |
 | A fuzz target for the manifest | `ReleaseManifest::parse` reads input from the network and from uploads and needs a fuzz target under `fuzz/` (CONTRIBUTING rule 3); the fuzz harness has no targets yet. | API-15 |
-| Migrations over 16 MiB | The `Migration` trait yields one batch. A migration that exceeds the batch limit needs idempotent batches with the bump in the last (section 4.6). | |
+| Writes from a stale member after a migration | A member that starts again on an older binary after the leader migrated is not refused (section 3.7). The leader should refuse forwarded writes from a member whose record does not list the stored format. | Cluster track |
 | Throughput of the musl binary | The Linux binary is a static musl binary (section 6.2). M9 was measured on it on 2026-10-16 and 2026-10-17 (76.05 and 75.44 MiB idle); M5 has not been. There is one Linux binary, so there is no fallback: should M5 be poor on it, the allocator is changed inside the musl build. | S3-Q10 |
 | The service smoke tests | `deploy/systemd/smoke.sh` and `deploy/windows/smoke.ps1` run on the weekly CI schedule and once by the owner by hand. They do not run on every push. | OPS-13 |

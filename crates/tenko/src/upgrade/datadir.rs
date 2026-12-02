@@ -415,7 +415,7 @@ pub struct Outcome {
     /// The marker lagged behind a committed migration and has been repaired.
     pub marker_repaired: bool,
     /// The format a migration waits for: this controller is a member of a cluster, where
-    /// the leader migrates once every voter's binary knows the format (OPS-08, R26).
+    /// the leader migrates once every member's binary knows the format (OPS-08, R26).
     pub deferred: Option<u32>,
 }
 
@@ -437,7 +437,7 @@ impl Outcome {
         if let Some(target) = self.deferred {
             let _ = write!(
                 text,
-                ", the migration to format {target} waits until every voter runs a binary \
+                ", the migration to format {target} waits until every member runs a binary \
                  that knows it; the leader runs it then"
             );
         }
@@ -468,7 +468,7 @@ pub async fn finish(
 }
 
 /// [`finish`], with `defer` for a member of a controller cluster: no migration runs, the
-/// cluster keeps its format until every voter knows the newer one and the leader migrates
+/// cluster keeps its format until every member knows the newer one and the leader migrates
 /// then ([`super::rolling`]); [`Outcome::deferred`] names the format that waits.
 ///
 /// # Errors
@@ -510,7 +510,8 @@ pub async fn finish_with(
 
 /// Runs the migrations from `from` (the format and the revision of the stored record) to
 /// the registry's format, each in one batch with the bump of the stored record and an audit
-/// record, and with the precondition `fence` when given (the leader epoch of a cluster
+/// record after the step's chunks ([`Migration::chunk`](super::migrations::Migration::chunk)),
+/// every batch with the precondition `fence` when given (the leader epoch of a cluster
 /// leader). The marker in `store_dir` follows every committed step. Returns the formats
 /// migrated to.
 ///
@@ -537,13 +538,28 @@ pub async fn migrate(
     };
     for migration in path {
         let to = migration.to();
+        let failed = |reason: String| UpgradeError::Migration { to, reason };
+        // The chunks below the new format first, each committed on its own and fenced.
+        loop {
+            let view = store.read(ReadConsistency::Local).await?;
+            let chunk = migration
+                .chunk(view.as_ref())
+                .map_err(|error| failed(error.to_string()))?;
+            drop(view);
+            let Some(chunk) = chunk else { break };
+            let mut batch = system_batch();
+            batch.mutations = chunk.mutations;
+            batch.preconditions = chunk.preconditions;
+            batch.preconditions.extend(fence.clone());
+            store
+                .propose(batch)
+                .await
+                .map_err(|error| failed(error.to_string()))?;
+        }
         let view = store.read(ReadConsistency::Local).await?;
         let mutations = migration
             .plan(view.as_ref())
-            .map_err(|error| UpgradeError::Migration {
-                to,
-                reason: error.to_string(),
-            })?;
+            .map_err(|error| failed(error.to_string()))?;
         drop(view);
         let mut batch = system_batch();
         batch.mutations = mutations;
@@ -567,10 +583,7 @@ pub async fn migrate(
         let committed = store
             .propose(batch)
             .await
-            .map_err(|error| UpgradeError::Migration {
-                to,
-                reason: error.to_string(),
-            })?;
+            .map_err(|error| failed(error.to_string()))?;
         if let Some(store_dir) = store_dir {
             format::write_marker(store_dir, &Marker::new(to, written_by))?;
         }
@@ -995,7 +1008,7 @@ mod tests {
         assert_eq!(outcome.version, 1);
         assert_eq!(outcome.deferred, Some(3));
         assert_eq!(outcome.migrated, Vec::<u32>::new());
-        assert!(outcome.summary().contains("waits until every voter"));
+        assert!(outcome.summary().contains("waits until every member"));
         let view = store.read(ReadConsistency::Local).await.expect("read");
         let stored = format::read_stored(view.as_ref()).expect("stored");
         assert_eq!(stored.map(|(format, _)| format.version), Some(1));

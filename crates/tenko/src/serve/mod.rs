@@ -1171,7 +1171,7 @@ async fn start(
                 return Err(error);
             }
             // A member of a controller cluster leaves the migration to the leader, which
-            // runs it once every voter's binary knows the format (OPS-08).
+            // runs it once every member's binary knows the format (OPS-08).
             let membership = store.membership();
             let member = membership.voters.len() + membership.learners.len() > 1;
             if let (Some(probation), Some(copy), true) = (probation, &backup, member) {
@@ -1239,11 +1239,19 @@ async fn start(
         running.stop.subscribe(),
     )));
     let store_dyn: Arc<dyn Store> = Arc::new(store.clone());
-    // Rolling upgrades (OPS-08): the leader migrates the data format once every voter's
-    // binary knows it; every member keeps its marker and the format status.
+    // Rolling upgrades (OPS-08): the leader migrates the data format once every member's
+    // binary knows it, learners included (a learner's writes reach the data as well); every
+    // member keeps its marker and the format status.
     let format_follower = {
         let members = store.clone();
-        let voters: crate::upgrade::rolling::Voters = Arc::new(move || members.membership().voters);
+        let voters: crate::upgrade::rolling::Voters = Arc::new(move || {
+            let membership = members.membership();
+            membership
+                .voters
+                .union(&membership.learners)
+                .copied()
+                .collect()
+        });
         leaders.register(Arc::new(crate::upgrade::rolling::Migrator::new(
             Arc::clone(&store_dyn),
             Arc::clone(&voters),

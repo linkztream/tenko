@@ -192,6 +192,44 @@ fn unserved_zone(store_dir: &Path) {
         });
 }
 
+/// The names in the IPAM name index of the closed store `store_dir`, sorted.
+fn indexed_names(store_dir: &Path) -> Vec<String> {
+    use tenko_store::ReadViewExt as _;
+    let node = fs::read_to_string(store_dir.join(tenko_store::raft::NODE_ID_FILE))
+        .expect("the node id")
+        .trim()
+        .parse()
+        .expect("a node id");
+    let mut config = tenko_store::raft::RaftStoreConfig::new(store_dir);
+    config.node_id = tenko_core::NodeId(node);
+    config.fsync_probe_samples = 0;
+    tokio::runtime::Runtime::new()
+        .expect("a runtime")
+        .block_on(async {
+            let store = tenko_store::raft::RaftStore::open(config)
+                .await
+                .expect("open the store");
+            let view = tenko_store::Store::read(&store, tenko_store::ReadConsistency::Local)
+                .await
+                .expect("a view");
+            let mut names: Vec<String> = view
+                .scan_typed(
+                    &tenko_ipam::tables::ADDRESS_NAMES,
+                    tenko_store::KeyRange::all(),
+                    usize::MAX,
+                    false,
+                )
+                .expect("the name index")
+                .into_iter()
+                .map(|((name, _), (), _)| name.to_string())
+                .collect();
+            drop(view);
+            store.shutdown().await.expect("close the store");
+            names.sort();
+            names
+        })
+}
+
 /// Writes the objects of the fixture through the API.
 fn populate(api: &Api) {
     let vlan = api
@@ -318,11 +356,11 @@ fn every_earlier_format_opens_with_its_objects() {
         .iter()
         .map(|format| dir_size(&fixtures().join(format!("v{format}"))))
         .sum();
-    // WP7.0: 8 MiB since format 4. A fixture written before format 7 holds about 1.2 MiB,
-    // its redb files keeping most of their pre-allocated megabyte (docs/upgrades.md section
-    // 4.5); from format 7 on the generator compacts the files and a fixture holds about
-    // 0.4 MiB.
-    assert!(size < 8 * 1024 * 1024, "the fixtures grew to {size} bytes");
+    // WP7.0: 8 MiB since format 4, 10 MiB since format 9 (formats 1 to 8 held 7.86 MiB). A
+    // fixture written before format 7 holds about 1.2 MiB, its redb files keeping most of
+    // their pre-allocated megabyte (docs/upgrades.md section 4.5); from format 7 on the
+    // generator compacts the files and a fixture holds about 0.4 MiB.
+    assert!(size < 10 * 1024 * 1024, "the fixtures grew to {size} bytes");
     let migrated: Vec<u64> = formats
         .into_iter()
         .filter(|format| opens(*format, current))
@@ -405,8 +443,20 @@ fn opens(format: u64, current: u64) -> bool {
     );
     let status = api.get("/system/updates").ok();
     assert_eq!(status["format"], current);
+    let mut named: Vec<String> = api
+        .list_all("/addresses")
+        .iter()
+        .filter_map(|item| Some(item["dns_name"].as_str()?.to_owned()))
+        .collect();
+    named.sort();
     let outcome = server.stop();
     outcome.assert_code(0);
+    // From format 9 on every named address has its row in the name index.
+    assert_eq!(
+        indexed_names(&node.data_dir().join("store")),
+        named,
+        "the name index after opening format {format}"
+    );
     let migrated = format != current;
     if migrated {
         outcome.assert_stderr_contains(&format!("migrated from format {format}"));
