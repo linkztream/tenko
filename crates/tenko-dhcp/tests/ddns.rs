@@ -2644,8 +2644,8 @@ async fn at_the_index_format_a_name_the_ipam_planner_indexed_is_skipped() {
             site: None,
             alarm: None,
             alloc: None,
-            tags: Default::default(),
-            custom: Default::default(),
+            tags: std::collections::BTreeSet::new(),
+            custom: std::collections::BTreeMap::new(),
             description: None,
         }),
         tenko_ipam::IpamCommand::CreateAddress(tenko_ipam::command::AddressInput {
@@ -2655,8 +2655,8 @@ async fn at_the_index_format_a_name_the_ipam_planner_indexed_is_skipped() {
             status: None,
             interface: None,
             dns_name: Some(Fqdn::new("server.lan.example.test").expect("fqdn")),
-            tags: Default::default(),
-            custom: Default::default(),
+            tags: std::collections::BTreeSet::new(),
+            custom: std::collections::BTreeMap::new(),
             description: None,
         }),
     ];

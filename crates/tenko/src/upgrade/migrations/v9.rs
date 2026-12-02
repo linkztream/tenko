@@ -337,6 +337,52 @@ mod tests {
         );
     }
 
+    /// The cursor spans several views: a writer of this binary renames an address the cursor
+    /// has passed (it writes its own index rows), and the second phase, on a later view, must
+    /// keep every row the first phase wrote.
+    #[tokio::test]
+    async fn a_rename_behind_the_cursor_between_chunks_leaves_the_index_right() {
+        let mut addresses: Vec<Address> = (0..5)
+            .map(|n| address(Some(&format!("host{n}.example.test")), false))
+            .collect();
+        let store = store(&addresses, &[]).await;
+        let small = V9 { chunk: 2 };
+        let mut from = Vec::new();
+        let mut renamed = false;
+        loop {
+            let view = store.read(ReadConsistency::Local).await.expect("view");
+            let chunk = small.chunk(view.as_ref(), &from).expect("chunk");
+            drop(view);
+            let Some(chunk) = chunk else { break };
+            from.clone_from(&chunk.next);
+            store.propose(batch_of(chunk)).await.expect("chunk");
+            if !renamed {
+                renamed = true;
+                // The first chunk indexed the two lowest keys: rename the lowest.
+                let behind = addresses
+                    .iter_mut()
+                    .min_by_key(|a| encode_key(&a.id))
+                    .expect("an address");
+                let old = DnsName::from(behind.dns_name.as_ref().expect("named"));
+                let new: Fqdn = "renamed.example.test".parse().expect("name");
+                let mut write = batch();
+                write.delete_typed(&ADDRESS_NAMES, &(old, behind.id));
+                let key = (DnsName::from(&new), behind.id);
+                write.put_typed(&ADDRESS_NAMES, &key, &()).expect("row");
+                behind.dns_name = Some(new);
+                write
+                    .put_typed(&TABLE, &behind.id, &*behind)
+                    .expect("address");
+                store.propose(write).await.expect("rename");
+            }
+        }
+        let all: BTreeSet<(String, AddressId)> = addresses
+            .iter()
+            .map(|a| (a.dns_name.as_ref().expect("named").to_string(), a.id))
+            .collect();
+        assert_eq!(rows(&store).await, all);
+    }
+
     #[tokio::test]
     async fn a_stop_between_chunks_is_resumed_by_the_next_run() {
         let addresses: Vec<Address> = (0..5)
