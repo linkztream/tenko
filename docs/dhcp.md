@@ -672,7 +672,7 @@ DDNS needs the DNS module next to the DHCP module. Per scope, the DDNS settings 
 |---|---|---|
 | `enabled` | off | Whether the server writes names for the scope's clients |
 | `forward_zone` | none | The zone the names go under; none: the zone whose apex is the scope's domain name (option 15), if Tenko serves it as a primary zone |
-| `reverse` | on | Whether PTR records are written, in the most specific primary zone Tenko serves that is a reverse zone of the address (plain or RFC 2317) |
+| `reverse` | on | Whether PTR records are written, where Tenko answers the address's reverse name: the plain name in a primary zone, or the RFC 2317 zone its CNAME names (the rule IPAM uses, [dns.md](dns.md)); a delegation, DNAME or other CNAME in the way gives the reason on the lease, and with two RFC 2317 zones and nothing to choose the PTR the lease holds stays |
 | `ttl` | none | The TTL of the records; none: a third of the lease time |
 | `conflict` | `protect` | `protect`: a name that belongs to another client is refused (RFC 4703); `replace`: the last client wins. Hardened always protects, and refuses `replace` at the write |
 | `client_may_update_a` | off | A client that asks to write its A record itself (option 81 with S clear, or N set) does so; the server writes the PTR only |

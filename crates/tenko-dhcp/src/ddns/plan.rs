@@ -40,11 +40,12 @@
 //! them: the zone the DNS index chooses (the longest apex among the served zones of any
 //! kind), so a name below a secondary, forward or stub child is the child's, as one below a
 //! primary child is. The forward zone is the scope's (its
-//! `forward_zone`, else the zone of the scope's domain name, option 15); the reverse zone
-//! is the most specific primary zone whose apex is a reverse zone covering the address
-//! (`tenko_ipam::dns::reverse`, RFC 2317 zones included). A zone takes DHCP updates only
-//! where its update policy allows them ([`UpdatePolicy::dhcp_allowed`] with the profile's
-//! default). A name is written into the zone that holds it: a name below the forward
+//! `forward_zone`, else the zone of the scope's domain name, option 15); the PTR goes where
+//! the DNS index answers the address's reverse name ([`tenko_dns::placement`], as IPAM
+//! places it): the plain reverse name, or the RFC 2317 zone the CNAME there names. Where
+//! two blocks hold the address and nothing chooses, the PTR the lease holds stays. A zone
+//! takes DHCP updates only where its update policy allows them
+//! ([`UpdatePolicy::dhcp_allowed`] with the profile's default). A name is written into the zone that holds it: a name below the forward
 //! zone's apex that lies in a child zone Tenko serves, or below a delegation (an NS set
 //! between the name and the apex), is not the forward zone's and counts as a name outside
 //! the zone (cut to its first label under the forward zone, or refused with
@@ -53,7 +54,10 @@
 //!
 //! [`UpdatePolicy::dhcp_allowed`]: tenko_core::dns::UpdatePolicy::dhcp_allowed
 
-use std::{collections::HashMap, net::IpAddr};
+use std::{
+    collections::{BTreeSet, HashMap},
+    net::IpAddr,
+};
 
 use tenko_core::{
     dhcp::{ClientKey, DdnsConflict, DdnsPolicy},
@@ -64,17 +68,13 @@ use tenko_core::{
     serde_util::HexBytes,
 };
 use tenko_dns::{
-    DnsData,
-    tree::ZoneIndex,
+    placement::{self, NoPlace, Place},
     zone::{
         ZoneService, holds_data,
         records::{Change, Op, node_rrsets},
     },
 };
-use tenko_ipam::{
-    dns::reverse::{ReverseZone, classless_ptr_name, parse_zone, ptr_name},
-    tables,
-};
+use tenko_ipam::{dns::plan::frozen_zones, tables};
 use tenko_store::{ReadView, ReadViewExt as _, StoreError};
 
 use super::{dhcid, flags, names, names::NameRefusal};
@@ -116,8 +116,9 @@ impl DdnsProfile {
 #[derive(Debug, Clone, Default)]
 pub struct Zones {
     primaries: Vec<Zone>,
-    others: Vec<Zone>,
-    answers: ZoneIndex,
+    placement: placement::Zones,
+    /// The RFC 2317 zones IPAM keeps no longer, which take no address by block.
+    frozen: BTreeSet<ZoneId>,
 }
 
 impl Zones {
@@ -132,33 +133,31 @@ impl Zones {
             .into_iter()
             .map(|row| row.zone)
             .collect();
-        Ok(Self::from_zones(zones))
+        let frozen = frozen_zones(view).map_err(|error| error.to_string())?;
+        Ok(Self {
+            frozen,
+            ..Self::from_zones(zones)
+        })
     }
 
     /// Zones of every kind given directly (tests).
     pub fn from_zones(every: Vec<Zone>) -> Self {
-        let data = DnsData {
-            zones: every.iter().map(|zone| (zone.id, zone.clone())).collect(),
-            ..DnsData::default()
-        };
-        let (primaries, others) = every
+        let placement = placement::Zones::new(every.iter().cloned());
+        let primaries = every
             .into_iter()
-            .partition(|zone| zone.kind == ZoneKind::Primary && holds_data(zone.kind));
+            .filter(|zone| zone.kind == ZoneKind::Primary && holds_data(zone.kind))
+            .collect();
         Self {
             primaries,
-            others,
-            answers: ZoneIndex::build(&data),
+            placement,
+            frozen: BTreeSet::new(),
         }
     }
 
     /// The zone Tenko answers `name` from, chosen by the DNS index itself (the longest
     /// apex among the served zones of any kind).
     pub fn answering(&self, name: &DnsName) -> Option<&Zone> {
-        let (id, _) = self.answers.enclosing_zone(&name.to_wire())?;
-        self.primaries
-            .iter()
-            .chain(&self.others)
-            .find(|zone| zone.id == id)
+        self.placement.answering(name)
     }
 
     /// The zone of an id.
@@ -187,25 +186,23 @@ impl Zones {
         zones.into_iter()
     }
 
-    /// The most specific reverse zone that covers `addr`, and the PTR name in it (an
-    /// `in-addr.arpa` zone, RFC 2317 ones included, or an `ip6.arpa` zone).
-    pub fn reverse_for(&self, addr: IpAddr) -> Option<(&Zone, DnsName)> {
-        self.primaries
-            .iter()
-            .filter_map(|zone| {
-                let reverse = parse_zone(&zone.name)?;
-                reverse.net().contains(&addr).then_some((zone, reverse))
-            })
-            .max_by_key(|(_, reverse)| reverse.net().prefix_len())
-            .map(|(zone, reverse)| {
-                let name = match (reverse, addr) {
-                    (ReverseZone::Classless { name, .. }, IpAddr::V4(v4)) => {
-                        classless_ptr_name(v4, &name)
-                    }
-                    _ => ptr_name(addr),
-                };
-                (zone, name)
-            })
+    /// Where the PTR of `addr` lives ([`placement::ptr_place`]).
+    ///
+    /// # Errors
+    ///
+    /// The store's error.
+    pub fn ptr_place(&self, view: &dyn ReadView, addr: IpAddr) -> Result<Place, StoreError> {
+        let rows = |key: &RrSetKey| -> Result<Option<Vec<RecordData>>, StoreError> {
+            let stored: Option<(RrSet, _)> = view.get_typed(&RRSETS, key)?;
+            Ok(stored.map(|(set, _)| set.records().unwrap_or_default()))
+        };
+        placement::ptr_place(
+            &rows,
+            &self.placement,
+            &self.frozen,
+            addr,
+            &ScopeName::DEFAULT,
+        )
     }
 }
 
@@ -247,6 +244,9 @@ pub struct Desired {
     pub ttl: u32,
     /// Why a part the lease asks for is not written, for the lease to show.
     pub note: Option<String>,
+    /// Two RFC 2317 zones hold the address and nothing chooses: the PTR the lease holds
+    /// stays as it is.
+    pub hold: bool,
 }
 
 /// Why a lease gets no names, as the outcome counts it.
@@ -379,26 +379,28 @@ pub fn desired(
             Err(refusal) => return Err(Skip::Refused(refusal.to_string())),
         };
     let name = in_authority(view, zones, zone, policy, name)?;
-    let reverse = if policy.reverse {
-        zones
-            .reverse_for(lease.addr)
-            .filter(|(zone, _)| zone.update.dhcp_allowed(profile.allows_by_default))
-    } else {
-        None
-    };
     // A PTR goes only where Tenko answers it from: never into the parent of a secondary,
     // forward or stub child, which the lease then names.
-    let mut note = None;
-    let reverse = reverse.and_then(|(zone, ptr)| match zones.answering(&ptr) {
-        Some(answer) if answer.id != zone.id => {
-            note = Some(format!(
-                "the PTR {ptr} lies in the zone {}, which DHCP does not write",
-                answer.name
-            ));
+    let (mut note, mut hold) = (None, false);
+    let place = if policy.reverse {
+        zones
+            .ptr_place(view, lease.addr)
+            .map_err(|error| Skip::Failed(error.to_string()))?
+    } else {
+        Err(NoPlace::NoZone)
+    };
+    let reverse = match place {
+        Ok((id, ptr)) => zones
+            .get(id)
+            .filter(|zone| zone.update.dhcp_allowed(profile.allows_by_default))
+            .map(|zone| (zone.id, ptr)),
+        Err(NoPlace::NoZone) => None,
+        Err(refusal) => {
+            hold = matches!(refusal, NoPlace::TwoBlocks(_));
+            note = Some(refusal_note(zones, lease.addr, &refusal));
             None
         }
-        _ => Some((zone.id, ptr)),
-    });
+    };
     let ttl = policy.ttl.unwrap_or(lease.lease_secs / 3).max(1);
     Ok(Desired {
         zone: zone.id,
@@ -408,7 +410,43 @@ pub fn desired(
         reverse,
         ttl,
         note,
+        hold,
     })
+}
+
+/// Why the PTR of `addr` is not written, for the lease to show.
+fn refusal_note(zones: &Zones, addr: IpAddr, refusal: &NoPlace) -> String {
+    let apex = |id: &ZoneId| {
+        zones
+            .placement
+            .get(*id)
+            .map_or_else(|| id.to_string(), |zone| zone.name.to_string())
+    };
+    match refusal {
+        NoPlace::NotPrimary(zone) => {
+            format!(
+                "the PTR of {addr} lies in the zone {}, which DHCP does not write",
+                apex(zone)
+            )
+        }
+        NoPlace::Cut { zone, name } => {
+            format!(
+                "a delegation or DNAME at {name} in {} covers the PTR of {addr}",
+                apex(zone)
+            )
+        }
+        NoPlace::Alias { zone, name } => {
+            format!(
+                "the CNAME at {name} in {} stands where the PTR of {addr} would",
+                apex(zone)
+            )
+        }
+        NoPlace::TwoBlocks(blocks) => format!(
+            "the RFC 2317 zones {} hold {addr} and no zone chooses; the PTR stays as it is",
+            blocks.iter().map(apex).collect::<Vec<_>>().join(" and ")
+        ),
+        NoPlace::NoZone => String::new(),
+    }
 }
 
 /// The changes of one batch, by zone, with what each lease asked for.
@@ -908,6 +946,7 @@ mod tests {
             reverse: None,
             ttl: 300,
             note: None,
+            hold: false,
         }
     }
 

@@ -90,18 +90,6 @@ fn nibbles_reversed(ip: Ipv6Addr, count: usize) -> String {
         .join(".")
 }
 
-/// The PTR owner name of an address in the plain tree, as a DNS name (DDNS's until it
-/// places PTRs with `tenko_dns::placement`).
-pub fn ptr_name(ip: IpAddr) -> DnsName {
-    name(&net_reverse::ptr_name(ip))
-}
-
-/// The PTR owner name of an IPv4 address inside an RFC 2317 zone, as a DNS name (DDNS's,
-/// as [`ptr_name`]).
-pub fn classless_ptr_name(ip: Ipv4Addr, zone: &DnsName) -> DnsName {
-    name(&net_reverse::classless_ptr_name(ip, zone.as_str()))
-}
-
 /// The zone apex of a network on an octet or nibble boundary.
 fn plain_zone(net: IpNet) -> DnsName {
     match net {

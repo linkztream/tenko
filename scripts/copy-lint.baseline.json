@@ -220,7 +220,6 @@
     {"rule":"base64","file":"crates/tenko-dns/src/zone/zonefile/parse.rs","scope":"base64","text":"fn base64"},
     {"rule":"hex","file":"crates/tenko-dns/src/zone/zonefile/parse.rs","scope":"hex","text":"fn hex"},
     {"rule":"civil-date","file":"crates/tenko-dns/src/zone/zonefile/text.rs","scope":"days_from_civil","text":"fn days_from_civil"},
-    {"rule":"reverse-name","file":"crates/tenko-ipam/src/dns/reverse.rs","scope":"ptr_name","text":"fn ptr_name"},
     {"rule":"duplicate-code","file":"crates/tenko-ipam/src/error.rs","scope":"NOT_FOUND","text":"\"ipam.not_found\""},
     {"rule":"duplicate-code","file":"crates/tenko-ipam/src/import/job.rs","scope":"CREDENTIAL_PURPOSE","text":"\"import.host_credential\""},
     {"rule":"hex","file":"crates/tenko-ipam/src/import/reconcile.rs","scope":"hex_bytes","text":"fn hex_bytes"},

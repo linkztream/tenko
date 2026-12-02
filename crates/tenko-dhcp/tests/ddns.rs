@@ -2676,3 +2676,125 @@ async fn at_the_index_format_a_name_the_ipam_planner_indexed_is_skipped() {
         Vec::<RecordData>::new()
     );
 }
+
+/// The CNAME at 192.0.2.70's plain reverse name that names it in the block `64/26`.
+fn glue(op: Op) -> Change {
+    Change {
+        op,
+        scope: ScopeName::DEFAULT,
+        name: name("70.2.0.192.in-addr.arpa"),
+        rtype: Rtype::CNAME,
+        ttl: Some(300),
+        records: vec![RecordData::Cname {
+            target: name("70.64/26.2.0.192.in-addr.arpa"),
+        }],
+        take_over: false,
+        origin: Origin::Manual,
+    }
+}
+
+async fn block(lab: &Lab, apex: &str, update: UpdatePolicy) -> ZoneId {
+    lab.zones
+        .create(&cx(), new_zone(apex, update))
+        .await
+        .expect("block zone")
+        .zone
+        .id
+}
+
+/// A lease's PTR goes where the server answers the address's reverse name: into the
+/// RFC 2317 zone the parent's CNAME names, and, once the CNAME is gone, at the lease's next
+/// pass to the plain name in the parent, the PTR in the block removed.
+#[tokio::test]
+async fn a_lease_ptr_follows_the_rfc_2317_glue_and_leaves_the_old_place() {
+    let lab = lab(DdnsProfile::HOME, UpdatePolicy::default()).await;
+    let block = block(&lab, "64/26.2.0.192.in-addr.arpa", UpdatePolicy::default()).await;
+    lab.zones
+        .change_records(&cx(), lab.reverse, &[glue(Op::Set)], false)
+        .await
+        .expect("glue");
+    let lease = || lab.lease(70, 1, Some(("h70", ClientFqdn::FLAG_S)), None);
+    lab.commit(lease()).await;
+    let in_block = async || {
+        lab.rrset(block, "70.64/26.2.0.192.in-addr.arpa", Rtype::PTR)
+            .await
+            .is_some()
+    };
+    wait_until_async("the PTR in the block", in_block).await;
+    assert!(lab.ptr(70).await.is_none());
+
+    lab.zones
+        .change_records(&cx(), lab.reverse, &[glue(Op::Delete)], false)
+        .await
+        .expect("no glue");
+    lab.commit(lease()).await;
+    wait_until_async(
+        "the PTR at the plain name and none in the block",
+        async || lab.ptr(70).await.is_some() && !in_block().await,
+    )
+    .await;
+}
+
+/// The zone a lease's PTR is placed in decides whether DHCP writes it: a block that takes
+/// no DHCP updates gets none, and the parent, whose CNAME sends the name there, none either.
+#[tokio::test]
+async fn ddns_zone_placed_in_still_needs_dhcp_allowed() {
+    let lab = lab(DdnsProfile::HOME, UpdatePolicy::default()).await;
+    let closed = UpdatePolicy {
+        dhcp: Some(false),
+        ..UpdatePolicy::default()
+    };
+    let block = block(&lab, "64/26.2.0.192.in-addr.arpa", closed).await;
+    lab.zones
+        .change_records(&cx(), lab.reverse, &[glue(Op::Set)], false)
+        .await
+        .expect("glue");
+    lab.commit(lab.lease(70, 1, Some(("h70", ClientFqdn::FLAG_S)), None))
+        .await;
+    wait_until_async("the forward name", async || {
+        lab.a("h70.lan.example.test").await == vec![a_of(70)]
+    })
+    .await;
+    assert!(
+        lab.rrset(block, "70.64/26.2.0.192.in-addr.arpa", Rtype::PTR)
+            .await
+            .is_none()
+    );
+    assert!(lab.ptr(70).await.is_none());
+}
+
+/// Two RFC 2317 zones that hold the address and no zone that answers its plain name to
+/// choose: the PTR the lease holds stays where it is, and the lease says why.
+#[tokio::test]
+async fn two_kept_blocks_hold_stored_ptr_ddns() {
+    let lab = lab(DdnsProfile::HOME, UpdatePolicy::default()).await;
+    lab.zones
+        .delete(&cx(), lab.reverse, None)
+        .await
+        .expect("no parent");
+    let wide = block(&lab, "64/26.2.0.192.in-addr.arpa", UpdatePolicy::default()).await;
+    let lease = || lab.lease(70, 1, Some(("h70", ClientFqdn::FLAG_S)), None);
+    lab.commit(lease()).await;
+    let in_wide = async || {
+        lab.rrset(wide, "70.64/26.2.0.192.in-addr.arpa", Rtype::PTR)
+            .await
+            .is_some()
+    };
+    wait_until_async("the PTR in the one block", in_wide).await;
+
+    let narrow = block(&lab, "64/27.2.0.192.in-addr.arpa", UpdatePolicy::default()).await;
+    lab.commit(lease()).await;
+    wait_until_async("the lease names the two blocks", async || {
+        lab.ddns(70)
+            .await
+            .last_error
+            .is_some_and(|error| error.contains("no zone chooses"))
+    })
+    .await;
+    assert!(in_wide().await);
+    assert!(
+        lab.rrset(narrow, "70.64/27.2.0.192.in-addr.arpa", Rtype::PTR)
+            .await
+            .is_none()
+    );
+}

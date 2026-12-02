@@ -1229,6 +1229,11 @@ fn plan_lease(
         .filter(|want| want.write_a)
         .map(|want| (want.name.clone(), HexBytes(want.dhcid.clone())));
     let ptr = want.as_ref().and_then(|want| {
+        // Two blocks and nothing to choose: the PTR the lease holds is neither removed
+        // nor replaced.
+        if want.hold {
+            return lease.record.ptr.clone();
+        }
         let (_, ptr) = want.reverse.as_ref()?;
         Some((ptr.clone(), Some(want.name.clone())))
     });
