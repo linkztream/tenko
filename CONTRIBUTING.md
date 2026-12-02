@@ -306,15 +306,18 @@ configuration and the steps with what each proves are in `scripts/gate/README.md
 
 ```sh
 . ~/tenko-gate.env                        # your configuration, from scripts/gate/gate.env.example
-scripts/gate/gate.sh <name> <spec file>   # the spec lists the branches and commits to apply
+scripts/gate/gate.sh <name> <commit>...   # or a spec file that lists branches and commits
 scripts/gate/gate.sh --list               # the steps
 ```
 
-The run ends with one line: green, or the step that failed, with the log beside it.
+The run ends with one line: green, or the step that failed, with the log and the result file
+beside it. Guards before every step refuse a run outside the gate's worktree, on another
+branch, on a changed tree or on other commits than requested, so a green result means every
+step passed on that HEAD.
 
 - **A red step** means the merged result fails that check; nothing is merged. The log names
   the check and its output. Fix the change on its branch and run the gate again, or continue
-  the merge branch from the failed step with `--from <step>` after a fix made there.
+  the merge branch from the failed step with `--continue-from <step>`.
 - **A test that fails in the full run is run again alone.** If it passes alone the step is
   green, but the result names the test: a test that passes only alone has a cause, in the
   product or in the test, and is fixed, never retried away.
