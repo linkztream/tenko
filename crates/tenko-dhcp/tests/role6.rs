@@ -46,7 +46,7 @@ use tenko_core::{
 };
 use tenko_dhcp::{
     config::{ConfigService, options::OptionInput, scopes::NewScope},
-    lease::CommitSettings,
+    lease::{CommitSettings, metrics::DROP_REASONS},
     role::{DhcpNode, LocalNode, Role, RoleSettings},
     server::{Listen, ServerConfig, SocketLayout},
     v4::{Message as Message4, MessageType as MessageType4, engine::ListenMode},
@@ -374,9 +374,11 @@ fn xid_of(reply: &[u8]) -> u32 {
 }
 
 /// Sends `bytes` and waits for the reply of that transaction, at most 10 s. Like a client
-/// (RFC 8415) it sends the same message again on each read timeout: the server withholds a
-/// reply when a commit outlasts its wait, and one lost reply must not fail a test. The error
-/// says what the server did instead, so a missing reply can be told from a slow runner.
+/// (RFC 8415) it sends the same message again, but only once the server's commit wait has
+/// passed: the server withholds a reply when a commit outlasts that wait, while a slow
+/// reply inside it must not draw a second request, which would break the counting tests.
+/// The error says what the server did instead, so a missing reply can be told from a slow
+/// runner.
 async fn exchange6(
     relay: &Arc<UdpSocket>,
     node: &LocalNode,
@@ -386,10 +388,15 @@ async fn exchange6(
 ) -> Result<Vec<u8>, String> {
     let relay = Arc::clone(relay);
     let reply = tokio::task::spawn_blocking(move || {
+        let again = CommitSettings::default().commit_wait + Duration::from_millis(500);
         let start = Instant::now();
+        let mut next = start;
         let mut buf = [0u8; 2048];
         while start.elapsed() < Duration::from_secs(10) {
-            relay.send_to(&bytes, server).expect("send");
+            if Instant::now() >= next {
+                relay.send_to(&bytes, server).expect("send");
+                next = Instant::now() + again;
+            }
             if let Ok((len, _)) = relay.recv_from(&mut buf)
                 && xid_of(&buf[..len]) == xid
             {
@@ -401,9 +408,13 @@ async fn exchange6(
     .await
     .expect("join");
     reply.ok_or_else(|| {
+        let drops: Vec<_> = DROP_REASONS
+            .iter()
+            .zip(node.metrics6().dropped)
+            .filter(|(_, count)| *count > 0)
+            .collect();
         format!(
-            "no reply to transaction {xid:#x}; drops {:?}, lease store {:?}",
-            node.metrics6().dropped,
+            "no reply to transaction {xid:#x}; drops {drops:?}, lease store {:?}",
             node.lease_store6().stats()
         )
     })
@@ -905,19 +916,13 @@ async fn a_scope_written_after_the_start_reaches_the_image_through_the_feed() {
     let fx = Fixture::start().await;
     let duid = duid_ll(mac(0x60));
     // No scope for the second link yet: nothing is offered there.
-    let before = exchange6(
-        &fx.relay6,
-        &fx.node,
-        fx.server6,
-        via(LINK2, &solicit(&duid, 1, 0x40)),
-        0x40,
-    )
-    .await
-    .ok();
-    assert!(
-        before.is_none_or(|reply| addresses(&reply).is_empty()),
-        "no address for a link without a scope"
-    );
+    fx.relay6
+        .send_to(&via(LINK2, &solicit(&duid, 1, 0x40)), fx.server6)
+        .expect("send");
+    wait_until_async("the engine drops it for want of a scope", async || {
+        fx.node.metrics6().dropped("no_scope") == 1
+    })
+    .await;
     let second = network(
         &fx.store,
         &fx.config,
