@@ -127,7 +127,8 @@ function Get-FakeWorld {
         # A controller whose transfer list keeps Tenko out (listDropOn); one where a person or a
         # policy holds Secure whatever is set (updateHeldOn); one set to take updates again
         # while its records are read (reopenOn); every update setting written, 'dc|zone|value'.
-        listDropOn = ''; updateHeldOn = ''; reopenOn = ''; updates = [System.Collections.ArrayList]@()
+        # A controller whose set back from the freeze fails (thawFailsOn).
+        listDropOn = ''; updateHeldOn = ''; reopenOn = ''; thawFailsOn = ''; updates = [System.Collections.ArrayList]@()
         locator = @{ name = "dc1.$($script:FakeDomain)"; address = '192.0.2.11' }
         addresses = @{ "dc1.$($script:FakeDomain)" = @('192.0.2.11'); "dc2.$($script:FakeDomain)" = @('192.0.2.12') }
         nameUse = @{ Sid = ''; Spns = 0 }
@@ -447,6 +448,7 @@ function Invoke-FakeRemote {
         'SetZoneUpdate' {
             # The script's own block against Windows' zone cmdlets.
             $z = $w.zones[$a[0]][$s]
+            if ($w.thawFailsOn -eq $s -and $a[1] -ne 'None') { throw "injected failure of the set back on $s" }
             function Get-DnsServerZone { param([string]$Name) [pscustomobject]@{ ZoneType = $z.Type; DynamicUpdate = $z.Update } }
             function Set-DnsServerPrimaryZone {
                 [CmdletBinding(SupportsShouldProcess)]
@@ -622,7 +624,11 @@ function Invoke-FakeTenko {
             if ($at + 1 -lt $sets.Count -or $w.cursorForm -eq 'endless') { $page.next_cursor = $(switch ($w.cursorForm) { 'malformed' { "$($at + 1)`n" } 'repeated' { '1' } default { [string]($at + 1) } }) }
             return $page
         }
-        '^GET /dns/zones/[^/]+/transfer$' { return [ordered]@{ serial = $(if ($w.transferLags) { 6 } elseif ($w.serialMoves) { 8 } else { 7 }); running = $false } }
+        # A PDC emulator whose transfer list does not name Tenko refuses its transfer: the copy stays behind.
+        '^GET /dns/zones/[^/]+/transfer$' {
+            $refused = @($w.zones[$w.tzones[$Path.Split('/')[3]].name].dc1.Secondaries) -notcontains '192.0.2.53'
+            return [ordered]@{ serial = $(if ($w.transferLags -or $refused) { 6 } elseif ($w.serialMoves) { 8 } else { 7 }); running = $false }
+        }
         # A zone's flip; the run's flip to primary refuses a person's transfer settings, as Tenko does.
         '^POST /dns/zones/([^/]+)/flip$' {
             if ($w.transferChanged -and $Body.to -eq 'primary') { throw "Tenko refused $Method $Path with 409 migrate.run.transfer: a person changed the transfer settings of this zone" }

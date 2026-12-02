@@ -739,16 +739,79 @@ Describe 'Every controller: the transfer lists and the freeze' {
         $script:world.zones['corp.example.test'].dc2.Update | Should -Be 'Secure' -Because 'a value another hand set is left alone'
     }
 
-    It 'a stop after the freeze at <case> leaves no controller at None' -ForEach @(
-        @{ case = 'a copy that differs from the PDC emulator'; knob = 'tenkoRecordsDiffer'; value = $true; code = 4; text = 'differs from dc1' }
-        @{ case = 'a flip Tenko does not answer'; knob = 'failRoute'; value = 'flip$'; code = 2; text = 'injected' }
-        @{ case = 'a controller that takes updates again before the flip'; knob = 'reopenOn'; value = 'dc2'; code = 4; text = '^corp\.example\.test on dc2\.corp\.example\.test takes updates again \(NonsecureAndSecure\) since the freeze; the flip of corp\.example\.test is refused' }
-        @{ case = 'a write Tenko lacks before a conversion'; knob = 'windowsWrite'; value = @{ Zone = 'corp.example.test'; Record = [pscustomobject]@{ Name = 'pc8'; Type = 'A'; Data = '192.0.2.128' } }; code = 4; text = 'its conversion would drop them' }
+    It 'a stop after the freeze at <case> sets back every zone Tenko does not hold as primary, and names the ones that stay frozen' -ForEach @(
+        @{ case = 'a copy that differs from the PDC emulator'; knob = 'tenkoRecordsDiffer'; value = $true; code = 4; text = 'differs from dc1'; frozen = @(); down = $false }
+        @{ case = 'a flip Tenko does not answer'; knob = 'failRoute'; value = 'flip$'; code = 2; text = 'injected'; frozen = @(); down = $false }
+        @{ case = 'a controller that takes updates again before the flip'; knob = 'reopenOn'; value = 'dc2'; code = 4; text = '^corp\.example\.test on dc2\.corp\.example\.test takes updates again \(NonsecureAndSecure\) since the freeze; the flip of corp\.example\.test is refused'; frozen = @(); down = $false }
+        @{ case = 'a later zone that differs before its flip'; knob = 'appearsLate'; value = @{ Zone = '2.0.192.in-addr.arpa'; Record = [pscustomobject]@{ Name = '129'; Type = 'PTR'; Data = 'pc9.corp.example.test' }; Reads = 1 }; code = 4; text = 'the flip of 2\.0\.192\.in-addr\.arpa is refused'; frozen = @('corp.example.test'); down = $false }
+        @{ case = 'a write Tenko lacks before a conversion'; knob = 'windowsWrite'; value = @{ Zone = 'corp.example.test'; Record = [pscustomobject]@{ Name = 'pc8'; Type = 'A'; Data = '192.0.2.128' } }; code = 4; text = 'its conversion would drop them'; frozen = @('corp.example.test', '2.0.192.in-addr.arpa', '_msdcs.corp.example.test'); down = $false }
+        # Without Tenko's answer the state file decides, which records a flip before its call.
+        @{ case = 'a flip Tenko does not answer, and no answer at the stop either'; knob = 'failRoute'; value = 'flip$'; code = 2; text = 'injected'; frozen = @('corp.example.test'); down = $true }
     ) {
         $script:world[$knob] = $value
-        Invoke-FakeRun -Answers $script:FirstSitting | Should -Be $code
+        if ($down) { Mock Invoke-FakeTenko -ParameterFilter { $Path -eq '/dns/zones' -and (Get-PSCallStack).FunctionName -contains 'Write-TkZoneUpdate' } { throw 'the connection to Tenko failed: injected' } }
+        $out = @(Invoke-FakeRun -Answers $script:FirstSitting 3>&1)
+        $out[-1] | Should -Be $code
         $script:lastError | Should -Match $text
+        foreach ($zone in @($script:world.zones.Keys)) {
+            foreach ($dc in 'dc1', 'dc2') { $script:world.zones[$zone][$dc].Update | Should -Be $(if ($frozen -contains $zone) { 'None' } else { 'NonsecureAndSecure' }) -Because "$zone on $dc" }
+            @($out | Where-Object { "$_" -like "$zone stays frozen on every controller: Tenko holds it as primary*" }).Count | Should -Be $(if ($frozen -contains $zone) { 1 } else { 0 }) -Because $zone
+        }
+    }
+
+    It 'a controller that cannot be set back is named in a warning of its own with the command that sets it back' {
+        $script:world.tenkoRecordsDiffer = $true
+        $script:world.thawFailsOn = 'dc2'
+        $out = @(Invoke-FakeRun -Answers $script:FirstSitting 3>&1)
+        $out[-1] | Should -Be 4
+        $warnings = @($out | Where-Object { $_ -is [System.Management.Automation.WarningRecord] } | ForEach-Object { "$_" })
+        foreach ($zone in @($script:world.zones.Keys)) {
+            $warnings | Should -Contain "$zone on dc2.corp.example.test is not set back from the freeze and takes no client registration; run: Set-DnsServerPrimaryZone -ComputerName dc2.corp.example.test -Name $zone -DynamicUpdate NonsecureAndSecure"
+            $script:world.zones[$zone].dc1.Update | Should -Be 'NonsecureAndSecure' -Because 'one failure does not end the set back of the others'
+        }
+        $warnings | Should -Contain '3 controller zones are not set back from the freeze; each is named above with the command that sets it back'
+    }
+
+    It 'a sitting after one that ended inside the DNS window warns first that its zones may be frozen, with the commands' {
+        $script:world.failRoute = 'flip$'
+        Invoke-FakeRun -Answers $script:FirstSitting | Should -Be 2
+        # As if the process had ended there: the step still running, the zones frozen.
+        $path = Join-Path (Get-TkStateDir 'corp.example.test') 'state.json'
+        $data = Read-State
+        $data.steps['4.tenko-flip'] = [ordered]@{ state = 'running'; at = '2026-12-02T10:00:00Z' }
+        [System.IO.File]::WriteAllBytes($path, (ConvertTo-TkJsonByte $data))
+        $script:world.calls.Clear()
+        $out = @(Invoke-FakeRun -Reverse 3>&1)
+        $out[-1] | Should -Be 5 -Because $script:lastError
+        $warnings = @($out | Where-Object { $_ -is [System.Management.Automation.WarningRecord] } | ForEach-Object { "$_" })
+        $warnings[0] | Should -Match '^An earlier sitting ended inside the DNS window: its zones may take no dynamic update on any controller'
+        $warnings | Should -Contain '  Set-DnsServerPrimaryZone -ComputerName dc2.corp.example.test -Name corp.example.test -DynamicUpdate NonsecureAndSecure'
+    }
+
+    It '-Reverse after a stop inside the freeze leaves every zone on its update setting and flips nothing' {
+        $script:world.failAt = 'SetZoneUpdate'
+        $script:world.failOn = 'dc2'
+        Invoke-FakeRun -Answers $script:FirstSitting | Should -Be 2
+        (Read-State).steps['4.freeze'].state | Should -Be 'failed'
+        Invoke-FakeRun -Reverse | Should -Be 5 -Because $script:lastError
+        (Read-State).phases['4'] | Should -Be 'reversed'
         foreach ($zone in @($script:world.zones.Keys)) { foreach ($dc in 'dc1', 'dc2') { $script:world.zones[$zone][$dc].Update | Should -Be 'NonsecureAndSecure' -Because "$zone on $dc" } }
+        @($script:world.tenkoCalls | Where-Object { $_ -match 'flip$' }) | Should -BeNullOrEmpty
+    }
+
+    It 'a controller that holds a zone as a secondary gets no list, no freeze and no set back there, and does not stop the flip' {
+        $z = $script:world.zones['2.0.192.in-addr.arpa'].dc2
+        $z.Type = 'Secondary'; $z.Ds = $false
+        Invoke-FakeRun -Answers $script:FirstSitting | Should -Be 3 -Because $script:lastError
+        @($script:world.updates | Where-Object { $_ -like 'dc2|2.0.192.in-addr.arpa|*' }) | Should -BeNullOrEmpty
+        @($z.Secondaries) | Should -BeNullOrEmpty
+        Install-FakeWorld
+        $z = $script:world.zones['2.0.192.in-addr.arpa'].dc2
+        $z.Type = 'Secondary'; $z.Ds = $false
+        $script:world.tenkoRecordsDiffer = $true
+        Invoke-FakeRun -Answers $script:FirstSitting | Should -Be 4
+        @($script:world.updates | Where-Object { $_ -like 'dc2|2.0.192.in-addr.arpa|*' }) | Should -BeNullOrEmpty
+        $script:world.zones['2.0.192.in-addr.arpa'].dc1.Update | Should -Be 'NonsecureAndSecure'
     }
 
     It 'a sitting after a stop freezes and waits again before it compares and flips' {
@@ -761,11 +824,27 @@ Describe 'Every controller: the transfer lists and the freeze' {
         $script:world.zones['corp.example.test'].dc2.Type | Should -Be 'Secondary'
     }
 
-    It 'the way back gives each controller its own transfer and notify lists back' {
+    It 'the way back gives each controller its own lists back with Tenko in them, so a forward run transfers and flips again; phase 2''s reverse takes Tenko out' {
         foreach ($zone in @($script:world.zones.Keys)) { $z = $script:world.zones[$zone].dc2; $z.Transfer = 'TransferToSecureServers'; $z.Secondaries = @('192.0.2.40'); $z.Notify = 'NotifyServers'; $z.NotifyServers = @('192.0.2.40') }
         $start = @((Get-WindowsShape).Split("`n") | Select-Object -First 6)
         Invoke-FakeRun -Answers $script:FirstSitting | Should -Be 3 -Because $script:lastError
         foreach ($phase in 5, 4) { Invoke-FakeRun -Reverse | Should -Be 5 -Because "phase $phase is reversed ($script:lastError)" }
+        foreach ($zone in @($script:world.zones.Keys)) {
+            $dc1 = $script:world.zones[$zone].dc1; $dc2 = $script:world.zones[$zone].dc2
+            "$($dc1.Transfer) $(@($dc1.Secondaries) -join ',') $($dc1.Notify) $(@($dc1.NotifyServers) -join ',')" | Should -Be 'TransferToSecureServers 192.0.2.53 NotifyServers 192.0.2.53' -Because $zone
+            "$($dc2.Transfer) $(@($dc2.Secondaries) -join ',') $($dc2.Notify) $(@($dc2.NotifyServers) -join ',')" | Should -Be 'TransferToSecureServers 192.0.2.40,192.0.2.53 NotifyServers 192.0.2.40' -Because $zone
+        }
+        # Phase 4 again (the fake's DHCP window does not run twice; that is not this test).
+        [void](Invoke-FakeRun -Answers @('c', 'corp.example.test', 'Continue'))
+        (Read-State).phases['4'] | Should -Be 'done' -Because $script:lastError
+        @($script:world.tzones.Values | Where-Object { $_.kind -eq 'primary' }).Count | Should -Be 3
+    }
+
+    It 'only the reverse of phase 2 takes Tenko out of the lists' {
+        foreach ($zone in @($script:world.zones.Keys)) { $z = $script:world.zones[$zone].dc2; $z.Secondaries = @('192.0.2.40'); $z.Transfer = 'TransferToSecureServers' }
+        $start = @((Get-WindowsShape).Split("`n") | Select-Object -First 6)
+        Invoke-FakeRun -Answers $script:FirstSitting | Should -Be 3 -Because $script:lastError
+        foreach ($phase in 5, 4, 3, 2) { Invoke-FakeRun -Reverse | Should -Be 5 -Because "phase $phase is reversed ($script:lastError)" }
         @((Get-WindowsShape).Split("`n") | Select-Object -First 6) | Should -Be $start
     }
 }

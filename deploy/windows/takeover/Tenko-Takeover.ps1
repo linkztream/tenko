@@ -2627,18 +2627,13 @@ function Get-TkPhase2 {
             # 2026-12-02, E1a/b); only the PDC emulator, its primary, notifies it.
             Do = {
                 foreach ($zone in $r.zones) {
-                    foreach ($server in @($zone.servers.Keys)) {
-                        $before = $zone.servers[$server]
-                        $primary = $server -eq $pdc
-                        $secondaries = @(@($before.secondaries) + $tenkoIp | Select-Object -Unique)
-                        $notify = @(@($before.notify_servers) + @($tenkoIp | Where-Object { $primary }) | Select-Object -Unique)
-                        $level = $(if ($primary) { 'NotifyServers' } else { [string]$before.notify })
-                        $now = Invoke-TkRemote -Server $server -Name SetZoneLists -Arguments @($zone.name, [string[]]$secondaries, 'TransferToSecureServers', $level, [string[]]$notify) | Select-Object -Last 1
-                        if (@($now.Secondaries) -notcontains $tenkoIp -or ($primary -and @($now.NotifyServers) -notcontains $tenkoIp)) { throw "the lists of $($zone.name) on $server do not name Tenko after the change" }
+                    foreach ($server in @($zone.servers.Keys | Where-Object { $zone.servers[$_].type -eq 'Primary' })) {
+                        $now = Restore-TkZoneList -Readings $r -Zone $zone -Server $server -Tenko $tenkoIp
+                        if (@($now.Secondaries) -notcontains $tenkoIp -or ($server -eq $pdc -and @($now.NotifyServers) -notcontains $tenkoIp)) { throw "the lists of $($zone.name) on $server do not name Tenko after the change" }
                     }
                 }
             }
-            Undo = { foreach ($zone in $r.zones) { foreach ($server in @($zone.servers.Keys)) { Restore-TkZoneList -Readings $r -Zone $zone -Server $server } } }
+            Undo = { foreach ($zone in $r.zones) { foreach ($server in @($zone.servers.Keys)) { [void](Restore-TkZoneList -Readings $r -Zone $zone -Server $server) } } }
         }
         @{ Name = 'dns-credential'
             Do = {
@@ -2732,12 +2727,25 @@ function Get-TkPhase2 {
 }
 
 function Restore-TkZoneList {
-    # A controller's transfer and notify lists of a zone as the discovery recorded them there.
-    param([System.Collections.IDictionary]$Readings, [System.Collections.IDictionary]$Zone, [string]$Server)
+    # A controller's transfer and notify lists of a zone as the discovery recorded them there;
+    # with -Tenko, phase 2's shape: Tenko in the transfer list, and in the PDC emulator's notify
+    # list. A controller that held the zone as a secondary has no lists of its own.
+    param([System.Collections.IDictionary]$Readings, [System.Collections.IDictionary]$Zone, [string]$Server, [string]$Tenko = '')
     $before = $Zone.servers[$Server]
-    if ($null -eq $before) { return }
+    if ($null -eq $before -or $before.type -ne 'Primary') { return }
     foreach ($value in @($before.secondaries) + @($before.notify_servers) + @($before.transfer, $before.notify)) { if ($value) { Assert-TkRestoreValue -Readings $Readings -Value $value -Class discovered } }
-    [void](Invoke-TkRemote -Server $Server -Name SetZoneLists -Arguments @($Zone.name, [string[]]@($before.secondaries), $before.transfer, $before.notify, [string[]]@($before.notify_servers)))
+    $arguments = @($Zone.name, [string[]]@($before.secondaries), $before.transfer, $before.notify, [string[]]@($before.notify_servers))
+    if ($Tenko) {
+        $primary = $Server -eq $Readings.pdc
+        $arguments = @($Zone.name, [string[]]@(@($before.secondaries) + $Tenko | Select-Object -Unique), 'TransferToSecureServers', $(if ($primary) { 'NotifyServers' } else { [string]$before.notify }), [string[]]@(@($before.notify_servers) + @($Tenko | Where-Object { $primary }) | Select-Object -Unique))
+    }
+    return (Invoke-TkRemote -Server $Server -Name SetZoneLists -Arguments $arguments | Select-Object -Last 1)
+}
+
+function Get-TkThawLine {
+    # What a person runs to set a controller's zone back from the freeze by hand.
+    param([System.Collections.IDictionary]$Zone, [string]$Server)
+    return "Set-DnsServerPrimaryZone -ComputerName $Server -Name $($Zone.name) -DynamicUpdate $($Zone.update)"
 }
 
 function Write-TkZoneUpdate {
@@ -2745,11 +2753,23 @@ function Write-TkZoneUpdate {
     # it, set on each directly, since a Set on one reaches another only at its directory poll
     # and that one takes updates meanwhile (lab, 2026-12-02, E2a, E2d). With -Thaw a controller
     # the freeze left at None gets the zone's update setting back; a value another hand set is
-    # left alone, and a controller that is a secondary of Tenko has none.
-    param([System.Collections.IDictionary]$Readings, [switch]$Thaw)
-    $failed = @()
-    foreach ($zone in $Readings.zones) {
-        Assert-TkRestoreValue -Readings $Readings -Value $zone.update -Class discovered
+    # left alone, and a controller that is a secondary of Tenko has none. A zone Tenko holds as
+    # primary stays frozen: a writable Windows copy beside it would take writes its conversion
+    # drops. Tenko's answer decides; without one, the state file's record of the flips.
+    param([hashtable]$State, [switch]$Thaw)
+    $r = $State.Data.readings
+    foreach ($zone in $r.zones) { Assert-TkRestoreValue -Readings $r -Value $zone.update -Class discovered }
+    $held = $null
+    if ($Thaw -and -not $script:TkOffline) {
+        try { $held = @(@(Get-TkField (Invoke-Tenko -Method GET -Path '/dns/zones') 'items') | Where-Object { [string](Get-TkField $_ 'kind') -eq 'primary' } | ForEach-Object { [string](Get-TkField $_ 'name') }) } catch { $held = $null }
+    }
+    if ($Thaw -and $null -eq $held) { $held = @($r.zones | Where-Object { Get-TkField $State.Data.values "flipped.$($_.name)" } | ForEach-Object { $_.name }) }
+    $failed = 0
+    foreach ($zone in $r.zones) {
+        if ($Thaw -and @($held) -contains $zone.name) {
+            Write-Warning "$($zone.name) stays frozen on every controller: Tenko holds it as primary, and a writable Windows copy beside it would take writes its conversion drops. Run the script again to convert it, or with -Reverse to flip it back and set it back."
+            continue
+        }
         $want = $(if ($Thaw) { $zone.update } else { 'None' })
         $from = [string[]]$(if ($Thaw) { 'None' } else { $zone.update, 'None' })
         foreach ($server in @($zone.servers.Keys)) {
@@ -2759,11 +2779,13 @@ function Write-TkZoneUpdate {
                 throw "$($zone.name) on $server takes update $(ConvertTo-TkSafeText $now.Update), not $want ($(ConvertTo-TkSafeText $now.Before) before)"
             } catch {
                 if (-not $Thaw) { throw }
-                $failed += $_.Exception.Message
+                $failed++
+                Write-Warning "$($zone.name) on $server is not set back from the freeze and takes no client registration; run: $(Get-TkThawLine $zone $server)"
+                Write-Warning "  the reason: $(ConvertTo-TkSafeText $_.Exception.Message)"
             }
         }
     }
-    if ($failed.Count -gt 0) { throw "a zone left at None takes no client registration: set it back with Set-DnsServerPrimaryZone -DynamicUpdate, or run the script again; not set back: $($failed -join '; ')" }
+    if ($failed -gt 0) { throw "$failed controller zones are not set back from the freeze; each is named above with the command that sets it back" }
 }
 
 function Invoke-TkTenkoAccount {
@@ -3204,7 +3226,7 @@ function Get-TkPhase4 {
     $exporterPath = $Payloads.exporter.Path
     # Every stop from the freeze until the conversions, and their reverse, set the zones'
     # update setting back: a zone left at None takes no client registration (lab, E2b).
-    $thaw = { Write-TkZoneUpdate -Readings $r -Thaw }
+    $thaw = { Write-TkZoneUpdate -State $State -Thaw }
     return , @(
         # Again on every sitting until Tenko's flip is done: a window a person replaced meanwhile
         # is checked anew, while its stop still comes before any change on Windows.
@@ -3212,7 +3234,7 @@ function Get-TkPhase4 {
         # Again on every sitting until every controller is a secondary of Tenko, since a stop thaws.
         @{ Name = 'freeze'; Again = { $done = Get-TkField $State.Data.steps '4.windows-secondaries'; $null -eq $done -or $done.state -ne 'done' }; Stop = $thaw; Undo = $thaw
             Do = {
-                Write-TkZoneUpdate -Readings $r
+                Write-TkZoneUpdate -State $State
                 # Also pushes the last writes to other sites; within a site it shortens no poll.
                 $out = Invoke-TkRemote -Server $pdc -Name Replicate | Select-Object -Last 1
                 if ($out.Exit -ne 0) { throw "repadmin /syncall failed: $(ConvertTo-TkSafeText $out.Text)" }
@@ -3254,11 +3276,17 @@ function Get-TkPhase4 {
                     $differs = Compare-TkZoneCopy -State $State -Zone $zone.Name -ZoneId $zone.Id
                     $refused = "the flip of $($zone.Name) is refused, and the zones before it in this sitting, if any, are flipped on Tenko while Windows still holds them: run the script again at once, or run it with -Reverse"
                     if ($differs) { Exit-TkTakeover 4 "$differs; $refused" }
-                    # The freeze still holds on every controller, read on each just before the flip.
+                    # The freeze still holds on every controller, read on each just before the flip;
+                    # a secondary copy takes no update.
                     foreach ($server in $zone.Servers) {
                         $now = Invoke-TkRemote -Server $server -Name ReadZone -Arguments @($zone.Name) | Select-Object -Last 1
-                        if ($now.Update -ne 'None') { Exit-TkTakeover 4 "$($zone.Name) on $server takes updates again ($(ConvertTo-TkSafeText $now.Update)) since the freeze; $refused" }
+                        if ($null -eq $now) { Exit-TkTakeover 4 "$($zone.Name) is missing on $server since the freeze; $refused" }
+                        if ($now.Type -ne 'Secondary' -and $now.Update -ne 'None') { Exit-TkTakeover 4 "$($zone.Name) on $server takes updates again ($(ConvertTo-TkSafeText $now.Update)) since the freeze; $refused" }
                     }
+                    # Recorded before the call, whose answer may be lost: a stop keeps this zone
+                    # frozen while Tenko may hold it as primary and cannot be asked.
+                    $State.Data.values["flipped.$($zone.Name)"] = $true
+                    Save-TkState $State
                     # Tenko's flip also lets the domain controllers transfer the zone from it.
                     [void](Invoke-Tenko -Method POST -Path "/dns/zones/$($zone.Id)/flip" -Body ([ordered]@{ to = 'primary'; soa = [ordered]@{ mname = $node; rname = "hostmaster.$($r.domain)" }; ns = @($node) }))
                 }
@@ -3271,6 +3299,7 @@ function Get-TkPhase4 {
                     if ($item -and [string](Get-TkField $item 'kind') -eq 'primary') {
                         [void](Invoke-Tenko -Method POST -Path "/dns/zones/$([string]$item.id)/flip" -Body ([ordered]@{ to = 'secondary'; primaries = @([ordered]@{ address = $primary }) }))
                     }
+                    if ($item -and -not $script:TkOffline) { $State.Data.values.Remove("flipped.$($zone.name)"); Save-TkState $State }
                 }
             }
         }
@@ -3343,7 +3372,9 @@ function Get-TkPhase4 {
                     $State.Data.values.Remove("restore.$($zone.name)")
                     Save-TkState $State
                 }
-                foreach ($zone in $ordered) { Restore-TkZoneList -Readings $r -Zone $zone -Server $pdc }
+                # Each controller's lists as phase 2 left them, Tenko in them, so that a forward run
+                # after the way back transfers again; only phase 2's reverse takes Tenko out.
+                foreach ($zone in $ordered) { [void](Restore-TkZoneList -Readings $r -Zone $zone -Server $pdc -Tenko $tenkoIp) }
                 foreach ($controller in $others) {
                     foreach ($zone in $ordered) { [void](Invoke-TkRemote -Server $controller.name -Name RemoveSecondary -Arguments @($zone.name)) }
                     $watch = [System.Diagnostics.Stopwatch]::StartNew()
@@ -3361,7 +3392,7 @@ function Get-TkPhase4 {
                             Start-Sleep -Seconds 15
                         }
                         # The loaded copy has a new zone's lists; this controller's own come back.
-                        Restore-TkZoneList -Readings $r -Zone $zone -Server $controller.name
+                        [void](Restore-TkZoneList -Readings $r -Zone $zone -Server $controller.name -Tenko $tenkoIp)
                     }
                 }
             }
@@ -4116,6 +4147,12 @@ function Invoke-Takeover {
     try {
         $data = $state.Data
         Assert-TkStateShape $data
+        # A sitting that ended inside the DNS window (a closed console, a killed process, a
+        # restart) never set the zones back from the freeze.
+        if (@('4.freeze', '4.tenko-flip', '4.windows-secondaries' | Where-Object { [string](Get-TkField (Get-TkField $data.steps $_) 'state') -eq 'running' }).Count -gt 0) {
+            Write-Warning 'An earlier sitting ended inside the DNS window: its zones may take no dynamic update on any controller, which stops client registration. Run the script on, or with -Reverse, now; or set each back by hand:'
+            foreach ($zone in $data.readings.zones) { foreach ($server in @($zone.servers.Keys)) { Write-Warning "  $(Get-TkThawLine $zone $server)" } }
+        }
         $phase = Get-TkNextPhase $data.phases
         $latest = Get-TkLatestPhase $data.phases
         # The finish has started once any of its steps is recorded: from then on a run only goes
