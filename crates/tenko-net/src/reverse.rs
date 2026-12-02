@@ -1,7 +1,62 @@
 //! Reverse names (RFC 1035 section 3.5 for `in-addr.arpa`, RFC 3596 section 2.5 for
 //! `ip6.arpa`).
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::{
+    fmt::Write as _,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
+};
+
+/// The PTR owner name of an address: `10.2.0.192.in-addr.arpa`, or its 32 nibbles under
+/// `ip6.arpa`.
+pub fn ptr_name(ip: IpAddr) -> String {
+    match ip {
+        IpAddr::V4(ip) => {
+            let [a, b, c, d] = ip.octets();
+            format!("{d}.{c}.{b}.{a}.in-addr.arpa")
+        }
+        IpAddr::V6(ip) => {
+            let mut name = String::with_capacity(72);
+            for byte in ip.octets().iter().rev() {
+                let _ = write!(name, "{:x}.{:x}.", byte & 0xf, byte >> 4);
+            }
+            name + "ip6.arpa"
+        }
+    }
+}
+
+/// The PTR owner name of an IPv4 address in the RFC 2317 zone `apex` (section 4 of the
+/// RFC): `70.64/26.2.0.192.in-addr.arpa`.
+pub fn classless_ptr_name(ip: Ipv4Addr, apex: &str) -> String {
+    format!("{}.{apex}", ip.octets()[3])
+}
+
+/// The block an RFC 2317 zone apex names in the `<first>/<len>` form under a `/24` zone:
+/// `64/26.2.0.192.in-addr.arpa` is `192.0.2.64/26`. `None` for any other name, a length
+/// outside 25 to 32, or a first address off the block's boundary.
+pub fn block_network(apex: &str) -> Option<(Ipv4Addr, u8)> {
+    let (label, parent) = apex.split_once('.')?;
+    let (first, len) = label.split_once('/')?;
+    let (IpAddr::V4(net), 24) = zone_network(parent)? else {
+        return None;
+    };
+    let (first, len) = (decimal(first)?, decimal(len)?);
+    if !(25..=32).contains(&len) {
+        return None;
+    }
+    let [a, b, c, _] = net.octets();
+    let ip = Ipv4Addr::new(a, b, c, first);
+    let mask = u32::MAX << (32 - u32::from(len));
+    (u32::from(ip) & mask == u32::from(ip)).then_some((ip, len))
+}
+
+/// A decimal octet without a leading zero.
+fn decimal(label: &str) -> Option<u8> {
+    let valid = !label.is_empty()
+        && label.len() <= 3
+        && label.bytes().all(|b| b.is_ascii_digit())
+        && (label == "0" || !label.starts_with('0'));
+    valid.then(|| label.parse().ok()).flatten()
+}
 
 /// The network a reverse zone of octet or nibble boundaries covers: `2.0.192.in-addr.arpa`
 /// is `192.0.2.0/24`, `8.b.d.0.1.0.0.2.ip6.arpa` is `2001:db8::/32`. `name` is in canonical
@@ -12,13 +67,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 pub fn zone_network(name: &str) -> Option<(IpAddr, u8)> {
     if let Some(labels) = name.strip_suffix(".in-addr.arpa") {
         let mut octets = [0u8; 4];
-        let count = fill(labels, &mut octets, |label| {
-            let valid = !label.is_empty()
-                && label.len() <= 3
-                && label.bytes().all(|b| b.is_ascii_digit())
-                && (label == "0" || !label.starts_with('0'));
-            valid.then(|| label.parse().ok()).flatten()
-        })?;
+        let count = fill(labels, &mut octets, decimal)?;
         return Some((IpAddr::V4(Ipv4Addr::from(octets)), count * 8));
     }
     let labels = name.strip_suffix(".ip6.arpa")?;
@@ -64,6 +113,46 @@ mod tests {
             ("2.ip6.arpa", "2000::", 4),
         ] {
             assert_eq!(zone_network(zone), Some(net(address, len)), "{zone}");
+        }
+    }
+
+    #[test]
+    fn ptr_names_of_both_families_and_of_a_block() {
+        assert_eq!(
+            ptr_name("192.0.2.10".parse().expect("ip")),
+            "10.2.0.192.in-addr.arpa"
+        );
+        assert_eq!(
+            ptr_name("2001:db8::1".parse().expect("ip")),
+            "1.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.8.b.d.0.1.0.0.2.ip6.arpa"
+        );
+        assert_eq!(
+            classless_ptr_name(Ipv4Addr::new(192, 0, 2, 70), "64/26.2.0.192.in-addr.arpa"),
+            "70.64/26.2.0.192.in-addr.arpa"
+        );
+    }
+
+    #[test]
+    fn blocks_name_their_networks() {
+        assert_eq!(
+            block_network("64/26.2.0.192.in-addr.arpa"),
+            Some((Ipv4Addr::new(192, 0, 2, 64), 26))
+        );
+        assert_eq!(
+            block_network("7/32.2.0.192.in-addr.arpa"),
+            Some((Ipv4Addr::new(192, 0, 2, 7), 32))
+        );
+        for name in [
+            "65/26.2.0.192.in-addr.arpa",
+            "0/24.2.0.192.in-addr.arpa",
+            "0/33.2.0.192.in-addr.arpa",
+            "064/26.2.0.192.in-addr.arpa",
+            "64/26.0.192.in-addr.arpa",
+            "64/26.1.2.0.192.in-addr.arpa",
+            "2.0.192.in-addr.arpa",
+            "64-26.2.0.192.in-addr.arpa",
+        ] {
+            assert_eq!(block_network(name), None, "{name}");
         }
     }
 
