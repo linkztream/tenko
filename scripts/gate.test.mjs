@@ -327,7 +327,7 @@ describe("the apply step", skipWithoutGit, () => {
 });
 
 // gate.sh runs against a clone whose base holds stand-ins for the project's scripts, with stub
-// cargo, npm, npx and wsl on PATH. Every stub call is logged; STUB_FAIL fails the call whose
+// cargo, npm, npx, wsl and wslpath on PATH. Every stub call is logged; STUB_FAIL fails the call whose
 // command line holds it, and STUB_DO runs in the call whose command line holds STUB_AT.
 const gateScript = path.join(here, "gate", "gate.sh");
 const bashAvailable = spawnSync("bash", ["--version"], { encoding: "utf8" }).status === 0;
@@ -335,6 +335,9 @@ const skipWithoutBash = { skip: gitAvailable && bashAvailable ? false : "git or 
 const STUB = `#!/usr/bin/env bash
 cmd="$(basename "$0") $*"
 echo "$cmd" >> "$STUB_LOG"
+# wsl runs its command line here, so that a failure inside its pipe is the gate's to catch.
+if [[ $cmd == "wsl "* ]]; then exec bash -c "\${@: -1}"; fi
+if [[ $cmd == "wslpath "* ]]; then echo "$2"; exit 0; fi
 if [ -n "\${STUB_AT:-}" ] && [[ $cmd == *"$STUB_AT"* ]]; then eval "$STUB_DO"; fi
 if [ -n "\${STUB_FAIL:-}" ] && [[ $cmd == *"$STUB_FAIL"* ]]; then echo "stub failure"; exit 1; fi
 case $cmd in
@@ -368,7 +371,9 @@ function gateFixture() {
   const { clone, change } = origin(base);
   const commits = [change("a", { "README.md": "a\n" }, "fix: a"), change("b", { "b.txt": "b\n" }, "feat: b")];
   const stubs = tempDir();
-  for (const name of ["cargo", "npm", "npx", "wsl"]) writeFileSync(path.join(stubs, name), STUB, { mode: 0o755 });
+  const linuxCheckout = tempDir(); // the clone "inside WSL"
+  git(linuxCheckout, "clone", "-q", clone, ".");
+  for (const name of ["cargo", "npm", "npx", "wsl", "wslpath"]) writeFileSync(path.join(stubs, name), STUB, { mode: 0o755 });
   const out = fwd(tempDir());
   const log = `${out}/stub.log`;
   const resultFile = `${out}/gate-test-result.txt`;
@@ -389,7 +394,7 @@ function gateFixture() {
       TENKO_GATE_TESTS_TARGET_DIR: `${out}/tt`,
       TENKO_GATE_FUZZ_TARGET_DIR: `${out}/tf`,
       TENKO_GATE_WSL_DISTRO: "stub",
-      TENKO_GATE_WSL_CHECKOUT: "stub",
+      TENKO_GATE_WSL_CHECKOUT: fwd(linuxCheckout),
       STUB_LOG: log,
       ...extra,
     });
@@ -442,7 +447,7 @@ describe("the gate script", skipWithoutBash, () => {
 
   for (const [call, step] of [
     ["cargo clippy", "clippy"],
-    ["wsl -d", "clippy-linux"],
+    ["cargo clippy --workspace --all-targets --locked", "clippy-linux"], // the clippy inside wsl
     ["cargo nextest run", "nextest"],
     ["cargo test --locked -p tenko-cluster", "cluster"],
   ]) {
