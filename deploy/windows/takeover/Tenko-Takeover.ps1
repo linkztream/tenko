@@ -1787,7 +1787,8 @@ $script:TkRemote = @{
     ReadZone              = {
         param([string]$Zone)
         $found = Get-DnsServerZone -Name $Zone -ErrorAction SilentlyContinue
-        if ($null -ne $found) { @{ Type = [string]$found.ZoneType; Ds = [bool]$found.IsDsIntegrated; Update = [string]$found.DynamicUpdate } }
+        # With the apex NS set's hosts, lowercased without the final dot.
+        if ($null -ne $found) { @{ Type = [string]$found.ZoneType; Ds = [bool]$found.IsDsIntegrated; Update = [string]$found.DynamicUpdate; Ns = @(Get-DnsServerResourceRecord -ZoneName $Zone -Name '@' -RRType NS -ErrorAction SilentlyContinue | ForEach-Object { ([string]$_.RecordData.NameServer).ToLowerInvariant() -replace '\.\z' }) } }
     }
     StopDhcp              = {
         # DHCPServer, never Dhcp (the DHCP client a controller needs for its own registration).
@@ -3070,8 +3071,10 @@ function Get-TkZoneReturn {
     # by zone and type, then shown by name. Typing the domain's name keeps the copy, except at
     # a name listed apart, whose differing types go back to their flip-time records unless
     # that name is typed too; anything else, or a type that cannot be written back, restores
-    # the export of phase 2. Returns, per zone, whether to restore, the names to set back, and
-    # the record set the directory may receive, which is checked before the integration.
+    # the export of phase 2. The apex NS set is no choice: Tenko's flip named itself there, so
+    # it always goes back to the controllers, which host the zone. Returns, per zone, whether
+    # to restore, the names to set back, and the record set the directory may receive, which
+    # is checked before the integration.
     param([hashtable]$State, [object[]]$Zones)
     $r = $State.Data.readings
     $controllers = @($r.controllers | ForEach-Object { $_.name })
@@ -3085,12 +3088,15 @@ function Get-TkZoneReturn {
         $now = @($shown | ForEach-Object { $_.Split("`t")[0] } | Sort-Object -Unique -CaseSensitive)
         $flip = @(Get-TkField $State.Data.values "records.$($zone.name)")
         $soa = Invoke-TkRemote -Server $r.pdc -Name ReadSoa -Arguments @($zone.name) | Select-Object -Last 1
-        $result[$zone.name] = @{ Restore = $false; Fix = @(); Expected = $now; Shown = $shown; Timers = [string]$soa.Timers }
+        $apex = "$($zone.name)|NS|"
+        $result[$zone.name] = @{ Restore = $false; Fix = @(@{ Name = '@'; Owner = $zone.name; Types = @('NS'); Records = @($controllers | ForEach-Object { @{ Type = 'NS'; Data = $_ } }) })
+            Expected = @(@($now | Where-Object { -not $_.StartsWith($apex) }) + @($controllers | ForEach-Object { "$apex$_" }) | Sort-Object -Unique -CaseSensitive); Shown = $shown; Timers = [string]$soa.Timers
+        }
         # Name servers the zone names and the delegations it holds, at the flip or now.
         $ns = @(@($flip) + $now | Where-Object { $_.Split('|', 3)[1] -eq 'NS' })
         $targets = @($ns | ForEach-Object { $_.Split('|', 3)[2] } | Select-Object -Unique)
         $delegated = @($ns | ForEach-Object { $_.Split('|', 3)[0] } | Where-Object { $_ -ne $zone.name } | Select-Object -Unique)
-        $diff = @(Compare-Object -CaseSensitive -ReferenceObject $flip -DifferenceObject $now | ForEach-Object {
+        $diff = @(Compare-Object -CaseSensitive -ReferenceObject @($flip | Where-Object { -not $_.StartsWith($apex) }) -DifferenceObject @($now | Where-Object { -not $_.StartsWith($apex) }) | ForEach-Object {
                 $owner, $type, $data = ([string]$_.InputObject).Split('|', 3)
                 @{ Line = [string]$_.InputObject; Owner = $owner; Type = $type; Data = $data; Added = ($_.SideIndicator -eq '=>'); Apart = (Test-TkApartName -Name $owner -Type $type -Zone $zone.name -Controllers $controllers -NsTargets $targets -Delegated $delegated) }
             })
@@ -3269,7 +3275,13 @@ function Get-TkPhase4 {
                     foreach ($zone in $ordered) {
                         while ($true) {
                             $now = Invoke-TkRemote -Server $controller.name -Name ReadZone -Arguments @($zone.name) | Select-Object -Last 1
-                            if ($null -ne $now -and $now.Ds) { if ($now.Update -ne $zone.update) { throw "$($zone.name) on $($controller.name) loads with update $($now.Update), not $($zone.update)" }; break }
+                            if ($null -ne $now -and $now.Ds) {
+                                if ($now.Update -ne $zone.update) { throw "$($zone.name) on $($controller.name) loads with update $($now.Update), not $($zone.update)" }
+                                # The apex NS set as this controller loaded it: every controller, and Tenko no more.
+                                $hosts = @($now.Ns)
+                                if ($hosts -contains $node -or @($r.controllers | Where-Object { $hosts -notcontains $_.name }).Count -gt 0) { throw "$($zone.name) on $($controller.name) names the name servers $(ConvertTo-TkSafeText ($hosts -join ', ')) after the way back, not every controller and no Tenko" }
+                                break
+                            }
                             if ($watch.Elapsed.TotalMinutes -gt 10) { throw "$($controller.name) has not loaded $($zone.name) from the directory within ten minutes" }
                             Start-Sleep -Seconds 15
                         }

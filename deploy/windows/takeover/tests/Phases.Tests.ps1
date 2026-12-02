@@ -1421,6 +1421,22 @@ Describe 'The DNS reverse' {
         @($script:world.records['corp.example.test'] | Where-Object { $_.Name -eq 'note' }).Count | Should -Be 1
     }
 
+    It 'sets every kept zone''s apex NS back to the controllers without asking, and reads it back on each controller' {
+        $out = @(Invoke-FakeRun -Reverse -Answers @('corp.example.test', 'no') 6>&1)
+        $out[-1] | Should -Be 5 -Because $script:lastError
+        foreach ($zone in @($script:world.zones.Keys)) {
+            @($script:world.records[$zone] | Where-Object { $_.Name -eq '@' -and $_.Type -eq 'NS' } | ForEach-Object { $_.Data } | Sort-Object) | Should -Be @('dc1.corp.example.test', 'dc2.corp.example.test') -Because $zone
+        }
+        @($script:world.prompts | Where-Object { $_ -match '^Type (corp\.example\.test|_msdcs\.corp\.example\.test|2\.0\.192\.in-addr\.arpa) to keep' }) | Should -BeNullOrEmpty
+        $script:world.calls | Should -Contain 'dc2|ReadZone'
+    }
+
+    It 'stops the way back when a controller loads an apex NS set that still names Tenko' {
+        $script:world.nsStaleOn = 'dc2'
+        Invoke-FakeRun -Reverse -Answers @('corp.example.test', 'no') | Should -Be 2
+        $script:lastError | Should -Match 'on dc2\.corp\.example\.test names the name servers .*tenko\.corp\.example\.test after the way back, not every controller and no Tenko'
+    }
+
     It 'restores the export of phase 2 when the domain''s name is not typed' {
         Invoke-FakeRun -Reverse -Answers @('no') | Should -Be 5 -Because $script:lastError
         @($script:world.restoredFromBackup) | Should -Contain 'corp.example.test'
@@ -1441,7 +1457,8 @@ Describe 'The DNS reverse' {
     It 'integrates nothing that differs from what was shown, record by record' {
         $script:world.fixIgnored = $true
         Invoke-FakeRun -Reverse -Answers @('corp.example.test', 'no') | Should -Be 4
-        $script:lastError | Should -Match 'differs from what was shown in 1 records .*nothing of it reached the directory'
+        # The first zone's apex NS, which the fix-up did not write, is the first difference.
+        $script:lastError | Should -Match 'corp\.example\.test on dc1\.corp\.example\.test differs from what was shown in 3 records \(first: corp\.example\.test\|NS\|tenko\.corp\.example\.test\); nothing of it reached the directory'
         @($script:world.records['_msdcs.corp.example.test'] | Where-Object { $_.Data -match 'evil' }).Count | Should -Be 0
         $script:world.zones['_msdcs.corp.example.test'].dc1.Ds | Should -BeFalse
     }
@@ -1452,7 +1469,7 @@ Describe 'The DNS reverse' {
         $out[-1] | Should -Be 5 -Because $script:lastError
         ($out -join "`n") | Should -Match '!\+ _tcp\.corp\.example\.test NS ns\.evil\.example\.test'
         ($out -join "`n") | Should -Match 'corp\.example\.test: A \+1 -0, NS \+1 -0; 1 marked !'
-        @($script:world.records['corp.example.test'] | Where-Object { $_.Type -eq 'NS' }).Count | Should -Be 0
+        @($script:world.records['corp.example.test'] | Where-Object { $_.Type -eq 'NS' -and $_.Name -ne '@' }).Count | Should -Be 0
         # The conversion already named the PDC emulator, so nothing was written: Windows refuses a write that changes nothing.
         $script:world.soa['corp.example.test'] | Should -Be @('dc1.corp.example.test.', 'hostmaster.corp.example.test.')
         $script:world.soaSet.Count | Should -Be 0

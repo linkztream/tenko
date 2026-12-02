@@ -64,6 +64,7 @@ function Get-FakeWorld {
     # The PDC emulator's start of authority names per zone: the creating server, and the
     # responsible person Windows gives every new zone (lab, 2026-12-01).
     $soa = @{}
+    $apexNs = @('dc1', 'dc2' | ForEach-Object { [pscustomobject]@{ Name = '@'; Type = 'NS'; Data = "$_.$($script:FakeDomain)" } })
     foreach ($name in $script:FakeDomain, "_msdcs.$($script:FakeDomain)", '2.0.192.in-addr.arpa') {
         $soa[$name] = @("dc1.$($script:FakeDomain).", "hostmaster.$($script:FakeDomain).")
         $zones[$name] = [ordered]@{}
@@ -73,10 +74,11 @@ function Get-FakeWorld {
     }
     return @{
         zones = $zones
+        # Each zone names both controllers at its apex: each adds itself when it loads the zone.
         records = @{
-            $script:FakeDomain = @([pscustomobject]@{ Name = '@'; Type = 'A'; Data = '192.0.2.11' }, [pscustomobject]@{ Name = 'pc1'; Type = 'A'; Data = '192.0.2.120' })
-            "_msdcs.$($script:FakeDomain)" = @([pscustomobject]@{ Name = '_ldap._tcp.dc'; Type = 'SRV'; Data = "0 100 389 dc1.$($script:FakeDomain)" })
-            '2.0.192.in-addr.arpa' = @([pscustomobject]@{ Name = '120'; Type = 'PTR'; Data = "pc1.$($script:FakeDomain)" })
+            $script:FakeDomain = @([pscustomobject]@{ Name = '@'; Type = 'A'; Data = '192.0.2.11' }, [pscustomobject]@{ Name = 'pc1'; Type = 'A'; Data = '192.0.2.120' }) + $apexNs
+            "_msdcs.$($script:FakeDomain)" = @([pscustomobject]@{ Name = '_ldap._tcp.dc'; Type = 'SRV'; Data = "0 100 389 dc1.$($script:FakeDomain)" }) + $apexNs
+            '2.0.192.in-addr.arpa' = @([pscustomobject]@{ Name = '120'; Type = 'PTR'; Data = "pc1.$($script:FakeDomain)" }) + $apexNs
         }
         # Records Tenko serves beside the flip-time ones, which a secondary of it then holds.
         tenkoAdds = @{}
@@ -121,7 +123,7 @@ function Get-FakeWorld {
         # again, or always one more (cursorForm 'malformed', 'repeated', 'endless'); a serial
         # that moves on the PDC emulator once it was read, which Tenko's copy follows
         # (serialMoves).
-        tenkoData = @{}; txtUnread = $false; dhcidUnread = $false; cursorForm = ''; serialMoves = $false; pdcSerial = 7; lateRegistration = $null; unloadedOn = ''; windowsWrite = $null
+        tenkoData = @{}; txtUnread = $false; dhcidUnread = $false; cursorForm = ''; serialMoves = $false; pdcSerial = 7; lateRegistration = $null; unloadedOn = ''; windowsWrite = $null; tenkoNs = @{}; nsStaleOn = ''
         locator = @{ name = "dc1.$($script:FakeDomain)"; address = '192.0.2.11' }
         addresses = @{ "dc1.$($script:FakeDomain)" = @('192.0.2.11'); "dc2.$($script:FakeDomain)" = @('192.0.2.12') }
         nameUse = @{ Sid = ''; Spns = 0 }
@@ -179,10 +181,13 @@ function Add-FakeAccount {
 }
 
 function Get-FakeLive {
-    # What a secondary of Tenko holds: the flip-time records and what Tenko serves beside them.
+    # What a secondary of Tenko holds: the flip-time records and what Tenko serves beside them,
+    # the apex NS set Tenko's flip named (tenkoNs) in place of the controllers'.
     param([string]$Zone)
     $w = $script:world
-    return @(@($w.records[$Zone]) + @($(if ($w.tenkoAdds.ContainsKey($Zone)) { $w.tenkoAdds[$Zone] })) | Where-Object { $null -ne $_ })
+    $records = @($w.records[$Zone])
+    if ($w.tenkoNs.ContainsKey($Zone)) { $records = @($records | Where-Object { -not ($_.Name -eq '@' -and $_.Type -eq 'NS') }) + @($w.tenkoNs[$Zone] | ForEach-Object { [pscustomobject]@{ Name = '@'; Type = 'NS'; Data = ([string]$_).TrimEnd('.') } }) }
+    return @($records + @($(if ($w.tenkoAdds.ContainsKey($Zone)) { $w.tenkoAdds[$Zone] })) | Where-Object { $null -ne $_ })
 }
 
 function ConvertFrom-FakeWire {
@@ -430,7 +435,17 @@ function Invoke-FakeRemote {
             @{ Type = 'Primary'; Ds = $true; Update = $(if ($w.leaveOpen) { 'NonsecureAndSecure' } else { $a[3] }) }
         }
         'RemoveSecondary' { $z = $w.zones[$a[0]][$s]; $z.Type = 'Primary'; $z.Ds = $true; $z.Update = $w.zones[$a[0]]['dc1'].Update }
-        'ReadZone' { $z = $w.zones[$a[0]][$s]; @{ Type = $z.Type; Ds = $z.Ds; Update = $z.Update } }
+        'ReadZone' {
+            # The apex NS set as the server holds it; a controller other than the PDC emulator adds
+            # itself when it loads the directory copy, the converting one never does (lab,
+            # 2026-12-01); one that kept Tenko's (nsStaleOn).
+            $z = $w.zones[$a[0]][$s]
+            $held = $(if ($z.Type -eq 'Secondary') { Get-FakeLive $a[0] } elseif (-not $z.Ds) { @($w.copies[$a[0]]) } else { @($w.records[$a[0]]) })
+            $ns = @($held | Where-Object { $_.Name -eq '@' -and $_.Type -eq 'NS' } | ForEach-Object { $_.Data })
+            if ($z.Ds -and $s -ne 'dc1' -and $ns -notcontains "$s.$domain") { $ns += "$s.$domain" }
+            if ($w.nsStaleOn -eq $s) { $ns += "tenko.$domain" }
+            @{ Type = $z.Type; Ds = $z.Ds; Update = $z.Update; Ns = $ns }
+        }
         'ReadLeases' { Assert-FakeServiceRunning $s; if ($a[0] -eq '192.0.2.0') { @{ Ip = '192.0.2.101'; Client = '00-00-5e-00-53-11' } } }
         'StopDhcp' {
             # A service that does not stop (stopFailsOn) is read back as running.
@@ -476,6 +491,7 @@ function ConvertTo-FakeRrSet {
         'A' { [ordered]@{ type = 'A'; address = $Record.Data } }
         'AAAA' { [ordered]@{ type = 'AAAA'; address = $Record.Data } }
         'PTR' { [ordered]@{ type = 'PTR'; target = "$($Record.Data)." } }
+        'NS' { [ordered]@{ type = 'NS'; host = "$($Record.Data)." } }
         'SRV' { [ordered]@{ type = 'SRV'; priority = [int]$part[0]; weight = [int]$part[1]; port = [int]$part[2]; target = "$($part[3])." } }
         'TXT' { [ordered]@{ type = 'TXT'; strings = @($Record.Data) } }
         'DHCID' { [ordered]@{ type = 'unknown'; rtype = 'TYPE49'; data = (([Convert]::FromBase64String($Record.Data) | ForEach-Object { $_.ToString('x2') }) -join '') } }
@@ -588,7 +604,9 @@ function Invoke-FakeTenko {
         # A zone's flip; the run's flip to primary refuses a person's transfer settings, as Tenko does.
         '^POST /dns/zones/([^/]+)/flip$' {
             if ($w.transferChanged -and $Body.to -eq 'primary') { throw "Tenko refused $Method $Path with 409 migrate.run.transfer: a person changed the transfer settings of this zone" }
-            $w.tzones[$Matches[1]].kind = $Body.to; return [ordered]@{}
+            $w.tzones[$Matches[1]].kind = $Body.to
+            if ($Body.to -eq 'primary') { $w.tenkoNs[$w.tzones[$Matches[1]].name] = @($Body.ns) }
+            return [ordered]@{}
         }
         '^DELETE /dns/zones/(.+)$' { $w.tzones.Remove($Matches[1]); return $null }
         # The script reads a zone from the list and never changes one: no GET or PATCH of a zone.
