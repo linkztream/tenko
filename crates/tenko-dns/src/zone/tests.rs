@@ -2,6 +2,7 @@
 
 use std::{fmt::Write as _, sync::Arc};
 
+use tenko_core::cluster::LEADER_EPOCH;
 use tenko_core::{
     RequestCtx, SystemComponent,
     dns::{
@@ -1817,4 +1818,59 @@ async fn the_dhcp_hook_sees_the_refused_parts_and_its_error_fails_the_set() {
         .expect_err("the hook's error");
     assert_eq!(&*error.coded().code, tenko_store::StoreError::CODEC);
     assert!(!has_a(&store, zone.id, "e.example.test").await);
+}
+
+/// A fenced batch of a writer that lost its office writes nothing and fails at once with
+/// 412, through the job engine as through the stand-in of the tests.
+#[tokio::test]
+async fn a_fenced_batch_after_a_new_leader_took_office_writes_nothing() {
+    for engine in [false, true] {
+        let store = Arc::new(MemStore::default());
+        let shared = Arc::clone(&store) as Arc<dyn Store>;
+        let service = if engine {
+            let staging = Arc::new(super::import::ImportStaging::default());
+            let config = tenko_jobs::EngineConfig::default();
+            let mut jobs = tenko_jobs::JobEngine::new(Arc::clone(&shared), config);
+            for handler in super::step_handlers(&staging) {
+                jobs.register(handler);
+            }
+            ZoneService::new(shared, Arc::new(jobs), None, staging, ZoneConfig::default())
+        } else {
+            ZoneService::with_direct_jobs(shared, None, ZoneConfig::default())
+        };
+        let zone = service
+            .create(&cx(), new_zone("example.test"))
+            .await
+            .expect("zone")
+            .zone;
+        let view = store.read(ReadConsistency::Local).await.expect("view");
+        let old = view.counter(&LEADER_EPOCH).expect("epoch");
+        let mut office = WriteBatch::for_request(&cx());
+        office.bump(LEADER_EPOCH);
+        store
+            .propose(office)
+            .await
+            .expect("another member takes office");
+
+        let changes = [a("www.example.test", &["192.0.2.10"])];
+        let error = service
+            .change_records_fenced(&cx(), zone.id, &changes, Some(old))
+            .await
+            .expect_err("fenced out");
+        let coded = error.coded();
+        assert_eq!(
+            (coded.code.as_ref(), coded.status),
+            ("sys.store.precondition_failed", 412),
+            "engine: {engine}"
+        );
+        assert_eq!(
+            summary(&service, zone.id).await.rrsets,
+            2,
+            "engine: {engine}"
+        );
+        service
+            .change_records_fenced(&cx(), zone.id, &changes, Some(old + 1))
+            .await
+            .expect("the current epoch writes");
+    }
 }

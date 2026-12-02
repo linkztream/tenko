@@ -735,7 +735,10 @@ impl Reconciler {
             && config.dns_actuator
             && !deposed
         {
-            report.dns = Some(self.actuate(actuator, now, &dns_options, full).await?);
+            report.dns = Some(
+                self.actuate(actuator, now, &dns_options, full, epoch)
+                    .await?,
+            );
         }
         if read_zones {
             self.memo().passes += 1;
@@ -780,13 +783,15 @@ impl Reconciler {
     }
 
     /// The DNS actuator's step: skipped (nothing written) when its last run wrote all it
-    /// planned and nothing it plans from moved since, unless the run is `full`.
+    /// planned and nothing it plans from moved since, unless the run is `full`. Its record
+    /// writes are fenced with the run's `fence`, as the run's own writes are.
     async fn actuate(
         &self,
         actuator: &crate::dns::DnsActuator,
         now: Timestamp,
         options: &crate::dns::PlanOptions,
         full: bool,
+        fence: Option<u64>,
     ) -> IpamResult<crate::dns::DnsActuation> {
         // The plan epoch now: the adoptions of this run may have changed the intent.
         let (_, _, epoch) = self.epochs.now();
@@ -797,7 +802,7 @@ impl Reconciler {
         if !full && key.is_some() && self.memo().actuated == key {
             return Ok(crate::dns::DnsActuation::default());
         }
-        let actuation = actuator.run(&reconciler_cx(now), options).await?;
+        let actuation = actuator.run(&reconciler_cx(now), options, fence).await?;
         self.memo().actuated = if actuation.failures.is_empty() {
             key
         } else {

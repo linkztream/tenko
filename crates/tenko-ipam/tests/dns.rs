@@ -8,6 +8,7 @@ use std::sync::Arc;
 use common::{address, person, prefix, run, supernet, vrf};
 use tenko_core::{
     RequestCtx, SystemComponent,
+    cluster::LEADER_EPOCH,
     dns::{
         DnsName, Origin, RecordData, Rtype, ScopeName, SerialPolicy, SoaDefaults, ZoneId, ZoneKind,
     },
@@ -392,7 +393,7 @@ async fn the_actuator_writes_ipam_records_once_and_removes_orphans() {
 
     let report = lab
         .actuator
-        .run(&cx, &PlanOptions::default())
+        .run(&cx, &PlanOptions::default(), None)
         .await
         .expect("run");
     assert!(report.failures.is_empty(), "{:?}", report.failures);
@@ -433,7 +434,7 @@ async fn the_actuator_writes_ipam_records_once_and_removes_orphans() {
     assert!(lab.plan().await.is_empty(), "a second run plans nothing");
     let again = lab
         .actuator
-        .run(&cx, &PlanOptions::default())
+        .run(&cx, &PlanOptions::default(), None)
         .await
         .expect("again");
     assert_eq!(again.rrsets_changed, 0);
@@ -467,7 +468,7 @@ async fn the_actuator_writes_ipam_records_once_and_removes_orphans() {
     );
     let report = lab
         .actuator
-        .run(&cx, &PlanOptions::default())
+        .run(&cx, &PlanOptions::default(), None)
         .await
         .expect("orphans");
     assert_eq!(report.rrsets_changed, 2);
@@ -493,7 +494,7 @@ async fn a_name_under_a_child_zone_of_another_kind_is_not_written_into_the_paren
         let cx = RequestCtx::system(SystemComponent::Reconciler);
         let report = lab
             .actuator
-            .run(&cx, &PlanOptions::default())
+            .run(&cx, &PlanOptions::default(), None)
             .await
             .expect("run");
         assert!(report.failures.is_empty(), "{:?}", report.failures);
@@ -531,7 +532,7 @@ async fn a_name_under_a_child_zone_of_another_kind_is_not_written_into_the_paren
             "{kind:?}"
         );
         lab.actuator
-            .run(&cx, &PlanOptions::default())
+            .run(&cx, &PlanOptions::default(), None)
             .await
             .expect("run");
         let left: Vec<String> = lab
@@ -658,7 +659,7 @@ async fn a_frozen_reverse_zone_drops_the_ptr_of_a_deleted_address() {
         lab.named("192.0.2.11", "host-b.example.test").await;
         let cx = RequestCtx::system(SystemComponent::Reconciler);
         lab.actuator
-            .run(&cx, &PlanOptions::default())
+            .run(&cx, &PlanOptions::default(), None)
             .await
             .expect("run");
         assert_eq!(lab.rrsets("2.0.192.in-addr.arpa").await.len(), 2);
@@ -692,7 +693,7 @@ async fn a_frozen_reverse_zone_drops_the_ptr_of_a_deleted_address() {
             "off: {off}"
         );
         lab.actuator
-            .run(&cx, &PlanOptions::default())
+            .run(&cx, &PlanOptions::default(), None)
             .await
             .expect("run");
         let left: Vec<String> = lab
@@ -730,7 +731,7 @@ async fn a_frozen_zone_takes_a_name_out_of_a_shared_ptr() {
     run(&lab.ipam, vec![IpamCommand::CreateAddress(kept)]).await;
     let cx = RequestCtx::system(SystemComponent::Reconciler);
     lab.actuator
-        .run(&cx, &PlanOptions::default())
+        .run(&cx, &PlanOptions::default(), None)
         .await
         .expect("run");
     let ptr = |sets: Vec<(String, Rtype, Origin, Vec<RecordData>)>| {
@@ -744,7 +745,7 @@ async fn a_frozen_zone_takes_a_name_out_of_a_shared_ptr() {
     off(&lab, second).await;
     run(&lab.ipam, vec![delete(gone.into())]).await;
     lab.actuator
-        .run(&cx, &PlanOptions::default())
+        .run(&cx, &PlanOptions::default(), None)
         .await
         .expect("run");
     let sets = lab.rrsets("2.0.192.in-addr.arpa").await;
@@ -796,7 +797,7 @@ async fn a_frozen_parent_of_a_later_classless_zone_is_left_as_it_was() {
     lab.named("192.0.2.70", "cam.example.test").await;
     let cx = RequestCtx::system(SystemComponent::Reconciler);
     lab.actuator
-        .run(&cx, &PlanOptions::default())
+        .run(&cx, &PlanOptions::default(), None)
         .await
         .expect("run");
     let before = lab.rrsets("2.0.192.in-addr.arpa").await;
@@ -807,7 +808,7 @@ async fn a_frozen_parent_of_a_later_classless_zone_is_left_as_it_was() {
     lab.named("192.0.2.70", "cam.example.test").await;
     let report = lab
         .actuator
-        .run(&cx, &PlanOptions::default())
+        .run(&cx, &PlanOptions::default(), None)
         .await
         .expect("run");
     assert!(report.failures.is_empty(), "{:?}", report.failures);
@@ -829,6 +830,51 @@ async fn a_frozen_parent_of_a_later_classless_zone_is_left_as_it_was() {
         plan.findings
     );
     assert_eq!(plan.batches, Vec::new());
+}
+
+/// An actuator run fenced with an epoch another member has moved past writes no record.
+/// The reverse zone it creates is not fenced: a zone creation takes no fence yet.
+#[tokio::test]
+async fn a_run_fenced_with_an_old_epoch_writes_no_record() {
+    let lab = lab().await;
+    lab.zone("example.test").await;
+    lab.network("192.0.2.0/24").await;
+    lab.named("192.0.2.10", "host-a.example.test").await;
+    let view = lab.store.read(ReadConsistency::Local).await.expect("view");
+    let old = view.counter(&LEADER_EPOCH).expect("epoch");
+    let cx = RequestCtx::system(SystemComponent::Reconciler);
+    let mut office = tenko_store::WriteBatch::for_request(&cx);
+    office.bump(LEADER_EPOCH);
+    lab.store
+        .propose(office)
+        .await
+        .expect("another member takes office");
+
+    let report = lab
+        .actuator
+        .run(&cx, &PlanOptions::default(), Some(old))
+        .await
+        .expect("run");
+    assert_eq!(report.rrsets_changed, 0);
+    assert!(
+        !report.failures.is_empty()
+            && report
+                .failures
+                .iter()
+                .all(|failure| failure.code == "sys.store.precondition_failed"),
+        "{:?}",
+        report.failures
+    );
+    assert_eq!(lab.rrsets("example.test").await.len(), 0);
+    assert_eq!(lab.rrsets("2.0.192.in-addr.arpa").await.len(), 0);
+
+    let report = lab
+        .actuator
+        .run(&cx, &PlanOptions::default(), Some(old + 1))
+        .await
+        .expect("run");
+    assert!(report.failures.is_empty(), "{:?}", report.failures);
+    assert_eq!(lab.rrsets("example.test").await.len(), 1);
 }
 
 #[test]

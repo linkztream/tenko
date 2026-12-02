@@ -421,7 +421,7 @@ The findings carry no commands: a person resolves them in the zones or the inten
 
 - Reverse names ignore the VRF: two VRFs with one address give one PTR RRset with both names.
 - Every run reads the `ipam` RRsets of every zone that has any (the origin counters tell which), and the A, AAAA and PTR records of every primary zone for the observations; zones of millions of records make runs slower.
-- The actuator's writes are not fenced with the leader epoch; a deposed leader checks before it writes, and the next leader's run corrects what a late write left.
+- The reconciler's actuator writes its RRset changes, the name servers of a reverse zone that follows its template, and the templates it records, fenced with the leader epoch of its run: once another member has taken office they commit nothing and fail with 412 `sys.store.precondition_failed`. Not fenced yet: the creation of a reverse zone, its adoption and the SOA values and description it takes from its template (zone row writes), and the records a move job's DNS step writes. A deposed leader checks before it writes, and the next leader's run corrects what such a late write left.
 
 ## 8. The dns role
 

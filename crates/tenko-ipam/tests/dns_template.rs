@@ -96,7 +96,7 @@ impl Lab {
     async fn actuate(&self) -> DnsActuation {
         let report = self
             .actuator
-            .run(&reconciler(), &PlanOptions::default())
+            .run(&reconciler(), &PlanOptions::default(), None)
             .await
             .expect("run");
         assert!(report.failures.is_empty(), "{:?}", report.failures);

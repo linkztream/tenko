@@ -163,12 +163,19 @@ impl DnsActuator {
 
     /// Plans and writes: the reverse zones to create and adopt first, then, planned again
     /// over them, the reverse zones that follow their template and the RRset changes of
-    /// every zone. A failed zone is reported and the others go on.
+    /// every zone. A failed zone is reported and the others go on. With `fence`, the RRset
+    /// changes, the name servers and the templates commit only while the leader epoch is
+    /// still that value; the zone creations and the zone row changes are not fenced.
     ///
     /// # Errors
     ///
     /// Store errors while planning; write errors are in the report.
-    pub async fn run(&self, cx: &RequestCtx, options: &PlanOptions) -> IpamResult<DnsActuation> {
+    pub async fn run(
+        &self,
+        cx: &RequestCtx,
+        options: &PlanOptions,
+        fence: Option<u64>,
+    ) -> IpamResult<DnsActuation> {
         let mut report = DnsActuation::default();
         let first = self.dry_run(options).await?;
         let mut at_least = None;
@@ -181,8 +188,8 @@ impl DnsActuator {
         } else {
             first
         };
-        self.follow(cx, &planned, &mut report).await;
-        self.write(cx, &planned.batches, &mut report).await;
+        self.follow(cx, &planned, fence, &mut report).await;
+        self.write(cx, &planned.batches, fence, &mut report).await;
         Ok(report)
     }
 
@@ -190,8 +197,15 @@ impl DnsActuator {
     /// they copied. The SOA change expects the zone row the plan read, so a zone an
     /// operator changes meanwhile fails and stays as it is; each zone write is audited by
     /// the zone service.
-    async fn follow(&self, cx: &RequestCtx, planned: &DnsPlan, report: &mut DnsActuation) {
+    async fn follow(
+        &self,
+        cx: &RequestCtx,
+        planned: &DnsPlan,
+        fence: Option<u64>,
+        report: &mut DnsActuation,
+    ) {
         let mut stamps = WriteBatch::for_request(cx);
+        stamps.preconditions.extend(fence.map(tenko_store::fence));
         let mut any = false;
         for follow in &planned.follow {
             if follow.soa.is_some() || follow.description.is_some() {
@@ -225,7 +239,7 @@ impl DnsActuator {
                 };
                 if let Err(error) = self
                     .zones
-                    .change_records(cx, follow.zone, &[change], false)
+                    .change_records_fenced(cx, follow.zone, &[change], fence)
                     .await
                 {
                     failure(report, &follow.name, &error);
@@ -243,13 +257,20 @@ impl DnsActuator {
         }
     }
 
-    /// Writes the batches of a plan; failures go to the report.
-    pub async fn write(&self, cx: &RequestCtx, batches: &[ZoneBatch], report: &mut DnsActuation) {
+    /// Writes the batches of a plan, each fenced with `fence` when given; failures go to
+    /// the report.
+    pub async fn write(
+        &self,
+        cx: &RequestCtx,
+        batches: &[ZoneBatch],
+        fence: Option<u64>,
+        report: &mut DnsActuation,
+    ) {
         for batch in batches {
             for chunk in plan::chunks(&batch.changes) {
                 match self
                     .zones
-                    .change_records(cx, batch.zone, &zone_changes(chunk), false)
+                    .change_records_fenced(cx, batch.zone, &zone_changes(chunk), fence)
                     .await
                 {
                     Ok(outcome) => {

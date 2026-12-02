@@ -106,9 +106,12 @@ pub(crate) async fn stage_or_propose(
 ) -> Result<Option<Committed>, StepError> {
     match tenko_jobs::stage(cx, batch.clone()) {
         Ok(()) => Ok(None),
-        Err(StepError::Coded(error)) if error.code == OUTSIDE_STEP => {
-            Ok(Some(cx.store.propose(batch).await?))
-        }
+        Err(StepError::Coded(error)) if error.code == OUTSIDE_STEP => cx
+            .store
+            .propose(batch)
+            .await
+            .map(Some)
+            .map_err(|error| StepError::coded(&super::commit_error(error))),
         Err(error) => Err(error),
     }
 }
@@ -212,7 +215,7 @@ pub struct Written {
 /// # Errors
 ///
 /// The step's or the store's error; a precondition failure keeps its store code so that
-/// the caller plans again.
+/// the caller plans again, except a failed fence, which is 412 at once.
 pub(crate) async fn commit(
     jobs: &dyn ZoneJobs,
     cx: &RequestCtx,
@@ -241,7 +244,12 @@ pub(crate) async fn commit(
         idempotency: None,
         node: None,
     };
-    let job = with_batch(&params, batch, jobs.run_inline(spec, cx)).await?;
+    let job = with_batch(&params, batch, jobs.run_inline(spec, cx))
+        .await
+        .map_err(|error| match error {
+            JobError::Store(error) => super::commit_error(error),
+            other => other.into(),
+        })?;
     if job.state != JobState::Succeeded {
         return Err(ZoneError::from_coded(job.error.unwrap_or_else(|| {
             CodedError::new("jobs.failed", 500, "the job failed")

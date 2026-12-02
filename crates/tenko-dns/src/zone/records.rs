@@ -786,7 +786,28 @@ impl ZoneService {
             });
         }
         Ok(self
-            .write_records(cx, zone, &[changes], true, None, None)
+            .write_records(cx, zone, &[changes], true, None, None, None)
+            .await?
+            .0)
+    }
+
+    /// [`ZoneService::change_records`] for a leader service: with `fence`, the batch commits
+    /// only while the leader epoch is still that value ([`tenko_store::fence`]), so a writer
+    /// that lost its office writes nothing.
+    ///
+    /// # Errors
+    ///
+    /// As [`ZoneService::change_records`]; a failed fence is `sys.store.precondition_failed`
+    /// with status 412 at once, never planned again.
+    pub async fn change_records_fenced(
+        &self,
+        cx: &RequestCtx,
+        zone: ZoneId,
+        changes: &[Change],
+        fence: Option<u64>,
+    ) -> ZoneResult<BatchOutcome> {
+        Ok(self
+            .write_records(cx, zone, &[changes], true, None, fence, None)
             .await?
             .0)
     }
@@ -826,7 +847,8 @@ impl ZoneService {
             zone,
             &parts,
             job,
-            Some((allows_by_default, fence)),
+            Some(allows_by_default),
+            fence,
             Some(record),
         )
         .await
@@ -838,7 +860,8 @@ impl ZoneService {
         zone: ZoneId,
         parts: &[&[Change]],
         job: bool,
-        dhcp: Option<(bool, Option<u64>)>,
+        dhcp: Option<bool>,
+        fence: Option<u64>,
         mut record: Option<DhcpRecord<'_>>,
     ) -> ZoneResult<(BatchOutcome, Vec<(usize, ZoneError)>)> {
         let limits = self.config.journal;
@@ -849,7 +872,7 @@ impl ZoneService {
                 let mut refused = Vec::new();
                 let mut changes = Vec::new();
                 for (index, part) in parts.iter().enumerate() {
-                    if let Some((allows, _)) = dhcp
+                    if let Some(allows) = dhcp
                         && let Err(error) = dhcp_part(view, &row.zone, part, cx, allows)
                     {
                         // A store error is the write's, not the part's.
@@ -862,7 +885,7 @@ impl ZoneService {
                     changes.extend_from_slice(part);
                 }
                 let mut planned = plan(view, &row.zone, &changes, cx, limits, max_changes)?;
-                if let Some((_, Some(epoch))) = dhcp
+                if let Some(epoch) = fence
                     && let Some(batch) = planned.batch.as_mut()
                 {
                     batch.preconditions.push(tenko_store::fence(epoch));

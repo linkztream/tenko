@@ -134,7 +134,11 @@ async fn apply(
     let batches = batches_for(&planned, name);
     let (removed, added) = texts(&batches);
     let mut report = DnsActuation::default();
-    actuator.write(&cx.request, &batches, &mut report).await;
+    // Not fenced: a step's context carries no leader epoch, so a runner that lost its office
+    // during the step can still write; the next reconciler run corrects that write.
+    actuator
+        .write(&cx.request, &batches, None, &mut report)
+        .await;
     if let Some(error) = failed(name, &report) {
         return Err(error);
     }

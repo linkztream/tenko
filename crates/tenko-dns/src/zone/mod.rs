@@ -425,6 +425,20 @@ pub fn step_handlers(staging: &Arc<ImportStaging>) -> Vec<Arc<dyn tenko_jobs::St
     handlers
 }
 
+/// The error of a failed commit: a failed fence is 412, not stale, since planning again
+/// cannot bring the office back; any other store error as it is.
+pub(crate) fn commit_error(error: tenko_store::StoreError) -> ZoneError {
+    if tenko_store::fenced_out(&error) {
+        ZoneError::new(
+            tenko_store::StoreError::PRECONDITION_FAILED,
+            412,
+            "another member has taken office",
+        )
+    } else {
+        ZoneError::from(error)
+    }
+}
+
 impl ZoneService {
     /// The service over `store`, writing through `jobs`; TSIG keys need the `vault`. The
     /// import steps registered with the engine must share `staging` ([`register_steps`]).
@@ -566,18 +580,7 @@ impl ZoneService {
                         revision: committed.revision,
                         job: None,
                     })
-                    .map_err(|error| {
-                        if tenko_store::fenced_out(&error) {
-                            // 412, not stale: planning again cannot bring the office back.
-                            ZoneError::new(
-                                tenko_store::StoreError::PRECONDITION_FAILED,
-                                412,
-                                "another member has taken office",
-                            )
-                        } else {
-                            ZoneError::from(error)
-                        }
-                    })
+                    .map_err(commit_error)
             };
             match written {
                 Ok(written) => return Ok((planned.result, Some(written))),
