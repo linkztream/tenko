@@ -3980,7 +3980,7 @@ export interface paths {
         put?: never;
         /**
          * Prepare Tenko's scope from a mirrored scope
-         * @description Scope: `migrate.write`. A takeover script's delegated session (ADR 0038) prepares a scope its plan names (with the operation `prepare`) from the latest snapshot of a mirror its run created (plan section 2.5): in the default VRF the IPAM network with its one pool range, then in one batch the DHCP scope, disabled and not authoritative, with the snapshot's lease time and DDNS settings (without a forward zone or a TTL) and its exclusions. Nothing is served; options, reservations and filters stay rows of the diff, and no free text of the snapshot is written. Refused before any write while a loss entry of the scope is open, a diff row needs a decision, or the snapshot's scope has other than one range, a lease time or DDNS settings Tenko refuses. While the run's scope is disabled and nobody else changed it, a newer snapshot rebuilds it (removed, then created) in a later sitting than the one that prepared it; an unchanged snapshot writes nothing. An IPAM refusal names no object to the session. Every write is audited as its own kind. A person's request answers 501.
+         * @description Scope: `migrate.write`. A takeover script's delegated session (ADR 0038) prepares a scope its plan names (with the operation `prepare`) from the latest snapshot of a mirror its run created (plan section 2.5): in the default VRF the IPAM network with its one pool range, then in one batch the DHCP scope, disabled and not authoritative, with the snapshot's lease time and DDNS settings (without a forward zone or a TTL) and its exclusions. Nothing is served; then the reservations that touch only the run's own objects (a reserved host per new reservation with its name and description, the run's hosts following the mirror, and their deletion without cascade when the mirror drops them); an `attach` to a person's host, options and filters stay rows of the diff. Refused before any write while a loss entry of the scope is open, a diff row needs a decision, or the snapshot's scope has other than one range, a lease time or DDNS settings Tenko refuses; the reservations are classified again after the scope is written, and a reservation row that needs a decision then refuses with the scope written and no reservation written. While the run's scope is disabled and nobody else changed it, a newer snapshot rebuilds it (removed, then created) in a later sitting than the one that prepared it; an unchanged snapshot writes nothing. An IPAM refusal names no object to the session. Every write is audited as its own kind. A person's request answers 501.
          */
         post: operations["prepare_mirror_scope"];
         delete?: never;
@@ -4125,7 +4125,7 @@ export interface paths {
         post?: never;
         /**
          * Remove a run's switched-off scope
-         * @description Scope: `migrate.write`, an interactive session. Removes the disabled DHCP scope that a takeover run prepared for a network of its plan, and its IPAM prefix with the ranges the run created, without cascade: an address of someone else moves to the prefix around it, or the removal stops with the scope gone and the prefix kept, which serves nothing. The run's delegated session (ADR 0038) removes it within five minutes of its approval, in a later sitting than the one that prepared it, and only while nobody else changed it: the scope, the prefix and their ranges (deleted ones too), addresses and exclusions are as the run wrote them, with no option set, pool setting or policy, and no active lease; an IPAM refusal names no object to it. A person removes any disabled scope of the run. Audited as the scope's and the prefix's deletion.
+         * @description Scope: `migrate.write`, an interactive session. Removes the disabled DHCP scope that a takeover run prepared for a network of its plan: first the run's own reservations of the network (the hosts, interfaces and addresses the run made and nobody else changed; a person's address or interface on a run host keeps it), then the scope, then its IPAM prefix with the ranges the run created, without cascade: an address of someone else moves to the prefix around it, or the removal stops with the scope gone and the prefix kept, which serves nothing. The run's delegated session (ADR 0038) removes it within five minutes of its approval, in a later sitting than the one that prepared it, and only while nobody else changed it: the scope, the prefix and their ranges (deleted ones too), addresses and exclusions are as the run wrote them, with no option set, pool setting or policy, and no active lease; an IPAM refusal names no object to it. A person removes any disabled scope of the run. Audited as the scope's and the prefix's deletion.
          */
         delete: operations["remove_run_scope"];
         options?: never;
@@ -10137,7 +10137,10 @@ export interface components {
             mirror?: string | null;
             /** @description The partner mirror's value, as text, for a row of kind `partner`. */
             partner?: string | null;
-            /** @description Why the operator must decide, for `decide`. */
+            /**
+             * @description Why the operator must decide, for `decide`; for a reservation row the prepare does not
+             *     write yet, why it waits.
+             */
             reason?: string | null;
             /** @description Tenko's value, as text. */
             tenko?: string | null;
