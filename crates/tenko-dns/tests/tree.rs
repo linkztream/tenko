@@ -561,3 +561,28 @@ fn the_index_agrees_with_the_reference_after_every_delta() {
         }
     }
 }
+
+/// A zone a delta adds deeper than every zone the index held is found: the delta moves the
+/// index's label bounds with it.
+#[test]
+fn a_zone_a_delta_adds_below_the_deepest_one_is_found() {
+    let parent = zone("example.test");
+    let mut image = DnsData::at(Revision(1));
+    image.zones.insert(parent.id, parent.clone());
+    let index = ZoneIndex::build(&image);
+    let deep = zone("a.b.sub.example.test");
+    let delta = Delta {
+        from: Revision(1),
+        to: Revision(2),
+        changes: vec![Change::Zone(deep.id, Some(deep.clone()))],
+    };
+    let index = index.apply(&delta).expect("delta");
+    assert_eq!(
+        index.enclosing_zone(&wire("host.a.b.sub.example.test")),
+        Some((deep.id, deep.kind))
+    );
+    assert_eq!(
+        index.enclosing_zone(&wire("host.example.test")),
+        Some((parent.id, parent.kind))
+    );
+}

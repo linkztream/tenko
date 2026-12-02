@@ -882,6 +882,8 @@ impl ZoneIndex {
         for zone in data.zones.values() {
             index.insert_entry(ZoneEntry::new(zone));
         }
+        // Once, not per zone: the bounds over every zone would cost the square of them.
+        index.update_labels();
         let aside = Arc::make_mut(&mut index.aside);
         for (key, rrset) in &data.rrsets {
             let owner = key.name.to_wire();
@@ -977,10 +979,10 @@ impl ZoneIndex {
         stats
     }
 
+    /// Inserts a zone; the caller updates the label bounds.
     fn insert_entry(&mut self, entry: ZoneEntry) {
         self.by_id.insert(entry.id, entry.apex.clone());
         self.apexes.insert(entry.apex.clone(), Arc::new(entry));
-        self.update_labels();
     }
 
     fn update_labels(&mut self) {
@@ -1040,6 +1042,7 @@ impl ZoneIndex {
             }
         }
         self.insert_entry(entry);
+        self.update_labels();
     }
 
     fn remove_zone(&mut self, id: ZoneId) {
