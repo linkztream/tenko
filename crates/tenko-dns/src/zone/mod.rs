@@ -66,6 +66,8 @@ pub mod signing;
 pub mod zonefile;
 // The flip of a zone in place and the release of its frozen names.
 pub mod flip;
+// The compare of a takeover zone with its run's domain controllers.
+pub mod compare;
 
 #[cfg(test)]
 mod tests;
@@ -423,6 +425,8 @@ pub struct ZoneService {
     direct: Option<Arc<DirectJobs>>,
     /// The flips and releases that run on this node ([`flip`]).
     flips: flip::Permits,
+    /// The one compare that runs on this node ([`compare`]).
+    compares: tokio::sync::Semaphore,
 }
 
 impl std::fmt::Debug for ZoneService {
@@ -481,6 +485,7 @@ impl ZoneService {
             config,
             direct: None,
             flips: flip::Permits::default(),
+            compares: tokio::sync::Semaphore::new(1),
         })
     }
 
@@ -504,6 +509,7 @@ impl ZoneService {
             config,
             direct: Some(direct),
             flips: flip::Permits::default(),
+            compares: tokio::sync::Semaphore::new(1),
         })
     }
 

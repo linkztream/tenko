@@ -2592,6 +2592,8 @@ pub mod audit {
     /// The remaining frozen (`transfer`) names of a primary zone were released to `manual`
     /// or deleted, with the counts.
     pub const ZONE_RELEASE: AuditAction = AuditAction::from_static("dns.zone.release");
+    /// A takeover zone was compared with its run's domain controllers, with each one's state.
+    pub const ZONE_COMPARE: AuditAction = AuditAction::from_static("dns.zone.compare");
     /// RRsets changed through the API or the UI (one batch).
     pub const RECORD_CHANGE: AuditAction = AuditAction::from_static("dns.record.change");
     /// RRsets were imported from a zone file.
@@ -2743,7 +2745,7 @@ pub mod audit {
         AuditAction::from_static("dns.transfer.exception_end");
 
     /// Every action of the module, for the contracts document and its test.
-    pub const ALL: [&AuditAction; 66] = [
+    pub const ALL: [&AuditAction; 67] = [
         &ZONE_CREATE,
         &ZONE_UPDATE,
         &ZONE_DELETE,
@@ -2751,6 +2753,7 @@ pub mod audit {
         // WP14.0
         &ZONE_FLIP,
         &ZONE_RELEASE,
+        &ZONE_COMPARE,
         &RECORD_CHANGE,
         &RECORD_IMPORT,
         &RECORD_ACTUATE,
@@ -3039,6 +3042,96 @@ pub struct ZoneReleaseReport {
     /// The revision that committed the change; none for a dry run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revision: Option<Revision>,
+}
+
+/// How a domain controller's zone compares with Tenko's copy (`POST .../compare`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum CompareState {
+    /// The same records, by the compare's rules.
+    Equal,
+    /// Other records: the counts and the first differences say which.
+    Differs,
+    /// The controller refused the transfer: its transfer list does not name Tenko.
+    Refused,
+    /// No transfer from any of its addresses; `detail` says why.
+    Failed,
+    /// The compare's deadline ended before the controller was tried.
+    NotTried,
+}
+
+impl CompareState {
+    /// The state as the API names it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Equal => "equal",
+            Self::Differs => "differs",
+            Self::Refused => "refused",
+            Self::Failed => "failed",
+            Self::NotTried => "not_tried",
+        }
+    }
+}
+
+/// The side that holds a record the other side does not.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum CompareSide {
+    /// The domain controller.
+    Controller,
+    /// Tenko's copy.
+    Tenko,
+}
+
+/// A record one side holds and the other does not, or holds with another TTL.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct CompareDifference {
+    /// The owner.
+    pub name: DnsName,
+    /// The type, as the zone file names it.
+    #[serde(rename = "type")]
+    pub rtype: String,
+    /// The side that holds it.
+    pub side: CompareSide,
+    /// Its RRset's TTL on that side.
+    pub ttl: u32,
+    /// The data in presentation format, at most 255 characters.
+    pub data: String,
+}
+
+/// One domain controller's result in a compare.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct ControllerCompare {
+    /// Its name in the run's plan.
+    pub name: String,
+    /// The address last tried: the one that answered, unless `failed`.
+    #[schema(value_type = Option<String>)]
+    pub address: Option<IpAddr>,
+    /// The result.
+    pub state: CompareState,
+    /// The serial of its zone, when a transfer arrived.
+    pub serial: Option<u32>,
+    /// Why it is `refused` or `failed`.
+    pub detail: Option<String>,
+    /// Records only the controller holds.
+    pub only_controller: u32,
+    /// Records only Tenko's copy holds.
+    pub only_tenko: u32,
+    /// The first 50 differences, in name order.
+    pub differences: Vec<CompareDifference>,
+}
+
+/// The answer of a compare: Tenko's copy against each domain controller of the zone's run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct ZoneCompareReport {
+    /// The zone.
+    pub zone: ZoneId,
+    /// The serial of Tenko's copy as compared.
+    pub serial: Option<u32>,
+    /// Whether every controller is `equal`.
+    pub equal: bool,
+    /// The controllers in the plan's order.
+    pub controllers: Vec<ControllerCompare>,
 }
 
 #[cfg(test)]

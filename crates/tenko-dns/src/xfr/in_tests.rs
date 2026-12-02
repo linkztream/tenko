@@ -9,13 +9,13 @@ use tokio::{
 };
 
 use super::*;
-use crate::xfr::message::{MessageWriter, TYPE_SOA, read_request};
+use crate::xfr::message::{MessageWriter, TYPE_SOA, read_request, short_answer};
 
-fn name(text: &str) -> DnsName {
+pub(crate) fn name(text: &str) -> DnsName {
     DnsName::new(text).expect("name")
 }
 
-fn soa(serial: u32) -> Rdata {
+pub(crate) fn soa(serial: u32) -> Rdata {
     Rdata::from_data(&RecordData::Soa {
         mname: name("ns1.example.test"),
         rname: name("hostmaster.example.test"),
@@ -32,8 +32,8 @@ fn txt(text: &str) -> Rdata {
 }
 
 /// What the fake primary sends after the opening SOA.
-#[derive(Clone, Copy)]
-enum Feed {
+#[derive(Clone)]
+pub(crate) enum Feed {
     /// One in-zone and one out-of-zone record, then the closing SOA.
     Mixed,
     /// Messages of large TXT records without end, as fast as they go.
@@ -44,10 +44,17 @@ enum Feed {
     Trickle,
     /// The SOA with this serial alone, as the whole answer.
     SoaOnly(u32),
+    /// These records, the first an SOA, then that SOA again: a whole zone, owners in upper
+    /// case.
+    Zone(Vec<Record>),
+    /// RCODE 5 (REFUSED).
+    Refused,
+    /// The connection closed before any answer.
+    Close,
 }
 
 /// A primary on loopback that answers one AXFR of `example.test` with `feed`.
-async fn primary(feed: Feed) -> Primary {
+pub(crate) async fn primary(feed: Feed) -> Primary {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let address = listener.local_addr().expect("address");
     tokio::spawn(async move {
@@ -60,8 +67,7 @@ async fn primary(feed: Feed) -> Primary {
         let request = read_request(&message).expect("a request");
         let apex = name("example.test").to_wire();
         let mut writer = MessageWriter::new(&message, &request, 16 * 1024);
-        let mut send = async |writer: &mut MessageWriter| {
-            let out = writer.take();
+        let mut send = async |out: Vec<u8>| {
             let mut framed = u16::try_from(out.len())
                 .expect("size")
                 .to_be_bytes()
@@ -69,8 +75,26 @@ async fn primary(feed: Feed) -> Primary {
             framed.extend_from_slice(&out);
             stream.write_all(&framed).await.is_ok()
         };
-        let opening = match feed {
-            Feed::SoaOnly(serial) => serial,
+        let opening = match &feed {
+            Feed::SoaOnly(serial) => *serial,
+            Feed::Close => return,
+            Feed::Refused => {
+                let _ = send(short_answer(&message, &request, 5)).await;
+                return;
+            }
+            Feed::Zone(records) => {
+                for record in records.iter().chain(records.first()) {
+                    // Upper case: a label length (at most 63) is never a letter.
+                    let owner = record.name.to_wire().to_ascii_uppercase();
+                    let data = record.rdata.as_bytes();
+                    if !writer.push(&owner, record.rtype.0, record.ttl, data) {
+                        let _ = send(writer.take()).await;
+                        writer.push(&owner, record.rtype.0, record.ttl, data);
+                    }
+                }
+                let _ = send(writer.take()).await;
+                return;
+            }
             _ => 5,
         };
         writer.push(&apex, TYPE_SOA, 60, soa(opening).as_bytes());
@@ -80,12 +104,12 @@ async fn primary(feed: Feed) -> Primary {
                 writer.push(&name("www.example.test").to_wire(), 16, 60, big.as_bytes());
                 writer.push(&name("www.example.net").to_wire(), 16, 60, big.as_bytes());
                 writer.push(&apex, TYPE_SOA, 60, soa(5).as_bytes());
-                let _ = send(&mut writer).await;
+                let _ = send(writer.take()).await;
             }
             Feed::Endless => {
                 for index in 0u64.. {
                     let owner = name(&format!("h{index}.example.test")).to_wire();
-                    if !writer.push(&owner, 16, 60, big.as_bytes()) && !send(&mut writer).await {
+                    if !writer.push(&owner, 16, 60, big.as_bytes()) && !send(writer.take()).await {
                         return;
                     }
                 }
@@ -95,16 +119,17 @@ async fn primary(feed: Feed) -> Primary {
                 let small = txt("x");
                 for index in 0u64.. {
                     let owner = name(&format!("{index}.{long}.example.test")).to_wire();
-                    if !writer.push(&owner, 16, 60, small.as_bytes()) && !send(&mut writer).await {
+                    if !writer.push(&owner, 16, 60, small.as_bytes()) && !send(writer.take()).await
+                    {
                         return;
                     }
                 }
             }
-            Feed::SoaOnly(_) => {
-                let _ = send(&mut writer).await;
+            Feed::SoaOnly(_) | Feed::Zone(_) | Feed::Refused | Feed::Close => {
+                let _ = send(writer.take()).await;
             }
             Feed::Trickle => loop {
-                if !send(&mut writer).await {
+                if !send(writer.take()).await {
                     return;
                 }
                 tokio::time::sleep(Duration::from_millis(100)).await;

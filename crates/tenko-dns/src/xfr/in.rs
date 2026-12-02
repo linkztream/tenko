@@ -167,7 +167,7 @@ pub struct FetchError {
 }
 
 impl FetchError {
-    fn failed(detail: impl Into<String>) -> Self {
+    pub(crate) fn failed(detail: impl Into<String>) -> Self {
         Self {
             code: codes::TRANSFER_FAILED,
             detail: detail.into(),
@@ -246,7 +246,7 @@ enum Parse {
     clippy::too_many_lines,
     reason = "one exchange from the request to the last record"
 )]
-async fn exchange(
+pub(crate) async fn exchange(
     primary: &Primary,
     apex: &DnsName,
     qtype: u16,
@@ -642,4 +642,4 @@ pub async fn fetch_until(
 
 #[cfg(test)]
 #[path = "in_tests.rs"]
-mod tests;
+pub(crate) mod tests;

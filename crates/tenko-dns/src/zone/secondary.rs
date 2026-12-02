@@ -778,7 +778,7 @@ fn transfer_rrset(zone: &Zone, name: DnsName, rtype: Rtype, ttl: u32, stamp: &St
 }
 
 /// The RRsets after a transfer, from the copy before it.
-fn target(
+pub(crate) fn target(
     zone: &Zone,
     before: &BTreeMap<(DnsName, Rtype), (RrSet, Revision)>,
     fetched: &Fetched,

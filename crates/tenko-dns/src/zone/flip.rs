@@ -132,7 +132,7 @@ fn check_kind(zone: &Zone, from: ZoneKind) -> ZoneResult<()> {
 
 /// The RRsets of a zone that `keep` takes, page by page, refused past the bounds; the scan
 /// ends once it holds `want` of them.
-fn scan(
+pub(crate) fn scan(
     view: &dyn ReadView,
     zone: ZoneId,
     keep: impl Fn(&RrSet) -> bool,
