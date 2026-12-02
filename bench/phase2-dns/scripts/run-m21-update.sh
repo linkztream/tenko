@@ -36,6 +36,9 @@
 #   --warmup SECS       seconds before the measurement (default 5)
 #   --names N           owners the updates rotate over (default 1000)
 #   --repeats N         load runs on the node (default 1)
+#   --api-writes N      records batches per second through the API during the load, each an A
+#                       in the zone and its PTR in 2.0.192.in-addr.arpa (default 0; paced by a
+#                       sleep, so N is an upper bound)
 #   --loopback ADDR     the loopback address (default $PHASE2_DNS_LOOPBACK or 127.0.0.1)
 #   --port N            the API port (default 18454)
 #   --dns-port N        the DNS port (default 15354)
@@ -53,7 +56,7 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=lib.sh
 . "$HERE/lib.sh"
 
-SERVER_BINARY=""; LOAD=""; RATE=1000; DURATION=60; WARMUP=5; NAMES=1000; REPEATS=1
+SERVER_BINARY=""; LOAD=""; RATE=1000; DURATION=60; WARMUP=5; NAMES=1000; REPEATS=1; API_WRITES=0
 LOOPBACK="${PHASE2_DNS_LOOPBACK:-127.0.0.1}"; PORT=18454; DNS_PORT=15354; METRICS_PORT=19464; DNS_ADDRESS=""
 LABEL=""; ALLOW_DYNAMIC=0; OUT=""
 while [ $# -gt 0 ]; do
@@ -65,6 +68,7 @@ while [ $# -gt 0 ]; do
     --warmup) WARMUP="$2"; shift 2 ;;
     --names) NAMES="$2"; shift 2 ;;
     --repeats) REPEATS="$2"; shift 2 ;;
+    --api-writes) API_WRITES="$2"; shift 2 ;;
     --loopback) LOOPBACK="$2"; shift 2 ;;
     --port) PORT="$2"; shift 2 ;;
     --dns-port) DNS_PORT="$2"; shift 2 ;;
@@ -73,7 +77,7 @@ while [ $# -gt 0 ]; do
     --label) LABEL="$2"; shift 2 ;;
     --allow-dynamic) ALLOW_DYNAMIC=1; shift ;;
     --out) OUT="$2"; shift 2 ;;
-    --print-plan|-h|--help) sed -n '2,47p' "$0"; exit 0 ;;
+    --print-plan|-h|--help) sed -n '2,50p' "$0"; exit 0 ;;
     *) die "unknown argument: $1" ;;
   esac
 done
@@ -105,7 +109,7 @@ note "server: $VERSION at $SERVER_BINARY"
 note "load: $LOAD"
 check_linkage "$SERVER_BINARY" "$ALLOW_DYNAMIC"
 
-SRV=""
+SRV=""; WRITER=""
 stop_pid() {
   [ -n "$1" ] || return 0
   local winpid=""
@@ -117,7 +121,7 @@ stop_pid() {
 }
 cleanup() {
   local status=$?
-  stop_pid "$SRV"; rm -rf "$WORK"
+  stop_pid "$WRITER"; stop_pid "$SRV"; rm -rf "$WORK"
   exit "$status"
 }
 trap cleanup EXIT
@@ -214,6 +218,7 @@ api POST /dns/acls "{\"name\": \"m21-updaters\", \"entries\": [{\"kind\": \"key\
 ACL="$(first_id)"
 api POST /dns/zones "{\"name\": \"$ZONE\", \"kind\": \"primary\", \"serial\": \"counter\", \"soa\": {\"mname\": \"ns1.example.test\", \"rname\": \"hostmaster.example.test\"}, \"name_servers\": [\"ns1.example.test\"], \"update\": {\"allowed\": [\"$ACL\"], \"require_tsig\": true, \"may_replace_ipam\": false}}" ||
   die "the zone was refused ($API_STATUS): $(cat "$WORK/api.out")"
+ZONE_ID="$(first_id)"
 note "node: $URL, DNS on $DNS_ADDRESS:$DNS_PORT, profile home, zone $ZONE with the key $KEY"
 [ "$DNS_ADDRESS" = "$LOOPBACK" ] || note "the DNS role is on $DNS_ADDRESS, not on loopback: a same-host figure"
 
@@ -226,7 +231,21 @@ until "$LOAD" --target "$DNS_ADDRESS:$DNS_PORT" --zone "$ZONE" --key "$KEY" --se
   sleep 0.2
 done
 
-# 3. The load.
+# 3. The load, with --api-writes the records API's batches beside it in the background.
+if [ "$API_WRITES" -gt 0 ]; then
+  api POST /dns/zones "{\"name\": \"2.0.192.in-addr.arpa\", \"kind\": \"primary\", \"serial\": \"counter\", \"soa\": {\"mname\": \"ns1.example.test\", \"rname\": \"hostmaster.example.test\"}, \"name_servers\": [\"ns1.example.test\"]}" ||
+    die "the reverse zone was refused ($API_STATUS): $(cat "$WORK/api.out")"
+  REVERSE_ID="$(first_id)"
+  PAUSE="$(awk -v n="$API_WRITES" 'BEGIN { printf "%.3f", 1 / n }')"
+  note "records API: up to $API_WRITES writes/s (an A and its PTR) during the load"
+  (i=0; while :; do
+    i=$((i % 250 + 1))
+    api POST "/dns/zones/$ZONE_ID/records/batch" "{\"changes\": [{\"op\": \"set\", \"name\": \"w$i.$ZONE\", \"type\": \"A\", \"ttl\": 60, \"records\": [{\"type\": \"A\", \"address\": \"192.0.2.$i\"}]}]}" || say "records API: A refused ($API_STATUS)"
+    api POST "/dns/zones/$REVERSE_ID/records/batch" "{\"changes\": [{\"op\": \"set\", \"name\": \"$i.2.0.192.in-addr.arpa\", \"type\": \"PTR\", \"ttl\": 60, \"records\": [{\"type\": \"PTR\", \"target\": \"w$i.$ZONE\"}]}]}" || say "records API: PTR refused ($API_STATUS)"
+    sleep "$PAUSE"
+  done) &
+  WRITER=$!
+fi
 for repeat in $(seq 1 "$REPEATS"); do
   say "load $repeat/$REPEATS: $RATE/s for ${DURATION}s"
   "$LOAD" --target "$DNS_ADDRESS:$DNS_PORT" --zone "$ZONE" --key "$KEY" --secret-file "$(native_path "$WORK/key.b64")" \
@@ -234,9 +253,11 @@ for repeat in $(seq 1 "$REPEATS"); do
     --label "$LABEL run $repeat" --out "$(native_path "$OUT")" | tee -a "$META"
 done
 
+stop_pid "$WRITER"; WRITER=""
+
 # 4. After the load.
 note "rss after the load: $(rss_mib) MiB"
-curl -sS "http://$LOOPBACK:$METRICS_PORT/metrics" 2>/dev/null | grep '^tenko_dns_update' | while read -r line; do note "metric: $line"; done
+curl -sS "http://$LOOPBACK:$METRICS_PORT/metrics" 2>/dev/null | grep -E '^tenko_dns_(update|zone_write)' | while read -r line; do note "metric: $line"; done
 note "results: $OUT"
 awk -v rate="$RATE" '
   {
