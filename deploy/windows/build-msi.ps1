@@ -115,6 +115,8 @@ if ($LASTEXITCODE -ne 0) { throw "$Binary --version failed with exit status $LAS
 if (-not $reported.Contains($Version)) {
     throw "$Binary reports '$reported', expected version $Version"
 }
+# A binary that needs the Visual C++ redistributable fails the installer's first custom action.
+& (Join-Path $PSScriptRoot 'check-imports.ps1') -Binary $Binary
 
 New-Item -ItemType Directory -Force -Path $Out | Out-Null
 $Out = (Resolve-Path $Out).Path

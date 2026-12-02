@@ -401,6 +401,10 @@ jobs:
       - name: Build
         shell: bash
         run: cargo build --release --locked -p tenko --target "$TARGET"
+      - name: Check that the Windows binary needs no Visual C++ redistributable
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./deploy/windows/check-imports.ps1 -Binary "target/$env:TARGET/release/tenko.exe"
       - name: Check that the Linux binary is static
         if: runner.os == 'Linux'
         run: |

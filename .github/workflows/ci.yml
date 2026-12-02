@@ -162,6 +162,10 @@ jobs:
       # and run separately. A run shows every failure, not only the first.
       - name: Test
         run: cargo nextest run --workspace --locked --no-fail-fast
+      # The runner has the Visual C++ redistributable that a clean Windows Server lacks, so a
+      # binary that needs it passes every test here; the import table shows it.
+      - name: tenko.exe needs no Visual C++ redistributable
+        run: ./deploy/windows/check-imports.ps1 -Binary target/debug/tenko.exe
       - name: Keep the test report
         # spelling: alias (the GitHub Actions status function)
         if: ${{ !cancelled() }}

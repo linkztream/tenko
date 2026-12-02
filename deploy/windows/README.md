@@ -11,7 +11,10 @@ describe those commands for an installation by hand.
 ## MSI installer
 
 `tenko-<version>-windows-x86_64.msi` is attached to every release. It installs per machine on
-x64 Windows and leaves a running service and a browser setup to finish.
+x64 Windows and leaves a running service and a browser setup to finish. `tenko.exe` runs on
+Windows 10 and Windows Server 2016 or later (the oldest Windows of Rust's
+`x86_64-pc-windows-msvc` target) and needs no Visual C++ redistributable: the C runtime is
+linked into it.
 
 ### Unattended
 
@@ -275,7 +278,11 @@ workflow names them in a comment.
 
 `build-msi.ps1` builds the MSI with the WiX toolset v5, which the repository pins as a .NET
 local tool (`.config/dotnet-tools.json`; it needs the .NET SDK 8 or newer). It takes a release
-binary, checks that it reports the version, and runs WiX's validation:
+binary, checks that it reports the version and that it imports no DLL of the Visual C++
+redistributable (`check-imports.ps1`, which CI and the release also run), and runs WiX's
+validation. The static C runtime comes from `.cargo/config.toml`, which every `cargo build`
+for `x86_64-pc-windows-msvc` reads; a `RUSTFLAGS` variable replaces it, and the check then
+fails:
 
 ```
 cd ui; npm ci; npm run build; cd ..

@@ -261,6 +261,7 @@ try {
     $script:Installed = $true
     Invoke-MsiexecOk 'install' (@('/i', "`"$Msi`"") + $installArgs)
     Assert-That (Test-Path -LiteralPath $Exe) "$Exe is missing"
+    & (Join-Path $PSScriptRoot 'check-imports.ps1') -Binary $Exe
     Assert-That (Test-Path -LiteralPath (Join-Path $InstallDir 'setup-token.cmd')) 'setup-token.cmd is missing'
     $config = Get-Content -LiteralPath $ConfigFile -Raw
     Write-Host $config

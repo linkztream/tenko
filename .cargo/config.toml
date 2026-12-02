@@ -14,3 +14,12 @@ JEMALLOC_SYS_WITH_MALLOC_CONF = "background_thread:true,max_background_threads:1
 # there dies with SIGILL before main on a CPU without AVX. x86-64 is the baseline the Rust
 # target itself has; the libraries choose their faster code at run time.
 CFLAGS_x86_64_unknown_linux_musl = "-march=x86-64 -mtune=generic"
+
+# The C runtime is linked into the Windows executables (/MT instead of /MD), so they start on a
+# Windows without the Visual C++ redistributable, such as a clean Windows Server: the dynamic
+# runtime imports VCRUNTIME140.dll, which only the redistributable installs. cc-rs, and with it
+# the C code of aws-lc-sys and ring, follows this target feature. Every Windows build reads it
+# here: the developer's, CI's, the release's and the MSI's. A RUSTFLAGS variable replaces it;
+# deploy/windows/check-imports.ps1 fails such a build in CI, the release and build-msi.ps1.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
