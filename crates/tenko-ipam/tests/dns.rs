@@ -1137,6 +1137,43 @@ async fn deleted_address_ptr_leaves_frozen_block_zone() {
     assert_eq!(lab.plan().await.batches, Vec::new());
 }
 
+/// A block comes under a parent that holds the address's plain PTR: one run writes the
+/// CNAME in place of the plain PTR and the PTR in the block, and no batch fails.
+#[tokio::test]
+async fn a_new_block_replaces_a_plain_ptr_in_one_run() {
+    let (lab, _) = person_reverse_lab().await;
+    let other = vrf("other");
+    let other_id = other.id.expect("id");
+    run(&lab.ipam, vec![IpamCommand::CreateVrf(other)]).await;
+    lab.named("192.0.2.70", "cam.example.test").await;
+    assert_eq!(actuate(&lab).await, Vec::<String>::new());
+    run(
+        &lab.ipam,
+        vec![IpamCommand::CreatePrefix(prefix(
+            Some(other_id),
+            "192.0.2.64/26",
+        ))],
+    )
+    .await;
+    lab.zone("64/26.2.0.192.in-addr.arpa").await;
+    assert_eq!(actuate(&lab).await, Vec::<String>::new());
+    let at_plain: Vec<Rtype> = lab
+        .rrsets("2.0.192.in-addr.arpa")
+        .await
+        .into_iter()
+        .filter(|(owner, ..)| owner == "70.2.0.192.in-addr.arpa")
+        .map(|(_, rtype, ..)| rtype)
+        .collect();
+    assert_eq!(at_plain, [Rtype::CNAME]);
+    let block: Vec<String> = lab
+        .rrsets("64/26.2.0.192.in-addr.arpa")
+        .await
+        .into_iter()
+        .map(|(owner, ..)| owner)
+        .collect();
+    assert_eq!(block, ["70.64/26.2.0.192.in-addr.arpa"]);
+}
+
 /// A narrower block comes under a block that has the address's PTR: the run that re-points
 /// the parent's CNAME keeps the PTR the stored CNAME still leads to, and the next run
 /// deletes it, so the name answers between the two zones' batches.

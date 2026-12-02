@@ -1831,7 +1831,7 @@ fn dns(snapshot: &Snapshot, findings: &[DnsFinding]) -> Vec<Candidate> {
                     },
                     severity: ProposalSeverity::Warning,
                     summary: format!(
-                        "IPAM writes no PTR for {ip}: {reason}; change the records in the way, and a PTR IPAM wrote before stays until then"
+                        "IPAM writes no PTR for {ip}: {reason}; change the records in the way. With two RFC 2317 zones the PTR IPAM wrote before stays; otherwise one it wrote before is removed, as it does not answer"
                     ),
                     params: BTreeMap::from([
                         ("ip".to_owned(), ip.to_string()),

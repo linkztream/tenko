@@ -981,9 +981,11 @@ pub(crate) fn plan_world(
                         name: plain.clone(),
                         rtype: Rtype::CNAME,
                     };
-                    // The parent's stored CNAME leads elsewhere until this run's glue batch
-                    // re-points it: the PTR in the block it leads to stays for this run and
-                    // goes in the next one.
+                    // The parent's stored CNAME leads to another block until this run's glue
+                    // batch re-points it: the PTR there stays for this run and goes in the
+                    // next one. (A plain PTR in the parent is replaced in the glue's own
+                    // batch, so it needs no hold, and holding it would want a CNAME and a
+                    // PTR at one name.)
                     if rows(&key)? != stored(&key)?
                         && let Ok((old, _)) = placement::ptr_place(
                             &stored,
@@ -993,6 +995,9 @@ pub(crate) fn plan_world(
                             &ScopeName::DEFAULT,
                         )?
                         && old != zone
+                        && world.zone(old).is_some_and(|info| {
+                            matches!(info.reverse, Some(ReverseZone::Classless { .. }))
+                        })
                     {
                         hold(view, world, &mut wanted, &[old], address)?;
                     }

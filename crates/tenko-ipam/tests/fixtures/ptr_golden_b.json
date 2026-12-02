@@ -1,0 +1,291 @@
+{
+  "rows": [
+    [
+      "100.51.198.in-addr.arpa",
+      {
+        "zone": "01a23929-716a-7490-b189-d88f8a8cb957",
+        "scope": "default",
+        "name": "70.100.51.198.in-addr.arpa",
+        "rtype": "CNAME",
+        "ttl": 3600,
+        "rdata": [
+          "0237300536342f3236033130300235310331393807696e2d61646472046172706100"
+        ],
+        "origin": "ipam",
+        "updated": {
+          "at": "2026-12-02T23:49:07.0552808Z",
+          "by": {
+            "kind": "system",
+            "component": "reconciler",
+            "on_behalf_of": null
+          }
+        }
+      }
+    ],
+    [
+      "113.0.203.in-addr.arpa",
+      {
+        "zone": "01a23929-716b-75ad-96cb-86db364a6abd",
+        "scope": "default",
+        "name": "10.113.0.203.in-addr.arpa",
+        "rtype": "PTR",
+        "ttl": 3600,
+        "rdata": [
+          "06706c61696e34076578616d706c65047465737400"
+        ],
+        "origin": "ipam",
+        "updated": {
+          "at": "2026-12-02T23:49:07.0552808Z",
+          "by": {
+            "kind": "system",
+            "component": "reconciler",
+            "on_behalf_of": null
+          }
+        }
+      }
+    ],
+    [
+      "113.0.203.in-addr.arpa",
+      {
+        "zone": "01a23929-716b-75ad-96cb-86db364a6abd",
+        "scope": "default",
+        "name": "20.113.0.203.in-addr.arpa",
+        "rtype": "PTR",
+        "ttl": 3600,
+        "rdata": [
+          "0574776f2d61076578616d706c65047465737400",
+          "0574776f2d62076578616d706c65047465737400"
+        ],
+        "origin": "ipam",
+        "updated": {
+          "at": "2026-12-02T23:49:07.0552808Z",
+          "by": {
+            "kind": "system",
+            "component": "reconciler",
+            "on_behalf_of": null
+          }
+        }
+      }
+    ],
+    [
+      "113.0.203.in-addr.arpa",
+      {
+        "zone": "01a23929-716b-75ad-96cb-86db364a6abd",
+        "scope": "default",
+        "name": "31.113.0.203.in-addr.arpa",
+        "rtype": "PTR",
+        "ttl": 3600,
+        "rdata": [
+          "0a64657072656361746564076578616d706c65047465737400"
+        ],
+        "origin": "ipam",
+        "updated": {
+          "at": "2026-12-02T23:49:07.0552808Z",
+          "by": {
+            "kind": "system",
+            "component": "reconciler",
+            "on_behalf_of": null
+          }
+        }
+      }
+    ],
+    [
+      "64/26.100.51.198.in-addr.arpa",
+      {
+        "zone": "01a23929-716b-75ad-96cb-86cfbb53aa9d",
+        "scope": "default",
+        "name": "70.64/26.100.51.198.in-addr.arpa",
+        "rtype": "PTR",
+        "ttl": 3600,
+        "rdata": [
+          "04626f7468076578616d706c65047465737400"
+        ],
+        "origin": "ipam",
+        "updated": {
+          "at": "2026-12-02T23:49:07.0552808Z",
+          "by": {
+            "kind": "system",
+            "component": "reconciler",
+            "on_behalf_of": null
+          }
+        }
+      }
+    ],
+    [
+      "64/26.2.0.192.in-addr.arpa",
+      {
+        "zone": "01a23929-7169-72b9-8010-923c64f3fd53",
+        "scope": "default",
+        "name": "70.64/26.2.0.192.in-addr.arpa",
+        "rtype": "PTR",
+        "ttl": 3600,
+        "rdata": [
+          "076f757473696465076578616d706c65047465737400"
+        ],
+        "origin": "ipam",
+        "updated": {
+          "at": "2026-12-02T23:49:07.0552808Z",
+          "by": {
+            "kind": "system",
+            "component": "reconciler",
+            "on_behalf_of": null
+          }
+        }
+      }
+    ],
+    [
+      "64/26.2.0.192.in-addr.arpa",
+      {
+        "zone": "01a23929-7169-72b9-8010-923c64f3fd53",
+        "scope": "default",
+        "name": "71.64/26.2.0.192.in-addr.arpa",
+        "rtype": "PTR",
+        "ttl": 3600,
+        "rdata": [
+          "0764656c65746564076578616d706c65047465737400"
+        ],
+        "origin": "ipam",
+        "updated": {
+          "at": "2026-12-02T23:49:07.0552808Z",
+          "by": {
+            "kind": "system",
+            "component": "reconciler",
+            "on_behalf_of": null
+          }
+        }
+      }
+    ],
+    [
+      "example.test",
+      {
+        "zone": "01a23929-7169-72b9-8010-9230728c89a6",
+        "scope": "default",
+        "name": "both.example.test",
+        "rtype": "A",
+        "ttl": 3600,
+        "rdata": [
+          "c6336446"
+        ],
+        "origin": "ipam",
+        "updated": {
+          "at": "2026-12-02T23:49:07.0552808Z",
+          "by": {
+            "kind": "system",
+            "component": "reconciler",
+            "on_behalf_of": null
+          }
+        }
+      }
+    ],
+    [
+      "example.test",
+      {
+        "zone": "01a23929-7169-72b9-8010-9230728c89a6",
+        "scope": "default",
+        "name": "deprecated.example.test",
+        "rtype": "A",
+        "ttl": 3600,
+        "rdata": [
+          "cb00711f"
+        ],
+        "origin": "ipam",
+        "updated": {
+          "at": "2026-12-02T23:49:07.0552808Z",
+          "by": {
+            "kind": "system",
+            "component": "reconciler",
+            "on_behalf_of": null
+          }
+        }
+      }
+    ],
+    [
+      "example.test",
+      {
+        "zone": "01a23929-7169-72b9-8010-9230728c89a6",
+        "scope": "default",
+        "name": "outside.example.test",
+        "rtype": "A",
+        "ttl": 3600,
+        "rdata": [
+          "c0000246"
+        ],
+        "origin": "ipam",
+        "updated": {
+          "at": "2026-12-02T23:49:07.0552808Z",
+          "by": {
+            "kind": "system",
+            "component": "reconciler",
+            "on_behalf_of": null
+          }
+        }
+      }
+    ],
+    [
+      "example.test",
+      {
+        "zone": "01a23929-7169-72b9-8010-9230728c89a6",
+        "scope": "default",
+        "name": "plain4.example.test",
+        "rtype": "A",
+        "ttl": 3600,
+        "rdata": [
+          "cb00710a"
+        ],
+        "origin": "ipam",
+        "updated": {
+          "at": "2026-12-02T23:49:07.0552808Z",
+          "by": {
+            "kind": "system",
+            "component": "reconciler",
+            "on_behalf_of": null
+          }
+        }
+      }
+    ],
+    [
+      "example.test",
+      {
+        "zone": "01a23929-7169-72b9-8010-9230728c89a6",
+        "scope": "default",
+        "name": "two-a.example.test",
+        "rtype": "A",
+        "ttl": 3600,
+        "rdata": [
+          "cb007114"
+        ],
+        "origin": "ipam",
+        "updated": {
+          "at": "2026-12-02T23:49:07.0552808Z",
+          "by": {
+            "kind": "system",
+            "component": "reconciler",
+            "on_behalf_of": null
+          }
+        }
+      }
+    ],
+    [
+      "example.test",
+      {
+        "zone": "01a23929-7169-72b9-8010-9230728c89a6",
+        "scope": "default",
+        "name": "two-b.example.test",
+        "rtype": "A",
+        "ttl": 3600,
+        "rdata": [
+          "cb007114"
+        ],
+        "origin": "ipam",
+        "updated": {
+          "at": "2026-12-02T23:49:07.0552808Z",
+          "by": {
+            "kind": "system",
+            "component": "reconciler",
+            "on_behalf_of": null
+          }
+        }
+      }
+    ]
+  ]
+}
