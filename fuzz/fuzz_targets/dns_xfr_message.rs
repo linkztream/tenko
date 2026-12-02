@@ -7,9 +7,20 @@
 //! (the header-only answer of the transfer path, and the request written again from what was
 //! read) to messages that read to the same facts; and that the records of an answer that reads
 //! are written by the transfer writer into messages of at most `MAX_TRANSFER_MESSAGE` octets
-//! that read back to the same records, the SOA data with its serial.
+//! that read back to the same records, the SOA data with its serial. The records of an answer
+//! that a copy can hold compare equal with that copy, and with one RRset left out of the copy
+//! show exactly that RRset's records, each difference's data at most 255 characters.
 
 use libfuzzer_sys::fuzz_target;
+use tenko_core::{
+    Principal, SystemComponent, Timestamp,
+    dns::{
+        CompareSide, DnssecPolicy, Rtype, SerialPolicy, SoaDefaults, TransferPolicy, UpdatePolicy,
+        Zone, ZoneId, ZoneKind, ZoneScope,
+    },
+    ipam::Stamp,
+};
+use tenko_dns::zone::compare::{Compared, compare_records, copy_of};
 use tenko_dns::xfr::{
     self,
     message::{
@@ -59,6 +70,53 @@ fn written_back(zone: &[u8], records: &[Record]) {
     }
     if !writer.is_empty() {
         check(&writer.take(), &mut pending);
+    }
+}
+
+/// The compare of the records of an answer with the copy a transfer of them makes.
+fn compared(apex: &Record, records: &[Record]) {
+    let stamp = || Stamp::new(Timestamp::now(), Principal::system(SystemComponent::Dns));
+    let zone = Zone {
+        id: ZoneId::generate(),
+        name: apex.name.clone(),
+        kind: ZoneKind::Secondary,
+        tenant: None,
+        scopes: vec![ZoneScope::default_scope()],
+        serial: SerialPolicy::default(),
+        soa: SoaDefaults::new(apex.name.clone(), apex.name.clone()),
+        transfer: TransferPolicy::default(),
+        update: UpdatePolicy::default(),
+        dnssec: DnssecPolicy::default(),
+        source: None,
+        reverse_of: None,
+        catalog: false,
+        served: false,
+        description: None,
+        created: stamp(),
+        updated: stamp(),
+    };
+    let fetched = xfr::inbound::Fetched::Full {
+        records: records.to_vec(),
+        bytes: 0,
+    };
+    let Ok(copy) = copy_of(&zone, &fetched) else {
+        return;
+    };
+    let same = compare_records(&zone, &copy, &fetched, &[]).expect("a copy compares");
+    assert_eq!(same, Compared::default());
+    let apex_soa = (zone.name.clone(), Rtype::SOA);
+    if let Some(key) = copy.keys().find(|key| **key != apex_soa).cloned() {
+        let mut fewer = copy.clone();
+        let gone = fewer.remove(&key).expect("held");
+        let missing = compare_records(&zone, &fewer, &fetched, &[]).expect("a copy compares");
+        assert_eq!(
+            (missing.only_controller as usize, missing.only_tenko),
+            (gone.rdata.len(), 0)
+        );
+        for difference in &missing.differences {
+            assert_eq!(difference.side, CompareSide::Controller);
+            assert!(difference.data.chars().count() <= 255);
+        }
     }
 }
 
@@ -125,6 +183,7 @@ fuzz_target!(|data: &[u8]| {
         }
         if let Some(first) = answer.answers.first() {
             written_back(&first.name.to_wire(), &answer.answers);
+            compared(first, &answer.answers);
         }
     }
 });
