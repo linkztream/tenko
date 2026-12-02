@@ -475,6 +475,177 @@ async fn the_actuator_writes_ipam_records_once_and_removes_orphans() {
     assert_eq!(lab.rrsets("2.0.192.in-addr.arpa").await.len(), 1);
 }
 
+/// The DNS index answers a name from the longest served zone of any kind, so IPAM writes a
+/// name only where a primary zone answers for it; a record written into the parent before
+/// the child zone existed is removed as an orphan.
+#[tokio::test]
+async fn a_name_under_a_child_zone_of_another_kind_is_not_written_into_the_parent() {
+    for kind in [
+        ZoneKind::Secondary,
+        ZoneKind::Forward,
+        ZoneKind::Stub,
+        ZoneKind::Rpz,
+    ] {
+        let lab = lab().await;
+        let parent = lab.zone("example.test").await;
+        lab.network("192.0.2.0/24").await;
+        lab.named("192.0.2.10", "x.sub.example.test").await;
+        let cx = RequestCtx::system(SystemComponent::Reconciler);
+        let report = lab
+            .actuator
+            .run(&cx, &PlanOptions::default())
+            .await
+            .expect("run");
+        assert!(report.failures.is_empty(), "{:?}", report.failures);
+        assert_eq!(lab.rrsets("example.test").await.len(), 1, "{kind:?}");
+        // A person's record in the child's subtree is not IPAM's to remove.
+        manual(
+            &lab,
+            parent,
+            "y.sub.example.test",
+            Rtype::A,
+            a_record("192.0.2.99"),
+        )
+        .await;
+
+        lab.zones
+            .create(&person(), child_zone("sub.example.test", kind))
+            .await
+            .expect("child zone");
+
+        let plan = lab.plan().await;
+        assert_eq!(
+            change_names(&plan, "example.test"),
+            [("x.sub.example.test".to_owned(), Rtype::A, 0)],
+            "{kind:?}: the hidden record in the parent goes"
+        );
+        let answered = plan.findings.iter().find_map(|finding| match finding {
+            DnsFinding::NotPrimary { zone, names } => {
+                Some((zone.clone(), names.keys().cloned().collect::<Vec<_>>()))
+            }
+            _ => None,
+        });
+        assert_eq!(
+            answered,
+            Some((name("sub.example.test"), vec![fqdn("x.sub.example.test")])),
+            "{kind:?}"
+        );
+        lab.actuator
+            .run(&cx, &PlanOptions::default())
+            .await
+            .expect("run");
+        let left: Vec<String> = lab
+            .rrsets("example.test")
+            .await
+            .into_iter()
+            .map(|(owner, ..)| owner)
+            .collect();
+        assert_eq!(left, ["y.sub.example.test"], "{kind:?}");
+        assert!(lab.plan().await.batches.is_empty(), "{kind:?}");
+    }
+}
+
+/// A child zone of another kind, served (a secondary, stub or forward zone of a source, or
+/// a local RPZ zone).
+fn child_zone(apex: &str, kind: ZoneKind) -> NewZone {
+    let mut child = zone(apex, "ns1.example.test");
+    child.kind = kind;
+    if kind != ZoneKind::Rpz {
+        child.name_servers = Vec::new();
+        child.source = Some(tenko_core::dns::SecondarySource {
+            primaries: vec![tenko_core::dns::PrimaryServer {
+                address: "192.0.2.53".parse().expect("ip"),
+                port: 53,
+                key: None,
+                xot: false,
+                tls_name: None,
+            }],
+        });
+    }
+    child
+}
+
+fn a_record(ip: &str) -> RecordData {
+    RecordData::A {
+        address: ip.parse().expect("ip"),
+    }
+}
+
+/// Writes a person's RRset.
+async fn manual(lab: &Lab, zone: ZoneId, owner: &str, rtype: Rtype, data: RecordData) {
+    let change = Change {
+        op: Op::Set,
+        scope: ScopeName::DEFAULT,
+        name: name(owner),
+        rtype,
+        ttl: Some(300),
+        records: vec![data],
+        take_over: false,
+        origin: Origin::Manual,
+    };
+    lab.zones
+        .change_records(&person(), zone, &[change], false)
+        .await
+        .expect("manual record");
+}
+
+/// An unserved secondary (a takeover run's copy) answers nothing, so the parent still
+/// answers its names and IPAM writes them there.
+#[tokio::test]
+async fn a_name_under_an_unserved_secondary_is_written_into_the_parent() {
+    let lab = lab().await;
+    lab.zone("example.test").await;
+    lab.network("192.0.2.0/24").await;
+    lab.named("192.0.2.10", "x.sub.example.test").await;
+    lab.zones
+        .create_unserved(
+            &person(),
+            child_zone("sub.example.test", ZoneKind::Secondary),
+        )
+        .await
+        .expect("unserved child");
+    let plan = lab.plan().await;
+    assert_eq!(
+        change_names(&plan, "example.test"),
+        [("x.sub.example.test".to_owned(), Rtype::A, 1)]
+    );
+    assert!(
+        !plan
+            .findings
+            .iter()
+            .any(|finding| matches!(finding, DnsFinding::NotPrimary { .. }))
+    );
+}
+
+/// A root zone of another kind (forward everything) answers as no zone does: a name in no
+/// other zone is a name without a zone, not one of the root zone's.
+#[tokio::test]
+async fn a_root_forward_zone_counts_as_no_zone() {
+    let lab = lab().await;
+    lab.zone("example.test").await;
+    lab.network("192.0.2.0/24").await;
+    lab.named("192.0.2.10", "printer.elsewhere.test").await;
+    lab.zones
+        .create(&person(), child_zone(".", ZoneKind::Forward))
+        .await
+        .expect("root forward zone");
+    let plan = lab.plan().await;
+    assert!(
+        plan.findings.iter().any(|finding| matches!(
+            finding,
+            DnsFinding::NoZone { names } if names.contains_key(&fqdn("printer.elsewhere.test"))
+        )),
+        "{:?}",
+        plan.findings
+    );
+    assert!(
+        !plan
+            .findings
+            .iter()
+            .any(|finding| matches!(finding, DnsFinding::NotPrimary { .. }))
+    );
+}
+
 #[test]
 fn chunks_keep_the_changes_of_one_owner_together() {
     let change = |owner: &str, delete: bool| RecordChange {

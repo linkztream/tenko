@@ -9,12 +9,15 @@
 //!
 //! An address is published when it is live, has a DNS name and is not `planned` (a move in
 //! flight is the exception, see below). Its name gets an A or AAAA record in the zone
-//! Tenko serves for it: the longest apex among the primary zones that the name falls
-//! under, unless a delegation inside that zone covers the name. Its address gets a PTR
-//! record to the name: in the RFC 2317 zone that covers it when Tenko serves one, else at
-//! the plain reverse name in the longest reverse zone. Several addresses with one name give
-//! one RRset with several records. A name without a zone is listed (a finding, once Tenko
-//! serves any forward zone); its PTR is still written when Tenko serves the reverse zone.
+//! Tenko answers the name from, which the DNS index chooses (the longest apex among the
+//! served zones of any kind), unless a delegation inside that zone covers the name. Its
+//! address gets a PTR record to the name: in the RFC 2317 zone that covers it when Tenko
+//! serves one, else at the plain reverse name in the zone that answers it. Several
+//! addresses with one name give one RRset with several records. A name without a zone is
+//! listed (a finding, once Tenko serves any forward zone); its PTR is still written when
+//! Tenko serves the reverse zone. A name answered from a zone that is not a primary (a
+//! secondary, stub, forward or RPZ zone) gets nothing and is listed with that zone: a
+//! record in a parent primary would never be answered.
 //!
 //! # Moves
 //!
@@ -229,6 +232,14 @@ pub enum DnsFinding {
         /// The names and their addresses.
         names: BTreeMap<Fqdn, Vec<AddressId>>,
     },
+    /// Names Tenko answers from a zone that is not a primary (a secondary, stub, forward or
+    /// RPZ zone), so IPAM writes nothing for them.
+    NotPrimary {
+        /// The apex of the zone that answers.
+        zone: DnsName,
+        /// The names and their addresses.
+        names: BTreeMap<Fqdn, Vec<AddressId>>,
+    },
     /// A wanted RRset that another origin holds with other data.
     Held {
         /// The zone apex.
@@ -354,6 +365,9 @@ pub(crate) struct World {
     pub tenant_default: BTreeMap<TenantId, ZoneId>,
     /// What each reverse zone copied from its template.
     pub templates: BTreeMap<ZoneId, ReverseTemplate>,
+    /// The zones of every kind in the DNS index, which chooses the zone a name is
+    /// answered from.
+    pub answers: tenko_dns::tree::ZoneIndex,
 }
 
 fn ns_set(view: &dyn ReadView, zone: &Zone) -> IpamResult<(Vec<DnsName>, Origin)> {
@@ -381,8 +395,14 @@ fn ns_set(view: &dyn ReadView, zone: &Zone) -> IpamResult<(Vec<DnsName>, Origin)
 impl World {
     pub(crate) fn load(view: &dyn ReadView) -> IpamResult<Self> {
         let mut world = World::default();
+        let mut every = tenko_dns::DnsData::default();
         for (_, zone, revision) in view.scan_typed(&ZONES, KeyRange::all(), usize::MAX, false)? {
             let zone: Zone = zone;
+            // A root forward or stub zone answers as no zone does: the query goes on
+            // outside the zones.
+            if !(zone.name.is_root() && matches!(zone.kind, ZoneKind::Forward | ZoneKind::Stub)) {
+                every.zones.insert(zone.id, zone.clone());
+            }
             if zone.kind != ZoneKind::Primary {
                 continue;
             }
@@ -403,6 +423,7 @@ impl World {
             });
         }
         world.zones.sort_by(|a, b| a.zone.name.cmp(&b.zone.name));
+        world.answers = tenko_dns::tree::ZoneIndex::build(&every);
         for (_, tenant, _) in view.scan_typed(&TENANTS, KeyRange::all(), usize::MAX, false)? {
             let tenant: Tenant = tenant;
             if tenant.meta.is_deleted() {
@@ -447,6 +468,17 @@ impl World {
 
     fn zone_named(&self, name: &DnsName) -> Option<&ZoneInfo> {
         self.zones.iter().find(|info| &info.zone.name == name)
+    }
+
+    /// The zone Tenko answers `name` from, chosen by the DNS index itself (the longest
+    /// apex among the served zones of any kind): `Ok` with a primary zone, `Err` with a
+    /// zone of another kind, which IPAM never writes.
+    pub(crate) fn answering(&self, name: &DnsName) -> Result<Option<&ZoneInfo>, ZoneId> {
+        match self.answers.enclosing_zone(&name.to_wire()) {
+            None => Ok(None),
+            Some((id, ZoneKind::Primary)) => Ok(self.zone(id)),
+            Some((id, _)) => Err(id),
+        }
     }
 
     /// Whether the tenant of `vrf` has a forward zone in Tenko: a primary zone outside
@@ -777,13 +809,8 @@ pub(crate) fn plan_world(
         .iter()
         .filter(|info| !frozen.contains(&info.zone.id))
         .collect();
-    let longest = |name: &DnsName| -> Option<&ZoneInfo> {
-        active
-            .iter()
-            .copied()
-            .filter(|info| name.is_subdomain_of(&info.zone.name))
-            .max_by_key(|info| info.zone.name.label_count())
-    };
+    // A frozen zone takes nothing new.
+    let thawed = |info: &&ZoneInfo| !frozen.contains(&info.zone.id);
     let classless: Vec<(&ZoneInfo, ipnet::Ipv4Net)> = active
         .iter()
         .filter_map(|info| match &info.reverse {
@@ -797,6 +824,11 @@ pub(crate) fn plan_world(
     let promoted: BTreeSet<AddressId> = moves.iter().map(|m| m.new).collect();
     let mut wanted: Wanted = BTreeMap::new();
     let mut no_zone: BTreeMap<Fqdn, Vec<AddressId>> = BTreeMap::new();
+    let mut not_primary: BTreeMap<ZoneId, BTreeMap<Fqdn, Vec<AddressId>>> = BTreeMap::new();
+    let mut list = |zone: ZoneId, fqdn: &Fqdn, address: AddressId| {
+        let names = not_primary.entry(zone).or_default();
+        names.entry(fqdn.clone()).or_default().push(address);
+    };
     for address in world.addresses.values() {
         let Some(fqdn) = &address.dns_name else {
             continue;
@@ -810,8 +842,14 @@ pub(crate) fn plan_world(
             continue;
         }
         let name = DnsName::from(fqdn);
-        match longest(&name).filter(|info| !delegated(view, &info.zone, &name)) {
-            Some(info) => {
+        let found = world.answering(&name).map(|found| {
+            found
+                .filter(thawed)
+                .filter(|info| !delegated(view, &info.zone, &name))
+        });
+        match found {
+            Err(zone) => list(zone, fqdn, address.id),
+            Ok(Some(info)) => {
                 let (rtype, data) = match address.ip {
                     IpAddr::V4(ip) => (Rtype::A, RecordData::A { address: ip }),
                     IpAddr::V6(ip) => (Rtype::AAAA, RecordData::Aaaa { address: ip }),
@@ -825,7 +863,7 @@ pub(crate) fn plan_world(
                     address.id,
                 );
             }
-            None => no_zone.entry(fqdn.clone()).or_default().push(address.id),
+            Ok(None) => no_zone.entry(fqdn.clone()).or_default().push(address.id),
         }
         let in_block = match address.ip {
             IpAddr::V4(ip) => classless
@@ -838,7 +876,13 @@ pub(crate) fn plan_world(
             (Some(info), reverse::classless_ptr_name(ip, &info.zone.name))
         } else {
             let owner = reverse::ptr_name(address.ip);
-            (longest(&owner), owner)
+            match world.answering(&owner) {
+                Ok(found) => (found.filter(thawed), owner),
+                Err(zone) => {
+                    list(zone, fqdn, address.id);
+                    (None, owner)
+                }
+            }
         };
         if let Some(info) = zone {
             want(
@@ -858,6 +902,15 @@ pub(crate) fn plan_world(
     if !no_zone.is_empty() && serves_forward {
         out.findings.push(DnsFinding::NoZone { names: no_zone });
     }
+    for (zone, names) in not_primary {
+        if let Some((zone, _)) = view.get_typed(&ZONES, &zone)? {
+            let zone: Zone = zone;
+            out.findings.push(DnsFinding::NotPrimary {
+                zone: zone.name,
+                names,
+            });
+        }
+    }
 
     // RFC 2317: the delegation and the CNAME of every address in the parent, for the
     // classless zones of managed prefixes.
@@ -876,7 +929,7 @@ pub(crate) fn plan_world(
                     .map(|create| create.name_servers.clone())
             })
             .unwrap_or_default();
-        let parent_zone = longest(parent).filter(|info| &info.zone.name != name);
+        let parent_zone = world.answering(parent).ok().flatten().filter(thawed);
         match parent_zone {
             Some(info) if !servers.is_empty() => {
                 for server in &servers {

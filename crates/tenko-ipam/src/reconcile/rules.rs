@@ -21,7 +21,7 @@
 //! | `ipam.reconcile.prefix_vlan_unset` | prefix VLAN mismatch | info | link the prefix whose range equals the network's subnet to the VLAN, creating the VLAN when missing |
 //! | `ipam.reconcile.prefix_vlan_differs` | prefix VLAN mismatch | warning | the same, for a prefix linked to a VLAN with another id |
 //! | `ipam.reconcile.dns_record_held` | conflict | warning | none: another origin holds an RRset IPAM wants |
-//! | `ipam.reconcile.dns_no_zone` | orphaned intent | info | none: DNS names without a zone in Tenko, listed |
+//! | `ipam.reconcile.dns_no_zone` | orphaned intent | info | none: DNS names without a zone in Tenko, listed; or, one proposal per zone, names Tenko answers from a zone that is not a primary |
 //! | `ipam.reconcile.dns_orphaned_record` | orphaned intent | info | none: an `ipam` RRset without intent (orphan rule `propose`) |
 //! | `ipam.reconcile.dns_delegation` | orphaned intent | info | none: the RFC 2317 lines to add to a parent zone Tenko does not serve |
 //! | `ipam.reconcile.dns_reverse_orphaned` | orphaned intent | info | none: a reverse zone Tenko no longer keeps |
@@ -1625,6 +1625,64 @@ fn origin_text(origin: tenko_core::dns::Origin) -> &'static str {
     tenko_dns::zone::records::origin_name(origin)
 }
 
+/// The proposal of names IPAM writes nowhere: under no zone in Tenko, or answered from
+/// `answering`, a zone that is not a primary.
+fn no_zone(
+    snapshot: &Snapshot,
+    names: &BTreeMap<tenko_core::net::Fqdn, Vec<AddressId>>,
+    answering: Option<&tenko_core::dns::DnsName>,
+) -> Candidate {
+    let listed: Vec<String> = names
+        .keys()
+        .take(LISTED_NAMES)
+        .map(ToString::to_string)
+        .collect();
+    let more = names.len().saturating_sub(LISTED_NAMES);
+    let addresses: Vec<AddressId> = names.values().flatten().copied().collect();
+    let mut text = join(&listed);
+    if more > 0 {
+        let _ = write!(text, " and {more} more");
+    }
+    let count = plural(names.len(), "DNS name", "DNS names");
+    let mut params = BTreeMap::from([
+        ("count".to_owned(), names.len().to_string()),
+        ("names".to_owned(), text.clone()),
+    ]);
+    let (key, summary) = match answering {
+        None => (
+            "orphaned_intent/dns_no_zone".to_owned(),
+            format!(
+                "{count} have no zone in Tenko: {text}; IPAM leaves them to the DNS servers that hold them"
+            ),
+        ),
+        Some(zone) => {
+            params.insert("zone".to_owned(), zone.to_string());
+            (
+                format!("orphaned_intent/dns_no_zone:{zone}"),
+                format!(
+                    "Tenko answers {count} from {zone}, which is not a primary zone: {text}; IPAM writes only into primary zones and leaves them to the DNS servers that hold them"
+                ),
+            )
+        }
+    };
+    Candidate {
+        kind: IntentProposalKind::OrphanedIntent,
+        choices: Vec::new(),
+        rule: rule::DNS_NO_ZONE,
+        key,
+        subject: ProposalSubject {
+            objects: address_objects(snapshot, &addresses),
+            ..ProposalSubject::default()
+        },
+        severity: ProposalSeverity::Info,
+        summary,
+        params,
+        evidence: Vec::new(),
+        commands: Vec::new(),
+        shape: names.keys().map(|name| format!("name:{name}")).collect(),
+    }
+}
+
 /// The proposals of the DNS planner's findings (see the module documentation).
 #[allow(clippy::too_many_lines, reason = "one arm per finding")]
 fn dns(snapshot: &Snapshot, findings: &[DnsFinding]) -> Vec<Candidate> {
@@ -1681,41 +1739,8 @@ fn dns(snapshot: &Snapshot, findings: &[DnsFinding]) -> Vec<Candidate> {
                     ],
                 }
             }
-            DnsFinding::NoZone { names } => {
-                let listed: Vec<String> = names
-                    .keys()
-                    .take(LISTED_NAMES)
-                    .map(ToString::to_string)
-                    .collect();
-                let more = names.len().saturating_sub(LISTED_NAMES);
-                let addresses: Vec<AddressId> = names.values().flatten().copied().collect();
-                let mut text = join(&listed);
-                if more > 0 {
-                    let _ = write!(text, " and {more} more");
-                }
-                Candidate {
-                    kind: IntentProposalKind::OrphanedIntent,
-                    choices: Vec::new(),
-                    rule: rule::DNS_NO_ZONE,
-                    key: "orphaned_intent/dns_no_zone".to_owned(),
-                    subject: ProposalSubject {
-                        objects: address_objects(snapshot, &addresses),
-                        ..ProposalSubject::default()
-                    },
-                    severity: ProposalSeverity::Info,
-                    summary: format!(
-                        "{} have no zone in Tenko: {text}; IPAM leaves them to the DNS servers that hold them",
-                        plural(names.len(), "DNS name", "DNS names")
-                    ),
-                    params: BTreeMap::from([
-                        ("count".to_owned(), names.len().to_string()),
-                        ("names".to_owned(), text),
-                    ]),
-                    evidence: Vec::new(),
-                    commands: Vec::new(),
-                    shape: names.keys().map(|name| format!("name:{name}")).collect(),
-                }
-            }
+            DnsFinding::NoZone { names } => no_zone(snapshot, names, None),
+            DnsFinding::NotPrimary { zone, names } => no_zone(snapshot, names, Some(zone)),
             DnsFinding::Orphaned {
                 zone,
                 name,
