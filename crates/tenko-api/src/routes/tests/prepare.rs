@@ -2608,6 +2608,85 @@ async fn a_mac_in_two_scopes_is_written_in_both_and_the_text_follows_the_oldest_
     assert_eq!(run.rows_at(SECOND).await, Vec::new());
 }
 
+impl Run {
+    /// A person's address 203.0.113.50 on no interface, in a network with no scope.
+    async fn person_address(&self) -> AddressId {
+        self.person_prefix("203.0.113.0/24", PrefixRole::Network)
+            .await;
+        let id = AddressId::generate();
+        let args = json!({ "id": id, "ip": "203.0.113.50" });
+        self.person_ipam(json!([{ "op": "create_address", "args": args }]))
+            .await;
+        id
+    }
+
+    /// The person binds `address` to the first interface of the run's host `name`.
+    async fn person_binds(&self, address: AddressId, name: &str) {
+        let (_, interfaces) = self.host(name).await.expect("the run's host");
+        let args = json!({ "id": address, "patch": { "interface": interfaces[0].0.id } });
+        self.person_ipam(json!([{ "op": "update_address", "args": args }]))
+            .await;
+    }
+}
+
+/// A person's address older than the run's, which no reservation names, bound to the run
+/// host's interface does not own the host's text: a Windows rename is still written, once.
+#[tokio::test]
+async fn a_persons_older_address_on_the_run_interface_does_not_drop_the_rename() {
+    let run = run().await;
+    let older = run.person_address().await;
+    run.reserve(2, json!([with_text("192.0.2.10", 1, "a", "one")]))
+        .await;
+    prefix_of(&run.prepare().await);
+    run.person_binds(older, "a").await;
+    run.sit_again().await;
+    run.reserve(3, json!([with_text("192.0.2.10", 1, "b", "two")]))
+        .await;
+    assert_eq!(
+        run.reservation_rows().await,
+        [("192.0.2.10".to_owned(), "update".to_owned())]
+    );
+    prefix_of(&run.prepare().await);
+    let (host, _) = run.host("b").await.expect("renamed");
+    assert_eq!(host.meta.description.as_deref(), Some("two"));
+    let revision = run.revision();
+    prefix_of(&run.prepare().await);
+    assert_eq!(run.revision(), revision, "nothing more is written");
+}
+
+/// A run host shared by two scopes, with a person's older address on its interface: exactly
+/// one reservation, the one on the oldest address the run reserves, renames the host, and
+/// further prepares of both scopes write nothing (no back and forth).
+#[tokio::test]
+async fn two_scopes_sharing_a_run_host_with_an_older_persons_address_keep_one_owner() {
+    let run = Run::two_scopes().await;
+    let older = run.person_address().await;
+    let both = |first: &str, second: &str, text: &str| {
+        (
+            json!([with_text("192.0.2.10", 1, first, text)]),
+            json!([with_text("198.51.100.10", 1, second, text)]),
+        )
+    };
+    let (first, second) = both("a", "a2", "one");
+    run.reserve_both(2, first, second).await;
+    prefix_of(&run.prepare().await);
+    prefix_of(&run.prepare_at(SECOND).await);
+    run.person_binds(older, "a").await;
+    run.sit_again().await;
+    let (first, second) = both("b", "b2", "two");
+    run.reserve_both(3, first, second).await;
+    prefix_of(&run.prepare().await);
+    prefix_of(&run.prepare_at(SECOND).await);
+    assert!(run.host("b").await.is_some(), "the oldest renames");
+    assert!(run.host("a").await.is_none() && run.host("b2").await.is_none());
+    let revision = run.revision();
+    for _ in 0..2 {
+        prefix_of(&run.prepare().await);
+        prefix_of(&run.prepare_at(SECOND).await);
+    }
+    assert_eq!(run.revision(), revision, "both clean, nothing rewritten");
+}
+
 /// The owner of a shared run host's text stays defined after a rebuild: the rebuild of the
 /// first scope recreates its address, so the second scope's address is now the host's
 /// oldest; a later change of the second scope's Windows description is written, and a

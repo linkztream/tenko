@@ -216,6 +216,9 @@ struct Context {
     /// without a run or without a recorded sitting (then the gate holds every write: fail
     /// closed).
     sitting: Option<(Delegated, SessionId)>,
+    /// Every address some reservation of the run names, set once per diff by [`planned`]:
+    /// the candidates of [`Context::owns`].
+    reserved: BTreeSet<IpAddr>,
 }
 
 /// The reason on every reservation row of a scope whose writes wait (F163, the gate of
@@ -382,6 +385,7 @@ impl Context {
             contents: RefCell::default(),
             scoped: RefCell::default(),
             sitting,
+            reserved: BTreeSet::new(),
         })
     }
 
@@ -499,7 +503,9 @@ impl Context {
 
     /// Whether the reservation at `ip` owns the run host's name and description: the one on
     /// the host's oldest live address (by creation stamp, then by address, so the order is
-    /// total) among those that stay after this plan ([`Context::goes`]). A new address is
+    /// total) among those that stay after this plan ([`Context::goes`]) and that some
+    /// reservation of the run names, so every row compares the same set and a person's older
+    /// address on the run's interface never leaves the text without an owner. A new address is
     /// created after all of them, so it owns the text only when no other address stays (a
     /// move). Stable across sittings and rebuilds: a deleted address hands the text to the
     /// next oldest; on a host one client's reservations in two scopes share, the other
@@ -515,7 +521,10 @@ impl Context {
         for (interface, addresses) in &self.contents(view, host.id)?.contents {
             for a in addresses {
                 let removed = scope.contains(&a.ip) && !mirrored.contains(&(scope, a.ip));
-                if a.ip == ip || !self.goes(view, removed, (a, interface, host))? {
+                if a.ip == ip
+                    || (self.reserved.contains(&a.ip)
+                        && !self.goes(view, removed, (a, interface, host))?)
+                {
                     let key = (a.meta.created.at, a.ip);
                     oldest = Some(oldest.map_or(key, |found: (_, _)| found.min(key)));
                 }
@@ -1181,6 +1190,7 @@ pub(super) fn planned(
         .collect();
     cx.client_ids(view, &wanted)?;
     let mirrored: BTreeSet<_> = all().map(|(scope, r)| (scope, r.ip)).collect();
+    cx.reserved = mirrored.iter().map(|&(_, ip)| ip).collect();
 
     let (mut classes, ambiguous) = classes(&cx, view, ir, &others, &keys, &mirrored)?;
     classes.sort_by_key(|(i, _, _)| ir.reservations[*i].ip);
