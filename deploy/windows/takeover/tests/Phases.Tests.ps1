@@ -772,7 +772,10 @@ Describe 'Every controller: the transfer lists and the freeze' {
         $warnings | Should -Contain '3 controller zones are not set back from the freeze; each is named above with the command that sets it back'
     }
 
-    It 'a sitting after one that ended inside the DNS window warns first that its zones may be frozen, with the commands' {
+    It 'a sitting after one that ended inside the DNS window warns first that its zones may be frozen, with the commands, none for a flipped zone or a secondary copy' {
+        $z = $script:world.zones['2.0.192.in-addr.arpa'].dc2
+        $z.Type = 'Secondary'; $z.Ds = $false
+        # The first flip's call is recorded before it is made.
         $script:world.failRoute = 'flip$'
         Invoke-FakeRun -Answers $script:FirstSitting | Should -Be 2
         # As if the process had ended there: the step still running, the zones frozen.
@@ -785,7 +788,28 @@ Describe 'Every controller: the transfer lists and the freeze' {
         $out[-1] | Should -Be 5 -Because $script:lastError
         $warnings = @($out | Where-Object { $_ -is [System.Management.Automation.WarningRecord] } | ForEach-Object { "$_" })
         $warnings[0] | Should -Match '^An earlier sitting ended inside the DNS window: its zones may take no dynamic update on any controller'
-        $warnings | Should -Contain '  Set-DnsServerPrimaryZone -ComputerName dc2.corp.example.test -Name corp.example.test -DynamicUpdate NonsecureAndSecure'
+        $commands = @($warnings | Where-Object { $_ -like '  Set-DnsServerPrimaryZone *' })
+        $commands | Should -Be @(
+            '  Set-DnsServerPrimaryZone -ComputerName dc1.corp.example.test -Name _msdcs.corp.example.test -DynamicUpdate NonsecureAndSecure'
+            '  Set-DnsServerPrimaryZone -ComputerName dc2.corp.example.test -Name _msdcs.corp.example.test -DynamicUpdate NonsecureAndSecure'
+            '  Set-DnsServerPrimaryZone -ComputerName dc1.corp.example.test -Name 2.0.192.in-addr.arpa -DynamicUpdate NonsecureAndSecure'
+        )
+        $warnings | Should -Contain '  Not by hand: corp.example.test, which Tenko may hold as primary, stay frozen until the script runs again or with -Reverse.'
+    }
+
+    It 'a state file whose address of Tenko is <case> stops with exit 4 <when>' -ForEach @(
+        @{ case = 'not an address'; value = '192.0.2.53,203.0.113.9'; when = 'before any call to a server'; text = "^the state file's address of Tenko is not an address of its exact form" }
+        @{ case = 'another address than Tenko answers at'; value = '203.0.113.9'; when = 'before any change'; text = '^Tenko answers at 192\.0\.2\.53, not at 203\.0\.113\.9' }
+    ) {
+        Invoke-FakeRun -Answers @('corp.example.test', 'y', '1', 'tenko.corp.example.test', 'corp.example.test', 'no') | Should -Be 3
+        $path = Join-Path (Get-TkStateDir 'corp.example.test') 'state.json'
+        $data = Read-State
+        $data.tenko.address = $value
+        [System.IO.File]::WriteAllBytes($path, (ConvertTo-TkJsonByte $data))
+        $script:world.calls.Clear()
+        Invoke-FakeRun -Answers @('c', 'corp.example.test') | Should -Be 4
+        $script:lastError | Should -Match $text
+        if ($case -eq 'not an address') { $script:world.calls | Should -BeNullOrEmpty } else { Get-WindowsChange | Should -BeNullOrEmpty }
     }
 
     It '-Reverse after a stop inside the freeze leaves every zone on its update setting and flips nothing' {
@@ -1764,6 +1788,24 @@ Describe 'Without Tenko' {
         $script:world.tenkoCalls | Should -BeNullOrEmpty
         $script:world.services.dc1.Status | Should -Be 'Running'
         @((Read-State).values['pending.5']).Count | Should -BeGreaterThan 0
+    }
+
+    It 'sets every zone back from the freeze when it reverses the DNS window, and names each zone Tenko may still hold as primary' {
+        Install-FakeWorld
+        # A stop at the first flip with Tenko gone: the zone recorded as flipped stays frozen.
+        $script:world.failRoute = 'flip$'
+        Mock Invoke-FakeTenko -ParameterFilter { $Path -eq '/dns/zones' -and (Get-PSCallStack).FunctionName -contains 'Write-TkZoneUpdate' } { throw 'the connection to Tenko failed: injected' }
+        Invoke-FakeRun -Answers $script:FirstSitting | Should -Be 2
+        $script:world.zones['corp.example.test'].dc1.Update | Should -Be 'None'
+        $script:world.unreachable = $true
+        $out = @(Invoke-FakeRun -Reverse -Answers @('corp.example.test') 3>&1)
+        $out[-1] | Should -Be 5 -Because $script:lastError
+        foreach ($zone in @($script:world.zones.Keys)) { foreach ($dc in 'dc1', 'dc2') { $script:world.zones[$zone][$dc].Update | Should -Be 'NonsecureAndSecure' -Because "$zone on $dc" } }
+        @($out | Where-Object { "$_" -like 'corp.example.test takes updates on Windows again while Tenko may still hold it as primary*' }).Count | Should -Be 1
+        $out = @(Invoke-FakeRun -Reverse -Answers @('corp.example.test') 3>&1)
+        $out[-1] | Should -Be 5 -Because $script:lastError
+        @($out | Where-Object { "$_" -like '*stays frozen*' }) | Should -BeNullOrEmpty
+        foreach ($zone in @($script:world.zones.Keys)) { $script:world.zones[$zone].dc2.Update | Should -Be 'NonsecureAndSecure' -Because $zone }
     }
 }
 

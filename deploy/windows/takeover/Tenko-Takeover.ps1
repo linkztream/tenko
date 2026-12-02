@@ -2756,14 +2756,26 @@ function Write-TkZoneUpdate {
     # left alone, and a controller that is a secondary of Tenko has none. A zone Tenko holds as
     # primary stays frozen: a writable Windows copy beside it would take writes its conversion
     # drops. Tenko's answer decides; without one, the state file's record of the flips.
-    param([hashtable]$State, [switch]$Thaw)
+    # A reverse without Tenko (-Reverse while offline) is the Windows half alone: Windows is the
+    # authority again, so every zone is set back; Tenko's pending flip back then transfers from
+    # the PDC emulator and keeps what Windows took meanwhile.
+    param([hashtable]$State, [switch]$Thaw, [switch]$Reverse)
     $r = $State.Data.readings
     foreach ($zone in $r.zones) { Assert-TkRestoreValue -Readings $r -Value $zone.update -Class discovered }
     $held = $null
     if ($Thaw -and -not $script:TkOffline) {
-        try { $held = @(@(Get-TkField (Invoke-Tenko -Method GET -Path '/dns/zones') 'items') | Where-Object { [string](Get-TkField $_ 'kind') -eq 'primary' } | ForEach-Object { [string](Get-TkField $_ 'name') }) } catch { $held = $null }
+        # An answer without its list is no answer: the state file's record decides then.
+        try {
+            $page = Invoke-Tenko -Method GET -Path '/dns/zones'
+            if (-not ($page -is [System.Collections.IDictionary] -and $page.Contains('items'))) { throw 'no list of zones' }
+            $held = @(@($page.items) | Where-Object { [string](Get-TkField $_ 'kind') -eq 'primary' } | ForEach-Object { [string](Get-TkField $_ 'name') })
+        } catch { $held = $null }
     }
     if ($Thaw -and $null -eq $held) { $held = @($r.zones | Where-Object { Get-TkField $State.Data.values "flipped.$($_.name)" } | ForEach-Object { $_.name }) }
+    if ($Thaw -and $Reverse -and $script:TkOffline) {
+        foreach ($name in $held) { Write-Warning "$name takes updates on Windows again while Tenko may still hold it as primary: once Tenko answers, flip $name back to a secondary of the PDC emulator in Tenko's UI (Tenko's half of this reverse is pending in the state file)." }
+        $held = @()
+    }
     $failed = 0
     foreach ($zone in $r.zones) {
         if ($Thaw -and @($held) -contains $zone.name) {
@@ -3232,7 +3244,7 @@ function Get-TkPhase4 {
         # is checked anew, while its stop still comes before any change on Windows.
         @{ Name = 'configuration'; Again = { $flip = Get-TkField $State.Data.steps '4.tenko-flip'; $null -eq $flip -or $flip.state -ne 'done' }; Do = { Test-TkConfiguration -State $State -ExporterPath $exporterPath } }
         # Again on every sitting until every controller is a secondary of Tenko, since a stop thaws.
-        @{ Name = 'freeze'; Again = { $done = Get-TkField $State.Data.steps '4.windows-secondaries'; $null -eq $done -or $done.state -ne 'done' }; Stop = $thaw; Undo = $thaw
+        @{ Name = 'freeze'; Again = { $done = Get-TkField $State.Data.steps '4.windows-secondaries'; $null -eq $done -or $done.state -ne 'done' }; Stop = $thaw; Undo = { Write-TkZoneUpdate -State $State -Thaw -Reverse }
             Do = {
                 Write-TkZoneUpdate -State $State
                 # Also pushes the last writes to other sites; within a site it shortens no poll.
@@ -4111,6 +4123,9 @@ function Assert-TkStateShape {
     $fqdn = '^(?=.{1,253}$)([a-z0-9-]{1,63}\.)+[a-z0-9-]{1,63}$'
     $hosts = @($Data.readings.controllers | ForEach-Object { $_.name }) + @($Data.readings.dhcp | ForEach-Object { $_.name }) + @($Data.readings.mirror_host.name)
     if ($Data.tenko.node -cnotmatch $script:TkLabelPattern -or @($hosts | Where-Object { [string]$_ -cnotmatch $fqdn }).Count -gt 0) { Exit-TkTakeover 4 'the state file holds a name that is not of its exact form; nothing was run' }
+    # Tenko's address goes into the controllers' transfer lists.
+    $address = $null
+    if (-not [System.Net.IPAddress]::TryParse([string]$Data.tenko.address, [ref]$address) -or $address.ToString() -cne [string]$Data.tenko.address) { Exit-TkTakeover 4 "the state file's address of Tenko is not an address of its exact form; nothing was run" }
 }
 
 function Invoke-Takeover {
@@ -4151,7 +4166,9 @@ function Invoke-Takeover {
         # restart) never set the zones back from the freeze.
         if (@('4.freeze', '4.tenko-flip', '4.windows-secondaries' | Where-Object { [string](Get-TkField (Get-TkField $data.steps $_) 'state') -eq 'running' }).Count -gt 0) {
             Write-Warning 'An earlier sitting ended inside the DNS window: its zones may take no dynamic update on any controller, which stops client registration. Run the script on, or with -Reverse, now; or set each back by hand:'
-            foreach ($zone in $data.readings.zones) { foreach ($server in @($zone.servers.Keys)) { Write-Warning "  $(Get-TkThawLine $zone $server)" } }
+            $flipped = @($data.readings.zones | Where-Object { Get-TkField $data.values "flipped.$($_.name)" })
+            foreach ($zone in $data.readings.zones | Where-Object { $flipped -notcontains $_ }) { foreach ($server in @($zone.servers.Keys | Where-Object { $zone.servers[$_].type -eq 'Primary' })) { Write-Warning "  $(Get-TkThawLine $zone $server)" } }
+            if ($flipped.Count -gt 0) { Write-Warning "  Not by hand: $(@($flipped | ForEach-Object { $_.name }) -join ', '), which Tenko may hold as primary, stay frozen until the script runs again or with -Reverse." }
         }
         $phase = Get-TkNextPhase $data.phases
         $latest = Get-TkLatestPhase $data.phases
@@ -4218,6 +4235,7 @@ function Invoke-Takeover {
             $data.plan = Get-TkPlan -Readings $readings -NodeName $data.tenko.node
         } else {
             $script:TkConn.Pinned = [string]$data.tenko.fingerprint
+            if ([string]$script:TkConn.Address -ne [string]$data.tenko.address) { Exit-TkTakeover 4 "Tenko answers at $($script:TkConn.Address), not at $($data.tenko.address), the address the run put into the controllers' transfer lists; nothing was changed" }
             Write-TkNote "Domain $domain, Tenko at $($data.tenko.host):$($data.tenko.port) (from the state file)."
         }
         # The run marker before the approval, read back: two machines never both pass it.
