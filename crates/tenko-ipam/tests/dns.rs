@@ -1137,6 +1137,98 @@ async fn deleted_address_ptr_leaves_frozen_block_zone() {
     assert_eq!(lab.plan().await.batches, Vec::new());
 }
 
+/// A narrower block comes under a block that has the address's PTR: the run that re-points
+/// the parent's CNAME keeps the PTR the stored CNAME still leads to, and the next run
+/// deletes it, so the name answers between the two zones' batches.
+#[tokio::test]
+async fn a_repointed_glue_keeps_the_old_ptr_for_one_run() {
+    let lab = lab().await;
+    lab.zone("example.test").await;
+    let other = vrf("other");
+    let other_id = other.id.expect("id");
+    run(&lab.ipam, vec![IpamCommand::CreateVrf(other)]).await;
+    run(
+        &lab.ipam,
+        vec![IpamCommand::CreatePrefix(supernet(None, "192.0.2.0/24"))],
+    )
+    .await;
+    lab.zone("2.0.192.in-addr.arpa").await;
+    lab.network("192.0.2.64/26").await;
+    lab.named("192.0.2.70", "cam.example.test").await;
+    assert_eq!(actuate(&lab).await, Vec::<String>::new());
+    let wide = async || {
+        lab.rrsets("64/26.2.0.192.in-addr.arpa")
+            .await
+            .iter()
+            .any(|(owner, ..)| owner == "70.64/26.2.0.192.in-addr.arpa")
+    };
+    assert!(wide().await);
+
+    run(
+        &lab.ipam,
+        vec![IpamCommand::CreatePrefix(prefix(
+            Some(other_id),
+            "192.0.2.64/27",
+        ))],
+    )
+    .await;
+    lab.zone("64/27.2.0.192.in-addr.arpa").await;
+    let cx = RequestCtx::system(SystemComponent::Reconciler);
+    let once = async || {
+        let report = lab
+            .actuator
+            .run(&cx, &PlanOptions::default(), None)
+            .await
+            .expect("run");
+        assert!(report.failures.is_empty(), "{:?}", report.failures);
+    };
+    once().await;
+    assert!(wide().await, "the run that re-points keeps the old PTR");
+    let narrow: Vec<String> = lab
+        .rrsets("64/27.2.0.192.in-addr.arpa")
+        .await
+        .into_iter()
+        .map(|(owner, ..)| owner)
+        .collect();
+    assert_eq!(narrow, ["70.64/27.2.0.192.in-addr.arpa"]);
+    once().await;
+    assert!(!wide().await, "the next run deletes it");
+}
+
+/// The parent and the block both no longer kept, with IPAM's glue stored: the PTR of a
+/// live address stays in the block, and the CNAME it stands behind stays in the parent.
+#[tokio::test]
+async fn frozen_parent_keeps_the_glue_a_live_ptr_stands_behind() {
+    let lab = lab().await;
+    lab.zone("example.test").await;
+    let other = vrf("other");
+    let other_id = other.id.expect("id");
+    run(&lab.ipam, vec![IpamCommand::CreateVrf(other)]).await;
+    let parent_input = prefix(Some(other_id), "192.0.2.0/24");
+    let parent = parent_input.id.expect("id");
+    run(&lab.ipam, vec![IpamCommand::CreatePrefix(parent_input)]).await;
+    let block = lab.network("192.0.2.64/26").await;
+    lab.named("192.0.2.70", "cam.example.test").await;
+    assert_eq!(actuate(&lab).await, Vec::<String>::new());
+    let glue = |sets: &[(String, Rtype, Origin, Vec<RecordData>)]| {
+        sets.iter()
+            .any(|(owner, rtype, ..)| owner == "70.2.0.192.in-addr.arpa" && *rtype == Rtype::CNAME)
+    };
+    assert!(glue(&lab.rrsets("2.0.192.in-addr.arpa").await));
+
+    off(&lab, parent).await;
+    off(&lab, block).await;
+    assert_eq!(actuate(&lab).await, Vec::<String>::new());
+    assert!(glue(&lab.rrsets("2.0.192.in-addr.arpa").await));
+    let owners: Vec<String> = lab
+        .rrsets("64/26.2.0.192.in-addr.arpa")
+        .await
+        .into_iter()
+        .map(|(owner, ..)| owner)
+        .collect();
+    assert_eq!(owners, ["70.64/26.2.0.192.in-addr.arpa"]);
+}
+
 /// A block no longer kept whose parent Tenko does not serve (none, or a forward zone): the
 /// outside parent's CNAMEs still lead there, so the PTR of a live address stays, and the
 /// PTR of a deleted one goes.

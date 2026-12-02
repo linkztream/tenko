@@ -877,6 +877,11 @@ pub(crate) fn plan_world(
             });
         }
     }
+    let stored = |key: &RrSetKey| -> Result<Option<Vec<RecordData>>, StoreError> {
+        Ok(view
+            .get_typed(&RRSETS, key)?
+            .map(|(rrset, _)| records(&rrset)))
+    };
     // What a PTR is placed behind: the stored rows, with the plan's own glue in a kept
     // zone, unless another origin's data holds the name and the glue is never written.
     let rows = |key: &RrSetKey| -> Result<Option<Vec<RecordData>>, StoreError> {
@@ -969,8 +974,31 @@ pub(crate) fn plan_world(
         match place {
             Ok((zone, owner)) => {
                 let plain = dns_name(&tenko_net::reverse::ptr_name(address.ip));
-                if let (true, Ok(Some(parent))) = (owner != plain, world.answering(&plain)) {
-                    behind.insert((parent.zone.id, plain));
+                if let Ok(Some(parent)) = world.answering(&plain) {
+                    let key = RrSetKey {
+                        zone: parent.zone.id,
+                        scope: ScopeName::DEFAULT,
+                        name: plain.clone(),
+                        rtype: Rtype::CNAME,
+                    };
+                    // The parent's stored CNAME leads elsewhere until this run's glue batch
+                    // re-points it: the PTR in the block it leads to stays for this run and
+                    // goes in the next one.
+                    if rows(&key)? != stored(&key)?
+                        && let Ok((old, _)) = placement::ptr_place(
+                            &stored,
+                            &world.placement,
+                            &frozen,
+                            address.ip,
+                            &ScopeName::DEFAULT,
+                        )?
+                        && old != zone
+                    {
+                        hold(view, world, &mut wanted, &[old], address)?;
+                    }
+                    if owner != plain {
+                        behind.insert((parent.zone.id, plain));
+                    }
                 }
                 let ptr = RecordData::Ptr {
                     target: name.clone(),
