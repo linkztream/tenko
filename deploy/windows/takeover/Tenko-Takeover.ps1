@@ -2932,7 +2932,7 @@ function Get-TkWindowsRecord {
         $name = $(if ($record.Name -eq '@') { $Zone } else { "$($record.Name).$Zone" })
         $unread = $record.Unread -or ($record.Type -eq 'TXT' -and -not (Test-TkTextExact -Strings @($record.Data) -First @($record.First)))
         if ($unread -and $WayBack) { $lines.Add("$name|$($record.Type)|unrendered: not read$(if ($Ttl) { "`t$([string]$record.Ttl)" })"); continue }
-        if ($unread) { Exit-TkTakeover 4 "the $(ConvertTo-TkSafeText $record.Type) record at $(ConvertTo-TkSafeText $name) on $Server cannot be read in full or exactly, so this script cannot compare it; it stops here" }
+        if ($unread) { Exit-TkTakeover 4 "the $(ConvertTo-TkSafeText $record.Type) record at $(ConvertTo-TkSafeText $name) on $Server cannot be read in full or exactly (a record the server did not answer in full, or a TXT record with octets that are not UTF-8 or with characters U+0080 to U+00FF after its first string), so this script cannot compare it: rewrite the record in UTF-8 with any such text in its first string, or remove it, then run the script again" }
         $data = switch -CaseSensitive ([string]$record.Type) {
             'TXT' { ConvertTo-TkTextList @($record.Data) }
             'A' { ConvertTo-TkAddressText $record.Data }
