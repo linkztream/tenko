@@ -122,7 +122,8 @@ test of the same run.
 
 - Remedy: keep the socket until the server takes it, or let the server bind port 0 and report
   the address it got. `tenko_core::testing::free_port` draws a port below the ephemeral ranges,
-  never hands it out twice in a process and holds it (TCP and UDP bound on `127.0.0.1`) until
+  under nextest from a slice of the pool that belongs to the test's slot (no other test of the
+  run draws from it), never hands it out twice in a process and holds it (TCP and UDP bound on `127.0.0.1`) until
   `release()`, which a test calls right before the server binds it, or until the test's own
   socket takes it over (`into_udp()`); the harnesses
   (`crates/tenko/tests/serve_support`, `crates/tenko-dns/tests/support/ports.rs`) start again

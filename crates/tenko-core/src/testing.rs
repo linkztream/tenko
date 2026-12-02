@@ -219,6 +219,31 @@ pub fn wait_until_async_within<R: Ready, Fut: Future<Output = R>>(
 /// the system.
 const PORT_POOL: std::ops::Range<u16> = 20_000..32_000;
 
+/// The ports of [`PORT_POOL`] one test that nextest runs draws from (see [`slot_ports`]).
+const SLOT_PORTS: u16 = 100;
+
+/// The part of [`PORT_POOL`] that a process with the nextest slot `slot` in the run `run`
+/// draws from. nextest runs each test in a process of its own and gives the tests that run at
+/// the same time distinct slots (`NEXTEST_TEST_GLOBAL_SLOT`, from 0); each slot has a slice of
+/// its own, so two tests of one run never pick the same port, however long a server takes
+/// between the release and its bind. The run's id (`NEXTEST_RUN_ID`) turns the slices, so that
+/// two runs on one machine do not line up slot for slot. More slots than slices share them
+/// again; without a slot (`cargo test`, one process) the whole pool.
+fn slot_ports(slot: Option<&str>, run: &str) -> std::ops::Range<u16> {
+    let Some(slot) = slot.and_then(|slot| slot.parse::<u64>().ok()) else {
+        return PORT_POOL;
+    };
+    let slices = u64::from((PORT_POOL.end - PORT_POOL.start) / SLOT_PORTS);
+    // The same hash in every process of the run (fixed keys), unlike `RandomState`.
+    let turn = std::hash::BuildHasher::hash_one(
+        &std::hash::BuildHasherDefault::<std::hash::DefaultHasher>::default(),
+        run,
+    );
+    let slice = u16::try_from((turn % slices + slot % slices) % slices).expect("below the count");
+    let start = PORT_POOL.start + slice * SLOT_PORTS;
+    start..start + SLOT_PORTS
+}
+
 /// How often a pick is tried before the helper gives up (a pool full of ports in use is a
 /// broken machine, not a race).
 const PORT_PICKS: u32 = 500;
@@ -261,10 +286,12 @@ impl FreePort {
 }
 
 /// A free loopback port, held until released (see [`FreePort`]). The port is drawn at random
-/// from a pool below the ephemeral ranges, was free on `127.0.0.1` and `::1` (where the machine
-/// has IPv6) for TCP and UDP when picked, and is never handed out twice in a process. Between
-/// the release and the server's bind another process can still take it; a harness that starts
-/// a server on a picked port retries the start on a new port when the bind fails.
+/// from a pool below the ephemeral ranges (under nextest from the slice of the test's slot,
+/// which no other test of the run draws from), was free on `127.0.0.1` and `::1` (where the
+/// machine has IPv6) for TCP and UDP when picked, and is never handed out twice in a process.
+/// Between the release and the server's bind a process outside the run can still take it; a
+/// harness that starts a server on a picked port retries the start on a new port when the
+/// bind fails.
 ///
 /// # Panics
 ///
@@ -272,14 +299,18 @@ impl FreePort {
 pub fn free_port() -> FreePort {
     static PICKS: AtomicU64 = AtomicU64::new(0);
     static HANDED_OUT: Mutex<Vec<u16>> = Mutex::new(Vec::new());
-    let span = u64::from(PORT_POOL.end - PORT_POOL.start);
+    let pool = slot_ports(
+        std::env::var("NEXTEST_TEST_GLOBAL_SLOT").ok().as_deref(),
+        &std::env::var("NEXTEST_RUN_ID").unwrap_or_default(),
+    );
+    let span = u64::from(pool.end - pool.start);
     for _ in 0..PORT_PICKS {
         // Random per process (the hasher's keys) and different on every call.
         let draw = std::hash::BuildHasher::hash_one(
             &std::hash::RandomState::new(),
             PICKS.fetch_add(1, Ordering::Relaxed),
         );
-        let port = PORT_POOL.start + u16::try_from(draw % span).expect("below the pool's end");
+        let port = pool.start + u16::try_from(draw % span).expect("below the pool's end");
         let mut handed_out = HANDED_OUT.lock().unwrap_or_else(PoisonError::into_inner);
         if handed_out.contains(&port) {
             continue;
@@ -291,7 +322,7 @@ pub fn free_port() -> FreePort {
             held: Some(held),
         };
     }
-    panic!("no free loopback port in {PORT_POOL:?} after {PORT_PICKS} picks");
+    panic!("no free loopback port in {pool:?} after {PORT_PICKS} picks");
 }
 
 /// Binds `port` on `127.0.0.1` for TCP and UDP and keeps both, when `::1` (where the machine has
@@ -492,6 +523,32 @@ mod tests {
         let socket = taken.into_udp();
         assert_eq!(socket.local_addr().expect("address").port(), port);
         TcpListener::bind((Ipv4Addr::LOCALHOST, port)).expect("TCP released");
+    }
+
+    #[test]
+    fn the_tests_of_one_run_draw_from_disjoint_slices_of_the_pool() {
+        let run = "3f1c2a90-run";
+        assert_eq!(slot_ports(None, run), PORT_POOL);
+        assert_eq!(slot_ports(Some("not a slot"), run), PORT_POOL);
+        let slices: Vec<_> = (0..120)
+            .map(|slot| slot_ports(Some(&slot.to_string()), run))
+            .collect();
+        for (number, slice) in slices.iter().enumerate() {
+            assert_eq!(slice.len(), usize::from(SLOT_PORTS));
+            assert!(
+                PORT_POOL.start <= slice.start && slice.end <= PORT_POOL.end,
+                "{slice:?}"
+            );
+            assert!(
+                !slices[..number].contains(slice),
+                "slot {number} shares {slice:?}"
+            );
+        }
+        assert_eq!(
+            slot_ports(Some("120"), run),
+            slices[0],
+            "more slots share again"
+        );
     }
 
     #[test]
