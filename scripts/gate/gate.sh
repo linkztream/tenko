@@ -241,9 +241,9 @@ step_clippy_linux() {
   local sha common linted
   sha=$(git rev-parse HEAD)
   common=$(git rev-parse --path-format=absolute --git-common-dir)
-  (wsl -d "$DISTRO" -- bash -lc "set -o pipefail; cd $WSL_CHECKOUT && git fetch -q \"\$(wslpath -u '$common')\" merge-$NAME && git checkout -q -f --detach $sha && git clean -fdq && TENKO_UI_STUB=1 CARGO_INCREMENTAL=0 cargo clippy --workspace --all-targets --locked -- -D warnings 2>&1 | { grep -vE '^\s*(Compiling|Checking)' || true; } | tail -20" 2>&1 |
+  (wsl -d "$DISTRO" -- bash -lc "set -o pipefail; cd $WSL_CHECKOUT && git -c gc.auto=0 -c maintenance.auto=false fetch -q \"\$(wslpath -u '$common')\" merge-$NAME && git checkout -q -f --detach $sha && git clean -fdq && TENKO_UI_STUB=1 CARGO_INCREMENTAL=0 cargo clippy --workspace --all-targets --locked -- -D warnings 2>&1 | { grep -vE '^\s*(Compiling|Checking)' || true; } | tail -20" 2>&1 |
     grep -v "Failed to translate"; exit "${PIPESTATUS[0]}") || fail clippy-linux
-  linted=$(wsl -d "$DISTRO" -- bash -lc "cd $WSL_CHECKOUT && git rev-parse HEAD" 2>/dev/null | tr -d '\r')
+  linted=$(wsl -d "$DISTRO" -- bash -lc "cd $WSL_CHECKOUT && git rev-parse HEAD" | tr -d '\r')
   [ "$linted" = "$sha" ] || fail "clippy-linux (the WSL checkout is at ${linted:-an unknown commit}, not $sha)"
 }
 
@@ -388,7 +388,7 @@ NOTES="$OUT/gate-$NAME-alone.txt"
 # builds on. The last green result holds the test count a later gate must reach.
 EXPECT="$OUT/gate-$NAME-expect.txt" RESULT="$OUT/gate-$NAME-result.txt" LAST_GREEN="$OUT/gate-last-green.txt"
 REGEN_SUBJECT="chore: regenerate the OpenAPI document, the UI types and the traces"
-GENERATED=(docs/api/openapi.json ui/src/api/generated ui/src/i18n/generated docs/plans)
+GENERATED=(':(glob)docs/api/openapi.json' ':(glob)ui/src/api/generated/**' ':(glob)ui/src/i18n/generated/**' ':(glob)docs/plans/phase-*-trace.md')
 BASE=origin/main CHECK_HEAD="" CURRENT=setup
 declare -A STATUS=() INFO=()
 mkdir -p "$OUT" || die "cannot create $OUT"
@@ -471,7 +471,7 @@ for ((i = START; i < ${#IDS[@]}; i++)); do
   # The regeneration may add one commit of generated files on the pinned HEAD, nothing else.
   [ "$CURRENT" != regenerate ] || [ "$(git rev-parse HEAD)" = "$CHECK_HEAD" ] ||
     { [ "$(git rev-parse HEAD^)" = "$CHECK_HEAD" ] && [ "$(git log -1 --format=%s)" = "$REGEN_SUBJECT" ] &&
-      git diff --quiet HEAD^ HEAD -- . "${GENERATED[@]/#/:!}"; } ||
+      git diff --quiet HEAD^ HEAD -- . "${GENERATED[@]/#:(glob)/:(exclude,glob)}"; } ||
     fail "HEAD moved during the regeneration to more than a commit of the generated files"
   case $CURRENT in apply | regenerate) CHECK_HEAD=$(git rev-parse HEAD) ;; esac
 done

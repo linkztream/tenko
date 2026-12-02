@@ -555,11 +555,13 @@ describe("the gate script", skipWithoutBash, () => {
     assert.match(r.result, /HEAD moved during the regeneration/);
   });
 
-  test("a regeneration commit that touches a file that is not generated fails it", () => {
-    const { commits, run } = gateFixture();
-    const r = run(commits, { STUB_OPENAPI: "changed", STUB_AT: "cargo run", STUB_DO: "echo x > README.md && git add README.md" });
-    assertRedAt(r, "regenerate");
-  });
+  for (const file of ["README.md", "docs/plans/notes.md"]) {
+    test(`a regeneration commit that also changes ${file}, which is not generated, fails it`, () => {
+      const { commits, run } = gateFixture();
+      const r = run(commits, { STUB_OPENAPI: "changed", STUB_AT: "cargo run", STUB_DO: `echo x > ${file} && git add ${file}` });
+      assertRedAt(r, "regenerate");
+    });
+  }
 
   test("counts carried by --continue-from meet the floor, and only a full run sets it", () => {
     const { commits, out, run } = gateFixture();

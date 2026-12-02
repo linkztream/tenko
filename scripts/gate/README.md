@@ -243,6 +243,23 @@ removal of tests, or to pass a batch after a green one that was never pushed, se
 `TENKO_GATE_MIN_TESTS`, `TENKO_GATE_MIN_UI_TESTS` or `TENKO_GATE_MIN_E2E_TESTS` to the new
 count for that run; the result records the floor and where it came from.
 
+## Troubleshooting
+
+- **`regenerate` red with "HEAD moved during the regeneration"**: the regeneration commit
+  holds a file outside the generated paths (`GENERATED` in `gate.sh`: the OpenAPI document,
+  `ui/src/api/generated/`, `ui/src/i18n/generated/`, `docs/plans/phase-*-trace.md`), or HEAD
+  changed while the step ran. Find what wrote that file; the gate never commits it.
+- **`clippy-linux` red without a clippy warning in the log**: a git command in the WSL clone
+  failed. The step's output and the stderr of the HEAD check after it are in the log. One
+  such failure was seen once under heavy load and not again; the likely causes are Windows
+  holding a lock on a file just written in the clone's `.git`, or an automatic `git gc` that
+  the fetch started. The gate's fetch in the WSL clone therefore runs with
+  `-c gc.auto=0 -c maintenance.auto=false`. Run the gate again with `--continue-from
+  clippy-linux`; if it repeats, the log names the command.
+- **A stub gate run in `scripts/gate.test.mjs` is slow**: one run takes 7 to 21 s under the
+  whole script suite, and took 304 s once beside two cargo builds. A run is stopped after
+  600 s and then fails with the end of the gate's log.
+
 ## `watch-ci.sh`
 
 ```sh
