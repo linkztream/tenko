@@ -210,6 +210,7 @@ export const apiOperations = [
   { id: "get_dns_zone", method: "get", path: "/api/v1/dns/zones/{id}", tags: ["dns"], summary: "Get a DNS zone" },
   { id: "update_dns_zone", method: "patch", path: "/api/v1/dns/zones/{id}", tags: ["dns"], summary: "Change a DNS zone" },
   { id: "delete_dns_zone", method: "delete", path: "/api/v1/dns/zones/{id}", tags: ["dns"], summary: "Delete a DNS zone and its records" },
+  { id: "compare_dns_zone", method: "post", path: "/api/v1/dns/zones/{id}/compare", tags: ["dns"], summary: "Compare a takeover zone with its domain controllers" },
   { id: "get_dns_zone_dnssec", method: "get", path: "/api/v1/dns/zones/{id}/dnssec", tags: ["dns"], summary: "Get the signing state and keys of a zone" },
   { id: "start_dns_key_rollover", method: "post", path: "/api/v1/dns/zones/{id}/dnssec/rollover", tags: ["dns"], summary: "Start a DNSSEC key rollover" },
   { id: "flip_dns_zone", method: "post", path: "/api/v1/dns/zones/{id}/flip", tags: ["dns"], summary: "Flip a zone between secondary and primary in place" },

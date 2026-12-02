@@ -112,7 +112,7 @@ fn every_operation_declares_its_security_requirement() {
     assert_eq!(schemes["token"]["scheme"], "bearer");
 
     let all = operations();
-    assert_eq!(all.len(), 471, "every operation of the document");
+    assert_eq!(all.len(), 472, "every operation of the document");
     let public: BTreeSet<String> = PUBLIC.iter().map(|key| (*key).to_owned()).collect();
     assert_eq!(with(Requirement::Public), public, "the public operations");
     let until_setup: BTreeSet<String> = PUBLIC_UNTIL_SETUP
@@ -277,7 +277,7 @@ async fn an_anonymous_request_is_refused_on_every_operation_but_the_public_ones(
     }
     assert_eq!(
         refused,
-        471 - PUBLIC.len() - PUBLIC_UNTIL_SETUP.len() - with(Requirement::Certificate).len()
+        472 - PUBLIC.len() - PUBLIC_UNTIL_SETUP.len() - with(Requirement::Certificate).len()
     );
 }
 
@@ -545,7 +545,7 @@ async fn a_delegated_session_reaches_its_allow_list_and_nothing_else() {
     let routes = routed(&app).await;
     assert_eq!(
         routes.len(),
-        475,
+        476,
         "every route of the router: decide whether a delegated session reaches a new one \
          (tenko_auth::delegation::TAKEOVER) and count it here"
     );

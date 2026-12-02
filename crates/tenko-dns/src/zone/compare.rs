@@ -182,13 +182,7 @@ async fn compare_one(
 ) -> ControllerCompare {
     let mut out = ControllerCompare {
         name: controller.name.clone(),
-        address: None,
-        state: CompareState::NotTried,
-        serial: None,
-        detail: None,
-        only_controller: 0,
-        only_tenko: 0,
-        differences: Vec::new(),
+        ..ControllerCompare::default()
     };
     // A zone a flip can take, and its two SOAs (flip.rs).
     let limits = Limits {
@@ -230,17 +224,12 @@ async fn compare_one(
                 } else {
                     CompareState::Differs
                 };
-                (
-                    out.detail,
-                    out.only_controller,
-                    out.only_tenko,
-                    out.differences,
-                ) = (
-                    None,
-                    compared.only_controller,
-                    compared.only_tenko,
-                    compared.differences,
-                );
+                Compared {
+                    only_controller: out.only_controller,
+                    only_tenko: out.only_tenko,
+                    differences: out.differences,
+                } = compared;
+                out.detail = None;
                 return out;
             }
             Err(error) => {
@@ -321,9 +310,7 @@ impl ZoneService {
         for controller in controllers {
             results.push(compare_one(&zone, &tenko, controller, rules, end).await);
         }
-        let states: Vec<String> = (results.iter())
-            .map(|c| format!("{}={}", c.name, c.state.as_str()))
-            .collect();
+        let states: BTreeMap<_, _> = (results.iter()).map(|c| (&c.name, c.state)).collect();
         let mut batch = WriteBatch::for_request(cx);
         batch.audit(
             AuditDraft::success(audit::ZONE_COMPARE, vec![ObjectRef::from(id)])
@@ -331,7 +318,7 @@ impl ZoneService {
                 .with_context("zone", zone.name.as_str())
                 .with_context("run", run.to_string())
                 .with_context("serial", serial.map_or_else(String::new, |s| s.to_string()))
-                .with_context("controllers", states.join(",")),
+                .with_context("controllers", serde_json::json!(states).to_string()),
         );
         self.store.propose(batch).await?;
         Ok(ZoneCompareReport {

@@ -1290,6 +1290,10 @@
         <notes><note category="description">What the audit action dns.zone.release is called in the audit log, on a record page and on the dashboard.</note></notes>
         <segment><source>Release the frozen names of a zone</source></segment>
       </unit>
+      <unit id="audit.action.dns.zone.compare">
+        <notes><note category="description">What the audit action dns.zone.compare is called in the audit log, on a record page and on the dashboard.</note></notes>
+        <segment><source>Compare a takeover zone with its domain controllers</source></segment>
+      </unit>
       <unit id="audit.action.migrate.mirror.create">
         <notes><note category="description">What the audit action migrate.mirror.create is called in the audit log, on a record page and on the dashboard.</note></notes>
         <segment><source>Create a mirrored source</source></segment>

@@ -435,4 +435,5 @@ async fn signed_in_at(env: &TestEnv, secret: &str, at: Timestamp) {
     env.store.propose(batch).await.expect("commit");
 }
 
+mod compare;
 mod flip;

@@ -2693,6 +2693,26 @@ export interface paths {
         patch: operations["update_dns_zone"];
         trace?: never;
     };
+    "/api/v1/dns/zones/{id}/compare": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Compare a takeover zone with its domain controllers
+         * @description Scope: `dns.write` and `migrate.read`. Compares a zone that an open takeover run created with each domain controller of the run's stored plan, in the plan's order; no caller names an address. Each controller's addresses are tried in order on port 53, each through the egress policy of server-side fetches, until one answers with its zone (AXFR, unsigned) or refuses it. Tenko's copy (scope `default`, at most one change set of a flip) is read at one revision. Both sides take the rules of a transfer's copy: class IN, names in the zone, duplicates merged, one TTL per RRset, the smallest. Not compared: the order of records, the case of names, the apex SOA (its primary name and its timers are not compared; both serials are reported), and the apex NS records naming a controller of the plan or the node. Every other record is compared octet for octet with its RRset's TTL. Each controller is `equal`, `differs` (the counts and the first 50 differences, their data in presentation format of at most 255 characters), `refused` (its transfer list does not name Tenko), `failed` (with `detail`) or `not_tried` (the 120 s deadline of the whole compare ended first); a controller that cannot be compared is a state, never an error. `serial` is the serial of Tenko's copy as compared: a caller that waited until the transfer state shows a serial compares again when `serial` differs from it (another node's view had not reached that transfer yet), and does not take the result as a stop. Audited as `dns.zone.compare` with each controller's state. A takeover script's delegated session (ADR 0038) calls it after a person started the run's window, for a zone its run created only; any other id answers 404, whether or not such a zone exists.
+         */
+        post: operations["compare_dns_zone"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/dns/zones/{id}/dnssec": {
         parameters: {
             query?: never;
@@ -8327,6 +8347,32 @@ export interface components {
             /** @description What the column is imported as. */
             target: components["schemas"]["Target"];
         };
+        /** @description A record one side holds and the other does not, or holds with another TTL. */
+        CompareDifference: {
+            /** @description The data in presentation format, at most 255 characters. */
+            data: string;
+            /** @description The owner. */
+            name: components["schemas"]["DnsName"];
+            /** @description The side that holds it. */
+            side: components["schemas"]["CompareSide"];
+            /**
+             * Format: int32
+             * @description Its RRset's TTL on that side.
+             */
+            ttl: number;
+            /** @description The type, as the zone file names it. */
+            type: string;
+        };
+        /**
+         * @description The side that holds a record the other side does not.
+         * @enum {string}
+         */
+        CompareSide: "controller" | "tenko";
+        /**
+         * @description How a domain controller's zone compares with Tenko's copy (`POST .../compare`).
+         * @enum {string}
+         */
+        CompareState: "equal" | "differs" | "refused" | "failed" | "not_tried";
         /** @description Body of `POST /jobs/{id}/steps/{index}/complete`. The whole body is optional. */
         CompleteStepRequest: {
             /**
@@ -8490,6 +8536,34 @@ export interface components {
          * @enum {string}
          */
         ContextKind: "user_name" | "display_name" | "host_name" | "product";
+        /** @description One domain controller's result in a compare. */
+        ControllerCompare: {
+            /** @description The address last tried: the one that answered, unless `failed`. */
+            address?: string | null;
+            /** @description Why it is `refused` or `failed`. */
+            detail?: string | null;
+            /** @description The first 50 differences, in name order. */
+            differences: components["schemas"]["CompareDifference"][];
+            /** @description Its name in the run's plan. */
+            name: string;
+            /**
+             * Format: int32
+             * @description Records only the controller holds.
+             */
+            only_controller: number;
+            /**
+             * Format: int32
+             * @description Records only Tenko's copy holds.
+             */
+            only_tenko: number;
+            /**
+             * Format: int32
+             * @description The serial of its zone, when a transfer arrived.
+             */
+            serial?: number | null;
+            /** @description The result. */
+            state: components["schemas"]["CompareState"];
+        };
         /** @description A connector instance that can act as a network controller. */
         ControllerInfo: {
             /** @description Whether the controller can bounce a switch port (capability `port_bounce`, ADR 0028). */
@@ -26807,6 +26881,20 @@ export interface components {
             /** @description Last change. */
             updated: components["schemas"]["Stamp"];
         };
+        /** @description The answer of a compare: Tenko's copy against each domain controller of the zone's run. */
+        ZoneCompareReport: {
+            /** @description The controllers in the plan's order. */
+            controllers: components["schemas"]["ControllerCompare"][];
+            /** @description Whether every controller is `equal`. */
+            equal: boolean;
+            /**
+             * Format: int32
+             * @description The serial of Tenko's copy as compared.
+             */
+            serial?: number | null;
+            /** @description The zone. */
+            zone: components["schemas"]["ZoneId"];
+        };
         /** @description `POST /dns/zones`. */
         ZoneCreate: {
             /**
@@ -40229,6 +40317,83 @@ export interface operations {
             };
             /** @description The zone changed since it was read (`If-Match`, `sys.store.precondition_failed`) */
             412: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+        };
+    };
+    compare_dns_zone: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Zone identifier (UUID) */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Each controller's result */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ZoneCompareReport"];
+                };
+            };
+            /** @description The request is malformed (`sys.invalid_request`), or Tenko's copy is past one change set (`dns.zone.invalid`, field `rrsets`) */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description No valid session or token */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description The principal lacks the scope `dns.write` or `migrate.read` (`auth.forbidden`); a takeover script's delegated session before the run's window (`auth.delegation.refused`, `params.reason` `condition`) or whose run is not open (`run`) */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description No such zone, or for a delegated session not one its run created (`dns.zone.not_found`) */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description No open takeover run created the zone (`dns.zone.invalid`), or the DNS module does not run (`dns.module.disabled`) */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description Another compare runs on this node (`dns.zone.compare.busy`) */
+            429: {
                 headers: {
                     [name: string]: unknown;
                 };

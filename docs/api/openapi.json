@@ -17202,6 +17202,99 @@
         }
       }
     },
+    "/api/v1/dns/zones/{id}/compare": {
+      "post": {
+        "tags": [
+          "dns"
+        ],
+        "summary": "Compare a takeover zone with its domain controllers",
+        "description": "Scope: `dns.write` and `migrate.read`. Compares a zone that an open takeover run created with each domain controller of the run's stored plan, in the plan's order; no caller names an address. Each controller's addresses are tried in order on port 53, each through the egress policy of server-side fetches, until one answers with its zone (AXFR, unsigned) or refuses it. Tenko's copy (scope `default`, at most one change set of a flip) is read at one revision. Both sides take the rules of a transfer's copy: class IN, names in the zone, duplicates merged, one TTL per RRset, the smallest. Not compared: the order of records, the case of names, the apex SOA (its primary name and its timers are not compared; both serials are reported), and the apex NS records naming a controller of the plan or the node. Every other record is compared octet for octet with its RRset's TTL. Each controller is `equal`, `differs` (the counts and the first 50 differences, their data in presentation format of at most 255 characters), `refused` (its transfer list does not name Tenko), `failed` (with `detail`) or `not_tried` (the 120 s deadline of the whole compare ended first); a controller that cannot be compared is a state, never an error. `serial` is the serial of Tenko's copy as compared: a caller that waited until the transfer state shows a serial compares again when `serial` differs from it (another node's view had not reached that transfer yet), and does not take the result as a stop. Audited as `dns.zone.compare` with each controller's state. A takeover script's delegated session (ADR 0038) calls it after a person started the run's window, for a zone its run created only; any other id answers 404, whether or not such a zone exists.",
+        "operationId": "compare_dns_zone",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Zone identifier (UUID)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Each controller's result",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ZoneCompareReport"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The request is malformed (`sys.invalid_request`), or Tenko's copy is past one change set (`dns.zone.invalid`, field `rrsets`)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "No valid session or token",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The principal lacks the scope `dns.write` or `migrate.read` (`auth.forbidden`); a takeover script's delegated session before the run's window (`auth.delegation.refused`, `params.reason` `condition`) or whose run is not open (`run`)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such zone, or for a delegated session not one its run created (`dns.zone.not_found`)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "No open takeover run created the zone (`dns.zone.invalid`), or the DNS module does not run (`dns.module.disabled`)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Another compare runs on this node (`dns.zone.compare.busy`)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/dns/zones/{id}/dnssec": {
       "get": {
         "tags": [
@@ -47835,6 +47928,60 @@
           }
         }
       },
+      "CompareDifference": {
+        "type": "object",
+        "description": "A record one side holds and the other does not, or holds with another TTL.",
+        "required": [
+          "name",
+          "type",
+          "side",
+          "ttl",
+          "data"
+        ],
+        "properties": {
+          "data": {
+            "type": "string",
+            "description": "The data in presentation format, at most 255 characters."
+          },
+          "name": {
+            "$ref": "#/components/schemas/DnsName",
+            "description": "The owner."
+          },
+          "side": {
+            "$ref": "#/components/schemas/CompareSide",
+            "description": "The side that holds it."
+          },
+          "ttl": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Its RRset's TTL on that side.",
+            "minimum": 0
+          },
+          "type": {
+            "type": "string",
+            "description": "The type, as the zone file names it."
+          }
+        }
+      },
+      "CompareSide": {
+        "type": "string",
+        "description": "The side that holds a record the other side does not.",
+        "enum": [
+          "controller",
+          "tenko"
+        ]
+      },
+      "CompareState": {
+        "type": "string",
+        "description": "How a domain controller's zone compares with Tenko's copy (`POST .../compare`).",
+        "enum": [
+          "equal",
+          "differs",
+          "refused",
+          "failed",
+          "not_tried"
+        ]
+      },
       "CompleteStepRequest": {
         "type": "object",
         "description": "Body of `POST /jobs/{id}/steps/{index}/complete`. The whole body is optional.",
@@ -48239,6 +48386,69 @@
           "host_name",
           "product"
         ]
+      },
+      "ControllerCompare": {
+        "type": "object",
+        "description": "One domain controller's result in a compare.",
+        "required": [
+          "name",
+          "state",
+          "only_controller",
+          "only_tenko",
+          "differences"
+        ],
+        "properties": {
+          "address": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The address last tried: the one that answered, unless `failed`."
+          },
+          "detail": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why it is `refused` or `failed`."
+          },
+          "differences": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CompareDifference"
+            },
+            "description": "The first 50 differences, in name order."
+          },
+          "name": {
+            "type": "string",
+            "description": "Its name in the run's plan."
+          },
+          "only_controller": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Records only the controller holds.",
+            "minimum": 0
+          },
+          "only_tenko": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Records only Tenko's copy holds.",
+            "minimum": 0
+          },
+          "serial": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "The serial of its zone, when a transfer arrived.",
+            "minimum": 0
+          },
+          "state": {
+            "$ref": "#/components/schemas/CompareState",
+            "description": "The result."
+          }
+        }
       },
       "ControllerInfo": {
         "type": "object",
@@ -93393,6 +93603,41 @@
           "updated": {
             "$ref": "#/components/schemas/Stamp",
             "description": "Last change."
+          }
+        }
+      },
+      "ZoneCompareReport": {
+        "type": "object",
+        "description": "The answer of a compare: Tenko's copy against each domain controller of the zone's run.",
+        "required": [
+          "zone",
+          "equal",
+          "controllers"
+        ],
+        "properties": {
+          "controllers": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ControllerCompare"
+            },
+            "description": "The controllers in the plan's order."
+          },
+          "equal": {
+            "type": "boolean",
+            "description": "Whether every controller is `equal`."
+          },
+          "serial": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "The serial of Tenko's copy as compared.",
+            "minimum": 0
+          },
+          "zone": {
+            "$ref": "#/components/schemas/ZoneId",
+            "description": "The zone."
           }
         }
       },

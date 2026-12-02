@@ -1,0 +1,72 @@
+{
+  "zone": "0190d1c2-0000-7000-8000-000000000001",
+  "serial": 2026120201,
+  "equal": false,
+  "controllers": [
+    {
+      "name": "dc1.corp.example.test",
+      "address": "192.0.2.11",
+      "state": "equal",
+      "serial": 2026120201,
+      "detail": null,
+      "only_controller": 0,
+      "only_tenko": 0,
+      "differences": []
+    },
+    {
+      "name": "dc2.corp.example.test",
+      "address": "192.0.2.12",
+      "state": "differs",
+      "serial": 2026120202,
+      "detail": null,
+      "only_controller": 1,
+      "only_tenko": 1,
+      "differences": [
+        {
+          "name": "t3.corp.example.test",
+          "type": "TXT",
+          "side": "controller",
+          "ttl": 3600,
+          "data": "\"x\" \"a\\226\\130\\172b\""
+        },
+        {
+          "name": "t3.corp.example.test",
+          "type": "TXT",
+          "side": "tenko",
+          "ttl": 3600,
+          "data": "\"x\" \"a\\128b\""
+        }
+      ]
+    },
+    {
+      "name": "dc3.corp.example.test",
+      "address": "192.0.2.13",
+      "state": "refused",
+      "serial": null,
+      "detail": "192.0.2.13:53 refused the transfer (RCODE 5)",
+      "only_controller": 0,
+      "only_tenko": 0,
+      "differences": []
+    },
+    {
+      "name": "dc4.corp.example.test",
+      "address": "192.0.2.15",
+      "state": "failed",
+      "serial": null,
+      "detail": "no connection to 192.0.2.15:53 in time",
+      "only_controller": 0,
+      "only_tenko": 0,
+      "differences": []
+    },
+    {
+      "name": "dc5.corp.example.test",
+      "address": null,
+      "state": "not_tried",
+      "serial": null,
+      "detail": null,
+      "only_controller": 0,
+      "only_tenko": 0,
+      "differences": []
+    }
+  ]
+}

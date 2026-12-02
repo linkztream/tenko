@@ -720,6 +720,7 @@ The catalog zone transfers like any other zone, so it needs its own `transfer` p
 |---|---|---|
 | `get_dns_zone_transfer` | `GET /dns/zones/{id}/transfer` | `dns.read` |
 | `trigger_dns_zone_transfer` | `POST /dns/zones/{id}/transfer` | `dns.write` |
+| `compare_dns_zone` | `POST /dns/zones/{id}/compare` | `dns.write` and `migrate.read` |
 
 `GET` answers the state of the transfer service for the zone:
 
@@ -743,6 +744,8 @@ tenko dns zone update example.test --catalog true
 
 `tenko dns transfer status` prints the serial, the timers and a table of the primaries with their last success and last error; `now` queues the refresh and prints the same. `--catalog` on `zone create` and `--catalog true|false` on `zone update` set the catalog flag. The command line creates primary and RPZ zones only; a secondary zone, a transfer policy and the NOTIFY targets are set through the API or the web UI. In the UI the settings tab of a zone has the section "Zone transfers" (the access lists, the NOTIFY targets with their key, `require_tsig`, `xot` and the catalog setting) and, for a secondary zone, the primaries with port, key, XoT and TLS name, the transfer state and the button "Transfer now".
 
+`POST .../compare` (no body) compares a zone that an open takeover run created with each domain controller of the run's stored plan, for the takeover script's window; a zone no open run created is refused with 409 `dns.zone.invalid`. No caller names an address: each controller's addresses are tried in the plan's order on port 53 over TCP, each one through the egress policy, until one answers with its zone (AXFR, unsigned, since Windows does not sign transfers) or refuses it. Tenko's copy (the scope `default`) is read at one revision and held to one change set of a flip (section 10.6). Both sides take the rules of a transfer's copy: class IN, names in the zone, duplicates merged, one TTL per RRset, the smallest, so a TTL that differs inside one controller RRset is no difference. Not compared: the order of records, the case of names, the apex SOA (its serial is reported, its primary name and its timers are not compared), and at the apex the NS records that name a controller of the plan or the node. Everything else is compared octet for octet with the RRset's TTL. The answer lists, per controller in the plan's order, `state` (`equal`, `differs`, `refused`, `failed` with `detail`, or `not_tried` when the 120 s deadline of the whole compare ended first), the `address` last tried, its `serial`, the counts `only_controller` and `only_tenko`, and the first 50 `differences` with their data in presentation format, at most 255 characters. `serial` is the serial of Tenko's copy as compared: a caller that waited for a transfer serial compares again when it differs, which happens when another node's view had not reached that transfer yet. One compare runs at a time on a node (429 `dns.zone.compare.busy`); each is audited as `dns.zone.compare` with each controller's state. The shape of the answer is the fixture `deploy/windows/takeover/tests/fixtures/zone-compare-report.json`.
+
 ### 10.10 Audit and metrics
 
 | Audit action | When |
@@ -751,6 +754,7 @@ tenko dns zone update example.test --catalog true
 | `dns.zone.transfer_in` | A transfer in was written (section 10.6) |
 | `dns.transfer.exception_start`, `dns.transfer.exception_end` | A takeover run's zone starts or stops letting its run's domain controllers transfer it without TSIG: the run, the list, the zone, the addresses. The start comes from the run's flip; the end from a change of the zone or its delete |
 | `dns.transfer.trigger` | A transfer was started by hand |
+| `dns.zone.compare` | A takeover zone was compared with its run's domain controllers: the zone, the run, the copy's serial and each controller's state |
 
 | Metric | Labels | Counts |
 |---|---|---|

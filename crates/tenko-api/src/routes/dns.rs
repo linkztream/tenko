@@ -292,6 +292,8 @@ fn zone_routes() -> OpenApiRouter<AppState> {
             transfer::get_dns_zone_transfer,
             transfer::trigger_dns_zone_transfer
         ))
+        // The compare of a takeover zone with its run's domain controllers.
+        .routes(routes!(transfer::compare_dns_zone))
         // WP14.0: the flip and the release.
         .routes(routes!(flip::flip_dns_zone))
         .routes(routes!(flip::release_dns_zone))

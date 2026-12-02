@@ -241,10 +241,8 @@ async fn ignored_items_hide_no_difference_beside_them() {
     };
     assert_eq!(record.draft.action.as_str(), "dns.zone.compare");
     let context = &record.draft.details.context;
-    assert_eq!(
-        context["controllers"],
-        "dc1.example.test=equal,dc2.example.test=differs"
-    );
+    let states = r#"{"dc1.example.test":"equal","dc2.example.test":"differs"}"#;
+    assert_eq!(context["controllers"], states);
     assert_eq!(context["serial"], "10");
 }
 

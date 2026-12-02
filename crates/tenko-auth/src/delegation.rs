@@ -126,9 +126,10 @@ pub struct Entry {
 /// two mirrors with each other and deletes them, and nothing else of a mirror. It prepares the
 /// scopes of its plan from its run's mirrors, switched off, and removes such a scope while
 /// nobody else touched it ([`scope_in_plan`] and the handlers' rules). Once a person started
-/// the run's window it reads its zones' records and transfer state, has them transferred,
-/// reads its mirrors' snapshots, and flips its zones with its plan's values only
-/// ([`flip_in_plan`]), which writes the run's transfer list ([`run_lists`]).
+/// the run's window it reads its zones' records and transfer state, has them transferred and
+/// compared with its plan's domain controllers, reads its mirrors' snapshots, and flips its
+/// zones with its plan's values only ([`flip_in_plan`]), which writes the run's transfer list
+/// ([`run_lists`]).
 pub const TAKEOVER: &[Entry] = &[
     Entry {
         method: "GET",
@@ -199,6 +200,12 @@ pub const TAKEOVER: &[Entry] = &[
     Entry {
         method: "POST",
         route: "/dns/zones/{id}/transfer",
+        condition: Condition::AfterWindow,
+        objects: &[("id", Object::Zone)],
+    },
+    Entry {
+        method: "POST",
+        route: "/dns/zones/{id}/compare",
         condition: Condition::AfterWindow,
         objects: &[("id", Object::Zone)],
     },
@@ -424,6 +431,7 @@ mod tests {
             ("GET", "/dns/zones/{id}/records"),
             ("GET", "/dns/zones/{id}/transfer"),
             ("POST", "/dns/zones/{id}/transfer"),
+            ("POST", "/dns/zones/{id}/compare"),
             ("GET", "/migrate/mirrors/{id}/snapshot"),
         ]
         .map(|(method, route)| entry(method, route).expect("listed"));

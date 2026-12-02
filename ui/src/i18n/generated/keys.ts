@@ -559,6 +559,7 @@ export type MessageKey =
   | "audit.action.dns.view.create"
   | "audit.action.dns.view.delete"
   | "audit.action.dns.view.update"
+  | "audit.action.dns.zone.compare"
   | "audit.action.dns.zone.create"
   | "audit.action.dns.zone.delete"
   | "audit.action.dns.zone.export"
@@ -10988,6 +10989,7 @@ export const messageKeys: readonly MessageKey[] = [
   "audit.action.dns.view.create",
   "audit.action.dns.view.delete",
   "audit.action.dns.view.update",
+  "audit.action.dns.zone.compare",
   "audit.action.dns.zone.create",
   "audit.action.dns.zone.delete",
   "audit.action.dns.zone.export",

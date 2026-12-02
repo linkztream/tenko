@@ -935,3 +935,63 @@ fn a_transfer_stamp_keeps_its_stored_bytes() {
 
 /// A map of three fields: `zone` (16 octets), `serial` (u32) and `refreshed` (RFC 3339 text).
 const GOLDEN_TRANSFER_STAMP: &str = "a3647a6f6e6550019000000000700080000000000000016673657269616c1a78c400e16972656672657368656474323032362d31312d31325430383a30303a30305a";
+
+/// The answer of `POST /dns/zones/{id}/compare` is the shared fixture that the takeover
+/// script's tests read: every state, the fields of each, `null` where a value is absent.
+#[test]
+fn the_compare_report_is_the_takeover_scripts_fixture() {
+    const FIXTURE: &str =
+        include_str!("../../../../deploy/windows/takeover/tests/fixtures/zone-compare-report.json");
+    let controller = |n: u8, state, serial, detail: Option<&str>| ControllerCompare {
+        name: format!("dc{n}.corp.example.test"),
+        address: (state != CompareState::NotTried)
+            .then(|| IpAddr::V4(Ipv4Addr::new(192, 0, 2, if n == 4 { 15 } else { 10 + n }))),
+        state,
+        serial,
+        detail: detail.map(str::to_owned),
+        only_controller: 0,
+        only_tenko: 0,
+        differences: Vec::new(),
+    };
+    let difference = |side, data: &str| CompareDifference {
+        name: DnsName::new("t3.corp.example.test").expect("a name"),
+        rtype: "TXT".to_owned(),
+        side,
+        ttl: 3600,
+        data: data.to_owned(),
+    };
+    let mut differs = controller(2, CompareState::Differs, Some(2_026_120_202), None);
+    (differs.only_controller, differs.only_tenko) = (1, 1);
+    differs.differences = vec![
+        difference(CompareSide::Controller, r#""x" "a\226\130\172b""#),
+        difference(CompareSide::Tenko, r#""x" "a\128b""#),
+    ];
+    let report = ZoneCompareReport {
+        zone: "0190d1c2-0000-7000-8000-000000000001"
+            .parse()
+            .expect("an id"),
+        serial: Some(2_026_120_201),
+        equal: false,
+        controllers: vec![
+            controller(1, CompareState::Equal, Some(2_026_120_201), None),
+            differs,
+            controller(
+                3,
+                CompareState::Refused,
+                None,
+                Some("192.0.2.13:53 refused the transfer (RCODE 5)"),
+            ),
+            controller(
+                4,
+                CompareState::Failed,
+                None,
+                Some("no connection to 192.0.2.15:53 in time"),
+            ),
+            controller(5, CompareState::NotTried, None, None),
+        ],
+    };
+    let fixture: serde_json::Value = serde_json::from_str(FIXTURE).expect("JSON");
+    assert_eq!(serde_json::to_value(&report).expect("JSON"), fixture);
+    let read: ZoneCompareReport = serde_json::from_value(fixture).expect("a report");
+    assert_eq!(read, report);
+}

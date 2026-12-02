@@ -3045,7 +3045,7 @@ pub struct ZoneReleaseReport {
 }
 
 /// How a domain controller's zone compares with Tenko's copy (`POST .../compare`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum CompareState {
     /// The same records, by the compare's rules.
@@ -3057,20 +3057,8 @@ pub enum CompareState {
     /// No transfer from any of its addresses; `detail` says why.
     Failed,
     /// The compare's deadline ended before the controller was tried.
+    #[default]
     NotTried,
-}
-
-impl CompareState {
-    /// The state as the API names it.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Equal => "equal",
-            Self::Differs => "differs",
-            Self::Refused => "refused",
-            Self::Failed => "failed",
-            Self::NotTried => "not_tried",
-        }
-    }
 }
 
 /// The side that holds a record the other side does not.
@@ -3100,7 +3088,7 @@ pub struct CompareDifference {
 }
 
 /// One domain controller's result in a compare.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct ControllerCompare {
     /// Its name in the run's plan.
     pub name: String,

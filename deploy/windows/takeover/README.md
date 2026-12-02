@@ -412,7 +412,10 @@ state file as pending.
 Pester 5.7.1 on Windows PowerShell 5.1 and PowerShell 7, with a fake domain and a fake
 Tenko (`tests/Fake.ps1`), a TLS server on a loopback port (`tests/TestTls.ps1`) and the
 approval's test vector (`tests/fixtures/approval-code.json`, the same as
-`crates/tenko-auth/tests/fixtures/approval-code.json`):
+`crates/tenko-auth/tests/fixtures/approval-code.json`), and the answer of Tenko's zone compare
+(`tests/fixtures/zone-compare-report.json`, which `crates/tenko-core/src/dns/tests.rs` holds
+the API's answer to; its `serial` is Tenko's copy as compared, so a compare whose `serial` is
+not the transfer serial the script waited for is run again, not taken as a stop):
 
 ```powershell
 Invoke-Pester -Path deploy/windows/takeover/tests
