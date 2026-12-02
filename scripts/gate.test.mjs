@@ -1,10 +1,11 @@
 // Tests of the gate's Node parts (scripts/gate/): the changelog conflict merge on conflicts git
 // itself writes, the spec file, the conflict rules, the commit messages, and the apply step
-// against throw-away git repositories. Run with `node --test "scripts/*.test.mjs"`.
+// against throw-away git repositories, and gate.sh itself with stub commands. Run with
+// `node --test "scripts/*.test.mjs"`.
 
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { after, describe, test } from "node:test";
@@ -216,11 +217,15 @@ describe("the commit messages", () => {
  * An origin repository with a changelog and a clone of it in which the tests build branches
  * and run the apply step.
  */
-function origin() {
+function origin(/** @type {Record<string, string>} */ base = {}) {
   const remote = tempDir();
   git(remote, "init", "-q", "-b", "main");
   writeFileSync(path.join(remote, "CHANGELOG.md"), `${HEAD}### Fixed\n\n${E1}\n${TAIL}`);
   writeFileSync(path.join(remote, "README.md"), "base\n");
+  for (const [file, text] of Object.entries(base)) {
+    mkdirSync(path.dirname(path.join(remote, file)), { recursive: true });
+    writeFileSync(path.join(remote, file), text);
+  }
   git(remote, "add", "--all");
   git(remote, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "chore: base");
   const clone = tempDir();
@@ -318,5 +323,208 @@ describe("the apply step", skipWithoutGit, () => {
     assert.equal(run("merge x\n").status, 2);
     const r = spawnSync(process.execPath, [applyScript, "a b", "spec.txt"], { encoding: "utf8" });
     assert.equal(r.status, 2);
+  });
+});
+
+// gate.sh runs against a clone whose base holds stand-ins for the project's scripts, with stub
+// cargo, npm, npx and wsl on PATH. Every stub call is logged; STUB_FAIL fails the call whose
+// command line holds it, and STUB_DO runs in the call whose command line holds STUB_AT.
+const gateScript = path.join(here, "gate", "gate.sh");
+const bashAvailable = spawnSync("bash", ["--version"], { encoding: "utf8" }).status === 0;
+const skipWithoutBash = { skip: gitAvailable && bashAvailable ? false : "git or bash is not available" };
+const STUB = `#!/usr/bin/env bash
+cmd="$(basename "$0") $*"
+echo "$cmd" >> "$STUB_LOG"
+if [ -n "\${STUB_AT:-}" ] && [[ $cmd == *"$STUB_AT"* ]]; then eval "$STUB_DO"; fi
+if [ -n "\${STUB_FAIL:-}" ] && [[ $cmd == *"$STUB_FAIL"* ]]; then echo "stub failure"; exit 1; fi
+case $cmd in
+  "cargo run "*) echo "\${STUB_OPENAPI:-base}" ;;
+  "cargo nextest run "*) echo "     Summary [   1.000s] \${STUB_TESTS:-10} tests run: \${STUB_TESTS:-10} passed, 0 skipped" ;;
+  "npm run -s test") printf ' Test Files  1 passed (1)\\n      Tests  5 passed (5)\\n' ;;
+  "npm run -s e2e") echo "  3 passed (1.0s)" ;;
+esac
+`;
+const NODE_STUB = `const call = process.argv.slice(1).join(" ").replaceAll("\\\\", "/");
+if (process.env.STUB_FAIL && call.includes(process.env.STUB_FAIL)) { console.log("stub failure"); process.exit(1); }
+`;
+const STEPS = bashAvailable
+  ? spawnSync("bash", [gateScript, "--list"], { encoding: "utf8" }).stdout.split("\n").filter(Boolean).map((l) => l.split(/\s+/)[0])
+  : [];
+const fwd = (/** @type {string} */ p) => p.replaceAll("\\", "/");
+
+function gateFixture() {
+  /** @type {Record<string, string>} */
+  const base = {
+    "docs/api/openapi.json": "base\n",
+    "ui/src/api/generated/types.ts": "x\n",
+    "ui/src/i18n/generated/messages.ts": "x\n",
+    "docs/plans/phase-1-trace.md": "x\n",
+    "fuzz/README.md": "x\n",
+    "scripts/ok.test.mjs": 'import { test } from "node:test";\ntest("ok", () => {});\n',
+  };
+  for (const s of ["scripts/spelling", "scripts/test-lint", "scripts/copy-lint", "scripts/requirement-trace", "scripts/changelog", "ui/scripts/api-types", "ui/scripts/i18n"]) {
+    base[`${s}.mjs`] = NODE_STUB;
+  }
+  const { clone, change } = origin(base);
+  const commits = [change("a", { "README.md": "a\n" }, "fix: a"), change("b", { "b.txt": "b\n" }, "feat: b")];
+  const stubs = tempDir();
+  for (const name of ["cargo", "npm", "npx", "wsl"]) writeFileSync(path.join(stubs, name), STUB, { mode: 0o755 });
+  const out = fwd(tempDir());
+  const log = `${out}/stub.log`;
+  const resultFile = `${out}/gate-test-result.txt`;
+  /**
+   * @param {string[]} args after the name
+   * @param {Record<string, string>} [extra] environment
+   * @param {{ script?: string, cwd?: string }} [where]
+   */
+  const run = (args, extra = {}, { script = gateScript, cwd = clone } = {}) => {
+    const env = gitEnv(clone);
+    delete env.NODE_TEST_CONTEXT; // the gate's own `node --test` must not report to this runner
+    const pathKey = Object.keys(env).find((k) => k.toUpperCase() === "PATH") ?? "PATH";
+    env[pathKey] = `${stubs}${path.delimiter}${env[pathKey]}`;
+    Object.assign(env, {
+      TENKO_GATE_WORKTREE: fwd(clone),
+      TENKO_GATE_OUT_DIR: out,
+      TENKO_GATE_TARGET_DIR: `${out}/t`,
+      TENKO_GATE_TESTS_TARGET_DIR: `${out}/tt`,
+      TENKO_GATE_FUZZ_TARGET_DIR: `${out}/tf`,
+      TENKO_GATE_WSL_DISTRO: "stub",
+      TENKO_GATE_WSL_CHECKOUT: "stub",
+      STUB_LOG: log,
+      ...extra,
+    });
+    rmSync(log, { force: true });
+    const r = spawnSync("bash", [script, "test", ...args], { cwd, env, encoding: "utf8" });
+    const read = (/** @type {string} */ f) => (existsSync(f) ? readFileSync(f, "utf8") : "");
+    return { status: r.status, stdout: r.stdout, stderr: r.stderr, result: read(resultFile), calls: read(log) };
+  };
+  return { clone, commits, out, resultFile, run };
+}
+
+/**
+ * @param {{ status: number | null, stdout: string, result: string }} r
+ * @param {string} step
+ */
+function assertRedAt(r, step) {
+  assert.equal(r.status, 1, r.stdout);
+  assert.doesNotMatch(r.stdout, /GATE_GREEN/);
+  assert.match(r.result, new RegExp(`^step ${step} fail$`, "m"));
+  assert.match(r.result, new RegExp(`\\nGATE_RED ${step}: [^\\n]*\\n$`));
+}
+
+describe("the gate script", skipWithoutBash, () => {
+  test("a green run picks the commits, may add a regeneration commit and lists every step as passed", () => {
+    const { clone, commits, run } = gateFixture();
+    const r = run(commits, { STUB_OPENAPI: "changed" });
+    assert.equal(r.status, 0, r.stdout + r.stderr);
+    assert.match(r.stdout, /^GATE_GREEN$/m);
+    assert.equal(STEPS.length, 17);
+    for (const id of STEPS) assert.match(r.result, new RegExp(`^step ${id} pass$`, "m"));
+    assert.match(r.result, /^tests-nextest Summary \[ {3}1\.000s\] 10 tests run: 10 passed, 0 skipped$/m);
+    assert.match(r.result, /^tests-ui Tests {2}5 passed \(5\)$/m);
+    assert.match(r.result, /^tests-e2e 3 passed \(1\.0s\)$/m);
+    assert.match(r.result, /^branch merge-test$/m);
+    assert.match(r.result, new RegExp(`^head ${git(clone, "rev-parse", "HEAD").trim()}$`, "m"));
+    assert.match(r.result, /\nGATE_GREEN\n$/);
+    assert.equal(
+      git(clone, "log", "--format=%s", "origin/main..HEAD"),
+      "chore: regenerate the OpenAPI document, the UI types and the traces\nfeat: b\nfix: a\n",
+    );
+  });
+
+  test("a failing step stops the gate before the next one", () => {
+    const { commits, run } = gateFixture();
+    const r = run(commits, { STUB_FAIL: "scripts/spelling.mjs" });
+    assertRedAt(r, "spelling");
+    assert.match(r.result, /^step fmt not-run$/m);
+    assert.doesNotMatch(r.calls, /cargo fmt/);
+  });
+
+  for (const [call, step] of [
+    ["cargo clippy", "clippy"],
+    ["wsl -d", "clippy-linux"],
+    ["cargo nextest run", "nextest"],
+    ["cargo test --locked -p tenko-cluster", "cluster"],
+  ]) {
+    test(`a failure inside a pipe stops the gate (${step})`, () => {
+      const { commits, run } = gateFixture();
+      assertRedAt(run(commits, { STUB_FAIL: /** @type {string} */ (call) }), /** @type {string} */ (step));
+    });
+  }
+
+  for (const [what, act, message] of /** @type {[string, string, RegExp][]} */ ([
+    ["another branch", "git checkout -q -b elsewhere", /guard: the branch is elsewhere, not merge-test/],
+    ["a dirty tree", "echo dirty > README.md", /guard: the worktree is not clean/],
+    ["an extra commit", "git commit -q --allow-empty -m 'fix: extra'", /guard: HEAD is not exactly the requested commits/],
+    ["a missing commit", "git reset -q --hard HEAD~1", /guard: HEAD is not exactly the requested commits/],
+  ])) {
+    test(`the guard refuses ${what} before the next step`, () => {
+      const { commits, run } = gateFixture();
+      const r = run(commits, { STUB_AT: "cargo fmt", STUB_DO: act });
+      assertRedAt(r, "clippy");
+      assert.match(r.result, message);
+      assert.doesNotMatch(r.calls, /cargo clippy/);
+    });
+  }
+
+  test("the guard refuses a gate that runs outside its worktree", () => {
+    const { clone, commits, run } = gateFixture();
+    assert.equal(run(commits).status, 0);
+    // The incident: a launcher without its `cd`, started in another checkout of the same branch.
+    const other = tempDir();
+    git(other, "clone", "-q", clone, "."); // checks out merge-test, the clone's branch
+    assert.equal(git(other, "rev-parse", "HEAD"), git(clone, "rev-parse", "HEAD"));
+    const script = path.join(tempDir(), "gate.sh");
+    writeFileSync(script, readFileSync(gateScript, "utf8").replace(/^cd "\$WT" \|\| die .*$/m, ""));
+    const r = run(["--continue-from", "spelling"], {}, { script, cwd: other });
+    assert.equal(r.status, 1, r.stdout);
+    assert.doesNotMatch(r.stdout, /GATE_GREEN/);
+    assert.match(r.stdout, /guard: the gate runs in .*, not in its worktree/);
+  });
+
+  test("--continue-from skips the earlier steps and is green on the same HEAD", () => {
+    const { commits, run } = gateFixture();
+    assertRedAt(run(commits, { STUB_FAIL: "cargo clippy" }), "clippy");
+    const r = run(["--continue-from", "clippy"]);
+    assert.equal(r.status, 0, r.stdout + r.stderr);
+    assert.match(r.stdout, /^GATE_GREEN$/m);
+    assert.doesNotMatch(r.calls, /cargo fmt|npm run -s test/);
+    assert.match(r.calls, /cargo clippy/);
+    for (const id of STEPS) assert.match(r.result, new RegExp(`^step ${id} pass$`, "m"));
+  });
+
+  test("--continue-from keeps the guards", () => {
+    const { clone, commits, run } = gateFixture();
+    assertRedAt(run(commits, { STUB_FAIL: "cargo clippy" }), "clippy");
+    writeFileSync(path.join(clone, "README.md"), "dirty\n");
+    const r = run(["--continue-from", "clippy"]);
+    assertRedAt(r, "clippy");
+    assert.match(r.result, /guard: the worktree is not clean/);
+  });
+
+  test("--continue-from without an earlier result on this HEAD names the steps that did not run", () => {
+    const { commits, resultFile, run } = gateFixture();
+    assertRedAt(run(commits, { STUB_FAIL: "cargo clippy" }), "clippy");
+    rmSync(resultFile);
+    const r = run(["--continue-from", "clippy"]);
+    assert.equal(r.status, 1, r.stdout);
+    assert.doesNotMatch(r.stdout, /GATE_GREEN/);
+    assert.match(r.result, /\nGATE_RED done: steps that did not run or pass on this HEAD: apply regenerate spelling test-lint ui ui-build fmt\n$/);
+  });
+
+  test("--continue-from refuses an unknown step", () => {
+    const { run } = gateFixture();
+    const r = run(["--continue-from", "lint"]);
+    assert.equal(r.status, 2);
+    assert.match(r.stderr, /unknown step lint/);
+  });
+
+  test("fewer tests than the last green gate fail it", () => {
+    const { commits, out, run } = gateFixture();
+    assert.equal(run(commits).status, 0);
+    assert.match(readFileSync(`${out}/gate-last-green.txt`, "utf8"), /10 tests run/);
+    const r = run(commits, { STUB_TESTS: "9" });
+    assertRedAt(r, "nextest");
+    assert.match(r.result, /nextest ran 9 tests, fewer than the 10 of the last green gate/);
   });
 });

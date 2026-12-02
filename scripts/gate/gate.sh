@@ -1,19 +1,21 @@
 #!/usr/bin/env bash
 # The gate: builds the branch merge-<name> in the gate's worktree from origin/main and the items
 # of a spec file, regenerates the generated files and runs every check of the project, in order.
-# scripts/gate/README.md describes the steps, the configuration and the output.
+# scripts/gate/README.md describes the steps, the configuration, the guards and the output.
 #
-#   scripts/gate/gate.sh <name> <spec file>                    every step
-#   scripts/gate/gate.sh <name> [<spec file>] --from <step>    merge-<name> as it stands, from a step on
-#   scripts/gate/gate.sh <name> <spec file> --dry-run          print what would run, run nothing
+#   scripts/gate/gate.sh <name> <commit>...                    every step, the commits picked in order
+#   scripts/gate/gate.sh <name> <spec file>                    every step, the items of a spec file
+#   scripts/gate/gate.sh <name> --continue-from <step>         merge-<name> as it stands, from a step on
+#   scripts/gate/gate.sh <name> <commit>... --dry-run          print what would run, run nothing
 #   scripts/gate/gate.sh --list                                the steps
 #
-# Exit codes: 0 green, 1 a step failed, 2 bad usage or configuration.
+# Exit codes: 0 green, 1 a step failed or a guard refused, 2 bad usage or configuration.
 
+set -u
 shopt -u patsub_replacement 2>/dev/null # a & in a configured value stays a & in --dry-run
 GATE_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
 
-IDS=(apply regenerate spelling test-lint ui ui-build fmt clippy clippy-linux nextest trace changelog deny fuzz build e2e)
+IDS=(apply regenerate spelling test-lint ui ui-build fmt clippy clippy-linux nextest cluster trace changelog deny fuzz build e2e)
 TITLES=(
   "apply"
   "regenerate: openapi, ui types, i18n, traces"
@@ -25,6 +27,7 @@ TITLES=(
   "clippy"
   "clippy (linux, wsl)"
   "nextest"
+  "cargo test, one process per test binary (as the CI cluster job)"
   "trace check, script tests"
   "changelog"
   "deny"
@@ -36,7 +39,7 @@ REQUIRED=(TENKO_GATE_WORKTREE TENKO_GATE_OUT_DIR TENKO_GATE_TARGET_DIR TENKO_GAT
   TENKO_GATE_FUZZ_TARGET_DIR TENKO_GATE_WSL_DISTRO TENKO_GATE_WSL_CHECKOUT)
 
 usage() {
-  sed -n '6,9s/^#   //p' "${BASH_SOURCE[0]}" >&2
+  sed -n '6,10s/^#   //p' "${BASH_SOURCE[0]}" >&2
   exit 2
 }
 die() {
@@ -65,14 +68,66 @@ finish() {
     tell "failed in a full run, then passed or failed alone:"
     while read -r n; do tell "  $n"; done < "$NOTES"
   fi
-  tell "gate $NAME: $1; log $LOG"
+  write_result "$2"
+  tell "gate $NAME: $1; log $LOG; result $RESULT"
 }
 fail() {
+  STATUS[$CURRENT]=fail
   echo "### FAILED: $1"
   echo "--- the end of the step's output:" >&3
   tail -n +"$STEP_START" "$LOG" | tail -20 >&3
-  finish "RED at step $CURRENT ($1)"
+  finish "RED at step $CURRENT ($1)" "GATE_RED $CURRENT: $1"
   exit 1
+}
+# The result file: one line per step with its status, the test counts, the branch, HEAD and
+# the verdict, GATE_GREEN only when every step passed on this HEAD.
+write_result() {
+  local id
+  {
+    for id in "${IDS[@]}"; do echo "step $id ${STATUS[$id]:-not-run}"; done
+    for id in nextest ui e2e; do echo "tests-$id ${INFO[tests-$id]:-}"; done
+    echo "branch $(git rev-parse --abbrev-ref HEAD 2>/dev/null)"
+    echo "head $(git rev-parse HEAD 2>/dev/null)"
+    echo "$1"
+  } > "$RESULT"
+}
+# The number of tests a nextest Summary line on standard input names.
+test_count() {
+  grep -oE '[0-9]+ tests? run' | head -1 | grep -oE '^[0-9]+'
+}
+
+# What the guard holds HEAD to, recorded by the first step: the base, then the subject of every
+# requested item in order.
+expected_subjects() {
+  local kind ref rest
+  git merge-base origin/main HEAD || return 1
+  while read -r kind ref rest; do
+    case $kind in
+      pick) git log -1 --format=%s "$ref" || return 1 ;;
+      squash) echo "$rest" ;;
+    esac
+  done < <(tr -d '\r' < "$SPEC")
+}
+
+# Before every step after the first and before the result: the gate runs in its worktree, on
+# merge-<name>, on a clean tree, and HEAD is the requested commits on the recorded base (plus a
+# regeneration commit), unchanged since the checks began. A refusal is a red step.
+guard() {
+  local here branch changes actual expected
+  here=$(pwd -P)
+  [ "$here" = "$WT_REAL" ] || fail "guard: the gate runs in $here, not in its worktree $WT_REAL"
+  branch=$(git rev-parse --abbrev-ref HEAD) || fail "guard: no git branch in $here"
+  [ "$branch" = "merge-$NAME" ] || fail "guard: the branch is $branch, not merge-$NAME"
+  changes=$(git status --porcelain) || fail "guard: git status failed"
+  [ -z "$changes" ] || fail "guard: the worktree is not clean: $(echo "$changes" | head -5 | paste -sd' ' -)"
+  [ -s "$EXPECT" ] || fail "guard: no record of the requested commits ($EXPECT); run the gate from its first step"
+  BASE=$(head -1 "$EXPECT")
+  expected=$(tail -n +2 "$EXPECT")
+  git merge-base --is-ancestor "$BASE" HEAD || fail "guard: HEAD is not built on the recorded base $BASE"
+  actual=$(git log --reverse --format=%s "$BASE..HEAD") || fail "guard: cannot list the commits on $BASE"
+  [ "$actual" = "$expected" ] || [ "$actual" = "$expected"$'\n'"$REGEN_SUBJECT" ] ||
+    fail "guard: HEAD is not exactly the requested commits on $BASE; requested: $(echo "$expected" | paste -sd'|' -); found: $(echo "$actual" | paste -sd'|' -)"
+  [ -z "$CHECK_HEAD" ] || [ "$(git rev-parse HEAD)" = "$CHECK_HEAD" ] || fail "guard: HEAD moved from $CHECK_HEAD during the gate"
 }
 # The final statuses of a nextest test that did not pass.
 NOT_PASSED='FAIL|TIMEOUT|LEAK-FAIL|SIG[A-Z]+|ABORT'
@@ -83,6 +138,7 @@ NOT_PASSED='FAIL|TIMEOUT|LEAK-FAIL|SIG[A-Z]+|ABORT'
 step_apply() {
   node "$GATE_DIR/apply.mjs" "$NAME" "$SPEC" 2>&1 ||
     fail "$(tail -n +"$STEP_START" "$LOG" | sed -n 's/^apply: //p' | tail -1)"
+  expected_subjects > "$EXPECT" || fail "cannot record the requested commits in $EXPECT"
 }
 
 step_regenerate() {
@@ -93,7 +149,7 @@ step_regenerate() {
     fail trace-regen
   git add -A docs/api/openapi.json ui/src/api/generated ui/src/i18n/generated docs/plans
   git diff --cached --stat | tail -3
-  git commit -q -m "chore: regenerate the OpenAPI document, the UI types and the traces" 2>/dev/null || echo "nothing to regenerate"
+  git commit -q -m "$REGEN_SUBJECT" 2>/dev/null || echo "nothing to regenerate"
 }
 
 step_spelling() {
@@ -102,9 +158,9 @@ step_spelling() {
 
 step_test_lint() {
   node scripts/test-lint.mjs || fail test-lint
-  node scripts/test-lint.mjs --grown-since origin/main || fail test-lint-grown
+  node scripts/test-lint.mjs --grown-since "$BASE" || fail test-lint-grown
   node scripts/copy-lint.mjs || fail copy-lint
-  node scripts/copy-lint.mjs --grown-since origin/main || fail copy-lint-grown
+  node scripts/copy-lint.mjs --grown-since "$BASE" || fail copy-lint-grown
 }
 
 # A UI test file that fails in the full run is run again alone: one that passes alone is named
@@ -116,6 +172,7 @@ step_ui() {
   rc=$?
   grep -E "×|FAIL |Test Files|Tests |Errors " "$out" | head -40
   grep -E "^\s*(Test Files|Tests|Errors) " "$out" >&3
+  INFO[tests-ui]=$(grep -m1 -E '^\s*Tests ' "$out" | sed -E 's/^\s+//')
   [ "$rc" = 0 ] && return 0
   # An error outside a test names no file to run alone; a rerun of the failed files would hide it.
   ! grep -qE "Unhandled (Error|Rejection)|^\s*Errors\s+[0-9]+ error" "$out" || fail "ui (errors outside the tests in $out)"
@@ -162,7 +219,7 @@ step_clippy_linux() {
 # Every test runs; the tests that fail in the full run run again alone, on one thread. One that
 # passes alone is named in the result, one that fails alone too fails the step.
 step_nextest() {
-  local out="$P-nextest.txt" alone="$P-nextest-alone.txt" rc names filter status test
+  local out="$P-nextest.txt" alone="$P-nextest-alone.txt" rc names filter status test count min
   CARGO_TARGET_DIR="$T_TESTS" cargo nextest run --workspace --all-features --locked --test-threads "$THREADS" --no-fail-fast 2>&1 |
     grep -v "^\s*Compiling\|^\s*Checking\|^\s*Blocking\|^\s*Finished\|^\s*PASS\|^\s*SLOW" > "$out"
   rc=${PIPESTATUS[0]}
@@ -170,6 +227,13 @@ step_nextest() {
   echo "nextest exit $rc"
   grep -E '^\s*Summary' "$out" >&3
   cp target/nextest/default/junit.xml "$P-junit.xml" 2>/dev/null || true
+  INFO[tests-nextest]=$(grep -m1 -E '^\s*Summary' "$out" | sed -E 's/^\s+//')
+  count=$(test_count <<< "${INFO[tests-nextest]}")
+  [ -n "$count" ] || fail "nextest (no Summary line in $out)"
+  # Fewer tests than the last green gate means tests were lost, not that they pass.
+  min=$(grep '^tests-nextest ' "$LAST_GREEN" 2>/dev/null | test_count)
+  [ -z "$min" ] || [ "$count" -ge "$min" ] ||
+    fail "nextest ran $count tests, fewer than the $min of the last green gate ($LAST_GREEN)"
   [ "$rc" = 0 ] && return 0
   names=$(grep -E "^\s*($NOT_PASSED) \[" "$out" | sed -E "s/^\s*($NOT_PASSED) \[[^]]*\] \([^)]*\) \S+ //" | sort -u)
   [ -n "$names" ] || fail "nextest (no failed test named in $out)"
@@ -185,6 +249,13 @@ step_nextest() {
   [ "$rc" = 0 ] || fail "nextest (also alone)"
 }
 
+# The cluster's tests as CI runs them: one process per test binary, where its tests share state.
+step_cluster() {
+  CARGO_TARGET_DIR="$T_TESTS" cargo test --locked -p tenko-cluster --tests 2>&1 |
+    grep -E "^test result|\.\.\. FAILED|panicked at" | tail -30
+  [ "${PIPESTATUS[0]}" = 0 ] || fail "cargo test in one process"
+}
+
 step_trace() {
   node scripts/requirement-trace.mjs --check || fail trace1
   node scripts/requirement-trace.mjs --phase 2 --check || fail trace2
@@ -196,7 +267,7 @@ step_trace() {
 
 step_changelog() {
   node scripts/changelog.mjs validate || fail changelog-validate
-  node scripts/changelog.mjs check --base origin/main --head HEAD || fail changelog-check
+  node scripts/changelog.mjs check --base "$BASE" --head HEAD || fail changelog-check
 }
 
 step_deny() {
@@ -215,21 +286,26 @@ step_build() {
 }
 
 step_e2e() {
+  local out="$P-e2e.txt" rc
   unset TENKO_UI_STUB
-  (cd ui && TENKO_BIN="$T_TESTS/debug/tenko.exe" TENKO_E2E_MEASURE=1 CI=1 npm run -s e2e 2>&1 | tail -15; exit "${PIPESTATUS[0]}") || fail e2e
+  (cd ui && TENKO_BIN="$T_TESTS/debug/tenko.exe" TENKO_E2E_MEASURE=1 CI=1 npm run -s e2e) > "$out" 2>&1
+  rc=$?
+  tail -15 "$out"
+  INFO[tests-e2e]=$(grep -E '^\s*[0-9]+ (passed|failed|flaky|skipped|did not run)' "$out" | sed -E 's/^\s+//' | paste -sd, -)
+  [ "$rc" = 0 ] || fail e2e
 }
 
 # ---------------------------------------------------------------------------------------------
 # The command line
 
-NAME="" SPEC="" FROM=apply DRY=""
+NAME="" SPEC="" FROM=apply DRY="" ARGS=()
 while [ $# -gt 0 ]; do
   case "$1" in
     --list)
       for i in "${!IDS[@]}"; do printf '%-13s %s\n' "${IDS[$i]}" "${TITLES[$i]}"; done
       exit 0
       ;;
-    --from)
+    --continue-from)
       [ $# -ge 2 ] || usage
       FROM=$2
       shift 2
@@ -237,7 +313,7 @@ while [ $# -gt 0 ]; do
     --dry-run) DRY=1; shift ;;
     -*) usage ;;
     *)
-      if [ -z "$NAME" ]; then NAME=$1; elif [ -z "$SPEC" ]; then SPEC=$1; else usage; fi
+      if [ -z "$NAME" ]; then NAME=$1; else ARGS+=("$1"); fi
       shift
       ;;
   esac
@@ -247,22 +323,25 @@ done
 START=-1
 for i in "${!IDS[@]}"; do [ "${IDS[$i]}" = "$FROM" ] && START=$i; done
 [ "$START" -ge 0 ] || die "unknown step $FROM; the steps are: ${IDS[*]}"
-if [ "$FROM" = apply ]; then
-  [ -n "$SPEC" ] || die "a run from the first step needs a spec file"
-  [ -r "$SPEC" ] || die "cannot read the spec file $SPEC"
-  SPEC="$(cd "$(dirname "$SPEC")" && pwd -P)/$(basename "$SPEC")"
+if [ "$FROM" != apply ]; then
+  [ ${#ARGS[@]} -eq 0 ] || die "--continue-from continues merge-$NAME as it stands; it takes no commits or spec file"
+elif [ ${#ARGS[@]} -eq 1 ] && [ -f "${ARGS[0]}" ]; then
+  [ -r "${ARGS[0]}" ] || die "cannot read the spec file ${ARGS[0]}"
+  SPEC="$(cd "$(dirname "${ARGS[0]}")" && pwd -P)/$(basename "${ARGS[0]}")"
+else
+  [ ${#ARGS[@]} -gt 0 ] || die "a run from the first step needs the commits to pick or a spec file"
 fi
 
 missing=()
-for v in "${REQUIRED[@]}"; do [ -n "${!v}" ] || missing+=("$v"); done
+for v in "${REQUIRED[@]}"; do [ -n "${!v:-}" ] || missing+=("$v"); done
 [ ${#missing[@]} -eq 0 ] ||
   die "missing configuration: ${missing[*]} (scripts/gate/README.md, example in scripts/gate/gate.env.example)"
 WT=$TENKO_GATE_WORKTREE OUT=$TENKO_GATE_OUT_DIR
 T_MAIN=$TENKO_GATE_TARGET_DIR T_TESTS=$TENKO_GATE_TESTS_TARGET_DIR T_FUZZ=$TENKO_GATE_FUZZ_TARGET_DIR
 DISTRO=$TENKO_GATE_WSL_DISTRO WSL_CHECKOUT=$TENKO_GATE_WSL_CHECKOUT
-THREADS=${TENKO_GATE_TEST_THREADS:-6} JOBS=${TENKO_GATE_BUILD_JOBS:-6}
-[[ "$THREADS" =~ ^[1-9][0-9]*$ && "$JOBS" =~ ^[1-9][0-9]*$ ]] ||
-  die "TENKO_GATE_TEST_THREADS and TENKO_GATE_BUILD_JOBS are positive numbers"
+THREADS=${TENKO_GATE_TEST_THREADS:-6} JOBS=${TENKO_GATE_BUILD_JOBS:-6} MIN_FREE=${TENKO_GATE_MIN_FREE_GB:-0}
+[[ "$THREADS" =~ ^[1-9][0-9]*$ && "$JOBS" =~ ^[1-9][0-9]*$ && "$MIN_FREE" =~ ^[0-9]+$ ]] ||
+  die "TENKO_GATE_TEST_THREADS and TENKO_GATE_BUILD_JOBS are positive numbers, TENKO_GATE_MIN_FREE_GB a number"
 # Relative paths would land inside the worktree or, for the fuzz package, under fuzz/.
 for v in TENKO_GATE_WORKTREE TENKO_GATE_OUT_DIR TENKO_GATE_TARGET_DIR TENKO_GATE_TESTS_TARGET_DIR TENKO_GATE_FUZZ_TARGET_DIR; do
   [[ "${!v}" =~ ^([A-Za-z]:)?/ ]] || die "$v is not an absolute path: ${!v}"
@@ -270,6 +349,17 @@ done
 # The outputs of a run; a run with --from keeps its own beside those of the full run.
 P="$OUT/gate-$NAME$([ "$START" -gt 0 ] && echo "-from-$FROM")"
 NOTES="$OUT/gate-$NAME-alone.txt"
+# Shared by the runs of one name: the requested commits and the result a --continue-from run
+# builds on. The last green result holds the test count a later gate must reach.
+EXPECT="$OUT/gate-$NAME-expect.txt" RESULT="$OUT/gate-$NAME-result.txt" LAST_GREEN="$OUT/gate-last-green.txt"
+REGEN_SUBJECT="chore: regenerate the OpenAPI document, the UI types and the traces"
+BASE=origin/main CHECK_HEAD="" CURRENT=setup
+declare -A STATUS=() INFO=()
+mkdir -p "$OUT" || die "cannot create $OUT"
+if [ "$FROM" = apply ] && [ -z "$SPEC" ]; then
+  SPEC="$OUT/gate-$NAME-spec.txt"
+  printf 'pick %s\n' "${ARGS[@]}" > "$SPEC" || die "cannot write $SPEC"
+fi
 
 export CARGO_BUILD_JOBS=$JOBS CARGO_PROFILE_DEV_DEBUG=line-tables-only CARGO_INCREMENTAL=0
 export TENKO_DNSSEC_DOCKER=false TENKO_UI_STUB=1
@@ -286,7 +376,7 @@ if [ -n "$DRY" ]; then
       continue
     fi
     body=$(declare -f "step_${IDS[$i]//-/_}" | sed '1,2d;$d')
-    for v in T_MAIN T_TESTS T_FUZZ P NAME THREADS DISTRO WSL_CHECKOUT; do body=${body//\$$v/${!v}}; done
+    for v in T_MAIN T_TESTS T_FUZZ P NAME THREADS DISTRO WSL_CHECKOUT BASE; do body=${body//\$$v/${!v}}; done
     echo "$body"
   done
   exit 0
@@ -304,20 +394,46 @@ case "$GATE_DIR/" in
   "$WT_REAL"/*) die "run the gate from another checkout than TENKO_GATE_WORKTREE: its first step resets that worktree" ;;
 esac
 cd "$WT" || die "cannot enter $WT"
-if [ "$START" -gt 0 ]; then
-  [ "$(git rev-parse --abbrev-ref HEAD)" = "merge-$NAME" ] || die "--from $FROM continues merge-$NAME, which is not checked out in $WT"
+if [ "$MIN_FREE" -gt 0 ]; then
+  mkdir -p "$T_TESTS" || die "cannot create $T_TESTS"
+  free=$(df -BG --output=avail "$T_TESTS" | tail -1 | tr -dc 0-9)
+  [ "${free:-0}" -ge "$MIN_FREE" ] || die "the drive of $T_TESTS has ${free:-0} GB free, TENKO_GATE_MIN_FREE_GB asks for $MIN_FREE"
 fi
-mkdir -p "$OUT" || die "cannot create $OUT"
+if [ "$START" -gt 0 ]; then
+  [ "$(git rev-parse --abbrev-ref HEAD)" = "merge-$NAME" ] || die "--continue-from $FROM continues merge-$NAME, which is not checked out in $WT"
+  # The steps before the continued one count as the last run of this name left them, only when
+  # that run ended on this HEAD; otherwise they did not run, and the gate cannot be green.
+  if [ -r "$RESULT" ] && [ "$(sed -n 's/^head //p' "$RESULT")" = "$(git rev-parse HEAD)" ]; then
+    while read -r key val; do
+      case $key in
+        step) STATUS[${val%% *}]=${val#* } ;;
+        tests-*) INFO[$key]=$val ;;
+      esac
+    done < "$RESULT"
+  fi
+  for ((i = START; i < ${#IDS[@]}; i++)); do unset "STATUS[${IDS[$i]}]" "INFO[tests-${IDS[$i]}]"; done
+  [ "$START" -lt 2 ] || CHECK_HEAD=$(git rev-parse HEAD)
+fi
 LOG="$P.log"
 : > "$LOG" || die "cannot write $LOG"
 [ "$START" -gt 0 ] || : > "$NOTES"
+write_result GATE_RUNNING
 exec 3>&1 > "$LOG" 2>&1
 
 for ((i = START; i < ${#IDS[@]}; i++)); do
   CURRENT=${IDS[$i]}
   step "${TITLES[$i]}"
-  "step_${CURRENT//-/_}"
+  [ "$CURRENT" = apply ] || guard
+  "step_${CURRENT//-/_}" || fail "the step ended with status $?"
+  STATUS[$CURRENT]=pass
+  [ "$CURRENT" != regenerate ] || CHECK_HEAD=$(git rev-parse HEAD)
 done
+CURRENT=done
 step "done"
-echo "GATE_GREEN"
-finish GREEN
+guard
+not_passed=""
+for id in "${IDS[@]}"; do [ "${STATUS[$id]:-}" = pass ] || not_passed="$not_passed $id"; done
+[ -z "$not_passed" ] || fail "steps that did not run or pass on this HEAD:$not_passed"
+tell "GATE_GREEN"
+finish GREEN GATE_GREEN
+cp "$RESULT" "$LAST_GREEN" || tell "cannot copy the result to $LAST_GREEN"
