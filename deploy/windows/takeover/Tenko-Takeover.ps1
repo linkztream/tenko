@@ -3251,9 +3251,9 @@ function Get-TkPhase4 {
                             $diff = @(Compare-Object -CaseSensitive -ReferenceObject $shownKept -DifferenceObject $afterKept)
                             $soaNow = Invoke-TkRemote -Server $pdc -Name ReadSoa -Arguments @($zone.name) | Select-Object -Last 1
                             $timers = [string]$soaNow.Timers
-                            if ($timers -ne $plan.Timers) { $diff += [pscustomobject]@{ InputObject = "start of authority timers $timers, shown $($plan.Timers)" } }
+                            if ($timers -ne $plan.Timers) { $diff += @{ InputObject = "start of authority timers $timers, shown $($plan.Timers)" } }
                             # The object form of a record write may leave the record as it was without an error.
-                            if ($mname -and ([string]$soaNow.Mname -cne $mname -or [string]$soaNow.Rname -cne $rname)) { $diff += [pscustomobject]@{ InputObject = "start of authority names $([string]$soaNow.Mname) $([string]$soaNow.Rname), recorded $mname $rname" } }
+                            if ($mname -and ([string]$soaNow.Mname -cne $mname -or [string]$soaNow.Rname -cne $rname)) { $diff += @{ InputObject = "start of authority names $([string]$soaNow.Mname) $([string]$soaNow.Rname), recorded $mname $rname" } }
                         }
                         if ($diff.Count -gt 0) { Exit-TkTakeover 4 "the copy of $($zone.name) on $pdc differs from what was shown in $($diff.Count) records (first: $(ConvertTo-TkSafeText (([string]$diff[0].InputObject) -replace "`t", ' ttl '))); nothing of it reached the directory" }
                     }
@@ -3838,7 +3838,7 @@ function Write-TkLeaseBack {
             if ($value -lt $start -or $value -gt $end) { continue }
             if (@($excluded | Where-Object { $value -ge $_[0] -and $value -le $_[1] }).Count -gt 0) { continue }
             if ($reserved.ContainsKey($ip) -and $reserved[$ip] -ne $leases[$ip].client) { continue }
-            $write += [pscustomobject]@{ Ip = $ip; Client = $leases[$ip].client; Seconds = [int]$leases[$ip].seconds }
+            $write += @{ Ip = $ip; Client = $leases[$ip].client; Seconds = [int]$leases[$ip].seconds }
         }
         # Windows accepts a written lease and does not replicate it: each server on its own.
         foreach ($holder in $holders) {
