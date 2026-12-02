@@ -49,6 +49,8 @@ socket2 = { workspace = true }
 tenko-core = { workspace = true }
 tenko-jobs = { workspace = true }
 tenko-krb = { workspace = true }
+# The reverse names of addresses (src/placement.rs).
+tenko-net = { workspace = true }
 tenko-store = { workspace = true }
 tenko-vault = { workspace = true }
 thiserror = { workspace = true }

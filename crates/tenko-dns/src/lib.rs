@@ -34,6 +34,7 @@ pub mod index;
 pub mod log;
 pub mod metrics;
 pub mod name;
+pub mod placement;
 pub mod policy;
 pub mod querylog;
 pub mod rate;
