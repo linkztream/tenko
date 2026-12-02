@@ -1467,8 +1467,9 @@ Describe 'The DNS reverse' {
     It 'integrates nothing that differs from what was shown, record by record' {
         $script:world.fixIgnored = $true
         Invoke-FakeRun -Reverse -Answers @('corp.example.test', 'no') | Should -Be 4
-        # The first zone's apex NS, which the fix-up did not write, is the first difference.
-        $script:lastError | Should -Match 'corp\.example\.test on dc1\.corp\.example\.test differs from what was shown in 3 records \(first: corp\.example\.test\|NS\|tenko\.corp\.example\.test\); nothing of it reached the directory'
+        # The domain zone's apex NS is written; the locator record set back below the apex is not.
+        $script:lastError | Should -Match '^the copy of _msdcs\.corp\.example\.test on dc1\.corp\.example\.test differs from what was shown in 1 records \(first: _ldap\._tcp\.dc\._msdcs\.corp\.example\.test\|SRV\|0 100 389 evil\.corp\.example\.test\); nothing of it reached the directory'
+        $script:world.zones['corp.example.test'].dc1.Ds | Should -BeTrue
         @($script:world.records['_msdcs.corp.example.test'] | Where-Object { $_.Data -match 'evil' }).Count | Should -Be 0
         $script:world.zones['_msdcs.corp.example.test'].dc1.Ds | Should -BeFalse
     }

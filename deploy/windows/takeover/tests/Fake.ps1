@@ -90,7 +90,7 @@ function Get-FakeWorld {
         nextRid = 1400
         gpo = ''; gpoMark = ''
         # The PDC emulator's file-backed copies, records Tenko adds once read (lateAdds), a
-        # restore that stops after the removal, a fix-up that writes nothing, the zones a
+        # restore that stops after the removal, a fix-up that writes nothing below the apex, the zones a
         # fix-up ran on (fixed) and the start of authority names written there (soaSet).
         copies = @{}; lateAdds = @{}; restoreBreaks = $false; restoreBroken = $false; fixIgnored = $false; soaIgnored = $false; soaUnread = $false; soaSet = @{}; soa = $soa; fixed = @{}
         twoScopes = $false; staleReads = 0; staleList = @(); restartFailsOn = ''
@@ -391,10 +391,9 @@ function Invoke-FakeRemote {
             @{ Type = $z.Type; Ds = $z.Ds; Update = $z.Update }
         }
         'ApplyZoneFix' {
-            if (-not $w.fixIgnored) {
-                foreach ($fix in @($a[1] | Where-Object { $null -ne $_ })) {
-                    $w.copies[$a[0]] = @(@($w.copies[$a[0]] | Where-Object { -not ($_.Name -eq $fix.Name -and @($fix.Types) -contains $_.Type) }) + @($fix.Records | ForEach-Object { [pscustomobject]@{ Name = $fix.Name; Type = $_.Type; Data = $_.Data } }))
-                }
+            # A fix-up that leaves every name below the apex as it was (fixIgnored).
+            foreach ($fix in @($a[1] | Where-Object { $null -ne $_ -and -not ($w.fixIgnored -and $_.Name -ne '@') })) {
+                $w.copies[$a[0]] = @(@($w.copies[$a[0]] | Where-Object { -not ($_.Name -eq $fix.Name -and @($fix.Types) -contains $_.Type) }) + @($fix.Records | ForEach-Object { [pscustomobject]@{ Name = $fix.Name; Type = $_.Type; Data = $_.Data } }))
             }
             # An administrator of the PDC emulator may change a time to live meanwhile (ttlTamper).
             if ($w.ttlTamper) { $w.copies[$a[0]] = @($w.copies[$a[0]] | ForEach-Object { if ($_.Name -eq 'pc1') { [pscustomobject]@{ Name = $_.Name; Type = $_.Type; Data = $_.Data; Ttl = '1' } } else { $_ } }) }
