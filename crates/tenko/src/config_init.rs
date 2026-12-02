@@ -434,6 +434,24 @@ mod tests {
         }
     }
 
+    // The MSI passes `--data-dir "[TENKO_DATA_DIR]."` so that a directory typed with a
+    // trailing backslash cannot escape the closing quote (deploy/windows/wix/Package.wxs).
+    #[cfg(windows)]
+    #[test]
+    fn a_trailing_dot_of_the_data_directory_is_dropped() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let out = dir.path().join("tenko.toml");
+        let data = dir.path().join("data");
+        for given in [r"data.", r"data\."] {
+            let given = PathBuf::from(format!("{}\\{given}", dir.path().display()));
+            let mut a = args(&out, &given);
+            a.force = true;
+            let (status, _, stderr) = run(&a);
+            assert_eq!(status, exit::OK, "{stderr}");
+            assert_eq!(load(&out).data_dir, data, "{}", given.display());
+        }
+    }
+
     #[test]
     fn strings_are_quoted_for_toml() {
         assert_eq!(
