@@ -83,7 +83,7 @@ use tenko_core::{
         tables::{ACLS, JOURNAL, JOURNAL_BYTES, NAME_OWNERS, RRSETS, TRANSFER_STATE, ZONES},
     },
     ipam::Stamp,
-    metrics::{Counter, Desc, Registry},
+    metrics::{Counter, Desc},
 };
 use tenko_store::{KeyRange, ReadConsistency, ReadView, ReadViewExt, Store, WriteBatch};
 use tenko_vault::Vault;
@@ -270,12 +270,6 @@ pub static WRITE_EXHAUSTED: Counter = Counter::new(Desc::counter(
     "tenko_dns_zone_write_exhausted",
     "Zone writes refused because the zone kept changing over every attempt",
 ));
-
-/// Registers the zone write families with `registry`.
-pub fn register_metrics(registry: &Registry) {
-    registry.register(&WRITE_RETRIES);
-    registry.register(&WRITE_EXHAUSTED);
-}
 
 /// Adds the write of `new` over `old` (or a new RRset) to `batch`, with its counters.
 ///

@@ -255,6 +255,9 @@ pub(crate) fn register(registry: &Registry) {
         &tenko_store::raft::COMMIT_STAGES,
         &tenko_ipam::reconcile::INGEST_BATCHES,
         &tenko_ipam::reconcile::INGEST_FACTS,
+        // The zone service's writers run on the controller, whether or not its dns role runs.
+        &tenko_dns::zone::WRITE_RETRIES,
+        &tenko_dns::zone::WRITE_EXHAUSTED,
     ] {
         registry.register(family);
     }

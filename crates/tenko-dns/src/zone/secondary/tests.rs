@@ -630,6 +630,12 @@ fn a_transfer_bumps_the_zone_set_only_when_its_ns_changes() {
             host: name("ns2.example.test"),
         },
     );
-    let changed = Fetched::Full { records, bytes: 0 };
+    let changed = Fetched::Full {
+        records: records.clone(),
+        bytes: 0,
+    };
     assert_eq!(bumps(&changed), 1, "the NS set changed");
+    records.remove(1);
+    let removed = Fetched::Full { records, bytes: 0 };
+    assert_eq!(bumps(&removed), 1, "the NS set removed");
 }

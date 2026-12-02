@@ -83,6 +83,8 @@ Request and process counters:
 | `tenko_store_commit_stage_duration_seconds` | histogram | `stage` | Where the time of a commit goes on the controller whose coalescer proposed the entry (usually the leader; a former leader whose entry commits after it stepped down also counts `commit`, `apply` and `wake`), for the writes queued there: `queue` from a write's enqueue to the hand-over of its Raft entry (the wait for one of the entries in flight, a hand-over of leadership and the packing of the entry), once per write; then once per entry `append` to the flush of its log record, `commit` to the Raft commit (at once on one voter, else the quorum's answer), `apply` to the end of the apply, and `wake` to the answer the writers get. The same buckets |
 | `tenko_ipam_ingest_batches_total` | counter | | Observation batches of connectors and probes that the reconciler ingested on this controller |
 | `tenko_ipam_ingest_facts_total` | counter | | Observations (facts) in those batches |
+| `tenko_dns_zone_write_retries_total` | counter | | Zone writes on this controller (records API, dynamic updates, DHCP names, zone changes) planned again because the zone changed meanwhile |
+| `tenko_dns_zone_write_exhausted_total` | counter | | Zone writes on this controller refused because the zone kept changing over every attempt |
 
 Gauges set by the timer:
 
@@ -177,8 +179,6 @@ Zone transfers, dynamic updates and signing ([dns.md](dns.md)), registered when 
 | `tenko_dns_xfr_bytes_total` | counter | `direction` | Octets of transfer messages, `in` or `out` |
 | `tenko_dns_updates_total` | counter | `outcome`, `auth` | Dynamic updates (RFC 2136), by outcome (`ok`, `prerequisite`, `refused`, `notauth`, `formerr`, `failed`) and signature (`none`, `tsig`, `gss`) |
 | `tenko_dns_update_duration_seconds` | histogram | | Time from the arrival of an update to its answer |
-| `tenko_dns_zone_write_retries_total` | counter | | Zone writes planned again because the zone changed meanwhile |
-| `tenko_dns_zone_write_exhausted_total` | counter | | Zone writes refused because the zone kept changing over every attempt |
 | `tenko_dns_tkey_total` | counter | `outcome` | TKEY negotiations (GSS-TSIG): `established`, `continue`, `deleted`, `mechanism`, `token`, `skew`, `kvno`, `limit`, `unknown_context` |
 | `tenko_dns_gss_contexts` | gauge | `state` | GSS-TSIG security contexts the node holds: `negotiating`, `established` |
 | `tenko_dns_gss_establish_seconds` | histogram | | Time from a TKEY query's arrival to the established context |

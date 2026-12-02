@@ -247,7 +247,7 @@ pub(crate) fn plan(
     max_changes: usize,
 ) -> ZoneResult<BatchPlan> {
     let mut batch = WriteBatch::for_request(cx);
-    let (diff, serials) = stage_records(view, zone, changes, cx, limits, max_changes, &mut batch)?;
+    let (diff, serials) = stage_zone(view, zone, changes, cx, limits, max_changes, &mut batch)?;
     let batch = (!diff.is_empty()).then_some(batch);
     Ok(BatchPlan {
         diff,
@@ -256,15 +256,10 @@ pub(crate) fn plan(
     })
 }
 
-/// Stages `changes` into a caller's `batch` planned on `view`: [`check`], then the RRsets
-/// with the revisions they were read at, the serial step and journal entry of each scope,
-/// and the audit record. An empty diff stages nothing. One zone is staged once per batch:
-/// a second staging would step the serial again from the same SOA.
-///
-/// # Errors
-///
-/// As [`plan`].
-pub fn stage_records(
+/// [`check`], then [`stage`] into `batch`; refused when `batch` already appends to a journal
+/// of the zone: a second staging would step the serial from the same SOA and write its
+/// journal entry at the same key, so the first change would be lost to IXFR.
+fn stage_zone(
     view: &dyn ReadView,
     zone: &Zone,
     changes: &[Change],
@@ -273,6 +268,16 @@ pub fn stage_records(
     max_changes: usize,
     batch: &mut WriteBatch,
 ) -> ZoneResult<(Vec<Diff>, Vec<SerialStep>)> {
+    if journal::appended_scopes(batch)
+        .iter()
+        .any(|(id, _)| *id == zone.id)
+    {
+        return Err(ZoneError::new(
+            tenko_core::error::codes::INTERNAL,
+            500,
+            format!("the batch already holds a change of zone {}", zone.name),
+        ));
+    }
     let checked = check(view, zone, changes, cx, max_changes)?;
     stage(view, zone, changes, cx, limits, checked, batch)
 }
@@ -806,6 +811,31 @@ impl ZoneService {
             .write_records(cx, zone, &[changes], true, None, None, None)
             .await?
             .0)
+    }
+
+    /// Stages a change of `zone`'s RRsets into a caller's `batch` planned on `view`, as
+    /// [`ZoneService::change_records`] plans it: the zone row and the service's limits read
+    /// here, the RRsets with the revisions they were read at, the serial step and journal
+    /// entry of each scope, and the audit record. An empty diff stages nothing. The caller
+    /// owns the fence and the job record; the rules of DHCP's writer are not applied here. A
+    /// caller that proposes the batch itself goes through [`journal::propose_or_trim`], so a
+    /// write refused for disk room still trims the journals.
+    ///
+    /// # Errors
+    ///
+    /// As [`ZoneService::change_records`]; `sys.internal` when `batch` already holds a
+    /// change of the zone.
+    pub fn stage_records(
+        &self,
+        view: &dyn ReadView,
+        zone: ZoneId,
+        changes: &[Change],
+        cx: &RequestCtx,
+        batch: &mut WriteBatch,
+    ) -> ZoneResult<(Vec<Diff>, Vec<SerialStep>)> {
+        let row = Self::zone(view, zone)?;
+        let (limits, max_changes) = (self.config.journal, self.config.max_changes);
+        stage_zone(view, &row.zone, changes, cx, limits, max_changes, batch)
     }
 
     /// [`ZoneService::change_records`] for a leader service: with `fence`, the batch commits

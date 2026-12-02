@@ -1891,13 +1891,14 @@ fn ns(owner: &str, host: &str) -> Change {
 }
 
 fn stage_on(
+    service: &ZoneService,
     view: &dyn tenko_store::ReadView,
-    zone: &tenko_core::dns::Zone,
+    zone: tenko_core::dns::ZoneId,
     changes: &[Change],
     batch: &mut WriteBatch,
 ) -> (Vec<super::records::Diff>, Vec<super::records::SerialStep>) {
-    let limits = JournalLimits::default();
-    super::records::stage_records(view, zone, changes, &cx(), limits, usize::MAX, batch)
+    service
+        .stage_records(view, zone, changes, &cx(), batch)
         .expect("staged")
 }
 
@@ -1933,8 +1934,28 @@ async fn the_zone_set_moves_with_zones_scopes_kinds_and_ns_only() {
     moved("a delegation NS").await;
     write(vec![ns("example.test", "ns2.example.test")]).await;
     moved("an apex NS (the accepted over-bump)").await;
+    let removal = Change {
+        op: Op::Delete,
+        records: Vec::new(),
+        ..ns("sub.example.test", "ns1.sub.example.test")
+    };
+    write(vec![removal]).await;
+    moved("a delegation removed").await;
 
+    let server = tenko_core::dns::PrimaryServer {
+        address: "192.0.2.53".parse().expect("address"),
+        port: 53,
+        key: None,
+        xot: false,
+        tls_name: None,
+    };
+    // A forward zone holds no records, so only the update's own bump moves a scope change.
     let mut scoped = new_zone("two.test");
+    scoped.kind = ZoneKind::Forward;
+    scoped.name_servers = Vec::new();
+    scoped.source = Some(tenko_core::dns::SecondarySource {
+        primaries: vec![server.clone()],
+    });
     scoped.scopes = vec![tenko_core::dns::ZoneScope {
         name: ScopeName::new("inside").expect("scope"),
         description: None,
@@ -1949,7 +1970,7 @@ async fn the_zone_set_moves_with_zones_scopes_kinds_and_ns_only() {
         .update(&cx(), two.id, only_default, None)
         .await
         .expect("a scope removed");
-    moved("a scope removal").await;
+    moved("a scope removal on a zone without data").await;
     let description = super::ZoneChange {
         description: Some("lab".to_owned()),
         ..super::ZoneChange::default()
@@ -1961,13 +1982,7 @@ async fn the_zone_set_moves_with_zones_scopes_kinds_and_ns_only() {
     moved("no: a description").await;
 
     let flip = tenko_core::dns::ZoneFlip::Secondary {
-        primaries: vec![tenko_core::dns::PrimaryServer {
-            address: "192.0.2.53".parse().expect("address"),
-            port: 53,
-            key: None,
-            xot: false,
-            tls_name: None,
-        }],
+        primaries: vec![server],
     };
     service
         .flip(&cx(), zone.id, &flip, None)
@@ -2005,8 +2020,8 @@ async fn two_services_one_store_cannot_both_commit_one_view() {
         WriteBatch::for_request(&cx()),
         WriteBatch::for_request(&cx()),
     );
-    stage_on(view_one.as_ref(), &zone, &one, &mut batch_one);
-    stage_on(view_two.as_ref(), &zone, &two, &mut batch_two);
+    stage_on(&first, view_one.as_ref(), zone.id, &one, &mut batch_one);
+    stage_on(&second, view_two.as_ref(), zone.id, &two, &mut batch_two);
     store.propose(batch_one).await.expect("the first commits");
     store
         .propose(batch_two)
@@ -2034,7 +2049,7 @@ async fn stage_records_commits_with_the_callers_rows_and_an_empty_diff_writes_no
     let host = [a("host.example.test", &["192.0.2.7"])];
     let view = service.view(None).await.expect("view");
     let mut batch = WriteBatch::for_request(&cx());
-    let (diff, serials) = stage_on(view.as_ref(), &zone, &host, &mut batch);
+    let (diff, serials) = stage_on(&service, view.as_ref(), zone.id, &host, &mut batch);
     assert_eq!((diff.len(), serials.len()), (1, 1));
     batch.bump(caller.clone());
     let mut refused = batch.clone();
@@ -2056,7 +2071,7 @@ async fn stage_records_commits_with_the_callers_rows_and_an_empty_diff_writes_no
     assert_eq!(summary(&service, zone.id).await.rrsets, 3);
 
     let mut again = WriteBatch::for_request(&cx());
-    let (diff, serials) = stage_on(view.as_ref(), &zone, &host, &mut again);
+    let (diff, serials) = stage_on(&service, view.as_ref(), zone.id, &host, &mut again);
     assert!(diff.is_empty() && serials.is_empty());
     assert!(again.mutations.is_empty() && again.preconditions.is_empty() && again.audit.is_empty());
     let outcome = service
@@ -2064,6 +2079,68 @@ async fn stage_records_commits_with_the_callers_rows_and_an_empty_diff_writes_no
         .await
         .expect("no change");
     assert!(outcome.written.is_none(), "no revision, no job");
+}
+
+/// A second change of one zone staged into the same batch is refused: it would step the
+/// serial from the same SOA and write its journal entry over the first one's.
+#[tokio::test]
+async fn stage_records_refuses_a_second_change_of_one_zone_in_one_batch() {
+    let (service, _) = new_service();
+    let zone = service
+        .create(&cx(), new_zone("example.test"))
+        .await
+        .expect("create")
+        .zone;
+    let view = service.view(None).await.expect("view");
+    let mut batch = WriteBatch::for_request(&cx());
+    let first = [a("one.example.test", &["192.0.2.1"])];
+    stage_on(&service, view.as_ref(), zone.id, &first, &mut batch);
+    let staged = batch.clone();
+    let second = [a("two.example.test", &["192.0.2.2"])];
+    let error = service
+        .stage_records(view.as_ref(), zone.id, &second, &cx(), &mut batch)
+        .expect_err("a second staging of the zone");
+    assert_eq!(error.coded().code, "sys.internal");
+    assert_eq!(batch, staged, "the refused staging adds nothing");
+}
+
+/// The zone row is read from the caller's view, not taken from the caller: SOA values
+/// changed after the caller last read the zone are kept by the staged serial step.
+#[tokio::test]
+async fn stage_records_reads_the_zone_from_the_view() {
+    let (service, store) = new_service();
+    let zone = service
+        .create(&cx(), new_zone("example.test"))
+        .await
+        .expect("create")
+        .zone;
+    let mut soa = zone.soa.clone();
+    soa.rname = name("dns-admin.example.test");
+    let change = super::ZoneChange {
+        soa: Some(soa),
+        ..super::ZoneChange::default()
+    };
+    service
+        .update(&cx(), zone.id, change, None)
+        .await
+        .expect("the SOA values change");
+    let view = service.view(None).await.expect("view");
+    let mut batch = WriteBatch::for_request(&cx());
+    let host = [a("host.example.test", &["192.0.2.7"])];
+    stage_on(&service, view.as_ref(), zone.id, &host, &mut batch);
+    store.propose(batch).await.expect("commit");
+    let view = service.view(None).await.expect("view");
+    let key = tenko_core::dns::RrSetKey {
+        zone: zone.id,
+        scope: ScopeName::DEFAULT,
+        name: name("example.test"),
+        rtype: Rtype::SOA,
+    };
+    let (rrset, _) = view.get_typed(&RRSETS, &key).expect("read").expect("SOA");
+    assert!(
+        matches!(super::soa_data(&rrset), Some(RecordData::Soa { rname, .. }) if rname == name("dns-admin.example.test")),
+        "{rrset:?}"
+    );
 }
 
 /// A store that commits one other batch just before the first batch proposed through it,
@@ -2140,7 +2217,7 @@ async fn a_zone_create_beside_an_ns_write_plans_again_and_both_commit() {
     let view = service.view(None).await.expect("view");
     let mut delegation = WriteBatch::for_request(&cx());
     let delegate = [ns("sub.example.test", "ns1.sub.example.test")];
-    stage_on(view.as_ref(), &zone, &delegate, &mut delegation);
+    stage_on(&service, view.as_ref(), zone.id, &delegate, &mut delegation);
     let interloper = Arc::new(Interloper {
         inner: Arc::clone(&store),
         first: std::sync::Mutex::new(Some(delegation)),
@@ -2151,10 +2228,14 @@ async fn a_zone_create_beside_an_ns_write_plans_again_and_both_commit() {
         None,
         ZoneConfig::default(),
     );
+    // The counters are process-wide: nextest runs each test in a process of its own.
+    let (retries, exhausted) = (super::WRITE_RETRIES.get(), super::WRITE_EXHAUSTED.get());
     creating
         .create(&cx(), new_zone("other.test"))
         .await
         .expect("the create plans again and commits");
+    assert_eq!(super::WRITE_RETRIES.get() - retries, 1, "one plan again");
+    assert_eq!(super::WRITE_EXHAUSTED.get(), exhausted, "nothing exhausted");
     assert_eq!(
         interloper
             .zone_writes

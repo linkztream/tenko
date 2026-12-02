@@ -847,7 +847,6 @@ pub(crate) async fn start(parts: Parts<'_>) -> Result<(DnsRole, String), StartEr
     tenko_dns::xfr::register_metrics(metrics);
     // WP6.2: the update families.
     tenko_dns::update::register_metrics(metrics);
-    tenko_dns::zone::register_metrics(metrics);
     // WP13.2: the families of TKEY and GSS-TSIG.
     tenko_dns::metrics::register_gss(metrics);
     // WP10.1: the recursive resolver's families, when it runs.
