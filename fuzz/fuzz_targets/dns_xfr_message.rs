@@ -8,19 +8,22 @@
 //! read) to messages that read to the same facts; and that the records of an answer that reads
 //! are written by the transfer writer into messages of at most `MAX_TRANSFER_MESSAGE` octets
 //! that read back to the same records, the SOA data with its serial. The records of an answer
-//! that a copy can hold compare equal with that copy, and with one RRset left out of the copy
-//! show exactly that RRset's records, each difference's data at most 255 characters.
+//! that a copy can hold compare equal with that copy; an RRset only one side holds, or held
+//! with another TTL, shows exactly its records on the side that holds them; each difference's
+//! data is at most 255 characters.
+
+use std::collections::BTreeMap;
 
 use libfuzzer_sys::fuzz_target;
 use tenko_core::{
     Principal, SystemComponent, Timestamp,
     dns::{
-        CompareSide, DnssecPolicy, Rtype, SerialPolicy, SoaDefaults, TransferPolicy, UpdatePolicy,
+        CompareSide, CompareState, ControllerCompare, DnsName, DnssecPolicy, Rtype, SerialPolicy, SoaDefaults, TransferPolicy, UpdatePolicy,
         Zone, ZoneId, ZoneKind, ZoneScope,
     },
     ipam::Stamp,
 };
-use tenko_dns::zone::compare::{Compared, compare_records, copy_of};
+use tenko_dns::zone::compare::{compare_records, copy_of};
 use tenko_dns::xfr::{
     self,
     message::{
@@ -102,22 +105,41 @@ fn compared(apex: &Record, records: &[Record]) {
     let Ok(copy) = copy_of(&zone, &fetched) else {
         return;
     };
-    let same = compare_records(&zone, &copy, &fetched, &[]).expect("a copy compares");
-    assert_eq!(same, Compared::default());
+    let compare = |tenko: &BTreeMap<_, _>| {
+        let mut out = ControllerCompare::default();
+        compare_records(&zone, tenko, fetched.clone(), &[], &mut out).expect("a copy compares");
+        assert!(out.differences.iter().all(|d| d.data.chars().count() <= 255));
+        out
+    };
+    let same = compare(&copy);
+    assert_eq!((same.state, same.only_controller, same.only_tenko), (CompareState::Equal, 0, 0));
     let apex_soa = (zone.name.clone(), Rtype::SOA);
-    if let Some(key) = copy.keys().find(|key| **key != apex_soa).cloned() {
-        let mut fewer = copy.clone();
-        let gone = fewer.remove(&key).expect("held");
-        let missing = compare_records(&zone, &fewer, &fetched, &[]).expect("a copy compares");
-        assert_eq!(
-            (missing.only_controller as usize, missing.only_tenko),
-            (gone.rdata.len(), 0)
-        );
-        for difference in &missing.differences {
-            assert_eq!(difference.side, CompareSide::Controller);
-            assert!(difference.data.chars().count() <= 255);
-        }
+    let Some((key, set)) = copy.iter().find(|(key, _)| **key != apex_soa) else {
+        return;
+    };
+    let n = u32::try_from(set.rdata.len()).expect("an RRset");
+    // The RRset only the controller holds, then only Tenko (at a new owner), then with
+    // another TTL on Tenko's side: each of its records differs on its side.
+    let mut changed = copy.clone();
+    changed.remove(key);
+    let only = compare(&changed);
+    assert_eq!((only.only_controller, only.only_tenko), (n, 0));
+    assert!(only.differences.iter().all(|d| d.side == CompareSide::Controller));
+    let owner = DnsName::new(&format!("tenko-only.{}", zone.name)).ok();
+    if let Some(owner) = owner.filter(|owner| !copy.contains_key(&(owner.clone(), set.rtype))) {
+        let mut extra = set.clone();
+        extra.name = owner.clone();
+        changed = copy.clone();
+        changed.insert((owner, set.rtype), extra);
+        let only = compare(&changed);
+        assert_eq!((only.only_controller, only.only_tenko), (0, n));
     }
+    let mut ttl = set.clone();
+    ttl.ttl = ttl.ttl.wrapping_add(1);
+    changed = copy.clone();
+    changed.insert(key.clone(), ttl);
+    let moved = compare(&changed);
+    assert_eq!((moved.only_controller, moved.only_tenko), (n, n));
 }
 
 fuzz_target!(|data: &[u8]| {

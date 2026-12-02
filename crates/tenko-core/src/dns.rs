@@ -3116,6 +3116,8 @@ pub struct ZoneCompareReport {
     pub zone: ZoneId,
     /// The serial of Tenko's copy as compared.
     pub serial: Option<u32>,
+    /// The store revision Tenko's copy was read at.
+    pub revision: Revision,
     /// Whether every controller is `equal`.
     pub equal: bool,
     /// The controllers in the plan's order.

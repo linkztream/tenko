@@ -57,17 +57,6 @@ pub(crate) struct Controller {
     pub(crate) addresses: Vec<SocketAddr>,
 }
 
-/// What a controller's zone holds that Tenko's copy does not, and the reverse.
-#[derive(Debug, Default, PartialEq, Eq)]
-pub struct Compared {
-    /// Records only the controller holds.
-    pub only_controller: u32,
-    /// Records only Tenko's copy holds.
-    pub only_tenko: u32,
-    /// The first [`LISTED`] of them.
-    pub differences: Vec<CompareDifference>,
-}
-
 /// The RRsets a transfer of the whole zone `fetched` writes as `zone`'s copy.
 ///
 /// # Errors
@@ -81,8 +70,9 @@ pub fn copy_of(
     target(zone, &BTreeMap::new(), fetched, &stamp)
 }
 
-/// Compares a controller's transfer with Tenko's copy `tenko` by the module's rules; `own` are
-/// the apex NS names left out.
+/// Compares a controller's transfer with Tenko's copy `tenko` by the module's rules into
+/// `out` (its serial, state, counts and first differences); `own` are the apex NS names left
+/// out. The transfer's records are dropped once its copy is built.
 ///
 /// # Errors
 ///
@@ -90,13 +80,16 @@ pub fn copy_of(
 pub fn compare_records(
     zone: &Zone,
     tenko: &BTreeMap<(DnsName, Rtype), RrSet>,
-    fetched: &Fetched,
+    fetched: Fetched,
     own: &[DnsName],
-) -> Result<Compared, FetchError> {
-    let theirs = copy_of(zone, fetched)?;
+    out: &mut ControllerCompare,
+) -> Result<(), FetchError> {
+    let theirs = copy_of(zone, &fetched)?;
+    out.serial = fetched.serial();
+    drop(fetched);
     let own: Vec<Vec<u8>> = own.iter().map(DnsName::to_wire).collect();
     let kept = |set| kept(set, &zone.name, &own);
-    let mut out = Compared::default();
+    let mut counts = [0u32; 2];
     let keys: BTreeSet<&(DnsName, Rtype)> = theirs.keys().chain(tenko.keys()).collect();
     for key @ (name, rtype) in keys {
         if *rtype == Rtype::SOA && *name == zone.name {
@@ -105,18 +98,12 @@ pub fn compare_records(
         let (controller, ours) = (kept(theirs.get(key)), kept(tenko.get(key)));
         // Another TTL makes the whole RRset differ, unless one side holds none of it.
         let same_ttl = controller.0 == ours.0 || controller.1.is_empty() || ours.1.is_empty();
-        for (side, (ttl, mine), other) in [
-            (CompareSide::Controller, &controller, &ours.1),
-            (CompareSide::Tenko, &ours, &controller.1),
+        for (index, side, (ttl, mine), other) in [
+            (0, CompareSide::Controller, &controller, &ours.1),
+            (1, CompareSide::Tenko, &ours, &controller.1),
         ] {
-            for rdata in mine
-                .iter()
-                .filter(|rdata| !same_ttl || !other.contains(rdata))
-            {
-                *match side {
-                    CompareSide::Controller => &mut out.only_controller,
-                    CompareSide::Tenko => &mut out.only_tenko,
-                } += 1;
+            for rdata in mine.iter().filter(|r| !same_ttl || !other.contains(r)) {
+                counts[index] += 1;
                 if out.differences.len() < LISTED {
                     out.differences.push(CompareDifference {
                         name: name.clone(),
@@ -129,7 +116,13 @@ pub fn compare_records(
             }
         }
     }
-    Ok(out)
+    [out.only_controller, out.only_tenko] = counts;
+    out.state = if counts == [0, 0] {
+        CompareState::Equal
+    } else {
+        CompareState::Differs
+    };
+    Ok(())
 }
 
 /// An RRset's TTL and its data, without the apex NS records that name `own`.
@@ -194,8 +187,13 @@ async fn compare_one(
         if Instant::now() >= end {
             break;
         }
-        out.address = Some(address.ip());
-        let result = async {
+        // Each address starts afresh: nothing of an earlier one stays in the result.
+        out = ControllerCompare {
+            name: controller.name.clone(),
+            address: Some(address.ip()),
+            ..ControllerCompare::default()
+        };
+        let fetched = async {
             let refused = |refusal| FetchError::failed(format!("{address} is {refusal}"));
             policy.check(address.ip()).map_err(refused)?;
             let primary = Primary {
@@ -206,44 +204,30 @@ async fn compare_one(
             // `exchange`, not `fetch`: a compare counts in no transfer metric.
             let exchange = exchange(&primary, &zone.name, TYPE_AXFR, None, limits);
             (tokio::time::timeout_at(end, exchange).await).unwrap_or_else(|_| {
-                Err(FetchError::failed(
-                    "the compare's deadline ended this transfer",
-                ))
+                Err(FetchError::failed("the compare's deadline ended this transfer"))
             })
         }
         .await;
-        let result = result.and_then(|fetched| {
-            out.serial = fetched.serial();
-            compare_records(zone, tenko, &fetched, own)
-        });
-        match result {
-            Ok(compared) => {
-                let equal = compared.only_controller + compared.only_tenko == 0;
-                out.state = if equal {
-                    CompareState::Equal
-                } else {
-                    CompareState::Differs
-                };
-                Compared {
-                    only_controller: out.only_controller,
-                    only_tenko: out.only_tenko,
-                    differences: out.differences,
-                } = compared;
-                out.detail = None;
-                return out;
-            }
+        // A refusal, and a zone the copy cannot hold, end the tries: another address of the
+        // same controller must not stand in for its answer.
+        let (error, last) = match fetched {
+            Ok(fetched) => match compare_records(zone, tenko, fetched, own, &mut out) {
+                Ok(()) => return out,
+                Err(error) => (error, true),
+            },
             Err(error) => {
                 let refused = error.code == codes::TRANSFER_REFUSED;
-                out.state = if refused {
-                    CompareState::Refused
-                } else {
-                    CompareState::Failed
-                };
-                out.detail = Some(error.detail);
-                if refused {
-                    return out;
-                }
+                (error, refused)
             }
+        };
+        out.state = if error.code == codes::TRANSFER_REFUSED {
+            CompareState::Refused
+        } else {
+            CompareState::Failed
+        };
+        out.detail = Some(error.detail);
+        if last {
+            return out;
         }
     }
     out
@@ -291,7 +275,7 @@ impl ZoneService {
         let end = Instant::now() + deadline;
         // One view: the copy at one revision, whatever a refresh writes meanwhile.
         let view = self.view(None).await?;
-        let zone = Self::zone(view.as_ref(), id)?.zone;
+        let (zone, revision) = (Self::zone(view.as_ref(), id)?.zone, view.revision());
         let default = |set: &RrSet| set.scope == ScopeName::DEFAULT;
         let read = move || flip::scan(view.as_ref(), id, default, usize::MAX);
         let tenko: BTreeMap<_, _> = (tokio::task::spawn_blocking(read).await)
@@ -318,12 +302,14 @@ impl ZoneService {
                 .with_context("zone", zone.name.as_str())
                 .with_context("run", run.to_string())
                 .with_context("serial", serial.map_or_else(String::new, |s| s.to_string()))
+                .with_context("revision", revision.0.to_string())
                 .with_context("controllers", serde_json::json!(states).to_string()),
         );
         self.store.propose(batch).await?;
         Ok(ZoneCompareReport {
             zone: id,
             serial,
+            revision,
             equal: results.iter().all(|c| c.state == CompareState::Equal),
             controllers: results,
         })

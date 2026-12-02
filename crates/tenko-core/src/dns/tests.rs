@@ -971,6 +971,7 @@ fn the_compare_report_is_the_takeover_scripts_fixture() {
             .parse()
             .expect("an id"),
         serial: Some(2_026_120_201),
+        revision: Revision(4711),
         equal: false,
         controllers: vec![
             controller(1, CompareState::Equal, Some(2_026_120_201), None),

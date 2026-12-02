@@ -76,7 +76,15 @@ fn zone_records() -> Vec<Record> {
         record("www.example.test", 300, &a(2)),
         txt("t3.example.test", b"a\x80b"),
         txt("t4.example.test", b"ab"),
+        record("alias.example.test", 300, &cname("www.example.test")),
     ]
+}
+
+/// The fake primary sends a CNAME's target in upper case.
+fn cname(target: &str) -> RecordData {
+    RecordData::Cname {
+        target: name(target),
+    }
 }
 
 /// The apex NS names left out: the plan's controllers and the node.
@@ -163,9 +171,11 @@ async fn controller(name: &str, feeds: Vec<Feed>) -> Controller {
     }
 }
 
-/// The order of records, the case of names, the apex SOA (another primary name and serial)
-/// and the apex NS of the plan's controllers and node are not compared; a changed A record in
-/// the same zone is, on both sides, and the compare is audited with each controller's state.
+/// The order of records, the case of names (owners and a CNAME target), the apex SOA (another
+/// primary name and serial) and the apex NS of the plan's controllers and node are not
+/// compared; in the same zone a changed A record is, on both sides, and so are a name only the
+/// controller holds and an RRset only Tenko holds. The compare is audited with each
+/// controller's state and the revision of Tenko's copy.
 #[tokio::test]
 async fn ignored_items_hide_no_difference_beside_them() {
     let fixture = fixture(zone_records()).await;
@@ -179,6 +189,8 @@ async fn ignored_items_hide_no_difference_beside_them() {
         .iter_mut()
         .find(|r| r.rdata == Rdata::from_data(&a(2)));
     www.expect("the A record").rdata = Rdata::from_data(&a(3));
+    changed.push(record("new.example.test", 300, &a(9)));
+    changed.retain(|r| r.name != name("t4.example.test"));
     let controllers = [
         controller("dc1.example.test", vec![Feed::Zone(ignored)]).await,
         controller("dc2.example.test", vec![Feed::Zone(changed)]).await,
@@ -198,7 +210,7 @@ async fn ignored_items_hide_no_difference_beside_them() {
         "{dc1:?}"
     );
     assert_eq!(dc2.state, CompareState::Differs, "{dc2:?}");
-    assert_eq!((dc2.only_controller, dc2.only_tenko), (1, 1));
+    assert_eq!((dc2.only_controller, dc2.only_tenko), (2, 2));
     let listed: Vec<_> = (dc2.differences.iter())
         .map(|d| {
             (
@@ -213,6 +225,14 @@ async fn ignored_items_hide_no_difference_beside_them() {
     assert_eq!(
         listed,
         [
+            (
+                "new.example.test",
+                "A",
+                CompareSide::Controller,
+                300,
+                "192.0.2.9"
+            ),
+            ("t4.example.test", "TXT", CompareSide::Tenko, 300, "\"ab\""),
             (
                 "www.example.test",
                 "A",
@@ -244,6 +264,7 @@ async fn ignored_items_hide_no_difference_beside_them() {
     let states = r#"{"dc1.example.test":"equal","dc2.example.test":"differs"}"#;
     assert_eq!(context["controllers"], states);
     assert_eq!(context["serial"], "10");
+    assert_eq!(context["revision"], report.revision.0.to_string());
 }
 
 /// A foreign apex name server differs on either side, the controllers' own beside it not.
@@ -274,9 +295,9 @@ async fn a_foreign_apex_ns_differs_on_either_side() {
     );
 }
 
-/// TXT data is compared octet for octet (0x80 against 0x81, a NUL against none), and an RRset's
-/// TTL: the smallest of a controller RRset's TTLs, as the copy holds it, is equal; another
-/// smallest TTL makes every record of the RRset differ.
+/// TXT data is compared octet for octet (0x80 against 0x81, a NUL against none), a CNAME
+/// target by name, and an RRset's TTL: the smallest of a controller RRset's TTLs, as the copy
+/// holds it, is equal; another smallest TTL makes every record of the RRset differ.
 #[tokio::test]
 async fn txt_octets_and_rrset_ttls_are_compared_exactly() {
     let fixture = fixture(zone_records()).await;
@@ -302,6 +323,11 @@ async fn txt_octets_and_rrset_ttls_are_compared_exactly() {
             vec![with(&|r| (r[2].ttl, r[3].ttl) = (600, 600))],
         )
         .await,
+        controller(
+            "dc5.example.test",
+            vec![with(&|r| r[6] = record("alias.example.test", 300, &cname("t3.example.test")))],
+        )
+        .await,
     ];
     let report = fixture
         .compare(&controllers, DEADLINE)
@@ -317,6 +343,7 @@ async fn txt_octets_and_rrset_ttls_are_compared_exactly() {
             (CompareState::Differs, 1, 1),
             (CompareState::Equal, 0, 0),
             (CompareState::Differs, 2, 2),
+            (CompareState::Differs, 1, 1),
         ]
     );
     let data: Vec<_> = (report.controllers[0].differences.iter())
@@ -326,8 +353,8 @@ async fn txt_octets_and_rrset_ttls_are_compared_exactly() {
 }
 
 /// An address the egress policy refuses and one that closes the connection are failures, and
-/// the next address is tried; a refusal ends the controller's tries; a zone past the bounds
-/// fails.
+/// the next address is tried; a refusal, and a zone a copy cannot hold, end the controller's
+/// tries; a zone past the bounds and a transfer cut before its closing SOA fail.
 #[tokio::test]
 async fn failures_try_the_next_address_and_a_refusal_ends_the_tries() {
     let fixture = fixture(zone_records()).await;
@@ -347,9 +374,15 @@ async fn failures_try_the_next_address_and_a_refusal_ends_the_tries() {
     .await;
     let refusing = refused.addresses[0];
     let large = controller("dc3.example.test", vec![Feed::LongNames]).await;
-    let report = (fixture.compare(&[first, refused, large], DEADLINE).await).expect("a report");
-    let [dc1, dc2, dc3] = &report.controllers[..] else {
-        panic!("three controllers: {report:?}");
+    let cut = controller("dc4.example.test", vec![Feed::Cut(zone_records())]).await;
+    let mut two_cnames = zone_records();
+    two_cnames.push(record("alias.example.test", 300, &cname("t3.example.test")));
+    let held = vec![Feed::Zone(two_cnames), Feed::Zone(zone_records())];
+    let unholdable = controller("dc5.example.test", held).await;
+    let all = [first, refused, large, cut, unholdable];
+    let report = (fixture.compare(&all, DEADLINE).await).expect("a report");
+    let [dc1, dc2, dc3, dc4, dc5] = &report.controllers[..] else {
+        panic!("five controllers: {report:?}");
     };
     assert_eq!(
         (dc1.state, dc1.address),
@@ -365,6 +398,17 @@ async fn failures_try_the_next_address_and_a_refusal_ends_the_tries() {
     assert!(
         dc3.detail.as_deref().is_some_and(|d| d.contains("decodes")),
         "{dc3:?}"
+    );
+    assert_eq!((dc4.state, dc4.serial), (CompareState::Failed, None), "{dc4:?}");
+    assert!(
+        dc4.detail.as_deref().is_some_and(|d| d.contains("ended early")),
+        "{dc4:?}"
+    );
+    // `failed`, not the `equal` of its second address.
+    assert_eq!((dc5.state, dc5.serial), (CompareState::Failed, None), "{dc5:?}");
+    assert!(
+        dc5.detail.as_deref().is_some_and(|d| d.contains("exactly one record")),
+        "{dc5:?}"
     );
     assert!(!report.equal);
 }

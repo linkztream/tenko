@@ -47,6 +47,8 @@ pub(crate) enum Feed {
     /// These records, the first an SOA, then that SOA again: a whole zone, owners in upper
     /// case.
     Zone(Vec<Record>),
+    /// These records, then the connection closed: a transfer cut before its closing SOA.
+    Cut(Vec<Record>),
     /// RCODE 5 (REFUSED).
     Refused,
     /// The connection closed before any answer.
@@ -82,14 +84,19 @@ pub(crate) async fn primary(feed: Feed) -> Primary {
                 let _ = send(short_answer(&message, &request, 5)).await;
                 return;
             }
-            Feed::Zone(records) => {
-                for record in records.iter().chain(records.first()) {
-                    // Upper case: a label length (at most 63) is never a letter.
+            Feed::Zone(records) | Feed::Cut(records) => {
+                let closing = matches!(feed, Feed::Zone(_)).then(|| records.first()).flatten();
+                for record in records.iter().chain(closing) {
+                    // Upper case: a label length (at most 63) is never a letter. A CNAME's
+                    // data is one name, so its target goes in upper case too.
                     let owner = record.name.to_wire().to_ascii_uppercase();
-                    let data = record.rdata.as_bytes();
-                    if !writer.push(&owner, record.rtype.0, record.ttl, data) {
+                    let mut data = record.rdata.as_bytes().to_vec();
+                    if record.rtype == Rtype::CNAME {
+                        data.make_ascii_uppercase();
+                    }
+                    if !writer.push(&owner, record.rtype.0, record.ttl, &data) {
                         let _ = send(writer.take()).await;
-                        writer.push(&owner, record.rtype.0, record.ttl, data);
+                        writer.push(&owner, record.rtype.0, record.ttl, &data);
                     }
                 }
                 let _ = send(writer.take()).await;
@@ -125,7 +132,7 @@ pub(crate) async fn primary(feed: Feed) -> Primary {
                     }
                 }
             }
-            Feed::SoaOnly(_) | Feed::Zone(_) | Feed::Refused | Feed::Close => {
+            Feed::SoaOnly(_) | Feed::Zone(_) | Feed::Cut(_) | Feed::Refused | Feed::Close => {
                 let _ = send(writer.take()).await;
             }
             Feed::Trickle => loop {

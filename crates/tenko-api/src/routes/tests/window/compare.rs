@@ -17,9 +17,10 @@ impl Ready {
     }
 }
 
-/// Before the window the run's session is refused (`condition`). After it the session and a
-/// person get each controller of the stored plan in its order, here `failed` by the egress
-/// policy at the loopback addresses the plan names, and each compare is audited.
+/// Before the window the run's session is refused (`condition`). After it a body with a field
+/// is refused, and the session and a person get each controller of the stored plan in its
+/// order, here `failed` by the egress policy at the loopback addresses the plan names, with
+/// the revision of Tenko's copy; each compare is audited.
 #[tokio::test]
 async fn a_run_compares_its_zone_with_its_plans_controllers_after_the_window() {
     let run = ready(false, 2).await;
@@ -38,6 +39,11 @@ async fn a_run_compares_its_zone_with_its_plans_controllers_after_the_window() {
     run.bind(Cookie(&run.admin), &run.shown().await)
         .await
         .assert_status(204);
+    // No caller names an address: a body with a field is refused.
+    let path = format!("/dns/zones/{zone}/compare");
+    let body = Some(r#"{"address":"192.0.2.1"}"#);
+    let refused = send(&run.app, from(SCRIPT, "POST", &path, Cookie(&run.admin), body)).await;
+    refused.assert_problem(400, "sys.invalid_request");
     for reply in [
         run.compare(Bearer(&run.secret), &zone).await,
         run.compare(Cookie(&run.admin), &zone).await,
@@ -48,6 +54,7 @@ async fn a_run_compares_its_zone_with_its_plans_controllers_after_the_window() {
             (&reply.body["serial"], &reply.body["equal"]),
             (&json!(1), &json!(false))
         );
+        assert!(reply.body["revision"].is_u64(), "{}", reply.text);
         let controllers = reply.body["controllers"].as_array().expect("controllers");
         let seen: Vec<_> = (controllers.iter())
             .map(|c| (c["name"].clone(), c["state"].clone(), c["address"].clone()))
