@@ -133,7 +133,7 @@ function Get-FakeWorld {
         # fixture or a table of fields over it, taken in turn, the last one kept (compare); 429
         # answers before the next report (compareBusy); reports of a serial behind the transfer
         # (compareLags); a write Tenko takes after its flip moves its serial (tenkoWrites).
-        compare = @{}; compareBusy = 0; compareLags = 0; tenkoWrites = $false
+        compare = @{}; compareBusy = 0; compareLags = 0; compareNoList = $false; tenkoWrites = $false
         # The clock the window reads: each sleep moves it.
         epoch = [datetime]::new(2026, 12, 2, 10, 0, 0, [System.DateTimeKind]::Utc); slept = 0
         locator = @{ name = "dc1.$($script:FakeDomain)"; address = '192.0.2.11' }
@@ -575,15 +575,21 @@ function Get-FakeCompare {
         $queue = @($w.compare[$key])
         $item = $(if ($w.compare.ContainsKey($key)) { $queue[0] } elseif ($null -eq $w.zones[$Zone.name][$dc]) { 'refused' } elseif ($foreign.Count -gt 0 -and $Zone.kind -ne 'primary') { @{ state = 'differs'; only_controller = $foreign.Count; only_tenko = 0; differences = @($foreign | ForEach-Object { [ordered]@{ name = "$($Zone.name)."; type = 'NS'; side = 'controller'; ttl = 3600; data = "$($_.Data)." } }) } } else { 'equal' })
         if ($queue.Count -gt 1) { $w.compare[$key] = @($queue | Select-Object -Skip 1) }
+        # A report that names no result for the controller ('omitted').
+        if ($item -eq 'omitted') { continue }
         $fields = $(if ($item -is [hashtable]) { $item } else { @{ state = $item } })
         $entry = [ordered]@{}
         $from = @($fixture.controllers | Where-Object { $_.state -eq $fields.state })[0]
         foreach ($field in $from.Keys) { $entry[$field] = $from[$field] }
-        $entry.name = "$dc.$($script:FakeDomain)"; $entry.address = $(if ($dc -eq 'dc1') { '192.0.2.11' } else { '192.0.2.12' })
+        # A controller that answered holds Tenko's serial, unless the queue names another.
+        $entry.name = "$dc.$($script:FakeDomain)"; $entry.address = $(if ($dc -eq 'dc1') { '192.0.2.11' } else { '192.0.2.12' }); if ($null -ne $entry.serial) { $entry.serial = $serial }
         foreach ($field in $fields.Keys) { $entry[$field] = $fields[$field] }
         $entry
     }
-    return [ordered]@{ zone = $Zone.id; serial = $serial; revision = $fixture.revision; equal = @($controllers | Where-Object { $_.state -ne 'equal' }).Count -eq 0; controllers = @($controllers) }
+    $report = [ordered]@{ zone = $Zone.id; serial = $serial; revision = $fixture.revision; equal = @($controllers | Where-Object { $_.state -ne 'equal' }).Count -eq 0; controllers = @($controllers) }
+    # A report without its list of controllers (compareNoList).
+    if ($w.compareNoList) { $report.Remove('controllers') }
+    return $report
 }
 
 function Invoke-FakeTenko {
