@@ -252,7 +252,8 @@ pub struct DiffRow {
     pub partner: Option<String>,
     /// What the prepare would do.
     pub action: DiffAction,
-    /// Why the operator must decide, for `decide`.
+    /// Why the operator must decide, for `decide`; for a reservation row the prepare does not
+    /// write yet, why it waits.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
 }

@@ -160,6 +160,35 @@ pub(super) fn touched(
     })
 }
 
+/// Whether `prefix` holds a reservation object of the run that `sitting` wrote: an address,
+/// its interface or its host ([`reservations::made_here`]). The sitting does not rebuild or
+/// remove such a scope, or it could create reservations and delete them again (F163).
+fn written_here(
+    view: &dyn ReadView,
+    (sitting, principal): (&Delegated, &tenko_core::Principal),
+    prefix: &Prefix,
+) -> Result<bool, MirrorError> {
+    for address in load::addresses_of(view, prefix)? {
+        let mut metas = vec![address.meta];
+        if let Some(id) = address.interface
+            && let Some((interface, _)) = view.get_typed(&INTERFACES, &id)?
+        {
+            metas.extend(
+                view.get_typed(&HOSTS, &interface.host)?
+                    .map(|(h, _)| h.meta),
+            );
+            metas.push(interface.meta);
+        }
+        if metas
+            .iter()
+            .any(|meta| reservations::made_here(sitting, principal, meta))
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Deletes the run's own reservations of `prefix` by the rule of the prepare's deletions
 /// ([`reservations::removal`]), in chunks; then the run's scope of `prefix` at the revision
 /// read (none: it has none); then in one IPAM batch the ranges the run created and the
@@ -286,7 +315,9 @@ impl MirrorService {
                     return Ok(ScopePrepared { prefix: prefix.id });
                 }
             }
-            if delegation::made_by_sitting(sitting, &cx.principal, &prefix.meta.created) {
+            if delegation::made_by_sitting(sitting, &cx.principal, &prefix.meta.created)
+                || written_here(view.as_ref(), (sitting, &cx.principal), &prefix)?
+            {
                 return Err(same_sitting());
             }
             if let Some(item) = touched(view.as_ref(), sitting.id, &prefix)? {
@@ -424,7 +455,9 @@ impl MirrorService {
             }
         }
         if let Some(sitting) = sitting {
-            if delegation::made_by_sitting(sitting, &cx.principal, &prefix.meta.created) {
+            if delegation::made_by_sitting(sitting, &cx.principal, &prefix.meta.created)
+                || written_here(view.as_ref(), (sitting, &cx.principal), &prefix)?
+            {
                 return Err(same_sitting());
             }
             if let Some(item) = touched(view.as_ref(), run, &prefix)? {

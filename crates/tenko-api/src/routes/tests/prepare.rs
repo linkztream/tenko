@@ -109,8 +109,20 @@ struct Run {
 }
 
 async fn run() -> Run {
+    run_for(&tenko_auth::testing::approval::plan()).await
+}
+
+/// As [`run`], for `plan`.
+async fn run_for(plan: &Value) -> Run {
     let (env, admin, app) = served().await;
-    let session = delegated(&env, &admin, SCRIPT).await;
+    let admin_cx = env
+        .ctx_for(&Credentials::Session(admin.clone()))
+        .await
+        .expect("the administrator");
+    let script = tenko_auth::testing::approval::Script::default();
+    let source = SCRIPT.parse().expect("an address");
+    let session = env.delegate_for(&admin_cx, &script, source, plan).await;
+    let session = session.expect("a delegated session");
     let secret = session.secret.expose().to_owned();
     let create = from(
         SCRIPT,
@@ -140,7 +152,12 @@ async fn run() -> Run {
 
 impl Run {
     async fn prepare(&self) -> Reply {
-        let path = format!("/migrate/mirrors/{}/scopes/{CIDR}/prepare", self.mirror);
+        self.prepare_at(CIDR).await
+    }
+
+    /// The prepare of the plan's scope `cidr`, as a path segment.
+    async fn prepare_at(&self, cidr: &str) -> Reply {
+        let path = format!("/migrate/mirrors/{}/scopes/{cidr}/prepare", self.mirror);
         let bearer = Bearer(&self.secret);
         send(&self.app, from(SCRIPT, "POST", &path, bearer, None)).await
     }
@@ -163,8 +180,9 @@ impl Run {
         self.env.store.propose(batch).await.expect("commit");
     }
 
-    /// A later sitting of the run: its session's approval is now, and what the run prepared
-    /// names another session of the run, the earlier sitting's.
+    /// A later sitting of the run: its session's approval is now, and what the run wrote (its
+    /// prefixes, hosts, interfaces and addresses) names another session of the run, the
+    /// earlier sitting's.
     async fn sit_again(&self) {
         approve_at(&self.env, &self.secret, Timestamp::now()).await;
         let view = self.view().await;
@@ -180,17 +198,56 @@ impl Run {
         sitting.approved_at = Timestamp::now();
         record.add_sitting(sitting);
         batch.put_typed(runs, &self.id, &record).expect("encode");
-        let rows = view.scan_typed(&PREFIXES, KeyRange::all(), usize::MAX, false);
-        for (id, mut prefix, _) in rows.expect("the prefixes") {
-            if let Principal::User {
-                session,
-                delegation: Some(run),
-                ..
-            } = &mut prefix.meta.created.by
-                && *run == self.id
-            {
-                *session = tenko_core::SessionId::generate();
-                batch.put_typed(&PREFIXES, &id, &prefix).expect("encode");
+        // What the earlier sitting wrote names its own session.
+        let earlier = tenko_core::SessionId::generate();
+        let run = self.id;
+        let renamed = |meta: &mut tenko_core::ipam::Meta| {
+            let mut changed = false;
+            for stamp in [&mut meta.created, &mut meta.updated] {
+                if let Principal::User {
+                    session,
+                    delegation: Some(by),
+                    ..
+                } = &mut stamp.by
+                    && *by == run
+                {
+                    *session = earlier;
+                    changed = true;
+                }
+            }
+            changed
+        };
+        let all = || KeyRange::all();
+        for (id, mut row, _) in view
+            .scan_typed(&PREFIXES, all(), usize::MAX, false)
+            .expect("read")
+        {
+            if renamed(&mut row.meta) {
+                batch.put_typed(&PREFIXES, &id, &row).expect("encode");
+            }
+        }
+        for (id, mut row, _) in view
+            .scan_typed(&HOSTS, all(), usize::MAX, false)
+            .expect("read")
+        {
+            if renamed(&mut row.meta) {
+                batch.put_typed(&HOSTS, &id, &row).expect("encode");
+            }
+        }
+        for (id, mut row, _) in view
+            .scan_typed(&INTERFACES, all(), usize::MAX, false)
+            .expect("read")
+        {
+            if renamed(&mut row.meta) {
+                batch.put_typed(&INTERFACES, &id, &row).expect("encode");
+            }
+        }
+        for (id, mut row, _) in view
+            .scan_typed(&ADDRESSES, all(), usize::MAX, false)
+            .expect("read")
+        {
+            if renamed(&mut row.meta) {
+                batch.put_typed(&ADDRESSES, &id, &row).expect("encode");
             }
         }
         self.env.store.propose(batch).await.expect("commit");
@@ -620,7 +677,14 @@ impl Run {
 
     /// The reservation rows of the mirror's diff, as (item, action).
     async fn reservation_rows(&self) -> Vec<(String, String)> {
-        let path = format!("/migrate/mirrors/{}/scopes/{CIDR}/diff", self.mirror);
+        let rows = self.rows_at(CIDR).await.into_iter();
+        rows.map(|(item, action, _)| (item, action)).collect()
+    }
+
+    /// The reservation rows of the mirror's diff of the scope `cidr` (a path segment), as
+    /// (item, action, reason).
+    async fn rows_at(&self, cidr: &str) -> Vec<(String, String, String)> {
+        let path = format!("/migrate/mirrors/{}/scopes/{cidr}/diff", self.mirror);
         let diff = send(
             &self.app,
             from(SCRIPT, "GET", &path, Cookie(&self.admin), None),
@@ -631,7 +695,7 @@ impl Run {
             .filter(|row| row["kind"] == "reservation")
             .map(|row| {
                 let text = |field: &str| row[field].as_str().unwrap_or_default().to_owned();
-                (text("item"), text("action"))
+                (text("item"), text("action"), text("reason"))
             })
             .collect()
     }
@@ -1736,7 +1800,8 @@ async fn a_rebuild_over_a_run_host_a_person_changed_is_refused_before_any_deleti
 // Fix round 1 of the reservations' writes.
 
 /// H1: Windows moves the reservation of a run host to another address: in a later sitting
-/// the run's interface and host follow it, and are not deleted with the old address.
+/// the run's interface and host follow it, and are not deleted with the old address; the
+/// scope's other new reservation is written with it.
 #[tokio::test]
 async fn a_reservation_windows_moves_follows_on_the_run_host() {
     let run = run().await;
@@ -1752,26 +1817,27 @@ async fn a_reservation_windows_moves_follows_on_the_run_host() {
         ]),
     )
     .await;
-    // Within the sitting that made it, the old address stays (F163): the move waits, its row
-    // and the old address's both stand, and the scope's other rows are written.
+    // Within the sitting that made it, the old address is the sitting's (F163): the scope's
+    // reservations wait, the new host's too, and two reservations of one client are never
+    // written.
+    let before_move = run.revision();
     prefix_of(&run.prepare().await);
+    assert_eq!(run.revision(), before_move, "nothing is written");
     let held = run.host("a").await.expect("a host");
-    assert_eq!(
-        shape(&held).1[0].2,
-        ["192.0.2.20 Active"],
-        "never two reservations of one client"
-    );
+    assert_eq!(shape(&held).1[0].2, ["192.0.2.20 Active"]);
     assert!(
-        run.host("c").await.is_some(),
-        "the scope's other rows are written"
+        run.host("c").await.is_none(),
+        "the scope's other rows wait too"
     );
     let rows = [
-        ("192.0.2.10".to_owned(), "update".to_owned()),
-        ("192.0.2.20".to_owned(), "remove".to_owned()),
+        ("192.0.2.10", "update"),
+        ("192.0.2.20", "remove"),
+        ("192.0.2.30", "create"),
     ];
-    assert_eq!(run.reservation_rows().await, rows);
+    assert_waits(&run, CIDR, &rows).await;
     run.sit_again().await;
     prefix_of(&run.prepare().await);
+    assert!(run.host("c").await.is_some());
     let after = run.host("a").await.expect("the run's host stays");
     assert_eq!(after.0.id, before.id);
     assert_eq!(
@@ -2151,4 +2217,402 @@ async fn a_reservation_of_the_sittings_own_session_waits_for_a_later_sitting() {
         run.reservation_rows().await,
         [("192.0.2.10".to_owned(), "remove".to_owned())]
     );
+}
+
+// The sitting gate: a scope whose plan would change or delete what the current sitting wrote
+// writes no reservation, and every reservation row says why (F163).
+
+/// The reason on every reservation row of a scope that waits.
+const WAITS: &str = "waits for a later sitting: approve a new sitting";
+
+/// A reservation row as (item, action).
+type Row = (&'static str, &'static str);
+
+/// The second scope of a two-scope plan, in a path.
+const SECOND: &str = "198.51.100.0%2F24";
+
+/// A reservation with a description.
+fn with_text(ip: &str, last: u8, name: &str, description: &str) -> Value {
+    let mut reservation = reservation(ip, last, Some(name));
+    reservation["description"] = json!(description);
+    reservation
+}
+
+/// Asserts that the scope's diff has `rows` as (item, action), each with the waiting reason.
+async fn assert_waits(run: &Run, cidr: &str, rows: &[(&str, &str)]) {
+    let found = run.rows_at(cidr).await;
+    let wanted: Vec<_> = (rows.iter())
+        .map(|(item, action)| ((*item).to_owned(), (*action).to_owned(), WAITS.to_owned()))
+        .collect();
+    assert_eq!(found, wanted);
+}
+
+impl Run {
+    /// A run whose plan holds the scope and 198.51.100.0/24.
+    async fn two_scopes() -> Self {
+        let mut plan = tenko_auth::testing::approval::plan();
+        plan["scopes"] = json!(["192.0.2.0/24", "198.51.100.0/24"]);
+        run_for(&plan).await
+    }
+
+    /// Stores both scopes with their reservations as the mirror's snapshot at `sequence`.
+    async fn reserve_both(&self, sequence: u64, first: Value, second: Value) {
+        self.store(envelope(sequence, |envelope| {
+            envelope["dhcp"]["scopes"][0]["reservations"] = first;
+            let mut other = scope();
+            let origin =
+                json!({ "sheet": "Get-DhcpServerv4Scope", "column": "ScopeId=198.51.100.0" });
+            other["cidr"] = json!("198.51.100.0/24");
+            other["ranges"] = json!([{ "first": "198.51.100.100", "last": "198.51.100.199" }]);
+            other["exclusions"] = json!([]);
+            other["options"] = json!([{ "code": 3, "values": ["198.51.100.1"], "origin": origin }]);
+            other["origin"] = origin;
+            other["reservations"] = second;
+            let scopes = envelope["dhcp"]["scopes"].as_array_mut().expect("scopes");
+            scopes.push(other);
+        }))
+        .await;
+    }
+}
+
+/// The first review finding: a second snapshot of one sitting that drops what the sitting
+/// created and brings reservations at new addresses writes none of them; the old ones stay
+/// and every row waits.
+#[tokio::test]
+async fn creates_at_new_addresses_in_a_second_snapshot_of_one_sitting_are_not_written() {
+    let run = run().await;
+    let first = json!([
+        reservation("192.0.2.10", 1, Some("a")),
+        reservation("192.0.2.11", 2, Some("b"))
+    ]);
+    run.reserve(2, first).await;
+    prefix_of(&run.prepare().await);
+    let next = json!([
+        reservation("192.0.2.20", 3, Some("c")),
+        reservation("192.0.2.21", 4, Some("d"))
+    ]);
+    run.reserve(3, next).await;
+    let before = run.revision();
+    prefix_of(&run.prepare().await);
+    assert_eq!(run.revision(), before, "nothing is written");
+    for (name, present) in [("a", true), ("b", true), ("c", false), ("d", false)] {
+        assert_eq!(run.host(name).await.is_some(), present, "{name}");
+    }
+    let rows = [
+        ("192.0.2.10", "remove"),
+        ("192.0.2.11", "remove"),
+        ("192.0.2.20", "create"),
+        ("192.0.2.21", "create"),
+    ];
+    assert_waits(&run, CIDR, &rows).await;
+}
+
+/// Case A of the second review (R1): a person's option set on the run's interface, and
+/// Windows moves the reservation to another address. The old address does not go, so the
+/// new one would be a second reservation of the client: a `decide` row, nothing written,
+/// never two addresses.
+#[tokio::test]
+async fn a_move_with_a_persons_attachment_on_the_run_interface_is_a_decide_row_and_writes_nothing()
+{
+    let run = run().await;
+    run.reserved_scope().await;
+    let eth0 = run.host("a").await.expect("a host").1[0].0.id;
+    let (config, person) = (run.config(), run.person().await);
+    let set = config.set_option_set(&person, OptionOwner::Host(eth0), vec![dns_option()], None);
+    set.await.expect("a person's options");
+    let moved = json!([
+        reservation("192.0.2.20", 1, Some("a")),
+        reservation("192.0.2.150", 2, Some("b"))
+    ]);
+    run.reserve(3, moved).await;
+    let before = run.revision();
+    let refused = run.prepare().await;
+    refused.assert_problem(409, "migrate.takeover.diff");
+    assert_eq!(
+        refused.body["params"]["item"], "192.0.2.20",
+        "{}",
+        refused.text
+    );
+    assert_eq!(run.revision(), before, "nothing is written");
+    let held = run.host("a").await.expect("the host stays");
+    assert_eq!(
+        shape(&held).1[0].2,
+        ["192.0.2.10 Active"],
+        "never two addresses"
+    );
+}
+
+/// Case B of the second review: a host the sitting updated, then moved and described anew in
+/// a later snapshot of the same sitting: nothing is written, and the host stays whole at its
+/// address with the description the sitting wrote.
+#[tokio::test]
+async fn a_host_updated_in_this_sitting_then_moved_and_redescribed_is_not_written_and_stays() {
+    let run = run().await;
+    run.reserved_scope().await;
+    let b = reservation("192.0.2.150", 2, Some("b"));
+    let first = json!([with_text("192.0.2.10", 1, "a", "rack 1"), b.clone()]);
+    run.reserve(3, first).await;
+    prefix_of(&run.prepare().await);
+    let (host, _) = run.host("a").await.expect("a host");
+    assert_eq!(
+        host.meta.description.as_deref(),
+        Some("rack 1"),
+        "written once"
+    );
+    run.reserve(4, json!([with_text("192.0.2.20", 1, "a", "rack 2"), b]))
+        .await;
+    let before = run.revision();
+    prefix_of(&run.prepare().await);
+    assert_eq!(run.revision(), before, "nothing is written");
+    let held = run.host("a").await.expect("the host stays");
+    assert_eq!(held.0.meta.description.as_deref(), Some("rack 1"));
+    assert_eq!(shape(&held).1[0].2, ["192.0.2.10 Active"]);
+    let rows = [("192.0.2.10", "remove"), ("192.0.2.20", "update")];
+    assert_waits(&run, CIDR, &rows).await;
+}
+
+/// A rerun of the same snapshot completes in the sitting: the older reservation's deletion
+/// was written (as the run writes it), the create was not, and nothing the sitting wrote
+/// changes, so the create follows in the same sitting.
+#[tokio::test]
+async fn a_rerun_of_the_same_snapshot_completes_in_one_sitting() {
+    let run = run().await;
+    run.reserved_scope().await;
+    let (a, interfaces) = run.host("a").await.expect("a host");
+    let (eth0, addresses) = &interfaces[0];
+    let delete = |kind: &str, id: String| json!({ "op": "delete", "args": { "object": { "kind": kind, "id": id } } });
+    let deletions: Vec<IpamCommand> = serde_json::from_value(json!([
+        delete("address", addresses[0].id.to_string()),
+        delete("interface", eth0.id.to_string()),
+        delete("host", a.id.to_string()),
+    ]))
+    .expect("commands");
+    run.ipam(&run.own().await, &deletions).await;
+    let next = json!([
+        reservation("192.0.2.150", 2, Some("b")),
+        reservation("192.0.2.20", 3, Some("c"))
+    ]);
+    run.reserve(3, next).await;
+    prefix_of(&run.prepare().await);
+    assert!(run.host("a").await.is_none());
+    assert!(
+        run.host("c").await.is_some(),
+        "the create is written in the same sitting"
+    );
+    assert_eq!(run.reservation_rows().await, Vec::<(String, String)>::new());
+}
+
+/// Every kind of change to what the sitting wrote freezes the scope's reservations: a new
+/// reservation in the same snapshot is not written either, every row carries the reason,
+/// and a later sitting writes the whole scope.
+#[tokio::test]
+async fn a_second_snapshot_that_changes_what_the_sitting_wrote_freezes_the_scopes_reservations() {
+    let c = || reservation("192.0.2.30", 3, Some("c"));
+    let a = |ip: &str, last: u8, name: &str| reservation(ip, last, Some(name));
+    let cases: [(&str, Value, &[Row]); 5] = [
+        ("drop", json!([c()]), &[("192.0.2.10", "remove")]),
+        (
+            "rename",
+            json!([a("192.0.2.10", 1, "a2"), c()]),
+            &[("192.0.2.10", "update")],
+        ),
+        (
+            "description",
+            json!([with_text("192.0.2.10", 1, "a", "rack 9"), c()]),
+            &[("192.0.2.10", "update")],
+        ),
+        (
+            "identity",
+            json!([a("192.0.2.10", 9, "a"), c()]),
+            &[("192.0.2.10", "update")],
+        ),
+        (
+            "move",
+            json!([a("192.0.2.20", 1, "a"), c()]),
+            &[("192.0.2.10", "remove"), ("192.0.2.20", "update")],
+        ),
+    ];
+    for (case, snapshot, rows) in cases {
+        let run = run().await;
+        run.reserve(2, json!([a("192.0.2.10", 1, "a")])).await;
+        prefix_of(&run.prepare().await);
+        let (host, _) = run.host("a").await.expect("a host");
+        run.reserve(3, snapshot).await;
+        let before = run.revision();
+        prefix_of(&run.prepare().await);
+        assert_eq!(run.revision(), before, "{case}: nothing is written");
+        assert!(run.host("c").await.is_none(), "{case}: no create either");
+        let mut rows = rows.to_vec();
+        rows.push(("192.0.2.30", "create"));
+        rows.sort_unstable();
+        assert_waits(&run, CIDR, &rows).await;
+        run.sit_again().await;
+        prefix_of(&run.prepare().await);
+        assert!(
+            run.host("c").await.is_some(),
+            "{case}: a later sitting writes it"
+        );
+        let left = run.reservation_rows().await;
+        assert_eq!(left, Vec::<(String, String)>::new(), "{case}");
+        if case != "drop" {
+            let name = if case == "rename" { "a2" } else { "a" };
+            let found = run.host(name).await.expect("the run's host");
+            assert_eq!(found.0.id, host.id, "{case}: the same host");
+        }
+    }
+}
+
+/// A snapshot that only adds reservations changes nothing the sitting wrote: it is written in
+/// the same sitting, bounded by the snapshot.
+#[tokio::test]
+async fn a_snapshot_that_only_adds_reservations_is_written_in_the_same_sitting() {
+    let run = run().await;
+    let a = || reservation("192.0.2.10", 1, Some("a"));
+    run.reserve(2, json!([a()])).await;
+    prefix_of(&run.prepare().await);
+    run.reserve(3, json!([a(), reservation("192.0.2.11", 2, Some("b"))]))
+        .await;
+    prefix_of(&run.prepare().await);
+    assert!(run.host("b").await.is_some());
+    assert_eq!(run.reservation_rows().await, Vec::<(String, String)>::new());
+}
+
+/// A person's edit after the approval is not the sitting's: it never freezes the scope (the
+/// reservation becomes the person's and keeps its row), and the scope's new rows are written.
+#[tokio::test]
+async fn a_persons_edit_after_the_approval_does_not_freeze_the_scope() {
+    let run = run().await;
+    run.reserve(2, json!([reservation("192.0.2.10", 1, Some("a"))]))
+        .await;
+    prefix_of(&run.prepare().await);
+    let (host, _) = run.host("a").await.expect("a host");
+    let patch = json!({ "description": "theirs" });
+    let edit = json!({ "op": "update_host", "args": { "id": host.id, "patch": patch } });
+    run.person_ipam(json!([edit])).await;
+    run.reserve(3, json!([reservation("192.0.2.11", 2, Some("b"))]))
+        .await;
+    prefix_of(&run.prepare().await);
+    assert!(run.host("a").await.is_some(), "the person's now");
+    assert!(run.host("b").await.is_some(), "not frozen");
+    let rows = run.rows_at(CIDR).await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    let (item, action, reason) = &rows[0];
+    assert_eq!((item.as_str(), action.as_str()), ("192.0.2.10", "remove"));
+    assert_ne!(reason, WAITS);
+}
+
+/// A run without a recorded sitting writes no reservation (fail closed); its rows wait.
+#[tokio::test]
+async fn a_run_without_a_recorded_sitting_writes_no_reservation() {
+    let run = run().await;
+    let view = run.view().await;
+    let runs = &tenko_core::migrate::tables::RUNS;
+    let (mut record, _) = view
+        .get_typed(runs, &run.id)
+        .expect("read")
+        .expect("the run");
+    record.sittings.clear();
+    let mut batch = WriteBatch::new(Principal::system(SystemComponent::Api), Timestamp::now());
+    batch.put_typed(runs, &run.id, &record).expect("encode");
+    run.env.store.propose(batch).await.expect("commit");
+    run.reserve(2, json!([reservation("192.0.2.10", 1, Some("a"))]))
+        .await;
+    prefix_of(&run.prepare().await);
+    assert!(run.host("a").await.is_none());
+    assert_waits(&run, CIDR, &[("192.0.2.10", "create")]).await;
+}
+
+/// A rebuild or a removal by the sitting over reservations it wrote is refused (403
+/// `condition`) before any write, though an earlier sitting prepared the scope.
+#[tokio::test]
+async fn a_rebuild_or_removal_over_what_this_sitting_wrote_is_refused() {
+    let run = run().await;
+    run.reserved_scope().await;
+    let three = json!([
+        reservation("192.0.2.10", 1, Some("a")),
+        reservation("192.0.2.150", 2, Some("b")),
+        reservation("192.0.2.20", 3, Some("c"))
+    ]);
+    run.reserve(3, three.clone()).await;
+    prefix_of(&run.prepare().await);
+    assert!(run.host("c").await.is_some(), "written in this sitting");
+    run.store(envelope(4, |envelope| {
+        pool(envelope, "192.0.2.100", "192.0.2.189");
+        envelope["dhcp"]["scopes"][0]["reservations"] = three;
+    }))
+    .await;
+    let before = run.revision();
+    assert_refused(&run.prepare().await, "condition");
+    assert_refused(&run.remove(Bearer(&run.secret)).await, "condition");
+    assert_eq!(run.revision(), before, "nothing is written");
+    assert!(run.host("c").await.is_some());
+}
+
+/// A rebuild in a later sitting over a person's reserved address that the run's prefix
+/// adopted: the adoption's stamp is not the sitting's reservation, so the rebuild runs and
+/// recreates the run's reservations in that sitting.
+#[tokio::test]
+async fn a_rebuild_over_a_persons_reserved_address_recreates_the_reservations_in_the_same_sitting()
+{
+    let run = run().await;
+    run.person_prefix("192.0.0.0/16", PrefixRole::Supernet)
+        .await;
+    let (host, _) = run
+        .person_host("printer01", Some("00:00:5e:00:53:07"), Some("192.0.2.70"))
+        .await;
+    let reserved = json!({ "op": "set_mode", "args": { "host": host, "mode": "reserved" } });
+    run.person_ipam(json!([reserved])).await;
+    let first = run.reserved_scope().await;
+    let (old, _) = run.host("a").await.expect("a host");
+    run.new_pool(3).await;
+    let rebuilt = prefix_of(&run.prepare().await);
+    assert_ne!(rebuilt, first, "rebuilt");
+    let (new, _) = run.host("a").await.expect("recreated");
+    assert_ne!(new.id, old.id, "recreated in this sitting");
+    for name in ["b", "printer01"] {
+        assert!(run.host(name).await.is_some(), "{name}");
+    }
+}
+
+/// A run host shared by two scopes (one MAC address reserved in both): both are written in
+/// one sitting, and the second scope's differing name and description are not carried.
+#[tokio::test]
+async fn a_mac_in_two_scopes_is_written_in_both_in_one_sitting_and_the_second_scopes_text_is_not_carried()
+ {
+    let run = Run::two_scopes().await;
+    let first = json!([with_text("192.0.2.10", 1, "a", "one")]);
+    let second = json!([with_text("198.51.100.10", 1, "a2", "two")]);
+    run.reserve_both(2, first, second).await;
+    prefix_of(&run.prepare().await);
+    prefix_of(&run.prepare_at(SECOND).await);
+    assert!(run.host("a2").await.is_none(), "no second host, no rename");
+    let held = run.host("a").await.expect("the run's host");
+    assert_eq!(held.0.meta.description.as_deref(), Some("one"));
+    assert_eq!(
+        shape(&held).1[0].2,
+        ["192.0.2.10 Active", "198.51.100.10 Active"]
+    );
+    let revision = run.revision();
+    prefix_of(&run.prepare().await);
+    prefix_of(&run.prepare_at(SECOND).await);
+    assert_eq!(run.revision(), revision, "both clean, nothing rewritten");
+    assert_eq!(run.rows_at(SECOND).await, Vec::new());
+}
+
+/// One scope frozen does not freeze another: the second scope's new reservation is written.
+#[tokio::test]
+async fn one_scope_frozen_does_not_freeze_another() {
+    let run = Run::two_scopes().await;
+    let a = json!([reservation("192.0.2.10", 1, Some("a"))]);
+    let b = || reservation("198.51.100.10", 2, Some("b"));
+    run.reserve_both(2, a, json!([b()])).await;
+    prefix_of(&run.prepare().await);
+    prefix_of(&run.prepare_at(SECOND).await);
+    let second = json!([b(), reservation("198.51.100.11", 3, Some("c"))]);
+    run.reserve_both(3, json!([]), second).await;
+    prefix_of(&run.prepare().await);
+    prefix_of(&run.prepare_at(SECOND).await);
+    assert!(run.host("a").await.is_some(), "the first scope waits");
+    assert_waits(&run, CIDR, &[("192.0.2.10", "remove")]).await;
+    assert!(run.host("c").await.is_some(), "the second scope is written");
 }

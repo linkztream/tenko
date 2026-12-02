@@ -97,13 +97,19 @@ pub(super) fn write(view: &dyn ReadView, change: Change) -> Result<Write, Mirror
                 described,
             )
         }
-        Change::Delete(object, expected, description) => {
-            let delete = IpamCommand::Delete {
-                object,
-                expected: Some(expected),
-                cascade: false,
+        Change::Delete(objects) => {
+            let weight = objects
+                .iter()
+                .map(|(_, meta)| weigh(&meta.description))
+                .sum();
+            let delete = |(object, meta): (tenko_core::ObjectRef, tenko_core::ipam::Meta)| {
+                IpamCommand::Delete {
+                    object,
+                    expected: Some(meta.revision),
+                    cascade: false,
+                }
             };
-            (vec![delete], None, weigh(&description))
+            (objects.into_iter().map(delete).collect(), None, weight)
         }
     };
     let bytes = commands.len() * COMMAND_BYTES + described;
@@ -343,5 +349,68 @@ mod tests {
         );
         prepare(&ipam, prefix, &reserved).await.expect("the rerun");
         assert_eq!(hosts(&ipam).await, ["dhcp-192-0-2-12", "h0", "h1", "h2"]);
+    }
+
+    /// One write per run host that goes: its address, interface and host deletions travel
+    /// together, so a chunk that fails leaves the host whole, never an empty run host that no
+    /// later row cleans up. Here a person changes the second host between the plan and the
+    /// write, and its chunk fails.
+    #[tokio::test]
+    async fn a_failed_deletion_chunk_leaves_no_empty_run_host() {
+        let (ipam, prefix) = ipam(16 * 1024 * 1024, 3).await;
+        let run = tenko_core::DelegationId::generate();
+        let script = RequestCtx::new(Principal::User {
+            id: UserId::generate(),
+            session: SessionId::generate(),
+            strength: tenko_core::AuthStrength::Passkey,
+            delegation: Some(run),
+        });
+        let ids = [
+            tenko_core::HostId::generate(),
+            tenko_core::HostId::generate(),
+        ];
+        let mut made = Vec::new();
+        for (n, host) in ids.iter().enumerate() {
+            let interface = tenko_core::InterfaceId::generate();
+            let mac = format!("00:00:5e:00:53:{n:02x}");
+            let eth0 = json!({ "id": interface, "name": "eth0", "mac": mac });
+            let args = json!({ "id": host, "name": format!("h{n}"), "mode": "reserved", "interfaces": [eth0] });
+            made.push(json!({ "op": "create_host", "args": args }));
+            let args = json!({ "ip": format!("192.0.2.{}", 10 + n), "interface": interface });
+            made.push(json!({ "op": "create_address", "args": args }));
+        }
+        for made in made.chunks(2) {
+            let made: Vec<IpamCommand> = serde_json::from_value(json!(made)).expect("commands");
+            (ipam.execute(&made, &script, &PlanOptions::default()).await).expect("a run host");
+        }
+        let view = ipam.view(None).await.expect("a view");
+        let (stored, _) =
+            (view.get_typed(&tables::PREFIXES, &prefix).expect("read")).expect("the prefix");
+        let addresses = load::addresses_of(view.as_ref(), &stored).expect("the addresses");
+        let changes = reservations::removal(view.as_ref(), run, &addresses).expect("changes");
+        let writes: Vec<Write> = (changes.into_iter())
+            .map(|change| write(view.as_ref(), change).expect("commands"))
+            .collect();
+        let sizes: Vec<_> = writes.iter().map(|write| write.commands.len()).collect();
+        assert_eq!(
+            sizes,
+            [3, 3],
+            "one write per host: address, interface, host"
+        );
+        let theirs: Vec<IpamCommand> = serde_json::from_value(json!([{
+            "op": "update_host", "args": { "id": ids[1], "patch": { "description": "theirs" } }
+        }]))
+        .expect("a command");
+        (ipam
+            .execute(&theirs, &person(), &PlanOptions::default())
+            .await)
+            .expect("a change");
+        apply(&script, &ipam, writes)
+            .await
+            .expect_err("the second host's chunk fails");
+        assert_eq!(hosts(&ipam).await, ["h1"], "the first host is gone whole");
+        let view = ipam.view(None).await.expect("a view");
+        let left = load::addresses_of(view.as_ref(), &stored).expect("the addresses");
+        assert_eq!(left.len(), 1, "the second host keeps its address");
     }
 }
