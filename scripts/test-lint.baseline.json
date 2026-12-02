@@ -505,7 +505,6 @@
     {"rule":"clock","file":"crates/tenko-dhcp/tests/role6.rs","scope":"release_and_decline_end_the_binding_and_abandon_the_address","text":"assert!(... Timestamp::now() ...)"},
     {"rule":"clock","file":"crates/tenko-dhcp/tests/role6.rs","scope":"the_reply_leaves_only_after_the_row_is_in_the_store_and_the_table","text":"assert!(... Timestamp::now() ...)"},
     {"rule":"deadline","file":"crates/tenko-dhcp/tests/role6.rs","scope":"exchange4","text":"elapsed() Duration::from_secs(5)"},
-    {"rule":"deadline","file":"crates/tenko-dhcp/tests/role6.rs","scope":"exchange6","text":"elapsed() Duration::from_secs(3)"},
     {"rule":"deadline","file":"crates/tenko-dhcp/tests/role6.rs","scope":"relay6_socket","text":"set_read_timeout Duration::from_millis(500)"},
     {"rule":"deadline","file":"crates/tenko-dhcp/tests/role6.rs","scope":"start","text":"set_read_timeout Duration::from_millis(300)"},
     {"rule":"sleep","file":"crates/tenko-dhcp/tests/role6.rs","scope":"a_snapshot_install_keeps_the_dhcpv6_rows_and_the_role_keeps_serving","text":"tokio::time::sleep(Duration::from_millis(200))"},

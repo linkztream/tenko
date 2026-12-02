@@ -373,19 +373,23 @@ fn xid_of(reply: &[u8]) -> u32 {
     Message::parse(&inner).expect("parses").transaction_id()
 }
 
-/// Sends `bytes` and waits for the reply of that transaction, at most `wait`.
+/// Sends `bytes` and waits for the reply of that transaction, at most 10 s. Like a client
+/// (RFC 8415) it sends the same message again on each read timeout: the server withholds a
+/// reply when a commit outlasts its wait, and one lost reply must not fail a test. The error
+/// says what the server did instead, so a missing reply can be told from a slow runner.
 async fn exchange6(
     relay: &Arc<UdpSocket>,
+    node: &LocalNode,
     server: SocketAddrV6,
     bytes: Vec<u8>,
     xid: u32,
-) -> Option<Vec<u8>> {
+) -> Result<Vec<u8>, String> {
     let relay = Arc::clone(relay);
-    tokio::task::spawn_blocking(move || {
-        relay.send_to(&bytes, server).expect("send");
+    let reply = tokio::task::spawn_blocking(move || {
         let start = Instant::now();
         let mut buf = [0u8; 2048];
-        while start.elapsed() < Duration::from_secs(3) {
+        while start.elapsed() < Duration::from_secs(10) {
+            relay.send_to(&bytes, server).expect("send");
             if let Ok((len, _)) = relay.recv_from(&mut buf)
                 && xid_of(&buf[..len]) == xid
             {
@@ -395,13 +399,21 @@ async fn exchange6(
         None
     })
     .await
-    .expect("join")
+    .expect("join");
+    reply.ok_or_else(|| {
+        format!(
+            "no reply to transaction {xid:#x}; drops {:?}, lease store {:?}",
+            node.metrics6().dropped,
+            node.lease_store6().stats()
+        )
+    })
 }
 
 /// Sends a SOLICIT until the reply offers an address (the image may still be on its way),
 /// at most 10 s.
 async fn offer_with_retry(
     relay: &Arc<UdpSocket>,
+    node: &LocalNode,
     server: SocketAddrV6,
     link: Ipv6Addr,
     duid: &[u8],
@@ -409,7 +421,9 @@ async fn offer_with_retry(
 ) -> Option<Vec<u8>> {
     let start = Instant::now();
     while start.elapsed() < Duration::from_secs(10) {
-        let reply = exchange6(relay, server, via(link, &solicit(duid, 1, xid)), xid).await;
+        let reply = exchange6(relay, node, server, via(link, &solicit(duid, 1, xid)), xid)
+            .await
+            .ok();
         if let Some(reply) = reply
             && !addresses(&reply).is_empty()
         {
@@ -423,15 +437,22 @@ async fn offer_with_retry(
 /// SOLICIT, ADVERTISE, REQUEST, REPLY; the address of the REPLY.
 async fn lease6(
     relay: &Arc<UdpSocket>,
+    node: &LocalNode,
     server: SocketAddrV6,
     link: Ipv6Addr,
     duid: &[u8],
     iaid: u32,
     xid: u32,
 ) -> Ipv6Addr {
-    let advertise = exchange6(relay, server, via(link, &solicit(duid, iaid, xid)), xid)
-        .await
-        .expect("an advertise");
+    let advertise = exchange6(
+        relay,
+        node,
+        server,
+        via(link, &solicit(duid, iaid, xid)),
+        xid,
+    )
+    .await
+    .expect("an advertise");
     let inner = unwrap(&advertise);
     assert_eq!(
         Message::parse(&inner).expect("parses").kind(),
@@ -439,7 +460,7 @@ async fn lease6(
     );
     let offered = addresses(&advertise)[0].1;
     let request = with_address(MessageType::Request, duid, iaid, offered, xid + 1);
-    let reply = exchange6(relay, server, via(link, &request), xid + 1)
+    let reply = exchange6(relay, node, server, via(link, &request), xid + 1)
         .await
         .expect("a reply");
     let inner = unwrap(&reply);
@@ -707,7 +728,7 @@ async fn the_status_reports_both_families_and_each_serves_its_own() {
     let v4 = dora4(&fx.relay4, fx.server4, 0x41, "192.0.2.0").await;
     assert_eq!(v4.octets()[..3], [192, 0, 2]);
     let duid = duid_ll(mac(0x01));
-    let v6 = lease6(&fx.relay6, fx.server6, LINK1, &duid, 1, 0x10).await;
+    let v6 = lease6(&fx.relay6, &fx.node, fx.server6, LINK1, &duid, 1, 0x10).await;
     assert!(addr("2001:db8:1::100") <= v6 && v6 <= addr("2001:db8:1::1ff"));
     wait_until_async("the DHCPv4 lease is counted", async || {
         fx.node
@@ -729,6 +750,7 @@ async fn the_reply_leaves_only_after_the_row_is_in_the_store_and_the_table() {
     // nothing written.
     let advertise = exchange6(
         &fx.relay6,
+        &fx.node,
         fx.server6,
         via(LINK1, &solicit(&duid, 5, 0x20)),
         0x20,
@@ -765,7 +787,7 @@ async fn the_reply_leaves_only_after_the_row_is_in_the_store_and_the_table() {
     // REQUEST / REPLY: by the time the REPLY is in the client's hands, the row is in the
     // store, in the role's table, and the history says granted.
     let request = with_address(MessageType::Request, &duid, 5, address, 0x21);
-    let reply = exchange6(&fx.relay6, fx.server6, via(LINK1, &request), 0x21)
+    let reply = exchange6(&fx.relay6, &fx.node, fx.server6, via(LINK1, &request), 0x21)
         .await
         .expect("a reply");
     assert_eq!(addresses(&reply)[0].1, address);
@@ -809,7 +831,7 @@ async fn the_reply_leaves_only_after_the_row_is_in_the_store_and_the_table() {
 
     // A RENEW extends the end of the binding and writes a renewed event.
     let renew = with_address(MessageType::Renew, &duid, 5, address, 0x22);
-    let renewed = exchange6(&fx.relay6, fx.server6, via(LINK1, &renew), 0x22)
+    let renewed = exchange6(&fx.relay6, &fx.node, fx.server6, via(LINK1, &renew), 0x22)
         .await
         .expect("a reply to the renewal");
     assert_eq!(addresses(&renewed)[0].1, address);
@@ -828,7 +850,16 @@ async fn the_reply_leaves_only_after_the_row_is_in_the_store_and_the_table() {
 async fn the_status_reports_the_last_commit_of_a_dhcpv6_lease() {
     let fx = Fixture::start().await;
     assert!(fx.node.status().last_commit.is_none());
-    lease6(&fx.relay6, fx.server6, LINK1, &duid_ll(mac(0x03)), 1, 0x80).await;
+    lease6(
+        &fx.relay6,
+        &fx.node,
+        fx.server6,
+        LINK1,
+        &duid_ll(mac(0x03)),
+        1,
+        0x80,
+    )
+    .await;
     assert_eq!(fx.node.lease_store6().stats().committed, 1);
     assert!(
         fx.node.status().last_commit.is_some(),
@@ -840,13 +871,31 @@ async fn the_status_reports_the_last_commit_of_a_dhcpv6_lease() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_client_with_a_reservation_by_duid_gets_the_reserved_address() {
     let fx = Fixture::start().await;
-    let reserved = lease6(&fx.relay6, fx.server6, LINK1, &fx.reserved_duid, 1, 0x30).await;
+    let reserved = lease6(
+        &fx.relay6,
+        &fx.node,
+        fx.server6,
+        LINK1,
+        &fx.reserved_duid,
+        1,
+        0x30,
+    )
+    .await;
     assert_eq!(reserved, addr("2001:db8:1::80"));
     let row = fx.lease_row(reserved).await.expect("the reserved row");
     assert_eq!(row.duid.as_bytes(), fx.reserved_duid);
     assert_eq!(row.state, BindingState::Active);
     // The reserved address is no pool address: another client never gets it.
-    let other = lease6(&fx.relay6, fx.server6, LINK1, &duid_ll(mac(0x51)), 1, 0x32).await;
+    let other = lease6(
+        &fx.relay6,
+        &fx.node,
+        fx.server6,
+        LINK1,
+        &duid_ll(mac(0x51)),
+        1,
+        0x32,
+    )
+    .await;
     assert_ne!(other, reserved);
     fx.role.stop().await;
 }
@@ -858,11 +907,13 @@ async fn a_scope_written_after_the_start_reaches_the_image_through_the_feed() {
     // No scope for the second link yet: nothing is offered there.
     let before = exchange6(
         &fx.relay6,
+        &fx.node,
         fx.server6,
         via(LINK2, &solicit(&duid, 1, 0x40)),
         0x40,
     )
-    .await;
+    .await
+    .ok();
     assert!(
         before.is_none_or(|reply| addresses(&reply).is_empty()),
         "no address for a link without a scope"
@@ -879,20 +930,29 @@ async fn a_scope_written_after_the_start_reaches_the_image_through_the_feed() {
         fx.node.status().scopes6 == 2
     })
     .await;
-    let offer = offer_with_retry(&fx.relay6, fx.server6, LINK2, &duid, 0x41)
+    let offer = offer_with_retry(&fx.relay6, &fx.node, fx.server6, LINK2, &duid, 0x41)
         .await
         .expect("an offer from the new scope");
     let offered = addresses(&offer)[0].1;
     assert!(addr("2001:db8:2::100") <= offered && offered <= addr("2001:db8:2::1ff"));
     let request = with_address(MessageType::Request, &duid, 1, offered, 0x42);
-    let reply = exchange6(&fx.relay6, fx.server6, via(LINK2, &request), 0x42)
+    let reply = exchange6(&fx.relay6, &fx.node, fx.server6, via(LINK2, &request), 0x42)
         .await
         .expect("a reply");
     assert_eq!(addresses(&reply)[0].1, offered);
     let row = fx.lease_row(offered).await.expect("the row");
     assert_eq!(row.scope, second);
     // The first link still works.
-    let first = lease6(&fx.relay6, fx.server6, LINK1, &duid_ll(mac(0x61)), 1, 0x44).await;
+    let first = lease6(
+        &fx.relay6,
+        &fx.node,
+        fx.server6,
+        LINK1,
+        &duid_ll(mac(0x61)),
+        1,
+        0x44,
+    )
+    .await;
     assert_eq!(first.segments()[..3], [0x2001, 0xdb8, 1]);
     fx.role.stop().await;
 }
@@ -903,9 +963,9 @@ async fn release_and_decline_end_the_binding_and_abandon_the_address() {
 
     // RELEASE: a REPLY with status success, and the row turns released.
     let duid = duid_ll(mac(0x70));
-    let address = lease6(&fx.relay6, fx.server6, LINK1, &duid, 1, 0x50).await;
+    let address = lease6(&fx.relay6, &fx.node, fx.server6, LINK1, &duid, 1, 0x50).await;
     let release = with_address(MessageType::Release, &duid, 1, address, 0x52);
-    let reply = exchange6(&fx.relay6, fx.server6, via(LINK1, &release), 0x52)
+    let reply = exchange6(&fx.relay6, &fx.node, fx.server6, via(LINK1, &release), 0x52)
         .await
         .expect("a reply to the release");
     let inner = unwrap(&reply);
@@ -934,9 +994,9 @@ async fn release_and_decline_end_the_binding_and_abandon_the_address() {
     // DECLINE: a REPLY with status success, the address is abandoned for its hold and
     // another client is not offered it.
     let other = duid_ll(mac(0x71));
-    let declined = lease6(&fx.relay6, fx.server6, LINK1, &other, 1, 0x54).await;
+    let declined = lease6(&fx.relay6, &fx.node, fx.server6, LINK1, &other, 1, 0x54).await;
     let decline = with_address(MessageType::Decline, &other, 1, declined, 0x56);
-    let reply = exchange6(&fx.relay6, fx.server6, via(LINK1, &decline), 0x56)
+    let reply = exchange6(&fx.relay6, &fx.node, fx.server6, via(LINK1, &decline), 0x56)
         .await
         .expect("a reply to the decline");
     assert_eq!(statuses(&reply).1, Some(status::SUCCESS));
@@ -947,7 +1007,16 @@ async fn release_and_decline_end_the_binding_and_abandon_the_address() {
         fx.history(declined).await,
         vec![LeaseEventKind::Granted, LeaseEventKind::Declined]
     );
-    let third = lease6(&fx.relay6, fx.server6, LINK1, &duid_ll(mac(0x72)), 1, 0x58).await;
+    let third = lease6(
+        &fx.relay6,
+        &fx.node,
+        fx.server6,
+        LINK1,
+        &duid_ll(mac(0x72)),
+        1,
+        0x58,
+    )
+    .await;
     assert_ne!(third, declined, "an abandoned address is not given out");
     fx.role.stop().await;
 }
@@ -958,8 +1027,8 @@ async fn a_snapshot_install_keeps_the_dhcpv6_rows_and_the_role_keeps_serving() {
     let fx = Fixture::start().await;
     let duid_a = duid_ll(mac(0x80));
     let duid_b = duid_ll(mac(0x81));
-    let a = lease6(&fx.relay6, fx.server6, LINK1, &duid_a, 1, 0x60).await;
-    let b = lease6(&fx.relay6, fx.server6, LINK1, &duid_b, 1, 0x62).await;
+    let a = lease6(&fx.relay6, &fx.node, fx.server6, LINK1, &duid_a, 1, 0x60).await;
+    let b = lease6(&fx.relay6, &fx.node, fx.server6, LINK1, &duid_b, 1, 0x62).await;
     assert_ne!(a, b);
     let before = fx.node.leases6().read().sorted_rows();
     assert_eq!(before.len(), 2);
@@ -1040,15 +1109,33 @@ async fn a_snapshot_install_keeps_the_dhcpv6_rows_and_the_role_keeps_serving() {
     // The role keeps serving: a client of the old table renews, the new scope answers, and
     // the other node's address is not given out.
     let renew = with_address(MessageType::Renew, &duid_a, 1, a, 0x64);
-    let renewed = exchange6(&fx.relay6, fx.server6, via(LINK1, &renew), 0x64)
+    let renewed = exchange6(&fx.relay6, &fx.node, fx.server6, via(LINK1, &renew), 0x64)
         .await
         .expect("a reply to the renewal");
     assert_eq!(addresses(&renewed)[0].1, a);
     let link3: Ipv6Addr = addr("2001:db8:3::1");
-    let fresh = lease6(&fx.relay6, fx.server6, link3, &duid_ll(mac(0x82)), 1, 0x66).await;
+    let fresh = lease6(
+        &fx.relay6,
+        &fx.node,
+        fx.server6,
+        link3,
+        &duid_ll(mac(0x82)),
+        1,
+        0x66,
+    )
+    .await;
     assert_eq!(fresh.segments()[..3], [0x2001, 0xdb8, 3]);
     let _ = late;
-    let newcomer = lease6(&fx.relay6, fx.server6, LINK1, &duid_ll(mac(0x83)), 1, 0x68).await;
+    let newcomer = lease6(
+        &fx.relay6,
+        &fx.node,
+        fx.server6,
+        LINK1,
+        &duid_ll(mac(0x83)),
+        1,
+        0x68,
+    )
+    .await;
     assert_ne!(newcomer, foreign.addr6());
     assert_ne!(newcomer, a);
     assert_ne!(newcomer, b);
