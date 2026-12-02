@@ -977,8 +977,28 @@ pub(crate) fn plan_world(
                 };
                 want(&mut wanted, zone, owner, Rtype::PTR, ptr, address.id);
             }
-            Err(NoPlace::NoZone) => {}
-            Err(NoPlace::NotPrimary(zone)) => list(zone, fqdn, address.id),
+            Err(none @ (NoPlace::NoZone | NoPlace::NotPrimary(_))) => {
+                // No zone of Tenko answers the plain name, so a frozen block takes nothing
+                // new; an outside parent's CNAMEs may still lead there, so the PTRs of live
+                // addresses stay as they are (IPv6 has no blocks: a frozen nibble zone that
+                // answers the name places it, and the frozen filter keeps it).
+                let blocks: Vec<ZoneId> = world
+                    .zones
+                    .iter()
+                    .filter(|info| frozen.contains(&info.zone.id))
+                    .filter(|info| match (&info.reverse, address.ip) {
+                        (Some(ReverseZone::Classless { net, .. }), IpAddr::V4(v4)) => {
+                            net.contains(&v4)
+                        }
+                        _ => false,
+                    })
+                    .map(|info| info.zone.id)
+                    .collect();
+                hold(view, world, &mut wanted, &blocks, address)?;
+                if let NoPlace::NotPrimary(zone) = none {
+                    list(zone, fqdn, address.id);
+                }
+            }
             Err(refusal) => {
                 if let NoPlace::TwoBlocks(blocks) = &refusal {
                     hold(view, world, &mut wanted, blocks, address)?;

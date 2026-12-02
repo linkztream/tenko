@@ -1137,6 +1137,51 @@ async fn deleted_address_ptr_leaves_frozen_block_zone() {
     assert_eq!(lab.plan().await.batches, Vec::new());
 }
 
+/// A block no longer kept whose parent Tenko does not serve (none, or a forward zone): the
+/// outside parent's CNAMEs still lead there, so the PTR of a live address stays, and the
+/// PTR of a deleted one goes.
+#[tokio::test]
+async fn frozen_block_under_an_outside_parent_keeps_live_ptrs() {
+    for forward_parent in [false, true] {
+        let lab = lab().await;
+        lab.zone("example.test").await;
+        if forward_parent {
+            lab.zones
+                .create(
+                    &person(),
+                    child_zone("2.0.192.in-addr.arpa", ZoneKind::Forward),
+                )
+                .await
+                .expect("forward parent");
+        }
+        let net = lab.network("192.0.2.64/26").await;
+        lab.named("192.0.2.70", "cam.example.test").await;
+        let gone = lab.named("192.0.2.71", "door.example.test").await;
+        assert_eq!(actuate(&lab).await, Vec::<String>::new());
+        assert_eq!(lab.rrsets("64/26.2.0.192.in-addr.arpa").await.len(), 2);
+
+        off(&lab, net).await;
+        run(&lab.ipam, vec![delete(gone.into())]).await;
+        assert_eq!(actuate(&lab).await, Vec::<String>::new());
+        let block: Vec<(String, Vec<RecordData>)> = lab
+            .rrsets("64/26.2.0.192.in-addr.arpa")
+            .await
+            .into_iter()
+            .map(|(owner, _, _, records)| (owner, records))
+            .collect();
+        assert_eq!(
+            block,
+            [(
+                "70.64/26.2.0.192.in-addr.arpa".to_owned(),
+                vec![RecordData::Ptr {
+                    target: name("cam.example.test")
+                }]
+            )],
+            "forward parent: {forward_parent}"
+        );
+    }
+}
+
 /// Overlapping managed blocks under a parent Tenko keeps: one CNAME per address, into the
 /// most specific block, and the parent's batch writes (a CNAME of two records failed it).
 #[tokio::test]
