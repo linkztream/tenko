@@ -124,6 +124,10 @@ function Get-FakeWorld {
         # that moves on the PDC emulator once it was read, which Tenko's copy follows
         # (serialMoves).
         tenkoData = @{}; txtUnread = $false; dhcidUnread = $false; cursorForm = ''; serialMoves = $false; pdcSerial = 7; lateRegistration = $null; unloadedOn = ''; windowsWrite = $null; appearsLate = $null; tenkoNs = @{}; nsStaleOn = ''
+        # A controller whose transfer list keeps Tenko out (listDropOn); one where a person or a
+        # policy holds Secure whatever is set (updateHeldOn); one set to take updates again
+        # while its records are read (reopenOn); every update setting written, 'dc|zone|value'.
+        listDropOn = ''; updateHeldOn = ''; reopenOn = ''; updates = [System.Collections.ArrayList]@()
         locator = @{ name = "dc1.$($script:FakeDomain)"; address = '192.0.2.11' }
         addresses = @{ "dc1.$($script:FakeDomain)" = @('192.0.2.11'); "dc2.$($script:FakeDomain)" = @('192.0.2.12') }
         nameUse = @{ Sid = ''; Spns = 0 }
@@ -284,7 +288,7 @@ function Invoke-FakeRemote {
         'StartExporter' { }
         'SetZoneLists' {
             $z = $w.zones[$a[0]][$s]
-            $z.Secondaries = @($a[1]); $z.Transfer = $a[2]; $z.Notify = $a[3]; $z.NotifyServers = @($a[4])
+            $z.Secondaries = @($a[1] | Where-Object { $w.listDropOn -ne $s -or $_ -ne '192.0.2.53' }); $z.Transfer = $a[2]; $z.Notify = $a[3]; $z.NotifyServers = @($a[4])
             @{ Transfer = $z.Transfer; Notify = $z.Notify; Secondaries = @($z.Secondaries); NotifyServers = @($z.NotifyServers) }
         }
         'SetDnsCredential' { Assert-FakeServiceRunning $s; if ($a[1]) { '' } else { $a[0].UserName } }
@@ -334,6 +338,7 @@ function Invoke-FakeRemote {
             # copy of the PDC emulator was read outside the directory (lateAdds).
             # Every record answers its time to live, 3600 unless it names its own.
             $z = $w.zones[$a[0]][$s]
+            if ($w.reopenOn -eq $s -and $z.Type -ne 'Secondary') { $z.Update = 'NonsecureAndSecure' }
             $held = $(if ($z.Type -eq 'Secondary') { Get-FakeLive $a[0] } elseif (-not $z.Ds) { @($w.copies[$a[0]]) } else { @($w.records[$a[0]]) })
             # A registration on dc2 that dc1, and so Tenko's copy, holds only from dc1's
             # directory poll on, after Reads reads of dc2 (lateRegistration = @{ Zone; Record; Reads }).
@@ -436,7 +441,22 @@ function Invoke-FakeRemote {
             if ($w.directory -notcontains $a[0]) { $w.directory += $a[0] }
             @{ Type = 'Primary'; Ds = $true; Update = $(if ($w.leaveOpen) { 'NonsecureAndSecure' } else { $a[3] }) }
         }
-        'RemoveSecondary' { $z = $w.zones[$a[0]][$s]; $z.Type = 'Primary'; $z.Ds = $true; $z.Update = $w.zones[$a[0]]['dc1'].Update }
+        # The directory copy loads with the directory's update setting and a new zone's own lists
+        # (lab, 2026-12-02: no transfer, notify the listed servers, none listed).
+        'RemoveSecondary' { $z = $w.zones[$a[0]][$s]; $z.Type = 'Primary'; $z.Ds = $true; $z.Update = $w.zones[$a[0]]['dc1'].Update; $z.Transfer = 'NoTransfer'; $z.Notify = 'NotifyServers'; $z.Secondaries = @(); $z.NotifyServers = @() }
+        'SetZoneUpdate' {
+            # The script's own block against Windows' zone cmdlets.
+            $z = $w.zones[$a[0]][$s]
+            function Get-DnsServerZone { param([string]$Name) [pscustomobject]@{ ZoneType = $z.Type; DynamicUpdate = $z.Update } }
+            function Set-DnsServerPrimaryZone {
+                [CmdletBinding(SupportsShouldProcess)]
+                param([string]$Name, [string]$DynamicUpdate)
+                if (-not $PSCmdlet.ShouldProcess($Name)) { return }
+                [void]$w.updates.Add("$s|$Name|$DynamicUpdate")
+                $z.Update = $(if ($w.updateHeldOn -eq $s) { 'Secure' } else { $DynamicUpdate })
+            }
+            & $script:TkRemote.SetZoneUpdate $a[0] $a[1] $a[2]
+        }
         'ReadZone' {
             # The apex NS set as the server holds it; a controller other than the PDC emulator adds
             # itself when it loads the directory copy, the converting one never does (lab,

@@ -229,7 +229,7 @@ Describe 'A failure at a step' {
         @{ step = '2.tenko-pair'; route = 'prepare$' }
         @{ step = '3.review'; route = '^GET /migrate/runs/'; skip = 1 }
         @{ step = '4.configuration'; block = 'ReadDhcpConfiguration' }
-        @{ step = '4.replicate'; block = 'Replicate' }
+        @{ step = '4.freeze'; block = 'SetZoneUpdate' }
         @{ step = '4.tenko-flip'; route = 'flip$' }
         @{ step = '4.windows-secondaries'; block = 'ConvertToSecondary' }
         @{ step = '4.register'; block = 'RegisterDns' }
@@ -448,7 +448,7 @@ Describe 'A value from Tenko that Windows contradicts' {
     It 'a configuration that differs from the bound one stops the window before any change' {
         $script:world.configChanged = $true
         Invoke-FakeRun -Answers $script:FirstSitting | Should -Be 4
-        $script:world.calls | Should -Not -Contain 'dc1|Replicate'
+        $script:world.calls | Should -Not -Contain 'dc1|SetZoneUpdate'
         @($script:world.tenkoCalls | Where-Object { $_ -match 'flip$' }) | Should -BeNullOrEmpty
     }
 
@@ -461,7 +461,7 @@ Describe 'A value from Tenko that Windows contradicts' {
         Invoke-FakeRun -Answers $script:FirstSitting | Should -Be 4 -Because $script:lastError
         $script:lastError | Should -Match $text
         $script:world.tenkoCalls[-1] | Should -Match $last
-        $script:world.calls | Should -Not -Contain 'dc1|Replicate'
+        $script:world.calls | Should -Not -Contain 'dc1|SetZoneUpdate'
         $script:world.calls | Should -Not -Contain 'dc1|ConvertToSecondary'
         @($script:world.tenkoCalls | Where-Object { $_ -match 'flip$' }) | Should -BeNullOrEmpty
     }
@@ -476,7 +476,7 @@ Describe 'A value from Tenko that Windows contradicts' {
         Invoke-FakeRun -Answers @('c', 'corp.example.test') | Should -Be 1 -Because $script:lastError
         $script:lastError | Should -Match 'holds no mirror of dc1\.corp\.example\.test from this script: run -Reverse and start again'
         $script:world.tenkoCalls[-1] | Should -Match '^GET /migrate/runs/'
-        $script:world.calls | Should -Not -Contain 'dc1|Replicate'
+        $script:world.calls | Should -Not -Contain 'dc1|SetZoneUpdate'
         $script:world.calls | Should -Not -Contain 'dc1|ConvertToSecondary'
     }
 
@@ -697,6 +697,76 @@ Describe 'A value from Tenko that Windows contradicts' {
         { Assert-TkRestoreValue -Readings $readings -Value '203.0.113.9' -Class address } | Should -Throw '*not one the discovery recorded*'
         { Assert-TkRestoreValue -Readings $readings -Value 'TransferAnyServer' -Class discovered } | Should -Throw '*not one the discovery recorded*'
         { Assert-TkRestoreValue -Readings $readings -Value '192.0.2.11' -Class address } | Should -Not -Throw
+    }
+}
+
+Describe 'Every controller: the transfer lists and the freeze' {
+    BeforeEach {
+        Install-FakeWorld
+        Mock Start-Sleep { [void]$script:world.calls.Add("sleep|$Seconds") }
+    }
+
+    It 'phase 2 puts Tenko into each controller''s transfer list of each zone and reads it back there; only the PDC emulator notifies Tenko' {
+        Invoke-FakeRun -Answers @('corp.example.test', 'y', '1', 'tenko.corp.example.test', 'corp.example.test', 'no') | Should -Be 3
+        foreach ($zone in @($script:world.zones.Keys)) {
+            foreach ($dc in 'dc1', 'dc2') { $z = $script:world.zones[$zone][$dc]; "$($z.Transfer) $(@($z.Secondaries) -join ',')" | Should -Be 'TransferToSecureServers 192.0.2.53' -Because "$zone on $dc" }
+            @($script:world.zones[$zone].dc1.NotifyServers) | Should -Be @('192.0.2.53')
+            $script:world.zones[$zone].dc2.Notify | Should -Be 'NoNotify' -Because 'Tenko transfers from the PDC emulator alone'
+        }
+    }
+
+    It 'phase 2 stops with exit 2 when a controller reads back a transfer list without Tenko' {
+        $script:world.listDropOn = 'dc2'
+        Invoke-FakeRun -Answers $script:FirstSitting | Should -Be 2
+        $script:lastError | Should -Match '^the lists of corp\.example\.test on dc2\.corp\.example\.test do not name Tenko after the change'
+    }
+
+    It 'phase 4 freezes every zone on every controller, waits the quiet period and only then compares' {
+        Invoke-FakeRun -Answers $script:FirstSitting | Should -Be 3 -Because $script:lastError
+        @($script:world.updates | Where-Object { $_ -like '*|None' } | Sort-Object) | Should -Be @(foreach ($dc in 'dc1', 'dc2') { foreach ($zone in @($script:world.zones.Keys) | Sort-Object) { "$dc|$zone|None" } })
+        $calls = @($script:world.calls)
+        $quiet = [array]::IndexOf($calls, 'sleep|200')
+        $quiet | Should -BeGreaterThan ([array]::LastIndexOf($calls, 'dc2|SetZoneUpdate'))
+        $quiet | Should -BeLessThan ([array]::IndexOf($calls, 'dc1|ReadRecords'))
+    }
+
+    It 'a controller that does not read back None stops the freeze before any comparison, and the controllers it froze take updates again' {
+        $script:world.updateHeldOn = 'dc2'
+        Invoke-FakeRun -Answers $script:FirstSitting | Should -Be 2
+        $script:lastError | Should -Match '^corp\.example\.test on dc2\.corp\.example\.test takes update Secure, not None \(NonsecureAndSecure before\)'
+        $script:world.calls | Should -Not -Contain 'dc1|ReadRecords'
+        $script:world.zones['corp.example.test'].dc1.Update | Should -Be 'NonsecureAndSecure'
+        $script:world.zones['corp.example.test'].dc2.Update | Should -Be 'Secure' -Because 'a value another hand set is left alone'
+    }
+
+    It 'a stop after the freeze at <case> leaves no controller at None' -ForEach @(
+        @{ case = 'a copy that differs from the PDC emulator'; knob = 'tenkoRecordsDiffer'; value = $true; code = 4; text = 'differs from dc1' }
+        @{ case = 'a flip Tenko does not answer'; knob = 'failRoute'; value = 'flip$'; code = 2; text = 'injected' }
+        @{ case = 'a controller that takes updates again before the flip'; knob = 'reopenOn'; value = 'dc2'; code = 4; text = '^corp\.example\.test on dc2\.corp\.example\.test takes updates again \(NonsecureAndSecure\) since the freeze; the flip of corp\.example\.test is refused' }
+        @{ case = 'a write Tenko lacks before a conversion'; knob = 'windowsWrite'; value = @{ Zone = 'corp.example.test'; Record = [pscustomobject]@{ Name = 'pc8'; Type = 'A'; Data = '192.0.2.128' } }; code = 4; text = 'its conversion would drop them' }
+    ) {
+        $script:world[$knob] = $value
+        Invoke-FakeRun -Answers $script:FirstSitting | Should -Be $code
+        $script:lastError | Should -Match $text
+        foreach ($zone in @($script:world.zones.Keys)) { foreach ($dc in 'dc1', 'dc2') { $script:world.zones[$zone][$dc].Update | Should -Be 'NonsecureAndSecure' -Because "$zone on $dc" } }
+    }
+
+    It 'a sitting after a stop freezes and waits again before it compares and flips' {
+        $script:world.failRoute = 'flip$'
+        Invoke-FakeRun -Answers $script:FirstSitting | Should -Be 2
+        $script:world.updates.Clear()
+        Invoke-FakeRun -Answers @('c', 'corp.example.test', 'Continue') | Should -Be 3 -Because $script:lastError
+        @($script:world.updates | Where-Object { $_ -like '*|None' }).Count | Should -Be 6
+        @($script:world.calls | Where-Object { $_ -eq 'sleep|200' }).Count | Should -Be 2
+        $script:world.zones['corp.example.test'].dc2.Type | Should -Be 'Secondary'
+    }
+
+    It 'the way back gives each controller its own transfer and notify lists back' {
+        foreach ($zone in @($script:world.zones.Keys)) { $z = $script:world.zones[$zone].dc2; $z.Transfer = 'TransferToSecureServers'; $z.Secondaries = @('192.0.2.40'); $z.Notify = 'NotifyServers'; $z.NotifyServers = @('192.0.2.40') }
+        $start = @((Get-WindowsShape).Split("`n") | Select-Object -First 6)
+        Invoke-FakeRun -Answers $script:FirstSitting | Should -Be 3 -Because $script:lastError
+        foreach ($phase in 5, 4) { Invoke-FakeRun -Reverse | Should -Be 5 -Because "phase $phase is reversed ($script:lastError)" }
+        @((Get-WindowsShape).Split("`n") | Select-Object -First 6) | Should -Be $start
     }
 }
 
