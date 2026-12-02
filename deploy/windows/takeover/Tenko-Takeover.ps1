@@ -1232,7 +1232,8 @@ $script:TkRemote = @{
                 if ($trusted -contains $entry.Groups['s'].Value) { continue }
                 $text = $entry.Groups['r'].Value
                 $mask = 0
-                if ($text -match '^0x([0-9A-Fa-f]+)$') { $mask = [System.Convert]::ToInt64($Matches[1], 16) }
+                # A cast, not [Convert]: Constrained Language refuses method calls on that type.
+                if ($text -match '^0x([0-9A-Fa-f]+)$') { $mask = [long]('0x' + $Matches[1]) }
                 else { for ($i = 0; $i + 1 -lt $text.Length; $i += 2) { $mask = $mask -bor [long]$rights[$text.Substring($i, 2)] } }
                 if (($mask -band $writing) -ne 0) { throw "$current may be written by $($entry.Groups['s'].Value), not only by SYSTEM and Administrators" }
             }

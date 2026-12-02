@@ -46,7 +46,9 @@ Describe 'The remote blocks' {
                 ForEach-Object { $_.GetCommandName() } | Where-Object { $_ -and $keep -notcontains $_ } | Select-Object -Unique)
         $state = [System.Management.Automation.Runspaces.InitialSessionState]::CreateDefault2()
         foreach ($command in $commands) {
-            $state.Commands.Add([System.Management.Automation.Runspaces.SessionStateFunctionEntry]::new($command, '[pscustomobject]@{ Name = "x"; Status = "Stopped"; StartType = "Disabled" }'))
+            # An access list with an inherited entry whose rights are a hex mask, so the mask's branch runs too.
+            $body = $(if ($command -eq 'Get-Acl') { '[pscustomobject]@{ Sddl = "O:BAG:SYD:(A;OICI;0x1200a9;;;BU)" }' } else { '[pscustomobject]@{ Name = "x"; Status = "Stopped"; StartType = "Disabled" }' })
+            $state.Commands.Add([System.Management.Automation.Runspaces.SessionStateFunctionEntry]::new($command, $body))
         }
         $state.LanguageMode = [System.Management.Automation.PSLanguageMode]::ConstrainedLanguage
         $runspace = [runspacefactory]::CreateRunspace($state)
