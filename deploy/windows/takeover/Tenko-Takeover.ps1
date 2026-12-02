@@ -1134,9 +1134,8 @@ function Connect-TkNode {
         }
     }
     $version = [string](Get-TkField $health.Json 'version')
-    # shortcut: the DNS window needs a node whose compare leaves the apex NS set of a zone it
-    # holds as primary out (package R1b); the equality below holds that only while this script
-    # ships in R1b's release or later. Name that release here once it is known.
+    # The DNS window needs a node whose compare leaves the apex NS set of a zone it holds as
+    # primary out; a node of this script's own version does, and the equality below admits no other.
     if ($health.Status -ne 200 -or $version -ne $script:TkVersion) {
         Exit-TkTakeover 1 "Tenko at $hostName runs version $(ConvertTo-TkSafeText $version); this script is version $($script:TkVersion): take the script of the node's own release"
     }

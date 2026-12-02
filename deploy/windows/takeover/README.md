@@ -122,7 +122,7 @@ publishes the releases. For the stronger check, on any machine:
   setting stops that fetch. Windows PowerShell 5.1 is the supported and lab-tested runtime.
 - Tenko of the same version as the script (`GET /api/v1/health`), whose compare of a takeover
   zone (`POST /api/v1/dns/zones/{id}/compare`) leaves the apex NS set out once Tenko holds the
-  zone as primary (this script version needs a node with that change), and which serves the takeover
+  zone as primary (a node of the script's own version does; the script refuses any other version), and which serves the takeover
   list (`GET /api/v1/migrate/takeovers`) with a `job` and an `acks` value per item: the
   DHCP window's last step proves each scope by its own job's counter, so a node that cannot
   answer it is refused in the first sitting, and again before the DHCP window stops Windows.
