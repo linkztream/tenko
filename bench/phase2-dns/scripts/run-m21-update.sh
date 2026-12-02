@@ -87,6 +87,7 @@ done
 [ -n "$LOAD" ] || die "--load PATH (the update_load example of tenko-dns) is required"
 [ -x "$LOAD" ] || die "load generator not found: $LOAD"
 command -v curl >/dev/null 2>&1 || die "curl is required"
+case "$API_WRITES" in ''|*[!0-9]*) die "--api-writes takes a whole number, not: $API_WRITES" ;; esac
 [ -n "$DNS_ADDRESS" ] || DNS_ADDRESS="$LOOPBACK"
 LINUX=0
 [ "$(uname -s)" = Linux ] && LINUX=1
@@ -238,10 +239,11 @@ if [ "$API_WRITES" -gt 0 ]; then
   REVERSE_ID="$(first_id)"
   PAUSE="$(awk -v n="$API_WRITES" 'BEGIN { printf "%.3f", 1 / n }')"
   note "records API: up to $API_WRITES writes/s (an A and its PTR) during the load"
-  (i=0; while :; do
-    i=$((i % 250 + 1))
-    api POST "/dns/zones/$ZONE_ID/records/batch" "{\"changes\": [{\"op\": \"set\", \"name\": \"w$i.$ZONE\", \"type\": \"A\", \"ttl\": 60, \"records\": [{\"type\": \"A\", \"address\": \"192.0.2.$i\"}]}]}" || say "records API: A refused ($API_STATUS)"
-    api POST "/dns/zones/$REVERSE_ID/records/batch" "{\"changes\": [{\"op\": \"set\", \"name\": \"$i.2.0.192.in-addr.arpa\", \"type\": \"PTR\", \"ttl\": 60, \"records\": [{\"type\": \"PTR\", \"target\": \"w$i.$ZONE\"}]}]}" || say "records API: PTR refused ($API_STATUS)"
+  # The TTL alternates every 250 writes, so every write changes data and none is a no-op.
+  (n=0; while :; do
+    i=$((n % 250 + 1)); ttl=$((60 + n / 250 % 2)); n=$((n + 1))
+    api POST "/dns/zones/$ZONE_ID/records/batch" "{\"changes\": [{\"op\": \"set\", \"name\": \"w$i.$ZONE\", \"type\": \"A\", \"ttl\": $ttl, \"records\": [{\"type\": \"A\", \"address\": \"192.0.2.$i\"}]}]}" || say "records API: A refused ($API_STATUS)"
+    api POST "/dns/zones/$REVERSE_ID/records/batch" "{\"changes\": [{\"op\": \"set\", \"name\": \"$i.2.0.192.in-addr.arpa\", \"type\": \"PTR\", \"ttl\": $ttl, \"records\": [{\"type\": \"PTR\", \"target\": \"w$i.$ZONE\"}]}]}" || say "records API: PTR refused ($API_STATUS)"
     sleep "$PAUSE"
   done) &
   WRITER=$!
