@@ -15,8 +15,7 @@ use tenko_core::{
     audit::AuditDraft,
     dns::{
         DnssecMode, JournalEntry, KeyRole, RrSet, RrSetKey, Rtype, ScopeName, SignState, Zone,
-        ZoneId, audit, codes,
-        tables::{RRSETS, SIGN_STATE},
+        ZoneId, audit, codes, tables::SIGN_STATE,
     },
     ipam::Stamp,
 };
@@ -28,7 +27,7 @@ use super::{
     import::JOURNAL_RECORDS,
     journal, journal_records,
     records::{self, Diff},
-    soa_serial, stage_delete, stage_put,
+    soa_serial, stage_change, stage_put,
 };
 use crate::dnssec::pass::RowChange;
 
@@ -54,16 +53,8 @@ pub fn signer_batch(epoch: Option<u64>) -> WriteBatch {
 /// A codec error.
 pub fn stage_changes(batch: &mut WriteBatch, changes: &[RowChange]) -> ZoneResult<()> {
     for change in changes {
-        batch.expect_typed(
-            &RRSETS,
-            &change.key,
-            change.old.as_ref().map(|(_, revision)| *revision),
-        );
-        match (&change.old, &change.new) {
-            (old, Some(new)) => stage_put(batch, old.as_ref().map(|(row, _)| row), new)?,
-            (Some((old, _)), None) => stage_delete(batch, old),
-            (None, None) => {}
-        }
+        let old = change.old.as_ref().map(|(row, revision)| (row, *revision));
+        stage_change(batch, &change.key, old, change.new.as_ref())?;
     }
     Ok(())
 }
@@ -95,9 +86,7 @@ pub fn stage_soa_step(
     journal_it: bool,
     limits: JournalLimits,
 ) -> ZoneResult<()> {
-    let key = step.old.0.key();
-    batch.expect_typed(&RRSETS, &key, Some(step.old.1));
-    stage_put(batch, Some(&step.old.0), &step.new)?;
+    stage_put(batch, Some((&step.old.0, step.old.1)), &step.new)?;
     let diffs: Vec<Diff> = changes
         .iter()
         .map(|change| Diff {

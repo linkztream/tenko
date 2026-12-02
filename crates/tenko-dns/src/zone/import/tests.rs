@@ -137,6 +137,7 @@ async fn imports_beyond_the_staging_bound_are_refused() {
             ImportRun {
                 request: request(zone, String::new()),
                 chunk: 1,
+                attempts: 1,
                 journal: service.config.journal,
                 max_generate: 1,
                 state: None,

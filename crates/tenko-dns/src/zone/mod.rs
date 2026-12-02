@@ -72,7 +72,7 @@ pub mod compare;
 #[cfg(test)]
 mod tests;
 
-use std::sync::Arc;
+use std::{collections::BTreeMap, sync::Arc};
 
 use tenko_core::{
     CounterKey, ObjectRef, PrefixId, RequestCtx, Revision, TenantId,
@@ -80,8 +80,8 @@ use tenko_core::{
     codec::key::{encode_key, prefix_successor},
     dns::{
         DnsName, DnssecPolicy, JournalEntry, JournalRecord, Origin, Rdata, RecordData, RrSet,
-        Rtype, ScopeName, SecondarySource, SerialPolicy, SoaDefaults, TransferPolicy, UpdatePolicy,
-        Zone, ZoneId, ZoneKind, ZoneScope, audit, check_apex, codes,
+        RrSetKey, Rtype, ScopeName, SecondarySource, SerialPolicy, SoaDefaults, TransferPolicy,
+        UpdatePolicy, Zone, ZoneId, ZoneKind, ZoneScope, audit, check_apex, codes,
         tables::{ACLS, JOURNAL, JOURNAL_BYTES, NAME_OWNERS, RRSETS, TRANSFER_STATE, ZONES},
     },
     ipam::Stamp,
@@ -273,12 +273,31 @@ pub static WRITE_EXHAUSTED: Counter = Counter::new(Desc::counter(
     "Zone writes refused because the zone kept changing over every attempt",
 ));
 
-/// Adds the write of `new` over `old` (or a new RRset) to `batch`, with its counters.
+/// Adds the write of `new` over `old` at the revision it was read (or over no RRset) to
+/// `batch`, with its counters. The batch expects that revision (or the key's absence), so
+/// a write made since the plan makes it stale.
 ///
 /// # Errors
 ///
 /// A codec error.
 pub(crate) fn stage_put(
+    batch: &mut WriteBatch,
+    old: Option<(&RrSet, Revision)>,
+    new: &RrSet,
+) -> ZoneResult<()> {
+    debug_assert!(old.is_none_or(|(old, _)| old.key() == new.key()), "{new:?}");
+    batch.expect_typed(&RRSETS, &new.key(), old.map(|(_, revision)| revision));
+    stage_put_unchecked(batch, old.map(|(old, _)| old), new)
+}
+
+/// [`stage_put`] without the expectation.
+///
+/// # Errors
+///
+/// A codec error.
+// shortcut: an import chunk expects nothing it replaces (the import's module doc); P3a'-2
+// makes it expect each key, the scope SOA and the zone row, and then this goes.
+pub(crate) fn stage_put_unchecked(
     batch: &mut WriteBatch,
     old: Option<&RrSet>,
     new: &RrSet,
@@ -302,13 +321,47 @@ pub(crate) fn stage_put(
     Ok(())
 }
 
-/// Adds the deletion of `old` to `batch`, with its counter.
-pub(crate) fn stage_delete(batch: &mut WriteBatch, old: &RrSet) {
+/// Stages one planned change of the RRset at `key`, `old` with the revision it was read at
+/// (`None`: absent): a write, a deletion, or with nothing to write the expectation alone.
+///
+/// # Errors
+///
+/// A codec error.
+pub(crate) fn stage_change(
+    batch: &mut WriteBatch,
+    key: &RrSetKey,
+    old: Option<(&RrSet, Revision)>,
+    new: Option<&RrSet>,
+) -> ZoneResult<()> {
+    match (old, new) {
+        (old, Some(new)) => stage_put(batch, old, new)?,
+        (Some((old, revision)), None) => stage_delete(batch, old, revision),
+        (None, None) => {
+            batch.expect_typed(&RRSETS, key, None);
+        }
+    }
+    Ok(())
+}
+
+/// Adds the deletion of `old`, read at `revision`, to `batch`, with its counter; the batch
+/// expects that revision.
+pub(crate) fn stage_delete(batch: &mut WriteBatch, old: &RrSet, revision: Revision) {
+    batch.expect_typed(&RRSETS, &old.key(), Some(revision));
     batch.delete_typed(&RRSETS, &old.key());
     batch.bump(origin_removed(old.zone, old.origin));
     if old.rtype == Rtype::NS {
         batch.bump(zone_set());
     }
+}
+
+/// Every RRset of a zone scope, with its revision.
+fn scope_rows(
+    view: &dyn ReadView,
+    zone: ZoneId,
+    scope: &ScopeName,
+) -> ZoneResult<Vec<(RrSetKey, RrSet, Revision)>> {
+    let range = rrset_range(zone, Some(scope), None);
+    Ok(view.scan_typed(&RRSETS, range, usize::MAX, false)?)
 }
 
 /// The key range of a zone's RRsets, of one scope, or of one owner name in a scope.
@@ -1042,8 +1095,7 @@ impl ZoneService {
                 let next = serial::next(zone.serial, current, stamp.at);
                 let new = soa_rrset(zone, &scope.name, &zone.soa, next, stamp.clone());
                 new.check(&zone.name)?;
-                batch.expect_typed(&RRSETS, &key, Some(revision));
-                stage_put(batch, Some(&old), &new)?;
+                stage_put(batch, Some((&old, revision)), &new)?;
                 let entry = JournalEntry {
                     zone: zone.id,
                     scope: scope.name.clone(),
@@ -1056,19 +1108,31 @@ impl ZoneService {
                 };
                 journal::stage_append(batch, view, limits, &entry)?;
             } else {
-                let soa = soa_rrset(
+                let mut apex = vec![soa_rrset(
                     zone,
                     &scope.name,
                     &zone.soa,
                     serial::first(zone.serial, stamp.at),
                     stamp.clone(),
-                );
-                stage_put(batch, None, &soa)?;
+                )];
                 if let Some(ns) = &default_ns {
                     let mut copy = ns.clone();
                     copy.scope = scope.name.clone();
                     copy.updated = stamp.clone();
-                    stage_put(batch, None, &copy)?;
+                    apex.push(copy);
+                }
+                // Rows a scope removal left before removals expected their rows give way.
+                let mut left: BTreeMap<RrSetKey, (RrSet, Revision)> =
+                    scope_rows(view, zone.id, &scope.name)?
+                        .into_iter()
+                        .map(|(_, rrset, revision)| (rrset.key(), (rrset, revision)))
+                        .collect();
+                for rrset in &apex {
+                    let old = left.remove(&rrset.key());
+                    stage_put(batch, old.as_ref().map(|(row, rev)| (row, *rev)), rrset)?;
+                }
+                for (rrset, revision) in left.values() {
+                    stage_delete(batch, rrset, *revision);
                 }
             }
         }
@@ -1076,14 +1140,10 @@ impl ZoneService {
             if zone.has_scope(&scope.name) {
                 continue;
             }
-            let rows = view.scan_typed(
-                &RRSETS,
-                rrset_range(zone.id, Some(&scope.name), None),
-                usize::MAX,
-                false,
-            )?;
-            for (_, rrset, _) in &rows {
-                stage_delete(batch, rrset);
+            // Each row with its revision, the SOA included: a write committed meanwhile
+            // steps the SOA, so the removal plans again and finds its row.
+            for (_, rrset, revision) in &scope_rows(view, zone.id, &scope.name)? {
+                stage_delete(batch, rrset, *revision);
             }
             // WP13.4: and its owners.
             ownership::stage_scope_owners_delete(batch, view, zone.id, &scope.name)?;
@@ -1127,8 +1187,8 @@ impl ZoneService {
                 let rows =
                     view.scan_typed(&RRSETS, rrset_range(id, None, None), chunk + 1, false)?;
                 let complete = rows.len() <= chunk;
-                for (_, rrset, _) in rows.iter().take(chunk) {
-                    stage_delete(&mut batch, rrset);
+                for (_, rrset, revision) in rows.iter().take(chunk) {
+                    stage_delete(&mut batch, rrset, *revision);
                 }
                 // WP13.4: the owner rows of the zone go with it.
                 let owners_left = ownership::stage_zone_owners_delete(&mut batch, view, id, chunk)?;
@@ -1227,8 +1287,8 @@ impl ZoneService {
                 false,
             )?;
             let mut batch = WriteBatch::for_request(&system);
-            for (_, rrset, _) in &rows {
-                stage_delete(&mut batch, rrset);
+            for (_, rrset, revision) in &rows {
+                stage_delete(&mut batch, rrset, *revision);
             }
             // WP13.4: and the owner rows.
             let owners_left = ownership::stage_zone_owners_delete(
@@ -1250,7 +1310,11 @@ impl ZoneService {
             if rows.is_empty() && !owners_left && batch.is_empty() {
                 return Ok(());
             }
-            self.store.propose(batch).await?;
+            // A write planned before the zone went may land in between: read again.
+            match self.store.propose(batch).await.map_err(commit_error) {
+                Err(error) if !error.is_stale() => return Err(error),
+                _ => {}
+            }
         }
     }
 

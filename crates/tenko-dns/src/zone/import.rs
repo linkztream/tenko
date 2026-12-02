@@ -82,12 +82,12 @@ use tenko_jobs::{
     JobKind, JobSpec, StepContext, StepError, StepHandler, StepKind, StepOutcome, StepPreview,
     StepSpec,
 };
-use tenko_store::{ReadConsistency, ReadView, ReadViewExt, WriteBatch};
+use tenko_store::{ReadConsistency, ReadView, ReadViewExt, StoreError, WriteBatch};
 use uuid::Uuid;
 
 use super::{
     ZoneError, ZoneResult, ZoneService, holds_data, journal, journal_records, node, records,
-    rrset_range, serial, soa_rrset, soa_serial, stage_delete, stage_put,
+    rrset_range, serial, soa_rrset, soa_serial, stage_delete, stage_put, stage_put_unchecked,
     zonefile::{self, Dialect, FileRecord, Item, Loss, Reader},
 };
 
@@ -1064,6 +1064,7 @@ impl ZoneService {
             ImportRun {
                 request: request.clone(),
                 chunk: self.config.import_chunk.max(1),
+                attempts: self.config.max_attempts,
                 journal: self.config.journal,
                 max_generate: self.config.max_generate,
                 state: None,
@@ -1248,6 +1249,8 @@ impl ImportStaging {
 struct ImportRun {
     request: ImportRequest,
     chunk: usize,
+    /// Stale pages the purge reads again before it gives up.
+    attempts: u32,
     journal: journal::JournalLimits,
     max_generate: u32,
     state: Option<RunState>,
@@ -1421,7 +1424,7 @@ impl StepHandler for ChunkStep {
                             state.journal = None;
                         }
                     }
-                    stage_put(&mut batch, old.as_ref(), &new).map_err(coded)?;
+                    stage_put_unchecked(&mut batch, old.as_ref(), &new).map_err(coded)?;
                     count += 1;
                 }
             }
@@ -1522,7 +1525,7 @@ async fn finish(
     let mut removed_records: Vec<JournalRecord> = Vec::new();
     if run.request.replace {
         // Delete what the import did not write, in batches; the last one goes with the SOA.
-        let mut after: Option<Vec<u8>> = None;
+        let (mut after, mut retries): (Option<Vec<u8>>, u32) = (None, 0);
         loop {
             let view = cx.store.read(ReadConsistency::Local).await?;
             let mut range = rrset_range(state.zone.id, Some(&scope), None);
@@ -1535,8 +1538,9 @@ async fn finish(
             }
             let mut batch = WriteBatch::for_request(&cx.request);
             batch.idempotency = None;
+            let (mut last, mut records, mut removed) = (after.clone(), Vec::new(), 0);
             for (key, versioned) in &rows {
-                after = Some(key.to_vec());
+                last = Some(key.to_vec());
                 let rrset: RrSet = RRSETS
                     .decode(&versioned.value)
                     .map_err(|error| StepError::coded(&error))?;
@@ -1547,15 +1551,26 @@ async fn finish(
                         .contains(&key_hash(&rrset.name, rrset.rtype))
                 {
                     if state.journal.is_some() {
-                        removed_records.extend(journal_records(&rrset));
+                        records.extend(journal_records(&rrset));
                     }
-                    stage_delete(&mut batch, &rrset);
-                    state.report.removed += 1;
+                    stage_delete(&mut batch, &rrset, versioned.revision);
+                    removed += 1;
                 }
             }
+            // A row written since the scan makes the page stale: it is read again, and the
+            // row, newer than the import, stays. The page counts once, when it commits.
             if !batch.mutations.is_empty() {
-                cx.store.propose(batch).await?;
+                match cx.store.propose(batch).await {
+                    Err(StoreError::PreconditionFailed(_)) if retries < run.attempts => {
+                        retries += 1;
+                        continue;
+                    }
+                    result => drop(result?),
+                }
             }
+            after = last;
+            removed_records.extend(records);
+            state.report.removed += removed;
         }
     }
     let view = cx.store.read(ReadConsistency::Local).await?;
@@ -1715,8 +1730,7 @@ fn stage_serial(
     let current = soa_serial(old_soa).unwrap_or_default();
     let to = serial::imported(zone.serial, current, file_serial, stamp.at);
     let new_soa = soa_rrset(zone, &scope, values, to, stamp.clone());
-    batch.expect_typed(&RRSETS, soa_key, Some(soa_revision));
-    stage_put(batch, Some(old_soa), &new_soa).map_err(coded)?;
+    stage_put(batch, Some((old_soa, soa_revision)), &new_soa).map_err(coded)?;
     if scope == ScopeName::DEFAULT && file_serial.is_some() && &zone.soa != values {
         zone.soa = values.clone();
         zone.updated = stamp.clone();

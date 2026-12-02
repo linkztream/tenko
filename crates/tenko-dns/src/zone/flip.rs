@@ -350,7 +350,11 @@ fn to_primary(
     new_ns.check(&zone.name)?;
     let mut old_ns = None;
     for (rrset, revision) in rrsets {
-        if rrset.name == zone.name && matches!(rrset.rtype, Rtype::SOA | Rtype::NS) {
+        // Another scope's row is a leftover: only the default scope's apex NS is replaced.
+        if rrset.scope == scope
+            && rrset.name == zone.name
+            && matches!(rrset.rtype, Rtype::SOA | Rtype::NS)
+        {
             if rrset.rtype == Rtype::NS {
                 old_ns = Some((rrset, *revision));
             }
@@ -384,11 +388,9 @@ fn to_primary(
         let mut next = rrset.clone();
         next.origin = origin;
         next.updated = stamp.clone();
-        batch.expect_typed(&RRSETS, &rrset.key(), Some(*revision));
-        stage_put(batch, Some(rrset), &next)?;
+        stage_put(batch, Some((rrset, *revision)), &next)?;
     }
-    batch.expect_typed(&RRSETS, &new_ns.key(), old_ns.map(|(_, rev)| rev));
-    stage_put(batch, old_ns.map(|(rrset, _)| rrset), &new_ns)?;
+    stage_put(batch, old_ns, &new_ns)?;
     let diff = Diff {
         key: new_ns.key(),
         before: old_ns.map(|(rrset, _)| rrset.clone()),
@@ -515,6 +517,8 @@ fn plan_flip(
     };
     batch.expect_typed(&ZONES, &id, Some(row.revision));
     batch.put_typed(&ZONES, &id, &zone)?;
+    // The flip to primary reads every zone (`to_primary`'s PTR targets).
+    batch.expect_counter(super::zone_set(), view.counter(&super::zone_set())?);
     batch.bump(super::zone_set());
     let origins: Vec<FlipOriginCount> = counts.0.into_values().collect();
     draft = draft.with_context("serial", serial.to_string());
@@ -575,9 +579,8 @@ fn plan_release(
     let mut batch = WriteBatch::for_request(cx);
     let mut diffs = Vec::new();
     for (rrset, revision) in &frozen {
-        batch.expect_typed(&RRSETS, &rrset.key(), Some(*revision));
         if release.delete {
-            stage_delete(&mut batch, rrset);
+            stage_delete(&mut batch, rrset, *revision);
             diffs.push(Diff {
                 key: rrset.key(),
                 before: Some(rrset.clone()),
@@ -587,7 +590,7 @@ fn plan_release(
             let mut next = rrset.clone();
             next.origin = Origin::Manual;
             next.updated = stamp.clone();
-            stage_put(&mut batch, Some(rrset), &next)?;
+            stage_put(&mut batch, Some((rrset, *revision)), &next)?;
         }
     }
     let scopes: BTreeSet<&ScopeName> = diffs.iter().map(|diff| &diff.key.scope).collect();

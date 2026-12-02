@@ -76,7 +76,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::{
     NewZone, ZoneError, ZoneResult, ZoneService, follow::Follow, journal, records, rrset_range,
-    stage_delete, stage_put,
+    stage_change, stage_delete, stage_put,
 };
 use crate::{
     tsig::TsigKey,
@@ -1015,15 +1015,8 @@ impl Inner {
                 .as_ref()
                 .map_or_else(|| new.as_ref().map(RrSet::key), |(old, _)| Some(old.key()));
             let Some(key) = key else { continue };
-            batch.expect_typed(&RRSETS, &key, old.as_ref().map(|(_, revision)| *revision));
-            match new {
-                Some(new) => stage_put(&mut batch, old.as_ref().map(|(old, _)| old), new)?,
-                None => {
-                    if let Some((old, _)) = old {
-                        stage_delete(&mut batch, old);
-                    }
-                }
-            }
+            let stored = old.as_ref().map(|(row, revision)| (row, *revision));
+            stage_change(&mut batch, &key, stored, new.as_ref())?;
             diffs.push(records::Diff {
                 key,
                 before: old.as_ref().map(|(old, _)| old.clone()),
@@ -1140,9 +1133,9 @@ impl Inner {
             // The SOA goes in the last batch, as a transfer writes it last: a term that ends
             // between two batches leaves a copy the next leader still sees and lets go.
             let soa = soa_key(&zone);
-            for (_, rrset, _) in &rows {
+            for (_, rrset, revision) in &rows {
                 if last || rrset.key() != soa {
-                    stage_delete(&mut batch, rrset);
+                    stage_delete(&mut batch, rrset, *revision);
                 }
             }
             if last {
@@ -1764,18 +1757,8 @@ fn admit_members(
 fn stage_changes(batch: &mut WriteBatch, changes: &[Change]) -> ZoneResult<()> {
     for (old, new) in changes {
         match (old, new) {
-            (Some((old, revision)), Some(new)) => {
-                batch.expect_typed(&RRSETS, &old.key(), Some(*revision));
-                stage_put(batch, Some(old), new)?;
-            }
-            (Some((old, revision)), None) => {
-                batch.expect_typed(&RRSETS, &old.key(), Some(*revision));
-                stage_delete(batch, old);
-            }
-            (None, Some(new)) => {
-                batch.expect_typed(&RRSETS, &new.key(), None);
-                stage_put(batch, None, new)?;
-            }
+            (old, Some(new)) => stage_put(batch, old.as_ref().map(|(row, rev)| (row, *rev)), new)?,
+            (Some((old, revision)), None) => stage_delete(batch, old, *revision),
             (None, None) => {}
         }
     }

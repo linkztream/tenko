@@ -1363,3 +1363,47 @@ async fn a_flip_to_secondary_refuses_more_owners_than_one_change_set() {
         Some("owners")
     );
 }
+
+/// An apex NS left in a scope the zone no longer lists is not taken for the default
+/// scope's: the flip writes the new NS set over the default one and commits.
+#[tokio::test]
+async fn a_flip_with_a_leftover_ns_in_another_scope_commits() {
+    let (store, zones) = service();
+    let zone = new_zone(&zones, "lo.example.test", ZoneKind::Secondary, |_| {}).await;
+    let apex_ns = vec![name("dc1.lo.example.test").to_wire()];
+    let rrsets = [
+        ("lo.example.test", Rtype::SOA, vec![soa()]),
+        ("lo.example.test", Rtype::NS, apex_ns),
+    ];
+    write_copy(&store, &zone, &rrsets, Timestamp::now(), Origin::Transfer).await;
+    let key = tenko_core::dns::RrSetKey {
+        zone: zone.id,
+        scope: tenko_core::dns::ScopeName::DEFAULT,
+        name: name("lo.example.test"),
+        rtype: Rtype::NS,
+    };
+    let view = zones.view(None).await.expect("view");
+    let (mut leftover, _) = view.get_typed(&RRSETS, &key).expect("read").expect("ns");
+    // Sorts after `default` however scope names are encoded.
+    leftover.scope = tenko_core::dns::ScopeName::new("zzzzzzzzzz").expect("scope");
+    let mut batch = tenko_store::WriteBatch::for_request(&cx());
+    batch
+        .put_typed(&RRSETS, &leftover.key(), &leftover)
+        .expect("stage");
+    store.propose(batch).await.expect("write");
+    zones
+        .flip(
+            &cx(),
+            zone.id,
+            &to_primary_with("ns1.lo.example.test"),
+            None,
+        )
+        .await
+        .expect("the flip commits");
+    let view = zones.view(None).await.expect("view");
+    let (ns, _) = view.get_typed(&RRSETS, &key).expect("read").expect("ns");
+    let host = tenko_core::dns::Rdata::from_data(&RecordData::Ns {
+        host: name("ns1.lo.example.test"),
+    });
+    assert_eq!(ns.rdata, [host]);
+}

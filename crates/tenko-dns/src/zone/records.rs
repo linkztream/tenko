@@ -35,7 +35,7 @@ use tenko_store::{ReadView, ReadViewExt, StoreError, WriteBatch};
 
 use super::{
     JournalLimits, Planned, PlannedWrite, Written, ZoneError, ZoneResult, ZoneService, holds_data,
-    journal, journal_records, node, serial, soa_rrset, soa_serial, stage_delete, stage_put,
+    journal, journal_records, node, serial, soa_rrset, soa_serial, stage_change, stage_put,
 };
 
 /// What a change does to an RRset.
@@ -575,13 +575,8 @@ fn stage(
     }
     let stamp = Stamp::new(cx.now, cx.principal.clone());
     for item in &diff {
-        let revision = before.get(&item.key).copied();
-        batch.expect_typed(&RRSETS, &item.key, revision);
-        match (&item.before, &item.after) {
-            (before, Some(after)) => stage_put(batch, before.as_ref(), after)?,
-            (Some(before), None) => stage_delete(batch, before),
-            (None, None) => {}
-        }
+        let old = item.before.as_ref().zip(before.get(&item.key).copied());
+        stage_change(batch, &item.key, old, item.after.as_ref())?;
     }
     let mut serials = Vec::new();
     let mut scopes: Vec<&ScopeName> = diff.iter().map(|item| &item.key.scope).collect();
@@ -697,8 +692,7 @@ pub(crate) fn stage_serial_step(
     let from = soa_serial(&old).unwrap_or_default();
     let to = serial::next(zone.serial, from, stamp.at);
     let new = soa_rrset(zone, scope, &zone.soa, to, stamp.clone());
-    batch.expect_typed(&RRSETS, &key, Some(revision));
-    stage_put(batch, Some(&old), &new)?;
+    stage_put(batch, Some((&old, revision)), &new)?;
     let mut journal_removed: Vec<JournalRecord> = journal_records(&old).collect();
     journal_removed.extend(removed);
     let mut journal_added: Vec<JournalRecord> = journal_records(&new).collect();

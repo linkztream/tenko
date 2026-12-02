@@ -426,12 +426,7 @@ impl ZoneService {
                     let mut marked = rrset.clone();
                     marked.origin = Origin::Ad;
                     marked.updated = stamp.clone();
-                    batch.expect_typed(
-                        &tenko_core::dns::tables::RRSETS,
-                        &rrset.key(),
-                        Some(rrset_revision),
-                    );
-                    stage_put(&mut batch, Some(&rrset), &marked)?;
+                    stage_put(&mut batch, Some((&rrset, rrset_revision)), &marked)?;
                     claimable += 1;
                 }
                 let mut draft =

@@ -93,7 +93,7 @@ use crate::zone::{
     import::claim::is_address_tree,
     node,
     records::{self, Diff, origin_name},
-    stage_delete, stage_put,
+    stage_change,
 };
 
 /// One update of a group.
@@ -1178,24 +1178,19 @@ pub(crate) fn plan(
         return Ok(Planned::nothing(outcomes));
     }
     let mut batch = WriteBatch::for_request(cx);
-    let mut expected: BTreeMap<RrSetKey, Option<Revision>> = planner.reads.clone();
+    let mut reads: BTreeMap<RrSetKey, Option<Revision>> = planner.reads.clone();
     for item in &diff {
+        reads.remove(&item.key);
         let revision = planner
             .nodes
             .get(&(item.key.scope.clone(), item.key.name.clone()))
             .and_then(|node| node.before.get(&item.key.rtype))
             .map(|(_, revision)| *revision);
-        expected.insert(item.key.clone(), revision);
+        let old = item.before.as_ref().zip(revision);
+        stage_change(&mut batch, &item.key, old, item.after.as_ref())?;
     }
-    for (key, revision) in &expected {
+    for (key, revision) in &reads {
         batch.expect_typed(&RRSETS, key, *revision);
-    }
-    for item in &diff {
-        match (&item.before, &item.after) {
-            (before, Some(after)) => stage_put(&mut batch, before.as_ref(), after)?,
-            (Some(before), None) => stage_delete(&mut batch, before),
-            (None, None) => {}
-        }
     }
     stage_owners(&mut batch, zone, &planner.owners)?;
     let mut scopes: Vec<&ScopeName> = diff.iter().map(|item| &item.key.scope).collect();

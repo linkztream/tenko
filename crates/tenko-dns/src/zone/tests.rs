@@ -2143,12 +2143,24 @@ async fn stage_records_reads_the_zone_from_the_view() {
     );
 }
 
-/// A store that commits one other batch just before the first batch proposed through it,
-/// and counts the batches that write a zone row.
+/// A store that commits one other batch just before the first batch proposed through it
+/// that `arm` takes, and counts the batches that write a zone row.
 struct Interloper {
     inner: Arc<MemStore>,
     first: std::sync::Mutex<Option<WriteBatch>>,
+    arm: fn(&WriteBatch) -> bool,
     zone_writes: std::sync::atomic::AtomicUsize,
+}
+
+impl Interloper {
+    fn new(inner: &Arc<MemStore>, other: WriteBatch, arm: fn(&WriteBatch) -> bool) -> Arc<Self> {
+        Arc::new(Self {
+            inner: Arc::clone(inner),
+            first: std::sync::Mutex::new(Some(other)),
+            arm,
+            zone_writes: std::sync::atomic::AtomicUsize::new(0),
+        })
+    }
 }
 
 #[async_trait::async_trait]
@@ -2157,7 +2169,11 @@ impl Store for Interloper {
         &self,
         batch: WriteBatch,
     ) -> Result<tenko_store::Committed, tenko_store::StoreError> {
-        let other = self.first.lock().expect("first").take();
+        let other = if (self.arm)(&batch) {
+            self.first.lock().expect("first").take()
+        } else {
+            None
+        };
         if let Some(other) = other {
             self.inner.propose(other).await.expect("the other write");
         }
@@ -2218,11 +2234,7 @@ async fn a_zone_create_beside_an_ns_write_plans_again_and_both_commit() {
     let mut delegation = WriteBatch::for_request(&cx());
     let delegate = [ns("sub.example.test", "ns1.sub.example.test")];
     stage_on(&service, view.as_ref(), zone.id, &delegate, &mut delegation);
-    let interloper = Arc::new(Interloper {
-        inner: Arc::clone(&store),
-        first: std::sync::Mutex::new(Some(delegation)),
-        zone_writes: std::sync::atomic::AtomicUsize::new(0),
-    });
+    let interloper = Interloper::new(&store, delegation, |_| true);
     let creating = ZoneService::with_direct_jobs(
         Arc::clone(&interloper) as Arc<dyn Store>,
         None,
@@ -2250,4 +2262,191 @@ async fn a_zone_create_beside_an_ns_write_plans_again_and_both_commit() {
         3,
         "the delegation stands"
     );
+}
+
+fn scope(text: &str) -> ScopeName {
+    ScopeName::new(text).expect("scope")
+}
+
+fn scopes(names: &[&str]) -> super::ZoneChange {
+    let list = names
+        .iter()
+        .map(|text| tenko_core::dns::ZoneScope {
+            name: scope(text),
+            description: None,
+        })
+        .collect();
+    super::ZoneChange {
+        scopes: Some(list),
+        ..super::ZoneChange::default()
+    }
+}
+
+async fn rows_in(store: &MemStore, zone: tenko_core::dns::ZoneId, scope: &ScopeName) -> Vec<RrSet> {
+    let view = store.read(ReadConsistency::Local).await.expect("view");
+    let range = super::rrset_range(zone, Some(scope), None);
+    view.scan_typed(&RRSETS, range, usize::MAX, false)
+        .expect("scan")
+        .into_iter()
+        .map(|(_, rrset, _)| rrset)
+        .collect()
+}
+
+fn puts_a_zone(batch: &WriteBatch) -> bool {
+    let zones = tenko_core::dns::tables::ZONES.name();
+    batch
+        .mutations
+        .iter()
+        .any(|m| matches!(m, tenko_store::Mutation::Put { table, .. } if table == zones))
+}
+
+fn deletes_an_rrset(batch: &WriteBatch) -> bool {
+    batch
+        .mutations
+        .iter()
+        .any(|m| matches!(m, tenko_store::Mutation::Delete { table, .. } if table == RRSETS.name()))
+}
+
+/// A records write in a scope that commits between the plan of the scope's removal and its
+/// commit moves the scope's SOA: the removal plans again and deletes that row too.
+#[tokio::test]
+async fn removing_a_scope_leaves_no_row_written_meanwhile() {
+    let (service, store) = new_service();
+    let mut new = new_zone("example.test");
+    new.scopes = scopes(&["inside"]).scopes.expect("scopes");
+    let zone = service.create(&cx(), new).await.expect("create").zone;
+    let view = service.view(None).await.expect("view");
+    let mut write = WriteBatch::for_request(&cx());
+    let inside = Change {
+        scope: scope("inside"),
+        ..a("www.example.test", &["192.0.2.1"])
+    };
+    stage_on(&service, view.as_ref(), zone.id, &[inside], &mut write);
+    let interloper = Interloper::new(&store, write, puts_a_zone);
+    let removing = ZoneService::with_direct_jobs(
+        Arc::clone(&interloper) as Arc<dyn Store>,
+        None,
+        ZoneConfig::default(),
+    );
+    removing
+        .update(&cx(), zone.id, scopes(&["default"]), None)
+        .await
+        .expect("the removal plans again and commits");
+    let left = rows_in(&store, zone.id, &scope("inside")).await;
+    assert!(left.is_empty(), "rows left in the removed scope: {left:?}");
+}
+
+/// The purge of a `replace` import keeps a row another writer changed after the purge read
+/// it, and counts and journals each row it deletes once.
+#[tokio::test]
+async fn import_purge_keeps_a_row_changed_after_its_scan() {
+    let (service, store) = new_service();
+    let zone = service
+        .create(&cx(), new_zone("example.test"))
+        .await
+        .expect("create")
+        .zone;
+    let old = [
+        a("old1.example.test", &["192.0.2.1"]),
+        a("old2.example.test", &["192.0.2.2"]),
+    ];
+    service
+        .change_records(&cx(), zone.id, &old, false)
+        .await
+        .expect("old");
+    let view = service.view(None).await.expect("view");
+    let mut write = WriteBatch::for_request(&cx());
+    let changed = [a("old1.example.test", &["192.0.2.9"])];
+    stage_on(&service, view.as_ref(), zone.id, &changed, &mut write);
+    let interloper = Interloper::new(&store, write, deletes_an_rrset);
+    let importing = ZoneService::with_direct_jobs(
+        Arc::clone(&interloper) as Arc<dyn Store>,
+        None,
+        ZoneConfig::default(),
+    );
+    let request = ImportRequest {
+        zone: zone.id,
+        scope: ScopeName::DEFAULT,
+        text: "new 300 IN A 192.0.2.3\n".to_owned(),
+        replace: true,
+        dialect: crate::zone::zonefile::Dialect::Rfc1035,
+        claim: crate::zone::import::ClaimRequest::default(),
+    };
+    let (job, _) = importing
+        .start_import(&cx(), request)
+        .await
+        .expect("import");
+    let jobs = importing.direct_jobs().expect("direct");
+    let report = report_of(&jobs.job(job).expect("job")).expect("report");
+    assert_eq!((report.added, report.removed), (1, 1), "{report:?}");
+    let names: Vec<DnsName> = rows_in(&store, zone.id, &ScopeName::DEFAULT)
+        .await
+        .into_iter()
+        .filter(|rrset| rrset.rtype == Rtype::A)
+        .map(|rrset| rrset.name)
+        .collect();
+    let kept = [name("new.example.test"), name("old1.example.test")];
+    assert_eq!(names, kept, "old1 changed after the scan stays");
+    let view = store.read(ReadConsistency::Local).await.expect("view");
+    let entry = journal::list(view.as_ref(), zone.id, &ScopeName::DEFAULT, None, 1)
+        .expect("journal")
+        .pop()
+        .expect("the import's entry");
+    let removed = entry
+        .removed
+        .iter()
+        .filter(|record| record.name == name("old2.example.test"))
+        .count();
+    assert_eq!(removed, 1, "{entry:?}");
+}
+
+/// Rows left in a scope the zone no longer lists do not block adding it again: the SOA and
+/// the apex NS are written over them and the rest goes.
+#[tokio::test]
+async fn scope_add_over_leftovers() {
+    let (service, store) = new_service();
+    let zone = service
+        .create(&cx(), new_zone("example.test"))
+        .await
+        .expect("create")
+        .zone;
+    let mut leftovers = rows_in(&store, zone.id, &ScopeName::DEFAULT).await;
+    let mut stray = leftovers[0].clone();
+    stray.name = name("www.example.test");
+    stray.rtype = Rtype::A;
+    stray.rdata = vec![Rdata::from_data(&RecordData::A {
+        address: "192.0.2.1".parse().expect("address"),
+    })];
+    leftovers.push(stray);
+    let mut plant = WriteBatch::for_request(&cx());
+    for rrset in &mut leftovers {
+        rrset.scope = scope("inside");
+        plant
+            .put_typed(&RRSETS, &rrset.key(), &*rrset)
+            .expect("stage");
+    }
+    store.propose(plant).await.expect("plant");
+    service
+        .update(&cx(), zone.id, scopes(&["default", "inside"]), None)
+        .await
+        .expect("the add commits");
+    let mut types: Vec<Rtype> = rows_in(&store, zone.id, &scope("inside"))
+        .await
+        .iter()
+        .map(|rrset| rrset.rtype)
+        .collect();
+    types.sort();
+    assert_eq!(
+        types,
+        [Rtype::NS, Rtype::SOA],
+        "only the scope's own apex stands"
+    );
+    let write = Change {
+        scope: scope("inside"),
+        ..a("www.example.test", &["192.0.2.2"])
+    };
+    service
+        .change_records(&cx(), zone.id, &[write], false)
+        .await
+        .expect("the scope takes writes");
 }
