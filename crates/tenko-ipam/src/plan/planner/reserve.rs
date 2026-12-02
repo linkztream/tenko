@@ -295,8 +295,8 @@ mod tests {
             .expect_err("refused");
         assert!(refused.is(dhcp_codes::SCOPE_NOT_FOUND), "{refused:?}");
 
-        // Two reservations of one scope in one plan, then a third of the same client planned
-        // from that view: another plan's reservation of the client makes it stale.
+        // Two reservations of one scope in one plan, then a fifth planned from that view: a
+        // change of an identity its check read makes it stale.
         let (third, fourth) = (
             new_host(view.as_ref(), "192.0.2.11", "c", 3),
             new_host(view.as_ref(), "192.0.2.12", "d", 4),
@@ -321,12 +321,15 @@ mod tests {
             ..PlanOptions::default()
         };
         let planned = crate::plan(view.as_ref(), &cx, &options, &fifth.commands).expect("planned");
-        let other = new_host(view.as_ref(), "192.0.2.14", "f", 5);
-        let options = PlanOptions {
-            reservation: vec![other.check],
-            ..PlanOptions::default()
-        };
-        ipam.execute(&other.commands, &cx, &options)
+        // The concurrent change touches only an identity the plan's check read: the MAC
+        // address of the third reservation's interface becomes the fifth's. No address
+        // changes, so the prefix's allocation counter does not move; the tracked scan does.
+        let identity: Vec<IpamCommand> = serde_json::from_value(json!([{
+            "op": "update_interface",
+            "args": { "id": third.interface, "patch": { "mac": "00:00:5e:00:53:05" } }
+        }]))
+        .expect("a command");
+        ipam.execute(&identity, &cx, &PlanOptions::default())
             .await
             .expect("the other plan");
         let stale = store.propose(planned.to_batch()).await;

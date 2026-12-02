@@ -21,6 +21,8 @@ tenko-core = { workspace = true }
 tenko-dhcp = { path = "../tenko-dhcp" }
 tenko-ipam = { workspace = true }
 tenko-store = { workspace = true }
+# The vault's secret bindings of hosts: a person's attachment to a run host (mirror::reservations).
+tenko-vault = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
 utoipa = { workspace = true }

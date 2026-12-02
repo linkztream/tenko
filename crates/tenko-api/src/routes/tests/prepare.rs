@@ -168,8 +168,19 @@ impl Run {
     async fn sit_again(&self) {
         approve_at(&self.env, &self.secret, Timestamp::now()).await;
         let view = self.view().await;
-        let rows = view.scan_typed(&PREFIXES, KeyRange::all(), usize::MAX, false);
         let mut batch = WriteBatch::new(Principal::system(SystemComponent::Api), Timestamp::now());
+        // The run records the sitting, as a joining approval does.
+        let runs = &tenko_core::migrate::tables::RUNS;
+        let (mut record, _) = view
+            .get_typed(runs, &self.id)
+            .expect("read")
+            .expect("the run");
+        let mut sitting = record.sittings.last().expect("a sitting").clone();
+        sitting.session = tenko_core::SessionId::generate();
+        sitting.approved_at = Timestamp::now();
+        record.add_sitting(sitting);
+        batch.put_typed(runs, &self.id, &record).expect("encode");
+        let rows = view.scan_typed(&PREFIXES, KeyRange::all(), usize::MAX, false);
         for (id, mut prefix, _) in rows.expect("the prefixes") {
             if let Principal::User {
                 session,
@@ -892,6 +903,7 @@ async fn an_own_deletion_keeps_the_other_scopes_address_and_a_persons_interface(
     let (nas02, _) = run.host("nas02").await.expect("a host");
     let eth1 = json!({ "op": "create_interface", "args": { "host": nas02.id, "name": "eth1" } });
     run.person_ipam(json!([eth1])).await;
+    run.sit_again().await;
     run.reserve(3, json!([])).await;
     prefix_of(&run.prepare().await);
     let kept = run.host("nas01").await.expect("the run's host stays");
@@ -920,6 +932,7 @@ async fn an_own_deletion_removes_the_runs_empty_interface_and_host() {
     run.reserve(2, json!([reservation("192.0.2.10", 1, Some("nas01"))]))
         .await;
     prefix_of(&run.prepare().await);
+    run.sit_again().await;
     run.reserve(3, json!([])).await;
     prefix_of(&run.prepare().await);
     assert!(run.host("nas01").await.is_none());
@@ -1453,6 +1466,7 @@ async fn two_dropped_reservations_on_one_run_interface_take_the_interface_and_th
     )
     .await;
     assert_eq!(run.reservation_rows().await.len(), 2, "two removals");
+    run.sit_again().await;
     prefix_of(&run.prepare().await);
     assert!(
         run.host("nas01").await.is_none(),
@@ -1479,6 +1493,7 @@ async fn dropped_reservations_on_two_run_interfaces_take_the_host() {
         ("eth1", "00:00:5e:00:53:02", &["192.0.2.11"]),
     ];
     run.run_host("nas01", &interfaces).await;
+    run.sit_again().await;
     prefix_of(&run.prepare().await);
     assert!(
         run.host("nas01").await.is_none(),
@@ -1714,4 +1729,317 @@ async fn a_rebuild_over_a_run_host_a_person_changed_is_refused_before_any_deleti
     reply.assert_problem(409, "migrate.takeover.diff");
     assert_eq!(reply.body["params"]["item"], "host", "{}", reply.text);
     assert_eq!(run.revision(), before, "nothing is deleted");
+}
+
+// Fix round 1 of the reservations' writes.
+
+/// H1: Windows moves the reservation of a run host to another address: in a later sitting
+/// the run's interface and host follow it, and are not deleted with the old address.
+#[tokio::test]
+async fn a_reservation_windows_moves_follows_on_the_run_host() {
+    let run = run().await;
+    run.reserve(2, json!([reservation("192.0.2.20", 1, Some("a"))]))
+        .await;
+    prefix_of(&run.prepare().await);
+    let (before, _) = run.host("a").await.expect("a host");
+    run.reserve(3, json!([reservation("192.0.2.10", 1, Some("a"))]))
+        .await;
+    // Within the sitting that made it, the old address stays (F163), so the new one would be
+    // a second reservation of the client in the scope: case 5, and nothing is written.
+    let before_move = run.revision();
+    let refused = run.prepare().await;
+    refused.assert_problem(409, "migrate.takeover.diff");
+    assert_eq!(
+        refused.body["params"]["item"], "192.0.2.10",
+        "{}",
+        refused.text
+    );
+    assert_eq!(run.revision(), before_move);
+    run.sit_again().await;
+    prefix_of(&run.prepare().await);
+    let after = run.host("a").await.expect("the run's host stays");
+    assert_eq!(after.0.id, before.id);
+    assert_eq!(
+        shape(&after).1,
+        [(
+            "eth0".to_owned(),
+            Some("00:00:5e:00:53:01".to_owned()),
+            vec!["192.0.2.10 Active".to_owned()]
+        )]
+    );
+    let revision = run.revision();
+    prefix_of(&run.prepare().await);
+    assert_eq!(run.revision(), revision, "a second prepare writes nothing");
+}
+
+/// H2: a description with spaces at its ends is stored as IPAM stores it, and a second
+/// prepare finds nothing to change.
+#[tokio::test]
+async fn a_description_with_spaces_at_its_ends_is_written_once() {
+    let run = run().await;
+    let mut printer = reservation("192.0.2.10", 1, Some("printer01"));
+    printer["description"] = json!(" rack 2 ");
+    run.reserve(2, json!([printer])).await;
+    prefix_of(&run.prepare().await);
+    let (host, _) = run.host("printer01").await.expect("a host");
+    assert_eq!(host.meta.description.as_deref(), Some("rack 2"));
+    let revision = run.revision();
+    prefix_of(&run.prepare().await);
+    assert_eq!(run.revision(), revision, "nothing written");
+    assert_eq!(run.reservation_rows().await, Vec::<(String, String)>::new());
+}
+
+/// M1: a rebuild over a run interface a person changed is refused before any deletion.
+#[tokio::test]
+async fn a_rebuild_over_a_run_interface_a_person_changed_is_refused_before_any_deletion() {
+    let run = run().await;
+    run.reserved_scope().await;
+    let eth0 = run.host("a").await.expect("a host").1[0].0.id;
+    let rename =
+        json!({ "op": "update_interface", "args": { "id": eth0, "patch": { "name": "lan" } } });
+    run.person_ipam(json!([rename])).await;
+    run.new_pool(3).await;
+    let before = run.revision();
+    let reply = run.prepare().await;
+    reply.assert_problem(409, "migrate.takeover.diff");
+    assert_eq!(reply.body["params"]["item"], "interface", "{}", reply.text);
+    assert_eq!(run.revision(), before, "nothing is deleted");
+}
+
+/// M2: a person's DHCP option set on a run interface keeps the interface and its host from a
+/// drop, the row staying a person's `remove`, and refuses a rebuild before any deletion.
+#[tokio::test]
+async fn a_persons_option_set_on_a_run_interface_keeps_the_reservation() {
+    let run = run().await;
+    run.reserved_scope().await;
+    let eth0 = run.host("a").await.expect("a host").1[0].0.id;
+    let (config, person) = (run.config(), run.person().await);
+    let set = config.set_option_set(&person, OptionOwner::Host(eth0), vec![dns_option()], None);
+    set.await.expect("a person's options");
+    run.new_pool(3).await;
+    let before = run.revision();
+    let reply = run.prepare().await;
+    reply.assert_problem(409, "migrate.takeover.diff");
+    assert_eq!(reply.body["params"]["item"], "option set", "{}", reply.text);
+    assert_eq!(run.revision(), before, "nothing is deleted");
+
+    let run = self::run().await;
+    run.reserve(2, json!([reservation("192.0.2.10", 1, Some("a"))]))
+        .await;
+    prefix_of(&run.prepare().await);
+    let eth0 = run.host("a").await.expect("a host").1[0].0.id;
+    let (config, person) = (run.config(), run.person().await);
+    let set = config.set_option_set(&person, OptionOwner::Host(eth0), vec![dns_option()], None);
+    set.await.expect("a person's options");
+    run.reserve(3, json!([])).await;
+    prefix_of(&run.prepare().await);
+    assert!(
+        run.host("a").await.is_some(),
+        "the host with the person's options stays"
+    );
+    assert_eq!(
+        run.reservation_rows().await,
+        [("192.0.2.10".to_owned(), "remove".to_owned())]
+    );
+}
+
+/// A person's edit of a run host (its name, its lock), of its interface (the name) or of its
+/// address (a DNS name) makes the reservation theirs: a snapshot that drops it deletes
+/// nothing, and the row stays a `remove` row.
+#[tokio::test]
+async fn a_persons_edit_of_a_run_object_keeps_it_from_a_drop() {
+    for edit in [
+        "host name",
+        "host lock",
+        "interface name",
+        "address dns name",
+    ] {
+        let run = run().await;
+        run.reserve(2, json!([reservation("192.0.2.10", 1, Some("a"))]))
+            .await;
+        prefix_of(&run.prepare().await);
+        let (host, interfaces) = run.host("a").await.expect("a host");
+        let (interface, addresses) = &interfaces[0];
+        let (op, id, patch) = match edit {
+            "host name" => ("update_host", json!(host.id), json!({ "name": "theirs" })),
+            "host lock" => ("update_host", json!(host.id), json!({ "lock": true })),
+            "interface name" => (
+                "update_interface",
+                json!(interface.id),
+                json!({ "name": "lan" }),
+            ),
+            _ => (
+                "update_address",
+                json!(addresses[0].id),
+                json!({ "dns_name": "a.example.test" }),
+            ),
+        };
+        run.person_ipam(json!([{ "op": op, "args": { "id": id, "patch": patch } }]))
+            .await;
+        run.reserve(3, json!([])).await;
+        prefix_of(&run.prepare().await);
+        let view = run.view().await;
+        let (kept, _) = view
+            .get_typed(&HOSTS, &host.id)
+            .expect("read")
+            .expect("a row");
+        assert!(!kept.meta.is_deleted(), "{edit}: the host stays");
+        let (kept, _) = view
+            .get_typed(&ADDRESSES, &addresses[0].id)
+            .expect("read")
+            .expect("a row");
+        assert!(!kept.meta.is_deleted(), "{edit}: the address stays");
+        assert_eq!(
+            run.reservation_rows().await,
+            [("192.0.2.10".to_owned(), "remove".to_owned())],
+            "{edit}"
+        );
+    }
+}
+
+/// A person's reserved address that the run's prefix adopted carries the run's stamp of the
+/// move, and is still never deleted by a drop or a rebuild.
+#[tokio::test]
+async fn a_persons_address_the_runs_prefix_adopted_is_never_deleted() {
+    let run = run().await;
+    run.person_prefix("192.0.0.0/16", PrefixRole::Supernet)
+        .await;
+    let (host, interface) = run
+        .person_host("printer01", Some("00:00:5e:00:53:07"), Some("192.0.2.70"))
+        .await;
+    let reserved = json!({ "op": "set_mode", "args": { "host": host, "mode": "reserved" } });
+    run.person_ipam(json!([reserved])).await;
+    run.reserve(2, json!([reservation("192.0.2.10", 1, Some("a"))]))
+        .await;
+    prefix_of(&run.prepare().await);
+    run.sit_again().await;
+    run.new_pool(3).await;
+    prefix_of(&run.prepare().await);
+    let addresses = run.host("printer01").await.expect("the person's host").1;
+    assert_eq!(addresses[0].0.id, interface);
+    assert_eq!(
+        addresses[0]
+            .1
+            .iter()
+            .map(|a| a.ip.to_string())
+            .collect::<Vec<_>>(),
+        ["192.0.2.70"]
+    );
+}
+
+// F163: a reservation the run created goes only in a later sitting; a person's attachment
+// keeps it.
+
+/// A drop in the sitting that created the reservation writes nothing: the remove row stands
+/// (and the takeover waits) until a person approves a later sitting, which deletes it.
+#[tokio::test]
+async fn a_drop_within_the_creating_sitting_leaves_the_remove_row_until_a_later_sitting() {
+    let run = run().await;
+    run.reserve(2, json!([reservation("192.0.2.10", 1, Some("a"))]))
+        .await;
+    prefix_of(&run.prepare().await);
+    run.reserve(3, json!([])).await;
+    let before = run.revision();
+    prefix_of(&run.prepare().await);
+    assert_eq!(run.revision(), before, "nothing is written");
+    assert!(run.host("a").await.is_some());
+    assert_eq!(
+        run.reservation_rows().await,
+        [("192.0.2.10".to_owned(), "remove".to_owned())]
+    );
+    run.sit_again().await;
+    prefix_of(&run.prepare().await);
+    assert!(run.host("a").await.is_none(), "a later sitting deletes it");
+    assert_eq!(run.reservation_rows().await, Vec::<(String, String)>::new());
+}
+
+/// The churn of one sitting: full and empty snapshots in turn create the reservations once
+/// and never delete them, so the store does not grow with each push.
+#[tokio::test]
+async fn full_and_empty_snapshots_in_one_sitting_create_once_and_never_delete() {
+    let run = run().await;
+    let full = json!([
+        reservation("192.0.2.10", 1, Some("a")),
+        reservation("192.0.2.11", 2, Some("b"))
+    ]);
+    run.reserve(2, full.clone()).await;
+    prefix_of(&run.prepare().await);
+    let (first, _) = run.host("a").await.expect("a host");
+    let before = run.revision();
+    for sequence in 3..9 {
+        let reservations = if sequence % 2 == 1 {
+            json!([])
+        } else {
+            full.clone()
+        };
+        run.reserve(sequence, reservations).await;
+        prefix_of(&run.prepare().await);
+    }
+    assert_eq!(run.host("a").await.expect("the same host").0.id, first.id);
+    let view = run.view().await;
+    let hosts = view
+        .scan_typed(&HOSTS, KeyRange::all(), usize::MAX, false)
+        .expect("read");
+    assert_eq!(hosts.len(), 2, "no host deleted, none created again");
+    assert!(
+        hosts.iter().all(|(_, _, revision)| *revision <= before),
+        "no host changed after the first prepare"
+    );
+}
+
+/// What a person attaches to a run host without changing its stamps makes it theirs: a
+/// rebuild stops before any deletion and names it, and a drop in a later sitting leaves the
+/// host and its row. One case per table (the option set has its own test, since the DHCP
+/// image reads it).
+#[tokio::test]
+async fn a_persons_attachment_to_a_run_host_keeps_it() {
+    use tenko_ipam::{
+        import::reconcile::HOST_CREDENTIALS, reconcile::names::NAME_CHOICES,
+        topology::stored::WLAN_EXCEPTIONS,
+    };
+    let bindings = tenko_vault::operator::tables::HOST_BINDINGS;
+    for what in [
+        "secret binding",
+        "credentials",
+        "name choice",
+        "wlan exception",
+    ] {
+        let run = run().await;
+        run.reserved_scope().await;
+        let (host, _) = run.host("a").await.expect("a host");
+        let (table, key) = match what {
+            "secret binding" => (
+                bindings.name().clone(),
+                bindings.key(&(host.id, tenko_core::SecretId::generate())),
+            ),
+            "credentials" => (
+                HOST_CREDENTIALS.name().clone(),
+                HOST_CREDENTIALS.key(&host.id),
+            ),
+            "name choice" => (NAME_CHOICES.name().clone(), NAME_CHOICES.key(&host.id)),
+            _ => (
+                WLAN_EXCEPTIONS.name().clone(),
+                WLAN_EXCEPTIONS.key(&(host.id, "lab".to_owned())),
+            ),
+        };
+        let mut batch = WriteBatch::new(Principal::system(SystemComponent::Api), Timestamp::now());
+        // The row's value is never read here: its presence is the attachment.
+        batch.put(table, key, b"a person's".to_vec());
+        run.env.store.propose(batch).await.expect("commit");
+        run.new_pool(3).await;
+        let before = run.revision();
+        let reply = run.prepare().await;
+        reply.assert_problem(409, "migrate.takeover.diff");
+        assert_eq!(reply.body["params"]["item"], what, "{}", reply.text);
+        assert_eq!(run.revision(), before, "{what}: nothing is deleted");
+        run.reserve(4, json!([reservation("192.0.2.150", 2, Some("b"))]))
+            .await;
+        prefix_of(&run.prepare().await);
+        assert!(run.host("a").await.is_some(), "{what}: the host stays");
+        assert_eq!(
+            run.reservation_rows().await,
+            [("192.0.2.10".to_owned(), "remove".to_owned())],
+            "{what}"
+        );
+    }
 }

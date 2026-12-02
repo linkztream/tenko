@@ -21,26 +21,35 @@ use std::{
 use ipnet::{IpNet, Ipv4Net};
 use serde::Serialize;
 use tenko_core::{
-    AddressId, DelegationId, HostId, InterfaceId, MacAddr, PrefixId, Revision, TenantId, VrfId,
+    AddressId, DelegationId, HostId, InterfaceId, MacAddr, PrefixId, Principal, Revision,
+    SessionId, TenantId, Timestamp, VrfId,
     codec::encode_key,
-    dhcp::tables::SCOPES,
-    ipam::{Address, AssignmentMode, Host, Interface, Meta, Status},
+    dhcp::{
+        OptionOwner,
+        tables::{OPTION_SETS, SCOPES},
+    },
+    ipam::{Address, AssignmentMode, Host, Interface, Meta, Stamp, Status},
     ir::dhcp::{IrClientId, IrReservation, IrScope},
     migrate::{
         Snapshot,
-        tables::{MIRRORS, RUN_PLANS, SNAPSHOTS},
+        tables::{MIRRORS, RUN_PLANS, RUNS, SNAPSHOTS},
     },
     net::HostName,
     serde_util::{HexBytes, to_hex},
+    text::first_hidden,
 };
 use tenko_dhcp::feed::DhcpData;
 use tenko_ipam::{
     Entity,
+    import::reconcile::HOST_CREDENTIALS,
+    plan::clean_description,
+    reconcile::names::NAME_CHOICES,
     reserve::DEFAULT_INTERFACE,
     tables::{
         ADDRESS_IPS, ADDRESSES, HOST_INTERFACES, HOST_NAMES, HOSTS, INTERFACE_ADDRESSES,
         INTERFACE_MACS, INTERFACES, TENANT_NAMES, VRF_NAMES,
     },
+    topology::stored::WLAN_EXCEPTIONS,
 };
 use tenko_store::{KeyRange, ReadView, ReadViewExt};
 
@@ -133,18 +142,22 @@ pub(super) struct Planned {
 
 /// A change of the run's own objects that a row stands for.
 pub(super) enum Change {
-    /// A new host of mode `reserved`, named so, with `eth0` and the reservation's address.
-    Create(HostName),
+    /// A new host of mode `reserved`, named so, with `eth0` and the reservation's address
+    /// and description (in IPAM's stored form).
+    Create(HostName, Box<IrReservation>),
     /// The run's host and interface follow the reservation: its identity, its address, its
     /// description, and the Windows name when it changed and is free.
     Own {
         host: Box<Host>,
         interface: InterfaceId,
         rename: Option<HostName>,
+        reservation: Box<IrReservation>,
     },
     /// One object of the run's reservations that go ([`removal`]), deleted without cascade;
     /// the addresses come first, then the interfaces, then the hosts.
-    Delete(tenko_core::ObjectRef, Revision),
+    /// The object, its revision, and its description: the history and the audit record
+    /// of the deletion carry it, so the batch estimate needs it.
+    Delete(tenko_core::ObjectRef, Revision, Option<String>),
 }
 
 enum Class {
@@ -194,6 +207,10 @@ struct Context {
     contents: RefCell<HashMap<HostId, Rc<Facts>>>,
     /// Whether each prefix read so far has a DHCP scope.
     scoped: RefCell<HashMap<PrefixId, bool>>,
+    /// The run's latest sitting, its session and approval: a reservation the run made in it is
+    /// deleted only in a later sitting (F163). None: no rule (a person's removal of the scope,
+    /// and the rebuild, which only a later sitting or a person runs).
+    sitting: Option<(SessionId, Timestamp)>,
 }
 
 /// A live object with its revision: IPAM stores `meta.revision` as zero and fills it from
@@ -245,7 +262,7 @@ fn after(
     interface: Option<&Interface>,
     address: Option<&Address>,
 ) -> String {
-    let described = match (&reservation.description, host.1) {
+    let described = match (&described(reservation).ok().flatten(), host.1) {
         (Some(text), None) => format!("; description {}", quoted(text)),
         (Some(text), Some(ours)) if ours != text => {
             format!("; description not carried: {}", quoted(text))
@@ -265,6 +282,18 @@ fn after(
     };
     let address = format!("{} {}", reservation.ip, word(status));
     shown(host.0, AssignmentMode::Reserved, interface, &address) + &described
+}
+
+/// The reservation's description as IPAM stores it ([`clean_description`]: trimmed, none
+/// when empty); refused when IPAM would refuse it or it holds a hidden character. The push
+/// refuses both, and the write checks again rather than rest on that.
+fn described(reservation: &IrReservation) -> Result<Option<String>, &'static str> {
+    let unfit = "the description is longer than IPAM keeps or holds a control or format character";
+    let text = clean_description(reservation.description.as_ref()).map_err(|_| unfit)?;
+    match text.as_deref().map(first_hidden) {
+        Some(Some(_)) => Err(unfit),
+        _ => Ok(text),
+    }
 }
 
 /// The name of a new host when the mirror's is missing or taken: `dhcp-` and its address.
@@ -310,6 +339,12 @@ impl Context {
             .transpose()?
             .flatten();
         let networks = plan.map(|(plan, _)| plan.scopes).unwrap_or_default();
+        let record = run
+            .map(|run| view.get_typed(&RUNS, &run))
+            .transpose()?
+            .flatten();
+        let sitting = record
+            .and_then(|(record, _)| record.sittings.last().map(|s| (s.session, s.approved_at)));
         Ok(Self {
             run,
             networks,
@@ -318,6 +353,18 @@ impl Context {
             ids: HashMap::new(),
             contents: RefCell::default(),
             scoped: RefCell::default(),
+            sitting,
+        })
+    }
+
+    /// Whether the run made `created` in its latest sitting: in that sitting's session, or
+    /// after its approval (as `tenko_auth::delegation::made_by_sitting` decides for a scope).
+    /// Such a reservation goes only after a person approves a later sitting, so a script cannot
+    /// create and delete reservations over and over between two approvals (F163).
+    fn current(&self, created: &Stamp) -> bool {
+        self.sitting.is_some_and(|(session, approved_at)| {
+            matches!(&created.by, Principal::User { session: by, .. } if *by == session)
+                || created.at >= approved_at
         })
     }
 
@@ -419,7 +466,9 @@ impl Context {
                 .any(|a| {
                     reserves(a.status)
                         && scope.contains(&a.ip)
-                        && (mirrored.contains(&(scope, a.ip)) || !self.own(&a.meta))
+                        && (mirrored.contains(&(scope, a.ip))
+                            || !self.own(&a.meta)
+                            || self.current(&a.meta.created))
                 });
         facts.twice.borrow_mut().insert((interface, scope), found);
         Ok(found)
@@ -742,6 +791,13 @@ impl Context {
                 .because(why)
         };
         let untaken = "the name and its fallback are taken (16)";
+        // The reservation as the run writes it: its description in IPAM's stored form.
+        let written = |description| {
+            Box::new(IrReservation {
+                description,
+                ..reservation.clone()
+            })
+        };
         let row = match class {
             Class::Keep => None,
             Class::Refuse(why, tenko) => Some(decide(why, tenko)),
@@ -758,15 +814,23 @@ impl Context {
                 }
             }),
             Class::Create => {
+                let description = match described(reservation) {
+                    Ok(description) => description,
+                    Err(why) => return Ok((Some(decide(why, None)), None)),
+                };
                 let Some(name) = self.name(view, reservation, taken)? else {
                     return Ok((Some(decide(untaken, None)), None));
                 };
                 let shown = format!("host {name}: {}", identity(reservation));
                 let row = row(DiffAction::Create).values(Some(shown), None);
-                return Ok((Some(row), Some(Change::Create(name))));
+                return Ok((Some(row), Some(Change::Create(name, written(description)))));
             }
             Class::Own(own, changed) => {
                 let (host, interface) = *own;
+                let description = match described(reservation) {
+                    Ok(description) => description,
+                    Err(why) => return Ok((Some(decide(why, None)), None)),
+                };
                 // A changed Windows name only when it is free: a name never moves.
                 let rename = match reservation.name.clone().filter(|name| *name != host.name) {
                     Some(name) if self.free(view, &name, taken, Some(host.id))? => Some(name),
@@ -776,7 +840,7 @@ impl Context {
                 taken.extend(rename.clone());
                 let changed = changed
                     || rename.is_some()
-                    || reservation.description != host.meta.description
+                    || description != host.meta.description
                     || reservation
                         .client
                         .mac
@@ -795,6 +859,7 @@ impl Context {
                         host,
                         interface,
                         rename,
+                        reservation: written(description),
                     }),
                 ));
             }
@@ -812,9 +877,11 @@ impl Context {
         &self,
         view: &dyn ReadView,
         gone: &BTreeMap<HostId, BTreeSet<AddressId>>,
+        kept: &BTreeSet<InterfaceId>,
     ) -> Result<Vec<Change>, MirrorError> {
-        let delete =
-            |object: tenko_core::ObjectRef, meta: &Meta| Change::Delete(object, meta.revision);
+        let delete = |object: tenko_core::ObjectRef, meta: &Meta| {
+            Change::Delete(object, meta.revision, meta.description.clone())
+        };
         let (mut addresses, mut interfaces, mut hosts) = (Vec::new(), Vec::new(), Vec::new());
         for (host, ids) in gone {
             // The objects as IPAM reads them, with their revisions.
@@ -825,7 +892,9 @@ impl Context {
             for (interface, held) in &self.contents(view, host.id)?.contents {
                 let going = held.iter().filter(|a| ids.contains(&a.id));
                 addresses.extend(going.map(|a| delete(a.id.into(), &a.meta)));
-                if self.own(&interface.meta) && held.iter().all(|a| ids.contains(&a.id)) {
+                // An interface an update of the same plan writes to stays (a moved reservation).
+                let used = kept.contains(&interface.id);
+                if !used && self.own(&interface.meta) && held.iter().all(|a| ids.contains(&a.id)) {
                     interfaces.push(delete(interface.id.into(), &interface.meta));
                 } else {
                     left += 1;
@@ -846,18 +915,20 @@ impl Context {
     /// changed: the run's address on the run's interface of the run's reserved host.
     fn going(
         &self,
+        view: &dyn ReadView,
         gone: &mut BTreeMap<HostId, BTreeSet<AddressId>>,
-        address: &Address,
-        interface: &Interface,
-        host: &Host,
-    ) {
+        (address, interface, host): (&Address, &Interface, &Host),
+    ) -> Result<(), MirrorError> {
         if host.mode == AssignmentMode::Reserved
             && self.own(&address.meta)
             && self.own(&interface.meta)
             && self.own(&host.meta)
+            && !self.current(&address.meta.created)
+            && attached(view, host.id, interface.id)?.is_none()
         {
             gone.entry(host.id).or_default().insert(address.id);
         }
+        Ok(())
     }
 
     /// Whether no host of the default tenant but `own` holds `name`, and no earlier new host
@@ -1071,7 +1142,7 @@ pub(super) fn planned(
             );
             let row = row.values(None, Some(format!("host {}", host.name)));
             // Only a reservation the run made and nobody changed is deleted; a person's stays.
-            cx.going(&mut gone, address, interface, host);
+            cx.going(view, &mut gone, (address, interface, host))?;
             out.push(Planned {
                 row: Some(row),
                 index: None,
@@ -1080,7 +1151,13 @@ pub(super) fn planned(
             });
         }
     }
-    let deletions = cx.deletions(view, &gone)?.into_iter();
+    let kept: BTreeSet<InterfaceId> = (out.iter())
+        .filter_map(|planned| match &planned.change {
+            Some(Change::Own { interface, .. }) => Some(*interface),
+            _ => None,
+        })
+        .collect();
+    let deletions = cx.deletions(view, &gone, &kept)?.into_iter();
     out.extend(deletions.map(|change| Planned {
         row: None,
         index: None,
@@ -1088,6 +1165,59 @@ pub(super) fn planned(
         change: Some(change),
     }));
     Ok(out)
+}
+
+/// What a person attached to the run's host or interface without changing their stamps, which
+/// makes them the person's as much as the run's: then nothing of the reservation is the run's
+/// to delete, and a rebuild or a removal stops ([`super::prepare`]'s `touched` names it). One
+/// line per table; each is read by key, at most one row.
+///
+/// # Errors
+///
+/// A store error.
+pub(super) fn attached(
+    view: &dyn ReadView,
+    host: HostId,
+    interface: InterfaceId,
+) -> Result<Option<&'static str>, MirrorError> {
+    // A constant in the vault, so it needs a place to live while it is read.
+    let bindings = tenko_vault::operator::tables::HOST_BINDINGS;
+    let tables: [(&'static str, &tenko_core::TableName, Vec<u8>); 5] = [
+        (
+            "option set",
+            OPTION_SETS.name(),
+            OPTION_SETS.key(&OptionOwner::Host(interface)).to_vec(),
+        ),
+        (
+            "secret binding",
+            bindings.name(),
+            encode_key(&host).to_vec(),
+        ),
+        (
+            "credentials",
+            HOST_CREDENTIALS.name(),
+            HOST_CREDENTIALS.key(&host).to_vec(),
+        ),
+        (
+            "name choice",
+            NAME_CHOICES.name(),
+            NAME_CHOICES.key(&host).to_vec(),
+        ),
+        (
+            "wlan exception",
+            WLAN_EXCEPTIONS.name(),
+            encode_key(&host).to_vec(),
+        ),
+    ];
+    for (what, table, key) in tables {
+        if !view
+            .scan(table, KeyRange::prefix(key), 1, false)?
+            .is_empty()
+        {
+            return Ok(Some(what));
+        }
+    }
+    Ok(None)
 }
 
 /// The deletion of the run's own reservations among `addresses` (a prefix's, when the run
@@ -1101,7 +1231,9 @@ pub(super) fn removal(
     run: DelegationId,
     addresses: &[Address],
 ) -> Result<Vec<Change>, MirrorError> {
-    let cx = Context::of(view, Some(run))?;
+    let mut cx = Context::of(view, Some(run))?;
+    // A person removes the scope, or a later sitting rebuilds it: no sitting rule here.
+    cx.sitting = None;
     let mut gone = BTreeMap::new();
     for address in addresses {
         let interface = address.interface.map(|id| view.get_typed(&INTERFACES, &id));
@@ -1109,10 +1241,10 @@ pub(super) fn removal(
             continue;
         };
         if let Some(host) = live(view.get_typed(&HOSTS, &interface.host)?) {
-            cx.going(&mut gone, address, &interface, &host);
+            cx.going(view, &mut gone, (address, &interface, &host))?;
         }
     }
-    cx.deletions(view, &gone)
+    cx.deletions(view, &gone, &BTreeSet::new())
 }
 
 #[cfg(test)]

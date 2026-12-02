@@ -116,10 +116,21 @@ pub(super) fn touched(
         if !own(&address.meta.updated) {
             return Ok(Some("address"));
         }
-        // A run host that someone else changed is no longer the run's to delete.
+        // A run interface or host that someone else changed, or a person's option set on a
+        // run interface (which leaves the interface's stamps), is no longer the run's to delete.
         let interface = address.interface.map(|id| view.get_typed(&INTERFACES, &id));
-        if let Some(Some((interface, _))) = interface.transpose()?
-            && let Some((host, _)) = view.get_typed(&HOSTS, &interface.host)?
+        let Some(Some((interface, _))) = interface.transpose()? else {
+            continue;
+        };
+        if own(&interface.meta.created) {
+            if !own(&interface.meta.updated) {
+                return Ok(Some("interface"));
+            }
+            if let Some(what) = reservations::attached(view, interface.host, interface.id)? {
+                return Ok(Some(what));
+            }
+        }
+        if let Some((host, _)) = view.get_typed(&HOSTS, &interface.host)?
             && own(&host.meta.created)
             && !own(&host.meta.updated)
         {
@@ -166,7 +177,7 @@ async fn remove_writes(
     let addresses = load::addresses_of(view.as_ref(), prefix)?;
     let mut deletions = Vec::new();
     for change in reservations::removal(view.as_ref(), run, &addresses)? {
-        deletions.push(writes::write(view.as_ref(), None, change)?);
+        deletions.push(writes::write(view.as_ref(), change)?);
     }
     drop(view);
     writes::apply(cx, ipam, deletions).await?;
@@ -358,11 +369,11 @@ impl MirrorService {
             let data = load::scope_data(view.as_ref(), prefix)?;
             let mut planned = reservations::planned(view.as_ref(), snapshot, ir, &data)?;
             let mut writes = Vec::new();
-            for planned in &mut planned {
-                let reservation = planned.index.and_then(|i| ir.reservations.get(i));
-                if let Some(change) = planned.change.take() {
-                    writes.push(writes::write(view.as_ref(), reservation, change)?);
-                }
+            for change in planned
+                .iter_mut()
+                .filter_map(|planned| planned.change.take())
+            {
+                writes.push(writes::write(view.as_ref(), change)?);
             }
             (planned, writes)
         };

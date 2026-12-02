@@ -32,53 +32,49 @@ pub(super) struct Write {
     bytes: usize,
 }
 
-/// The commands of `change`, read against `view`; `reservation` is the mirror's row, none
-/// for a deletion.
+/// The commands of `change`, read against `view`.
 ///
 /// # Errors
 ///
 /// An IPAM error building the commands.
-pub(super) fn write(
-    view: &dyn ReadView,
-    reservation: Option<&IrReservation>,
-    change: Change,
-) -> Result<Write, MirrorError> {
-    let input = reservation.map(|reservation| ReserveInput {
+pub(super) fn write(view: &dyn ReadView, change: Change) -> Result<Write, MirrorError> {
+    let input = |reservation: &IrReservation| ReserveInput {
         ip: Some(reservation.ip),
         mac: reservation.client.mac,
         client_id: Some(reservation.client.client_id.clone()),
         ..ReserveInput::default()
-    });
-    let description = reservation.and_then(|reservation| reservation.description.clone());
-    // A description may appear in the command, the history and the audit record.
-    let described = 3 * description.as_ref().map_or(0, String::len);
-    let (commands, check) = match (change, input) {
-        (Change::Create(name), Some(input)) => {
+    };
+    // A description appears in the command, the history and the audit record: measured on
+    // the real store, 4,096 characters add about 16 KiB to one reservation's batch.
+    let weigh = |description: &Option<String>| 4 * description.as_ref().map_or(0, String::len);
+    let (commands, check, described) = match change {
+        Change::Create(name, reservation) => {
+            let described = weigh(&reservation.description);
             let input = ReserveInput {
                 new_host: Some(name),
                 status: Some(Status::Active),
-                ..input
+                ..input(&reservation)
             };
             let mut made = reserve::commands(view, ReserveTarget::ByValue, &input)?;
             if let Some(IpamCommand::CreateHost(host)) = made.commands.first_mut() {
-                host.description = description;
+                host.description = reservation.description;
             }
-            (made.commands, Some(made.check))
+            (made.commands, Some(made.check), described)
         }
-        (
-            Change::Own {
-                host,
-                interface,
-                rename,
-            },
-            Some(input),
-        ) => {
+        Change::Own {
+            host,
+            interface,
+            rename,
+            reservation,
+        } => {
+            let described = weigh(&reservation.description);
             let input = ReserveInput {
                 host: Some(host.id),
                 interface: Some(interface),
-                ..input
+                ..input(&reservation)
             };
             let made = reserve::commands(view, ReserveTarget::ByValue, &input)?;
+            let description = reservation.description;
             let patch = HostPatch {
                 name: rename,
                 description: (description != host.meta.description).then_some(description),
@@ -95,17 +91,17 @@ pub(super) fn write(
             (
                 update.into_iter().chain(made.commands).collect(),
                 Some(made.check),
+                described,
             )
         }
-        (Change::Delete(object, expected), _) => {
+        Change::Delete(object, expected, description) => {
             let delete = IpamCommand::Delete {
                 object,
                 expected: Some(expected),
                 cascade: false,
             };
-            (vec![delete], None)
+            (vec![delete], None, weigh(&description))
         }
-        (Change::Create(_) | Change::Own { .. }, None) => (Vec::new(), None),
     };
     let bytes = commands.len() * COMMAND_BYTES + described;
     Ok(Write {
@@ -164,7 +160,7 @@ mod tests {
     use tenko_ipam::{DirectJobs, IpamCommand, IpamConfig, IpamService, PlanOptions, tables};
     use tenko_store::{CoalescerConfig, MemStore, MemStoreConfig, ReadViewExt, Store, WriteBatch};
 
-    use super::{apply, write};
+    use super::{Write, apply, write};
     use crate::mirror::{body, reservations};
 
     const FIXTURE: &str = include_str!("../../../tenko-core/tests/fixtures/mirror/snapshot.json");
@@ -255,21 +251,28 @@ mod tests {
     }
 
     /// The prepare's write of `ir` against IPAM as it is now.
-    async fn prepare(
+    /// The prepare's writes of `ir` against IPAM as it is now.
+    async fn writes_of(
         ipam: &IpamService,
         prefix: PrefixId,
         (snapshot, ir): &(Snapshot, IrScope),
-    ) -> Result<(), crate::mirror::MirrorError> {
+    ) -> Vec<Write> {
         let view = ipam.view(None).await.expect("a view");
         let data = load::scope_data(view.as_ref(), prefix).expect("the scope");
         let planned = reservations::planned(view.as_ref(), snapshot, ir, &data).expect("rows");
-        let mut writes = Vec::new();
-        for planned in planned {
-            let reservation = planned.index.and_then(|i| ir.reservations.get(i));
-            if let Some(change) = planned.change {
-                writes.push(write(view.as_ref(), reservation, change).expect("commands"));
-            }
-        }
+        let changes = planned.into_iter().filter_map(|planned| planned.change);
+        changes
+            .map(|change| write(view.as_ref(), change).expect("commands"))
+            .collect()
+    }
+
+    /// The prepare's write of `ir` against IPAM as it is now.
+    async fn prepare(
+        ipam: &IpamService,
+        prefix: PrefixId,
+        reserved: &(Snapshot, IrScope),
+    ) -> Result<(), crate::mirror::MirrorError> {
+        let writes = writes_of(ipam, prefix, reserved).await;
         apply(&person(), ipam, writes).await
     }
 
@@ -319,19 +322,7 @@ mod tests {
     async fn a_failed_chunk_keeps_the_earlier_chunks_and_the_rerun_completes() {
         let (ipam, prefix) = ipam(16 * 1024 * 1024, 2).await;
         let reserved = scope(3);
-        let view = ipam.view(None).await.expect("a view");
-        let data = load::scope_data(view.as_ref(), prefix).expect("the scope");
-        let planned =
-            reservations::planned(view.as_ref(), &reserved.0, &reserved.1, &data).expect("rows");
-        let mut writes = Vec::new();
-        for planned in planned {
-            let reservation = planned.index.and_then(|i| reserved.1.reservations.get(i));
-            writes.extend(
-                planned
-                    .change
-                    .map(|change| write(view.as_ref(), reservation, change).expect("commands")),
-            );
-        }
+        let writes = writes_of(&ipam, prefix, &reserved).await;
         let theirs: Vec<IpamCommand> = serde_json::from_value(json!([
             { "op": "create_host", "args": { "name": "h2" } }
         ]))

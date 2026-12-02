@@ -761,7 +761,14 @@ pub(super) fn clean_name(field: &str, name: &str) -> IpamResult<String> {
     Ok(trimmed.to_owned())
 }
 
-fn clean_description(description: Option<&String>) -> IpamResult<Option<String>> {
+/// A description as IPAM stores it: trimmed, none when empty; refused past
+/// `MAX_DESCRIPTION` characters. Writers that compare with a stored description use it, so
+/// one text never reads as changed.
+///
+/// # Errors
+///
+/// `ipam.validation` for a description longer than the limit.
+pub fn clean_description(description: Option<&String>) -> IpamResult<Option<String>> {
     let Some(text) = description else {
         return Ok(None);
     };

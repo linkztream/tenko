@@ -3627,6 +3627,7 @@ dependencies = [
  "tenko-dhcp",
  "tenko-ipam",
  "tenko-store",
+ "tenko-vault",
  "tokio",
  "tracing",
  "utoipa",
