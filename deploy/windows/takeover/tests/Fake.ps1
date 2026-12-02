@@ -123,7 +123,7 @@ function Get-FakeWorld {
         # again, or always one more (cursorForm 'malformed', 'repeated', 'endless'); a serial
         # that moves on the PDC emulator once it was read, which Tenko's copy follows
         # (serialMoves).
-        tenkoData = @{}; txtUnread = $false; dhcidUnread = $false; cursorForm = ''; serialMoves = $false; pdcSerial = 7; lateRegistration = $null; unloadedOn = ''; windowsWrite = $null; tenkoNs = @{}; nsStaleOn = ''
+        tenkoData = @{}; txtUnread = $false; dhcidUnread = $false; cursorForm = ''; serialMoves = $false; pdcSerial = 7; lateRegistration = $null; unloadedOn = ''; windowsWrite = $null; appearsLate = $null; tenkoNs = @{}; nsStaleOn = ''
         locator = @{ name = "dc1.$($script:FakeDomain)"; address = '192.0.2.11' }
         addresses = @{ "dc1.$($script:FakeDomain)" = @('192.0.2.11'); "dc2.$($script:FakeDomain)" = @('192.0.2.12') }
         nameUse = @{ Sid = ''; Spns = 0 }
@@ -342,6 +342,9 @@ function Invoke-FakeRemote {
                 $held = @($held) + $late.Record
                 if (--$late.Reads -eq 0) { $w.records[$a[0]] = @($w.records[$a[0]]) + $late.Record; $w.lateRegistration = $null }
             }
+            # A registration dc2 holds only after Reads reads of it (appearsLate = @{ Zone; Record; Reads }).
+            $appear = $w.appearsLate
+            if ($s -eq 'dc2' -and $appear -and $appear.Zone -eq $a[0] -and $z.Ds -and --$appear.Reads -lt 0) { $held = @($held) + $appear.Record }
             # A record written on a controller's still-writable copy after Tenko's flip of the
             # zone, which Tenko's copy lacks (windowsWrite = @{ Zone; Record }).
             $write = $w.windowsWrite

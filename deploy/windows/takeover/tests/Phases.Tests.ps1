@@ -571,6 +571,14 @@ Describe 'A value from Tenko that Windows contradicts' {
         @($script:world.tenkoCalls | Where-Object { $_ -match 'flip$' }) | Should -BeNullOrEmpty
     }
 
+    It 'phase 4 says which zones are flipped and what to run when a later zone differs at its last comparison' {
+        # The reverse zone agrees in the first round and differs at the comparison before its flip.
+        $script:world.appearsLate = @{ Zone = '2.0.192.in-addr.arpa'; Record = [pscustomobject]@{ Name = '129'; Type = 'PTR'; Data = 'pc9.corp.example.test' }; Reads = 1 }
+        Invoke-FakeRun -Answers $script:FirstSitting | Should -Be 4
+        $script:lastError | Should -Match "^Tenko's copy of 2\.0\.192\.in-addr\.arpa differs from dc2\.corp\.example\.test in 1 records .*; the flip of 2\.0\.192\.in-addr\.arpa is refused, and the zones before it in this sitting, if any, are flipped on Tenko while Windows still holds them: run the script again at once, or run it with -Reverse$"
+        @($script:world.tzones.Values | Where-Object { $_.kind -eq 'primary' } | ForEach-Object { $_.name }) | Should -Be @('corp.example.test')
+    }
+
     It 'phase 4 converts no zone that a controller wrote to after Tenko''s flip, and names the records Tenko lacks' {
         $script:world.windowsWrite = @{ Zone = 'corp.example.test'; Record = [pscustomobject]@{ Name = 'pc8'; Type = 'A'; Data = '192.0.2.128' } }
         Invoke-FakeRun -Answers $script:FirstSitting | Should -Be 4

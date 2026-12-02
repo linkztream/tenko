@@ -3191,7 +3191,7 @@ function Get-TkPhase4 {
                     [void](Invoke-Tenko -Method POST -Path "/dns/zones/$($zone.Id)/transfer")
                     Wait-TkZoneCopy -State $State -Zone $zone.Name -ZoneId $zone.Id
                     $differs = Compare-TkZoneCopy -State $State -Zone $zone.Name -ZoneId $zone.Id
-                    if ($differs) { Exit-TkTakeover 4 "$differs; the flip is refused" }
+                    if ($differs) { Exit-TkTakeover 4 "$differs; the flip of $($zone.Name) is refused, and the zones before it in this sitting, if any, are flipped on Tenko while Windows still holds them: run the script again at once, or run it with -Reverse" }
                     # Tenko's flip also lets the domain controllers transfer the zone from it.
                     [void](Invoke-Tenko -Method POST -Path "/dns/zones/$($zone.Id)/flip" -Body ([ordered]@{ to = 'primary'; soa = [ordered]@{ mname = $node; rname = "hostmaster.$($r.domain)" }; ns = @($node) }))
                 }
