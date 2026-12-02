@@ -1,15 +1,14 @@
 <#
 .SYNOPSIS
-Fails when a Windows executable imports a DLL of the Visual C++ redistributable.
+Fails when a Windows executable imports a C runtime DLL.
 
 .DESCRIPTION
 A clean Windows Server has no Visual C++ redistributable, so an executable that imports
 VCRUNTIME140.dll does not start there (STATUS_DLL_NOT_FOUND, 0xc0000135); GitHub's runner
 images have the redistributable and hide it. Tenko links the C runtime statically
-(`.cargo/config.toml`), so its executables import none of these DLLs. The universal C runtime
-(ucrtbase.dll, api-ms-win-crt-*), msvcrt.dll and msvcp_win.dll are part of Windows since
-Windows 10 and Windows Server 2016, the oldest Windows the Rust target runs on, and are
-allowed.
+(`.cargo/config.toml`), so its executables import no C runtime at all: neither a DLL of the
+redistributable nor the universal C runtime (ucrtbase.dll, api-ms-win-crt-*), whose import
+would mean a partly dynamic link. Windows' own API sets (api-ms-win-core-*) are allowed.
 
 Reads the import table of the PE file itself: no Visual Studio tools are needed.
 
@@ -58,7 +57,7 @@ Write-Host "$Binary imports: $($imports -join ', ')"
 
 # Every Rust executable imports kernel32.dll; a list without it means the reader is wrong.
 if ($imports -notcontains 'kernel32.dll') { throw "the import table of $Binary was not read: kernel32.dll is missing" }
-$redistributable = @($imports | Where-Object { $_ -match '^(vcruntime|msvcp|msvcr|concrt|vccorlib|vcomp)\d' })
-if ($redistributable.Count -gt 0) {
-    throw "$Binary imports $($redistributable -join ', ') of the Visual C++ redistributable, which a clean Windows does not have; build it with the static C runtime of .cargo/config.toml"
+$runtime = @($imports | Where-Object { $_ -match '^((vcruntime|msvcp|msvcr|concrt|vccorlib|vcomp)\d|api-ms-win-crt-|ucrtbase)' })
+if ($runtime.Count -gt 0) {
+    throw "$Binary imports the C runtime DLLs $($runtime -join ', '); VCRUNTIME and MSVCP come only with the Visual C++ redistributable, which a clean Windows does not have. Build it with the static C runtime of .cargo/config.toml"
 }
