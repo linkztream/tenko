@@ -107,12 +107,17 @@ struct Fixture {
 
 /// A secondary zone `example.test` whose copy is `records`, as a transfer writes it.
 async fn fixture(records: Vec<Record>) -> Fixture {
+    fixture_of(records, ZoneKind::Secondary).await
+}
+
+/// A zone `example.test` of `kind` whose records are `records`.
+async fn fixture_of(records: Vec<Record>, kind: ZoneKind) -> Fixture {
     let store = Arc::new(MemStore::default());
     let stamp = || Stamp::new(Timestamp::now(), Principal::system(SystemComponent::Dns));
     let zone = Zone {
         id: ZoneId::generate(),
         name: name("example.test"),
-        kind: ZoneKind::Secondary,
+        kind,
         tenant: None,
         scopes: vec![ZoneScope::default_scope()],
         serial: SerialPolicy::default(),
@@ -291,6 +296,71 @@ async fn a_foreign_apex_ns_differs_on_either_side() {
         [
             ("NS", CompareSide::Controller, "ns8.example.net."),
             ("NS", CompareSide::Tenko, "ns9.example.net."),
+        ]
+    );
+}
+
+/// When Tenko holds the zone as primary (after the flip), the whole apex NS RRset is left out
+/// on both sides, a foreign apex NS on a controller included: the pair of the test above, where
+/// Tenko is a secondary. An NS below the apex is compared, and an A record beside the apex NS
+/// still differs, alone.
+#[tokio::test]
+async fn a_primary_leaves_out_the_whole_apex_ns_set() {
+    let mut ours = zone_records();
+    ours[1] = record("example.test", 3600, &ns("tenko.example.test"));
+    let fixture = fixture_of(ours, ZoneKind::Primary).await;
+    let mut foreign = zone_records();
+    foreign.push(record("example.test", 3600, &ns("ns8.example.net")));
+    let mut changed = foreign.clone();
+    changed[3] = record("www.example.test", 300, &a(3));
+    let mut delegated = foreign.clone();
+    delegated.push(record("sub.example.test", 3600, &ns("ns7.example.net")));
+    let controllers = [
+        controller("dc1.example.test", vec![Feed::Zone(foreign)]).await,
+        controller("dc2.example.test", vec![Feed::Zone(changed)]).await,
+        controller("dc3.example.test", vec![Feed::Zone(delegated)]).await,
+    ];
+    let report = fixture
+        .compare(&controllers, DEADLINE)
+        .await
+        .expect("a report");
+    let listed: Vec<_> = (report.controllers.iter())
+        .map(|c| {
+            let differences: Vec<_> = (c.differences.iter())
+                .map(|d| (d.name.as_str(), d.rtype.as_str(), d.side, d.data.as_str()))
+                .collect();
+            (c.state, c.only_controller, c.only_tenko, differences)
+        })
+        .collect();
+    assert_eq!(
+        listed,
+        [
+            (CompareState::Equal, 0, 0, vec![]),
+            (
+                CompareState::Differs,
+                1,
+                1,
+                vec![
+                    (
+                        "www.example.test",
+                        "A",
+                        CompareSide::Controller,
+                        "192.0.2.3"
+                    ),
+                    ("www.example.test", "A", CompareSide::Tenko, "192.0.2.2"),
+                ]
+            ),
+            (
+                CompareState::Differs,
+                1,
+                0,
+                vec![(
+                    "sub.example.test",
+                    "NS",
+                    CompareSide::Controller,
+                    "ns7.example.net."
+                )]
+            ),
         ]
     );
 }
