@@ -49,7 +49,9 @@ use tenko_core::{
         DnsName, Origin, RecordData, RrSet, RrSetKey, Rtype, ScopeName, SerialPolicy, SoaDefaults,
         TextBytes, UpdatePolicy, ZoneId, ZoneKind, tables::RRSETS,
     },
-    ipam::{Address, AllocPolicy, Meta, Prefix, PrefixRole, Range, RangeRole, Stamp, Status},
+    ipam::{
+        Address, AllocPolicy, DnsReverse, Meta, Prefix, PrefixRole, Range, RangeRole, Stamp, Status,
+    },
     net::Fqdn,
     serde_util::HexBytes,
 };
@@ -2763,8 +2765,30 @@ async fn ddns_zone_placed_in_still_needs_dhcp_allowed() {
     assert!(lab.ptr(70).await.is_none());
 }
 
+/// A network prefix row `cidr` as IPAM keeps it, with its reverse setting.
+async fn block_prefix(lab: &Lab, id: PrefixId, cidr: &str, reverse: Option<DnsReverse>) {
+    let prefix = Prefix {
+        id,
+        vrf: lab.vrf,
+        cidr: cidr.parse().expect("cidr"),
+        role: PrefixRole::Network,
+        status: Status::Active,
+        vlan: None,
+        site: None,
+        alarm: None,
+        alloc: AllocPolicy::Lowest,
+        dns_reverse: reverse,
+        meta: meta(),
+    };
+    let mut batch = WriteBatch::new(Principal::system(SystemComponent::Api), Timestamp::now());
+    batch.put_typed(&PREFIXES, &id, &prefix).expect("prefix");
+    lab.store.propose(batch).await.expect("prefix row");
+}
+
 /// Two RFC 2317 zones that hold the address and no zone that answers its plain name to
-/// choose: the PTR the lease holds stays where it is, and the lease says why.
+/// choose: the PTR the lease holds stays where it is, and the lease says why. When IPAM
+/// stops keeping one of them (its prefix goes `off`), the worker sees the prefix change
+/// without a lease change and moves the PTR to the other.
 #[tokio::test]
 async fn two_kept_blocks_hold_stored_ptr_ddns() {
     let lab = lab(DdnsProfile::HOME, UpdatePolicy::default()).await;
@@ -2772,7 +2796,17 @@ async fn two_kept_blocks_hold_stored_ptr_ddns() {
         .delete(&cx(), lab.reverse, None)
         .await
         .expect("no parent");
-    let wide = block(&lab, "64/26.2.0.192.in-addr.arpa", UpdatePolicy::default()).await;
+    let p26 = PrefixId::generate();
+    block_prefix(&lab, p26, "192.0.2.64/26", None).await;
+    let mut wide_zone = new_zone("64/26.2.0.192.in-addr.arpa", UpdatePolicy::default());
+    wide_zone.reverse_of = Some(p26);
+    let wide = lab
+        .zones
+        .create(&cx(), wide_zone)
+        .await
+        .expect("block zone")
+        .zone
+        .id;
     let lease = || lab.lease(70, 1, Some(("h70", ClientFqdn::FLAG_S)), None);
     lab.commit(lease()).await;
     let in_wide = async || {
@@ -2792,9 +2826,16 @@ async fn two_kept_blocks_hold_stored_ptr_ddns() {
     })
     .await;
     assert!(in_wide().await);
-    assert!(
+    let in_narrow = async || {
         lab.rrset(narrow, "70.64/27.2.0.192.in-addr.arpa", Rtype::PTR)
             .await
-            .is_none()
-    );
+            .is_some()
+    };
+    assert!(!in_narrow().await);
+
+    block_prefix(&lab, p26, "192.0.2.64/26", Some(DnsReverse::Off)).await;
+    wait_until_async("the PTR moved to the kept block", async || {
+        in_narrow().await && !in_wide().await
+    })
+    .await;
 }

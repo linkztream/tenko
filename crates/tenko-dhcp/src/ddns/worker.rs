@@ -51,7 +51,7 @@
 //! 81, so the rules of [`super::flags`] read them.
 
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{BTreeSet, HashMap, HashSet, VecDeque},
     net::IpAddr,
     sync::Arc,
     time::{Duration, Instant},
@@ -62,12 +62,15 @@ use tenko_core::{
     Principal, RequestCtx, Revision, SystemComponent, Timestamp, VrfId,
     codec::KeyCodec,
     dhcp::{BindingState, DdnsConflict, DdnsNames, DdnsState, Lease, Lease6, Lease6Kind, tables},
-    dns::{DnsName, tables::ZONES},
+    dns::{DnsName, ZoneId, tables::ZONES},
     serde_util::HexBytes,
     table::TableDef,
 };
 use tenko_dns::zone::ZoneService;
-use tenko_ipam::tables::{ADDRESS_IPS, ADDRESSES};
+use tenko_ipam::{
+    dns::plan::frozen_zones,
+    tables::{ADDRESS_IPS, ADDRESSES, PREFIXES, TENANTS, VRFS},
+};
 use tenko_store::{
     ChangeStream, KeyRange, ReadConsistency, ReadView, ReadViewExt as _, Store, StoreError,
     WatchFilter, WriteBatch, fence, fenced_out,
@@ -406,6 +409,10 @@ struct Worker<'a> {
     /// Failed leases: when they are tried again, and when they first changed.
     retry: Vec<(Instant, Key, Instant)>,
     resync: bool,
+    /// IPAM's frozen reverse zones, which decide where a PTR goes by block; read again
+    /// after a change to the zones, prefixes, VRFs or tenants they come from.
+    frozen: BTreeSet<ZoneId>,
+    frozen_stale: bool,
     /// No batch starts before this: a spacing after the last that proposed a change set.
     quiet: Option<Instant>,
     /// Another member has taken office: the worker ends.
@@ -442,6 +449,12 @@ struct Wrote {
     deposed: bool,
 }
 
+/// The IPAM tables IPAM's frozen reverse zones come from, besides the zones
+/// ([`tenko_ipam::dns::plan::frozen_zones`]; the templates do not decide it).
+fn frozen_inputs() -> [&'static tenko_core::TableName; 3] {
+    [PREFIXES.name(), VRFS.name(), TENANTS.name()]
+}
+
 impl DdnsService {
     /// The worker over `store`, writing through `zones`.
     pub fn new(
@@ -465,6 +478,7 @@ impl DdnsService {
             .cloned()
             .collect();
         names.push(ZONES.name().clone());
+        names.extend(frozen_inputs().map(Clone::clone));
         self.store.watch(Some(from), WatchFilter::tables(names))
     }
 }
@@ -479,6 +493,8 @@ impl<'a> Worker<'a> {
             pending: HashSet::new(),
             retry: Vec::new(),
             resync: true,
+            frozen: BTreeSet::new(),
+            frozen_stale: true,
             quiet: None,
             deposed: false,
         }
@@ -551,12 +567,40 @@ impl<'a> Worker<'a> {
         Ok(view.revision())
     }
 
+    /// Reads IPAM's frozen reverse zones again after a change to what they come from. A
+    /// changed set moves the PTRs placed by block, so every lease is planned again.
+    fn refresh_frozen(&mut self, view: &dyn ReadView) -> Result<(), tenko_ipam::IpamError> {
+        if self.frozen_stale {
+            let frozen = frozen_zones(view)?;
+            self.resync |= frozen != self.frozen;
+            self.frozen = frozen;
+            self.frozen_stale = false;
+        }
+        Ok(())
+    }
+
+    /// A prefix, VRF or tenant changed with no lease to plan: the set is read now, so a
+    /// change of it replans the leases without waiting for one of them to change.
+    async fn refresh_frozen_now(&mut self) {
+        let read = self.service.store.read(ReadConsistency::Local).await;
+        let refreshed = read.map_err(|error| error.to_string()).and_then(|view| {
+            self.refresh_frozen(view.as_ref())
+                .map_err(|error| error.to_string())
+        });
+        if let Err(error) = refreshed {
+            tracing::warn!(%error, "the DDNS worker cannot read IPAM's reverse zones");
+        }
+    }
+
     /// Runs until `stop`.
     async fn run(mut self, stop: CancellationToken) -> Result<(), String> {
         let mut watch: Option<ChangeStream> = None;
         loop {
             if stop.is_cancelled() {
                 return Ok(());
+            }
+            if self.frozen_stale && !self.resync && watch.is_some() {
+                self.refresh_frozen_now().await;
             }
             if self.resync || watch.is_none() {
                 match self.service.store.read(ReadConsistency::Local).await {
@@ -666,9 +710,12 @@ impl<'a> Worker<'a> {
                         if let Ok((vrf, addr)) = tables::LEASES6.decode_key(&change.key) {
                             self.mark((vrf, IpAddr::V6(addr)));
                         }
+                    } else if frozen_inputs().contains(&&change.table) {
+                        self.frozen_stale = true;
                     } else {
                         // A configuration row or a zone changed: read everything again.
                         self.resync = true;
+                        self.frozen_stale |= change.table == *ZONES.name();
                     }
                 }
                 true
@@ -733,7 +780,12 @@ impl<'a> Worker<'a> {
 
     /// Plans and writes one batch of leases, then records what only the status batch can.
     async fn apply(&mut self, view: &dyn ReadView, mut leases: Vec<Lease1>, now: Timestamp) {
-        let zones = match Zones::read(view) {
+        if let Err(error) = self.refresh_frozen(view) {
+            tracing::warn!(%error, "the DDNS worker cannot read IPAM's reverse zones");
+            self.retry_later(leases.into_iter().map(|lease| (lease.key, lease.marked)));
+            return;
+        }
+        let zones = match Zones::read(view, self.frozen.clone()) {
             Ok(zones) => zones,
             Err(error) => {
                 tracing::warn!(%error, "the DDNS worker cannot read the zones");

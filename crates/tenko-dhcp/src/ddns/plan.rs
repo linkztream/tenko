@@ -74,7 +74,7 @@ use tenko_dns::{
         records::{Change, Op, node_rrsets},
     },
 };
-use tenko_ipam::{dns::plan::frozen_zones, tables};
+use tenko_ipam::tables;
 use tenko_store::{ReadView, ReadViewExt as _, StoreError};
 
 use super::{dhcid, flags, names, names::NameRefusal};
@@ -122,18 +122,18 @@ pub struct Zones {
 }
 
 impl Zones {
-    /// The zones of `view`.
+    /// The zones of `view`, with IPAM's frozen reverse zones `frozen`
+    /// ([`tenko_ipam::dns::plan::frozen_zones`], which the worker keeps between batches).
     ///
     /// # Errors
     ///
     /// The store's error.
-    pub fn read(view: &dyn ReadView) -> Result<Self, String> {
+    pub fn read(view: &dyn ReadView, frozen: BTreeSet<ZoneId>) -> Result<Self, String> {
         let zones = ZoneService::zones(view)
             .map_err(|error| error.coded().detail.clone())?
             .into_iter()
             .map(|row| row.zone)
             .collect();
-        let frozen = frozen_zones(view).map_err(|error| error.to_string())?;
         Ok(Self {
             frozen,
             ..Self::from_zones(zones)

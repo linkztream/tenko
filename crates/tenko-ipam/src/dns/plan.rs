@@ -410,13 +410,26 @@ impl World {
         Self::load_with(view, true)
     }
 
-    fn load_with(view: &dyn ReadView, addresses: bool) -> IpamResult<Self> {
+    /// With `full` false, only what the frozen set needs: the zones' rows (no counters, NS
+    /// sets or templates), the tenants, the VRFs and the prefixes.
+    fn load_with(view: &dyn ReadView, full: bool) -> IpamResult<Self> {
         let mut world = World::default();
         let mut every = Vec::new();
         for (_, zone, revision) in view.scan_typed(&ZONES, KeyRange::all(), usize::MAX, false)? {
             let zone: Zone = zone;
             every.push(zone.clone());
             if zone.kind != ZoneKind::Primary {
+                continue;
+            }
+            if !full {
+                world.zones.push(ZoneInfo {
+                    revision,
+                    name_servers: Vec::new(),
+                    ns_origin: Origin::Manual,
+                    has_ipam: false,
+                    reverse: None,
+                    zone,
+                });
                 continue;
             }
             let summary = tenko_dns::zone::ZoneService::summary(view, &zone)
@@ -436,7 +449,9 @@ impl World {
             });
         }
         world.zones.sort_by(|a, b| a.zone.name.cmp(&b.zone.name));
-        world.placement = Zones::new(every);
+        if full {
+            world.placement = Zones::new(every);
+        }
         for (_, tenant, _) in view.scan_typed(&TENANTS, KeyRange::all(), usize::MAX, false)? {
             let tenant: Tenant = tenant;
             if tenant.meta.is_deleted() {
@@ -449,10 +464,12 @@ impl World {
                 world.tenant_default.insert(tenant.id, zone);
             }
         }
-        for (zone, template, _) in
-            view.scan_typed(&REVERSE_TEMPLATES, KeyRange::all(), usize::MAX, false)?
-        {
-            world.templates.insert(zone, template);
+        if full {
+            for (zone, template, _) in
+                view.scan_typed(&REVERSE_TEMPLATES, KeyRange::all(), usize::MAX, false)?
+            {
+                world.templates.insert(zone, template);
+            }
         }
         for (_, vrf, _) in view.scan_typed(&VRFS, KeyRange::all(), usize::MAX, false)? {
             let vrf: Vrf = vrf;
@@ -466,7 +483,7 @@ impl World {
                 world.prefixes.insert(prefix.id, prefix);
             }
         }
-        if !addresses {
+        if !full {
             return Ok(world);
         }
         for (_, address, _) in view.scan_typed(&ADDRESSES, KeyRange::all(), usize::MAX, false)? {
