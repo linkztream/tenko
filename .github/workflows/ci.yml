@@ -125,6 +125,21 @@ jobs:
       - uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2.90.3
         with:
           tool: cargo-nextest
+      # An elevated `tenko` refuses to run from a file that an account other than SYSTEM and
+      # Administrators may write (crates/tenko/src/exec.rs), and the runner runs the tests
+      # elevated. The target directory gets its own list before anything is built: nothing
+      # inherited from the checkout, whose list depends on the runner host (Users or
+      # Authenticated Users may write it on some), full control for SYSTEM and
+      # Administrators, read and execute for Users, as under Program Files; named by SID.
+      # The reset first makes every file the cache restored inherit from target, whatever
+      # list the restore gave it; every file cargo writes later inherits the same list.
+      - name: The target directory only SYSTEM and Administrators may write
+        run: |
+          New-Item -ItemType Directory -Force -Path target | Out-Null
+          icacls target /reset /T /C /Q
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          icacls target /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-32-545:(OI)(CI)RX'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Format
         run: cargo fmt --all -- --check
       - name: Clippy
@@ -142,16 +157,6 @@ jobs:
           icacls $dir /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F'
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Add-Content -Path $env:GITHUB_ENV -Value "TMP=$dir", "TEMP=$dir"
-      # A restored build cache gives the target directory an access list that lets the
-      # Users group write, and the same guard then refuses the test binary itself; a fresh
-      # build inherits the checkout's list and passes. The reset puts the inherited list
-      # back on everything the cache restored, before the tests build and start the binary.
-      - name: The target directory inherits its access list again
-        run: |
-          if (Test-Path target) {
-            icacls target /reset /T /C /Q
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          }
       # nextest, as the lead's gate: one process per test, so a test that touches a
       # process-wide static cannot see another test's additions. Doctests are not nextest's
       # and run separately. A run shows every failure, not only the first.
@@ -580,6 +585,15 @@ jobs:
         with:
           toolchain: ${{ steps.rust-toolchain.outputs.toolchain }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      # The same list as in the job rust-windows, for the same guard: the smoke runs the
+      # built binary elevated, and the service's account reads it through the Users entry.
+      - name: The target directory only SYSTEM and Administrators may write
+        run: |
+          New-Item -ItemType Directory -Force -Path target | Out-Null
+          icacls target /reset /T /C /Q
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          icacls target /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-32-545:(OI)(CI)RX'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Build tenko
         run: cargo build -p tenko --locked
       - name: Windows service unit tests
