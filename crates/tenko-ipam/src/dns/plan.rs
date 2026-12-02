@@ -11,8 +11,11 @@
 //! flight is the exception, see below). Its name gets an A or AAAA record in the zone
 //! Tenko answers the name from, which the DNS index chooses (the longest apex among the
 //! served zones of any kind), unless a delegation inside that zone covers the name. Its
-//! address gets a PTR record to the name: in the RFC 2317 zone that covers it when Tenko
-//! serves one, else at the plain reverse name in the zone that answers it. Several
+//! address gets a PTR record to the name where the DNS index answers the address's reverse
+//! name ([`tenko_dns::placement`]): at the plain reverse name, or in the RFC 2317 zone the
+//! parent's CNAME there names (IPAM writes one CNAME per address, into the most specific
+//! block). An address the rule refuses (a delegation, a DNAME or another CNAME in the way,
+//! or two blocks and no zone to choose) gets a finding, and its stored PTRs stay. Several
 //! addresses with one name give one RRset with several records. A name without a zone is
 //! listed (a finding, once Tenko serves any forward zone); its PTR is still written when
 //! Tenko serves the reverse zone. A name answered from a zone that is not a primary (a
@@ -65,11 +68,12 @@ use tenko_core::{
     net::Fqdn,
     table::TableDef,
 };
+use tenko_dns::placement::{self, NoPlace, Zones};
 use tenko_jobs::{
     Job, JobState, StepState,
     tables::{BY_STATE, JOBS},
 };
-use tenko_store::{KeyRange, ReadView, ReadViewExt};
+use tenko_store::{KeyRange, ReadView, ReadViewExt, StoreError};
 
 use super::{
     OrphanRule,
@@ -292,6 +296,16 @@ pub enum DnsFinding {
         /// The prefix it belonged to.
         prefix: PrefixId,
     },
+    /// Addresses whose PTR has no place ([`tenko_dns::placement`]): `reason` says what in
+    /// the zones is in the way.
+    PtrRefused {
+        /// The address.
+        ip: IpAddr,
+        /// What is in the way, in words.
+        reason: String,
+        /// The addresses with that IP.
+        addresses: Vec<AddressId>,
+    },
     /// A managed prefix whose reverse zone cannot be created: no zone in Tenko lends the
     /// SOA values and name servers.
     NoNameServers {
@@ -365,9 +379,8 @@ pub(crate) struct World {
     pub tenant_default: BTreeMap<TenantId, ZoneId>,
     /// What each reverse zone copied from its template.
     pub templates: BTreeMap<ZoneId, ReverseTemplate>,
-    /// The zones of every kind in the DNS index, which chooses the zone a name is
-    /// answered from.
-    pub answers: tenko_dns::tree::ZoneIndex,
+    /// The zones of every kind, which choose the zone a name is answered from.
+    pub placement: Zones,
 }
 
 fn ns_set(view: &dyn ReadView, zone: &Zone) -> IpamResult<(Vec<DnsName>, Origin)> {
@@ -394,15 +407,15 @@ fn ns_set(view: &dyn ReadView, zone: &Zone) -> IpamResult<(Vec<DnsName>, Origin)
 
 impl World {
     pub(crate) fn load(view: &dyn ReadView) -> IpamResult<Self> {
+        Self::load_with(view, true)
+    }
+
+    fn load_with(view: &dyn ReadView, addresses: bool) -> IpamResult<Self> {
         let mut world = World::default();
-        let mut every = tenko_dns::DnsData::default();
+        let mut every = Vec::new();
         for (_, zone, revision) in view.scan_typed(&ZONES, KeyRange::all(), usize::MAX, false)? {
             let zone: Zone = zone;
-            // A root forward or stub zone answers as no zone does: the query goes on
-            // outside the zones.
-            if !(zone.name.is_root() && matches!(zone.kind, ZoneKind::Forward | ZoneKind::Stub)) {
-                every.zones.insert(zone.id, zone.clone());
-            }
+            every.push(zone.clone());
             if zone.kind != ZoneKind::Primary {
                 continue;
             }
@@ -423,7 +436,7 @@ impl World {
             });
         }
         world.zones.sort_by(|a, b| a.zone.name.cmp(&b.zone.name));
-        world.answers = tenko_dns::tree::ZoneIndex::build(&every);
+        world.placement = Zones::new(every);
         for (_, tenant, _) in view.scan_typed(&TENANTS, KeyRange::all(), usize::MAX, false)? {
             let tenant: Tenant = tenant;
             if tenant.meta.is_deleted() {
@@ -453,6 +466,9 @@ impl World {
                 world.prefixes.insert(prefix.id, prefix);
             }
         }
+        if !addresses {
+            return Ok(world);
+        }
         for (_, address, _) in view.scan_typed(&ADDRESSES, KeyRange::all(), usize::MAX, false)? {
             let address: Address = address;
             if !address.meta.is_deleted() {
@@ -474,10 +490,10 @@ impl World {
     /// apex among the served zones of any kind): `Ok` with a primary zone, `Err` with a
     /// zone of another kind, which IPAM never writes.
     pub(crate) fn answering(&self, name: &DnsName) -> Result<Option<&ZoneInfo>, ZoneId> {
-        match self.answers.enclosing_zone(&name.to_wire()) {
+        match self.placement.answering(name) {
             None => Ok(None),
-            Some((id, ZoneKind::Primary)) => Ok(self.zone(id)),
-            Some((id, _)) => Err(id),
+            Some(zone) if zone.kind == ZoneKind::Primary => Ok(self.zone(zone.id)),
+            Some(zone) => Err(zone.id),
         }
     }
 
@@ -715,25 +731,7 @@ pub(crate) fn plan_world(
     };
 
     // 1. Reverse zones of the managed prefixes, first owner by network.
-    let mut prefixes: Vec<&Prefix> = world.prefixes.values().collect();
-    prefixes.sort_by(|a, b| {
-        (a.cidr.prefix_len(), a.cidr.network(), a.id).cmp(&(
-            b.cidr.prefix_len(),
-            b.cidr.network(),
-            b.id,
-        ))
-    });
-    let mut owners: BTreeMap<DnsName, (PrefixId, ReverseZone)> = BTreeMap::new();
-    for prefix in &prefixes {
-        if world.effective(prefix) != DnsReverse::Managed {
-            continue;
-        }
-        for zone in reverse::zones_for(prefix.cidr) {
-            owners
-                .entry(zone.name().clone())
-                .or_insert((prefix.id, zone));
-        }
-    }
+    let owners = owners(world);
     let mut no_servers: BTreeMap<PrefixId, Vec<DnsName>> = BTreeMap::new();
     for (name, (prefix_id, _)) in &owners {
         let Some(prefix) = world.prefixes.get(prefix_id) else {
@@ -784,45 +782,145 @@ pub(crate) fn plan_world(
         }
     }
     // A zone whose prefix is gone or off stays and is no longer kept.
-    let mut frozen: BTreeSet<ZoneId> = BTreeSet::new();
-    for info in &world.zones {
-        let Some(owner) = info.zone.reverse_of else {
-            continue;
-        };
-        let kept = owners
-            .get(&info.zone.name)
-            .is_some_and(|(prefix, _)| *prefix == owner)
-            || out.adopt.iter().any(|adopt| adopt.zone == info.zone.id);
-        let other_owner = owners.contains_key(&info.zone.name);
-        if !kept && !other_owner {
-            frozen.insert(info.zone.id);
+    let frozen = frozen(world, &owners);
+    for info in world
+        .zones
+        .iter()
+        .filter(|info| frozen.contains(&info.zone.id))
+    {
+        if let Some(prefix) = info.zone.reverse_of {
             out.findings.push(DnsFinding::ReverseOrphaned {
                 zone: info.zone.id,
                 name: info.zone.name.clone(),
-                prefix: owner,
+                prefix,
             });
         }
     }
     (out.follow, out.stamps) = follow_templates(world, &frozen);
-    let active: Vec<&ZoneInfo> = world
-        .zones
-        .iter()
-        .filter(|info| !frozen.contains(&info.zone.id))
-        .collect();
-    let classless: Vec<(&ZoneInfo, ipnet::Ipv4Net)> = active
-        .iter()
-        .filter_map(|info| match &info.reverse {
-            Some(ReverseZone::Classless { net, .. }) => Some((*info, *net)),
-            _ => None,
+
+    // 2. RFC 2317: the delegation and one CNAME per address in the parent, for the
+    // classless zones of managed prefixes; an address in two blocks gets the most specific.
+    let mut wanted: Wanted = BTreeMap::new();
+    let blocks: Vec<ipnet::Ipv4Net> = owners
+        .values()
+        .filter_map(|(_, zone)| match zone {
+            ReverseZone::Classless { net, .. } => Some(*net),
+            ReverseZone::Plain { .. } => None,
         })
         .collect();
+    // The glue the plan leaves in kept zones, which the PTRs are placed behind.
+    let mut glue: BTreeMap<(ZoneId, DnsName), DnsName> = BTreeMap::new();
+    for (name, (prefix_id, zone)) in &owners {
+        let ReverseZone::Classless { net, parent, .. } = zone else {
+            continue;
+        };
+        let servers = world
+            .zone_named(name)
+            .map(|info| info.name_servers.clone())
+            .filter(|servers| !servers.is_empty())
+            .or_else(|| {
+                out.create
+                    .iter()
+                    .find(|create| &create.name == name)
+                    .map(|create| create.name_servers.clone())
+            })
+            .unwrap_or_default();
+        let parent_zone = world.answering(parent).ok().flatten();
+        // A frozen parent takes no glue (its filter below drops what is new), so the lines
+        // are listed as for a parent Tenko does not keep; the glue is still wanted there,
+        // so that the plain PTRs at its names stay as they are.
+        let delegate = match parent_zone {
+            Some(info) if !servers.is_empty() => {
+                for server in &servers {
+                    want_glue(
+                        &mut wanted,
+                        info.zone.id,
+                        name.clone(),
+                        Rtype::NS,
+                        RecordData::Ns {
+                            host: server.clone(),
+                        },
+                    );
+                }
+                let narrower = |ip: &std::net::Ipv4Addr| {
+                    blocks
+                        .iter()
+                        .any(|other| other.prefix_len() > net.prefix_len() && other.contains(ip))
+                };
+                for ip in net.hosts_inclusive().into_iter().filter(|ip| !narrower(ip)) {
+                    let owner = dns_name(&tenko_net::reverse::ptr_name(IpAddr::V4(ip)));
+                    let target =
+                        dns_name(&tenko_net::reverse::classless_ptr_name(ip, name.as_str()));
+                    if !frozen.contains(&info.zone.id) {
+                        glue.insert((info.zone.id, owner.clone()), target.clone());
+                    }
+                    want_glue(
+                        &mut wanted,
+                        info.zone.id,
+                        owner,
+                        Rtype::CNAME,
+                        RecordData::Cname { target },
+                    );
+                }
+                frozen.contains(&info.zone.id)
+            }
+            Some(info) => frozen.contains(&info.zone.id),
+            None => true,
+        };
+        if delegate && let Some(prefix) = world.prefixes.get(prefix_id) {
+            out.findings.push(DnsFinding::Delegation {
+                prefix: prefix.id,
+                cidr: prefix.cidr,
+                zone: name.clone(),
+                parent: parent.clone(),
+                lines: reverse::delegation_lines(zone, &servers),
+            });
+        }
+    }
+    // What a PTR is placed behind: the stored rows, with the plan's own glue in a kept
+    // zone, unless another origin's data holds the name and the glue is never written.
+    let rows = |key: &RrSetKey| -> Result<Option<Vec<RecordData>>, StoreError> {
+        let stored = view.get_typed(&RRSETS, key)?.map(|(rrset, _)| rrset);
+        let planned = key.rtype == Rtype::CNAME
+            && key.scope == ScopeName::DEFAULT
+            && !frozen.contains(&key.zone)
+            && stored
+                .as_ref()
+                .is_none_or(|rrset| rrset.origin == Origin::Ipam);
+        if !planned {
+            return Ok(stored.as_ref().map(records));
+        }
+        let Some(target) = glue.get(&(key.zone, key.name.clone())) else {
+            return Ok(None);
+        };
+        let node = KeyRange::prefix(encode_key(&(
+            key.zone,
+            ScopeName::DEFAULT,
+            key.name.clone(),
+        )));
+        let held = view
+            .scan_typed(&RRSETS, node, usize::MAX, false)?
+            .into_iter()
+            .any(|(_, rrset, _)| {
+                rrset.name == key.name
+                    && rrset.origin != Origin::Ipam
+                    && clashes(Rtype::CNAME, rrset.rtype)
+            });
+        Ok((!held).then(|| {
+            vec![RecordData::Cname {
+                target: target.clone(),
+            }]
+        }))
+    };
 
-    // 2. The wanted records.
+    // 3. The wanted records.
     let suppressed: BTreeSet<AddressId> = moves.iter().map(|m| m.old).collect();
     let promoted: BTreeSet<AddressId> = moves.iter().map(|m| m.new).collect();
-    let mut wanted: Wanted = BTreeMap::new();
     let mut no_zone: BTreeMap<Fqdn, Vec<AddressId>> = BTreeMap::new();
     let mut not_primary: BTreeMap<ZoneId, BTreeMap<Fqdn, Vec<AddressId>>> = BTreeMap::new();
+    let mut refused: BTreeMap<IpAddr, (String, Vec<AddressId>)> = BTreeMap::new();
+    // The glue names PTRs were placed behind, which a frozen zone's filter keeps.
+    let mut behind: BTreeSet<(ZoneId, DnsName)> = BTreeSet::new();
     let mut list = |zone: ZoneId, fqdn: &Fqdn, address: AddressId| {
         let names = not_primary.entry(zone).or_default();
         names.entry(fqdn.clone()).or_default().push(address);
@@ -861,36 +959,35 @@ pub(crate) fn plan_world(
             }
             Ok(None) => no_zone.entry(fqdn.clone()).or_default().push(address.id),
         }
-        let in_block = match address.ip {
-            IpAddr::V4(ip) => classless
-                .iter()
-                .find(|(_, net)| net.contains(&ip))
-                .map(|(info, _)| (*info, ip)),
-            IpAddr::V6(_) => None,
-        };
-        let (zone, owner) = if let Some((info, ip)) = in_block {
-            (Some(info), reverse::classless_ptr_name(ip, &info.zone.name))
-        } else {
-            let owner = reverse::ptr_name(address.ip);
-            match world.answering(&owner) {
-                Ok(found) => (found, owner),
-                Err(zone) => {
-                    list(zone, fqdn, address.id);
-                    (None, owner)
+        let place = placement::ptr_place(
+            &rows,
+            &world.placement,
+            &frozen,
+            address.ip,
+            &ScopeName::DEFAULT,
+        )?;
+        match place {
+            Ok((zone, owner)) => {
+                let plain = dns_name(&tenko_net::reverse::ptr_name(address.ip));
+                if let (true, Ok(Some(parent))) = (owner != plain, world.answering(&plain)) {
+                    behind.insert((parent.zone.id, plain));
                 }
-            }
-        };
-        if let Some(info) = zone {
-            want(
-                &mut wanted,
-                info.zone.id,
-                owner,
-                Rtype::PTR,
-                RecordData::Ptr {
+                let ptr = RecordData::Ptr {
                     target: name.clone(),
-                },
-                address.id,
-            );
+                };
+                want(&mut wanted, zone, owner, Rtype::PTR, ptr, address.id);
+            }
+            Err(NoPlace::NoZone) => {}
+            Err(NoPlace::NotPrimary(zone)) => list(zone, fqdn, address.id),
+            Err(refusal) => {
+                if let NoPlace::TwoBlocks(blocks) = &refusal {
+                    hold(view, world, &mut wanted, blocks, address)?;
+                }
+                let entry = refused
+                    .entry(address.ip)
+                    .or_insert_with(|| (refusal_text(world, &refusal), Vec::new()));
+                entry.1.push(address.id);
+            }
         }
     }
     // Names without a zone are worth a word only once Tenko serves forward zones at all.
@@ -907,69 +1004,18 @@ pub(crate) fn plan_world(
             });
         }
     }
+    out.findings
+        .extend(
+            refused
+                .into_iter()
+                .map(|(ip, (reason, addresses))| DnsFinding::PtrRefused {
+                    ip,
+                    reason,
+                    addresses,
+                }),
+        );
 
-    // RFC 2317: the delegation and the CNAME of every address in the parent, for the
-    // classless zones of managed prefixes.
-    for (name, (prefix_id, zone)) in &owners {
-        let ReverseZone::Classless { net, parent, .. } = zone else {
-            continue;
-        };
-        let servers = world
-            .zone_named(name)
-            .map(|info| info.name_servers.clone())
-            .filter(|servers| !servers.is_empty())
-            .or_else(|| {
-                out.create
-                    .iter()
-                    .find(|create| &create.name == name)
-                    .map(|create| create.name_servers.clone())
-            })
-            .unwrap_or_default();
-        let parent_zone = world.answering(parent).ok().flatten();
-        // A frozen parent takes no glue (its filter below drops what is new), so the lines
-        // are listed as for a parent Tenko does not keep; the glue is still wanted there,
-        // so that the plain PTRs at its names stay as they are.
-        let delegate = match parent_zone {
-            Some(info) if !servers.is_empty() => {
-                for server in &servers {
-                    want_glue(
-                        &mut wanted,
-                        info.zone.id,
-                        name.clone(),
-                        Rtype::NS,
-                        RecordData::Ns {
-                            host: server.clone(),
-                        },
-                    );
-                }
-                for ip in net.hosts_inclusive() {
-                    let owner = reverse::ptr_name(IpAddr::V4(ip));
-                    let target = reverse::classless_ptr_name(ip, name);
-                    want_glue(
-                        &mut wanted,
-                        info.zone.id,
-                        owner,
-                        Rtype::CNAME,
-                        RecordData::Cname { target },
-                    );
-                }
-                frozen.contains(&info.zone.id)
-            }
-            Some(info) => frozen.contains(&info.zone.id),
-            None => true,
-        };
-        if delegate && let Some(prefix) = world.prefixes.get(prefix_id) {
-            out.findings.push(DnsFinding::Delegation {
-                prefix: prefix.id,
-                cidr: prefix.cidr,
-                zone: name.clone(),
-                parent: parent.clone(),
-                lines: reverse::delegation_lines(zone, &servers),
-            });
-        }
-    }
-
-    // 3. The diff per zone, against what the zones hold.
+    // 4. The diff per zone, against what the zones hold.
     let mut zones: BTreeSet<ZoneId> = wanted.keys().copied().collect();
     zones.extend(
         world
@@ -982,20 +1028,19 @@ pub(crate) fn plan_world(
         let Some(info) = world.zone(zone_id) else {
             continue;
         };
-        // shortcut: a frozen RFC 2317 zone stays out of the diff as before, so the PTR of an
-        // address deleted later stays there; upgrade with the design of where a PTR lives
-        // among overlapping RFC 2317 zones.
-        let classless = matches!(info.reverse, Some(ReverseZone::Classless { .. }));
-        if classless && frozen.contains(&zone_id) {
-            continue;
-        }
         let wants = wanted.remove(&zone_id).unwrap_or_default();
         let (mut changes, mut findings) = diff_zone(view, info, &wants, orphans)?;
         if frozen.contains(&zone_id) {
             // A zone no longer kept takes nothing new and keeps the records of live
-            // addresses as they are, but loses what no address wants any more (a set, or a
-            // name in a set two VRFs share), which would otherwise answer for ever.
-            let named: BTreeSet<&DnsName> = wants.keys().map(|(name, _)| name).collect();
+            // addresses and the glue PTRs are placed behind as they are, but loses what no
+            // address wants any more (a set, or a name in a set two VRFs share), which
+            // would otherwise answer for ever.
+            let kept = behind.iter().filter(|(zone, _)| *zone == zone_id);
+            let named: BTreeSet<&DnsName> = wants
+                .keys()
+                .map(|(name, _)| name)
+                .chain(kept.map(|(_, name)| name))
+                .collect();
             changes.retain(|change| {
                 if change.is_delete() {
                     !named.contains(&change.name)
@@ -1016,6 +1061,118 @@ pub(crate) fn plan_world(
     }
     out.batches.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(out)
+}
+
+/// The managed prefixes' reverse zones by apex, each with the first prefix that wants it
+/// (the shortest, then the lowest network).
+fn owners(world: &World) -> BTreeMap<DnsName, (PrefixId, ReverseZone)> {
+    let mut prefixes: Vec<&Prefix> = world.prefixes.values().collect();
+    prefixes.sort_by_key(|prefix| (prefix.cidr.prefix_len(), prefix.cidr.network(), prefix.id));
+    let mut owners = BTreeMap::new();
+    for prefix in prefixes {
+        if world.effective(prefix) == DnsReverse::Managed {
+            for zone in reverse::zones_for(prefix.cidr) {
+                owners
+                    .entry(zone.name().clone())
+                    .or_insert((prefix.id, zone));
+            }
+        }
+    }
+    owners
+}
+
+/// The reverse zones IPAM keeps no longer: a prefix's zone that no managed prefix wants.
+fn frozen(world: &World, owners: &BTreeMap<DnsName, (PrefixId, ReverseZone)>) -> BTreeSet<ZoneId> {
+    world
+        .zones
+        .iter()
+        .filter(|info| info.zone.reverse_of.is_some() && !owners.contains_key(&info.zone.name))
+        .map(|info| info.zone.id)
+        .collect()
+}
+
+/// The reverse zones IPAM keeps no longer (their prefix is gone or `off`), which take no
+/// address by block ([`tenko_dns::placement::ptr_place`]).
+///
+/// # Errors
+///
+/// Store errors.
+pub fn frozen_zones(view: &dyn ReadView) -> IpamResult<BTreeSet<ZoneId>> {
+    let world = World::load_with(view, false)?;
+    Ok(frozen(&world, &owners(&world)))
+}
+
+/// Keeps the stored `ipam` PTRs of `address` in each of `blocks`: with two blocks and
+/// nothing to choose, what is stored stays until a person decides.
+fn hold(
+    view: &dyn ReadView,
+    world: &World,
+    wanted: &mut Wanted,
+    blocks: &[ZoneId],
+    address: &Address,
+) -> IpamResult<()> {
+    let IpAddr::V4(v4) = address.ip else {
+        return Ok(());
+    };
+    for block in blocks.iter().filter_map(|id| world.zone(*id)) {
+        let owner = dns_name(&tenko_net::reverse::classless_ptr_name(
+            v4,
+            block.zone.name.as_str(),
+        ));
+        let key = RrSetKey {
+            zone: block.zone.id,
+            scope: ScopeName::DEFAULT,
+            name: owner.clone(),
+            rtype: Rtype::PTR,
+        };
+        if let Some((stored, _)) = view.get_typed(&RRSETS, &key)?
+            && stored.origin == Origin::Ipam
+        {
+            for data in records(&stored) {
+                want(
+                    wanted,
+                    block.zone.id,
+                    owner.clone(),
+                    Rtype::PTR,
+                    data,
+                    address.id,
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+fn dns_name(text: &str) -> DnsName {
+    // Built by `tenko_net::reverse` from digits, nibbles and a zone apex: valid.
+    DnsName::new(text).unwrap_or_else(|_| DnsName::root())
+}
+
+/// What keeps a PTR from its place, in words.
+fn refusal_text(world: &World, refusal: &NoPlace) -> String {
+    let apex = |id: &ZoneId| {
+        world
+            .placement
+            .get(*id)
+            .map_or_else(|| id.to_string(), |zone| zone.name.to_string())
+    };
+    match refusal {
+        NoPlace::Cut { zone, name } => {
+            format!(
+                "the delegation or DNAME at {name} in {} sends its reverse name elsewhere",
+                apex(zone)
+            )
+        }
+        NoPlace::Alias { zone, name } => format!(
+            "the CNAME at {name} in {}, which is not the address's RFC 2317 glue, is in the way",
+            apex(zone)
+        ),
+        NoPlace::TwoBlocks(zones) => format!(
+            "the RFC 2317 zones {} hold it and no zone answers its reverse name to choose",
+            zones.iter().map(apex).collect::<Vec<_>>().join(" and ")
+        ),
+        NoPlace::NoZone | NoPlace::NotPrimary(_) => String::new(),
+    }
 }
 
 /// Extends the classless coverage helper of `ipnet`: every address of the block.

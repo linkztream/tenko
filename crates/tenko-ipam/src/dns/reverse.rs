@@ -13,8 +13,9 @@
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-use ipnet::{IpNet, Ipv4Net, Ipv6Net};
+use ipnet::{IpNet, Ipv4Net};
 use tenko_core::dns::DnsName;
+use tenko_net::reverse as net_reverse;
 
 /// `in-addr.arpa`.
 pub const IN_ADDR: &str = "in-addr.arpa";
@@ -89,19 +90,16 @@ fn nibbles_reversed(ip: Ipv6Addr, count: usize) -> String {
         .join(".")
 }
 
-/// The PTR owner name of an address in the plain tree: `10.2.0.192.in-addr.arpa`, or the
-/// 32 nibbles under `ip6.arpa`.
+/// The PTR owner name of an address in the plain tree, as a DNS name (DDNS's until it
+/// places PTRs with `tenko_dns::placement`).
 pub fn ptr_name(ip: IpAddr) -> DnsName {
-    match ip {
-        IpAddr::V4(ip) => name(&format!("{}.{IN_ADDR}", octets_reversed(&ip.octets()))),
-        IpAddr::V6(ip) => name(&format!("{}.{IP6}", nibbles_reversed(ip, 32))),
-    }
+    name(&net_reverse::ptr_name(ip))
 }
 
-/// The PTR owner name of an IPv4 address inside an RFC 2317 zone:
-/// `70.64/26.2.0.192.in-addr.arpa`.
+/// The PTR owner name of an IPv4 address inside an RFC 2317 zone, as a DNS name (DDNS's,
+/// as [`ptr_name`]).
 pub fn classless_ptr_name(ip: Ipv4Addr, zone: &DnsName) -> DnsName {
-    name(&format!("{}.{zone}", ip.octets()[3]))
+    name(&net_reverse::classless_ptr_name(ip, zone.as_str()))
 }
 
 /// The zone apex of a network on an octet or nibble boundary.
@@ -178,83 +176,19 @@ pub fn zones_for(cidr: IpNet) -> Vec<ReverseZone> {
 /// RFC 2317 zone in the `<first>/<len>` form; `None` for any other name.
 pub fn parse_zone(apex: &DnsName) -> Option<ReverseZone> {
     let text = apex.as_str();
-    if let Some(rest) = text
-        .strip_suffix(IN_ADDR)
-        .map(|rest| rest.strip_suffix('.').unwrap_or(rest))
-    {
-        let labels: Vec<&str> = if rest.is_empty() {
-            Vec::new()
-        } else {
-            rest.split('.').collect()
-        };
-        if let [first, a, b, c] = labels.as_slice()
-            && let Some((start, len)) = first.split_once('/')
-        {
-            let octets = [c, b, a].map(|label| label.parse::<u8>().ok());
-            let [Some(c), Some(b), Some(a)] = octets else {
-                return None;
-            };
-            let start: u8 = canonical_number(start)?;
-            let len: u8 = canonical_number(len)?;
-            if !(25..=32).contains(&len) {
-                return None;
-            }
-            let net = Ipv4Net::new(Ipv4Addr::new(c, b, a, start), len).ok()?;
-            if net.network() != Ipv4Addr::new(c, b, a, start) {
-                return None;
-            }
-            return Some(classless_zone(net));
-        }
-        if labels.len() > 4 {
-            return None;
-        }
-        let mut octets = [0u8; 4];
-        for (index, label) in labels.iter().rev().enumerate() {
-            octets[index] = canonical_number(label)?;
-        }
-        let len = u8::try_from(labels.len() * 8).ok()?;
-        let net = Ipv4Net::new(Ipv4Addr::from(octets), len).ok()?;
-        return Some(ReverseZone::Plain {
-            name: apex.clone(),
-            net: IpNet::V4(net),
-        });
+    if let Some((first, len)) = net_reverse::block_network(text) {
+        return Some(classless_zone(Ipv4Net::new(first, len).ok()?));
     }
-    let rest = text
-        .strip_suffix(IP6)
-        .map(|rest| rest.strip_suffix('.').unwrap_or(rest))?;
-    let labels: Vec<&str> = if rest.is_empty() {
-        Vec::new()
-    } else {
-        rest.split('.').collect()
+    // The trees' own apexes are the /0 zones `zones_for` gives.
+    let (address, len) = match text {
+        IN_ADDR => (IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
+        IP6 => (IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
+        _ => net_reverse::zone_network(text)?,
     };
-    if labels.len() > 32 {
-        return None;
-    }
-    let mut bits = 0u128;
-    for (index, label) in labels.iter().rev().enumerate() {
-        let [digit] = label.as_bytes() else {
-            return None;
-        };
-        let value = char::from(*digit).to_digit(16)?;
-        if char::from(*digit).is_ascii_uppercase() {
-            return None;
-        }
-        bits |= u128::from(value) << (124 - 4 * index);
-    }
-    let len = u8::try_from(labels.len() * 4).ok()?;
-    let net = Ipv6Net::new(Ipv6Addr::from(bits), len).ok()?;
     Some(ReverseZone::Plain {
         name: apex.clone(),
-        net: IpNet::V6(net),
+        net: IpNet::new(address, len).ok()?,
     })
-}
-
-/// A decimal number without leading zeros.
-fn canonical_number(text: &str) -> Option<u8> {
-    if text.is_empty() || (text.len() > 1 && text.starts_with('0')) {
-        return None;
-    }
-    text.parse().ok()
 }
 
 /// The RFC 2317 lines an operator adds to the parent zone when Tenko does not serve it: the
@@ -291,18 +225,6 @@ mod tests {
     }
 
     #[test]
-    fn ptr_names_of_both_families() {
-        assert_eq!(
-            ptr_name("192.0.2.10".parse().expect("ip")).as_str(),
-            "10.2.0.192.in-addr.arpa"
-        );
-        assert_eq!(
-            ptr_name("2001:db8::1".parse().expect("ip")).as_str(),
-            "1.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.8.b.d.0.1.0.0.2.ip6.arpa"
-        );
-    }
-
-    #[test]
     fn ipv4_zones_round_up_to_the_octet() {
         assert_eq!(names("192.0.2.0/24"), ["2.0.192.in-addr.arpa"]);
         assert_eq!(names("198.51.0.0/16"), ["51.198.in-addr.arpa"]);
@@ -333,11 +255,6 @@ mod tests {
         );
         assert_eq!(names("192.0.2.128/25"), ["128/25.2.0.192.in-addr.arpa"]);
         assert_eq!(names("192.0.2.7/32"), ["7/32.2.0.192.in-addr.arpa"]);
-        let zone = &zones[0];
-        assert_eq!(
-            classless_ptr_name("192.0.2.70".parse().expect("ip"), zone.name()).as_str(),
-            "70.64/26.2.0.192.in-addr.arpa"
-        );
     }
 
     #[test]
@@ -363,6 +280,8 @@ mod tests {
     #[test]
     fn zone_names_parse_back_to_their_networks() {
         for cidr in [
+            "0.0.0.0/0",
+            "::/0",
             "192.0.2.0/24",
             "198.51.0.0/16",
             "198.0.0.0/8",

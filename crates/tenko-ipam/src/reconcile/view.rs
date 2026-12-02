@@ -51,7 +51,6 @@ use super::{
     snapshot::{Snapshot, trackable},
 };
 use crate::{
-    dns::reverse,
     error::{IpamError, IpamResult, codes},
     net::{contains_ip, ip_to_u128},
     observe::dhcp::LeaseFacts,
@@ -940,7 +939,7 @@ fn build(read: &ViewRead) -> Vec<ReconcileRow> {
 
         // Orphans: records of an address no host holds.
         if held.is_none() && !(picture.forward.is_empty() && picture.ptr.is_empty()) {
-            let ptr_owner = norm(reverse::ptr_name(ip).as_str());
+            let ptr_owner = tenko_net::reverse::ptr_name(ip);
             // The first open proposal, in key order, that names a forward record or the owner.
             let proposal = picture
                 .forward

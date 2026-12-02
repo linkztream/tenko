@@ -787,9 +787,9 @@ async fn off(lab: &Lab, prefix: tenko_core::PrefixId) {
     reverse(lab, prefix, DnsReverse::Off).await;
 }
 
-/// A frozen plain reverse zone with an RFC 2317 zone created inside it later is as before
-/// the frozen zones were diffed: it takes no glue, the delegation is listed, and its plain
-/// PTR at an address of the block stays (the glue's CNAME is wanted at that name).
+/// A frozen plain reverse zone with an RFC 2317 zone created inside it later takes no
+/// glue, and the delegation is listed. Its plain PTR at an address of the block stays, and
+/// the block gets none: the frozen parent answers the address's reverse name.
 #[tokio::test]
 async fn a_frozen_parent_of_a_later_classless_zone_is_left_as_it_was() {
     let lab = lab().await;
@@ -814,13 +814,7 @@ async fn a_frozen_parent_of_a_later_classless_zone_is_left_as_it_was() {
         .expect("run");
     assert!(report.failures.is_empty(), "{:?}", report.failures);
     assert_eq!(lab.rrsets("2.0.192.in-addr.arpa").await, before);
-    let child: Vec<String> = lab
-        .rrsets("64/26.2.0.192.in-addr.arpa")
-        .await
-        .into_iter()
-        .map(|(owner, ..)| owner)
-        .collect();
-    assert_eq!(child, ["70.64/26.2.0.192.in-addr.arpa"]);
+    assert_eq!(lab.rrsets("64/26.2.0.192.in-addr.arpa").await, Vec::new());
     let plan = lab.plan().await;
     assert!(
         plan.findings.iter().any(|finding| matches!(
@@ -940,4 +934,324 @@ fn chunks_keep_the_changes_of_one_owner_together() {
     assert_eq!(parts[0].len(), plan::MAX_CHANGES - 1);
     assert_eq!(parts[1].len(), 3);
     assert_eq!(chunks(&[]).len(), 0);
+}
+
+// ----- where a PTR goes (`tenko_dns::placement`) ------------------------------------------
+
+/// A lab with the forward zone, a network `192.0.2.0/24` whose reverse setting is `off`
+/// and the reverse zone `2.0.192.in-addr.arpa` made by a person, so that IPAM writes into
+/// it and creates nothing.
+async fn person_reverse_lab() -> (Lab, ZoneId) {
+    let lab = lab().await;
+    lab.zone("example.test").await;
+    let net = lab.network("192.0.2.0/24").await;
+    off(&lab, net).await;
+    let parent = lab.zone("2.0.192.in-addr.arpa").await;
+    (lab, parent)
+}
+
+/// The reasons of the plan's `PtrRefused` findings, by address.
+fn refused(plan: &DnsPlan) -> Vec<(String, String)> {
+    plan.findings
+        .iter()
+        .filter_map(|finding| match finding {
+            DnsFinding::PtrRefused { ip, reason, .. } => Some((ip.to_string(), reason.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+async fn actuate(lab: &Lab) -> Vec<String> {
+    let cx = RequestCtx::system(SystemComponent::Reconciler);
+    let mut failures = Vec::new();
+    for _ in 0..2 {
+        let report = lab
+            .actuator
+            .run(&cx, &PlanOptions::default(), None)
+            .await
+            .expect("run");
+        failures.extend(
+            report
+                .failures
+                .into_iter()
+                .map(|f| format!("{}: {}", f.zone, f.code)),
+        );
+    }
+    failures
+}
+
+/// The positive pair of the refusals below: a plain reverse zone takes the PTR at the
+/// plain name, as before.
+#[tokio::test]
+async fn ipam_ptr_in_plain_zone_unchanged() {
+    let (lab, _) = person_reverse_lab().await;
+    lab.named("192.0.2.10", "host-a.example.test").await;
+    let plan = lab.plan().await;
+    assert_eq!(
+        change_names(&plan, "2.0.192.in-addr.arpa"),
+        [("10.2.0.192.in-addr.arpa".to_owned(), Rtype::PTR, 1)]
+    );
+    assert_eq!(refused(&plan), Vec::new());
+}
+
+/// A delegation at or above the reverse name inside the zone sends the query elsewhere:
+/// no PTR there, and a finding.
+#[tokio::test]
+async fn ipam_ptr_below_in_zone_delegation_refused() {
+    let (lab, parent) = person_reverse_lab().await;
+    manual(
+        &lab,
+        parent,
+        "10.2.0.192.in-addr.arpa",
+        Rtype::NS,
+        RecordData::Ns {
+            host: name("ns1.example.test"),
+        },
+    )
+    .await;
+    lab.named("192.0.2.10", "host-a.example.test").await;
+    let plan = lab.plan().await;
+    assert_eq!(change_names(&plan, "2.0.192.in-addr.arpa"), Vec::new());
+    let reasons = refused(&plan);
+    assert_eq!(reasons.len(), 1, "{reasons:?}");
+    assert!(
+        reasons[0]
+            .1
+            .contains("delegation or DNAME at 10.2.0.192.in-addr.arpa")
+    );
+}
+
+/// A DNAME at the apex of the reverse zone redirects every name below it.
+#[tokio::test]
+async fn dname_at_reverse_apex_refuses_ptr() {
+    let (lab, parent) = person_reverse_lab().await;
+    manual(
+        &lab,
+        parent,
+        "2.0.192.in-addr.arpa",
+        Rtype::DNAME,
+        RecordData::Dname {
+            target: name("2.0.192.reverse.example.test"),
+        },
+    )
+    .await;
+    lab.named("192.0.2.10", "host-a.example.test").await;
+    let plan = lab.plan().await;
+    assert_eq!(change_names(&plan, "2.0.192.in-addr.arpa"), Vec::new());
+    assert_eq!(refused(&plan).len(), 1, "{:?}", plan.findings);
+}
+
+/// An RFC 2317 zone the parent's names do not lead to (no CNAME there) takes no PTR: the
+/// parent answers the plain name, so the PTR goes there.
+#[tokio::test]
+async fn block_without_glue_under_tenko_parent_places_plain() {
+    let (lab, _) = person_reverse_lab().await;
+    lab.zone("64/26.2.0.192.in-addr.arpa").await;
+    lab.named("192.0.2.70", "cam.example.test").await;
+    let plan = lab.plan().await;
+    assert_eq!(
+        change_names(&plan, "2.0.192.in-addr.arpa"),
+        [("70.2.0.192.in-addr.arpa".to_owned(), Rtype::PTR, 1)]
+    );
+    assert_eq!(
+        change_names(&plan, "64/26.2.0.192.in-addr.arpa"),
+        Vec::new()
+    );
+}
+
+/// A CNAME at the address's name in the block, where its PTR would stand, is a refusal: the
+/// PTR is not written, and the other PTRs of the zone's batch are.
+#[tokio::test]
+async fn cname_at_block_target_refused_and_chunk_writes() {
+    let lab = lab().await;
+    lab.zone("example.test").await;
+    run(
+        &lab.ipam,
+        vec![IpamCommand::CreatePrefix(supernet(None, "192.0.2.0/24"))],
+    )
+    .await;
+    lab.zone("2.0.192.in-addr.arpa").await;
+    lab.network("192.0.2.64/26").await;
+    let block = lab.zone("64/26.2.0.192.in-addr.arpa").await;
+    manual(
+        &lab,
+        block,
+        "70.64/26.2.0.192.in-addr.arpa",
+        Rtype::CNAME,
+        RecordData::Cname {
+            target: name("elsewhere.example.test"),
+        },
+    )
+    .await;
+    lab.named("192.0.2.70", "cam.example.test").await;
+    lab.named("192.0.2.71", "door.example.test").await;
+    assert_eq!(actuate(&lab).await, Vec::<String>::new());
+    let owners: Vec<(String, Rtype)> = lab
+        .rrsets("64/26.2.0.192.in-addr.arpa")
+        .await
+        .into_iter()
+        .map(|(owner, rtype, ..)| (owner, rtype))
+        .collect();
+    assert_eq!(
+        owners,
+        [
+            ("70.64/26.2.0.192.in-addr.arpa".to_owned(), Rtype::CNAME),
+            ("71.64/26.2.0.192.in-addr.arpa".to_owned(), Rtype::PTR),
+        ]
+    );
+    let reasons = refused(&lab.plan().await);
+    assert_eq!(reasons.len(), 1, "{reasons:?}");
+    assert_eq!(reasons[0].0, "192.0.2.70");
+}
+
+/// An RFC 2317 zone no longer kept loses the PTR of a deleted address, as a plain one does.
+#[tokio::test]
+async fn deleted_address_ptr_leaves_frozen_block_zone() {
+    let lab = lab().await;
+    lab.zone("example.test").await;
+    run(
+        &lab.ipam,
+        vec![IpamCommand::CreatePrefix(supernet(None, "192.0.2.0/24"))],
+    )
+    .await;
+    lab.zone("2.0.192.in-addr.arpa").await;
+    let net = lab.network("192.0.2.64/26").await;
+    lab.named("192.0.2.70", "cam.example.test").await;
+    let gone = lab.named("192.0.2.71", "door.example.test").await;
+    assert_eq!(actuate(&lab).await, Vec::<String>::new());
+    assert_eq!(lab.rrsets("64/26.2.0.192.in-addr.arpa").await.len(), 2);
+
+    off(&lab, net).await;
+    run(&lab.ipam, vec![delete(gone.into())]).await;
+    assert_eq!(actuate(&lab).await, Vec::<String>::new());
+    let block: Vec<String> = lab
+        .rrsets("64/26.2.0.192.in-addr.arpa")
+        .await
+        .into_iter()
+        .map(|(owner, ..)| owner)
+        .collect();
+    assert!(
+        !block.contains(&"71.64/26.2.0.192.in-addr.arpa".to_owned()),
+        "{block:?}"
+    );
+    assert_eq!(lab.plan().await.batches, Vec::new());
+}
+
+/// Overlapping managed blocks under a parent Tenko keeps: one CNAME per address, into the
+/// most specific block, and the parent's batch writes (a CNAME of two records failed it).
+#[tokio::test]
+async fn overlapping_blocks_want_one_glue_target() {
+    let lab = lab().await;
+    lab.zone("example.test").await;
+    let other = vrf("other");
+    let other_id = other.id.expect("id");
+    run(&lab.ipam, vec![IpamCommand::CreateVrf(other)]).await;
+    run(
+        &lab.ipam,
+        vec![IpamCommand::CreatePrefix(supernet(None, "192.0.2.0/24"))],
+    )
+    .await;
+    lab.zone("2.0.192.in-addr.arpa").await;
+    lab.network("192.0.2.64/26").await;
+    run(
+        &lab.ipam,
+        vec![IpamCommand::CreatePrefix(prefix(
+            Some(other_id),
+            "192.0.2.64/27",
+        ))],
+    )
+    .await;
+    lab.named("192.0.2.70", "cam.example.test").await;
+    lab.named("192.0.2.100", "door.example.test").await;
+    assert_eq!(actuate(&lab).await, Vec::<String>::new());
+    let parent = lab.rrsets("2.0.192.in-addr.arpa").await;
+    let cname = |owner: &str| {
+        parent
+            .iter()
+            .find(|(name, rtype, ..)| name == owner && *rtype == Rtype::CNAME)
+            .map(|(.., records)| records.clone())
+    };
+    let target = |text: &str| Some(vec![RecordData::Cname { target: name(text) }]);
+    assert_eq!(
+        cname("70.2.0.192.in-addr.arpa"),
+        target("70.64/27.2.0.192.in-addr.arpa")
+    );
+    assert_eq!(
+        cname("100.2.0.192.in-addr.arpa"),
+        target("100.64/26.2.0.192.in-addr.arpa")
+    );
+    let ptrs = |sets: Vec<(String, Rtype, Origin, Vec<RecordData>)>| -> Vec<String> {
+        sets.into_iter()
+            .filter(|(_, rtype, ..)| *rtype == Rtype::PTR)
+            .map(|(owner, ..)| owner)
+            .collect()
+    };
+    assert_eq!(
+        ptrs(lab.rrsets("64/27.2.0.192.in-addr.arpa").await),
+        ["70.64/27.2.0.192.in-addr.arpa"]
+    );
+    assert_eq!(
+        ptrs(lab.rrsets("64/26.2.0.192.in-addr.arpa").await),
+        ["100.64/26.2.0.192.in-addr.arpa"]
+    );
+}
+
+/// Two kept RFC 2317 zones hold the address and no zone answers its plain name: the PTR
+/// written before stays, and a finding asks a person to choose. A frozen zone beside a kept
+/// one does not count: the kept one takes the PTR.
+#[tokio::test]
+async fn two_kept_blocks_hold_stored_ptrs_and_a_frozen_one_does_not_count() {
+    let lab = lab().await;
+    lab.zone("example.test").await;
+    let other = vrf("other");
+    let other_id = other.id.expect("id");
+    run(&lab.ipam, vec![IpamCommand::CreateVrf(other)]).await;
+    lab.network("192.0.2.64/26").await;
+    lab.named("192.0.2.70", "cam.example.test").await;
+    assert_eq!(actuate(&lab).await, Vec::<String>::new());
+    let wide = |sets: Vec<(String, Rtype, Origin, Vec<RecordData>)>| {
+        sets.iter()
+            .any(|(owner, ..)| owner == "70.64/26.2.0.192.in-addr.arpa")
+    };
+    assert!(wide(lab.rrsets("64/26.2.0.192.in-addr.arpa").await));
+
+    let narrow_input = prefix(Some(other_id), "192.0.2.64/27");
+    let narrow = narrow_input.id.expect("id");
+    run(&lab.ipam, vec![IpamCommand::CreatePrefix(narrow_input)]).await;
+    assert_eq!(actuate(&lab).await, Vec::<String>::new());
+    assert!(wide(lab.rrsets("64/26.2.0.192.in-addr.arpa").await));
+    assert_eq!(lab.rrsets("64/27.2.0.192.in-addr.arpa").await, Vec::new());
+    let reasons = refused(&lab.plan().await);
+    assert_eq!(reasons.len(), 1, "{reasons:?}");
+    assert!(reasons[0].1.contains("no zone answers its reverse name"));
+
+    off(&lab, narrow).await;
+    assert_eq!(actuate(&lab).await, Vec::<String>::new());
+    assert!(wide(lab.rrsets("64/26.2.0.192.in-addr.arpa").await));
+    assert_eq!(refused(&lab.plan().await), Vec::new());
+}
+
+/// A forward parent sends the client to the block through the outside parent's CNAME: the
+/// PTR goes to the one kept block that holds the address.
+#[tokio::test]
+async fn forward_parent_places_ptr_in_block() {
+    let lab = lab().await;
+    lab.zone("example.test").await;
+    lab.zones
+        .create(
+            &person(),
+            child_zone("2.0.192.in-addr.arpa", ZoneKind::Forward),
+        )
+        .await
+        .expect("forward parent");
+    lab.network("192.0.2.64/26").await;
+    lab.named("192.0.2.70", "cam.example.test").await;
+    assert_eq!(actuate(&lab).await, Vec::<String>::new());
+    let block: Vec<String> = lab
+        .rrsets("64/26.2.0.192.in-addr.arpa")
+        .await
+        .into_iter()
+        .map(|(owner, ..)| owner)
+        .collect();
+    assert_eq!(block, ["70.64/26.2.0.192.in-addr.arpa"]);
 }

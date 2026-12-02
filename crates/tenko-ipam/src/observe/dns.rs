@@ -183,7 +183,10 @@ mod tests {
             Some("192.0.2.70".parse().expect("ip"))
         );
         let v6: IpAddr = "2001:db8::1".parse().expect("ip");
-        assert_eq!(ptr_address(&reverse::ptr_name(v6)), Some(v6));
+        assert_eq!(
+            ptr_address(&name(&tenko_net::reverse::ptr_name(v6))),
+            Some(v6)
+        );
         assert_eq!(ptr_address(&name("2.0.192.in-addr.arpa")), None);
         assert_eq!(ptr_address(&name("www.example.test")), None);
         assert_eq!(ptr_address(&name("010.2.0.192.in-addr.arpa")), None);

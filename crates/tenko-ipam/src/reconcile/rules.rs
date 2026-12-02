@@ -98,6 +98,9 @@ pub mod rule {
     pub const DNS_DELEGATION: &str = "ipam.reconcile.dns_delegation";
     /// A reverse zone whose prefix is gone or off: no longer kept.
     pub const DNS_REVERSE_ORPHANED: &str = "ipam.reconcile.dns_reverse_orphaned";
+    /// Addresses whose PTR has no place: a delegation, a DNAME or a CNAME is in the way,
+    /// or two RFC 2317 zones hold them.
+    pub const DNS_PTR_REFUSED: &str = "ipam.reconcile.dns_ptr_refused";
     /// A managed prefix whose reverse zone has no zone to lend it SOA values and servers.
     pub const DNS_REVERSE_NO_SERVERS: &str = "ipam.reconcile.dns_reverse_no_servers";
 }
@@ -1808,6 +1811,37 @@ fn dns(snapshot: &Snapshot, findings: &[DnsFinding]) -> Vec<Candidate> {
                 commands: Vec::new(),
                 shape: lines.clone(),
             },
+            DnsFinding::PtrRefused {
+                ip,
+                reason,
+                addresses,
+            } => {
+                let address = first_address(snapshot, addresses);
+                Candidate {
+                    kind: IntentProposalKind::Conflict,
+                    choices: Vec::new(),
+                    rule: rule::DNS_PTR_REFUSED,
+                    key: format!("conflict/dns_ptr:{ip}"),
+                    subject: ProposalSubject {
+                        ip: Some(*ip),
+                        vrf: address.map(|a| a.vrf),
+                        prefix: address.map(|a| a.prefix),
+                        objects: address_objects(snapshot, addresses),
+                        ..ProposalSubject::default()
+                    },
+                    severity: ProposalSeverity::Warning,
+                    summary: format!(
+                        "IPAM writes no PTR for {ip}: {reason}; change the records in the way, and a PTR IPAM wrote before stays until then"
+                    ),
+                    params: BTreeMap::from([
+                        ("ip".to_owned(), ip.to_string()),
+                        ("reason".to_owned(), reason.clone()),
+                    ]),
+                    evidence: Vec::new(),
+                    commands: Vec::new(),
+                    shape: vec![format!("ptr:{ip}:{reason}")],
+                }
+            }
             DnsFinding::ReverseOrphaned { zone, name, prefix } => Candidate {
                 kind: IntentProposalKind::OrphanedIntent,
                 choices: Vec::new(),

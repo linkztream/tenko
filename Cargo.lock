@@ -3568,6 +3568,7 @@ dependencies = [
  "tenko-core",
  "tenko-dns",
  "tenko-jobs",
+ "tenko-net",
  "tenko-store",
  "tenko-vault",
  "thiserror 2.0.21",

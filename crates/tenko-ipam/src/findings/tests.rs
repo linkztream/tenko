@@ -74,6 +74,7 @@ fn proposal(kind: IntentProposalKind, rule: &str) -> IntentProposal {
 
 /// IPAM-15, IPAM-23: every open proposal as a finding.
 #[test]
+#[allow(clippy::too_many_lines, reason = "one row per rule")]
 fn every_open_proposal_is_a_finding_to_act_on_or_review_in_discovery() {
     let cases = [
         (
@@ -86,6 +87,13 @@ fn every_open_proposal_is_a_finding_to_act_on_or_review_in_discovery() {
         (
             IntentProposalKind::Conflict,
             rule::DNS_RECORD_HELD,
+            FindingKind::Conflict,
+            FindingLevel::Act,
+            FindingAction::Resolve,
+        ),
+        (
+            IntentProposalKind::Conflict,
+            rule::DNS_PTR_REFUSED,
             FindingKind::Conflict,
             FindingLevel::Act,
             FindingAction::Resolve,

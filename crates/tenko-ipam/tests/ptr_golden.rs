@@ -279,7 +279,7 @@ impl Lab {
             .iter()
             .map(|(ip, ..)| {
                 let ip: IpAddr = ip.parse().expect("ip");
-                let owner = reverse::ptr_name(ip);
+                let owner = DnsName::new(&tenko_net::reverse::ptr_name(ip)).expect("owner");
                 let mut chain = Chain::default();
                 let lookup =
                     index.resolve(&DefaultScopes, &owner.to_wire(), Rtype::PTR, &mut chain);
@@ -430,12 +430,26 @@ async fn upgraded_rfc2317_datadir_answers_every_ptr() {
         "the rows answer as they did"
     );
 
-    lab.actuate().await;
+    assert_eq!(
+        lab.actuate().await,
+        Vec::<String>::new(),
+        "every batch writes"
+    );
     let after = lab.answers().await;
     for (ip, dns, deployment) in NAMED {
         let before = &golden.answers[ip];
-        if !dns.is_empty() && !before.is_empty() {
-            assert_eq!(&after[ip], before, "{deployment}: {ip} answers as before");
+        if dns.is_empty() {
+            assert_eq!(
+                after[ip],
+                Vec::<String>::new(),
+                "{deployment}: {ip} answers nothing"
+            );
+        } else {
+            assert!(
+                before.is_empty() || &after[ip] == before,
+                "{deployment}: {ip} answers as before"
+            );
+            assert_eq!(after[ip], [dns], "{deployment}: {ip} answers its name");
         }
     }
 }
