@@ -10,8 +10,8 @@
 //! serial; its timers are not compared either, and both serials are reported), and at the
 //! apex the NS records that name a controller of the plan or the node, which each controller
 //! adds for itself. Once Tenko holds the zone as primary, the whole apex NS RRset is left out
-//! on both sides: the flip made the node its only name server, and a controller may still
-//! list others (a stale NS of a demoted controller). Every other record, an NS below the apex
+//! on both sides: the flip replaced it with the name servers its request names, and a
+//! controller may still list others (a stale NS of a demoted controller). Every other record, an NS below the apex
 //! and, while Tenko is a secondary, a foreign apex NS included, is compared octet for octet
 //! with its TTL.
 
@@ -94,7 +94,7 @@ pub fn compare_records(
     let kept = |set| kept(set, &zone.name, &own);
     let mut counts = [0u32; 2];
     let keys: BTreeSet<&(DnsName, Rtype)> = theirs.keys().chain(tenko.keys()).collect();
-    // A primary's apex NS set is its own since the flip; a controller may still list others.
+    // A primary's apex NS set is the flip request's; a controller may still list others.
     let primary = zone.kind == ZoneKind::Primary;
     for key @ (name, rtype) in keys {
         if *name == zone.name && (*rtype == Rtype::SOA || (*rtype == Rtype::NS && primary)) {

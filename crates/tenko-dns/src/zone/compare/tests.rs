@@ -301,13 +301,14 @@ async fn a_foreign_apex_ns_differs_on_either_side() {
 }
 
 /// When Tenko holds the zone as primary (after the flip), the whole apex NS RRset is left out
-/// on both sides, a foreign apex NS on a controller included: the pair of the test above, where
+/// on both sides, a foreign apex NS on a controller and one only Tenko holds included: the pair of the test above, where
 /// Tenko is a secondary. An NS below the apex is compared, and an A record beside the apex NS
 /// still differs, alone.
 #[tokio::test]
 async fn a_primary_leaves_out_the_whole_apex_ns_set() {
     let mut ours = zone_records();
     ours[1] = record("example.test", 3600, &ns("tenko.example.test"));
+    ours.push(record("example.test", 3600, &ns("ns9.example.net")));
     let fixture = fixture_of(ours, ZoneKind::Primary).await;
     let mut foreign = zone_records();
     foreign.push(record("example.test", 3600, &ns("ns8.example.net")));
