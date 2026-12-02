@@ -199,11 +199,20 @@ mod tests {
     /// A server on one port for UDP and TCP: UDP answers `udp` (or nothing), TCP answers
     /// `tcp` with the length prefix.
     async fn server(udp_answer: Option<Vec<u8>>, tcp_answer: Vec<u8>) -> SocketAddr {
-        let tcp_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("tcp");
-        let addr = tcp_listener.local_addr().expect("addr");
-        let udp_socket = UdpSocket::bind(addr).await.expect("udp on the same port");
+        // The TCP port the system gives can be in use for UDP by any other process: both
+        // sockets are kept once bound, so a new TCP port is the only retry needed.
+        let mut tries = 0;
+        let (tcp_listener, udp_socket, addr) = loop {
+            let tcp = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("tcp");
+            let addr = tcp.local_addr().expect("addr");
+            match UdpSocket::bind(addr).await {
+                Ok(udp) => break (tcp, udp, addr),
+                Err(_) if tries < 20 => tries += 1,
+                Err(error) => panic!("udp on the port of TCP {addr}, 21 tries: {error}"),
+            }
+        };
         tokio::spawn(async move {
             let mut buffer = vec![0_u8; 65_535];
             while let Ok((_, peer)) = udp_socket.recv_from(&mut buffer).await {
