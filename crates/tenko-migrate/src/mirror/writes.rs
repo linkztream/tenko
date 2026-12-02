@@ -75,6 +75,9 @@ pub(super) fn write(view: &dyn ReadView, change: Change) -> Result<Write, Mirror
             };
             let made = reserve::commands(view, ReserveTarget::ByValue, &input)?;
             let description = reservation.description;
+            // The history and the audit record hold the text before as well as after; counted
+            // always, which only over-estimates.
+            let described = described + weigh(&host.meta.description);
             let patch = HostPatch {
                 name: rename,
                 description: (description != host.meta.description).then_some(description),

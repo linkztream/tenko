@@ -978,7 +978,8 @@ async fn the_description_goes_to_a_new_host() {
     );
 }
 
-/// The run's own host follows Windows: a changed name (free), description and MAC address.
+/// The run's own host follows Windows in a later sitting: a changed name (free), description
+/// and MAC address.
 #[tokio::test]
 async fn own_rows_follow_a_changed_name_description_and_mac() {
     let run = run().await;
@@ -989,6 +990,7 @@ async fn own_rows_follow_a_changed_name_description_and_mac() {
     let mut changed = reservation("192.0.2.10", 9, Some("printer02"));
     changed["description"] = json!("moved to rack 3");
     run.reserve(3, json!([changed])).await;
+    run.sit_again().await;
     prefix_of(&run.prepare().await);
     assert!(run.host("printer01").await.is_none());
     let after = run.host("printer02").await.expect("renamed");
@@ -1742,19 +1744,32 @@ async fn a_reservation_windows_moves_follows_on_the_run_host() {
         .await;
     prefix_of(&run.prepare().await);
     let (before, _) = run.host("a").await.expect("a host");
-    run.reserve(3, json!([reservation("192.0.2.10", 1, Some("a"))]))
-        .await;
-    // Within the sitting that made it, the old address stays (F163), so the new one would be
-    // a second reservation of the client in the scope: case 5, and nothing is written.
-    let before_move = run.revision();
-    let refused = run.prepare().await;
-    refused.assert_problem(409, "migrate.takeover.diff");
+    run.reserve(
+        3,
+        json!([
+            reservation("192.0.2.10", 1, Some("a")),
+            reservation("192.0.2.30", 2, Some("c"))
+        ]),
+    )
+    .await;
+    // Within the sitting that made it, the old address stays (F163): the move waits, its row
+    // and the old address's both stand, and the scope's other rows are written.
+    prefix_of(&run.prepare().await);
+    let held = run.host("a").await.expect("a host");
     assert_eq!(
-        refused.body["params"]["item"], "192.0.2.10",
-        "{}",
-        refused.text
+        shape(&held).1[0].2,
+        ["192.0.2.20 Active"],
+        "never two reservations of one client"
     );
-    assert_eq!(run.revision(), before_move);
+    assert!(
+        run.host("c").await.is_some(),
+        "the scope's other rows are written"
+    );
+    let rows = [
+        ("192.0.2.10".to_owned(), "update".to_owned()),
+        ("192.0.2.20".to_owned(), "remove".to_owned()),
+    ];
+    assert_eq!(run.reservation_rows().await, rows);
     run.sit_again().await;
     prefix_of(&run.prepare().await);
     let after = run.host("a").await.expect("the run's host stays");
@@ -1831,6 +1846,7 @@ async fn a_persons_option_set_on_a_run_interface_keeps_the_reservation() {
     let (config, person) = (run.config(), run.person().await);
     let set = config.set_option_set(&person, OptionOwner::Host(eth0), vec![dns_option()], None);
     set.await.expect("a person's options");
+    run.sit_again().await;
     run.reserve(3, json!([])).await;
     prefix_of(&run.prepare().await);
     assert!(
@@ -1876,6 +1892,7 @@ async fn a_persons_edit_of_a_run_object_keeps_it_from_a_drop() {
         };
         run.person_ipam(json!([{ "op": op, "args": { "id": id, "patch": patch } }]))
             .await;
+        run.sit_again().await;
         run.reserve(3, json!([])).await;
         prefix_of(&run.prepare().await);
         let view = run.view().await;
@@ -2042,4 +2059,96 @@ async fn a_persons_attachment_to_a_run_host_keeps_it() {
             "{what}"
         );
     }
+}
+
+/// An update of the run's own host is written at most once per sitting: a description that
+/// changes back and forth within one sitting writes nothing (the row stands), and a later
+/// sitting writes the newest once.
+#[tokio::test]
+async fn an_own_update_is_written_at_most_once_per_sitting() {
+    let run = run().await;
+    let described = |sequence: u64, text: &str| {
+        let mut printer = reservation("192.0.2.10", 1, Some("printer01"));
+        printer["description"] = json!(text);
+        (sequence, json!([printer]))
+    };
+    let (sequence, reservations) = described(2, "rack 1");
+    run.reserve(sequence, reservations).await;
+    prefix_of(&run.prepare().await);
+    let before = run.revision();
+    for (sequence, text) in [(3, "rack 2"), (4, "rack 1"), (5, "rack 2")] {
+        let (sequence, reservations) = described(sequence, text);
+        run.reserve(sequence, reservations).await;
+        prefix_of(&run.prepare().await);
+    }
+    let (host, _) = run.host("printer01").await.expect("a host");
+    assert_eq!(
+        host.meta.description.as_deref(),
+        Some("rack 1"),
+        "nothing written"
+    );
+    let view = run.view().await;
+    let (_, revision) = view
+        .get_typed(&HOSTS, &host.id)
+        .expect("read")
+        .expect("a row");
+    assert!(
+        revision <= before,
+        "the host was not written in its creating sitting"
+    );
+    assert_eq!(
+        run.reservation_rows().await,
+        [("192.0.2.10".to_owned(), "update".to_owned())]
+    );
+    run.sit_again().await;
+    prefix_of(&run.prepare().await);
+    let (host, _) = run.host("printer01").await.expect("a host");
+    assert_eq!(
+        host.meta.description.as_deref(),
+        Some("rack 2"),
+        "a later sitting writes it"
+    );
+    let (sequence, reservations) = described(6, "rack 1");
+    run.reserve(sequence, reservations).await;
+    let written = run.revision();
+    prefix_of(&run.prepare().await);
+    assert_eq!(run.revision(), written, "and only once in that sitting");
+}
+
+/// The sitting's own session: a reservation that session made waits for a later sitting even
+/// when the clock does not tell (the sitting recorded as approved after the creation).
+#[tokio::test]
+async fn a_reservation_of_the_sittings_own_session_waits_for_a_later_sitting() {
+    let run = run().await;
+    let Principal::User { session, .. } = run.own().await.principal else {
+        panic!("a delegated session")
+    };
+    let view = run.view().await;
+    let runs = &tenko_core::migrate::tables::RUNS;
+    let (mut record, _) = view
+        .get_typed(runs, &run.id)
+        .expect("read")
+        .expect("the run");
+    let mut sitting = record.sittings.last().expect("a sitting").clone();
+    sitting.session = session;
+    sitting.approved_at = Timestamp::now()
+        .checked_add(Duration::from_secs(3_600))
+        .expect("a time");
+    record.add_sitting(sitting);
+    let mut batch = WriteBatch::new(Principal::system(SystemComponent::Api), Timestamp::now());
+    batch.put_typed(runs, &run.id, &record).expect("encode");
+    run.env.store.propose(batch).await.expect("commit");
+    run.reserve(2, json!([reservation("192.0.2.10", 1, Some("a"))]))
+        .await;
+    prefix_of(&run.prepare().await);
+    run.reserve(3, json!([])).await;
+    prefix_of(&run.prepare().await);
+    assert!(
+        run.host("a").await.is_some(),
+        "made in this sitting's session: it waits"
+    );
+    assert_eq!(
+        run.reservation_rows().await,
+        [("192.0.2.10".to_owned(), "remove".to_owned())]
+    );
 }
