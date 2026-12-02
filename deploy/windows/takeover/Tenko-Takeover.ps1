@@ -2912,6 +2912,11 @@ function Test-TkTextExact {
     # cmdlet shows such an octet as U+FFFD in each record's first string (First): with none
     # there, the first strings are UTF-8. A later string is exact unless all its characters
     # are below U+0100 and, read as those octets, are not UTF-8.
+    # shortcut: the lab measured code page 1252 for the fallback, not Latin-1 (2026-12-01,
+    # both controllers): a string after the first that holds an octet 80 to 9F reads with a
+    # character above U+00FF (61 80 62 reads 'a', U+20AC, 'b'), passes as exact and equals
+    # Tenko's UTF-8 text for that character; and a NUL octet ends every read (61 00 62 reads
+    # as 61). Both pass wrongly. The comparison moves to an octet-exact read (F164).
     param([string[]]$Strings, [string[]]$First)
     if (@($First | Where-Object { $_.Contains([char]0xFFFD) }).Count -gt 0) { return $false }
     foreach ($text in @($Strings | Select-Object -Skip 1)) {
