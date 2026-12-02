@@ -86,6 +86,7 @@ The object kinds of authorization and audit are `zone` (records authorize as the
 | `POST /api/v1/dns/zones/{id}/dnssec/rollover` | `start_dns_key_rollover` | `dns.keys` | Start a DNSSEC key rollover: 202 with the job `dns.dnssec.rollover`; 409 `dns.dnssec.not_online`, `dns.dnssec.rollover_running` (WP6.3) |
 | `GET /api/v1/dns/zones/{id}/transfer` | `get_dns_zone_transfer` | `dns.read` | Get the transfer state of a zone |
 | `POST /api/v1/dns/zones/{id}/transfer` | `trigger_dns_zone_transfer` | `dns.write` | Transfer a secondary zone now |
+| `POST /api/v1/dns/zones/{id}/compare` | `compare_dns_zone` | `dns.write`, `migrate.read` | Compare a takeover zone with its domain controllers |
 | `GET /api/v1/dns/views` | `list_dns_views` | `dns.read` | List DNS views |
 | `POST /api/v1/dns/views` | `create_dns_view` | `dns.write` | Create a DNS view |
 | `GET /api/v1/dns/views/{id}` | `get_dns_view` | `dns.read` | Get a DNS view |

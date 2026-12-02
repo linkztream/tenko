@@ -537,6 +537,8 @@ const ENDPOINTS: &[(&str, &str, &str)] = &[
         "/dns/zones/{id}/transfer",
         "trigger_dns_zone_transfer",
     ),
+    // The compare of a takeover zone with its run's domain controllers.
+    ("POST", "/dns/zones/{id}/compare", "compare_dns_zone"),
     // WP14.0: the flip and the release of a zone (stubs).
     ("POST", "/dns/zones/{id}/flip", "flip_dns_zone"),
     ("POST", "/dns/zones/{id}/release", "release_dns_zone"),
