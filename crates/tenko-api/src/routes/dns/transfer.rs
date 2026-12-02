@@ -186,7 +186,8 @@ pub(super) async fn compare_dns_zone(
 ) -> Result<Response, ApiError> {
     let id = parse_id::<ZoneId>(&id)?;
     app.authorize(&cx.principal, Action::Execute, &ObjectRef::from(id))?;
-    // The report names the plan's controllers and their addresses, the run's to read.
+    // The report names the plan's controllers and their addresses, the run's to read. It
+    // guards a future role or grant with `dns.write` but not `migrate.read`: none exists today.
     app.authorize(&cx.principal, Action::Read, &anywhere(ObjectKind::Takeover))?;
     let service = zones.get()?;
     let zone = ZoneService::zone(service.view(None).await?.as_ref(), id)?.zone;

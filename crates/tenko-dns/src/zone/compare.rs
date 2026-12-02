@@ -204,7 +204,9 @@ async fn compare_one(
             // `exchange`, not `fetch`: a compare counts in no transfer metric.
             let exchange = exchange(&primary, &zone.name, TYPE_AXFR, None, limits);
             (tokio::time::timeout_at(end, exchange).await).unwrap_or_else(|_| {
-                Err(FetchError::failed("the compare's deadline ended this transfer"))
+                Err(FetchError::failed(
+                    "the compare's deadline ended this transfer",
+                ))
             })
         }
         .await;

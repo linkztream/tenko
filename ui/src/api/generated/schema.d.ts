@@ -2704,7 +2704,7 @@ export interface paths {
         put?: never;
         /**
          * Compare a takeover zone with its domain controllers
-         * @description Scope: `dns.write` and `migrate.read`. Compares a zone that an open takeover run created with each domain controller of the run's stored plan, in the plan's order; no caller names an address. Each controller's addresses are tried in order on port 53, each through the egress policy of server-side fetches, until one answers with its zone (AXFR, unsigned) or refuses it. Tenko's copy (scope `default`, at most one change set of a flip) is read at one revision. Both sides take the rules of a transfer's copy: class IN, names in the zone, duplicates merged, one TTL per RRset, the smallest. Not compared: the order of records, the case of names, the apex SOA (its primary name and its timers are not compared; both serials are reported), and the apex NS records naming a controller of the plan or the node. Every other record is compared octet for octet with its RRset's TTL. Each controller is `equal`, `differs` (the counts and the first 50 differences, their data in presentation format of at most 255 characters), `refused` (its transfer list does not name Tenko), `failed` (with `detail`) or `not_tried` (the 120 s deadline of the whole compare ended first); a controller that cannot be compared is a state, never an error. `serial` is the serial of Tenko's copy as compared: a caller that waited until the transfer state shows a serial compares again when `serial` differs from it (another node's view had not reached that transfer yet), and does not take the result as a stop. Audited as `dns.zone.compare` with each controller's state. A takeover script's delegated session (ADR 0038) calls it after a person started the run's window, for a zone its run created only; any other id answers 404, whether or not such a zone exists.
+         * @description Scope: `dns.write` and `migrate.read`. Compares a zone that an open takeover run created with each domain controller of the run's stored plan, by the rules of `docs/dns.md` section 10.9; the apex SOA, its timers included, is not compared. Each controller is `equal`, `differs`, `refused`, `failed` or `not_tried`. `serial` and `revision` are Tenko's copy as compared: a caller that waited until the transfer state shows a serial compares again when `serial` differs from it, and does not take that result as a stop. No body, or an empty object. Audited as `dns.zone.compare` with each controller's state; when that record cannot be written, or the client goes away, the transfers may have run without an audit record. A zone no open run created answers 409 `dns.zone.invalid`, told by its status from the 400 of a copy past one change set. A takeover script's delegated session (ADR 0038) calls it after a person started the run's window, for a zone its run created only; any other id answers 404, whether or not such a zone exists.
          */
         post: operations["compare_dns_zone"];
         delete?: never;
@@ -26887,6 +26887,8 @@ export interface components {
             controllers: components["schemas"]["ControllerCompare"][];
             /** @description Whether every controller is `equal`. */
             equal: boolean;
+            /** @description The store revision Tenko's copy was read at. */
+            revision: components["schemas"]["Revision"];
             /**
              * Format: int32
              * @description The serial of Tenko's copy as compared.
@@ -40347,7 +40349,7 @@ export interface operations {
                     "application/json": components["schemas"]["ZoneCompareReport"];
                 };
             };
-            /** @description The request is malformed (`sys.invalid_request`), or Tenko's copy is past one change set (`dns.zone.invalid`, field `rrsets`) */
+            /** @description The request is malformed or its body is not empty (`sys.invalid_request`), or Tenko's copy is past one change set (`dns.zone.invalid`, field `rrsets`) */
             400: {
                 headers: {
                     [name: string]: unknown;

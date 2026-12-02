@@ -18,12 +18,11 @@ use libfuzzer_sys::fuzz_target;
 use tenko_core::{
     Principal, SystemComponent, Timestamp,
     dns::{
-        CompareSide, CompareState, ControllerCompare, DnsName, DnssecPolicy, Rtype, SerialPolicy, SoaDefaults, TransferPolicy, UpdatePolicy,
-        Zone, ZoneId, ZoneKind, ZoneScope,
+        CompareSide, CompareState, ControllerCompare, DnsName, DnssecPolicy, Rtype, SerialPolicy,
+        SoaDefaults, TransferPolicy, UpdatePolicy, Zone, ZoneId, ZoneKind, ZoneScope,
     },
     ipam::Stamp,
 };
-use tenko_dns::zone::compare::{compare_records, copy_of};
 use tenko_dns::xfr::{
     self,
     message::{
@@ -31,6 +30,7 @@ use tenko_dns::xfr::{
         TYPE_SOA, read_answer, read_request, short_answer, soa_serial, write_request,
     },
 };
+use tenko_dns::zone::compare::{compare_records, copy_of};
 
 /// One message of the writer read back: the records it holds are `pending`, in order.
 fn check(message: &[u8], pending: &mut Vec<&Record>) {
@@ -108,11 +108,18 @@ fn compared(apex: &Record, records: &[Record]) {
     let compare = |tenko: &BTreeMap<_, _>| {
         let mut out = ControllerCompare::default();
         compare_records(&zone, tenko, fetched.clone(), &[], &mut out).expect("a copy compares");
-        assert!(out.differences.iter().all(|d| d.data.chars().count() <= 255));
+        assert!(
+            out.differences
+                .iter()
+                .all(|d| d.data.chars().count() <= 255)
+        );
         out
     };
     let same = compare(&copy);
-    assert_eq!((same.state, same.only_controller, same.only_tenko), (CompareState::Equal, 0, 0));
+    assert_eq!(
+        (same.state, same.only_controller, same.only_tenko),
+        (CompareState::Equal, 0, 0)
+    );
     let apex_soa = (zone.name.clone(), Rtype::SOA);
     let Some((key, set)) = copy.iter().find(|(key, _)| **key != apex_soa) else {
         return;
@@ -124,7 +131,11 @@ fn compared(apex: &Record, records: &[Record]) {
     changed.remove(key);
     let only = compare(&changed);
     assert_eq!((only.only_controller, only.only_tenko), (n, 0));
-    assert!(only.differences.iter().all(|d| d.side == CompareSide::Controller));
+    assert!(
+        only.differences
+            .iter()
+            .all(|d| d.side == CompareSide::Controller)
+    );
     let owner = DnsName::new(&format!("tenko-only.{}", zone.name)).ok();
     if let Some(owner) = owner.filter(|owner| !copy.contains_key(&(owner.clone(), set.rtype))) {
         let mut extra = set.clone();

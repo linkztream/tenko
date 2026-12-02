@@ -325,7 +325,9 @@ async fn txt_octets_and_rrset_ttls_are_compared_exactly() {
         .await,
         controller(
             "dc5.example.test",
-            vec![with(&|r| r[6] = record("alias.example.test", 300, &cname("t3.example.test")))],
+            vec![with(&|r| {
+                r[6] = record("alias.example.test", 300, &cname("t3.example.test"));
+            })],
         )
         .await,
     ];
@@ -399,15 +401,27 @@ async fn failures_try_the_next_address_and_a_refusal_ends_the_tries() {
         dc3.detail.as_deref().is_some_and(|d| d.contains("decodes")),
         "{dc3:?}"
     );
-    assert_eq!((dc4.state, dc4.serial), (CompareState::Failed, None), "{dc4:?}");
+    assert_eq!(
+        (dc4.state, dc4.serial),
+        (CompareState::Failed, None),
+        "{dc4:?}"
+    );
     assert!(
-        dc4.detail.as_deref().is_some_and(|d| d.contains("ended early")),
+        dc4.detail
+            .as_deref()
+            .is_some_and(|d| d.contains("ended early")),
         "{dc4:?}"
     );
     // `failed`, not the `equal` of its second address.
-    assert_eq!((dc5.state, dc5.serial), (CompareState::Failed, None), "{dc5:?}");
+    assert_eq!(
+        (dc5.state, dc5.serial),
+        (CompareState::Failed, None),
+        "{dc5:?}"
+    );
     assert!(
-        dc5.detail.as_deref().is_some_and(|d| d.contains("exactly one record")),
+        dc5.detail
+            .as_deref()
+            .is_some_and(|d| d.contains("exactly one record")),
         "{dc5:?}"
     );
     assert!(!report.equal);

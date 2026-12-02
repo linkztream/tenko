@@ -85,7 +85,9 @@ pub(crate) async fn primary(feed: Feed) -> Primary {
                 return;
             }
             Feed::Zone(records) | Feed::Cut(records) => {
-                let closing = matches!(feed, Feed::Zone(_)).then(|| records.first()).flatten();
+                let closing = matches!(feed, Feed::Zone(_))
+                    .then(|| records.first())
+                    .flatten();
                 for record in records.iter().chain(closing) {
                     // Upper case: a label length (at most 63) is never a letter. A CNAME's
                     // data is one name, so its target goes in upper case too.

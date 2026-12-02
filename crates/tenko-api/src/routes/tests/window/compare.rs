@@ -42,7 +42,11 @@ async fn a_run_compares_its_zone_with_its_plans_controllers_after_the_window() {
     // No caller names an address: a body with a field is refused.
     let path = format!("/dns/zones/{zone}/compare");
     let body = Some(r#"{"address":"192.0.2.1"}"#);
-    let refused = send(&run.app, from(SCRIPT, "POST", &path, Cookie(&run.admin), body)).await;
+    let refused = send(
+        &run.app,
+        from(SCRIPT, "POST", &path, Cookie(&run.admin), body),
+    )
+    .await;
     refused.assert_problem(400, "sys.invalid_request");
     for reply in [
         run.compare(Bearer(&run.secret), &zone).await,
