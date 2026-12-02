@@ -24,10 +24,11 @@ use tenko_ipam::{
     command::{AddressPatch, PrefixPatch, UpdateAddress, UpdatePrefix},
     dns::{
         DnsActuator, DnsFinding, DnsPlan, OrphanRule, PlanOptions, RecordChange,
+        moves::MovedAddress,
         plan::{self, chunks},
     },
 };
-use tenko_store::{MemStore, ReadConsistency, Store};
+use tenko_store::{MemStore, ReadConsistency, ReadViewExt, Store};
 
 fn name(text: &str) -> DnsName {
     DnsName::new(text).expect("name")
@@ -875,6 +876,42 @@ async fn a_run_fenced_with_an_old_epoch_writes_no_record() {
         .expect("run");
     assert!(report.failures.is_empty(), "{:?}", report.failures);
     assert_eq!(lab.rrsets("example.test").await.len(), 1);
+}
+
+/// The move preview's DNS part names a zone (an automatic step) only where the planner
+/// writes the name: not for a name under a child zone of another kind.
+#[tokio::test]
+async fn the_move_preview_names_no_zone_for_a_name_under_a_child_zone_of_another_kind() {
+    let lab = lab().await;
+    lab.zone("example.test").await;
+    lab.network("192.0.2.0/24").await;
+    let hidden = lab.named("192.0.2.10", "x.sub.example.test").await;
+    let shown = lab.named("192.0.2.11", "host-a.example.test").await;
+    lab.zones
+        .create(
+            &person(),
+            child_zone("sub.example.test", ZoneKind::Secondary),
+        )
+        .await
+        .expect("child zone");
+    let view = lab.store.read(ReadConsistency::Local).await.expect("view");
+    let moved: Vec<MovedAddress> = [(hidden, "192.0.2.20"), (shown, "192.0.2.21")]
+        .into_iter()
+        .map(|(id, to)| {
+            let (old, _) = view
+                .get_typed(&tenko_ipam::tables::ADDRESSES, &id)
+                .expect("read")
+                .expect("address");
+            MovedAddress {
+                old,
+                new_id: tenko_core::AddressId::generate(),
+                new_ip: to.parse().expect("ip"),
+            }
+        })
+        .collect();
+    let changes = tenko_ipam::dns::moves::preview(view.as_ref(), &moved).expect("preview");
+    assert_eq!(changes[0].zone, None);
+    assert_eq!(changes[1].zone, Some(name("example.test")));
 }
 
 #[test]

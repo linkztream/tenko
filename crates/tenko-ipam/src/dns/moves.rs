@@ -46,13 +46,13 @@ pub struct MoveDnsChange {
     pub held: Vec<String>,
 }
 
-/// The zone Tenko serves for `name`, if any.
+/// The primary zone Tenko answers `name` from, if any and not delegated: the zone the
+/// planner writes the name into.
 pub(crate) fn forward_zone(view: &dyn ReadView, world: &World, name: &DnsName) -> Option<DnsName> {
     world
-        .zones
-        .iter()
-        .filter(|info| name.is_subdomain_of(&info.zone.name))
-        .max_by_key(|info| info.zone.name.label_count())
+        .answering(name)
+        .ok()
+        .flatten()
         .filter(|info| !plan::delegated(view, &info.zone, name))
         .map(|info| info.zone.name.clone())
 }
