@@ -1206,7 +1206,10 @@ fn plan_lease(
         _ => Err(Skip::Quiet(None)),
     };
     let want = match desired {
-        Ok(want) => Some(want),
+        Ok(want) => {
+            lease.note.clone_from(&want.note);
+            Some(want)
+        }
         // The store could not be read: nothing is removed, and the lease is tried again.
         Err(Skip::Failed(error)) => {
             lease.failure = Some(error);

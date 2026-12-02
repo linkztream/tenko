@@ -1940,6 +1940,145 @@ async fn a_name_below_a_child_zone_is_written_and_removed_in_the_forward_zone_on
     assert!(lab.ptr(67).await.is_none());
 }
 
+/// A name Tenko answers from a secondary, forward or stub child of the forward zone is the
+/// child's as a primary child's is: the lease's next write moves a name written into the
+/// parent before the child existed, where no query reached it, to the first label under the
+/// forward zone.
+#[tokio::test]
+async fn a_name_below_a_child_zone_of_another_kind_is_not_written_into_the_parent() {
+    for (last, kind) in [
+        (70, ZoneKind::Secondary),
+        (71, ZoneKind::Forward),
+        (72, ZoneKind::Stub),
+    ] {
+        let lab = lab(DdnsProfile::HOME, UpdatePolicy::default()).await;
+        let lease = lab.lease(
+            last,
+            1,
+            Some(("h.sub.lan.example.test", ClientFqdn::FLAG_S)),
+            None,
+        );
+        lab.commit(lease.clone()).await;
+        wait_until_async("the name written before the child zone", async || {
+            lab.a("h.sub.lan.example.test").await == vec![a_of(last)]
+        })
+        .await;
+
+        let child = lab
+            .zones
+            .create(&cx(), child_zone("sub.lan.example.test", kind))
+            .await
+            .expect("child zone")
+            .zone
+            .id;
+        let mut renewed = lease;
+        renewed.cltt = Timestamp::now();
+        lab.commit(renewed).await;
+        wait_until_async("the name under the forward zone", async || {
+            lab.a("h.lan.example.test").await == vec![a_of(last)]
+        })
+        .await;
+        assert_eq!(
+            lab.ddns(last).await.forward,
+            Some(name("h.lan.example.test")),
+            "{kind:?}"
+        );
+        nothing_at(&lab, [lab.forward, child], "h.sub.lan.example.test").await;
+    }
+}
+
+/// A served zone of another kind than primary, copied from a source.
+fn child_zone(apex: &str, kind: ZoneKind) -> NewZone {
+    let mut child = new_zone(apex, UpdatePolicy::default());
+    child.kind = kind;
+    child.name_servers = Vec::new();
+    child.source = Some(tenko_core::dns::SecondarySource {
+        primaries: vec![tenko_core::dns::PrimaryServer {
+            address: "192.0.2.53".parse().expect("ip"),
+            port: 53,
+            key: None,
+            xot: false,
+            tls_name: None,
+        }],
+    });
+    child
+}
+
+/// With `refuse_foreign`, a name below a secondary child is refused with the zone that
+/// answers it, as below a primary child; nothing is written anywhere.
+#[tokio::test]
+async fn refuse_foreign_refuses_a_name_below_a_child_zone_of_another_kind() {
+    let lab = lab(DdnsProfile::HOME, UpdatePolicy::default()).await;
+    let child = lab
+        .zones
+        .create(
+            &cx(),
+            child_zone("sub.lan.example.test", ZoneKind::Secondary),
+        )
+        .await
+        .expect("child zone")
+        .zone
+        .id;
+    lab.config
+        .update_scope(
+            &cx(),
+            lab.scope,
+            ScopeChange {
+                ddns: Some(DdnsPolicy {
+                    enabled: true,
+                    forward_zone: Some(lab.forward),
+                    refuse_foreign: true,
+                    ..DdnsPolicy::default()
+                }),
+                ..ScopeChange::default()
+            },
+            None,
+        )
+        .await
+        .expect("scope");
+    lab.commit(lab.lease(
+        73,
+        1,
+        Some(("h.sub.lan.example.test", ClientFqdn::FLAG_S)),
+        None,
+    ))
+    .await;
+    wait_until_async("the refusal of the child's name", async || {
+        lab.ddns(73).await.last_error.is_some_and(|error| {
+            error.contains("lies in the zone sub.lan.example.test, not in the scope's forward zone")
+        })
+    })
+    .await;
+    nothing_at(&lab, [lab.forward, child], "h.sub.lan.example.test").await;
+    assert!(lab.ptr(73).await.is_none());
+}
+
+/// A PTR whose name a secondary child of the reverse zone answers is not written into the
+/// reverse zone; the lease says why, and its forward name is written.
+#[tokio::test]
+async fn a_ptr_below_a_child_zone_of_another_kind_is_not_written_and_the_lease_says_why() {
+    let lab = lab(DdnsProfile::HOME, UpdatePolicy::default()).await;
+    lab.zones
+        .create(
+            &cx(),
+            child_zone("74.2.0.192.in-addr.arpa", ZoneKind::Secondary),
+        )
+        .await
+        .expect("child zone");
+    lab.commit(lab.lease(74, 1, Some(("h74", ClientFqdn::FLAG_S)), None))
+        .await;
+    wait_until_async("the forward name and the note", async || {
+        lab.a("h74.lan.example.test").await == vec![a_of(74)]
+            && lab
+                .ddns(74)
+                .await
+                .last_error
+                .is_some_and(|error| error.contains("lies in the zone 74.2.0.192.in-addr.arpa"))
+    })
+    .await;
+    assert!(lab.ptr(74).await.is_none());
+}
+
 /// A new client takes an address while no worker runs: the row it gets carries the names
 /// of the last client, so the worker that starts removes them under that client's DHCID and
 /// writes the new client's.

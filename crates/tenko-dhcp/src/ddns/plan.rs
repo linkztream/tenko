@@ -36,7 +36,10 @@
 //! identities give the same DHCID (a DHCPv4 client that sends its DUID, RFC 4361) holds
 //! one name for both; the DHCID goes with the last address record of either family.
 //!
-//! **Zones.** Only primary zones Tenko serves. The forward zone is the scope's (its
+//! **Zones.** Only primary zones Tenko serves, and only where Tenko answers the name from
+//! them: the zone the DNS index chooses (the longest apex among the served zones of any
+//! kind), so a name below a secondary, forward or stub child is the child's, as one below a
+//! primary child is. The forward zone is the scope's (its
 //! `forward_zone`, else the zone of the scope's domain name, option 15); the reverse zone
 //! is the most specific primary zone whose apex is a reverse zone covering the address
 //! (`tenko_ipam::dns::reverse`, RFC 2317 zones included). A zone takes DHCP updates only
@@ -63,9 +66,13 @@ use tenko_core::{
     },
     serde_util::HexBytes,
 };
-use tenko_dns::zone::{
-    ZoneService, holds_data,
-    records::{Change, Op, node_rrsets},
+use tenko_dns::{
+    DnsData,
+    tree::ZoneIndex,
+    zone::{
+        ZoneService, holds_data,
+        records::{Change, Op, node_rrsets},
+    },
 };
 use tenko_ipam::{
     dns::reverse::{ReverseZone, classless_ptr_name, parse_zone, ptr_name},
@@ -107,14 +114,17 @@ impl DdnsProfile {
     pub const LAB: Self = Self::HOME;
 }
 
-/// The primary zones Tenko serves, read once per batch.
+/// The primary zones Tenko serves, which the names go into, and the zones of every kind,
+/// which decide where a name is answered from; read once per batch.
 #[derive(Debug, Clone, Default)]
 pub struct Zones {
-    zones: Vec<Zone>,
+    primaries: Vec<Zone>,
+    others: Vec<Zone>,
+    answers: ZoneIndex,
 }
 
 impl Zones {
-    /// The primary zones of `view`.
+    /// The zones of `view`.
     ///
     /// # Errors
     ///
@@ -124,24 +134,44 @@ impl Zones {
             .map_err(|error| error.coded().detail.clone())?
             .into_iter()
             .map(|row| row.zone)
-            .filter(|zone| zone.kind == ZoneKind::Primary && holds_data(zone.kind))
             .collect();
-        Ok(Self { zones })
+        Ok(Self::from_zones(zones))
     }
 
-    /// Zones given directly (tests).
-    pub fn from_zones(zones: Vec<Zone>) -> Self {
-        Self { zones }
+    /// Zones of every kind given directly (tests).
+    pub fn from_zones(every: Vec<Zone>) -> Self {
+        let data = DnsData {
+            zones: every.iter().map(|zone| (zone.id, zone.clone())).collect(),
+            ..DnsData::default()
+        };
+        let (primaries, others) = every
+            .into_iter()
+            .partition(|zone| zone.kind == ZoneKind::Primary && holds_data(zone.kind));
+        Self {
+            primaries,
+            others,
+            answers: ZoneIndex::build(&data),
+        }
+    }
+
+    /// The zone Tenko answers `name` from, chosen by the DNS index itself (the longest
+    /// apex among the served zones of any kind).
+    pub fn answering(&self, name: &DnsName) -> Option<&Zone> {
+        let (id, _) = self.answers.enclosing_zone(&name.to_wire())?;
+        self.primaries
+            .iter()
+            .chain(&self.others)
+            .find(|zone| zone.id == id)
     }
 
     /// The zone of an id.
     pub fn get(&self, id: ZoneId) -> Option<&Zone> {
-        self.zones.iter().find(|zone| zone.id == id)
+        self.primaries.iter().find(|zone| zone.id == id)
     }
 
     /// The zone whose apex is `name`.
     pub fn by_name(&self, name: &DnsName) -> Option<&Zone> {
-        self.zones.iter().find(|zone| &zone.name == name)
+        self.primaries.iter().find(|zone| &zone.name == name)
     }
 
     /// The most specific zone that holds `name`.
@@ -152,7 +182,7 @@ impl Zones {
     /// The zones that hold `name`, the most specific first.
     pub fn enclosing(&self, name: &DnsName) -> impl Iterator<Item = &Zone> {
         let mut zones: Vec<&Zone> = self
-            .zones
+            .primaries
             .iter()
             .filter(|zone| name.is_subdomain_of(&zone.name))
             .collect();
@@ -163,7 +193,7 @@ impl Zones {
     /// The most specific reverse zone that covers `addr`, and the PTR name in it (an
     /// `in-addr.arpa` zone, RFC 2317 ones included, or an `ip6.arpa` zone).
     pub fn reverse_for(&self, addr: IpAddr) -> Option<(&Zone, DnsName)> {
-        self.zones
+        self.primaries
             .iter()
             .filter_map(|zone| {
                 let reverse = parse_zone(&zone.name)?;
@@ -218,6 +248,8 @@ pub struct Desired {
     pub reverse: Option<(ZoneId, DnsName)>,
     /// The TTL of the records.
     pub ttl: u32,
+    /// Why a part the lease asks for is not written, for the lease to show.
+    pub note: Option<String>,
 }
 
 /// Why a lease gets no names, as the outcome counts it.
@@ -260,7 +292,7 @@ fn outside(
     zone: &Zone,
     name: &DnsName,
 ) -> Result<Option<NameRefusal>, StoreError> {
-    if let Some(holder) = zones.holding(name)
+    if let Some(holder) = zones.answering(name)
         && holder.id != zone.id
     {
         return Ok(Some(NameRefusal::OtherZone(
@@ -354,10 +386,22 @@ pub fn desired(
         zones
             .reverse_for(lease.addr)
             .filter(|(zone, _)| zone.update.dhcp_allowed(profile.allows_by_default))
-            .map(|(zone, name)| (zone.id, name))
     } else {
         None
     };
+    // A PTR goes only where Tenko answers it from: never into the parent of a secondary,
+    // forward or stub child, which the lease then names.
+    let mut note = None;
+    let reverse = reverse.and_then(|(zone, ptr)| match zones.answering(&ptr) {
+        Some(answer) if answer.id != zone.id => {
+            note = Some(format!(
+                "the PTR {ptr} lies in the zone {}, which DHCP does not write",
+                answer.name
+            ));
+            None
+        }
+        _ => Some((zone.id, ptr)),
+    });
     let ttl = policy.ttl.unwrap_or(lease.lease_secs / 3).max(1);
     Ok(Desired {
         zone: zone.id,
@@ -366,6 +410,7 @@ pub fn desired(
         write_a: flags::server_writes_a(policy, lease.fqdn_flags),
         reverse,
         ttl,
+        note,
     })
 }
 
@@ -886,6 +931,7 @@ mod tests {
             write_a: true,
             reverse: None,
             ttl: 300,
+            note: None,
         }
     }
 
