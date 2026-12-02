@@ -2257,7 +2257,15 @@ impl Run {
 
     /// Stores both scopes with their reservations as the mirror's snapshot at `sequence`.
     async fn reserve_both(&self, sequence: u64, first: Value, second: Value) {
+        self.both(sequence, first, second, None).await;
+    }
+
+    /// As [`Run::reserve_both`], the first scope's pool `first..last` when given.
+    async fn both(&self, sequence: u64, first: Value, second: Value, pooled: Option<(&str, &str)>) {
         self.store(envelope(sequence, |envelope| {
+            if let Some((low, high)) = pooled {
+                pool(envelope, low, high);
+            }
             envelope["dhcp"]["scopes"][0]["reservations"] = first;
             let mut other = scope();
             let origin =
@@ -2404,7 +2412,8 @@ async fn a_rerun_of_the_same_snapshot_completes_in_one_sitting() {
 
 /// Every kind of change to what the sitting wrote freezes the scope's reservations: a new
 /// reservation in the same snapshot is not written either, every row carries the reason,
-/// and a later sitting writes the whole scope.
+/// and a later sitting writes the whole scope (the contract
+/// `a_later_sitting_writes_the_whole_scope` of design note 10.1, one case per row here).
 #[tokio::test]
 async fn a_second_snapshot_that_changes_what_the_sitting_wrote_freezes_the_scopes_reservations() {
     let c = || reservation("192.0.2.30", 3, Some("c"));
@@ -2575,10 +2584,10 @@ async fn a_rebuild_over_a_persons_reserved_address_recreates_the_reservations_in
 }
 
 /// A run host shared by two scopes (one MAC address reserved in both): both are written in
-/// one sitting, and the second scope's differing name and description are not carried.
+/// one sitting, the name and description follow the reservation of the host's oldest
+/// address, and the other scope's Windows text is not written and gives no row.
 #[tokio::test]
-async fn a_mac_in_two_scopes_is_written_in_both_in_one_sitting_and_the_second_scopes_text_is_not_carried()
- {
+async fn a_mac_in_two_scopes_is_written_in_both_and_the_text_follows_the_oldest_address() {
     let run = Run::two_scopes().await;
     let first = json!([with_text("192.0.2.10", 1, "a", "one")]);
     let second = json!([with_text("198.51.100.10", 1, "a2", "two")]);
@@ -2597,6 +2606,96 @@ async fn a_mac_in_two_scopes_is_written_in_both_in_one_sitting_and_the_second_sc
     prefix_of(&run.prepare_at(SECOND).await);
     assert_eq!(run.revision(), revision, "both clean, nothing rewritten");
     assert_eq!(run.rows_at(SECOND).await, Vec::new());
+}
+
+/// The owner of a shared run host's text stays defined after a rebuild: the rebuild of the
+/// first scope recreates its address, so the second scope's address is now the host's
+/// oldest; a later change of the second scope's Windows description is written, and a
+/// change of the first scope's is not (and gives no row).
+#[tokio::test]
+async fn after_a_rebuild_the_shared_hosts_text_follows_the_oldest_address() {
+    let run = Run::two_scopes().await;
+    let a = |text: &str| json!([with_text("192.0.2.10", 1, "a", text)]);
+    let b = |text: &str| json!([with_text("198.51.100.10", 1, "a", text)]);
+    run.reserve_both(2, a("one"), b("two")).await;
+    prefix_of(&run.prepare().await);
+    prefix_of(&run.prepare_at(SECOND).await);
+    run.sit_again().await;
+    run.both(3, a("one"), b("two"), Some(("192.0.2.100", "192.0.2.189")))
+        .await;
+    prefix_of(&run.prepare().await);
+    prefix_of(&run.prepare_at(SECOND).await);
+    let held = run.host("a").await.expect("the run's host stays");
+    let mut addresses = shape(&held).1[0].2.clone();
+    addresses.sort();
+    assert_eq!(addresses, ["192.0.2.10 Active", "198.51.100.10 Active"]);
+    assert_eq!(
+        held.0.meta.description.as_deref(),
+        Some("two"),
+        "B owns it now"
+    );
+    run.sit_again().await;
+    run.both(
+        4,
+        a("first again"),
+        b("three"),
+        Some(("192.0.2.100", "192.0.2.189")),
+    )
+    .await;
+    prefix_of(&run.prepare().await);
+    assert_eq!(run.rows_at(CIDR).await, Vec::new(), "A's text gives no row");
+    prefix_of(&run.prepare_at(SECOND).await);
+    let (host, _) = run.host("a").await.expect("the run's host");
+    assert_eq!(
+        host.meta.description.as_deref(),
+        Some("three"),
+        "B's text is written"
+    );
+    let revision = run.revision();
+    prefix_of(&run.prepare().await);
+    prefix_of(&run.prepare_at(SECOND).await);
+    assert_eq!(run.revision(), revision, "both clean");
+}
+
+/// The bound is per scope: a frozen scope does not stop another scope from being filled in
+/// the same sitting, and that scope freezes in turn on its own second change.
+#[tokio::test]
+async fn a_frozen_scope_and_a_filled_scope_are_bounded_each_on_its_own() {
+    let run = Run::two_scopes().await;
+    run.reserve_both(
+        2,
+        json!([reservation("192.0.2.10", 1, Some("a"))]),
+        json!([]),
+    )
+    .await;
+    prefix_of(&run.prepare().await);
+    prefix_of(&run.prepare_at(SECOND).await);
+    let filled = |text: &str| {
+        let rows: Vec<_> = (10..20u8)
+            .map(|n| with_text(&format!("198.51.100.{n}"), n, &format!("y{n}"), text))
+            .collect();
+        json!(rows)
+    };
+    run.reserve_both(3, json!([]), filled("one")).await;
+    prefix_of(&run.prepare().await);
+    prefix_of(&run.prepare_at(SECOND).await);
+    assert!(run.host("a").await.is_some(), "the first scope is frozen");
+    assert!(
+        run.host("y19").await.is_some(),
+        "the second scope is filled"
+    );
+    run.reserve_both(4, json!([]), filled("two")).await;
+    let before = run.revision();
+    prefix_of(&run.prepare().await);
+    prefix_of(&run.prepare_at(SECOND).await);
+    assert_eq!(
+        run.revision(),
+        before,
+        "the second scope's rewrite waits too"
+    );
+    let (host, _) = run.host("y10").await.expect("a host");
+    assert_eq!(host.meta.description.as_deref(), Some("one"));
+    assert_eq!(run.rows_at(SECOND).await.len(), 10);
 }
 
 /// One scope frozen does not freeze another: the second scope's new reservation is written.

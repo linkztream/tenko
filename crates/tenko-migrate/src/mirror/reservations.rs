@@ -168,8 +168,8 @@ enum Class {
     Create,
     /// The run's own host and interface follow the mirror; `true` when the address or the
     /// identity changes, whatever the name and the description do.
-    /// The second `bool`: the reservation created the host, so it owns the host's name and
-    /// description; another scope's reservation on the same run host carries neither.
+    /// The second `bool`: the reservation owns the host's name and description
+    /// ([`Context::owns`]); another scope's reservation on the same run host carries neither.
     Own(Box<(Host, Interface)>, bool, bool),
     /// A person's host and interface, Tenko's values and after.
     Attach(HostId, String, String),
@@ -497,6 +497,33 @@ impl Context {
         Ok(facts)
     }
 
+    /// Whether the reservation at `ip` owns the run host's name and description: the one on
+    /// the host's oldest live address (by creation stamp, then by address, so the order is
+    /// total) among those that stay after this plan ([`Context::goes`]). A new address is
+    /// created after all of them, so it owns the text only when no other address stays (a
+    /// move). Stable across sittings and rebuilds: a deleted address hands the text to the
+    /// next oldest; on a host one client's reservations in two scopes share, the other
+    /// scope's Windows text is never written.
+    fn owns(
+        &self,
+        view: &dyn ReadView,
+        host: &Host,
+        (scope, mirrored): (IpNet, &BTreeSet<(IpNet, IpAddr)>),
+        ip: IpAddr,
+    ) -> Result<bool, MirrorError> {
+        let mut oldest = None;
+        for (interface, addresses) in &self.contents(view, host.id)?.contents {
+            for a in addresses {
+                let removed = scope.contains(&a.ip) && !mirrored.contains(&(scope, a.ip));
+                if a.ip == ip || !self.goes(view, removed, (a, interface, host))? {
+                    let key = (a.meta.created.at, a.ip);
+                    oldest = Some(oldest.map_or(key, |found: (_, _)| found.min(key)));
+                }
+            }
+        }
+        Ok(oldest.is_none_or(|(_, oldest)| oldest == ip))
+    }
+
     /// Whether `interface` of `host` already reserves another address of `scope` that stays
     /// (case 5): one that does not go in this plan ([`Context::goes`]).
     fn twice(
@@ -700,7 +727,7 @@ impl Context {
                 if bound.id == interface.id =>
             {
                 if own(&owner, &bound, Some(&address)) {
-                    let creator = address.meta.created.at == owner.meta.created.at;
+                    let creator = self.owns(view, &owner, (scope, mirrored), ip)?;
                     (
                         Class::Own(Box::new((owner, bound)), false, creator),
                         Some(interface.id),
@@ -743,7 +770,7 @@ impl Context {
                         "the address is held by an interface with another identity (7)",
                     );
                 }
-                let (id, creator) = (bound.id, address.meta.created.at == owner.meta.created.at);
+                let (id, creator) = (bound.id, self.owns(view, &owner, (scope, mirrored), ip)?);
                 (
                     Class::Own(Box::new((owner, bound)), true, creator),
                     Some(id),
@@ -759,15 +786,7 @@ impl Context {
                 }
                 if address.is_none() && own(&host, &interface, None) {
                     let id = interface.id;
-                    // A new address on the run's host: it carries the host's name and
-                    // description only when it moves the reservation that created the host
-                    // (that address is in this scope and Windows dropped it).
-                    let facts = self.contents(view, host.id)?;
-                    let first = (facts.contents.iter().flat_map(|(_, a)| a))
-                        .find(|a| a.meta.created.at == host.meta.created.at);
-                    let creator = first.is_none_or(|a| {
-                        scope.contains(&a.ip) && !mirrored.contains(&(scope, a.ip))
-                    });
+                    let creator = self.owns(view, &host, (scope, mirrored), ip)?;
                     (
                         Class::Own(Box::new((host, interface)), true, creator),
                         Some(id),
@@ -903,14 +922,15 @@ impl Context {
                     Err(why) => return Ok((Some(decide(why, None)), None, false)),
                 };
                 // A changed Windows name only when it is free: a name never moves. Only the
-                // reservation that created the host carries its name and description.
+                // reservation of the host's oldest address carries its name and description
+                // ([`Context::owns`]); another's differing text gives no row, since such a
+                // row could never clear.
                 let rename = match reservation.name.clone().filter(|name| *name != host.name) {
                     Some(name) if creator && self.free(view, &name, taken, Some(host.id))? => {
                         Some(name)
                     }
                     _ => None,
                 };
-                let differs = description != host.meta.description;
                 let description = if creator {
                     description
                 } else {
@@ -922,10 +942,7 @@ impl Context {
                 let client = &reservation.client;
                 let identity_moves = client.mac.is_some_and(|mac| interface.mac != Some(mac))
                     || client.client_id != interface.client_id;
-                let mut shown = format!("host {name}: {}", identity(reservation));
-                if !creator && differs {
-                    shown.push_str("; name and description not carried: another scope's reservation created the host");
-                }
+                let shown = format!("host {name}: {}", identity(reservation));
                 if !(changed || renamed || identity_moves) {
                     return Ok((None, None, false));
                 }

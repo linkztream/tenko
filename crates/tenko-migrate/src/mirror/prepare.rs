@@ -70,6 +70,28 @@ fn same_sitting() -> MirrorError {
     .into()
 }
 
+/// The kind [`touched`] answers for what the sitting wrote itself.
+const SITTING: &str = "the sitting's own";
+
+/// Refuses the sitting's rebuild or removal of `prefix`: 403 `condition` for what the sitting
+/// prepared or wrote itself, `code` with the kind of what someone else touched.
+fn refuse_touched(
+    view: &dyn ReadView,
+    run: DelegationId,
+    (sitting, principal): (&Delegated, &tenko_core::Principal),
+    prefix: &Prefix,
+    code: &'static str,
+) -> Result<(), MirrorError> {
+    if delegation::made_by_sitting(sitting, principal, &prefix.meta.created) {
+        return Err(same_sitting());
+    }
+    match touched(view, run, (sitting, principal), prefix)? {
+        None => Ok(()),
+        Some(SITTING) => Err(same_sitting()),
+        Some(item) => Err(MirrorError::Touched { code, item }),
+    }
+}
+
 /// The prefix of the run at the network in the default VRF with its revision, and its scope.
 type Found = (Prefix, Revision, Option<(Scope, Revision)>);
 
@@ -96,13 +118,18 @@ fn found(
 /// included), an exclusion, pool settings, an option set or a policy someone else made (the
 /// prepare writes none of those three), or an active lease. A takeover's or a revert's job
 /// writes as the system, so a scope they touched is never the run's as it left it. The kind
-/// names no object of someone else.
+/// names no object of someone else. [`SITTING`] when an address of the prefix, its interface
+/// or its host is a reservation object of the run that `sitting` (acting as `principal`)
+/// wrote ([`reservations::made_here`]): the sitting does not rebuild or remove such a scope,
+/// or it could create reservations and delete them again (F163).
 pub(super) fn touched(
     view: &dyn ReadView,
     run: DelegationId,
+    (sitting, principal): (&Delegated, &tenko_core::Principal),
     prefix: &Prefix,
 ) -> Result<Option<&'static str>, MirrorError> {
     let own = |stamp: &Stamp| stamp.by.delegation() == Some(run);
+    let here = |meta: &tenko_core::ipam::Meta| reservations::made_here(sitting, principal, meta);
     if !own(&prefix.meta.updated) {
         return Ok(Some("prefix"));
     }
@@ -113,6 +140,9 @@ pub(super) fn touched(
     }
     // An address the prefix adopted carries the run's stamp of the move.
     for address in load::addresses_of(view, prefix)? {
+        if here(&address.meta) {
+            return Ok(Some(SITTING));
+        }
         if !own(&address.meta.updated) {
             return Ok(Some("address"));
         }
@@ -122,6 +152,9 @@ pub(super) fn touched(
         let Some(Some((interface, _))) = interface.transpose()? else {
             continue;
         };
+        if here(&interface.meta) {
+            return Ok(Some(SITTING));
+        }
         if own(&interface.meta.created) {
             if !own(&interface.meta.updated) {
                 return Ok(Some("interface"));
@@ -130,11 +163,13 @@ pub(super) fn touched(
                 return Ok(Some(what));
             }
         }
-        if let Some((host, _)) = view.get_typed(&HOSTS, &interface.host)?
-            && own(&host.meta.created)
-            && !own(&host.meta.updated)
-        {
-            return Ok(Some("host"));
+        if let Some((host, _)) = view.get_typed(&HOSTS, &interface.host)? {
+            if here(&host.meta) {
+                return Ok(Some(SITTING));
+            }
+            if own(&host.meta.created) && !own(&host.meta.updated) {
+                return Ok(Some("host"));
+            }
         }
     }
     let Some((scope, _)) = view.get_typed(&SCOPES, &prefix.id)? else {
@@ -158,35 +193,6 @@ pub(super) fn touched(
     } else {
         None
     })
-}
-
-/// Whether `prefix` holds a reservation object of the run that `sitting` wrote: an address,
-/// its interface or its host ([`reservations::made_here`]). The sitting does not rebuild or
-/// remove such a scope, or it could create reservations and delete them again (F163).
-fn written_here(
-    view: &dyn ReadView,
-    (sitting, principal): (&Delegated, &tenko_core::Principal),
-    prefix: &Prefix,
-) -> Result<bool, MirrorError> {
-    for address in load::addresses_of(view, prefix)? {
-        let mut metas = vec![address.meta];
-        if let Some(id) = address.interface
-            && let Some((interface, _)) = view.get_typed(&INTERFACES, &id)?
-        {
-            metas.extend(
-                view.get_typed(&HOSTS, &interface.host)?
-                    .map(|(h, _)| h.meta),
-            );
-            metas.push(interface.meta);
-        }
-        if metas
-            .iter()
-            .any(|meta| reservations::made_here(sitting, principal, meta))
-        {
-            return Ok(true);
-        }
-    }
-    Ok(false)
 }
 
 /// Deletes the run's own reservations of `prefix` by the rule of the prepare's deletions
@@ -315,15 +321,14 @@ impl MirrorService {
                     return Ok(ScopePrepared { prefix: prefix.id });
                 }
             }
-            if delegation::made_by_sitting(sitting, &cx.principal, &prefix.meta.created)
-                || written_here(view.as_ref(), (sitting, &cx.principal), &prefix)?
-            {
-                return Err(same_sitting());
-            }
-            if let Some(item) = touched(view.as_ref(), sitting.id, &prefix)? {
-                let code = codes::TAKEOVER_DIFF;
-                return Err(MirrorError::Touched { code, item });
-            }
+            let code = codes::TAKEOVER_DIFF;
+            refuse_touched(
+                view.as_ref(),
+                sitting.id,
+                (sitting, &cx.principal),
+                &prefix,
+                code,
+            )?;
             drop(view);
             let scope = scope.map(|(_, revision)| revision);
             remove_writes(cx, writers, sitting.id, (&prefix, revision), scope).await?;
@@ -455,15 +460,8 @@ impl MirrorService {
             }
         }
         if let Some(sitting) = sitting {
-            if delegation::made_by_sitting(sitting, &cx.principal, &prefix.meta.created)
-                || written_here(view.as_ref(), (sitting, &cx.principal), &prefix)?
-            {
-                return Err(same_sitting());
-            }
-            if let Some(item) = touched(view.as_ref(), run, &prefix)? {
-                let code = codes::TAKEOVER_SCOPE_ENABLED;
-                return Err(MirrorError::Touched { code, item });
-            }
+            let code = codes::TAKEOVER_SCOPE_ENABLED;
+            refuse_touched(view.as_ref(), run, (sitting, &cx.principal), &prefix, code)?;
         }
         drop(view);
         let scope = scope.map(|(_, revision)| revision);
