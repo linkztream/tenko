@@ -352,7 +352,16 @@ if [ -n "\${STUB_AT:-}" ] && [[ $cmd == *"$STUB_AT"* ]]; then eval "$STUB_DO"; f
 if [ -n "\${STUB_FAIL:-}" ] && [[ $cmd == *"$STUB_FAIL"* ]]; then echo "stub failure"; exit 1; fi
 case $cmd in
   "cargo run "*) echo "\${STUB_OPENAPI:-base}" ;;
-  "cargo nextest run "*) echo "     Summary [   1.000s] \${STUB_TESTS:-10} tests run: \${STUB_TESTS:-10} passed, 0 skipped" ;;
+  "cargo nextest run "*" -E "*)
+    status=PASS; [ -z "\${STUB_ALONE_FAILS:-}" ] || status=FAIL
+    printf '        %s [   0.010s] (1/2) tenko-dns tests::one\\n        %s [   0.010s] (2/2) tenko-ipam tests::two\\n' "$status" "$status"
+    [ "$status" = PASS ] || exit 1 ;;
+  "cargo nextest run "*)
+    if [ -n "\${STUB_TWO_FAILS:-}" ]; then
+      printf '        FAIL [   0.010s] (3/10) tenko-dns tests::one\\n        FAIL [   0.010s] (7/10) tenko-ipam tests::two\\n'
+      echo "     Summary [   1.000s] 10 tests run: 8 passed, 2 failed, 0 skipped"; exit 1
+    fi
+    echo "     Summary [   1.000s] \${STUB_TESTS:-10} tests run: \${STUB_TESTS:-10} passed, 0 skipped" ;;
   "npm run -s test")
     if [ -n "\${STUB_UI:-}" ]; then printf '%s\\n' "$STUB_UI"; exit 1; fi
     printf ' Test Files  1 passed (1)\\n      %s\\n' "\${STUB_UI_LINE:-Tests  5 passed (5)}" ;;
@@ -545,6 +554,19 @@ describe("the gate script", skipWithoutBash, () => {
     assert.equal(r.status, 1, r.stdout);
     assert.doesNotMatch(r.stdout, /GATE_GREEN/);
     assert.match(r.result, /\nGATE_RED done: steps that did not run or pass on this HEAD: apply regenerate spelling test-lint ui ui-build fmt\n$/);
+  });
+
+  test("nextest runs every test, and every test that failed is run again alone", () => {
+    const { commits, run } = gateFixture();
+    const r = run(commits, { STUB_TWO_FAILS: "1" });
+    assert.equal(r.status, 0, r.stdout + r.log);
+    assert.match(r.calls, /^cargo nextest run .*--no-fail-fast(?!.* -E )/m);
+    assert.match(r.calls, /^cargo nextest run .*--test-threads 1 .* -E test\(=tests::one\)\|test\(=tests::two\)$/m);
+    assert.match(r.stdout, /nextest tenko-dns tests::one: passed alone/);
+    assert.match(r.stdout, /nextest tenko-ipam tests::two: passed alone/);
+    const alone = run(commits, { STUB_TWO_FAILS: "1", STUB_ALONE_FAILS: "1" });
+    assertRedAt(alone, "nextest");
+    assert.match(alone.result, /nextest \(also alone\)/);
   });
 
   test("a change to HEAD during the regeneration fails it", () => {
