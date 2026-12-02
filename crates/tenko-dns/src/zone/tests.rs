@@ -2401,7 +2401,7 @@ async fn import_purge_keeps_a_row_changed_after_its_scan() {
 }
 
 /// Rows left in a scope the zone no longer lists do not block adding it again: the SOA and
-/// the apex NS are written over them and the rest goes.
+/// the apex NS are written over them and the rest goes, owner rows included.
 #[tokio::test]
 async fn scope_add_over_leftovers() {
     let (service, store) = new_service();
@@ -2425,11 +2425,32 @@ async fn scope_add_over_leftovers() {
             .put_typed(&RRSETS, &rrset.key(), &*rrset)
             .expect("stage");
     }
+    let owner_key = tenko_core::dns::NameOwnerKey {
+        zone: zone.id,
+        scope: scope("inside"),
+        name: name("www.example.test"),
+    };
+    let owner = tenko_core::dns::NameOwner {
+        sid: None,
+        principal: tenko_core::dns::PrincipalName::new(
+            vec!["pc$".to_owned()],
+            tenko_core::dns::Realm::new("EXAMPLE.TEST").expect("realm"),
+        )
+        .expect("principal"),
+        since: tenko_core::Timestamp::now(),
+        hold_until: None,
+        how: tenko_core::dns::OwnerSource::Assigned,
+    };
+    let owners = &tenko_core::dns::tables::NAME_OWNERS;
+    plant.put_typed(owners, &owner_key, &owner).expect("stage");
     store.propose(plant).await.expect("plant");
     service
         .update(&cx(), zone.id, scopes(&["default", "inside"]), None)
         .await
         .expect("the add commits");
+    let view = store.read(ReadConsistency::Local).await.expect("view");
+    let left = view.get_typed(owners, &owner_key).expect("read");
+    assert!(left.is_none(), "the leftover owner goes: {left:?}");
     let mut types: Vec<Rtype> = rows_in(&store, zone.id, &scope("inside"))
         .await
         .iter()
@@ -2449,4 +2470,201 @@ async fn scope_add_over_leftovers() {
         .change_records(&cx(), zone.id, &[write], false)
         .await
         .expect("the scope takes writes");
+}
+
+/// An old RRset of another key than the new one is refused, in a release build too: its
+/// expectation would name the wrong row.
+#[test]
+fn stage_put_refuses_an_old_rrset_of_another_key() {
+    let new = RrSet {
+        zone: tenko_core::dns::ZoneId::generate(),
+        scope: ScopeName::DEFAULT,
+        name: name("www.example.test"),
+        rtype: Rtype::A,
+        ttl: 300,
+        rdata: Vec::new(),
+        origin: Origin::Manual,
+        key: None,
+        principal: None,
+        updated: Stamp::new(cx().now, cx().principal),
+    };
+    let old = RrSet {
+        scope: scope("inside"),
+        ..new.clone()
+    };
+    let mut batch = WriteBatch::for_request(&cx());
+    let error = super::stage_put(&mut batch, Some((&old, tenko_core::Revision(1))), &new)
+        .expect_err("another key");
+    assert_eq!(error.coded().code, "sys.internal");
+    assert!(batch.is_empty(), "nothing staged");
+}
+
+/// The second batch of an import's purge, not the first.
+fn second_purge_batch(batch: &WriteBatch) -> bool {
+    static SEEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    deletes_an_rrset(batch) && SEEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 1
+}
+
+/// A purge over pages: the second page is stale once, read again, and every row is counted
+/// and journaled once, none skipped.
+#[tokio::test]
+async fn import_purge_reads_a_stale_later_page_again() {
+    let (service, store) = service_with(ZoneConfig {
+        import_chunk: 2,
+        ..ZoneConfig::default()
+    });
+    let zone = service
+        .create(&cx(), new_zone("example.test"))
+        .await
+        .expect("create")
+        .zone;
+    let old: Vec<Change> = ["a1", "a2", "b1", "b2"]
+        .iter()
+        .map(|owner| a(&format!("{owner}.example.test"), &["192.0.2.1"]))
+        .collect();
+    service
+        .change_records(&cx(), zone.id, &old, false)
+        .await
+        .expect("old");
+    let view = service.view(None).await.expect("view");
+    let mut write = WriteBatch::for_request(&cx());
+    let changed = [a("b1.example.test", &["192.0.2.9"])];
+    stage_on(&service, view.as_ref(), zone.id, &changed, &mut write);
+    let interloper = Interloper::new(&store, write, second_purge_batch);
+    let importing = ZoneService::with_direct_jobs(
+        Arc::clone(&interloper) as Arc<dyn Store>,
+        None,
+        ZoneConfig {
+            import_chunk: 2,
+            ..ZoneConfig::default()
+        },
+    );
+    let request = ImportRequest {
+        zone: zone.id,
+        scope: ScopeName::DEFAULT,
+        text: "new 300 IN A 192.0.2.3\n".to_owned(),
+        replace: true,
+        dialect: crate::zone::zonefile::Dialect::Rfc1035,
+        claim: crate::zone::import::ClaimRequest::default(),
+    };
+    let (job, _) = importing
+        .start_import(&cx(), request)
+        .await
+        .expect("import");
+    let jobs = importing.direct_jobs().expect("direct");
+    let report = report_of(&jobs.job(job).expect("job")).expect("report");
+    assert_eq!(report.removed, 3, "{report:?}");
+    let names: Vec<DnsName> = rows_in(&store, zone.id, &ScopeName::DEFAULT)
+        .await
+        .into_iter()
+        .filter(|rrset| rrset.rtype == Rtype::A)
+        .map(|rrset| rrset.name)
+        .collect();
+    let kept = [name("b1.example.test"), name("new.example.test")];
+    assert_eq!(names, kept, "b1 changed after the scan stays");
+    let view = store.read(ReadConsistency::Local).await.expect("view");
+    let entry = journal::list(view.as_ref(), zone.id, &ScopeName::DEFAULT, None, 1)
+        .expect("journal")
+        .pop()
+        .expect("the import's entry");
+    let mut removed: Vec<String> = entry
+        .removed
+        .iter()
+        .filter(|record| record.rtype == Rtype::A)
+        .map(|record| record.name.to_string())
+        .collect();
+    removed.sort();
+    let expected: Vec<String> = ["a1", "a2", "b2"]
+        .iter()
+        .map(|owner| name(&format!("{owner}.example.test")).to_string())
+        .collect();
+    assert_eq!(removed, expected, "{entry:?}");
+}
+
+/// A delegation written while a flip to primary is planned moves the zone set the flip read:
+/// the flip plans once more and both writes stand.
+#[tokio::test]
+async fn a_flip_beside_an_ns_write_plans_again_and_both_commit() {
+    let (service, store) = new_service();
+    let parent = service
+        .create(&cx(), new_zone("example.test"))
+        .await
+        .expect("create")
+        .zone;
+    let mut copy = new_zone("copy.test");
+    copy.kind = ZoneKind::Secondary;
+    copy.name_servers = Vec::new();
+    copy.source = Some(tenko_core::dns::SecondarySource {
+        primaries: vec![tenko_core::dns::PrimaryServer {
+            address: "192.0.2.53".parse().expect("address"),
+            port: 53,
+            key: None,
+            xot: false,
+            tls_name: None,
+        }],
+    });
+    let copy = service.create(&cx(), copy).await.expect("create").zone;
+    let at = cx().now;
+    let soa = RrSet {
+        zone: copy.id,
+        scope: ScopeName::DEFAULT,
+        name: name("copy.test"),
+        rtype: Rtype::SOA,
+        ttl: 3600,
+        rdata: vec![Rdata::from_data(&RecordData::Soa {
+            mname: name("ns1.copy.test"),
+            rname: name("hostmaster.copy.test"),
+            serial: 1,
+            refresh: 900,
+            retry: 600,
+            expire: 86_400,
+            minimum: 3600,
+        })],
+        origin: Origin::Transfer,
+        key: None,
+        principal: None,
+        updated: Stamp::new(at, cx().principal),
+    };
+    let stamp = tenko_core::dns::TransferStamp {
+        zone: copy.id,
+        serial: 1,
+        refreshed: at,
+    };
+    let mut batch = WriteBatch::for_request(&cx());
+    batch.put_typed(&RRSETS, &soa.key(), &soa).expect("stage");
+    let transfers = &tenko_core::dns::tables::TRANSFER_STATE;
+    batch.put_typed(transfers, &copy.id, &stamp).expect("stage");
+    store.propose(batch).await.expect("copy");
+    let view = service.view(None).await.expect("view");
+    let mut delegation = WriteBatch::for_request(&cx());
+    let delegate = [ns("sub.example.test", "ns1.sub.example.test")];
+    stage_on(
+        &service,
+        view.as_ref(),
+        parent.id,
+        &delegate,
+        &mut delegation,
+    );
+    let interloper = Interloper::new(&store, delegation, puts_a_zone);
+    let flipping = ZoneService::with_direct_jobs(
+        Arc::clone(&interloper) as Arc<dyn Store>,
+        None,
+        ZoneConfig::default(),
+    );
+    let flip = tenko_core::dns::ZoneFlip::Primary {
+        soa: SoaDefaults::new(name("ns1.copy.test"), name("hostmaster.copy.test")),
+        ns: vec![name("ns1.copy.test")],
+    };
+    // The counters are process-wide: nextest runs each test in a process of its own.
+    let retries = super::WRITE_RETRIES.get();
+    flipping
+        .flip(&cx(), copy.id, &flip, None)
+        .await
+        .expect("the flip plans again and commits");
+    assert_eq!(super::WRITE_RETRIES.get() - retries, 1, "one plan again");
+    assert_eq!(
+        summary(&service, parent.id).await.rrsets,
+        3,
+        "the delegation stands"
+    );
 }

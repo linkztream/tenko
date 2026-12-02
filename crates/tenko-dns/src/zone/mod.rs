@@ -279,13 +279,21 @@ pub static WRITE_EXHAUSTED: Counter = Counter::new(Desc::counter(
 ///
 /// # Errors
 ///
-/// A codec error.
+/// `sys.internal` when `old` is an RRset of another key (its expectation would name the
+/// wrong row), or a codec error.
 pub(crate) fn stage_put(
     batch: &mut WriteBatch,
     old: Option<(&RrSet, Revision)>,
     new: &RrSet,
 ) -> ZoneResult<()> {
-    debug_assert!(old.is_none_or(|(old, _)| old.key() == new.key()), "{new:?}");
+    if old.is_some_and(|(old, _)| old.key() != new.key()) {
+        let detail = format!("an RRset staged over another key: {:?}", new.key());
+        return Err(ZoneError::new(
+            tenko_core::error::codes::INTERNAL,
+            500,
+            detail,
+        ));
+    }
     batch.expect_typed(&RRSETS, &new.key(), old.map(|(_, revision)| revision));
     stage_put_unchecked(batch, old.map(|(old, _)| old), new)
 }
@@ -297,11 +305,7 @@ pub(crate) fn stage_put(
 /// A codec error.
 // shortcut: an import chunk expects nothing it replaces (the import's module doc); P3a'-2
 // makes it expect each key, the scope SOA and the zone row, and then this goes.
-pub(crate) fn stage_put_unchecked(
-    batch: &mut WriteBatch,
-    old: Option<&RrSet>,
-    new: &RrSet,
-) -> ZoneResult<()> {
+fn stage_put_unchecked(batch: &mut WriteBatch, old: Option<&RrSet>, new: &RrSet) -> ZoneResult<()> {
     batch.put_typed(&RRSETS, &new.key(), new)?;
     // shortcut: an apex NS write bumps the zone set too (an RRset does not know its apex);
     // tell the two apart when the retry metric shows apex NS edits replanning other writes.
@@ -1024,12 +1028,17 @@ impl ZoneService {
                 if zone.scopes != before.scopes {
                     batch.bump(zone_set());
                 }
-                if holds_data(zone.kind) {
-                    Self::stage_scope_changes(&mut batch, view, &before, &zone, &stamp, limits)?;
-                }
+                let leftovers = if holds_data(zone.kind) {
+                    Self::stage_scope_changes(&mut batch, view, &before, &zone, &stamp, limits)?
+                } else {
+                    0
+                };
                 let mut draft = AuditDraft::success(audit::ZONE_UPDATE, vec![ObjectRef::from(id)])
                     .with_source_ip(cx.source_ip)
                     .with_context("name", zone.name.as_str());
+                if leftovers > 0 {
+                    draft = draft.with_context("leftovers", leftovers.to_string());
+                }
                 for field in &fields {
                     draft = draft.with_change(FieldChange {
                         object: None,
@@ -1057,7 +1066,8 @@ impl ZoneService {
         })
     }
 
-    /// The SOA rewrites, new scopes and removed scopes of a zone change.
+    /// The SOA rewrites, new scopes and removed scopes of a zone change; returns how many
+    /// leftover rows the new scopes cleared.
     fn stage_scope_changes(
         batch: &mut WriteBatch,
         view: &dyn ReadView,
@@ -1065,7 +1075,8 @@ impl ZoneService {
         zone: &Zone,
         stamp: &Stamp,
         limits: JournalLimits,
-    ) -> ZoneResult<()> {
+    ) -> ZoneResult<usize> {
+        let mut leftovers = 0;
         let default_ns = view
             .get_typed(
                 &RRSETS,
@@ -1121,7 +1132,9 @@ impl ZoneService {
                     copy.updated = stamp.clone();
                     apex.push(copy);
                 }
-                // Rows a scope removal left before removals expected their rows give way.
+                // The backstop of the removal below: rows left in the scope (by a writer
+                // that does not step its SOA, or before removals expected their rows) give
+                // way, owner rows included.
                 let mut left: BTreeMap<RrSetKey, (RrSet, Revision)> =
                     scope_rows(view, zone.id, &scope.name)?
                         .into_iter()
@@ -1134,14 +1147,18 @@ impl ZoneService {
                 for (rrset, revision) in left.values() {
                     stage_delete(batch, rrset, *revision);
                 }
+                leftovers += left.len()
+                    + ownership::stage_scope_owners_delete(batch, view, zone.id, &scope.name)?;
             }
         }
         for scope in &before.scopes {
             if zone.has_scope(&scope.name) {
                 continue;
             }
-            // Each row with its revision, the SOA included: a write committed meanwhile
-            // steps the SOA, so the removal plans again and finds its row.
+            // Each row with its revision, the SOA included: a records write committed
+            // meanwhile steps the SOA, so the removal plans again and finds its row. Writers
+            // that do not step it (the signer's chunks of a full pass, import chunks, owner
+            // writes) can still leave a row; adding the scope again clears it (above).
             for (_, rrset, revision) in &scope_rows(view, zone.id, &scope.name)? {
                 stage_delete(batch, rrset, *revision);
             }
@@ -1149,7 +1166,7 @@ impl ZoneService {
             ownership::stage_scope_owners_delete(batch, view, zone.id, &scope.name)?;
             journal::stage_reset(batch, view, zone.id, &scope.name)?;
         }
-        Ok(())
+        Ok(leftovers)
     }
 
     /// Deletes a zone with its RRsets and journal; a zone that held a takeover run's exception
@@ -1275,6 +1292,7 @@ impl ZoneService {
     /// Deletes the RRsets left of a deleted zone, in batches, as the DNS component.
     async fn purge(&self, id: ZoneId) -> ZoneResult<()> {
         let system = RequestCtx::system(tenko_core::SystemComponent::Dns);
+        let mut stale = 0;
         loop {
             let view = self.view(None).await?;
             if view.get_typed(&ZONES, &id)?.is_some() {
@@ -1310,10 +1328,12 @@ impl ZoneService {
             if rows.is_empty() && !owners_left && batch.is_empty() {
                 return Ok(());
             }
-            // A write planned before the zone went may land in between: read again.
+            // A write planned before the zone went may land in between: read again, at most
+            // `max_attempts` times in a row.
             match self.store.propose(batch).await.map_err(commit_error) {
-                Err(error) if !error.is_stale() => return Err(error),
-                _ => {}
+                Err(error) if error.is_stale() && stale < self.config.max_attempts => stale += 1,
+                Err(error) => return Err(error),
+                Ok(_) => stale = 0,
             }
         }
     }

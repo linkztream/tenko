@@ -633,23 +633,25 @@ impl ZoneService {
     }
 }
 
-/// Stages the deletion of every owner row of a removed zone scope.
+/// Stages the deletion of every owner row of a zone scope that is removed, or added again
+/// over leftovers; returns how many.
 pub(crate) fn stage_scope_owners_delete(
     batch: &mut WriteBatch,
     view: &dyn ReadView,
     zone: ZoneId,
     scope: &ScopeName,
-) -> ZoneResult<()> {
+) -> ZoneResult<usize> {
     let rows = view.scan(
         NAME_OWNERS.name(),
         KeyRange::prefix(encode_key(&(zone, scope.clone()))),
         usize::MAX,
         false,
     )?;
+    let count = rows.len();
     for (key, _) in rows {
         batch.delete(NAME_OWNERS.name().clone(), key);
     }
-    Ok(())
+    Ok(count)
 }
 
 /// Stages the deletion of every owner row of a zone that `view` holds, at most `limit`;

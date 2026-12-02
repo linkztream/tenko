@@ -350,11 +350,12 @@ fn to_primary(
     new_ns.check(&zone.name)?;
     let mut old_ns = None;
     for (rrset, revision) in rrsets {
-        // Another scope's row is a leftover: only the default scope's apex NS is replaced.
-        if rrset.scope == scope
-            && rrset.name == zone.name
-            && matches!(rrset.rtype, Rtype::SOA | Rtype::NS)
-        {
+        // A flipping zone has only the default scope: another scope's row is a leftover of a
+        // removed scope, neither replaced nor counted.
+        if rrset.scope != scope {
+            continue;
+        }
+        if rrset.name == zone.name && matches!(rrset.rtype, Rtype::SOA | Rtype::NS) {
             if rrset.rtype == Rtype::NS {
                 old_ns = Some((rrset, *revision));
             }
@@ -451,6 +452,10 @@ fn plan_flip(
                 zone.served = true;
                 draft = draft.with_context("served", "true");
             }
+            // `to_primary` classifies a PTR's origin by the zones it reads (`Targets.apexes`):
+            // a zone created or deleted meanwhile makes the flip plan again. The DHCID it then
+            // reads in another primary zone (`Targets::dhcp`) is not expected.
+            batch.expect_counter(super::zone_set(), view.counter(&super::zone_set())?);
             let rrsets = scan(view, id, |_| true, usize::MAX)?;
             to_primary(
                 view,
@@ -517,8 +522,6 @@ fn plan_flip(
     };
     batch.expect_typed(&ZONES, &id, Some(row.revision));
     batch.put_typed(&ZONES, &id, &zone)?;
-    // The flip to primary reads every zone (`to_primary`'s PTR targets).
-    batch.expect_counter(super::zone_set(), view.counter(&super::zone_set())?);
     batch.bump(super::zone_set());
     let origins: Vec<FlipOriginCount> = counts.0.into_values().collect();
     draft = draft.with_context("serial", serial.to_string());

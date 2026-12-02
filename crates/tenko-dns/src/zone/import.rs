@@ -1249,7 +1249,7 @@ impl ImportStaging {
 struct ImportRun {
     request: ImportRequest,
     chunk: usize,
-    /// Stale pages the purge reads again before it gives up.
+    /// How often the purge reads one stale page again before it gives up.
     attempts: u32,
     journal: journal::JournalLimits,
     max_generate: u32,
@@ -1568,7 +1568,7 @@ async fn finish(
                     result => drop(result?),
                 }
             }
-            after = last;
+            (after, retries) = (last, 0);
             removed_records.extend(records);
             state.report.removed += removed;
         }

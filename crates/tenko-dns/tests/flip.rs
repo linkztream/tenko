@@ -1365,7 +1365,8 @@ async fn a_flip_to_secondary_refuses_more_owners_than_one_change_set() {
 }
 
 /// An apex NS left in a scope the zone no longer lists is not taken for the default
-/// scope's: the flip writes the new NS set over the default one and commits.
+/// scope's, and the flip leaves it as it is: it writes the new NS set over the default one
+/// and commits.
 #[tokio::test]
 async fn a_flip_with_a_leftover_ns_in_another_scope_commits() {
     let (store, zones) = service();
@@ -1390,7 +1391,7 @@ async fn a_flip_with_a_leftover_ns_in_another_scope_commits() {
     batch
         .put_typed(&RRSETS, &leftover.key(), &leftover)
         .expect("stage");
-    store.propose(batch).await.expect("write");
+    let planted = store.propose(batch).await.expect("write").revision;
     zones
         .flip(
             &cx(),
@@ -1406,4 +1407,9 @@ async fn a_flip_with_a_leftover_ns_in_another_scope_commits() {
         host: name("ns1.lo.example.test"),
     });
     assert_eq!(ns.rdata, [host]);
+    let (_, revision) = view
+        .get_typed(&RRSETS, &leftover.key())
+        .expect("read")
+        .expect("leftover");
+    assert_eq!(revision, planted, "the leftover is not rewritten");
 }
