@@ -9,12 +9,13 @@ use std::{collections::BTreeSet, convert::Infallible, net::IpAddr};
 use proptest::prelude::*;
 use support::{cname, dname, internal, name, ns, rrset, zone};
 use tenko_core::dns::{
-    DnsName, Origin, RecordData, RrSet, Rtype, ScopeName, Zone, ZoneId, ZoneKind, check_node,
+    DnsName, Origin, RecordData, RrSet, RrSetKey, Rtype, ScopeName, Zone, ZoneId, ZoneKind,
+    check_node,
 };
 use tenko_dns::{
     DnsData, Index, Lookup,
     index::{Chain, ScopeOf},
-    placement::{NoPlace, Zones, ptr_place},
+    placement::{NoPlace, Place, Zones, ptr_place},
     tree::ZoneIndex,
 };
 use tenko_net::reverse::{classless_ptr_name, ptr_name};
@@ -29,7 +30,7 @@ impl ScopeOf for Scoped {
 
 const PARENT: &str = "2.0.192.in-addr.arpa";
 const UPPER: &str = "0.192.in-addr.arpa";
-const BLOCKS: [&str; 4] = ["64/26", "64/27", "96/27", "0/25"];
+const BLOCKS: [&str; 5] = ["64/26", "64/27", "96/27", "0/25", "68/30"];
 const IPS: [&str; 5] = [
     "192.0.2.65",
     "192.0.2.70",
@@ -45,6 +46,9 @@ const KINDS: [ZoneKind; 4] = [
 ];
 const ORIGINS: [Origin; 4] = [Origin::Ipam, Origin::Manual, Origin::Ad, Origin::Transfer];
 const TARGET: &str = "host.example.test";
+/// `2001:db8::/32` and `2001:db8::/64`.
+const V6_32: &str = "8.b.d.0.1.0.0.2.ip6.arpa";
+const V6_64: &str = "0.0.0.0.0.0.0.0.8.b.d.0.1.0.0.2.ip6.arpa";
 
 /// One generated world: the zones (with whether IPAM keeps each block) and their rows.
 #[derive(Debug, Clone)]
@@ -83,7 +87,7 @@ fn glue(ip: &str, choice: u8, block: &str) -> RecordData {
 
 type Shape = (
     (usize, bool, bool, bool),
-    Vec<(bool, bool, bool)>,
+    Vec<(bool, bool, bool, usize)>,
     (bool, bool),
     Vec<(usize, u8, usize, usize, bool)>,
     Vec<(u8, bool)>,
@@ -110,11 +114,11 @@ fn world((top, blocks, v6, glues, extra): Shape) -> World {
         add(root);
     }
     let mut block_ids = Vec::new();
-    for (index, (present, served, keep)) in blocks.into_iter().enumerate() {
+    for (index, (present, served, keep, kind)) in blocks.into_iter().enumerate() {
         if present {
             let id = add(kind_zone(
                 &format!("{}.{PARENT}", BLOCKS[index]),
-                ZoneKind::Primary,
+                KINDS[kind % 2],
                 served,
             ));
             if !keep {
@@ -123,20 +127,10 @@ fn world((top, blocks, v6, glues, extra): Shape) -> World {
             block_ids.push((id, BLOCKS[index]));
         }
     }
-    if v6.0 {
-        add(kind_zone(
-            "8.b.d.0.1.0.0.2.ip6.arpa",
-            ZoneKind::Primary,
-            true,
-        ));
-    }
-    if v6.1 {
-        add(kind_zone(
-            "0.0.0.0.0.0.0.0.8.b.d.0.1.0.0.2.ip6.arpa",
-            ZoneKind::Primary,
-            true,
-        ));
-    }
+    let v6_32 = v6.0.then(|| add(kind_zone(V6_32, ZoneKind::Primary, true)));
+    let v6_64 = v6.1.then(|| add(kind_zone(V6_64, ZoneKind::Primary, true)));
+    // The IPv6 address's rows go into the zone that holds its name, as a person writes them.
+    let v6_holder = v6_64.or(v6_32).unwrap_or(parent);
     let scope = |inside: bool| {
         if inside {
             internal()
@@ -151,9 +145,11 @@ fn world((top, blocks, v6, glues, extra): Shape) -> World {
     };
     for (ip, choice, block, origin, inside) in glues {
         let (ip, block) = (IPS[ip % IPS.len()], BLOCKS[block % BLOCKS.len()]);
-        let holder = upper
-            .filter(|_| ip.starts_with("192.0.2") && choice > 3)
-            .unwrap_or(parent);
+        let holder = if ip.contains(':') {
+            v6_holder
+        } else {
+            upper.filter(|_| choice > 3).unwrap_or(parent)
+        };
         put(
             holder,
             inside,
@@ -166,7 +162,13 @@ fn world((top, blocks, v6, glues, extra): Shape) -> World {
         let first_block = block_ids
             .first()
             .map(|(id, label)| (*id, format!("{label}.{PARENT}")));
-        match (what % 8, upper, &first_block) {
+        // Below the `/64` apex, above the IPv6 address's name.
+        let v6_cut = plain("2001:db8::1")
+            .splitn(16, '.')
+            .last()
+            .unwrap_or_default()
+            .to_owned();
+        match (what % 11, upper, &first_block) {
             (0, Some(upper), _) => put(
                 upper,
                 inside,
@@ -229,6 +231,24 @@ fn world((top, blocks, v6, glues, extra): Shape) -> World {
                 cname("elsewhere.example.test"),
                 Origin::Manual,
             ),
+            (8, ..) => put(
+                v6_holder,
+                inside,
+                &v6_cut,
+                ns("ns1.example.test"),
+                Origin::Manual,
+            ),
+            (9, ..) => put(
+                v6_holder,
+                inside,
+                &v6_cut,
+                dname("elsewhere.example.test"),
+                Origin::Manual,
+            ),
+            // The RFC 2317 delegation of the block in its parent.
+            (10, _, Some((_, apex))) => {
+                put(parent, inside, apex, ns("ns1.example.test"), Origin::Manual);
+            }
             _ => {}
         }
     }
@@ -238,13 +258,16 @@ fn world((top, blocks, v6, glues, extra): Shape) -> World {
 fn shapes() -> impl Strategy<Value = Shape> {
     (
         (0..4usize, any::<bool>(), any::<bool>(), any::<bool>()),
-        prop::collection::vec((any::<bool>(), any::<bool>(), any::<bool>()), 4),
+        prop::collection::vec(
+            (any::<bool>(), any::<bool>(), any::<bool>(), 0..2usize),
+            BLOCKS.len(),
+        ),
         (any::<bool>(), any::<bool>()),
         prop::collection::vec(
             (0..5usize, 0..8u8, 0..4usize, 0..4usize, any::<bool>()),
             0..6,
         ),
-        prop::collection::vec((0..8u8, any::<bool>()), 0..4),
+        prop::collection::vec((0..11u8, any::<bool>()), 0..4),
     )
 }
 
@@ -285,9 +308,10 @@ fn answer(data: &DnsData, scope: &ScopeName, owner: &DnsName) -> Option<(Vec<Dns
     }
 }
 
-fn check(world: &World) {
+/// Where the rule places the PTR of `ip` for `scope` in `world`.
+fn place(world: &World, ip: IpAddr, scope: &ScopeName) -> Place {
     let zones = Zones::new(world.data.zones.values().cloned());
-    let rows = |key: &tenko_core::dns::RrSetKey| {
+    let rows = |key: &RrSetKey| {
         Ok::<_, Infallible>(
             world
                 .data
@@ -296,14 +320,27 @@ fn check(world: &World) {
                 .map(|set| set.records().unwrap_or_default()),
         )
     };
+    let Ok(place) = ptr_place(&rows, &zones, &world.frozen, ip, scope);
+    place
+}
+
+/// Whether a PTR put at `owner` in `scope` of `zone` answers through the engine there.
+fn answers_at(data: &DnsData, zone: &Zone, scope: &ScopeName, owner: &DnsName) -> bool {
+    let mut data = data.clone();
+    let set = ptr(zone, scope, owner);
+    data.rrsets.insert(set.key(), set);
+    answer(&data, scope, owner).is_some_and(|(targets, _)| targets == [name(TARGET)])
+}
+
+fn check(world: &World) {
+    let zones = Zones::new(world.data.zones.values().cloned());
     for ip in IPS {
         let ip: IpAddr = ip.parse().expect("ip");
         let plain = name(&ptr_name(ip));
         let answering = zones.answering(&plain).map(|zone| (zone.id, zone.kind));
         for scope in [ScopeName::DEFAULT, internal()] {
-            let Ok(place) = ptr_place(&rows, &zones, &world.frozen, ip, &scope);
             let mut data = world.data.clone();
-            match place {
+            match place(world, ip, &scope) {
                 Ok((zone, owner)) => {
                     let zone = &world.data.zones[&zone];
                     assert_eq!(zone.kind, ZoneKind::Primary);
@@ -329,24 +366,25 @@ fn check(world: &World) {
                 }
                 Err(NoPlace::Cut { zone, name: at }) => {
                     let zone = &world.data.zones[&zone];
-                    let owner = if plain.is_subdomain_of(&zone.name) {
-                        plain.clone()
+                    if plain.is_subdomain_of(&zone.name) {
+                        assert!(
+                            !answers_at(&data, zone, &scope, &plain),
+                            "{ip} {scope:?}: the cut at {at} let the PTR answer"
+                        );
                     } else {
+                        // A block is checked in every scope, as a view picks the block's
+                        // scope on its own: some scope of the block hides the PTR.
                         let IpAddr::V4(v4) = ip else {
                             unreachable!("a block holds IPv4 only")
                         };
-                        name(&classless_ptr_name(v4, zone.name.as_str()))
-                    };
-                    // A block is checked in every scope, so the cut may stand in another
-                    // scope than the one asked for: some scope of the zone must hide the PTR.
-                    let hidden = zone.scopes.iter().any(|s| {
-                        let mut data = data.clone();
-                        let set = ptr(zone, &s.name, &owner);
-                        data.rrsets.insert(set.key(), set);
-                        answer(&data, &s.name, &owner)
-                            .is_none_or(|(targets, _)| targets != [name(TARGET)])
-                    });
-                    assert!(hidden, "{ip} {scope:?}: the cut at {at} let the PTR answer");
+                        let owner = name(&classless_ptr_name(v4, zone.name.as_str()));
+                        assert!(
+                            zone.scopes
+                                .iter()
+                                .any(|s| !answers_at(&data, zone, &s.name, &owner)),
+                            "{ip} {scope:?}: the cut at {at} let the PTR answer"
+                        );
+                    }
                 }
                 Err(NoPlace::Alias { zone, name: at }) => {
                     // The engine answers a PTR before a CNAME at one node; the write rule
@@ -400,37 +438,35 @@ proptest! {
     }
 }
 
+/// A world with a parent of kind `parent` and the blocks given (present, kept), all
+/// served primaries.
+fn blocks_world(
+    parent: usize,
+    blocks: &[(bool, bool)],
+    glues: Vec<(usize, u8, usize, usize, bool)>,
+) -> World {
+    let mut all: Vec<(bool, bool, bool, usize)> = blocks
+        .iter()
+        .map(|&(present, keep)| (present, true, keep, 0))
+        .collect();
+    all.resize(BLOCKS.len(), (false, false, false, 0));
+    world((
+        (parent, true, false, false),
+        all,
+        (false, false),
+        glues,
+        Vec::new(),
+    ))
+}
+
 /// The parked branch's defects: a CNAME to another octet's name, and one to a name outside
 /// every block, are never followed.
 #[test]
 fn cname_to_other_octet_and_foreign_cname_are_never_followed() {
     for choice in [1, 2, 3] {
-        let world = world((
-            (0, true, false, false),
-            vec![
-                (true, true, true),
-                (false, false, false),
-                (false, false, false),
-                (false, false, false),
-            ],
-            (false, false),
-            vec![(1, choice, 0, 1, false)],
-            Vec::new(),
-        ));
-        let zones = Zones::new(world.data.zones.values().cloned());
-        let rows = |key: &tenko_core::dns::RrSetKey| {
-            Ok::<_, Infallible>(
-                world
-                    .data
-                    .rrsets
-                    .get(key)
-                    .map(|set| set.records().unwrap_or_default()),
-            )
-        };
-        let Ok(place) = ptr_place(
-            &rows,
-            &zones,
-            &world.frozen,
+        let world = blocks_world(0, &[(true, true)], vec![(1, choice, 0, 1, false)]);
+        let place = place(
+            &world,
             "192.0.2.70".parse().expect("ip"),
             &ScopeName::DEFAULT,
         );
@@ -448,59 +484,16 @@ fn cname_to_other_octet_and_foreign_cname_are_never_followed() {
 fn exact_glue_of_any_origin_is_followed_and_kept_blocks_decide() {
     let ip: IpAddr = "192.0.2.70".parse().expect("ip");
     for origin in 0..4 {
-        let world = world((
-            (1, true, false, false),
-            vec![
-                (true, true, true),
-                (false, false, false),
-                (false, false, false),
-                (false, false, false),
-            ],
-            (false, false),
-            vec![(1, 0, 0, origin, false)],
-            Vec::new(),
-        ));
-        let zones = Zones::new(world.data.zones.values().cloned());
-        let rows = |key: &tenko_core::dns::RrSetKey| {
-            Ok::<_, Infallible>(
-                world
-                    .data
-                    .rrsets
-                    .get(key)
-                    .map(|set| set.records().unwrap_or_default()),
-            )
-        };
-        let Ok(place) = ptr_place(&rows, &zones, &world.frozen, ip, &ScopeName::DEFAULT);
+        let world = blocks_world(1, &[(true, true)], vec![(1, 0, 0, origin, false)]);
         assert_eq!(
-            place.map(|(_, owner)| owner),
+            place(&world, ip, &ScopeName::DEFAULT).map(|(_, owner)| owner),
             Ok(name("70.64/26.2.0.192.in-addr.arpa")),
             "secondary parent, origin {origin}"
         );
     }
     for (kept, expect_two) in [(true, true), (false, false)] {
-        let world = world((
-            (2, true, false, false),
-            vec![
-                (true, true, true),
-                (true, true, kept),
-                (false, false, false),
-                (false, false, false),
-            ],
-            (false, false),
-            Vec::new(),
-            Vec::new(),
-        ));
-        let zones = Zones::new(world.data.zones.values().cloned());
-        let rows = |key: &tenko_core::dns::RrSetKey| {
-            Ok::<_, Infallible>(
-                world
-                    .data
-                    .rrsets
-                    .get(key)
-                    .map(|set| set.records().unwrap_or_default()),
-            )
-        };
-        let Ok(place) = ptr_place(&rows, &zones, &world.frozen, ip, &ScopeName::DEFAULT);
+        let world = blocks_world(2, &[(true, true), (true, kept)], Vec::new());
+        let place = place(&world, ip, &ScopeName::DEFAULT);
         assert_eq!(
             matches!(place, Err(NoPlace::TwoBlocks(_))),
             expect_two,

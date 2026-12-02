@@ -13,7 +13,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    net::IpAddr,
+    net::{IpAddr, Ipv4Addr},
 };
 
 use tenko_core::dns::{DnsName, RecordData, RrSetKey, Rtype, ScopeName, Zone, ZoneId, ZoneKind};
@@ -52,7 +52,9 @@ pub enum NoPlace {
 /// The zone and owner name of a PTR, or why there is none.
 pub type Place = Result<(ZoneId, DnsName), NoPlace>;
 
-/// The records of an RRset key, as the caller's plan sees them.
+/// The records of an RRset key, as the caller's plan sees them. An overlay may add or
+/// remove only rows the same plan writes, in a batch at or before the PTR's batch; the
+/// placement holds once those rows are stored.
 pub type Rows<'a, E> = &'a dyn Fn(&RrSetKey) -> Result<Option<Vec<RecordData>>, E>;
 
 /// The zones of every kind and the index that chooses the one a name is answered from.
@@ -110,18 +112,10 @@ fn key(zone: &Zone, scope: &ScopeName, name: &DnsName, rtype: Rtype) -> RrSetKey
     }
 }
 
-/// The scope of `zone` a view that asks for `scope` sees: a zone without it is read in its
-/// default scope, as the index does.
-fn seen<'a>(zone: &Zone, scope: &'a ScopeName) -> &'a ScopeName {
-    if zone.scopes.iter().any(|candidate| &candidate.name == scope) {
-        scope
-    } else {
-        &ScopeName::DEFAULT
-    }
-}
-
-/// Where the PTR of `ip` lives for the views that read `scope` (module documentation);
-/// `frozen` are the RFC 2317 zones IPAM keeps no longer, which take no address by block.
+/// Where the PTR of `ip` lives for the views that read `scope` of the zone that answers its
+/// reverse name (module documentation); `frozen` are the RFC 2317 zones IPAM keeps no
+/// longer, which take no address by block. The engine reads a scope that holds no data of
+/// a zone in its default scope, so a scope other than `default` must hold the zone's data.
 ///
 /// # Errors
 ///
@@ -140,7 +134,6 @@ pub fn ptr_place<E>(
     if !matches!(zone.kind, ZoneKind::Primary | ZoneKind::Secondary) {
         return by_block(rows, zones, frozen, ip, NoPlace::NotPrimary(zone.id));
     }
-    let scope = seen(zone, scope);
     if let Some(cut) = cut(rows, zone, &plain, scope)? {
         return Ok(Err(cut));
     }
@@ -155,14 +148,13 @@ pub fn ptr_place<E>(
     let glue = match (ip, cname.as_slice()) {
         (IpAddr::V4(v4), [RecordData::Cname { target }]) => zones
             .answering(target)
-            .filter(|block| holds(block, ip))
-            .filter(|block| {
-                target.as_str() == reverse::classless_ptr_name(v4, block.name.as_str())
-            }),
+            .filter(|block| holds(block, v4))
+            .filter(|block| target == &owner_in(block, v4))
+            .map(|block| (block, v4)),
         _ => None,
     };
     match glue {
-        Some(block) => in_block(rows, block, ip),
+        Some((block, v4)) => in_block(rows, block, v4),
         None if primary => Ok(Err(NoPlace::Alias {
             zone: zone.id,
             name: plain,
@@ -172,10 +164,7 @@ pub fn ptr_place<E>(
 }
 
 /// Whether `zone` is an RFC 2317 zone whose block holds `ip`.
-fn holds(zone: &Zone, ip: IpAddr) -> bool {
-    let IpAddr::V4(ip) = ip else {
-        return false;
-    };
+fn holds(zone: &Zone, ip: Ipv4Addr) -> bool {
     reverse::block_network(zone.name.as_str()).is_some_and(|(first, len)| {
         let mask = u32::MAX << (32 - u32::from(len));
         u32::from(ip) & mask == u32::from(first)
@@ -191,6 +180,9 @@ fn by_block<E>(
     ip: IpAddr,
     none: NoPlace,
 ) -> Result<Place, E> {
+    let IpAddr::V4(ip) = ip else {
+        return Ok(Err(none));
+    };
     let blocks: Vec<&Zone> = zones
         .zones
         .values()
@@ -212,16 +204,13 @@ fn by_block<E>(
 }
 
 /// The owner name of `ip` in the RFC 2317 zone `block`.
-fn owner_in(block: &Zone, ip: IpAddr) -> DnsName {
-    match ip {
-        IpAddr::V4(v4) => dns_name(&reverse::classless_ptr_name(v4, block.name.as_str())),
-        IpAddr::V6(_) => DnsName::root(),
-    }
+fn owner_in(block: &Zone, ip: Ipv4Addr) -> DnsName {
+    dns_name(&reverse::classless_ptr_name(ip, block.name.as_str()))
 }
 
 /// The PTR of `ip` in the RFC 2317 zone `block`, which every scope of the zone must let
 /// stand: a view picks the block's scope on its own.
-fn in_block<E>(rows: Rows<'_, E>, block: &Zone, ip: IpAddr) -> Result<Place, E> {
+fn in_block<E>(rows: Rows<'_, E>, block: &Zone, ip: Ipv4Addr) -> Result<Place, E> {
     let owner = owner_in(block, ip);
     if block.kind != ZoneKind::Primary {
         return Ok(Err(NoPlace::NotPrimary(block.id)));
