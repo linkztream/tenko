@@ -1244,14 +1244,8 @@ async fn start(
     // member keeps its marker and the format status.
     let format_follower = {
         let members = store.clone();
-        let voters: crate::upgrade::rolling::Voters = Arc::new(move || {
-            let membership = members.membership();
-            membership
-                .voters
-                .union(&membership.learners)
-                .copied()
-                .collect()
-        });
+        let voters: crate::upgrade::rolling::Voters =
+            Arc::new(move || crate::upgrade::rolling::gating_members(&members.membership()));
         leaders.register(Arc::new(crate::upgrade::rolling::Migrator::new(
             Arc::clone(&store_dyn),
             Arc::clone(&voters),

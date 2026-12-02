@@ -10,6 +10,8 @@
 //! and the rows that exist, and expects the version of every address it read for them, so an
 //! address changed meanwhile makes the chunk fail and the next run plan again. A stop between
 //! two chunks is resumed by running the step again; the bump follows once nothing differs.
+//! A run reads the addresses and then the index rows once, a page of [`CHUNK`] rows at a
+//! time, from the cursor the last chunk returned: its memory is one page and one chunk.
 //! In a controller cluster the members that already run this binary write rows for their own
 //! changes before the step and the older ones do not: the difference covers both.
 //!
@@ -70,56 +72,75 @@ impl Migration for V9 {
          format 8 binary, which would change addresses without it, refuses the data directory"
     }
 
-    fn chunk(&self, view: &dyn ReadView) -> Result<Option<Chunk>, MigrationError> {
+    fn chunk(&self, view: &dyn ReadView, from: &[u8]) -> Result<Option<Chunk>, MigrationError> {
         let unit = to_cbor(&()).map_err(|error| MigrationError::Data(error.to_string()))?;
         let mut chunk = Chunk::default();
-        // The rows the addresses want and the index lacks.
-        for (key, row) in view.scan(&ADDRESSES, KeyRange::all(), usize::MAX, false)? {
-            if chunk.mutations.len() >= self.chunk {
-                return Ok(Some(chunk));
-            }
-            let Some(name) = name_of(&row.value)? else {
+        // The cursor: the phase (0 the addresses, 1 the index rows, 2 done), then the last
+        // key read. Each run reads every row once, a page at a time.
+        let (mut phase, mut after) = match from.split_first() {
+            Some((phase, key)) => (*phase, Some(key.to_vec())),
+            None => (0, None),
+        };
+        while phase < 2 {
+            let table = if phase == 0 { ADDRESSES } else { NAMES };
+            let range = after
+                .clone()
+                .map_or_else(KeyRange::all, |key| KeyRange::all().after(key));
+            let page = view.scan(&table, range, self.chunk, false)?;
+            if page.is_empty() {
+                (phase, after) = (phase + 1, None);
                 continue;
-            };
-            let id: AddressId = decode_key(&key).map_err(key_error)?;
-            let index = encode_key(&(name, id));
-            if view.get(&NAMES, &index)?.is_none() {
-                chunk.mutations.push(Mutation::Put {
-                    table: NAMES,
-                    key: index,
-                    value: unit.clone(),
-                });
+            }
+            for (key, row) in page {
+                after = Some(key.to_vec());
+                // Both phases compare the same encoded key, so they can never undo each other.
+                let (expected, revision) = if phase == 0 {
+                    // A row the address wants and the index lacks.
+                    let Some(name) = name_of(&row.value)? else {
+                        continue;
+                    };
+                    let id: AddressId = decode_key(&key).map_err(key_error)?;
+                    let index = encode_key(&(name, id));
+                    if view.get(&NAMES, &index)?.is_some() {
+                        continue;
+                    }
+                    chunk.mutations.push(Mutation::Put {
+                        table: NAMES,
+                        key: index,
+                        value: unit.clone(),
+                    });
+                    (key, Some(row.revision))
+                } else {
+                    // A row no address wants, left by a binary that did not know the index.
+                    // The address identifier is the last 16 bytes of the index key.
+                    let id_bytes = &key[key.len().saturating_sub(16)..];
+                    let id: AddressId = decode_key(id_bytes).map_err(key_error)?;
+                    let address = encode_key(&id);
+                    let row = view.get(&ADDRESSES, &address)?;
+                    let wanted = match &row {
+                        Some(row) => {
+                            name_of(&row.value)?.is_some_and(|name| encode_key(&(name, id)) == key)
+                        }
+                        None => false,
+                    };
+                    if wanted {
+                        continue;
+                    }
+                    chunk.mutations.push(Mutation::Delete { table: NAMES, key });
+                    (address, row.map(|row| row.revision))
+                };
                 chunk.preconditions.push(Precondition::Version {
                     table: ADDRESSES,
-                    key,
-                    expect: Some(row.revision),
+                    key: expected,
+                    expect: revision,
                 });
+                if chunk.mutations.len() >= self.chunk {
+                    chunk.next = [vec![phase], after.clone().unwrap_or_default()].concat();
+                    return Ok(Some(chunk));
+                }
             }
         }
-        // The rows no address wants (left by a binary that did not know the index).
-        for (index, _) in view.scan(&NAMES, KeyRange::all(), usize::MAX, false)? {
-            if chunk.mutations.len() >= self.chunk {
-                return Ok(Some(chunk));
-            }
-            let (name, id): (DnsName, AddressId) = decode_key(&index).map_err(key_error)?;
-            let key = encode_key(&id);
-            let row = view.get(&ADDRESSES, &key)?;
-            let wanted = match &row {
-                Some(row) => name_of(&row.value)?.as_ref() == Some(&name),
-                None => false,
-            };
-            if !wanted {
-                chunk.mutations.push(Mutation::Delete {
-                    table: NAMES,
-                    key: index,
-                });
-                chunk.preconditions.push(Precondition::Version {
-                    table: ADDRESSES,
-                    key,
-                    expect: row.map(|row| row.revision),
-                });
-            }
-        }
+        chunk.next = vec![2];
         Ok((!chunk.mutations.is_empty()).then_some(chunk))
     }
 
@@ -222,7 +243,7 @@ mod tests {
 
     async fn pending(store: &MemStore, step: &V9) -> Option<Chunk> {
         let view = store.read(ReadConsistency::Local).await.expect("view");
-        step.chunk(view.as_ref()).expect("chunk")
+        step.chunk(view.as_ref(), &[]).expect("chunk")
     }
 
     fn batch_of(chunk: Chunk) -> WriteBatch {
@@ -230,6 +251,20 @@ mod tests {
         write.mutations = chunk.mutations;
         write.preconditions = chunk.preconditions;
         write
+    }
+
+    /// The step depends on the key encoding of core types (`DnsName`, identifiers): a change
+    /// of it fails here first. Never regenerate these bytes.
+    #[test]
+    fn the_index_key_bytes_are_pinned() {
+        let name = DnsName::from(&Fqdn::new("Host_1.Example.Test.").expect("name"));
+        let id: AddressId = "0190f2a0-0000-7000-8000-000000000001".parse().expect("id");
+        let mut expected = b"test\x01example\x01host_1\x00\x01".to_vec();
+        expected.extend_from_slice(&[
+            0x01, 0x90, 0xf2, 0xa0, 0x00, 0x00, 0x70, 0x00, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x01,
+        ]);
+        assert_eq!(encode_key(&(name, id)).to_vec(), expected);
     }
 
     #[tokio::test]

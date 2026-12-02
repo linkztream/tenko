@@ -540,13 +540,15 @@ pub async fn migrate(
         let to = migration.to();
         let failed = |reason: String| UpgradeError::Migration { to, reason };
         // The chunks below the new format first, each committed on its own and fenced.
+        let mut from = Vec::new();
         loop {
             let view = store.read(ReadConsistency::Local).await?;
             let chunk = migration
-                .chunk(view.as_ref())
+                .chunk(view.as_ref(), &from)
                 .map_err(|error| failed(error.to_string()))?;
             drop(view);
             let Some(chunk) = chunk else { break };
+            from = chunk.next;
             let mut batch = system_batch();
             batch.mutations = chunk.mutations;
             batch.preconditions = chunk.preconditions;

@@ -2614,3 +2614,65 @@ async fn a_steady_lease_has_the_names_of_an_earlier_version_taken_in() {
     .await;
     assert_eq!(lab.change_sets("lan.example.test").await, sets);
 }
+
+/// At data format 9 the worker reads the names IPAM manages from the name index, which the
+/// IPAM planner writes in the batch of the address: such a name is skipped.
+#[tokio::test]
+async fn at_the_index_format_a_name_the_ipam_planner_indexed_is_skipped() {
+    let allow = UpdatePolicy {
+        dhcp: Some(true),
+        ..UpdatePolicy::default()
+    };
+    let lab = lab(DdnsProfile::STANDARD, allow).await;
+    let mut record = WriteBatch::new(Principal::system(SystemComponent::Api), Timestamp::now());
+    let stored = tenko_store::format::StoredFormat {
+        version: tenko_ipam::tables::NAME_INDEX_FORMAT,
+        written_by: "test".to_owned(),
+    };
+    tenko_store::format::stage_stored(&mut record, None, &stored).expect("format");
+    lab.store.propose(record).await.expect("format record");
+    let ipam = tenko_ipam::IpamService::with_direct_jobs(Arc::clone(&lab.store)).expect("ipam");
+    let prefix = PrefixId::generate();
+    let commands = [
+        tenko_ipam::IpamCommand::CreatePrefix(tenko_ipam::command::PrefixInput {
+            id: Some(prefix),
+            vrf: None,
+            cidr: "198.51.100.0/24".parse().expect("cidr"),
+            role: None,
+            status: None,
+            vlan: None,
+            site: None,
+            alarm: None,
+            alloc: None,
+            tags: Default::default(),
+            custom: Default::default(),
+            description: None,
+        }),
+        tenko_ipam::IpamCommand::CreateAddress(tenko_ipam::command::AddressInput {
+            id: None,
+            vrf: None,
+            ip: "198.51.100.7".parse().expect("ip"),
+            status: None,
+            interface: None,
+            dns_name: Some(Fqdn::new("server.lan.example.test").expect("fqdn")),
+            tags: Default::default(),
+            custom: Default::default(),
+            description: None,
+        }),
+    ];
+    ipam.execute(&commands, &cx(), &tenko_ipam::PlanOptions::default())
+        .await
+        .expect("IPAM write");
+    lab.commit(lab.lease(62, 3, None, Some("server"))).await;
+    wait_until_async("the skip", async || {
+        lab.ddns(62)
+            .await
+            .last_error
+            .is_some_and(|error| error.contains("IPAM manages"))
+    })
+    .await;
+    assert_eq!(
+        lab.a("server.lan.example.test").await,
+        Vec::<RecordData>::new()
+    );
+}

@@ -36,6 +36,7 @@ use tenko_core::{NodeId, Revision, cluster::LeaderService};
 use tenko_store::{
     KeyRange, ReadConsistency, ReadViewExt as _, Store, StoreError,
     format::{self, Marker},
+    raft::Membership,
 };
 use tokio::{sync::watch, task::JoinHandle};
 use tokio_util::sync::CancellationToken;
@@ -52,6 +53,16 @@ pub const CHECK_INTERVAL: Duration = Duration::from_secs(10);
 /// The members whose binaries gate a migration, read when needed (they change with
 /// membership changes): the server passes the voters and the learners of the Raft group.
 pub type Voters = Arc<dyn Fn() -> BTreeSet<NodeId> + Send + Sync>;
+
+/// The members whose binaries gate a migration: the voters and the learners, since a
+/// learner's writes reach the replicated data as well.
+pub fn gating_members(membership: &Membership) -> BTreeSet<NodeId> {
+    membership
+        .voters
+        .union(&membership.learners)
+        .copied()
+        .collect()
+}
 
 /// The stored format record and the member records.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -526,6 +537,89 @@ mod tests {
         assert_eq!(gate(3, 3, &voters, &members).pending, None);
         // A leader whose binary is older than the data never has anything pending.
         assert_eq!(gate(3, 2, &voters, &members).pending, None);
+    }
+
+    #[test]
+    fn a_learner_with_an_older_binary_blocks_the_migration() {
+        let membership = Membership {
+            voters: [NodeId(1)].into_iter().collect(),
+            learners: [NodeId(4)].into_iter().collect(),
+            changing: false,
+        };
+        let members: BTreeMap<NodeId, MemberRecord> =
+            [record(1, "0.3.0", 3), record(4, "0.2.0", 2)]
+                .into_iter()
+                .map(|record| (record.node, record))
+                .collect();
+        let status = gate(2, 3, &gating_members(&membership), &members);
+        let pending = status.pending.expect("pending");
+        let blocked: Vec<NodeId> = pending.blocked_by.iter().map(|b| b.node).collect();
+        assert_eq!(blocked, vec![NodeId(4)]);
+    }
+
+    /// The step of format 9 in chunks of two under the leader's fence, on three in-process
+    /// Raft members: it migrates, and every member reads the index rows.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_leader_runs_a_step_in_chunks_and_every_member_reads_its_rows() {
+        use tenko_core::{
+            AddressId, PrefixId, VrfId,
+            ipam::{Address, Meta, Stamp, Status},
+        };
+        use tenko_ipam::tables::{ADDRESS_NAMES, ADDRESSES};
+        let cluster = InProcessCluster::start(3, &ConformanceConfig::default()).await;
+        let leader = cluster.wait_for_leader().await;
+        let leader_dyn: Arc<dyn Store> = Arc::new(leader.clone());
+        let mut start = batch();
+        let stored = StoredFormat {
+            version: 8,
+            written_by: "0.2.0".to_owned(),
+        };
+        format::stage_stored(&mut start, None, &stored).expect("stored");
+        let stamp = Stamp::new(Timestamp::now(), Principal::system(SystemComponent::Api));
+        for n in 0..5 {
+            let address = Address {
+                id: AddressId::generate(),
+                vrf: VrfId::generate(),
+                ip: format!("192.0.2.{n}").parse().expect("ip"),
+                prefix: PrefixId::generate(),
+                status: Status::Active,
+                interface: None,
+                dns_name: Some(format!("host{n}.example.test").parse().expect("name")),
+                meta: Meta::new(stamp.clone()),
+            };
+            start
+                .put_typed(&ADDRESSES, &address.id, &address)
+                .expect("address");
+        }
+        leader
+            .propose(start)
+            .await
+            .expect("format 8, named addresses");
+        let records = [
+            record(1, "0.3.0", 9),
+            record(2, "0.3.0", 9),
+            record(3, "0.3.0", 9),
+        ];
+        write_records(leader_dyn.as_ref(), &records).await;
+        let small = crate::upgrade::migrations::v9::V9 { chunk: 2 };
+        let steps: [&dyn Migration; 1] = [&small];
+        let registry = Registry {
+            current: 9,
+            migrations: &steps,
+        };
+        let gating = gating_members(&leader.membership());
+        let fence = epoch(leader_dyn.as_ref()).await;
+        let migrated = step(leader_dyn.as_ref(), &gating, registry, "0.3.0", fence).await;
+        assert_eq!(migrated, Ok(Step::Migrated(vec![9])));
+        for member in cluster.members() {
+            wait_until_async("every member reads the index rows", async || {
+                let view = member.read(ReadConsistency::Local).await.expect("read");
+                let rows = view.scan(ADDRESS_NAMES.name(), KeyRange::all(), usize::MAX, false);
+                rows.expect("scan").len() == 5
+            })
+            .await;
+        }
+        cluster.shutdown().await;
     }
 
     #[test]

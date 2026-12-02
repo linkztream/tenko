@@ -361,6 +361,13 @@ fn every_earlier_format_opens_with_its_objects() {
     // their pre-allocated megabyte (docs/upgrades.md section 4.5); from format 7 on the
     // generator compacts the files and a fixture holds about 0.4 MiB.
     assert!(size < 10 * 1024 * 1024, "the fixtures grew to {size} bytes");
+    for format in formats.iter().filter(|format| **format >= 7) {
+        let one = dir_size(&fixtures().join(format!("v{format}")));
+        assert!(
+            one < 512 * 1024,
+            "the fixture of format {format} holds {one} bytes"
+        );
+    }
     let migrated: Vec<u64> = formats
         .into_iter()
         .filter(|format| opens(*format, current))

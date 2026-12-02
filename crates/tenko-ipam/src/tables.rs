@@ -125,6 +125,9 @@ pub fn named(view: &dyn ReadView, name: &DnsName) -> Result<Vec<AddressId>, Stor
         )?;
         return Ok(rows.into_iter().map(|((_, id), (), _)| id).collect());
     }
+    // shortcut: below format 9 DDNS scans once per name it checks instead of once per batch;
+    // this happens only during a rolling cluster upgrade; memoize in the DDNS planner if the
+    // cluster track needs it.
     let rows = view.scan_typed(&ADDRESSES, KeyRange::all(), usize::MAX, false)?;
     Ok(rows
         .into_iter()

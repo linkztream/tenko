@@ -49,8 +49,8 @@ mod v6;
 mod v7;
 // The zone `served` field.
 mod v8;
-// The name index of IPAM addresses.
-mod v9;
+// The name index of IPAM addresses (crate-visible for the rolling-upgrade test).
+pub(crate) mod v9;
 
 /// The data-directory format this binary writes and reads.
 pub const CURRENT: u32 = 9;
@@ -175,6 +175,8 @@ pub struct Chunk {
     /// What the changes were planned from; a chunk whose preconditions fail is not
     /// committed, and the next run plans again.
     pub preconditions: Vec<Precondition>,
+    /// Where the next chunk starts: opaque to the runner, which hands it back.
+    pub next: Vec<u8>,
 }
 
 /// One step of the format: from `to() - 1` to `to()`.
@@ -194,15 +196,17 @@ pub trait Migration: Send + Sync {
     fn plan(&self, view: &dyn ReadView) -> Result<Vec<Mutation>, MigrationError>;
 
     /// The next chunk of work to commit while the data is still at `to() - 1`, for a step
-    /// larger than one batch; `None` when nothing is left. The runner commits each chunk
-    /// and asks again from a fresh view before it commits [`plan`](Self::plan) with the
-    /// bump, so a stop between two chunks is resumed by running the step again. A chunk
-    /// must be idempotent, and nothing may read its rows before the bump.
+    /// larger than one batch, starting at `from` (empty for the first chunk of a run, then
+    /// the last chunk's [`Chunk::next`]); `None` when nothing is left. The runner commits
+    /// each chunk and asks again from a fresh view before it commits [`plan`](Self::plan)
+    /// with the bump, so a run reads the data once and a stop between two chunks is resumed
+    /// by running the step again from the start. A chunk must be idempotent, and nothing
+    /// may read its rows before the bump.
     ///
     /// # Errors
     ///
     /// [`MigrationError`] when the data cannot be read or migrated.
-    fn chunk(&self, _view: &dyn ReadView) -> Result<Option<Chunk>, MigrationError> {
+    fn chunk(&self, _view: &dyn ReadView, _from: &[u8]) -> Result<Option<Chunk>, MigrationError> {
         Ok(None)
     }
 }

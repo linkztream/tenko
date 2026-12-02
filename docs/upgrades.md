@@ -284,12 +284,13 @@ when its binary knows a newer format than the store holds:
    knows. The audit record `cluster.member.announce` is written when the record changed.
 3. The leader runs the leader service `upgrade.migrate`, which `GET /api/v1/system/status`
    lists under `leader.services`. Every 10 seconds it compares the stored format with the
-   newest format of its own binary. When the member record of every member, voters and learners, lists that format,
-   it runs the migrations, each in one batch fenced with the leader epoch, so a leader that
+   newest format of its own binary. When the member record of every member, voters and
+   learners, lists that format, it runs the migrations, each in one batch fenced with the leader epoch, so a leader that
    was deposed cannot migrate. The audit records are the same `sys.upgrade.migrate` records
    as on a single node. Otherwise it logs once which members block the migration. Learners
    block it as voters do, because a learner's writes reach the data as well. A member without
-   a member record blocks it.
+   a member record blocks it; a learner that never wrote one (it never started) is taken out
+   with `tenko cluster remove <id> --yes` ([cluster.md](cluster.md) section 12.3).
 4. Every member refreshes every 10 seconds. Its local marker follows a migration that the
    leader committed, so that an older binary on that member refuses the directory before it
    opens the store (section 3.3).
@@ -471,9 +472,10 @@ pub trait Migration: Send + Sync {
     /// `to()`. The runner commits them in one batch with the bump of the stored format.
     fn plan(&self, view: &dyn ReadView) -> Result<Vec<Mutation>, MigrationError>;
 
-    /// The next chunk of work to commit while the data is still at `to() - 1`; `None` when
-    /// nothing is left. Empty by default.
-    fn chunk(&self, view: &dyn ReadView) -> Result<Option<Chunk>, MigrationError> {
+    /// The next chunk of work to commit while the data is still at `to() - 1`, starting at
+    /// `from` (empty first, then the last chunk's `next`); `None` when nothing is left.
+    /// Empty by default.
+    fn chunk(&self, view: &dyn ReadView, from: &[u8]) -> Result<Option<Chunk>, MigrationError> {
         Ok(None)
     }
 }
@@ -735,8 +737,9 @@ The rules for fixtures:
   missing.
 - Fixtures use documentation data only: addresses from RFC 5737 and RFC 3849, MAC addresses
   from RFC 7042, host names under `example.com`, `example.net`, `example.org` or `.test`.
-- Fixtures stay small. The test fails when all fixtures together exceed 10 MiB, and each
-  fixture should stay under 1.5 MiB. The limit is a total over all formats and earlier
+- Fixtures stay small. The test fails when all fixtures together exceed 10 MiB, or when a
+  fixture from format 7 on (compacted) exceeds 512 KiB; each earlier fixture should stay
+  under 1.5 MiB. The limit is a total over all formats and earlier
   fixtures cannot be regenerated, so a new fixture should hold only as much data as it
   needs. The limit was 4 MiB until format 4 (WP7.0): the fixtures of formats 1 to 3 held
   3.42 MiB, most of it the space each redb file sets aside, so the limit was raised once
@@ -753,27 +756,35 @@ The rules for fixtures:
 
 The runner commits the plan of a migration as one write batch, and the store limits a batch
 to 16 MiB. A migration whose work can exceed the limit returns it in chunks
-(`Migration::chunk`, a `Chunk` of mutations and preconditions). The runner commits each chunk
-in a batch of its own, fenced like the rest, and asks again from a fresh view until the
-migration returns `None`; then it commits `plan` with the bump. The rules for chunks:
+(`Migration::chunk`, a `Chunk` of mutations, preconditions and the cursor `next` where the
+following chunk starts). The runner commits each chunk in a batch of its own, fenced like
+the rest, and asks again from a fresh view, handing the cursor back, until the migration
+returns `None`; then it commits `plan` with the bump. The rules for chunks:
 
 - A chunk is committed below the new format, so nothing may read its rows before the bump.
 - A chunk is idempotent: it is computed as the difference between what the data wants and
-  what it holds, so a stop between two chunks is resumed by running the migration again,
-  and a migration that runs on finished work returns `None`.
+  what it holds, so a stop between two chunks is resumed by running the migration again
+  from the start (the cursor is not kept), and a migration that runs on finished work
+  returns `None`.
+- A run reads every row once, a page at a time, from the cursor on: its memory is one page
+  and one chunk, whatever the size of the data.
 - A chunk expects the versions of the rows it was planned from. A row that changed meanwhile
   makes the chunk fail and the migration fail; the next start, or the leader's next look in
   a cluster, plans again.
 
 Format 9 (`v9.rs`, the name index of IPAM addresses) is the first migration with chunks: at
-most 10,000 changes each, about 3.5 MB with the longest names.
+most 10,000 changes each, about 3.5 MB with the longest names, read in pages of 10,000 rows.
+At 1,000,000 addresses a run holds one page of stored addresses (about 5 MB) and one chunk
+at a time.
 
 A migration file is frozen once it is merged to `main`: a later change of stored data takes
 the next format, never an edit of a step that some data directory may already have run.
 For the same reason a build of format N must never open a directory that a later build of
 format N wrote: between the merge of a format step and the release that ships it, no tag is
 cut and no build is installed on a data directory that is kept (a lab node is wiped before
-the release instead).
+the release instead). The fixture of such a format is written by a build between two tags,
+which carries the version of the last tag: its `written_by` names that tag, not the release
+that will ship the format.
 
 ### 4.7 Changes to the files of the store
 
@@ -1723,7 +1734,7 @@ the commands of section 7.4 for the stop, the check, the switch and the start.
 
 **After the last member.** The leader finds that every member's record lists the new format and
 migrates, within about 10 seconds. Watch `GET /api/v1/system/status` on any member:
-`data_format.pending` shrinks as voters are upgraded, `blocked_by` empties when the last one
+`data_format.pending` shrinks as members are upgraded, `blocked_by` empties when the last one
 is done, and `pending` disappears when the migration has been committed; `stored` then equals
 `binary`. The leader's audit log has the `sys.upgrade.migrate` records, and the warning
 `upgrade.migration_blocked` goes away. Verify the version of every member with
