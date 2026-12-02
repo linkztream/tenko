@@ -187,6 +187,8 @@ async fn fill(store: &MemStore) -> Space {
                 meta: meta(),
             };
             pending
+                // Written directly, past the name index (ipam.address_names): this store must
+                // never get a stored format record, or readers would trust the empty index.
                 .put_typed(&ADDRESSES, &id, &item)
                 .expect("address")
                 .put_typed(&ADDRESS_IPS, &(vrf, item.ip), &id)

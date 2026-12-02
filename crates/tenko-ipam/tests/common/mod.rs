@@ -456,6 +456,27 @@ pub async fn check_invariants(service: &IpamService) -> Result<(), String> {
             "ipam.address_ips {ips:?} differs from live {expected:?}"
         ));
     }
+    // The name index holds every named address, deleted ones included, and nothing else.
+    let names: std::collections::BTreeSet<(tenko_core::dns::DnsName, AddressId)> = view
+        .scan_typed(
+            &tenko_ipam::tables::ADDRESS_NAMES,
+            tenko_store::KeyRange::all(),
+            usize::MAX,
+            false,
+        )
+        .map_err(read)?
+        .into_iter()
+        .map(|(key, (), _)| key)
+        .collect();
+    let expected: std::collections::BTreeSet<(tenko_core::dns::DnsName, AddressId)> = addresses
+        .iter()
+        .filter_map(|a| Some((a.dns_name.as_ref()?.into(), a.id)))
+        .collect();
+    if names != expected {
+        return Err(format!(
+            "ipam.address_names {names:?} differs from the named addresses {expected:?}"
+        ));
+    }
 
     // The prefix tree index follows the tables.
     let tree = service.tree();

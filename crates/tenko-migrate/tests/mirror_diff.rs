@@ -240,6 +240,8 @@ impl Tenko {
             meta: Meta::new(self.by.clone()),
         };
         self.batch
+            // Written directly, past the name index (ipam.address_names): this store must
+            // never get a stored format record, or readers would trust the empty index.
             .put_typed(&ADDRESSES, &address.id, &address)
             .expect("address");
         self.batch

@@ -53,10 +53,7 @@
 //!
 //! [`UpdatePolicy::dhcp_allowed`]: tenko_core::dns::UpdatePolicy::dhcp_allowed
 
-use std::{
-    collections::{HashMap, HashSet},
-    net::IpAddr,
-};
+use std::{collections::HashMap, net::IpAddr};
 
 use tenko_core::{
     dhcp::{ClientKey, DdnsConflict, DdnsPolicy},
@@ -76,9 +73,9 @@ use tenko_dns::{
 };
 use tenko_ipam::{
     dns::reverse::{ReverseZone, classless_ptr_name, parse_zone, ptr_name},
-    tables::ADDRESSES,
+    tables,
 };
-use tenko_store::{KeyRange, ReadView, ReadViewExt as _, StoreError};
+use tenko_store::{ReadView, ReadViewExt as _, StoreError};
 
 use super::{dhcid, flags, names, names::NameRefusal};
 
@@ -421,9 +418,6 @@ pub struct Planner {
     overlay: HashMap<(ZoneId, DnsName), Option<Vec<u8>>>,
     /// The addresses earlier removals of the batch take out of a `dhcp` address record.
     removed: HashMap<(ZoneId, DnsName, Rtype), Vec<Rdata>>,
-    /// The names IPAM gives its addresses, read once per batch when a name is first
-    /// checked.
-    ipam_names: Option<HashSet<DnsName>>,
 }
 
 /// The changes of one lease in one zone.
@@ -539,25 +533,6 @@ impl Planner {
         }
         Ok(rrset(view, zone, name, DHCID)?
             .map(|set| set.origin == Origin::Dhcp && holds(&set, &dhcid_record(dhcid))))
-    }
-
-    /// Whether IPAM gives `name` to one of its addresses (an address object with that DNS
-    /// name, at any address): the DNS actuator writes the name's records with the origin
-    /// `ipam`, and the name is not a client's to take. The address objects are read once
-    /// per batch.
-    fn ipam_names(&mut self, view: &dyn ReadView, name: &DnsName) -> Result<bool, StoreError> {
-        if self.ipam_names.is_none() {
-            let names = view
-                .scan_typed(&ADDRESSES, KeyRange::all(), usize::MAX, false)?
-                .into_iter()
-                .filter_map(|(_, address, _)| address.dns_name.as_ref().map(DnsName::from))
-                .collect();
-            self.ipam_names = Some(names);
-        }
-        Ok(self
-            .ipam_names
-            .get_or_insert_with(HashSet::new)
-            .contains(name))
     }
 
     /// The changes that remove the forward name `name` a lease at `addr` wrote with `dhcid`,
@@ -782,9 +757,10 @@ impl Planner {
                     }
                 }
             }
-            // A name IPAM gives one of its addresses is IPAM's to write, at whatever
-            // address, before and after the DNS actuator wrote its records.
-            if !may_take_ipam(Origin::Ipam, zone) && self.ipam_names(view, name)? {
+            // A name IPAM gives one of its addresses (deleted ones included, as before the
+            // index) is IPAM's to write, at whatever address, before and after the DNS
+            // actuator wrote its records.
+            if !may_take_ipam(Origin::Ipam, zone) && !tables::named(view, name)?.is_empty() {
                 plan.refusal = Some(format!(
                     "IPAM manages {name}, and the zone does not let DHCP replace it"
                 ));

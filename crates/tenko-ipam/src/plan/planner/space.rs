@@ -18,6 +18,7 @@ use ipnet::IpNet;
 use tenko_core::{
     AddressId, ObjectRef, PrefixId, RangeId, Revision, VrfId,
     codec::encode_key,
+    dns::DnsName,
     ipam::{
         Address, AssignmentMode, Host, Interface, Prefix, PrefixRole, Range, RangeRole, Site,
         Status, UtilizationAlarm, Vlan, Vrf,
@@ -40,8 +41,8 @@ use crate::{
     },
     object::{Entity, IpamObject},
     tables::{
-        ADDRESS_IPS, ADDRESSES, INTERFACE_ADDRESSES, PREFIX_CIDRS, PREFIX_RANGES, alloc_counter,
-        tree_counter,
+        ADDRESS_IPS, ADDRESS_NAMES, ADDRESSES, INTERFACE_ADDRESSES, PREFIX_CIDRS, PREFIX_RANGES,
+        alloc_counter, tree_counter,
     },
 };
 
@@ -1014,6 +1015,10 @@ impl Planner<'_> {
         };
         self.write(&address)?;
         self.ws.put_typed(&ADDRESS_IPS, &(vrf, address.ip), &id)?;
+        if let Some(name) = &address.dns_name {
+            self.ws
+                .put_typed(&ADDRESS_NAMES, &(DnsName::from(name), id), &())?;
+        }
         if let Some(interface) = address.interface {
             self.ws
                 .put_typed(&INTERFACE_ADDRESSES, &(interface, id), &())?;
@@ -1087,7 +1092,15 @@ impl Planner<'_> {
             patch.custom.as_ref(),
             patch.description.as_ref(),
         )?;
+        let old_name = before.dns_name.as_ref().map(DnsName::from);
         self.finish_update(&before, &after, |p, a| {
+            // The workspace keeps the last write of a key: an unchanged name stays put.
+            if let Some(old) = old_name {
+                p.ws.delete_typed(&ADDRESS_NAMES, &(old, a.id));
+            }
+            if let Some(name) = &a.dns_name {
+                p.ws.put_typed(&ADDRESS_NAMES, &(DnsName::from(name), a.id), &())?;
+            }
             p.ws.put_typed(&ADDRESS_IPS, &(a.vrf, a.ip), &a.id)
         })
     }

@@ -152,6 +152,8 @@ impl Ipam {
         }
         for address in &self.addresses {
             batch
+                // Written directly, past the name index (ipam.address_names): this store must
+                // never get a stored format record, or readers would trust the empty index.
                 .put_typed(&ADDRESSES, &address.id, address)
                 .expect("address");
             batch

@@ -1,9 +1,9 @@
 //! Property tests of the IPAM domain over `MemStore`.
 //!
-//! 1. After any sequence of creates, deletes, restores and resizes, no two live prefixes of
-//!    a VRF overlap except as supernet over contents, every address belongs to the most
-//!    specific live prefix of its VRF, and the uniqueness tables and the prefix tree agree
-//!    with the live objects.
+//! 1. After any sequence of creates, renames, deletes, restores and resizes, no two live
+//!    prefixes of a VRF overlap except as supernet over contents, every address belongs to
+//!    the most specific live prefix of its VRF, the uniqueness tables and the prefix tree
+//!    agree with the live objects, and the name index with the named addresses.
 //! 2. Next free never returns a used address, and allocates exactly the free space.
 //! 3. A previewed and applied plan leaves the same store as a direct execute.
 //!
@@ -165,6 +165,26 @@ fn role_spec() -> impl Strategy<Value = Option<PrefixRole>> {
     ]
 }
 
+/// No name, or one of three, so that two addresses share a name now and then.
+fn name_spec() -> impl Strategy<Value = Option<u8>> {
+    prop_oneof![Just(None), (0u8..3).prop_map(Some)]
+}
+
+fn dns_name(name: Option<u8>) -> Option<tenko_core::net::Fqdn> {
+    name.map(|n| format!("host{n}.example.test").parse().expect("name"))
+}
+
+fn rename(id: AddressId, name: Option<u8>) -> IpamCommand {
+    IpamCommand::UpdateAddress(UpdateAddress {
+        id,
+        expected: None,
+        patch: AddressPatch {
+            dns_name: Some(dns_name(name)),
+            ..AddressPatch::default()
+        },
+    })
+}
+
 // ----- 1. no overlap after any command sequence --------------------------------------------
 
 #[derive(Debug, Clone)]
@@ -186,11 +206,25 @@ enum Op {
     CreateAddress {
         vrf: usize,
         addr: AddrSpec,
+        name: Option<u8>,
     },
     /// An address at an offset inside a prefix created earlier.
     CreateAddressIn {
         pick: usize,
         offset: u8,
+        name: Option<u8>,
+    },
+    /// An address created and renamed in one plan.
+    CreateRenamed {
+        pick: usize,
+        offset: u8,
+        first: Option<u8>,
+        then: Option<u8>,
+    },
+    /// An address renamed once, or twice in one plan.
+    Rename {
+        pick: usize,
+        names: Vec<Option<u8>>,
     },
     Delete {
         pick: usize,
@@ -213,6 +247,7 @@ enum Op {
     AllocateAddress {
         pick: usize,
         highest: bool,
+        name: Option<u8>,
     },
     /// The next free child of a prefix.
     AllocatePrefix {
@@ -228,17 +263,22 @@ fn op() -> impl Strategy<Value = Op> {
             .prop_map(|(vrf, net, role)| Op::CreatePrefix { vrf, net, role }),
         5 => (any::<usize>(), 1u8..=3, any::<u8>(), role_spec())
             .prop_map(|(pick, extra, index, role)| Op::CreateChild { pick, extra, index, role }),
-        1 => (0usize..2, addr_spec()).prop_map(|(vrf, addr)| Op::CreateAddress { vrf, addr }),
-        6 => (any::<usize>(), any::<u8>())
-            .prop_map(|(pick, offset)| Op::CreateAddressIn { pick, offset }),
+        1 => (0usize..2, addr_spec(), name_spec())
+            .prop_map(|(vrf, addr, name)| Op::CreateAddress { vrf, addr, name }),
+        6 => (any::<usize>(), any::<u8>(), name_spec())
+            .prop_map(|(pick, offset, name)| Op::CreateAddressIn { pick, offset, name }),
+        2 => (any::<usize>(), any::<u8>(), name_spec(), name_spec())
+            .prop_map(|(pick, offset, first, then)| Op::CreateRenamed { pick, offset, first, then }),
+        3 => (any::<usize>(), prop::collection::vec(name_spec(), 1..=2))
+            .prop_map(|(pick, names)| Op::Rename { pick, names }),
         3 => (any::<usize>(), any::<bool>())
             .prop_map(|(pick, cascade)| Op::Delete { pick, cascade }),
         3 => any::<usize>().prop_map(|pick| Op::Restore { pick }),
         2 => (any::<usize>(), net_spec()).prop_map(|(pick, net)| Op::Resize { pick, net }),
         2 => (any::<usize>(), any::<usize>(), any::<u8>())
             .prop_map(|(pick, target, offset)| Op::Renumber { pick, target, offset }),
-        3 => (any::<usize>(), any::<bool>())
-            .prop_map(|(pick, highest)| Op::AllocateAddress { pick, highest }),
+        3 => (any::<usize>(), any::<bool>(), name_spec())
+            .prop_map(|(pick, highest, name)| Op::AllocateAddress { pick, highest, name }),
         2 => (any::<usize>(), 1u8..=3, any::<bool>())
             .prop_map(|(pick, extra, highest)| Op::AllocatePrefix { pick, extra, highest }),
     ]
@@ -325,21 +365,48 @@ async fn apply_op(
             try_run(service, vec![IpamCommand::CreatePrefix(input)]).await?;
             model.prefixes.push((id, vrf, child));
         }
-        Op::CreateAddress { vrf, addr } => {
-            let input = address(Some(vrfs[*vrf]), &addr.text());
+        Op::CreateAddress { vrf, addr, name } => {
+            let mut input = address(Some(vrfs[*vrf]), &addr.text());
+            input.dns_name = dns_name(*name);
             let id = input.id.expect("id");
             try_run(service, vec![IpamCommand::CreateAddress(input)]).await?;
             model.addresses.push(id);
         }
-        Op::CreateAddressIn { pick, offset } => {
+        Op::CreateAddressIn { pick, offset, name } => {
             if model.prefixes.is_empty() {
                 return Ok(());
             }
             let (_, vrf, cidr) = model.prefixes[*pick % model.prefixes.len()];
-            let input = address(Some(vrfs[vrf]), &address_in(cidr, *offset).to_string());
+            let mut input = address(Some(vrfs[vrf]), &address_in(cidr, *offset).to_string());
+            input.dns_name = dns_name(*name);
             let id = input.id.expect("id");
             try_run(service, vec![IpamCommand::CreateAddress(input)]).await?;
             model.addresses.push(id);
+        }
+        Op::CreateRenamed {
+            pick,
+            offset,
+            first,
+            then,
+        } => {
+            if model.prefixes.is_empty() {
+                return Ok(());
+            }
+            let (_, vrf, cidr) = model.prefixes[*pick % model.prefixes.len()];
+            let mut input = address(Some(vrfs[vrf]), &address_in(cidr, *offset).to_string());
+            input.dns_name = dns_name(*first);
+            let id = input.id.expect("id");
+            let commands = vec![IpamCommand::CreateAddress(input), rename(id, *then)];
+            try_run(service, commands).await?;
+            model.addresses.push(id);
+        }
+        Op::Rename { pick, names } => {
+            if model.addresses.is_empty() {
+                return Ok(());
+            }
+            let id = model.addresses[*pick % model.addresses.len()];
+            let commands = names.iter().map(|name| rename(id, *name)).collect();
+            try_run(service, commands).await?;
         }
         Op::Delete { pick, cascade } => {
             let Some(object) = model.any_object(*pick) else {
@@ -419,7 +486,11 @@ async fn apply_op(
             )
             .await?;
         }
-        Op::AllocateAddress { pick, highest } => {
+        Op::AllocateAddress {
+            pick,
+            highest,
+            name,
+        } => {
             if model.prefixes.is_empty() {
                 return Ok(());
             }
@@ -432,6 +503,7 @@ async fn apply_op(
                     } else {
                         AllocPolicy::Lowest
                     }),
+                    dns_name: dns_name(*name),
                     ..allocate(prefix_id)
                 })],
             )

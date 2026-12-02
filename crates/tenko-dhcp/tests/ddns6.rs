@@ -902,6 +902,8 @@ async fn a_name_of_another_origin_is_refused_whatever_the_family_of_its_records(
     };
     let mut batch = WriteBatch::new(Principal::system(SystemComponent::Api), Timestamp::now());
     batch
+        // Written directly, past the name index (ipam.address_names): this store must
+        // never get a stored format record, or readers would trust the empty index.
         .put_typed(&ADDRESSES, &address.id, &address)
         .expect("address");
     batch

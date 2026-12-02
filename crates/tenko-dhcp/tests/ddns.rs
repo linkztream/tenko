@@ -1576,6 +1576,8 @@ async fn ipam_names_manual_records_and_zone_policy_are_respected() {
     };
     let mut batch = WriteBatch::new(Principal::system(SystemComponent::Api), Timestamp::now());
     batch
+        // Written directly, past the name index (ipam.address_names): this store must
+        // never get a stored format record, or readers would trust the empty index.
         .put_typed(&ADDRESSES, &address.id, &address)
         .expect("address");
     batch
