@@ -3077,12 +3077,13 @@ function Get-TkZoneReturn {
     # a name listed apart, whose differing types go back to their flip-time records unless
     # that name is typed too; anything else, or a type that cannot be written back, restores
     # the export of phase 2. The apex NS set is no choice: Tenko's flip named itself there, so
-    # it always goes back to the controllers, which host the zone. Returns, per zone, whether
+    # it always goes back to its flip-time hosts and the controllers, which host the zone. Returns, per zone, whether
     # to restore, the names to set back, and the record set the directory may receive, which
     # is checked before the integration.
     param([hashtable]$State, [object[]]$Zones)
     $r = $State.Data.readings
     $controllers = @($r.controllers | ForEach-Object { $_.name })
+    $node = "$($State.Data.tenko.node).$($r.domain)"
     $writable = @('A', 'AAAA', 'CNAME', 'SRV', 'PTR', 'NS', 'MX')
     $result = [ordered]@{}
     $changes = [ordered]@{}
@@ -3093,9 +3094,11 @@ function Get-TkZoneReturn {
         $now = @($shown | ForEach-Object { $_.Split("`t")[0] } | Sort-Object -Unique -CaseSensitive)
         $flip = @(Get-TkField $State.Data.values "records.$($zone.name)")
         $soa = Invoke-TkRemote -Server $r.pdc -Name ReadSoa -Arguments @($zone.name) | Select-Object -Last 1
+        # The apex NS set: what it named at the flip, every controller, never Tenko.
         $apex = "$($zone.name)|NS|"
-        $result[$zone.name] = @{ Restore = $false; Fix = @(@{ Name = '@'; Owner = $zone.name; Types = @('NS'); Records = @($controllers | ForEach-Object { @{ Type = 'NS'; Data = $_ } }) })
-            Expected = @(@($now | Where-Object { -not $_.StartsWith($apex) }) + @($controllers | ForEach-Object { "$apex$_" }) | Sort-Object -Unique -CaseSensitive); Shown = $shown; Timers = [string]$soa.Timers
+        $hosts = @(@($flip | Where-Object { $_.StartsWith($apex) } | ForEach-Object { $_.Substring($apex.Length) }) + $controllers | Where-Object { $_ -ne $node } | Sort-Object -Unique -CaseSensitive)
+        $result[$zone.name] = @{ Restore = $false; Fix = @(@{ Name = '@'; Owner = $zone.name; Types = @('NS'); Records = @($hosts | ForEach-Object { @{ Type = 'NS'; Data = $_ } }) })
+            Expected = @(@($now | Where-Object { -not $_.StartsWith($apex) }) + @($hosts | ForEach-Object { "$apex$_" }) | Sort-Object -Unique -CaseSensitive); Shown = $shown; Timers = [string]$soa.Timers
         }
         # Name servers the zone names and the delegations it holds, at the flip or now.
         $ns = @(@($flip) + $now | Where-Object { $_.Split('|', 3)[1] -eq 'NS' })

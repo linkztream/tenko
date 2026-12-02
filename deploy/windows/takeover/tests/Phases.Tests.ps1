@@ -1431,6 +1431,16 @@ Describe 'The DNS reverse' {
         $script:world.calls | Should -Contain 'dc2|ReadZone'
     }
 
+    It 'keeps a name server the zone named at the flip besides the controllers, and drops Tenko''s' {
+        # A secondary outside the domain, at the zone's apex at the flip.
+        $path = Join-Path (Get-TkStateDir 'corp.example.test') 'state.json'
+        $data = ConvertFrom-TkJson -Chars ([System.IO.File]::ReadAllText($path)).ToCharArray()
+        $data.values['records.corp.example.test'] = @(@($data.values['records.corp.example.test']) + 'corp.example.test|NS|ns3.example.net' | Sort-Object -CaseSensitive)
+        [System.IO.File]::WriteAllBytes($path, (ConvertTo-TkJsonByte $data))
+        Invoke-FakeRun -Reverse -Answers @('corp.example.test', 'no') | Should -Be 5 -Because $script:lastError
+        @($script:world.records['corp.example.test'] | Where-Object { $_.Name -eq '@' -and $_.Type -eq 'NS' } | ForEach-Object { $_.Data } | Sort-Object) | Should -Be @('dc1.corp.example.test', 'dc2.corp.example.test', 'ns3.example.net')
+    }
+
     It 'stops the way back when a controller loads an apex NS set that still names Tenko' {
         $script:world.nsStaleOn = 'dc2'
         Invoke-FakeRun -Reverse -Answers @('corp.example.test', 'no') | Should -Be 2
