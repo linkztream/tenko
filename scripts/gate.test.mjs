@@ -5,7 +5,7 @@
 
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { after, describe, test } from "node:test";
@@ -40,6 +40,9 @@ const gitEnv = (/** @type {string} */ dir) => {
     GIT_AUTHOR_EMAIL: "author@example.com",
     GIT_COMMITTER_NAME: "Test Author",
     GIT_COMMITTER_EMAIL: "author@example.com",
+    // Nothing may wait on a terminal: no prompt, no editor.
+    GIT_TERMINAL_PROMPT: "0",
+    GIT_EDITOR: "true",
   };
   for (const name of ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_COMMON_DIR"]) {
     delete env[name];
@@ -364,6 +367,13 @@ const STEPS = bashAvailable
   ? spawnSync("bash", [gateScript, "--list"], { encoding: "utf8" }).stdout.split("\n").filter(Boolean).map((l) => l.split(/\s+/)[0])
   : [];
 const fwd = (/** @type {string} */ p) => p.replaceAll("\\", "/");
+/** @type {{ seconds: number, what: string }[]} */
+const gateSeconds = [];
+after(() => {
+  const total = gateSeconds.reduce((sum, run) => sum + run.seconds, 0);
+  const slowest = gateSeconds.sort((a, b) => b.seconds - a.seconds).slice(0, 3);
+  console.log(`# gate runs: ${gateSeconds.length}, total ${total} s; slowest: ${slowest.map((s) => `${s.seconds} s ${s.what}`).join(" | ")}`);
+});
 
 function gateFixture() {
   /** @type {Record<string, string>} */
@@ -409,22 +419,37 @@ function gateFixture() {
       ...extra,
     });
     rmSync(log, { force: true });
-    const r = spawnSync("bash", [script, "test", ...args], { cwd, env, encoding: "utf8", timeout: 120_000 });
+    // A run takes 7 to 21 s under the full script suite; one of 168 measured runs, beside two
+    // cargo builds, took 304 s and finished. 600 s leaves that room and still ends a hang.
+    const started = Date.now();
+    const r = spawnSync("bash", [script, "test", ...args], { cwd, env, encoding: "utf8", timeout: 600_000 });
     const read = (/** @type {string} */ f) => (existsSync(f) ? readFileSync(f, "utf8") : "");
-    return { status: r.status, stdout: r.stdout, stderr: r.stderr, result: read(resultFile), calls: read(log) };
+    const seconds = Math.round((Date.now() - started) / 1000);
+    const gateLog = read(`${out}/gate-test${args[0] === "--continue-from" ? `-from-${args[1]}` : ""}.log`);
+    const tail = (/** @type {string} */ text) => text.split("\n").slice(-25).join("\n");
+    // The step headings carry their start time: the longest gap names the slow step.
+    const starts = [...gateLog.matchAll(/^=== (.*) \((\d\d):(\d\d):(\d\d)\) ===$/gm)].map((m) => ({ step: m[1], at: +m[2] * 3600 + +m[3] * 60 + +m[4] }));
+    const slowStep = starts.slice(0, -1).map((s, i) => ({ step: s.step, took: /** @type {{ at: number }} */ (starts[i + 1]).at - s.at })).reduce((a, b) => (b.took > a.took ? b : a), { step: "none", took: 0 });
+    gateSeconds.push({ seconds, what: `${args[0]?.startsWith("--") ? args.join(" ") : "full run"} ${JSON.stringify(extra)}; longest step ${slowStep.step} ${slowStep.took} s` });
+    if (r.error !== undefined) {
+      // A run that hangs fails with what it got to, so that slow and stuck can be told apart.
+      throw new Error(`gate run ${args.join(" ")} ended after ${seconds} s: ${r.error.message}\n--- terminal:\n${tail(r.stdout ?? "")}\n--- stub calls:\n${tail(read(log))}\n--- log:\n${tail(gateLog)}`);
+    }
+    return { status: r.status, stdout: r.stdout, stderr: r.stderr, result: read(resultFile), calls: read(log), log: tail(gateLog) };
   };
   return { clone, commits, linuxCheckout, out, resultFile, run };
 }
 
 /**
- * @param {{ status: number | null, stdout: string, result: string }} r
+ * @param {{ status: number | null, stdout: string, result: string, log: string }} r
  * @param {string} step
  */
 function assertRedAt(r, step) {
-  assert.equal(r.status, 1, r.stdout);
+  const seen = `${r.result}--- the end of the gate log:\n${r.log}`;
+  assert.equal(r.status, 1, seen);
   assert.doesNotMatch(r.stdout, /GATE_GREEN/);
-  assert.match(r.result, new RegExp(`^step ${step} fail$`, "m"));
-  assert.match(r.result, new RegExp(`\\nGATE_RED ${step}: [^\\n]*\\n$`));
+  assert.match(r.result, new RegExp(`^step ${step} fail$`, "m"), seen);
+  assert.match(r.result, new RegExp(`\\nGATE_RED ${step}: [^\\n]*\\n$`), seen);
 }
 
 describe("the gate script", skipWithoutBash, () => {
