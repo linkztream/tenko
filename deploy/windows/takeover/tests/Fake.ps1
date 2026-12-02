@@ -116,8 +116,8 @@ function Get-FakeWorld {
         partnerDiffers = $false; windowNamesOther = $false; snapshotDiffers = $false
         tenkoRecordsDiffer = $false
         # Tenko's copy lags the PDC emulator's serial (transferLags); a person changed a zone's
-        # transfer settings (transferChanged); a type the copy cannot render (unrenderedType).
-        transferLags = $false; transferChanged = $false; unrenderedType = $false
+        # transfer settings (transferChanged).
+        transferLags = $false; transferChanged = $false
         # Tenko's data of a record by 'name|type' (tenkoData); records a controller cannot read
         # (txtUnread, dhcidUnread); Tenko's cursors with a trailing newline or the same one
         # again, or always one more (cursorForm 'malformed', 'repeated', 'endless'); a serial
@@ -129,6 +129,13 @@ function Get-FakeWorld {
         # while its records are read (reopenOn); every update setting written, 'dc|zone|value'.
         # A controller whose set back from the freeze fails (thawFailsOn).
         listDropOn = ''; updateHeldOn = ''; reopenOn = ''; thawFailsOn = ''; updates = [System.Collections.ArrayList]@()
+        # Tenko's compare route: per 'zone|dc' a queue of answers, each a state of the shared
+        # fixture or a table of fields over it, taken in turn, the last one kept (compare); 429
+        # answers before the next report (compareBusy); reports of a serial behind the transfer
+        # (compareLags); a write Tenko takes after its flip moves its serial (tenkoWrites).
+        compare = @{}; compareBusy = 0; compareLags = 0; tenkoWrites = $false
+        # The clock the window reads: each sleep moves it.
+        epoch = [datetime]::new(2026, 12, 2, 10, 0, 0, [System.DateTimeKind]::Utc); slept = 0
         locator = @{ name = "dc1.$($script:FakeDomain)"; address = '192.0.2.11' }
         addresses = @{ "dc1.$($script:FakeDomain)" = @('192.0.2.11'); "dc2.$($script:FakeDomain)" = @('192.0.2.12') }
         nameUse = @{ Sid = ''; Spns = 0 }
@@ -380,8 +387,10 @@ function Invoke-FakeRemote {
             # The script's own block against Windows' zone cmdlets: a controller keeps its
             # loaded directory copy after the PDC emulator's conversion deleted the object, and
             # converts it (lab, 2026-12-01); one that unloaded the zone holds none (unloadedOn).
+            # A controller that never hosted the zone holds none either.
+            if ($null -eq $w.zones[$a[0]][$s]) { $w.zones[$a[0]][$s] = @{ Type = 'None'; Ds = $false; Registry = @{} } }
             $z = $w.zones[$a[0]][$s]
-            function Get-DnsServerZone { [CmdletBinding()] param([string]$Name) if (-not ($w.unloadedOn -eq $s -and $z.Ds)) { [pscustomobject]@{ ZoneType = $z.Type } } }
+            function Get-DnsServerZone { [CmdletBinding()] param([string]$Name) if (-not ($w.unloadedOn -eq $s -and $z.Ds) -and $z.Type -ne 'None') { [pscustomobject]@{ ZoneType = $z.Type } } }
             function ConvertTo-DnsServerSecondaryZone { param([string]$Name, [string[]]$MasterServers, [string]$ZoneFile, [switch]$Force) [void]$w.calls.Add("$s|convert"); $z.Type = 'Secondary'; $z.Ds = $false; $w.directory = @($w.directory | Where-Object { $_ -ne $Name }) }
             function Add-DnsServerSecondaryZone { param([string]$Name, [string[]]$MasterServers, [string]$ZoneFile) [void]$w.calls.Add("$s|add"); $z.Type = 'Secondary'; $z.Ds = $false }
             function Start-DnsServerZoneTransfer { [CmdletBinding(SupportsShouldProcess)] param([string]$Name, [switch]$FullTransfer) if ($PSCmdlet.ShouldProcess($Name) -and $FullTransfer) { [void]$w.calls.Add("$s|full-transfer") } }
@@ -510,6 +519,8 @@ function Invoke-FakeRemote {
 function ConvertTo-FakeRrSet {
     # A record of the world as Tenko lists its RRset: the owner absolute, the record typed.
     param([string]$Zone, [object]$Record)
+    # A TXT record Windows holds as octets (Wire) has Tenko's strings decoded from them.
+    if ($Record.PSObject.Properties['Wire']) { $Record = [pscustomobject]@{ Name = $Record.Name; Type = $Record.Type; Data = @($Record.Wire | ForEach-Object { ConvertFrom-FakeWire $_ }) } }
     $part = ([string]$Record.Data).Split(' ')
     $typed = switch ($Record.Type) {
         'A' { [ordered]@{ type = 'A'; address = $Record.Data } }
@@ -536,6 +547,43 @@ function Get-FakeJob {
     if ($Kind -eq 'revert') { $script:world.scopesOn = $false; [void]$script:world.calls.Add('tenko|scopes-off') }
     $script:world.jobs[$id] = [ordered]@{ id = $id; kind = $Kind; state = $state; steps = $steps }
     return [ordered]@{ id = $id }
+}
+
+function Get-FakeTransferSerial {
+    # A PDC emulator whose transfer list does not name Tenko refuses its transfer: the copy stays behind.
+    param([string]$Zone)
+    $w = $script:world
+    if ($w.transferLags -or @($w.zones[$Zone].dc1.Secondaries) -notcontains '192.0.2.53') { return 6 }
+    return $(if ($w.serialMoves) { 8 } else { 7 })
+}
+
+function Get-FakeCompare {
+    # Tenko's compare of a zone in the shape of the shared fixture, the one file the route's
+    # tests write (crates/tenko-api/src/routes/dns/transfer.rs): each controller's entry is the
+    # fixture's of the state its queue names. A controller without the zone refuses, as RCODE 5
+    # and 9 both do. Package R1b's rule: a name server at the apex outside the plan differs while
+    # Tenko's copy is a secondary, and is left out once Tenko holds the zone as primary.
+    param([object]$Zone)
+    $w = $script:world
+    if ($w.compareBusy -gt 0) { $w.compareBusy--; return [ordered]@{ status = 429; code = 'dns.zone.compare.busy' } }
+    $fixture = ConvertFrom-TkJson -Chars ([System.IO.File]::ReadAllText((Join-Path (Join-Path $PSScriptRoot 'fixtures') 'zone-compare-report.json'))).ToCharArray()
+    $serial = $(if ($Zone.kind -eq 'primary') { 9 + [int]$w.tenkoWrites } else { Get-FakeTransferSerial $Zone.name })
+    if ($w.compareLags -gt 0) { $w.compareLags--; $serial-- }
+    $foreign = @($w.records[$Zone.name] | Where-Object { $_.Name -eq '@' -and $_.Type -eq 'NS' -and @("dc1.$($script:FakeDomain)", "dc2.$($script:FakeDomain)") -notcontains $_.Data })
+    $controllers = foreach ($dc in 'dc1', 'dc2') {
+        $key = "$($Zone.name)|$dc"
+        $queue = @($w.compare[$key])
+        $item = $(if ($w.compare.ContainsKey($key)) { $queue[0] } elseif ($null -eq $w.zones[$Zone.name][$dc]) { 'refused' } elseif ($foreign.Count -gt 0 -and $Zone.kind -ne 'primary') { @{ state = 'differs'; only_controller = $foreign.Count; only_tenko = 0; differences = @($foreign | ForEach-Object { [ordered]@{ name = "$($Zone.name)."; type = 'NS'; side = 'controller'; ttl = 3600; data = "$($_.Data)." } }) } } else { 'equal' })
+        if ($queue.Count -gt 1) { $w.compare[$key] = @($queue | Select-Object -Skip 1) }
+        $fields = $(if ($item -is [hashtable]) { $item } else { @{ state = $item } })
+        $entry = [ordered]@{}
+        $from = @($fixture.controllers | Where-Object { $_.state -eq $fields.state })[0]
+        foreach ($field in $from.Keys) { $entry[$field] = $from[$field] }
+        $entry.name = "$dc.$($script:FakeDomain)"; $entry.address = $(if ($dc -eq 'dc1') { '192.0.2.11' } else { '192.0.2.12' })
+        foreach ($field in $fields.Keys) { $entry[$field] = $fields[$field] }
+        $entry
+    }
+    return [ordered]@{ zone = $Zone.id; serial = $serial; revision = $fixture.revision; equal = @($controllers | Where-Object { $_.state -ne 'equal' }).Count -eq 0; controllers = @($controllers) }
 }
 
 function Invoke-FakeTenko {
@@ -618,24 +666,22 @@ function Invoke-FakeTenko {
             $held = @($w.records[$zone] | ForEach-Object { $key = "$($_.Name)|$($_.Type)"; if ($w.tenkoData.ContainsKey($key)) { [pscustomobject]@{ Name = $_.Name; Type = $_.Type; Data = $w.tenkoData[$key] } } else { $_ } })
             $sets = @(@([pscustomobject]@{ Name = '@'; Type = 'SOA'; Data = '' }) + $held | ForEach-Object { ConvertTo-FakeRrSet $zone $_ })
             if ($w.tenkoRecordsDiffer -and $zone -eq $script:FakeDomain) { $sets += ConvertTo-FakeRrSet $zone ([pscustomobject]@{ Name = 'rogue'; Type = 'A'; Data = '203.0.113.9' }) }
-            if ($w.unrenderedType -and $zone -eq $script:FakeDomain) { $sets += [ordered]@{ name = "pc1.$zone."; type = 'HINFO'; records = @([ordered]@{ type = 'unknown'; rtype = 'HINFO'; data = '00' }) } }
             $at = $(if ($query -match 'cursor=(\d+)') { [int]$Matches[1] } else { 0 })
             $page = [ordered]@{ items = @($sets | Select-Object -Skip $at -First 1) }
             if ($at + 1 -lt $sets.Count -or $w.cursorForm -eq 'endless') { $page.next_cursor = $(switch ($w.cursorForm) { 'malformed' { "$($at + 1)`n" } 'repeated' { '1' } default { [string]($at + 1) } }) }
             return $page
         }
         # A PDC emulator whose transfer list does not name Tenko refuses its transfer: the copy stays behind.
-        '^GET /dns/zones/[^/]+/transfer$' {
-            $refused = @($w.zones[$w.tzones[$Path.Split('/')[3]].name].dc1.Secondaries) -notcontains '192.0.2.53'
-            return [ordered]@{ serial = $(if ($w.transferLags -or $refused) { 6 } elseif ($w.serialMoves) { 8 } else { 7 }); running = $false }
-        }
-        # A zone's flip; the run's flip to primary refuses a person's transfer settings, as Tenko does.
+        '^GET /dns/zones/[^/]+/transfer$' { return [ordered]@{ serial = (Get-FakeTransferSerial $w.tzones[$Path.Split('/')[3]].name); running = $false } }
+        # A zone's flip, which answers Tenko's serial; the run's flip to primary refuses a
+        # person's transfer settings, as Tenko does.
         '^POST /dns/zones/([^/]+)/flip$' {
             if ($w.transferChanged -and $Body.to -eq 'primary') { throw "Tenko refused $Method $Path with 409 migrate.run.transfer: a person changed the transfer settings of this zone" }
             $w.tzones[$Matches[1]].kind = $Body.to
             if ($Body.to -eq 'primary') { $w.tenkoNs[$w.tzones[$Matches[1]].name] = @($Body.ns) }
-            return [ordered]@{}
+            return [ordered]@{ serial = 9 }
         }
+        '^POST /dns/zones/([^/]+)/compare$' { return (Get-FakeCompare $w.tzones[$Matches[1]]) }
         '^DELETE /dns/zones/(.+)$' { $w.tzones.Remove($Matches[1]); return $null }
         # The script reads a zone from the list and never changes one: no GET or PATCH of a zone.
         '^POST /dns/' { return [ordered]@{} }
@@ -701,7 +747,8 @@ function Install-FakeWorld {
     # the guard's own tests read real access lists.
     Mock Get-TkPathSecurity { @{ Owner = 'S-1-5-32-544'; Writers = @('S-1-5-18', 'S-1-5-32-544'); Reparse = $false } }
     Mock Initialize-TkProtectedDirectory { [void](New-Item -ItemType Directory -Path $Path) }
-    Mock Start-Sleep { }
+    Mock Start-Sleep { $script:world.slept += $Seconds }
+    Mock Get-TkUtcNow { $script:world.epoch.AddSeconds($script:world.slept) }
     Mock Test-WSMan { $true }
     Mock Get-TkPdcName { "dc1.$($script:FakeDomain)" }
     # The admin machine's Name Resolution Policy Table, as Get-DnsClientNrptPolicy -Effective answers it.

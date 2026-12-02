@@ -497,22 +497,24 @@ Describe 'A value from Tenko that Windows contradicts' {
             $wait | Should -BeGreaterThan ([array]::IndexOf($calls, "POST /dns/zones/$($zone.id)/transfer")) -Because $zone.name
             $read | Should -BeGreaterThan $wait -Because $zone.name
         }
-        # Each is compared and kept as rendered.
+        # Each is kept as the PDC emulator holds it, and the flip's serial with it.
         $kept = @((Read-State).values['records.corp.example.test'])
         $kept | Should -Contain 'pc1.corp.example.test|AAAA|2001:db8::120'
         $kept | Should -Contain 'note.corp.example.test|TXT|["v=spf1 -all"]'
         $kept | Should -Contain 'pc1.corp.example.test|DHCID|AAIBY2/AuCccgoJbsaxcQc9TUapptP69lOjxfNuVAA2kjEA='
+        foreach ($zone in @($script:world.zones.Keys)) { (Read-State).values["flipserial.$zone"] | Should -Be '9' -Because $zone }
     }
 
-    It 'phase 4 compares a TXT record string by string as Tenko''s escapes write it, and an address in any form' {
+    It 'phase 4 keeps the PDC emulator''s records at the flip, not Tenko''s: a TXT record''s strings with their bounds, a character of code page 1252''s 80 to 9F as unrendered, and an address in any form in one form' {
         $script:world.records['corp.example.test'] += @(
             [pscustomobject]@{ Name = 'note'; Type = 'TXT'; Data = @('first part', 'second part') }
             [pscustomobject]@{ Name = 'path'; Type = 'TXT'; Data = @('back\slash', "tab`there") }
             [pscustomobject]@{ Name = 'pc2'; Type = 'AAAA'; Data = '2001:db8:0:0:1:0:0:1' }
             [pscustomobject]@{ Name = 'cafe'; Type = 'TXT'; Wire = @('61 c3 a9 62') }
+            # U+20AC in UTF-8, which Resolve-DnsName also answers for the single octet 80.
+            [pscustomobject]@{ Name = 'euro'; Type = 'TXT'; Wire = @('61 e2 82 ac 62') }
         )
-        $script:world.tenkoData['cafe|TXT'] = @("a$([char]0xE9)b")
-        $script:world.tenkoData['path|TXT'] = @('back\\slash', 'tab\009here')
+        $script:world.tenkoData['note|TXT'] = @('from Tenko')
         $script:world.tenkoData['pc2|AAAA'] = '2001:db8::1:0:0:1'
         Invoke-FakeRun -Answers $script:FirstSitting | Should -Be 3 -Because $script:lastError
         $kept = @((Read-State).values['records.corp.example.test'])
@@ -520,23 +522,25 @@ Describe 'A value from Tenko that Windows contradicts' {
         $kept | Should -Contain 'path.corp.example.test|TXT|["back\\slash","tab\u0009here"]'
         $kept | Should -Contain 'pc2.corp.example.test|AAAA|2001:db8::1:0:0:1'
         $kept | Should -Contain 'cafe.corp.example.test|TXT|["a\u00e9b"]'
+        $kept | Should -Contain 'euro.corp.example.test|TXT|unrendered: not read'
+    }
+
+    It 'phase 4 compares with the cmdlets only A, AAAA, CNAME, PTR, NS, MX, SRV and DHCID: a CAA record and TXT records they cannot read exactly do not stop it' {
+        $script:world.records['corp.example.test'] += @(
+            [pscustomobject]@{ Name = '@'; Type = 'CAA'; Data = '0 issue "ca.example.net"' }
+            [pscustomobject]@{ Name = 'bin'; Type = 'TXT'; Wire = @('6f 6b', '61 e9 62') }
+            [pscustomobject]@{ Name = 'note'; Type = 'TXT'; Data = @('v=spf1 -all') }
+        )
+        $script:world.tenkoData['note|TXT'] = @('V=spf1 -all')
+        $script:world.txtUnread = $true
+        Invoke-FakeRun -Answers $script:FirstSitting | Should -Be 3 -Because $script:lastError
+        @($script:world.tzones.Values | Where-Object { $_.kind -eq 'primary' }).Count | Should -Be 3
     }
 
     It 'phase 4 stops with exit 4 before any change when <case>' -ForEach @(
-        @{ case = 'a TXT record differs in case only'; records = @([pscustomobject]@{ Name = 'note'; Type = 'TXT'; Data = @('v=spf1 -all') }); tenko = @{ 'note|TXT' = @('V=spf1 -all') }; knob = ''; cursor = ''; text = 'differs from dc1\.corp\.example\.test in 2 records' }
-        @{ case = 'a TXT record differs in where its strings end only'; records = @([pscustomobject]@{ Name = 'note'; Type = 'TXT'; Data = @('ab', 'c') }); tenko = @{ 'note|TXT' = @('a', 'bc') }; knob = ''; cursor = ''; text = 'differs from dc1\.corp\.example\.test in 2 records' }
-        @{ case = 'Tenko''s TXT string is not UTF-8'; records = @([pscustomobject]@{ Name = 'bin'; Type = 'TXT'; Wire = @('6f 6b', '61 e2 82 ac') }); tenko = @{ 'bin|TXT' = @('ok', 'a\255') }; knob = ''; cursor = ''; text = 'in 2 records \(first: bin\.corp\.example\.test\|TXT\|unrendered: octets' }
-        @{ case = 'Tenko''s TXT string holds the character the server cmdlet shows for an octet it cannot read'; records = @([pscustomobject]@{ Name = 'bin'; Type = 'TXT'; Wire = @('6f 6b', '61 ef bf bd') }); tenko = @{ 'bin|TXT' = @('ok', "a$([char]0xFFFD)") }; knob = ''; cursor = ''; text = 'in 2 records \(first: bin\.corp\.example\.test\|TXT\|unrendered: octets' }
-        # Resolve-DnsName answers an octet that is not UTF-8 as the character of its value; the
-        # server cmdlet shows it as U+FFFD in a record's first string (lab, 2026-12-01).
-        @{ case = 'Windows holds the octets 61 AD 62, the same as Tenko'; records = @([pscustomobject]@{ Name = 'bin'; Type = 'TXT'; Wire = @('61 ad 62') }); tenko = @{ 'bin|TXT' = @('a\173b') }; knob = ''; cursor = ''; text = 'the TXT record at bin\.corp\.example\.test on dc1\.corp\.example\.test cannot be read in full or exactly \(.*\), so this script cannot compare it: rewrite the record in UTF-8 with any such text in its first string, or remove it, then run the script again' }
-        @{ case = 'Windows holds the octets 61 C3 62, the same as Tenko'; records = @([pscustomobject]@{ Name = 'bin'; Type = 'TXT'; Wire = @('61 c3 62') }); tenko = @{ 'bin|TXT' = @('a\195b') }; knob = ''; cursor = ''; text = 'the TXT record at bin\.corp\.example\.test on dc1\.corp\.example\.test cannot be read in full or exactly \(.*\), so this script cannot compare it: rewrite the record in UTF-8 with any such text in its first string, or remove it, then run the script again' }
-        @{ case = 'Windows holds the octets 61 E9 62 and Tenko 61 C3 A9 62, which Resolve-DnsName answers alike'; records = @([pscustomobject]@{ Name = 'bin'; Type = 'TXT'; Wire = @('61 e9 62') }); tenko = @{ 'bin|TXT' = @("a$([char]0xE9)b") }; knob = ''; cursor = ''; text = 'the TXT record at bin\.corp\.example\.test on dc1\.corp\.example\.test cannot be read in full or exactly \(.*\), so this script cannot compare it: rewrite the record in UTF-8 with any such text in its first string, or remove it, then run the script again' }
-        @{ case = 'a later TXT string reads as octets that are not UTF-8, which the server cmdlet does not show'; records = @([pscustomobject]@{ Name = 'bin'; Type = 'TXT'; Wire = @('6f 6b', '61 e9 62') }); tenko = @{ 'bin|TXT' = @('ok', "a$([char]0xE9)b") }; knob = ''; cursor = ''; text = 'the TXT record at bin\.corp\.example\.test on dc1\.corp\.example\.test cannot be read in full or exactly \(.*\), so this script cannot compare it: rewrite the record in UTF-8 with any such text in its first string, or remove it, then run the script again' }
-        @{ case = 'the PDC emulator answers no start of authority names'; records = @(); tenko = @{}; knob = 'soaUnread'; cursor = ''; text = 'the start of authority of \S+ on dc1\.corp\.example\.test cannot be read; the flip is refused' }
-        @{ case = 'a controller cannot answer a TXT record''s strings'; records = @([pscustomobject]@{ Name = 'note'; Type = 'TXT'; Data = @('v=spf1 -all') }); tenko = @{}; knob = 'txtUnread'; cursor = ''; text = 'the TXT record at note\.corp\.example\.test on dc1\.corp\.example\.test cannot be read in full' }
+        @{ case = 'a DHCID record differs in case only'; records = @([pscustomobject]@{ Name = 'pc1'; Type = 'DHCID'; Data = 'AAIBY2/AuCccgoJbsaxcQc9TUapptP69lOjxfNuVAA2kjEA=' }); tenko = @{ 'pc1|DHCID' = 'aAIBY2/AuCccgoJbsaxcQc9TUapptP69lOjxfNuVAA2kjEA=' }; knob = ''; cursor = ''; text = 'differs from dc1\.corp\.example\.test in 2 records' }
+        @{ case = 'the PDC emulator answers no start of authority names'; records = @(); tenko = @{}; knob = 'soaUnread'; cursor = ''; text = 'the start of authority of \S+ on dc1\.corp\.example\.test cannot be read; the flip of \S+ is refused' }
         @{ case = 'a controller''s DHCID record cannot be read'; records = @([pscustomobject]@{ Name = 'pc1'; Type = 'DHCID'; Data = 'AAIBY2/AuCccgoJbsaxcQc9TUapptP69lOjxfNuVAA2kjEA=' }); tenko = @{}; knob = 'dhcidUnread'; cursor = ''; text = 'the DHCID record at pc1\.corp\.example\.test on dc1\.corp\.example\.test cannot be read in full' }
-        @{ case = 'a type the comparison does not render is among other differences'; records = @(); tenko = @{ '@|A' = '192.0.2.99' }; knob = 'unrenderedType'; cursor = ''; text = 'of a type this script does not compare: HINFO' }
         @{ case = 'Tenko names a cursor that ends in a newline'; records = @(); tenko = @{}; knob = ''; cursor = 'malformed'; text = 'not of the exact form' }
         @{ case = 'Tenko names a cursor a second time'; records = @(); tenko = @{}; knob = ''; cursor = 'repeated'; text = 'one it named before' }
         @{ case = 'Tenko names more pages than a zone the flip takes holds'; records = @(); tenko = @{}; knob = ''; cursor = 'endless'; text = 'more pages of the records of corp\.example\.test' }
@@ -556,18 +560,18 @@ Describe 'A value from Tenko that Windows contradicts' {
         $script:world.lateRegistration = @{ Zone = 'corp.example.test'; Record = [pscustomobject]@{ Name = 'pc9'; Type = 'A'; Data = '192.0.2.129' }; Reads = 3 }
         $out = @(Invoke-FakeRun -Answers $script:FirstSitting 6>&1)
         $out[-1] | Should -Be 3 -Because $script:lastError
-        ($out -join "`n") | Should -Match 'differs from dc2\.corp\.example\.test in 1 records .*a controller may not have read the directory yet: the copy is taken and compared again in 30 seconds \(1 of 8\)'
+        ($out -join "`n") | Should -Match 'differs from dc2\.corp\.example\.test in 1 records .*a controller may not have read the directory yet: the copy is taken and compared again in 30 seconds'
         @((Read-State).values['records.corp.example.test']) | Should -Contain 'pc9.corp.example.test|A|192.0.2.129'
         @($script:world.tenkoCalls | Where-Object { $_ -match 'flip$' }).Count | Should -Be $script:world.tzones.Count
     }
 
-    It 'phase 4 flips no zone and stops with exit 4 when a later zone still differs on a controller after one directory polling interval and a minute, and names the next step' {
+    It 'phase 4 flips no zone and stops with exit 4 when a later zone still differs on a controller twice the directory polling interval after the freeze, and names the next step' {
         # The reverse zone comes after the domain zone, which agrees at once.
         $script:world.lateRegistration = @{ Zone = '2.0.192.in-addr.arpa'; Record = [pscustomobject]@{ Name = '129'; Type = 'PTR'; Data = 'pc9.corp.example.test' }; Reads = 1000 }
         Invoke-FakeRun -Answers $script:FirstSitting | Should -Be 4
-        $script:lastError | Should -Match "^Tenko's copy of 2\.0\.192\.in-addr\.arpa differs from dc2\.corp\.example\.test in 1 records .*after 240 seconds of waiting for the controllers' directory poll \(180 seconds\); no zone is flipped and nothing changed on Windows: run the script again once the controllers agree"
-        # One interval and a minute of waits, 30 seconds each, between nine comparisons.
-        Should -Invoke Start-Sleep -ParameterFilter { $Seconds -eq 30 } -Exactly 8
+        $script:lastError | Should -Match "^Tenko's copy of 2\.0\.192\.in-addr\.arpa differs from dc2\.corp\.example\.test in 1 records .*; no zone is flipped and nothing changed on Windows: run the script again once the controllers agree \(compared until 360 seconds after the freeze, twice the controllers' longest directory polling interval of 180 seconds\)$"
+        # The quiet period's 200 seconds, then a round every 30 seconds while the next ends by 360.
+        Should -Invoke Start-Sleep -ParameterFilter { $Seconds -eq 30 } -Exactly 5
         @($script:world.tenkoCalls | Where-Object { $_ -match 'flip$' }) | Should -BeNullOrEmpty
     }
 
@@ -610,14 +614,6 @@ Describe 'A value from Tenko that Windows contradicts' {
         Invoke-FakeRun -Answers $script:FirstSitting | Should -Be 4 -Because $script:lastError
         $script:lastError | Should -Match 'Tenko did not receive corp\.example\.test from dc1\.corp\.example\.test within a minute'
         @($script:world.tenkoCalls | Where-Object { $_ -match 'records|flip$' }) | Should -BeNullOrEmpty
-        $script:world.calls | Should -Not -Contain 'dc1|ConvertToSecondary'
-    }
-
-    It 'phase 4 stops with exit 4 before any change when Tenko''s copy holds a type the comparison does not render' {
-        $script:world.unrenderedType = $true
-        Invoke-FakeRun -Answers $script:FirstSitting | Should -Be 4 -Because $script:lastError
-        $script:lastError | Should -Match 'HINFO'
-        @($script:world.tenkoCalls | Where-Object { $_ -match 'flip$' }) | Should -BeNullOrEmpty
         $script:world.calls | Should -Not -Contain 'dc1|ConvertToSecondary'
     }
 
@@ -700,10 +696,176 @@ Describe 'A value from Tenko that Windows contradicts' {
     }
 }
 
+Describe 'Tenko''s compare in the DNS window' {
+    # The fake answers in the shape of fixtures/zone-compare-report.json, which the route's own
+    # tests write; per 'zone|dc' a queue of answers, the last one kept.
+    BeforeEach { Install-FakeWorld }
+
+    It 'stops with exit 4 before any flip, the zones set back, when a controller is <state> at the compare just before the flip' -ForEach @(
+        @{ state = 'differs'; text = "^Tenko's compare of corp\.example\.test: dc2\.corp\.example\.test differs, 1 records only it holds and 1 only Tenko holds \(first: controller t3\.corp\.example\.test TXT `"x`" `"a\\226\\130\\172b`"; tenko t3\.corp\.example\.test TXT `"x`" `"a\\128b`"\); the flip of corp\.example\.test is refused" }
+        @{ state = 'refused'; text = "^Tenko's compare of corp\.example\.test: dc2\.corp\.example\.test refused \(192\.0\.2\.13:53 refused the transfer \(RCODE 5\)\), 0 records only it holds and 0 only Tenko holds; its transfer list does not name Tenko \(192\.0\.2\.53\): set it with Set-DnsServerPrimaryZone -ComputerName dc2\.corp\.example\.test -Name corp\.example\.test -SecureSecondaries TransferToSecureServers -SecondaryServers 192\.0\.2\.53, then run the script again; the flip of" }
+        @{ state = 'failed'; text = '^Tenko''s compare of corp\.example\.test: dc2\.corp\.example\.test failed \(no connection to 192\.0\.2\.15:53 in time\), .*; bring it back, or demote it, then collect and approve the plan again; the flip of corp\.example\.test is refused' }
+        @{ state = 'not_tried'; text = '^Tenko''s compare of corp\.example\.test: dc2\.corp\.example\.test not_tried, .*; bring it back, or demote it, then collect and approve the plan again; the flip of corp\.example\.test is refused' }
+    ) {
+        $script:world.compare['corp.example.test|dc2'] = @('equal', $state)
+        Invoke-FakeRun -Answers $script:FirstSitting | Should -Be 4 -Because $script:lastError
+        $script:lastError | Should -Match $text
+        @($script:world.tenkoCalls | Where-Object { $_ -match 'flip$' }) | Should -BeNullOrEmpty
+        foreach ($zone in @($script:world.zones.Keys)) { foreach ($dc in 'dc1', 'dc2') { $script:world.zones[$zone][$dc].Update | Should -Be 'NonsecureAndSecure' -Because "$zone on $dc" } }
+    }
+
+    It 'refuses a controller that refuses the transfer at once, without a wait' {
+        $script:world.compare['corp.example.test|dc2'] = @('refused')
+        Invoke-FakeRun -Answers $script:FirstSitting | Should -Be 4 -Because $script:lastError
+        $script:lastError | Should -Match 'its transfer list does not name Tenko .*; no zone is flipped and nothing changed on Windows'
+        Should -Invoke Start-Sleep -ParameterFilter { $Seconds -eq 30 } -Exactly 0
+    }
+
+    It 'compares again every 30 seconds while a controller is <state>, and flips once it is equal' -ForEach @(
+        @{ state = 'differs' }, @{ state = 'failed' }, @{ state = 'not_tried' }
+    ) {
+        $script:world.compare['corp.example.test|dc2'] = @($state, $state, 'equal')
+        Invoke-FakeRun -Answers $script:FirstSitting | Should -Be 3 -Because $script:lastError
+        Should -Invoke Start-Sleep -ParameterFilter { $Seconds -eq 30 } -Exactly 2
+        @($script:world.tzones.Values | Where-Object { $_.kind -eq 'primary' }).Count | Should -Be 3
+    }
+
+    It 'stops when the PDC emulator differs, without a wait: Tenko''s copy holds its serial' {
+        $script:world.compare['corp.example.test|dc1'] = @('differs')
+        Invoke-FakeRun -Answers $script:FirstSitting | Should -Be 4 -Because $script:lastError
+        $script:lastError | Should -Match '^Tenko''s compare of corp\.example\.test: dc1\.corp\.example\.test differs'
+        Should -Invoke Start-Sleep -ParameterFilter { $Seconds -eq 30 } -Exactly 0
+    }
+
+    It 'asks again every 5 seconds while <case>, and goes on' -ForEach @(
+        @{ case = 'another compare runs on the node (429)'; knob = 'compareBusy' }
+        @{ case = 'its report is of a serial behind the transfer waited for'; knob = 'compareLags' }
+    ) {
+        $script:world[$knob] = 2
+        Invoke-FakeRun -Answers $script:FirstSitting | Should -Be 3 -Because $script:lastError
+        Should -Invoke Start-Sleep -ParameterFilter { $Seconds -eq 5 } -Exactly 2
+    }
+
+    It 'stops with exit 4 when Tenko answers 429 for two minutes' {
+        $script:world.compareBusy = 1000
+        Invoke-FakeRun -Answers $script:FirstSitting | Should -Be 4 -Because $script:lastError
+        $script:lastError | Should -Match '^Tenko did not compare the zone \S+ within two minutes'
+        Should -Invoke Start-Sleep -ParameterFilter { $Seconds -eq 5 } -Exactly 24
+        @($script:world.tenkoCalls | Where-Object { $_ -match 'flip$' }) | Should -BeNullOrEmpty
+    }
+
+    It 'stops with exit 4 when a controller the discovery did not record with the zone holds it' {
+        $script:world.zones['corp.example.test'].Remove('dc2')
+        $script:world.compare['corp.example.test|dc2'] = @('equal')
+        Invoke-FakeRun -Answers $script:FirstSitting | Should -Be 4 -Because $script:lastError
+        $script:lastError | Should -Match '^Tenko''s compare of corp\.example\.test: dc2\.corp\.example\.test equal, .*; it hosts the zone, which the discovery did not record: collect the plan again'
+    }
+
+    It 'takes the refusal of a controller that does not host the zone, and adds it a secondary' {
+        $script:world.zones['corp.example.test'].Remove('dc2')
+        Invoke-FakeRun -Answers $script:FirstSitting | Should -Be 3 -Because $script:lastError
+        @($script:world.updates | Where-Object { $_ -like 'dc2|corp.example.test|*' }) | Should -BeNullOrEmpty -Because 'the freeze is of the zone''s hosts'
+        $script:world.zones['corp.example.test'].dc2.Type | Should -Be 'Secondary'
+    }
+
+    It 'names a zone gone from a controller since the freeze as gone, before Tenko''s compare' {
+        Mock Invoke-FakeRemote -ParameterFilter { $Name -eq 'ReadZone' -and $Server -like 'dc2*' } { }
+        Invoke-FakeRun -Answers $script:FirstSitting | Should -Be 4 -Because $script:lastError
+        $script:lastError | Should -Match '^corp\.example\.test is missing on dc2\.corp\.example\.test since the freeze; the flip of corp\.example\.test is refused'
+        @($script:world.tenkoCalls | Where-Object { $_ -match 'compare$' }).Count | Should -Be 3 -Because 'only the first round compared'
+    }
+
+    It 'stops before the flip when Tenko''s copy took another transfer after the compare' {
+        Mock Invoke-FakeTenko -ParameterFilter { $Path -like '/dns/zones/*/transfer' -and $Method -eq 'GET' -and (Get-PSCallStack).FunctionName -notcontains 'Wait-TkZoneCopy' } { [ordered]@{ serial = 8; running = $false } }
+        Invoke-FakeRun -Answers $script:FirstSitting | Should -Be 4 -Because $script:lastError
+        $script:lastError | Should -Match '^Tenko''s copy of corp\.example\.test changed after the compare; the flip of corp\.example\.test is refused'
+    }
+
+    It 'stops before a zone''s flip once the zones have been frozen past the window''s budget: the zones flipped stay frozen, the rest are set back' {
+        # B = 200 + 2 x 180 + 3 x 150 = 1010 seconds; the clock jumps past it at the first flip.
+        Mock Get-TkUtcNow { $script:world.epoch.AddSeconds($script:world.slept + $(if (@($script:world.tzones.Values | Where-Object { $_.kind -eq 'primary' }).Count -gt 0) { 1000 } else { 0 })) }
+        Invoke-FakeRun -Answers $script:FirstSitting | Should -Be 4 -Because $script:lastError
+        $script:lastError | Should -Match '^the zones have been frozen for 1200 seconds, past the window''s budget of 1010 seconds; the flip of 2\.0\.192\.in-addr\.arpa is refused'
+        @($script:world.tzones.Values | Where-Object { $_.kind -eq 'primary' } | ForEach-Object { $_.name }) | Should -Be @('corp.example.test')
+        $script:world.zones['corp.example.test'].dc2.Update | Should -Be 'None'
+        $script:world.zones['2.0.192.in-addr.arpa'].dc2.Update | Should -Be 'NonsecureAndSecure'
+    }
+
+    It 'does not convert a zone a controller holds records of that Tenko lacks after the flip' {
+        $script:world.compare['corp.example.test|dc2'] = @('equal', 'equal', @{ state = 'differs'; only_controller = 1; only_tenko = 0 })
+        Invoke-FakeRun -Answers $script:FirstSitting | Should -Be 4 -Because $script:lastError
+        $script:lastError | Should -Match 'dc2\.corp\.example\.test differs, 1 records only it holds and 0 only Tenko holds .*; the records only it holds were written there after Tenko''s flip, and its conversion would drop them: add them on Tenko, or run the script with -Reverse, then run it again; corp\.example\.test is not converted$'
+        $script:world.calls | Should -Not -Contain 'dc1|convert'
+    }
+
+    It 'converts a zone a controller lacks records of that Tenko took after its flip' {
+        $script:world.compare['corp.example.test|dc1'] = @('equal', 'equal', @{ state = 'differs'; only_controller = 0; only_tenko = 1 })
+        $script:world.tenkoWrites = $true
+        Invoke-FakeRun -Answers $script:FirstSitting | Should -Be 3 -Because $script:lastError
+        $script:world.zones['corp.example.test'].dc1.Type | Should -Be 'Secondary'
+    }
+
+    It 'does not convert a zone whose PDC emulator lost a record after the compare while Tenko took no write' {
+        $script:world.compare['corp.example.test|dc1'] = @('equal', 'equal', @{ state = 'differs'; only_controller = 0; only_tenko = 1 })
+        Invoke-FakeRun -Answers $script:FirstSitting | Should -Be 4 -Because $script:lastError
+        $script:lastError | Should -Match "^Tenko's compare of corp\.example\.test: dc1\.corp\.example\.test differs, 0 records only it holds and 1 only Tenko holds .*; Tenko took no write since its flip, so the records only Tenko holds were deleted on Windows after the compare, and its conversion would bring them back: delete them on Tenko or put them back on Windows, or run the script with -Reverse, then run it again; corp\.example\.test is not converted$"
+        $script:world.calls | Should -Not -Contain 'dc1|ConvertToSecondary'
+        Should -Invoke Start-Sleep -ParameterFilter { $Seconds -eq 30 } -Exactly 0
+    }
+
+    It 'waits one directory poll for another controller to follow such a deletion, then stops' {
+        $script:world.compare['corp.example.test|dc2'] = @('equal', 'equal', @{ state = 'differs'; only_controller = 0; only_tenko = 1 })
+        Invoke-FakeRun -Answers $script:FirstSitting | Should -Be 4 -Because $script:lastError
+        $script:lastError | Should -Match 'dc2\.corp\.example\.test differs, 0 records only it holds and 1 only Tenko holds'
+        Should -Invoke Start-Sleep -ParameterFilter { $Seconds -eq 30 } -Exactly 6
+    }
+
+    It 'stops at a name server at the apex outside the plan before the flip, and takes it after the flip, where Tenko''s compare leaves the apex NS set out' {
+        $ns = [pscustomobject]@{ Name = '@'; Type = 'NS'; Data = 'ns9.example.net' }
+        $script:world.records['corp.example.test'] += $ns
+        Invoke-FakeRun -Answers $script:FirstSitting | Should -Be 4 -Because $script:lastError
+        $script:lastError | Should -Match '^Tenko''s compare of corp\.example\.test: dc1\.corp\.example\.test differs, 1 records only it holds .*\(first: controller corp\.example\.test\. NS ns9\.example\.net\.\)'
+        Install-FakeWorld
+        $script:world.failAt = 'ConvertToSecondary'
+        Invoke-FakeRun -Answers $script:FirstSitting | Should -Be 2 -Because $script:lastError
+        $script:world.records['corp.example.test'] += $ns
+        Invoke-FakeRun -Answers @('c', 'corp.example.test', 'Continue') | Should -Be 3 -Because $script:lastError
+        $script:world.zones['corp.example.test'].dc1.Type | Should -Be 'Secondary'
+    }
+
+    It 'flips back a zone Tenko holds as primary while a controller takes updates again, when Tenko took no write since its flip, then takes it like any other' {
+        $script:world.failAt = 'ConvertToSecondary'
+        Invoke-FakeRun -Answers $script:FirstSitting | Should -Be 2 -Because $script:lastError
+        # As a reverse without Tenko leaves it: Windows takes updates again, and a record more.
+        $script:world.zones['corp.example.test'].dc1.Update = 'NonsecureAndSecure'
+        $script:world.compare['corp.example.test|dc1'] = @(@{ state = 'differs'; only_controller = 1; only_tenko = 0 }, 'equal')
+        $script:world.tenkoCalls.Clear()
+        $out = @(Invoke-FakeRun -Answers @('c', 'corp.example.test', 'Continue') 6>&1)
+        $out[-1] | Should -Be 3 -Because $script:lastError
+        ($out -join "`n") | Should -Match 'corp\.example\.test is a secondary of the PDC emulator on Tenko again'
+        $calls = @($script:world.tenkoCalls | Where-Object { $_ -match 'flip$' })
+        $calls.Count | Should -Be 2 -Because 'flipped back, then flipped again'
+        $script:world.zones['corp.example.test'].dc2.Type | Should -Be 'Secondary'
+        (Read-State).values['flipserial.corp.example.test'] | Should -Be '9'
+    }
+
+    It 'stops for a person when Tenko took writes since its flip of a zone a controller takes updates for again, and names both ways out' {
+        $script:world.failAt = 'ConvertToSecondary'
+        Invoke-FakeRun -Answers $script:FirstSitting | Should -Be 2 -Because $script:lastError
+        $script:world.zones['corp.example.test'].dc1.Update = 'NonsecureAndSecure'
+        # Tenko deleted a record since its flip: its serial moved, and only a controller holds it.
+        $script:world.tenkoWrites = $true
+        $script:world.compare['corp.example.test|dc1'] = @(@{ state = 'differs'; only_controller = 1; only_tenko = 0 })
+        Invoke-FakeRun -Answers @('c', 'corp.example.test', 'Continue') | Should -Be 4 -Because $script:lastError
+        $script:lastError | Should -Match '^corp\.example\.test is primary on Tenko while a controller takes updates for it again, .*dc1\.corp\.example\.test differs, 1 records only it holds and 0 only Tenko holds.*Write on Windows what Tenko holds, or remove it on Tenko, until every controller is equal, then run the script again; or flip it back in an administrator''s session with: tenko dns zone flip corp\.example\.test --to secondary --primary 192\.0\.2\.11, which keeps what Windows holds'
+        @($script:world.tzones.Values | Where-Object { $_.name -eq 'corp.example.test' })[0].kind | Should -Be 'primary'
+    }
+}
+
 Describe 'Every controller: the transfer lists and the freeze' {
     BeforeEach {
         Install-FakeWorld
-        Mock Start-Sleep { [void]$script:world.calls.Add("sleep|$Seconds") }
+        Mock Start-Sleep { [void]$script:world.calls.Add("sleep|$Seconds"); $script:world.slept += $Seconds }
     }
 
     It 'phase 2 puts Tenko into each controller''s transfer list of each zone and reads it back there; only the PDC emulator notifies Tenko' {
@@ -1612,6 +1774,19 @@ Describe 'The DNS reverse' {
         $out[-1] | Should -Be 5 -Because $script:lastError
         ($out -join "`n") | Should -Match ' \+ note\.corp\.example\.test TXT unrendered: not read'
         @($script:world.records['corp.example.test'] | Where-Object { $_.Name -eq 'note' }).Count | Should -Be 1
+    }
+
+    It 'shows a value it could not read at the flip and cannot read now as a change, though both read alike' {
+        $path = Join-Path (Get-TkStateDir 'corp.example.test') 'state.json'
+        $data = ConvertFrom-TkJson -Chars ([System.IO.File]::ReadAllText($path)).ToCharArray()
+        $data.values['records.corp.example.test'] = @(@($data.values['records.corp.example.test']) + 'note.corp.example.test|TXT|unrendered: not read' | Sort-Object -CaseSensitive)
+        [System.IO.File]::WriteAllBytes($path, (ConvertTo-TkJsonByte $data))
+        $script:world.records['corp.example.test'] += [pscustomobject]@{ Name = 'note'; Type = 'TXT'; Data = @('v=spf1 -all') }
+        $script:world.txtUnread = $true
+        $out = @(Invoke-FakeRun -Reverse -Answers @('corp.example.test', 'no') 6>&1)
+        $out[-1] | Should -Be 5 -Because $script:lastError
+        ($out -join "`n") | Should -Match ' - note\.corp\.example\.test TXT unrendered: not read \(at the flip\)'
+        ($out -join "`n") | Should -Match ' \+ note\.corp\.example\.test TXT unrendered: not read'
     }
 
     It 'sets every kept zone''s apex NS back to the controllers without asking, and reads it back on each controller' {

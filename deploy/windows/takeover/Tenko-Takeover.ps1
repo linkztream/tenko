@@ -88,6 +88,13 @@ $script:TkReplicaWaitSec = 300             # a controller's replica shows an aut
 # record written on one controller was in the other's transfer after at most 176 s in 18 lab
 # runs (2026-12-02, E3); repadmin /syncall does not shorten it.
 $script:TkQuietSec = 200
+# The record types the authenticated read with the DNS server cmdlets compares, beside Tenko's
+# compare route over every type: TXT and every other type rest on the route's unsigned
+# transfer alone (the RFC 5936 row of docs/CONFORMANCE.md).
+$script:TkCompared = @('A', 'AAAA', 'CNAME', 'PTR', 'NS', 'MX', 'SRV', 'DHCID')
+# A zone's share of the DNS window's budget: the compare route's own 120 s deadline, the
+# transfer and the cmdlet read.
+$script:TkZoneBudgetSec = 150
 $script:TkResumeTries = 3                  # calls to turn Tenko's scopes on again before the run stops
 $script:TkGpoName = 'Tenko takeover: DNS client registration off'
 $script:TkMarkerKey = 'HKLM:\SOFTWARE\Tenko\Takeover'
@@ -1125,6 +1132,9 @@ function Connect-TkNode {
         }
     }
     $version = [string](Get-TkField $health.Json 'version')
+    # shortcut: the DNS window needs a node whose compare leaves the apex NS set of a zone it
+    # holds as primary out (package R1b); the equality below holds that only while this script
+    # ships in R1b's release or later. Name that release here once it is known.
     if ($health.Status -ne 200 -or $version -ne $script:TkVersion) {
         Exit-TkTakeover 1 "Tenko at $hostName runs version $(ConvertTo-TkSafeText $version); this script is version $($script:TkVersion): take the script of the node's own release"
     }
@@ -2748,6 +2758,14 @@ function Get-TkThawLine {
     return "Set-DnsServerPrimaryZone -ComputerName $Server -Name $($Zone.name) -DynamicUpdate $($Zone.update)"
 }
 
+function Get-TkListLine {
+    # What a person runs to put Tenko into a controller's transfer list of a zone, beside the
+    # servers the discovery read there, as Restore-TkZoneList -Tenko does.
+    param([System.Collections.IDictionary]$Zone, [string]$Server, [string]$Tenko)
+    $list = @(@($Zone.servers[$Server].secondaries) + $Tenko | Where-Object { $_ } | Select-Object -Unique) -join ','
+    return "Set-DnsServerPrimaryZone -ComputerName $Server -Name $($Zone.name) -SecureSecondaries TransferToSecureServers -SecondaryServers $list"
+}
+
 function Write-TkZoneUpdate {
     # The DNS window's freeze: each zone's update setting None on every controller that hosts
     # it, set on each directly, since a Set on one reaches another only at its directory poll
@@ -2970,38 +2988,22 @@ function ConvertTo-TkTextList {
     return [System.Text.Encoding]::ASCII.GetString((ConvertTo-TkJsonByte -Value @($Strings)))
 }
 
-function ConvertFrom-TkEscapedText {
-    # Tenko's text of octets (a backslash as \\, any other octet that is not printable UTF-8 as
-    # \DDD) as the string those octets read as in UTF-8; octets that are not UTF-8, or that read
-    # as U+FFFD, throw.
-    param([string]$Text)
-    $bytes = [System.Collections.Generic.List[byte]]::new()
-    foreach ($part in [regex]::Split($Text, '(\\\\|\\[0-9]{3})')) {
-        if ($part -ceq '\\') { $bytes.Add(92) }
-        elseif ($part -cmatch '^\\[0-9]{3}\z') { $bytes.Add([byte][int]$part.Substring(1)) }
-        else { $bytes.AddRange([System.Text.Encoding]::UTF8.GetBytes($part)) }
-    }
-    $text = [System.Text.UTF8Encoding]::new($false, $true).GetString($bytes.ToArray())
-    # Windows' server cmdlet shows an octet it cannot read as U+FFFD, so a string that holds
-    # one, a lone surrogate's encoding included, compares as nothing.
-    if ($text.Contains([char]0xFFFD)) { throw 'a TXT string holds U+FFFD' }
-    return $text
-}
-
 function Test-TkTextExact {
     # Whether a TXT record's strings as Resolve-DnsName answers them name their octets. It
     # reads a string as UTF-8 when it is UTF-8, else one character per octet, never as U+FFFD
     # (lab, 2026-12-01), so 61 E9 62 and 61 C3 A9 62 both read 'a', U+00E9, 'b'. The server
     # cmdlet shows such an octet as U+FFFD in each record's first string (First): with none
     # there, the first strings are UTF-8. A later string is exact unless all its characters
-    # are below U+0100 and, read as those octets, are not UTF-8.
-    # shortcut: the lab measured code page 1252 for the fallback, not Latin-1 (2026-12-01,
-    # both controllers): a string after the first that holds an octet 80 to 9F reads with a
-    # character above U+00FF (61 80 62 reads 'a', U+20AC, 'b'), passes as exact and equals
-    # Tenko's UTF-8 text for that character; and a NUL octet ends every read (61 00 62 reads
-    # as 61). Both pass wrongly. The comparison moves to an octet-exact read (F164).
+    # are below U+0100 and, read as those octets, are not UTF-8. The fallback is code page
+    # 1252, not Latin-1 (lab, 2026-12-01): 61 80 62 reads 'a', U+20AC, 'b', the same as the
+    # UTF-8 of U+20AC, so a character that code page maps from an octet 80 to 9F, in any
+    # string, is never exact; a curly quote in a TXT record therefore shows as a change on
+    # every way back.
+    # shortcut: a NUL octet ends every read (61 00 62 reads as 61) and passes as exact; the
+    # way back shows such a change only once the read is octet-exact (F164).
     param([string[]]$Strings, [string[]]$First)
     if (@($First | Where-Object { $_.Contains([char]0xFFFD) }).Count -gt 0) { return $false }
+    if (@($Strings | Where-Object { $_ -cmatch '[\u0080-\u009F\u0152\u0153\u0160\u0161\u0178\u017D\u017E\u0192\u02C6\u02DC\u2013\u2014\u2018-\u201A\u201C-\u201E\u2020-\u2022\u2026\u2030\u2039\u203A\u20AC\u2122]' }).Count -gt 0) { return $false }
     foreach ($text in @($Strings | Select-Object -Skip 1)) {
         if ($text -cnotmatch '[\x80-\xFF]' -or $text -cmatch '[^\x00-\xFF]') { continue }
         try { [void][System.Text.UTF8Encoding]::new($false, $true).GetString([System.Text.Encoding]::GetEncoding(28591).GetBytes($text)) } catch { return $false }
@@ -3012,15 +3014,18 @@ function Test-TkTextExact {
 function Get-TkWindowsRecord {
     # A zone's records on one server as 'name|type|data', the name absolute, SOA left out, in
     # the form ConvertTo-TkRecordText gives Tenko's; with -Ttl each line ends in a tab and the
-    # record's time to live. A record whose data cannot be read stops the run; on the way back
-    # (WayBack) it reads 'unrendered', a difference shown at the question to keep or restore.
+    # record's time to live. Forward, only the types of TkCompared, and a record whose data
+    # cannot be read in full stops the run; on the way back (WayBack) every type, and a record
+    # that cannot be read in full or exactly reads 'unrendered', always a difference shown at
+    # the question to keep or restore.
     param([string]$Server, [string]$Zone, [switch]$Ttl, [switch]$WayBack)
     $lines = [System.Collections.Generic.List[string]]::new()
     foreach ($record in @(Invoke-TkRemote -Server $Server -Name ReadRecords -Arguments @($Zone))) {
+        if (-not $WayBack -and $script:TkCompared -cnotcontains [string]$record.Type) { continue }
         $name = $(if ($record.Name -eq '@') { $Zone } else { "$($record.Name).$Zone" })
         $unread = $record.Unread -or ($record.Type -eq 'TXT' -and -not (Test-TkTextExact -Strings @($record.Data) -First @($record.First)))
         if ($unread -and $WayBack) { $lines.Add("$name|$($record.Type)|unrendered: not read$(if ($Ttl) { "`t$([string]$record.Ttl)" })"); continue }
-        if ($unread) { Exit-TkTakeover 4 "the $(ConvertTo-TkSafeText $record.Type) record at $(ConvertTo-TkSafeText $name) on $Server cannot be read in full or exactly (a record the server did not answer in full, or a TXT record with octets that are not UTF-8 or with characters U+0080 to U+00FF after its first string), so this script cannot compare it: rewrite the record in UTF-8 with any such text in its first string, or remove it, then run the script again" }
+        if ($unread) { Exit-TkTakeover 4 "the $(ConvertTo-TkSafeText $record.Type) record at $(ConvertTo-TkSafeText $name) on $Server cannot be read in full, so this script cannot compare it: rewrite the record or remove it, then run the script again" }
         $data = switch -CaseSensitive ([string]$record.Type) {
             'TXT' { ConvertTo-TkTextList @($record.Data) }
             'A' { ConvertTo-TkAddressText $record.Data }
@@ -3032,48 +3037,56 @@ function Get-TkWindowsRecord {
     return , @($lines | Sort-Object -Unique -CaseSensitive)
 }
 
-# The fields of Tenko's typed record, per type the comparison renders besides TXT and DHCID, in
-# the order ReadRecords prints them: an address in one form, a name lowercased without its
-# final dot.
-$script:TkRecordFields = @{ A = 'address'; AAAA = 'address'; CNAME = 'target'; DNAME = 'target'; PTR = 'target'; NS = 'host'; MX = 'preference', 'exchange'; SRV = 'priority', 'weight', 'port', 'target' }
+# The fields of Tenko's typed record, per type of TkCompared besides DHCID, in the order
+# ReadRecords prints them: an address in one form, a name lowercased without its final dot.
+$script:TkRecordFields = @{ A = 'address'; AAAA = 'address'; CNAME = 'target'; PTR = 'target'; NS = 'host'; MX = 'preference', 'exchange'; SRV = 'priority', 'weight', 'port', 'target' }
 
 function ConvertTo-TkRecordText {
     # One of Tenko's typed records in the form Get-TkWindowsRecord gives Windows' record of the
-    # type; a type it does not render reads 'unrendered', which no Windows text equals.
+    # type; one it cannot render reads 'unrendered', which no Windows text equals.
     param([object]$Record, [string]$Type)
-    switch -CaseSensitive ($Type) {
-        # Tenko's strings are escaped; Windows answers them as they are. A string that is not
-        # UTF-8 has no text to compare.
-        'TXT' { try { return ConvertTo-TkTextList @(@(Get-TkField $Record 'strings') | ForEach-Object { ConvertFrom-TkEscapedText ([string]$_) }) } catch { return 'unrendered: octets that are not UTF-8' } }
-        'DHCID' {
-            # The wire data in hexadecimal; Windows shows it in Base64.
-            $hex = [string](Get-TkField $Record 'data')
-            if ($hex -cmatch '^([0-9a-f]{2})+\z') { return [Convert]::ToBase64String((ConvertFrom-TkHex $hex)) }
-        }
+    if ($Type -ceq 'DHCID') {
+        # The wire data in hexadecimal; Windows shows it in Base64.
+        $hex = [string](Get-TkField $Record 'data')
+        if ($hex -cmatch '^([0-9a-f]{2})+\z') { return [Convert]::ToBase64String((ConvertFrom-TkHex $hex)) }
     }
     if ($script:TkRecordFields.Keys -cnotcontains $Type) { return 'unrendered' }
     return (@($script:TkRecordFields[$Type] | ForEach-Object { $value = [string](Get-TkField $Record $_); if ($_ -ceq 'address') { ConvertTo-TkAddressText $value } else { $value.ToLowerInvariant() -replace '\.\z' } }) -join ' ')
 }
 
+function Get-TkUtcNow {
+    # The clock the DNS window's bound and budget read.
+    return [datetime]::UtcNow
+}
+
+function Get-TkPollSec {
+    # The controllers' longest directory polling interval (DsPollingInterval, 180 s by default:
+    # https://learn.microsoft.com/troubleshoot/windows-server/networking/dns-zone-transfer-options-reset;
+    # the lab saw 63 to 126 s).
+    param([System.Collections.IDictionary]$Readings)
+    $poll = (@($Readings.controllers | ForEach-Object { [int](Invoke-TkRemote -Server $_.name -Name ReadPolling | Select-Object -Last 1) }) | Measure-Object -Maximum).Maximum
+    return $(if ($poll -lt 30) { 180 } else { [int]$poll })
+}
+
 function Wait-TkZoneCopy {
     # Tenko's copy of a zone once it holds the PDC emulator's serial, read anew each round so
     # that a zone that changes is followed, and no transfer runs: a transfer asked for is only
-    # queued.
+    # queued. Returns that serial.
     param([hashtable]$State, [string]$Zone, [string]$ZoneId)
     $pdc = $State.Data.readings.pdc
     for ($try = 0; $try -lt 30; $try++) {
         $serial = [string](Invoke-TkRemote -Server $pdc -Name ReadSoa -Arguments @($Zone) | Select-Object -Last 1).Serial
         $now = Invoke-Tenko -Method GET -Path "/dns/zones/$ZoneId/transfer"
-        if ($serial -and [string](Get-TkField $now 'serial') -ceq $serial -and -not (Get-TkField $now 'running')) { return }
+        if ($serial -and [string](Get-TkField $now 'serial') -ceq $serial -and -not (Get-TkField $now 'running')) { return $serial }
         Start-Sleep -Seconds 2
     }
     Exit-TkTakeover 4 "Tenko did not receive $Zone from $pdc within a minute: the flip is refused and nothing changed on Windows; run the script again"
 }
 
 function Get-TkTenkoRecord {
-    # Tenko's copy of a zone, every page of its typed records, in the form Get-TkWindowsRecord
-    # gives Windows' records. A zone the flip takes holds at most 20,000 RRsets, at 1,000 a
-    # page: a page past the 21st, or a cursor named twice, stops the run.
+    # Tenko's copy of a zone, every page of its typed records, in the types of TkCompared and
+    # the form Get-TkWindowsRecord gives Windows' records. A zone the flip takes holds at most
+    # 20,000 RRsets, at 1,000 a page: a page past the 21st, or a cursor named twice, stops the run.
     param([string]$Zone, [string]$ZoneId)
     $lines = [System.Collections.Generic.List[string]]::new()
     $cursors = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
@@ -3085,7 +3098,7 @@ function Get-TkTenkoRecord {
         foreach ($set in @(Get-TkField $page 'items')) {
             # DHCID has no mnemonic in Tenko's model: its type reads TYPE49.
             $type = [string](Get-TkField $set 'type') -creplace '^TYPE49\z', 'DHCID'
-            if ($type -eq 'SOA') { continue }
+            if ($script:TkCompared -cnotcontains $type) { continue }
             $name = ([string](Get-TkField $set 'name')).ToLowerInvariant() -replace '\.\z'
             foreach ($record in @(Get-TkField $set 'records')) { $lines.Add("$name|$type|$(ConvertTo-TkRecordText -Record $record -Type $type)") }
         }
@@ -3096,43 +3109,159 @@ function Get-TkTenkoRecord {
 }
 
 function Compare-TkZoneCopy {
-    # Tenko's copy of a zone against every controller's records, type by type, the PDC
-    # emulator first; the record set is kept in the state file, for the reverse to compare
-    # with. A difference from the PDC emulator stops the run; one from another controller is
-    # returned, since it may pass at that controller's next directory poll.
-    param([hashtable]$State, [string]$Zone, [string]$ZoneId)
+    # Tenko's copy of a zone against each controller that hosts it (Hosts), read over the
+    # authenticated session in the types of TkCompared, the PDC emulator first. A difference
+    # from the PDC emulator stops the run; one from another controller is returned, since it
+    # may pass at that controller's next directory poll.
+    param([hashtable]$State, [string]$Zone, [string]$ZoneId, [string[]]$Hosts)
     $theirs = Get-TkTenkoRecord -Zone $Zone -ZoneId $ZoneId
-    $rendered = @($script:TkRecordFields.Keys) + 'TXT', 'DHCID'
-    foreach ($controller in @($State.Data.readings.controllers | Sort-Object { -not $_.pdc })) {
+    foreach ($controller in @($State.Data.readings.controllers | Where-Object { $Hosts -contains $_.name } | Sort-Object { -not $_.pdc })) {
         $diff = @(Compare-Object -CaseSensitive -ReferenceObject (Get-TkWindowsRecord -Server $controller.name -Zone $Zone) -DifferenceObject $theirs)
         if ($diff.Count -eq 0) { continue }
-        $types = @($diff | ForEach-Object { ([string]$_.InputObject).Split('|')[1] } | Where-Object { $rendered -cnotcontains $_ } | Sort-Object -Unique -CaseSensitive)
-        $unrendered = $(if ($types.Count -gt 0) { "; of a type this script does not compare: $(ConvertTo-TkSafeText ($types -join ', '))" })
-        $text = "Tenko's copy of $Zone differs from $($controller.name) in $($diff.Count) records (first: $(ConvertTo-TkSafeText $diff[0].InputObject)$unrendered)"
+        $text = "Tenko's copy of $Zone differs from $($controller.name) in $($diff.Count) records (first: $(ConvertTo-TkSafeText $diff[0].InputObject))"
         # Tenko's copy holds the PDC emulator's serial, so only another controller can lag.
         if ($controller.pdc) { Exit-TkTakeover 4 "$text; the flip is refused" }
         return $text
     }
-    $State.Data.values["records.$Zone"] = $theirs
-    # The start of authority's names as the PDC emulator holds them, for the way back.
-    $soa = Invoke-TkRemote -Server $State.Data.readings.pdc -Name ReadSoa -Arguments @($Zone) | Select-Object -Last 1
-    if (-not $soa.Mname -or -not $soa.Rname) { Exit-TkTakeover 4 "the start of authority of $Zone on $($State.Data.readings.pdc) cannot be read; the flip is refused" }
-    $State.Data.values["soa.$Zone"] = [ordered]@{ mname = [string]$soa.Mname; rname = [string]$soa.Rname }
-    Save-TkState $State
+}
+
+function Invoke-TkZoneCompare {
+    # Tenko's compare of a zone with each controller of the run's plan (docs/dns.md 10.9),
+    # asked again every 5 s for up to the route's own 120 s while another compare runs on the
+    # node (429) or, with Serial, while it answers another serial than the transfer the caller
+    # waited for: a view that has not reached that transfer yet.
+    param([string]$ZoneId, [string]$Serial = '')
+    for ($try = 0; $try -lt 24; $try++) {
+        $report = Invoke-Tenko -Method POST -Path "/dns/zones/$ZoneId/compare" -Expect 200, 429
+        if ([string](Get-TkField $report 'code') -cne 'dns.zone.compare.busy' -and (-not $Serial -or [string](Get-TkField $report 'serial') -ceq $Serial)) { return , $report }
+        Start-Sleep -Seconds 5
+    }
+    Exit-TkTakeover 4 "Tenko did not compare the zone $ZoneId within two minutes: another compare ran on the node, or its copy did not show the serial $Serial; run the script again"
+}
+
+function Get-TkCompareText {
+    # One controller of a compare report as Tenko names it: its state, its counts and its
+    # first three differences, every value from Tenko as one safe line.
+    param([object]$Entry)
+    $first = @(@(Get-TkField $Entry 'differences') | Select-Object -First 3 | ForEach-Object { ConvertTo-TkSafeText "$(Get-TkField $_ 'side') $(Get-TkField $_ 'name') $(Get-TkField $_ 'type') $(Get-TkField $_ 'data')" })
+    $detail = ConvertTo-TkSafeText (Get-TkField $Entry 'detail')
+    return "$(ConvertTo-TkSafeText (Get-TkField $Entry 'name')) $(ConvertTo-TkSafeText (Get-TkField $Entry 'state'))$(if ($detail) { " ($detail)" }), $([long](Get-TkField $Entry 'only_controller')) records only it holds and $([long](Get-TkField $Entry 'only_tenko')) only Tenko holds$(if ($first.Count -gt 0) { " (first: $($first -join '; '))" })"
+}
+
+function Get-TkCompareFinding {
+    # Each controller of a compare report of a zone that does not pass, as @{ Final; Text },
+    # the final ones first: a final one cannot clear by waiting. A controller the discovery did
+    # not record with the zone may only refuse or fail. A host refuses only when its transfer
+    # list does not name Tenko (the zone is read on every host before the compare); a failed
+    # transfer or one not tried in the route's deadline may clear; a difference from the PDC
+    # emulator, whose serial Tenko's copy holds, does not, one from another host may. With
+    # -Flipped (Tenko holds the zone as primary), only a record a host holds that Tenko lacks
+    # fails, or, while Tenko's serial is still the one its flip answered (Tenko took no write),
+    # a record Tenko holds that a host lacks: deleted on Windows after the compare, final on
+    # the PDC emulator, which the others may still follow. Hosts in Skip are not judged.
+    param([hashtable]$State, [System.Collections.IDictionary]$Zone, [object]$Report, [switch]$Flipped, [string[]]$Skip = @())
+    $hosts = @($Zone.servers.Keys)
+    $still = [string](Get-TkField $Report 'serial') -ceq [string](Get-TkField $State.Data.values "flipserial.$($Zone.name)")
+    $found = @(foreach ($entry in @(Get-TkField $Report 'controllers')) {
+            $dc = [string](Get-TkField $entry 'name')
+            $said = [string](Get-TkField $entry 'state')
+            $text = "Tenko's compare of $($Zone.name): $(Get-TkCompareText $entry)"
+            $pdc = $dc -eq $State.Data.readings.pdc
+            if ($Skip -contains $dc -or ($said -eq 'equal' -and $hosts -contains $dc)) { continue }
+            if ($hosts -notcontains $dc) {
+                if ('equal', 'differs' -contains $said) { @{ Final = $true; Text = "$text; it hosts the zone, which the discovery did not record: collect the plan again" } }
+            } elseif ($said -eq 'refused') {
+                $server = @($hosts | Where-Object { $_ -eq $dc })[0]
+                @{ Final = $true; Text = "$text; its transfer list does not name Tenko ($($State.Data.tenko.address)): set it with $(Get-TkListLine -Zone $Zone -Server $server -Tenko $State.Data.tenko.address), then run the script again" }
+            } elseif ($said -ne 'differs') {
+                @{ Final = $false; Text = "$text; bring it back, or demote it, then collect and approve the plan again" }
+            } elseif (-not $Flipped) {
+                @{ Final = $pdc; Text = $text }
+            } elseif ([long](Get-TkField $entry 'only_controller') -gt 0) {
+                @{ Final = $true; Text = "$text; the records only it holds were written there after Tenko's flip, and its conversion would drop them: add them on Tenko, or run the script with -Reverse, then run it again" }
+            } elseif ($still) {
+                @{ Final = $pdc; Text = "$text; Tenko took no write since its flip, so the records only Tenko holds were deleted on Windows after the compare, and its conversion would bring them back: delete them on Tenko or put them back on Windows, or run the script with -Reverse, then run it again" }
+            }
+        })
+    return @(@($found | Where-Object { $_.Final }) + @($found | Where-Object { -not $_.Final }))
+}
+
+function Compare-TkZone {
+    # One round for a zone not flipped yet: a transfer, the wait until Tenko's copy holds the
+    # PDC emulator's serial, Tenko's compare of every type, then the authenticated read of the
+    # types of TkCompared. Nothing when they agree, else what fails first, as @{ Final; Text };
+    # the serial compared is kept in the zone (Serial).
+    param([hashtable]$State, [hashtable]$Zone)
+    [void](Invoke-Tenko -Method POST -Path "/dns/zones/$($Zone.Id)/transfer")
+    $Zone.Serial = Wait-TkZoneCopy -State $State -Zone $Zone.Name -ZoneId $Zone.Id
+    $found = @(Get-TkCompareFinding -State $State -Zone $Zone.Readings -Report (Invoke-TkZoneCompare -ZoneId $Zone.Id -Serial $Zone.Serial))
+    if ($found.Count -gt 0) { return $found[0] }
+    $differs = Compare-TkZoneCopy -State $State -Zone $Zone.Name -ZoneId $Zone.Id -Hosts $Zone.Servers
+    if ($differs) { return @{ Final = $false; Text = $differs } }
+}
+
+function Undo-TkZoneFlip {
+    # Tenko's flip of a zone back to a secondary of the PDC emulator.
+    param([System.Collections.IDictionary]$Readings, [string]$Id)
+    $primary = ($Readings.controllers | Where-Object { $_.pdc } | Select-Object -First 1).addresses[0]
+    Assert-TkRestoreValue -Readings $Readings -Value $primary -Class address
+    [void](Invoke-Tenko -Method POST -Path "/dns/zones/$Id/flip" -Body ([ordered]@{ to = 'secondary'; primaries = @([ordered]@{ address = $primary }) }))
+}
+
+function Resolve-TkSplitZone {
+    # At the freeze's start: a zone Tenko holds as primary while a controller takes updates for
+    # it again (what a reverse without Tenko leaves) has two writable copies. It goes back to a
+    # secondary of the PDC emulator, to be taken again like any other zone, when Tenko took no
+    # write since its flip (its serial is the one its flip answered and no controller lacks a
+    # record Tenko holds) and no controller is a secondary of it yet, or when every controller
+    # that hosts it holds what Tenko holds. Otherwise a person decides.
+    param([hashtable]$State)
+    $r = $State.Data.readings
+    foreach ($zone in $r.zones) {
+        $item = Get-TkZoneId $zone.name -Item
+        if (-not $item -or [string](Get-TkField $item 'kind') -ne 'primary') { continue }
+        $now = @(@($zone.servers.Keys) | ForEach-Object { Invoke-TkRemote -Server $_ -Name ReadZone -Arguments @($zone.name) | Select-Object -Last 1 } | Where-Object { $_ })
+        if (@($now | Where-Object { $_.Type -ne 'Secondary' -and $_.Update -ne 'None' }).Count -eq 0) { continue }
+        $report = Invoke-TkZoneCompare -ZoneId ([string]$item.id)
+        $entries = @(Get-TkField $report 'controllers')
+        $kept = [string](Get-TkField $State.Data.values "flipserial.$($zone.name)")
+        $untouched = $kept -and [string](Get-TkField $report 'serial') -ceq $kept -and @($entries | Where-Object { [long](Get-TkField $_ 'only_tenko') -gt 0 }).Count -eq 0
+        $same = @($entries | Where-Object { @($zone.servers.Keys) -contains [string](Get-TkField $_ 'name') -and [string](Get-TkField $_ 'state') -eq 'equal' }).Count -eq $zone.servers.Count
+        if (@($now | Where-Object { $_.Type -eq 'Secondary' }).Count -gt 0 -or -not ($untouched -or $same)) {
+            Exit-TkTakeover 4 "$($zone.name) is primary on Tenko while a controller takes updates for it again, and Tenko took writes since its flip, or recorded no serial at it, or a controller is a secondary of it already (Tenko's compare: $(@($entries | ForEach-Object { Get-TkCompareText $_ }) -join '; ')). Write on Windows what Tenko holds, or remove it on Tenko, until every controller is equal, then run the script again; or flip it back in an administrator's session with: tenko dns zone flip $($zone.name) --to secondary --primary $(($r.controllers | Where-Object { $_.pdc } | Select-Object -First 1).addresses[0]), which keeps what Windows holds and loses Tenko's writes since its flip, then run the script again"
+        }
+        Undo-TkZoneFlip -Readings $r -Id ([string]$item.id)
+        foreach ($key in "flipped.$($zone.name)", "flipserial.$($zone.name)") { $State.Data.values.Remove($key) }
+        Save-TkState $State
+        Write-TkNote "$($zone.name) is a secondary of the PDC emulator on Tenko again, which held nothing Windows lacks; the window takes it again."
+    }
 }
 
 function Assert-TkNoLostWrite {
-    # Before a zone's conversion: a controller's copy stays writable until then, so a record
-    # it holds that Tenko's copy lacks, written after Tenko's flip in this sitting or before a
-    # stop, would be dropped. The apex NS is Tenko's flip's own.
-    param([hashtable]$State, [string]$Zone)
-    $theirs = Get-TkTenkoRecord -Zone $Zone -ZoneId (Get-TkZoneId $Zone)
-    foreach ($controller in @($State.Data.readings.controllers | Sort-Object { -not $_.pdc })) {
-        $now = Invoke-TkRemote -Server $controller.name -Name ReadZone -Arguments @($Zone) | Select-Object -Last 1
-        if ($null -eq $now -or $now.Type -eq 'Secondary') { continue }
-        $windows = Get-TkWindowsRecord -Server $controller.name -Zone $Zone
-        $lost = @($windows | Where-Object { $theirs -cnotcontains $_ -and -not $_.StartsWith("$Zone|NS|") })
-        if ($lost.Count -gt 0) { Exit-TkTakeover 4 "$($controller.name) holds $($lost.Count) records of $Zone that Tenko's copy lacks (first: $(ConvertTo-TkSafeText $lost[0])), written after Tenko's flip; its conversion would drop them, so it is not converted: add them on Tenko, or run the script with -Reverse, then run it again" }
+    # Before a zone's conversion, after Tenko's flip: a controller's copy stays writable until
+    # then, so a record it holds that Tenko's copy lacks, written after the flip in this sitting
+    # or before a stop, would be dropped; and while Tenko took no write since its flip, a record
+    # Tenko holds that a controller lacks was deleted there after the compare and would come
+    # back (Get-TkCompareFinding). Tenko's compare over every type first, read again every 30 s
+    # for one directory poll (Poll) while only another controller may still follow the PDC
+    # emulator; then the authenticated read of the types of TkCompared. The apex NS set is the
+    # flip's own, in neither.
+    param([hashtable]$State, [System.Collections.IDictionary]$Zone, [int]$Poll)
+    $name = $Zone.name
+    $id = Get-TkZoneId $name
+    $open = @(@($Zone.servers.Keys) | Sort-Object { $_ -ne $State.Data.readings.pdc } | Where-Object { $now = Invoke-TkRemote -Server $_ -Name ReadZone -Arguments @($name) | Select-Object -Last 1; $null -ne $now -and $now.Type -ne 'Secondary' })
+    for ($try = 0; $true; $try++) {
+        $found = @(Get-TkCompareFinding -State $State -Zone $Zone -Report (Invoke-TkZoneCompare -ZoneId $id) -Flipped -Skip @($Zone.servers.Keys | Where-Object { $open -notcontains $_ }))
+        if ($found.Count -eq 0) { break }
+        if ($found[0].Final -or 30 * $try -ge $Poll) { Exit-TkTakeover 4 "$($found[0].Text); $name is not converted" }
+        Write-TkNote "$($found[0].Text); compared again in 30 seconds"
+        Start-Sleep -Seconds 30
+    }
+    $theirs = Get-TkTenkoRecord -Zone $name -ZoneId $id
+    foreach ($server in $open) {
+        $windows = Get-TkWindowsRecord -Server $server -Zone $name
+        $lost = @($windows | Where-Object { $theirs -cnotcontains $_ -and -not $_.StartsWith("$name|NS|") })
+        if ($lost.Count -gt 0) { Exit-TkTakeover 4 "$server holds $($lost.Count) records of $name that Tenko's copy lacks (first: $(ConvertTo-TkSafeText $lost[0])), written after Tenko's flip; its conversion would drop them, so it is not converted: add them on Tenko, or run the script with -Reverse, then run it again" }
     }
 }
 
@@ -3187,7 +3316,9 @@ function Get-TkZoneReturn {
         $ns = @(@($flip) + $now | Where-Object { $_.Split('|', 3)[1] -eq 'NS' })
         $targets = @($ns | ForEach-Object { $_.Split('|', 3)[2] } | Select-Object -Unique)
         $delegated = @($ns | ForEach-Object { $_.Split('|', 3)[0] } | Where-Object { $_ -ne $zone.name } | Select-Object -Unique)
-        $diff = @(Compare-Object -CaseSensitive -ReferenceObject @($flip | Where-Object { -not $_.StartsWith($apex) }) -DifferenceObject @($now | Where-Object { -not $_.StartsWith($apex) }) | ForEach-Object {
+        # A value that could not be read hides what it holds: an 'unrendered' line is a change
+        # even where both sides read alike.
+        $diff = @(Compare-Object -CaseSensitive -ReferenceObject @($flip | Where-Object { -not $_.StartsWith($apex) } | ForEach-Object { $_ -creplace '^([^|]*\|[^|]*\|unrendered.*)$', '$1 (at the flip)' }) -DifferenceObject @($now | Where-Object { -not $_.StartsWith($apex) }) | ForEach-Object {
                 $owner, $type, $data = ([string]$_.InputObject).Split('|', 3)
                 @{ Line = [string]$_.InputObject; Owner = $owner; Type = $type; Data = $data; Added = ($_.SideIndicator -eq '=>'); Apart = (Test-TkApartName -Name $owner -Type $type -Zone $zone.name -Controllers $controllers -NsTargets $targets -Delegated $delegated) }
             })
@@ -3240,14 +3371,21 @@ function Get-TkPhase4 {
     # Every stop from the freeze until the conversions, and their reverse, set the zones'
     # update setting back: a zone left at None takes no client registration (lab, E2b).
     $thaw = { Write-TkZoneUpdate -State $State -Thaw }
+    # Until every controller is a secondary of Tenko: the freeze, since a stop thaws, and Tenko's
+    # flip, which takes a zone the freeze's start flipped back.
+    $again = { $done = Get-TkField $State.Data.steps '4.windows-secondaries'; $null -eq $done -or $done.state -ne 'done' }
     return , @(
         # Again on every sitting until Tenko's flip is done: a window a person replaced meanwhile
         # is checked anew, while its stop still comes before any change on Windows.
         @{ Name = 'configuration'; Again = { $flip = Get-TkField $State.Data.steps '4.tenko-flip'; $null -eq $flip -or $flip.state -ne 'done' }; Do = { Test-TkConfiguration -State $State -ExporterPath $exporterPath } }
         # Again on every sitting until every controller is a secondary of Tenko, since a stop thaws.
-        @{ Name = 'freeze'; Again = { $done = Get-TkField $State.Data.steps '4.windows-secondaries'; $null -eq $done -or $done.state -ne 'done' }; Stop = $thaw; Undo = { Write-TkZoneUpdate -State $State -Thaw -Reverse }
+        @{ Name = 'freeze'; Again = $again; Stop = $thaw; Undo = { Write-TkZoneUpdate -State $State -Thaw -Reverse }
             Do = {
+                Resolve-TkSplitZone -State $State
                 Write-TkZoneUpdate -State $State
+                # The DNS window's budget counts from here (README, phase 4).
+                $State.Data.values.frozen_at = (Get-TkUtcNow).ToString('o')
+                Save-TkState $State
                 # Also pushes the last writes to other sites; within a site it shortens no poll.
                 $out = Invoke-TkRemote -Server $pdc -Name Replicate | Select-Object -Last 1
                 if ($out.Exit -ne 0) { throw "repadmin /syncall failed: $(ConvertTo-TkSafeText $out.Text)" }
@@ -3255,72 +3393,79 @@ function Get-TkPhase4 {
                 Start-Sleep -Seconds $script:TkQuietSec
             }
         }
-        @{ Name = 'tenko-flip'; Stop = $thaw
+        @{ Name = 'tenko-flip'; Again = $again; Stop = $thaw
             Do = {
-                # A registration of the last minutes reaches another controller's DNS service
-                # only at that server's next directory poll (DsPollingInterval, 180 s by default:
-                # https://learn.microsoft.com/troubleshoot/windows-server/networking/dns-zone-transfer-options-reset;
-                # the lab saw 63 to 126 s), so a copy that differs from one is taken and compared again
-                # for the longest controller's interval and a minute. Every zone agrees first,
-                # with no zone flipped, so that the wait widens no zone's gap between its flip
-                # and its conversion; then each zone once more, any difference a stop, and its flip.
-                $poll = (@($r.controllers | ForEach-Object { [int](Invoke-TkRemote -Server $_.name -Name ReadPolling | Select-Object -Last 1) }) | Measure-Object -Maximum).Maximum
-                if ($poll -lt 30) { $poll = 180 }
-                $tries = 1 + [math]::Ceiling(($poll + 60) / 30)
+                # Every zone agrees first, with no zone flipped, so that a wait widens no zone's
+                # gap between its flip and its conversion: a registration of the last minutes
+                # reaches another controller's DNS service only at that server's next directory
+                # poll, so a zone that differs on one is taken and compared again every 30
+                # seconds until twice the longest poll after the freeze. Then each zone once
+                # more, its hosts' freeze read back first, any finding a stop, and its flip,
+                # each within the window's budget from the freeze (README, phase 4).
+                $poll = Get-TkPollSec -Readings $r
                 $open = @(foreach ($zone in $ordered) {
                         $item = Get-TkZoneId $zone.name -Item
                         if (-not $item) { Exit-TkTakeover 4 "Tenko holds no zone $($zone.name)" }
-                        if ([string](Get-TkField $item 'kind') -ne 'primary') { @{ Name = $zone.name; Id = [string]$item.id; Servers = @($zone.servers.Keys) } }
+                        if ([string](Get-TkField $item 'kind') -ne 'primary') { @{ Name = $zone.name; Id = [string]$item.id; Servers = @($zone.servers.Keys); Readings = $zone } }
                     })
+                $frozen = ([datetime]::Parse([string](Get-TkField $State.Data.values 'frozen_at'))).ToUniversalTime()
+                $budget = $script:TkQuietSec + 2 * $poll + $script:TkZoneBudgetSec * $open.Count
                 foreach ($zone in $open) {
-                    for ($try = 1; $true; $try++) {
-                        [void](Invoke-Tenko -Method POST -Path "/dns/zones/$($zone.Id)/transfer")
-                        Wait-TkZoneCopy -State $State -Zone $zone.Name -ZoneId $zone.Id
-                        $differs = Compare-TkZoneCopy -State $State -Zone $zone.Name -ZoneId $zone.Id
-                        if (-not $differs) { break }
-                        if ($try -ge $tries) { Exit-TkTakeover 4 "$differs after $(30 * ($tries - 1)) seconds of waiting for the controllers' directory poll ($poll seconds); no zone is flipped and nothing changed on Windows: run the script again once the controllers agree" }
-                        Write-TkNote "$differs; a controller may not have read the directory yet: the copy is taken and compared again in 30 seconds ($try of $($tries - 1))"
+                    while ($found = Compare-TkZone -State $State -Zone $zone) {
+                        if ($found.Final -or ((Get-TkUtcNow) - $frozen).TotalSeconds + 30 -gt 2 * $poll) { Exit-TkTakeover 4 "$($found.Text); no zone is flipped and nothing changed on Windows: run the script again once the controllers agree$(if (-not $found.Final) { " (compared until $(2 * $poll) seconds after the freeze, twice the controllers' longest directory polling interval of $poll seconds)" })" }
+                        Write-TkNote "$($found.Text); a controller may not have read the directory yet: the copy is taken and compared again in 30 seconds"
                         Start-Sleep -Seconds 30
                     }
                 }
                 foreach ($zone in $open) {
-                    [void](Invoke-Tenko -Method POST -Path "/dns/zones/$($zone.Id)/transfer")
-                    Wait-TkZoneCopy -State $State -Zone $zone.Name -ZoneId $zone.Id
-                    $differs = Compare-TkZoneCopy -State $State -Zone $zone.Name -ZoneId $zone.Id
                     $refused = "the flip of $($zone.Name) is refused, and the zones before it in this sitting, if any, are flipped on Tenko while Windows still holds them: run the script again at once, or run it with -Reverse"
-                    if ($differs) { Exit-TkTakeover 4 "$differs; $refused" }
-                    # The freeze still holds on every controller, read on each just before the flip;
-                    # a secondary copy takes no update.
+                    $spent = [int]((Get-TkUtcNow) - $frozen).TotalSeconds
+                    if ($spent -gt $budget) { Exit-TkTakeover 4 "the zones have been frozen for $spent seconds, past the window's budget of $budget seconds; $refused" }
+                    # The freeze still holds on every host, read on each before the compare, so
+                    # that a zone gone is named as gone and a refusal can only be a list; a
+                    # secondary copy takes no update.
                     foreach ($server in $zone.Servers) {
                         $now = Invoke-TkRemote -Server $server -Name ReadZone -Arguments @($zone.Name) | Select-Object -Last 1
                         if ($null -eq $now) { Exit-TkTakeover 4 "$($zone.Name) is missing on $server since the freeze; $refused" }
                         if ($now.Type -ne 'Secondary' -and $now.Update -ne 'None') { Exit-TkTakeover 4 "$($zone.Name) on $server takes updates again ($(ConvertTo-TkSafeText $now.Update)) since the freeze; $refused" }
                     }
+                    $found = Compare-TkZone -State $State -Zone $zone
+                    if ($found) { Exit-TkTakeover 4 "$($found.Text); $refused" }
+                    # The flip-time records, for the way back: the PDC emulator's own, read with
+                    # the cmdlets once both compares agree, so that the way back compares Windows
+                    # with Windows; and the start of authority's names it holds.
+                    $State.Data.values["records.$($zone.Name)"] = Get-TkWindowsRecord -Server $pdc -Zone $zone.Name -WayBack
+                    $soa = Invoke-TkRemote -Server $pdc -Name ReadSoa -Arguments @($zone.Name) | Select-Object -Last 1
+                    if (-not $soa.Mname -or -not $soa.Rname) { Exit-TkTakeover 4 "the start of authority of $($zone.Name) on $pdc cannot be read; $refused" }
+                    $State.Data.values["soa.$($zone.Name)"] = [ordered]@{ mname = [string]$soa.Mname; rname = [string]$soa.Rname }
+                    # Both copies still at the serial compared, and no transfer running.
+                    $now = Invoke-Tenko -Method GET -Path "/dns/zones/$($zone.Id)/transfer"
+                    if ([string](Get-TkField $now 'serial') -cne $zone.Serial -or [string]$soa.Serial -cne $zone.Serial -or (Get-TkField $now 'running')) { Exit-TkTakeover 4 "Tenko's copy of $($zone.Name) changed after the compare; $refused" }
                     # Recorded before the call, whose answer may be lost: a stop keeps this zone
                     # frozen while Tenko may hold it as primary and cannot be asked.
                     $State.Data.values["flipped.$($zone.Name)"] = $true
                     Save-TkState $State
-                    # Tenko's flip also lets the domain controllers transfer the zone from it.
-                    [void](Invoke-Tenko -Method POST -Path "/dns/zones/$($zone.Id)/flip" -Body ([ordered]@{ to = 'primary'; soa = [ordered]@{ mname = $node; rname = "hostmaster.$($r.domain)" }; ns = @($node) }))
+                    # Tenko's flip also lets the domain controllers transfer the zone from it. Its
+                    # serial tells later whether Tenko took a write since.
+                    $answer = Invoke-Tenko -Method POST -Path "/dns/zones/$($zone.Id)/flip" -Body ([ordered]@{ to = 'primary'; soa = [ordered]@{ mname = $node; rname = "hostmaster.$($r.domain)" }; ns = @($node) })
+                    $State.Data.values["flipserial.$($zone.Name)"] = [string](Get-TkField $answer 'serial')
+                    Save-TkState $State
                 }
             }
             Undo = {
-                $primary = ($r.controllers | Where-Object { $_.pdc } | Select-Object -First 1).addresses[0]
-                Assert-TkRestoreValue -Readings $r -Value $primary -Class address
                 foreach ($zone in $ordered) {
                     $item = Get-TkZoneId $zone.name -Item
-                    if ($item -and [string](Get-TkField $item 'kind') -eq 'primary') {
-                        [void](Invoke-Tenko -Method POST -Path "/dns/zones/$([string]$item.id)/flip" -Body ([ordered]@{ to = 'secondary'; primaries = @([ordered]@{ address = $primary }) }))
-                    }
-                    if ($item -and -not $script:TkOffline) { $State.Data.values.Remove("flipped.$($zone.name)"); Save-TkState $State }
+                    if ($item -and [string](Get-TkField $item 'kind') -eq 'primary') { Undo-TkZoneFlip -Readings $r -Id ([string]$item.id) }
+                    if ($item -and -not $script:TkOffline) { foreach ($key in "flipped.$($zone.name)", "flipserial.$($zone.name)") { $State.Data.values.Remove($key) }; Save-TkState $State }
                 }
             }
         }
         @{ Name = 'windows-secondaries'; Stop = $thaw
             Do = {
+                $poll = Get-TkPollSec -Readings $r
                 foreach ($zone in $ordered) {
                     $file = "$($zone.name).dns"
-                    Assert-TkNoLostWrite -State $State -Zone $zone.name
+                    Assert-TkNoLostWrite -State $State -Zone $zone -Poll $poll
                     $now = Invoke-TkRemote -Server $pdc -Name ConvertToSecondary -Arguments @($zone.name, $tenkoIp, $file, $true) | Select-Object -Last 1
                     if ($now.Type -ne 'Secondary' -or $now.Transfer -ne 3 -or $now.Notify -ne 0) { throw "$($zone.name) on $pdc is not a secondary that refuses transfers after the conversion" }
                     foreach ($controller in $others) {
