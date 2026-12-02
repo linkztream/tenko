@@ -385,7 +385,7 @@ The actuator records what each reverse zone copied (the table `ipam.dns_reverse_
 
 A reverse zone below another reverse zone follows that one in the same run, because the shorter zones go first. A change that stops half way (the SOA written, the NS set refused) is finished by the next run: each part may equal what the zone copied or already the template's.
 
-Deleting the prefix or switching its setting off leaves the zone and its records in place; the actuator stops writing there, the zone no longer follows its template, and the finding `ipam.reconcile.dns_reverse_orphaned` says so. A reverse zone that belongs to no prefix (no `reverse_of`) is still written to, like any forward zone.
+Deleting the prefix or switching its setting off leaves the zone and the PTR records of the addresses that remain in place; the actuator adds and changes nothing there any more, the zone no longer follows its template, and the finding `ipam.reconcile.dns_reverse_orphaned` says so. In a plain reverse zone, the PTR record of an address deleted later still goes, and so does its name from a PTR RRset it shares with an address of another VRF (or they are listed, with `dns_orphans = propose`), so that a deleted name does not answer for ever. An RFC 2317 zone is left as it is, the PTR records of deleted addresses included. A reverse zone that belongs to no prefix (no `reverse_of`) is still written to, like any forward zone.
 
 ### RFC 2317
 

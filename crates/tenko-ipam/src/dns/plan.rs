@@ -809,8 +809,6 @@ pub(crate) fn plan_world(
         .iter()
         .filter(|info| !frozen.contains(&info.zone.id))
         .collect();
-    // A frozen zone takes nothing new.
-    let thawed = |info: &&ZoneInfo| !frozen.contains(&info.zone.id);
     let classless: Vec<(&ZoneInfo, ipnet::Ipv4Net)> = active
         .iter()
         .filter_map(|info| match &info.reverse {
@@ -842,11 +840,9 @@ pub(crate) fn plan_world(
             continue;
         }
         let name = DnsName::from(fqdn);
-        let found = world.answering(&name).map(|found| {
-            found
-                .filter(thawed)
-                .filter(|info| !delegated(view, &info.zone, &name))
-        });
+        let found = world
+            .answering(&name)
+            .map(|found| found.filter(|info| !delegated(view, &info.zone, &name)));
         match found {
             Err(zone) => list(zone, fqdn, address.id),
             Ok(Some(info)) => {
@@ -877,7 +873,7 @@ pub(crate) fn plan_world(
         } else {
             let owner = reverse::ptr_name(address.ip);
             match world.answering(&owner) {
-                Ok(found) => (found.filter(thawed), owner),
+                Ok(found) => (found, owner),
                 Err(zone) => {
                     list(zone, fqdn, address.id);
                     (None, owner)
@@ -929,8 +925,11 @@ pub(crate) fn plan_world(
                     .map(|create| create.name_servers.clone())
             })
             .unwrap_or_default();
-        let parent_zone = world.answering(parent).ok().flatten().filter(thawed);
-        match parent_zone {
+        let parent_zone = world.answering(parent).ok().flatten();
+        // A frozen parent takes no glue (its filter below drops what is new), so the lines
+        // are listed as for a parent Tenko does not keep; the glue is still wanted there,
+        // so that the plain PTRs at its names stay as they are.
+        let delegate = match parent_zone {
             Some(info) if !servers.is_empty() => {
                 for server in &servers {
                     want_glue(
@@ -954,26 +953,27 @@ pub(crate) fn plan_world(
                         RecordData::Cname { target },
                     );
                 }
+                frozen.contains(&info.zone.id)
             }
-            Some(_) => {}
-            None => {
-                if let Some(prefix) = world.prefixes.get(prefix_id) {
-                    out.findings.push(DnsFinding::Delegation {
-                        prefix: prefix.id,
-                        cidr: prefix.cidr,
-                        zone: name.clone(),
-                        parent: parent.clone(),
-                        lines: reverse::delegation_lines(zone, &servers),
-                    });
-                }
-            }
+            Some(info) => frozen.contains(&info.zone.id),
+            None => true,
+        };
+        if delegate && let Some(prefix) = world.prefixes.get(prefix_id) {
+            out.findings.push(DnsFinding::Delegation {
+                prefix: prefix.id,
+                cidr: prefix.cidr,
+                zone: name.clone(),
+                parent: parent.clone(),
+                lines: reverse::delegation_lines(zone, &servers),
+            });
         }
     }
 
     // 3. The diff per zone, against what the zones hold.
     let mut zones: BTreeSet<ZoneId> = wanted.keys().copied().collect();
     zones.extend(
-        active
+        world
+            .zones
             .iter()
             .filter(|info| info.has_ipam)
             .map(|info| info.zone.id),
@@ -982,8 +982,29 @@ pub(crate) fn plan_world(
         let Some(info) = world.zone(zone_id) else {
             continue;
         };
+        // shortcut: a frozen RFC 2317 zone stays out of the diff as before, so the PTR of an
+        // address deleted later stays there; upgrade with the design of where a PTR lives
+        // among overlapping RFC 2317 zones.
+        let classless = matches!(info.reverse, Some(ReverseZone::Classless { .. }));
+        if classless && frozen.contains(&zone_id) {
+            continue;
+        }
         let wants = wanted.remove(&zone_id).unwrap_or_default();
-        let (changes, findings) = diff_zone(view, info, &wants, orphans)?;
+        let (mut changes, mut findings) = diff_zone(view, info, &wants, orphans)?;
+        if frozen.contains(&zone_id) {
+            // A zone no longer kept takes nothing new and keeps the records of live
+            // addresses as they are, but loses what no address wants any more (a set, or a
+            // name in a set two VRFs share), which would otherwise answer for ever.
+            let named: BTreeSet<&DnsName> = wants.keys().map(|(name, _)| name).collect();
+            changes.retain(|change| {
+                if change.is_delete() {
+                    !named.contains(&change.name)
+                } else {
+                    change.after.iter().all(|data| change.before.contains(data))
+                }
+            });
+            findings.retain(|finding| matches!(finding, DnsFinding::Orphaned { .. }));
+        }
         out.findings.extend(findings);
         if !changes.is_empty() {
             out.batches.push(ZoneBatch {

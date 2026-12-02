@@ -5,7 +5,7 @@ mod common;
 
 use std::sync::Arc;
 
-use common::{address, person, prefix, run, supernet};
+use common::{address, person, prefix, run, supernet, vrf};
 use tenko_core::{
     RequestCtx, SystemComponent,
     dns::{
@@ -644,6 +644,191 @@ async fn a_root_forward_zone_counts_as_no_zone() {
             .iter()
             .any(|finding| matches!(finding, DnsFinding::NotPrimary { .. }))
     );
+}
+
+/// A reverse zone whose prefix is `off` or deleted is no longer kept: it takes no new PTR,
+/// keeps those of live addresses, and loses those of deleted ones.
+#[tokio::test]
+async fn a_frozen_reverse_zone_drops_the_ptr_of_a_deleted_address() {
+    for off in [true, false] {
+        let lab = lab().await;
+        lab.zone("example.test").await;
+        let net = lab.network("192.0.2.0/24").await;
+        let gone = lab.named("192.0.2.10", "host-a.example.test").await;
+        lab.named("192.0.2.11", "host-b.example.test").await;
+        let cx = RequestCtx::system(SystemComponent::Reconciler);
+        lab.actuator
+            .run(&cx, &PlanOptions::default())
+            .await
+            .expect("run");
+        assert_eq!(lab.rrsets("2.0.192.in-addr.arpa").await.len(), 2);
+
+        let delete = |object: tenko_core::ObjectRef| IpamCommand::Delete {
+            object,
+            expected: None,
+            cascade: true,
+        };
+        if off {
+            let patch = PrefixPatch {
+                dns_reverse: Some(Some(DnsReverse::Off)),
+                ..PrefixPatch::default()
+            };
+            let update = UpdatePrefix {
+                id: net,
+                expected: None,
+                patch,
+            };
+            run(&lab.ipam, vec![IpamCommand::UpdatePrefix(update)]).await;
+            run(&lab.ipam, vec![delete(gone.into())]).await;
+            lab.named("192.0.2.12", "host-c.example.test").await;
+        } else {
+            run(&lab.ipam, vec![delete(net.into())]).await;
+        }
+        let plan = lab.plan().await;
+        assert!(
+            plan.findings
+                .iter()
+                .any(|finding| matches!(finding, DnsFinding::ReverseOrphaned { .. })),
+            "off: {off}"
+        );
+        lab.actuator
+            .run(&cx, &PlanOptions::default())
+            .await
+            .expect("run");
+        let left: Vec<String> = lab
+            .rrsets("2.0.192.in-addr.arpa")
+            .await
+            .into_iter()
+            .map(|(owner, ..)| owner)
+            .collect();
+        let kept: &[&str] = if off {
+            &["11.2.0.192.in-addr.arpa"]
+        } else {
+            &[]
+        };
+        assert_eq!(left, kept, "off: {off}");
+        assert!(lab.plan().await.batches.is_empty(), "off: {off}");
+    }
+}
+
+/// One PTR RRset names the addresses of two VRFs at one address; in a frozen zone, the
+/// deleted one's name leaves the set and the other's stays.
+#[tokio::test]
+async fn a_frozen_zone_takes_a_name_out_of_a_shared_ptr() {
+    let lab = lab().await;
+    lab.zone("example.test").await;
+    let other = vrf("other");
+    let other_id = other.id.expect("id");
+    run(&lab.ipam, vec![IpamCommand::CreateVrf(other)]).await;
+    let first = lab.network("192.0.2.0/24").await;
+    let second_input = prefix(Some(other_id), "192.0.2.0/24");
+    let second = second_input.id.expect("id");
+    run(&lab.ipam, vec![IpamCommand::CreatePrefix(second_input)]).await;
+    let gone = lab.named("192.0.2.10", "host-a.example.test").await;
+    let mut kept = address(Some(other_id), "192.0.2.10");
+    kept.dns_name = Some(fqdn("host-b.example.test"));
+    run(&lab.ipam, vec![IpamCommand::CreateAddress(kept)]).await;
+    let cx = RequestCtx::system(SystemComponent::Reconciler);
+    lab.actuator
+        .run(&cx, &PlanOptions::default())
+        .await
+        .expect("run");
+    let ptr = |sets: Vec<(String, Rtype, Origin, Vec<RecordData>)>| {
+        sets.into_iter()
+            .find(|(owner, ..)| owner == "10.2.0.192.in-addr.arpa")
+            .map(|(.., records)| records.len())
+    };
+    assert_eq!(ptr(lab.rrsets("2.0.192.in-addr.arpa").await), Some(2));
+
+    off(&lab, first).await;
+    off(&lab, second).await;
+    run(&lab.ipam, vec![delete(gone.into())]).await;
+    lab.actuator
+        .run(&cx, &PlanOptions::default())
+        .await
+        .expect("run");
+    let sets = lab.rrsets("2.0.192.in-addr.arpa").await;
+    let records = sets
+        .iter()
+        .find(|(owner, ..)| owner == "10.2.0.192.in-addr.arpa")
+        .map(|(.., records)| records.clone());
+    assert_eq!(
+        records,
+        Some(vec![RecordData::Ptr {
+            target: name("host-b.example.test")
+        }])
+    );
+}
+
+fn delete(object: tenko_core::ObjectRef) -> IpamCommand {
+    IpamCommand::Delete {
+        object,
+        expected: None,
+        cascade: true,
+    }
+}
+
+async fn reverse(lab: &Lab, prefix: tenko_core::PrefixId, setting: DnsReverse) {
+    let patch = PrefixPatch {
+        dns_reverse: Some(Some(setting)),
+        ..PrefixPatch::default()
+    };
+    let update = UpdatePrefix {
+        id: prefix,
+        expected: None,
+        patch,
+    };
+    run(&lab.ipam, vec![IpamCommand::UpdatePrefix(update)]).await;
+}
+
+async fn off(lab: &Lab, prefix: tenko_core::PrefixId) {
+    reverse(lab, prefix, DnsReverse::Off).await;
+}
+
+/// A frozen plain reverse zone with an RFC 2317 zone created inside it later is as before
+/// the frozen zones were diffed: it takes no glue, the delegation is listed, and its plain
+/// PTR at an address of the block stays (the glue's CNAME is wanted at that name).
+#[tokio::test]
+async fn a_frozen_parent_of_a_later_classless_zone_is_left_as_it_was() {
+    let lab = lab().await;
+    lab.zone("example.test").await;
+    let net = lab.network("192.0.2.0/24").await;
+    lab.named("192.0.2.70", "cam.example.test").await;
+    let cx = RequestCtx::system(SystemComponent::Reconciler);
+    lab.actuator
+        .run(&cx, &PlanOptions::default())
+        .await
+        .expect("run");
+    let before = lab.rrsets("2.0.192.in-addr.arpa").await;
+    assert_eq!(before.len(), 1);
+
+    run(&lab.ipam, vec![delete(net.into())]).await;
+    lab.network("192.0.2.64/26").await;
+    lab.named("192.0.2.70", "cam.example.test").await;
+    let report = lab
+        .actuator
+        .run(&cx, &PlanOptions::default())
+        .await
+        .expect("run");
+    assert!(report.failures.is_empty(), "{:?}", report.failures);
+    assert_eq!(lab.rrsets("2.0.192.in-addr.arpa").await, before);
+    let child: Vec<String> = lab
+        .rrsets("64/26.2.0.192.in-addr.arpa")
+        .await
+        .into_iter()
+        .map(|(owner, ..)| owner)
+        .collect();
+    assert_eq!(child, ["70.64/26.2.0.192.in-addr.arpa"]);
+    let plan = lab.plan().await;
+    assert!(
+        plan.findings.iter().any(|finding| matches!(
+            finding,
+            DnsFinding::Delegation { parent, .. } if *parent == name("2.0.192.in-addr.arpa")
+        )),
+        "{:?}",
+        plan.findings
+    );
+    assert_eq!(plan.batches, Vec::new());
 }
 
 #[test]
