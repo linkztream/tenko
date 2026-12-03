@@ -292,8 +292,15 @@ step_trace() {
   node scripts/requirement-trace.mjs --phase 2 --check || fail trace2
   node scripts/requirement-trace.mjs --phase 3 --check || fail trace3
   node scripts/requirement-trace.mjs --phase 4 --check || fail trace4
-  node --test "scripts/*.test.mjs" 2>&1 | grep -E "^# (pass|fail)|^not ok"
-  [ "${PIPESTATUS[0]}" = 0 ] || fail script-tests
+  # The whole output goes to the log; the terminal gets the counts and, on a failure, every
+  # failed case at any depth with its diagnostic block.
+  node --test "scripts/*.test.mjs" 2>&1
+  local rc=$?
+  tail -n +"$STEP_START" "$LOG" | grep -E "^# (pass|fail) " >&3
+  [ "$rc" = 0 ] && return 0
+  echo "--- the failed script tests:" >&3
+  tail -n +"$STEP_START" "$LOG" | awk '/^ *not ok /{p=1} p; p && /^ *\.\.\.$/{p=0}' | tail -200 >&3
+  fail script-tests
 }
 
 step_changelog() {

@@ -384,9 +384,10 @@ after(() => {
   console.log(`# gate runs: ${gateSeconds.length}, total ${total} s; slowest: ${slowest.map((s) => `${s.seconds} s ${s.what}`).join(" | ")}`);
 });
 
-function gateFixture() {
+function gateFixture(/** @type {Record<string, string>} */ extra = {}) {
   /** @type {Record<string, string>} */
   const base = {
+    ...extra,
     "docs/api/openapi.json": "base\n",
     "ui/src/api/generated/types.ts": "x\n",
     "ui/src/i18n/generated/messages.ts": "x\n",
@@ -414,6 +415,8 @@ function gateFixture() {
   const run = (args, extra = {}, { script = gateScript, cwd = clone } = {}) => {
     const env = gitEnv(clone);
     delete env.NODE_TEST_CONTEXT; // the gate's own `node --test` must not report to this runner
+    // These tests also run inside a real gate: its settings must not reach the stub gate.
+    for (const k of Object.keys(env)) if (/^(TENKO_GATE_|STUB_)/i.test(k)) delete env[k];
     const pathKey = Object.keys(env).find((k) => k.toUpperCase() === "PATH") ?? "PATH";
     env[pathKey] = `${stubs}${path.delimiter}${env[pathKey]}`;
     Object.assign(env, {
@@ -693,5 +696,26 @@ describe("the gate script", skipWithoutBash, () => {
     // Skipped tests do not count, as nextest counts the tests it ran.
     assertRedAt(run(commits, { STUB_TESTS: "9", STUB_UI_LINE: "Tests  4 passed | 1 skipped (5)" }), "ui");
     assertRedAt(run(commits, { STUB_TESTS: "9", STUB_E2E_TESTS: "2" }), "e2e");
+  });
+
+  test("a failing script test is named with its message in the log and on the terminal", () => {
+    const bad = 'import assert from "node:assert/strict";\nimport { describe, test } from "node:test";\ndescribe("outer", () => test("inner case", () => assert.equal(1, 2, "the planted failure")));\n';
+    const { commits, out, run } = gateFixture({ "scripts/bad.test.mjs": bad });
+    const r = run(commits);
+    assertRedAt(r, "trace");
+    assert.match(readFileSync(`${out}/gate-test.log`, "utf8"), /not ok 1 - inner case\n[\s\S]*the planted failure/);
+    assert.match(r.stdout, /not ok 1 - inner case\n[\s\S]*the planted failure/);
+  });
+
+  test("the settings of a surrounding gate do not reach a stub gate", () => {
+    const { commits, run } = gateFixture();
+    const surrounding = { TENKO_GATE_MIN_TESTS: "99", TENKO_GATE_MIN_FREE_GB: "9999", STUB_FAIL: "cargo fmt" };
+    Object.assign(process.env, surrounding);
+    try {
+      const r = run(commits);
+      assert.equal(r.status, 0, r.stdout + r.stderr);
+    } finally {
+      for (const k of Object.keys(surrounding)) delete process.env[k];
+    }
   });
 });

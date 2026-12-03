@@ -256,6 +256,9 @@ count for that run; the result records the floor and where it came from.
   the fetch started. The gate's fetch in the WSL clone therefore runs with
   `-c gc.auto=0 -c maintenance.auto=false`. Run the gate again with `--continue-from
   clippy-linux`; if it repeats, the log names the command.
+- **`trace` red at `script-tests`**: the terminal shows every failed case of the script tests
+  with its message, and the log holds their whole output. `scripts/gate.test.mjs` runs stub
+  gates; it clears the `TENKO_GATE_*` settings of the gate around it before each.
 - **A stub gate run in `scripts/gate.test.mjs` is slow**: one run takes 7 to 21 s under the
   whole script suite, and took 304 s once beside two cargo builds. A run is stopped after
   600 s and then fails with the end of the gate's log.
