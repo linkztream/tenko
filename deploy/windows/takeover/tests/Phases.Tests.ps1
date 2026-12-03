@@ -1169,6 +1169,19 @@ Describe 'Every controller: the transfer lists and the freeze' {
         foreach ($zone in '_msdcs.corp.example.test', '2.0.192.in-addr.arpa') { foreach ($dc in 'dc1', 'dc2') { $script:world.zones[$zone][$dc].Update | Should -Be 'NonsecureAndSecure' -Because "$zone on $dc" } }
     }
 
+    It 'a controller that cannot be read at the set back keeps its own warning and command, and the others are set back' {
+        Mock Invoke-FakeRemote -ParameterFilter { $Name -eq 'ReadZone' -and $Server -like 'dc2*' -and $Arguments[0] -eq 'corp.example.test' -and (Get-PSCallStack).FunctionName -contains 'Write-TkZoneUpdate' } { throw 'injected: no answer' }
+        $script:world.tenkoRecordsDiffer = $true
+        $out = @(Invoke-FakeRun -Answers $script:FirstSitting 3>&1)
+        $out[-1] | Should -Be 4
+        $warnings = @($out | Where-Object { $_ -is [System.Management.Automation.WarningRecord] } | ForEach-Object { "$_" })
+        @($warnings | Where-Object { $_ -eq 'corp.example.test on dc2.corp.example.test is not set back from the freeze and takes no client registration; run: Set-DnsServerPrimaryZone -ComputerName dc2.corp.example.test -Name corp.example.test -DynamicUpdate NonsecureAndSecure' }).Count | Should -Be 1
+        $warnings | Should -Contain '1 controller zones are not set back from the freeze; each is named above with the command that sets it back'
+        @($warnings | Where-Object { $_ -like '* is left as it is on every controller*' }) | Should -BeNullOrEmpty
+        $script:world.zones['corp.example.test'].dc1.Update | Should -Be 'NonsecureAndSecure'
+        $script:world.zones['corp.example.test'].dc2.Update | Should -Be 'None' -Because 'a controller it cannot read is not written'
+    }
+
     It 'a controller that cannot be set back is named in a warning of its own with the command that sets it back' {
         $script:world.tenkoRecordsDiffer = $true
         $script:world.thawFailsOn = 'dc2'
@@ -2061,6 +2074,12 @@ Describe 'The DNS reverse' {
         $script:world.nsStaleOn = 'dc2'
         Invoke-FakeRun -Reverse -Answers @('corp.example.test', 'no') | Should -Be 2
         $script:lastError | Should -Match 'on dc2\.corp\.example\.test names the name servers .*tenko\.corp\.example\.test after the way back, not every controller and no Tenko'
+    }
+
+    It 'stops the way back when a controller''s apex NS set cannot be read' {
+        $script:world.nsUnreadOn = 'dc2'
+        Invoke-FakeRun -Reverse -Answers @('corp.example.test', 'no') | Should -Be 2
+        $script:lastError | Should -Match 'the apex NS set of corp\.example\.test on dc2\.corp\.example\.test could not be read after the way back: injected: the RPC server is unavailable'
     }
 
     It 'restores the export of phase 2 when the domain''s name is not typed' {

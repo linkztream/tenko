@@ -124,7 +124,7 @@ function Get-FakeWorld {
         # again, or always one more (cursorForm 'malformed', 'repeated', 'endless'); a serial
         # that moves on the PDC emulator once it was read, which Tenko's copy follows
         # (serialMoves).
-        tenkoData = @{}; txtUnread = $false; dhcidUnread = $false; cursorForm = ''; serialMoves = $false; pdcSerial = 7; lateRegistration = $null; unloadedOn = ''; windowsWrite = $null; appearsLate = $null; tenkoNs = @{}; nsStaleOn = ''
+        tenkoData = @{}; txtUnread = $false; dhcidUnread = $false; cursorForm = ''; serialMoves = $false; pdcSerial = 7; lateRegistration = $null; unloadedOn = ''; windowsWrite = $null; appearsLate = $null; tenkoNs = @{}; nsStaleOn = ''; nsUnreadOn = ''
         # A controller whose transfer list keeps Tenko out (listDropOn); one where a person or a
         # policy holds Secure whatever is set (updateHeldOn); one set to take updates again
         # while its records are read (reopenOn); every update setting written, 'dc|zone|value'.
@@ -207,10 +207,12 @@ function Get-FakeLive {
 }
 
 function New-FakeWin32Error {
-    # A DnsServer cmdlet's failure as Windows raises it, 'WIN32 <code>,<cmdlet>': one that
-    # -ErrorAction SilentlyContinue does not hold back in a remote block (lab, 2026-12-03).
-    param([System.Management.Automation.PSCmdlet]$Cmdlet, [int]$Code, [string]$Message)
-    $Cmdlet.ThrowTerminatingError([System.Management.Automation.ErrorRecord]::new([System.Exception]::new($Message), "WIN32 $Code", 'ObjectNotFound', $null))
+    # A DnsServer cmdlet's failure as Windows raises it, 'WIN32 <code>,<cmdlet>' (lab,
+    # 2026-12-03): Remove-DnsServerResourceRecord's terminating even under -ErrorAction
+    # SilentlyContinue; the Get cmdlets' (-Quiet) held back by it and terminating under Stop.
+    param([System.Management.Automation.PSCmdlet]$Cmdlet, [int]$Code, [string]$Message, [switch]$Quiet)
+    $record = [System.Management.Automation.ErrorRecord]::new([System.Exception]::new($Message), "WIN32 $Code", 'ObjectNotFound', $null)
+    if ($Quiet) { $Cmdlet.WriteError($record) } else { $Cmdlet.ThrowTerminatingError($record) }
 }
 
 function ConvertFrom-FakeWire {
@@ -401,8 +403,8 @@ function Invoke-FakeRemote {
             # A controller that never hosted the zone holds none either.
             if ($null -eq $w.zones[$a[0]][$s]) { $w.zones[$a[0]][$s] = @{ Type = 'None'; Ds = $false; Registry = @{} } }
             $z = $w.zones[$a[0]][$s]
-            # A zone the server lacks fails with WIN32 9601, by the class the lab measured for 9714.
-            function Get-DnsServerZone { [CmdletBinding()] param([string]$Name) if (-not ($w.unloadedOn -eq $s -and $z.Ds) -and $z.Type -ne 'None') { [pscustomobject]@{ ZoneType = $z.Type } } else { New-FakeWin32Error $PSCmdlet 9601 "Failed to get the zone information for $Name on server $s." } }
+            # A zone the server lacks fails with WIN32 9601 (lab, 2026-12-03).
+            function Get-DnsServerZone { [CmdletBinding()] param([string]$Name) if (-not ($w.unloadedOn -eq $s -and $z.Ds) -and $z.Type -ne 'None') { [pscustomobject]@{ ZoneType = $z.Type } } else { New-FakeWin32Error $PSCmdlet 9601 "Failed to get the zone information for $Name on server $s." -Quiet } }
             function ConvertTo-DnsServerSecondaryZone { param([string]$Name, [string[]]$MasterServers, [string]$ZoneFile, [switch]$Force) [void]$w.calls.Add("$s|convert"); $z.Type = 'Secondary'; $z.Ds = $false; $w.directory = @($w.directory | Where-Object { $_ -ne $Name }) }
             function Add-DnsServerSecondaryZone { param([string]$Name, [string[]]$MasterServers, [string]$ZoneFile) [void]$w.calls.Add("$s|add"); $z.Type = 'Secondary'; $z.Ds = $false }
             function Start-DnsServerZoneTransfer { [CmdletBinding(SupportsShouldProcess)] param([string]$Name, [switch]$FullTransfer) if ($PSCmdlet.ShouldProcess($Name) -and $FullTransfer) { [void]$w.calls.Add("$s|full-transfer") } }
@@ -424,8 +426,9 @@ function Invoke-FakeRemote {
             # A fix-up that leaves every name below the apex as it was (fixIgnored).
             $fixes = @($a[1] | Where-Object { $null -ne $_ -and -not ($w.fixIgnored -and $_.Name -ne '@') })
             # The script's own block against Windows' record cmdlets as the lab measured them: a
-            # removal of a name and type the copy lacks fails with WIN32 9714 (2026-12-03); the
-            # adds land, and the copy takes the fixes after the block. A write of the start of
+            # removal of a name and type the copy lacks fails with WIN32 9714 through
+            # -ErrorAction SilentlyContinue, whether the name holds other types or none
+            # (2026-12-03). The adds land, and the copy takes the fixes after the block. A write of the start of
             # authority that changes nothing fails with WIN32 9711; one that soaIgnored drops is
             # accepted without an error.
             function Remove-DnsServerResourceRecord {
@@ -498,13 +501,13 @@ function Invoke-FakeRemote {
         'ReadZone' {
             # The apex NS set as the server holds it; a controller other than the PDC emulator adds
             # itself when it loads the directory copy, the converting one never does (lab,
-            # 2026-12-01); one that kept Tenko's (nsStaleOn).
+            # 2026-12-01); one that kept Tenko's (nsStaleOn); one whose read of it fails (nsUnreadOn).
             $z = $w.zones[$a[0]][$s]
             $held = $(if ($z.Type -eq 'Secondary') { Get-FakeLive $a[0] } elseif (-not $z.Ds) { @($w.copies[$a[0]]) } else { @($w.records[$a[0]]) })
             $ns = @($held | Where-Object { $_.Name -eq '@' -and $_.Type -eq 'NS' } | ForEach-Object { $_.Data })
             if ($z.Ds -and $s -ne 'dc1' -and $ns -notcontains "$s.$domain") { $ns += "$s.$domain" }
             if ($w.nsStaleOn -eq $s) { $ns += "tenko.$domain" }
-            @{ Type = $z.Type; Ds = $z.Ds; Update = $z.Update; Ns = $ns }
+            @{ Type = $z.Type; Ds = $z.Ds; Update = $z.Update; Ns = $ns; NsError = $(if ($w.nsUnreadOn -eq $s) { 'injected: the RPC server is unavailable' } else { '' }) }
         }
         'ReadLeases' { Assert-FakeServiceRunning $s; if ($a[0] -eq '192.0.2.0') { @{ Ip = '192.0.2.101'; Client = '00-00-5e-00-53-11' }; $w.leases } }
         'StopDhcp' {

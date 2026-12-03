@@ -87,6 +87,15 @@ Describe 'The remote blocks' {
         (@($lists.Secondaries) + @($lists.NotifyServers)).Count | Should -Be 0
     }
 
+    It 'ReadZone answers the update setting when the apex NS read fails, and names that failure' {
+        # The thaw needs the setting alone; the way back reads NsError.
+        function Get-DnsServerZone { [pscustomobject]@{ ZoneType = 'Primary'; IsDsIntegrated = $true; DynamicUpdate = 'None' } }
+        function Get-DnsServerResourceRecord { [CmdletBinding()] param([string]$ZoneName, [string]$Name, [string]$RRType) throw 'the RPC server is unavailable' }
+        $zone = @(& $script:TkRemote.ReadZone 'corp.example.test')[0]
+        $zone.Update | Should -Be 'None'
+        $zone.NsError | Should -Be 'the RPC server is unavailable'
+    }
+
     It 'no block assigns to a variable of its own parameter''s name, whose type would convert the value (names ignore case)' {
         foreach ($name in $script:TkRemote.Keys) {
             $ast = $script:TkRemote[$name].Ast
