@@ -72,6 +72,21 @@ Describe 'The remote blocks' {
         }
     }
 
+    It 'ReadZones and SetZoneLists list no empty server where Windows names none' {
+        # Windows leaves an empty list unset; piped, that unset value was one empty string
+        # (lab, 2026-12-03: NotifyServers came back as one ''), and no forwarder was one ''.
+        $fakeZone = [pscustomobject]@{ ZoneName = 'corp.example.test'; ZoneType = 'Primary'; IsAutoCreated = $false; IsDsIntegrated = $false; ReplicationScope = 'None'; DynamicUpdate = 'None'; IsReverseLookupZone = $false; SecureSecondaries = 'NoTransfer'; Notify = 'NoNotify'; SecondaryServers = $null; NotifyServers = $null; MasterServers = $null }
+        function Get-DnsServerZone { $fakeZone }
+        function Get-DnsServerResourceRecord { }
+        function Get-DnsServerForwarder { [pscustomobject]@{ IPAddress = $null } }
+        function Get-DnsServerScavenging { [pscustomobject]@{ ScavengingState = $false } }
+        function Set-DnsServerPrimaryZone { }
+        $rows = @(& $script:TkRemote.ReadZones)
+        (@($rows[0].Secondaries) + @($rows[0].NotifyServers) + @($rows[0].Masters) + @($rows[1].Masters)).Count | Should -Be 0
+        $lists = @(& $script:TkRemote.SetZoneLists 'corp.example.test' @() 'NoTransfer' 'NoNotify' @())[0]
+        (@($lists.Secondaries) + @($lists.NotifyServers)).Count | Should -Be 0
+    }
+
     It 'no block assigns to a variable of its own parameter''s name, whose type would convert the value (names ignore case)' {
         foreach ($name in $script:TkRemote.Keys) {
             $ast = $script:TkRemote[$name].Ast

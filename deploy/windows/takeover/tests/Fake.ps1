@@ -80,8 +80,9 @@ function Get-FakeWorld {
             "_msdcs.$($script:FakeDomain)" = @([pscustomobject]@{ Name = '_ldap._tcp.dc'; Type = 'SRV'; Data = "0 100 389 dc1.$($script:FakeDomain)" }) + $apexNs
             '2.0.192.in-addr.arpa' = @([pscustomobject]@{ Name = '120'; Type = 'PTR'; Data = "pc1.$($script:FakeDomain)" }) + $apexNs
         }
-        # Records Tenko serves beside the flip-time ones, which a secondary of it then holds.
-        tenkoAdds = @{}
+        # Records Tenko serves beside the flip-time ones, which a secondary of it then holds;
+        # flip-time ones it deleted since, 'name|type' by zone (tenkoDrops).
+        tenkoAdds = @{}; tenkoDrops = @{}
         directory = @($script:FakeDomain, "_msdcs.$($script:FakeDomain)", '2.0.192.in-addr.arpa')
         services = @{ dc1 = @{ Status = 'Running'; Start = 'Automatic'; Serving = $true }; dc2 = @{ Status = 'Running'; Start = 'Automatic'; Serving = $true } }
         authorized = [System.Collections.ArrayList]@('dc1', 'dc2')
@@ -202,7 +203,14 @@ function Get-FakeLive {
     $w = $script:world
     $records = @($w.records[$Zone])
     if ($w.tenkoNs.ContainsKey($Zone)) { $records = @($records | Where-Object { -not ($_.Name -eq '@' -and $_.Type -eq 'NS') }) + @($w.tenkoNs[$Zone] | ForEach-Object { [pscustomobject]@{ Name = '@'; Type = 'NS'; Data = ([string]$_).TrimEnd('.') } }) }
-    return @($records + @($(if ($w.tenkoAdds.ContainsKey($Zone)) { $w.tenkoAdds[$Zone] })) | Where-Object { $null -ne $_ })
+    return @($records + @($(if ($w.tenkoAdds.ContainsKey($Zone)) { $w.tenkoAdds[$Zone] })) | Where-Object { $null -ne $_ -and @($w.tenkoDrops[$Zone]) -notcontains "$($_.Name)|$($_.Type)" })
+}
+
+function New-FakeWin32Error {
+    # A DnsServer cmdlet's failure as Windows raises it, 'WIN32 <code>,<cmdlet>': one that
+    # -ErrorAction SilentlyContinue does not hold back in a remote block (lab, 2026-12-03).
+    param([System.Management.Automation.PSCmdlet]$Cmdlet, [int]$Code, [string]$Message)
+    $Cmdlet.ThrowTerminatingError([System.Management.Automation.ErrorRecord]::new([System.Exception]::new($Message), "WIN32 $Code", 'ObjectNotFound', $null))
 }
 
 function ConvertFrom-FakeWire {
@@ -393,7 +401,8 @@ function Invoke-FakeRemote {
             # A controller that never hosted the zone holds none either.
             if ($null -eq $w.zones[$a[0]][$s]) { $w.zones[$a[0]][$s] = @{ Type = 'None'; Ds = $false; Registry = @{} } }
             $z = $w.zones[$a[0]][$s]
-            function Get-DnsServerZone { [CmdletBinding()] param([string]$Name) if (-not ($w.unloadedOn -eq $s -and $z.Ds) -and $z.Type -ne 'None') { [pscustomobject]@{ ZoneType = $z.Type } } }
+            # A zone the server lacks fails with WIN32 9601, by the class the lab measured for 9714.
+            function Get-DnsServerZone { [CmdletBinding()] param([string]$Name) if (-not ($w.unloadedOn -eq $s -and $z.Ds) -and $z.Type -ne 'None') { [pscustomobject]@{ ZoneType = $z.Type } } else { New-FakeWin32Error $PSCmdlet 9601 "Failed to get the zone information for $Name on server $s." } }
             function ConvertTo-DnsServerSecondaryZone { param([string]$Name, [string[]]$MasterServers, [string]$ZoneFile, [switch]$Force) [void]$w.calls.Add("$s|convert"); $z.Type = 'Secondary'; $z.Ds = $false; $w.directory = @($w.directory | Where-Object { $_ -ne $Name }) }
             function Add-DnsServerSecondaryZone { param([string]$Name, [string[]]$MasterServers, [string]$ZoneFile) [void]$w.calls.Add("$s|add"); $z.Type = 'Secondary'; $z.Ds = $false }
             function Start-DnsServerZoneTransfer { [CmdletBinding(SupportsShouldProcess)] param([string]$Name, [switch]$FullTransfer) if ($PSCmdlet.ShouldProcess($Name) -and $FullTransfer) { [void]$w.calls.Add("$s|full-transfer") } }
@@ -413,15 +422,23 @@ function Invoke-FakeRemote {
         }
         'ApplyZoneFix' {
             # A fix-up that leaves every name below the apex as it was (fixIgnored).
-            foreach ($fix in @($a[1] | Where-Object { $null -ne $_ -and -not ($w.fixIgnored -and $_.Name -ne '@') })) {
-                $w.copies[$a[0]] = @(@($w.copies[$a[0]] | Where-Object { -not ($_.Name -eq $fix.Name -and @($fix.Types) -contains $_.Type) }) + @($fix.Records | ForEach-Object { [pscustomobject]@{ Name = $fix.Name; Type = $_.Type; Data = $_.Data } }))
+            $fixes = @($a[1] | Where-Object { $null -ne $_ -and -not ($w.fixIgnored -and $_.Name -ne '@') })
+            # The script's own block against Windows' record cmdlets as the lab measured them: a
+            # removal of a name and type the copy lacks fails with WIN32 9714 (2026-12-03); the
+            # adds land, and the copy takes the fixes after the block. A write of the start of
+            # authority that changes nothing fails with WIN32 9711; one that soaIgnored drops is
+            # accepted without an error.
+            function Remove-DnsServerResourceRecord {
+                [CmdletBinding()]
+                param([string]$ZoneName, [string]$Name, [string]$RRType, [switch]$Force)
+                if (@($w.copies[$ZoneName] | Where-Object { $_.Name -eq $Name -and $_.Type -eq $RRType }).Count -eq 0) { New-FakeWin32Error $PSCmdlet 9714 "Failed to get $Name record in $ZoneName zone on server $s." }
             }
-            # An administrator of the PDC emulator may change a time to live meanwhile (ttlTamper).
-            if ($w.ttlTamper) { $w.copies[$a[0]] = @($w.copies[$a[0]] | ForEach-Object { if ($_.Name -eq 'pc1') { [pscustomobject]@{ Name = $_.Name; Type = $_.Type; Data = $_.Data; Ttl = '1' } } else { $_ } }) }
-            $w.fixed[$a[0]] = $true
-            # The start of authority through the script's own block, against Windows' record
-            # cmdlets as the lab measured them: a write that changes nothing fails with WIN32
-            # 9711; one that soaIgnored drops is accepted without an error.
+            function Add-DnsServerResourceRecord { }
+            function Add-DnsServerResourceRecordA { }
+            function Add-DnsServerResourceRecordAAAA { }
+            function Add-DnsServerResourceRecordCName { }
+            function Add-DnsServerResourceRecordPtr { }
+            function Add-DnsServerResourceRecordMX { }
             function Get-DnsServerResourceRecord {
                 param([string]$ZoneName, [string]$RRType, [string]$Name)
                 $record = [pscustomobject]@{ RecordData = [pscustomobject]@{ PrimaryServer = $script:world.soa[$ZoneName][0]; ResponsiblePerson = $script:world.soa[$ZoneName][1] } }
@@ -436,7 +453,13 @@ function Invoke-FakeRemote {
                 $script:world.soaSet[$ZoneName] = $names -join ' '
                 if (-not $script:world.soaIgnored) { $script:world.soa[$ZoneName] = $names }
             }
-            & $script:TkRemote.ApplyZoneFix $a[0] @() $a[2] $a[3]
+            & $script:TkRemote.ApplyZoneFix $a[0] $fixes $a[2] $a[3]
+            foreach ($fix in $fixes) {
+                $w.copies[$a[0]] = @(@($w.copies[$a[0]] | Where-Object { -not ($_.Name -eq $fix.Name -and @($fix.Types) -contains $_.Type) }) + @($fix.Records | ForEach-Object { [pscustomobject]@{ Name = $fix.Name; Type = $_.Type; Data = $_.Data } }))
+            }
+            # An administrator of the PDC emulator may change a time to live meanwhile (ttlTamper).
+            if ($w.ttlTamper) { $w.copies[$a[0]] = @($w.copies[$a[0]] | ForEach-Object { if ($_.Name -eq 'pc1') { [pscustomobject]@{ Name = $_.Name; Type = $_.Type; Data = $_.Data; Ttl = '1' } } else { $_ } }) }
+            $w.fixed[$a[0]] = $true
         }
         'RestoreZone' {
             $z = $w.zones[$a[0]][$s]

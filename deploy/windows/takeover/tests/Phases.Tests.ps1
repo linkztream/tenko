@@ -1154,6 +1154,18 @@ Describe 'Every controller: the transfer lists and the freeze' {
         }
     }
 
+    It 'leaves a zone as it is on every controller when a person set its update setting on one during the window: the setting is one replicated value' {
+        # A write of the zone's setting on dc1 would reach dc2 at its directory poll and replace
+        # the person's value there (lab, 2026-12-03).
+        Mock Start-Sleep { [void]$script:world.calls.Add("sleep|$Seconds"); $script:world.slept += $Seconds; $script:world.zones['corp.example.test'].dc2.Update = 'Secure' }
+        $out = @(Invoke-FakeRun -Answers $script:FirstSitting 3>&1)
+        $out[-1] | Should -Be 4
+        @($script:world.updates | Where-Object { $_ -like '*|corp.example.test|NonsecureAndSecure' }) | Should -BeNullOrEmpty
+        $script:world.zones['corp.example.test'].dc2.Update | Should -Be 'Secure'
+        @($out | Where-Object { "$_" -like 'corp.example.test is left as it is on every controller: dc2.corp.example.test shows Secure, *the script did not set it back*' }).Count | Should -Be 1
+        foreach ($zone in '_msdcs.corp.example.test', '2.0.192.in-addr.arpa') { foreach ($dc in 'dc1', 'dc2') { $script:world.zones[$zone][$dc].Update | Should -Be 'NonsecureAndSecure' -Because "$zone on $dc" } }
+    }
+
     It 'a controller that cannot be set back is named in a warning of its own with the command that sets it back' {
         $script:world.tenkoRecordsDiffer = $true
         $script:world.thawFailsOn = 'dc2'
@@ -2085,6 +2097,15 @@ Describe 'The DNS reverse' {
         # The conversion already named the PDC emulator, so nothing was written: Windows refuses a write that changes nothing.
         $script:world.soa['corp.example.test'] | Should -Be @('dc1.corp.example.test.', 'hostmaster.corp.example.test.')
         $script:world.soaSet.Count | Should -Be 0
+    }
+
+    It 'sets back a locator record Tenko deleted: the removal of a name and type the copy lacks does not stop the way back' {
+        $script:world.tenkoAdds.Remove('_msdcs.corp.example.test')
+        $script:world.tenkoDrops['_msdcs.corp.example.test'] = @('_ldap._tcp.dc|SRV')
+        $out = @(Invoke-FakeRun -Reverse -Answers @('corp.example.test', 'no') 6>&1)
+        $out[-1] | Should -Be 5 -Because $script:lastError
+        ($out -join "`n") | Should -Match '!- _ldap\._tcp\.dc\._msdcs\.corp\.example\.test SRV 0 100 389 dc1\.corp\.example\.test'
+        @($script:world.records['_msdcs.corp.example.test'] | Where-Object { $_.Type -eq 'SRV' } | ForEach-Object { $_.Data }) | Should -Be @('0 100 389 dc1.corp.example.test')
     }
 
     It 'writes the start of authority back where its flip-time responsible person differs from the one Tenko served' {

@@ -30,8 +30,17 @@ Describe 'The host' {
         Mock Get-TkTokenSid { @('S-1-5-21-1000-2000-3000-512') }
     }
 
+    It 'refuses Constrained Language with exit 1 and its reason, before any statement that language forbids' -Skip:(-not $windows) {
+        # Runner: Windows only. The file as the operator starts it: a child process of this
+        # edition in a session of that mode (lab, 2026-12-03: the first .NET call stopped it).
+        $command = "`$ExecutionContext.SessionState.LanguageMode = 'ConstrainedLanguage'; & '$($scriptPath -replace "'", "''")' -Reverse; exit `$LASTEXITCODE"
+        $out = @(& (Get-Process -Id $PID).Path -NoProfile -NonInteractive -Command $command 2>&1 | ForEach-Object { "$_" })
+        $LASTEXITCODE | Should -Be 1 -Because ($out -join "`n")
+        # Without white space: the error view wraps the line at the console's width.
+        (($out -join '') -replace '\s') | Should -BeLike '*PowerShellrunsthisscriptinConstrainedLanguage:thedomain''sAppLockerorAppControlforBusinesspolicymustallowthefile*'
+    }
+
     It 'refuses <case> with exit 1' -Skip:(-not $windows) -ForEach @(
-        @{ case = 'Constrained Language'; setup = { Mock Get-TkLanguageMode { 'ConstrainedLanguage' } }; message = '*App Control*' }
         @{ case = 'a copy that is not a release build'; setup = { $script:TkVersion = '' }; message = '*not a release build*' }
         @{ case = 'an unelevated process'; setup = { Mock Test-TkElevated { $false } }; message = '*elevated*' }
         @{ case = 'a logon outside Domain Admins'; setup = { Mock Get-TkTokenSid { @('S-1-5-21-1000-2000-3000-513', 'S-1-5-32-544') } }; message = '*Domain Admins*' }
