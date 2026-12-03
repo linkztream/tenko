@@ -547,6 +547,10 @@ fn unchanged(old: &RrSet, new: &RrSet) -> bool {
 /// Merges a group with what the store holds at its owner name; `listed` holds the RRsets
 /// the file listed before, and `earlier` the types listed before at this name
 /// that the view does not hold (the preview's, which writes nothing).
+#[allow(
+    clippy::too_many_lines,
+    reason = "one owner's merge: the RRsets, the owner check and the deletes of replace"
+)]
 fn merge_group(
     view: &dyn ReadView,
     merge: &Merge<'_>,
@@ -595,11 +599,11 @@ fn merge_group(
                 new.origin = Origin::Manual;
             }
             let mut union = old.rdata.clone();
-            for data in new.rdata {
-                if !union.contains(&data) {
-                    union.push(data);
-                }
-            }
+            union.extend(
+                new.rdata
+                    .into_iter()
+                    .filter(|data| !old.rdata.contains(data)),
+            );
             new.rdata = union;
         }
         if let Err(error) = new.check(&merge.zone.name) {
@@ -650,9 +654,8 @@ fn merge_group(
         return Ok(GroupWrites::default());
     }
     let mut out = GroupWrites {
-        writes: Vec::with_capacity(writes.len()),
         deletes,
-        types: Vec::with_capacity(writes.len()),
+        ..GroupWrites::default()
     };
     for (old, new, again, pick) in writes {
         out.types.push(new.rtype);
@@ -1628,7 +1631,7 @@ impl StepHandler for ChunkStep {
         // The groups of the batch in flight, kept to plan them again after a stale attempt;
         // each stale attempt keeps half of them, down to one owner name.
         let mut groups: Vec<Group> = Vec::new();
-        let (mut written, mut stale) = (0, 0);
+        let (mut written, mut misses) = (0, 0);
         while !groups.is_empty() || (state.groups.more() && (last || written < run.chunk)) {
             let view = cx.store.read(ReadConsistency::Local).await?;
             let zone = ZoneService::zone(view.as_ref(), run.request.zone)
@@ -1693,10 +1696,10 @@ impl StepHandler for ChunkStep {
                 written += plan.diff.len();
                 state.absorb(plan);
                 groups.clear();
-                stale = 0;
+                misses = 0;
                 continue;
             }
-            retry(&mut stale, run.attempts, &state.report)?;
+            retry(&mut misses, run.attempts, &state.report)?;
             state.groups.give_back(groups.drain(planned.div_ceil(2)..));
         }
         tracing::info!(
@@ -1781,7 +1784,7 @@ async fn finish(
         // the scan makes the page stale: it is read again, and the row, newer than the
         // import, stays. The page counts once, when it commits.
         let budget = batch_budget(cx.store.max_batch_bytes());
-        let (mut after, mut stale): (Option<Vec<u8>>, u32) = (None, 0);
+        let (mut after, mut misses): (Option<Vec<u8>>, u32) = (None, 0);
         loop {
             let view = cx.store.read(ReadConsistency::Local).await?;
             let zone = ZoneService::zone(view.as_ref(), run.request.zone)
@@ -1816,11 +1819,11 @@ async fn finish(
                     .commit(cx, view.as_ref(), &zone, &scope, &stamp, run.journal)
                     .await?
             {
-                (after, stale) = (last, 0);
+                (after, misses) = (last, 0);
                 state.report.removed += plan.report.removed;
                 continue;
             }
-            retry(&mut stale, run.attempts, &state.report)?;
+            retry(&mut misses, run.attempts, &state.report)?;
         }
     }
     let view = cx.store.read(ReadConsistency::Local).await?;
@@ -1853,7 +1856,7 @@ async fn finish(
         );
     }
     let file_soa = state.groups.soa.clone();
-    let mut stale = 0;
+    let mut misses = 0;
     loop {
         let view = cx.store.read(ReadConsistency::Local).await?;
         let row = ZoneService::zone(view.as_ref(), run.request.zone).map_err(coded)?;
@@ -1915,7 +1918,7 @@ async fn finish(
             report.revision = Some(revision);
             return Ok(report.clone());
         }
-        retry(&mut stale, run.attempts, report)?;
+        retry(&mut misses, run.attempts, report)?;
     }
 }
 
