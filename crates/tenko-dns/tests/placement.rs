@@ -88,7 +88,7 @@ fn glue(ip: &str, choice: u8, block: &str) -> RecordData {
 type Shape = (
     (usize, bool, bool, bool),
     Vec<(bool, bool, bool, usize)>,
-    (bool, bool),
+    (bool, bool, usize),
     Vec<(usize, u8, usize, usize, bool)>,
     Vec<(u8, bool)>,
 );
@@ -128,9 +128,10 @@ fn world((top, blocks, v6, glues, extra): Shape) -> World {
         }
     }
     let v6_32 = v6.0.then(|| add(kind_zone(V6_32, ZoneKind::Primary, true)));
-    let v6_64 = v6.1.then(|| add(kind_zone(V6_64, ZoneKind::Primary, true)));
+    let v6_64 = v6.1.then(|| add(kind_zone(V6_64, KINDS[v6.2 % 2], true)));
     // The IPv6 address's rows go into the zone that holds its name, as a person writes them.
     let v6_holder = v6_64.or(v6_32).unwrap_or(parent);
+    let v6_wild = format!("*.{}", data.zones[&v6_holder].name);
     let scope = |inside: bool| {
         if inside {
             internal()
@@ -168,7 +169,7 @@ fn world((top, blocks, v6, glues, extra): Shape) -> World {
             .last()
             .unwrap_or_default()
             .to_owned();
-        match (what % 11, upper, &first_block) {
+        match (what % 13, upper, &first_block) {
             (0, Some(upper), _) => put(
                 upper,
                 inside,
@@ -245,6 +246,22 @@ fn world((top, blocks, v6, glues, extra): Shape) -> World {
                 dname("elsewhere.example.test"),
                 Origin::Manual,
             ),
+            (11, ..) => put(
+                v6_holder,
+                inside,
+                &v6_wild,
+                RecordData::Ptr {
+                    target: name("wild.example.test"),
+                },
+                Origin::Manual,
+            ),
+            (12, ..) => put(
+                v6_holder,
+                inside,
+                &v6_wild,
+                cname("elsewhere.example.test"),
+                Origin::Manual,
+            ),
             // The RFC 2317 delegation of the block in its parent.
             (10, _, Some((_, apex))) => {
                 put(parent, inside, apex, ns("ns1.example.test"), Origin::Manual);
@@ -262,12 +279,12 @@ fn shapes() -> impl Strategy<Value = Shape> {
             (any::<bool>(), any::<bool>(), any::<bool>(), 0..2usize),
             BLOCKS.len(),
         ),
-        (any::<bool>(), any::<bool>()),
+        (any::<bool>(), any::<bool>(), 0..2usize),
         prop::collection::vec(
             (0..5usize, 0..8u8, 0..4usize, 0..4usize, any::<bool>()),
             0..6,
         ),
-        prop::collection::vec((0..11u8, any::<bool>()), 0..4),
+        prop::collection::vec((0..13u8, any::<bool>()), 0..4),
     )
 }
 
@@ -453,7 +470,7 @@ fn blocks_world(
     world((
         (parent, true, false, false),
         all,
-        (false, false),
+        (false, false, 0),
         glues,
         Vec::new(),
     ))
