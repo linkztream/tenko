@@ -6,8 +6,9 @@
 //! asks this module whether the process runs as root (on Windows: as `SYSTEM`, as an
 //! elevated member of Administrators, or with a token that holds a privilege acting beyond
 //! its account, see the module `token`; a Windows token that cannot be read in time counts
-//! as privileged) and whether this binary's own file, the data directory or another
-//! directory the command uses belongs to an account other than the privileged ones. When both
+//! as privileged) and whether this binary's own file, its directory, the data directory or
+//! another directory the command uses belongs to an account other than the privileged ones,
+//! or lets another account write it (an access list, or a group or other write bit). When both
 //! hold, the command does not run: the process exits with status 2 (`exit::USAGE`) and
 //! prints one line that names the code, the file and its owner, and the same command in
 //! the form that runs it as that account (`runuser -u <account> -- tenko …` on Linux).
@@ -62,9 +63,10 @@ pub struct Owner {
     /// Whether the account is one that may own what a privileged process uses: root on
     /// Unix; `SYSTEM`, Administrators or the trusted installer on Windows.
     pub privileged: bool,
-    /// The other accounts its access list lets write it (Windows; empty on Unix, where the
-    /// owner alone decides): `service install` makes Administrators the owner of the data
-    /// directory and gives the service account full control through an entry.
+    /// Who else may write it. Windows: the SIDs its access list lets write it (`service
+    /// install` makes Administrators the owner of the data directory and gives the service
+    /// account full control through an entry). Unix: `group <gid>` and `others` when its
+    /// mode lets them write it.
     pub writers: Vec<String>,
 }
 
@@ -136,8 +138,10 @@ pub struct Refusal {
     pub command: &'static str,
     /// The file or directory that belongs to another account.
     pub path: PathBuf,
-    /// Whether `path` is this binary's own file.
+    /// Whether `path` is this binary's own file or the directory that holds it.
     pub binary: bool,
+    /// Whether `path` is the directory that holds this binary.
+    pub exe_dir: bool,
     /// Its owner, or why it could not be read.
     pub owner: Result<Owner, String>,
     /// The arguments of the command line after the program name.
@@ -165,7 +169,9 @@ impl Refusal {
 
 impl fmt::Display for Refusal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let what = if self.binary {
+        let what = if self.exe_dir {
+            "the directory of this executable"
+        } else if self.binary {
             "this executable"
         } else {
             "the directory"
@@ -194,8 +200,9 @@ impl fmt::Display for Refusal {
         match &self.owner {
             Ok(owner) if written_by_others => write!(
                 f,
-                "{what} {} belongs to {owner}, and its access list lets {} write it; ",
+                "{what} {} belongs to {owner}, and its {} lets {} write it; ",
                 self.path.display(),
+                if cfg!(windows) { "access list" } else { "mode" },
                 owner.writers.join(", ")
             )?,
             Ok(owner) => write!(f, "{what} {} belongs to {owner}; ", self.path.display())?,
@@ -215,6 +222,19 @@ impl fmt::Display for Refusal {
                  <folder>\\tenko.toml), remove every other entry that writes (icacls <folder> \
                  lists them; icacls <folder> /remove:g <account>), check tenko.toml, then repair \
                  the installation (msiexec /fa <package>) and run the command again",
+            )
+        } else if written_by_others && !cfg!(windows) {
+            write!(
+                f,
+                "only root may write it: chmod go-w {}",
+                shell_word(&self.path.to_string_lossy())
+            )
+        } else if written_by_others && self.binary {
+            f.write_str(
+                "only SYSTEM and Administrators may write this executable and its directory: \
+                 remove every other entry that writes (icacls <path> lists them; icacls <path> \
+                 /remove:g <account>), or run the MSI's payload C:\\Program \
+                 Files\\Tenko\\tenko.exe instead",
             )
         } else if written_by_others {
             f.write_str(
@@ -489,10 +509,11 @@ fn check_with(
         Privilege::Unprivileged | Privilege::Unknown => return None,
     };
     let command = cli.command.name();
-    let refusal = |path: PathBuf, binary: bool, owner: Result<Owner, String>| Refusal {
+    let refusal = |path: PathBuf, binary: bool, exe_dir: bool, owner| Refusal {
         command,
         path,
         binary,
+        exe_dir,
         owner,
         arguments: arguments.to_vec(),
         why: why.clone(),
@@ -502,13 +523,14 @@ fn check_with(
     // Another account's file, or one whose owner cannot be read, refuses (fail closed). A
     // path that does not exist yet would be created in its nearest existing ancestor, which
     // decides in its place.
-    // `setup token` only reads one file, which it takes in the token's shape alone; an
-    // installed Windows node has no other way to show the token before setup.
+    // `setup token` only reads one file of the data directory, which it takes in the token's
+    // shape alone; an installed Windows node has no other way to show the token before
+    // setup. The executable and its directory get no such exception: what runs is theirs.
     let reads_only = matches!(
         &cli.command,
         Command::Setup(args) if matches!(args.action, Some(SetupCommand::Token(_)))
     );
-    let unsafe_owner = |path: &Path| {
+    let unsafe_owner = |path: &Path, reads_only: bool| {
         for candidate in path.ancestors() {
             match facts.owner(candidate) {
                 Ok(None) => {}
@@ -521,14 +543,21 @@ fn check_with(
         }
         None
     };
-    if let Some(exe) = facts.exe()
-        && let Some((path, owner)) = unsafe_owner(&exe)
-    {
-        return Some(refusal(path, true, owner));
+    // Whoever may write the executable's directory can swap the file or put a library beside
+    // it that Windows loads before `main`; the guard then refuses what it cannot prevent. The
+    // directories above it are not read yet (F179 part (a)), which will only add to `Owner`,
+    // `host::owner` and the refusal's text.
+    if let Some(exe) = facts.exe() {
+        let dir = exe.parent().map(|dir| (dir, true));
+        for (path, exe_dir) in std::iter::once((exe.as_path(), false)).chain(dir) {
+            if let Some((path, owner)) = unsafe_owner(path, false) {
+                return Some(refusal(path, true, exe_dir, owner));
+            }
+        }
     }
     for path in paths {
-        if let Some((path, owner)) = unsafe_owner(&path) {
-            return Some(refusal(path, false, owner));
+        if let Some((path, owner)) = unsafe_owner(&path, reads_only) {
+            return Some(refusal(path, false, false, owner));
         }
     }
     None
@@ -572,17 +601,28 @@ mod host {
     }
 
     pub(super) fn owner(path: &Path) -> Result<Option<Owner>, String> {
-        let uid = match std::fs::metadata(path) {
-            Ok(metadata) => metadata.uid(),
+        let metadata = match std::fs::metadata(path) {
+            Ok(metadata) => metadata,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error.to_string()),
         };
+        let (uid, mode) = (metadata.uid(), metadata.mode());
+        // The sticky bit does not help: others still add entries to the directory. Group 0 is
+        // no exception: its members need not be root. With an access list, the group bits
+        // are its mask, so a named entry that writes shows here too.
+        let writers = [
+            (0o020, format!("group {}", metadata.gid())),
+            (0o002, "others".to_owned()),
+        ]
+        .into_iter()
+        .filter_map(|(bit, who)| (mode & bit != 0).then_some(who))
+        .collect();
         let passwd = std::fs::read_to_string("/etc/passwd").unwrap_or_default();
         Ok(Some(Owner {
             id: uid.to_string(),
             name: account_name(&passwd, uid),
             privileged: uid == 0,
-            writers: Vec::new(),
+            writers,
         }))
     }
 
@@ -905,9 +945,14 @@ mod acl {
         let descriptor = sddl
             .and_then(parse_sddl)
             .ok_or_else(|| "its security descriptor could not be read".to_owned())?;
+        let mut writers = writers(&descriptor);
+        // A NULL list (`D:NO_ACCESS_CONTROL`) has no entries and lets everyone do everything.
+        if sddl.is_some_and(|sddl| sddl.contains("NO_ACCESS_CONTROL")) {
+            writers.push("S-1-1-0".to_owned());
+        }
         Ok(Owner {
             privileged: PRIVILEGED.contains(&descriptor.owner.as_str()),
-            writers: writers(&descriptor),
+            writers,
             id: descriptor.owner,
             name: name.map(str::to_owned),
         })
@@ -964,13 +1009,14 @@ mod acl {
     }
 
     /// The SIDs other than the privileged ones that an allowing entry lets write; a rights
-    /// field that cannot be read counts as writing (fail closed).
+    /// field that cannot be read counts as writing, and every kind of entry but the denying
+    /// ones (`D`, `OD`, `XD`) as allowing, also a kind it does not know (fail closed).
     pub(super) fn writers(descriptor: &Descriptor) -> Vec<String> {
         let mut writers: Vec<String> = descriptor
             .entries
             .iter()
             .filter(|entry| {
-                entry.kind == "A"
+                !matches!(entry.kind.as_str(), "D" | "OD" | "XD")
                     && !CREATOR_OWNER.contains(&entry.sid.as_str())
                     && !PRIVILEGED.contains(&entry.sid.as_str())
             })
@@ -2138,9 +2184,15 @@ mod tests {
                 .unwrap_or_else(|| panic!("{args:?} is refused"));
             assert_eq!(refusal.path, data, "{args:?}");
             let line = refusal.to_string();
+            // The writers come from an access list on Windows and from a mode on Unix.
+            let (list, advice) = if cfg!(windows) {
+                ("access list", "no way yet to run this command as that account by hand")
+            } else {
+                ("mode", "only root may write it: chmod go-w ")
+            };
             assert!(
-                line.contains("its access list lets S-1-5-80-1111111111-2222222222-3333333333-4444444444-555555555 write it")
-                    && line.contains("no way yet to run this command as that account by hand"),
+                line.contains(&format!("its {list} lets S-1-5-80-1111111111-2222222222-3333333333-4444444444-555555555 write it"))
+                    && line.contains(advice),
                 "{line}"
             );
             assert!(
@@ -2440,6 +2492,234 @@ mod tests {
         planted_module::run_under_planted_module_path(
             "exec::tests::the_guard_reads_token_and_owner_under_a_planted_module_path",
         );
+    }
+
+    /// The owner `Host` reads of a real path, taken as a privileged account's, so that the
+    /// decision over its real access list or mode is tested without elevation.
+    fn as_privileged(path: &Path) -> Owner {
+        let owner = Host.owner(path).expect("readable").expect("exists");
+        Owner {
+            privileged: true,
+            ..owner
+        }
+    }
+
+    /// Privileged facts over real paths, each with the owner [`as_privileged`] reads.
+    fn real_facts(exe: &Path, paths: &[&Path]) -> Fixed {
+        Fixed {
+            privileged: privilege(Some(true)),
+            owners: paths
+                .iter()
+                .map(|path| (path.to_path_buf(), as_privileged(path)))
+                .collect(),
+            unreadable: Vec::new(),
+            exe: exe.to_path_buf(),
+        }
+    }
+
+    /// Runs `icacls <path> <args>` from the system directory.
+    #[cfg(windows)]
+    fn icacls(path: &Path, args: &[&str]) {
+        let status = host::system_command("icacls.exe")
+            .expect("icacls.exe")
+            .arg(path)
+            .args(args)
+            .arg("/Q")
+            .stdout(std::process::Stdio::null())
+            .status()
+            .expect("icacls runs");
+        assert!(status.success(), "icacls {} {args:?}: {status}", path.display());
+    }
+
+    /// An executable only the privileged accounts may write, in a directory Authenticated
+    /// Users may modify, is refused at the directory; the stock `System32` passes.
+    #[cfg(windows)]
+    #[test]
+    fn the_directory_of_the_executable_is_checked() {
+        let temp = tempfile::tempdir().expect("dir");
+        let dir = temp.path().join("bin");
+        std::fs::create_dir(&dir).expect("bin");
+        let exe = dir.join("tenko.exe");
+        std::fs::write(&exe, b"").expect("exe");
+        icacls(
+            &exe,
+            &[
+                "/inheritance:r",
+                "/grant:r",
+                "*S-1-5-18:F",
+                "*S-1-5-32-544:F",
+            ],
+        );
+        icacls(&dir, &["/grant", "*S-1-5-11:(OI)(CI)M"]);
+        let (_data_temp, data) = data_dir();
+        let facts = real_facts(&exe, &[&exe, &dir, &data]);
+        // The file inherits again, so that the temporary directory can be removed.
+        icacls(&exe, &["/reset"]);
+        assert_eq!(facts.owners[&exe].writers, Vec::<String>::new());
+        let args = ["kek", "rotate", "--data-dir", data.to_str().expect("UTF-8")];
+        let cli = parse(&args);
+        let refusal = check(&cli, &facts, &arguments(&args)).expect("refused");
+        assert!(refusal.binary && refusal.exe_dir, "{refusal:?}");
+        assert_eq!(refusal.path, dir);
+        let line = refusal.to_string();
+        assert!(
+            line.contains(&format!(
+                "the directory of this executable {} belongs to",
+                dir.display()
+            )) && line.contains("S-1-5-11")
+                && line.contains("icacls <path> /remove:g <account>"),
+            "{line}"
+        );
+        let system = Path::new(&std::env::var("SystemRoot").expect("SystemRoot")).join("System32");
+        let whoami = system.join("whoami.exe");
+        let mut stock = real_facts(&whoami, &[&whoami, &system]);
+        stock.owners.insert(data.clone(), root());
+        assert_eq!(check(&cli, &stock, &arguments(&args)), None);
+    }
+
+    /// `setup token` passes over a data directory the service account writes, never over an
+    /// executable or an executable's directory that another account writes.
+    #[test]
+    fn the_setup_token_exception_stops_at_the_binary() {
+        let (_dir, data) = data_dir();
+        let args = ["setup", "token", "--data-dir", data.to_str().expect("UTF-8")];
+        let cli = parse(&args);
+        let written = Owner {
+            writers: vec!["S-1-5-11".to_owned()],
+            ..root()
+        };
+        let mut facts = facts(Some(true), written.clone(), &data, written.clone());
+        let refusal = check(&cli, &facts, &arguments(&args)).expect("the executable");
+        assert!(refusal.binary && !refusal.exe_dir, "{refusal:?}");
+        assert_eq!(refusal.path, facts.exe);
+        let dir = facts.exe.parent().expect("dir").to_path_buf();
+        facts.owners.insert(facts.exe.clone(), root());
+        facts.owners.insert(dir.clone(), written);
+        let refusal = check(&cli, &facts, &arguments(&args)).expect("its directory");
+        assert!(refusal.binary && refusal.exe_dir, "{refusal:?}");
+        assert_eq!(refusal.path, dir);
+        facts.owners.insert(dir, root());
+        assert_eq!(check(&cli, &facts, &arguments(&args)), None);
+    }
+
+    /// Every kind of entry but a denying one allows, also one not known; a NULL list lets
+    /// everyone write; a descriptor without a list is not read.
+    #[test]
+    fn every_allow_kind_counts_and_a_null_dacl_is_everyone() {
+        let writers = |sddl: &str| acl::owner(Some(sddl), None).map(|owner| owner.writers);
+        for entry in [
+            "(OA;;FA;;;WD)",
+            "(XA;;FA;;;WD;(x==1))",
+            "(ZA;;FA;;;WD)",
+            "(QQ;;FA;;;WD)",
+        ] {
+            assert_eq!(
+                writers(&format!("O:BAG:DUD:{entry}")),
+                Ok(vec!["WD".to_owned()]),
+                "{entry}"
+            );
+        }
+        for entry in ["(D;;FA;;;WD)", "(OD;;FA;;;WD)", "(XD;;FA;;;WD;(x==1))"] {
+            assert_eq!(
+                writers(&format!("O:BAG:DUD:{entry}")),
+                Ok(Vec::new()),
+                "{entry}"
+            );
+        }
+        assert_eq!(
+            writers("O:BAG:DUD:NO_ACCESS_CONTROL"),
+            Ok(vec!["S-1-1-0".to_owned()])
+        );
+        assert!(writers("O:BAG:DU").is_err());
+    }
+
+    /// A real file given a NULL list: `Get-Acl` prints no list at all, and the owner is not
+    /// read, which refuses a privileged process.
+    #[cfg(windows)]
+    #[test]
+    fn a_null_dacl_on_a_real_file_refuses() {
+        let dir = tempfile::tempdir().expect("dir");
+        let file = dir.path().join("open.txt");
+        std::fs::write(&file, b"").expect("file");
+        let variable = crate::platform::service_policy::ACL_PATH_VARIABLE;
+        let script = format!(
+            "$ErrorActionPreference = 'Stop'; $acl = Get-Acl -LiteralPath $env:{variable}; \
+             $acl.SetSecurityDescriptorSddlForm('D:NO_ACCESS_CONTROL', 'Access'); \
+             Set-Acl -LiteralPath $env:{variable} -AclObject $acl"
+        );
+        let status = host::system_command(r"WindowsPowerShell\v1.0\powershell.exe")
+            .expect("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+            .env(variable, &file)
+            .status()
+            .expect("powershell.exe runs");
+        assert!(status.success(), "{status}");
+        assert_eq!(
+            Host.owner(&file),
+            Err("its security descriptor could not be read".to_owned())
+        );
+    }
+
+    /// The group and other write bits of a real mode are writers, the sticky bit or not.
+    #[cfg(unix)]
+    #[test]
+    fn group_and_world_write_bits_are_writers() {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+        let dir = tempfile::tempdir().expect("dir");
+        let file = dir.path().join("file");
+        std::fs::write(&file, b"").expect("file");
+        let sticky = dir.path().join("sticky");
+        std::fs::create_dir(&sticky).expect("dir");
+        let gid = std::fs::metadata(&file).expect("metadata").gid();
+        let writers = |path: &Path, mode: u32| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).expect("chmod");
+            Host.owner(path).expect("readable").expect("exists").writers
+        };
+        assert_eq!(writers(&file, 0o644), Vec::<String>::new());
+        assert_eq!(writers(&file, 0o664), [format!("group {gid}")]);
+        assert_eq!(writers(&file, 0o646), ["others"]);
+        assert_eq!(writers(&sticky, 0o1777), ["others"]);
+    }
+
+    /// Root refuses a data directory others may write, sticky or not, and an executable's
+    /// directory its group may write; the same paths without those bits pass.
+    #[cfg(unix)]
+    #[test]
+    fn root_refuses_others_write_on_the_path() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let (temp, data) = data_dir();
+        let bin = temp.path().join("bin");
+        std::fs::create_dir(&bin).expect("bin");
+        let exe = bin.join("tenko");
+        std::fs::write(&exe, b"").expect("exe");
+        let args = ["kek", "rotate", "--data-dir", data.to_str().expect("UTF-8")];
+        let cli = parse(&args);
+        let check_modes = |data_mode: u32, bin_mode: u32| {
+            for (path, mode) in [(&data, data_mode), (&bin, bin_mode), (&exe, 0o755)] {
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+                    .expect("chmod");
+            }
+            check(
+                &cli,
+                &real_facts(&exe, &[&exe, &bin, &data]),
+                &arguments(&args),
+            )
+        };
+        assert_eq!(check_modes(0o755, 0o755), None);
+        for data_mode in [0o777, 0o1777] {
+            let refusal = check_modes(data_mode, 0o755).expect("refused");
+            assert_eq!(refusal.path, data);
+            let line = refusal.to_string();
+            assert!(
+                line.contains("its mode lets others write it")
+                    && line.contains(&format!("chmod go-w {}", shell_word(&data.to_string_lossy()))),
+                "{line}"
+            );
+        }
+        let refusal = check_modes(0o755, 0o775).expect("refused");
+        assert!(refusal.exe_dir, "{refusal:?}");
+        assert_eq!(refusal.path, bin);
+        assert!(refusal.to_string().contains("its mode lets group "));
     }
 }
 
