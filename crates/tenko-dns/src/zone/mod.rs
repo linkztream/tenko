@@ -1056,8 +1056,8 @@ impl ZoneService {
                 stage_acl_refs(&mut batch, view, &zone)?;
                 // WP6.4: a scope a view names is not removed.
                 views::stage_zone_refs(&mut batch, view, &before, Some(&zone))?;
-                if change.publish.is_some() {
-                    views::stage_publish_refs(&mut batch, view, &zone)?;
+                if let Some((scope, _)) = &change.publish {
+                    views::stage_publish_refs(&mut batch, view, &zone, scope)?;
                 }
                 batch.expect_typed(&ZONES, &id, Some(row.revision));
                 batch.put_typed(&ZONES, &id, &zone)?;
@@ -1074,6 +1074,9 @@ impl ZoneService {
                     .with_context("name", zone.name.as_str());
                 if leftovers > 0 {
                     draft = draft.with_context("leftovers", leftovers.to_string());
+                }
+                if let Some((scope, _)) = &change.publish {
+                    draft = draft.with_context("scope", scope.as_str());
                 }
                 for field in &fields {
                     draft = draft.with_change(FieldChange {

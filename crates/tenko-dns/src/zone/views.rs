@@ -11,26 +11,29 @@
 //!
 //! - every zone of the scope map exists and has the scope named (`dns.view.invalid`), and
 //!   the batch expects the zone rows, so a scope removed meanwhile makes it stale;
-//! - the scopes the view weighs for one zone receive the same IPAM names (`dns.view.invalid`),
-//!   checked from the zone side too when a mapping changes (`stage_publish_refs`);
+//! - the scopes the view weighs for one primary zone receive the same IPAM names
+//!   (`dns.view.invalid`), checked for the zones whose weighed scopes the write changes, and
+//!   from the zone side for the views that weigh a scope whose mapping changes
+//!   (`stage_publish_refs`); a stored weighing the write keeps is left as it is;
 //! - the recursion access list exists (`dns.view.invalid`), and the batch expects it;
 //! - a view named by a forwarding rule cannot be deleted (`dns.view.in_use`).
 //!
 //! The other direction lives with the owners of the rows: a zone scope named by a view
 //! cannot be removed from its zone and a zone named by a view cannot be deleted
 //! ([`stage_zone_refs`], called by the zone service), and an access list a view names for
-//! recursion is in use (`super::acl`).
+//! recursion is in use (`super::acl`). Those zone-side checks expect [`view_set`], which
+//! every view write bumps, so a view written after they read makes them stale.
 //!
 //! No row is the implicit default view: a query no view matches sees the default scope of
 //! every zone and recurses as the profile's default allows. Every change is an inline job
 //! with its `dns.view.*` audit record; the role's catalog follows the rows through the feed.
 
 use tenko_core::{
-    ObjectRef, RequestCtx, Revision,
+    CounterKey, ObjectRef, RequestCtx, Revision,
     audit::AuditDraft,
     dns::{
         AclId, DnsError, MatchRule, Publish, ResolutionMode, ScopeName, ScopeWeight, View, ViewId,
-        Zone, ZoneId, audit, codes,
+        Zone, ZoneId, ZoneKind, audit, codes,
         tables::{ACLS, FORWARDERS, VIEWS, ZONES},
     },
 };
@@ -49,6 +52,14 @@ pub const MAX_SCOPES: usize = 256;
 
 /// Views at most.
 pub const MAX_VIEWS: usize = 1_000;
+
+/// The version of the view set: every view create, change and delete bumps it. A zone write
+/// that checks the views (a scope removed, a mapping changed) expects it, so a view written
+/// meanwhile, a new one too, makes the write plan again. An absent counter reads 0. A binary
+/// before data format 10 neither bumps nor expects it.
+pub fn view_set() -> CounterKey {
+    CounterKey::new("dns.views.set")
+}
 
 /// A new view.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -171,8 +182,14 @@ fn check_own(view: &View) -> ZoneResult<()> {
 }
 
 /// The checks against other rows, staged as expectations in `batch`: the name is free,
-/// every zone scope of the map exists, the recursion access list exists.
-fn check_refs(batch: &mut WriteBatch, read: &dyn ReadView, view: &View) -> ZoneResult<()> {
+/// every zone scope of the map exists, the scopes weighed anew (against `before`, the stored
+/// view) receive the same names, the recursion access list exists.
+fn check_refs(
+    batch: &mut WriteBatch,
+    read: &dyn ReadView,
+    view: &View,
+    before: Option<&View>,
+) -> ZoneResult<()> {
     let taken = read
         .scan_typed(&VIEWS, KeyRange::all(), usize::MAX, false)?
         .into_iter()
@@ -182,7 +199,7 @@ fn check_refs(batch: &mut WriteBatch, read: &dyn ReadView, view: &View) -> ZoneR
     if taken {
         return Err(invalid("name", "a view of this name exists"));
     }
-    let mut zones: Vec<(ZoneId, Option<Publish>)> = Vec::new();
+    let mut zones: Vec<ZoneId> = Vec::new();
     for entry in &view.scope_map {
         let Some((zone, revision)) = read.get_typed(&ZONES, &entry.zone)? else {
             return Err(ZoneError::from(DnsError::invalid(
@@ -201,21 +218,23 @@ fn check_refs(batch: &mut WriteBatch, read: &dyn ReadView, view: &View) -> ZoneR
             .param("zone", zone.name.to_string())
             .param("scope", entry.scope.to_string()));
         }
-        let receives = received(&zone, &entry.scope);
-        match zones.iter().find(|(id, _)| *id == entry.zone) {
-            Some((_, first)) if *first != receives => {
-                return Err(ZoneError::from(DnsError::invalid(
+        if zones.contains(&entry.zone) {
+            continue;
+        }
+        zones.push(entry.zone);
+        batch.expect_typed(&ZONES, &entry.zone, Some(revision));
+        let scopes = weighed(view, zone.id);
+        if before.is_none_or(|before| weighed(before, zone.id) != scopes)
+            && weighs_apart(&zone, &scopes)
+        {
+            return Err(
+                ZoneError::from(DnsError::invalid(
                     codes::VIEW_INVALID,
                     "scope_map",
                     WEIGHED_APART,
                 ))
-                .param("zone", zone.name.to_string()));
-            }
-            Some(_) => {}
-            None => {
-                zones.push((entry.zone, receives));
-                batch.expect_typed(&ZONES, &entry.zone, Some(revision));
-            }
+                .param("zone", zone.name.to_string()),
+            );
         }
     }
     if let Some(acl) = view.recursion {
@@ -327,13 +346,14 @@ impl ZoneService {
         let (view, written) = self
             .execute(cx, |read| {
                 let mut batch = WriteBatch::for_request(cx);
-                check_refs(&mut batch, read, &view)?;
+                check_refs(&mut batch, read, &view, None)?;
                 let others = ordered(read)?;
                 if others.len() >= MAX_VIEWS {
                     return Err(invalid("name", "at most 1000 views"));
                 }
                 batch.expect_typed(&VIEWS, &view.id, None);
                 let (view, _) = stage_order(&mut batch, view.clone(), position, others)?;
+                batch.bump(view_set());
                 batch.audit(
                     AuditDraft::success(audit::VIEW_CREATE, vec![ObjectRef::from(view.id)])
                         .with_source_ip(cx.source_ip)
@@ -406,12 +426,13 @@ impl ZoneService {
                 .order
                 .unwrap_or_else(|| u32::try_from(current + 1).unwrap_or(u32::MAX));
             let mut batch = WriteBatch::for_request(cx);
-            check_refs(&mut batch, read, &view)?;
+            check_refs(&mut batch, read, &view, Some(&before))?;
             batch.expect_typed(&VIEWS, &id, Some(row.revision));
             let (view, moved) = stage_order(&mut batch, view, position, others)?;
             if view == before && moved == 0 {
                 return Ok(Planned::nothing(view));
             }
+            batch.bump(view_set());
             batch.audit(
                 AuditDraft::success(audit::VIEW_UPDATE, vec![ObjectRef::from(id)])
                     .with_source_ip(cx.source_ip)
@@ -477,6 +498,7 @@ impl ZoneService {
                         batch.put_typed(&VIEWS, &other.view.id, &other.view)?;
                     }
                 }
+                batch.bump(view_set());
                 batch.audit(
                     AuditDraft::success(audit::VIEW_DELETE, vec![ObjectRef::from(id)])
                         .with_source_ip(cx.source_ip)
@@ -520,9 +542,9 @@ pub fn naming_views(
 }
 
 /// The zone side of the scope rule: refuses a change that removes a scope a view names
-/// (`after` `None`: the zone's deletion), and makes the batch expect every view row, so a
-/// view that starts to name the scope meanwhile makes it stale. A change that removes no
-/// scope stages nothing.
+/// (`after` `None`: the zone's deletion), and makes the batch expect [`view_set`], so a view
+/// written meanwhile, a new one too, makes it stale. A change that removes no scope stages
+/// nothing.
 ///
 /// # Errors
 ///
@@ -554,9 +576,7 @@ pub fn stage_zone_refs(
                 .param("scope", scope.to_string()));
         }
     }
-    for (id, _, revision) in read.scan_typed(&VIEWS, KeyRange::all(), usize::MAX, false)? {
-        batch.expect_typed(&VIEWS, &id, Some(revision));
-    }
+    batch.expect_counter(view_set(), read.counter(&view_set())?);
     Ok(())
 }
 
@@ -564,9 +584,7 @@ pub fn stage_zone_refs(
 const WEIGHED_APART: &str =
     "the scopes one view weighs for a zone receive the same IPAM names (`default` receives all)";
 
-/// The IPAM names `scope` of `zone` receives: `default` all, another scope its mapping. A
-/// view that weighs several scopes of a zone sends each client to one of them, so they must
-/// receive the same names, or a client's answer would depend on its pick.
+/// The IPAM names `scope` of `zone` receives: `default` all, another scope its mapping.
 fn received(zone: &Zone, scope: &ScopeName) -> Option<Publish> {
     if *scope == ScopeName::DEFAULT {
         return Some(Publish::All);
@@ -577,9 +595,30 @@ fn received(zone: &Zone, scope: &ScopeName) -> Option<Publish> {
         .and_then(|own| own.publish.clone())
 }
 
-/// The publish side of the weighing rule: refuses a mapping of `zone` (as it will be written)
-/// that leaves the scopes one view weighs for it receiving different names, and makes the
-/// batch expect every view row, so a view that starts to weigh the scope meanwhile makes it
+/// The scopes of `zone` that `view` weighs, sorted, each once.
+fn weighed(view: &View, zone: ZoneId) -> Vec<&ScopeName> {
+    let mut scopes: Vec<&ScopeName> = view
+        .scope_map
+        .iter()
+        .filter(|entry| entry.zone == zone)
+        .map(|entry| &entry.scope)
+        .collect();
+    scopes.sort();
+    scopes.dedup();
+    scopes
+}
+
+/// Whether `scopes` of `zone` receive different names. A view that weighs several scopes of
+/// a zone sends each client to one of them, so a client's answer would depend on its pick.
+/// Only a primary zone's scopes receive IPAM names.
+fn weighs_apart(zone: &Zone, scopes: &[&ScopeName]) -> bool {
+    let mut names = scopes.iter().map(|scope| received(zone, scope));
+    zone.kind == ZoneKind::Primary && names.next().is_some_and(|first| names.any(|n| n != first))
+}
+
+/// The publish side of the weighing rule: refuses a mapping of `scope` of `zone` (as it
+/// will be written) that leaves the scopes a view weighing `scope` receiving different
+/// names, and makes the batch expect [`view_set`], so a view written meanwhile makes it
 /// stale.
 ///
 /// # Errors
@@ -589,21 +628,16 @@ pub(super) fn stage_publish_refs(
     batch: &mut WriteBatch,
     read: &dyn ReadView,
     zone: &Zone,
+    scope: &ScopeName,
 ) -> ZoneResult<()> {
-    for (id, view, revision) in read.scan_typed(&VIEWS, KeyRange::all(), usize::MAX, false)? {
-        let mut weighed = view
-            .scope_map
-            .iter()
-            .filter(|entry| entry.zone == zone.id)
-            .map(|entry| received(zone, &entry.scope));
-        if let Some(first) = weighed.next()
-            && weighed.any(|other| other != first)
-        {
+    for (_, view, _) in read.scan_typed(&VIEWS, KeyRange::all(), usize::MAX, false)? {
+        let scopes = weighed(&view, zone.id);
+        if scopes.contains(&scope) && weighs_apart(zone, &scopes) {
             return Err(ZoneError::zone_invalid("publish", WEIGHED_APART)
                 .param("by", format!("view:{}", view.name)));
         }
-        batch.expect_typed(&VIEWS, &id, Some(revision));
     }
+    batch.expect_counter(view_set(), read.counter(&view_set())?);
     Ok(())
 }
 

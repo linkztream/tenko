@@ -715,7 +715,8 @@ the zone service, stamped as a takeover run's create stamps it, and the test fin
 unserved after the start. No earlier fixture holds a zone; that a zone written before format 8 reads as
 served is a unit test of `tenko-core`. From format 10 on the generator also creates a primary
 zone through the API and maps its scope `inside` to every IPAM name, and the test finds the
-mapping.
+mapping. The upgrade to format 10 changes no view: a stored view whose weighed scopes receive
+different IPAM names stays as it was, and a later write that keeps its weighing passes.
 
 A fixture holds key material, and it holds it on purpose. `fixture-kek.hex` is the
 key-encryption key of the fixture, in plain text. The store holds the vault rows that a

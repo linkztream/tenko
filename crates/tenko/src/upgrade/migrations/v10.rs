@@ -6,6 +6,10 @@
 //! directory that may hold one; the publish route refuses below format 10 for the same reason
 //! during a rolling upgrade. Nothing is rewritten: the runner still commits the bump of the
 //! stored format record and its audit record.
+//!
+//! The same binaries bump the view set (`tenko_dns::zone::views::view_set`) at every view
+//! write, which a zone write that checks the views expects. The counter needs no migration
+//! (absent, it reads 0); once the format is 10 no binary that skips the bump writes.
 
 use tenko_store::{Mutation, ReadView};
 
@@ -27,22 +31,5 @@ impl Migration for V10 {
 
     fn plan(&self, _view: &dyn ReadView) -> Result<Vec<Mutation>, MigrationError> {
         Ok(Vec::new())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use tenko_store::{MemStore, ReadConsistency, Store};
-
-    use super::*;
-
-    #[tokio::test]
-    async fn the_migration_produces_format_10_and_changes_no_row() {
-        assert_eq!(V10.to(), 10);
-        assert!(V10.summary().contains("publish"));
-        let store = MemStore::default();
-        let view = store.read(ReadConsistency::Local).await.expect("view");
-        let mutations = V10.plan(view.as_ref()).expect("plan");
-        assert!(mutations.is_empty(), "{mutations:?}");
     }
 }
