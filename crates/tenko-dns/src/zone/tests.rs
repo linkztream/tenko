@@ -2148,24 +2148,80 @@ async fn stage_records_reads_the_zone_from_the_view() {
     );
 }
 
-/// A store that commits one other batch just before the first batch proposed through it
-/// that `arm` takes, and counts the batches that write a zone row.
-struct Interloper {
+/// Another write, run while a batch is in flight.
+pub(super) type Other = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
+
+/// What runs before a batch proposed through an [`Interloper`] commits.
+type Hook = Box<dyn FnMut(&WriteBatch) -> Option<Other> + Send>;
+
+/// A store that runs other writes on the store under it just before batches proposed
+/// through it commit, counts the batches that write a zone row and records, for each batch
+/// that writes RRsets, whether it carries the leader fence.
+pub(super) struct Interloper {
     inner: Arc<MemStore>,
-    first: std::sync::Mutex<Option<WriteBatch>>,
-    arm: fn(&WriteBatch) -> bool,
+    hook: std::sync::Mutex<Hook>,
     zone_writes: std::sync::atomic::AtomicUsize,
+    pub(super) fenced: std::sync::Mutex<Vec<bool>>,
 }
 
 impl Interloper {
+    /// Commits `other` just before the first batch that `arm` takes.
     fn new(inner: &Arc<MemStore>, other: WriteBatch, arm: fn(&WriteBatch) -> bool) -> Arc<Self> {
+        let store = Arc::clone(inner);
+        Self::once(
+            inner,
+            arm,
+            Box::pin(async move {
+                store.propose(other).await.expect("the other write");
+            }),
+        )
+    }
+
+    /// Runs `other` just before the first batch that `arm` takes.
+    pub(super) fn once(
+        inner: &Arc<MemStore>,
+        arm: fn(&WriteBatch) -> bool,
+        other: Other,
+    ) -> Arc<Self> {
+        let mut other = Some(other);
+        Self::with_hook(inner, move |batch| if arm(batch) { other.take() } else { None })
+    }
+
+    /// Runs what `hook` gives just before each batch.
+    pub(super) fn with_hook(
+        inner: &Arc<MemStore>,
+        hook: impl FnMut(&WriteBatch) -> Option<Other> + Send + 'static,
+    ) -> Arc<Self> {
         Arc::new(Self {
             inner: Arc::clone(inner),
-            first: std::sync::Mutex::new(Some(other)),
-            arm,
+            hook: std::sync::Mutex::new(Box::new(hook)),
             zone_writes: std::sync::atomic::AtomicUsize::new(0),
+            fenced: std::sync::Mutex::new(Vec::new()),
         })
     }
+}
+
+/// A records write through `service`, to run while another write is in flight.
+pub(super) fn change_later(
+    service: &Arc<ZoneService>,
+    zone: tenko_core::dns::ZoneId,
+    change: Change,
+) -> Other {
+    let service = Arc::clone(service);
+    Box::pin(async move {
+        service
+            .change_records(&cx(), zone, &[change], false)
+            .await
+            .expect("the other write");
+    })
+}
+
+/// Whether a batch puts a row into `table`.
+pub(super) fn puts_into(batch: &WriteBatch, table: &tenko_core::TableName) -> bool {
+    batch
+        .mutations
+        .iter()
+        .any(|m| matches!(m, tenko_store::Mutation::Put { table: t, .. } if t == table))
 }
 
 #[async_trait::async_trait]
@@ -2174,22 +2230,19 @@ impl Store for Interloper {
         &self,
         batch: WriteBatch,
     ) -> Result<tenko_store::Committed, tenko_store::StoreError> {
-        let other = if (self.arm)(&batch) {
-            self.first.lock().expect("first").take()
-        } else {
-            None
-        };
+        let other = (self.hook.lock().expect("hook"))(&batch);
         if let Some(other) = other {
-            self.inner.propose(other).await.expect("the other write");
+            other.await;
         }
-        let zones = tenko_core::dns::tables::ZONES.name();
-        if batch
-            .mutations
-            .iter()
-            .any(|m| matches!(m, tenko_store::Mutation::Put { table, .. } if table == zones))
-        {
+        if puts_a_zone(&batch) {
             self.zone_writes
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        if puts_into(&batch, RRSETS.name()) || deletes_an_rrset(&batch) {
+            let fenced = batch.preconditions.iter().any(|p| {
+                matches!(p, tenko_store::Precondition::Counter { counter, .. } if *counter == LEADER_EPOCH)
+            });
+            self.fenced.lock().expect("fenced").push(fenced);
         }
         self.inner.propose(batch).await
     }
@@ -2298,14 +2351,10 @@ async fn rows_in(store: &MemStore, zone: tenko_core::dns::ZoneId, scope: &ScopeN
 }
 
 fn puts_a_zone(batch: &WriteBatch) -> bool {
-    let zones = tenko_core::dns::tables::ZONES.name();
-    batch
-        .mutations
-        .iter()
-        .any(|m| matches!(m, tenko_store::Mutation::Put { table, .. } if table == zones))
+    puts_into(batch, tenko_core::dns::tables::ZONES.name())
 }
 
-fn deletes_an_rrset(batch: &WriteBatch) -> bool {
+pub(super) fn deletes_an_rrset(batch: &WriteBatch) -> bool {
     batch
         .mutations
         .iter()
@@ -2359,8 +2408,9 @@ async fn import_purge_keeps_a_row_changed_after_its_scan() {
         .change_records(&cx(), zone.id, &old, false)
         .await
         .expect("old");
-    let write = rewrite_a(&store, zone.id, "old1.example.test", "192.0.2.9").await;
-    let interloper = Interloper::new(&store, write, deletes_an_rrset);
+    let write = a("old1.example.test", &["192.0.2.9"]);
+    let write = change_later(&service, zone.id, write);
+    let interloper = Interloper::once(&store, deletes_an_rrset, write);
     let importing = ZoneService::with_direct_jobs(
         Arc::clone(&interloper) as Arc<dyn Store>,
         None,
@@ -2528,8 +2578,8 @@ async fn import_purge_reads_a_stale_later_page_again() {
         .change_records(&cx(), zone.id, &old, false)
         .await
         .expect("old");
-    let write = rewrite_a(&store, zone.id, "b1.example.test", "192.0.2.9").await;
-    let interloper = Interloper::new(&store, write, second_purge_batch);
+    let write = change_later(&service, zone.id, a("b1.example.test", &["192.0.2.9"]));
+    let interloper = Interloper::once(&store, second_purge_batch, write);
     let importing = ZoneService::with_direct_jobs(
         Arc::clone(&interloper) as Arc<dyn Store>,
         None,
@@ -2578,30 +2628,6 @@ async fn import_purge_reads_a_stale_later_page_again() {
         .map(|owner| name(&format!("{owner}.example.test")).to_string())
         .collect();
     assert_eq!(removed, expected, "{entries:?}");
-}
-
-/// A raw write of the A RRset of `owner` with `address`: it moves the row's revision, as
-/// another writer would, and steps no serial.
-async fn rewrite_a(
-    store: &MemStore,
-    zone: tenko_core::dns::ZoneId,
-    owner: &str,
-    address: &str,
-) -> WriteBatch {
-    let view = store.read(ReadConsistency::Local).await.expect("view");
-    let key = tenko_core::dns::RrSetKey {
-        zone,
-        scope: ScopeName::DEFAULT,
-        name: name(owner),
-        rtype: Rtype::A,
-    };
-    let (mut rrset, _) = view.get_typed(&RRSETS, &key).expect("read").expect("row");
-    rrset.rdata = vec![Rdata::from_data(&RecordData::A {
-        address: address.parse().expect("address"),
-    })];
-    let mut batch = WriteBatch::for_request(&cx());
-    batch.put_typed(&RRSETS, &key, &rrset).expect("stage");
-    batch
 }
 
 /// A delegation written while a flip to primary is planned moves the zone set the flip read:

@@ -5,16 +5,22 @@ use std::{fmt::Write as _, sync::Arc};
 
 use tenko_core::{
     RequestCtx, SystemComponent,
-    dns::{DnsName, Rdata, ScopeName, SerialPolicy, SoaDefaults, ZoneKind},
+    cluster::LEADER_EPOCH,
+    dns::{DnsName, DnssecMode, DnssecPolicy, Rdata, ScopeName, SerialPolicy, SoaDefaults, ZoneKind},
 };
-use tenko_store::{MemStore, Store};
+use tenko_jobs::{EngineConfig, JobEngine, JobState, RunnerHandle};
+use tenko_store::{CoalescerConfig, MemStore, MemStoreConfig, Store};
 use tenko_vault::MemVault;
 
 use super::*;
-use crate::zone::{
-    NewZone, ZoneConfig,
-    records::{Change, Op},
-    zonefile::Dialect,
+use crate::{
+    dnssec::{Signer, SignerConfig, Trigger},
+    zone::{
+        NewZone, WRITE_RETRIES, ZoneChange, ZoneConfig, ZoneJobs,
+        records::{Change, Op},
+        tests::{Interloper, Other, change_later, puts_into},
+        zonefile::Dialect,
+    },
 };
 
 fn name(text: &str) -> DnsName {
@@ -321,7 +327,7 @@ async fn rrsets_at(service: &ZoneService, zone: &Zone, owner: &str) -> BTreeMap<
 
 /// A name listed again within one chunk is merged into its first listing, and a CNAME listed
 /// later beside data of its name is a loss: the groups of one batch are planned on one view,
-/// so a second listing ends the batch.
+/// so a second listing ends the batch. The preview counts the same.
 #[tokio::test]
 async fn one_chunk_with_a_name_listed_twice_keeps_both_listings() {
     let service = service();
@@ -334,7 +340,7 @@ c 300 IN A 192.0.2.4
 b 300 IN A 192.0.2.5
 c 300 IN CNAME b.example.test.
 ";
-    let (job, _) = service
+    let (job, preview) = service
         .start_import(&cx(), request(&zone, text.to_owned()))
         .await
         .expect("import");
@@ -347,6 +353,8 @@ c 300 IN CNAME b.example.test.
     let report = report_of(&job).expect("report");
     assert_eq!((report.added, report.lost), (3, 1), "{report:?}");
     assert_eq!(report.losses[0].code, zonefile::LOSS_RULE);
+    let counts = |report: &ImportReport| (report.added, report.replaced, report.lost);
+    assert_eq!(counts(&preview), counts(&report), "{preview:?}");
     for owner in ["a.example.test", "b.example.test"] {
         let rrsets = rrsets_at(&service, &zone, owner).await;
         assert_eq!(rrsets[&Rtype::A].rdata.len(), 2, "{owner}: {rrsets:?}");
@@ -438,6 +446,225 @@ async fn one_chunk_import_journal_is_right_after_an_interleaved_write() {
     step(&service, &FinishStep(Arc::clone(&service.staging)), id, 1, 1).await;
     assert_eq!(
         replay(&service, &zone, base, from).await,
+        scope_records(&service, &zone).await
+    );
+}
+
+// ----- through the job engine ------------------------------------------------------------
+
+/// A zone service on `store` whose jobs run on a job engine under a leader runner, as on a
+/// controller that leads; the runner stops when its handle drops. `inner` is the store
+/// under `store`.
+async fn engine_service(
+    inner: &Arc<MemStore>,
+    store: Arc<dyn Store>,
+    config: ZoneConfig,
+) -> (Arc<ZoneService>, Arc<JobEngine>, RunnerHandle) {
+    let staging = Arc::new(ImportStaging::default());
+    let mut engine = JobEngine::new(Arc::clone(&store), EngineConfig::default());
+    for handler in crate::zone::step_handlers(&staging) {
+        engine.register(handler);
+    }
+    let engine = Arc::new(engine);
+    let jobs = Arc::clone(&engine) as Arc<dyn ZoneJobs>;
+    let service = ZoneService::new(store, jobs, None, staging, config);
+    let mut office = WriteBatch::for_request(&cx());
+    office.bump(LEADER_EPOCH);
+    inner.propose(office).await.expect("office");
+    let view = inner.read(ReadConsistency::Local).await.expect("view");
+    let epoch = view.counter(&LEADER_EPOCH).expect("epoch");
+    let runner = engine.start_leader(epoch).expect("runner");
+    (service, engine, runner)
+}
+
+/// The job once it has ended; it must have succeeded.
+async fn finished(engine: &JobEngine, job: JobId) -> tenko_jobs::Job {
+    let job = tenko_core::testing::wait_until_async("the import job ends", move || async move {
+        let job = engine.job(job).await.expect("job");
+        job.state.is_terminal().then_some(job)
+    })
+    .await;
+    assert_eq!(job.state, JobState::Succeeded, "{job:?}");
+    job
+}
+
+/// A zone service with direct jobs on `store`.
+fn direct(store: &Arc<MemStore>, vault: Option<Arc<MemVault>>) -> Arc<ZoneService> {
+    let vault = vault.map(|vault| vault as Arc<dyn tenko_vault::Vault>);
+    let store = Arc::clone(store) as Arc<dyn Store>;
+    ZoneService::with_direct_jobs(store, vault, ZoneConfig::default())
+}
+
+fn puts_an_rrset(batch: &WriteBatch) -> bool {
+    puts_into(batch, RRSETS.name())
+}
+
+/// Through the job engine, a records write committed between a chunk's read and its commit
+/// makes the chunk's batch stale: the chunk plans it again on the new view, the job
+/// succeeds, both writes stand, and a secondary that replays the journal holds what the
+/// store holds.
+#[tokio::test]
+async fn an_interleaved_write_makes_a_chunk_plan_again_through_the_engine() {
+    let inner = Arc::new(MemStore::default());
+    let base = direct(&inner, None);
+    let zone = zone(&base).await;
+    let records = scope_records(&base, &zone).await;
+    let from = scope_serial(&base, &zone).await;
+    let write = change_later(&base, zone.id, set_a("other.example.test", "192.0.2.9"));
+    let interloper = Interloper::once(&inner, puts_an_rrset, write);
+    let store = Arc::clone(&interloper) as Arc<dyn Store>;
+    let (service, engine, _runner) = engine_service(&inner, store, ZoneConfig::default()).await;
+    // The counters are process-wide: nextest runs each test in a process of its own.
+    let retries = WRITE_RETRIES.get();
+    let text = "a 300 IN A 192.0.2.1\nb 300 IN A 192.0.2.2\n";
+    let (job, _) = service
+        .start_import(&cx(), request(&zone, text.to_owned()))
+        .await
+        .expect("import");
+    let job = finished(&engine, job).await;
+    assert_eq!(report_of(&job).expect("report").added, 2);
+    assert_eq!(WRITE_RETRIES.get() - retries, 1, "the chunk planned once more");
+    for owner in ["a.example.test", "b.example.test", "other.example.test"] {
+        let rrsets = rrsets_at(&base, &zone, owner).await;
+        assert!(rrsets.contains_key(&Rtype::A), "{owner}: {rrsets:?}");
+    }
+    assert_eq!(
+        replay(&base, &zone, records, from).await,
+        scope_records(&base, &zone).await
+    );
+}
+
+/// Every batch an import proposes itself under the leader's runner (the chunk's, the purge
+/// page's and the finish's) carries the leader fence: an import of a deposed leader writes
+/// nothing more.
+#[tokio::test]
+async fn direct_import_batch_carries_the_leader_fence() {
+    let inner = Arc::new(MemStore::default());
+    let base = direct(&inner, None);
+    let zone = zone(&base).await;
+    let old = [set_a("old.example.test", "192.0.2.1")];
+    base.change_records(&cx(), zone.id, &old, false)
+        .await
+        .expect("old");
+    let interloper = Interloper::with_hook(&inner, |_| None);
+    let store = Arc::clone(&interloper) as Arc<dyn Store>;
+    let (service, engine, _runner) = engine_service(&inner, store, ZoneConfig::default()).await;
+    // A newer serial makes the finish write the SOA; `replace` makes the purge delete `old`.
+    let text = "@ 3600 IN SOA ns1.example.test. hostmaster.example.test. 100 900 600 86400 3600
+new 300 IN A 192.0.2.2
+";
+    let replace = ImportRequest {
+        replace: true,
+        ..request(&zone, text.to_owned())
+    };
+    let (job, _) = service.start_import(&cx(), replace).await.expect("import");
+    let report = report_of(&finished(&engine, job).await).expect("report");
+    assert_eq!((report.added, report.removed), (1, 1), "{report:?}");
+    let fenced = interloper.fenced.lock().expect("fenced").clone();
+    assert_eq!(fenced, [true, true, true], "the chunk, the purge page, the finish");
+}
+
+/// An import while the signer signs the zone before every other batch the import proposes:
+/// each batch the signer made stale plans again, the job succeeds, and the journal stays one
+/// chain that a secondary replays to the store's records.
+#[tokio::test]
+async fn an_import_with_the_signer_running_keeps_one_journal() {
+    let inner = Arc::new(MemStore::default());
+    let vault = Arc::new(MemVault::with_store(Arc::clone(&inner)));
+    let base = direct(&inner, Some(Arc::clone(&vault)));
+    let zone = zone(&base).await;
+    let policy = DnssecPolicy {
+        mode: DnssecMode::Online,
+        ..DnssecPolicy::default()
+    };
+    let change = ZoneChange {
+        dnssec: Some(policy),
+        ..ZoneChange::default()
+    };
+    base.update(&cx(), zone.id, change, None)
+        .await
+        .expect("policy");
+    let vault = vault as Arc<dyn tenko_vault::Vault>;
+    let signer = Signer::new(Arc::clone(&base), vault, SignerConfig::default());
+    signer
+        .sync(zone.id, Trigger::full(false))
+        .await
+        .expect("signed");
+    let records = scope_records(&base, &zone).await;
+    let from = scope_serial(&base, &zone).await;
+    let (mut turn, id) = (0u32, zone.id);
+    let interloper = Interloper::with_hook(&inner, move |batch| {
+        if !puts_an_rrset(batch) {
+            return None;
+        }
+        turn += 1;
+        let signer = Arc::clone(&signer);
+        (turn % 2 == 1).then(|| -> Other {
+            Box::pin(async move {
+                signer.sync(id, Trigger::full(false)).await.expect("signed");
+            })
+        })
+    });
+    let store = Arc::clone(&interloper) as Arc<dyn Store>;
+    let config = ZoneConfig {
+        import_chunk: 2,
+        ..ZoneConfig::default()
+    };
+    let (service, engine, _runner) = engine_service(&inner, store, config).await;
+    let text = "a 300 IN A 192.0.2.1
+b 300 IN A 192.0.2.2
+c 300 IN A 192.0.2.3
+d 300 IN A 192.0.2.4
+e 300 IN A 192.0.2.5
+";
+    let (job, _) = service
+        .start_import(&cx(), request(&zone, text.to_owned()))
+        .await
+        .expect("import");
+    let report = report_of(&finished(&engine, job).await).expect("report");
+    assert_eq!(report.added, 5, "{report:?}");
+    assert_eq!(
+        replay(&base, &zone, records, from).await,
+        scope_records(&base, &zone).await
+    );
+}
+
+/// A chunk whose RRsets with their journal entry would pass the store's batch limit writes
+/// in more than one batch, each with its own serial step.
+#[tokio::test]
+async fn a_chunk_past_the_batch_limit_writes_in_batches() {
+    let inner = Arc::new(MemStore::new(MemStoreConfig {
+        coalescer: CoalescerConfig {
+            max_batch_bytes: 64 * 1024,
+            ..CoalescerConfig::default()
+        },
+        ..MemStoreConfig::default()
+    }));
+    let service = direct(&inner, None);
+    let zone = zone(&service).await;
+    let records = scope_records(&service, &zone).await;
+    let from = scope_serial(&service, &zone).await;
+    // 40 TXT RRsets of 2,000 octets: 80,000 octets of rows, twice that with the journal.
+    let strings = vec![format!("\"{}\"", "x".repeat(250)); 8].join(" ");
+    let mut text = String::new();
+    for owner in 0..40 {
+        let _ = writeln!(text, "t{owner} 300 IN TXT {strings}");
+    }
+    let (job, _) = service
+        .start_import(&cx(), request(&zone, text))
+        .await
+        .expect("import");
+    let job = service.direct_jobs().expect("direct").job(job).expect("job");
+    assert_eq!(job.steps.len(), 2, "one chunk and the finish step");
+    let report = report_of(&job).expect("report");
+    assert_eq!((report.added, report.lost), (40, 0), "{report:?}");
+    let to = scope_serial(&service, &zone).await;
+    assert!(
+        serial::newer(to, from.wrapping_add(2)),
+        "more than two serial steps for one chunk: {from} to {to}"
+    );
+    assert_eq!(
+        replay(&service, &zone, records, from).await,
         scope_records(&service, &zone).await
     );
 }
