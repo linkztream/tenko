@@ -2377,12 +2377,31 @@ function Get-TkRandomSecret {
     return $secret
 }
 
+function Get-TkTenkoList {
+    # Every item of one of Tenko's lists, at 1,000 a page. A page past MaxPages, a page without
+    # its list, or a cursor not of the exact form or named twice stops the run: a shorter list
+    # is never taken for the whole. Without Tenko (a reverse offline) the list is empty.
+    param([string]$Path, [string]$What, [int]$MaxPages)
+    $cursors = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
+    $cursor = ''
+    for ($pages = 1; $true; $pages++) {
+        if ($pages -gt $MaxPages) { Exit-TkTakeover 4 "Tenko named more pages of $What than the script reads ($MaxPages); the script stops here" }
+        $page = Invoke-Tenko -Method GET -Path "${Path}?limit=1000$(if ($cursor) { "&cursor=$cursor" })"
+        if ($null -eq $page -and $script:TkOffline) { return }
+        if (-not ($page -is [System.Collections.IDictionary] -and $page.Contains('items'))) { Exit-TkTakeover 4 "Tenko answered a page of $What without its list; the script stops here" }
+        $page.items
+        $cursor = [string](Get-TkField $page 'next_cursor')
+        if ($cursor -cnotmatch '^[A-Za-z0-9_-]{0,4096}\z' -or ($cursor -and -not $cursors.Add($cursor))) { Exit-TkTakeover 4 "Tenko named a page of $What that is not of the exact form, or one it named before; the script stops here" }
+        if (-not $cursor) { return }
+    }
+}
+
 function Get-TkZoneId {
-    # Tenko's id of a plan zone, found by name among the zones it lists; with -Item the zone as
-    # listed, its kind with it.
+    # Tenko's id of a plan zone, found by name among the zones it lists to the run, every page
+    # (the zones of a plan, at 1,000 a page: 21 pages is far past any plan); with -Item the
+    # zone as listed, its kind with it.
     param([string]$Name, [switch]$Item)
-    $page = Invoke-Tenko -Method GET -Path '/dns/zones'
-    foreach ($entry in @(Get-TkField $page 'items')) {
+    foreach ($entry in @(Get-TkTenkoList -Path '/dns/zones' -What "Tenko's zones" -MaxPages 21)) {
         if ([string](Get-TkField $entry 'name') -eq $Name -and [string](Get-TkField $entry 'id') -cmatch $script:TkUuidPattern) {
             if ($Item) { return $entry }
             return [string]$entry.id
@@ -2796,11 +2815,9 @@ function Write-TkZoneUpdate {
     foreach ($zone in $r.zones) { Assert-TkRestoreValue -Readings $r -Value $zone.update -Class discovered }
     $held = $null
     if ($Thaw -and -not $script:TkOffline) {
-        # An answer without its list is no answer: the state file's record decides then.
+        # Every page, or no answer: the state file's record decides then.
         try {
-            $page = Invoke-Tenko -Method GET -Path '/dns/zones'
-            if (-not ($page -is [System.Collections.IDictionary] -and $page.Contains('items'))) { throw 'no list of zones' }
-            $held = @(@($page.items) | Where-Object { [string](Get-TkField $_ 'kind') -eq 'primary' } | ForEach-Object { [string](Get-TkField $_ 'name') })
+            $held = @(Get-TkTenkoList -Path '/dns/zones' -What "Tenko's zones" -MaxPages 21 | Where-Object { [string](Get-TkField $_ 'kind') -eq 'primary' } | ForEach-Object { [string](Get-TkField $_ 'name') })
         } catch { $held = $null }
     }
     if ($Thaw -and $null -eq $held) { $held = @($r.zones | Where-Object { Get-TkField $State.Data.values "flipped.$($_.name)" } | ForEach-Object { $_.name }) }
@@ -3112,22 +3129,13 @@ function Get-TkTenkoRecord {
     # 20,000 RRsets, at 1,000 a page: a page past the 21st, or a cursor named twice, stops the run.
     param([string]$Zone, [string]$ZoneId)
     $lines = [System.Collections.Generic.List[string]]::new()
-    $cursors = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
-    $cursor = ''
-    $pages = 0
-    do {
-        if (++$pages -gt 21) { Exit-TkTakeover 4 "Tenko named more pages of the records of $Zone than a zone the flip takes holds; the script stops here" }
-        $page = Invoke-Tenko -Method GET -Path "/dns/zones/$ZoneId/records?limit=1000$(if ($cursor) { "&cursor=$cursor" })"
-        foreach ($set in @(Get-TkField $page 'items')) {
-            # DHCID has no mnemonic in Tenko's model: its type reads TYPE49.
-            $type = [string](Get-TkField $set 'type') -creplace '^TYPE49\z', 'DHCID'
-            if ($script:TkCompared -cnotcontains $type) { continue }
-            $name = ([string](Get-TkField $set 'name')).ToLowerInvariant() -replace '\.\z'
-            foreach ($record in @(Get-TkField $set 'records')) { $lines.Add("$name|$type|$(ConvertTo-TkRecordText -Record $record -Type $type)") }
-        }
-        $cursor = [string](Get-TkField $page 'next_cursor')
-        if ($cursor -cnotmatch '^[A-Za-z0-9_-]{0,4096}\z' -or ($cursor -and -not $cursors.Add($cursor))) { Exit-TkTakeover 4 "Tenko named a page of the records of $Zone that is not of the exact form, or one it named before; the script stops here" }
-    } while ($cursor)
+    foreach ($set in @(Get-TkTenkoList -Path "/dns/zones/$ZoneId/records" -What "the records of $Zone" -MaxPages 21)) {
+        # DHCID has no mnemonic in Tenko's model: its type reads TYPE49.
+        $type = [string](Get-TkField $set 'type') -creplace '^TYPE49\z', 'DHCID'
+        if ($script:TkCompared -cnotcontains $type) { continue }
+        $name = ([string](Get-TkField $set 'name')).ToLowerInvariant() -replace '\.\z'
+        foreach ($record in @(Get-TkField $set 'records')) { $lines.Add("$name|$type|$(ConvertTo-TkRecordText -Record $record -Type $type)") }
+    }
     return , @($lines | Sort-Object -Unique -CaseSensitive)
 }
 

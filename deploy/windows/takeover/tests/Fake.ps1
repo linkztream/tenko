@@ -144,7 +144,7 @@ function Get-FakeWorld {
         calls = [System.Collections.ArrayList]@()
         failAt = ''; failOn = ''; failed = $false; acks = 3
         # Tenko
-        mirrors = [ordered]@{}; tzones = [ordered]@{}; jobs = [ordered]@{}; window = $null; scopesOn = $false
+        mirrors = [ordered]@{}; tzones = [ordered]@{}; zonePage = 1000; jobs = [ordered]@{}; window = $null; scopesOn = $false
         # The run's list of mirrors by server; a create may commit and lose its answer
         # (loseCreate); an exporter may never push (noPush); where the logs stood at the
         # collect and at the sitting's first mirror call; the mirror each server's exporter holds.
@@ -670,7 +670,14 @@ function Invoke-FakeTenko {
             return [ordered]@{}
         }
         # Tenko lists every zone of the run; a zone keeps the body that created it.
-        '^GET /dns/zones$' { return [ordered]@{ items = @($w.tzones.Values) } }
+        # A page of at most limit zones (100 without one) and at most zonePage, the cursor its start.
+        '^GET /dns/zones$' {
+            $at = $(if ($query -match 'cursor=(\d+)') { [int]$Matches[1] } else { 0 })
+            $size = [math]::Min($(if ($query -match 'limit=(\d+)') { [int]$Matches[1] } else { 100 }), $w.zonePage)
+            $page = [ordered]@{ items = @(@($w.tzones.Values) | Select-Object -Skip $at -First $size) }
+            if ($at + $size -lt $w.tzones.Count) { $page.next_cursor = [string]($at + $size) }
+            return $page
+        }
         '^POST /dns/zones$' { $id = [guid]::NewGuid().ToString(); $w.tzones[$id] = [ordered]@{ id = $id; name = $Body.name; kind = 'secondary'; served = $false; body = [System.Text.Encoding]::UTF8.GetString((ConvertTo-TkJsonByte $Body)) }; return $w.tzones[$id] }
         # Tenko's copy as typed RRsets, one a page (the cursor its index), with its SOA.
         '^GET /dns/zones/[^/]+/records$' {

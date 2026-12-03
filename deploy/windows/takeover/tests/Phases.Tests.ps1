@@ -986,6 +986,30 @@ Describe 'Tenko''s compare in the DNS window' {
     }
 }
 
+Describe 'Tenko''s list of zones past one page' {
+    # A hundred other zones of the run come first, at 100 a page: the plan's zones are on page 2.
+    BeforeEach {
+        Install-FakeWorld
+        $script:world.zonePage = 100
+        foreach ($i in 1..100) { $id = [guid]::NewGuid().ToString(); $script:world.tzones[$id] = [ordered]@{ id = $id; name = "z$i.other.example.test"; kind = 'secondary'; served = $false; body = '' } }
+    }
+
+    It 'finds each plan zone on the second page and creates none twice' {
+        Invoke-FakeRun -Answers $script:FirstSitting | Should -Be 3 -Because $script:lastError
+        $script:world.tzones.Count | Should -Be 103
+        @($script:world.tzones.Values | Where-Object { $_.kind -eq 'primary' }).Count | Should -Be 3
+    }
+
+    It 'leaves a zone Tenko holds as primary on the second page frozen at a stop' {
+        $script:world.appearsLate = @{ Zone = '2.0.192.in-addr.arpa'; Record = [pscustomobject]@{ Name = '129'; Type = 'PTR'; Data = 'pc9.corp.example.test' }; Reads = 1 }
+        $out = @(Invoke-FakeRun -Answers $script:FirstSitting 3>&1)
+        $out[-1] | Should -Be 4 -Because $script:lastError
+        $script:lastError | Should -Match 'the flip of 2\.0\.192\.in-addr\.arpa is refused'
+        foreach ($dc in 'dc1', 'dc2') { $script:world.zones['corp.example.test'][$dc].Update | Should -Be 'None' -Because $dc }
+        @($out | Where-Object { "$_" -like 'corp.example.test stays frozen on every controller: Tenko holds it as primary*' }).Count | Should -Be 1
+    }
+}
+
 Describe 'The names the freeze cost' {
     # The DHCP server does not retry an update the frozen zone refused, and its lease still
     # says registered (lab, E2b and E2c). After the conversions the script reads each DHCP
@@ -1118,7 +1142,7 @@ Describe 'Every controller: the transfer lists and the freeze' {
         @{ case = 'a flip Tenko does not answer, and no answer at the stop either'; knob = 'failRoute'; value = 'flip$'; code = 2; text = 'injected'; frozen = @('corp.example.test'); down = $true }
     ) {
         $script:world[$knob] = $value
-        if ($down) { Mock Invoke-FakeTenko -ParameterFilter { $Path -eq '/dns/zones' -and (Get-PSCallStack).FunctionName -contains 'Write-TkZoneUpdate' } { throw 'the connection to Tenko failed: injected' } }
+        if ($down) { Mock Invoke-FakeTenko -ParameterFilter { $Path -like '/dns/zones[?]*' -and (Get-PSCallStack).FunctionName -contains 'Write-TkZoneUpdate' } { throw 'the connection to Tenko failed: injected' } }
         $out = @(Invoke-FakeRun -Answers $script:FirstSitting 3>&1)
         $out[-1] | Should -Be $code
         $script:lastError | Should -Match $text
@@ -2188,7 +2212,7 @@ Describe 'Without Tenko' {
         Install-FakeWorld
         # A stop at the first flip with Tenko gone: the zone recorded as flipped stays frozen.
         $script:world.failRoute = 'flip$'
-        Mock Invoke-FakeTenko -ParameterFilter { $Path -eq '/dns/zones' -and (Get-PSCallStack).FunctionName -contains 'Write-TkZoneUpdate' } { throw 'the connection to Tenko failed: injected' }
+        Mock Invoke-FakeTenko -ParameterFilter { $Path -like '/dns/zones[?]*' -and (Get-PSCallStack).FunctionName -contains 'Write-TkZoneUpdate' } { throw 'the connection to Tenko failed: injected' }
         Invoke-FakeRun -Answers $script:FirstSitting | Should -Be 2
         $script:world.zones['corp.example.test'].dc1.Update | Should -Be 'None'
         $script:world.unreachable = $true
