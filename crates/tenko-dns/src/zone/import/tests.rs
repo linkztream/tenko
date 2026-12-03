@@ -6,7 +6,9 @@ use std::{fmt::Write as _, sync::Arc};
 use tenko_core::{
     RequestCtx, SystemComponent,
     cluster::LEADER_EPOCH,
-    dns::{DnsName, DnssecMode, DnssecPolicy, Rdata, ScopeName, SerialPolicy, SoaDefaults, ZoneKind},
+    dns::{
+        DnsName, DnssecMode, DnssecPolicy, Rdata, ScopeName, SerialPolicy, SoaDefaults, ZoneKind,
+    },
 };
 use tenko_jobs::{EngineConfig, JobEngine, JobState, RunnerHandle};
 use tenko_store::{CoalescerConfig, MemStore, MemStoreConfig, Store};
@@ -295,7 +297,13 @@ async fn scope_serial(service: &ZoneService, zone: &Zone) -> u32 {
 /// journal entry since (IXFR, RFC 1995); each entry must start where the one before ended.
 async fn replay(service: &ZoneService, zone: &Zone, mut records: Records, from: u32) -> Records {
     let view = service.view(None).await.expect("view");
-    let list = journal::list(view.as_ref(), zone.id, &ScopeName::DEFAULT, None, usize::MAX);
+    let list = journal::list(
+        view.as_ref(),
+        zone.id,
+        &ScopeName::DEFAULT,
+        None,
+        usize::MAX,
+    );
     let mut entries = list.expect("journal");
     entries.reverse();
     let mut at = from;
@@ -407,7 +415,12 @@ async fn replace_import_never_commits_cname_beside_old_data() {
         .change_records(&cx(), zone.id, &old, false)
         .await
         .expect("old");
-    let id = staged(&service, &zone, "www 300 IN CNAME host.example.test.\n", true);
+    let id = staged(
+        &service,
+        &zone,
+        "www 300 IN CNAME host.example.test.\n",
+        true,
+    );
     step(&service, &ChunkStep(Arc::clone(&service.staging)), id, 0, 1).await;
     let www = rrsets_at(&service, &zone, "www.example.test").await;
     assert_eq!(
@@ -443,7 +456,14 @@ async fn one_chunk_import_journal_is_right_after_an_interleaved_write() {
         .change_records(&cx(), zone.id, &between, false)
         .await
         .expect("between");
-    step(&service, &FinishStep(Arc::clone(&service.staging)), id, 1, 1).await;
+    step(
+        &service,
+        &FinishStep(Arc::clone(&service.staging)),
+        id,
+        1,
+        1,
+    )
+    .await;
     assert_eq!(
         replay(&service, &zone, base, from).await,
         scope_records(&service, &zone).await
@@ -523,7 +543,11 @@ async fn an_interleaved_write_makes_a_chunk_plan_again_through_the_engine() {
         .expect("import");
     let job = finished(&engine, job).await;
     assert_eq!(report_of(&job).expect("report").added, 2);
-    assert_eq!(WRITE_RETRIES.get() - retries, 1, "the chunk planned once more");
+    assert_eq!(
+        WRITE_RETRIES.get() - retries,
+        1,
+        "the chunk planned once more"
+    );
     for owner in ["a.example.test", "b.example.test", "other.example.test"] {
         let rrsets = rrsets_at(&base, &zone, owner).await;
         assert!(rrsets.contains_key(&Rtype::A), "{owner}: {rrsets:?}");
@@ -561,7 +585,11 @@ new 300 IN A 192.0.2.2
     let report = report_of(&finished(&engine, job).await).expect("report");
     assert_eq!((report.added, report.removed), (1, 1), "{report:?}");
     let fenced = interloper.fenced.lock().expect("fenced").clone();
-    assert_eq!(fenced, [true, true, true], "the chunk, the purge page, the finish");
+    assert_eq!(
+        fenced,
+        [true, true, true],
+        "the chunk, the purge page, the finish"
+    );
 }
 
 /// An import while the signer signs the zone before every other batch the import proposes:
@@ -654,7 +682,11 @@ async fn a_chunk_past_the_batch_limit_writes_in_batches() {
         .start_import(&cx(), request(&zone, text))
         .await
         .expect("import");
-    let job = service.direct_jobs().expect("direct").job(job).expect("job");
+    let job = service
+        .direct_jobs()
+        .expect("direct")
+        .job(job)
+        .expect("job");
     assert_eq!(job.steps.len(), 2, "one chunk and the finish step");
     let report = report_of(&job).expect("report");
     assert_eq!((report.added, report.lost), (40, 0), "{report:?}");

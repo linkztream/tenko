@@ -228,8 +228,10 @@ mod tests {
         let job = JobId::generate();
         let error = stage(&cx(job, 0), write("ipam.hosts")).expect_err("no step");
         assert!(matches!(&error, StepError::Coded(e) if e.code == "jobs.stage.outside_step"));
-        let (result, staged) =
-            run_staged(job, 0, None, async { stage(&cx(job, 1), write("ipam.hosts")) }).await;
+        let (result, staged) = run_staged(job, 0, None, async {
+            stage(&cx(job, 1), write("ipam.hosts"))
+        })
+        .await;
         assert!(result.is_err());
         assert!(staged.is_empty());
     }
@@ -254,8 +256,10 @@ mod tests {
     #[tokio::test]
     async fn engine_tables_cannot_be_staged() {
         let job = JobId::generate();
-        let (result, staged) =
-            run_staged(job, 0, None, async { stage(&cx(job, 0), write("jobs.jobs")) }).await;
+        let (result, staged) = run_staged(job, 0, None, async {
+            stage(&cx(job, 0), write("jobs.jobs"))
+        })
+        .await;
         assert!(matches!(&result, Err(StepError::Coded(e)) if e.code == "jobs.stage.reserved"));
         assert!(staged.is_empty());
     }

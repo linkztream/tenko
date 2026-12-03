@@ -2184,7 +2184,10 @@ impl Interloper {
         other: Other,
     ) -> Arc<Self> {
         let mut other = Some(other);
-        Self::with_hook(inner, move |batch| if arm(batch) { other.take() } else { None })
+        Self::with_hook(
+            inner,
+            move |batch| if arm(batch) { other.take() } else { None },
+        )
     }
 
     /// Runs what `hook` gives just before each batch.
@@ -2612,8 +2615,14 @@ async fn import_purge_reads_a_stale_later_page_again() {
     let kept = [name("b1.example.test"), name("new.example.test")];
     assert_eq!(names, kept, "b1 changed after the scan stays");
     let view = store.read(ReadConsistency::Local).await.expect("view");
-    let entries = journal::list(view.as_ref(), zone.id, &ScopeName::DEFAULT, None, usize::MAX)
-        .expect("journal");
+    let entries = journal::list(
+        view.as_ref(),
+        zone.id,
+        &ScopeName::DEFAULT,
+        None,
+        usize::MAX,
+    )
+    .expect("journal");
     // The purge's pages: each its own entry, adding nothing but the SOA.
     let mut removed: Vec<String> = entries
         .iter()

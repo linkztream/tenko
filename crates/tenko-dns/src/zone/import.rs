@@ -86,8 +86,8 @@ use tenko_core::{
     audit::AuditDraft,
     codec::{from_cbor, to_cbor},
     dns::{
-        DnsName, JournalEntry, Origin, RecordData, RrSet, RrSetKey, Rtype, ScopeName,
-        SoaDefaults, Zone, ZoneId, audit, check_node,
+        DnsName, JournalEntry, Origin, RecordData, RrSet, RrSetKey, Rtype, ScopeName, SoaDefaults,
+        Zone, ZoneId, audit, check_node,
         tables::{RRSETS, ZONES},
     },
     ipam::Stamp,
@@ -1671,7 +1671,11 @@ impl StepHandler for ChunkStep {
                     else {
                         break;
                     };
-                    if group.name.as_ref().is_some_and(|name| !names.insert(hash_of(name))) {
+                    if group
+                        .name
+                        .as_ref()
+                        .is_some_and(|name| !names.insert(hash_of(name)))
+                    {
                         state.groups.give_back(std::iter::once(group));
                         break;
                     }
@@ -1900,8 +1904,7 @@ async fn finish(
                 removed: journal_records(&old_soa).collect(),
                 added: journal_records(&new_soa).collect(),
             };
-            journal::stage_append(&mut batch, view.as_ref(), run.journal, &entry)
-                .map_err(coded)?;
+            journal::stage_append(&mut batch, view.as_ref(), run.journal, &entry).map_err(coded)?;
         }
         drop(view);
         batch.audit(draft.clone().with_context("serial", to.to_string()));

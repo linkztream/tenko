@@ -23,8 +23,7 @@ use tenko_jobs::JobSpec;
 use tenko_store::{ReadView, ReadViewExt, WriteBatch};
 
 use super::{
-    JournalLimits, ZoneError, ZoneResult, ZoneService,
-    journal, journal_records,
+    JournalLimits, ZoneError, ZoneResult, ZoneService, journal, journal_records,
     records::{self, Diff},
     soa_serial, stage_change, stage_put,
 };

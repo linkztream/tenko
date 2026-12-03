@@ -599,7 +599,8 @@ impl JobEngine {
                     staged.extend(writes);
                 }
                 Boundary::Compensate { step } => {
-                    let (op, writes) = run_compensate(&self.inner, &job, step, cx.clone(), None).await;
+                    let (op, writes) =
+                        run_compensate(&self.inner, &job, step, cx.clone(), None).await;
                     results.push(op);
                     staged.extend(writes);
                 }
