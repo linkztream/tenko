@@ -18,7 +18,7 @@ use std::{
 
 use tenko_core::{
     TenantId, VrfId,
-    dns::{DnsName, RecordData, RrSetKey, Rtype, ScopeName, Zone, ZoneId, ZoneKind},
+    dns::{DnsName, Publish, RecordData, RrSetKey, Rtype, ScopeName, Zone, ZoneId, ZoneKind},
 };
 use tenko_net::reverse;
 
@@ -178,8 +178,25 @@ pub struct Owner {
 /// The scopes of `zone` that receive the IPAM name of `owner`: `default`, then by name each
 /// scope whose mapping ([`Publish`]) takes the VRF or its tenant; none for a zone that is not
 /// primary. Whether the zone takes the name at all (its own tenant) the caller decides first.
-pub fn receiving_scopes(_zone: &Zone, _owner: Owner) -> Vec<ScopeName> {
-    vec![ScopeName::DEFAULT]
+pub fn receiving_scopes(zone: &Zone, owner: Owner) -> Vec<ScopeName> {
+    if zone.kind != ZoneKind::Primary {
+        return Vec::new();
+    }
+    let mut scopes: Vec<ScopeName> = zone
+        .scopes
+        .iter()
+        .filter(|scope| match &scope.publish {
+            Some(Publish::All) => true,
+            Some(Publish::To { vrfs, tenants }) => {
+                vrfs.contains(&owner.vrf) || tenants.contains(&owner.tenant)
+            }
+            None => false,
+        })
+        .map(|scope| scope.name.clone())
+        .collect();
+    scopes.sort();
+    scopes.insert(0, ScopeName::DEFAULT);
+    scopes
 }
 
 /// Whether `zone` is an RFC 2317 zone whose block holds `ip`.

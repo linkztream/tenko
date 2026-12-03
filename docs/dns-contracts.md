@@ -78,6 +78,8 @@ The object kinds of authorization and audit are `zone` (records authorize as the
 | `GET /api/v1/dns/zones/{id}` | `get_dns_zone` | `dns.read` | Get a DNS zone |
 | `PATCH /api/v1/dns/zones/{id}` | `update_dns_zone` | `dns.write` | Change a DNS zone |
 | `DELETE /api/v1/dns/zones/{id}` | `delete_dns_zone` | `dns.write` | Delete a DNS zone and its records |
+| `PUT /api/v1/dns/zones/{id}/scopes/{scope}/publish` | `set_dns_scope_publish` | `dns.write` | Set which IPAM names a zone scope receives (`docs/dns.md` section 11) |
+| `DELETE /api/v1/dns/zones/{id}/scopes/{scope}/publish` | `clear_dns_scope_publish` | `dns.write` | Clear the IPAM names a zone scope receives |
 | `GET /api/v1/dns/zones/{id}/records` | `list_dns_records` | `dns.read` | List the RRsets of a zone |
 | `POST /api/v1/dns/zones/{id}/records/batch` | `change_dns_records` | `dns.write` | Change RRsets of a zone in one batch |
 | `POST /api/v1/dns/zones/{id}/records/import` | `import_dns_zone_file` | `dns.write` | Import a zone file into a zone |

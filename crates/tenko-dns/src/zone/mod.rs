@@ -89,7 +89,7 @@ use tenko_core::{
     ipam::Stamp,
     metrics::{Counter, Desc},
 };
-use tenko_store::{KeyRange, ReadConsistency, ReadView, ReadViewExt, Store, WriteBatch};
+use tenko_store::{KeyRange, ReadConsistency, ReadView, ReadViewExt, Store, WriteBatch, format};
 use tenko_vault::Vault;
 
 use crate::xfr::access::run_exception;
@@ -839,6 +839,14 @@ impl ZoneService {
         new: NewZone,
         served: bool,
     ) -> ZoneResult<ZoneWritten> {
+        // Every create comes here (API, command line, import, migrate, takeover), and a
+        // mapping has one writer: the publish route of an existing zone.
+        if new.scopes.iter().any(|scope| scope.publish.is_some()) {
+            return Err(ZoneError::zone_invalid(
+                "scopes.publish",
+                "a scope gets its mapping through /dns/zones/{id}/scopes/{scope}/publish once the zone exists",
+            ));
+        }
         let id = ZoneId::generate();
         let stamp = Stamp::new(cx.now, cx.principal.clone());
         let mut scopes = vec![ZoneScope::default_scope()];
@@ -972,15 +980,22 @@ impl ZoneService {
                 let stamp = Stamp::new(cx.now, cx.principal.clone());
                 let mut fields = Vec::new();
                 if let Some(scopes) = &change.scopes {
-                    zone.scopes.clone_from(scopes);
+                    zone.scopes = keep_publish(&before, scopes)?;
                     fields.push("scopes");
                 }
                 if let Some((name, publish)) = &change.publish {
+                    let stored = format::read_stored(view)?.map(|(stored, _)| stored.version);
+                    if stored.is_none_or(|version| version < PUBLISH_FORMAT) {
+                        return Err(ZoneError::zone_invalid(
+                            "publish",
+                            "the data format is below 10 until every controller runs this version: map the scope after the upgrade",
+                        ));
+                    }
                     let Some(scope) = zone.scopes.iter_mut().find(|scope| &scope.name == name)
                     else {
                         return Err(ZoneError::zone_invalid("scope", "the zone has no such scope"));
                     };
-                    scope.publish.clone_from(publish);
+                    scope.publish = publish.clone().map(sorted);
                     fields.push("publish");
                 }
                 if let Some(policy) = change.serial {
@@ -1041,6 +1056,9 @@ impl ZoneService {
                 stage_acl_refs(&mut batch, view, &zone)?;
                 // WP6.4: a scope a view names is not removed.
                 views::stage_zone_refs(&mut batch, view, &before, Some(&zone))?;
+                if change.publish.is_some() {
+                    views::stage_publish_refs(&mut batch, view, &zone)?;
+                }
                 batch.expect_typed(&ZONES, &id, Some(row.revision));
                 batch.put_typed(&ZONES, &id, &zone)?;
                 if zone.scopes != before.scopes {
@@ -1560,6 +1578,42 @@ fn clean_description(description: Option<String>) -> Option<String> {
     description
         .map(|text| text.trim().to_owned())
         .filter(|text| !text.is_empty())
+}
+
+/// A changed scope list with each scope's stored mapping: an entry without `publish` keeps
+/// it and an equal one passes, so a read-then-`PATCH` round trip works; another is refused,
+/// since only the publish route changes a mapping. A new scope has none.
+fn keep_publish(before: &Zone, scopes: &[ZoneScope]) -> ZoneResult<Vec<ZoneScope>> {
+    scopes
+        .iter()
+        .map(|scope| {
+            let stored = before
+                .scopes
+                .iter()
+                .find(|old| old.name == scope.name)
+                .and_then(|old| old.publish.clone());
+            if scope.publish.is_some() && scope.publish != stored {
+                return Err(ZoneError::zone_invalid(
+                    "scopes.publish",
+                    "a scope's mapping changes only through /dns/zones/{id}/scopes/{scope}/publish",
+                ));
+            }
+            Ok(ZoneScope {
+                publish: stored,
+                ..scope.clone()
+            })
+        })
+        .collect()
+}
+
+/// A mapping with its lists sorted: one form per mapping, so that equal mappings compare
+/// equal (the weighing rule, a `PATCH` that echoes a read).
+fn sorted(mut publish: Publish) -> Publish {
+    if let Publish::To { vrfs, tenants } = &mut publish {
+        vrfs.sort_unstable();
+        tenants.sort_unstable();
+    }
+    publish
 }
 
 fn kind_name(kind: ZoneKind) -> &'static str {

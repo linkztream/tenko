@@ -11,6 +11,8 @@
 //!
 //! - every zone of the scope map exists and has the scope named (`dns.view.invalid`), and
 //!   the batch expects the zone rows, so a scope removed meanwhile makes it stale;
+//! - the scopes the view weighs for one zone receive the same IPAM names (`dns.view.invalid`),
+//!   checked from the zone side too when a mapping changes (`stage_publish_refs`);
 //! - the recursion access list exists (`dns.view.invalid`), and the batch expects it;
 //! - a view named by a forwarding rule cannot be deleted (`dns.view.in_use`).
 //!
@@ -27,8 +29,8 @@ use tenko_core::{
     ObjectRef, RequestCtx, Revision,
     audit::AuditDraft,
     dns::{
-        AclId, DnsError, MatchRule, ResolutionMode, ScopeName, ScopeWeight, View, ViewId, Zone,
-        ZoneId, audit, codes,
+        AclId, DnsError, MatchRule, Publish, ResolutionMode, ScopeName, ScopeWeight, View, ViewId,
+        Zone, ZoneId, audit, codes,
         tables::{ACLS, FORWARDERS, VIEWS, ZONES},
     },
 };
@@ -180,7 +182,7 @@ fn check_refs(batch: &mut WriteBatch, read: &dyn ReadView, view: &View) -> ZoneR
     if taken {
         return Err(invalid("name", "a view of this name exists"));
     }
-    let mut zones: Vec<ZoneId> = Vec::new();
+    let mut zones: Vec<(ZoneId, Option<Publish>)> = Vec::new();
     for entry in &view.scope_map {
         let Some((zone, revision)) = read.get_typed(&ZONES, &entry.zone)? else {
             return Err(ZoneError::from(DnsError::invalid(
@@ -199,9 +201,21 @@ fn check_refs(batch: &mut WriteBatch, read: &dyn ReadView, view: &View) -> ZoneR
             .param("zone", zone.name.to_string())
             .param("scope", entry.scope.to_string()));
         }
-        if !zones.contains(&entry.zone) {
-            zones.push(entry.zone);
-            batch.expect_typed(&ZONES, &entry.zone, Some(revision));
+        let receives = received(&zone, &entry.scope);
+        match zones.iter().find(|(id, _)| *id == entry.zone) {
+            Some((_, first)) if *first != receives => {
+                return Err(ZoneError::from(DnsError::invalid(
+                    codes::VIEW_INVALID,
+                    "scope_map",
+                    WEIGHED_APART,
+                ))
+                .param("zone", zone.name.to_string()));
+            }
+            Some(_) => {}
+            None => {
+                zones.push((entry.zone, receives));
+                batch.expect_typed(&ZONES, &entry.zone, Some(revision));
+            }
         }
     }
     if let Some(acl) = view.recursion {
@@ -541,6 +555,53 @@ pub fn stage_zone_refs(
         }
     }
     for (id, _, revision) in read.scan_typed(&VIEWS, KeyRange::all(), usize::MAX, false)? {
+        batch.expect_typed(&VIEWS, &id, Some(revision));
+    }
+    Ok(())
+}
+
+/// The refusal of the weighing rule, from either side.
+const WEIGHED_APART: &str =
+    "the scopes one view weighs for a zone receive the same IPAM names (`default` receives all)";
+
+/// The IPAM names `scope` of `zone` receives: `default` all, another scope its mapping. A
+/// view that weighs several scopes of a zone sends each client to one of them, so they must
+/// receive the same names, or a client's answer would depend on its pick.
+fn received(zone: &Zone, scope: &ScopeName) -> Option<Publish> {
+    if *scope == ScopeName::DEFAULT {
+        return Some(Publish::All);
+    }
+    zone.scopes
+        .iter()
+        .find(|own| &own.name == scope)
+        .and_then(|own| own.publish.clone())
+}
+
+/// The publish side of the weighing rule: refuses a mapping of `zone` (as it will be written)
+/// that leaves the scopes one view weighs for it receiving different names, and makes the
+/// batch expect every view row, so a view that starts to weigh the scope meanwhile makes it
+/// stale.
+///
+/// # Errors
+///
+/// `dns.zone.invalid` (`publish`, parameter `by`), or the store's error.
+pub(super) fn stage_publish_refs(
+    batch: &mut WriteBatch,
+    read: &dyn ReadView,
+    zone: &Zone,
+) -> ZoneResult<()> {
+    for (id, view, revision) in read.scan_typed(&VIEWS, KeyRange::all(), usize::MAX, false)? {
+        let mut weighed = view
+            .scope_map
+            .iter()
+            .filter(|entry| entry.zone == zone.id)
+            .map(|entry| received(zone, &entry.scope));
+        if let Some(first) = weighed.next()
+            && weighed.any(|other| other != first)
+        {
+            return Err(ZoneError::zone_invalid("publish", WEIGHED_APART)
+                .param("by", format!("view:{}", view.name)));
+        }
         batch.expect_typed(&VIEWS, &id, Some(revision));
     }
     Ok(())

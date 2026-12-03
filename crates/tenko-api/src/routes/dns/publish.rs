@@ -14,9 +14,11 @@ use axum::{
 };
 use tenko_core::{
     Action, ObjectRef, RequestCtx,
-    dns::{Publish, ScopeName, ZoneId},
+    dns::{DnsError, Publish, ScopeName, ZoneId, codes},
 };
 use tenko_dns::zone::{ZoneChange, ZoneService};
+use tenko_ipam::tables::{TENANTS, VRFS};
+use tenko_store::ReadViewExt as _;
 
 use super::{Zones, invalid, parse_id, with_etag, zones::zone_item};
 use crate::{
@@ -103,6 +105,9 @@ async fn write(
     app.authorize(&cx.principal, Action::Update, &ObjectRef::from(id))?;
     let service = zones.get()?;
     let expect = if_match(headers)?;
+    if let Some(publish) = &publish {
+        check_targets(&service, id, publish).await?;
+    }
     let change = ZoneChange {
         publish: Some((scope, publish)),
         ..ZoneChange::default()
@@ -118,3 +123,41 @@ async fn write(
     ))
 }
 
+/// The VRFs and tenants of a mapping exist and are not deleted, and on a zone of a tenant
+/// each VRF is that tenant's (the zone service refuses another tenant itself).
+async fn check_targets(
+    service: &ZoneService,
+    id: ZoneId,
+    publish: &Publish,
+) -> Result<(), ApiError> {
+    let Publish::To { vrfs, tenants } = publish else {
+        return Ok(());
+    };
+    let refused =
+        |field: &str, reason: &str| ApiError::from(DnsError::invalid(codes::ZONE_INVALID, field, reason));
+    let view = service.view(None).await?;
+    let zone = ZoneService::zone(view.as_ref(), id)?.zone;
+    for vrf in vrfs {
+        let Some((vrf, _)) = view
+            .get_typed(&VRFS, vrf)?
+            .filter(|(vrf, _)| !vrf.meta.is_deleted())
+        else {
+            return Err(refused("publish.vrfs", "no such VRF"));
+        };
+        if zone.tenant.is_some_and(|own| own != vrf.tenant) {
+            return Err(refused(
+                "publish.vrfs",
+                "a zone of a tenant receives the names of that tenant's VRFs only",
+            ));
+        }
+    }
+    for tenant in tenants {
+        if !view
+            .get_typed(&TENANTS, tenant)?
+            .is_some_and(|(tenant, _)| !tenant.meta.is_deleted())
+        {
+            return Err(refused("publish.tenants", "no such tenant"));
+        }
+    }
+    Ok(())
+}

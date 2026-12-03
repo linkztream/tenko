@@ -877,6 +877,23 @@ The split is stable: a client sees one answer set, on every node and after every
 
 A scope named by a view must exist in its zone: the view is refused (`dns.view.invalid`, field `scope_map`, parameters `zone` and `scope`) otherwise, and a zone change that removes a scope a view names, or the deletion of a zone a view names, is refused with 409 `dns.view.in_use` (parameter `by`, the views as `view:<name>`). Free the scope by changing or deleting the view first.
 
+### IPAM names per scope
+
+IPAM writes the names of its addresses into a zone ([section 7](#7-reverse-zones-and-the-ipam-link)). Which scopes receive them:
+
+- The `default` scope receives every IPAM name of the zone. It takes no mapping.
+- Another scope receives IPAM names only through its mapping, `publish` on the scope: `{"kind": "all"}` (every name), or `{"kind": "to", "vrfs": [...], "tenants": [...]}` (the names of addresses in one of the VRFs, or in a VRF of one of the tenants). A scope without a mapping receives none. Today IPAM writes into the `default` scope only; the mapping records which other scopes are to receive the names.
+- `PUT /dns/zones/{id}/scopes/{scope}/publish` sets the mapping and `DELETE` on the same route clears it. Each is one zone change, audited as `dns.zone.update` with the field `publish`; the lists are stored sorted. A zone create refuses a scope with a mapping, and `PATCH` keeps a scope's stored mapping: an entry without `publish`, or with the stored one (a read sent back), keeps it, and another is refused.
+- Refused with `dns.zone.invalid`: a mapping on `default`; on a zone that is not primary; `to` with both lists empty; an id twice; a VRF or tenant that does not exist; on a zone of a tenant, another tenant or another tenant's VRF. A zone without a tenant takes any VRF and tenant. The routes are refused until the data format is 10 (every controller runs a version that keeps the mapping, `docs/upgrades.md`).
+- The scopes one view weighs for one zone must receive the same names, compared as written: `default` counts as `{"kind": "all"}`, and a list of VRFs differs from the tenant that owns them. A client gets one scope of the pair, so a difference would make its answers depend on its pick. The view write and the mapping write both check it (`dns.view.invalid`, or `dns.zone.invalid` with the parameter `by`).
+
+What this means for the names a client sees:
+
+- A view that omits a zone sees its `default` scope, and so every IPAM name of the zone.
+- A query that matches no view goes to the implicit default view, which sees the `default` scope of every zone.
+- View rules can test what the client controls: the query name, the query type, the transport and the time of day. A client can steer around a view that tests only those.
+- Split horizon: put the outside clients' view last, with no rules or a client subnet rule only, so that no outside query reaches the implicit default view.
+
 ### Recursion per view
 
 Who may recurse is decided per view before the cache is read ([dns-resolver.md](dns-resolver.md) section 2.3, TGL-22). A view with `recursion` names an access list ([section 6](#6-access-lists-and-tsig-keys)): the first matching entry decides, and no match refuses with REFUSED and the extended error 18. A view without it, and the implicit default view, follow the profile in force: Home and Standard allow the prefixes IPAM knows and loopback, Hardened nobody, Lab every client. An access list a view names is in use: its deletion is refused (409 `dns.acl.in_use`, `by` lists `view:<name>`), and a list read names the view in `used_by`. `PATCH` with `default_recursion: true` returns a view to the profile's default. The implicit default view has no row and nothing to edit: to widen or narrow its recursion, add a view without rules, last in order, with a list.
@@ -892,6 +909,8 @@ The cache is per view: its key carries the view, so an answer a client of one vi
 | `get_dns_view` | `GET /dns/views/{id}` | `dns.read` |
 | `update_dns_view` | `PATCH /dns/views/{id}` | `dns.write` |
 | `delete_dns_view` | `DELETE /dns/views/{id}` | `dns.write` |
+| `set_dns_scope_publish` | `PUT /dns/zones/{id}/scopes/{scope}/publish` | `dns.write` |
+| `clear_dns_scope_publish` | `DELETE /dns/zones/{id}/scopes/{scope}/publish` | `dns.write` |
 
 The list is in order, paged with a cursor. A read carries the row's revision as the `ETag`; `PATCH` and `DELETE` take `If-Match`. `PATCH` replaces `rules` and `scope_map` when given, moves the view with `order`, sets `recursion` or, with `default_recursion: true`, clears it, and clears `description` with an empty text. Every change is one batch with its audit record (`dns.view.create`, `dns.view.update`, `dns.view.delete`); the role's catalog follows the rows through the store feed, so a change is answered within the feed's delay (milliseconds on one node). Errors: 400 `dns.view.invalid` (parameters `field` and `reason`), 404 `dns.view.not_found`, 409 `dns.view.in_use`, 412 for a stale `If-Match`.
 

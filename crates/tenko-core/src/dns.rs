@@ -1244,12 +1244,51 @@ fn default_scopes() -> Vec<ZoneScope> {
 }
 
 impl Zone {
+    /// The mapping rules of one scope ([`Publish`]). Whether a VRF exists and whose it is
+    /// lives in IPAM, which this crate does not read: the publish route checks that.
+    fn check_publish(&self, scope: &ZoneScope) -> Result<(), DnsError> {
+        let invalid = |reason: &str| {
+            Err(DnsError::invalid(
+                codes::ZONE_INVALID,
+                "scopes.publish",
+                reason,
+            ))
+        };
+        let Some(publish) = &scope.publish else {
+            return Ok(());
+        };
+        if scope.name == ScopeName::DEFAULT {
+            return invalid("the scope `default` receives every IPAM name and takes no mapping");
+        }
+        if self.kind != ZoneKind::Primary {
+            return invalid("only a scope of a primary zone receives IPAM names");
+        }
+        let Publish::To { vrfs, tenants } = publish else {
+            return Ok(());
+        };
+        if vrfs.is_empty() && tenants.is_empty() {
+            return invalid("a mapping names a VRF or a tenant; a scope without IPAM names has none");
+        }
+        // The zone service sorts the lists it writes, so a list out of order holds an id twice.
+        if !vrfs.is_sorted_by(|a, b| a < b) || !tenants.is_sorted_by(|a, b| a < b) {
+            return invalid("an id appears twice");
+        }
+        if let Some(own) = self.tenant
+            && tenants.iter().any(|tenant| *tenant != own)
+        {
+            return invalid("a zone of a tenant receives the names of that tenant only");
+        }
+        Ok(())
+    }
+
     /// Checks a zone: the name is not a wildcard; the scopes hold `default` and no name
     /// twice; the SOA values are in bounds; a secondary, stub or forward zone names at
     /// least one server and a primary zone none; `reverse_of` only on a name under
     /// `in-addr.arpa` or `ip6.arpa`; online signing only for a primary zone; the update
     /// policy's protected labels ([`UpdatePolicy::validate`]); an unserved zone is a secondary
-    /// and no catalog zone.
+    /// and no catalog zone; a scope mapping ([`Publish`]) only on a scope other than `default`
+    /// of a primary zone, never empty, its lists sorted without an id twice, and on a zone of a
+    /// tenant naming no other tenant.
     ///
     /// # Errors
     ///
@@ -1280,6 +1319,7 @@ impl Zone {
             {
                 return invalid("scopes", "a scope name appears twice");
             }
+            self.check_publish(scope)?;
         }
         self.soa.validate()?;
         self.update.validate()?;
