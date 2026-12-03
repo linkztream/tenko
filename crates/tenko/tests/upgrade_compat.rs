@@ -96,13 +96,25 @@ fn objects(api: &Api) -> Value {
         "vlans": vlans,
     });
     // From format 8 on: the DNS zones, by name, with whether each is served.
-    let zones: Vec<Value> = api
-        .list_all("/dns/zones")
+    let listed = api.list_all("/dns/zones");
+    let zones: Vec<Value> = listed
         .iter()
         .map(|zone| json!([zone["name"], zone["served"]]))
         .collect();
     if !zones.is_empty() {
         objects["zones"] = json!(zones);
+    }
+    // From format 10 on: the zone scopes that receive IPAM names, with their mapping.
+    let mut published = Vec::new();
+    for zone in &listed {
+        for scope in zone["scopes"].as_array().into_iter().flatten() {
+            if !scope["publish"].is_null() {
+                published.push(json!([zone["name"], scope["name"], scope["publish"]]));
+            }
+        }
+    }
+    if !published.is_empty() {
+        objects["published"] = json!(published);
     }
     objects
 }
@@ -273,7 +285,29 @@ fn populate(api: &Api) {
         &json!({ "interface": interface, "dns_name": "printer01.example.test" }),
     )
     .expect(201);
+    // From format 10 on: a primary zone whose scope `inside` receives every IPAM name.
+    let zone = api
+        .post(
+            "/dns/zones",
+            &json!({
+                "name": MAPPED_ZONE,
+                "kind": "primary",
+                "soa": { "mname": "ns1.mapped.example.test", "rname": "hostmaster.mapped.example.test" },
+                "name_servers": ["ns1.mapped.example.test"],
+                "scopes": [{ "name": "inside" }],
+            }),
+        )
+        .expect(201);
+    let zone_id = zone["id"].as_str().expect("a zone id");
+    api.put(
+        &format!("/dns/zones/{zone_id}/scopes/inside/publish"),
+        &json!({ "kind": "all" }),
+    )
+    .expect(200);
 }
+
+/// The primary zone of the fixture from format 10 on, with a mapped scope.
+const MAPPED_ZONE: &str = "mapped.example.test";
 
 /// Writes `fixtures/datadir/v<format>/` with the running binary.
 fn regenerate(format: u64) {
@@ -294,7 +328,7 @@ fn regenerate(format: u64) {
     });
     server.stop().assert_code(0);
     unserved_zone(&node.data_dir().join("store"));
-    expected["objects"]["zones"] = json!([[UNSERVED_ZONE, false]]);
+    expected["objects"]["zones"] = json!([[UNSERVED_ZONE, false], [MAPPED_ZONE, true]]);
     let _ = fs::remove_dir_all(&target);
     copy_dir(&node.data_dir().join("store"), &target.join("store"));
     // The fixture stays in the repository for good: only the pages in use.

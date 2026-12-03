@@ -697,7 +697,7 @@ format with the current binary and finds its objects. A fixture is the directory
 |---|---|
 | `store/` | The closed store written by a binary whose format is N, with its marker |
 | `fixture-kek.hex` | The key-encryption key of the fixture, made for it and protecting nothing else |
-| `expected.json` | The format, the version that wrote it, and the objects the test must find (prefixes, addresses, hosts, VLANs; from format 8 on the DNS zones, each with whether it is served) |
+| `expected.json` | The format, the version that wrote it, and the objects the test must find (prefixes, addresses, hosts, VLANs; from format 8 on the DNS zones, each with whether it is served; from format 10 on the zone scopes that receive IPAM names, with their mapping) |
 
 For every fixture the test copies it to a fresh node, runs `tenko upgrade check --json` (the
 verdict is `current` for the current format and `migration_needed` for an earlier one),
@@ -713,7 +713,9 @@ generator writes the objects through the API on a node in the mode of the earlie
 node stops, the generator creates one unserved secondary zone in the closed store through
 the zone service, stamped as a takeover run's create stamps it, and the test finds it
 unserved after the start. No earlier fixture holds a zone; that a zone written before format 8 reads as
-served is a unit test of `tenko-core`.
+served is a unit test of `tenko-core`. From format 10 on the generator also creates a primary
+zone through the API and maps its scope `inside` to every IPAM name, and the test finds the
+mapping.
 
 A fixture holds key material, and it holds it on purpose. `fixture-kek.hex` is the
 key-encryption key of the fixture, in plain text. The store holds the vault rows that a
