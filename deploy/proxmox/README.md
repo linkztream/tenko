@@ -367,7 +367,8 @@ TENKO_TEST_BINARY=<musl tenko> TENKO_TEST_NEWER=<the same, a higher version> \
   TENKO_TEST_IMAGE_VERSION=<x.y.z> bash deploy/proxmox/test/run.sh
 ```
 
-(a) `bash -n` and shellcheck over every script and `../install.sh`; (b) the host flows of
+(a) `bash -n` and the pinned shellcheck image over every script, `../install.sh` and
+`../security/*.sh`; (b) the host flows of
 both ct scripts under `TENKO_DRY_RUN=1 var_unattended=yes` (`test/dry-run-test.sh`): the
 printed commands, the tokens and passwords in none of them, the by-hand lines without a
 token, invalid settings refused, the runner script refusing to run outside a checkout, the

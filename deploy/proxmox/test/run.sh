@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Runs every check of deploy/proxmox and of deploy/install.sh: (a) bash -n and shellcheck
-# over every script, (b) the host flows of ct/tenko-ci-runner.sh and ct/tenko.sh under
-# TENKO_DRY_RUN=1 (dry-run-test.sh), (c) the runner's install script in a throwaway
-# ubuntu:24.04 Docker container (container-test.sh), (d) the unit checks of the parsers
+# over every script, the lab round's deploy/security scripts too, (b) the host flows of
+# ct/tenko-ci-runner.sh and ct/tenko.sh under TENKO_DRY_RUN=1 (dry-run-test.sh), (c) the
+# runner's install script in a throwaway ubuntu:24.04 Docker container (container-test.sh), (d) the unit checks of the parsers
 # against the fixtures (unit-test.sh), (e) the checks of install.sh (install-sh-test.sh: its
 # parsers always; with a binary, its Docker smokes in three distributions and, with a newer
 # binary, the whole life in a systemd container), (f) the Tenko install script in a
@@ -39,15 +39,15 @@ step() {
 
 syntax_and_shellcheck() {
   local files=(deploy/install.sh) f rc=0
-  while IFS= read -r f; do files+=("$f"); done < <(find deploy/proxmox -name '*.sh' -type f | sort)
+  while IFS= read -r f; do files+=("$f"); done < <(find deploy/proxmox deploy/security -name '*.sh' -type f | sort)
   for f in "${files[@]}"; do
     if bash -n "$f"; then echo "bash -n ok: $f"; else echo "bash -n FAIL: $f"; rc=1; fi
   done
-  # The installed shellcheck where there is one, else the image.
-  local shellcheck=(docker run --rm -v "$PWD:/mnt" -w /mnt koalaman/shellcheck:stable)
-  if command -v shellcheck >/dev/null 2>&1; then shellcheck=(shellcheck); fi
-  if "${shellcheck[@]}" -x -P SCRIPTDIR -S warning "${files[@]}"; then
-    echo "shellcheck -x -P SCRIPTDIR -S warning: clean (${#files[@]} files, ${shellcheck[0]})"
+  # One pinned version here and in CI: the floating tag `stable` moved to 0.12.0 on 2026-12-03
+  # and its new checks turned a green main red; an installed shellcheck would differ again.
+  local image=koalaman/shellcheck:v0.12.0@sha256:58f379f5dc85dd049c9795f66706745f7cf9c8638f5149f4a5b87c0d42de4149
+  if docker run --rm -v "$PWD:/mnt" -w /mnt "$image" -x -P SCRIPTDIR -S warning "${files[@]}"; then
+    echo "shellcheck -x -P SCRIPTDIR -S warning: clean (${#files[@]} files, ${image%@*})"
   else
     rc=1
   fi
@@ -76,4 +76,4 @@ fi
 echo
 echo "######## summary"
 printf '%s\n' "${results[@]}"
-! printf '%s\n' "${results[@]}" | grep -q '^FAIL'
+! printf '%s\n' "${results[@]}" | grep '^FAIL' >/dev/null

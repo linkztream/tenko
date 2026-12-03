@@ -102,7 +102,7 @@ row_fuzz_targets() {
     if ((crashes > 0)); then
       failed+=("$target")
       mkdir -p "$EVIDENCE/fuzz/artifacts/$target"
-      cp -r "$src/fuzz/artifacts/$target/." "$EVIDENCE/fuzz/artifacts/$target/" 2>/dev/null || true
+      cp -R "$src/fuzz/artifacts/$target/." "$EVIDENCE/fuzz/artifacts/$target/" 2>/dev/null || true
       evidence_add "fuzz/artifacts/$target"
     fi
     evidence_add "fuzz/$target.log"

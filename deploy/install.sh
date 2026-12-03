@@ -799,7 +799,7 @@ BEGIN { sec = ENVIRON["T_SEC"]; cur = ""; depth = 0 }
 toml_strings() { grep -oE '"([^"\\]|\\.)*"' | sed 's/^"//; s/"$//' || true; }
 
 # dns_binds_wildcard <answer>: the answer makes the dns role listen on every address.
-dns_binds_wildcard() { dns_listen "$1" | grep -qE '"(0\.0\.0\.0|\[::\]):'; }
+dns_binds_wildcard() { dns_listen "$1" | grep -E '"(0\.0\.0\.0|\[::\]):' >/dev/null; }
 
 # listen_answer <[dns] listen value>: the --dns-address answer that gives the same listen.
 listen_answer() {
@@ -1052,7 +1052,7 @@ detect_host() {
 is_old_bootstrap() {
   local dropin strict="${1:-}"
   [[ -f "$OLD_BIN" && ! -L "$OLD_BIN" && "$(stat -c %U "$OLD_BIN")" == root ]] || return 1
-  "$OLD_BIN" --version 2>/dev/null | head -n 1 | grep -qE '^tenko [0-9]+\.[0-9]+\.[0-9]+' || return 1
+  "$OLD_BIN" --version 2>/dev/null | head -n 1 | grep -E '^tenko [0-9]+\.[0-9]+\.[0-9]+' >/dev/null || return 1
   [[ -f "$UNIT" ]] && grep -qF "ExecStartPre=${OLD_BIN} upgrade layout" "$UNIT" || return 1
   [[ -n "$strict" ]] || return 0
   for dropin in "$DROPIN_DIR"/*.conf; do
@@ -1332,7 +1332,7 @@ The probe role probes an address before the dhcp role offers it (conflict detect
         SET_DNS_ADDRESS=0
       done
       ((SET_FORWARDERS)) || ask_forwarders
-      if ((!OPT_USE_SELF)) && [[ "$ROLES" == *dns* ]] && dns_listen "$DNS_ADDRESS" | grep -qE '"(0\.0\.0\.0|127\.0\.0\.1):53"'; then
+      if ((!OPT_USE_SELF)) && [[ "$ROLES" == *dns* ]] && dns_listen "$DNS_ADDRESS" | grep -E '"(0\.0\.0\.0|127\.0\.0\.1):53"' >/dev/null; then
         ask_yes_no "Use Tenko as this host's own resolver (127.0.0.1)?
 
 Names the host looks up then go through Tenko: your zones first, then the rest as Tenko resolves it (its own recursion, or the forwarders you gave). --uninstall puts the previous resolver back. Choose no to leave the host's resolver as it is." no &&
@@ -1493,7 +1493,7 @@ leave_out() {
 resolved_stub_holds_53() {
   have ss || return 1
   { ss -Hlnup 'sport = :53' 2>/dev/null; ss -Hlntp 'sport = :53' 2>/dev/null; } |
-    grep -q 'users:(("systemd-resolve'
+    grep 'users:(("systemd-resolve' >/dev/null
 }
 
 # step_resolved_stub: the stub of systemd-resolved holds 127.0.0.53:53. The dns role may listen
@@ -2710,7 +2710,7 @@ TENKO_DHCP_END
 dhcp_direct_wanted() {
   local cfg="${1:-$CONFIG}"
   { [[ "$ROLES" == *dhcp* ]] || in_set dhcp "$PREPARE_ROLES"; } && [[ -f "$cfg" ]] || return 1
-  toml_section_text "$cfg" dhcp | grep -qE 'mode[[:space:]]*=[[:space:]]*"direct"'
+  toml_section_text "$cfg" dhcp | grep -E 'mode[[:space:]]*=[[:space:]]*"direct"' >/dev/null
 }
 
 # ── The memory cap ──────────────────────────────────────────────────────────────────────────
@@ -3171,7 +3171,7 @@ start_failed() {
   local status="$1" invocation kek_failed=0
   invocation="$(systemctl show -p InvocationID --value tenko 2>/dev/null || true)"
   if [[ "$status" == 4 && -n "$invocation" ]] &&
-    journalctl --no-pager -q "_SYSTEMD_INVOCATION_ID=${invocation}" 2>/dev/null | grep -q 'vault.kek.unavailable'; then
+    journalctl --no-pager -q "_SYSTEMD_INVOCATION_ID=${invocation}" 2>/dev/null | grep 'vault.kek.unavailable' >/dev/null; then
     kek_failed=1
   fi
   if [[ "$status" == 243 || "$kek_failed" == 1 ]] && [[ "$KEK_MODE" == sealed && "$FRESH_KEY" == 1 && "$RETRIED_KEK" == 0 ]]; then

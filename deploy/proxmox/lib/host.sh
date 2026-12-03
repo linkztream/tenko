@@ -404,7 +404,7 @@ ensure_template() {
   name="$(pve pveam available --section system | tenko_pick_template "$var_os" "$var_version")"
   [[ -n "$name" ]] || die "$TENKO_E_TEMPLATE" "No ${var_os}-${var_version}-standard amd64 template in pveam available"
   TENKO_TEMPLATE="${var_template_storage}:vztmpl/${name}"
-  if pve pveam list "$var_template_storage" | awk '{print $1}' | grep -qxF "$TENKO_TEMPLATE"; then
+  if pve pveam list "$var_template_storage" | awk '{print $1}' | grep -xF "$TENKO_TEMPLATE" >/dev/null; then
     msg_ok "Template ${name} is on ${var_template_storage}"
   else
     msg_info "Downloading ${name} to ${var_template_storage}"

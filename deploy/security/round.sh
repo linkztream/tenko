@@ -376,7 +376,7 @@ row_net_cluster_port() {
 }
 
 cluster_port_open() {
-  ss -tlnH 2>/dev/null | awk '{print $4}' | grep -qE '(:|\])8444$'
+  ss -tlnH 2>/dev/null | awk '{print $4}' | grep -E '(:|\])8444$' >/dev/null
 }
 
 cluster_refuses_without_token() {
@@ -385,7 +385,7 @@ cluster_refuses_without_token() {
   # to show the handshake needs the internal CA and a client certificate.
   local host="${API_URL#https://}"; host="${host%%:*}"
   echo | timeout 5 openssl s_client -connect "127.0.0.1:8444" -servername "$host" 2>&1 |
-    grep -qiE 'verify error|unable to get local issuer|handshake failure|tlsv1|certificate required|no peer certificate'
+    grep -iE 'verify error|unable to get local issuer|handshake failure|tlsv1|certificate required|no peer certificate' >/dev/null
 }
 
 wait_api_ready() {
@@ -600,15 +600,15 @@ row_unit_account() {
   hash="$(getent shadow tenko 2>/dev/null | cut -d: -f2 || true)"
   case "$hash" in "" | "!" | "*" | "!!") ;; *) problems+="the account has a password hash; " ;; esac
   # No sudo rule.
-  if (sudo -nl -U tenko 2>/dev/null | grep -qvE 'not allowed|may not run'); then
+  if (sudo -nl -U tenko 2>/dev/null | grep -vE 'not allowed|may not run' >/dev/null); then
     sudo -nl -U tenko 2>&1 | tee -a "$EVIDENCE/rows/unit.account.log" >/dev/null || true
     grep -rqs tenko /etc/sudoers /etc/sudoers.d 2>/dev/null && problems+="a sudoers entry names tenko; "
   fi
   # No cron or at entry.
-  { crontab -l -u tenko 2>/dev/null | grep -q . && problems+="a crontab exists for tenko; "; } || true
+  { crontab -l -u tenko 2>/dev/null | grep . >/dev/null && problems+="a crontab exists for tenko; "; } || true
   grep -rqs '^tenko$' /var/spool/cron/atjobs 2>/dev/null && problems+="an at job for tenko; "
   # No lingering user manager (loginctl show-user tenko Linger=yes).
-  if loginctl show-user tenko 2>/dev/null | grep -q 'Linger=yes'; then
+  if loginctl show-user tenko 2>/dev/null | grep 'Linger=yes' >/dev/null; then
     problems+="the user manager lingers; "
   fi
   # No supplementary group.

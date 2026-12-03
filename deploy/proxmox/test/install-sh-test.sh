@@ -235,7 +235,7 @@ unit_checks() {
     if command -v file >/dev/null 2>&1; then
       head -c 2097152 /dev/zero >"${tmp}/zeros"
       check_binary_case "2 MiB of zeros" "${tmp}/zeros" 5 "is not an ELF x86_64 executable" "file says:"
-      if [[ -x /usr/sbin/nologin ]] && file -b /usr/sbin/nologin | grep -q 'ELF 64-bit LSB.*x86-64'; then
+      if [[ -x /usr/sbin/nologin ]] && file -b /usr/sbin/nologin | grep 'ELF 64-bit LSB.*x86-64' >/dev/null; then
         # What nologin says to --version and how it exits differs between its implementations
         # (shadow, util-linux) and hosts (/etc/nologin.txt replaces the text), so the case
         # expects what this host's nologin does. One that exits 0 is no refusal: skipped.
@@ -255,7 +255,7 @@ unit_checks() {
       echo "SKIP  file is not installed here: the ELF checks"
     fi
     rm -rf "$tmp"
-    expect "--help lists --use-self" "yes" "$(bash "$installer" --help | grep -q -- '--use-self' && echo yes)"
+    expect "--help lists --use-self" "yes" "$(bash "$installer" --help | grep -- '--use-self' >/dev/null && echo yes)"
     for v in tenko tenko.example.test a-b.example.test; do expect "valid_hostname ${v}" 0 "$(valid_hostname "$v"; echo $?)"; done
     for v in 192.0.2.1 -tenko "two words" tenko_1 ""; do expect "valid_hostname refuses '${v}'" 1 "$(valid_hostname "$v"; echo $?)"; done
     for v in /var/lib/tenko /srv/tenko-data /data/tenko; do expect "valid_data_dir ${v}" 0 "$(valid_data_dir "$v"; echo $?)"; done
@@ -468,7 +468,7 @@ CFG_END
     has "$out" "PUT /api/v1/nodes/{id}/roles" "roles: names the API"
     OPT_RECONFIGURE=0
     expect "roles: silent without --reconfigure" "" "$(warn_roles_in_store)"
-    expect "--help says it too" "yes" "$(bash "$installer" --help | tr -s ' \n' '  ' | grep -q 'tenko node roles set <id> --roles ...' && echo yes)"
+    expect "--help says it too" "yes" "$(bash "$installer" --help | tr -s ' \n' '  ' | grep 'tenko node roles set <id> --roles ...' >/dev/null && echo yes)"
 
     # The dhcp role's direct mode brings its drop-in.
     cat >"${work}/direct.toml" <<'CFG_END'
@@ -647,11 +647,11 @@ CFG_END
     DNS_ADDRESS=192.0.2.53 OPT_KEEP_STUB=0
     deps_check
     lacks "$(printf '%s\n' "${TODO_TEXT[@]}")" "stub listener off" "stub: a dns role on the host's own address does not need it off"
-    expect "--help names --check and --prepare" "yes" "$(bash "$installer" --help | grep -q -- '--prepare' && bash "$installer" --help | grep -q -- '--check' && echo yes)"
+    expect "--help names --check and --prepare" "yes" "$(bash "$installer" --help | grep -- '--prepare' >/dev/null && bash "$installer" --help | grep -- '--check' >/dev/null && echo yes)"
 
     echo "== (1d) root and the service account: the filter, the URLs, the data directory, the token"
     expect "--help names --setup-token and --token-stdin" "yes" \
-      "$(bash "$installer" --help | grep -q -- '--setup-token' && bash "$installer" --help | grep -q -- '--token-stdin' && echo yes)"
+      "$(bash "$installer" --help | grep -- '--setup-token' >/dev/null && bash "$installer" --help | grep -- '--token-stdin' >/dev/null && echo yes)"
     # clean keeps printable ASCII and newlines, at most the given lines, and 400 characters a line.
     expect "clean drops control characters, escapes and non-ASCII" "[31mred[0m linetab" \
       "$(printf '\033[31mred\033[0m line\ttab\001\n' | clean | tr -d '\n'; printf 'ä' | clean)"
