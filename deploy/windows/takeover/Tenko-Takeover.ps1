@@ -3102,7 +3102,8 @@ function Get-TkFrozenSec {
 function Get-TkPollSec {
     # The controllers' longest directory polling interval (DsPollingInterval, 180 s by default:
     # https://learn.microsoft.com/troubleshoot/windows-server/networking/dns-zone-transfer-options-reset;
-    # the lab saw 63 to 126 s).
+    # the lab measured one poll of 196 s, 2026-12-02 E2a, and a record in the other controller's
+    # transfer after at most 176 s, E3).
     param([System.Collections.IDictionary]$Readings)
     $poll = (@($Readings.controllers | ForEach-Object { [int](Invoke-TkRemote -Server $_.name -Name ReadPolling | Select-Object -Last 1) }) | Measure-Object -Maximum).Maximum
     return $(if ($poll -lt 30) { 180 } else { [int]$poll })
