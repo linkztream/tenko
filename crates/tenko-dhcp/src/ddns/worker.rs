@@ -567,29 +567,63 @@ impl<'a> Worker<'a> {
         Ok(view.revision())
     }
 
-    /// Reads IPAM's frozen reverse zones again after a change to what they come from. A
-    /// changed set moves the PTRs placed by block, so every lease is planned again.
-    fn refresh_frozen(&mut self, view: &dyn ReadView) -> Result<(), tenko_ipam::IpamError> {
-        if self.frozen_stale {
-            let frozen = frozen_zones(view)?;
-            self.resync |= frozen != self.frozen;
-            self.frozen = frozen;
-            self.frozen_stale = false;
-        }
-        Ok(())
+    /// Reads IPAM's frozen reverse zones from `view`, off the async threads: at thousands of
+    /// prefixes the read takes a long time. Whether the set changed, which moves the PTRs
+    /// placed by block.
+    async fn read_frozen(&mut self, view: Arc<dyn ReadView>) -> Result<bool, String> {
+        let frozen = tokio::task::spawn_blocking(move || frozen_zones(view.as_ref()))
+            .await
+            .map_err(|error| error.to_string())?
+            .map_err(|error| error.to_string())?;
+        let changed = frozen != self.frozen;
+        self.frozen = frozen;
+        self.frozen_stale = false;
+        Ok(changed)
     }
 
-    /// A prefix, VRF or tenant changed with no lease to plan: the set is read now, so a
+    /// A prefix, VRF or tenant changed with no lease waiting: the set is read now, so a
     /// change of it replans the leases without waiting for one of them to change.
     async fn refresh_frozen_now(&mut self) {
         let read = self.service.store.read(ReadConsistency::Local).await;
-        let refreshed = read.map_err(|error| error.to_string()).and_then(|view| {
-            self.refresh_frozen(view.as_ref())
-                .map_err(|error| error.to_string())
-        });
-        if let Err(error) = refreshed {
-            tracing::warn!(%error, "the DDNS worker cannot read IPAM's reverse zones");
+        let changed = match read {
+            Ok(view) => self.read_frozen(view).await,
+            Err(error) => Err(error.to_string()),
+        };
+        match changed {
+            Ok(changed) => self.resync |= changed,
+            Err(error) => {
+                tracing::warn!(%error, "the DDNS worker cannot read IPAM's reverse zones");
+            }
         }
+    }
+
+    /// Reads the configuration, every lease and IPAM's frozen reverse zones again, and
+    /// starts the watch from the view read; `None` when one of them fails.
+    async fn restart(&mut self) -> Option<ChangeStream> {
+        match self.service.store.read(ReadConsistency::Local).await {
+            Ok(view) => match self.reload(view.as_ref()) {
+                // The set from the view the new watch starts from: a change missed
+                // while the watch was gone cannot leave it stale.
+                Ok(revision) => match self.read_frozen(Arc::clone(&view)).await {
+                    Ok(_) => match self.service.watch(revision) {
+                        Ok(stream) => return Some(stream),
+                        Err(error) => {
+                            tracing::warn!(%error, "the DDNS worker cannot watch the leases");
+                        }
+                    },
+                    Err(error) => {
+                        tracing::warn!(%error, "the DDNS worker cannot read IPAM's reverse zones");
+                    }
+                },
+                Err(error) => {
+                    tracing::warn!(%error, "the DDNS worker cannot read the leases");
+                }
+            },
+            Err(error) => {
+                tracing::warn!(%error, "the DDNS worker cannot read the store");
+            }
+        }
+        None
     }
 
     /// Runs until `stop`.
@@ -599,27 +633,25 @@ impl<'a> Worker<'a> {
             if stop.is_cancelled() {
                 return Ok(());
             }
-            if self.frozen_stale && !self.resync && watch.is_some() {
-                self.refresh_frozen_now().await;
-            }
-            if self.resync || watch.is_none() {
-                match self.service.store.read(ReadConsistency::Local).await {
-                    Ok(view) => match self.reload(view.as_ref()) {
-                        Ok(revision) => match self.service.watch(revision) {
-                            Ok(stream) => watch = Some(stream),
-                            Err(error) => {
-                                tracing::warn!(%error, "the DDNS worker cannot watch the leases");
-                                watch = None;
-                            }
-                        },
-                        Err(error) => {
-                            tracing::warn!(%error, "the DDNS worker cannot read the leases");
-                        }
-                    },
-                    Err(error) => {
-                        tracing::warn!(%error, "the DDNS worker cannot read the store");
+            if self.frozen_stale
+                && !self.resync
+                && self.dirty.is_empty()
+                && let Some(stream) = watch.as_mut()
+            {
+                // A burst of prefix changes that the watch already delivered is one read.
+                while let Some(Some(event)) = futures::FutureExt::now_or_never(stream.next()) {
+                    if !self.take(event) {
+                        watch = None;
+                        break;
                     }
                 }
+                // A lease that waits now reads the set in its batch.
+                if watch.is_some() && !self.resync && self.dirty.is_empty() {
+                    self.refresh_frozen_now().await;
+                }
+            }
+            if self.resync || watch.is_none() {
+                watch = self.restart().await;
                 if watch.is_none() {
                     tokio::select! {
                         () = stop.cancelled() => return Ok(()),
@@ -765,6 +797,16 @@ impl<'a> Worker<'a> {
         }
         self.retry_later(failed);
         self.gauge();
+        if self.frozen_stale && !leases.is_empty() {
+            match self.read_frozen(Arc::clone(&view)).await {
+                Ok(changed) => self.resync |= changed,
+                Err(error) => {
+                    tracing::warn!(%error, "the DDNS worker cannot read IPAM's reverse zones");
+                    self.retry_later(leases.into_iter().map(|lease| (lease.key, lease.marked)));
+                    return;
+                }
+            }
+        }
         if !leases.is_empty() {
             self.apply(view.as_ref(), leases, now).await;
             self.gauge();
@@ -780,11 +822,6 @@ impl<'a> Worker<'a> {
 
     /// Plans and writes one batch of leases, then records what only the status batch can.
     async fn apply(&mut self, view: &dyn ReadView, mut leases: Vec<Lease1>, now: Timestamp) {
-        if let Err(error) = self.refresh_frozen(view) {
-            tracing::warn!(%error, "the DDNS worker cannot read IPAM's reverse zones");
-            self.retry_later(leases.into_iter().map(|lease| (lease.key, lease.marked)));
-            return;
-        }
         let zones = match Zones::read(view, self.frozen.clone()) {
             Ok(zones) => zones,
             Err(error) => {
@@ -1281,10 +1318,12 @@ fn plan_lease(
         .filter(|want| want.write_a)
         .map(|want| (want.name.clone(), HexBytes(want.dhcid.clone())));
     let ptr = want.as_ref().and_then(|want| {
-        // Two blocks and nothing to choose: the PTR the lease holds is neither removed
-        // nor replaced.
-        if want.hold {
-            return lease.record.ptr.clone();
+        // Two blocks and nothing to choose: the PTR the lease holds in one of them, to the
+        // name it wants now, is neither removed nor replaced; another is removed.
+        if !want.hold.is_empty() {
+            return lease.record.ptr.clone().filter(|(owner, target)| {
+                want.hold.contains(owner) && target.as_ref() == Some(&want.name)
+            });
         }
         let (_, ptr) = want.reverse.as_ref()?;
         Some((ptr.clone(), Some(want.name.clone())))

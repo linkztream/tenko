@@ -1455,3 +1455,39 @@ async fn forward_parent_places_ptr_in_block() {
         .collect();
     assert_eq!(block, ["70.64/26.2.0.192.in-addr.arpa"]);
 }
+
+/// The frozen set DDNS reads with the slim loader is the set the planner's full load
+/// freezes (its `ReverseOrphaned` findings), so a change to what decides it cannot split
+/// them.
+#[tokio::test]
+async fn the_slim_frozen_set_equals_the_planners() {
+    let lab = lab().await;
+    lab.zone("example.test").await;
+    let other = vrf("other");
+    let other_id = other.id.expect("id");
+    run(&lab.ipam, vec![IpamCommand::CreateVrf(other)]).await;
+    let off_net = lab.network("192.0.2.0/24").await;
+    lab.network("198.51.100.0/24").await;
+    let gone_input = prefix(Some(other_id), "203.0.113.0/24");
+    let gone = gone_input.id.expect("id");
+    run(&lab.ipam, vec![IpamCommand::CreatePrefix(gone_input)]).await;
+    lab.network("2001:db8:1::/64").await;
+    assert_eq!(actuate(&lab).await, Vec::<String>::new());
+    off(&lab, off_net).await;
+    run(&lab.ipam, vec![delete(gone.into())]).await;
+
+    let view = lab.store.read(ReadConsistency::Local).await.expect("view");
+    let slim = plan::frozen_zones(view.as_ref()).expect("frozen");
+    let full: std::collections::BTreeSet<ZoneId> = lab
+        .plan()
+        .await
+        .findings
+        .iter()
+        .filter_map(|finding| match finding {
+            DnsFinding::ReverseOrphaned { zone, .. } => Some(*zone),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(full.len(), 2, "{full:?}");
+    assert_eq!(slim, full);
+}

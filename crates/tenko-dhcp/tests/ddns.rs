@@ -587,6 +587,8 @@ struct Refusing<S = MemStore> {
     delay: Mutex<Duration>,
     /// The lease rows read through each view the store handed out.
     lease_reads: Mutex<Vec<Arc<AtomicUsize>>>,
+    /// Ends the watch at its next event, which is lost, as a watch that lags or ends does.
+    cut: Arc<AtomicBool>,
 }
 
 impl<S> Refusing<S> {
@@ -731,7 +733,13 @@ impl<S: Store> Store for Refusing<S> {
         from: Option<tenko_core::Revision>,
         filter: WatchFilter,
     ) -> Result<ChangeStream, StoreError> {
-        self.inner.watch(from, filter)
+        use futures::StreamExt as _;
+        let cut = Arc::clone(&self.cut);
+        Ok(self
+            .inner
+            .watch(from, filter)?
+            .take_while(move |_| std::future::ready(!cut.swap(false, Ordering::SeqCst)))
+            .boxed())
     }
 
     fn register_index(&self, index: Arc<dyn DerivedIndex>) -> Result<(), StoreError> {
@@ -1308,6 +1316,7 @@ async fn below_the_disk_margin_a_name_update_fails_once_a_window_and_follows_wit
         late: AtomicBool::default(),
         delay: Mutex::default(),
         lease_reads: Mutex::default(),
+        cut: Arc::default(),
     });
     let free = async |bytes: u64, pressure: Pressure| {
         let file = store.inner.config().data_dir.join(FREE_BYTES);
@@ -2753,8 +2762,11 @@ async fn ddns_zone_placed_in_still_needs_dhcp_allowed() {
         .expect("glue");
     lab.commit(lab.lease(70, 1, Some(("h70", ClientFqdn::FLAG_S)), None))
         .await;
-    wait_until_async("the forward name", async || {
+    // The status row is written after every zone write of the lease's batch. This test
+    // guards the rule; it was not red first.
+    wait_until_async("the forward name and the lease's status", async || {
         lab.a("h70.lan.example.test").await == vec![a_of(70)]
+            && lab.ddns(70).await.updated.is_some()
     })
     .await;
     assert!(
@@ -2836,6 +2848,210 @@ async fn two_kept_blocks_hold_stored_ptr_ddns() {
     block_prefix(&lab, p26, "192.0.2.64/26", Some(DnsReverse::Off)).await;
     wait_until_async("the PTR moved to the kept block", async || {
         in_narrow().await && !in_wide().await
+    })
+    .await;
+}
+
+/// A lease in two kept blocks with no zone to choose: only a PTR to the name the lease
+/// wants now is held, so a lease renamed meanwhile loses its PTR and gets none.
+#[tokio::test]
+async fn ddns_hold_keeps_only_a_ptr_in_the_blocks_to_the_name_now() {
+    let lab = lab(DdnsProfile::HOME, UpdatePolicy::default()).await;
+    lab.zones
+        .delete(&cx(), lab.reverse, None)
+        .await
+        .expect("no parent");
+    let wide = block(&lab, "64/26.2.0.192.in-addr.arpa", UpdatePolicy::default()).await;
+    let in_wide = async || {
+        lab.rrset(wide, "70.64/26.2.0.192.in-addr.arpa", Rtype::PTR)
+            .await
+            .is_some()
+    };
+    lab.commit(lab.lease(70, 1, Some(("h70", ClientFqdn::FLAG_S)), None))
+        .await;
+    wait_until_async("the PTR in the block", in_wide).await;
+
+    // The client renames itself while a second block makes two.
+    let narrow = block(&lab, "64/27.2.0.192.in-addr.arpa", UpdatePolicy::default()).await;
+    lab.commit(lab.lease(70, 1, Some(("renamed", ClientFqdn::FLAG_S)), None))
+        .await;
+    wait_until_async("the new name, and the old PTR gone", async || {
+        lab.a("renamed.lan.example.test").await == vec![a_of(70)] && !in_wide().await
+    })
+    .await;
+    assert!(
+        lab.rrset(narrow, "70.64/27.2.0.192.in-addr.arpa", Rtype::PTR)
+            .await
+            .is_none()
+    );
+}
+
+/// A prefix turned `off` while the worker's watch loses the event and ends: the worker
+/// reads IPAM's frozen zones again with every lease, so the PTR still moves.
+#[tokio::test]
+async fn a_frozen_set_change_lost_with_the_watch_still_moves_the_ptr() {
+    let store = Arc::new(Refusing::<MemStore>::default());
+    let lab = lab_on(
+        DdnsProfile::HOME,
+        UpdatePolicy::default(),
+        Arc::clone(&store) as _,
+    )
+    .await;
+    lab.zones
+        .delete(&cx(), lab.reverse, None)
+        .await
+        .expect("no parent");
+    let p26 = PrefixId::generate();
+    block_prefix(&lab, p26, "192.0.2.64/26", None).await;
+    let mut wide_zone = new_zone("64/26.2.0.192.in-addr.arpa", UpdatePolicy::default());
+    wide_zone.reverse_of = Some(p26);
+    let wide = lab
+        .zones
+        .create(&cx(), wide_zone)
+        .await
+        .expect("block zone")
+        .zone
+        .id;
+    let narrow = block(&lab, "64/27.2.0.192.in-addr.arpa", UpdatePolicy::default()).await;
+    lab.commit(lab.lease(70, 1, Some(("h70", ClientFqdn::FLAG_S)), None))
+        .await;
+    wait_until_async("the lease names the two blocks", async || {
+        lab.ddns(70)
+            .await
+            .last_error
+            .is_some_and(|error| error.contains("no zone chooses"))
+    })
+    .await;
+
+    store.cut.store(true, Ordering::SeqCst);
+    block_prefix(&lab, p26, "192.0.2.64/26", Some(DnsReverse::Off)).await;
+    wait_until_async("the PTR in the kept block", async || {
+        lab.rrset(narrow, "70.64/27.2.0.192.in-addr.arpa", Rtype::PTR)
+            .await
+            .is_some()
+    })
+    .await;
+    assert!(
+        lab.rrset(wide, "70.64/26.2.0.192.in-addr.arpa", Rtype::PTR)
+            .await
+            .is_none()
+    );
+}
+
+/// A PTR the rule refuses: the lease names the reason, keeps its forward name, and a PTR
+/// it held where the rule now refuses goes.
+#[tokio::test]
+async fn a_refused_lease_ptr_names_why_and_keeps_its_forward_name() {
+    let lab = lab(DdnsProfile::HOME, UpdatePolicy::default()).await;
+    // Another CNAME at the plain name: no PTR from the start.
+    lab.zones
+        .change_records(
+            &cx(),
+            lab.reverse,
+            &[Change {
+                op: Op::Set,
+                scope: ScopeName::DEFAULT,
+                name: name("71.2.0.192.in-addr.arpa"),
+                rtype: Rtype::CNAME,
+                ttl: Some(300),
+                records: vec![RecordData::Cname {
+                    target: name("elsewhere.example.test"),
+                }],
+                take_over: false,
+                origin: Origin::Manual,
+            }],
+            false,
+        )
+        .await
+        .expect("cname");
+    lab.commit(lab.lease(71, 2, Some(("h71", ClientFqdn::FLAG_S)), None))
+        .await;
+    wait_until_async("the forward name and the reason", async || {
+        lab.a("h71.lan.example.test").await == vec![a_of(71)]
+            && lab
+                .ddns(71)
+                .await
+                .last_error
+                .is_some_and(|error| error.contains("the CNAME at 71.2.0.192.in-addr.arpa"))
+    })
+    .await;
+
+    // A DNAME at the apex after the PTR was written: the PTR goes at the next pass.
+    let lease = || lab.lease(70, 1, Some(("h70", ClientFqdn::FLAG_S)), None);
+    lab.commit(lease()).await;
+    wait_until_async("the PTR", async || lab.ptr(70).await.is_some()).await;
+    lab.zones
+        .change_records(
+            &cx(),
+            lab.reverse,
+            &[Change {
+                op: Op::Set,
+                scope: ScopeName::DEFAULT,
+                name: name("2.0.192.in-addr.arpa"),
+                rtype: Rtype::DNAME,
+                ttl: Some(300),
+                records: vec![RecordData::Dname {
+                    target: name("reverse.example.test"),
+                }],
+                take_over: false,
+                origin: Origin::Manual,
+            }],
+            false,
+        )
+        .await
+        .expect("dname");
+    lab.commit(lease()).await;
+    wait_until_async("the PTR gone and the reason", async || {
+        lab.ptr(70).await.is_none()
+            && lab
+                .ddns(70)
+                .await
+                .last_error
+                .is_some_and(|error| error.contains("delegation or DNAME at 2.0.192.in-addr.arpa"))
+    })
+    .await;
+    assert_eq!(lab.a("h70.lan.example.test").await, vec![a_of(70)]);
+}
+
+/// A lease in two kept blocks with no zone to choose, whose PTR stands in a third block
+/// that IPAM stopped keeping: only a PTR in one of the two blocks is held, so this one goes.
+#[tokio::test]
+async fn ddns_hold_keeps_only_a_ptr_in_the_two_blocks() {
+    let lab = lab(DdnsProfile::HOME, UpdatePolicy::default()).await;
+    lab.zones
+        .delete(&cx(), lab.reverse, None)
+        .await
+        .expect("no parent");
+    let p26 = PrefixId::generate();
+    block_prefix(&lab, p26, "192.0.2.64/26", None).await;
+    let mut wide_zone = new_zone("64/26.2.0.192.in-addr.arpa", UpdatePolicy::default());
+    wide_zone.reverse_of = Some(p26);
+    let wide = lab
+        .zones
+        .create(&cx(), wide_zone)
+        .await
+        .expect("block zone")
+        .zone
+        .id;
+    let in_wide = async || {
+        lab.rrset(wide, "70.64/26.2.0.192.in-addr.arpa", Rtype::PTR)
+            .await
+            .is_some()
+    };
+    lab.commit(lab.lease(70, 1, Some(("h70", ClientFqdn::FLAG_S)), None))
+        .await;
+    wait_until_async("the PTR in the block", in_wide).await;
+
+    block(&lab, "64/27.2.0.192.in-addr.arpa", UpdatePolicy::default()).await;
+    block(&lab, "64/28.2.0.192.in-addr.arpa", UpdatePolicy::default()).await;
+    block_prefix(&lab, p26, "192.0.2.64/26", Some(DnsReverse::Off)).await;
+    wait_until_async("the PTR outside the two blocks gone", async || {
+        !in_wide().await
+            && lab
+                .ddns(70)
+                .await
+                .last_error
+                .is_some_and(|error| error.contains("no zone chooses"))
     })
     .await;
 }

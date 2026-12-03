@@ -27,6 +27,8 @@ tracing = { workspace = true }
 # store and reads the IPAM rows a scope derives from; every crate is already in the graph.
 serde = { workspace = true }
 tenko-ipam = { workspace = true }
+# The reverse names of addresses (src/ddns/plan.rs).
+tenko-net = { workspace = true }
 tenko-jobs = { workspace = true }
 uuid = { workspace = true }
 # WP7.5: the in-process feed queues the stored bytes of changed rows (as the DNS feed does),

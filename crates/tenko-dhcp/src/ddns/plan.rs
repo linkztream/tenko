@@ -244,9 +244,9 @@ pub struct Desired {
     pub ttl: u32,
     /// Why a part the lease asks for is not written, for the lease to show.
     pub note: Option<String>,
-    /// Two RFC 2317 zones hold the address and nothing chooses: the PTR the lease holds
-    /// stays as it is.
-    pub hold: bool,
+    /// Two RFC 2317 zones hold the address and nothing chooses: the PTR names of the address
+    /// in them. A PTR the lease holds at one of them, to the name it wants now, stays.
+    pub hold: Vec<DnsName>,
 }
 
 /// Why a lease gets no names, as the outcome counts it.
@@ -381,7 +381,6 @@ pub fn desired(
     let name = in_authority(view, zones, zone, policy, name)?;
     // A PTR goes only where Tenko answers it from: never into the parent of a secondary,
     // forward or stub child, which the lease then names.
-    let (mut note, mut hold) = (None, false);
     let place = if policy.reverse {
         zones
             .ptr_place(view, lease.addr)
@@ -389,16 +388,17 @@ pub fn desired(
     } else {
         Err(NoPlace::NoZone)
     };
-    let reverse = match place {
-        Ok((id, ptr)) => zones
-            .get(id)
-            .filter(|zone| zone.update.dhcp_allowed(profile.allows_by_default))
-            .map(|zone| (zone.id, ptr)),
-        Err(NoPlace::NoZone) => None,
+    let (reverse, note, hold) = match place {
+        Ok((id, ptr)) => {
+            let zone = zones
+                .get(id)
+                .filter(|zone| zone.update.dhcp_allowed(profile.allows_by_default));
+            (zone.map(|zone| (zone.id, ptr)), None, Vec::new())
+        }
+        Err(NoPlace::NoZone) => (None, None, Vec::new()),
         Err(refusal) => {
-            hold = matches!(refusal, NoPlace::TwoBlocks(_));
-            note = Some(refusal_note(zones, lease.addr, &refusal));
-            None
+            let note = refusal_note(zones, lease.addr, &refusal);
+            (None, Some(note), held_owners(zones, lease.addr, &refusal))
         }
     };
     let ttl = policy.ttl.unwrap_or(lease.lease_secs / 3).max(1);
@@ -412,6 +412,25 @@ pub fn desired(
         note,
         hold,
     })
+}
+
+/// The PTR names of `addr` in the RFC 2317 zones of a `TwoBlocks` refusal: a PTR the lease
+/// holds at one of them, to its name now, stays, as IPAM's stays.
+fn held_owners(zones: &Zones, addr: IpAddr, refusal: &NoPlace) -> Vec<DnsName> {
+    let (NoPlace::TwoBlocks(blocks), IpAddr::V4(v4)) = (refusal, addr) else {
+        return Vec::new();
+    };
+    blocks
+        .iter()
+        .filter_map(|id| zones.placement.get(*id))
+        .filter_map(|block| {
+            DnsName::new(&tenko_net::reverse::classless_ptr_name(
+                v4,
+                block.name.as_str(),
+            ))
+            .ok()
+        })
+        .collect()
 }
 
 /// Why the PTR of `addr` is not written, for the lease to show.
@@ -946,7 +965,7 @@ mod tests {
             reverse: None,
             ttl: 300,
             note: None,
-            hold: false,
+            hold: Vec::new(),
         }
     }
 
