@@ -68,6 +68,23 @@ pub struct Owner {
     /// account full control through an entry). Unix: `group <gid>` and `others` when its
     /// mode lets them write it.
     pub writers: Vec<String>,
+    /// A directory with the sticky bit (Unix), such as `/tmp`: shared on purpose, so the
+    /// refusal does not advise taking the others' write away from it.
+    pub sticky: bool,
+}
+
+/// What the refused path is to the command.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Object {
+    /// This binary's own file.
+    Binary,
+    /// The directory that holds this binary.
+    BinaryDir,
+    /// A path the command uses.
+    Path,
+    /// The nearest existing directory above this path the command uses, which does not
+    /// exist yet: the command would create it there.
+    Above(PathBuf),
 }
 
 impl Owner {
@@ -138,10 +155,8 @@ pub struct Refusal {
     pub command: &'static str,
     /// The file or directory that belongs to another account.
     pub path: PathBuf,
-    /// Whether `path` is this binary's own file or the directory that holds it.
-    pub binary: bool,
-    /// Whether `path` is the directory that holds this binary.
-    pub exe_dir: bool,
+    /// What `path` is to the command.
+    pub object: Object,
     /// Its owner, or why it could not be read.
     pub owner: Result<Owner, String>,
     /// The arguments of the command line after the program name.
@@ -165,16 +180,34 @@ impl Refusal {
         }
         line
     }
+
+    /// Whether `path` is this binary's own file or the directory that holds it.
+    pub fn binary(&self) -> bool {
+        matches!(self.object, Object::Binary | Object::BinaryDir)
+    }
 }
 
 impl fmt::Display for Refusal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let what = if self.exe_dir {
-            "the directory of this executable"
-        } else if self.binary {
-            "this executable"
-        } else {
-            "the directory"
+        let what = match &self.object {
+            Object::Binary => "this executable".to_owned(),
+            Object::BinaryDir => "the directory of this executable".to_owned(),
+            Object::Path => "the directory".to_owned(),
+            Object::Above(asked) => format!(
+                "{} does not exist yet, and the directory above it",
+                asked.display()
+            ),
+        };
+        // The command that gives a path to SYSTEM and Administrators alone, Users reading, as
+        // CI does to its target directory: an entry inherited from the drive root is the usual
+        // writer, and `/remove:g` cannot remove an inherited entry.
+        let tie = |grant: &str| {
+            format!(
+                "icacls \"{0}\" /inheritance:r /grant:r \"*S-1-5-18:{grant}F\" \
+                 \"*S-1-5-32-544:{grant}F\" \"*S-1-5-32-545:{grant}RX\", then remove every \
+                 other entry icacls \"{0}\" still lists (icacls \"{0}\" /remove:g <account>)",
+                self.path.display()
+            )
         };
         if self.unread {
             write!(
@@ -215,7 +248,7 @@ impl fmt::Display for Refusal {
         if let Some(advice) = &self.advice {
             f.write_str(advice)
         // The folder of the local stop: the only directory the verbs of `dns` and `dhcp` check.
-        } else if !self.binary && matches!(self.command.split(' ').next(), Some("dns" | "dhcp")) {
+        } else if !self.binary() && matches!(self.command.split(' ').next(), Some("dns" | "dhcp")) {
             f.write_str(
                 "only SYSTEM and Administrators may own and write it: give it and its tenko.toml \
                  to Administrators (icacls <folder> /setowner *S-1-5-32-544, and the same for \
@@ -224,17 +257,36 @@ impl fmt::Display for Refusal {
                  the installation (msiexec /fa <package>) and run the command again",
             )
         } else if written_by_others && !cfg!(windows) {
+            let sticky = matches!(&self.owner, Ok(owner) if owner.sticky);
+            // A directory shared on purpose keeps its mode: root works in one of its own.
+            match &self.object {
+                Object::Above(asked) => write!(
+                    f,
+                    "create it for root alone first, install -d -m 0700 {}, and run the \
+                     command again",
+                    shell_word(&asked.to_string_lossy())
+                ),
+                _ if sticky => f.write_str(
+                    "name a directory only root may write instead, such as one created with \
+                     install -d -m 0700 <new directory>",
+                ),
+                _ => write!(
+                    f,
+                    "only root may write it: chmod go-w {}",
+                    shell_word(&self.path.to_string_lossy())
+                ),
+            }
+        } else if written_by_others && self.binary() {
+            let grant = if self.object == Object::BinaryDir {
+                "(OI)(CI)"
+            } else {
+                ""
+            };
             write!(
                 f,
-                "only root may write it: chmod go-w {}",
-                shell_word(&self.path.to_string_lossy())
-            )
-        } else if written_by_others && self.binary {
-            f.write_str(
-                "only SYSTEM and Administrators may write this executable and its directory: \
-                 remove every other entry that writes (icacls <path> lists them; icacls <path> \
-                 /remove:g <account>), or run the MSI's payload C:\\Program \
-                 Files\\Tenko\\tenko.exe instead",
+                "only SYSTEM and Administrators may write it: {}, or run the MSI's payload \
+                 C:\\Program Files\\Tenko\\tenko.exe instead",
+                tie(grant)
             )
         } else if written_by_others {
             f.write_str(
@@ -261,7 +313,7 @@ impl fmt::Display for Refusal {
             )
         } else {
             // Root's own command for the local stop of a role (ADR 0040).
-            let hint = self.binary.then_some(
+            let hint = self.binary().then_some(
                 "; to stop or start a role on this machine, root runs its own command: sudo \
                  /usr/local/sbin/tenko dns shutdown",
             );
@@ -509,11 +561,10 @@ fn check_with(
         Privilege::Unprivileged | Privilege::Unknown => return None,
     };
     let command = cli.command.name();
-    let refusal = |path: PathBuf, binary: bool, exe_dir: bool, owner| Refusal {
+    let refusal = |path: PathBuf, object, owner| Refusal {
         command,
         path,
-        binary,
-        exe_dir,
+        object,
         owner,
         arguments: arguments.to_vec(),
         why: why.clone(),
@@ -548,16 +599,21 @@ fn check_with(
     // directories above it are not read yet (F179 part (a)), which will only add to `Owner`,
     // `host::owner` and the refusal's text.
     if let Some(exe) = facts.exe() {
-        let dir = exe.parent().map(|dir| (dir, true));
-        for (path, exe_dir) in std::iter::once((exe.as_path(), false)).chain(dir) {
+        let dir = exe.parent().map(|dir| (dir, Object::BinaryDir));
+        for (path, object) in std::iter::once((exe.as_path(), Object::Binary)).chain(dir) {
             if let Some((path, owner)) = unsafe_owner(path, false) {
-                return Some(refusal(path, true, exe_dir, owner));
+                return Some(refusal(path, object, owner));
             }
         }
     }
-    for path in paths {
-        if let Some((path, owner)) = unsafe_owner(&path, reads_only) {
-            return Some(refusal(path, false, false, owner));
+    for asked in paths {
+        if let Some((path, owner)) = unsafe_owner(&asked, reads_only) {
+            let object = if path == asked {
+                Object::Path
+            } else {
+                Object::Above(asked)
+            };
+            return Some(refusal(path, object, owner));
         }
     }
     None
@@ -623,6 +679,7 @@ mod host {
             name: account_name(&passwd, uid),
             privileged: uid == 0,
             writers,
+            sticky: mode & 0o1000 != 0,
         }))
     }
 
@@ -953,6 +1010,7 @@ mod acl {
         Ok(Owner {
             privileged: PRIVILEGED.contains(&descriptor.owner.as_str()),
             writers,
+            sticky: false,
             id: descriptor.owner,
             name: name.map(str::to_owned),
         })
@@ -1235,6 +1293,7 @@ mod tests {
             name: Some("root".to_owned()),
             privileged: true,
             writers: Vec::new(),
+            sticky: false,
         }
     }
 
@@ -1244,6 +1303,7 @@ mod tests {
             name: Some("tenko".to_owned()),
             privileged: false,
             writers: Vec::new(),
+            sticky: false,
         }
     }
 
@@ -1302,7 +1362,7 @@ mod tests {
         .expect("refused");
         assert_eq!(refusal.command, "backup restore");
         assert_eq!(refusal.path, data);
-        assert!(!refusal.binary);
+        assert!(!refusal.binary());
         assert_eq!(refusal.owner, Ok(account()));
         assert_eq!(
             refusal.as_owner(),
@@ -1365,7 +1425,7 @@ mod tests {
             &arguments(&args),
         )
         .expect("refused");
-        assert!(refusal.binary);
+        assert!(refusal.binary());
         assert_eq!(
             refusal.path,
             Path::new("/var/lib/tenko/updates/0.0.12/tenko")
@@ -1526,7 +1586,7 @@ mod tests {
             // Unix: the binary is checked for every command, and nothing else.
             let refusal = check_with(&cli, &facts, &arguments(args), true)
                 .unwrap_or_else(|| panic!("{args:?}: the binary is the account's"));
-            assert!(refusal.binary, "{args:?}");
+            assert!(refusal.binary(), "{args:?}");
             assert!(
                 check_with(
                     &cli,
@@ -1552,12 +1612,12 @@ mod tests {
             let facts = facts(Some(true), account(), &data, account());
             let refusal = check_with(&cli, &facts, &arguments(&args), false)
                 .unwrap_or_else(|| panic!("{args:?}: the binary is the account's"));
-            assert!(refusal.binary, "{args:?}");
+            assert!(refusal.binary(), "{args:?}");
             assert_eq!(refusal.command, args.join(" "));
             // The folder of the stop gets its own way back; the binary keeps the usual one.
             assert!(!refusal.to_string().contains("icacls"), "{args:?}");
             let folder = Refusal {
-                binary: false,
+                object: Object::Path,
                 ..refusal
             };
             assert!(
@@ -1672,7 +1732,7 @@ mod tests {
         )
         .expect("refused");
         assert_eq!(refusal.path, data);
-        assert!(!refusal.binary);
+        assert!(!refusal.binary());
     }
 
     #[test]
@@ -2095,6 +2155,7 @@ mod tests {
             name: Some("NT SERVICE\\tenko-smoke".to_owned()),
             privileged: false,
             writers: Vec::new(),
+            sticky: false,
         }
     }
 
@@ -2161,6 +2222,7 @@ mod tests {
             name: Some("BUILTIN\\Administrators".to_owned()),
             privileged: true,
             writers: Vec::new(),
+            sticky: false,
         };
         let facts = |data_owner: Owner| Fixed {
             privileged: token::classify(ELEVATED_ADMINISTRATOR),
@@ -2186,7 +2248,10 @@ mod tests {
             let line = refusal.to_string();
             // The writers come from an access list on Windows and from a mode on Unix.
             let (list, advice) = if cfg!(windows) {
-                ("access list", "no way yet to run this command as that account by hand")
+                (
+                    "access list",
+                    "no way yet to run this command as that account by hand",
+                )
             } else {
                 ("mode", "only root may write it: chmod go-w ")
             };
@@ -2288,7 +2353,7 @@ mod tests {
                 let refusal = check(&cli, &token_facts(output, &data), &arguments(args))
                     .unwrap_or_else(|| panic!("{args:?} is refused"));
                 assert!(
-                    refusal.binary,
+                    refusal.binary(),
                     "the binary is the service account's: {args:?}"
                 );
                 assert!(refusal.advice.is_none());
@@ -2362,7 +2427,7 @@ mod tests {
         );
         facts.unreadable = vec![facts.exe.clone()];
         let refusal = check(&cli, &facts, &arguments(&args)).expect("refused");
-        assert!(refusal.binary);
+        assert!(refusal.binary());
         facts.privileged = Privilege::Unprivileged;
         assert!(check(&cli, &facts, &arguments(&args)).is_none());
     }
@@ -2528,46 +2593,68 @@ mod tests {
             .stdout(std::process::Stdio::null())
             .status()
             .expect("icacls runs");
-        assert!(status.success(), "icacls {} {args:?}: {status}", path.display());
+        assert!(
+            status.success(),
+            "icacls {} {args:?}: {status}",
+            path.display()
+        );
     }
 
-    /// An executable only the privileged accounts may write, in a directory Authenticated
-    /// Users may modify, is refused at the directory; the stock `System32` passes.
+    /// An executable only the privileged accounts may write, in a directory that inherits
+    /// Modify for Authenticated Users from its parent, is refused at the directory, and the
+    /// command the line gives leaves the directory without writers; the stock `System32`
+    /// passes.
     #[cfg(windows)]
     #[test]
     fn the_directory_of_the_executable_is_checked() {
         let temp = tempfile::tempdir().expect("dir");
-        let dir = temp.path().join("bin");
+        let outer = temp.path().join("tools");
+        std::fs::create_dir(&outer).expect("tools");
+        icacls(&outer, &["/grant", "*S-1-5-11:(OI)(CI)M"]);
+        // Created after the grant, so its entry for Authenticated Users is inherited.
+        let dir = outer.join("bin");
         std::fs::create_dir(&dir).expect("bin");
         let exe = dir.join("tenko.exe");
         std::fs::write(&exe, b"").expect("exe");
+        let tie = ["/inheritance:r", "/grant:r"];
         icacls(
             &exe,
-            &[
-                "/inheritance:r",
-                "/grant:r",
-                "*S-1-5-18:F",
-                "*S-1-5-32-544:F",
-            ],
+            &[&tie[..], &["*S-1-5-18:F", "*S-1-5-32-544:F"]].concat(),
         );
-        icacls(&dir, &["/grant", "*S-1-5-11:(OI)(CI)M"]);
         let (_data_temp, data) = data_dir();
         let facts = real_facts(&exe, &[&exe, &dir, &data]);
-        // The file inherits again, so that the temporary directory can be removed.
+        // The grants the refusal names, as the shell hands them to icacls.
+        let granted = [
+            "*S-1-5-18:(OI)(CI)F",
+            "*S-1-5-32-544:(OI)(CI)F",
+            "*S-1-5-32-545:(OI)(CI)RX",
+        ];
+        icacls(&dir, &[&tie[..], &granted].concat());
+        let tied = Host.owner(&dir);
+        // Both inherit again, so that the temporary directory can be removed.
+        icacls(&dir, &["/reset"]);
         icacls(&exe, &["/reset"]);
         assert_eq!(facts.owners[&exe].writers, Vec::<String>::new());
+        assert_eq!(
+            tied.expect("readable").expect("exists").writers,
+            Vec::<String>::new()
+        );
         let args = ["kek", "rotate", "--data-dir", data.to_str().expect("UTF-8")];
         let cli = parse(&args);
         let refusal = check(&cli, &facts, &arguments(&args)).expect("refused");
-        assert!(refusal.binary && refusal.exe_dir, "{refusal:?}");
+        assert_eq!(refusal.object, Object::BinaryDir);
         assert_eq!(refusal.path, dir);
         let line = refusal.to_string();
+        let quoted = granted.map(|grant| format!("\"{grant}\"")).join(" ");
         assert!(
             line.contains(&format!(
                 "the directory of this executable {} belongs to",
                 dir.display()
-            )) && line.contains("S-1-5-11")
-                && line.contains("icacls <path> /remove:g <account>"),
+            )) && line.contains("lets AU")
+                && line.contains(&format!(
+                    "icacls \"{}\" /inheritance:r /grant:r {quoted}, then",
+                    dir.display()
+                )),
             "{line}"
         );
         let system = Path::new(&std::env::var("SystemRoot").expect("SystemRoot")).join("System32");
@@ -2582,7 +2669,12 @@ mod tests {
     #[test]
     fn the_setup_token_exception_stops_at_the_binary() {
         let (_dir, data) = data_dir();
-        let args = ["setup", "token", "--data-dir", data.to_str().expect("UTF-8")];
+        let args = [
+            "setup",
+            "token",
+            "--data-dir",
+            data.to_str().expect("UTF-8"),
+        ];
         let cli = parse(&args);
         let written = Owner {
             writers: vec!["S-1-5-11".to_owned()],
@@ -2590,13 +2682,13 @@ mod tests {
         };
         let mut facts = facts(Some(true), written.clone(), &data, written.clone());
         let refusal = check(&cli, &facts, &arguments(&args)).expect("the executable");
-        assert!(refusal.binary && !refusal.exe_dir, "{refusal:?}");
+        assert_eq!(refusal.object, Object::Binary);
         assert_eq!(refusal.path, facts.exe);
         let dir = facts.exe.parent().expect("dir").to_path_buf();
         facts.owners.insert(facts.exe.clone(), root());
         facts.owners.insert(dir.clone(), written);
         let refusal = check(&cli, &facts, &arguments(&args)).expect("its directory");
-        assert!(refusal.binary && refusal.exe_dir, "{refusal:?}");
+        assert_eq!(refusal.object, Object::BinaryDir);
         assert_eq!(refusal.path, dir);
         facts.owners.insert(dir, root());
         assert_eq!(check(&cli, &facts, &arguments(&args)), None);
@@ -2727,7 +2819,9 @@ mod tests {
     }
 
     /// Root refuses a data directory others may write, sticky or not, and an executable's
-    /// directory its group may write; the same paths without those bits pass.
+    /// directory its group may write; the same paths without those bits pass. The line
+    /// advises `chmod go-w` for a plain directory only: never for a sticky one or for the
+    /// directory above a path that does not exist yet, which may be shared on purpose.
     #[cfg(unix)]
     #[test]
     fn root_refuses_others_write_on_the_path() {
@@ -2737,32 +2831,56 @@ mod tests {
         std::fs::create_dir(&bin).expect("bin");
         let exe = bin.join("tenko");
         std::fs::write(&exe, b"").expect("exe");
-        let args = ["kek", "rotate", "--data-dir", data.to_str().expect("UTF-8")];
-        let cli = parse(&args);
-        let check_modes = |data_mode: u32, bin_mode: u32| {
+        let check_modes = |data_arg: &Path, data_mode: u32, bin_mode: u32| {
             for (path, mode) in [(&data, data_mode), (&bin, bin_mode), (&exe, 0o755)] {
                 std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
                     .expect("chmod");
             }
-            check(
-                &cli,
-                &real_facts(&exe, &[&exe, &bin, &data]),
-                &arguments(&args),
-            )
+            let args = [
+                "kek",
+                "rotate",
+                "--data-dir",
+                data_arg.to_str().expect("UTF-8"),
+            ];
+            let facts = real_facts(&exe, &[&exe, &bin, &data]);
+            check(&parse(&args), &facts, &arguments(&args))
         };
-        assert_eq!(check_modes(0o755, 0o755), None);
-        for data_mode in [0o757, 0o1757] {
-            let refusal = check_modes(data_mode, 0o755).expect("refused");
-            assert_eq!(refusal.path, data);
-            let line = refusal.to_string();
-            assert!(
-                line.contains("its mode lets others write it")
-                    && line.contains(&format!("chmod go-w {}", shell_word(&data.to_string_lossy()))),
-                "{line}"
-            );
-        }
-        let refusal = check_modes(0o755, 0o775).expect("refused");
-        assert!(refusal.exe_dir, "{refusal:?}");
+        assert_eq!(check_modes(&data, 0o755, 0o755), None);
+        let refusal = check_modes(&data, 0o757, 0o755).expect("refused");
+        assert_eq!((&refusal.path, &refusal.object), (&data, &Object::Path));
+        let line = refusal.to_string();
+        assert!(
+            line.contains("its mode lets others write it")
+                && line.contains(&format!(
+                    "only root may write it: chmod go-w {}",
+                    shell_word(&data.to_string_lossy())
+                )),
+            "{line}"
+        );
+        let refusal = check_modes(&data, 0o1757, 0o755).expect("refused");
+        let line = refusal.to_string();
+        assert!(
+            line.contains("its mode lets others write it")
+                && line.contains("name a directory only root may write instead")
+                && !line.contains("chmod"),
+            "{line}"
+        );
+        let new = data.join("new");
+        let refusal = check_modes(&new, 0o757, 0o755).expect("refused");
+        assert_eq!(
+            (&refusal.path, &refusal.object),
+            (&data, &Object::Above(new.clone()))
+        );
+        let line = refusal.to_string();
+        assert!(
+            line.contains(&format!(
+                "create it for root alone first, install -d -m 0700 {}",
+                shell_word(&new.to_string_lossy())
+            )) && !line.contains("chmod"),
+            "{line}"
+        );
+        let refusal = check_modes(&data, 0o755, 0o775).expect("refused");
+        assert_eq!(refusal.object, Object::BinaryDir);
         assert_eq!(refusal.path, bin);
         assert!(refusal.to_string().contains("its mode lets group "));
     }
