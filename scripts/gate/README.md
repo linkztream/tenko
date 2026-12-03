@@ -258,7 +258,13 @@ count for that run; the result records the floor and where it came from.
   clippy-linux`; if it repeats, the log names the command.
 - **`trace` red at `script-tests`**: the terminal shows every failed case of the script tests
   with its message, and the log holds their whole output. `scripts/gate.test.mjs` runs stub
-  gates; it clears the `TENKO_GATE_*` settings of the gate around it before each.
+  gates; it clears the `TENKO_GATE_*` and `STUB_*` variables of the gate around it before each.
+  Continue with `--continue-from trace` only when the named failed case is a stub gate, its log
+  holds `Bad file descriptor`, and its red step is the one that runs that pipe: Git Bash can
+  lose a pipe's descriptor in a forked subshell now and then. Any other failed case or message
+  is a real red. The test's `wsl` stub runs the WSL command line in Git Bash, so the test suite
+  is more exposed to that fault than a real gate's WSL step; `gate.sh`'s own `2>&1 |` pipes in
+  Git Bash can only give a false red from it, never a false green.
 - **A stub gate run in `scripts/gate.test.mjs` is slow**: one run takes 7 to 21 s under the
   whole script suite, and took 304 s once beside two cargo builds. A run is stopped after
   600 s and then fails with the end of the gate's log.

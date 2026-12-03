@@ -299,7 +299,7 @@ step_trace() {
   tail -n +"$STEP_START" "$LOG" | grep -E "^# (pass|fail) " >&3
   [ "$rc" = 0 ] && return 0
   echo "--- the failed script tests:" >&3
-  tail -n +"$STEP_START" "$LOG" | awk '/^ *not ok /{p=1} p; p && /^ *\.\.\.$/{p=0}' | tail -200 >&3
+  tail -n +"$STEP_START" "$LOG" | awk '/^ *not ok /{p=1} p; p && /^ *\.\.\.$/{p=0}' | head -200 >&3
   fail script-tests
 }
 
