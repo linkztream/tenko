@@ -153,8 +153,7 @@ function Get-FakeWorld {
         failRoute = ''; failSkip = 0; tenkoFailed = $false
         badMirror = $false; badToken = $false; badPrefix = $false; fingerprint = ''
         tenkoLeases = @()
-        # Named leases both DHCP servers hold in 192.0.2.0 beside the unnamed one (Name, and
-        # Expiry in UTC ticks, 0 for none).
+        # Named leases both DHCP servers hold in 192.0.2.0 beside the unnamed one.
         leases = @()
         answers = [System.Collections.ArrayList]@()
         unreachable = $false; disabled = $null; leaveOpen = $false; gpoMembers = @(); restartFails = $false

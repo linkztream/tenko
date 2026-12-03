@@ -1013,28 +1013,22 @@ Describe 'Tenko''s list of zones past one page' {
 Describe 'The names the freeze cost' {
     # The DHCP server does not retry an update the frozen zone refused, and its lease still
     # says registered (lab, E2b and E2c). After the conversions the script reads each DHCP
-    # server's leases and lists those granted or renewed since the freeze whose names Tenko's
-    # copy lacks; it writes nothing to DNS.
+    # server's leases and lists every named lease whose names Tenko's copy lacks, whatever its
+    # time; it writes nothing to DNS.
     BeforeAll {
-        function New-Lease {
-            # A lease granted a day after the run's clock starts (after the freeze), or a day before.
-            param([string]$Name, [string]$Ip, [switch]$Before)
-            $granted = $script:world.epoch.AddDays($(if ($Before) { -1 } else { 1 }))
-            return @{ Ip = $Ip; Client = '00-00-5e-00-53-99'; Name = $Name; Expiry = $granted.AddSeconds($script:world.leaseSeconds).Ticks }
-        }
+        function Get-TestLease { param([string]$Name, [string]$Ip) return @{ Ip = $Ip; Client = '00-00-5e-00-53-99'; Name = $Name } }
         function Read-LostName { @(Get-Content -LiteralPath (Join-Path (Get-TkStateDir 'corp.example.test') 'lost-names.txt')) }
     }
     BeforeEach { Install-FakeWorld }
 
-    It 'lists after the conversions each lease renewed since the freeze whose A or PTR Tenko lacks, once for the failover pair, and writes the list to lost-names.txt' {
+    It 'lists after the conversions each named lease whose A or PTR Tenko lacks, once for the failover pair, and writes the list to lost-names.txt' {
         $script:world.records['corp.example.test'] += [pscustomobject]@{ Name = 'pc2'; Type = 'A'; Data = '192.0.2.121' }
         $script:world.leases = @(
-            (New-Lease 'pc9.corp.example.test' '192.0.2.129')
+            (Get-TestLease 'pc9.corp.example.test' '192.0.2.129')
             # A bare name gets the domain; Tenko holds its A and PTR.
-            (New-Lease 'pc1' '192.0.2.120')
-            (New-Lease 'pc2.corp.example.test' '192.0.2.121')
-            (New-Lease 'old.corp.example.test' '192.0.2.130' -Before)
-            (New-Lease 'pc8.other.example.test' '192.0.2.131')
+            (Get-TestLease 'pc1' '192.0.2.120')
+            (Get-TestLease 'pc2.corp.example.test' '192.0.2.121')
+            (Get-TestLease 'pc8.other.example.test' '192.0.2.131')
         )
         $out = @(Invoke-FakeRun -Answers $script:FirstSitting 6>&1)
         $out[-1] | Should -Be 3 -Because $script:lastError
@@ -1046,7 +1040,7 @@ Describe 'The names the freeze cost' {
     }
 
     It 'names a DHCP server it cannot read as not read, never as nothing lost, and still ends the window' {
-        $script:world.leases = @(New-Lease 'pc9.corp.example.test' '192.0.2.129')
+        $script:world.leases = @(Get-TestLease 'pc9.corp.example.test' '192.0.2.129')
         $script:world.failAt = 'ReadLeases'; $script:world.failOn = 'dc2'
         Invoke-FakeRun -Answers $script:FirstSitting | Should -Be 3 -Because $script:lastError
         $lines = Read-LostName
@@ -1054,36 +1048,44 @@ Describe 'The names the freeze cost' {
         @($lines | Where-Object { $_ -match '^dc2\.corp\.example\.test 192\.0\.2\.0/24: not read \(injected failure at ReadLeases' }).Count | Should -Be 1
     }
 
-    It 'counts from the first freeze of the run when a stop thawed the zones and a later sitting froze them again' {
-        $script:world.failRoute = 'flip$'
-        Invoke-FakeRun -Answers $script:FirstSitting | Should -Be 2
-        $granted = [long](Read-State).values.frozen_at + 18000000000
-        $script:world.leases = @(@{ Ip = '192.0.2.129'; Client = '00-00-5e-00-53-99'; Name = 'pc9.corp.example.test'; Expiry = $granted + 10000000L * $script:world.leaseSeconds })
-        $script:world.slept += 7200
-        Invoke-FakeRun -Answers @('c', 'corp.example.test', 'Continue') | Should -Be 3 -Because $script:lastError
+    It 'lists a lease that a policy gave a shorter time than the scope''s, granted after the freeze' {
+        # Granted two hours after the run's clock starts, for one hour, as Windows holds it: its
+        # end less the scope's eight hours lies before the freeze.
+        $lease = Get-TestLease 'pc9.corp.example.test' '192.0.2.129'
+        $lease.Expiry = $script:world.epoch.AddHours(3).Ticks
+        $script:world.leases = @($lease)
+        Invoke-FakeRun -Answers $script:FirstSitting | Should -Be 3 -Because $script:lastError
         Read-LostName | Should -Be @('pc9.corp.example.test 192.0.2.129: no A, no PTR')
     }
 
+    It 'keeps two names that share their first 200 characters apart' {
+        $script:world.leases = @((Get-TestLease "$('a' * 200)1.corp.example.test" '192.0.2.150'), (Get-TestLease "$('a' * 200)2.corp.example.test" '192.0.2.150'))
+        Invoke-FakeRun -Answers $script:FirstSitting | Should -Be 3 -Because $script:lastError
+        @(Read-LostName).Count | Should -Be 2
+    }
+
     It 'keeps a name with control characters and a backslash as data, on one escaped line' {
-        $script:world.leases = @(New-Lease "evil$([char]27)[2J\x$([char]10)y.corp.example.test" '192.0.2.140')
+        $script:world.leases = @(Get-TestLease "evil$([char]27)[2J\x$([char]10)y.corp.example.test" '192.0.2.140')
         $out = @(Invoke-FakeRun -Answers $script:FirstSitting 6>&1)
         $out[-1] | Should -Be 3 -Because $script:lastError
         Read-LostName | Should -Be @('evil [2j\x y.corp.example.test 192.0.2.140: no A, no PTR')
-        @($out | Where-Object { [string]$_.MessageData -match "$([char]27)" }) | Should -BeNullOrEmpty
+        @($out | Where-Object { $_ -is [System.Management.Automation.InformationRecord] -and [string]$_.MessageData -match "$([char]27)" }) | Should -BeNullOrEmpty
     }
 
     It 'shows the first 200 lines on the console and writes every line to the file' {
-        $script:world.leases = @(0..200 | ForEach-Object { New-Lease "h$_.corp.example.test" "198.51.100.$_" })
+        $script:world.leases = @(0..200 | ForEach-Object { Get-TestLease "h$_.corp.example.test" "198.51.100.$_" })
         $out = @(Invoke-FakeRun -Answers $script:FirstSitting 6>&1)
         $out[-1] | Should -Be 3 -Because $script:lastError
         @(Read-LostName).Count | Should -Be 201
-        @($out | Where-Object { [string]$_.MessageData -match '^  h\d+\.corp\.example\.test ' }).Count | Should -Be 200
+        @($out | Where-Object { $_ -is [System.Management.Automation.InformationRecord] -and [string]$_.MessageData -match '^  h\d+\.corp\.example\.test ' }).Count | Should -Be 200
         ($out -join "`n") | Should -Match '  and 1 more in .*lost-names\.txt'
     }
 
     It 'writes nothing to DNS and changes nothing on Windows while it lists' {
         Invoke-FakeRun -Answers $script:FirstSitting | Should -Be 3 -Because $script:lastError
-        $script:world.leases = @(New-Lease 'pc9.corp.example.test' '192.0.2.129')
+        $script:world.leases = @(Get-TestLease 'pc9.corp.example.test' '192.0.2.129')
+        # The step runs in phase 4, while the DHCP services still run; the sitting went on to stop them.
+        foreach ($dc in 'dc1', 'dc2') { $script:world.services[$dc].Status = 'Running' }
         $script:world.calls.Clear(); $script:world.tenkoCalls.Clear()
         $state = Open-TkState 'corp.example.test'
         try { Write-TkLostName -State $state 6>$null } finally { Close-TkState $state }
