@@ -525,6 +525,16 @@ const ENDPOINTS: &[(&str, &str, &str)] = &[
         "export_dns_zone_file",
     ),
     ("GET", "/dns/zones/{id}/journal", "list_dns_zone_journal"),
+    (
+        "PUT",
+        "/dns/zones/{id}/scopes/{scope}/publish",
+        "set_dns_scope_publish",
+    ),
+    (
+        "DELETE",
+        "/dns/zones/{id}/scopes/{scope}/publish",
+        "clear_dns_scope_publish",
+    ),
     ("GET", "/dns/zones/{id}/dnssec", "get_dns_zone_dnssec"),
     (
         "POST",

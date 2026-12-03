@@ -53,6 +53,7 @@ async fn zone_with(service: &ZoneService, apex: &str, scopes: &[&str]) -> Zone {
                     .map(|text| ZoneScope {
                         name: scope(text),
                         description: None,
+                        publish: None,
                     })
                     .collect(),
                 serial: SerialPolicy::Counter,
@@ -388,6 +389,7 @@ async fn a_named_scope_or_zone_stays_until_no_view_names_it() {
         ZoneScope {
             name: scope("internal"),
             description: None,
+            publish: None,
         },
     ];
     service

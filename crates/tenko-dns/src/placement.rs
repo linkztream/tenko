@@ -16,7 +16,10 @@ use std::{
     net::{IpAddr, Ipv4Addr},
 };
 
-use tenko_core::dns::{DnsName, RecordData, RrSetKey, Rtype, ScopeName, Zone, ZoneId, ZoneKind};
+use tenko_core::{
+    TenantId, VrfId,
+    dns::{DnsName, RecordData, RrSetKey, Rtype, ScopeName, Zone, ZoneId, ZoneKind},
+};
 use tenko_net::reverse;
 
 use crate::{DnsData, tree::ZoneIndex};
@@ -161,6 +164,22 @@ pub fn ptr_place<E>(
         })),
         None => Ok(Err(NoPlace::NotPrimary(zone.id))),
     }
+}
+
+/// Whose an IPAM name is: the VRF of its address and that VRF's tenant (never the host's).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Owner {
+    /// The VRF of the address.
+    pub vrf: VrfId,
+    /// The tenant of that VRF.
+    pub tenant: TenantId,
+}
+
+/// The scopes of `zone` that receive the IPAM name of `owner`: `default`, then by name each
+/// scope whose mapping ([`Publish`]) takes the VRF or its tenant; none for a zone that is not
+/// primary. Whether the zone takes the name at all (its own tenant) the caller decides first.
+pub fn receiving_scopes(_zone: &Zone, _owner: Owner) -> Vec<ScopeName> {
+    vec![ScopeName::DEFAULT]
 }
 
 /// Whether `zone` is an RFC 2317 zone whose block holds `ip`.

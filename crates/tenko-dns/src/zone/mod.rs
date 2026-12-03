@@ -71,6 +71,8 @@ pub mod compare;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod publish_tests;
 
 use std::{collections::BTreeMap, sync::Arc};
 
@@ -79,9 +81,9 @@ use tenko_core::{
     audit::{AuditDraft, FieldChange},
     codec::key::{encode_key, prefix_successor},
     dns::{
-        DnsName, DnssecPolicy, JournalEntry, JournalRecord, Origin, Rdata, RecordData, RrSet,
-        RrSetKey, Rtype, ScopeName, SecondarySource, SerialPolicy, SoaDefaults, TransferPolicy,
-        UpdatePolicy, Zone, ZoneId, ZoneKind, ZoneScope, audit, check_apex, codes,
+        DnsName, DnssecPolicy, JournalEntry, JournalRecord, Origin, Publish, Rdata, RecordData,
+        RrSet, RrSetKey, Rtype, ScopeName, SecondarySource, SerialPolicy, SoaDefaults,
+        TransferPolicy, UpdatePolicy, Zone, ZoneId, ZoneKind, ZoneScope, audit, check_apex, codes,
         tables::{ACLS, JOURNAL, JOURNAL_BYTES, NAME_OWNERS, RRSETS, TRANSFER_STATE, ZONES},
     },
     ipam::Stamp,
@@ -187,7 +189,15 @@ pub struct ZoneChange {
     // WP6.1: catalog zones.
     /// Whether the zone is a catalog zone (RFC 9432).
     pub catalog: Option<bool>,
+    /// The mapping of one scope, `None` clearing it: the one writer of [`ZoneScope::publish`]
+    /// (`PUT` and `DELETE /dns/zones/{id}/scopes/{scope}/publish`), from data format
+    /// [`PUBLISH_FORMAT`] on.
+    pub publish: Option<(ScopeName, Option<Publish>)>,
 }
+
+/// The data format from which a zone scope keeps its mapping ([`ZoneScope::publish`]): a
+/// binary of an earlier format would drop the mapping unseen at its next write of the zone.
+pub const PUBLISH_FORMAT: u32 = 10;
 
 /// What a zone list shows besides the row.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -964,6 +974,14 @@ impl ZoneService {
                 if let Some(scopes) = &change.scopes {
                     zone.scopes.clone_from(scopes);
                     fields.push("scopes");
+                }
+                if let Some((name, publish)) = &change.publish {
+                    let Some(scope) = zone.scopes.iter_mut().find(|scope| &scope.name == name)
+                    else {
+                        return Err(ZoneError::zone_invalid("scope", "the zone has no such scope"));
+                    };
+                    scope.publish.clone_from(publish);
+                    fields.push("publish");
                 }
                 if let Some(policy) = change.serial {
                     zone.serial = policy;

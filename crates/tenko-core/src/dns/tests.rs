@@ -117,6 +117,122 @@ fn a_zone_round_trips_and_defaults_its_policies() {
     assert!(back.served);
 }
 
+/// A zone with the scope `inside` mapped to `publish`.
+fn mapped(publish: Publish) -> Zone {
+    let mut zone = zone();
+    zone.scopes.push(ZoneScope {
+        name: ScopeName::new("inside").expect("scope"),
+        description: None,
+        publish: Some(publish),
+    });
+    zone
+}
+
+#[track_caller]
+fn refused_mapping(zone: &Zone) {
+    let error = zone.validate().expect_err("the mapping is refused");
+    assert_eq!(code(&error), codes::ZONE_INVALID);
+    assert_eq!(error.as_coded_error().params["field"], "scopes.publish");
+}
+
+#[test]
+fn a_scope_mapping_round_trips_and_is_absent_by_default() {
+    let vrf = VrfId::generate();
+    let zone = mapped(Publish::To {
+        vrfs: vec![vrf],
+        tenants: Vec::new(),
+    });
+    zone.validate().expect("valid");
+    let json = serde_json::to_value(&zone).expect("json");
+    assert_eq!(json["scopes"][0].get("publish"), None);
+    assert_eq!(json["scopes"][1]["publish"]["kind"], "to");
+    assert_eq!(json["scopes"][1]["publish"]["vrfs"][0], vrf.to_string());
+    assert_eq!(serde_json::from_value::<Zone>(json).expect("json"), zone);
+    assert_eq!(
+        from_cbor::<Zone>(&to_cbor(&zone).expect("cbor")).expect("cbor"),
+        zone
+    );
+    let all: ZoneScope =
+        serde_json::from_value(serde_json::json!({"name": "inside", "publish": {"kind": "all"}}))
+            .expect("json");
+    assert_eq!(all.publish, Some(Publish::All));
+}
+
+#[test]
+fn default_scope_refuses_a_mapping() {
+    let mut zone = zone();
+    zone.scopes[0].publish = Some(Publish::All);
+    refused_mapping(&zone);
+}
+
+#[test]
+fn mapping_on_non_primary_zone_refused() {
+    let mut zone = mapped(Publish::All);
+    zone.kind = ZoneKind::Secondary;
+    zone.source = Some(SecondarySource {
+        primaries: vec![PrimaryServer {
+            address: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 53)),
+            port: 53,
+            key: None,
+            xot: false,
+            tls_name: None,
+        }],
+    });
+    refused_mapping(&zone);
+    zone.scopes[1].publish = None;
+    zone.validate().expect("the same zone without the mapping");
+}
+
+#[test]
+fn empty_to_mapping_refused() {
+    refused_mapping(&mapped(Publish::To {
+        vrfs: Vec::new(),
+        tenants: Vec::new(),
+    }));
+}
+
+#[test]
+fn duplicate_id_in_a_mapping_refused() {
+    let vrf = VrfId::generate();
+    refused_mapping(&mapped(Publish::To {
+        vrfs: vec![vrf, vrf],
+        tenants: Vec::new(),
+    }));
+    let tenant = TenantId::generate();
+    refused_mapping(&mapped(Publish::To {
+        vrfs: Vec::new(),
+        tenants: vec![tenant, tenant],
+    }));
+}
+
+#[test]
+fn mapping_to_other_tenant_refused() {
+    let own = TenantId::generate();
+    let mut zone = mapped(Publish::To {
+        vrfs: Vec::new(),
+        tenants: vec![TenantId::generate()],
+    });
+    zone.tenant = Some(own);
+    refused_mapping(&zone);
+    zone.scopes[1].publish = Some(Publish::To {
+        vrfs: Vec::new(),
+        tenants: vec![own],
+    });
+    zone.validate().expect("the zone's own tenant");
+}
+
+#[test]
+fn zone_without_tenant_accepts_any_mapping() {
+    let mut tenants = vec![TenantId::generate(), TenantId::generate()];
+    tenants.sort_unstable();
+    let mut vrfs = vec![VrfId::generate(), VrfId::generate()];
+    vrfs.sort_unstable();
+    mapped(Publish::To { vrfs, tenants })
+        .validate()
+        .expect("any VRF and tenant");
+    mapped(Publish::All).validate().expect("all");
+}
+
 #[test]
 fn zone_rules_hold() {
     let mut wildcard = zone();
@@ -130,6 +246,7 @@ fn zone_rules_hold() {
     no_default.scopes = vec![ZoneScope {
         name: ScopeName::new("internal").expect("scope"),
         description: None,
+        publish: None,
     }];
     assert!(no_default.validate().is_err());
 

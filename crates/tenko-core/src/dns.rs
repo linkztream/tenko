@@ -29,7 +29,7 @@ use utoipa::ToSchema;
 use crate::{
     Coded, CodedError,
     error::FieldError,
-    id::{JobId, PrefixId, Revision, TenantId},
+    id::{JobId, PrefixId, Revision, TenantId, VrfId},
     ipam::Stamp,
     object::{ObjectKind, ObjectRef},
     secret::SecretRef,
@@ -557,6 +557,12 @@ pub struct ZoneScope {
     /// Free text.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
+    /// The IPAM names this scope receives; absent: none. The scope `default` receives every
+    /// name and takes no mapping. Set only by `PUT` and `DELETE
+    /// /dns/zones/{id}/scopes/{scope}/publish`: a create refuses it, and a `PATCH` keeps the
+    /// stored one and refuses another.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub publish: Option<Publish>,
 }
 
 impl ZoneScope {
@@ -565,8 +571,29 @@ impl ZoneScope {
         Self {
             name: ScopeName::DEFAULT,
             description: None,
+            publish: None,
         }
     }
+}
+
+/// Which IPAM names a scope other than `default` receives. One scope has one mapping; a
+/// scope without names has none, so `to` names at least one VRF or tenant.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, ToSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Publish {
+    /// Every IPAM name the zone receives.
+    All,
+    /// The names of addresses in one of the VRFs, or in a VRF of one of the tenants. Each
+    /// list is kept sorted, without an id twice. On a zone of a tenant, only that tenant and
+    /// its VRFs.
+    To {
+        /// The VRFs.
+        #[serde(default)]
+        vrfs: Vec<VrfId>,
+        /// The tenants.
+        #[serde(default)]
+        tenants: Vec<TenantId>,
+    },
 }
 
 /// How the SOA serial moves on a change (DNS-07).

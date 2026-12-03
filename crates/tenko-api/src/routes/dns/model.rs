@@ -93,7 +93,8 @@ pub struct ZoneCreate {
     /// The owning tenant.
     #[serde(default)]
     pub tenant: Option<TenantId>,
-    /// Scopes besides `default`.
+    /// Scopes besides `default`, without `publish`: a scope gets its mapping once the zone
+    /// exists (`PUT /dns/zones/{id}/scopes/{scope}/publish`).
     #[serde(default)]
     pub scopes: Vec<ZoneScope>,
     /// How the serial moves; `date_counter` when absent.
@@ -128,7 +129,8 @@ pub struct ZoneCreate {
 /// `PATCH /dns/zones/{id}`: the fields to change; the name and the kind do not change.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
 pub struct ZonePatch {
-    /// The scopes, `default` included.
+    /// The scopes, `default` included. A scope keeps its stored `publish`: an entry without
+    /// it, or with the stored one, passes; another is refused.
     #[serde(default)]
     pub scopes: Option<Vec<ZoneScope>>,
     /// How the serial moves.

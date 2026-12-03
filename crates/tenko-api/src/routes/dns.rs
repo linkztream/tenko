@@ -28,6 +28,8 @@
 //! | `PATCH /dns/zones/{id}` | `dns.write` | Change a DNS zone |
 //! | `DELETE /dns/zones/{id}` | `dns.write` | Delete a DNS zone and its records |
 //! | `GET /dns/zones/{id}/journal` | `dns.read` | List the serial steps of a zone scope |
+//! | `PUT /dns/zones/{id}/scopes/{scope}/publish` | `dns.write` | Set which IPAM names a zone scope receives |
+//! | `DELETE /dns/zones/{id}/scopes/{scope}/publish` | `dns.write` | Clear the IPAM names a zone scope receives |
 //! | `GET /dns/zones/{id}/records` | `dns.read` | List the RRsets of a zone |
 //! | `POST /dns/zones/{id}/records/batch` | `dns.write` | Change RRsets of a zone in one batch |
 //! | `POST /dns/zones/{id}/records/import` | `dns.write` | Import a zone file into a zone |
@@ -106,6 +108,8 @@ mod owners;
 mod transfer;
 // WP14.0: the flip and the release of a zone.
 mod flip;
+// The scope mappings of IPAM names.
+mod publish;
 // WP6.4: the view routes.
 mod views;
 mod zones;
@@ -284,6 +288,10 @@ fn zone_routes() -> OpenApiRouter<AppState> {
             zones::delete_dns_zone
         ))
         .routes(routes!(zones::list_dns_zone_journal))
+        .routes(routes!(
+            publish::set_dns_scope_publish,
+            publish::clear_dns_scope_publish
+        ))
         // WP6.3: the DNSSEC routes.
         .routes(routes!(dnssec::get_dns_zone_dnssec))
         .routes(routes!(dnssec::start_dns_key_rollover))

@@ -70,10 +70,12 @@ fn split_zone() -> (Zone, DnsData) {
         ZoneScope {
             name: scope("inside"),
             description: None,
+            publish: None,
         },
         ZoneScope {
             name: scope("outside"),
             description: None,
+            publish: None,
         },
     ];
     let mut image = DnsData::at(Revision(2));

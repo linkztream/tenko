@@ -54,6 +54,7 @@ pub fn zone(apex: &str) -> Zone {
             ZoneScope {
                 name: internal(),
                 description: None,
+                publish: None,
             },
         ],
         serial: tenko_core::dns::SerialPolicy::default(),

@@ -1160,6 +1160,7 @@ async fn a_flip_refuses_what_it_cannot_keep() {
         new.scopes = vec![tenko_core::dns::ZoneScope {
             name: "internal".parse().expect("scope"),
             description: None,
+            publish: None,
         }];
     })
     .await;

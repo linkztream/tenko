@@ -46,6 +46,7 @@ fn zone(apex: &str) -> Zone {
             ZoneScope {
                 name: ScopeName::new("internal").expect("scope"),
                 description: None,
+                publish: None,
             },
         ],
         serial: tenko_core::dns::SerialPolicy::default(),

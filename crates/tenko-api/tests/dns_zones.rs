@@ -725,3 +725,156 @@ async fn a_primary_on_a_refused_address_is_invalid() {
         "192.0.2.10"
     );
 }
+
+// ----- the scope mappings of IPAM names ----------------------------------------------------
+
+/// A router over a store at the data format that keeps scope mappings, holding the tenants
+/// `own` and `other` with one VRF each; their ids in that order.
+async fn publish_app() -> (Router, [String; 2], [String; 2]) {
+    use tenko_core::{
+        RequestCtx, SystemComponent, TenantId, Timestamp, VrfId,
+        ipam::{Meta, Stamp, Tenant, Vrf},
+    };
+    let store = Arc::new(MemStore::default());
+    let service = ZoneService::with_direct_jobs(
+        Arc::clone(&store) as Arc<dyn Store>,
+        None,
+        ZoneConfig::default(),
+    );
+    let cx = RequestCtx::system(SystemComponent::Api);
+    let meta = Meta::new(Stamp::new(Timestamp::now(), cx.principal.clone()));
+    let mut batch = tenko_store::WriteBatch::for_request(&cx);
+    let format = tenko_store::format::StoredFormat {
+        version: tenko_dns::zone::PUBLISH_FORMAT,
+        written_by: String::new(),
+    };
+    tenko_store::format::stage_stored(&mut batch, None, &format).expect("format");
+    let mut tenants = [String::new(), String::new()];
+    let mut vrfs = [String::new(), String::new()];
+    for (index, name) in ["own", "other"].into_iter().enumerate() {
+        let tenant = Tenant {
+            id: TenantId::generate(),
+            name: name.to_owned(),
+            dns: tenko_core::dns::TenantDns::default(),
+            meta: meta.clone(),
+        };
+        let vrf = Vrf {
+            id: VrfId::generate(),
+            tenant: tenant.id,
+            name: format!("{name}-vrf"),
+            rd: None,
+            meta: meta.clone(),
+        };
+        batch
+            .put_typed(&tenko_ipam::tables::TENANTS, &tenant.id, &tenant)
+            .expect("tenant");
+        batch
+            .put_typed(&tenko_ipam::tables::VRFS, &vrf.id, &vrf)
+            .expect("vrf");
+        tenants[index] = tenant.id.to_string();
+        vrfs[index] = vrf.id.to_string();
+    }
+    store.propose(batch).await.expect("the format and the IPAM rows");
+    let (router, _) = tenko_api::api(AppState::default());
+    (router.layer(axum::Extension(service)), tenants, vrfs)
+}
+
+async fn create_scoped(router: &Router, name: &str, tenant: Option<&str>) -> String {
+    let mut body = zone_body(name);
+    body["scopes"] = json!([{"name": "inside"}]);
+    if let Some(tenant) = tenant {
+        body["tenant"] = json!(tenant);
+    }
+    let created = send(router, "POST", "/dns/zones", Some(body)).await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    created.body["id"].as_str().expect("id").to_owned()
+}
+
+#[tokio::test]
+async fn a_scope_mapping_is_set_read_kept_by_a_patch_and_cleared() {
+    let (router, tenants, vrfs) = publish_app().await;
+    let id = create_scoped(&router, "example.test", None).await;
+    let zone = format!("/dns/zones/{id}");
+    let route = format!("{zone}/scopes/inside/publish");
+    let mapping = json!({"kind": "to", "vrfs": [vrfs[1]], "tenants": [tenants[0]]});
+    let set = send(&router, "PUT", &route, Some(mapping.clone())).await;
+    assert_eq!(set.status, StatusCode::OK, "{}", set.body);
+    assert_eq!(set.body["scopes"][1]["publish"], mapping);
+    assert!(set.headers.contains_key(header::ETAG));
+    // A read sent back by PATCH keeps the mapping; a changed one is refused.
+    let read = send(&router, "GET", &zone, None).await;
+    let echo = json!({"scopes": read.body["scopes"]});
+    let patched = send(&router, "PATCH", &zone, Some(echo)).await;
+    assert_eq!(patched.status, StatusCode::OK, "{}", patched.body);
+    assert_eq!(patched.body["scopes"][1]["publish"], mapping);
+    let changed = json!({"scopes": [
+        {"name": "default"},
+        {"name": "inside", "publish": {"kind": "all"}},
+    ]});
+    let reply = send(&router, "PATCH", &zone, Some(changed)).await;
+    reply.assert_problem(400, "dns.zone.invalid");
+    assert_eq!(reply.body["params"]["field"], "scopes.publish");
+    // A create that carries a mapping is refused.
+    let mut body = zone_body("other.test");
+    body["scopes"] = json!([{"name": "inside", "publish": {"kind": "all"}}]);
+    send(&router, "POST", "/dns/zones", Some(body))
+        .await
+        .assert_problem(400, "dns.zone.invalid");
+    let cleared = send(&router, "DELETE", &route, None).await;
+    assert_eq!(cleared.status, StatusCode::OK, "{}", cleared.body);
+    assert!(
+        cleared.body["scopes"][1].get("publish").is_none(),
+        "{}",
+        cleared.body
+    );
+}
+
+#[tokio::test]
+async fn a_mapping_names_existing_ids_of_the_zones_tenant() {
+    let (router, tenants, vrfs) = publish_app().await;
+    let own = create_scoped(&router, "own.test", Some(&tenants[0])).await;
+    let route = format!("/dns/zones/{own}/scopes/inside/publish");
+    for (mapping, field) in [
+        (json!({"kind": "to", "vrfs": [MISSING]}), "publish.vrfs"),
+        (json!({"kind": "to", "tenants": [MISSING]}), "publish.tenants"),
+        (json!({"kind": "to", "vrfs": [vrfs[1]]}), "publish.vrfs"),
+        (json!({"kind": "to", "tenants": [tenants[1]]}), "scopes.publish"),
+        (json!({"kind": "to"}), "scopes.publish"),
+    ] {
+        let reply = send(&router, "PUT", &route, Some(mapping.clone())).await;
+        reply.assert_problem(400, "dns.zone.invalid");
+        assert_eq!(reply.body["params"]["field"], field, "{mapping}");
+    }
+    let mine = json!({"kind": "to", "vrfs": [vrfs[0]], "tenants": [tenants[0]]});
+    let set = send(&router, "PUT", &route, Some(mine)).await;
+    assert_eq!(set.status, StatusCode::OK, "{}", set.body);
+    // A zone without a tenant takes any tenant's VRF; `default` and a malformed scope are
+    // refused.
+    let open = create_scoped(&router, "open.test", None).await;
+    let open = format!("/dns/zones/{open}/scopes");
+    let other = json!({"kind": "to", "vrfs": [vrfs[1]]});
+    let set = send(&router, "PUT", &format!("{open}/inside/publish"), Some(other)).await;
+    assert_eq!(set.status, StatusCode::OK, "{}", set.body);
+    let all = json!({"kind": "all"});
+    send(&router, "PUT", &format!("{open}/default/publish"), Some(all.clone()))
+        .await
+        .assert_problem(400, "dns.zone.invalid");
+    send(&router, "PUT", &format!("{open}/Bad%20Scope/publish"), Some(all))
+        .await
+        .assert_problem(400, "sys.invalid_request");
+}
+
+#[tokio::test]
+async fn the_publish_route_waits_for_format_10() {
+    let router = app();
+    let id = create_scoped(&router, "example.test", None).await;
+    let reply = send(
+        &router,
+        "PUT",
+        &format!("/dns/zones/{id}/scopes/inside/publish"),
+        Some(json!({"kind": "all"})),
+    )
+    .await;
+    reply.assert_problem(400, "dns.zone.invalid");
+    assert_eq!(reply.body["params"]["field"], "publish");
+}

@@ -1964,6 +1964,7 @@ async fn the_zone_set_moves_with_zones_scopes_kinds_and_ns_only() {
     scoped.scopes = vec![tenko_core::dns::ZoneScope {
         name: ScopeName::new("inside").expect("scope"),
         description: None,
+        publish: None,
     }];
     let two = service.create(&cx(), scoped).await.expect("create").zone;
     moved("a second zone").await;
@@ -2335,6 +2336,7 @@ fn scopes(names: &[&str]) -> super::ZoneChange {
         .map(|text| tenko_core::dns::ZoneScope {
             name: scope(text),
             description: None,
+            publish: None,
         })
         .collect();
     super::ZoneChange {

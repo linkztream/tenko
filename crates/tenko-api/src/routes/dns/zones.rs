@@ -361,6 +361,7 @@ pub(super) async fn update_dns_zone(
                 description: body.description,
                 reverse_of: None,
                 catalog: body.catalog,
+                publish: None,
             },
             expect,
         )
