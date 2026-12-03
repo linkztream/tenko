@@ -133,13 +133,10 @@ const A: Set = Set {
         ),
     ],
     // The overlapping blocks' PTRs move to the most specific block (the parent's CNAMEs
-    // now write); a deleted address's PTR in a frozen block goes; and the frozen block under
-    // a Tenko parent without its CNAME loses its copy of a live address's PTR, which only a
-    // query for the block's own name reached (the parent's plain PTR answers the address).
+    // now write), and a deleted address's PTR in a frozen block goes: these answer nothing.
     moved: &[
         "10.0/26.100.51.198.in-addr.arpa",
         "20.0/26.100.51.198.in-addr.arpa",
-        "130.128/26.2.0.192.in-addr.arpa",
         "131.128/26.2.0.192.in-addr.arpa",
     ],
 };
@@ -205,7 +202,7 @@ const B: Set = Set {
         ),
     ],
     // A deleted address's PTR in a frozen block goes (the planner before kept the zone
-    // out of its diff).
+    // out of its diff): it answers nothing.
     moved: &["71.64/26.2.0.192.in-addr.arpa"],
 };
 
@@ -631,8 +628,14 @@ async fn check(lab: Lab, set: &Set) {
 
     assert_eq!(lab.actuate(OrphanRule::Remove).await, Vec::<String>::new());
     let after = lab.answers(keys(&stored)).await;
+    for moved in set.moved {
+        let key = (name(moved), Rtype::PTR);
+        assert!(!before[&key].is_empty(), "{moved} answered before");
+    }
     for (key, answer) in &before {
-        if !set.moved.contains(&key.0.as_str()) {
+        if set.moved.contains(&key.0.as_str()) {
+            assert_eq!(after[key], Vec::<String>::new(), "{key:?} answers nothing");
+        } else {
             assert_eq!(&after[key], answer, "{key:?} answers as before");
         }
     }

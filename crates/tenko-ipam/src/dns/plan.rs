@@ -999,7 +999,7 @@ pub(crate) fn plan_world(
                             matches!(info.reverse, Some(ReverseZone::Classless { .. }))
                         })
                     {
-                        hold(view, world, &mut wanted, &[old], address)?;
+                        hold(view, world, &mut wanted, &[old], address, &name)?;
                     }
                     if owner != plain {
                         behind.insert((parent.zone.id, plain));
@@ -1010,31 +1010,11 @@ pub(crate) fn plan_world(
                 };
                 want(&mut wanted, zone, owner, Rtype::PTR, ptr, address.id);
             }
-            Err(none @ (NoPlace::NoZone | NoPlace::NotPrimary(_))) => {
-                // No zone of Tenko answers the plain name, so a frozen block takes nothing
-                // new; an outside parent's CNAMEs may still lead there, so the PTRs of live
-                // addresses stay as they are (IPv6 has no blocks: a frozen nibble zone that
-                // answers the name places it, and the frozen filter keeps it).
-                let blocks: Vec<ZoneId> = world
-                    .zones
-                    .iter()
-                    .filter(|info| frozen.contains(&info.zone.id))
-                    .filter(|info| match (&info.reverse, address.ip) {
-                        (Some(ReverseZone::Classless { net, .. }), IpAddr::V4(v4)) => {
-                            net.contains(&v4)
-                        }
-                        _ => false,
-                    })
-                    .map(|info| info.zone.id)
-                    .collect();
-                hold(view, world, &mut wanted, &blocks, address)?;
-                if let NoPlace::NotPrimary(zone) = none {
-                    list(zone, fqdn, address.id);
-                }
-            }
+            Err(NoPlace::NoZone) => {}
+            Err(NoPlace::NotPrimary(zone)) => list(zone, fqdn, address.id),
             Err(refusal) => {
                 if let NoPlace::TwoBlocks(blocks) = &refusal {
-                    hold(view, world, &mut wanted, blocks, address)?;
+                    hold(view, world, &mut wanted, blocks, address, &name)?;
                 }
                 let entry = refused
                     .entry(address.ip)
@@ -1042,6 +1022,21 @@ pub(crate) fn plan_world(
                 entry.1.push(address.id);
             }
         }
+        // A frozen zone keeps the records of live addresses as they are: a frozen block
+        // takes nothing new, but an outside parent's CNAMEs, or a split horizon's, may still
+        // lead to it. (IPv6 has no blocks; a frozen nibble zone that answers the name places
+        // the PTR, and the frozen filter keeps it.)
+        let blocks: Vec<ZoneId> = world
+            .zones
+            .iter()
+            .filter(|info| frozen.contains(&info.zone.id))
+            .filter(|info| match (&info.reverse, address.ip) {
+                (Some(ReverseZone::Classless { net, .. }), IpAddr::V4(v4)) => net.contains(&v4),
+                _ => false,
+            })
+            .map(|info| info.zone.id)
+            .collect();
+        hold(view, world, &mut wanted, &blocks, address, &name)?;
     }
     // Names without a zone are worth a word only once Tenko serves forward zones at all.
     let serves_forward = world.zones.iter().any(|info| is_forward(&info.zone.name));
@@ -1155,14 +1150,17 @@ pub fn frozen_zones(view: &dyn ReadView) -> IpamResult<BTreeSet<ZoneId>> {
     Ok(frozen(&world, &owners(&world)))
 }
 
-/// Keeps the stored `ipam` PTRs of `address` in each of `blocks`: with two blocks and
-/// nothing to choose, what is stored stays until a person decides.
+/// Keeps the stored `ipam` PTR record of `address` to its current `name` in each of
+/// `blocks`, as it stands: with two blocks and nothing to choose, until a person decides; in
+/// a frozen block, while the address lives; in the block a stored CNAME still leads to, for
+/// this run.
 fn hold(
     view: &dyn ReadView,
     world: &World,
     wanted: &mut Wanted,
     blocks: &[ZoneId],
     address: &Address,
+    name: &DnsName,
 ) -> IpamResult<()> {
     let IpAddr::V4(v4) = address.ip else {
         return Ok(());
@@ -1181,13 +1179,18 @@ fn hold(
         if let Some((stored, _)) = view.get_typed(&RRSETS, &key)?
             && stored.origin == Origin::Ipam
         {
-            for data in records(&stored) {
+            // Only the address's current name: a renamed or deleted address's old name must
+            // not answer for ever from a zone no longer kept.
+            let current = RecordData::Ptr {
+                target: name.clone(),
+            };
+            if records(&stored).contains(&current) {
                 want(
                     wanted,
                     block.zone.id,
-                    owner.clone(),
+                    owner,
                     Rtype::PTR,
-                    data,
+                    current,
                     address.id,
                 );
             }

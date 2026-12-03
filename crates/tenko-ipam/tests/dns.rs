@@ -1266,6 +1266,32 @@ async fn frozen_parent_keeps_the_glue_a_live_ptr_stands_behind() {
     assert_eq!(owners, ["70.64/26.2.0.192.in-addr.arpa"]);
 }
 
+/// A live address renamed after its block froze: the old name goes from the block, and
+/// the frozen block takes nothing new.
+#[tokio::test]
+async fn a_renamed_address_in_a_frozen_block_loses_its_old_name() {
+    let lab = lab().await;
+    lab.zone("example.test").await;
+    let net = lab.network("192.0.2.64/26").await;
+    let cam = lab.named("192.0.2.70", "cam.example.test").await;
+    assert_eq!(actuate(&lab).await, Vec::<String>::new());
+    off(&lab, net).await;
+    run(
+        &lab.ipam,
+        vec![IpamCommand::UpdateAddress(UpdateAddress {
+            id: cam,
+            expected: None,
+            patch: AddressPatch {
+                dns_name: Some(Some(fqdn("door.example.test"))),
+                ..AddressPatch::default()
+            },
+        })],
+    )
+    .await;
+    assert_eq!(actuate(&lab).await, Vec::<String>::new());
+    assert_eq!(lab.rrsets("64/26.2.0.192.in-addr.arpa").await, Vec::new());
+}
+
 /// A block no longer kept whose parent Tenko does not serve (none, or a forward zone): the
 /// outside parent's CNAMEs still lead there, so the PTR of a live address stays, and the
 /// PTR of a deleted one goes.
