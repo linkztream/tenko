@@ -223,6 +223,8 @@ export const apiOperations = [
   { id: "export_dns_zone_file", method: "get", path: "/api/v1/dns/zones/{id}/records/export", tags: ["dns"], summary: "Export a zone as a zone file" },
   { id: "import_dns_zone_file", method: "post", path: "/api/v1/dns/zones/{id}/records/import", tags: ["dns"], summary: "Import a zone file into a zone" },
   { id: "release_dns_zone", method: "post", path: "/api/v1/dns/zones/{id}/release", tags: ["dns"], summary: "Release the frozen names of a primary zone" },
+  { id: "set_dns_scope_publish", method: "put", path: "/api/v1/dns/zones/{id}/scopes/{scope}/publish", tags: ["dns"], summary: "Set which IPAM names a zone scope receives" },
+  { id: "clear_dns_scope_publish", method: "delete", path: "/api/v1/dns/zones/{id}/scopes/{scope}/publish", tags: ["dns"], summary: "Clear the IPAM names a zone scope receives" },
   { id: "get_dns_zone_transfer", method: "get", path: "/api/v1/dns/zones/{id}/transfer", tags: ["dns"], summary: "Get the transfer state of a zone" },
   { id: "trigger_dns_zone_transfer", method: "post", path: "/api/v1/dns/zones/{id}/transfer", tags: ["dns"], summary: "Transfer a secondary zone now" },
   { id: "events", method: "get", path: "/api/v1/events", tags: ["events"], summary: "Subscribe to server-sent events" },

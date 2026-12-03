@@ -774,7 +774,10 @@ async fn publish_app() -> (Router, [String; 2], [String; 2]) {
         tenants[index] = tenant.id.to_string();
         vrfs[index] = vrf.id.to_string();
     }
-    store.propose(batch).await.expect("the format and the IPAM rows");
+    store
+        .propose(batch)
+        .await
+        .expect("the format and the IPAM rows");
     let (router, _) = tenko_api::api(AppState::default());
     (router.layer(axum::Extension(service)), tenants, vrfs)
 }
@@ -836,9 +839,15 @@ async fn a_mapping_names_existing_ids_of_the_zones_tenant() {
     let route = format!("/dns/zones/{own}/scopes/inside/publish");
     for (mapping, field) in [
         (json!({"kind": "to", "vrfs": [MISSING]}), "publish.vrfs"),
-        (json!({"kind": "to", "tenants": [MISSING]}), "publish.tenants"),
+        (
+            json!({"kind": "to", "tenants": [MISSING]}),
+            "publish.tenants",
+        ),
         (json!({"kind": "to", "vrfs": [vrfs[1]]}), "publish.vrfs"),
-        (json!({"kind": "to", "tenants": [tenants[1]]}), "scopes.publish"),
+        (
+            json!({"kind": "to", "tenants": [tenants[1]]}),
+            "scopes.publish",
+        ),
         (json!({"kind": "to"}), "scopes.publish"),
     ] {
         let reply = send(&router, "PUT", &route, Some(mapping.clone())).await;
@@ -853,15 +862,31 @@ async fn a_mapping_names_existing_ids_of_the_zones_tenant() {
     let open = create_scoped(&router, "open.test", None).await;
     let open = format!("/dns/zones/{open}/scopes");
     let other = json!({"kind": "to", "vrfs": [vrfs[1]]});
-    let set = send(&router, "PUT", &format!("{open}/inside/publish"), Some(other)).await;
+    let set = send(
+        &router,
+        "PUT",
+        &format!("{open}/inside/publish"),
+        Some(other),
+    )
+    .await;
     assert_eq!(set.status, StatusCode::OK, "{}", set.body);
     let all = json!({"kind": "all"});
-    send(&router, "PUT", &format!("{open}/default/publish"), Some(all.clone()))
-        .await
-        .assert_problem(400, "dns.zone.invalid");
-    send(&router, "PUT", &format!("{open}/Bad%20Scope/publish"), Some(all))
-        .await
-        .assert_problem(400, "sys.invalid_request");
+    send(
+        &router,
+        "PUT",
+        &format!("{open}/default/publish"),
+        Some(all.clone()),
+    )
+    .await
+    .assert_problem(400, "dns.zone.invalid");
+    send(
+        &router,
+        "PUT",
+        &format!("{open}/Bad%20Scope/publish"),
+        Some(all),
+    )
+    .await
+    .assert_problem(400, "sys.invalid_request");
 }
 
 #[tokio::test]

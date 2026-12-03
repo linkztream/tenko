@@ -1,11 +1,7 @@
 //! `PUT|DELETE /dns/zones/{id}/scopes/{scope}/publish`: the one writer of a scope's mapping
-//! ([`Publish`]), which IPAM names the scope receives besides `default`.
-//!
-//! The zone service holds the rules it can see in the zone row and the views
-//! (`tenko_dns::zone::ZoneChange::publish`); the VRFs and tenants live in IPAM, which the
-//! DNS crate does not read, so this route checks that the ids exist and, on a zone of a
-//! tenant, that each VRF is that tenant's. A VRF's tenant never changes and a VRF is only
-//! soft-deleted, so a check read before the write cannot meet another answer at the write.
+//! ([`Publish`]). The zone service checks what the zone row and the views show; the VRFs and
+//! tenants live in IPAM, so this route checks them. A VRF's tenant never changes and a VRF is
+//! only soft-deleted, so the check read before the write holds at the write.
 
 use axum::{
     extract::{Path, State},
@@ -133,8 +129,9 @@ async fn check_targets(
     let Publish::To { vrfs, tenants } = publish else {
         return Ok(());
     };
-    let refused =
-        |field: &str, reason: &str| ApiError::from(DnsError::invalid(codes::ZONE_INVALID, field, reason));
+    let refused = |field: &str, reason: &str| {
+        ApiError::from(DnsError::invalid(codes::ZONE_INVALID, field, reason))
+    };
     let view = service.view(None).await?;
     let zone = ZoneService::zone(view.as_ref(), id)?.zone;
     for vrf in vrfs {
@@ -152,9 +149,9 @@ async fn check_targets(
         }
     }
     for tenant in tenants {
-        if !view
+        if view
             .get_typed(&TENANTS, tenant)?
-            .is_some_and(|(tenant, _)| !tenant.meta.is_deleted())
+            .is_none_or(|(tenant, _)| tenant.meta.is_deleted())
         {
             return Err(refused("publish.tenants", "no such tenant"));
         }

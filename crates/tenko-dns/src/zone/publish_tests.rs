@@ -120,7 +120,9 @@ async fn patch_scopes(
 
 async fn stored(service: &ZoneService, zone: &Zone) -> Zone {
     let view = service.view(None).await.expect("view");
-    ZoneService::zone(view.as_ref(), zone.id).expect("zone").zone
+    ZoneService::zone(view.as_ref(), zone.id)
+        .expect("zone")
+        .zone
 }
 
 fn mapping(zone: &Zone, on: &str) -> Option<Publish> {
@@ -170,7 +172,10 @@ async fn publish_route_refused_below_format_10() {
         .await
         .expect("from format 10 on");
     assert_eq!(mapping(&written, "inside"), Some(Publish::All));
-    assert_eq!(mapping(&stored(&service, &zone).await, "inside"), Some(Publish::All));
+    assert_eq!(
+        mapping(&stored(&service, &zone).await, "inside"),
+        Some(Publish::All)
+    );
     let cleared = publish(&service, &zone, "inside", None)
         .await
         .expect("cleared");
@@ -312,7 +317,10 @@ async fn scope_patch_without_publish_keeps_mapping() {
     .await
     .expect("patched");
     assert_eq!(mapping(&patched, "inside"), Some(Publish::All));
-    assert_eq!(mapping(&stored(&service, &zone).await, "inside"), Some(Publish::All));
+    assert_eq!(
+        mapping(&stored(&service, &zone).await, "inside"),
+        Some(Publish::All)
+    );
     // A removed scope takes its mapping with it; added again, it has none.
     patch_scopes(&service, &zone, vec![ZoneScope::default_scope()])
         .await

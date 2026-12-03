@@ -2937,6 +2937,30 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/dns/zones/{id}/scopes/{scope}/publish": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Set which IPAM names a zone scope receives
+         * @description Scope: `dns.write`. `{"kind": "all"}` or `{"kind": "to", "vrfs": [...], "tenants": [...]}`: the scope receives every IPAM name of the zone, or the names of addresses in one of the VRFs or in a VRF of one of the tenants. The lists are stored sorted. Refused (`dns.zone.invalid`): the scope `default`, which receives every name; a zone that is not primary; `to` with both lists empty; an id twice; a VRF or tenant that does not exist; on a zone of a tenant, another tenant or its VRF; a mapping that leaves the scopes one view weighs for the zone receiving different names (parameter `by`; `default` receives all); a data format below 10, until every controller runs this version. Audited as `dns.zone.update` with the field `publish`.
+         */
+        put: operations["set_dns_scope_publish"];
+        post?: never;
+        /**
+         * Clear the IPAM names a zone scope receives
+         * @description Scope: `dns.write`. The scope then receives no IPAM name. Refused as the `PUT` is, for the weighing of a view and the data format.
+         */
+        delete: operations["clear_dns_scope_publish"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/dns/zones/{id}/transfer": {
         parameters: {
             query?: never;
@@ -20486,6 +20510,21 @@ export interface components {
             items: components["schemas"]["PublicProvider"][];
         };
         /**
+         * @description Which IPAM names a scope other than `default` receives. One scope has one mapping; a
+         *     scope without names has none, so `to` names at least one VRF or tenant.
+         */
+        Publish: {
+            /** @enum {string} */
+            kind: "all";
+        } | {
+            /** @enum {string} */
+            kind: "to";
+            /** @description The tenants. */
+            tenants?: components["schemas"]["TenantId"][];
+            /** @description The VRFs. */
+            vrfs?: components["schemas"]["VrfId"][];
+        };
+        /**
          * @description What an approval is for: one purpose today.
          * @enum {string}
          */
@@ -26913,7 +26952,10 @@ export interface components {
             name: components["schemas"]["DnsName"];
             /** @description The name servers of the apex NS set; at least one for a primary zone. */
             name_servers?: components["schemas"]["DnsName"][];
-            /** @description Scopes besides `default`. */
+            /**
+             * @description Scopes besides `default`, without `publish`: a scope gets its mapping once the zone
+             *     exists (`PUT /dns/zones/{id}/scopes/{scope}/publish`).
+             */
             scopes?: components["schemas"]["ZoneScope"][];
             serial?: components["schemas"]["SerialPolicy"] | null;
             /** @description The SOA values. */
@@ -27113,7 +27155,10 @@ export interface components {
             /** @description Free text; an empty string clears it. */
             description?: string | null;
             dnssec?: components["schemas"]["DnssecPolicy"] | null;
-            /** @description The scopes, `default` included. */
+            /**
+             * @description The scopes, `default` included. A scope keeps its stored `publish`: an entry without
+             *     it, or with the stored one, passes; another is refused.
+             */
             scopes?: components["schemas"]["ZoneScope"][] | null;
             serial?: components["schemas"]["SerialPolicy"] | null;
             soa?: components["schemas"]["SoaDefaults"] | null;
@@ -27159,6 +27204,7 @@ export interface components {
             description?: string | null;
             /** @description The scope name, unique in the zone. */
             name: components["schemas"]["ScopeName"];
+            publish?: components["schemas"]["Publish"] | null;
         };
     };
     responses: never;
@@ -41328,6 +41374,156 @@ export interface operations {
             };
             /** @description A flip or a release runs on this node (`dns.zone.flip.busy`) */
             429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+        };
+    };
+    set_dns_scope_publish: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description The revision of the zone the client read; a stale revision is refused with 412 */
+                "If-Match"?: string | null;
+            };
+            path: {
+                /** @description Zone identifier (UUID) */
+                id: string;
+                /** @description The scope name */
+                scope: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["Publish"];
+            };
+        };
+        responses: {
+            /** @description The zone with the mapping; the `ETag` is its revision */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ZoneItem"];
+                };
+            };
+            /** @description The request is malformed (`sys.invalid_request`), or the mapping is refused (`dns.zone.invalid`) */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description No valid session or token */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description The principal lacks the scope `dns.write` */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description No such zone (`dns.zone.not_found`) */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description The zone changed since it was read (`If-Match`) */
+            412: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+        };
+    };
+    clear_dns_scope_publish: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description The revision of the zone the client read; a stale revision is refused with 412 */
+                "If-Match"?: string | null;
+            };
+            path: {
+                /** @description Zone identifier (UUID) */
+                id: string;
+                /** @description The scope name */
+                scope: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The zone without the mapping; the `ETag` is its revision */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ZoneItem"];
+                };
+            };
+            /** @description The request is malformed (`sys.invalid_request`), or the change is refused (`dns.zone.invalid`) */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description No valid session or token */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description The principal lacks the scope `dns.write` */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description No such zone (`dns.zone.not_found`) */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description The zone changed since it was read (`If-Match`) */
+            412: {
                 headers: {
                     [name: string]: unknown;
                 };

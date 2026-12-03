@@ -552,21 +552,35 @@ fn receiving_scopes_contract() {
             .collect()
     };
     let mut zone = zone("example.test");
-    assert_eq!(names(&zone), ["default"], "the default scope; `internal` is unmapped");
+    assert_eq!(
+        names(&zone),
+        ["default"],
+        "the default scope; `internal` is unmapped"
+    );
     zone.scopes.push(mapped("s3", Some(Publish::All)));
-    zone.scopes.push(mapped("s2", to(Vec::new(), vec![owner.tenant])));
-    zone.scopes.push(mapped("s1", to(vec![owner.vrf], Vec::new())));
-    zone.scopes.push(mapped("s4", to(vec![VrfId::generate()], Vec::new())));
-    zone.scopes.push(mapped("s5", to(Vec::new(), vec![TenantId::generate()])));
+    zone.scopes
+        .push(mapped("s2", to(Vec::new(), vec![owner.tenant])));
+    zone.scopes
+        .push(mapped("s1", to(vec![owner.vrf], Vec::new())));
+    zone.scopes
+        .push(mapped("s4", to(vec![VrfId::generate()], Vec::new())));
+    zone.scopes
+        .push(mapped("s5", to(Vec::new(), vec![TenantId::generate()])));
     assert_eq!(names(&zone), ["default", "s1", "s2", "s3"]);
     // A zone of a tenant answers alike: the caller decided that the zone takes the name.
     zone.tenant = Some(owner.tenant);
     assert_eq!(names(&zone), ["default", "s1", "s2", "s3"]);
     zone.tenant = Some(TenantId::generate());
     assert_eq!(names(&zone), ["default", "s1", "s2", "s3"]);
-    zone.scopes.retain(|scope| scope.name.as_str() == "default" || scope.name.as_str() == "s4");
+    zone.scopes
+        .retain(|scope| scope.name.as_str() == "default" || scope.name.as_str() == "s4");
     assert_eq!(names(&zone), ["default"], "another VRF only");
-    for kind in [ZoneKind::Secondary, ZoneKind::Stub, ZoneKind::Forward, ZoneKind::Rpz] {
+    for kind in [
+        ZoneKind::Secondary,
+        ZoneKind::Stub,
+        ZoneKind::Forward,
+        ZoneKind::Rpz,
+    ] {
         zone.kind = kind;
         assert!(receiving_scopes(&zone, owner).is_empty(), "{kind:?}");
     }

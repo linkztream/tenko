@@ -1267,7 +1267,9 @@ impl Zone {
             return Ok(());
         };
         if vrfs.is_empty() && tenants.is_empty() {
-            return invalid("a mapping names a VRF or a tenant; a scope without IPAM names has none");
+            return invalid(
+                "a mapping names a VRF or a tenant; a scope without IPAM names has none",
+            );
         }
         // The zone service sorts the lists it writes, so a list out of order holds an id twice.
         if !vrfs.is_sorted_by(|a, b| a < b) || !tenants.is_sorted_by(|a, b| a < b) {

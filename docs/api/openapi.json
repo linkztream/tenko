@@ -18590,6 +18590,222 @@
         }
       }
     },
+    "/api/v1/dns/zones/{id}/scopes/{scope}/publish": {
+      "put": {
+        "tags": [
+          "dns"
+        ],
+        "summary": "Set which IPAM names a zone scope receives",
+        "description": "Scope: `dns.write`. `{\"kind\": \"all\"}` or `{\"kind\": \"to\", \"vrfs\": [...], \"tenants\": [...]}`: the scope receives every IPAM name of the zone, or the names of addresses in one of the VRFs or in a VRF of one of the tenants. The lists are stored sorted. Refused (`dns.zone.invalid`): the scope `default`, which receives every name; a zone that is not primary; `to` with both lists empty; an id twice; a VRF or tenant that does not exist; on a zone of a tenant, another tenant or its VRF; a mapping that leaves the scopes one view weighs for the zone receiving different names (parameter `by`; `default` receives all); a data format below 10, until every controller runs this version. Audited as `dns.zone.update` with the field `publish`.",
+        "operationId": "set_dns_scope_publish",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Zone identifier (UUID)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "scope",
+            "in": "path",
+            "description": "The scope name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "If-Match",
+            "in": "header",
+            "description": "The revision of the zone the client read; a stale revision is refused with 412",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Publish"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The zone with the mapping; the `ETag` is its revision",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ZoneItem"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The request is malformed (`sys.invalid_request`), or the mapping is refused (`dns.zone.invalid`)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "No valid session or token",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The principal lacks the scope `dns.write`",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such zone (`dns.zone.not_found`)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "412": {
+            "description": "The zone changed since it was read (`If-Match`)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "dns"
+        ],
+        "summary": "Clear the IPAM names a zone scope receives",
+        "description": "Scope: `dns.write`. The scope then receives no IPAM name. Refused as the `PUT` is, for the weighing of a view and the data format.",
+        "operationId": "clear_dns_scope_publish",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Zone identifier (UUID)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "scope",
+            "in": "path",
+            "description": "The scope name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "If-Match",
+            "in": "header",
+            "description": "The revision of the zone the client read; a stale revision is refused with 412",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The zone without the mapping; the `ETag` is its revision",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ZoneItem"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The request is malformed (`sys.invalid_request`), or the change is refused (`dns.zone.invalid`)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "No valid session or token",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The principal lacks the scope `dns.write`",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such zone (`dns.zone.not_found`)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "412": {
+            "description": "The zone changed since it was read (`If-Match`)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/dns/zones/{id}/transfer": {
       "get": {
         "tags": [
@@ -78353,6 +78569,55 @@
           }
         }
       },
+      "Publish": {
+        "oneOf": [
+          {
+            "type": "object",
+            "description": "Every IPAM name the zone receives.",
+            "required": [
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "all"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "The names of addresses in one of the VRFs, or in a VRF of one of the tenants. Each\nlist is kept sorted, without an id twice. On a zone of a tenant, only that tenant and\nits VRFs.",
+            "required": [
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "to"
+                ]
+              },
+              "tenants": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/TenantId"
+                },
+                "description": "The tenants."
+              },
+              "vrfs": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/VrfId"
+                },
+                "description": "The VRFs."
+              }
+            }
+          }
+        ],
+        "description": "Which IPAM names a scope other than `default` receives. One scope has one mapping; a\nscope without names has none, so `to` names at least one VRF or tenant."
+      },
       "Purpose": {
         "type": "string",
         "description": "What an approval is for: one purpose today.",
@@ -93697,7 +93962,7 @@
             "items": {
               "$ref": "#/components/schemas/ZoneScope"
             },
-            "description": "Scopes besides `default`."
+            "description": "Scopes besides `default`, without `publish`: a scope gets its mapping once the zone\nexists (`PUT /dns/zones/{id}/scopes/{scope}/publish`)."
           },
           "serial": {
             "oneOf": [
@@ -94174,7 +94439,7 @@
             "items": {
               "$ref": "#/components/schemas/ZoneScope"
             },
-            "description": "The scopes, `default` included."
+            "description": "The scopes, `default` included. A scope keeps its stored `publish`: an entry without\nit, or with the stored one, passes; another is refused."
           },
           "serial": {
             "oneOf": [
@@ -94312,6 +94577,17 @@
           "name": {
             "$ref": "#/components/schemas/ScopeName",
             "description": "The scope name, unique in the zone."
+          },
+          "publish": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Publish",
+                "description": "The IPAM names this scope receives; absent: none. The scope `default` receives every\nname and takes no mapping. Set only by `PUT` and `DELETE\n/dns/zones/{id}/scopes/{scope}/publish`: a create refuses it, and a `PATCH` keeps the\nstored one and refuses another."
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         }
       }

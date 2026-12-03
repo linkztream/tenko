@@ -70,9 +70,9 @@ pub mod flip;
 pub mod compare;
 
 #[cfg(test)]
-mod tests;
-#[cfg(test)]
 mod publish_tests;
+#[cfg(test)]
+mod tests;
 
 use std::{collections::BTreeMap, sync::Arc};
 
