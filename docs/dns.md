@@ -253,7 +253,7 @@ tenko dns export example.test --file example.test.zone
 | Claimable names of a Windows file | 250,000 candidates (more: none becomes claimable, and an approval is refused with 422 `dns.import.claimable_too_many`); a page of the dry run's list is 1,000 entries, at most 5,000; a rule takes 256 names, 256 prefixes and 10,000 exceptions |
 | Journal entries of an import | one per write that changes RRsets (one or more per chunk, one per page of `replace` deletions), and one for a changed SOA |
 
-The import keeps the uploaded text and the reader's copy in memory while it runs (on the controller that took the request) and one chunk of RRsets at a time; it never holds the parsed zone.
+The import keeps the uploaded text and the reader's copy in memory while it runs (on the controller that took the request) and one chunk of RRsets at a time, with each owner name of the file once and the types listed at it (to merge a later listing and to keep it in the `replace` purge); it never holds the parsed zone.
 
 | Operation | Route | Scope |
 |---|---|---|

@@ -544,14 +544,14 @@ fn unchanged(old: &RrSet, new: &RrSet) -> bool {
         && old.rdata.iter().all(|data| new.rdata.contains(data))
 }
 
-/// Merges a group with what the store holds at its owner name; `listed` holds the keys of
-/// the RRsets the file listed before, and `earlier` the types listed before at this name
+/// Merges a group with what the store holds at its owner name; `listed` holds the RRsets
+/// the file listed before, and `earlier` the types listed before at this name
 /// that the view does not hold (the preview's, which writes nothing).
 fn merge_group(
     view: &dyn ReadView,
     merge: &Merge<'_>,
     group: &Group,
-    listed: &HashSet<u64>,
+    listed: &Listed,
     earlier: &[Rtype],
     report: &mut ImportReport,
     tally: &mut Tally,
@@ -584,7 +584,7 @@ fn merge_group(
         let mut new = merge.rrset(&name, rtype, *ttl, rdata.clone(), pick == Pick::Claimable);
         // Also a listing the import did not write because the store held it already.
         let again = previous.is_some_and(|(_, revision)| *revision > merge.start)
-            || listed.contains(&key_hash(&name, rtype));
+            || is_listed(listed, &name, rtype);
         if let Some((old, _)) = previous
             && again
         {
@@ -634,7 +634,7 @@ fn merge_group(
         // import stops before its purge.
         for (old, revision) in stored.values() {
             let kept = writes.iter().any(|(_, new, _, _)| new.rtype == old.rtype)
-                || listed.contains(&key_hash(&name, old.rtype));
+                || is_listed(listed, &name, old.rtype);
             if !kept && merge.purges(old, *revision) {
                 standing.remove(&old.rtype);
                 deletes.push((old.clone(), *revision));
@@ -679,8 +679,22 @@ fn hash_of(value: impl Hash) -> u64 {
     hasher.finish()
 }
 
-fn key_hash(name: &DnsName, rtype: Rtype) -> u64 {
-    hash_of((name, rtype))
+/// The types of the RRsets a file listed, per owner name. Kept by the real name, not a
+/// hash: whether a stored RRset is merged or replaced, and kept or purged, depends on it.
+type Listed = HashMap<DnsName, Vec<Rtype>>;
+
+fn is_listed(listed: &Listed, name: &DnsName, rtype: Rtype) -> bool {
+    listed.get(name).is_some_and(|types| types.contains(&rtype))
+}
+
+/// Adds the types listed at `name`.
+fn list(listed: &mut Listed, name: &DnsName, types: &[Rtype]) {
+    let known = listed.entry(name.clone()).or_default();
+    for rtype in types {
+        if !known.contains(rtype) {
+            known.push(*rtype);
+        }
+    }
 }
 
 /// Whether the finish step of a `replace` import deletes this stored RRset.
@@ -1003,10 +1017,9 @@ impl ZoneService {
         };
         let mut tally = Tally::default();
         let mut groups = GroupReader::of(request, &zone.name, self.config.max_generate)?;
-        let mut seen: HashSet<u64> = HashSet::new();
         // The types listed per name: the import writes them before a later listing, the
         // preview does not, so its owner check takes them from here.
-        let mut listed: HashMap<u64, Vec<Rtype>> = HashMap::new();
+        let mut listed = Listed::new();
         let mut writes = 0u64;
         let mut groups_read = 0u64;
         // The preview cannot know whether the file has an apex NS set before it ends, so
@@ -1029,18 +1042,17 @@ impl ZoneService {
                 tokio::task::yield_now().await;
             }
             let Some(name) = &group.name else { continue };
-            let types = listed.entry(hash_of(name)).or_default();
+            let earlier = listed.get(name).cloned().unwrap_or_default();
             let out = merge_group(
                 view.as_ref(),
                 &merge,
                 &group,
-                &seen,
-                types.as_slice(),
+                &listed,
+                &earlier,
                 &mut report,
                 &mut tally,
             )?;
-            seen.extend(out.types.iter().map(|rtype| key_hash(name, *rtype)));
-            types.extend(out.types);
+            list(&mut listed, name, &out.types);
             writes += out.writes.len() as u64;
         }
         let approved = finish_listing(&mut report, request, claim_plan, tally);
@@ -1060,7 +1072,7 @@ impl ZoneService {
                     after = Some(key.to_vec());
                     let rrset: RrSet = RRSETS.decode(&versioned.value)?;
                     if purged(&zone, &rrset, file_apex_ns, request.dialect)
-                        && !seen.contains(&key_hash(&rrset.name, rrset.rtype))
+                        && !is_listed(&listed, &rrset.name, rrset.rtype)
                     {
                         report.removed += 1;
                     } else {
@@ -1338,9 +1350,9 @@ struct RunState {
     start: Revision,
     report: ImportReport,
     next_chunk: u32,
-    /// The RRsets the file listed so far (by key hash): a later listing is merged into
-    /// them, and the purge of `replace` keeps them.
-    file_keys: HashSet<u64>,
+    /// The RRsets the file listed so far: a later listing is merged into them, and the
+    /// purge of `replace` keeps them.
+    file_keys: Listed,
 }
 
 impl RunState {
@@ -1355,7 +1367,9 @@ impl RunState {
         run.losses.extend(batch.losses.into_iter().take(room));
         self.tally.selected.extend(plan.tally.selected);
         self.tally.held.extend(plan.tally.held);
-        self.file_keys.extend(plan.keys);
+        for (name, types) in plan.keys {
+            list(&mut self.file_keys, &name, &types);
+        }
     }
 }
 
@@ -1368,7 +1382,7 @@ struct Plan {
     weight: usize,
     report: ImportReport,
     tally: Tally,
-    keys: Vec<u64>,
+    keys: Vec<(DnsName, Vec<Rtype>)>,
 }
 
 impl Plan {
@@ -1391,7 +1405,7 @@ impl Plan {
         view: &dyn ReadView,
         merge: &Merge<'_>,
         group: &Group,
-        listed: &HashSet<u64>,
+        listed: &Listed,
     ) -> Result<(), StepError> {
         let Some(name) = &group.name else {
             return Ok(());
@@ -1406,8 +1420,7 @@ impl Plan {
             &mut self.tally,
         )
         .map_err(coded)?;
-        self.keys
-            .extend(out.types.iter().map(|rtype| key_hash(name, *rtype)));
+        self.keys.push((name.clone(), out.types));
         for (old, revision) in out.deletes {
             self.delete(old, revision);
         }
@@ -1596,7 +1609,7 @@ impl StepHandler for ChunkStep {
                 start: view.revision(),
                 report: ImportReport::default(),
                 next_chunk: 0,
-                file_keys: HashSet::new(),
+                file_keys: Listed::new(),
                 tally: Tally::default(),
             });
         }
@@ -1789,9 +1802,7 @@ async fn finish(
                     .map_err(|error| StepError::coded(&error))?;
                 if versioned.revision <= state.start
                     && purged(&zone, &rrset, file_apex_ns, run.request.dialect)
-                    && !state
-                        .file_keys
-                        .contains(&key_hash(&rrset.name, rrset.rtype))
+                    && !is_listed(&state.file_keys, &rrset.name, rrset.rtype)
                 {
                     plan.delete(rrset, versioned.revision);
                 }
