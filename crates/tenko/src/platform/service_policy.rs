@@ -289,7 +289,11 @@ pub fn parse_sddl(sddl: &str) -> Option<Descriptor> {
         }
         // A condition or an attribute is the seventh field, the rest of the entry.
         let fields: Vec<&str> = dacl[open + 1..close].splitn(7, ';').collect();
-        if fields.len() < 6 || fields[..6].iter().any(|field| field.contains(['(', ')', '"'])) {
+        if fields.len() < 6
+            || fields[..6]
+                .iter()
+                .any(|field| field.contains(['(', ')', '"']))
+        {
             return None;
         }
         let flags = fields[1]
