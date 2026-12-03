@@ -206,7 +206,7 @@ function Get-FakeLive {
     return @($records + @($(if ($w.tenkoAdds.ContainsKey($Zone)) { $w.tenkoAdds[$Zone] })) | Where-Object { $null -ne $_ -and @($w.tenkoDrops[$Zone]) -notcontains "$($_.Name)|$($_.Type)" })
 }
 
-function New-FakeWin32Error {
+function Write-FakeWin32Error {
     # A DnsServer cmdlet's failure as Windows raises it, 'WIN32 <code>,<cmdlet>' (lab,
     # 2026-12-03): Remove-DnsServerResourceRecord's terminating even under -ErrorAction
     # SilentlyContinue; the Get cmdlets' (-Quiet) held back by it and terminating under Stop.
@@ -404,7 +404,7 @@ function Invoke-FakeRemote {
             if ($null -eq $w.zones[$a[0]][$s]) { $w.zones[$a[0]][$s] = @{ Type = 'None'; Ds = $false; Registry = @{} } }
             $z = $w.zones[$a[0]][$s]
             # A zone the server lacks fails with WIN32 9601 (lab, 2026-12-03).
-            function Get-DnsServerZone { [CmdletBinding()] param([string]$Name) if (-not ($w.unloadedOn -eq $s -and $z.Ds) -and $z.Type -ne 'None') { [pscustomobject]@{ ZoneType = $z.Type } } else { New-FakeWin32Error $PSCmdlet 9601 "Failed to get the zone information for $Name on server $s." -Quiet } }
+            function Get-DnsServerZone { [CmdletBinding()] param([string]$Name) if (-not ($w.unloadedOn -eq $s -and $z.Ds) -and $z.Type -ne 'None') { [pscustomobject]@{ ZoneType = $z.Type } } else { Write-FakeWin32Error -Cmdlet $PSCmdlet -Code 9601 -Message "Failed to get the zone information for $Name on server $s." -Quiet } }
             function ConvertTo-DnsServerSecondaryZone { param([string]$Name, [string[]]$MasterServers, [string]$ZoneFile, [switch]$Force) [void]$w.calls.Add("$s|convert"); $z.Type = 'Secondary'; $z.Ds = $false; $w.directory = @($w.directory | Where-Object { $_ -ne $Name }) }
             function Add-DnsServerSecondaryZone { param([string]$Name, [string[]]$MasterServers, [string]$ZoneFile) [void]$w.calls.Add("$s|add"); $z.Type = 'Secondary'; $z.Ds = $false }
             function Start-DnsServerZoneTransfer { [CmdletBinding(SupportsShouldProcess)] param([string]$Name, [switch]$FullTransfer) if ($PSCmdlet.ShouldProcess($Name) -and $FullTransfer) { [void]$w.calls.Add("$s|full-transfer") } }
@@ -432,9 +432,9 @@ function Invoke-FakeRemote {
             # authority that changes nothing fails with WIN32 9711; one that soaIgnored drops is
             # accepted without an error.
             function Remove-DnsServerResourceRecord {
-                [CmdletBinding()]
+                [CmdletBinding(SupportsShouldProcess)]
                 param([string]$ZoneName, [string]$Name, [string]$RRType, [switch]$Force)
-                if (@($w.copies[$ZoneName] | Where-Object { $_.Name -eq $Name -and $_.Type -eq $RRType }).Count -eq 0) { New-FakeWin32Error $PSCmdlet 9714 "Failed to get $Name record in $ZoneName zone on server $s." }
+                if ($PSCmdlet.ShouldProcess($Name) -and @($w.copies[$ZoneName] | Where-Object { $_.Name -eq $Name -and $_.Type -eq $RRType }).Count -eq 0) { Write-FakeWin32Error -Cmdlet $PSCmdlet -Code 9714 -Message "Failed to get $Name record in $ZoneName zone on server $s." }
             }
             function Add-DnsServerResourceRecord { }
             function Add-DnsServerResourceRecordA { }

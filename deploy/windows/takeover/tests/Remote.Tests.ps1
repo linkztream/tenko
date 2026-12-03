@@ -11,6 +11,7 @@ BeforeDiscovery {
 
 BeforeAll {
     . (Join-Path -Path (Join-Path -Path $PSScriptRoot -ChildPath '..') -ChildPath 'Tenko-Takeover.ps1')
+    . (Join-Path $PSScriptRoot 'Fake.ps1')
     # The pipeline cmdlets keep their meaning; everything else a block calls is a stub.
     $keep = 'ForEach-Object', 'Where-Object', 'Select-Object', 'Measure-Object', 'Sort-Object'
     $languageErrors = 'InvalidCastConstructorException|language mode|MethodInvocationNotSupportedInConstrainedLanguage|CannotCreateTypeConstrainedLanguage|ConversionSupportedOnlyToCoreTypes|PropertySetterNotSupportedInConstrainedLanguage|CantInvokeCallOperatorAcrossLanguageBoundaries|NoDotSourcingAcrossLanguages|TypeNotAllowed|NotSupportedInConstrainedLanguage|ConstrainedLanguage'
@@ -80,7 +81,7 @@ Describe 'The remote blocks' {
         function Get-DnsServerResourceRecord { }
         function Get-DnsServerForwarder { [pscustomobject]@{ IPAddress = $null } }
         function Get-DnsServerScavenging { [pscustomobject]@{ ScavengingState = $false } }
-        function Set-DnsServerPrimaryZone { }
+        function Set-DnsServerPrimaryZone { [CmdletBinding(SupportsShouldProcess)] param([string]$Name, [string]$SecureSecondaries, [string]$Notify) [void]$PSCmdlet.ShouldProcess("$Name $SecureSecondaries $Notify") }
         $rows = @(& $script:TkRemote.ReadZones)
         (@($rows[0].Secondaries) + @($rows[0].NotifyServers) + @($rows[0].Masters) + @($rows[1].Masters)).Count | Should -Be 0
         $lists = @(& $script:TkRemote.SetZoneLists 'corp.example.test' @() 'NoTransfer' 'NoNotify' @())[0]
@@ -90,10 +91,20 @@ Describe 'The remote blocks' {
     It 'ReadZone answers the update setting when the apex NS read fails, and names that failure' {
         # The thaw needs the setting alone; the way back reads NsError.
         function Get-DnsServerZone { [pscustomobject]@{ ZoneType = 'Primary'; IsDsIntegrated = $true; DynamicUpdate = 'None' } }
-        function Get-DnsServerResourceRecord { [CmdletBinding()] param([string]$ZoneName, [string]$Name, [string]$RRType) throw 'the RPC server is unavailable' }
+        function Get-DnsServerResourceRecord { [CmdletBinding()] param([string]$ZoneName, [string]$Name, [string]$RRType) if ($ZoneName -and $Name -and $RRType) { throw 'the RPC server is unavailable' } }
         $zone = @(& $script:TkRemote.ReadZone 'corp.example.test')[0]
         $zone.Update | Should -Be 'None'
         $zone.NsError | Should -Be 'the RPC server is unavailable'
+    }
+
+    It 'ReadZone answers an empty NS set where the zone has none (9714), and nothing for a zone the server lacks (9601)' {
+        # The Get cmdlets' ids as the lab measured them: quiet under SilentlyContinue, terminating under Stop.
+        function Get-DnsServerZone { [CmdletBinding()] param([string]$Name) if ($Name -eq 'gone.example.test') { Write-FakeWin32Error -Cmdlet $PSCmdlet -Code 9601 -Message "Failed to get the zone information for $Name." -Quiet } else { [pscustomobject]@{ ZoneType = 'Secondary'; IsDsIntegrated = $false; DynamicUpdate = 'None' } } }
+        function Get-DnsServerResourceRecord { [CmdletBinding()] param([string]$ZoneName, [string]$Name, [string]$RRType) Write-FakeWin32Error -Cmdlet $PSCmdlet -Code 9714 -Message "Failed to get $Name $RRType record in $ZoneName zone." -Quiet }
+        $zone = @(& $script:TkRemote.ReadZone 'corp.example.test')[0]
+        @($zone.Ns).Count | Should -Be 0
+        $zone.NsError | Should -Be ''
+        @(& $script:TkRemote.ReadZone 'gone.example.test').Count | Should -Be 0
     }
 
     It 'no block assigns to a variable of its own parameter''s name, whose type would convert the value (names ignore case)' {
