@@ -39,7 +39,9 @@ param(
 
 # First, in what Constrained Language allows: from the next statement on the script calls .NET,
 # which that language stops with an error of its own before any refusal (lab, 2026-12-03).
+# Its module path is PowerShell's own folder alone, so that Write-Error loads nothing else.
 if ($ExecutionContext.SessionState.LanguageMode -ne 'FullLanguage') {
+    $env:PSModulePath = $PSHOME + '\Modules'
     Write-Error -Message "Tenko-Takeover: PowerShell runs this script in $($ExecutionContext.SessionState.LanguageMode): the domain's AppLocker or App Control for Business policy must allow the file, by the organization's signature or its hash (README.md, 'Where application control enforces script rules')" -ErrorAction Continue
     exit 1
 }

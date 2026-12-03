@@ -32,6 +32,9 @@ Describe 'The host' {
     It 'refuses Constrained Language with exit 1 and its reason, before any statement that language forbids' -Skip:(-not $windows) {
         # Runner: Windows only. The file as the operator starts it: a child process of this
         # edition in a session of that mode (lab, 2026-12-03: the first .NET call stopped it).
+        # Windows PowerShell 5.1 turns a native command's standard error into errors, which the
+        # script's Stop would make terminating here.
+        $ErrorActionPreference = 'Continue'
         $command = "`$ExecutionContext.SessionState.LanguageMode = 'ConstrainedLanguage'; & '$($scriptPath -replace "'", "''")' -Reverse; exit `$LASTEXITCODE"
         $out = @(& (Get-Process -Id $PID).Path -NoProfile -NonInteractive -Command $command 2>&1 | ForEach-Object { "$_" })
         $LASTEXITCODE | Should -Be 1 -Because ($out -join "`n")
@@ -77,8 +80,10 @@ Describe 'The module path' {
 
     It 'is the script''s first statement after its parameters' {
         $ast = [System.Management.Automation.Language.Parser]::ParseFile($scriptPath, [ref]$null, [ref]$null)
-        $ast.EndBlock.Statements[0].Extent.Text | Should -Match '^if \(\[System\.Environment\]::OSVersion\.Platform'
-        $ast.EndBlock.Statements[0].Extent.Text | Should -Match '\$env:PSModulePath = \$PSHOME'
+        # The refusal of Constrained Language comes first; it sets the module path itself before its one command.
+        $ast.EndBlock.Statements[0].Extent.Text | Should -Match '^if \(\$ExecutionContext\.SessionState\.LanguageMode -ne ''FullLanguage''\) \{\s+\$env:PSModulePath = \$PSHOME \+ ''\\Modules''\s+Write-Error '
+        $ast.EndBlock.Statements[1].Extent.Text | Should -Match '^if \(\[System\.Environment\]::OSVersion\.Platform'
+        $ast.EndBlock.Statements[1].Extent.Text | Should -Match '\$env:PSModulePath = \$PSHOME'
     }
 }
 
