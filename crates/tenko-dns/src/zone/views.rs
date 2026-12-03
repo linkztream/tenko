@@ -227,14 +227,12 @@ fn check_refs(
         if before.is_none_or(|before| weighed(before, zone.id) != scopes)
             && weighs_apart(&zone, &scopes)
         {
-            return Err(
-                ZoneError::from(DnsError::invalid(
-                    codes::VIEW_INVALID,
-                    "scope_map",
-                    WEIGHED_APART,
-                ))
-                .param("zone", zone.name.to_string()),
-            );
+            return Err(ZoneError::from(DnsError::invalid(
+                codes::VIEW_INVALID,
+                "scope_map",
+                WEIGHED_APART,
+            ))
+            .param("zone", zone.name.to_string()));
         }
     }
     if let Some(acl) = view.recursion {

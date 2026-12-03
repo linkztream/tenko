@@ -18596,7 +18596,7 @@
           "dns"
         ],
         "summary": "Set which IPAM names a zone scope receives",
-        "description": "Scope: `dns.write`. `{\"kind\": \"all\"}` or `{\"kind\": \"to\", \"vrfs\": [...], \"tenants\": [...]}`: the scope receives every IPAM name of the zone, or the names of addresses in one of the VRFs or in a VRF of one of the tenants. The lists are stored sorted. Refused (`dns.zone.invalid`): the scope `default`, which receives every name; a zone that is not primary; `to` with both lists empty; an id twice; a VRF or tenant that does not exist; on a zone of a tenant, another tenant or its VRF; a mapping that leaves the scopes one view weighs for the zone receiving different names (parameter `by`; `default` receives all); a data format below 10, until every controller runs this version. Audited as `dns.zone.update` with the field `publish`.",
+        "description": "Scope: `dns.write`. `{\"kind\": \"all\"}` or `{\"kind\": \"to\", \"vrfs\": [...], \"tenants\": [...]}`: the scope receives every IPAM name of the zone, or the names of addresses in one of the VRFs or in a VRF of one of the tenants. The lists are stored sorted. Refused (`dns.zone.invalid`): the scope `default`, which receives every name; a zone that is not primary; `to` with both lists empty; an id twice; a VRF or tenant that does not exist; on a zone of a tenant, another tenant or its VRF; a mapping that leaves a view that weighs the scope with scopes receiving different names (parameter `by`; `default` receives all); a data format below 10, until every controller runs this version. Audited as `dns.zone.update` with the field `publish`.",
         "operationId": "set_dns_scope_publish",
         "parameters": [
           {
