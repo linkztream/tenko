@@ -212,7 +212,7 @@ A backup through the API is the inline job `backup.create` with the step `backup
 | `backup.check_failed` | 422 | 9 | The audit chain, an envelope, the CA or the data format did not check (parameter `check`) |
 | `backup.internal` | 500 | | A failure that is neither an I/O error nor another coded one; it is recorded |
 | `backup.io` | 500 | 1 | A file could not be read or written; a restore met a symbolic link where it creates a directory or a file |
-| `exec.unsafe_owner` | | 2 | An offline command run as root (Windows: `SYSTEM`, elevated, or a token holding a privilege beyond its account) while this binary, the data directory or the directory it writes into belongs to another account (section 3); the line names the command to run as that account |
+| `exec.unsafe_owner` | | 2 | An offline command run as root (Windows: `SYSTEM`, elevated, or a token holding a privilege beyond its account) while this binary, its directory, the data directory or the directory it writes into belongs to another account or lets another account write it (section 3); the line names the command to run as that account |
 
 ## 12. Limits and open items
 
