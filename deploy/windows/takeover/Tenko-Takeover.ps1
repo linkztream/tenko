@@ -3264,8 +3264,9 @@ function Resolve-TkSplitZone {
         $back += $zone.name
     }
     if ($back.Count -eq 0) { return }
-    # Tenko's flip runs again, and the configuration check with it (its Again).
-    $State.Data.steps.Remove('4.tenko-flip')
+    # Tenko's flip is no longer done: a forward sitting runs it again, and the configuration
+    # check with it (its Again); a reverse still runs its undo, which flips the other zones back.
+    $State.Data.steps['4.tenko-flip'] = [ordered]@{ state = 'failed'; at = [datetime]::UtcNow.ToString('o'); error = 'a zone was flipped back at the freeze' }
     Save-TkState $State
     Exit-TkTakeover 3 -Named "$($back -join ', ') is a secondary of the PDC emulator on Tenko again, since Tenko held nothing Windows lacks; run the script again to check the configuration and take it"
 }
@@ -3577,7 +3578,9 @@ function Get-TkPhase4 {
                         while ($true) {
                             $now = Invoke-TkRemote -Server $controller.name -Name ReadZone -Arguments @($zone.name) | Select-Object -Last 1
                             if ($null -ne $now -and $now.Ds) {
-                                if ($now.Update -ne $zone.update) { throw "$($zone.name) on $($controller.name) loads with update $($now.Update), not $($zone.update)" }
+                                # A directory copy never converted is still frozen at None: the
+                                # freeze's reverse, which comes after, sets it back and reads it back.
+                                if ($now.Update -ne $zone.update -and $now.Update -ne 'None') { throw "$($zone.name) on $($controller.name) loads with update $($now.Update), not $($zone.update)" }
                                 # The apex NS set as this controller loaded it: every controller, and Tenko no more.
                                 $hosts = @($now.Ns)
                                 if ($hosts -contains $node -or @($r.controllers | Where-Object { $hosts -notcontains $_.name }).Count -gt 0) { throw "$($zone.name) on $($controller.name) names the name servers $(ConvertTo-TkSafeText ($hosts -join ', ')) after the way back, not every controller and no Tenko" }

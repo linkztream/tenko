@@ -913,6 +913,17 @@ Describe 'Tenko''s compare in the DNS window' {
         (Read-State).values['flipserial.corp.example.test'] | Should -Be '9'
     }
 
+    It 'reverses truthfully after a sitting that flipped a zone back: every zone a secondary on Tenko again and every controller set back' {
+        $script:world.failAt = 'ConvertToSecondary'
+        Invoke-FakeRun -Answers $script:FirstSitting | Should -Be 2 -Because $script:lastError
+        $script:world.zones['corp.example.test'].dc1.Update = 'NonsecureAndSecure'
+        Invoke-FakeRun -Answers @('c', 'corp.example.test', 'Continue') | Should -Be 3 -Because $script:lastError
+        Invoke-FakeRun -Reverse | Should -Be 5 -Because $script:lastError
+        (Read-State).phases['4'] | Should -Be 'reversed'
+        @($script:world.tzones.Values | Where-Object { $_.kind -eq 'primary' } | ForEach-Object { $_.name }) | Should -BeNullOrEmpty
+        foreach ($zone in @($script:world.zones.Keys)) { foreach ($dc in 'dc1', 'dc2') { $script:world.zones[$zone][$dc].Update | Should -Be 'NonsecureAndSecure' -Because "$zone on $dc" } }
+    }
+
     It 'flips back such a zone when Tenko took writes but every controller holds what it holds' {
         $script:world.failAt = 'ConvertToSecondary'
         Invoke-FakeRun -Answers $script:FirstSitting | Should -Be 2 -Because $script:lastError

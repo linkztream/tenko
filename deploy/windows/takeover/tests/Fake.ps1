@@ -453,7 +453,8 @@ function Invoke-FakeRemote {
         }
         # The directory copy loads with the directory's update setting and a new zone's own lists
         # (lab, 2026-12-02: no transfer, notify the listed servers, none listed).
-        'RemoveSecondary' { $z = $w.zones[$a[0]][$s]; $z.Type = 'Primary'; $z.Ds = $true; $z.Update = $w.zones[$a[0]]['dc1'].Update; $z.Transfer = 'NoTransfer'; $z.Notify = 'NotifyServers'; $z.Secondaries = @(); $z.NotifyServers = @() }
+        # The script's block removes only a secondary copy; a directory copy never converted stays.
+        'RemoveSecondary' { $z = $w.zones[$a[0]][$s]; if ($z.Type -ne 'Secondary') { return }; $z.Type = 'Primary'; $z.Ds = $true; $z.Update = $w.zones[$a[0]]['dc1'].Update; $z.Transfer = 'NoTransfer'; $z.Notify = 'NotifyServers'; $z.Secondaries = @(); $z.NotifyServers = @() }
         'SetZoneUpdate' {
             # The script's own block against Windows' zone cmdlets.
             $z = $w.zones[$a[0]][$s]
