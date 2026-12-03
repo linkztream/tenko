@@ -236,13 +236,14 @@ pub(crate) async fn drive(
         match boundary {
             Boundary::Execute { step } => {
                 let request = inner.runner_ctx(&job);
-                let (op, writes) = run_execute(inner, &job, step, execute_deadline, request).await;
+                let (op, writes) =
+                    run_execute(inner, &job, step, execute_deadline, request, scope.epoch()).await;
                 pending.results.push(op);
                 pending.staged = writes;
             }
             Boundary::Compensate { step } => {
                 let request = inner.runner_ctx(&job);
-                let (op, writes) = run_compensate(inner, &job, step, request).await;
+                let (op, writes) = run_compensate(inner, &job, step, request, scope.epoch()).await;
                 pending.results.push(op);
                 pending.staged = writes;
             }
@@ -515,6 +516,7 @@ pub(crate) async fn run_execute(
     step: u16,
     deadline: Option<Timestamp>,
     request: RequestCtx,
+    fence: Option<u64>,
 ) -> (ResultOp, StagedWrite) {
     let span = tracing::info_span!(
         parent: None,
@@ -525,7 +527,7 @@ pub(crate) async fn run_execute(
         tenko.job.attempt = job.steps.get(usize::from(step)).map_or(0, |record| record.attempts),
         tenko.job.outcome = tracing::field::Empty,
     );
-    let (op, writes) = execute_step(inner, job, step, deadline, request)
+    let (op, writes) = execute_step(inner, job, step, deadline, request, fence)
         .instrument(span.clone())
         .await;
     let outcome = match &op {
@@ -552,6 +554,7 @@ async fn execute_step(
     step: u16,
     deadline: Option<Timestamp>,
     request: RequestCtx,
+    fence: Option<u64>,
 ) -> (ResultOp, StagedWrite) {
     let index = usize::from(step);
     let kind = &job.steps[index].kind;
@@ -571,6 +574,7 @@ async fn execute_step(
     let call = run_staged(
         job.id,
         step,
+        fence,
         AssertUnwindSafe(handler.execute(&params, &cx)).catch_unwind(),
     );
     let outcome = match deadline {
@@ -610,6 +614,7 @@ pub(crate) async fn run_compensate(
     job: &Job,
     step: u16,
     request: RequestCtx,
+    fence: Option<u64>,
 ) -> (ResultOp, StagedWrite) {
     let index = usize::from(step);
     let kind = &job.steps[index].kind;
@@ -634,6 +639,7 @@ pub(crate) async fn run_compensate(
     let call = run_staged(
         job.id,
         step,
+        fence,
         AssertUnwindSafe(handler.compensate(&params, output.as_deref(), &cx)).catch_unwind(),
     );
     let outcome = match deadline {

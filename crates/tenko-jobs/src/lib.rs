@@ -84,7 +84,7 @@ pub use model::{
 };
 pub use query::{JobDetail, JobPage, JobQuery, JobSummary};
 pub use runner::{AlreadyRunning, RunnerExit, RunnerHandle};
-pub use stage::{StagedWrite, stage};
+pub use stage::{StagedWrite, fence, stage};
 pub use tables::{Transition, TransitionEvent};
 pub use waiters::PrefixResolver;
 

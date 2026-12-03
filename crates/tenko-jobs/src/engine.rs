@@ -594,12 +594,12 @@ impl JobEngine {
             match boundary {
                 Boundary::Execute { step } => {
                     let (op, writes) =
-                        run_execute(&self.inner, &job, step, deadline, cx.clone()).await;
+                        run_execute(&self.inner, &job, step, deadline, cx.clone(), None).await;
                     results.push(op);
                     staged.extend(writes);
                 }
                 Boundary::Compensate { step } => {
-                    let (op, writes) = run_compensate(&self.inner, &job, step, cx.clone()).await;
+                    let (op, writes) = run_compensate(&self.inner, &job, step, cx.clone(), None).await;
                     results.push(op);
                     staged.extend(writes);
                 }

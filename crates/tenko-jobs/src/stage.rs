@@ -76,6 +76,8 @@ impl From<WriteBatch> for StagedWrite {
 struct Staging {
     job: JobId,
     step: u16,
+    /// The leader epoch the runner fences its writes with, if it runs as the leader.
+    fence: Option<u64>,
     writes: RefCell<StagedWrite>,
 }
 
@@ -130,11 +132,31 @@ pub fn stage(cx: &StepContext, write: impl Into<StagedWrite>) -> Result<(), Step
         })
 }
 
+/// Adds the runner's leader fence to a batch the running step proposes itself, so the step
+/// of a deposed leader cannot commit it; nothing outside a step the engine runs, for another
+/// step than `cx` names, or under a runner that is not the leader's. The fence is task-local,
+/// as staging is: a task the step spawns (`tokio::spawn`) does not see it, so a step
+/// proposes from its own task.
+pub fn fence(cx: &StepContext, batch: &mut WriteBatch) {
+    let epoch = STAGING
+        .try_with(|staging| {
+            (staging.job == cx.job && staging.step == cx.step)
+                .then_some(staging.fence)
+                .flatten()
+        })
+        .ok()
+        .flatten();
+    if let Some(epoch) = epoch {
+        batch.preconditions.push(tenko_store::fence(epoch));
+    }
+}
+
 /// Runs a handler future with staging enabled and returns its output with the staged
 /// writes.
 pub(crate) async fn run_staged<F: Future>(
     job: JobId,
     step: u16,
+    fence: Option<u64>,
     future: F,
 ) -> (F::Output, StagedWrite) {
     STAGING
@@ -142,6 +164,7 @@ pub(crate) async fn run_staged<F: Future>(
             Staging {
                 job,
                 step,
+                fence,
                 writes: RefCell::new(StagedWrite::default()),
             },
             async move {
@@ -190,7 +213,7 @@ mod tests {
     #[tokio::test]
     async fn staged_writes_are_collected_per_step() {
         let job = JobId::generate();
-        let (result, staged) = run_staged(job, 2, async {
+        let (result, staged) = run_staged(job, 2, None, async {
             stage(&cx(job, 2), write("ipam.hosts"))?;
             stage(&cx(job, 2), write("ipam.addresses"))
         })
@@ -206,16 +229,33 @@ mod tests {
         let error = stage(&cx(job, 0), write("ipam.hosts")).expect_err("no step");
         assert!(matches!(&error, StepError::Coded(e) if e.code == "jobs.stage.outside_step"));
         let (result, staged) =
-            run_staged(job, 0, async { stage(&cx(job, 1), write("ipam.hosts")) }).await;
+            run_staged(job, 0, None, async { stage(&cx(job, 1), write("ipam.hosts")) }).await;
         assert!(result.is_err());
         assert!(staged.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_direct_batch_carries_the_fence_of_its_own_step_only() {
+        let job = JobId::generate();
+        let fenced = |cx: StepContext| {
+            let mut batch = WriteBatch::new(cx.request.principal.clone(), cx.request.now);
+            fence(&cx, &mut batch);
+            batch.preconditions
+        };
+        let (inside, _) = run_staged(job, 1, Some(7), async { fenced(cx(job, 1)) }).await;
+        assert_eq!(inside, [tenko_store::fence(7)]);
+        let (other, _) = run_staged(job, 1, Some(7), async { fenced(cx(job, 2)) }).await;
+        assert!(other.is_empty(), "another step");
+        let (unled, _) = run_staged(job, 1, None, async { fenced(cx(job, 1)) }).await;
+        assert!(unled.is_empty(), "not the leader's runner");
+        assert!(fenced(cx(job, 1)).is_empty(), "outside a step");
     }
 
     #[tokio::test]
     async fn engine_tables_cannot_be_staged() {
         let job = JobId::generate();
         let (result, staged) =
-            run_staged(job, 0, async { stage(&cx(job, 0), write("jobs.jobs")) }).await;
+            run_staged(job, 0, None, async { stage(&cx(job, 0), write("jobs.jobs")) }).await;
         assert!(matches!(&result, Err(StepError::Coded(e)) if e.code == "jobs.stage.reserved"));
         assert!(staged.is_empty());
     }
