@@ -51,6 +51,13 @@ behavior is never left in place.
 6. **Security features are toggles, not code paths.** Insecure modes exist for lab use and
    must be loud in the UI and in the logs. Encryption of secrets at rest and audit logging
    are never disabled.
+7. **Refuse, fix or warn.** A security control that can stop an install, an update, a start
+   or an operation refuses only where it holds a real boundary at that moment. Where the
+   project owns the setting, the installer or the command sets it instead of refusing later.
+   Where the control can only detect a state that could be used later, it warns. Every
+   refusal names the object, the right or fact that is wrong, and the command that fixes it,
+   and leaves a way through for the person who does it right. `docs/refusals.md` lists every
+   refusal with its code, object and fix; a change that adds or changes one updates it.
 
 ## Conventions
 
