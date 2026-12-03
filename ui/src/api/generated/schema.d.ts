@@ -2782,7 +2782,7 @@ export interface paths {
         };
         /**
          * List the serial steps of a zone scope
-         * @description Scope: `dns.read`. The journal entries of a scope, newest first: the serials before and after, the time and the counts of records added, replaced and removed. The journal is bounded by entries and days; a large import resets it.
+         * @description Scope: `dns.read`. The journal entries of a scope, newest first: the serials before and after, the time and the counts of records added, replaced and removed. The journal is bounded by entries, days and bytes; an import leaves one entry per write that changes the scope.
          */
         get: operations["list_dns_zone_journal"];
         put?: never;
