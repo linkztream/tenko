@@ -959,6 +959,11 @@ mod tests {
 
     /// An xlsx package written by hand with one sheet whose XML is `sheet`.
     fn xlsx_with_sheet(sheet: &str) -> Vec<u8> {
+        xlsx_with_parts(sheet, &[])
+    }
+
+    /// [`xlsx_with_sheet`] with further parts (path and content) in the package.
+    fn xlsx_with_parts(sheet: &str, extra: &[(&str, &[u8])]) -> Vec<u8> {
         let content_types = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
             <Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">\
             <Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>\
@@ -978,13 +983,15 @@ mod tests {
             <Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">\
             <Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/sheet1.xml\"/>\
             </Relationships>";
-        zip(&[
+        let mut parts: Vec<(&str, &[u8])> = vec![
             ("[Content_Types].xml", content_types.as_bytes()),
             ("_rels/.rels", rels.as_bytes()),
             ("xl/workbook.xml", workbook.as_bytes()),
             ("xl/_rels/workbook.xml.rels", workbook_rels.as_bytes()),
             ("xl/worksheets/sheet1.xml", sheet.as_bytes()),
-        ])
+        ];
+        parts.extend_from_slice(extra);
+        zip(&parts)
     }
 
     /// Sheet XML with a declared dimension and the given `(reference, value)` number cells.
@@ -1006,9 +1013,8 @@ mod tests {
     }
 
     /// A cell reference whose column has more letters than a sheet has columns overflows the
-    /// arithmetic of `calamine`'s reference parser: a panic where overflow is checked (the
-    /// reader turns it into a damaged workbook), a wrapped position otherwise (a column
-    /// beyond `max_columns`). The file is refused either way and nothing escapes the reader.
+    /// column number: `calamine` (0.39 and later) refuses it with an error of its own, in
+    /// every build, so the file is refused as unreadable and nothing escapes the reader.
     #[test]
     fn an_overlong_cell_reference_is_refused_without_a_panic() {
         let bytes = xlsx_with_sheet(&sheet_xml(None, &[("A1", "1"), ("ZZZZZZZZZZZZ1", "2")]));
@@ -1018,8 +1024,7 @@ mod tests {
         .expect("no panic leaves the reader");
         let error = result.expect_err("the file is refused, not read");
         assert!(
-            matches!(&error, ReadError::Malformed(m) if m == "the workbook structure is damaged")
-                || matches!(&error, ReadError::TooLarge(m) if m.contains("max_columns")),
+            matches!(&error, ReadError::Malformed(m) if m.starts_with("the xlsx workbook cannot be read")),
             "{error:?}"
         );
     }
@@ -1533,5 +1538,22 @@ mod tests {
             read_workbook("g.xlsx", &package(6), SourceFormat::Xlsx, &wide),
             "xlsx workbook cannot be read",
         );
+    }
+
+    /// The count a shared-strings table declares is not trusted: `calamine` before 0.39
+    /// reserved room for that many strings when the workbook was opened, so a tiny file
+    /// declaring ten trillion asked for an allocation whose failure aborts the process
+    /// (no `catch_unwind` stops that). A table of one string reads as one string.
+    #[test]
+    fn a_declared_shared_string_count_reserves_nothing() {
+        let strings = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+            <sst xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" \
+            count=\"10000000000000\" uniqueCount=\"10000000000000\"><si><t>web01</t></si></sst>";
+        let sheet = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+            <worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">\
+            <sheetData><row r=\"1\"><c r=\"A1\" t=\"s\"><v>0</v></c></row></sheetData></worksheet>";
+        let bytes = xlsx_with_parts(sheet, &[("xl/sharedStrings.xml", strings.as_bytes())]);
+        let file = read_workbook("s.xlsx", &bytes, SourceFormat::Xlsx, &limits()).unwrap();
+        assert_eq!(file.sheets[0].rows, vec![vec![Cell::text("web01")]]);
     }
 }
