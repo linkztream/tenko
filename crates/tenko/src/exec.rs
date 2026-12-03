@@ -2678,7 +2678,11 @@ mod tests {
         assert_eq!(writers(&file, 0o644), Vec::<String>::new());
         assert_eq!(writers(&file, 0o664), [format!("group {gid}")]);
         assert_eq!(writers(&file, 0o646), ["others"]);
-        assert_eq!(writers(&sticky, 0o1777), ["others"]);
+        assert_eq!(writers(&sticky, 0o1757), ["others"]);
+        assert_eq!(
+            writers(&sticky, 0o1777),
+            [format!("group {gid}"), "others".to_owned()]
+        );
     }
 
     /// Root refuses a data directory others may write, sticky or not, and an executable's
@@ -2706,7 +2710,7 @@ mod tests {
             )
         };
         assert_eq!(check_modes(0o755, 0o755), None);
-        for data_mode in [0o777, 0o1777] {
+        for data_mode in [0o757, 0o1757] {
             let refusal = check_modes(data_mode, 0o755).expect("refused");
             assert_eq!(refusal.path, data);
             let line = refusal.to_string();
