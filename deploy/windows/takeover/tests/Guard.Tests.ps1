@@ -25,7 +25,6 @@ AfterAll { $env:PSModulePath = $savedPath }
 Describe 'The host' {
     BeforeEach {
         $script:TkVersion = '0.0.0-test'
-        Mock Get-TkLanguageMode { 'FullLanguage' }
         Mock Test-TkElevated { $true }
         Mock Get-TkTokenSid { @('S-1-5-21-1000-2000-3000-512') }
     }

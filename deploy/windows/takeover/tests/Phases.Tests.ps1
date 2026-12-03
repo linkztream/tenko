@@ -1125,13 +1125,16 @@ Describe 'Every controller: the transfer lists and the freeze' {
         $quiet | Should -BeLessThan ([array]::IndexOf($calls, 'dc1|ReadRecords'))
     }
 
-    It 'a controller that does not read back None stops the freeze before any comparison, and the controllers it froze take updates again' {
+    It 'a controller that does not read back None stops the freeze before any comparison, and a zone where another hand holds a value is written nowhere' {
         $script:world.updateHeldOn = 'dc2'
-        Invoke-FakeRun -Answers $script:FirstSitting | Should -Be 2
+        $out = @(Invoke-FakeRun -Answers $script:FirstSitting 3>&1)
+        $out[-1] | Should -Be 2
         $script:lastError | Should -Match '^corp\.example\.test on dc2\.corp\.example\.test takes update Secure, not None \(NonsecureAndSecure before\)'
         $script:world.calls | Should -Not -Contain 'dc1|ReadRecords'
-        $script:world.zones['corp.example.test'].dc1.Update | Should -Be 'NonsecureAndSecure'
+        # One replicated value (lab, 2026-12-03): a write on dc1 would replace dc2's at the directory poll.
+        $script:world.zones['corp.example.test'].dc1.Update | Should -Be 'None'
         $script:world.zones['corp.example.test'].dc2.Update | Should -Be 'Secure' -Because 'a value another hand set is left alone'
+        @($out | Where-Object { "$_" -like 'corp.example.test is left as it is on every controller: dc2.corp.example.test shows Secure, *' }).Count | Should -Be 1
     }
 
     It 'a stop after the freeze at <case> sets back every zone Tenko does not hold as primary, and names the ones that stay frozen' -ForEach @(

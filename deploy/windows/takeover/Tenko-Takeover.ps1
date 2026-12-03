@@ -37,7 +37,14 @@ param(
     [switch]$Reverse
 )
 
-# First, before any command that can load a module: modules load from the system's
+# First, in what Constrained Language allows: from the next statement on the script calls .NET,
+# which that language stops with an error of its own before any refusal (lab, 2026-12-03).
+if ($ExecutionContext.SessionState.LanguageMode -ne 'FullLanguage') {
+    Write-Error -Message "Tenko-Takeover: PowerShell runs this script in $($ExecutionContext.SessionState.LanguageMode): the domain's AppLocker or App Control for Business policy must allow the file, by the organization's signature or its hash (README.md, 'Where application control enforces script rules')" -ErrorAction Continue
+    exit 1
+}
+
+# Then, before any command that can load a module: modules load from the system's
 # directories only, named by the platform and not by an environment variable a user sets.
 if ([System.Environment]::OSVersion.Platform -eq [System.PlatformID]::Win32NT) {
     $env:PSModulePath = $PSHOME + '\Modules;' + [System.Environment]::SystemDirectory + '\WindowsPowerShell\v1.0\Modules;' +
@@ -282,17 +289,10 @@ function Assert-TkTrustedTree {
     return $path
 }
 
-function Get-TkLanguageMode {
-    return [string]$ExecutionContext.SessionState.LanguageMode
-}
-
 function Assert-TkHost {
-    # Refusals before anything is read: exit 1 each.
+    # Refusals before anything is read: exit 1 each. Constrained Language is refused at the
+    # file's first statement.
     if ($env:OS -ne 'Windows_NT') { Exit-TkTakeover 1 'the takeover runs on a domain-joined Windows machine' }
-    $mode = Get-TkLanguageMode
-    if ($mode -ne 'FullLanguage') {
-        Exit-TkTakeover 1 "PowerShell runs this script in ${mode}: the domain's AppLocker or App Control for Business policy must allow the file, by the organization's signature or its hash (README.md, 'Where application control enforces script rules')"
-    }
     # A version tells a release build from a repository copy; only the start line's digest
     # proves the file is the release's.
     if ([string]::IsNullOrEmpty($script:TkVersion)) { Exit-TkTakeover 1 'this copy is not a release build (it proves nothing about integrity either: the start line checks the digest); take Tenko-Takeover.ps1 from the release' }
@@ -1162,7 +1162,10 @@ function Test-TkServedRoot {
 # Windows: every server is reached by its own Kerberos session, by its FQDN as Active
 # Directory reports it, never by an address, never through a second hop. The blocks below
 # run on the servers in Constrained Language: cmdlets and core types only, values as
-# arguments, the cmdlets' output selected by property name.
+# arguments, the cmdlets' output selected by property name. A DnsServer cmdlet's expected
+# failure (WIN32 9601, no such zone; 9714, no such name) is caught by its code under
+# -ErrorAction Stop: -ErrorAction SilentlyContinue does not hold it back in a remote block (lab,
+# 2026-12-03), and every other failure still stops the block.
 # ---------------------------------------------------------------------------------------
 
 $script:TkKnownHosts = @()
@@ -1352,15 +1355,16 @@ $script:TkRemote = @{
                 Reverse       = [bool]$zone.IsReverseLookupZone
                 Transfer      = [string]$zone.SecureSecondaries
                 Notify        = [string]$zone.Notify
-                Secondaries   = @($zone.SecondaryServers | ForEach-Object { [string]$_ })
-                NotifyServers = @($zone.NotifyServers | ForEach-Object { [string]$_ })
-                Masters       = @($zone.MasterServers | ForEach-Object { [string]$_ })
+                # Windows leaves an empty list unset, which a pipe makes one '' (lab, 2026-12-03).
+                Secondaries   = @($zone.SecondaryServers | Where-Object { $_ } | ForEach-Object { [string]$_ })
+                NotifyServers = @($zone.NotifyServers | Where-Object { $_ } | ForEach-Object { [string]$_ })
+                Masters       = @($zone.MasterServers | Where-Object { $_ } | ForEach-Object { [string]$_ })
                 Serial        = $serial
                 Aging         = $aging
             }
         }
         $forwarders = Get-DnsServerForwarder -ErrorAction SilentlyContinue
-        @{ Name = '.'; Type = 'ServerForwarder'; Masters = @($forwarders.IPAddress | ForEach-Object { [string]$_ }) }
+        @{ Name = '.'; Type = 'ServerForwarder'; Masters = @($forwarders.IPAddress | Where-Object { $_ } | ForEach-Object { [string]$_ }) }
         @{ Name = ''; Type = 'Scavenging'; Masters = @(); Aging = [bool](Get-DnsServerScavenging).ScavengingState }
     }
     ReadDirectoryZones    = {
@@ -1498,7 +1502,7 @@ $script:TkRemote = @{
         if ($NotifyServers.Count -gt 0) { $arguments.NotifyServers = $NotifyServers }
         Set-DnsServerPrimaryZone @arguments
         $found = Get-DnsServerZone -Name $Zone
-        @{ Transfer = [string]$found.SecureSecondaries; Notify = [string]$found.Notify; Secondaries = @($found.SecondaryServers | ForEach-Object { [string]$_ }); NotifyServers = @($found.NotifyServers | ForEach-Object { [string]$_ }) }
+        @{ Transfer = [string]$found.SecureSecondaries; Notify = [string]$found.Notify; Secondaries = @($found.SecondaryServers | Where-Object { $_ } | ForEach-Object { [string]$_ }); NotifyServers = @($found.NotifyServers | Where-Object { $_ } | ForEach-Object { [string]$_ }) }
     }
     SetZoneUpdate         = {
         # The zone's update setting on this server alone, set only from one of the given
@@ -1709,7 +1713,7 @@ $script:TkRemote = @{
         # holds its loaded directory copy for minutes after that, which converts too and so
         # serves on without a gap (lab, 2026-12-01); one without the zone gets it added.
         param([string]$Zone, [string]$Master, [string]$File, [bool]$Convert)
-        $found = Get-DnsServerZone -Name $Zone -ErrorAction SilentlyContinue
+        $found = try { Get-DnsServerZone -Name $Zone -ErrorAction Stop } catch { if ($_.FullyQualifiedErrorId -notlike 'WIN32 9601,*') { throw } }
         if ($null -ne $found -and [string]$found.ZoneType -ne 'Secondary') {
             ConvertTo-DnsServerSecondaryZone -Name $Zone -MasterServers $Master -ZoneFile $File -Force
             # The converted copy keeps its own serial, and one above Tenko's keeps its old data
@@ -1742,7 +1746,7 @@ $script:TkRemote = @{
         # reaches the directory. A zone this step finds directory-integrated is done; one it
         # does not find is a restore that ended halfway.
         param([string]$Zone, [string]$File)
-        $found = Get-DnsServerZone -Name $Zone -ErrorAction SilentlyContinue
+        $found = try { Get-DnsServerZone -Name $Zone -ErrorAction Stop } catch { if ($_.FullyQualifiedErrorId -notlike 'WIN32 9601,*') { throw } }
         if ($null -eq $found) { return @{ Type = 'Missing'; Ds = $false; Update = '' } }
         if ([string]$found.ZoneType -eq 'Secondary') { ConvertTo-DnsServerPrimaryZone -Name $Zone -ZoneFile $File -Force }
         $found = Get-DnsServerZone -Name $Zone
@@ -1756,7 +1760,8 @@ $script:TkRemote = @{
         foreach ($name in @($Fix)) {
             if ($null -eq $name) { continue }
             # By name and type: a record object passed back may be left in place without an error.
-            foreach ($type in @($name.Types)) { Remove-DnsServerResourceRecord -ZoneName $Zone -Name $name.Name -RRType $type -Force -ErrorAction SilentlyContinue }
+            # A name and type the copy lacks (Tenko deleted it) is 9714.
+            foreach ($type in @($name.Types)) { try { Remove-DnsServerResourceRecord -ZoneName $Zone -Name $name.Name -RRType $type -Force -ErrorAction Stop } catch { if ($_.FullyQualifiedErrorId -notlike 'WIN32 9714,*') { throw } } }
             foreach ($record in @($name.Records)) {
                 $part = ([string]$record.Data).Split(' ')
                 switch ([string]$record.Type) {
@@ -1791,7 +1796,7 @@ $script:TkRemote = @{
         # load, it finds the zone missing and loads it; after the load, it finds it done.
         param([string]$Zone, [string]$Backup, [string]$Staged, [string]$Digest)
         $dir = Join-Path $env:SystemRoot 'System32\dns'
-        $found = Get-DnsServerZone -Name $Zone -ErrorAction SilentlyContinue
+        $found = try { Get-DnsServerZone -Name $Zone -ErrorAction Stop } catch { if ($_.FullyQualifiedErrorId -notlike 'WIN32 9601,*') { throw } }
         if ($null -ne $found -and -not $found.IsDsIntegrated -and [string]$found.ZoneFile -eq $Staged) { return }
         $target = Join-Path $dir $Staged
         if (-not (Test-Path -LiteralPath $target) -or (Get-FileHash -LiteralPath $target -Algorithm SHA256).Hash -ne $Digest) { Copy-Item -LiteralPath (Join-Path $dir $Backup) -Destination $target -Force }
@@ -1813,14 +1818,16 @@ $script:TkRemote = @{
     }
     RemoveSecondary       = {
         param([string]$Zone)
-        $found = Get-DnsServerZone -Name $Zone -ErrorAction SilentlyContinue
+        $found = try { Get-DnsServerZone -Name $Zone -ErrorAction Stop } catch { if ($_.FullyQualifiedErrorId -notlike 'WIN32 9601,*') { throw } }
         if ($null -ne $found -and [string]$found.ZoneType -eq 'Secondary') { Remove-DnsServerZone -Name $Zone -Force }
     }
     ReadZone              = {
         param([string]$Zone)
-        $found = Get-DnsServerZone -Name $Zone -ErrorAction SilentlyContinue
+        $found = try { Get-DnsServerZone -Name $Zone -ErrorAction Stop } catch { if ($_.FullyQualifiedErrorId -notlike 'WIN32 9601,*') { throw } }
         # With the apex NS set's hosts, lowercased without the final dot.
-        if ($null -ne $found) { @{ Type = [string]$found.ZoneType; Ds = [bool]$found.IsDsIntegrated; Update = [string]$found.DynamicUpdate; Ns = @(Get-DnsServerResourceRecord -ZoneName $Zone -Name '@' -RRType NS -ErrorAction SilentlyContinue | ForEach-Object { ([string]$_.RecordData.NameServer).ToLowerInvariant() -replace '\.\z' }) } }
+        if ($null -eq $found) { return }
+        $ns = try { Get-DnsServerResourceRecord -ZoneName $Zone -Name '@' -RRType NS -ErrorAction Stop } catch { if ($_.FullyQualifiedErrorId -notlike 'WIN32 9714,*') { throw } }
+        @{ Type = [string]$found.ZoneType; Ds = [bool]$found.IsDsIntegrated; Update = [string]$found.DynamicUpdate; Ns = @($ns | Where-Object { $_ } | ForEach-Object { ([string]$_.RecordData.NameServer).ToLowerInvariant() -replace '\.\z' }) }
     }
     StopDhcp              = {
         # DHCPServer, never Dhcp (the DHCP client a controller needs for its own registration).
@@ -2803,11 +2810,17 @@ function Get-TkListLine {
 function Write-TkZoneUpdate {
     # The DNS window's freeze: each zone's update setting None on every controller that hosts
     # it, set on each directly, since a Set on one reaches another only at its directory poll
-    # and that one takes updates meanwhile (lab, 2026-12-02, E2a, E2d). With -Thaw a controller
-    # the freeze left at None gets the zone's update setting back; a value another hand set is
-    # left alone, and a controller that is a secondary of Tenko has none. A zone Tenko holds as
-    # primary stays frozen: a writable Windows copy beside it would take writes its conversion
-    # drops. Tenko's answer decides; without one, the state file's record of the flips.
+    # and that one takes updates meanwhile (lab, 2026-12-02, E2a, E2d). The setting of a
+    # directory-integrated zone is still one value the controllers replicate (lab, 2026-12-03):
+    # the freeze writes the same None everywhere, so each read-back proves its controller, and a
+    # change after it is what the read before each flip catches. With -Thaw a controller the
+    # freeze left at None gets the zone's update setting back, directly, so that it takes
+    # registrations at once; but where any controller shows a value other than None and the
+    # zone's own, a person set it, and a write anywhere would replace it on every controller:
+    # that zone is written nowhere. A controller that is a secondary of Tenko has none. A zone
+    # Tenko holds as primary stays frozen: a writable Windows copy beside it would take writes
+    # its conversion drops. Tenko's answer decides; without one, the state file's record of the
+    # flips.
     # A reverse without Tenko (-Reverse while offline) is the Windows half alone: Windows is the
     # authority again, so every zone is set back; Tenko's pending flip back then transfers from
     # the PDC emulator and keeps what Windows took meanwhile.
@@ -2838,6 +2851,24 @@ function Write-TkZoneUpdate {
         }
         $want = $(if ($Thaw) { $zone.update } else { 'None' })
         $from = [string[]]$(if ($Thaw) { 'None' } else { $zone.update, 'None' })
+        if ($Thaw) {
+            # Every controller read first; a file-backed copy holds a value of its own.
+            $other = @(foreach ($server in @($zone.servers.Keys)) {
+                    try {
+                        $seen = Invoke-TkRemote -Server $server -Name ReadZone -Arguments @($zone.name) | Select-Object -Last 1
+                        if ($seen -and $seen.Ds -and @('None', $zone.update) -notcontains $seen.Update) { "$server shows $(ConvertTo-TkSafeText $seen.Update)" }
+                    } catch {
+                        $failed++
+                        Write-Warning "$($zone.name) on $server is not set back from the freeze and takes no client registration; run: $(Get-TkThawLine $zone $server)"
+                        Write-Warning "  the reason: $(ConvertTo-TkSafeText $_.Exception.Message)"
+                        "$server could not be read"
+                    }
+                })
+            if ($other.Count -gt 0) {
+                Write-Warning "$($zone.name) is left as it is on every controller: $($other -join ', '), so the script did not set it back: the zone's update setting is one value the controllers replicate, and a write on any one would replace a value a person set on another at the next directory poll. Check the setting on each controller once replication has run."
+                continue
+            }
+        }
         foreach ($server in @($zone.servers.Keys)) {
             try {
                 $now = Invoke-TkRemote -Server $server -Name SetZoneUpdate -Arguments @($zone.name, $want, $from) | Select-Object -Last 1
