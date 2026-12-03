@@ -185,6 +185,54 @@ impl Refusal {
     pub fn binary(&self) -> bool {
         matches!(self.object, Object::Binary | Object::BinaryDir)
     }
+
+    /// What to do about a privileged owner's path that another account may write.
+    fn write_fix(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let path = self.path.display();
+        if !cfg!(windows) {
+            let sticky = matches!(&self.owner, Ok(owner) if owner.sticky);
+            // A directory shared on purpose keeps its mode: root works in one of its own.
+            return match &self.object {
+                Object::Above(asked) => write!(
+                    f,
+                    "create it for root alone first, install -d -m 0700 {}, and run the \
+                     command again",
+                    shell_word(&asked.to_string_lossy())
+                ),
+                _ if sticky => f.write_str(
+                    "name a directory only root may write instead, such as one created with \
+                     install -d -m 0700 <new directory>",
+                ),
+                _ => write!(
+                    f,
+                    "only root may write it: chmod go-w {}",
+                    shell_word(&self.path.to_string_lossy())
+                ),
+            };
+        }
+        let grant = match self.object {
+            Object::Binary => "",
+            Object::BinaryDir => "(OI)(CI)",
+            Object::Path | Object::Above(_) => {
+                return f.write_str(
+                    "an elevated process does not work in a directory the service account can \
+                     write, and on an installed Windows node there is no way yet to run this \
+                     command as that account by hand",
+                );
+            }
+        };
+        // SYSTEM and Administrators alone, Users reading, as CI gives its target directory: an
+        // entry inherited from the drive root is the usual writer, and `/remove:g` cannot
+        // remove an inherited entry.
+        write!(
+            f,
+            "only SYSTEM and Administrators may write it: icacls \"{path}\" /inheritance:r \
+             /grant:r \"*S-1-5-18:{grant}F\" \"*S-1-5-32-544:{grant}F\" \
+             \"*S-1-5-32-545:{grant}RX\", then remove every other entry icacls \"{path}\" still \
+             lists (icacls \"{path}\" /remove:g <account>), or run the MSI's payload \
+             C:\\Program Files\\Tenko\\tenko.exe instead"
+        )
+    }
 }
 
 impl fmt::Display for Refusal {
@@ -197,17 +245,6 @@ impl fmt::Display for Refusal {
                 "{} does not exist yet, and the directory above it",
                 asked.display()
             ),
-        };
-        // The command that gives a path to SYSTEM and Administrators alone, Users reading, as
-        // CI does to its target directory: an entry inherited from the drive root is the usual
-        // writer, and `/remove:g` cannot remove an inherited entry.
-        let tie = |grant: &str| {
-            format!(
-                "icacls \"{0}\" /inheritance:r /grant:r \"*S-1-5-18:{grant}F\" \
-                 \"*S-1-5-32-544:{grant}F\" \"*S-1-5-32-545:{grant}RX\", then remove every \
-                 other entry icacls \"{0}\" still lists (icacls \"{0}\" /remove:g <account>)",
-                self.path.display()
-            )
         };
         if self.unread {
             write!(
@@ -256,44 +293,8 @@ impl fmt::Display for Refusal {
                  lists them; icacls <folder> /remove:g <account>), check tenko.toml, then repair \
                  the installation (msiexec /fa <package>) and run the command again",
             )
-        } else if written_by_others && !cfg!(windows) {
-            let sticky = matches!(&self.owner, Ok(owner) if owner.sticky);
-            // A directory shared on purpose keeps its mode: root works in one of its own.
-            match &self.object {
-                Object::Above(asked) => write!(
-                    f,
-                    "create it for root alone first, install -d -m 0700 {}, and run the \
-                     command again",
-                    shell_word(&asked.to_string_lossy())
-                ),
-                _ if sticky => f.write_str(
-                    "name a directory only root may write instead, such as one created with \
-                     install -d -m 0700 <new directory>",
-                ),
-                _ => write!(
-                    f,
-                    "only root may write it: chmod go-w {}",
-                    shell_word(&self.path.to_string_lossy())
-                ),
-            }
-        } else if written_by_others && self.binary() {
-            let grant = if self.object == Object::BinaryDir {
-                "(OI)(CI)"
-            } else {
-                ""
-            };
-            write!(
-                f,
-                "only SYSTEM and Administrators may write it: {}, or run the MSI's payload \
-                 C:\\Program Files\\Tenko\\tenko.exe instead",
-                tie(grant)
-            )
         } else if written_by_others {
-            f.write_str(
-                "an elevated process does not work in a directory the service account can \
-                 write, and on an installed Windows node there is no way yet to run this \
-                 command as that account by hand",
-            )
+            self.write_fix(f)
         } else if cfg!(windows) && self.command == "serve" {
             f.write_str(
                 "start the server as its service instead (`tenko service start`), which runs \
@@ -2699,6 +2700,7 @@ mod tests {
     #[test]
     fn every_allow_kind_counts_and_a_null_dacl_is_everyone() {
         let writers = |sddl: &str| acl::owner(Some(sddl), None).map(|owner| owner.writers);
+        let unread = "its security descriptor could not be read".to_owned();
         for entry in [
             "(OA;;FA;;;WD)",
             "(XA;;FA;;;WD;(x==1))",
@@ -2722,7 +2724,7 @@ mod tests {
             writers("O:BAG:DUD:NO_ACCESS_CONTROL"),
             Ok(vec!["S-1-1-0".to_owned()])
         );
-        assert!(writers("O:BAG:DU").is_err());
+        assert_eq!(writers("O:BAG:DU"), Err(unread.clone()));
         // A section tag in a condition's string neither ends the list nor hides a writer.
         let account = service_account().id;
         assert_eq!(
@@ -2732,7 +2734,7 @@ mod tests {
             )),
             Ok(vec![account])
         );
-        assert!(writers("O:BAG:SYD:P(A;;FA;;;SY)(A;;FA;;;WD").is_err());
+        assert_eq!(writers("O:BAG:SYD:P(A;;FA;;;SY)(A;;FA;;;WD"), Err(unread));
     }
 
     /// A real file given a NULL list: `Get-Acl` prints no list at all, and the owner is not
