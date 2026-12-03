@@ -152,6 +152,9 @@ function Get-FakeWorld {
         failRoute = ''; failSkip = 0; tenkoFailed = $false
         badMirror = $false; badToken = $false; badPrefix = $false; fingerprint = ''
         tenkoLeases = @()
+        # Named leases both DHCP servers hold in 192.0.2.0 beside the unnamed one (Name, and
+        # Expiry in UTC ticks, 0 for none).
+        leases = @()
         answers = [System.Collections.ArrayList]@()
         unreachable = $false; disabled = $null; leaveOpen = $false; gpoMembers = @(); restartFails = $false
     }
@@ -480,7 +483,7 @@ function Invoke-FakeRemote {
             if ($w.nsStaleOn -eq $s) { $ns += "tenko.$domain" }
             @{ Type = $z.Type; Ds = $z.Ds; Update = $z.Update; Ns = $ns }
         }
-        'ReadLeases' { Assert-FakeServiceRunning $s; if ($a[0] -eq '192.0.2.0') { @{ Ip = '192.0.2.101'; Client = '00-00-5e-00-53-11' } } }
+        'ReadLeases' { Assert-FakeServiceRunning $s; if ($a[0] -eq '192.0.2.0') { @{ Ip = '192.0.2.101'; Client = '00-00-5e-00-53-11' }; $w.leases } }
         'StopDhcp' {
             # A service that does not stop (stopFailsOn) is read back as running.
             if ($w.stopFailsOn -eq $s) { return @{ Status = 'Running'; Start = 'Automatic'; Listening = 1 } }

@@ -1431,7 +1431,7 @@ $script:TkRemote = @{
     ReadLeases            = {
         param([string]$ScopeId)
         Get-DhcpServerv4Lease -ScopeId $ScopeId -AllLeases | Where-Object { [string]$_.AddressState -like 'Active*' } | ForEach-Object {
-            @{ Ip = [string]$_.IPAddress; Client = ([string]$_.ClientId).ToLowerInvariant() }
+            @{ Ip = [string]$_.IPAddress; Client = ([string]$_.ClientId).ToLowerInvariant(); Name = [string]$_.HostName; Expiry = $(if ($_.LeaseExpiryTime) { ([datetime]$_.LeaseExpiryTime).ToUniversalTime().Ticks } else { 0 }) }
         }
     }
     ReadLocalAdmins       = {
@@ -3299,6 +3299,47 @@ function Assert-TkNoLostWrite {
     }
 }
 
+function Write-TkLostName {
+    # After the conversions, the names the freeze cost: the DHCP server does not retry an
+    # update a frozen zone refused, and its lease still says registered (lab, E2b and E2c).
+    # Each DHCP server's active leases, read directly: one granted or renewed since the run's
+    # first freeze (its end less the scope's lease time, on the server's clock, 60 s of
+    # margin; one without an end always) under a forward zone of the plan (a bare name gets
+    # the domain), whose A at its address or whose PTR in a reverse zone of the plan Tenko's
+    # copy lacks. A lease's name is data, compared and printed only. Nothing is written to DNS.
+    # Every line goes to lost-names.txt in the state folder, the first 200 to the console; a
+    # server that cannot be read is a line of its own, never an empty list.
+    param([hashtable]$State)
+    $r = $State.Data.readings
+    $since = [long]$(if ($State.Data.values.Contains('first_frozen_at')) { $State.Data.values.first_frozen_at } else { $State.Data.values.frozen_at }) - 600000000
+    $held = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
+    foreach ($zone in $r.zones) { $held.UnionWith([string[]](Get-TkTenkoRecord -Zone $zone.name -ZoneId (Get-TkZoneId $zone.name))) }
+    $forward = @($r.zones | Where-Object { -not $_.reverse } | ForEach-Object { $_.name })
+    $reverse = @($r.zones | Where-Object { $_.reverse } | ForEach-Object { $_.name })
+    $lines = @(foreach ($server in $r.dhcp) {
+            foreach ($scope in $server.scopes) {
+                try { $leases = @(Invoke-TkRemote -Server $server.name -Name ReadLeases -Arguments @($scope.id)) }
+                catch { "$($server.name) $($scope.cidr): not read ($(ConvertTo-TkSafeText $_.Exception.Message))"; continue }
+                foreach ($lease in $leases) {
+                    $name = ([string]$lease.Name).ToLowerInvariant().TrimEnd('.')
+                    $fqdn = $(if ($name.Contains('.')) { $name } else { "$name.$($r.domain)" })
+                    if (-not $name -or ([long]$lease.Expiry -gt 0 -and [long]$lease.Expiry - 10000000L * $scope.lease_secs -lt $since) -or @($forward | Where-Object { $fqdn.EndsWith(".$_") }).Count -eq 0) { continue }
+                    $ip = ConvertTo-TkAddressText ([string]$lease.Ip)
+                    $ptr = (@($ip.Split('.'))[3..0] -join '.') + '.in-addr.arpa'
+                    $missing = @(if (-not $held.Contains("$fqdn|A|$ip")) { 'no A' }; if (@($reverse | Where-Object { $ptr.EndsWith(".$_") }).Count -gt 0 -and -not $held.Contains("$ptr|PTR|$fqdn")) { 'no PTR' })
+                    if ($missing.Count -gt 0) { "$(ConvertTo-TkSafeText $fqdn) $(ConvertTo-TkSafeText $ip): $($missing -join ', ')" }
+                }
+            }
+        })
+    $lines = @($lines | Sort-Object -Unique)
+    $file = Join-Path $State.Dir 'lost-names.txt'
+    [System.IO.File]::WriteAllLines($file, [string[]]$lines)
+    if ($lines.Count -eq 0) { Write-TkNote 'Every DHCP server was read: no lease renewed since the freeze lacks its name in Tenko''s zones.'; return }
+    Write-TkNote "Leases renewed since the freeze whose names Tenko's zones lack, and DHCP servers not read ($($lines.Count) lines, all in $file). Nothing is written to DNS: a name comes back when its client renews, or registers again by itself; a client that registers no name, or only its own, may be listed too:"
+    foreach ($line in @($lines | Select-Object -First 200)) { Write-TkNote "  $line" }
+    if ($lines.Count -gt 200) { Write-TkNote "  and $($lines.Count - 200) more in $file" }
+}
+
 function Test-TkApartName {
     # Records that steer authentication or hand a subtree away: everything at or under the
     # _msdcs, _tcp, _udp and _sites names and the DomainDnsZones and ForestDnsZones
@@ -3417,6 +3458,8 @@ function Get-TkPhase4 {
                 # The DNS window's budget counts from here (README, phase 4), in ticks, which read
                 # back alike in every culture.
                 $State.Data.values.frozen_at = [string](Get-TkUtcNow).Ticks
+                # A stop thaws and a later sitting freezes again: the names cost count from the first.
+                if (-not $State.Data.values.Contains('first_frozen_at')) { $State.Data.values.first_frozen_at = $State.Data.values.frozen_at }
                 Save-TkState $State
                 # Also pushes the last writes to other sites; within a site it shortens no poll.
                 $out = Invoke-TkRemote -Server $pdc -Name Replicate | Select-Object -Last 1
@@ -3595,6 +3638,7 @@ function Get-TkPhase4 {
                 }
             }
         }
+        @{ Name = 'lost-names'; Do = { Write-TkLostName -State $State } }
         @{ Name = 'register'; Do = { foreach ($controller in $r.controllers) { [void](Invoke-TkRemote -Server $controller.name -Name RegisterDns) } } }
         @{ Name = 'check'
             Do = {
