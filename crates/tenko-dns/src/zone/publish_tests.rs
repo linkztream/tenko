@@ -1,6 +1,7 @@
 //! Tests of the scope mappings ([`ZoneScope::publish`]) through the zone service over an
 //! in-memory store: the one writer, the create and `PATCH` rules, the format gate, the
-//! weighing rule from both sides and the zone set.
+//! weighing rule from both sides, the zone set and the races between a view write and a
+//! zone write planned on one snapshot.
 
 use std::sync::Arc;
 
@@ -8,15 +9,20 @@ use tenko_core::{
     RequestCtx, SystemComponent, TenantId, VrfId,
     dns::{
         DnsName, MatchRule, Publish, ScopeName, ScopeWeight, SecondarySource, SerialPolicy,
-        SoaDefaults, Zone, ZoneKind, ZoneScope, codes,
+        SoaDefaults, View, ViewId, Zone, ZoneKind, ZoneScope, codes, tables::VIEWS,
     },
 };
 use tenko_store::{
-    MemStore, ReadConsistency, Store, WriteBatch,
+    MemStore, ReadConsistency, ReadViewExt as _, Store, WriteBatch,
     format::{self, StoredFormat},
 };
 
-use super::{NewZone, ZoneChange, ZoneConfig, ZoneError, ZoneService, views::NewView, zone_set};
+use super::{
+    NewZone, ZoneChange, ZoneConfig, ZoneError, ZoneService,
+    tests::{Interloper, puts_a_zone},
+    views::{NewView, ViewChange},
+    zone_set,
+};
 
 fn cx() -> RequestCtx {
     RequestCtx::system(SystemComponent::Dns)
@@ -299,6 +305,20 @@ async fn a_mapping_is_stored_sorted() {
         mapping(&written, "inside"),
         Some(Publish::To { vrfs, tenants })
     );
+    // The audit record of the change names the scope.
+    let view = service.view(None).await.expect("view");
+    let scopes: Vec<String> = view
+        .scan_typed(
+            &tenko_store::tables::AUDIT,
+            tenko_store::KeyRange::all(),
+            usize::MAX,
+            false,
+        )
+        .expect("audit")
+        .into_iter()
+        .filter_map(|(_, record, _)| record.draft.details.context.get("scope").cloned())
+        .collect();
+    assert_eq!(scopes, ["inside"]);
 }
 
 #[tokio::test]
@@ -492,4 +512,143 @@ async fn mapping_change_makes_a_concurrent_publishing_batch_replan() {
         .propose(planned)
         .await
         .expect_err("the batch planned before the mapping is stale");
+}
+
+/// A service whose zone writes run `other` (a view create over `store`) just before they
+/// commit, so the view commits after the zone write was planned.
+fn after_view_create(
+    store: &Arc<MemStore>,
+    service: &Arc<ZoneService>,
+    new: NewView,
+) -> Arc<ZoneService> {
+    let creating = Arc::clone(service);
+    let interloper = Interloper::once(
+        store,
+        puts_a_zone,
+        Box::pin(async move {
+            creating
+                .create_view(&cx(), new)
+                .await
+                .expect("the view commits first");
+        }),
+    );
+    ZoneService::with_direct_jobs(interloper as Arc<dyn Store>, None, ZoneConfig::default())
+}
+
+/// A scope removal planned before a view create that names the scope: exactly one commits
+/// (the removal plans again and sees the view).
+#[tokio::test]
+async fn view_create_against_scope_removal_one_commits() {
+    let (service, store, zone) = setup().await;
+    let mut new = weighing(&zone, "outside", "inside");
+    new.scope_map.truncate(1);
+    let removing = after_view_create(&store, &service, new);
+    let error = patch_scopes(
+        &removing,
+        &zone,
+        vec![ZoneScope::default_scope(), unmapped("inside")],
+    )
+    .await
+    .expect_err("the removal sees the new view");
+    assert!(error.is(codes::VIEW_IN_USE), "{error:?}");
+    assert!(stored(&service, &zone).await.has_scope(&scope("outside")));
+}
+
+/// A mapping cleared after a view create that weighs `default` with the mapped scope was
+/// planned: exactly one commits (the clear plans again and sees the view).
+#[tokio::test]
+async fn view_create_against_publish_clear_one_commits() {
+    let (service, store, zone) = setup().await;
+    publish(&service, &zone, "inside", Some(Publish::All))
+        .await
+        .expect("mapped");
+    let clearing = after_view_create(&store, &service, weighing(&zone, "default", "inside"));
+    let error = publish(&clearing, &zone, "inside", None)
+        .await
+        .expect_err("the clear sees the new view");
+    assert!(error.is(codes::ZONE_INVALID), "{error:?}");
+    assert_eq!(
+        mapping(&stored(&service, &zone).await, "inside"),
+        Some(Publish::All)
+    );
+}
+
+/// A view `old` that weighs `default` and the unmapped `outside` of `zone`, written as data
+/// from before the weighing rule.
+async fn stored_mismatch(store: &MemStore, zone: &Zone) -> ViewId {
+    let new = weighing(zone, "default", "outside");
+    let view = View {
+        id: ViewId::generate(),
+        name: "old".to_owned(),
+        rules: new.rules,
+        scope_map: new.scope_map,
+        order: 1,
+        recursion: None,
+        resolution: None,
+        description: None,
+    };
+    let mut batch = WriteBatch::for_request(&cx());
+    batch.put_typed(&VIEWS, &view.id, &view).expect("stage");
+    store.propose(batch).await.expect("the old view");
+    view.id
+}
+
+/// Only a primary zone's scopes receive IPAM names, so no other zone is weighed.
+#[tokio::test]
+async fn weighing_default_and_a_scope_of_an_rpz_zone_passes() {
+    let (service, _, _) = setup().await;
+    let mut rpz = new_zone("rpz.test", None);
+    rpz.kind = ZoneKind::Rpz;
+    let rpz = service.create(&cx(), rpz).await.expect("zone").zone;
+    service
+        .create_view(&cx(), weighing(&rpz, "default", "inside"))
+        .await
+        .expect("an RPZ zone receives no IPAM names");
+}
+
+/// A stored weighing the rule would refuse is left as it is: a view write that keeps it
+/// passes, one that weighs anew is checked.
+#[tokio::test]
+async fn description_patch_of_a_stored_mismatched_view_passes() {
+    let (service, store, zone) = setup().await;
+    let id = stored_mismatch(&store, &zone).await;
+    let described = ViewChange {
+        description: Some("lab".to_owned()),
+        ..ViewChange::default()
+    };
+    service
+        .update_view(&cx(), id, described, None)
+        .await
+        .expect("a description change");
+    let weighed = ViewChange {
+        scope_map: Some(weighing(&zone, "default", "inside").scope_map),
+        ..ViewChange::default()
+    };
+    let error = service
+        .update_view(&cx(), id, weighed, None)
+        .await
+        .expect_err("a new weighing apart");
+    assert!(error.is(codes::VIEW_INVALID), "{error:?}");
+}
+
+/// The publish side checks only the views that weigh the scope it maps.
+#[tokio::test]
+async fn mapping_beside_an_unrelated_mismatched_view_passes() {
+    let (service, store, zone) = setup().await;
+    let zone = patch_scopes(
+        &service,
+        &zone,
+        vec![
+            ZoneScope::default_scope(),
+            unmapped("inside"),
+            unmapped("outside"),
+            unmapped("lab"),
+        ],
+    )
+    .await
+    .expect("lab");
+    stored_mismatch(&store, &zone).await;
+    publish(&service, &zone, "lab", Some(Publish::All))
+        .await
+        .expect("no view weighs `lab`");
 }

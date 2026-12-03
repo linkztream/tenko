@@ -2355,7 +2355,7 @@ async fn rows_in(store: &MemStore, zone: tenko_core::dns::ZoneId, scope: &ScopeN
         .collect()
 }
 
-fn puts_a_zone(batch: &WriteBatch) -> bool {
+pub(super) fn puts_a_zone(batch: &WriteBatch) -> bool {
     puts_into(batch, tenko_core::dns::tables::ZONES.name())
 }
 
