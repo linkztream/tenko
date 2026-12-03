@@ -974,8 +974,8 @@ async fn replace_removes_what_the_file_does_not_hold() {
         file.text
     );
     assert_eq!(
-        file.serial, 3,
-        "one serial step for the batch, one for the import"
+        file.serial, 4,
+        "one serial step for the batch, one for the chunk, one for the purge"
     );
 }
 
@@ -996,6 +996,11 @@ async fn a_large_import_runs_in_chunks() {
     }
     // A name listed again later is merged into what the import wrote.
     text.push_str("h3 IN A 192.0.2.200\n");
+    let entries = async || {
+        let view = store.read(ReadConsistency::Local).await.expect("view");
+        journal::count(view.as_ref(), zone.id, &ScopeName::DEFAULT).expect("count")
+    };
+    let before = entries().await;
     let (job, preview) = service
         .start_import(
             &cx(),
@@ -1011,8 +1016,8 @@ async fn a_large_import_runs_in_chunks() {
         .await
         .expect("import");
     assert_eq!(
-        preview.added, 51,
-        "the preview counts the repeated name twice"
+        preview.added, 50,
+        "the preview counts the repeated name once, as the import does"
     );
     let job = service
         .direct_jobs()
@@ -1037,9 +1042,9 @@ async fn a_large_import_runs_in_chunks() {
         .expect("h3");
     assert_eq!(h3.0.rdata.len(), 2);
     assert_eq!(
-        journal::count(view.as_ref(), zone.id, &ScopeName::DEFAULT).expect("count"),
-        0,
-        "a multi-chunk import resets the journal"
+        entries().await - before,
+        8,
+        "each chunk takes its own serial step"
     );
 }
 
@@ -2354,10 +2359,7 @@ async fn import_purge_keeps_a_row_changed_after_its_scan() {
         .change_records(&cx(), zone.id, &old, false)
         .await
         .expect("old");
-    let view = service.view(None).await.expect("view");
-    let mut write = WriteBatch::for_request(&cx());
-    let changed = [a("old1.example.test", &["192.0.2.9"])];
-    stage_on(&service, view.as_ref(), zone.id, &changed, &mut write);
+    let write = rewrite_a(&store, zone.id, "old1.example.test", "192.0.2.9").await;
     let interloper = Interloper::new(&store, write, deletes_an_rrset);
     let importing = ZoneService::with_direct_jobs(
         Arc::clone(&interloper) as Arc<dyn Store>,
@@ -2526,10 +2528,7 @@ async fn import_purge_reads_a_stale_later_page_again() {
         .change_records(&cx(), zone.id, &old, false)
         .await
         .expect("old");
-    let view = service.view(None).await.expect("view");
-    let mut write = WriteBatch::for_request(&cx());
-    let changed = [a("b1.example.test", &["192.0.2.9"])];
-    stage_on(&service, view.as_ref(), zone.id, &changed, &mut write);
+    let write = rewrite_a(&store, zone.id, "b1.example.test", "192.0.2.9").await;
     let interloper = Interloper::new(&store, write, second_purge_batch);
     let importing = ZoneService::with_direct_jobs(
         Arc::clone(&interloper) as Arc<dyn Store>,
@@ -2563,13 +2562,13 @@ async fn import_purge_reads_a_stale_later_page_again() {
     let kept = [name("b1.example.test"), name("new.example.test")];
     assert_eq!(names, kept, "b1 changed after the scan stays");
     let view = store.read(ReadConsistency::Local).await.expect("view");
-    let entry = journal::list(view.as_ref(), zone.id, &ScopeName::DEFAULT, None, 1)
-        .expect("journal")
-        .pop()
-        .expect("the import's entry");
-    let mut removed: Vec<String> = entry
-        .removed
+    let entries = journal::list(view.as_ref(), zone.id, &ScopeName::DEFAULT, None, usize::MAX)
+        .expect("journal");
+    // The purge's pages: each its own entry, adding nothing but the SOA.
+    let mut removed: Vec<String> = entries
         .iter()
+        .filter(|entry| entry.added.iter().all(|record| record.rtype == Rtype::SOA))
+        .flat_map(|entry| &entry.removed)
         .filter(|record| record.rtype == Rtype::A)
         .map(|record| record.name.to_string())
         .collect();
@@ -2578,7 +2577,31 @@ async fn import_purge_reads_a_stale_later_page_again() {
         .iter()
         .map(|owner| name(&format!("{owner}.example.test")).to_string())
         .collect();
-    assert_eq!(removed, expected, "{entry:?}");
+    assert_eq!(removed, expected, "{entries:?}");
+}
+
+/// A raw write of the A RRset of `owner` with `address`: it moves the row's revision, as
+/// another writer would, and steps no serial.
+async fn rewrite_a(
+    store: &MemStore,
+    zone: tenko_core::dns::ZoneId,
+    owner: &str,
+    address: &str,
+) -> WriteBatch {
+    let view = store.read(ReadConsistency::Local).await.expect("view");
+    let key = tenko_core::dns::RrSetKey {
+        zone,
+        scope: ScopeName::DEFAULT,
+        name: name(owner),
+        rtype: Rtype::A,
+    };
+    let (mut rrset, _) = view.get_typed(&RRSETS, &key).expect("read").expect("row");
+    rrset.rdata = vec![Rdata::from_data(&RecordData::A {
+        address: address.parse().expect("address"),
+    })];
+    let mut batch = WriteBatch::for_request(&cx());
+    batch.put_typed(&RRSETS, &key, &rrset).expect("stage");
+    batch
 }
 
 /// A delegation written while a flip to primary is planned moves the zone set the flip read:

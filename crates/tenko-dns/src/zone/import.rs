@@ -19,22 +19,30 @@
 //!
 //! The rules of the merge, per owner name of the file (records of one owner that follow
 //! each other form a group; a name the file lists again later is merged into what the
-//! import wrote before):
+//! import wrote or found before, and a key listed twice is reported once):
 //!
 //! - An RRset of the file replaces the stored RRset of its type; one the store already
-//!   holds with the same TTL and records is not written; one the import itself wrote
-//!   before takes the new records too.
+//!   holds with the same TTL and records is not written; one the file listed before takes
+//!   the new records too.
 //! - The import writes `manual` RRsets and never replaces an RRset of another origin; such
 //!   an RRset is a loss (`dns.zonefile.origin`).
 //! - Every RRset is checked with the rules of its type and every owner with the rules
 //!   between its RRsets; a broken RRset or owner is a loss (`dns.zonefile.rule`).
 //! - The apex SOA of the file is not written as a record: its values become the scope's
-//!   SOA (and the zone's SOA settings for the default scope), and its serial is kept when
-//!   it is newer than the scope's, else the serial moves by the zone's policy (once, at
-//!   the end). An import that changes no RRset and no SOA value and brings no newer
-//!   serial leaves the serial and the journal alone.
+//!   SOA (and the zone's SOA settings for the default scope) in the finish step, and its
+//!   serial is kept when it is newer than the scope's serial then, else a change of the
+//!   values moves the serial by the zone's policy.
 //! - With `replace`, the finish step deletes the `manual` RRsets of the scope the import
 //!   did not write, except the apex SOA and, when the file has no apex NS set, the apex NS.
+//!   Where the file's RRsets cannot stand beside such RRsets of their owner (a CNAME over
+//!   old data), the chunk deletes them in its own batch instead.
+//!
+//! Every batch that writes RRsets (a chunk, a page of the purge) moves the scope's serial
+//! by the zone's policy and appends its journal entry, as every records write does, so a
+//! secondary follows the import step by step over IXFR. A batch that writes nothing takes
+//! no step: an import that changes no RRset and no SOA value and brings no newer serial
+//! leaves the serial and the journal alone. The groups of one batch are planned on one
+//! view, so a name the file lists again ends the batch and is merged in the next one.
 //!
 //! **A Windows file** ([`ImportRequest::dialect`] `windows`, WP13.4, identity plan section
 //! 3.6, MIG-07): an A, AAAA or PTR RRset all of whose records carry an aging mark
@@ -51,12 +59,13 @@
 //! never replaces another origin. The RFC 1035 dialect, the default, writes `manual` only,
 //! whatever the zone's settings: a deployment without Active Directory sees no change.
 //!
-//! The batches of the chunks do not expect the versions of what they replace: a change
-//! made while an import runs may be overwritten by it. An import that one chunk holds and
-//! that changes at most [`JOURNAL_RECORDS`] records leaves one journal entry; a larger one
-//! resets the scope's journal, so a secondary asking for an older serial gets AXFR. When a
-//! step fails (or the controller restarts and the staged file is gone), the chunks written
-//! so far stay and the job ends rolled back with the error; importing again completes it.
+//! The batches of the chunks do not expect the versions of the RRsets they replace: a
+//! change made while an import runs may be overwritten by it, and an RRset another writer
+//! deletes meanwhile is written again from the file. A batch does expect the scope's SOA
+//! of its serial step, so a write of the scope committed between a chunk's read and its
+//! commit fails the chunk. When a step fails (or the controller restarts and the staged
+//! file is gone), the chunks written so far stay and the job ends rolled back with the
+//! error; importing again completes it.
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet, hash_map::DefaultHasher},
@@ -71,8 +80,8 @@ use tenko_core::{
     audit::AuditDraft,
     codec::{from_cbor, to_cbor},
     dns::{
-        DnsName, JournalEntry, JournalRecord, Origin, RecordData, RrSet, RrSetKey, Rtype,
-        ScopeName, SoaDefaults, Zone, ZoneId, audit, check_node,
+        DnsName, JournalEntry, Origin, RecordData, RrSet, RrSetKey, Rtype, ScopeName,
+        SoaDefaults, Zone, ZoneId, audit, check_node,
         tables::{RRSETS, ZONES},
     },
     ipam::Stamp,
@@ -113,8 +122,6 @@ pub const FINISH_PREVIEW: &str = "dns.job.import_finish";
 pub const STAGING_MISSING: &str = "dns.job.import_missing";
 /// Losses listed in a report at most; the count covers all.
 pub const MAX_LISTED_LOSSES: usize = 1_000;
-/// The largest import that leaves one journal entry instead of resetting the journal.
-pub const JOURNAL_RECORDS: usize = 10_000;
 
 /// An import request.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -253,6 +260,8 @@ struct GroupReader {
     reader: Reader,
     apex: DnsName,
     pending: Option<FileRecord>,
+    /// A group a chunk read and gave back: the next one again.
+    held: Option<Group>,
     soa: Option<FileSoa>,
     apex_ns: bool,
     done: bool,
@@ -269,6 +278,7 @@ impl GroupReader {
             reader: Reader::with_dialect(text, apex, max_generate, dialect)?,
             apex: apex.clone(),
             pending: None,
+            held: None,
             soa: None,
             apex_ns: false,
             done: false,
@@ -277,6 +287,9 @@ impl GroupReader {
 
     /// The next group, or `None` at the end; losses and counts go to `report`.
     fn next_group(&mut self, report: &mut ImportReport) -> ZoneResult<Option<Group>> {
+        if let Some(group) = self.held.take() {
+            return Ok(Some(group));
+        }
         let mut group = Group::default();
         if let Some(record) = self.pending.take() {
             group.push(record);
@@ -310,6 +323,11 @@ impl GroupReader {
             }
         }
         Ok(group.name.is_some().then_some(group))
+    }
+
+    /// Whether a group is left to read.
+    fn more(&self) -> bool {
+        self.held.is_some() || self.pending.is_some() || !self.done
     }
 
     fn take_soa(&mut self, record: &FileRecord, report: &mut ImportReport) {
@@ -486,22 +504,24 @@ impl Merge<'_> {
     fn writes_over(&self, origin: Origin) -> bool {
         origin == Origin::Manual || (self.dialect == Dialect::Windows && origin == Origin::Ad)
     }
+
+    /// Whether the purge of a `replace` import deletes this stored RRset, unless the file
+    /// holds its key.
+    fn purges(&self, rrset: &RrSet, revision: Revision) -> bool {
+        self.replace
+            && revision <= self.start
+            && purged(self.zone, rrset, self.file_apex_ns, self.dialect)
+    }
 }
 
-/// What one group writes: (stored, new) per RRset that changes, and the keys of every
-/// RRset the file holds at the owner, changed or not (for the purge of `replace`).
+/// What one group writes: (stored, new) per RRset that changes, the stored RRsets it
+/// deletes with their revisions, and the keys of every RRset the file holds at the owner,
+/// changed or not (for the purge of `replace`).
+#[derive(Default)]
 struct GroupWrites {
     writes: Vec<(Option<RrSet>, RrSet)>,
+    deletes: Vec<(RrSet, Revision)>,
     keys: Vec<u64>,
-}
-
-impl GroupWrites {
-    fn none() -> Self {
-        Self {
-            writes: Vec::new(),
-            keys: Vec::new(),
-        }
-    }
 }
 
 /// Whether a stored RRset already holds what the file brings: then nothing is written.
@@ -513,16 +533,18 @@ fn unchanged(old: &RrSet, new: &RrSet) -> bool {
         && old.rdata.iter().all(|data| new.rdata.contains(data))
 }
 
-/// Merges a group with what the store holds at its owner name.
+/// Merges a group with what the store holds at its owner name; `listed` holds the keys of
+/// the RRsets the file listed before.
 fn merge_group(
     view: &dyn ReadView,
     merge: &Merge<'_>,
     group: Group,
+    listed: &HashSet<u64>,
     report: &mut ImportReport,
     tally: &mut Tally,
 ) -> ZoneResult<GroupWrites> {
     let Some(name) = group.name.clone() else {
-        return Ok(GroupWrites::none());
+        return Ok(GroupWrites::default());
     };
     let stored: BTreeMap<Rtype, (RrSet, Revision)> = node(view, merge.zone.id, merge.scope, &name)?
         .into_iter()
@@ -547,7 +569,9 @@ fn merge_group(
         let aged = group.aged.get(&rtype).copied().unwrap_or(false);
         let pick = merge.pick(&name, rtype, aged, &stored);
         let mut new = merge.rrset(&name, rtype, ttl, rdata, pick == Pick::Claimable);
-        let again = previous.is_some_and(|(_, revision)| *revision > merge.start);
+        // Also a listing the import did not write because the store held it already.
+        let again = previous.is_some_and(|(_, revision)| *revision > merge.start)
+            || listed.contains(&key_hash(&name, rtype));
         if let Some((old, _)) = previous
             && again
         {
@@ -575,31 +599,39 @@ fn merge_group(
         }
         writes.push((previous.map(|(old, _)| old.clone()), new, again, pick));
     }
-    // The owner as it will stand: what stays of the stored RRsets, then the new ones.
-    let mut standing: BTreeMap<Rtype, RrSet> = BTreeMap::new();
-    for (rtype, (old, revision)) in &stored {
-        let stays = !merge.replace
-            || !merge.writes_over(old.origin)
-            || *revision > merge.start
-            || *rtype == Rtype::SOA
-            || (*rtype == Rtype::NS && name == merge.zone.name && !merge.file_apex_ns);
-        if stays {
-            standing.insert(*rtype, old.clone());
+    // The owner as it will stand: the stored RRsets, the new ones over them.
+    let mut standing: BTreeMap<Rtype, &RrSet> = stored
+        .iter()
+        .map(|(rtype, (old, _))| (*rtype, old))
+        .collect();
+    for (_, new, _, _) in &writes {
+        standing.insert(new.rtype, new);
+    }
+    let mut deletes = Vec::new();
+    if check_node(&merge.zone.name, standing.values().copied()).is_err() {
+        // With `replace`, what the purge would delete goes in this batch instead, so the
+        // file's RRsets never stand beside it (a CNAME over old data), not even when the
+        // import stops before its purge.
+        for (old, revision) in stored.values() {
+            let kept = writes.iter().any(|(_, new, _, _)| new.rtype == old.rtype)
+                || listed.contains(&key_hash(&name, old.rtype));
+            if !kept && merge.purges(old, *revision) {
+                standing.remove(&old.rtype);
+                deletes.push((old.clone(), *revision));
+            }
         }
     }
-    for (_, new, _, _) in &writes {
-        standing.insert(new.rtype, new.clone());
-    }
-    if let Err(error) = check_node(&merge.zone.name, standing.values()) {
+    if let Err(error) = check_node(&merge.zone.name, standing.values().copied()) {
         report.lose(Loss {
             line: group.line,
             code: zonefile::LOSS_RULE,
             detail: error.to_string(),
         });
-        return Ok(GroupWrites::none());
+        return Ok(GroupWrites::default());
     }
     let mut out = GroupWrites {
         writes: Vec::with_capacity(writes.len()),
+        deletes,
         keys: Vec::with_capacity(writes.len()),
     };
     for (old, new, again, pick) in writes {
@@ -968,10 +1000,15 @@ impl ZoneService {
             if groups_read.is_multiple_of(YIELD_EVERY) {
                 tokio::task::yield_now().await;
             }
-            let group = merge_group(view.as_ref(), &merge, group, &mut report, &mut tally)?;
-            if request.replace {
-                seen.extend(group.keys);
-            }
+            let group = merge_group(
+                view.as_ref(),
+                &merge,
+                group,
+                &seen,
+                &mut report,
+                &mut tally,
+            )?;
+            seen.extend(group.keys);
             writes += group.writes.len() as u64;
         }
         let approved = finish_listing(&mut report, request, claim_plan, tally);
@@ -1266,13 +1303,11 @@ struct RunState {
     /// The candidates the chunks made claimable or held back (WP13.4).
     tally: Tally,
     groups: GroupReader,
-    zone: Zone,
     start: Revision,
     report: ImportReport,
     next_chunk: u32,
-    /// The records the chunks removed and added, while they fit one journal entry.
-    journal: Option<(Vec<JournalRecord>, Vec<JournalRecord>)>,
-    /// With `replace`, the RRsets the file holds (by key hash): the purge keeps them.
+    /// The RRsets the file listed so far (by key hash): a later listing is merged into
+    /// them, and the purge of `replace` keeps them.
     file_keys: HashSet<u64>,
 }
 
@@ -1348,20 +1383,17 @@ impl StepHandler for ChunkStep {
         let run = self.0.get(params.import).ok_or_else(missing)?;
         let mut run = run.lock().await;
         let run = &mut *run;
-        let view = cx.store.read(ReadConsistency::Local).await?;
         if run.state.is_none() {
+            let view = cx.store.read(ReadConsistency::Local).await?;
             let zone = ZoneService::zone(view.as_ref(), run.request.zone)
                 .map_err(coded)?
                 .zone;
-            check_target(&zone, &run.request.scope).map_err(coded)?;
             run.state = Some(RunState {
                 groups: GroupReader::of(&run.request, &zone.name, run.max_generate)
                     .map_err(coded)?,
-                zone,
                 start: view.revision(),
                 report: ImportReport::default(),
                 next_chunk: 0,
-                journal: Some((Vec::new(), Vec::new())),
                 file_keys: HashSet::new(),
                 tally: Tally::default(),
             });
@@ -1375,19 +1407,23 @@ impl StepHandler for ChunkStep {
         state.next_chunk += 1;
         let last = params.chunk + 1 == params.chunks;
         let stamp = Stamp::new(cx.request.now, cx.request.principal.clone());
+        let scope = &run.request.scope;
         loop {
             let mut batch = WriteBatch::for_request(&cx.request);
             batch.idempotency = None;
-            let mut count = 0usize;
             let view = cx.store.read(ReadConsistency::Local).await?;
+            let zone = ZoneService::zone(view.as_ref(), run.request.zone)
+                .map_err(coded)?
+                .zone;
+            check_target(&zone, scope).map_err(coded)?;
             let claim = match (run.request.dialect, &run.approved) {
                 (Dialect::Rfc1035, _) => ClaimMode::Off,
                 (Dialect::Windows, None) => ClaimMode::Hold(HeldReason::NotApproved),
                 (Dialect::Windows, Some(approved)) => ClaimMode::Allowed(approved),
             };
             let merge = Merge {
-                zone: &state.zone,
-                scope: &run.request.scope,
+                zone: &zone,
+                scope,
                 replace: run.request.replace,
                 start: state.start,
                 file_apex_ns: true,
@@ -1395,55 +1431,75 @@ impl StepHandler for ChunkStep {
                 dialect: run.request.dialect,
                 claim,
             };
-            while count < run.chunk {
+            let mut diff: Vec<records::Diff> = Vec::new();
+            // Every group of a batch is planned on one view: a name the file lists again
+            // ends the batch, so the next one merges it into what this one writes.
+            let mut names: HashSet<DnsName> = HashSet::new();
+            while diff.len() < run.chunk {
                 let Some(group) = state.groups.next_group(&mut state.report).map_err(coded)? else {
                     break;
                 };
+                if group.name.as_ref().is_some_and(|name| !names.insert(name.clone())) {
+                    state.groups.held = Some(group);
+                    break;
+                }
                 let group = merge_group(
                     view.as_ref(),
                     &merge,
                     group,
+                    &state.file_keys,
                     &mut state.report,
                     &mut state.tally,
                 )
                 .map_err(coded)?;
-                if run.request.replace {
-                    state.file_keys.extend(group.keys);
+                state.file_keys.extend(group.keys);
+                state.report.removed += group.deletes.len() as u64;
+                for (old, revision) in group.deletes {
+                    stage_delete(&mut batch, &old, revision);
+                    diff.push(records::Diff {
+                        key: old.key(),
+                        before: Some(old),
+                        after: None,
+                    });
                 }
                 for (old, new) in group.writes {
-                    if let Some((removed, added)) = &mut state.journal {
-                        let item = records::Diff {
-                            key: new.key(),
-                            before: old.clone(),
-                            after: Some(new.clone()),
-                        };
-                        let (r, a) = records::journal_diff(std::iter::once(&item));
-                        removed.extend(r);
-                        added.extend(a);
-                        if removed.len() + added.len() > JOURNAL_RECORDS {
-                            state.journal = None;
-                        }
-                    }
                     stage_put_unchecked(&mut batch, old.as_ref(), &new).map_err(coded)?;
-                    count += 1;
+                    diff.push(records::Diff {
+                        key: new.key(),
+                        before: old,
+                        after: Some(new),
+                    });
                 }
             }
+            // A batch that writes takes a serial step with its journal entry, as every
+            // records write does: a secondary follows the import batch by batch.
+            if !diff.is_empty() {
+                let (removed, added) = records::journal_diff(diff.iter());
+                records::stage_serial_step(
+                    &mut batch,
+                    view.as_ref(),
+                    &zone,
+                    scope,
+                    &stamp,
+                    run.journal,
+                    removed,
+                    added,
+                )
+                .map_err(coded)?;
+            }
             drop(view);
-            let more = !state.groups.done || state.groups.pending.is_some();
-            if last && more {
+            if last && state.groups.more() {
                 // More RRsets than the preview counted: write this batch now and go on.
-                cx.store.propose(batch).await?;
-                state.journal = None;
+                if !batch.is_empty() {
+                    journal::propose_or_trim(cx.store.as_ref(), run.journal, batch).await?;
+                }
                 continue;
             }
-            if params.chunks > 1 {
-                state.journal = None;
-            }
             tracing::info!(
-                zone = %state.zone.name,
+                zone = %zone.name,
                 chunk = params.chunk + 1,
                 chunks = params.chunks,
-                rrsets = count,
+                rrsets = diff.len(),
                 "zone file import chunk written"
             );
             let output = match super::jobs::stage_or_propose(cx, batch).await? {
@@ -1522,13 +1578,16 @@ async fn finish(
     let scope = run.request.scope.clone();
     let file_apex_ns = state.groups.apex_ns;
     let stamp = Stamp::new(cx.request.now, cx.request.principal.clone());
-    let mut removed_records: Vec<JournalRecord> = Vec::new();
     if run.request.replace {
-        // Delete what the import did not write, in batches; the last one goes with the SOA.
+        // Delete what the import did not write, a page at a time; each page that deletes
+        // takes a serial step with its journal entry, as a chunk does.
         let (mut after, mut retries): (Option<Vec<u8>>, u32) = (None, 0);
         loop {
             let view = cx.store.read(ReadConsistency::Local).await?;
-            let mut range = rrset_range(state.zone.id, Some(&scope), None);
+            let zone = ZoneService::zone(view.as_ref(), run.request.zone)
+                .map_err(coded)?
+                .zone;
+            let mut range = rrset_range(zone.id, Some(&scope), None);
             if let Some(after) = &after {
                 range = range.after(after.clone());
             }
@@ -1538,29 +1597,43 @@ async fn finish(
             }
             let mut batch = WriteBatch::for_request(&cx.request);
             batch.idempotency = None;
-            let (mut last, mut records, mut removed) = (after.clone(), Vec::new(), 0);
+            let (mut last, mut gone) = (after.clone(), Vec::new());
             for (key, versioned) in &rows {
                 last = Some(key.to_vec());
                 let rrset: RrSet = RRSETS
                     .decode(&versioned.value)
                     .map_err(|error| StepError::coded(&error))?;
                 if versioned.revision <= state.start
-                    && purged(&state.zone, &rrset, file_apex_ns, run.request.dialect)
+                    && purged(&zone, &rrset, file_apex_ns, run.request.dialect)
                     && !state
                         .file_keys
                         .contains(&key_hash(&rrset.name, rrset.rtype))
                 {
-                    if state.journal.is_some() {
-                        records.extend(journal_records(&rrset));
-                    }
                     stage_delete(&mut batch, &rrset, versioned.revision);
-                    removed += 1;
+                    gone.push(records::Diff {
+                        key: rrset.key(),
+                        before: Some(rrset),
+                        after: None,
+                    });
                 }
             }
             // A row written since the scan makes the page stale: it is read again, and the
             // row, newer than the import, stays. The page counts once, when it commits.
-            if !batch.mutations.is_empty() {
-                match cx.store.propose(batch).await {
+            if !gone.is_empty() {
+                let (removed, added) = records::journal_diff(gone.iter());
+                records::stage_serial_step(
+                    &mut batch,
+                    view.as_ref(),
+                    &zone,
+                    &scope,
+                    &stamp,
+                    run.journal,
+                    removed,
+                    added,
+                )
+                .map_err(coded)?;
+                drop(view);
+                match journal::propose_or_trim(cx.store.as_ref(), run.journal, batch).await {
                     Err(StoreError::PreconditionFailed(_)) if retries < run.attempts => {
                         retries += 1;
                         continue;
@@ -1569,12 +1642,11 @@ async fn finish(
                 }
             }
             (after, retries) = (last, 0);
-            removed_records.extend(records);
-            state.report.removed += removed;
+            state.report.removed += gone.len() as u64;
         }
     }
     let view = cx.store.read(ReadConsistency::Local).await?;
-    let row = ZoneService::zone(view.as_ref(), state.zone.id).map_err(coded)?;
+    let row = ZoneService::zone(view.as_ref(), run.request.zone).map_err(coded)?;
     let mut zone = row.zone;
     let soa_key = RrSetKey {
         zone: zone.id,
@@ -1593,35 +1665,38 @@ async fn finish(
     let values = file_soa
         .as_ref()
         .map_or_else(|| zone.soa.clone(), |soa| soa.values.clone());
-    // An import that changes no RRset, no SOA value and brings no newer serial leaves the
-    // serial and the journal alone, so importing an export again gives the same file.
+    // The RRsets took their serial steps; the SOA takes one only for its own values or a
+    // newer file serial, so importing an export again changes nothing.
     let file_serial = file_soa.as_ref().map(|soa| soa.serial);
     let same_soa = soa_rrset(&zone, &scope, &values, current, stamp.clone());
-    let nothing = state.report.added == 0
-        && state.report.replaced == 0
-        && state.report.removed == 0
-        && same_soa.ttl == old_soa.ttl
+    let unchanged = same_soa.ttl == old_soa.ttl
         && same_soa.rdata == old_soa.rdata
         && !file_serial.is_some_and(|serial| serial::newer(serial, current));
     let mut batch = WriteBatch::for_request(&cx.request);
     batch.idempotency = None;
-    let to = if nothing {
-        current
-    } else {
-        stage_serial(
-            &mut batch,
-            view.as_ref(),
-            run.journal,
-            state,
-            &mut zone,
-            row.revision,
-            (&soa_key, &old_soa, soa_revision),
-            &values,
-            file_serial,
-            &stamp,
-            removed_records,
-        )?
-    };
+    let mut to = current;
+    if !unchanged {
+        to = serial::imported(zone.serial, current, file_serial, stamp.at);
+        let new_soa = soa_rrset(&zone, &scope, &values, to, stamp.clone());
+        stage_put(&mut batch, Some((&old_soa, soa_revision)), &new_soa).map_err(coded)?;
+        if scope == ScopeName::DEFAULT && file_serial.is_some() && zone.soa != values {
+            zone.soa = values.clone();
+            zone.updated = stamp.clone();
+            batch.expect_typed(&ZONES, &zone.id, Some(row.revision));
+            batch.put_typed(&ZONES, &zone.id, &zone)?;
+        }
+        let entry = JournalEntry {
+            zone: zone.id,
+            scope: scope.clone(),
+            from_serial: current,
+            to_serial: to,
+            revision: view.revision(),
+            at: stamp.at,
+            removed: journal_records(&old_soa).collect(),
+            added: journal_records(&new_soa).collect(),
+        };
+        journal::stage_append(&mut batch, view.as_ref(), run.journal, &entry).map_err(coded)?;
+    }
     let report = &mut state.report;
     report.dry_run = false;
     report.serial = Some(to);
@@ -1705,69 +1780,6 @@ fn claim_report(
         }
     }
     draft
-}
-
-/// Writes the scope's new SOA, the zone's SOA settings when the default scope's file SOA
-/// changed them, and the journal entry or reset of a finished import; returns the serial.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "the parts of the final write of one import"
-)]
-fn stage_serial(
-    batch: &mut WriteBatch,
-    view: &dyn ReadView,
-    limits: journal::JournalLimits,
-    state: &mut RunState,
-    zone: &mut Zone,
-    zone_revision: Revision,
-    (soa_key, old_soa, soa_revision): (&RrSetKey, &RrSet, Revision),
-    values: &SoaDefaults,
-    file_serial: Option<u32>,
-    stamp: &Stamp,
-    mut removed_records: Vec<JournalRecord>,
-) -> Result<u32, StepError> {
-    let scope = soa_key.scope.clone();
-    let current = soa_serial(old_soa).unwrap_or_default();
-    let to = serial::imported(zone.serial, current, file_serial, stamp.at);
-    let new_soa = soa_rrset(zone, &scope, values, to, stamp.clone());
-    stage_put(batch, Some((old_soa, soa_revision)), &new_soa).map_err(coded)?;
-    if scope == ScopeName::DEFAULT && file_serial.is_some() && &zone.soa != values {
-        zone.soa = values.clone();
-        zone.updated = stamp.clone();
-        batch.expect_typed(&ZONES, &zone.id, Some(zone_revision));
-        batch.put_typed(&ZONES, &zone.id, &*zone)?;
-    }
-    match state.journal.take() {
-        Some((mut removed, mut added))
-            if removed.len() + removed_records.len() + added.len() <= JOURNAL_RECORDS =>
-        {
-            let mut journal_removed: Vec<JournalRecord> = journal_records(old_soa).collect();
-            journal_removed.append(&mut removed);
-            journal_removed.append(&mut removed_records);
-            let mut journal_added: Vec<JournalRecord> = journal_records(&new_soa).collect();
-            journal_added.append(&mut added);
-            journal::stage_append(
-                batch,
-                view,
-                limits,
-                &JournalEntry {
-                    zone: zone.id,
-                    scope: scope.clone(),
-                    from_serial: current,
-                    to_serial: to,
-                    revision: view.revision(),
-                    at: stamp.at,
-                    removed: journal_removed,
-                    added: journal_added,
-                },
-            )
-            .map_err(coded)?;
-        }
-        _ => {
-            journal::stage_reset(batch, view, zone.id, &scope).map_err(coded)?;
-        }
-    }
-    Ok(to)
 }
 
 /// The report of a finished import job: the JSON output of its final step.

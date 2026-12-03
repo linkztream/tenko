@@ -24,7 +24,6 @@ use tenko_store::{ReadView, ReadViewExt, WriteBatch};
 
 use super::{
     JournalLimits, ZoneError, ZoneResult, ZoneService,
-    import::JOURNAL_RECORDS,
     journal, journal_records,
     records::{self, Diff},
     soa_serial, stage_change, stage_put,
@@ -69,6 +68,9 @@ pub struct SoaStep {
     /// The SOA with the next serial.
     pub new: RrSet,
 }
+
+/// The most records one signing pass journals; a larger pass resets the scope's journal.
+pub const JOURNAL_RECORDS: usize = 10_000;
 
 /// Adds the serial step of a scope and its journal entry, or a journal reset when
 /// `journal` is false (the pass wrote chunks or changes more than [`JOURNAL_RECORDS`]
