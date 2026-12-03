@@ -1163,9 +1163,10 @@ function Test-TkServedRoot {
 # Directory reports it, never by an address, never through a second hop. The blocks below
 # run on the servers in Constrained Language: cmdlets and core types only, values as
 # arguments, the cmdlets' output selected by property name. A DnsServer cmdlet's expected
-# failure (WIN32 9601, no such zone; 9714, no such name) is caught by its code under
-# -ErrorAction Stop: -ErrorAction SilentlyContinue does not hold it back in a remote block (lab,
-# 2026-12-03), and every other failure still stops the block.
+# failure (WIN32 9601, no such zone; 9714, no such record) is caught by its id under
+# -ErrorAction Stop, and every other failure still stops the block: Remove-DnsServerResourceRecord
+# fails with 9714 even under -ErrorAction SilentlyContinue, while the Get cmdlets honor it and
+# would hide every other failure too (lab, 2026-12-03).
 # ---------------------------------------------------------------------------------------
 
 $script:TkKnownHosts = @()
@@ -1826,8 +1827,11 @@ $script:TkRemote = @{
         $found = try { Get-DnsServerZone -Name $Zone -ErrorAction Stop } catch { if ($_.FullyQualifiedErrorId -notlike 'WIN32 9601,*') { throw } }
         # With the apex NS set's hosts, lowercased without the final dot.
         if ($null -eq $found) { return }
-        $ns = try { Get-DnsServerResourceRecord -ZoneName $Zone -Name '@' -RRType NS -ErrorAction Stop } catch { if ($_.FullyQualifiedErrorId -notlike 'WIN32 9714,*') { throw } }
-        @{ Type = [string]$found.ZoneType; Ds = [bool]$found.IsDsIntegrated; Update = [string]$found.DynamicUpdate; Ns = @($ns | Where-Object { $_ } | ForEach-Object { ([string]$_.RecordData.NameServer).ToLowerInvariant() -replace '\.\z' }) }
+        # No NS set (a secondary never transferred) is 9714 and empty; any other failure is named
+        # in NsError for the way back, so that the thaw, which needs the setting alone, still reads.
+        $ns = @(); $nsError = ''
+        try { $ns = @(Get-DnsServerResourceRecord -ZoneName $Zone -Name '@' -RRType NS -ErrorAction Stop) } catch { if ($_.FullyQualifiedErrorId -notlike 'WIN32 9714,*') { $nsError = [string]$_.Exception.Message } }
+        @{ Type = [string]$found.ZoneType; Ds = [bool]$found.IsDsIntegrated; Update = [string]$found.DynamicUpdate; Ns = @($ns | Where-Object { $_ } | ForEach-Object { ([string]$_.RecordData.NameServer).ToLowerInvariant() -replace '\.\z' }); NsError = $nsError }
     }
     StopDhcp              = {
         # DHCPServer, never Dhcp (the DHCP client a controller needs for its own registration).
@@ -2778,11 +2782,13 @@ function Restore-TkZoneList {
     param([System.Collections.IDictionary]$Readings, [System.Collections.IDictionary]$Zone, [string]$Server, [string]$Tenko = '')
     $before = $Zone.servers[$Server]
     if ($null -eq $before -or $before.type -ne 'Primary') { return }
-    foreach ($value in @($before.secondaries) + @($before.notify_servers) + @($before.transfer, $before.notify)) { if ($value) { Assert-TkRestoreValue -Readings $Readings -Value $value -Class discovered } }
-    $arguments = @($Zone.name, [string[]]@($before.secondaries), $before.transfer, $before.notify, [string[]]@($before.notify_servers))
+    # A state file of an earlier version may hold an empty list as one ''.
+    $secondaries = @($before.secondaries | Where-Object { $_ }); $notifyServers = @($before.notify_servers | Where-Object { $_ })
+    foreach ($value in $secondaries + $notifyServers + @($before.transfer, $before.notify)) { if ($value) { Assert-TkRestoreValue -Readings $Readings -Value $value -Class discovered } }
+    $arguments = @($Zone.name, [string[]]$secondaries, $before.transfer, $before.notify, [string[]]$notifyServers)
     if ($Tenko) {
         $primary = $Server -eq $Readings.pdc
-        $arguments = @($Zone.name, [string[]]@(@($before.secondaries) + $Tenko | Select-Object -Unique), 'TransferToSecureServers', $(if ($primary) { 'NotifyServers' } else { [string]$before.notify }), [string[]]@(@($before.notify_servers) + @($Tenko | Where-Object { $primary }) | Select-Object -Unique))
+        $arguments = @($Zone.name, [string[]]@($secondaries + $Tenko | Select-Object -Unique), 'TransferToSecureServers', $(if ($primary) { 'NotifyServers' } else { [string]$before.notify }), [string[]]@($notifyServers + @($Tenko | Where-Object { $primary }) | Select-Object -Unique))
     }
     return (Invoke-TkRemote -Server $Server -Name SetZoneLists -Arguments $arguments | Select-Object -Last 1)
 }
@@ -2791,6 +2797,13 @@ function Get-TkThawLine {
     # What a person runs to set a controller's zone back from the freeze by hand.
     param([System.Collections.IDictionary]$Zone, [string]$Server)
     return "Set-DnsServerPrimaryZone -ComputerName $Server -Name $($Zone.name) -DynamicUpdate $($Zone.update)"
+}
+
+function Write-TkThawWarning {
+    # A controller the set back did not reach, with the command and the reason.
+    param([System.Collections.IDictionary]$Zone, [string]$Server, [string]$Reason)
+    Write-Warning "$($Zone.name) on $Server is not set back from the freeze and takes no client registration; run: $(Get-TkThawLine $Zone $Server)"
+    Write-Warning "  the reason: $(ConvertTo-TkSafeText $Reason)"
 }
 
 function Get-TkPdcAddress {
@@ -2851,25 +2864,27 @@ function Write-TkZoneUpdate {
         }
         $want = $(if ($Thaw) { $zone.update } else { 'None' })
         $from = [string[]]$(if ($Thaw) { 'None' } else { $zone.update, 'None' })
+        $unread = @()
         if ($Thaw) {
-            # Every controller read first; a file-backed copy holds a value of its own.
+            # Every controller read first; a file-backed copy holds a value of its own. Only a
+            # value set by hand stops the writes: a controller that cannot be read still holds
+            # the freeze's None unless someone changed it meanwhile, and leaving the zone frozen
+            # everywhere is the certain harm. It is not written and is named with its command.
             $other = @(foreach ($server in @($zone.servers.Keys)) {
                     try {
                         $seen = Invoke-TkRemote -Server $server -Name ReadZone -Arguments @($zone.name) | Select-Object -Last 1
                         if ($seen -and $seen.Ds -and @('None', $zone.update) -notcontains $seen.Update) { "$server shows $(ConvertTo-TkSafeText $seen.Update)" }
                     } catch {
-                        $failed++
-                        Write-Warning "$($zone.name) on $server is not set back from the freeze and takes no client registration; run: $(Get-TkThawLine $zone $server)"
-                        Write-Warning "  the reason: $(ConvertTo-TkSafeText $_.Exception.Message)"
-                        "$server could not be read"
+                        $failed++; $unread += $server
+                        Write-TkThawWarning -Zone $zone -Server $server -Reason $_.Exception.Message
                     }
                 })
             if ($other.Count -gt 0) {
-                Write-Warning "$($zone.name) is left as it is on every controller: $($other -join ', '), so the script did not set it back: the zone's update setting is one value the controllers replicate, and a write on any one would replace a value a person set on another at the next directory poll. Check the setting on each controller once replication has run."
+                Write-Warning "$($zone.name) is left as it is on every controller: $($other -join ', '), so the script did not set it back: the zone's update setting is one value the controllers replicate, and a write on any one would replace a value a person set on another at the next directory poll. Check the setting on each controller once replication has run; where it still reads None, set it by hand: $((@($zone.servers.Keys) | ForEach-Object { Get-TkThawLine $zone $_ }) -join '; ')"
                 continue
             }
         }
-        foreach ($server in @($zone.servers.Keys)) {
+        foreach ($server in @($zone.servers.Keys | Where-Object { $unread -notcontains $_ })) {
             try {
                 $now = Invoke-TkRemote -Server $server -Name SetZoneUpdate -Arguments @($zone.name, $want, $from) | Select-Object -Last 1
                 if ($now.Type -eq 'Secondary' -or $now.Update -eq $want -or ($Thaw -and $now.Before -ne 'None')) { continue }
@@ -2877,8 +2892,7 @@ function Write-TkZoneUpdate {
             } catch {
                 if (-not $Thaw) { throw }
                 $failed++
-                Write-Warning "$($zone.name) on $server is not set back from the freeze and takes no client registration; run: $(Get-TkThawLine $zone $server)"
-                Write-Warning "  the reason: $(ConvertTo-TkSafeText $_.Exception.Message)"
+                Write-TkThawWarning -Zone $zone -Server $server -Reason $_.Exception.Message
             }
         }
     }
@@ -3675,6 +3689,7 @@ function Get-TkPhase4 {
                                 # freeze's reverse, which comes after, sets it back and reads it back.
                                 if ($now.Update -ne $zone.update -and $now.Update -ne 'None') { throw "$($zone.name) on $($controller.name) loads with update $($now.Update), not $($zone.update)" }
                                 # The apex NS set as this controller loaded it: every controller, and Tenko no more.
+                                if ($now.NsError) { throw "the apex NS set of $($zone.name) on $($controller.name) could not be read after the way back: $(ConvertTo-TkSafeText $now.NsError)" }
                                 $hosts = @($now.Ns)
                                 if ($hosts -contains $node -or @($r.controllers | Where-Object { $hosts -notcontains $_.name }).Count -gt 0) { throw "$($zone.name) on $($controller.name) names the name servers $(ConvertTo-TkSafeText ($hosts -join ', ')) after the way back, not every controller and no Tenko" }
                                 break
