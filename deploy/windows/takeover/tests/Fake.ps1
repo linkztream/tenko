@@ -133,7 +133,8 @@ function Get-FakeWorld {
         # fixture or a table of fields over it, taken in turn, the last one kept (compare); 429
         # answers before the next report (compareBusy); reports of a serial behind the transfer
         # (compareLags); a write Tenko takes after its flip moves its serial (tenkoWrites).
-        compare = @{}; compareBusy = 0; compareLags = 0; compareNoList = $false; tenkoWrites = $false
+        # A compare that takes compareTakes seconds to answer.
+        compare = @{}; compareBusy = 0; compareLags = 0; compareNoList = $false; tenkoWrites = $false; compareTakes = 0
         # The clock the window reads: each sleep moves it.
         epoch = [datetime]::new(2026, 12, 2, 10, 0, 0, [System.DateTimeKind]::Utc); slept = 0
         locator = @{ name = "dc1.$($script:FakeDomain)"; address = '192.0.2.11' }
@@ -597,8 +598,9 @@ function Get-FakeCompare {
 }
 
 function Invoke-FakeTenko {
-    param([string]$Method, [string]$Path, [object]$Body)
+    param([string]$Method, [string]$Path, [object]$Body, [int]$TimeoutMs)
     $w = $script:world
+    if (-not $TimeoutMs) { $TimeoutMs = $script:TkHttpTimeoutMs }
     [void]$w.tenkoCalls.Add("$Method $Path")
     if ($Path -like '/migrate/mirrors*' -and -not $w.atMirror) { $w.atMirror = "$($w.calls.Count)/$($w.answers.Count)" }
     if ($w.failRoute -and "$Method $Path" -match $w.failRoute -and -not $w.tenkoFailed -and $w.failSkip-- -le 0) { $w.tenkoFailed = $true; throw "Tenko refused $Method $Path with 503 injected" }
@@ -691,7 +693,13 @@ function Invoke-FakeTenko {
             if ($Body.to -eq 'primary') { $w.tenkoNs[$w.tzones[$Matches[1]].name] = @($Body.ns) }
             return [ordered]@{ serial = 9 }
         }
-        '^POST /dns/zones/([^/]+)/compare$' { return (Get-FakeCompare $w.tzones[$Matches[1]]) }
+        '^POST /dns/zones/([^/]+)/compare$' {
+            # A compare that runs compareTakes seconds: a read limit below that gets no answer,
+            # as Invoke-TkHttp reports it.
+            if ($w.compareTakes * 1000 -gt $TimeoutMs) { $late = [System.Exception]::new("Tenko's answer took longer than $($TimeoutMs / 1000) s"); $late.Data['tk.timeout'] = $true; throw $late }
+            $w.slept += $w.compareTakes
+            return (Get-FakeCompare $w.tzones[$Matches[1]])
+        }
         '^DELETE /dns/zones/(.+)$' { $w.tzones.Remove($Matches[1]); return $null }
         # The script reads a zone from the list and never changes one: no GET or PATCH of a zone.
         '^POST /dns/' { return [ordered]@{} }
@@ -778,7 +786,7 @@ function Install-FakeWorld {
     Mock Request-TkApproval { $script:TkConn.Pinned = ('ab' * 32); $script:world.atCollect = "$($script:world.calls.Count)/$($script:world.answers.Count)"; $script:world.atMirror = ''; '0190d1c2-0000-7000-8000-00000000b001' }
     Mock Test-TkServedRoot { }
     Mock Close-TkSession { }
-    Mock Invoke-TkCall { Invoke-FakeTenko -Method $Method -Path $Path -Body $Body }
+    Mock Invoke-TkCall { Invoke-FakeTenko -Method $Method -Path $Path -Body $Body -TimeoutMs $TimeoutMs }
     Mock Read-TkAnswer {
         if ($script:world.answers.Count -eq 0) { throw "no answer queued for the prompt: $Prompt" }
         $next = $script:world.answers[0]

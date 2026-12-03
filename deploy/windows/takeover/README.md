@@ -218,6 +218,7 @@ differences:
 | A controller holds a zone the discovery did not record | It answered `equal` or `differs` for a zone it was not read with | Collect the plan again |
 | No result for a controller | Tenko's report leaves out a controller that hosts the zone, or names a difference without counts | Run again; if it repeats, the node's compare is at fault |
 | 429 for two minutes, or a serial behind | Another compare kept running on the node, or Tenko's report never reached the transfer's serial, for two minutes of asking (a compare that started may take two more) | Run again once no other compare runs |
+| No answer to a compare in 150 seconds | The script waits for one compare as long as the route's own 120-second deadline and a margin; no answer by then is no result, which never passes | Run again; the node answers 429 while that compare still runs |
 | The copy changed after the compare | Tenko's transfer state or the PDC emulator's serial moved between the compare and the flip | Run again; the zone is taken and compared anew |
 | Past B1 | The first comparison of every zone took longer than B1 | Run again; nothing was flipped |
 | Past B2 | The second comparison and the flips took longer than B2 | Run again; the zones already flipped stay frozen and are converted by the next sitting |

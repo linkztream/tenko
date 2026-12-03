@@ -75,6 +75,7 @@ $script:TkExit = @{ Done = 0; Refused = 1; Failed = 2; Waiting = 3; Disagreed = 
 $script:TkPort = 8443
 $script:TkApprovalAnswerMs = 5000          # the approval's id and nonce must come within 5 s
 $script:TkHttpTimeoutMs = 30000            # one request, connect to last byte
+$script:TkCompareReadMs = 150000           # one compare call: the route's own 120 s deadline (docs/dns.md 10.9) and 30 s
 $script:TkHttpMaxBytes = 4MB               # an answer; resource bound, not a property of the data
 $script:TkJsonMaxDepth = 64
 $script:TkAckWaitSec = 300                 # the check waits 5 minutes for Tenko's first answer to a client
@@ -741,9 +742,13 @@ function Invoke-TkHttp {
         [string]$Path,
         [byte[]]$Body,
         [switch]$Pem,
-        [switch]$NoSession
+        [switch]$NoSession,
+        [int]$TimeoutMs = $script:TkHttpTimeoutMs
     )
     if ($Path -notmatch '^/api/v1/[A-Za-z0-9/_\-.%?=&]*$') { throw "the path $Path is not one the script sends" }
+    # An answer past the time cap is no answer; tk.timeout tells it from a failed connection.
+    $late = [System.Exception]::new("Tenko's answer took longer than $($TimeoutMs / 1000) s")
+    $late.Data['tk.timeout'] = $true
     $watch = [System.Diagnostics.Stopwatch]::StartNew()
     $client = $null
     $ssl = $null
@@ -759,7 +764,7 @@ function Invoke-TkHttp {
         if (-not $connect.Wait($script:TkHttpTimeoutMs)) { throw "Tenko at $($script:TkConn.Host):$($script:TkConn.Port) did not accept a connection within $($script:TkHttpTimeoutMs / 1000) s" }
         if ($null -eq $script:TkConn.Local) { $script:TkConn.Local = ([System.Net.IPEndPoint]$client.Client.LocalEndPoint).Address }
         $network = $client.GetStream()
-        $network.ReadTimeout = $script:TkHttpTimeoutMs
+        $network.ReadTimeout = $TimeoutMs
         $network.WriteTimeout = $script:TkHttpTimeoutMs
         $script:TkConn.LastTls = $null
         try {
@@ -812,7 +817,7 @@ function Invoke-TkHttp {
         $answer = [System.IO.MemoryStream]::new()
         $chunk = [byte[]]::new(16384)
         while ($true) {
-            if ($watch.ElapsedMilliseconds -gt $script:TkHttpTimeoutMs) { throw "Tenko's answer took longer than $($script:TkHttpTimeoutMs / 1000) s" }
+            if ($watch.ElapsedMilliseconds -gt $TimeoutMs) { throw $late }
             $read = $ssl.Read($chunk, 0, $chunk.Length)
             if ($read -le 0) { break }
             $answer.Write($chunk, 0, $read)
@@ -820,6 +825,8 @@ function Invoke-TkHttp {
         }
         return (ConvertFrom-TkHttpAnswer -Bytes $answer.ToArray() -Pem:$Pem)
     } catch [System.IO.IOException] {
+        # A read that waited out the stream's timeout ends here.
+        if ($watch.ElapsedMilliseconds -ge $TimeoutMs) { throw $late }
         throw "the connection to Tenko failed: $($_.Exception.Message)"
     } finally {
         if ($null -ne $ssl) { $ssl.Dispose() }
@@ -875,20 +882,20 @@ function ConvertFrom-TkHttpAnswer {
 
 function Invoke-Tenko {
     # One call to Tenko's API that must succeed; a refusal stops the step with its code.
-    param([string]$Method, [string]$Path, [object]$Body, [int[]]$Expect = @(200, 201, 202, 204))
+    param([string]$Method, [string]$Path, [object]$Body, [int[]]$Expect = @(200, 201, 202, 204), [int]$TimeoutMs = $script:TkHttpTimeoutMs)
     if ($script:TkOffline) {
         # The Windows half of a reverse without Tenko: Tenko's half is recorded as pending.
         $script:TkPending += "$Method $Path"
         return $null
     }
-    return , (Invoke-TkCall -Method $Method -Path $Path -Body $Body -Expect $Expect)
+    return , (Invoke-TkCall -Method $Method -Path $Path -Body $Body -Expect $Expect -TimeoutMs $TimeoutMs)
 }
 
 function Invoke-TkCall {
-    param([string]$Method, [string]$Path, [object]$Body, [int[]]$Expect)
+    param([string]$Method, [string]$Path, [object]$Body, [int[]]$Expect, [int]$TimeoutMs = $script:TkHttpTimeoutMs)
     [byte[]]$bytes = $null
     if ($null -ne $Body) { $bytes = ConvertTo-TkJsonByte $Body }
-    $answer = Invoke-TkHttp -Method $Method -Path "/api/v1$Path" -Body $bytes
+    $answer = Invoke-TkHttp -Method $Method -Path "/api/v1$Path" -Body $bytes -TimeoutMs $TimeoutMs
     if ($Expect -notcontains $answer.Status) {
         $reason = Get-TkField (Get-TkField $answer.Json 'params') 'reason'
         $hint = $(if ($answer.Code -ne 'auth.delegation.refused') { '' }
@@ -3145,12 +3152,14 @@ function Invoke-TkZoneCompare {
     # Tenko's compare of a zone with each controller of the run's plan (docs/dns.md 10.9),
     # asked again every 5 s while another compare runs on the node (429) or, with Serial, while
     # it answers another serial than the transfer the caller waited for (a view that has not
-    # reached that transfer yet); no new try starts two minutes after the first, so the call
-    # ends within four (a compare runs for at most two).
+    # reached that transfer yet); no new try starts two minutes after the first, and a try
+    # waits TkCompareReadMs for its answer, the route's own deadline and a margin. A try that
+    # gets no answer by then is no result, which never passes: the run stops.
     param([string]$ZoneId, [string]$Serial = '')
     $until = (Get-TkUtcNow).AddSeconds(120)
     do {
-        $report = Invoke-Tenko -Method POST -Path "/dns/zones/$ZoneId/compare" -Expect 200, 429
+        try { $report = Invoke-Tenko -Method POST -Path "/dns/zones/$ZoneId/compare" -Expect 200, 429 -TimeoutMs $script:TkCompareReadMs }
+        catch { if ($_.Exception.Data['tk.timeout']) { Exit-TkTakeover 4 "Tenko gave no answer to the compare of the zone $ZoneId within $($script:TkCompareReadMs / 1000) seconds, the compare's own bound and a margin; no zone passes without a result: run the script again (the node answers 429 while that compare still runs)" }; throw }
         if ([string](Get-TkField $report 'code') -cne 'dns.zone.compare.busy' -and (-not $Serial -or [string](Get-TkField $report 'serial') -ceq $Serial)) { return , $report }
         Start-Sleep -Seconds 5
     } while ((Get-TkUtcNow) -lt $until)

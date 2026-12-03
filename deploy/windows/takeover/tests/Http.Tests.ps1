@@ -322,12 +322,25 @@ Describe 'The chain build' {
 
 Describe 'A slow answer' {
     # Last, since the server keeps sleeping after the client gave up.
-    It 'is refused after the time cap' {
+    It 'is read when the call names a longer cap than one request''s' {
+        Use-TestConnection
+        $script:TkHttpTimeoutMs = 1000
+        $server.delayMs = 3000
+        $server.answer = Get-TestAnswer
+        (Invoke-TkHttp -Method GET -Path '/api/v1/health' -NoSession -TimeoutMs 10000).Status | Should -Be 200
+        $server.delayMs = 0
+        $script:TkHttpTimeoutMs = 30000
+    }
+
+    It 'is refused after the time cap, marked as no answer' {
         Use-TestConnection
         $script:TkHttpTimeoutMs = 10000
         $server.delayMs = 14000
         $server.answer = Get-TestAnswer
-        { Invoke-TkHttp -Method GET -Path '/api/v1/health' -NoSession } | Should -Throw
+        $failure = $null
+        try { [void](Invoke-TkHttp -Method GET -Path '/api/v1/health' -NoSession) } catch { $failure = $_.Exception }
+        $failure.Message | Should -BeLike "Tenko's answer took longer than 10 s*"
+        $failure.Data['tk.timeout'] | Should -BeTrue
         $server.delayMs = 0
         $script:TkHttpTimeoutMs = 30000
     }

@@ -728,6 +728,20 @@ Describe 'Tenko''s compare in the DNS window' {
         foreach ($zone in @($script:world.zones.Keys)) { foreach ($dc in 'dc1', 'dc2') { $script:world.zones[$zone][$dc].Update | Should -Be 'NonsecureAndSecure' -Because "$zone on $dc" } }
     }
 
+    It 'takes a compare that answers after one request''s 30 s as a result: the call waits the route''s 120 s and a margin' {
+        $script:world.compareTakes = 60
+        Invoke-FakeRun -Answers $script:FirstSitting | Should -Be 3 -Because $script:lastError
+        @($script:world.tzones.Values | Where-Object { $_.kind -eq 'primary' }).Count | Should -Be 3
+    }
+
+    It 'stops with exit 4 before any flip, the zones set back, when a compare never answers: no result never passes' {
+        $script:world.compareTakes = 100000
+        Invoke-FakeRun -Answers $script:FirstSitting | Should -Be 4 -Because $script:lastError
+        $script:lastError | Should -Match '^Tenko gave no answer to the compare of the zone \S+ within 150 seconds, .*run the script again'
+        @($script:world.tenkoCalls | Where-Object { $_ -match 'flip$' }) | Should -BeNullOrEmpty
+        foreach ($zone in @($script:world.zones.Keys)) { foreach ($dc in 'dc1', 'dc2') { $script:world.zones[$zone][$dc].Update | Should -Be 'NonsecureAndSecure' -Because "$zone on $dc" } }
+    }
+
     It 'refuses a controller that refuses the transfer at once, without a wait' {
         $script:world.compare['corp.example.test|dc2'] = @('refused')
         Invoke-FakeRun -Answers $script:FirstSitting | Should -Be 4 -Because $script:lastError
