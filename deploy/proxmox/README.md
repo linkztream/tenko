@@ -362,7 +362,7 @@ matches its SHA-256, and Docker only from Docker's signed apt repository. More i
 ## Testing
 
 ```bash
-bash deploy/proxmox/test/run.sh     # as root in WSL or on Linux with Docker; --no-container skips (c), (e) to (g)
+bash deploy/proxmox/test/run.sh     # as root in WSL or on Linux with Docker; --no-container skips (c), (e) to (g); (a) always needs Docker
 TENKO_TEST_BINARY=<musl tenko> TENKO_TEST_NEWER=<the same, a higher version> \
   TENKO_TEST_IMAGE_VERSION=<x.y.z> bash deploy/proxmox/test/run.sh
 ```

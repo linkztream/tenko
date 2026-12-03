@@ -57,7 +57,7 @@ printf '[Time]\nNTP=192.0.2.5\nFallbackNTP=\nRootDistanceMaxSec=30\nPollInterval
 chmod 644 /etc/systemd/timesyncd.conf.d/lab-dc1.conf
 timedatectl set-ntp true
 systemctl restart systemd-timesyncd
-timedatectl show-timesync --property=SystemNTPServers --value | grep -qx '192.0.2.5' ||
+timedatectl show-timesync --property=SystemNTPServers --value | grep -x '192.0.2.5' >/dev/null ||
   fail "systemd-timesyncd did not take dc1 as its server (timedatectl show-timesync)"
 
 say "the installer"

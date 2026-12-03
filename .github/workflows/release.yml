@@ -411,12 +411,12 @@ jobs:
           set -euo pipefail
           bin="target/${TARGET}/release/tenko"
           file "$bin"
-          if ! file "$bin" | grep -Eq 'statically linked|static-pie linked'; then
+          if ! file "$bin" | grep -E 'statically linked|static-pie linked' >/dev/null; then
             echo "::error::The Linux binary is not statically linked."
             exit 1
           fi
           # ldd prints 'not a dynamic executable' (exit 1) or 'statically linked' for a static one.
-          if ldd "$bin" 2>&1 | grep -q '=>'; then
+          if ldd "$bin" 2>&1 | grep '=>' >/dev/null; then
             echo "::error::ldd lists shared libraries for the Linux binary."
             exit 1
           fi

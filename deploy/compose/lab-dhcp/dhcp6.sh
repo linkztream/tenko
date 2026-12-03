@@ -255,7 +255,7 @@ v6_rapid_commit_ok() {
 }
 
 # v6_renewed <service>: a RENEW6 event with the address of the first binding.
-v6_renewed() { v6_events "$1" | grep -q "^RENEW6 ip6=${v6_ip[$1]} "; }
+v6_renewed() { v6_events "$1" | grep "^RENEW6 ip6=${v6_ip[$1]} " >/dev/null; }
 
 v6_interface_id_ok() {
   local out

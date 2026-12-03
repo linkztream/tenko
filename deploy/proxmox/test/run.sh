@@ -43,8 +43,9 @@ syntax_and_shellcheck() {
   for f in "${files[@]}"; do
     if bash -n "$f"; then echo "bash -n ok: $f"; else echo "bash -n FAIL: $f"; rc=1; fi
   done
-  # One pinned version here and in CI: the floating tag `stable` moved to 0.12.0 on 2026-12-03
-  # and its new checks turned a green main red; an installed shellcheck would differ again.
+  # Pinned, the same here and in CI's deploy-scripts job: the floating tag `stable` moved to
+  # 0.12.0 on 2026-12-03 and its new checks turned a green main red; an installed shellcheck
+  # would differ again. (CI's unit-check job still runs the runner's own shellcheck.)
   local image=koalaman/shellcheck:v0.12.0@sha256:58f379f5dc85dd049c9795f66706745f7cf9c8638f5149f4a5b87c0d42de4149
   if docker run --rm -v "$PWD:/mnt" -w /mnt "$image" -x -P SCRIPTDIR -S warning "${files[@]}"; then
     echo "shellcheck -x -P SCRIPTDIR -S warning: clean (${#files[@]} files, ${image%@*})"

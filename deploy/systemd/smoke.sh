@@ -664,7 +664,7 @@ step_kek() {
   step "4. the key came from the systemd credential, not from a plain file"
   wait_for 30 "the journal shows the credential being loaded" \
     bash -c "journalctl '_SYSTEMD_INVOCATION_ID=$(svc InvocationID)' --no-pager | grep -q 'loaded the key-encryption key from a systemd credential'"
-  if invocation_journal | grep -Eq 'PLAIN FILE|no OS protection'; then
+  if invocation_journal | grep -E 'PLAIN FILE|no OS protection' >/dev/null; then
     invocation_journal | grep -E 'PLAIN FILE|no OS protection' >&2
     die "the journal of this start warns about a plain key file"
   fi
@@ -877,7 +877,7 @@ step_installer() {
   cmp -s "$REPO_DIR/deploy/systemd/probe.conf" "$DROPIN_DIR/probe.conf" \
     || die "$DROPIN_DIR/probe.conf differs from deploy/systemd/probe.conf: the copy in install.sh is stale"
   info "$DROPIN_DIR/probe.conf is in place, identical to deploy/systemd/probe.conf"
-  systemctl show -p AmbientCapabilities --value "$UNIT_NAME" | grep -qi cap_net_raw \
+  systemctl show -p AmbientCapabilities --value "$UNIT_NAME" | grep -i cap_net_raw >/dev/null \
     || die "AmbientCapabilities lacks cap_net_raw with the drop-in in place"
   api_set_roles controller,dns,dhcp,probe
   pid="$(svc MainPID)"
@@ -887,7 +887,7 @@ step_installer() {
   wait_for 30 "the log says which method the dhcp role probes an address with" \
     bash -c "journalctl '_SYSTEMD_INVOCATION_ID=$(svc InvocationID)' --no-pager | grep -q 'the dhcp role probes an address'"
   info "$(invocation_journal | grep -o 'the dhcp role probes an address.*' | head -n 1)"
-  if invocation_journal | grep -q 'conflict detection is off'; then
+  if invocation_journal | grep 'conflict detection is off' >/dev/null; then
     invocation_journal | grep 'conflict detection is off' >&2
     die "the log says conflict detection is off although the probe role runs"
   fi
@@ -900,7 +900,7 @@ step_installer() {
   # and the node runs the stored set, the controller alone.
   cmp -s "$REPO_DIR/deploy/systemd/probe.conf" "$DROPIN_DIR/probe.conf" \
     || die "$DROPIN_DIR/probe.conf is gone or differs after --reconfigure --roles controller under the Home profile"
-  invocation_journal | grep -q "roles controller (the node.s stored set)" \
+  invocation_journal | grep "roles controller (the node.s stored set)" >/dev/null \
     || die "the node does not run the stored roles controller after --reconfigure --roles controller"
   info "--reconfigure --roles controller keeps every role prepared (Home); the controller runs alone"
 }
@@ -920,7 +920,7 @@ step_local_stop() {
   wait_ready 120
   : > "$COOKIE_JAR"
   api_login
-  api GET /nodes/1/roles | grep -q node.roles.stopped_locally || die "the role answer lacks node.roles.stopped_locally"
+  api GET /nodes/1/roles | grep node.roles.stopped_locally >/dev/null || die "the role answer lacks node.roles.stopped_locally"
   [[ "$(api GET /system/status | jget node.roles)" == '["controller"]' ]] || die "the dns role runs although it is stopped"
   for path in "$stop" /etc/tenko; do
     if runuser -u tenko -- test -w "$path" < /dev/null; then die "the service account can write $path"; fi

@@ -492,7 +492,7 @@ jobs:
         run: |
           set -euo pipefail
           cargo build --release --locked -p tenko --target x86_64-unknown-linux-musl
-          file target/x86_64-unknown-linux-musl/release/tenko | grep -Eq 'statically linked|static-pie linked'
+          file target/x86_64-unknown-linux-musl/release/tenko | grep -E 'statically linked|static-pie linked' >/dev/null
       # As in the release: the shipped binary starts on a CPU without AVX (QEMU's qemu64).
       - name: Run the shipped binary on a CPU without AVX
         run: |

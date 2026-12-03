@@ -141,7 +141,7 @@ row_fuzz_dns_wire() {
     echo "RSS kB: $rss_start -> $rss_end"
   } >>"$EVIDENCE/rows/fuzz.dns_wire.log"
   # A panic in the journal during the run.
-  if journalctl -u tenko --no-pager 2>/dev/null | grep -qiE 'panic|SIGSEGV|SIGABRT'; then
+  if journalctl -u tenko --no-pager 2>/dev/null | grep -iE 'panic|SIGSEGV|SIGABRT' >/dev/null; then
     row_reason="the journal shows a panic or a fatal signal during the run"
     return 1
   fi

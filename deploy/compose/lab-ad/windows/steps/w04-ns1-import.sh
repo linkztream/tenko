@@ -49,7 +49,7 @@ sys.exit(1 if strange or report.get("claimable_next") else 0)
 EOF
 done
 py 'str(any(n["name"].rstrip(".") == "srv1.corp.example.test" and n["claimant"].upper() == "SRV1$" for n in v["claimable_names"]))' \
-  <"$STEP_DIR/dry-run-corp.example.test.json" | grep -qx True ||
+  <"$STEP_DIR/dry-run-corp.example.test.json" | grep -x True >/dev/null ||
   fail "srv1.corp.example.test is not claimable by SRV1\$ (dry-run-corp.example.test.json)"
 
 say "the imports"

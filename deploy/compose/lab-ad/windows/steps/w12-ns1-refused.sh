@@ -11,7 +11,7 @@
 assert_clock
 records 2.0.192.in-addr.arpa 20 >"$STEP_DIR/w12.txt"
 py 'str(any(s["name"].rstrip(".") == "20.2.0.192.in-addr.arpa" and r.get("target", "").rstrip(".") == "srv1.corp.example.test"
-  for s in v["items"] if s["type"] == "PTR" for r in s["records"]))' <"$STEP_DIR/w12.txt" | grep -qx True ||
+  for s in v["items"] if s["type"] == "PTR" for r in s["records"]))' <"$STEP_DIR/w12.txt" | grep -x True >/dev/null ||
   fail "20.2.0.192.in-addr.arpa no longer points at srv1 (w12.txt)"
 audit dns.update.refuse "$(date -u -d '-15 min' +%Y-%m-%dT%H:%M:%SZ)" "$STEP_DIR/audit-refuse.json"
 (($(mentions "$STEP_DIR/audit-refuse.json" 'SRV1$') > 0)) || fail "no dns.update.refuse names the owner SRV1\$ (audit-refuse.json)"

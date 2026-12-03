@@ -180,7 +180,7 @@ details() { jqb '[(.findings // [])[] | .code + ": " + .detail] | join("; ")'; }
 has_code() { [[ ",$(codes)," == *",$1,"* ]]; }
 no_findings() { [[ -z "$(codes)" ]]; }
 # The self-test answered (2xx) and found nothing.
-spn_listed() { in_samba samba-tool spn list 'TENKO-DNS$' | grep -qiF "$spn2"; }
+spn_listed() { in_samba samba-tool spn list 'TENKO-DNS$' | grep -iF "$spn2" >/dev/null; }
 clean_check() { [[ "$api_status" == 2* ]] && no_findings; }
 otp_refused() { ! in_client bash -c "kinit 'TENKO-DNS\$@$realm' < /lab/secrets/otp >/dev/null 2>&1"; }
 no_otp() { ! grep -qF -f "$work/secrets/otp" <<<"$answers"; }

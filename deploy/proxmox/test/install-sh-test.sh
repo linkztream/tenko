@@ -916,11 +916,11 @@ mkdir -p /srv/taken /srv/empty
 echo x >/srv/taken/file
 out="$(bash /i/install.sh "${install_args[@]}" --data-dir /srv/taken 2>&1)"; rc=$?
 [ "$rc" = 2 ] && pass "a directory with files that is not the account's: exit 2" || { fail "taken: exit ${rc}"; printf '%s\n' "$out" | sed 's/^/      /'; }
-printf '%s\n' "$out" | grep -q 'exists, is not empty, and is not the account' && pass "says why" || fail "no reason given"
+printf '%s\n' "$out" | grep 'exists, is not empty, and is not the account' >/dev/null && pass "says why" || fail "no reason given"
 check "nothing was installed" test ! -e /etc/tenko/tenko.toml
 out="$(bash /i/install.sh "${install_args[@]}" --dry-run --data-dir /srv/empty 2>&1)"; rc=$?
 [ "$rc" = 0 ] && pass "an empty directory is taken (dry run)" || { fail "empty: exit ${rc}"; printf '%s\n' "$out" | sed 's/^/      /'; }
-printf '%s\n' "$out" | grep -q 'chown tenko:tenko /srv/empty' && pass "and becomes the account's" || fail "no chown line"
+printf '%s\n' "$out" | grep 'chown tenko:tenko /srv/empty' >/dev/null && pass "and becomes the account's" || fail "no chown line"
 
 echo "-- install"
 out="$(bash /i/install.sh "${install_args[@]}" 2>&1)"; rc=$?
@@ -975,21 +975,21 @@ grep -q 'dns role answering' /tmp/serve.log && pass "the dns role answers on por
 grep -q 'THE KEY-ENCRYPTION KEY IS A PLAIN FILE' /tmp/serve.log && pass "the file provider warns, as documented" || fail "no file-provider warning"
 token="$(as_tenko "$current" setup token --config /etc/tenko/tenko.toml --data-dir /var/lib/tenko 2>/dev/null)"
 [ -n "$token" ] && pass "tenko setup token prints a token" || fail "no setup token"
-printf '%s' "$token" | grep -Eq '^[A-Z2-7]{5}(-[A-Z2-7]{5}){3}$' && pass "the token has the token's shape" || fail "token shape: ${token}"
+printf '%s' "$token" | grep -E '^[A-Z2-7]{5}(-[A-Z2-7]{5}){3}$' >/dev/null && pass "the token has the token's shape" || fail "token shape: ${token}"
 out="$(bash /i/install.sh --setup-token 2>&1)"; rc=$?
 [ "$rc" = 0 ] && [ "$out" = "$token" ] && pass "install.sh --setup-token prints the same token, alone" || fail "--setup-token: exit ${rc}: ${out}"
 if command -v script >/dev/null 2>&1; then
   out="$(script -qec 'bash /i/tty-check.sh' /dev/null 2>&1)"
-  printf '%s\n' "$out" | grep -q 'parent tty=[1-9]' && pass "under a pseudo terminal, root's shell has a controlling terminal" || fail "no tty for the parent: ${out}"
-  printf '%s\n' "$out" | grep -q 'child tty=0 ' && pass "as_tenko: the account's process has no controlling terminal" || fail "the account's process has a tty: ${out}"
-  printf '%s\n' "$out" | grep -q 'stdin=/dev/null' && pass "as_tenko: standard input is /dev/null" || fail "stdin: ${out}"
-  printf '%s\n' "$out" | grep -q 'session=own' && pass "as_tenko: the account's process is in a session of its own" || fail "session: ${out}"
+  printf '%s\n' "$out" | grep 'parent tty=[1-9]' >/dev/null && pass "under a pseudo terminal, root's shell has a controlling terminal" || fail "no tty for the parent: ${out}"
+  printf '%s\n' "$out" | grep 'child tty=0 ' >/dev/null && pass "as_tenko: the account's process has no controlling terminal" || fail "the account's process has a tty: ${out}"
+  printf '%s\n' "$out" | grep 'stdin=/dev/null' >/dev/null && pass "as_tenko: standard input is /dev/null" || fail "stdin: ${out}"
+  printf '%s\n' "$out" | grep 'session=own' >/dev/null && pass "as_tenko: the account's process is in a session of its own" || fail "session: ${out}"
   for tool in runuser setpriv su; do
     if ! command -v "$tool" >/dev/null 2>&1; then echo "SKIP  as_tenko --stdin through ${tool}: not in this image"; continue; fi
-    printf '%s\n' "$out" | grep -qx "stdin ${tool} line=pw token=tok proxy= user=tenko tty=0" &&
+    printf '%s\n' "$out" | grep -x "stdin ${tool} line=pw token=tok proxy= user=tenko tty=0" >/dev/null &&
       pass "as_tenko --stdin through ${tool}: the pipe and the token reach the account, root's proxy does not, no terminal" || fail "--stdin through ${tool}: ${out}"
   done
-  printf '%s\n' "$out" | grep -q 'terminal .*reads a pipe, never a terminal' && pass "as_tenko --stdin refuses a terminal" || fail "--stdin on a terminal: ${out}"
+  printf '%s\n' "$out" | grep 'terminal .*reads a pipe, never a terminal' >/dev/null && pass "as_tenko --stdin refuses a terminal" || fail "--stdin on a terminal: ${out}"
 else
   echo "SKIP  script is not installed here: the terminal check"
 fi
@@ -999,7 +999,7 @@ kill -TERM "$pid"; status=0; wait "$pid" || status=$?
 echo "-- the same version again"
 out="$(bash /i/install.sh "${install_args[@]}" 2>&1)"; rc=$?
 [ "$rc" = 0 ] && pass "rerun exit 0" || fail "rerun exit ${rc}"
-printf '%s\n' "$out" | grep -q 'nothing was changed' && pass "rerun: nothing was changed" || { fail "rerun changed something"; printf '%s\n' "$out" | sed 's/^/      /'; }
+printf '%s\n' "$out" | grep 'nothing was changed' >/dev/null && pass "rerun: nothing was changed" || { fail "rerun changed something"; printf '%s\n' "$out" | sed 's/^/      /'; }
 
 echo "-- --reconfigure --roles controller"
 out="$(bash /i/install.sh "${install_args[@]}" --reconfigure --roles controller 2>&1)"; rc=$?
@@ -1016,7 +1016,7 @@ printf 'binary' >/var/lib/tenko/updates/0.0.1/tenko
 out="$(bash /i/install.sh --yes --uninstall 2>&1)"; rc=$?
 [ "$rc" = 0 ] && pass "uninstall exit 0" || { fail "uninstall exit ${rc}"; printf '%s\n' "$out" | sed 's/^/      /'; }
 check "a root-owned updates/ stays" test -f /var/lib/tenko/updates/0.0.1/tenko
-printf '%s\n' "$out" | grep -q "is not the account's own directory" && pass "and the closing lines say so" || fail "no line about the owner"
+printf '%s\n' "$out" | grep "is not the account's own directory" >/dev/null && pass "and the closing lines say so" || fail "no line about the owner"
 rm -rf /var/lib/tenko/updates
 out="$(bash /i/install.sh "${install_args[@]}" 2>&1)"; rc=$?
 [ "$rc" = 0 ] && pass "reinstall exit 0" || { fail "reinstall exit ${rc}"; printf '%s\n' "$out" | sed 's/^/      /'; }
@@ -1030,7 +1030,7 @@ as_tenko sh -c 'mkdir -p /var/lib/tenko/updates/0.0.1 /var/lib/tenko/updates/0.0
 out="$(bash /i/install.sh --yes --uninstall 2>&1)"; rc=$?
 [ "$rc" = 0 ] && pass "uninstall exit 0" || { fail "uninstall exit ${rc}"; printf '%s\n' "$out" | sed 's/^/      /'; }
 check "updates/ removed" test ! -e /var/lib/tenko/updates
-printf '%s\n' "$out" | grep -q 'Removed /var/lib/tenko/updates' && pass "the closing lines say so" || fail "no updates line in the output"
+printf '%s\n' "$out" | grep 'Removed /var/lib/tenko/updates' >/dev/null && pass "the closing lines say so" || fail "no updates line in the output"
 check "command line removed" test ! -e /opt/tenko/cli/tenko -a ! -e /etc/profile.d/tenko-cli.sh -a ! -e /usr/local/sbin/tenko
 check "unit removed" test ! -e /etc/systemd/system/tenko.service
 check "drop-ins removed" test ! -e /etc/systemd/system/tenko.service.d
@@ -1040,7 +1040,7 @@ check "key kept" test -f /etc/tenko/kek.key
 echo "-- install again: the key and the configuration are kept"
 out="$(bash /i/install.sh "${install_args[@]}" 2>&1)"; rc=$?
 [ "$rc" = 0 ] && pass "reinstall exit 0" || { fail "reinstall exit ${rc}"; printf '%s\n' "$out" | sed 's/^/      /'; }
-printf '%s\n' "$out" | grep -q 'Keeping the key-encryption key file' && pass "the key file is kept" || fail "key not kept"
+printf '%s\n' "$out" | grep 'Keeping the key-encryption key file' >/dev/null && pass "the key file is kept" || fail "key not kept"
 check "the key is unchanged" sh -c '[ "$(sha256sum </etc/tenko/kek.key)" = "'"$key_before"'" ]'
 
 echo "-- --uninstall --purge leaves everything while a process of the account runs"
@@ -1053,7 +1053,7 @@ sleeper=$!
 sleep 1
 out="$(bash /i/install.sh --yes --uninstall --purge 2>&1)"; rc=$?
 [ "$rc" = 1 ] && pass "purge with a running process of the account: exit 1" || { fail "purge exit ${rc}"; printf '%s\n' "$out" | sed 's/^/      /'; }
-printf '%s\n' "$out" | grep -q 'Processes of the account tenko are still running' && pass "says why" || fail "no reason given"
+printf '%s\n' "$out" | grep 'Processes of the account tenko are still running' >/dev/null && pass "says why" || fail "no reason given"
 check "data kept" test -d /var/lib/tenko/store
 check "key kept" test -f /etc/tenko/kek.key
 check "account kept" id tenko

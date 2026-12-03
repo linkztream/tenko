@@ -184,7 +184,7 @@ lease_ok() {
 
 # renewed <network>: a RENEW event with the same address, after the first binding.
 renewed() {
-  events_of "$1" | grep -q "^RENEW ip=${leased[$1]} "
+  events_of "$1" | grep "^RENEW ip=${leased[$1]} " >/dev/null
 }
 
 # ---------------------------------------------------------------------------------------
