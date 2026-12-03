@@ -235,6 +235,12 @@ Describe 'The node''s address' {
         { Connect-TkNode -Address 'tenko.corp.example.test' } | Should -Throw '*TLS to*'
         $script:tried | Should -Be @('192.0.2.53') -Because 'a TLS refusal is no reason to try another address'
     }
+
+    It 'falls back to the next address when one answers nothing within the time cap' {
+        Mock Invoke-TkHttp { $script:tried += [string]$script:TkConn.Address; if ($script:tried.Count -eq 1) { $late = [System.Exception]::new("Tenko's answer took longer than 30 s"); $late.Data['tk.timeout'] = $true; throw $late }; @{ Status = 200; Json = @{ version = '0.0.0-test' } } }
+        Connect-TkNode -Address 'tenko.corp.example.test' 3>$null
+        $script:tried | Should -Be @('192.0.2.53', '2001:db8::53')
+    }
 }
 
 Describe 'A refused collect' {

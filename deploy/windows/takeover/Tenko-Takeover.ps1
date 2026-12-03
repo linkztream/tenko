@@ -1135,8 +1135,9 @@ function Connect-TkNode {
             $health = Invoke-TkHttp -Method GET -Path '/api/v1/health' -NoSession
             break
         } catch {
-            # Only an address that takes no connection is passed over; any other failure stops.
-            if ($i -eq $candidates.Count - 1 -or $_.Exception.Message -notmatch 'did not accept a connection|the connection to Tenko failed') { throw }
+            # Only an address that takes no connection, or answers nothing within the time cap, is
+            # passed over; any other failure stops.
+            if ($i -eq $candidates.Count - 1 -or ($_.Exception.Message -notmatch 'did not accept a connection|the connection to Tenko failed' -and -not $_.Exception.Data['tk.timeout'])) { throw }
             Write-Warning "Tenko at $($candidates[$i]) takes no connection ($($_.Exception.Message)); trying $($candidates[$i + 1])"
         }
     }
