@@ -206,33 +206,90 @@ fn expand_sid(name: &str) -> String {
     }
 }
 
-/// Where the next section of an SDDL string begins (`G:`, `D:` or `S:`), or the end. A SID
-/// is `S-…`, never `S:`, so it does not end a section.
-fn section_end(text: &str) -> usize {
-    ["G:", "D:", "S:"]
-        .iter()
-        .filter_map(|tag| text.find(tag))
-        .min()
-        .unwrap_or(text.len())
+/// The indices of the bytes of `text` that stand outside every entry: not inside a
+/// parenthesis or a quoted string of a condition, an entry's own opening and closing
+/// parenthesis included. `None` when a parenthesis or a quotation mark is not closed.
+fn top_level(text: &str) -> Option<Vec<usize>> {
+    let (mut depth, mut quoted, mut top) = (0_usize, false, Vec::new());
+    for (at, byte) in text.bytes().enumerate() {
+        match byte {
+            b'"' if depth > 0 => quoted = !quoted,
+            _ if quoted => {}
+            b'(' => {
+                if depth == 0 {
+                    top.push(at);
+                }
+                depth += 1;
+            }
+            b')' => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    top.push(at);
+                }
+            }
+            _ if depth == 0 => top.push(at),
+            _ => {}
+        }
+    }
+    (depth == 0 && !quoted).then_some(top)
 }
 
 /// Parses the owner and the discretionary list of an SDDL string
-/// (`O:BAG:…D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)`).
+/// (`O:BAG:…D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)`). A section tag counts only outside the
+/// entries, so a string inside a condition cannot end the list early. Text the parser cannot
+/// account for is `None`, which refuses (fail closed): something before the first tag, a tag
+/// twice, an unclosed parenthesis or quotation mark, a flag it does not know, or anything
+/// between or after the entries.
 pub fn parse_sddl(sddl: &str) -> Option<Descriptor> {
     let sddl = sddl.trim();
-    let owner_start = sddl.find("O:")? + 2;
-    let owner_end = owner_start + section_end(&sddl[owner_start..]);
-    let owner = expand_sid(sddl[owner_start..owner_end].trim());
-    let dacl_start = sddl.find("D:")? + 2;
-    let dacl = &sddl[dacl_start..];
-    let dacl = &dacl[..section_end(dacl)];
-    let (flags, aces) = dacl.find('(').map_or((dacl, ""), |at| dacl.split_at(at));
-    let protected = flags.contains('P');
+    let bytes = sddl.as_bytes();
+    // A SID is `S-…`, never `S:`, so only a tag is a letter of these before a colon.
+    let tags: Vec<(u8, usize)> = top_level(sddl)?
+        .into_iter()
+        .filter(|&at| b"OGDS".contains(&bytes[at]) && bytes.get(at + 1) == Some(&b':'))
+        .map(|at| (bytes[at], at))
+        .collect();
+    if tags.first().map(|&(_, at)| at) != Some(0) {
+        return None;
+    }
+    let mut sections = std::collections::BTreeMap::new();
+    for (n, &(tag, at)) in tags.iter().enumerate() {
+        let end = tags.get(n + 1).map_or(sddl.len(), |&(_, next)| next);
+        if sections.insert(tag, &sddl[at + 2..end]).is_some() {
+            return None;
+        }
+    }
+    let owner = sections.get(&b'O')?.trim();
+    if owner.is_empty() {
+        return None;
+    }
+    let owner = expand_sid(owner);
+    let dacl = *sections.get(&b'D')?;
+    let top = top_level(dacl)?;
+    let first = top
+        .iter()
+        .position(|&at| dacl.as_bytes()[at] == b'(')
+        .unwrap_or(top.len());
+    let mut flags = &dacl[..top.get(first).copied().unwrap_or(dacl.len())];
+    let mut protected = false;
+    while !flags.is_empty() {
+        let flag = ["NO_ACCESS_CONTROL", "P", "AI", "AR"]
+            .into_iter()
+            .find(|flag| flags.starts_with(flag))?;
+        protected |= flag == "P";
+        flags = &flags[flag.len()..];
+    }
     let mut entries = Vec::new();
-    for ace in aces.split(')').map(str::trim).filter(|ace| !ace.is_empty()) {
-        let ace = ace.strip_prefix('(')?;
-        let fields: Vec<&str> = ace.split(';').collect();
-        if fields.len() < 6 {
+    for pair in top[first..].chunks(2) {
+        let &[open, close] = pair else {
+            return None;
+        };
+        if dacl.as_bytes()[open] != b'(' || dacl.as_bytes()[close] != b')' {
+            return None;
+        }
+        // A condition or an attribute is the seventh field, the rest of the entry.
+        let fields: Vec<&str> = dacl[open + 1..close].splitn(7, ';').collect();
+        if fields.len() < 6 || fields[..6].iter().any(|field| field.contains(['(', ')', '"'])) {
             return None;
         }
         let flags = fields[1]
@@ -598,6 +655,36 @@ mod tests {
 
         assert_eq!(parse_sddl("not sddl"), None);
         assert_eq!(parse_sddl("O:BAD:P(A;OICI)"), None);
+    }
+
+    /// A section tag inside an entry, such as a string of a condition, does not end the list,
+    /// and text the parser cannot account for is not read at all.
+    #[test]
+    fn sddl_sections_end_outside_the_entries_only() {
+        let hidden = format!(
+            "O:BAG:SYD:P(XD;;FA;;;WD;(@User.x==\"S:\"))(A;OICI;FA;;;{SERVICE_SID})\
+             (A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"
+        );
+        let descriptor = parse_sddl(&hidden).expect("parses");
+        assert_eq!(descriptor.entries.len(), 4, "{descriptor:?}");
+        assert_eq!(descriptor.entries[1].sid, SERVICE_SID);
+        // A parenthesis inside a string of a condition is not one of the list's.
+        let quoted = "O:BAG:SYD:(XA;;FA;;;WD;(@User.x==\")D:\"))(A;;FA;;;BU)";
+        let descriptor = parse_sddl(quoted).expect("parses");
+        assert_eq!(descriptor.entries.len(), 2, "{descriptor:?}");
+        for unread in [
+            "O:BAG:SYD:P(A;;FA;;;SY",
+            "O:BAG:SYD:P(A;;FA;;;SY))",
+            "O:BAG:SYD:P(A;;FA;;;SY)x",
+            "O:BAG:SYD:P(A;;FA;;;SY) (A;;FA;;;BU)",
+            "O:BAG:SYD:P(XA;;FA;;;WD;(@User.x==\"a))(A;;FA;;;SY)",
+            "O:BAG:SYD:PQ(A;;FA;;;SY)",
+            "O:BAG:SYD:P(A;;FA;;;S-1-5-11(x))",
+            "xO:BAG:SYD:P(A;;FA;;;SY)",
+            "O:BAD:P(A;;FA;;;SY)D:(A;;FA;;;BU)",
+        ] {
+            assert_eq!(parse_sddl(unread), None, "{unread}");
+        }
     }
 
     #[test]

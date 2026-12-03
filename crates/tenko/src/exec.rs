@@ -2631,6 +2631,16 @@ mod tests {
             Ok(vec!["S-1-1-0".to_owned()])
         );
         assert!(writers("O:BAG:DU").is_err());
+        // A section tag in a condition's string neither ends the list nor hides a writer.
+        let account = service_account().id;
+        assert_eq!(
+            writers(&format!(
+                "O:BAG:SYD:P(XD;;FA;;;WD;(@User.x==\"S:\"))(A;OICI;FA;;;{account})\
+                 (A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"
+            )),
+            Ok(vec![account])
+        );
+        assert!(writers("O:BAG:SYD:P(A;;FA;;;SY)(A;;FA;;;WD").is_err());
     }
 
     /// A real file given a NULL list: `Get-Acl` prints no list at all, and the owner is not
@@ -2658,6 +2668,37 @@ mod tests {
             Host.owner(&file),
             Err("its security descriptor could not be read".to_owned())
         );
+    }
+
+    /// A real directory whose list starts with a conditional deny holding `"S:"` in its string
+    /// still shows the writer after it, as `Get-Acl` prints the list.
+    #[cfg(windows)]
+    #[test]
+    fn a_section_tag_in_a_condition_hides_no_writer_of_a_real_directory() {
+        let temp = tempfile::tempdir().expect("dir");
+        let dir = temp.path().join("data");
+        std::fs::create_dir(&dir).expect("data");
+        let variable = crate::platform::service_policy::ACL_PATH_VARIABLE;
+        // The owner keeps reading and changing the list by its implicit rights.
+        let script = format!(
+            "$ErrorActionPreference = 'Stop'; $acl = Get-Acl -LiteralPath $env:{variable}; \
+             $acl.SetSecurityDescriptorSddlForm('D:P(XD;;FA;;;WD;(@User.x==\"S:\"))\
+             (A;OICI;FA;;;AU)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)', 'Access'); \
+             Set-Acl -LiteralPath $env:{variable} -AclObject $acl"
+        );
+        let status = host::system_command(r"WindowsPowerShell\v1.0\powershell.exe")
+            .expect("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+            .env(variable, &dir)
+            .status()
+            .expect("powershell.exe runs");
+        let owner = Host.owner(&dir);
+        // The deny applies to everyone while its attribute is unknown: the owner gives the
+        // directory its inherited list back, so that it can be removed.
+        icacls(&dir, &["/reset"]);
+        assert!(status.success(), "{status}");
+        let owner = owner.expect("readable").expect("exists");
+        assert_eq!(owner.writers, ["AU"], "{owner:?}");
     }
 
     /// The group and other write bits of a real mode are writers, the sticky bit or not.
