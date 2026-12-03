@@ -203,9 +203,14 @@ fn by_block<E>(
     }
 }
 
-/// The owner name of `ip` in the RFC 2317 zone `block`.
+/// The owner name of `ip` in the RFC 2317 zone whose apex is `block`
+/// (`70.64/26.2.0.192.in-addr.arpa`).
+pub fn block_owner(block: &DnsName, ip: Ipv4Addr) -> DnsName {
+    dns_name(&reverse::classless_ptr_name(ip, block.as_str()))
+}
+
 fn owner_in(block: &Zone, ip: Ipv4Addr) -> DnsName {
-    dns_name(&reverse::classless_ptr_name(ip, block.name.as_str()))
+    block_owner(&block.name, ip)
 }
 
 /// The PTR of `ip` in the RFC 2317 zone `block`, which every scope of the zone must let

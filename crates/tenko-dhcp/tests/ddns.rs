@@ -589,6 +589,9 @@ struct Refusing<S = MemStore> {
     lease_reads: Mutex<Vec<Arc<AtomicUsize>>>,
     /// Ends the watch at its next event, which is lost, as a watch that lags or ends does.
     cut: Arc<AtomicBool>,
+    /// Views fail every scan of the IPAM prefixes while set; how many failed.
+    fail_prefixes: Arc<AtomicBool>,
+    prefix_failures: Arc<AtomicUsize>,
 }
 
 impl<S> Refusing<S> {
@@ -608,10 +611,13 @@ impl<S> Refusing<S> {
     }
 }
 
-/// A view that counts the lease rows asked for by key.
+/// A view that counts the lease rows asked for by key, and fails scans of the IPAM
+/// prefixes while its store says so.
 struct CountingView {
     inner: Arc<dyn ReadView>,
     lease_reads: Arc<AtomicUsize>,
+    fail_prefixes: Arc<AtomicBool>,
+    prefix_failures: Arc<AtomicUsize>,
 }
 
 impl ReadView for CountingView {
@@ -637,6 +643,10 @@ impl ReadView for CountingView {
         limit: usize,
         reverse: bool,
     ) -> Result<Vec<(bytes::Bytes, tenko_store::Versioned)>, StoreError> {
+        if table == PREFIXES.name() && self.fail_prefixes.load(Ordering::SeqCst) {
+            self.prefix_failures.fetch_add(1, Ordering::SeqCst);
+            return Err(StoreError::NoQuorum);
+        }
         self.inner.scan(table, range, limit, reverse)
     }
 
@@ -725,6 +735,8 @@ impl<S: Store> Store for Refusing<S> {
         Ok(Arc::new(CountingView {
             inner: self.inner.read(consistency).await?,
             lease_reads,
+            fail_prefixes: Arc::clone(&self.fail_prefixes),
+            prefix_failures: Arc::clone(&self.prefix_failures),
         }))
     }
 
@@ -1317,6 +1329,8 @@ async fn below_the_disk_margin_a_name_update_fails_once_a_window_and_follows_wit
         delay: Mutex::default(),
         lease_reads: Mutex::default(),
         cut: Arc::default(),
+        fail_prefixes: Arc::default(),
+        prefix_failures: Arc::default(),
     });
     let free = async |bytes: u64, pressure: Pressure| {
         let file = store.inner.config().data_dir.join(FREE_BYTES);
@@ -3052,6 +3066,88 @@ async fn ddns_hold_keeps_only_a_ptr_in_the_two_blocks() {
                 .await
                 .last_error
                 .is_some_and(|error| error.contains("no zone chooses"))
+    })
+    .await;
+}
+
+/// Two blocks and nothing to choose, and the block that holds the lease's PTR stops taking
+/// DHCP updates: the PTR is not kept written by the hold, so it goes.
+#[tokio::test]
+async fn ddns_hold_keeps_no_ptr_in_a_block_closed_to_dhcp() {
+    let lab = lab(DdnsProfile::HOME, UpdatePolicy::default()).await;
+    lab.zones
+        .delete(&cx(), lab.reverse, None)
+        .await
+        .expect("no parent");
+    let wide = block(&lab, "64/26.2.0.192.in-addr.arpa", UpdatePolicy::default()).await;
+    let in_wide = async || {
+        lab.rrset(wide, "70.64/26.2.0.192.in-addr.arpa", Rtype::PTR)
+            .await
+            .is_some()
+    };
+    let lease = || lab.lease(70, 1, Some(("h70", ClientFqdn::FLAG_S)), None);
+    lab.commit(lease()).await;
+    wait_until_async("the PTR in the block", in_wide).await;
+    block(&lab, "64/27.2.0.192.in-addr.arpa", UpdatePolicy::default()).await;
+    lab.commit(lease()).await;
+    wait_until_async("the lease names the two blocks", async || {
+        lab.ddns(70)
+            .await
+            .last_error
+            .is_some_and(|error| error.contains("no zone chooses"))
+    })
+    .await;
+    assert!(in_wide().await);
+
+    lab.zones
+        .update(
+            &cx(),
+            wide,
+            tenko_dns::zone::ZoneChange {
+                update: Some(UpdatePolicy {
+                    dhcp: Some(false),
+                    ..UpdatePolicy::default()
+                }),
+                ..tenko_dns::zone::ZoneChange::default()
+            },
+            None,
+        )
+        .await
+        .expect("zone policy");
+    wait_until_async("the PTR gone from the closed block", async || {
+        !in_wide().await
+    })
+    .await;
+}
+
+/// A failed read of IPAM's frozen zones retries the waiting leases and plans none of them;
+/// once the read works, the lease gets its names.
+#[tokio::test]
+async fn a_failed_frozen_set_read_retries_the_leases_unplanned() {
+    let store = Arc::new(Refusing::<MemStore>::default());
+    let lab = lab_on(
+        DdnsProfile::HOME,
+        UpdatePolicy::default(),
+        Arc::clone(&store) as _,
+    )
+    .await;
+    // The worker has read the set at its start; a prefix change makes it stale.
+    settled(&lab, "probe").await;
+    store.fail_prefixes.store(true, Ordering::SeqCst);
+    block_prefix(&lab, PrefixId::generate(), "192.0.2.64/26", None).await;
+    lab.commit(lab.lease(70, 1, Some(("h70", ClientFqdn::FLAG_S)), None))
+        .await;
+    let failures = || store.prefix_failures.load(Ordering::SeqCst);
+    wait_until_async("a batch's read failed", async || failures() >= 2).await;
+    assert_eq!(
+        lab.a("h70.lan.example.test").await,
+        Vec::<RecordData>::new()
+    );
+    assert!(lab.ptr(70).await.is_none());
+
+    store.fail_prefixes.store(false, Ordering::SeqCst);
+    wait_until_async("the names once the read works", async || {
+        lab.a("h70.lan.example.test").await == vec![a_of(70)] && lab.ptr(70).await.is_some()
     })
     .await;
 }

@@ -866,8 +866,7 @@ pub(crate) fn plan_world(
                 };
                 for ip in net.hosts_inclusive().into_iter().filter(|ip| !narrower(ip)) {
                     let owner = dns_name(&tenko_net::reverse::ptr_name(IpAddr::V4(ip)));
-                    let target =
-                        dns_name(&tenko_net::reverse::classless_ptr_name(ip, name.as_str()));
+                    let target = placement::block_owner(name, ip);
                     if !frozen.contains(&info.zone.id) {
                         glue.insert((info.zone.id, owner.clone()), target.clone());
                     }
@@ -1183,10 +1182,7 @@ fn hold(
         return Ok(());
     };
     for block in blocks.iter().filter_map(|id| world.zone(*id)) {
-        let owner = dns_name(&tenko_net::reverse::classless_ptr_name(
-            v4,
-            block.zone.name.as_str(),
-        ));
+        let owner = placement::block_owner(&block.zone.name, v4);
         let key = RrSetKey {
             zone: block.zone.id,
             scope: ScopeName::DEFAULT,

@@ -398,7 +398,8 @@ pub fn desired(
         Err(NoPlace::NoZone) => (None, None, Vec::new()),
         Err(refusal) => {
             let note = refusal_note(zones, lease.addr, &refusal);
-            (None, Some(note), held_owners(zones, lease.addr, &refusal))
+            let held = held_owners(zones, lease.addr, &refusal, profile.allows_by_default);
+            (None, Some(note), held)
         }
     };
     let ttl = policy.ttl.unwrap_or(lease.lease_secs / 3).max(1);
@@ -414,22 +415,18 @@ pub fn desired(
     })
 }
 
-/// The PTR names of `addr` in the RFC 2317 zones of a `TwoBlocks` refusal: a PTR the lease
-/// holds at one of them, to its name now, stays, as IPAM's stays.
-fn held_owners(zones: &Zones, addr: IpAddr, refusal: &NoPlace) -> Vec<DnsName> {
+/// The PTR names of `addr` in the RFC 2317 zones of a `TwoBlocks` refusal that take DHCP
+/// updates (`allows` is the profile's default): a PTR the lease holds at one of them, to
+/// its name now, stays, as IPAM's stays.
+fn held_owners(zones: &Zones, addr: IpAddr, refusal: &NoPlace, allows: bool) -> Vec<DnsName> {
     let (NoPlace::TwoBlocks(blocks), IpAddr::V4(v4)) = (refusal, addr) else {
         return Vec::new();
     };
     blocks
         .iter()
         .filter_map(|id| zones.placement.get(*id))
-        .filter_map(|block| {
-            DnsName::new(&tenko_net::reverse::classless_ptr_name(
-                v4,
-                block.name.as_str(),
-            ))
-            .ok()
-        })
+        .filter(|block| block.update.dhcp_allowed(allows))
+        .map(|block| placement::block_owner(&block.name, v4))
         .collect()
 }
 

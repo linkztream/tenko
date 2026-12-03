@@ -3491,7 +3491,6 @@ dependencies = [
  "tenko-dns",
  "tenko-ipam",
  "tenko-jobs",
- "tenko-net",
  "tenko-scan",
  "tenko-store",
  "thiserror 2.0.21",
