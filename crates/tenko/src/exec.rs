@@ -314,12 +314,10 @@ impl fmt::Display for Refusal {
             )
         } else if written_by_others {
             self.write_fix(f)
-        // A copy a person unpacked as their own account; a service account's copy takes the
-        // advice below.
+        // A copy a person unpacked as their own account.
         } else if cfg!(windows)
             && self.binary()
-            && matches!(&self.owner, Ok(owner)
-                if owner.id.starts_with("S-1-") && !owner.id.starts_with(VIRTUAL_ACCOUNT))
+            && matches!(&self.owner, Ok(owner) if !owner.id.starts_with(VIRTUAL_ACCOUNT))
         {
             self.owner_fix(f)
         } else if cfg!(windows) && self.command == "serve" {
@@ -1638,7 +1636,12 @@ mod tests {
         for args in [["dns", "shutdown"], ["dhcp", "start"], ["dns", "restart"]] {
             let cli = parse(&args);
             assert!(guarded_paths(&cli).is_some(), "{args:?}");
-            let facts = facts(Some(true), account(), &data, account());
+            let exe_owner = if cfg!(windows) {
+                service_account()
+            } else {
+                account()
+            };
+            let facts = facts(Some(true), exe_owner, &data, account());
             let refusal = check_with(&cli, &facts, &arguments(&args), false)
                 .unwrap_or_else(|| panic!("{args:?}: the binary is the account's"));
             assert!(refusal.binary(), "{args:?}");
@@ -2433,16 +2436,34 @@ mod tests {
         };
         let set_exe = r#"icacls "C:\Tools\tenko\tenko.exe" /setowner "*S-1-5-32-544" and "#;
         let set_dir = r#"icacls "C:\Tools\tenko" /setowner "*S-1-5-32-544", and run"#;
+        // An owner SDDL abbreviates and `expand_sid` leaves as it is.
+        let users = Owner {
+            id: "BU".to_owned(),
+            name: Some("BUILTIN\\Users".to_owned()),
+            ..user.clone()
+        };
+        let named = r"\Administrator (S-1-5-21-1111111111-2222222222-3333333333-500); that owner";
         // The executable the user owns, then (Windows paths only) its directory alone.
-        let mut cases = vec![(facts(BTreeMap::from([(exe.clone(), user.clone())])), true)];
+        let mut cases = vec![
+            (
+                facts(BTreeMap::from([(exe.clone(), user.clone())])),
+                true,
+                named,
+            ),
+            (
+                facts(BTreeMap::from([(exe.clone(), users)])),
+                true,
+                r"belongs to BUILTIN\Users (BU); that owner",
+            ),
+        ];
         if cfg!(windows) {
             let owners = [
                 (exe.clone(), administrators),
                 (PathBuf::from(r"C:\Tools\tenko"), user),
             ];
-            cases.push((facts(BTreeMap::from(owners)), false));
+            cases.push((facts(BTreeMap::from(owners)), false, named));
         }
-        for (facts, exe_owned) in cases {
+        for (facts, exe_owned, owner) in cases {
             for args in [
                 &["serve", "--data-dir", data_arg][..],
                 &["kek", "rotate", "--data-dir", data_arg],
@@ -2455,7 +2476,8 @@ mod tests {
                 }
                 let line = refusal.to_string();
                 for part in [
-                    r"\Administrator (S-1-5-21-1111111111-2222222222-3333333333-500); that owner is the reason",
+                    owner,
+                    "that owner is the reason",
                     set_dir,
                     "it names any account that may still write it",
                     "`tenko service install` is the supported way",
