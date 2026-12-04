@@ -306,6 +306,20 @@ fn populate(api: &Api) {
     .expect(200);
 }
 
+/// Waits for the reconciler's round that the leader starts right after the start: it
+/// creates the reverse zones of the managed prefixes (docs/dns.md, reverse zones per
+/// prefix), so a listing before it ends finds fewer zones than one after. A run on demand
+/// never overlaps the leader's, so once it answers that round's zones are there.
+fn settle(api: &Api, format: u64) {
+    let run = api
+        .post_unkeyed("/proposals/reconcile", &json!({}))
+        .expect(200);
+    assert!(
+        run["dns"]["failures"].is_null(),
+        "the reconcile run on format {format}: {run}"
+    );
+}
+
 /// The primary zone of the fixture from format 10 on, with a mapped scope.
 const MAPPED_ZONE: &str = "mapped.example.test";
 
@@ -319,6 +333,7 @@ fn regenerate(format: u64) {
     let mut api = Api::new(&node);
     api.setup(&wait_for_setup_token(&server));
     populate(&api);
+    settle(&api, format);
     let mut expected = json!({
         "format": format,
         "written_by": serve_support::VERSION,
@@ -328,7 +343,11 @@ fn regenerate(format: u64) {
     });
     server.stop().assert_code(0);
     unserved_zone(&node.data_dir().join("store"));
-    expected["objects"]["zones"] = json!([[UNSERVED_ZONE, false], [MAPPED_ZONE, true]]);
+    let zones = expected["objects"]["zones"]
+        .as_array_mut()
+        .expect("the zones");
+    zones.push(json!([UNSERVED_ZONE, false]));
+    zones.sort_by_key(|zone| zone[0].as_str().map(str::to_owned));
     let _ = fs::remove_dir_all(&target);
     copy_dir(&node.data_dir().join("store"), &target.join("store"));
     // The fixture stays in the repository for good: only the pages in use.
@@ -477,6 +496,7 @@ fn opens(format: u64, current: u64) -> bool {
         )
         .expect(200);
     }
+    settle(&api, format);
     assert_eq!(
         objects(&api),
         expected["objects"],
