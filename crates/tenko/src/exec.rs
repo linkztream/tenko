@@ -295,6 +295,24 @@ impl fmt::Display for Refusal {
             )
         } else if written_by_others {
             self.write_fix(f)
+        // A copy a person unpacked as their own (local or domain) account; a service
+        // account's copy takes the advice below.
+        } else if cfg!(windows)
+            && self.binary()
+            && matches!(&self.owner, Ok(owner) if owner.id.starts_with("S-1-5-21-"))
+        {
+            let dir = match self.object {
+                Object::Binary => self.path.parent().unwrap_or(&self.path),
+                _ => &self.path,
+            };
+            write!(
+                f,
+                "that owner is the reason, as only SYSTEM, Administrators and TrustedInstaller \
+                 may own what an elevated process runs: give the directory to Administrators, \
+                 icacls \"{}\" /setowner \"*S-1-5-32-544\" /T, and run the command again; \
+                 `tenko service install` is the supported way to run the server on Windows",
+                dir.display()
+            )
         } else if cfg!(windows) && self.command == "serve" {
             f.write_str(
                 "start the server as its service instead (`tenko service start`), which runs \
@@ -2371,6 +2389,47 @@ mod tests {
                         "C:\\Program Files\\Tenko\\tenko.exe"
                     };
                     assert!(line.contains(advice), "{line}");
+                }
+            }
+        }
+    }
+
+    /// A directory unpacked as the built-in Administrator account is refused, and the line
+    /// names that owner as the reason and the command that gives it to Administrators.
+    #[test]
+    fn a_binary_a_user_account_owns_is_refused_with_the_setowner_command() {
+        let (_dir, data) = data_dir();
+        let data_arg = data.to_str().expect("UTF-8");
+        let exe = PathBuf::from(r"C:\Tools\tenko\tenko.exe");
+        let user = Owner {
+            id: "S-1-5-21-1111111111-2222222222-3333333333-500".to_owned(),
+            name: Some(r"WORKSTATION\Administrator".to_owned()),
+            privileged: false,
+            writers: Vec::new(),
+            sticky: false,
+        };
+        let facts = Fixed {
+            privileged: token::classify(ELEVATED_ADMINISTRATOR),
+            owners: BTreeMap::from([(exe.clone(), user)]),
+            unreadable: Vec::new(),
+            exe,
+        };
+        for args in [
+            &["serve", "--data-dir", data_arg][..],
+            &["kek", "rotate", "--data-dir", data_arg],
+        ] {
+            let refusal = check(&parse(args), &facts, &arguments(args))
+                .unwrap_or_else(|| panic!("{args:?} is refused"));
+            assert!(refusal.binary(), "{args:?}");
+            #[cfg(windows)]
+            {
+                let line = refusal.to_string();
+                for part in [
+                    r"belongs to WORKSTATION\Administrator (S-1-5-21-1111111111-2222222222-3333333333-500); that owner is the reason",
+                    r#"icacls "C:\Tools\tenko" /setowner "*S-1-5-32-544" /T"#,
+                    "`tenko service install` is the supported way",
+                ] {
+                    assert!(line.contains(part), "{line}");
                 }
             }
         }
