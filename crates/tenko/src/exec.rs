@@ -233,6 +233,25 @@ impl Refusal {
              C:\\Program Files\\Tenko\\tenko.exe instead"
         )
     }
+
+    /// What to do about the Windows binary, or its directory, that a person's account owns.
+    fn owner_fix(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let setowner =
+            |path: &Path| format!("icacls \"{}\" /setowner \"*S-1-5-32-544\"", path.display());
+        let fix = match (&self.object, self.path.parent()) {
+            (Object::Binary, Some(dir)) => {
+                format!("{} and {}", setowner(&self.path), setowner(dir))
+            }
+            _ => setowner(&self.path),
+        };
+        write!(
+            f,
+            "that owner is the reason, as only SYSTEM, Administrators and TrustedInstaller may \
+             own what an elevated process runs: give it to Administrators, {fix}, and run the \
+             command again; it names any account that may still write it; `tenko service \
+             install` is the supported way to run the server on Windows"
+        )
+    }
 }
 
 impl fmt::Display for Refusal {
@@ -295,24 +314,14 @@ impl fmt::Display for Refusal {
             )
         } else if written_by_others {
             self.write_fix(f)
-        // A copy a person unpacked as their own (local or domain) account; a service
-        // account's copy takes the advice below.
+        // A copy a person unpacked as their own account; a service account's copy takes the
+        // advice below.
         } else if cfg!(windows)
             && self.binary()
-            && matches!(&self.owner, Ok(owner) if owner.id.starts_with("S-1-5-21-"))
+            && matches!(&self.owner, Ok(owner)
+                if owner.id.starts_with("S-1-") && !owner.id.starts_with(VIRTUAL_ACCOUNT))
         {
-            let dir = match self.object {
-                Object::Binary => self.path.parent().unwrap_or(&self.path),
-                _ => &self.path,
-            };
-            write!(
-                f,
-                "that owner is the reason, as only SYSTEM, Administrators and TrustedInstaller \
-                 may own what an elevated process runs: give the directory to Administrators, \
-                 icacls \"{}\" /setowner \"*S-1-5-32-544\" /T, and run the command again; \
-                 `tenko service install` is the supported way to run the server on Windows",
-                dir.display()
-            )
+            self.owner_fix(f)
         } else if cfg!(windows) && self.command == "serve" {
             f.write_str(
                 "start the server as its service instead (`tenko service start`), which runs \
@@ -341,6 +350,9 @@ impl fmt::Display for Refusal {
         }
     }
 }
+
+/// The prefix of a virtual service account's SID, `NT SERVICE\<name>`.
+const VIRTUAL_ACCOUNT: &str = "S-1-5-80-";
 
 /// Quotes `word` for a POSIX shell when it needs it.
 fn shell_word(word: &str) -> String {
@@ -1118,7 +1130,7 @@ mod acl {
 /// whose token keeps `SeChangeNotifyPrivilege` alone and can do nothing beyond its account.
 #[cfg(any(windows, test))]
 mod token {
-    use super::Privilege;
+    use super::{Privilege, VIRTUAL_ACCOUNT};
 
     /// `SYSTEM`.
     const SYSTEM: &str = "S-1-5-18";
@@ -1127,8 +1139,6 @@ mod token {
     /// `NT AUTHORITY\SERVICE`: in the token of every service the Service Control Manager
     /// starts.
     const SERVICE: &str = "S-1-5-6";
-    /// The prefix of a virtual service account, `NT SERVICE\<name>`.
-    const VIRTUAL_ACCOUNT: &str = "S-1-5-80-";
     /// The integrity label of an elevated token (`High`); `System` is above it.
     const HIGH_INTEGRITY: u32 = 12288;
 
@@ -2408,29 +2418,55 @@ mod tests {
             writers: Vec::new(),
             sticky: false,
         };
-        let facts = Fixed {
+        let facts = |owners| Fixed {
             privileged: token::classify(ELEVATED_ADMINISTRATOR),
-            owners: BTreeMap::from([(exe.clone(), user)]),
+            owners,
             unreadable: Vec::new(),
-            exe,
+            exe: exe.clone(),
         };
-        for args in [
-            &["serve", "--data-dir", data_arg][..],
-            &["kek", "rotate", "--data-dir", data_arg],
-        ] {
-            let refusal = check(&parse(args), &facts, &arguments(args))
-                .unwrap_or_else(|| panic!("{args:?} is refused"));
-            assert!(refusal.binary(), "{args:?}");
-            #[cfg(windows)]
-            {
+        let administrators = Owner {
+            id: "S-1-5-32-544".to_owned(),
+            name: Some("BUILTIN\\Administrators".to_owned()),
+            privileged: true,
+            writers: Vec::new(),
+            sticky: false,
+        };
+        let set_exe = r#"icacls "C:\Tools\tenko\tenko.exe" /setowner "*S-1-5-32-544" and "#;
+        let set_dir = r#"icacls "C:\Tools\tenko" /setowner "*S-1-5-32-544", and run"#;
+        // The executable the user owns, then (Windows paths only) its directory alone.
+        let mut cases = vec![(facts(BTreeMap::from([(exe.clone(), user.clone())])), true)];
+        if cfg!(windows) {
+            let owners = [
+                (exe.clone(), administrators),
+                (PathBuf::from(r"C:\Tools\tenko"), user),
+            ];
+            cases.push((facts(BTreeMap::from(owners)), false));
+        }
+        for (facts, exe_owned) in cases {
+            for args in [
+                &["serve", "--data-dir", data_arg][..],
+                &["kek", "rotate", "--data-dir", data_arg],
+            ] {
+                let refusal = check(&parse(args), &facts, &arguments(args))
+                    .unwrap_or_else(|| panic!("{args:?} is refused"));
+                assert!(refusal.binary(), "{args:?}");
+                if !cfg!(windows) {
+                    continue;
+                }
                 let line = refusal.to_string();
                 for part in [
-                    r"belongs to WORKSTATION\Administrator (S-1-5-21-1111111111-2222222222-3333333333-500); that owner is the reason",
-                    r#"icacls "C:\Tools\tenko" /setowner "*S-1-5-32-544" /T"#,
+                    r"\Administrator (S-1-5-21-1111111111-2222222222-3333333333-500); that owner is the reason",
+                    set_dir,
+                    "it names any account that may still write it",
                     "`tenko service install` is the supported way",
                 ] {
                     assert!(line.contains(part), "{line}");
                 }
+                assert_eq!(line.contains(set_exe), exe_owned, "{line}");
+                assert!(
+                    !line.contains("/T") && !line.contains(r#""C:\Tools""#),
+                    "{line}"
+                );
             }
         }
     }
