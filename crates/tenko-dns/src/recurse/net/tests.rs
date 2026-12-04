@@ -205,13 +205,17 @@ fn record(log: &Mutex<Vec<Seen>>, seen: &Seen) {
 async fn lab(handler: impl Fn(&Seen) -> Vec<Vec<u8>> + Send + Sync + 'static) -> Lab {
     let handler: Handler = Arc::new(handler);
     let log = Arc::new(Mutex::new(Vec::new()));
+    let (mut tcp_error, mut udp_error) = (None, None);
+    // A port from the shared pool, checked for both protocols: an ephemeral UDP port can lie in
+    // a range Windows excludes for TCP, and the ephemeral allocator walks such a range in order.
     for _ in 0..20 {
-        let udp = UdpSocket::bind("127.0.0.1:0")
-            .await
-            .expect("a UDP socket on loopback");
-        let addr = udp.local_addr().expect("the UDP address");
-        let Ok(tcp) = TcpListener::bind(addr).await else {
-            continue;
+        let addr = SocketAddr::from(([127, 0, 0, 1], tenko_core::testing::free_port().release()));
+        let (udp, tcp) = match (UdpSocket::bind(addr).await, TcpListener::bind(addr).await) {
+            (Ok(udp), Ok(tcp)) => (udp, tcp),
+            (udp, tcp) => {
+                (tcp_error, udp_error) = (tcp.err().or(tcp_error), udp.err().or(udp_error));
+                continue;
+            }
         };
         let udp_task = {
             let (handler, log) = (Arc::clone(&handler), Arc::clone(&log));
@@ -281,7 +285,7 @@ async fn lab(handler: impl Fn(&Seen) -> Vec<Vec<u8>> + Send + Sync + 'static) ->
             tasks: vec![udp_task, tcp_task],
         };
     }
-    panic!("no free port for the scripted server");
+    panic!("no free port for the scripted server: tcp {tcp_error:?}, udp {udp_error:?}");
 }
 
 fn authority() -> (NetAuthority, Arc<ServerTable>) {
