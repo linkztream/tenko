@@ -1014,7 +1014,9 @@ jobs:
     name: Windows takeover script (${{ matrix.os }}, ${{ matrix.shell }})
     if: github.event_name == 'push' || github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
+    # Measured: the same suite takes 16 to 28 minutes under Windows PowerShell 5.1 and passed
+    # 45 on a slow runner three times (every test slower by the same factor, none failing).
+    timeout-minutes: 75
     strategy:
       fail-fast: false
       matrix:
