@@ -252,6 +252,8 @@ pub struct Quirks {
     /// WP10.3: answers NXDOMAIN for an empty non-terminal, as the servers RFC 9156
     /// section 3 falls back for do (not RFC 8020 clean).
     pub nxdomain_for_ent: bool,
+    /// Answers a query with EDNS with a bare NXDOMAIN: no OPT record, no SOA.
+    pub optless_nxdomain: bool,
 }
 
 /// One scripted server: the zones it serves and how it misbehaves.
@@ -405,6 +407,16 @@ impl MemAuthority {
         if quirks.formerr_on_edns && edns {
             edns = false;
             self.note(server, &qname, query.qtype, transport, edns);
+        }
+        if quirks.optless_nxdomain && edns {
+            Built::empty(3, true).encode(query, false, out);
+            return Ok(Exchange {
+                transport,
+                edns: false,
+                truncated: false,
+                rtt: quirks.rtt,
+                server_cookie: None,
+            });
         }
         let mut truncated = false;
         if quirks.truncate_udp && transport == AuthorityTransport::Udp {

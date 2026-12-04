@@ -4,7 +4,7 @@
 //! profile `recursion`) spread over servers of their own, so that every referral of the
 //! Internet happens: the root at .10, the TLD `test` at .20, `example.test` at .30 with the
 //! children the E36 cases need, BIND's copy of `example.test` at .2 (the target of the lame
-//! delegation), the quirk servers at .11, .13 and .14, `elsewhere.test` at .41 and a silent
+//! delegation), the quirk servers at .11, .12, .13 and .14, `elsewhere.test` at .41 and a silent
 //! server at .250 for the TLD `unreachable`. The addresses are 203.0.113.0/24.
 //!
 //! Every case starts from a primed engine with nothing else learned and records the queries
@@ -78,6 +78,7 @@ const TLD: u8 = 20;
 const ZONE: u8 = 30;
 const BIND: u8 = 2;
 const NO_EDNS: u8 = 11;
+const OPTLESS: u8 = 12;
 const CASE: u8 = 13;
 const TRUNCATE: u8 = 14;
 const ELSEWHERE: u8 = 41;
@@ -140,6 +141,12 @@ fn lab() -> MemAuthority {
             ns("ns.noedns.quirk.example.test"),
         )
         .record(name("ns.noedns.quirk.example.test"), 3600, glue(NO_EDNS))
+        .record(
+            name("optless.quirk.example.test"),
+            3600,
+            ns("ns.optless.quirk.example.test"),
+        )
+        .record(name("ns.optless.quirk.example.test"), 3600, glue(OPTLESS))
         .record(
             name("case.quirk.example.test"),
             3600,
@@ -237,6 +244,20 @@ fn lab() -> MemAuthority {
             lab_ip(NO_EDNS),
             Quirks {
                 formerr_on_edns: true,
+                ..Quirks::default()
+            },
+        )
+        .serve(
+            lab_ip(OPTLESS),
+            quirk(
+                "optless.quirk.example.test",
+                "ns.optless.quirk.example.test",
+            ),
+        )
+        .quirks(
+            lab_ip(OPTLESS),
+            Quirks {
+                optless_nxdomain: true,
                 ..Quirks::default()
             },
         )
@@ -684,6 +705,32 @@ async fn priming_fails_with_unreachable_hints_and_names_the_problem() {
         resolved.ede(),
         Some(ExtendedError::NO_REACHABLE_AUTHORITY | ExtendedError::NETWORK_ERROR)
     ));
+}
+
+#[tokio::test]
+async fn an_answer_without_opt_to_a_query_with_edns_leaves_the_edns_state_alone() {
+    let lab = Arc::new(lab());
+    let engine = primed(&lab).await;
+    for qname in [
+        "a.optless.quirk.example.test",
+        "b.optless.quirk.example.test",
+    ] {
+        let qname = wire_name(qname);
+        engine.resolve(question(&qname, types::A)).await;
+    }
+    // Only the ladder's FORMERR or NOTIMP retry marks a server as taking no EDNS.
+    assert_eq!(
+        engine.infra().server(lab_ip(OPTLESS), Instant::now()).edns,
+        EdnsSupport::Unknown
+    );
+    let asked: Vec<bool> = lab
+        .asked()
+        .iter()
+        .filter(|asked| asked.server == lab_ip(OPTLESS))
+        .map(|asked| asked.edns)
+        .collect();
+    assert!(asked.len() >= 2, "{asked:?}");
+    assert!(asked.iter().all(|edns| *edns), "{asked:?}");
 }
 
 #[tokio::test]
