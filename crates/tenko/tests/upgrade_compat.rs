@@ -309,13 +309,14 @@ fn populate(api: &Api) {
 /// Waits for the reconciler's round that the leader starts right after the start: it
 /// creates the reverse zones of the managed prefixes (docs/dns.md, reverse zones per
 /// prefix), so a listing before it ends finds fewer zones than one after. A run on demand
-/// never overlaps the leader's, so once it answers that round's zones are there.
+/// never overlaps the leader's, so once it answers that round's zones are there; being a full
+/// run itself, it creates any that round has not yet.
 fn settle(api: &Api, format: u64) {
     let run = api
         .post_unkeyed("/proposals/reconcile", &json!({}))
         .expect(200);
     assert!(
-        run["dns"]["failures"].is_null(),
+        run["dns"].is_object() && run["dns"]["failures"].is_null(),
         "the reconcile run on format {format}: {run}"
     );
 }
