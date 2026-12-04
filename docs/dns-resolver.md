@@ -929,7 +929,7 @@ Every query carries an OPT record: version 0, 1,232 octets, DO (a validator alwa
 | A timeout | The same query again, with EDNS. A timeout is never a reason to drop EDNS |
 | A truncated UDP answer (TC) | The same question over TCP: one connection per exchange, the two-octet length prefix of RFC 7766, within the attempt's deadline, with the same checks of id, question, case and cookie |
 | Three truncated answers in a row from one server | The server is marked TCP-only: asked over TCP from the start |
-| An answer without an OPT record to a query with EDNS, for another reason | Treated as a server without EDNS |
+| An answer without an OPT record to a query with EDNS, for another reason | Judged as the answer it is; the server's EDNS state stays as it was. A validator that dropped DO after one such answer would fail every signed zone on the server |
 
 TCP connections are not reused and queries are not pipelined: each exchange over TCP opens a connection and closes it. The retries of the ladder are queries in the work budget (section 10.3).
 

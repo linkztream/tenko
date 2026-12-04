@@ -600,12 +600,38 @@ async fn formerr_without_opt_to_an_edns_query_is_asked_again_without_edns() {
         .await
         .expect("the retry succeeds");
     assert!(!exchange.edns, "the answer came to a query without EDNS");
+    assert!(exchange.edns_retried);
     assert_eq!(exchange.server_cookie, None);
     assert_eq!(full_rcode(&answer), Some(0));
     let seen = lab.seen();
     assert_eq!(seen.len(), 2, "one retry");
     assert!(opt_of(&seen[0].query).is_some());
     assert!(opt_of(&seen[1].query).is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn nxdomain_without_opt_to_an_edns_query_is_not_retried() {
+    let lab = lab(|seen| {
+        vec![
+            Reply {
+                rcode: 3,
+                ..Reply::default()
+            }
+            .to(&seen.query),
+        ]
+    })
+    .await;
+    let (net, _) = authority();
+    let qname = wire_name("www.example.test");
+    let mut answer = Vec::new();
+    let exchange = net
+        .exchange(&query_to(lab.addr, &qname), &mut answer)
+        .await
+        .expect("an NXDOMAIN answer is an answer");
+    assert!(!exchange.edns, "no OPT record in the answer");
+    assert!(!exchange.edns_retried, "only FORMERR or NOTIMP is retried");
+    assert_eq!(full_rcode(&answer), Some(3));
+    assert_eq!(lab.seen().len(), 1);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

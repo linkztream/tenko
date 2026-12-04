@@ -934,7 +934,7 @@ impl<A: Authority> Engine<A> {
                     continue;
                 }
             };
-            self.note_exchange(address, &exchange, query.edns);
+            self.note_exchange(address, &exchange);
             let Some(parsed) = message::parse(&buf) else {
                 continue;
             };
@@ -1766,9 +1766,9 @@ impl<A: Authority> Engine<A> {
         match result {
             Ok(exchange) => {
                 // The ladder's retries are queries too.
-                let extra = u16::from(exchange.truncated) + u16::from(query.edns && !exchange.edns);
+                let extra = u16::from(exchange.truncated) + u16::from(exchange.edns_retried);
                 work.spend(extra);
-                self.note_exchange(address, &exchange, query.edns);
+                self.note_exchange(address, &exchange);
                 Ok(exchange.transport == AuthorityTransport::Tcp)
             }
             Err(error) => {
@@ -1792,12 +1792,7 @@ impl<A: Authority> Engine<A> {
     }
 
     /// What an answered exchange taught about the server.
-    fn note_exchange(
-        &self,
-        address: IpAddr,
-        exchange: &crate::recursion::Exchange,
-        asked_edns: bool,
-    ) {
+    fn note_exchange(&self, address: IpAddr, exchange: &crate::recursion::Exchange) {
         let now = Instant::now();
         self.servers.answered(address, exchange.rtt, now);
         let tcp_only = self.servers.truncation(address, exchange.truncated, now);
@@ -1809,11 +1804,13 @@ impl<A: Authority> Engine<A> {
             }
         }
         let cookie = exchange.server_cookie;
-        let edns = exchange.edns;
+        let (edns, edns_retried) = (exchange.edns, exchange.edns_retried);
         self.infra.update_server(address, now, &mut |state| {
+            // Any other answer without OPT leaves the state: a validator that dropped DO on
+            // it would fail every signed zone on the server.
             if edns {
                 state.edns = EdnsSupport::Yes;
-            } else if asked_edns {
+            } else if edns_retried {
                 state.edns = EdnsSupport::No;
             }
             if cookie.is_some() {

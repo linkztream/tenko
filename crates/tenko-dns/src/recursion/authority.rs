@@ -120,8 +120,11 @@ pub struct AuthorityQuery<'a> {
 pub struct Exchange {
     /// The transport of the answer.
     pub transport: AuthorityTransport,
-    /// The answer came to a query with EDNS (`false` after the FORMERR fallback).
+    /// The answer came to a query with EDNS and carries an OPT record.
     pub edns: bool,
+    /// The server answered FORMERR or NOTIMP without an OPT record to the query with EDNS
+    /// and was asked again without (RFC 6891 section 7): the one sign it takes no EDNS.
+    pub edns_retried: bool,
     /// The UDP answer was truncated and TCP followed.
     pub truncated: bool,
     /// The round-trip time of the answer that came.
@@ -404,7 +407,8 @@ impl MemAuthority {
         if quirks.case_broken && mixed {
             return Err(AuthorityError::Malformed("0x20"));
         }
-        if quirks.formerr_on_edns && edns {
+        let edns_retried = quirks.formerr_on_edns && edns;
+        if edns_retried {
             edns = false;
             self.note(server, &qname, query.qtype, transport, edns);
         }
@@ -413,6 +417,7 @@ impl MemAuthority {
             return Ok(Exchange {
                 transport,
                 edns: false,
+                edns_retried: false,
                 truncated: false,
                 rtt: quirks.rtt,
                 server_cookie: None,
@@ -448,6 +453,7 @@ impl MemAuthority {
         Ok(Exchange {
             transport,
             edns,
+            edns_retried,
             truncated,
             rtt: quirks.rtt,
             server_cookie: quirks.cookie.filter(|_| edns),

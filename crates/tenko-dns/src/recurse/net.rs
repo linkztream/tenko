@@ -345,6 +345,7 @@ impl Authority for NetAuthority {
                     AuthorityTransport::Udp
                 },
                 edns: edns && has_opt,
+                edns_retried,
                 truncated,
                 rtt,
                 server_cookie: cookie,
