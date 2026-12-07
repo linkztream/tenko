@@ -216,6 +216,20 @@ the window where no run falls inside it, or turn scavenging off for it. A run in
 window shows as a stop with exit 4: at the serial check (`The copy changed after the
 compare`), at the compare (`differs`), or after the flip (`A record only Tenko holds`).
 
+The masters of a converted zone. `ConvertTo-DnsServerSecondaryZone -MasterServers` keeps the
+masters in memory only: `Get-DnsServerZone` shows them, but the zone's key under
+`HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\DNS Server\Zones` has no `MasterServers`
+value, and at the next start of the DNS Server service (a restart, a reboot) the controller
+logs events 503 and 500 and serves none of the converted zones (lab, Server 2025,
+2026-12-07). So after each conversion, and for a zone an earlier sitting converted, the script
+sets the masters again with `Set-DnsServerSecondaryZone -MasterServers <Tenko's address>`,
+which writes the value, and reads that value back from the controller's registry: a zone
+without it stops the step with exit 2, named with its controller. The check that ends the
+DNS window reads the value again for every zone on every controller and gives the command
+that sets it for a zone that lacks it. Where a zone was already lost at a restart,
+`Add-DnsServerSecondaryZone -Name <zone> -MasterServers <Tenko's address> -ZoneFile <zone>.dns`
+on that controller brings it back.
+
 The failures of Windows' DNS cmdlets the script expects, as the lab measured them
 (2026-12-03; Windows PowerShell 5.1 on the controller, 5.1 and PowerShell 7 calling):
 `Remove-DnsServerResourceRecord -Force` of a name and type the zone lacks, whether the name
@@ -467,6 +481,9 @@ state file as pending.
   export of phase 2 under its new name and reports that name as `ZoneFile`; and that the
   start of authority is set with `Clone()` and `Set-DnsServerResourceRecord` in a remote
   session in Constrained Language.
+- That a converted zone whose `MasterServers` value the script wrote is served after a
+  restart of the DNS Server service, and that the way back above still turns such a
+  secondary into a file-backed primary and then a directory-integrated one.
 - That `HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion` `ProgramFilesDir` names the Program
   Files folder on every server, and the SDDL each server reports for the script's folders.
 
