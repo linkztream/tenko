@@ -977,6 +977,12 @@ async fn put_takeover(lab: &Lab, mirror: MirrorId, partner: Option<MirrorId>) {
         job: JobId::generate(),
         at: lab.env.now(),
         by: UserId::generate(),
+        run: None,
+        silencing_at: None,
+        source_back_at: None,
+        committed_at: None,
+        final_seq: std::collections::BTreeMap::default(),
+        stopped_at: None,
     };
     batch
         .put_typed(&tables::TAKEOVERS, &takeover.id, &takeover)

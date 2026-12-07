@@ -1696,9 +1696,11 @@ pub mod audit {
     pub const SCOPE_TAKEOVER: AuditAction = AuditAction::from_static("dhcp.scope.takeover");
     /// The reverse of a takeover: the scope disabled, its leases and records kept.
     pub const SCOPE_REVERT: AuditAction = AuditAction::from_static("dhcp.scope.revert");
+    /// A person resumed a reverted takeover: the scope enabled again.
+    pub const SCOPE_RESUME: AuditAction = AuditAction::from_static("dhcp.scope.resume");
 
     /// Every action of the module, for the contracts document and its test.
-    pub const ALL: [&AuditAction; 32] = [
+    pub const ALL: [&AuditAction; 33] = [
         &SETTINGS_UPDATE,
         &SCOPE_CREATE,
         &SCOPE_UPDATE,
@@ -1731,6 +1733,7 @@ pub mod audit {
         &SCOPE_PREPARE,
         &SCOPE_TAKEOVER,
         &SCOPE_REVERT,
+        &SCOPE_RESUME,
     ];
 }
 

@@ -88245,8 +88245,9 @@
       },
       "TakeoverState": {
         "type": "string",
-        "description": "Where a takeover ended (section 2.7, step 6, and section 2.10).",
+        "description": "Where a takeover stands (section 2.7, step 6, and section 2.10).\n\nA binary from before `Silencing` cannot decode a row in that state; such a row lives only\nwhile a takeover window is open, and `docs/upgrades.md` says not to downgrade during one.",
         "enum": [
+          "silencing",
           "done",
           "rolled_back",
           "reverted"

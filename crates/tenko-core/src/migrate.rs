@@ -21,11 +21,12 @@
 //! | `migrate.runs` | the run's [`DelegationId`](crate::DelegationId) | [`run::RunRecord`] |
 //! | `migrate.run_plans` | the run's [`DelegationId`](crate::DelegationId) | its [`plan::TakeoverPlan`] |
 //! | `migrate.run_domains` | the domain's name | the open run's [`DelegationId`](crate::DelegationId) |
+//! | `migrate.takeover_images` | ([`JobId`], [`ImageKind`], the row's key) | [`TakeoverImage`] |
 //!
 //! These are contracts (WP14.0). WP14.1 builds the push, the freshness, the losses and the
 //! diff on them; WP14.2 the prepare, the takeover and the flip.
 
-use std::{fmt, time::Duration};
+use std::{collections::BTreeMap, fmt, time::Duration};
 
 use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
@@ -36,8 +37,9 @@ pub use crate::ir::mirror::{
     MAX_BODY_BYTES, MAX_INFLATED_BYTES, MAX_LEASES, MAX_LOSSES, MAX_RESERVATIONS, MAX_SCOPES,
 };
 use crate::{
+    codec::{KeyCodec, KeyError},
     dns::{DnsName, RrSet, RrSetKey},
-    id::{ApiTokenId, JobId, UserId},
+    id::{ApiTokenId, DelegationId, JobId, UserId},
     ipam::Stamp,
     ir::{MirrorSnapshot, mirror::SourceKindLabel},
     object::{ObjectKind, ObjectRef},
@@ -62,6 +64,14 @@ pub const STALE_AFTER_INTERVALS: u32 = 3;
 
 /// A takeover needs a push younger than this, in seconds (section 2.7, step 1).
 pub const FRESH_SECS: u32 = 120;
+
+/// After a takeover's silencing notice, how long Tenko waits for the commit before it raises
+/// [`findings::TAKEOVER_BOTH_SILENT`], in seconds.
+pub const BOTH_SILENT_AFTER_SECS: u32 = 120;
+
+/// After a takeover's commit, how long Tenko waits for the stop report before it raises
+/// [`findings::TAKEOVER_NOT_STOPPED`], in seconds.
+pub const NOT_STOPPED_AFTER_SECS: u32 = 600;
 
 /// How long the takeover waits for a push that shows the source's scope inactive, in
 /// seconds (section 2.7, step 2).
@@ -299,15 +309,22 @@ pub struct Snapshot {
     pub envelope: MirrorSnapshot,
 }
 
-/// Where a takeover ended (section 2.7, step 6, and section 2.10).
+/// Where a takeover stands (section 2.7, step 6, and section 2.10).
+///
+/// A binary from before `Silencing` cannot decode a row in that state; such a row lives only
+/// while a takeover window is open, and `docs/upgrades.md` says not to downgrade during one.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, ToSchema,
 )]
 #[serde(rename_all = "snake_case")]
 pub enum TakeoverState {
+    /// Silence announced: the takeover script said it is about to silence the source's DHCP
+    /// servers. The row records the script's intent; the script's state file records the act.
+    Silencing,
     /// The job completed: the scope is enabled and serves.
     Done,
-    /// The job failed in steps 3 to 5 and the rollback restored the state before it.
+    /// The job rolled back before its commit (a cancel, its deadline or a failed step) and
+    /// restored the state before it.
     RolledBack,
     /// The reverse action ran after a completed takeover: the scope is disabled, its leases
     /// and records kept (`dhcp.scope.revert`).
@@ -318,6 +335,7 @@ impl TakeoverState {
     /// The stable name.
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::Silencing => "silencing",
             Self::Done => "done",
             Self::RolledBack => "rolled_back",
             Self::Reverted => "reverted",
@@ -384,10 +402,9 @@ pub struct Takeover {
     /// The scope, by network.
     #[schema(value_type = String, example = "192.0.2.0/24")]
     pub scope: IpNet,
-    /// The sequence of the snapshot the takeover used: the push that showed the source's
-    /// scope inactive.
+    /// The sequence of the push the job's adoption step adopted from.
     pub sequence: u64,
-    /// Where it ended.
+    /// Where it stands.
     pub state: TakeoverState,
     /// The counts.
     #[serde(default)]
@@ -405,7 +422,8 @@ pub struct Takeover {
     /// What was skipped, with the reasons.
     #[serde(default)]
     pub skipped: Vec<SkippedItem>,
-    /// The before-images of every RRset the takeover changed.
+    /// Stays empty: a takeover keeps its before-images in `migrate.takeover_images`
+    /// ([`TakeoverImage`]) and deletes them at the commit.
     #[serde(default)]
     pub before: Vec<RrSetImage>,
     /// The partner's push the takeover used beside the mirror's, for a paired mirror
@@ -414,12 +432,79 @@ pub struct Takeover {
     pub partner: Option<TakeoverPartner>,
     /// The job that ran it.
     pub job: JobId,
-    /// When the state was reached. For `Done` this is no earlier than the moment the
-    /// source's servers were made silent (plan section 2.17): a push of the mirror or of
-    /// its partner accepted after it raises `migrate.mirror.scope_active`.
+    /// When the current state was reached, by Tenko's clock. For `Done` it equals
+    /// [`committed_at`](Self::committed_at); after `Reverted` they differ, and
+    /// `committed_at` stays the home of the commit's time.
     pub at: Timestamp,
     /// Who started the job.
     pub by: UserId,
+    /// The takeover run the job belongs to; none for a person's job outside a run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run: Option<DelegationId>,
+    /// When the silencing notice was accepted, by Tenko's clock.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub silencing_at: Option<Timestamp>,
+    /// When the script reported the source's servers serving again, by Tenko's clock.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_back_at: Option<Timestamp>,
+    /// When the silence call committed the takeover, by Tenko's clock.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub committed_at: Option<Timestamp>,
+    /// Per mirror, the sequence of the push the commit used.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub final_seq: BTreeMap<MirrorId, u64>,
+    /// When the script reported the source's servers stopped, by Tenko's clock.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stopped_at: Option<Timestamp>,
+}
+
+impl TakeoverId {
+    /// The record of the takeover job `job`. The same id, so a retried step finds the row
+    /// its job wrote, and a later window, which is a new job, gets a new row.
+    pub const fn for_job(job: JobId) -> Self {
+        Self(job.0)
+    }
+}
+
+/// What a [`TakeoverImage`] holds the before-image of.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ImageKind {
+    /// A `dhcp.leases` row.
+    Lease,
+    /// A DNS RRset.
+    RrSet,
+}
+
+impl KeyCodec for ImageKind {
+    fn encode_key(&self, out: &mut Vec<u8>) {
+        out.push(match self {
+            Self::Lease => 0,
+            Self::RrSet => 1,
+        });
+    }
+    fn decode_key(input: &mut &[u8]) -> Result<Self, KeyError> {
+        match u8::decode_key(input)? {
+            0 => Ok(Self::Lease),
+            1 => Ok(Self::RrSet),
+            _ => Err(KeyError::Invalid("image kind")),
+        }
+    }
+}
+
+/// The before-image of one row a takeover job changed (`migrate.takeover_images`, keyed by
+/// the job, the kind and the row's key in its table). Written "expect absent" in the batch
+/// of the change, so the first before-image wins; deleted by the commit or by the restore of
+/// a rollback. Never served.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TakeoverImage {
+    /// The row before the change, as its table encodes it; none when the change created it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before: Option<HexBytes>,
+    /// The SHA-256 of the row the change wrote: a rollback restores only a row still equal
+    /// to it, and leaves one that Windows or a person changed since.
+    pub after_hash: HexBytes,
+    /// The sequence of the push the change came from.
+    pub push_seq: u64,
 }
 
 /// The partner's push a takeover used (section 2.15): the mirror, the sequence and the hash
@@ -600,8 +685,8 @@ pub mod codes {
     pub const RUN_PLAN: &str = "migrate.run.plan";
     /// No such takeover run, or for a delegated session one outside its own run (404).
     pub const RUN_NOT_FOUND: &str = "migrate.run.not_found";
-    /// The run still has a mirror or an unserved zone, which a person deletes before closing it
-    /// (409). Params: `mirrors`, `zones`.
+    /// The run still has a mirror, an unserved zone or a job that is not final, which a person
+    /// deletes or ends before closing it (409). Params: `mirrors`, `zones`, `jobs`.
     pub const RUN_BUSY: &str = "migrate.run.busy";
     /// The run's window cannot be bound to the configurations sent (409); the detail says what
     /// to do. Params: `reason` (`missing`, `hash`, `losses`, `pair`, `zones`, `extra`) and
@@ -617,9 +702,29 @@ pub mod codes {
     /// A person changed the transfer settings of a zone the run created, which the run's flip
     /// does not write over (409); the detail says what to do. Params: `zone`.
     pub const RUN_TRANSFER: &str = "migrate.run.transfer";
+    /// The silence call does not list every scope the window's mirrors hold active (409).
+    /// Params: `scopes`.
+    pub const TAKEOVER_SCOPE_LEFT: &str = "migrate.takeover.scope_left";
+    /// A mirror's newest held push is no evidence that its servers are silent: received
+    /// before the silencing notice, without the servers' bindings, with a binding on, or
+    /// with another hash than the window's (409); the jobs keep waiting. Params: `mirror`,
+    /// `reason` (`stale`, `unread`, `bound`, `hash`).
+    pub const TAKEOVER_NO_FINAL_PUSH: &str = "migrate.takeover.no_final_push";
+    /// A zone the takeover would write is signed (409). Params: `zone`.
+    pub const TAKEOVER_SIGNED_ZONE: &str = "migrate.takeover.signed_zone";
+    /// The silence budget is too short: the shortest lease the source can grant, or the jobs'
+    /// remaining deadline (409). Params: `reason`.
+    pub const TAKEOVER_BUDGET: &str = "migrate.takeover.budget";
+    /// A silencing notice was accepted and neither a commit nor the source's return followed
+    /// within [`BOTH_SILENT_AFTER_SECS`](super::BOTH_SILENT_AFTER_SECS): the source's servers
+    /// may be silent while Tenko's scope is off (the finding). Params: `id`, `scope`.
+    pub const TAKEOVER_BOTH_SILENT: &str = "migrate.takeover.both_silent";
+    /// No stop report came within [`NOT_STOPPED_AFTER_SECS`](super::NOT_STOPPED_AFTER_SECS)
+    /// of a takeover's commit (the finding). Params: `id`, `scope`.
+    pub const TAKEOVER_NOT_STOPPED: &str = "migrate.takeover.not_stopped";
 
     /// Every code of the module, for the contracts document and its test.
-    pub const ALL: [&str; 36] = [
+    pub const ALL: [&str; 42] = [
         MIRROR_NOT_FOUND,
         MIRROR_EXISTS,
         MIRROR_INVALID_SETTINGS,
@@ -656,6 +761,12 @@ pub mod codes {
         RUN_SITE,
         RUN_ACL,
         RUN_TRANSFER,
+        TAKEOVER_SCOPE_LEFT,
+        TAKEOVER_NO_FINAL_PUSH,
+        TAKEOVER_SIGNED_ZONE,
+        TAKEOVER_BUDGET,
+        TAKEOVER_BOTH_SILENT,
+        TAKEOVER_NOT_STOPPED,
     ];
 
     /// The reasons a takeover skips an item (plan section 2.8), the `code` of a
@@ -680,10 +791,19 @@ pub mod codes {
         pub const FOREIGN_NAME: &str = "migrate.skip.foreign_name";
         /// The name is not a valid host name label (WT-Q10).
         pub const INVALID_NAME: &str = "migrate.skip.invalid_name";
+        /// Two clients hold the address in the push: one hold row without a client keeps it
+        /// until the later end.
+        pub const CONFLICT: &str = "migrate.skip.conflict";
+        /// IPAM names the address, so the name stays IPAM's; the lease is still adopted.
+        pub const IPAM_NAME: &str = "migrate.skip.ipam_name";
+        /// The name holds other types beside the A, AAAA and DHCID the takeover converts.
+        pub const MIXED_NAME: &str = "migrate.skip.mixed_name";
+        /// The name is at or below a delegation or a child zone.
+        pub const BELOW_DELEGATION: &str = "migrate.skip.below_delegation";
     }
 
     /// Every skip reason.
-    pub const SKIP_CODES: [&str; 9] = [
+    pub const SKIP_CODES: [&str; 13] = [
         skip::OUTSIDE_POOL,
         skip::RESERVED_OTHER,
         skip::HELD_OTHER,
@@ -693,6 +813,10 @@ pub mod codes {
         skip::NO_DHCID,
         skip::FOREIGN_NAME,
         skip::INVALID_NAME,
+        skip::CONFLICT,
+        skip::IPAM_NAME,
+        skip::MIXED_NAME,
+        skip::BELOW_DELEGATION,
     ];
 }
 
@@ -849,12 +973,18 @@ pub mod audit {
     pub const RUN_CLOSE: AuditAction = AuditAction::from_static("migrate.run.close");
     /// A person started a run's window, binding its mirrors' configurations.
     pub const RUN_WINDOW: AuditAction = AuditAction::from_static("migrate.run.window");
+    /// The takeover script's notice about the source's servers, with the notice's `state` in
+    /// the context.
+    pub const TAKEOVER_NOTICE: AuditAction = AuditAction::from_static("migrate.takeover.notice");
+    /// A rollback restored one chunk of a takeover job's before-images, with the items it
+    /// left as found (`left`) in the context.
+    pub const TAKEOVER_RESTORE: AuditAction = AuditAction::from_static("migrate.takeover.restore");
 
     /// Every action of the module, for the contracts document and its test. The scope
     /// actions (`dhcp.scope.prepare`, `dhcp.scope.takeover`, `dhcp.scope.revert`) are in
     /// [`crate::dhcp::audit`] and the zone actions (`dns.zone.flip`, `dns.zone.release`) in
     /// [`crate::dns::audit`], in the namespaces of what they change.
-    pub const ALL: [&AuditAction; 11] = [
+    pub const ALL: [&AuditAction; 13] = [
         &MIRROR_CREATE,
         &MIRROR_UPDATE,
         &MIRROR_DELETE,
@@ -866,6 +996,8 @@ pub mod audit {
         &RUN_JOIN,
         &RUN_CLOSE,
         &RUN_WINDOW,
+        &TAKEOVER_NOTICE,
+        &TAKEOVER_RESTORE,
     ];
 }
 
@@ -914,13 +1046,22 @@ pub mod findings {
     /// Under Hardened, an enabled mirror whose token has no source prefix: its pushes are
     /// refused until the token is replaced with prefixes (a warning).
     pub const MIRROR_UNBOUND: &str = super::codes::MIRROR_UNBOUND;
+    /// A takeover whose `silencing_at` is set, whose `committed_at` and `source_back_at` are
+    /// none, and whose `silencing_at` is [`BOTH_SILENT_AFTER_SECS`](super::BOTH_SILENT_AFTER_SECS)
+    /// past: the source's DHCP may be silent while Tenko's scope is off (an error).
+    pub const TAKEOVER_BOTH_SILENT: &str = super::codes::TAKEOVER_BOTH_SILENT;
+    /// A takeover whose `committed_at` is [`NOT_STOPPED_AFTER_SECS`](super::NOT_STOPPED_AFTER_SECS)
+    /// past and whose `stopped_at` is none (a warning).
+    pub const TAKEOVER_NOT_STOPPED: &str = super::codes::TAKEOVER_NOT_STOPPED;
 
     /// Every finding.
-    pub const ALL: [&str; 4] = [
+    pub const ALL: [&str; 6] = [
         MIRROR_STALE,
         MIRROR_SCOPE_ACTIVE,
         MIRROR_TOKEN_EXPIRING,
         MIRROR_UNBOUND,
+        TAKEOVER_BOTH_SILENT,
+        TAKEOVER_NOT_STOPPED,
     ];
 }
 
@@ -930,9 +1071,12 @@ pub mod findings {
 /// The tables of the module (plan section 3.1). All of them are in the replicated store
 /// and none in the node subset: a data-plane node never reads a mirror.
 pub mod tables {
-    use super::{LossAck, Mirror, Snapshot, Takeover, plan::TakeoverPlan, run::RunRecord};
+    use super::{
+        ImageKind, LossAck, Mirror, Snapshot, Takeover, TakeoverImage, plan::TakeoverPlan,
+        run::RunRecord,
+    };
     use crate::{
-        id::{DelegationId, MirrorId, TakeoverId},
+        id::{DelegationId, JobId, MirrorId, TakeoverId},
         names::TableName,
         table::TableDef,
     };
@@ -952,9 +1096,12 @@ pub mod tables {
     pub static RUN_PLANS: TableDef<DelegationId, TakeoverPlan> = TableDef::new("migrate.run_plans");
     /// The open run of each domain, by the domain's name: one per domain.
     pub static RUN_DOMAINS: TableDef<String, DelegationId> = TableDef::new("migrate.run_domains");
+    /// The before-images of a takeover job's changes, by job, kind and the row's key.
+    pub static TAKEOVER_IMAGES: TableDef<(JobId, ImageKind, Vec<u8>), TakeoverImage> =
+        TableDef::new("migrate.takeover_images");
 
     /// Every table of the module.
-    pub fn all() -> [&'static TableName; 7] {
+    pub fn all() -> [&'static TableName; 8] {
         [
             MIRRORS.name(),
             SNAPSHOTS.name(),
@@ -963,6 +1110,7 @@ pub mod tables {
             RUNS.name(),
             RUN_PLANS.name(),
             RUN_DOMAINS.name(),
+            TAKEOVER_IMAGES.name(),
         ]
     }
 }
@@ -1158,6 +1306,136 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&TakeoverState::Reverted).expect("json"),
             "\"reverted\""
+        );
+        assert_eq!(TakeoverState::Silencing.as_str(), "silencing");
+        assert_eq!(
+            serde_json::to_string(&TakeoverState::Silencing).expect("json"),
+            "\"silencing\""
+        );
+    }
+
+    /// A `Done` takeover row and a run row as the data format 10 binary of 5403c148 encoded
+    /// them, before the fields of WP14.2.
+    const FORMAT_10_TAKEOVER: &str = "ae626964500190d1c2000070008000000000000001666d6972726f72500190d1c20000700080000000000000026573636f7065a16256348518c000020018186873657175656e63651a692d672065737461746564646f6e6566636f756e7473a86e6c65617365735f61646f70746564036e6c65617365735f67756573736564006e6c65617365735f736b6970706564006f6c65617365735f6465636c696e6564006d6e616d65735f61646f70746564006c707472735f61646f70746564006c6e616d65735f66726f7a656e006d6e616d65735f736b6970706564006e61646f707465645f6c656173657381a16256348418c000020a6d61646f707465645f6e616d6573806c66726f7a656e5f6e616d65738067736b697070656480666265666f726580636a6f62500190d1c200007000800000000000000362617474323032362d31322d30315431303a30303a30305a626279500190d1c2000070008000000000000004";
+    const FORMAT_10_RUN: &str = "a5626964500190d1c200007000800000000000000566646f6d61696e71636f72702e6578616d706c652e746573746a637265617465645f617474323032362d31322d30315431303a30303a30305a6873697474696e677380676d6972726f727380";
+
+    /// The takeover row as the format 10 binary declares it, which is how it reads a row the
+    /// new binary wrote.
+    mod format_10 {
+        use serde::Deserialize;
+
+        use super::super::{
+            IpNet, JobId, MirrorId, RrSetImage, SkippedItem, TakeoverCounts, TakeoverId,
+            TakeoverPartner, Timestamp, UserId,
+        };
+        use crate::dns::DnsName;
+
+        #[derive(Debug, PartialEq, Deserialize)]
+        #[serde(rename_all = "snake_case")]
+        pub enum TakeoverState {
+            Done,
+            RolledBack,
+            Reverted,
+        }
+
+        #[derive(Debug, PartialEq, Deserialize)]
+        pub struct Takeover {
+            id: TakeoverId,
+            mirror: MirrorId,
+            scope: IpNet,
+            sequence: u64,
+            state: TakeoverState,
+            #[serde(default)]
+            counts: TakeoverCounts,
+            #[serde(default)]
+            adopted_leases: Vec<std::net::IpAddr>,
+            #[serde(default)]
+            adopted_names: Vec<DnsName>,
+            #[serde(default)]
+            frozen_names: Vec<DnsName>,
+            #[serde(default)]
+            skipped: Vec<SkippedItem>,
+            #[serde(default)]
+            before: Vec<RrSetImage>,
+            #[serde(default)]
+            partner: Option<TakeoverPartner>,
+            job: JobId,
+            at: Timestamp,
+            by: UserId,
+        }
+    }
+
+    fn fixture(hex: &str) -> Vec<u8> {
+        crate::serde_util::from_hex(hex).expect("hex")
+    }
+
+    #[test]
+    fn a_format_10_store_reads_with_the_new_fields_empty() {
+        let bytes = fixture(FORMAT_10_TAKEOVER);
+        let takeover = tables::TAKEOVERS.decode(&bytes).expect("decode");
+        assert_eq!(takeover.state, TakeoverState::Done);
+        assert_eq!(takeover.counts.leases_adopted, 3);
+        assert_eq!(
+            (takeover.run, takeover.silencing_at, takeover.source_back_at),
+            (None, None, None)
+        );
+        assert_eq!((takeover.committed_at, takeover.stopped_at), (None, None));
+        assert!(takeover.final_seq.is_empty());
+        // Unset, the new fields are not written: the row is byte for byte the old one.
+        assert_eq!(tables::TAKEOVERS.encode(&takeover).expect("cbor"), bytes);
+
+        let bytes = fixture(FORMAT_10_RUN);
+        let run = tables::RUNS.decode(&bytes).expect("decode");
+        assert_eq!(run.domain.as_str(), "corp.example.test");
+        assert_eq!(tables::RUNS.encode(&run).expect("cbor"), bytes);
+    }
+
+    #[test]
+    fn a_format_10_binary_reads_the_new_fields_but_not_a_silencing_row() {
+        let old_bytes = fixture(FORMAT_10_TAKEOVER);
+        let as_old = |bytes: &[u8]| crate::codec::from_cbor::<format_10::Takeover>(bytes);
+        let expected = as_old(&old_bytes).expect("the fixture");
+        let mut takeover = tables::TAKEOVERS.decode(&old_bytes).expect("decode");
+        let mirror = takeover.mirror;
+        takeover.run = Some(DelegationId::generate());
+        takeover.silencing_at = Some(takeover.at);
+        takeover.source_back_at = Some(takeover.at);
+        takeover.committed_at = Some(takeover.at);
+        takeover.final_seq = BTreeMap::from([(mirror, 9)]);
+        takeover.stopped_at = Some(takeover.at);
+        let bytes = tables::TAKEOVERS.encode(&takeover).expect("cbor");
+        assert_eq!(as_old(&bytes).expect("the old binary reads it"), expected);
+        assert_eq!(tables::TAKEOVERS.decode(&bytes).expect("decode"), takeover);
+
+        // The accepted limit (owner question Q2): a row in the new state is not readable by
+        // the old binary, so no downgrade while a window is open.
+        takeover.state = TakeoverState::Silencing;
+        let bytes = tables::TAKEOVERS.encode(&takeover).expect("cbor");
+        assert!(matches!(
+            as_old(&bytes),
+            Err(crate::codec::CodecError::Decode(_))
+        ));
+    }
+
+    #[test]
+    fn an_image_round_trips_and_sorts_by_job_then_kind() {
+        let job = JobId::generate();
+        let key = (job, ImageKind::RrSet, vec![0, 1, 2]);
+        let encoded = tables::TAKEOVER_IMAGES.key(&key);
+        assert_eq!(
+            tables::TAKEOVER_IMAGES.decode_key(&encoded).expect("key"),
+            key
+        );
+        assert!(tables::TAKEOVER_IMAGES.key(&(job, ImageKind::Lease, vec![9])) < encoded);
+        let image = TakeoverImage {
+            before: None,
+            after_hash: HexBytes(vec![7; 32]),
+            push_seq: 9,
+        };
+        let bytes = tables::TAKEOVER_IMAGES.encode(&image).expect("cbor");
+        assert_eq!(
+            tables::TAKEOVER_IMAGES.decode(&bytes).expect("decode"),
+            image
         );
     }
 }
