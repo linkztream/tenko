@@ -21,7 +21,7 @@ use crate::{
     clock::{Clock, SystemClock},
     drive::{self, run_compensate, run_execute},
     machine::{Boundary, HandlerInfo, Machine, ResultOp},
-    manual::ManualStep,
+    manual::{ManualStep, RESERVED},
     model::{
         GroupKey, Job, JobError, JobPreview, JobSpec, JobState, StepError, StepHandler, StepKind,
         StepRecord, StepState,
@@ -209,6 +209,84 @@ fn invalid(code: &'static str, status: u16, detail: impl Into<String>) -> JobErr
     JobError::Step(StepError::Coded(Box::new(CodedError::new(
         code, status, detail,
     ))))
+}
+
+fn check_note(note: Option<&String>) -> Result<(), JobError> {
+    if note.is_some_and(|note| note.len() > MAX_NOTE_BYTES) {
+        return Err(invalid(
+            "jobs.note.too_long",
+            400,
+            format!("a note has at most {MAX_NOTE_BYTES} bytes"),
+        ));
+    }
+    Ok(())
+}
+
+fn step_not_found(id: JobId, step: u16) -> JobError {
+    JobError::Step(StepError::Coded(Box::new(
+        CodedError::new(
+            "jobs.step.not_found",
+            404,
+            format!("job {id} has no step {step}"),
+        )
+        .with_param("job", id.to_string())
+        .with_param("step", step.to_string()),
+    )))
+}
+
+/// A 409 refusal of a step of a job, naming both.
+fn refused(code: &'static str, id: JobId, step: u16, detail: &str) -> JobError {
+    JobError::Step(StepError::Coded(Box::new(
+        CodedError::new(code, 409, format!("job {id} step {step}: {detail}"))
+            .with_param("job", id.to_string())
+            .with_param("step", step.to_string()),
+    )))
+}
+
+/// Completes `step`, the last step of the machine's job, waiting for a person, and
+/// finishes the job; refuses unless the task is still open and no cancel was requested.
+fn complete_final(
+    machine: &mut Machine<'_>,
+    step: u16,
+    note: Option<String>,
+) -> Result<(), JobError> {
+    let id = machine.job.id;
+    if usize::from(step) >= machine.job.steps.len() {
+        return Err(step_not_found(id, step));
+    }
+    let waiting = machine.job.state == JobState::Waiting
+        && usize::from(step) + 1 == machine.job.steps.len()
+        && matches!(
+            machine.job.steps[usize::from(step)].state,
+            StepState::WaitingForManual { .. }
+        );
+    if !waiting {
+        return Err(refused(
+            "jobs.step.not_waiting",
+            id,
+            step,
+            "not the last step waiting for a person",
+        ));
+    }
+    if machine.job.cancel_requested.is_some() {
+        return Err(refused(
+            crate::machine::CANCELED,
+            id,
+            step,
+            "a cancel was requested",
+        ));
+    }
+    if !machine.manual_open(step) {
+        return Err(refused(
+            crate::machine::DEADLINE_PASSED,
+            id,
+            step,
+            "past its deadline, or the clock is not trusted",
+        ));
+    }
+    machine.apply(&ResultOp::ManualDone { step });
+    machine.note_step(step, note);
+    machine.job_action(crate::JobAction::Complete)
 }
 
 /// What an inline job returns: the job, or the error it failed or rolled back with. A
@@ -500,6 +578,24 @@ impl JobEngine {
     ///
     /// Returns the errors of [`preview`](Self::preview), or a store error.
     pub async fn submit(&self, spec: JobSpec, cx: &RequestCtx) -> Result<JobId, JobError> {
+        self.submit_with(spec, cx, StagedWrite::default()).await
+    }
+
+    /// [`submit`](Self::submit) with the caller's preconditions and writes in the same
+    /// batch as the new job: when a precondition fails, no job is created and nothing is
+    /// written. A caller that expects a row and also writes it (a counter it bumps) fences
+    /// a concurrent writer of that row both ways.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`submit`](Self::submit); a failed precondition of `writes` as
+    /// [`JobError::Store`].
+    pub async fn submit_with(
+        &self,
+        spec: JobSpec,
+        cx: &RequestCtx,
+        writes: StagedWrite,
+    ) -> Result<JobId, JobError> {
         self.validate(&spec)?;
         let key = idempotency_key(&spec, cx);
         let view = self.inner.view(None).await?;
@@ -512,7 +608,7 @@ impl JobEngine {
             None,
             &job,
             vec![self.submitted_row(cx)],
-            StagedWrite::default(),
+            writes,
             &self.author(cx),
         )?;
         batch.put_typed(&PREVIEWS, &job.id, &preview)?;
@@ -717,8 +813,9 @@ impl JobEngine {
     /// # Errors
     ///
     /// Returns [`JobError::NotFound`], `jobs.step.not_found` (404) for an index outside the
-    /// job, `jobs.note.too_long` (400), [`JobError::InvalidTransition`] when the step is
-    /// not waiting for a person, or a store error.
+    /// job, `jobs.note.too_long` (400), `jobs.step.reserved` (409) for a waiting step of a
+    /// [reserved](crate::manual::RESERVED) kind, [`JobError::InvalidTransition`] when the
+    /// step is not waiting for a person, or a store error.
     pub async fn complete_manual(
         &self,
         id: JobId,
@@ -726,27 +823,21 @@ impl JobEngine {
         note: Option<String>,
         cx: &RequestCtx,
     ) -> Result<(), JobError> {
-        if note
-            .as_ref()
-            .is_some_and(|note| note.len() > MAX_NOTE_BYTES)
-        {
-            return Err(invalid(
-                "jobs.note.too_long",
-                400,
-                format!("a note has at most {MAX_NOTE_BYTES} bytes"),
-            ));
-        }
+        check_note(note.as_ref())?;
         self.change_job(id, &self.author(cx), |machine| {
-            if usize::from(step) >= machine.job.steps.len() {
-                return Err(JobError::Step(StepError::Coded(Box::new(
-                    CodedError::new(
-                        "jobs.step.not_found",
-                        404,
-                        format!("job {id} has no step {step}"),
-                    )
-                    .with_param("job", id.to_string())
-                    .with_param("step", step.to_string()),
-                ))));
+            let record = machine
+                .job
+                .steps
+                .get(usize::from(step))
+                .ok_or_else(|| step_not_found(id, step))?;
+            // An undo task of a reserved step stays open to anyone: rollback must not hang.
+            if machine.job.state == JobState::Waiting && RESERVED.contains(&record.kind) {
+                return Err(refused(
+                    "jobs.step.reserved",
+                    id,
+                    step,
+                    "completed only by its own route",
+                ));
             }
             if !machine.apply(&ResultOp::ManualDone { step }) {
                 return Err(JobError::InvalidTransition {
@@ -759,6 +850,91 @@ impl JobEngine {
         })
         .await
         .map(|_| ())
+    }
+
+    /// Completes the last step of every listed job, each waiting for a person, and finishes
+    /// the jobs as succeeded, together with `writes`, in **one** store batch: all commit or
+    /// nothing does. Each job's record is written against the revision read, so a cancel
+    /// request, a deadline rollback or another completion that commits first makes this one
+    /// decide again on the new state, and after this one commits they find the jobs final.
+    /// When every listed job already succeeded with its listed step done, the set is
+    /// answered with the jobs and nothing is written (a retried call).
+    ///
+    /// # Errors
+    ///
+    /// Returns `jobs.set.invalid` (400) for an empty list or a job listed twice,
+    /// `jobs.note.too_long` (400), [`JobError::NotFound`], `jobs.step.not_found` (404), and
+    /// for the whole set when any job refuses (409): `jobs.step.not_waiting` (not its last
+    /// step waiting for a person), `jobs.canceled` (a cancel was requested) or
+    /// `jobs.step.deadline_passed` (past the task's deadline, or the clock is not trusted);
+    /// a failed precondition of `writes` as [`JobError::Store`].
+    pub async fn complete_final_manual_set(
+        &self,
+        items: &[(JobId, u16)],
+        note: Option<String>,
+        cx: &RequestCtx,
+        writes: StagedWrite,
+    ) -> Result<Vec<Job>, JobError> {
+        check_note(note.as_ref())?;
+        let distinct: std::collections::BTreeSet<_> = items.iter().map(|(id, _)| id).collect();
+        if items.is_empty() || distinct.len() != items.len() {
+            return Err(invalid(
+                "jobs.set.invalid",
+                400,
+                "a set lists at least one job, each once",
+            ));
+        }
+        let author = self.author(cx);
+        let handlers = |kind: &StepKind| self.inner.handler_info(kind);
+        let no_tasks = BTreeMap::new();
+        for _ in 0..=self.inner.config.write_retries {
+            let view = self.inner.view(None).await?;
+            let mut loaded = Vec::with_capacity(items.len());
+            for &(id, _) in items {
+                loaded.push(persist::load(view.as_ref(), id)?.ok_or(JobError::NotFound(id))?);
+            }
+            drop(view);
+            let done = |(item, &(_, step)): (&Loaded, &(JobId, u16))| {
+                item.job.state == JobState::Succeeded
+                    && usize::from(step) + 1 == item.job.steps.len()
+                    && item.job.steps[usize::from(step)].state == StepState::Done
+            };
+            if loaded.iter().zip(items).all(done) {
+                return Ok(loaded.into_iter().map(|item| item.job).collect());
+            }
+            let mut batch = tenko_store::WriteBatch::new(author.principal.clone(), author.now);
+            batch.request = author.request;
+            let mut jobs = Vec::with_capacity(items.len());
+            for (item, &(_, step)) in loaded.iter().zip(items) {
+                let mut machine = Machine::new(
+                    item.job.clone(),
+                    author.now,
+                    item.job.runner,
+                    author.principal.clone(),
+                    author.request,
+                    &handlers,
+                    &no_tasks,
+                );
+                complete_final(&mut machine, step, note.clone())?;
+                let rows = std::mem::take(&mut machine.rows);
+                persist::batch_into(&mut batch, Some(item), &machine.job, rows, &author)?;
+                jobs.push(machine.job);
+            }
+            writes.clone().add_to(&mut batch);
+            match self.inner.store.propose(batch).await {
+                Ok(committed) => {
+                    for job in &mut jobs {
+                        job.revision = committed.revision;
+                        self.inner.track_waiter(job);
+                        self.inner.wake(job.id, None);
+                    }
+                    return Ok(jobs);
+                }
+                Err(error) if items.iter().any(|&(id, _)| job_changed(&error, id)) => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Err(JobError::Store(StoreError::Timeout))
     }
 
     /// Sets the deadline of a step that waits for a person: past it the job rolls back with
@@ -781,27 +957,10 @@ impl JobEngine {
         note: Option<String>,
         cx: &RequestCtx,
     ) -> Result<(), JobError> {
-        if note
-            .as_ref()
-            .is_some_and(|note| note.len() > MAX_NOTE_BYTES)
-        {
-            return Err(invalid(
-                "jobs.note.too_long",
-                400,
-                format!("a note has at most {MAX_NOTE_BYTES} bytes"),
-            ));
-        }
+        check_note(note.as_ref())?;
         self.change_job(id, &self.author(cx), |machine| {
             let Some(record) = machine.job.steps.get(usize::from(step)) else {
-                return Err(JobError::Step(StepError::Coded(Box::new(
-                    CodedError::new(
-                        "jobs.step.not_found",
-                        404,
-                        format!("job {id} has no step {step}"),
-                    )
-                    .with_param("job", id.to_string())
-                    .with_param("step", step.to_string()),
-                ))));
+                return Err(step_not_found(id, step));
             };
             match &record.state {
                 StepState::WaitingForManual {

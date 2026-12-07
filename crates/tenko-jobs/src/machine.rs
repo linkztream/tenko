@@ -527,6 +527,15 @@ impl<'a> Machine<'a> {
         started.checked_add(self.job.spec.timeout)
     }
 
+    /// Whether a manual task may still be completed now: only before its deadline, and only
+    /// on a trusted clock, since an untrusted one cannot tell that the deadline has not passed.
+    pub(crate) fn manual_open(&self, step: u16) -> bool {
+        self.trusted
+            && self
+                .manual_deadline(step)
+                .is_none_or(|deadline| self.now < deadline)
+    }
+
     /// The deadline of a manual task: the deadline set on the waiting task, else its step
     /// timeout from the first start; capped by the job deadline.
     fn manual_deadline(&self, step: u16) -> Option<Timestamp> {
