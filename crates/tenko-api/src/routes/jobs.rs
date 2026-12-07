@@ -6,14 +6,14 @@
 //! them, and complete a manual step. The handlers are thin: the job engine
 //! ([`tenko_jobs::JobEngine`]) owns the rules, and its errors convert into problem details
 //! with their own stable codes (`jobs.not_found`, `jobs.invalid_transition`,
-//! `jobs.step.not_found`, `jobs.note.too_long`).
+//! `jobs.step.not_found`, `jobs.step.reserved`, `jobs.note.too_long`).
 //!
 //! | Endpoint | Success | Errors |
 //! |---|---|---|
 //! | `GET /jobs` | 200 page of [`JobSummary`], newest first | 400 `jobs.query.invalid`, `sys.invalid_query`, `sys.invalid_cursor` |
 //! | `GET /jobs/{id}` | 200 [`JobDetail`] | 400 `jobs.query.invalid`, `sys.invalid_query`, 403, 404 `jobs.not_found` |
 //! | `POST /jobs/{id}/cancel` | 202 [`JobSummary`] | 400, 403, 404, 409 `jobs.invalid_transition` |
-//! | `POST /jobs/{id}/steps/{index}/complete` | 200 [`JobSummary`] | 400, 403, 404 `jobs.not_found` or `jobs.step.not_found`, 409 |
+//! | `POST /jobs/{id}/steps/{index}/complete` | 200 [`JobSummary`] | 400, 403, 404 `jobs.not_found` or `jobs.step.not_found`, 409 `jobs.invalid_transition` or `jobs.step.reserved` |
 //!
 //! # The engine
 //!
@@ -513,7 +513,7 @@ async fn cancel_job(
         (status = 401, description = "No valid session or token", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 403, description = "The principal may not complete steps of the job", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 404, description = "No such job or step (`jobs.not_found`, `jobs.step.not_found`)", body = ProblemDetails, content_type = "application/problem+json"),
-        (status = 409, description = "The step is not waiting for a person (`jobs.invalid_transition`)", body = ProblemDetails, content_type = "application/problem+json")
+        (status = 409, description = "The step is not waiting for a person (`jobs.invalid_transition`), or its kind is completed only by its own route (`jobs.step.reserved`)", body = ProblemDetails, content_type = "application/problem+json")
     )
 )]
 async fn complete_job_step(

@@ -24675,7 +24675,7 @@
             }
           },
           "409": {
-            "description": "The step is not waiting for a person (`jobs.invalid_transition`)",
+            "description": "The step is not waiting for a person (`jobs.invalid_transition`), or its kind is completed only by its own route (`jobs.step.reserved`)",
             "content": {
               "application/problem+json": {
                 "schema": {

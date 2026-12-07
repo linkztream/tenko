@@ -4,6 +4,10 @@ All notable changes to Tenko DDI are recorded here, one section per release, in 
 
 ## [Unreleased]
 
+### Changed
+
+- The audit records of a job started by a delegated run's session (a takeover script's run, ADR 0038) carry the run in their context as `run`, so every step of such a job can be traced to its run. `POST /api/v1/jobs/{id}/steps/{index}/complete` refuses a step that only its own route may complete with 409 `jobs.step.reserved` (`docs/jobs.md`).
+
 ### Security
 
 - `serde_json` 1.0.157 closes RUSTSEC-2026-0649 and RUSTSEC-2026-0650: crafted JSON could pass the parser's nesting limit and exhaust the stack, or leave a raw value that is not one valid JSON value.
