@@ -13,13 +13,19 @@
 //! |---|---|
 //! | Nothing | [`Adoption::Absent`] |
 //! | Outside the zone, or at its apex | skipped `foreign_name` |
-//! | In a child zone Tenko serves, or at or below an NS set of the zone | skipped `below_delegation` |
+//! | A protected service name of the zone, or a wildcard | skipped `protected_name` |
+//! | In a child zone Tenko serves, at or below an NS set of the zone, or below a DNAME | skipped `below_delegation` |
 //! | A CNAME | skipped `cname` |
 //! | Any type beside A, AAAA and DHCID | skipped `mixed_name` |
 //! | No DHCID | skipped `no_dhcid` |
-//! | No A (AAAA) RRset holding the lease's address and no other | skipped `other_addresses` |
+//! | No A (AAAA) RRset holding the lease's address and no other, or an RRset of the other address family | skipped `other_addresses` |
 //! | The A (AAAA) or the DHCID of an origin other than `transfer`, `dynamic` or `dhcp` | skipped `origin` |
-//! | Otherwise | the A (AAAA) and the DHCID become `dhcp`, the DHCID Tenko's; the PTR where [`crate::placement::ptr_place`] puts it, when it names the lease's name alone |
+//! | A live owner row whose principal did not write the DHCID | skipped `owned_other` |
+//! | An RRset an earlier lease of the chunk converts | skipped `conflict` |
+//! | Otherwise | the A (AAAA) and the DHCID become `dhcp`, the DHCID Tenko's; the PTR where [`crate::placement::ptr_place`] puts it, when it names the lease's name alone and no other principal owns it |
+//!
+//! The other address family is skipped because the DDNS worker keeps a `dhcp` DHCID while
+//! any address of the name stands: half a name converted would keep the DHCID for good.
 //!
 //! Each RRset keeps its TTL, and loses the key and principal of the update that wrote it.
 //! A zone that would be written while it is signed refuses the whole chunk
@@ -27,27 +33,28 @@
 //! its journal entry, and the batch expects the zone row as read. A re-run finds the RRsets
 //! it wrote by their image and writes nothing; an RRset a privileged update changed since is
 //! adopted again, its first before-image kept. The owner row of every name it converts
-//! (`dns.name_owners`) is deleted in the same batch, with its image: an adopted name belongs
-//! to its lease, so only privileged principals change it from then on.
+//! (`dns.name_owners`) is deleted in the same batch, with its image, or expected absent: an
+//! adopted name belongs to its lease, so only privileged principals change it from then on.
 //!
 //! [`ZoneService::stage_restore`] stages the compensation of RRsets: one still byte-equal to
 //! what the takeover wrote gets its before-image back, byte for byte; one changed or deleted
 //! since (Windows' update, a person) is left and its name returned for the restore's audit.
-//! A name's owner row comes back, byte for byte, only when none of the name's RRsets is left.
-//! The images restored or left are deleted in the same batch.
+//! A name's owner row comes back, byte for byte, while its row is still absent, whatever
+//! happened to the RRsets; an owner row written since stays and its name is left. A zone no
+//! longer primary is not written: its names are left. The images are deleted in the same
+//! batch.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
     net::IpAddr,
 };
 
-use aws_lc_rs::digest::{SHA256, digest};
 use bytes::Bytes;
 use tenko_core::{
     JobId, RequestCtx, Revision, TableName,
     dns::{
-        DnsName, DnssecMode, NameOwnerKey, Origin, Rdata, RecordData, RrSet, RrSetKey, Rtype,
-        ScopeName, Zone, ZoneId, ZoneKind,
+        DnsName, DnssecMode, NameOwner, NameOwnerKey, Origin, Rdata, RecordData, RrSet, RrSetKey,
+        Rtype, ScopeName, Zone, ZoneId, ZoneKind, codes,
         tables::{NAME_OWNERS, RRSETS, ZONES},
     },
     ipam::Stamp,
@@ -62,13 +69,10 @@ use tenko_store::{Mutation, ReadView, ReadViewExt as _, Versioned, WriteBatch};
 
 use super::{
     ZoneError, ZoneResult, ZoneService, journal,
-    records::{self, Diff},
+    records::{self, DHCID, Diff},
     stage_change, stage_put,
 };
 use crate::placement::{self, Zones};
-
-/// The DHCID record type (RFC 4701).
-const DHCID: Rtype = Rtype(49);
 
 /// One adopted lease's name.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -118,16 +122,30 @@ fn stored(view: &dyn ReadView, key: &RrSetKey) -> ZoneResult<Option<Stored>> {
         .transpose()
 }
 
-fn sha256(bytes: &[u8]) -> Vec<u8> {
-    digest(&SHA256, bytes).as_ref().to_vec()
-}
-
 fn rrset_key(zone: ZoneId, name: &DnsName, rtype: Rtype) -> RrSetKey {
     RrSetKey {
         zone,
         scope: ScopeName::DEFAULT,
         name: name.clone(),
         rtype,
+    }
+}
+
+fn owner_key(key: &RrSetKey) -> NameOwnerKey {
+    NameOwnerKey {
+        zone: key.zone,
+        scope: key.scope.clone(),
+        name: key.name.clone(),
+    }
+}
+
+/// The records at a key, as [`placement`] reads them.
+fn rows(view: &dyn ReadView) -> impl Fn(&RrSetKey) -> ZoneResult<Option<Vec<RecordData>>> + '_ {
+    move |key| {
+        Ok(match view.get_typed(&RRSETS, key)? {
+            Some((set, _)) => Some(set.records()?),
+            None => None,
+        })
     }
 }
 
@@ -168,6 +186,9 @@ struct Plan<'a> {
     diffs: BTreeMap<ZoneId, Vec<Diff>>,
     /// The names whose owner the chunk cleared.
     owners: BTreeSet<NameOwnerKey>,
+    /// The RRsets the chunk converts: a second conversion would step the serial and count
+    /// the origins twice.
+    converted: BTreeSet<RrSetKey>,
 }
 
 impl Plan<'_> {
@@ -176,11 +197,15 @@ impl Plan<'_> {
         if name == &zone.name || !name.is_subdomain_of(&zone.name) {
             return Ok(Adoption::Skipped(skip::FOREIGN_NAME));
         }
+        // The rule of the update path and the DDNS worker: such a name is a privileged one's.
+        if zone.update.protects(name) || name.labels().next() == Some("*") {
+            return Ok(Adoption::Skipped(skip::PROTECTED_NAME));
+        }
         if self
             .zones
             .answering(name)
             .is_some_and(|holder| holder.id != zone.id)
-            || self.delegated(zone, name)?
+            || placement::cut(&rows(self.view), zone, name, &ScopeName::DEFAULT)?.is_some()
         {
             return Ok(Adoption::Skipped(skip::BELOW_DELEGATION));
         }
@@ -192,9 +217,9 @@ impl Plan<'_> {
         if sets.is_empty() {
             return Ok(Adoption::Absent);
         }
-        let (family, address) = match lease.addr {
-            IpAddr::V4(address) => (Rtype::A, RecordData::A { address }),
-            IpAddr::V6(address) => (Rtype::AAAA, RecordData::Aaaa { address }),
+        let (family, other, address) = match lease.addr {
+            IpAddr::V4(address) => (Rtype::A, Rtype::AAAA, RecordData::A { address }),
+            IpAddr::V6(address) => (Rtype::AAAA, Rtype::A, RecordData::Aaaa { address }),
         };
         let find = |rtype: Rtype| sets.iter().find(|stored| stored.set.rtype == rtype);
         let skipped = if find(Rtype::CNAME).is_some() {
@@ -206,7 +231,8 @@ impl Plan<'_> {
             Some(skip::MIXED_NAME)
         } else if find(DHCID).is_none() {
             Some(skip::NO_DHCID)
-        } else if find(family).is_none_or(|stored| stored.set.rdata != [Rdata::from_data(&address)])
+        } else if find(other).is_some()
+            || find(family).is_none_or(|stored| stored.set.rdata != [Rdata::from_data(&address)])
         {
             Some(skip::OTHER_ADDRESSES)
         } else if [family, DHCID]
@@ -214,6 +240,15 @@ impl Plan<'_> {
             .any(|rtype| find(rtype).is_some_and(|stored| !adoptable(stored.set.origin)))
         {
             Some(skip::ORIGIN)
+        } else if let Some(dhcid) = find(DHCID)
+            && self.owned_by_other(dhcid)?
+        {
+            Some(skip::OWNED_OTHER)
+        } else if [family, DHCID]
+            .into_iter()
+            .any(|rtype| self.converted.contains(&rrset_key(zone.id, name, rtype)))
+        {
+            Some(skip::CONFLICT)
         } else {
             None
         };
@@ -236,31 +271,24 @@ impl Plan<'_> {
         })
     }
 
-    /// Whether an NS set of `zone` stands at `name` or between it and the apex.
-    fn delegated(&self, zone: &Zone, name: &DnsName) -> ZoneResult<bool> {
-        let mut at = Some(name.clone());
-        while let Some(owner) = at.filter(|owner| owner != &zone.name) {
-            let key = RRSETS.key(&rrset_key(zone.id, &owner, Rtype::NS));
-            if self.view.get(RRSETS.name(), &key)?.is_some() {
-                return Ok(true);
-            }
-            at = owner.parent();
-        }
-        Ok(false)
+    /// Whether a live owner row of the name of `set` holds another principal than the one
+    /// that wrote `set`: someone wrote over the owner, and the name is not the lease's alone.
+    fn owned_by_other(&self, set: &Stored) -> ZoneResult<bool> {
+        let owner: Option<(NameOwner, Revision)> = self
+            .view
+            .get_typed(&NAME_OWNERS, &owner_key(&set.set.key()))?;
+        Ok(owner.is_some_and(|(owner, _)| {
+            !owner.hold_passed(self.stamp.at)
+                && set.set.principal.as_ref() != Some(&owner.principal)
+        }))
     }
 
     /// Converts the PTR of the lease's address where Tenko answers it from, when it names
     /// the lease's name and nothing else; its owner name.
     fn ptr(&mut self, lease: &LeaseName) -> ZoneResult<Option<DnsName>> {
         let view = self.view;
-        let rows = |key: &RrSetKey| -> ZoneResult<Option<Vec<RecordData>>> {
-            Ok(match view.get_typed(&RRSETS, key)? {
-                Some((set, _)) => Some(set.records()?),
-                None => None,
-            })
-        };
         let place = placement::ptr_place(
-            &rows,
+            &rows(view),
             &self.zones,
             self.frozen,
             lease.addr,
@@ -272,11 +300,15 @@ impl Plan<'_> {
         let target = Rdata::from_data(&RecordData::Ptr {
             target: lease.name.clone(),
         });
-        let Some(ptr) = stored(view, &rrset_key(zone, &owner, Rtype::PTR))?
+        let key = rrset_key(zone, &owner, Rtype::PTR);
+        let Some(ptr) = stored(view, &key)?
             .filter(|ptr| adoptable(ptr.set.origin) && ptr.set.rdata == [target])
         else {
             return Ok(None);
         };
+        if self.converted.contains(&key) || self.owned_by_other(&ptr)? {
+            return Ok(None);
+        }
         if let Some(zone) = self.zones.get(zone) {
             writable(zone)?;
         }
@@ -287,6 +319,7 @@ impl Plan<'_> {
     /// Stages `old` as a `dhcp` RRset of `rdata` with its image, and clears the name's owner.
     fn convert(&mut self, old: &Stored, rdata: Vec<Rdata>) -> ZoneResult<()> {
         let key = old.set.key();
+        self.converted.insert(key.clone());
         let encoded = RRSETS.key(&key);
         let found = self.view.get_typed(
             &TAKEOVER_IMAGES,
@@ -295,7 +328,7 @@ impl Plan<'_> {
         // A re-run finds its own write unchanged and leaves it.
         if found
             .as_ref()
-            .is_some_and(|(image, _)| image.after_hash.0 == sha256(&old.bytes))
+            .is_some_and(|(image, _)| image.after_hash == TakeoverImage::row_hash(Some(&old.bytes)))
         {
             return Ok(());
         }
@@ -310,7 +343,13 @@ impl Plan<'_> {
         };
         stage_put(self.batch, Some((&old.set, old.revision)), &new)?;
         let after = RRSETS.encode(&new)?;
-        self.image(ImageKind::RrSet, &encoded, found, Some(&old.bytes), &after)?;
+        self.image(
+            ImageKind::RrSet,
+            &encoded,
+            found,
+            Some(&old.bytes),
+            Some(&after),
+        )?;
         self.clear_owner(&key, first)?;
         self.diffs.entry(key.zone).or_default().push(Diff {
             key,
@@ -325,16 +364,15 @@ impl Plan<'_> {
     /// `first` says the name is adopted for the first time; on an adoption again an owner
     /// row found was written since, so the name had none before.
     fn clear_owner(&mut self, key: &RrSetKey, first: bool) -> ZoneResult<()> {
-        let owner = NameOwnerKey {
-            zone: key.zone,
-            scope: key.scope.clone(),
-            name: key.name.clone(),
-        };
+        let owner = owner_key(key);
         let encoded = NAME_OWNERS.key(&owner);
         if !self.owners.insert(owner) {
             return Ok(());
         }
         let Some(row) = self.view.get(NAME_OWNERS.name(), &encoded)? else {
+            // An owner written after this read would stand beside the `dhcp` records.
+            self.batch
+                .expect_version(NAME_OWNERS.name().clone(), encoded, None);
             return Ok(());
         };
         let found = self.view.get_typed(
@@ -349,10 +387,10 @@ impl Plan<'_> {
         self.batch
             .delete(NAME_OWNERS.name().clone(), encoded.clone());
         let before = first.then_some(&row.value);
-        self.image(ImageKind::Owner, &encoded, found, before, &[])
+        self.image(ImageKind::Owner, &encoded, found, before, None)
     }
 
-    /// Stages the image of a row at `key` the chunk changes from `before` to `after` (empty:
+    /// Stages the image of a row at `key` the chunk changes from `before` to `after` (none:
     /// deleted). The first before-image wins: an adoption again keeps `found`'s and records
     /// its own write.
     fn image(
@@ -361,7 +399,7 @@ impl Plan<'_> {
         key: &Bytes,
         found: Option<(TakeoverImage, Revision)>,
         before: Option<&Bytes>,
-        after: &[u8],
+        after: Option<&[u8]>,
     ) -> ZoneResult<()> {
         let image_key = (self.job, kind, key.to_vec());
         let (before, expect) = match found {
@@ -370,7 +408,7 @@ impl Plan<'_> {
         };
         let image = TakeoverImage {
             before,
-            after_hash: HexBytes(sha256(after)),
+            after_hash: TakeoverImage::row_hash(after),
             push_seq: self.push_seq,
         };
         self.batch
@@ -404,9 +442,9 @@ fn take(
     batch.expect_typed(&TAKEOVER_IMAGES, &image_key, Some(revision));
     batch.delete_typed(&TAKEOVER_IMAGES, &image_key);
     let current = view.get(table, key)?;
-    let bytes = current.as_ref().map_or(&[][..], |row| &row.value[..]);
     Ok(Some(Taken {
-        unchanged: sha256(bytes) == image.after_hash.0,
+        unchanged: TakeoverImage::row_hash(current.as_ref().map(|row| &row.value[..]))
+            == image.after_hash,
         image,
         current,
     }))
@@ -420,6 +458,7 @@ impl ZoneService {
     ///
     /// # Errors
     ///
+    /// `dns.record.invalid` for a lease's DHCID that is empty or longer than an RDATA holds,
     /// `dns.zone.not_found`, `migrate.takeover.signed_zone`, `dns.zone.invalid` for a zone
     /// that is not primary, `sys.internal` when `batch` already appends to the journal of a
     /// zone it changes, or the store's error.
@@ -437,6 +476,21 @@ impl ZoneService {
         leases: &[LeaseName],
         batch: &mut WriteBatch,
     ) -> ZoneResult<Vec<Adoption>> {
+        if let Some(lease) = leases
+            .iter()
+            .find(|lease| lease.dhcid.is_empty() || lease.dhcid.len() > usize::from(u16::MAX))
+        {
+            return Err(ZoneError::new(
+                codes::RECORD_INVALID,
+                400,
+                format!(
+                    "{}: a DHCID of {} octets; an RDATA holds 1 to 65535",
+                    lease.name,
+                    lease.dhcid.len()
+                ),
+            )
+            .param("name", lease.name.as_str()));
+        }
         let forward = Self::zone(view, zone)?.zone;
         writable(&forward)?;
         let mut plan = Plan {
@@ -449,6 +503,7 @@ impl ZoneService {
             batch,
             diffs: BTreeMap::new(),
             owners: BTreeSet::new(),
+            converted: BTreeSet::new(),
         };
         let adoptions = leases
             .iter()
@@ -462,8 +517,8 @@ impl ZoneService {
     /// Stages the compensation of the names of `keys` that the takeover job `job` changed
     /// (the module's rules) into `batch`, planned on `view`: each name's A, AAAA, DHCID and PTR
     /// images whichever of its keys is named, so a chunk may split a name's keys, and its owner
-    /// row, put back only when none of the name's RRsets is left. Returns the names left,
-    /// sorted; an RRset or owner without an image (restored before a crash) is passed over.
+    /// row. Returns the names left, sorted; an RRset or owner without an image (restored
+    /// before a crash) is passed over.
     ///
     /// # Errors
     ///
@@ -479,12 +534,7 @@ impl ZoneService {
     ) -> ZoneResult<Vec<DnsName>> {
         let mut names: BTreeMap<NameOwnerKey, BTreeSet<RrSetKey>> = BTreeMap::new();
         for key in keys {
-            let owner = NameOwnerKey {
-                zone: key.zone,
-                scope: key.scope.clone(),
-                name: key.name.clone(),
-            };
-            let sets = names.entry(owner).or_default();
+            let sets = names.entry(owner_key(key)).or_default();
             sets.insert(key.clone());
             sets.extend(
                 [Rtype::A, Rtype::AAAA, DHCID, Rtype::PTR].map(|rtype| RrSetKey {
@@ -493,25 +543,30 @@ impl ZoneService {
                 }),
             );
         }
+        // A zone no longer primary is another server's to write: its names are left.
+        let primary = (names.keys().map(|owner| owner.zone))
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .map(|id| {
+                let zone = view.get_typed(&ZONES, &id)?;
+                Ok((
+                    id,
+                    zone.is_some_and(|(zone, _)| zone.kind == ZoneKind::Primary),
+                ))
+            })
+            .collect::<ZoneResult<BTreeMap<_, _>>>()?;
         let mut diffs: BTreeMap<ZoneId, Vec<Diff>> = BTreeMap::new();
         let mut left = BTreeSet::new();
         for (owner, sets) in names {
-            let mut kept = true;
+            let writes = primary[&owner.zone];
             for key in sets {
                 let encoded = RRSETS.key(&key);
-                let Some(taken) = take(
-                    view,
-                    batch,
-                    (job, ImageKind::RrSet),
-                    RRSETS.name(),
-                    &encoded,
-                )?
-                else {
+                let image = (job, ImageKind::RrSet);
+                let Some(taken) = take(view, batch, image, RRSETS.name(), &encoded)? else {
                     continue;
                 };
-                if !taken.unchanged {
+                if !writes || !taken.unchanged {
                     left.insert(key.name.clone());
-                    kept = false;
                     continue;
                 }
                 let current = taken.current.map(Stored::decode).transpose()?;
@@ -539,20 +594,17 @@ impl ZoneService {
                     after: before,
                 });
             }
-            // A name left is no longer the takeover's to judge: its owner stays as it is now.
+            // The owner comes back whatever happened to the RRsets: without it the name is
+            // the first claimant's. An owner written since is newer than the takeover's.
             let encoded = NAME_OWNERS.key(&owner);
-            if let Some(taken) = take(
-                view,
-                batch,
-                (job, ImageKind::Owner),
-                NAME_OWNERS.name(),
-                &encoded,
-            )? && kept
-                && taken.unchanged
-                && let Some(bytes) = taken.image.before
-            {
-                let revision = taken.current.map(|row| row.revision);
-                batch.expect_version(NAME_OWNERS.name().clone(), encoded.clone(), revision);
+            let image = (job, ImageKind::Owner);
+            let Some(taken) = take(view, batch, image, NAME_OWNERS.name(), &encoded)? else {
+                continue;
+            };
+            if !writes || !taken.unchanged {
+                left.insert(owner.name);
+            } else if let Some(bytes) = taken.image.before {
+                batch.expect_version(NAME_OWNERS.name().clone(), encoded.clone(), None);
                 batch.put(NAME_OWNERS.name().clone(), encoded, bytes.0);
             }
         }

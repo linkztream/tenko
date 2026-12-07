@@ -272,7 +272,7 @@ fn in_block<E>(rows: Rows<'_, E>, block: &Zone, ip: Ipv4Addr) -> Result<Place, E
 
 /// As the index's guard (`tree.rs`, `guarded`): an NS set below the apex down to `owner`
 /// itself delegates it, and a DNAME from the apex down to `owner`'s parent redirects it.
-fn cut<E>(
+pub(crate) fn cut<E>(
     rows: Rows<'_, E>,
     zone: &Zone,
     owner: &DnsName,

@@ -165,7 +165,7 @@ fn change_rdata(change: &Change) -> ZoneResult<Vec<Rdata>> {
 }
 
 /// The DHCID record type (RFC 4701): the record by which a DHCP writer holds a name.
-const DHCID: Rtype = Rtype(49);
+pub(crate) const DHCID: Rtype = Rtype(49);
 
 /// The RRsets of one owner name in a scope, as a writer plans against them.
 ///
