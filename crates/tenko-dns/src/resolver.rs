@@ -18,7 +18,7 @@ use tenko_core::dns::{ForwardRuleId, QueryTransport, ViewId};
 
 use crate::{
     codec::{AnswerBuf, Request},
-    rate::RateDecision,
+    rate::{RateDecision, ResponseKind},
 };
 
 /// What the resolver knows about a query besides its content.
@@ -67,12 +67,18 @@ pub trait Resolver: Send + Sync {
     fn resolve(&self, query: &QueryContext<'_>, answer: &mut AnswerBuf) -> Resolution;
 
     /// What the rate limiter says about a message that leaves the query path before the
-    /// resolver sees it (an UPDATE over UDP, answered later by the update path): the
-    /// per-client query limit and the response rate limiter, applied as to an error
-    /// response over `transport` (DNS-17). Allocates nothing. The default admits every
-    /// message.
-    fn admit(&self, client: SocketAddr, transport: QueryTransport, now: Instant) -> RateDecision {
-        let _ = (client, transport, now);
+    /// resolver sees it (an UPDATE or a TKEY query over UDP, answered later by the update
+    /// path): the per-client query limit, then the response rate limiter, applied as to a
+    /// response of `kind` over `transport`, or not at all for `None` (an exempt message)
+    /// (DNS-17). Allocates nothing. The default admits every message.
+    fn admit(
+        &self,
+        client: SocketAddr,
+        transport: QueryTransport,
+        kind: Option<ResponseKind>,
+        now: Instant,
+    ) -> RateDecision {
+        let _ = (client, transport, kind, now);
         RateDecision::Send
     }
 }

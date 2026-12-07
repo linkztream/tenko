@@ -347,7 +347,7 @@ impl Resolver for Authoritative {
             name: match kind {
                 ResponseKind::Answer | ResponseKind::NoData => wildcard.unwrap_or(qname),
                 ResponseKind::NxDomain | ResponseKind::Referral => zone,
-                ResponseKind::Error => &[0],
+                ResponseKind::Error | ResponseKind::Update => &[0],
             },
             qtype: request.qtype,
             udp: query.transport == QueryTransport::Udp,
@@ -365,17 +365,26 @@ impl Resolver for Authoritative {
         Resolution::Answered { view: view_id }
     }
 
-    /// An UPDATE over UDP passes the per-client query limit and the response rate limiter
-    /// as an error response does (DNS-17): the update path's refusals are then limited
-    /// per client prefix like every other error, and a limited client gets the slip
-    /// (an empty truncated answer, so that a real client retries over TCP).
-    fn admit(&self, client: SocketAddr, transport: QueryTransport, now: Instant) -> RateDecision {
+    /// An UPDATE or a TKEY query over UDP passes the per-client query limit and the
+    /// response rate limiter as a response of `kind` does (DNS-17): an UPDATE in its
+    /// sender's own bucket, a TKEY query as an error of its prefix; a limited client gets
+    /// the slip (an empty truncated answer, so that a real client retries over TCP).
+    fn admit(
+        &self,
+        client: SocketAddr,
+        transport: QueryTransport,
+        kind: Option<ResponseKind>,
+        now: Instant,
+    ) -> RateDecision {
         let client = client.ip();
         if !self.rate.admit_query(client, now) {
             return RateDecision::Drop;
         }
+        let Some(kind) = kind else {
+            return RateDecision::Send;
+        };
         let key = ResponseKey {
-            kind: ResponseKind::Error,
+            kind,
             name: &[0],
             qtype: 0,
             udp: transport == QueryTransport::Udp,

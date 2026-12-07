@@ -13,6 +13,12 @@
 //!   answer, so that a real client behind a spoofed flood retries over TCP; the others are
 //!   dropped. TCP, DoT and DoH queries are not limited by RRL: their source cannot be
 //!   spoofed.
+//! - **Updates**: an UPDATE over UDP has its own bucket per sender (an IPv4 address, an
+//!   IPv6 /64), apart from the errors of its prefix: it fills at `responses_per_second`,
+//!   holds [`limiter::UPDATE_BURST`] more and never runs into debt, so that the burst of a
+//!   domain controller registering its records at start passes and a flood is limited to
+//!   the rate. The responder exempts the zone's secondaries (its `transfer.notify`
+//!   addresses) for the zone's updates ([`crate::update::UpdateSink::in_transfer_list`]).
 //! - **Per-client limits**: queries per second per client address (an IPv6 client by its
 //!   /64) with a burst; a query over the limit is dropped before the lookup.
 //!
@@ -38,6 +44,8 @@ pub enum ResponseKind {
     Referral,
     /// An error (SERVFAIL, REFUSED, FORMERR).
     Error,
+    /// A dynamic update (RFC 2136), keyed by its sender alone.
+    Update,
 }
 
 impl ResponseKind {
@@ -49,6 +57,7 @@ impl ResponseKind {
             Self::NxDomain => "nxdomain",
             Self::Referral => "referral",
             Self::Error => "error",
+            Self::Update => "update",
         }
     }
 
@@ -60,6 +69,7 @@ impl ResponseKind {
             Self::NxDomain => 2,
             Self::Referral => 3,
             Self::Error => 4,
+            Self::Update => 5,
         }
     }
 }
@@ -70,7 +80,7 @@ pub struct ResponseKey<'a> {
     /// The kind.
     pub kind: ResponseKind,
     /// The query name for answers and NODATA, the zone apex for NXDOMAIN and referrals
-    /// (lowercase wire form); ignored for errors.
+    /// (lowercase wire form); ignored for errors and updates.
     pub name: &'a [u8],
     /// The query type (answers and NODATA).
     pub qtype: u16,

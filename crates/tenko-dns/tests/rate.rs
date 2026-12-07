@@ -20,7 +20,7 @@ use tenko_dns::rate::{
     RateDecision, RateLimiter, ResponseKey, ResponseKind, Unlimited,
     limiter::{
         CLIENT_LIMITED_COUNTER, ClientLimit, LimitSettings, Limiter, RRL_DROPPED_COUNTER,
-        RRL_SLIPPED_COUNTER, RrlSettings,
+        RRL_SLIPPED_COUNTER, RrlSettings, UPDATE_BURST,
     },
 };
 
@@ -513,6 +513,7 @@ fn tcp_responses_are_never_limited() {
         ResponseKind::NxDomain,
         ResponseKind::Referral,
         ResponseKind::Error,
+        ResponseKind::Update,
     ] {
         let tcp = ResponseKey {
             kind,
@@ -644,6 +645,62 @@ fn the_default_settings_are_the_documented_ones() {
     let settings = LimitSettings::default();
     assert!(settings.rrl.is_none() && settings.client.is_none() && settings.exempt.is_empty());
     assert_eq!(settings.table, 65_536);
+}
+
+// ---- Dynamic updates ----
+
+fn update() -> ResponseKey<'static> {
+    key(ResponseKind::Update, &[0], 0)
+}
+
+#[test]
+fn two_senders_of_one_prefix_each_have_their_own_update_bucket_apart_from_its_errors() {
+    let rig = Rig::new(rrl_only(RrlSettings::default()));
+    // Two domain controllers of one /24 register their records at start: about 25 names,
+    // each sent unsigned and then signed.
+    for controller in ["192.0.2.10", "192.0.2.11"] {
+        assert_eq!(
+            tally(&rig.flood(ip(controller), &update(), 50, 0)),
+            (50, 0, 0),
+            "{controller}"
+        );
+    }
+    let error = key(ResponseKind::Error, &[0], 0);
+    assert_eq!(
+        rig.response(ip("192.0.2.12"), &error, 0),
+        SEND,
+        "the /24's errors"
+    );
+    // An IPv6 sender is its /64.
+    rig.flood(ip("2001:db8::1"), &update(), 1_000, 0);
+    assert_ne!(rig.response(ip("2001:db8::2"), &update(), 0), SEND);
+    assert_eq!(rig.response(ip("2001:db8:0:1::1"), &update(), 0), SEND);
+}
+
+#[test]
+fn a_sender_above_the_update_limit_is_limited_and_counted_as_an_update() {
+    let rrl = RrlSettings::default();
+    let rig = Rig::new(rrl_only(rrl));
+    let burst = usize::try_from(rrl.responses_per_second + UPDATE_BURST).expect("small");
+    let before = (
+        dropped(ResponseKind::Update),
+        dropped(ResponseKind::Error),
+        slipped(),
+    );
+
+    let decisions = rig.flood(ip("192.0.2.10"), &update(), burst + 100, 0);
+
+    assert!(decisions[..burst].iter().all(|decision| *decision == SEND));
+    assert_eq!(tally(&decisions), (burst, 50, 50));
+    assert_eq!(delta(before.0, dropped(ResponseKind::Update)), 50);
+    assert_eq!(delta(before.1, dropped(ResponseKind::Error)), 0);
+    assert_eq!(delta(before.2, slipped()), 50);
+    // No debt: a second later the sender has a second's tokens again.
+    let rate = usize::try_from(rrl.responses_per_second).expect("small");
+    assert_eq!(
+        tally(&rig.flood(ip("192.0.2.10"), &update(), rate, 1_000)),
+        (rate, 0, 0)
+    );
 }
 
 // ---- Grouping by prefix ----

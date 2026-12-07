@@ -15,29 +15,38 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use tenko_core::{
     Principal, RequestCtx, SystemComponent, Timestamp,
     audit::AuditDraft,
     dns::{
-        AclEntry, DnsName, Origin, PrimaryServer, QueryTransport, Rdata, RecordData, Rtype,
-        ScopeName, SecondarySource, SerialPolicy, SoaDefaults, TransferPolicy, TsigAlgorithm,
-        UpdatePolicy, Zone, ZoneKind,
+        AclEntry, DnsName, NotifyTarget, Origin, PrimaryServer, QueryTransport, Rdata, RecordData,
+        Rtype, ScopeName, SecondarySource, SerialPolicy, SoaDefaults, TransferPolicy,
+        TsigAlgorithm, UpdatePolicy, Zone, ZoneKind,
         tables::{RRSETS, ZONES},
     },
     testing::wait_until_async,
 };
 use tenko_dns::{
     MemIndex,
+    authoritative::Authoritative,
     catalog::{self, CatalogHandle},
+    cookie::CookieSecret,
     index::{DefaultScopes, Index as _, Lookup},
-    respond::{Conn, ReplyPath},
+    rate::{
+        ResponseKind,
+        limiter::{
+            LimitSettings, Limiter, RRL_DROPPED_COUNTER, RRL_SLIPPED_COUNTER, RrlSettings,
+            UPDATE_BURST,
+        },
+    },
+    respond::{Clock, Conn, Reply, ReplyPath, Responder, Scratch},
     store_feed,
     tsig::{self, Signer, TsigKey, Verifier},
     update::{
-        UpdatePath, UpdateSettings, UpdateSink as _,
+        Auth, MetricOutcome, UPDATE_COUNTER, UpdatePath, UpdateSettings, UpdateSink,
         message::{
             CLASS_ANY, CLASS_IN, CLASS_NONE, TYPE_ANY, ede, push_record, rcode, write_request,
         },
@@ -1305,4 +1314,184 @@ async fn an_unserved_zone_takes_notify_and_refreshes() {
     assert!(path.datagram(&notify, &client("192.0.2.53"), &mut out));
     assert_eq!(wire::parse_header(&out).expect("header").rcode, 0);
     assert_eq!(notified.0.lock().expect("notified").as_slice(), &[zone.id]);
+}
+
+/// What the responder did with one message: its reply and whether the answer is truncated.
+fn ask(
+    responder: &Responder<Authoritative>,
+    scratch: &mut Scratch,
+    message: &[u8],
+    from: &str,
+    at: Instant,
+) -> (Reply, bool) {
+    let reply = responder.respond(message, &client(from), &Clock::now(), at, scratch);
+    let tc = reply == Reply::Send && wire::parse_header(&scratch.out).is_some_and(|h| h.tc);
+    (reply, tc)
+}
+
+/// How many of `count` unsigned UPDATEs of `zone` from `from` leave the query path for the
+/// update path; every other one gets the slip (an empty truncated answer) or nothing.
+fn admitted(
+    responder: &Responder<Authoritative>,
+    scratch: &mut Scratch,
+    zone: &str,
+    from: &str,
+    count: usize,
+    at: Instant,
+) -> usize {
+    let mut message = Vec::new();
+    write_request(&mut message, 0x2136, &wire_name(zone), (0, &[]), (0, &[]));
+    let mut forwarded = 0;
+    for _ in 0..count {
+        match ask(responder, scratch, &message, from, at) {
+            (Reply::Forward { .. }, _) => forwarded += 1,
+            (reply, tc) => assert!(reply == Reply::Drop || tc, "{reply:?}"),
+        }
+    }
+    forwarded
+}
+
+impl Lab {
+    /// Sets the addresses `example.test` notifies, as its secondaries.
+    async fn set_secondaries(&self, addresses: &[&str]) {
+        let transfer = TransferPolicy {
+            notify: addresses
+                .iter()
+                .map(|address| NotifyTarget {
+                    address: address.parse().expect("address"),
+                    port: 53,
+                    key: None,
+                })
+                .collect(),
+            ..TransferPolicy::default()
+        };
+        let change = ZoneChange {
+            transfer: Some(transfer),
+            ..ZoneChange::default()
+        };
+        self.zones
+            .update(&cx(), self.zone.id, change, None)
+            .await
+            .expect("transfer");
+        self.directory
+            .load(&self.zones, &mut HashMap::new())
+            .await
+            .expect("directory");
+    }
+}
+
+/// DNS-17: UPDATEs over UDP through the responder with the node's limiter on the default
+/// settings. A sender has its own update bucket, apart from the errors of its /24; a zone's
+/// secondaries (its `transfer.notify` addresses) are not limited for that zone's updates
+/// while they stand in the list, and are limited for another zone, for queries and once
+/// out of it. A limited update never reaches the update path: it counts in the limiter's
+/// counters, never as a refused unsigned update.
+#[tokio::test]
+async fn a_zones_secondaries_are_not_rate_limited_for_its_updates() {
+    let lab = lab().await;
+    let other = NewZone {
+        name: name("sub.example.test"),
+        kind: ZoneKind::Primary,
+        tenant: None,
+        scopes: Vec::new(),
+        serial: SerialPolicy::Counter,
+        soa: SoaDefaults::new(name("ns1.example.test"), name("hostmaster.example.test")),
+        name_servers: vec![name("ns1.example.test")],
+        transfer: TransferPolicy::default(),
+        update: UpdatePolicy::default(),
+        dnssec: tenko_core::dns::DnssecPolicy::default(),
+        source: None,
+        description: None,
+        reverse_of: None,
+        catalog: false,
+    };
+    lab.zones.create(&cx(), other).await.expect("a second zone");
+    let path = Arc::new(UpdatePath::new(
+        lab.catalog.clone(),
+        Arc::clone(&lab.directory),
+        Arc::clone(&lab.zones),
+        Arc::new(ProfileCell::new(UpdateProfile::Standard)),
+        Arc::clone(&lab.refusals) as Arc<dyn TransferAudit>,
+        lab.stop.child_token(),
+    ));
+    let rrl = RrlSettings::default();
+    let settings = LimitSettings {
+        rrl: Some(rrl),
+        ..LimitSettings::default()
+    };
+    let responder = Responder::new(
+        Authoritative::new(lab.catalog.clone()).with_rate_limiter(Arc::new(Limiter::new(settings))),
+        CookieSecret::with_secret([5; 16]),
+    )
+    .with_updates(Arc::clone(&path) as Arc<dyn UpdateSink>)
+    .with_metrics(false);
+    let s = &mut Scratch::new();
+    let start = Instant::now();
+    let limited =
+        || RRL_DROPPED_COUNTER.get(ResponseKind::Update.index()) + RRL_SLIPPED_COUNTER.get();
+    let refused_unsigned =
+        || UPDATE_COUNTER.get(MetricOutcome::Refused as u16 * 3 + Auth::None as u16);
+    let burst = rrl.responses_per_second + UPDATE_BURST;
+    let (rate, errors) = (rrl.responses_per_second, rrl.errors_per_second);
+    let (secondary, neighbor) = ("192.0.2.10", "192.0.2.11");
+
+    // Not in the list: the sender's own bucket takes its burst, then limits; the limited
+    // updates count in the limiter, and only the admitted ones reach the update path.
+    let (limited_before, refused_before) = (limited(), refused_unsigned());
+    assert_eq!(
+        admitted(&responder, s, ZONE, secondary, 200, start),
+        burst as usize
+    );
+    assert_eq!(limited() - limited_before, 200 - u64::from(burst));
+    let message = Msg::default().bytes(0x2136);
+    for _ in 0..burst {
+        let answer = path
+            .answer(&message, &client(secondary))
+            .await
+            .expect("answer");
+        assert_eq!(
+            read(&answer).rcode,
+            rcode::REFUSED,
+            "unsigned under require_tsig"
+        );
+    }
+    assert_eq!(refused_unsigned() - refused_before, u64::from(burst));
+    // Another sender of the /24 is not limited by it, nor are the /24's error answers.
+    assert_eq!(admitted(&responder, s, ZONE, neighbor, 50, start), 50);
+    let mut outside = Vec::new();
+    xfr_request(
+        &mut outside,
+        7,
+        OPCODE_QUERY,
+        &wire_name("elsewhere.test"),
+        TYPE_SOA,
+        None,
+    );
+    assert_eq!(
+        ask(&responder, s, &outside, "192.0.2.12", start),
+        (Reply::Send, false)
+    );
+
+    // In the zone's list: every update of that zone passes, whatever the bucket holds.
+    lab.set_secondaries(&[secondary]).await;
+    assert_eq!(admitted(&responder, s, ZONE, secondary, 200, start), 200);
+    // The same sender stays limited for a zone whose list does not hold it, and for
+    // queries: the /24 shares one error bucket, of which 192.0.2.12 took a token.
+    assert_eq!(
+        admitted(&responder, s, "sub.example.test", secondary, 10, start),
+        0
+    );
+    let answered = (0..20)
+        .filter(|_| ask(&responder, s, &outside, secondary, start) == (Reply::Send, false))
+        .count();
+    assert_eq!(answered, errors as usize - 1);
+
+    // Out of the list: limited again, at the rate.
+    lab.set_secondaries(&[]).await;
+    assert_eq!(admitted(&responder, s, ZONE, secondary, 50, start), 0);
+    let later = start + Duration::from_secs(1);
+    assert_eq!(
+        admitted(&responder, s, ZONE, secondary, 50, later),
+        rate as usize
+    );
 }

@@ -243,7 +243,9 @@ impl RateCounts {
             CLIENT_LIMITED_COUNTER, RRL_DROPPED_COUNTER, RRL_SLIPPED_COUNTER,
         };
         Self {
-            dropped: (0..5).map(|kind| RRL_DROPPED_COUNTER.get(kind)).sum(),
+            dropped: (0..=crate::rate::ResponseKind::Update.index())
+                .map(|kind| RRL_DROPPED_COUNTER.get(kind))
+                .sum(),
             slipped: RRL_SLIPPED_COUNTER.get(),
             client_limited: CLIENT_LIMITED_COUNTER.get(),
         }

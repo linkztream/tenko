@@ -22,8 +22,15 @@ pub static RRL_DROPPED_COUNTER: CounterVec = CounterVec::fixed(
         &["nxdomain"],
         &["referral"],
         &["error"],
+        &["update"],
     ],
 );
+
+/// UPDATEs one sender may send at once above `responses_per_second`. A domain controller
+/// registers its locator records at start, about 25 names, and sends each first unsigned
+/// and then signed (RFC 3645's order, seen in the Windows lab): about 50 messages back to
+/// back, which pass with room to spare.
+pub const UPDATE_BURST: u32 = 64;
 
 /// `tenko_dns_rrl_slipped`.
 pub static RRL_SLIPPED_COUNTER: Counter = Counter::new(RRL_SLIPPED);
@@ -296,7 +303,12 @@ impl RateLimiter for Limiter {
         if !key.udp || self.exempt(client) {
             return RateDecision::Send;
         }
-        let (family, bits) = prefix_bits(client, rrl.ipv4_prefix, rrl.ipv6_prefix);
+        // An update is keyed by its sender as the update path's caps group it (an IPv4
+        // address, an IPv6 /64), not by the response prefix.
+        let (family, bits) = match key.kind {
+            ResponseKind::Update => prefix_bits(client, 32, 64),
+            _ => prefix_bits(client, rrl.ipv4_prefix, rrl.ipv6_prefix),
+        };
         let mut hasher = self.hasher.build_hasher();
         (family, bits, key.kind.index()).hash(&mut hasher);
         match key.kind {
@@ -305,15 +317,21 @@ impl RateLimiter for Limiter {
                 key.qtype.hash(&mut hasher);
             }
             ResponseKind::NxDomain | ResponseKind::Referral => key.name.hash(&mut hasher),
-            ResponseKind::Error => {}
+            ResponseKind::Error | ResponseKind::Update => {}
         }
         let rate = match key.kind {
             ResponseKind::NxDomain | ResponseKind::Error => rrl.errors_per_second,
             _ => rrl.responses_per_second,
         }
         .max(1);
-        let cap = i64::from(rate) * 1_000;
-        let floor = cap.saturating_mul(i64::from(rrl.window_secs.max(1)));
+        // An update's bucket holds the burst and runs into no debt: a sender that waits for
+        // its answers is never held back by the burst it sent before.
+        let (cap, floor) = if key.kind == ResponseKind::Update {
+            (i64::from(rate.saturating_add(UPDATE_BURST)) * 1_000, 0)
+        } else {
+            let cap = i64::from(rate) * 1_000;
+            (cap, cap.saturating_mul(i64::from(rrl.window_secs.max(1))))
+        };
         match table.take(hasher.finish(), self.now_ms(now), rate, cap, floor) {
             Take::Ok => RateDecision::Send,
             Take::Limited(count) => {

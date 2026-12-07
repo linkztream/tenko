@@ -86,7 +86,7 @@ pub const UPSTREAM_HEALTH: Desc = Desc::gauge(
 .labels(&["rule", "upstream"]);
 
 /// Responses dropped by response rate limiting, by response kind (`answer`, `nodata`,
-/// `nxdomain`, `referral`, `error`); read from the limiter ([`crate::rate::limiter`]).
+/// `nxdomain`, `referral`, `error`, `update`); read from the limiter ([`crate::rate::limiter`]).
 pub const RRL_DROPPED: Desc = Desc::counter(
     "tenko_dns_rrl_dropped",
     "DNS responses dropped by rate limiting",

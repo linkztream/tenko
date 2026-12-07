@@ -168,7 +168,7 @@ use crate::{
     respond::{Conn, ReplyPath},
     tsig::{self, MacKey, Signer as TsigSigner, Verified},
     wire::{self, CLASSIC_UDP_LEN, HEADER_LEN, MAX_MESSAGE_LEN, SERVER_UDP_PAYLOAD},
-    xfr::{Directory, Refused, TransferAudit, out::unix_now},
+    xfr::{Directory, Refused, TransferAudit, access::canonical, out::unix_now},
     zone::ZoneService,
 };
 
@@ -178,6 +178,15 @@ pub trait UpdateSink: Send + Sync {
     /// Takes one UPDATE as the listener read it, from `conn`, answered through `reply`.
     /// The sink decides on the message before it copies it.
     fn submit(&self, message: &[u8], conn: &Conn, reply: ReplyPath);
+
+    /// Whether `client` is a secondary of the served zone whose apex is `apex` (lowercase
+    /// wire form): an address in its `transfer.notify` list. Its UPDATEs of that zone pass
+    /// the response rate limiter unlimited (DNS-17). Reads without a lock and allocates
+    /// nothing. The default knows no secondaries.
+    fn in_transfer_list(&self, apex: &[u8], client: IpAddr) -> bool {
+        let _ = (apex, client);
+        false
+    }
 }
 
 /// The limits of the update path.
@@ -540,6 +549,22 @@ impl UpdateSink for UpdatePath {
             let micros = u64::try_from(at.elapsed().as_micros()).unwrap_or(u64::MAX);
             UPDATE_LATENCY.observe(micros);
         });
+    }
+
+    fn in_transfer_list(&self, apex: &[u8], client: IpAddr) -> bool {
+        let client = canonical(client);
+        self.inner
+            .directory
+            .zones()
+            .by_apex(apex)
+            .is_some_and(|zone| {
+                zone.served
+                    && zone
+                        .transfer
+                        .notify
+                        .iter()
+                        .any(|target| canonical(target.address) == client)
+            })
     }
 }
 

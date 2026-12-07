@@ -43,7 +43,7 @@ use crate::{
     cookie::{CookieMode, CookieSecret},
     log::{NullLog, QueryLogEntry, QueryLogSink},
     metrics,
-    rate::RateDecision,
+    rate::{RateDecision, ResponseKind},
     resolver::{QueryContext, Resolution, Resolver},
     wire::{self, MAX_MESSAGE_LEN, SERVER_UDP_PAYLOAD},
 };
@@ -527,8 +527,8 @@ impl<R: Resolver> Responder<R> {
         // WP6.2: an UPDATE leaves the query path; the path answers it through the reply
         // path of the transport. Over UDP it first passes the admission every query
         // passes (DNS-07, DNS-17): the parse, the cookie where the profile requires one,
-        // and the rate limiter, so that an unverified source gets at most what a query
-        // gets.
+        // and the rate limiter, in the sender's own update bucket unless the sender is a
+        // secondary of the zone it names.
         if self.updates.is_some() && crate::update::message::is_update(message) {
             let forward = Reply::Forward {
                 view: None,
@@ -834,7 +834,20 @@ impl<R: Resolver> Responder<R> {
         {
             answer.rcode = rcode::BADCOOKIE;
         } else {
-            match self.resolver.admit(conn.client, conn.transport, now) {
+            // An UPDATE counts in its sender's own bucket, unless the sender is a secondary
+            // of the zone it names (its zone section, parsed as the question); a TKEY query
+            // counts as an error.
+            let kind =
+                if request.opcode != crate::update::message::OPCODE_UPDATE {
+                    Some(ResponseKind::Error)
+                } else if self.updates.as_ref().is_some_and(|updates| {
+                    updates.in_transfer_list(request.qname.as_wire(), client)
+                }) {
+                    None
+                } else {
+                    Some(ResponseKind::Update)
+                };
+            match self.resolver.admit(conn.client, conn.transport, kind, now) {
                 RateDecision::Send => {
                     return Reply::Forward {
                         view: None,
@@ -1075,33 +1088,57 @@ mod tests {
     }
 
     /// An UPDATE over UDP passes what a query passes before it leaves the query path
-    /// (DNS-07, DNS-17): a cookie the profile requires, the rate limiter's decision, and
-    /// the parse; over a stream it goes to the update path as it is.
+    /// (DNS-07, DNS-17): a cookie the profile requires, the rate limiter's decision in the
+    /// sender's own update bucket (none for a secondary of the zone it names), and the
+    /// parse; over a stream it goes to the update path as it is.
     #[test]
+    #[allow(clippy::too_many_lines, reason = "one admission, step by step")]
     fn a_udp_update_passes_the_cookie_check_and_the_rate_limiter() {
+        /// An update path whose zone `example.test` has the secondary 192.0.2.78.
         struct Sink;
         impl crate::update::UpdateSink for Sink {
             fn submit(&self, _: &[u8], _: &Conn, _: ReplyPath) {}
+            fn in_transfer_list(&self, apex: &[u8], client: std::net::IpAddr) -> bool {
+                apex == b"\x07example\x04test\x00"
+                    && client == std::net::IpAddr::from([192, 0, 2, 78])
+            }
         }
-        /// A resolver whose rate limiter says what the test sets.
-        struct Gate(Arc<std::sync::Mutex<RateDecision>>);
+        /// A resolver whose rate limiter says what the test sets, and keeps the kind it
+        /// was asked about.
+        type Said = (RateDecision, Option<ResponseKind>);
+        struct Gate(Arc<std::sync::Mutex<Said>>);
         impl Resolver for Gate {
             fn resolve(&self, _: &QueryContext<'_>, answer: &mut AnswerBuf) -> Resolution {
                 answer.rcode = rcode::NOTIMP;
                 Resolution::Answered { view: None }
             }
-            fn admit(&self, _: SocketAddr, _: QueryTransport, _: Instant) -> RateDecision {
-                *self
+            fn admit(
+                &self,
+                _: SocketAddr,
+                _: QueryTransport,
+                kind: Option<ResponseKind>,
+                _: Instant,
+            ) -> RateDecision {
+                let mut said = self
                     .0
                     .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                said.1 = kind;
+                said.0
             }
         }
-        let decision = Arc::new(std::sync::Mutex::new(RateDecision::Send));
+        let decision = Arc::new(std::sync::Mutex::new((RateDecision::Send, None)));
         let decide = |next| {
-            *decision
+            decision
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = next;
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .0 = next;
+        };
+        let kind = || {
+            decision
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .1
         };
         let responder = Responder::new(
             Gate(Arc::clone(&decision)),
@@ -1136,6 +1173,11 @@ mod tests {
 
         // Without a cookie, admitted: it leaves the query path as before.
         assert_eq!(ask(&update, &udp, &mut scratch), forward);
+        assert_eq!(
+            kind(),
+            Some(ResponseKind::Update),
+            "the sender's own bucket"
+        );
 
         // A client cookie without a valid server cookie: BADCOOKIE with a fresh cookie, as
         // for a query; the update path never sees the message.
@@ -1175,6 +1217,28 @@ mod tests {
         );
         decide(RateDecision::Send);
 
+        // A secondary of the zone the update names is not counted; for another zone it is.
+        let secondary = Conn {
+            client: "192.0.2.78:40000".parse().expect("secondary"),
+            ..udp
+        };
+        assert_eq!(ask(&update, &secondary, &mut scratch), forward);
+        assert_eq!(kind(), None, "exempt for its zone");
+        let mut other = Vec::new();
+        crate::update::message::write_request(
+            &mut other,
+            0x2137,
+            b"\x03sub\x07example\x04test\x00",
+            (0, &[]),
+            (0, &[]),
+        );
+        assert_eq!(ask(&other, &secondary, &mut scratch), forward);
+        assert_eq!(
+            kind(),
+            Some(ResponseKind::Update),
+            "counted for another zone"
+        );
+
         // A message that does not parse gets the header-only FORMERR of a query.
         let mut two_zones = update.clone();
         two_zones[5] = 2;
@@ -1209,7 +1273,14 @@ mod tests {
                 answer.rcode = rcode::NOTIMP;
                 Resolution::Answered { view: None }
             }
-            fn admit(&self, _: SocketAddr, _: QueryTransport, _: Instant) -> RateDecision {
+            fn admit(
+                &self,
+                _: SocketAddr,
+                _: QueryTransport,
+                kind: Option<ResponseKind>,
+                _: Instant,
+            ) -> RateDecision {
+                assert_eq!(kind, Some(ResponseKind::Error), "a TKEY query is an error");
                 *self
                     .0
                     .lock()
