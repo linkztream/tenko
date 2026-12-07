@@ -1,0 +1,20 @@
+//! The DHCP takeover of a mirrored scope (WP14.2, `docs/plans/windows-takeover-plan.md`
+//! sections 2.7 to 2.10): Tenko adopts the scope's leases and names while the source's
+//! servers are silent, commits, and the source's servers stop.
+//!
+//! | Module | What |
+//! |---|---|
+//! | [`check`] | step 1: what must hold before anything is written |
+//! | [`job`] | the job `migrate.takeover` and its start |
+//! | [`images`] | the before-images and their restore in a rollback |
+//! | [`silence`] | the notices, the silence call, its delta and the commit |
+//! | [`revert`] | the revert and the resume |
+//!
+//! The lease rows are planned in `tenko_dhcp::adopt`, the records in
+//! `tenko_dns::zone::adopt`.
+
+pub mod check;
+pub mod images;
+pub mod job;
+pub mod revert;
+pub mod silence;

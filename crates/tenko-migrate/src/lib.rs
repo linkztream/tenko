@@ -6,6 +6,8 @@
 
 // WP14.1: mirrored sources (ADR 0033).
 pub mod mirror;
+// WP14.2: the DHCP takeover of a mirrored scope.
+pub mod takeover;
 
 /// Name of this crate as declared in its manifest.
 pub const CRATE_NAME: &str = "tenko-migrate";

@@ -68,6 +68,8 @@ pub mod zonefile;
 pub mod flip;
 // The compare of a takeover zone with its run's domain controllers.
 pub mod compare;
+// WP14.2: a DHCP takeover's adoption of Windows' DHCP names as `dhcp` records.
+pub mod adopt;
 
 #[cfg(test)]
 mod publish_tests;

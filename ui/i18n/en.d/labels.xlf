@@ -58,6 +58,14 @@
         <notes><note category="description">What the job kind ipam.vlan.provision is called in the jobs list, on a job page and on the dashboard.</note></notes>
         <segment><source>Provision a VLAN</source></segment>
       </unit>
+      <unit id="jobs.title.migrate.takeover">
+        <notes><note category="description">What the job kind migrate.takeover is called in the jobs list, on a job page and on the dashboard.</note></notes>
+        <segment><source>Take over a DHCP scope</source></segment>
+      </unit>
+      <unit id="jobs.title.migrate.takeover.revert">
+        <notes><note category="description">What the job kind migrate.takeover.revert is called in the jobs list, on a job page and on the dashboard.</note></notes>
+        <segment><source>Revert the takeover of a DHCP scope</source></segment>
+      </unit>
       <unit id="jobs.title.scan.edit">
         <notes><note category="description">What the job kind scan.edit is called in the jobs list, on a job page and on the dashboard.</note></notes>
         <segment><source>Edit scan settings</source></segment>
