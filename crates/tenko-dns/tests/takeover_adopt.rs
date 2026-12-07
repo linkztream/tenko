@@ -8,9 +8,10 @@ use std::{collections::BTreeSet, net::IpAddr, sync::Arc};
 use tenko_core::{
     JobId, Principal, RequestCtx, SystemComponent, Timestamp,
     dns::{
-        DnsName, DnssecMode, Origin, Rdata, RecordData, RrSet, RrSetKey, Rtype, ScopeName,
-        SerialPolicy, SoaDefaults, TextBytes, ZoneId, ZoneKind,
-        tables::{RRSETS, ZONES},
+        DnsName, DnssecMode, NameOwner, NameOwnerKey, Origin, OwnerSource, PrincipalName, Rdata,
+        RecordData, RrSet, RrSetKey, Rtype, ScopeName, SerialPolicy, SoaDefaults, TextBytes,
+        ZoneId, ZoneKind,
+        tables::{NAME_OWNERS, RRSETS, ZONES},
     },
     ipam::Stamp,
     migrate::{
@@ -230,6 +231,29 @@ impl Lab {
             self.store.propose(batch).await.expect("the chunk commits");
         }
         adoptions
+    }
+
+    /// The owner row of `label` in the forward zone, as stored.
+    async fn owner(&self, label: &str) -> Option<Vec<u8>> {
+        let view = self.store.read(ReadConsistency::Local).await.expect("view");
+        let key = NameOwnerKey {
+            zone: self.forward,
+            scope: ScopeName::DEFAULT,
+            name: host(label),
+        };
+        view.get(NAME_OWNERS.name(), &NAME_OWNERS.key(&key))
+            .expect("read")
+            .map(|row| row.value.to_vec())
+    }
+
+    /// The images this job holds of `kind`.
+    async fn image_count(&self, kind: ImageKind) -> usize {
+        let view = self.store.read(ReadConsistency::Local).await.expect("view");
+        view.scan_typed(&TAKEOVER_IMAGES, KeyRange::all(), usize::MAX, false)
+            .expect("images")
+            .into_iter()
+            .filter(|((job, found, _), _, _)| *job == self.job && *found == kind)
+            .count()
     }
 
     /// The RRset keys this job holds images of.
@@ -488,4 +512,84 @@ async fn mixed_names_and_names_below_a_delegation_or_child_zone_are_skipped() {
     );
     assert_eq!(lab.bytes(&keys).await, before, "nothing converted");
     assert_eq!(lab.images().await, Vec::<RrSetKey>::new());
+}
+
+#[tokio::test]
+async fn an_adopted_name_loses_its_owner_and_a_restore_puts_it_back() {
+    let lab = Lab::new().await;
+    lab.frozen(58, "pc8").await;
+    let row = NameOwner {
+        sid: None,
+        principal: PrincipalName::parse("pc8$@LAN.EXAMPLE.TEST").expect("principal"),
+        since: Timestamp::now(),
+        hold_until: None,
+        how: OwnerSource::Created,
+    };
+    let key = NameOwnerKey {
+        zone: lab.forward,
+        scope: ScopeName::DEFAULT,
+        name: host("pc8"),
+    };
+    let mut batch = WriteBatch::for_request(&cx());
+    batch.put_typed(&NAME_OWNERS, &key, &row).expect("owner");
+    lab.store.propose(batch).await.expect("owner");
+    let owned = lab.owner("pc8").await.expect("an owner");
+
+    lab.adopt(&[lease(58, "pc8")]).await;
+    assert_eq!(
+        lab.owner("pc8").await,
+        None,
+        "the adopted name has no owner"
+    );
+    assert_eq!(lab.image_count(ImageKind::Owner).await, 1);
+    // A re-run writes nothing: the owner image stays as the first adoption wrote it.
+    let keys = lab.keys(58, "pc8");
+    let after = lab.bytes(&keys).await;
+    assert_eq!(lab.adopt(&[lease(58, "pc8")]).await.len(), 1);
+    assert_eq!(lab.bytes(&keys).await, after);
+    assert_eq!(lab.image_count(ImageKind::Owner).await, 1);
+
+    // The caller names one key of the name; its other RRsets and its owner come along.
+    let view = lab.store.read(ReadConsistency::Local).await.expect("view");
+    let mut batch = WriteBatch::for_request(&cx());
+    let left = lab
+        .zones
+        .stage_restore(view.as_ref(), &cx(), lab.job, &keys[..1], &mut batch)
+        .expect("restore");
+    lab.store.propose(batch).await.expect("the restore commits");
+    assert_eq!(left, Vec::<DnsName>::new());
+    assert_eq!(lab.owner("pc8").await, Some(owned), "byte-equal");
+    assert_eq!(lab.image_count(ImageKind::Owner).await, 0);
+    assert_eq!(
+        lab.images().await,
+        [keys[2].clone()],
+        "the PTR is another name"
+    );
+}
+
+#[tokio::test]
+async fn a_name_left_keeps_no_restored_owner() {
+    let lab = Lab::new().await;
+    lab.frozen(59, "pc9").await;
+    let key = NameOwnerKey {
+        zone: lab.forward,
+        scope: ScopeName::DEFAULT,
+        name: host("pc9"),
+    };
+    let mut batch = WriteBatch::for_request(&cx());
+    let row = NameOwner {
+        sid: None,
+        principal: PrincipalName::parse("pc9$@LAN.EXAMPLE.TEST").expect("principal"),
+        since: Timestamp::now(),
+        hold_until: None,
+        how: OwnerSource::Created,
+    };
+    batch.put_typed(&NAME_OWNERS, &key, &row).expect("owner");
+    lab.store.propose(batch).await.expect("owner");
+    lab.adopt(&[lease(59, "pc9")]).await;
+    lab.windows_update("pc9", 0x79).await;
+
+    assert_eq!(lab.restore().await, [host("pc9")]);
+    assert_eq!(lab.owner("pc9").await, None);
+    assert_eq!(lab.image_count(ImageKind::Owner).await, 0);
 }

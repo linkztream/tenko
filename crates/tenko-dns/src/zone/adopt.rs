@@ -26,11 +26,14 @@
 //! (`migrate.takeover.signed_zone`). Each zone the chunk changes gets one serial step with
 //! its journal entry, and the batch expects the zone row as read. A re-run finds the RRsets
 //! it wrote by their image and writes nothing; an RRset a privileged update changed since is
-//! adopted again, its first before-image kept.
+//! adopted again, its first before-image kept. The owner row of every name it converts
+//! (`dns.name_owners`) is deleted in the same batch, with its image: an adopted name belongs
+//! to its lease, so only privileged principals change it from then on.
 //!
 //! [`ZoneService::stage_restore`] stages the compensation of RRsets: one still byte-equal to
 //! what the takeover wrote gets its before-image back, byte for byte; one changed or deleted
 //! since (Windows' update, a person) is left and its name returned for the restore's audit.
+//! A name's owner row comes back, byte for byte, only when none of the name's RRsets is left.
 //! The images restored or left are deleted in the same batch.
 
 use std::{
@@ -41,11 +44,11 @@ use std::{
 use aws_lc_rs::digest::{SHA256, digest};
 use bytes::Bytes;
 use tenko_core::{
-    JobId, RequestCtx, Revision,
+    JobId, RequestCtx, Revision, TableName,
     dns::{
-        DnsName, DnssecMode, Origin, Rdata, RecordData, RrSet, RrSetKey, Rtype, ScopeName, Zone,
-        ZoneId, ZoneKind,
-        tables::{RRSETS, ZONES},
+        DnsName, DnssecMode, NameOwnerKey, Origin, Rdata, RecordData, RrSet, RrSetKey, Rtype,
+        ScopeName, Zone, ZoneId, ZoneKind,
+        tables::{NAME_OWNERS, RRSETS, ZONES},
     },
     ipam::Stamp,
     migrate::{
@@ -163,6 +166,8 @@ struct Plan<'a> {
     stamp: Stamp,
     batch: &'a mut WriteBatch,
     diffs: BTreeMap<ZoneId, Vec<Diff>>,
+    /// The names whose owner the chunk cleared.
+    owners: BTreeSet<NameOwnerKey>,
 }
 
 impl Plan<'_> {
@@ -279,18 +284,22 @@ impl Plan<'_> {
         Ok(Some(owner))
     }
 
-    /// Stages `old` as a `dhcp` RRset of `rdata` with its image.
+    /// Stages `old` as a `dhcp` RRset of `rdata` with its image, and clears the name's owner.
     fn convert(&mut self, old: &Stored, rdata: Vec<Rdata>) -> ZoneResult<()> {
         let key = old.set.key();
-        let image_key = (self.job, ImageKind::RrSet, RRSETS.key(&key).to_vec());
-        let image = self.view.get_typed(&TAKEOVER_IMAGES, &image_key)?;
+        let encoded = RRSETS.key(&key);
+        let found = self.view.get_typed(
+            &TAKEOVER_IMAGES,
+            &(self.job, ImageKind::RrSet, encoded.to_vec()),
+        )?;
         // A re-run finds its own write unchanged and leaves it.
-        if image
+        if found
             .as_ref()
             .is_some_and(|(image, _)| image.after_hash.0 == sha256(&old.bytes))
         {
             return Ok(());
         }
+        let first = found.is_none();
         let new = RrSet {
             rdata,
             origin: Origin::Dhcp,
@@ -300,19 +309,9 @@ impl Plan<'_> {
             ..old.set.clone()
         };
         stage_put(self.batch, Some((&old.set, old.revision)), &new)?;
-        // The first before-image wins: an adoption again keeps it and records its own write.
-        let (before, expect) = match image {
-            Some((image, revision)) => (image.before, Some(revision)),
-            None => (Some(HexBytes(old.bytes.to_vec())), None),
-        };
-        let image = TakeoverImage {
-            before,
-            after_hash: HexBytes(sha256(&RRSETS.encode(&new)?)),
-            push_seq: self.push_seq,
-        };
-        self.batch
-            .expect_typed(&TAKEOVER_IMAGES, &image_key, expect);
-        self.batch.put_typed(&TAKEOVER_IMAGES, &image_key, &image)?;
+        let after = RRSETS.encode(&new)?;
+        self.image(ImageKind::RrSet, &encoded, found, Some(&old.bytes), &after)?;
+        self.clear_owner(&key, first)?;
         self.diffs.entry(key.zone).or_default().push(Diff {
             key,
             before: Some(old.set.clone()),
@@ -320,6 +319,97 @@ impl Plan<'_> {
         });
         Ok(())
     }
+
+    /// Deletes the owner row of the name of `key`, once per name: an adopted name belongs to
+    /// its lease, and whoever owned it changes its `dhcp` records no more (plan section 2.8).
+    /// `first` says the name is adopted for the first time; on an adoption again an owner
+    /// row found was written since, so the name had none before.
+    fn clear_owner(&mut self, key: &RrSetKey, first: bool) -> ZoneResult<()> {
+        let owner = NameOwnerKey {
+            zone: key.zone,
+            scope: key.scope.clone(),
+            name: key.name.clone(),
+        };
+        let encoded = NAME_OWNERS.key(&owner);
+        if !self.owners.insert(owner) {
+            return Ok(());
+        }
+        let Some(row) = self.view.get(NAME_OWNERS.name(), &encoded)? else {
+            return Ok(());
+        };
+        let found = self.view.get_typed(
+            &TAKEOVER_IMAGES,
+            &(self.job, ImageKind::Owner, encoded.to_vec()),
+        )?;
+        self.batch.expect_version(
+            NAME_OWNERS.name().clone(),
+            encoded.clone(),
+            Some(row.revision),
+        );
+        self.batch
+            .delete(NAME_OWNERS.name().clone(), encoded.clone());
+        let before = first.then_some(&row.value);
+        self.image(ImageKind::Owner, &encoded, found, before, &[])
+    }
+
+    /// Stages the image of a row at `key` the chunk changes from `before` to `after` (empty:
+    /// deleted). The first before-image wins: an adoption again keeps `found`'s and records
+    /// its own write.
+    fn image(
+        &mut self,
+        kind: ImageKind,
+        key: &Bytes,
+        found: Option<(TakeoverImage, Revision)>,
+        before: Option<&Bytes>,
+        after: &[u8],
+    ) -> ZoneResult<()> {
+        let image_key = (self.job, kind, key.to_vec());
+        let (before, expect) = match found {
+            Some((image, revision)) => (image.before, Some(revision)),
+            None => (before.map(|bytes| HexBytes(bytes.to_vec())), None),
+        };
+        let image = TakeoverImage {
+            before,
+            after_hash: HexBytes(sha256(after)),
+            push_seq: self.push_seq,
+        };
+        self.batch
+            .expect_typed(&TAKEOVER_IMAGES, &image_key, expect);
+        self.batch.put_typed(&TAKEOVER_IMAGES, &image_key, &image)?;
+        Ok(())
+    }
+}
+
+/// An image read for its restore, with its delete staged.
+struct Taken {
+    image: TakeoverImage,
+    current: Option<Versioned>,
+    /// The row is still what the takeover wrote (absent for a deletion).
+    unchanged: bool,
+}
+
+/// Reads the image of the row at `key` in `table` and the row, and stages the image's
+/// delete; none when there is no image (restored before a crash).
+fn take(
+    view: &dyn ReadView,
+    batch: &mut WriteBatch,
+    (job, kind): (JobId, ImageKind),
+    table: &TableName,
+    key: &Bytes,
+) -> ZoneResult<Option<Taken>> {
+    let image_key = (job, kind, key.to_vec());
+    let Some((image, revision)) = view.get_typed(&TAKEOVER_IMAGES, &image_key)? else {
+        return Ok(None);
+    };
+    batch.expect_typed(&TAKEOVER_IMAGES, &image_key, Some(revision));
+    batch.delete_typed(&TAKEOVER_IMAGES, &image_key);
+    let current = view.get(table, key)?;
+    let bytes = current.as_ref().map_or(&[][..], |row| &row.value[..]);
+    Ok(Some(Taken {
+        unchanged: sha256(bytes) == image.after_hash.0,
+        image,
+        current,
+    }))
 }
 
 impl ZoneService {
@@ -358,6 +448,7 @@ impl ZoneService {
             stamp: Stamp::new(cx.now, cx.principal.clone()),
             batch,
             diffs: BTreeMap::new(),
+            owners: BTreeSet::new(),
         };
         let adoptions = leases
             .iter()
@@ -368,9 +459,11 @@ impl ZoneService {
         Ok(adoptions)
     }
 
-    /// Stages the compensation of the RRsets at `keys` that the takeover job `job` changed
-    /// (the module's rules) into `batch`, planned on `view`. Returns the names left, sorted;
-    /// a key without an image (restored before a crash) is passed over.
+    /// Stages the compensation of the names of `keys` that the takeover job `job` changed
+    /// (the module's rules) into `batch`, planned on `view`: each name's A, AAAA, DHCID and PTR
+    /// images whichever of its keys is named, so a chunk may split a name's keys, and its owner
+    /// row, put back only when none of the name's RRsets is left. Returns the names left,
+    /// sorted; an RRset or owner without an image (restored before a crash) is passed over.
     ///
     /// # Errors
     ///
@@ -384,47 +477,84 @@ impl ZoneService {
         keys: &[RrSetKey],
         batch: &mut WriteBatch,
     ) -> ZoneResult<Vec<DnsName>> {
+        let mut names: BTreeMap<NameOwnerKey, BTreeSet<RrSetKey>> = BTreeMap::new();
+        for key in keys {
+            let owner = NameOwnerKey {
+                zone: key.zone,
+                scope: key.scope.clone(),
+                name: key.name.clone(),
+            };
+            let sets = names.entry(owner).or_default();
+            sets.insert(key.clone());
+            sets.extend(
+                [Rtype::A, Rtype::AAAA, DHCID, Rtype::PTR].map(|rtype| RrSetKey {
+                    rtype,
+                    ..key.clone()
+                }),
+            );
+        }
         let mut diffs: BTreeMap<ZoneId, Vec<Diff>> = BTreeMap::new();
         let mut left = BTreeSet::new();
-        for key in keys {
-            let encoded = RRSETS.key(key);
-            let image_key = (job, ImageKind::RrSet, encoded.to_vec());
-            let Some((image, revision)) = view.get_typed(&TAKEOVER_IMAGES, &image_key)? else {
-                continue;
-            };
-            batch.expect_typed(&TAKEOVER_IMAGES, &image_key, Some(revision));
-            batch.delete_typed(&TAKEOVER_IMAGES, &image_key);
-            let Some(current) =
-                stored(view, key)?.filter(|current| sha256(&current.bytes) == image.after_hash.0)
-            else {
-                left.insert(key.name.clone());
-                continue;
-            };
-            let before = match &image.before {
-                Some(bytes) => Some(RRSETS.decode(&bytes.0)?),
-                None => None,
-            };
-            stage_change(
-                batch,
-                key,
-                Some((&current.set, current.revision)),
-                before.as_ref(),
-            )?;
-            // The stored bytes, not a new encoding: byte-equal also for a row an older
-            // release wrote.
-            if let (Some(bytes), Some(Mutation::Put { value, .. })) = (
-                image.before,
-                batch.mutations.iter_mut().rev().find(|mutation| {
-                    matches!(mutation, Mutation::Put { table, key, .. } if table == RRSETS.name() && *key == encoded)
-                }),
-            ) {
-                *value = bytes.0.into();
+        for (owner, sets) in names {
+            let mut kept = true;
+            for key in sets {
+                let encoded = RRSETS.key(&key);
+                let Some(taken) = take(
+                    view,
+                    batch,
+                    (job, ImageKind::RrSet),
+                    RRSETS.name(),
+                    &encoded,
+                )?
+                else {
+                    continue;
+                };
+                if !taken.unchanged {
+                    left.insert(key.name.clone());
+                    kept = false;
+                    continue;
+                }
+                let current = taken.current.map(Stored::decode).transpose()?;
+                let before = match &taken.image.before {
+                    Some(bytes) => Some(RRSETS.decode(&bytes.0)?),
+                    None => None,
+                };
+                let old = current
+                    .as_ref()
+                    .map(|current| (&current.set, current.revision));
+                stage_change(batch, &key, old, before.as_ref())?;
+                // The stored bytes, not a new encoding: byte-equal also for a row an older
+                // release wrote.
+                if let (Some(bytes), Some(Mutation::Put { value, .. })) = (
+                    taken.image.before,
+                    batch.mutations.iter_mut().rev().find(|mutation| {
+                        matches!(mutation, Mutation::Put { table, key, .. } if table == RRSETS.name() && *key == encoded)
+                    }),
+                ) {
+                    *value = bytes.0.into();
+                }
+                diffs.entry(key.zone).or_default().push(Diff {
+                    key,
+                    before: current.map(|current| current.set),
+                    after: before,
+                });
             }
-            diffs.entry(key.zone).or_default().push(Diff {
-                key: key.clone(),
-                before: Some(current.set),
-                after: before,
-            });
+            // A name left is no longer the takeover's to judge: its owner stays as it is now.
+            let encoded = NAME_OWNERS.key(&owner);
+            if let Some(taken) = take(
+                view,
+                batch,
+                (job, ImageKind::Owner),
+                NAME_OWNERS.name(),
+                &encoded,
+            )? && kept
+                && taken.unchanged
+                && let Some(bytes) = taken.image.before
+            {
+                let revision = taken.current.map(|row| row.revision);
+                batch.expect_version(NAME_OWNERS.name().clone(), encoded.clone(), revision);
+                batch.put(NAME_OWNERS.name().clone(), encoded, bytes.0);
+            }
         }
         self.stage_steps(view, cx, diffs, batch)?;
         Ok(left.into_iter().collect())
