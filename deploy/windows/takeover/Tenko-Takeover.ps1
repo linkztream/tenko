@@ -1725,9 +1725,13 @@ $script:TkRemote = @{
         } elseif ($null -eq $found -and -not $Convert) {
             Add-DnsServerSecondaryZone -Name $Zone -MasterServers $Master -ZoneFile $File
         }
+        # The conversion keeps the masters in memory alone: at the next start of the service the
+        # zone has none and is not served (events 503 and 500). Set writes them into the registry,
+        # also for a zone an earlier sitting converted (lab, 2026-12-07); the registry is read back.
+        Set-DnsServerSecondaryZone -Name $Zone -MasterServers $Master
         $null = dnscmd /ZoneResetSecondaries $Zone /NoXfr /NoNotify
         $values = Get-ItemProperty -Path ('HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\DNS Server\Zones\' + $Zone)
-        @{ Type = [string](Get-DnsServerZone -Name $Zone).ZoneType; Transfer = [int]$values.SecureSecondaries; Notify = [int]$values.NotifyLevel }
+        @{ Type = [string](Get-DnsServerZone -Name $Zone).ZoneType; Transfer = [int]$values.SecureSecondaries; Notify = [int]$values.NotifyLevel; Masters = @($values.MasterServers | Where-Object { $null -ne $_ }).Count }
     }
     RegisterDns           = {
         $null = nltest /dsregdns
@@ -1833,7 +1837,10 @@ $script:TkRemote = @{
         # in NsError for the way back, so that the thaw, which needs the setting alone, still reads.
         $ns = @(); $nsError = ''
         try { $ns = @(Get-DnsServerResourceRecord -ZoneName $Zone -Name '@' -RRType NS -ErrorAction Stop) } catch { if ($_.FullyQualifiedErrorId -notlike 'WIN32 9714,*') { $nsError = [string]$_.Exception.Message } }
-        @{ Type = [string]$found.ZoneType; Ds = [bool]$found.IsDsIntegrated; Update = [string]$found.DynamicUpdate; Ns = @($ns | Where-Object { $_ } | ForEach-Object { ([string]$_.RecordData.NameServer).ToLowerInvariant() -replace '\.\z' }); NsError = $nsError }
+        # A secondary's masters as the next start of the service reads them, from the registry.
+        $masters = 0
+        if ([string]$found.ZoneType -eq 'Secondary') { $masters = @((Get-ItemProperty -Path ('HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\DNS Server\Zones\' + $Zone)).MasterServers | Where-Object { $null -ne $_ }).Count }
+        @{ Type = [string]$found.ZoneType; Ds = [bool]$found.IsDsIntegrated; Update = [string]$found.DynamicUpdate; Ns = @($ns | Where-Object { $_ } | ForEach-Object { ([string]$_.RecordData.NameServer).ToLowerInvariant() -replace '\.\z' }); NsError = $nsError; Masters = $masters }
     }
     StopDhcp              = {
         # DHCPServer, never Dhcp (the DHCP client a controller needs for its own registration).
@@ -3338,6 +3345,16 @@ function Resolve-TkSplitZone {
     Exit-TkTakeover 3 -Named "$($back -join ', ') is a secondary of the PDC emulator on Tenko again, since Tenko held nothing Windows lacks; run the script again to check the configuration and take it"
 }
 
+function ConvertTo-TkSecondaryZone {
+    # The one way a controller's copy becomes Tenko's secondary: converted (Convert) or added,
+    # refusing transfers, and its masters read back from the registry, which a start of the
+    # service reads; Get-DnsServerZone shows them from memory and proves nothing.
+    param([string]$Server, [string]$Zone, [string]$Master, [string]$File, [bool]$Convert)
+    $now = Invoke-TkRemote -Server $Server -Name ConvertToSecondary -Arguments @($Zone, $Master, $File, $Convert) | Select-Object -Last 1
+    if ($now.Type -ne 'Secondary' -or $now.Transfer -ne 3 -or $now.Notify -ne 0) { throw "$Zone on $Server is not a secondary that refuses transfers after the conversion" }
+    if ($now.Masters -lt 1) { throw "$Zone on $Server has no master in its registry after the conversion: the next start of its DNS service would not serve it (events 503 and 500)" }
+}
+
 function Assert-TkNoLostWrite {
     # Before a zone's conversion, after Tenko's flip: a controller's copy stays writable until
     # then, so a record it holds that Tenko's copy lacks, written after the flip in this sitting
@@ -3614,12 +3631,8 @@ function Get-TkPhase4 {
                 foreach ($zone in $ordered) {
                     $file = "$($zone.name).dns"
                     Assert-TkNoLostWrite -State $State -Zone $zone -Poll $poll
-                    $now = Invoke-TkRemote -Server $pdc -Name ConvertToSecondary -Arguments @($zone.name, $tenkoIp, $file, $true) | Select-Object -Last 1
-                    if ($now.Type -ne 'Secondary' -or $now.Transfer -ne 3 -or $now.Notify -ne 0) { throw "$($zone.name) on $pdc is not a secondary that refuses transfers after the conversion" }
-                    foreach ($controller in $others) {
-                        $now = Invoke-TkRemote -Server $controller.name -Name ConvertToSecondary -Arguments @($zone.name, $tenkoIp, $file, $false) | Select-Object -Last 1
-                        if ($now.Type -ne 'Secondary' -or $now.Transfer -ne 3 -or $now.Notify -ne 0) { throw "$($zone.name) on $($controller.name) is not a secondary that refuses transfers" }
-                    }
+                    ConvertTo-TkSecondaryZone -Server $pdc -Zone $zone.name -Master $tenkoIp -File $file -Convert $true
+                    foreach ($controller in $others) { ConvertTo-TkSecondaryZone -Server $controller.name -Zone $zone.name -Master $tenkoIp -File $file -Convert $false }
                 }
             }
             Undo = {
@@ -3715,6 +3728,12 @@ function Get-TkPhase4 {
                 $answer = @(Resolve-DnsName -Name "_ldap._tcp.dc._msdcs.$($r.domain)" -Type SRV -Server $tenkoIp -DnsOnly -ErrorAction SilentlyContinue | Where-Object { $_.Type -eq 'SRV' })
                 $names = @($r.controllers | ForEach-Object { $_.name })
                 if (@($answer | Where-Object { $names -contains ([string]$_.NameTarget).ToLowerInvariant().TrimEnd('.') }).Count -eq 0) { throw "Tenko does not answer the locator records of $($r.domain)" }
+                foreach ($zone in $ordered) {
+                    foreach ($controller in $r.controllers) {
+                        $now = Invoke-TkRemote -Server $controller.name -Name ReadZone -Arguments @($zone.name) | Select-Object -Last 1
+                        if ($null -eq $now -or $now.Type -ne 'Secondary' -or $now.Masters -lt 1) { throw "$($zone.name) on $($controller.name) is not a secondary with its master in its registry: the next start of its DNS service would not serve it; run: Set-DnsServerSecondaryZone -ComputerName $($controller.name) -Name $($zone.name) -MasterServers $tenkoIp, then run the script again" }
+                    }
+                }
             }
         }
     )

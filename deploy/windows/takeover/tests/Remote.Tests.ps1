@@ -97,13 +97,16 @@ Describe 'The remote blocks' {
         $zone.NsError | Should -Be 'the RPC server is unavailable'
     }
 
-    It 'ReadZone answers an empty NS set where the zone has none (9714), and nothing for a zone the server lacks (9601)' {
+    It 'ReadZone answers an empty NS set where the zone has none (9714), nothing for a zone the server lacks (9601), and a secondary''s masters from the registry' {
         # The Get cmdlets' ids as the lab measured them: quiet under SilentlyContinue, terminating under Stop.
-        function Get-DnsServerZone { [CmdletBinding()] param([string]$Name) if ($Name -eq 'gone.example.test') { Write-FakeWin32Error -Cmdlet $PSCmdlet -Code 9601 -Message "Failed to get the zone information for $Name." -Quiet } else { [pscustomobject]@{ ZoneType = 'Secondary'; IsDsIntegrated = $false; DynamicUpdate = 'None' } } }
+        # A converted secondary shows its masters in memory while the registry lacks them (lab, 2026-12-07).
+        function Get-DnsServerZone { [CmdletBinding()] param([string]$Name) if ($Name -eq 'gone.example.test') { Write-FakeWin32Error -Cmdlet $PSCmdlet -Code 9601 -Message "Failed to get the zone information for $Name." -Quiet } else { [pscustomobject]@{ ZoneType = 'Secondary'; IsDsIntegrated = $false; DynamicUpdate = 'None'; MasterServers = @('192.0.2.53') } } }
         function Get-DnsServerResourceRecord { [CmdletBinding()] param([string]$ZoneName, [string]$Name, [string]$RRType) Write-FakeWin32Error -Cmdlet $PSCmdlet -Code 9714 -Message "Failed to get $Name $RRType record in $ZoneName zone." -Quiet }
+        Mock Get-ItemProperty { [pscustomobject]@{ MasterServers = $null } }
         $zone = @(& $script:TkRemote.ReadZone 'corp.example.test')[0]
         @($zone.Ns).Count | Should -Be 0
         $zone.NsError | Should -Be ''
+        $zone.Masters | Should -Be 0
         @(& $script:TkRemote.ReadZone 'gone.example.test').Count | Should -Be 0
     }
 

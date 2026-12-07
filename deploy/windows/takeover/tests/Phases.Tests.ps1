@@ -1308,6 +1308,44 @@ Describe 'Every controller: the transfer lists and the freeze' {
     }
 }
 
+Describe 'The masters of a converted zone' {
+    # The fake's conversion keeps the masters in memory alone, as Windows' does (lab, 2026-12-07).
+    BeforeEach {
+        Install-FakeWorld
+        Mock Start-Sleep { }
+    }
+
+    It 'phase 4 writes the masters of every converted zone into each controller''s registry' {
+        Invoke-FakeRun -Answers $script:FirstSitting | Should -Be 3 -Because $script:lastError
+        foreach ($zone in @($script:world.zones.Keys)) { foreach ($dc in 'dc1', 'dc2') { @($script:world.zones[$zone][$dc].Registry.Masters) | Should -Be @('192.0.2.53') -Because "$zone on $dc" } }
+    }
+
+    It 'a controller whose registry does not keep the masters stops the step, named with the zone' {
+        $script:world.mastersLostOn = 'dc2'
+        Invoke-FakeRun -Answers $script:FirstSitting | Should -Be 2
+        $script:lastError | Should -Match '^corp\.example\.test on dc2\.corp\.example\.test has no master in its registry after the conversion'
+        (Read-State).steps['4.windows-secondaries'].state | Should -Be 'failed'
+    }
+
+    It 'a resumed run writes the masters of a zone an earlier sitting converted without them' {
+        $script:world.mastersLostOn = 'dc2'
+        Invoke-FakeRun -Answers $script:FirstSitting | Should -Be 2
+        $script:world.zones['corp.example.test'].dc2.Type | Should -Be 'Secondary'
+        $script:world.mastersLostOn = ''
+        $script:world.calls.Clear()
+        Invoke-FakeRun -Answers @('c', 'corp.example.test', 'Continue') | Should -Be 3 -Because $script:lastError
+        @($script:world.zones['corp.example.test'].dc2.Registry.Masters) | Should -Be @('192.0.2.53')
+        @($script:world.calls | Where-Object { $_ -eq 'dc2|convert' }).Count | Should -Be 2 -Because 'only the two zones not converted before are converted'
+    }
+
+    It 'the DNS window''s check fails while a converted zone has no master in a controller''s registry' {
+        Mock Invoke-FakeRemote -ParameterFilter { $Name -eq 'RegisterDns' } { $script:world.zones['corp.example.test'].dc2.Registry.Masters = $null; 0 }
+        Invoke-FakeRun -Answers $script:FirstSitting | Should -Be 2
+        $script:lastError | Should -Match '^corp\.example\.test on dc2\.corp\.example\.test is not a secondary with its master in its registry: .*Set-DnsServerSecondaryZone -ComputerName dc2\.corp\.example\.test -Name corp\.example\.test -MasterServers 192\.0\.2\.53'
+        (Read-State).steps['4.check'].state | Should -Be 'failed'
+    }
+}
+
 Describe 'The refusals' {
     BeforeEach { Install-FakeWorld }
 

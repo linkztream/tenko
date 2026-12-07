@@ -69,7 +69,7 @@ function Get-FakeWorld {
         $soa[$name] = @("dc1.$($script:FakeDomain).", "hostmaster.$($script:FakeDomain).")
         $zones[$name] = [ordered]@{}
         foreach ($dc in 'dc1', 'dc2') {
-            $zones[$name][$dc] = @{ Type = 'Primary'; Ds = $true; Update = 'NonsecureAndSecure'; Scope = $(if ($name.StartsWith('_msdcs')) { 'Forest' } else { 'Domain' }); Partition = ''; Transfer = 'NoTransfer'; Notify = 'NoNotify'; Secondaries = @(); NotifyServers = @(); Registry = @{ Transfer = 3; Notify = 0 } }
+            $zones[$name][$dc] = @{ Type = 'Primary'; Ds = $true; Update = 'NonsecureAndSecure'; Scope = $(if ($name.StartsWith('_msdcs')) { 'Forest' } else { 'Domain' }); Partition = ''; Transfer = 'NoTransfer'; Notify = 'NoNotify'; Secondaries = @(); NotifyServers = @(); Masters = $null; Registry = @{ Transfer = 3; Notify = 0; Masters = $null } }
         }
     }
     return @{
@@ -143,7 +143,7 @@ function Get-FakeWorld {
         nameUse = @{ Sid = ''; Spns = 0 }
         badRemoteOwner = $false
         calls = [System.Collections.ArrayList]@()
-        failAt = ''; failOn = ''; failed = $false; acks = 3
+        failAt = ''; failOn = ''; failed = $false; acks = 3; mastersLostOn = ''
         # Tenko
         mirrors = [ordered]@{}; tzones = [ordered]@{}; zonePage = 1000; jobs = [ordered]@{}; window = $null; scopesOn = $false
         # The run's list of mirrors by server; a create may commit and lose its answer
@@ -401,15 +401,19 @@ function Invoke-FakeRemote {
             # loaded directory copy after the PDC emulator's conversion deleted the object, and
             # converts it (lab, 2026-12-01); one that unloaded the zone holds none (unloadedOn).
             # A controller that never hosted the zone holds none either.
-            if ($null -eq $w.zones[$a[0]][$s]) { $w.zones[$a[0]][$s] = @{ Type = 'None'; Ds = $false; Registry = @{} } }
+            if ($null -eq $w.zones[$a[0]][$s]) { $w.zones[$a[0]][$s] = @{ Type = 'None'; Ds = $false; Update = 'None'; Masters = $null; Registry = @{ Masters = $null } } }
             $z = $w.zones[$a[0]][$s]
             # A zone the server lacks fails with WIN32 9601 (lab, 2026-12-03).
-            function Get-DnsServerZone { [CmdletBinding()] param([string]$Name) if (-not ($w.unloadedOn -eq $s -and $z.Ds) -and $z.Type -ne 'None') { [pscustomobject]@{ ZoneType = $z.Type } } else { Write-FakeWin32Error -Cmdlet $PSCmdlet -Code 9601 -Message "Failed to get the zone information for $Name on server $s." -Quiet } }
-            function ConvertTo-DnsServerSecondaryZone { param([string]$Name, [string[]]$MasterServers, [string]$ZoneFile, [switch]$Force) [void]$w.calls.Add("$s|convert"); $z.Type = 'Secondary'; $z.Ds = $false; $w.directory = @($w.directory | Where-Object { $_ -ne $Name }) }
-            function Add-DnsServerSecondaryZone { param([string]$Name, [string[]]$MasterServers, [string]$ZoneFile) [void]$w.calls.Add("$s|add"); $z.Type = 'Secondary'; $z.Ds = $false }
+            # The conversion keeps the masters in memory alone, where Get-DnsServerZone shows
+            # them; Add and Set write them into the registry too, unless it drops them
+            # (mastersLostOn) (lab, 2026-12-07).
+            function Get-DnsServerZone { [CmdletBinding()] param([string]$Name) if (-not ($w.unloadedOn -eq $s -and $z.Ds) -and $z.Type -ne 'None') { [pscustomobject]@{ ZoneType = $z.Type; MasterServers = $z.Masters } } else { Write-FakeWin32Error -Cmdlet $PSCmdlet -Code 9601 -Message "Failed to get the zone information for $Name on server $s." -Quiet } }
+            function ConvertTo-DnsServerSecondaryZone { param([string]$Name, [string[]]$MasterServers, [string]$ZoneFile, [switch]$Force) [void]$w.calls.Add("$s|convert"); $z.Type = 'Secondary'; $z.Ds = $false; $z.Masters = $MasterServers; $w.directory = @($w.directory | Where-Object { $_ -ne $Name }) }
+            function Add-DnsServerSecondaryZone { param([string]$Name, [string[]]$MasterServers, [string]$ZoneFile) [void]$w.calls.Add("$s|add"); $z.Type = 'Secondary'; $z.Ds = $false; $z.Masters = $MasterServers; $z.Registry.Masters = $MasterServers }
+            function Set-DnsServerSecondaryZone { [CmdletBinding(SupportsShouldProcess)] param([string]$Name, [string[]]$MasterServers) if ($PSCmdlet.ShouldProcess($Name)) { $z.Masters = $MasterServers; if ($w.mastersLostOn -ne $s) { $z.Registry.Masters = $MasterServers } } }
             function Start-DnsServerZoneTransfer { [CmdletBinding(SupportsShouldProcess)] param([string]$Name, [switch]$FullTransfer) if ($PSCmdlet.ShouldProcess($Name) -and $FullTransfer) { [void]$w.calls.Add("$s|full-transfer") } }
-            function dnscmd { $z.Registry = @{ Transfer = 3; Notify = 0 } }
-            function Get-ItemProperty { param([string]$Path) [pscustomobject]@{ SecureSecondaries = $z.Registry.Transfer; NotifyLevel = $z.Registry.Notify } }
+            function dnscmd { $z.Registry.Transfer = 3; $z.Registry.Notify = 0 }
+            function Get-ItemProperty { param([string]$Path) [pscustomobject]@{ SecureSecondaries = $z.Registry.Transfer; NotifyLevel = $z.Registry.Notify; MasterServers = $z.Registry.Masters } }
             & $script:TkRemote.ConvertToSecondary $a[0] $a[1] $a[2] $a[3]
         }
         'RegisterDns' { 0 }
@@ -507,7 +511,7 @@ function Invoke-FakeRemote {
             $ns = @($held | Where-Object { $_.Name -eq '@' -and $_.Type -eq 'NS' } | ForEach-Object { $_.Data })
             if ($z.Ds -and $s -ne 'dc1' -and $ns -notcontains "$s.$domain") { $ns += "$s.$domain" }
             if ($w.nsStaleOn -eq $s) { $ns += "tenko.$domain" }
-            @{ Type = $z.Type; Ds = $z.Ds; Update = $z.Update; Ns = $ns; NsError = $(if ($w.nsUnreadOn -eq $s) { 'injected: the RPC server is unavailable' } else { '' }) }
+            @{ Type = $z.Type; Ds = $z.Ds; Update = $z.Update; Ns = $ns; NsError = $(if ($w.nsUnreadOn -eq $s) { 'injected: the RPC server is unavailable' } else { '' }); Masters = @($z.Registry.Masters | Where-Object { $_ }).Count }
         }
         'ReadLeases' { Assert-FakeServiceRunning $s; if ($a[0] -eq '192.0.2.0') { @{ Ip = '192.0.2.101'; Client = '00-00-5e-00-53-11' }; $w.leases } }
         'StopDhcp' {
