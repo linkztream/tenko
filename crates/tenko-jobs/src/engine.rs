@@ -20,7 +20,7 @@ use tenko_store::{ReadConsistency, ReadView, ReadViewExt, Store, StoreError};
 use crate::{
     clock::{Clock, SystemClock},
     drive::{self, run_compensate, run_execute},
-    machine::{Boundary, DEADLINE_PASSED, HandlerInfo, Machine, ResultOp},
+    machine::{Boundary, HandlerInfo, Machine, ResultOp},
     manual::{ManualStep, RESERVED},
     model::{
         GroupKey, Job, JobError, JobPreview, JobSpec, JobState, StepError, StepHandler, StepKind,
@@ -286,9 +286,10 @@ fn complete_final(
         let detail = "the clock is held; the set can commit once it is trusted";
         return Err(refused(CodedError::new(HELD, 503, detail), id, step));
     }
-    if let Some(passed) = machine.manual_passed(step) {
-        let mut refusal = CodedError::new(DEADLINE_PASSED, 409, passed.detail);
-        refusal.code = passed.code;
+    if let Some(mut refusal) = machine.manual_passed(step) {
+        // The code the runner will store, but as a refusal of this call: 409, not its 504.
+        refusal.status = 409;
+        refusal.title = std::borrow::Cow::Borrowed(tenko_core::error::status_title(409));
         return Err(refused(refusal, id, step));
     }
     machine.apply(&ResultOp::ManualDone { step });
@@ -876,7 +877,7 @@ impl JobEngine {
     /// waiting for a person, a job finished another way included), `jobs.canceled` (a cancel
     /// was requested), `sys.clock.held` (503: the clock guard holds the clock, the jobs still
     /// wait and can commit once it is trusted), `jobs.step.deadline_passed` (the task's own
-    /// deadline passed) or `jobs.timeout` (the job deadline passed). These refusals answer
+    /// deadline passed) or `jobs.timeout` (the job deadline passed). The others answer
     /// 409, unlike the error the runner then stores on the rolled-back job (504): the refusal
     /// says this call cannot commit, the stored error says why the job ended. A failed
     /// precondition of `writes` is [`JobError::Store`].

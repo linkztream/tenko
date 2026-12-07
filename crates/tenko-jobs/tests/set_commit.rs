@@ -339,10 +339,19 @@ async fn a_rollback_landing_before_the_sets_write_refuses_it_on_the_retry() {
     let (t, store) = racing(EngineConfig::default());
     let a = silent(&t).await;
     let b = silent(&t).await;
+    let deadline = t
+        .clock
+        .now()
+        .checked_add(Duration::from_secs(60))
+        .expect("time");
+    t.engine
+        .set_manual_deadline(b, 0, deadline, None, &t.ctx())
+        .await
+        .expect("deadline");
     let (engine, clock) = (t.engine.clone(), t.clock.clone());
     store.arm(async move {
-        // Past the job deadline: the driver rolls the job back.
-        clock.advance(Duration::from_secs(3600));
+        // Past b's own task deadline only: a stays open, b is rolled back.
+        clock.advance(Duration::from_secs(60));
         let job = engine.drive_once(b).await.expect("drive");
         assert_ne!(job.state, JobState::Waiting);
     });
@@ -358,6 +367,7 @@ async fn a_rollback_landing_before_the_sets_write_refuses_it_on_the_retry() {
         .expect_err("rolled back");
     assert_eq!(code(&error), "jobs.step.not_waiting");
     assert_eq!(row(&t, b"scope").await, None);
+    assert_eq!(t.engine.job(a).await.expect("job").state, JobState::Waiting);
 }
 
 #[tokio::test]
