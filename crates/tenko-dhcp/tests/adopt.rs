@@ -28,7 +28,7 @@ use tenko_core::{
     serde_util::HexBytes,
 };
 use tenko_dhcp::{
-    adopt::{Adoption, Input, Names, adopt, identity},
+    adopt::{Adoption, Input, Names, adopt, identity, ipam_named},
     config::{ConfigService, scopes::NewScope},
     ddns::dhcid::dhcid,
     lease::PendingChange,
@@ -524,6 +524,48 @@ async fn a_reservation_and_a_conflict_are_skipped_apart() {
         .await;
     assert_eq!(adoption.skipped, []);
     assert_eq!(adoption.counts.leases_adopted, 1);
+}
+
+/// A duplicate address within one push follows the union rule: the same client keeps the
+/// later end in one row, two clients give one hold row and `conflict`.
+#[tokio::test]
+async fn a_duplicate_address_within_one_push_follows_the_union_rule() {
+    let lab = Lab::new().await;
+    let leases = vec![
+        lab.lease(70, 7, 0, 600),
+        lab.lease(70, 7, 0, 1_200),
+        lab.lease(71, 1, 0, 1_500),
+        lab.lease(71, 2, 0, 900),
+    ];
+    let adoption = lab.run(leases, &none()).await;
+    assert_eq!(adoption.changes.len(), 2);
+    let same = lab.row(70).await.expect("row");
+    assert_eq!((same.client, same.ends), (guessed(7), secs(lab.now, 1_200)));
+    let hold = lab.row(71).await.expect("hold row");
+    assert_eq!(
+        (hold.state, hold.client.identity(), hold.ends),
+        (BindingState::Abandoned, vec![0, 0], secs(lab.now, 1_500))
+    );
+    assert_eq!(
+        codes(&adoption),
+        [("192.0.2.71".to_owned(), skip::CONFLICT.to_owned())]
+    );
+    assert_eq!(
+        (
+            adoption.counts.leases_adopted,
+            adoption.counts.leases_skipped
+        ),
+        (1, 1)
+    );
+}
+
+/// The public check reads IPAM's name by address.
+#[tokio::test]
+async fn the_ipam_check_reads_the_address() {
+    let lab = Lab::new().await;
+    let view = lab.store.read(ReadConsistency::Local).await.expect("view");
+    assert!(ipam_named(view.as_ref(), lab.vrf, ip(20)).expect("read"));
+    assert!(!ipam_named(view.as_ref(), lab.vrf, ip(60)).expect("read"));
 }
 
 /// A declined lease becomes a hold row for the decline hold time.

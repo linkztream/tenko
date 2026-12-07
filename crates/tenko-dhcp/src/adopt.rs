@@ -43,10 +43,7 @@ use tenko_core::{
     migrate::{SkippedItem, Snapshot, TakeoverCounts, codes::skip},
     serde_util::HexBytes,
 };
-use tenko_ipam::tables::{ADDRESS_IPS, ADDRESSES};
-use tenko_store::{
-    KeyRange, Mutation, ReadView, ReadViewExt as _, StoreError, Versioned, WriteBatch,
-};
+use tenko_store::{KeyRange, Mutation, ReadView, StoreError, Versioned, WriteBatch};
 
 use crate::{
     config::{ConfigError, ConfigResult, image::build, load::scope_data},
@@ -507,15 +504,12 @@ fn seal(
     Ok(())
 }
 
-/// Whether IPAM names the address: such a lease gets no names from the worker.
+/// Whether IPAM names the address, by the DDNS worker's rule: the takeover adopts no
+/// records there, since the worker removes them, and the row gets DDNS off.
 ///
-/// shortcut: the same rule as the DDNS worker's private `ipam_named`
-/// (`ddns/worker.rs`); once that is `pub(crate)` this goes and the call reads it.
-fn ipam_named(view: &dyn ReadView, vrf: VrfId, addr: Ipv4Addr) -> ConfigResult<bool> {
-    let Some((id, _)) = view.get_typed(&ADDRESS_IPS, &(vrf, IpAddr::V4(addr)))? else {
-        return Ok(false);
-    };
-    Ok(view
-        .get_typed(&ADDRESSES, &id)?
-        .is_some_and(|(address, _)| address.dns_name.is_some()))
+/// # Errors
+///
+/// The store's error.
+pub fn ipam_named(view: &dyn ReadView, vrf: VrfId, addr: Ipv4Addr) -> Result<bool, StoreError> {
+    crate::ddns::worker::ipam_named(view, vrf, IpAddr::V4(addr))
 }

@@ -363,7 +363,11 @@ fn domain_of(image: &ConfigImage, request: &DdnsRequest) -> Option<DnsName> {
 /// Whether IPAM names the address (an address object with a DNS name): such a lease gets
 /// no names at all. Whether IPAM gives a lease's name to another address is the planner's
 /// check, by name ([`Planner::add`]).
-fn ipam_named(view: &dyn ReadView, vrf: VrfId, addr: IpAddr) -> Result<bool, StoreError> {
+pub(crate) fn ipam_named(
+    view: &dyn ReadView,
+    vrf: VrfId,
+    addr: IpAddr,
+) -> Result<bool, StoreError> {
     let Some((id, _)) = view.get_typed(&ADDRESS_IPS, &(vrf, addr))? else {
         return Ok(false);
     };
