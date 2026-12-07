@@ -72,6 +72,15 @@ fn guessed(k: u8) -> ClientKey {
     identity(&mirrored(k), None).0
 }
 
+/// The client of a hold row: none.
+fn nobody() -> ClientKey {
+    ClientKey {
+        htype: 0,
+        chaddr: HexBytes::default(),
+        client_id: None,
+    }
+}
+
 fn mirrored(k: u8) -> IrClientId {
     IrClientId {
         mac: Some(MacAddr::new(mac(k))),
@@ -354,6 +363,13 @@ fn codes(adoption: &Adoption) -> Vec<(String, String)> {
         .collect()
 }
 
+fn unnamed(lease: IrLease) -> IrLease {
+    IrLease {
+        hostname: None,
+        ..lease
+    }
+}
+
 fn none() -> BTreeMap<Ipv4Addr, Names> {
     BTreeMap::new()
 }
@@ -406,7 +422,8 @@ async fn a_free_address_gets_the_adopted_row_with_its_end_on_tenkos_clock() {
 }
 
 /// The end mapping: reception plus the source's remaining time, `received + max_secs` for
-/// a reservation's lease without an end, and never before reception.
+/// a reservation's lease without an end, and never before reception (an end that has
+/// passed is not adopted).
 #[tokio::test]
 async fn the_end_is_the_reception_plus_the_sources_remaining_time() {
     let lab = Lab::new().await;
@@ -431,7 +448,8 @@ async fn the_end_is_the_reception_plus_the_sources_remaining_time() {
         secs(received, i64::from(HOUR))
     );
     assert_eq!(lab.row(52).await.expect("row").ends, secs(lab.now, 300));
-    assert_eq!(lab.row(53).await.expect("row").ends, received);
+    // An end before `taken_at` maps to `received`, which has passed: no row.
+    assert!(lab.row(53).await.is_none());
 }
 
 /// Each row the change writes is expected as it was read: a row written or changed since
@@ -454,7 +472,15 @@ async fn a_row_changed_after_the_adoption_fails_its_commit() {
     lab.put(53, &guessed(8), BindingState::Expired, lab.now)
         .await;
     for change in &adoption.changes {
-        assert!(lab.store.propose(change.batch.clone()).await.is_err());
+        let error = lab
+            .store
+            .propose(change.batch.clone())
+            .await
+            .expect_err("a changed row");
+        assert!(
+            matches!(error, tenko_store::StoreError::PreconditionFailed(_)),
+            "{error:?}"
+        );
     }
 }
 
@@ -468,17 +494,7 @@ async fn ended_rows_are_replaced_with_their_images() {
     lab.put(54, &guessed(9), BindingState::Released, secs(lab.now, 300))
         .await;
     lab.put(55, &guessed(9), BindingState::Active, past).await;
-    lab.put(
-        56,
-        &ClientKey {
-            htype: 0,
-            chaddr: HexBytes::default(),
-            client_id: None,
-        },
-        BindingState::Abandoned,
-        past,
-    )
-    .await;
+    lab.put(56, &nobody(), BindingState::Abandoned, past).await;
     let leases = (53..=56)
         .map(|last| lab.lease(last, last, 0, 600))
         .collect();
@@ -498,17 +514,7 @@ async fn an_active_row_is_replaced_only_for_its_own_client_or_the_jobs_own() {
     let later = secs(lab.now, 900);
     lab.put(57, &guessed(57), BindingState::Active, later).await;
     lab.put(58, &guessed(9), BindingState::Active, later).await;
-    lab.put(
-        59,
-        &ClientKey {
-            htype: 0,
-            chaddr: HexBytes::default(),
-            client_id: None,
-        },
-        BindingState::Abandoned,
-        later,
-    )
-    .await;
+    lab.put(59, &nobody(), BindingState::Abandoned, later).await;
     let mut marked = lab.stored(61, &guessed(9), BindingState::Active, later);
     marked.adopted = Some(Adopted {
         mirror: lab.mirror,
@@ -556,13 +562,8 @@ async fn an_active_row_is_replaced_only_for_its_own_client_or_the_jobs_own() {
 async fn a_hold_row_never_replaces_a_row_that_blocks() {
     let lab = Lab::new().await;
     let later = secs(lab.now, 900);
-    let nobody = ClientKey {
-        htype: 0,
-        chaddr: HexBytes::default(),
-        client_id: None,
-    };
     lab.put(57, &guessed(9), BindingState::Active, later).await;
-    lab.put(58, &nobody, BindingState::Abandoned, later).await;
+    lab.put(58, &nobody(), BindingState::Abandoned, later).await;
     let mut declined = lab.lease(57, 4, 0, 600);
     declined.state = IrLeaseState::Declined;
     let ours = lab.push(
@@ -590,6 +591,47 @@ async fn a_hold_row_never_replaces_a_row_that_blocks() {
     );
     assert_eq!(lab.row(57).await.expect("row").client, guessed(9));
     assert_eq!(lab.row(58).await.expect("row").ends, later);
+}
+
+/// The same client's later end survives a re-run with the address in `own`: the row is
+/// not rewritten with the push's shorter end.
+#[tokio::test]
+async fn a_rerun_keeps_the_same_clients_later_end() {
+    let lab = Lab::new().await;
+    let later = secs(lab.now, 900);
+    lab.put(67, &guessed(67), BindingState::Active, later).await;
+    let push = lab.push(lab.mirror, 7, lab.now, 0, vec![lab.lease(67, 67, 0, 600)]);
+    let first = lab
+        .adopt(std::slice::from_ref(&push), &none(), &BTreeSet::new())
+        .await;
+    lab.commit(&first).await;
+    assert_eq!(lab.row(67).await.expect("row").ends, later);
+    let again = lab.adopt(&[push], &none(), &BTreeSet::from([ip(67)])).await;
+    assert!(again.changes.is_empty(), "the row already holds the lease");
+    lab.commit(&again).await;
+    assert_eq!(lab.row(67).await.expect("row").ends, later);
+}
+
+/// A lease that ran out between the push and the adoption is the source's expired lease:
+/// no row, no skip, and the client's other bound row is not ended.
+#[tokio::test]
+async fn a_lease_run_out_since_the_push_is_not_adopted() {
+    let lab = Lab::new().await;
+    let bound = secs(lab.now, 900);
+    lab.put(71, &guessed(7), BindingState::Active, bound).await;
+    let push = lab.push(
+        lab.mirror,
+        7,
+        secs(lab.now, -700),
+        0,
+        vec![lab.lease(70, 7, 0, 600)],
+    );
+    let adoption = lab.adopt(&[push], &none(), &BTreeSet::new()).await;
+    assert!(adoption.changes.is_empty());
+    assert_eq!(adoption.skipped, []);
+    assert!(lab.row(70).await.is_none());
+    let other = lab.row(71).await.expect("row");
+    assert_eq!((other.state, other.ends), (BindingState::Active, bound));
 }
 
 /// A pushed lease at an address the scope cannot lease refuses the whole adoption.
@@ -659,17 +701,18 @@ async fn a_reservation_and_a_conflict_are_skipped_apart() {
             lab.lease(60, 0x21, 0, 600),
             lab.lease(62, 1, 0, 600),
             lab.lease(63, 3, 0, 600),
+            unnamed(lab.lease(66, 6, 0, 1_200)),
         ],
     );
-    // The partner's later lease of client :03 carries no host name.
-    let mut later = lab.lease(63, 3, 0, 1_200);
-    later.hostname = None;
+    // The partner's later lease of client :03 carries no host name; its earlier lease of
+    // client :06 does.
+    let later = unnamed(lab.lease(63, 3, 0, 1_200));
     let theirs = lab.push(
         partner,
         4,
         lab.now,
         0,
-        vec![lab.lease(62, 2, 0, 900), later],
+        vec![lab.lease(62, 2, 0, 900), later, lab.lease(66, 6, 0, 600)],
     );
     let adoption = lab
         .adopt(&[ours.clone(), theirs.clone()], &none(), &BTreeSet::new())
@@ -696,6 +739,12 @@ async fn a_reservation_and_a_conflict_are_skipped_apart() {
         (secs(lab.now, 1_200), partner)
     );
     assert_eq!(same.hostname.as_deref(), Some("host3"), "not erased");
+    let kept = lab.row(66).await.expect("row");
+    assert_eq!(
+        (kept.ends, kept.hostname.as_deref()),
+        (secs(lab.now, 1_200), Some("host6")),
+        "the later end keeps the earlier push's host name"
+    );
     // The reservation's own client is adopted at its address.
     let adoption = lab
         .adopt(

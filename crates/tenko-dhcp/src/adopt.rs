@@ -210,9 +210,9 @@ struct Wanted {
 }
 
 impl Wanted {
-    /// Whether `row` already holds this lease: its client and its end.
-    fn is_at(&self, row: &Lease) -> bool {
-        self.client.as_ref() == Some(&row.client) && self.ends == row.ends
+    /// Whether `row` already holds this lease: its client, ending at `ends`.
+    fn is_at(&self, row: &Lease, ends: Timestamp) -> bool {
+        self.client.as_ref() == Some(&row.client) && ends == row.ends
     }
 }
 
@@ -249,7 +249,13 @@ pub fn adopt(view: &dyn ReadView, input: &Input<'_>, now: Timestamp) -> ConfigRe
             && stored
                 .and_then(|row| row.adopted)
                 .is_some_and(|mark| mirrors.contains(&mark.mirror));
-        if own && stored.is_some_and(|row| want.is_at(row)) {
+        // The same client's binding is never shortened below what Tenko holds for it, own
+        // row or not: a re-run with the same push would otherwise cut the end it wrote.
+        let ends = stored
+            .filter(|row| want.client.as_ref() == Some(&row.client))
+            .filter(|row| row.blocks(reuse_now(now, row.cltt)))
+            .map_or(want.ends, |row| want.ends.max(row.ends));
+        if own && stored.is_some_and(|row| want.is_at(row, ends)) {
             continue;
         }
         if let Some(client) = &want.client
@@ -281,10 +287,7 @@ pub fn adopt(view: &dyn ReadView, input: &Input<'_>, now: Timestamp) -> ConfigRe
                 }
             };
         built.lease.adopted = Some(want.adopted);
-        // The same client's binding is never shortened below what Tenko told it.
-        if let Some(row) = blocking {
-            built.lease.ends = built.lease.ends.max(row.ends);
-        }
+        built.lease.ends = ends;
         if let Some(ddns) = ddns {
             built.lease.ddns = ddns;
         }
@@ -409,10 +412,9 @@ fn pending(
                 updated: Some(now),
             });
         }
+        None | Some(Names::None) if !ipam => {}
         // A skipped name, or one IPAM keeps: the lease is adopted with DDNS off.
-        Some(Names::Skipped) => change.ddns_policy = Some(DdnsPolicy::default()),
-        _ if ipam => change.ddns_policy = Some(DdnsPolicy::default()),
-        _ => {}
+        _ => change.ddns_policy = Some(DdnsPolicy::default()),
     }
     Ok((change, ddns, ipam))
 }
@@ -474,8 +476,13 @@ fn wanted(
                         }) => Some((forward, windows_dhcid.0.as_slice())),
                         _ => None,
                     };
+                    let ends = later(push.received, left);
+                    // Run out since the push: the source's expired lease, which has no row.
+                    if ends <= now {
+                        continue;
+                    }
                     let (client, guessed) = identity(&lease.client, at_name);
-                    (Some(client), guessed, later(push.received, left))
+                    (Some(client), guessed, ends)
                 }
                 IrLeaseState::Declined => (
                     None,
@@ -503,12 +510,14 @@ fn wanted(
                 held.conflict = true;
                 held.client = None;
             }
+            let mut hostname = this.hostname;
             if this.ends > held.ends {
                 held.ends = this.ends;
                 held.adopted = this.adopted;
-                // A push without a host name does not erase the client's earlier one.
-                held.hostname = this.hostname.or(held.hostname.take());
+                std::mem::swap(&mut held.hostname, &mut hostname);
             }
+            // The later end's host name wins; a push without one keeps the other's.
+            held.hostname = held.hostname.take().or(hostname);
             if held.conflict {
                 held.hostname = None;
                 held.adopted.guessed = false;
