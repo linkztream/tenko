@@ -24,7 +24,10 @@ pub const MANUAL: StepKind = StepKind::from_static("jobs.manual");
 /// Step kinds that wait for a person but are completed only by their own route, which checks
 /// what the generic completion cannot (the DHCP takeover's commit). The generic completion
 /// refuses them with `jobs.step.reserved`.
-pub const RESERVED: [StepKind; 1] = [StepKind::from_static("migrate.takeover.silence")];
+pub const RESERVED: [StepKind; 1] = [TAKEOVER_SILENCE];
+
+/// The DHCP takeover's commit step, completed only by its silence route.
+pub const TAKEOVER_SILENCE: StepKind = StepKind::from_static("migrate.takeover.silence");
 
 /// The handler of `jobs.manual`, registered in every engine.
 #[derive(Debug, Clone, Copy, Default)]

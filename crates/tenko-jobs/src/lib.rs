@@ -76,7 +76,7 @@ pub mod waiters;
 pub use clock::{Clock, MockClock, SystemClock};
 pub use engine::{EngineConfig, JobEngine, MAX_NOTE_BYTES};
 pub use event::{JobEvent, StepStateKind};
-pub use manual::{MANUAL, ManualStep, RESERVED};
+pub use manual::{MANUAL, ManualStep, RESERVED, TAKEOVER_SILENCE};
 pub use model::{
     GroupKey, Job, JobAction, JobError, JobKind, JobPreview, JobSpec, JobState, ManualTask,
     ObservationCondition, ObservedPredicate, StepContext, StepError, StepHandler, StepKind,
