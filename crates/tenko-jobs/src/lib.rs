@@ -82,7 +82,7 @@ pub use model::{
     ObservationCondition, ObservedPredicate, StepContext, StepError, StepHandler, StepKind,
     StepOutcome, StepPreview, StepRecord, StepSpec, StepState,
 };
-pub use persist::{RUN_JOB_KINDS, job_in_run};
+pub use persist::job_in_run;
 pub use query::{JobDetail, JobPage, JobQuery, JobSummary};
 pub use runner::{AlreadyRunning, RunnerExit, RunnerHandle};
 pub use stage::{StagedWrite, fence, stage};

@@ -153,24 +153,23 @@ pub(crate) fn batch_into(
     Ok(())
 }
 
-/// Job kinds a delegated run may reach by object: the DHCP takeover and its revert.
-pub const RUN_JOB_KINDS: [JobKind; 2] = [
-    JobKind::from_static("migrate.takeover"),
-    JobKind::from_static("migrate.takeover.revert"),
-];
-
-/// Whether `job` belongs to the delegated run `run`: created by the run's session and of a
-/// kind in [`RUN_JOB_KINDS`]. A handler answers `jobs.not_found` when it is not, so that a
-/// session learns nothing of other jobs.
+/// Whether `job` belongs to the delegated run `run`: created by the run's session and of
+/// one of `kinds`, the job kinds the run may reach (their crate owns them). A handler
+/// answers `jobs.not_found` when it is not, so that a session learns nothing of other jobs.
 ///
 /// # Errors
 ///
 /// Returns a store error.
-pub fn job_in_run(view: &dyn ReadView, job: JobId, run: DelegationId) -> Result<bool, StoreError> {
+pub fn job_in_run(
+    view: &dyn ReadView,
+    job: JobId,
+    run: DelegationId,
+    kinds: &[JobKind],
+) -> Result<bool, StoreError> {
     Ok(view
         .get_typed(&JOBS, &job)?
         .is_some_and(|(job, _): (Job, _)| {
-            job.created.by.delegation() == Some(run) && RUN_JOB_KINDS.contains(&job.spec.kind)
+            job.created.by.delegation() == Some(run) && kinds.contains(&job.spec.kind)
         }))
 }
 

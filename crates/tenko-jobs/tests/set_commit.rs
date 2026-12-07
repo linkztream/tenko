@@ -9,8 +9,8 @@ use tenko_core::{
     clock::testing::hold_jump,
 };
 use tenko_jobs::{
-    Clock, JobError, JobKind, JobQuery, JobState, ManualTask, RUN_JOB_KINDS, StagedWrite,
-    StepOutcome, StepSpec, job_in_run,
+    Clock, JobError, JobKind, JobQuery, JobState, ManualTask, StagedWrite, StepOutcome, StepSpec,
+    job_in_run,
     testing::{Scripted, TestEngine, manual, spec, step},
 };
 use tenko_store::{ReadConsistency, Store, StoreError, WriteBatch};
@@ -352,7 +352,12 @@ async fn every_audit_record_of_a_delegated_job_carries_its_run() {
 }
 
 #[tokio::test]
-async fn job_in_run_holds_only_for_the_runs_takeover_and_revert_jobs() {
+async fn job_in_run_holds_only_for_the_runs_jobs_of_the_given_kinds() {
+    // The kinds the takeover's crate will pass.
+    let kinds = [
+        JobKind::from_static("migrate.takeover"),
+        JobKind::from_static("migrate.takeover.revert"),
+    ];
     let t = TestEngine::new();
     let run = DelegationId::generate();
     let cx = delegated(&t, run);
@@ -363,12 +368,12 @@ async fn job_in_run_holds_only_for_the_runs_takeover_and_revert_jobs() {
     };
     let takeover = t
         .engine
-        .submit(with_kind(&RUN_JOB_KINDS[0]), &cx)
+        .submit(with_kind(&kinds[0]), &cx)
         .await
         .expect("submit");
     let revert = t
         .engine
-        .submit(with_kind(&RUN_JOB_KINDS[1]), &cx)
+        .submit(with_kind(&kinds[1]), &cx)
         .await
         .expect("submit");
     let test_kind = t
@@ -378,11 +383,11 @@ async fn job_in_run_holds_only_for_the_runs_takeover_and_revert_jobs() {
         .expect("submit");
     let by_person = t
         .engine
-        .submit(with_kind(&RUN_JOB_KINDS[0]), &t.ctx())
+        .submit(with_kind(&kinds[0]), &t.ctx())
         .await
         .expect("submit");
     let view = t.store.read(ReadConsistency::Local).await.expect("view");
-    let in_run = |job, run| job_in_run(view.as_ref(), job, run).expect("read");
+    let in_run = |job, run| job_in_run(view.as_ref(), job, run, &kinds).expect("read");
     assert!(in_run(takeover, run));
     assert!(in_run(revert, run));
     assert!(!in_run(takeover, DelegationId::generate()), "another run");
