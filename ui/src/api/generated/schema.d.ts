@@ -24778,10 +24778,13 @@ export interface components {
             zones: string[];
         };
         /**
-         * @description Where a takeover ended (section 2.7, step 6, and section 2.10).
+         * @description Where a takeover stands (section 2.7, step 6, and section 2.10).
+         *
+         *     A binary from before `Silencing` cannot decode a row in that state; such a row lives only
+         *     while a takeover window is open, and `docs/upgrades.md` says not to downgrade during one.
          * @enum {string}
          */
-        TakeoverState: "done" | "rolled_back" | "reverted";
+        TakeoverState: "silencing" | "done" | "rolled_back" | "reverted";
         /**
          * @description Import target: `ignore`, `address`, `prefix`, `mask`, `host`, `dns_name`, `description`, `status`, `mode`, `lock`, `mac`, `duid`, `client_id`, `interface`, `interfaces`, `vlan`, `vlan_name`, `site`, `vrf`, `tenant`, `role`, `alloc`, `alarm_warn`, `alarm_crit`, `tags`, `login`, `password` or `custom.<key>`
          * @example address

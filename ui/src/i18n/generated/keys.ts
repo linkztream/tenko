@@ -494,6 +494,7 @@ export type MessageKey =
   | "audit.action.dhcp.scope.create"
   | "audit.action.dhcp.scope.delete"
   | "audit.action.dhcp.scope.prepare"
+  | "audit.action.dhcp.scope.resume"
   | "audit.action.dhcp.scope.revert"
   | "audit.action.dhcp.scope.takeover"
   | "audit.action.dhcp.scope.update"
@@ -683,6 +684,8 @@ export type MessageKey =
   | "audit.action.migrate.run.create"
   | "audit.action.migrate.run.join"
   | "audit.action.migrate.run.window"
+  | "audit.action.migrate.takeover.notice"
+  | "audit.action.migrate.takeover.restore"
   | "audit.action.nodes.roles"
   | "audit.action.scan.config.offer"
   | "audit.action.scan.config.update"
@@ -6261,6 +6264,8 @@ export type MessageKey =
   | "jobs.title.ipam.move"
   | "jobs.title.ipam.vlan.provision"
   | "jobs.title.ipam_apply"
+  | "jobs.title.migrate.takeover"
+  | "jobs.title.migrate.takeover.revert"
   | "jobs.title.move"
   | "jobs.title.scan.edit"
   | "jobs.title.scan.run"
@@ -10924,6 +10929,7 @@ export const messageKeys: readonly MessageKey[] = [
   "audit.action.dhcp.scope.create",
   "audit.action.dhcp.scope.delete",
   "audit.action.dhcp.scope.prepare",
+  "audit.action.dhcp.scope.resume",
   "audit.action.dhcp.scope.revert",
   "audit.action.dhcp.scope.takeover",
   "audit.action.dhcp.scope.update",
@@ -11113,6 +11119,8 @@ export const messageKeys: readonly MessageKey[] = [
   "audit.action.migrate.run.create",
   "audit.action.migrate.run.join",
   "audit.action.migrate.run.window",
+  "audit.action.migrate.takeover.notice",
+  "audit.action.migrate.takeover.restore",
   "audit.action.nodes.roles",
   "audit.action.scan.config.offer",
   "audit.action.scan.config.update",
@@ -16691,6 +16699,8 @@ export const messageKeys: readonly MessageKey[] = [
   "jobs.title.ipam.move",
   "jobs.title.ipam.vlan.provision",
   "jobs.title.ipam_apply",
+  "jobs.title.migrate.takeover",
+  "jobs.title.migrate.takeover.revert",
   "jobs.title.move",
   "jobs.title.scan.edit",
   "jobs.title.scan.run",
