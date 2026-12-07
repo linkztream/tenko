@@ -164,7 +164,7 @@ The policy and the rate limiter of the role ([dns-resolver.md](dns-resolver.md) 
 | Name | Type | Labels | Meaning |
 |---|---|---|---|
 | `tenko_dns_blocked_total` | counter | `list` | Queries the policy blocked, by block list name or RPZ zone name (`other` beyond 1,024 names), since the process started; a series appears with the first list or zone of its name. The node status lists the same counts for the enabled lists and zones (`blocked`) |
-| `tenko_dns_rrl_dropped_total` | counter | `kind` | Responses response rate limiting dropped, by kind (`answer`, `nodata`, `nxdomain`, `referral`, `error`) |
+| `tenko_dns_rrl_dropped_total` | counter | `kind` | Responses response rate limiting dropped, by kind (`answer`, `nodata`, `nxdomain`, `referral`, `error`, `update`) |
 | `tenko_dns_rrl_slipped_total` | counter | | Responses response rate limiting sent as an empty truncated answer (the slip), so that a real client retries over TCP |
 | `tenko_dns_client_limited_total` | counter | | Queries the per-client query limit dropped before the lookup |
 
