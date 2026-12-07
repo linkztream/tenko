@@ -76,12 +76,13 @@ pub mod waiters;
 pub use clock::{Clock, MockClock, SystemClock};
 pub use engine::{EngineConfig, JobEngine, MAX_NOTE_BYTES};
 pub use event::{JobEvent, StepStateKind};
-pub use manual::{MANUAL, ManualStep};
+pub use manual::{MANUAL, ManualStep, RESERVED};
 pub use model::{
     GroupKey, Job, JobAction, JobError, JobKind, JobPreview, JobSpec, JobState, ManualTask,
     ObservationCondition, ObservedPredicate, StepContext, StepError, StepHandler, StepKind,
     StepOutcome, StepPreview, StepRecord, StepSpec, StepState,
 };
+pub use persist::{RUN_JOB_KINDS, job_in_run};
 pub use query::{JobDetail, JobPage, JobQuery, JobSummary};
 pub use runner::{AlreadyRunning, RunnerExit, RunnerHandle};
 pub use stage::{StagedWrite, fence, stage};

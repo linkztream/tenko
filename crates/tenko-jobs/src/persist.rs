@@ -13,7 +13,7 @@
 use std::{collections::BTreeMap, net::IpAddr};
 
 use tenko_core::{
-    JobId, ObjectRef, Principal, RequestId, Revision, Timestamp,
+    DelegationId, JobId, ObjectRef, Principal, RequestId, Revision, Timestamp,
     audit::{AuditAction, AuditDetails, AuditDraft, AuditOutcome, FieldChange},
     codec::encode_key,
 };
@@ -21,7 +21,7 @@ use tenko_store::{FailedPrecondition, KeyRange, ReadView, ReadViewExt, StoreErro
 
 use crate::{
     event::StepStateKind,
-    model::{Job, JobAction, JobState, ManualTask, StepState},
+    model::{Job, JobAction, JobKind, JobState, ManualTask, StepState},
     stage::StagedWrite,
     tables::{BY_STATE, BY_TARGET, JOBS, TRANSITIONS, Transition, TransitionEvent},
 };
@@ -104,12 +104,26 @@ pub(crate) struct Author {
 pub(crate) fn batch(
     before: Option<&Loaded>,
     job: &Job,
-    mut rows: Vec<Transition>,
+    rows: Vec<Transition>,
     staged: StagedWrite,
     author: &Author,
 ) -> Result<WriteBatch, StoreError> {
     let mut batch = WriteBatch::new(author.principal.clone(), author.now);
     batch.request = author.request;
+    batch_into(&mut batch, before, job, rows, author)?;
+    staged.add_to(&mut batch);
+    Ok(batch)
+}
+
+/// Adds the write of `job` after `before` (`None` creates it) with its rows to a batch the
+/// caller owns, so several jobs and other writes commit together.
+pub(crate) fn batch_into(
+    batch: &mut WriteBatch,
+    before: Option<&Loaded>,
+    job: &Job,
+    mut rows: Vec<Transition>,
+    author: &Author,
+) -> Result<(), StoreError> {
     let first_seq = before.map_or(0, |loaded| loaded.next_seq);
     if let Some(loaded) = before {
         batch.expect_typed(&JOBS, &job.id, Some(loaded.revision));
@@ -136,8 +150,28 @@ pub(crate) fn batch(
     if !rows.is_empty() {
         batch.audit(audit_draft(job, &rows, author.source_ip));
     }
-    staged.add_to(&mut batch);
-    Ok(batch)
+    Ok(())
+}
+
+/// Job kinds a delegated run may reach by object: the DHCP takeover and its revert.
+pub const RUN_JOB_KINDS: [JobKind; 2] = [
+    JobKind::from_static("migrate.takeover"),
+    JobKind::from_static("migrate.takeover.revert"),
+];
+
+/// Whether `job` belongs to the delegated run `run`: created by the run's session and of a
+/// kind in [`RUN_JOB_KINDS`]. A handler answers `jobs.not_found` when it is not, so that a
+/// session learns nothing of other jobs.
+///
+/// # Errors
+///
+/// Returns a store error.
+pub fn job_in_run(view: &dyn ReadView, job: JobId, run: DelegationId) -> Result<bool, StoreError> {
+    Ok(view
+        .get_typed(&JOBS, &job)?
+        .is_some_and(|(job, _): (Job, _)| {
+            job.created.by.delegation() == Some(run) && RUN_JOB_KINDS.contains(&job.spec.kind)
+        }))
 }
 
 /// The audit draft of a batch's transitions.
@@ -168,6 +202,9 @@ fn audit_draft(job: &Job, rows: &[Transition], source_ip: Option<IpAddr>) -> Aud
     let mut context = BTreeMap::from([("kind".to_owned(), job.spec.kind.to_string())]);
     if let Some(note) = rows.iter().rev().find_map(|row| row.note.clone()) {
         context.insert("note".to_owned(), note);
+    }
+    if let Some(run) = job.created.by.delegation() {
+        context.insert("run".to_owned(), run.to_string());
     }
     if let Some(runner) = rows.iter().rev().find_map(|row| row.runner) {
         context.insert("runner".to_owned(), runner.to_string());
