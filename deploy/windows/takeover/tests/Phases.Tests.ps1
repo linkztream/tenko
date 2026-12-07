@@ -2286,6 +2286,45 @@ Describe 'The dry run' {
     }
 }
 
+Describe 'The policy findings in SYSVOL' {
+    # Find-TkSysvolMatch ran with `return , @(...)`, which wrapped the list in one more array:
+    # with no match the DHCP start list held two empty arrays and the discovery refused the
+    # DHCP window with a blank policy name. The share is replaced by one file in a temp folder.
+    BeforeAll {
+        $script:policyDir = Join-Path ([System.IO.Path]::GetTempPath()) ([System.IO.Path]::GetRandomFileName())
+        New-Item -ItemType Directory -Path $script:policyDir | Out-Null
+        $script:policyFile = Join-Path $script:policyDir 'Services.xml'
+    }
+    AfterAll { Remove-Item -LiteralPath $script:policyDir -Recurse -Force }
+
+    It 'finds nothing in a domain without a matching policy' {
+        Set-Content -LiteralPath $script:policyFile -Value '<NTServices />' -Encoding UTF8
+        Mock Test-Path { $true }
+        Mock Get-ChildItem { Get-Item -LiteralPath $script:policyFile }
+        $found = Find-TkPolicyFinding 'corp.example.test'
+        @($found.DhcpStart).Count | Should -Be 0
+        @($found.Passwords).Count | Should -Be 0
+    }
+
+    It 'finds nothing when SYSVOL has no Policies folder' {
+        Mock Test-Path { $false }
+        $found = Find-TkPolicyFinding 'corp.example.test'
+        @($found.DhcpStart).Count | Should -Be 0
+        @($found.Passwords).Count | Should -Be 0
+    }
+
+    It 'gives one entry for each matching policy file, never a blank one' {
+        Set-Content -LiteralPath $script:policyFile -Value '<NTServices serviceName="DHCPServer" cpassword="x" />' -Encoding UTF8
+        Mock Test-Path { $true }
+        Mock Get-ChildItem { Get-Item -LiteralPath $script:policyFile }
+        $found = Find-TkPolicyFinding 'corp.example.test'
+        @($found.Passwords).Count | Should -Be 1
+        @($found.DhcpStart).Count | Should -Be 1
+        $found.DhcpStart | Should -Be $script:policyFile
+        $found.Passwords | Should -Be $script:policyFile
+    }
+}
+
 Describe 'The state file' {
     It 'holds no password, token, session or code after every phase' {
         Install-FakeWorld

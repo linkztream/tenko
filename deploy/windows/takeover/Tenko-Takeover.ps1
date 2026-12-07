@@ -2060,8 +2060,9 @@ function Find-TkSysvolMatch {
     # The policy files in SYSVOL of one name that hold a pattern.
     param([string]$Domain, [string]$Filter, [string]$Pattern, [string]$Encoding)
     $root = "\\$Domain\SYSVOL\$Domain\Policies"
-    if (-not (Test-Path -LiteralPath $root)) { return , @() }
-    return , @(Get-ChildItem -LiteralPath $root -Recurse -Filter $Filter -ErrorAction SilentlyContinue |
+    if (-not (Test-Path -LiteralPath $root)) { return @() }
+    # No leading comma: it would wrap the list in a second array, and @() of the callers would keep it.
+    return @(Get-ChildItem -LiteralPath $root -Recurse -Filter $Filter -ErrorAction SilentlyContinue |
             Select-String -Pattern $Pattern -Encoding $Encoding -List -ErrorAction SilentlyContinue | ForEach-Object { $_.Path })
 }
 
@@ -2070,7 +2071,7 @@ function Find-TkPolicyFinding {
     # DHCPServer: in a security template (UTF-16) or as a preference service (Services.xml).
     param([string]$Domain)
     return @{
-        Passwords = Find-TkSysvolMatch -Domain $Domain -Filter '*.xml' -Pattern 'cpassword="[^"]+"' -Encoding UTF8
+        Passwords = @(Find-TkSysvolMatch -Domain $Domain -Filter '*.xml' -Pattern 'cpassword="[^"]+"' -Encoding UTF8)
         DhcpStart = @(Find-TkSysvolMatch -Domain $Domain -Filter 'GptTmpl.inf' -Pattern '^\s*"?DHCPServer"?\s*,' -Encoding Unicode) +
         @(Find-TkSysvolMatch -Domain $Domain -Filter 'Services.xml' -Pattern 'serviceName="DHCPServer"' -Encoding UTF8)
     }
