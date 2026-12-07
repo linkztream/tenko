@@ -32,26 +32,32 @@ use std::{
 use bytes::Bytes;
 use ipnet::IpNet;
 use tenko_core::{
-    NodeId, PrefixId, Timestamp, VrfId,
+    NodeId, PrefixId, Timestamp,
     dhcp::{
         Adopted, BindingState, ClientKey, DdnsPolicy, DdnsState, Lease, LeaseEventKind, codes,
-        lease::{MAX_IDENTITY, write_identity},
         tables::LEASES,
     },
     dns::{DnsName, ZoneId},
     ir::dhcp::{IrClientId, IrLeaseState},
-    migrate::{SkippedItem, Snapshot, TakeoverCounts, codes::skip},
+    migrate::{
+        SkippedItem, Snapshot, TakeoverCounts,
+        codes::{MIRROR_INVALID, skip},
+    },
     serde_util::HexBytes,
 };
-use tenko_store::{KeyRange, Mutation, ReadView, StoreError, Versioned, WriteBatch};
+use tenko_store::{Mutation, ReadView, StoreError, Versioned, WriteBatch};
 
 use crate::{
-    config::{ConfigError, ConfigResult, image::build, load::scope_data},
-    ddns::dhcid::dhcid,
-    image::ScopeImage,
+    config::{
+        ConfigError, ConfigResult,
+        image::build,
+        load::{address_range, scope_data},
+    },
+    ddns::{dhcid::dhcid, worker::ipam_named},
+    image::{ReservationImage, ScopeImage},
     lease::{
         LeaseIndex, LeaseTable as _, PendingChange,
-        batch::{self, BuildError},
+        batch::{self, BuildError, reuse_now},
         expiry::expired,
     },
     v4::ClientFqdn,
@@ -88,7 +94,8 @@ pub struct Input<'a> {
     pub pushes: &'a [Snapshot],
     /// What the zone side did per address; an address not listed has [`Names::None`].
     pub names: &'a BTreeMap<Ipv4Addr, Names>,
-    /// The addresses whose rows this job already changed: the push wins over them.
+    /// The addresses whose rows this job already changed: the push wins over a row there
+    /// that still carries the adopted mark of one of `pushes`' mirrors.
     pub own: &'a BTreeSet<Ipv4Addr>,
     /// `[dhcp.decline] hold_secs`, the hold of a declined lease's row.
     pub decline_hold_secs: u32,
@@ -183,6 +190,15 @@ pub fn identity(client: &IrClientId, at_name: Option<(&DnsName, &[u8])>) -> (Cli
     }
 }
 
+/// Whether `reserved` is `client`'s, by its identity or its hardware address.
+fn reserved_for(reserved: &ReservationImage, client: &ClientKey) -> bool {
+    let hardware = ClientKey {
+        client_id: None,
+        ..client.clone()
+    };
+    reserved.identity == client.identity() || reserved.by_mac(&hardware.identity())
+}
+
 /// One address's lease as the pushes give it.
 struct Wanted {
     /// None for a hold row: a declined lease or two clients.
@@ -191,6 +207,13 @@ struct Wanted {
     hostname: Option<String>,
     adopted: Adopted,
     conflict: bool,
+}
+
+impl Wanted {
+    /// Whether `row` already holds this lease: its client and its end.
+    fn is_at(&self, row: &Lease) -> bool {
+        self.client.as_ref() == Some(&row.client) && self.ends == row.ends
+    }
 }
 
 /// The changes that adopt the pushes' leases of `input.scope` at `now`.
@@ -210,41 +233,42 @@ pub fn adopt(view: &dyn ReadView, input: &Input<'_>, now: Timestamp) -> ConfigRe
         ConfigError::not_found(codes::SCOPE_NOT_FOUND, "the DHCPv4 scope", input.scope)
     })?;
     let (mut index, rows) = stored(view, scope)?;
-    let wanted = wanted(input, IpNet::V4(scope.network), scope.lease.max_secs, now);
-    let mut bound: BTreeMap<Vec<u8>, Vec<Ipv4Addr>> = BTreeMap::new();
-    let others = rows
-        .iter()
-        .filter(|(addr, (lease, _))| lease.is_bound(now) && !wanted.contains_key(addr));
-    for (addr, (lease, _)) in others {
-        bound
-            .entry(lease.client.identity())
-            .or_default()
-            .push(*addr);
+    let wanted = wanted(input, scope, now)?;
+    let mut bound = BTreeMap::<Vec<u8>, Vec<Ipv4Addr>>::new();
+    for (addr, (lease, _)) in &rows {
+        if lease.is_bound(now) && !wanted.contains_key(addr) {
+            let client = lease.client.identity();
+            bound.entry(client).or_default().push(*addr);
+        }
     }
     let mut out = Adoption::default();
+    let mirrors: BTreeSet<_> = input.pushes.iter().map(|push| push.mirror).collect();
     for (addr, want) in &wanted {
-        if input.own.contains(addr)
-            && rows.get(addr).is_some_and(|(row, _)| {
-                Some(&row.client) == want.client.as_ref() && row.ends == want.ends
-            })
-        {
+        let stored = rows.get(addr).map(|(row, _)| row);
+        let own = input.own.contains(addr)
+            && stored
+                .and_then(|row| row.adopted)
+                .is_some_and(|mark| mirrors.contains(&mark.mirror));
+        if own && stored.is_some_and(|row| want.is_at(row)) {
             continue;
         }
         if let Some(client) = &want.client
             && let Some(reserved) = image.reserved_at(input.scope, *addr)
-            && reserved.identity != client.identity()
-            && !reserved.by_mac(&hardware(client))
+            && !reserved_for(reserved, client)
         {
             out.skip(*addr, skip::RESERVED_OTHER);
             continue;
         }
-        let (change, ddns, ipam) = pending(view, input, scope, *addr, want, now)?;
         // `held_by_other` decides the table's rows; the job's own row is built as if absent,
-        // so the push wins whatever client it holds.
-        let previous = rows
-            .get(addr)
-            .filter(|_| !input.own.contains(addr))
-            .map(|(row, _)| row);
+        // so the push wins whatever client it holds. A hold row's change belongs to no client,
+        // which `held_by_other` lets end any binding: it stops here at a row that blocks.
+        let previous = stored.filter(|_| !own);
+        let blocking = previous.filter(|row| row.blocks(reuse_now(now, row.cltt)));
+        if want.client.is_none() && blocking.is_some() {
+            out.skip(*addr, skip::HELD_OTHER);
+            continue;
+        }
+        let (change, ddns, ipam) = pending(view, input, scope, *addr, want, now)?;
         let mut built =
             match batch::build(&change, input.node, previous, |l| index.index_after(l), now) {
                 Ok(built) => built,
@@ -257,7 +281,13 @@ pub fn adopt(view: &dyn ReadView, input: &Input<'_>, now: Timestamp) -> ConfigRe
                 }
             };
         built.lease.adopted = Some(want.adopted);
-        built.lease.ddns = ddns;
+        // The same client's binding is never shortened below what Tenko told it.
+        if let Some(row) = blocking {
+            built.lease.ends = built.lease.ends.max(row.ends);
+        }
+        if let Some(ddns) = ddns {
+            built.lease.ddns = ddns;
+        }
         if ipam {
             out.skip(*addr, skip::IPAM_NAME);
         }
@@ -304,9 +334,10 @@ type Rows = BTreeMap<Ipv4Addr, (Lease, Versioned)>;
 
 /// The scope's stored rows and the client index over them.
 fn stored(view: &dyn ReadView, scope: &ScopeImage) -> ConfigResult<(LeaseIndex, Rows)> {
-    let range = KeyRange::between(
-        LEASES.key(&(scope.vrf, scope.network.network())),
-        LEASES.key(&(scope.vrf, scope.network.broadcast())),
+    let range = address_range(
+        scope.vrf,
+        scope.network.network(),
+        scope.network.broadcast(),
     );
     let mut index = LeaseIndex::default();
     let mut rows = BTreeMap::new();
@@ -327,7 +358,7 @@ fn pending(
     addr: Ipv4Addr,
     want: &Wanted,
     now: Timestamp,
-) -> ConfigResult<(PendingChange, DdnsState, bool)> {
+) -> ConfigResult<(PendingChange, Option<DdnsState>, bool)> {
     let hold = ClientKey {
         htype: 0,
         chaddr: HexBytes::default(),
@@ -352,11 +383,11 @@ fn pending(
     change
         .hostname
         .set(want.hostname.as_deref().unwrap_or_default().as_bytes());
-    let mut ddns = DdnsState::default();
+    let mut ddns = None;
     if want.client.is_none() {
         return Ok((change, ddns, false));
     }
-    let ipam = ipam_named(view, scope.vrf, addr)?;
+    let ipam = ipam_named(view, scope.vrf, addr.into())?;
     match input.names.get(&addr) {
         Some(Names::Adopted {
             zone,
@@ -370,13 +401,13 @@ fn pending(
                 forward_zone: Some(*zone),
                 ..scope.ddns.clone()
             });
-            ddns = DdnsState {
+            ddns = Some(DdnsState {
                 forward: Some(forward.clone()),
                 reverse: reverse.clone(),
                 dhcid: Some(HexBytes(dhcid(client, forward))),
                 last_error: None,
                 updated: Some(now),
-            };
+            });
         }
         // A skipped name, or one IPAM keeps: the lease is adopted with DDNS off.
         Some(Names::Skipped) => change.ddns_policy = Some(DdnsPolicy::default()),
@@ -388,31 +419,53 @@ fn pending(
 
 /// The pushes' leases of `scope` by address: the same client's later end, or a hold row
 /// for two clients (plan section 2.15). An end is the push's reception plus the source's
-/// remaining time (`expires` - `taken_at`, one clock), at most `max_secs`.
+/// remaining time (`expires` - `taken_at`, one clock).
+///
+/// # Errors
+///
+/// A lease at an address the scope cannot lease (outside it, its network or broadcast
+/// address): the push is invalid.
 fn wanted(
     input: &Input<'_>,
-    scope: IpNet,
-    max_secs: u32,
+    scope: &ScopeImage,
     now: Timestamp,
-) -> BTreeMap<Ipv4Addr, Wanted> {
-    let max = Duration::from_secs(max_secs.into());
+) -> ConfigResult<BTreeMap<Ipv4Addr, Wanted>> {
+    let (net, first, last) = (
+        IpNet::V4(scope.network),
+        scope.network.network(),
+        scope.network.broadcast(),
+    );
+    // Never cut to Tenko's maximum: a lease ending early in Tenko would give its address to
+    // a second client while the first still uses it. `u32::MAX` keeps a hostile end finite.
+    let longest = Duration::from_secs(u32::MAX.into());
     let mut out = BTreeMap::<Ipv4Addr, Wanted>::new();
     for push in input.pushes {
-        for lease in push
-            .envelope
-            .dhcp
-            .leases
-            .iter()
-            .filter(|l| l.scope == scope)
-        {
-            let IpAddr::V4(addr) = lease.ip else {
-                continue;
+        let leases = push.envelope.dhcp.leases.iter().enumerate();
+        for (at, lease) in leases.filter(|(_, l)| l.scope == net) {
+            let addr = match lease.ip {
+                IpAddr::V4(addr) if net.contains(&lease.ip) && addr != first && addr != last => {
+                    addr
+                }
+                _ => {
+                    return Err(ConfigError::new(
+                        MIRROR_INVALID,
+                        422,
+                        format!("the lease at {} is not an address of the scope", lease.ip),
+                    )
+                    .param("path", format!("dhcp.leases[{at}].ip"))
+                    .param("reason", "not an address of the scope"));
+                }
             };
             let (client, guessed, ends) = match lease.state {
                 IrLeaseState::Active | IrLeaseState::ActiveReservation => {
-                    let left = lease.expires.map_or(max, |expires| {
-                        expires.saturating_since(push.envelope.taken_at).min(max)
-                    });
+                    let left = lease.expires.map_or(
+                        Duration::from_secs(scope.lease.max_secs.into()),
+                        |expires| {
+                            expires
+                                .saturating_since(push.envelope.taken_at)
+                                .min(longest)
+                        },
+                    );
                     let at_name = match input.names.get(&addr) {
                         Some(Names::Adopted {
                             forward,
@@ -449,31 +502,24 @@ fn wanted(
             if held.client != this.client {
                 held.conflict = true;
                 held.client = None;
-                held.hostname = None;
             }
             if this.ends > held.ends {
                 held.ends = this.ends;
                 held.adopted = this.adopted;
-                held.hostname = this.hostname.filter(|_| !held.conflict);
+                // A push without a host name does not erase the client's earlier one.
+                held.hostname = this.hostname.or(held.hostname.take());
             }
             if held.conflict {
+                held.hostname = None;
                 held.adopted.guessed = false;
             }
         }
     }
-    out
+    Ok(out)
 }
 
 fn later(at: Timestamp, by: Duration) -> Timestamp {
     at.checked_add(by).unwrap_or(at)
-}
-
-/// The hardware identity of `client` (`0`, `htype`, `chaddr`), as a reservation by MAC
-/// address is keyed.
-fn hardware(client: &ClientKey) -> Vec<u8> {
-    let mut out = [0u8; MAX_IDENTITY];
-    let len = write_identity(client.htype, &client.chaddr.0, None, &mut out);
-    out[..len].to_vec()
 }
 
 /// Puts `lease` in `batch`, in place of a row [`batch::build`] encoded (the adoption sets
@@ -502,14 +548,4 @@ fn seal(
         after,
     });
     Ok(())
-}
-
-/// Whether IPAM names the address, by the DDNS worker's rule: the takeover adopts no
-/// records there, since the worker removes them, and the row gets DDNS off.
-///
-/// # Errors
-///
-/// The store's error.
-pub fn ipam_named(view: &dyn ReadView, vrf: VrfId, addr: Ipv4Addr) -> Result<bool, StoreError> {
-    crate::ddns::worker::ipam_named(view, vrf, IpAddr::V4(addr))
 }

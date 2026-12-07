@@ -14,7 +14,7 @@ use tenko_core::{
     HostId, InterfaceId, MacAddr, MirrorId, NodeId, PrefixId, Principal, RequestCtx, SessionId,
     Timestamp, UserId, VrfId,
     dhcp::{
-        BindingState, ClientKey, DdnsNames, DdnsPolicy, DdnsState, Lease, LeaseTimes,
+        Adopted, BindingState, ClientKey, DdnsNames, DdnsPolicy, DdnsState, Lease, LeaseTimes,
         tables::{LEASES, LEASES_BY_CLIENT},
     },
     dns::{DnsName, ZoneId},
@@ -24,13 +24,16 @@ use tenko_core::{
         dhcp::{DhcpIr, IrClientId, IrLease, IrLeaseState},
         mirror::FORMAT,
     },
-    migrate::{Snapshot, codes::skip},
+    migrate::{
+        Snapshot,
+        codes::{MIRROR_INVALID, skip},
+    },
     serde_util::HexBytes,
 };
 use tenko_dhcp::{
-    adopt::{Adoption, Input, Names, adopt, identity, ipam_named},
-    config::{ConfigService, scopes::NewScope},
-    ddns::dhcid::dhcid,
+    adopt::{Adoption, Input, Names, adopt, identity},
+    config::{ConfigError, ConfigService, scopes::NewScope},
+    ddns::{dhcid::dhcid, worker::ipam_named},
     lease::PendingChange,
     v4::ClientFqdn,
 };
@@ -186,13 +189,20 @@ impl Lab {
         }
     }
 
-    /// A push of `leases`, read `skew` seconds off Tenko's clock and received at `now`.
-    fn push(&self, mirror: MirrorId, sequence: u64, skew: i64, leases: Vec<IrLease>) -> Snapshot {
+    /// A push of `leases`, read `skew` seconds off Tenko's clock and received at `received`.
+    fn push(
+        &self,
+        mirror: MirrorId,
+        sequence: u64,
+        received: Timestamp,
+        skew: i64,
+        leases: Vec<IrLease>,
+    ) -> Snapshot {
         Snapshot {
             mirror,
             sequence,
             hash: HexBytes::default(),
-            received: self.now,
+            received,
             envelope: MirrorSnapshot {
                 format: FORMAT,
                 sequence,
@@ -228,7 +238,11 @@ impl Lab {
 
     /// A stored row for `client` at `last` in `state` until `ends`.
     async fn put(&self, last: u8, client: &ClientKey, state: BindingState, ends: Timestamp) {
-        let row = PendingChange::new(
+        self.write(self.stored(last, client, state, ends)).await;
+    }
+
+    fn stored(&self, last: u8, client: &ClientKey, state: BindingState, ends: Timestamp) -> Lease {
+        PendingChange::new(
             tenko_core::dhcp::LeaseEventKind::Granted,
             self.vrf,
             self.scope,
@@ -240,23 +254,26 @@ impl Lab {
             secs(self.now, -60),
             ends,
         )
-        .to_lease(NodeId(1), None);
+        .to_lease(NodeId(1), None)
+    }
+
+    async fn write(&self, row: Lease) {
         let mut batch = tenko_store::WriteBatch::new(
             Principal::system(tenko_core::SystemComponent::Dhcp),
             self.now,
         );
         batch
-            .put_typed(&LEASES, &(self.vrf, ip(last)), &row)
+            .put_typed(&LEASES, &(self.vrf, row.addr), &row)
             .expect("row");
         self.store.propose(batch).await.expect("put");
     }
 
-    async fn adopt(
+    async fn try_adopt(
         &self,
         pushes: &[Snapshot],
         names: &BTreeMap<Ipv4Addr, Names>,
         own: &BTreeSet<Ipv4Addr>,
-    ) -> Adoption {
+    ) -> Result<Adoption, ConfigError> {
         let view = self.store.read(ReadConsistency::Local).await.expect("view");
         let input = Input {
             scope: self.scope,
@@ -266,14 +283,23 @@ impl Lab {
             decline_hold_secs: HOLD,
             node: NodeId(1),
         };
-        adopt(view.as_ref(), &input, self.now).expect("adoption")
+        adopt(view.as_ref(), &input, self.now)
+    }
+
+    async fn adopt(
+        &self,
+        pushes: &[Snapshot],
+        names: &BTreeMap<Ipv4Addr, Names>,
+        own: &BTreeSet<Ipv4Addr>,
+    ) -> Adoption {
+        self.try_adopt(pushes, names, own).await.expect("adoption")
     }
 
     /// Adopts one push of the lab's mirror and commits every change.
     async fn run(&self, leases: Vec<IrLease>, names: &BTreeMap<Ipv4Addr, Names>) -> Adoption {
         let adoption = self
             .adopt(
-                &[self.push(self.mirror, 7, 0, leases)],
+                &[self.push(self.mirror, 7, self.now, 0, leases)],
                 names,
                 &BTreeSet::new(),
             )
@@ -333,7 +359,7 @@ fn none() -> BTreeMap<Ipv4Addr, Names> {
 }
 
 /// No row: put, expected absent. The end is the source's remaining time from Tenko's
-/// reception, whatever the source's clock says, at most the scope's longest lease.
+/// reception, whatever the source's clock says, also beyond the scope's longest lease.
 #[tokio::test]
 async fn a_free_address_gets_the_adopted_row_with_its_end_on_tenkos_clock() {
     let lab = Lab::new().await;
@@ -344,16 +370,12 @@ async fn a_free_address_gets_the_adopted_row_with_its_end_on_tenkos_clock() {
     ];
     let adoption = lab
         .adopt(
-            &[lab.push(lab.mirror, 7, -3_600, leases)],
+            &[lab.push(lab.mirror, 7, lab.now, -3_600, leases)],
             &none(),
             &BTreeSet::new(),
         )
         .await;
     assert!(adoption.changes[0].images[0].before.is_none());
-    assert!(matches!(
-        &adoption.changes[0].batch.preconditions[0],
-        tenko_store::Precondition::Version { expect: None, .. }
-    ));
     lab.commit(&adoption).await;
     let row = lab.row(51).await.expect("adopted");
     assert_eq!(
@@ -370,8 +392,8 @@ async fn a_free_address_gets_the_adopted_row_with_its_end_on_tenkos_clock() {
     );
     assert_eq!(
         lab.row(52).await.expect("row").ends,
-        secs(lab.now, i64::from(HOUR)),
-        "clamped"
+        secs(lab.now, 36_000),
+        "never cut to Tenko's maximum"
     );
     assert_eq!(lab.index(&guessed(1)).await, Some(ip(51)));
     assert_eq!(
@@ -383,7 +405,60 @@ async fn a_free_address_gets_the_adopted_row_with_its_end_on_tenkos_clock() {
     );
 }
 
-/// Ended rows are replaced, each with its image and a precondition on its revision.
+/// The end mapping: reception plus the source's remaining time, `received + max_secs` for
+/// a reservation's lease without an end, and never before reception.
+#[tokio::test]
+async fn the_end_is_the_reception_plus_the_sources_remaining_time() {
+    let lab = Lab::new().await;
+    let received = secs(lab.now, -300);
+    let mut reservation = lab.lease(51, 1, -300, 0);
+    (reservation.state, reservation.expires) = (IrLeaseState::ActiveReservation, None);
+    let leases = vec![
+        reservation,
+        lab.lease(52, 2, -300, 600),
+        lab.lease(53, 3, -300, -100),
+    ];
+    let adoption = lab
+        .adopt(
+            &[lab.push(lab.mirror, 7, received, -300, leases)],
+            &none(),
+            &BTreeSet::new(),
+        )
+        .await;
+    lab.commit(&adoption).await;
+    assert_eq!(
+        lab.row(51).await.expect("row").ends,
+        secs(received, i64::from(HOUR))
+    );
+    assert_eq!(lab.row(52).await.expect("row").ends, secs(lab.now, 300));
+    assert_eq!(lab.row(53).await.expect("row").ends, received);
+}
+
+/// Each row the change writes is expected as it was read: a row written or changed since
+/// fails the commit.
+#[tokio::test]
+async fn a_row_changed_after_the_adoption_fails_its_commit() {
+    let lab = Lab::new().await;
+    lab.put(53, &guessed(9), BindingState::Expired, lab.now)
+        .await;
+    let push = lab.push(
+        lab.mirror,
+        7,
+        lab.now,
+        0,
+        vec![lab.lease(51, 1, 0, 600), lab.lease(53, 3, 0, 600)],
+    );
+    let adoption = lab.adopt(&[push], &none(), &BTreeSet::new()).await;
+    lab.put(51, &guessed(9), BindingState::Expired, lab.now)
+        .await;
+    lab.put(53, &guessed(8), BindingState::Expired, lab.now)
+        .await;
+    for change in &adoption.changes {
+        assert!(lab.store.propose(change.batch.clone()).await.is_err());
+    }
+}
+
+/// Ended rows are replaced, each with its image.
 #[tokio::test]
 async fn ended_rows_are_replaced_with_their_images() {
     let lab = Lab::new().await;
@@ -411,13 +486,6 @@ async fn ended_rows_are_replaced_with_their_images() {
     assert!(adoption.skipped.is_empty(), "{:?}", adoption.skipped);
     for (change, last) in adoption.changes.iter().zip(53..) {
         assert!(change.images[0].before.is_some(), "image of .{last}");
-        assert!(matches!(
-            &change.batch.preconditions[0],
-            tenko_store::Precondition::Version {
-                expect: Some(_),
-                ..
-            }
-        ));
         assert_eq!(lab.row(last).await.expect("row").client, guessed(last));
     }
 }
@@ -441,31 +509,139 @@ async fn an_active_row_is_replaced_only_for_its_own_client_or_the_jobs_own() {
         later,
     )
     .await;
-    lab.put(61, &guessed(9), BindingState::Active, later).await;
-    let leases: Vec<_> = [57, 58, 59, 61]
+    let mut marked = lab.stored(61, &guessed(9), BindingState::Active, later);
+    marked.adopted = Some(Adopted {
+        mirror: lab.mirror,
+        sequence: 6,
+        guessed: true,
+    });
+    lab.write(marked).await;
+    // In `own`, but the row no longer carries the job's mark: another client's binding.
+    lab.put(64, &guessed(9), BindingState::Active, later).await;
+    let leases: Vec<_> = [57, 58, 59, 61, 64]
         .iter()
         .map(|&last| lab.lease(last, last, 0, 600))
         .collect();
-    let own = BTreeSet::from([ip(61)]);
+    let own = BTreeSet::from([ip(61), ip(64)]);
     let adoption = lab
-        .adopt(&[lab.push(lab.mirror, 7, 0, leases)], &none(), &own)
+        .adopt(
+            &[lab.push(lab.mirror, 7, lab.now, 0, leases)],
+            &none(),
+            &own,
+        )
         .await;
     lab.commit(&adoption).await;
     assert_eq!(
         codes(&adoption),
         [
             ("192.0.2.58".to_owned(), skip::HELD_OTHER.to_owned()),
-            ("192.0.2.59".to_owned(), skip::HELD_OTHER.to_owned())
+            ("192.0.2.59".to_owned(), skip::HELD_OTHER.to_owned()),
+            ("192.0.2.64".to_owned(), skip::HELD_OTHER.to_owned())
         ]
     );
-    assert_eq!(lab.row(57).await.expect("row").ends, secs(lab.now, 600));
+    // The same client's binding is not shortened to the push's end.
+    assert_eq!(lab.row(57).await.expect("row").ends, later);
     assert_eq!(lab.row(58).await.expect("row").client, guessed(9), "left");
     assert_eq!(
         lab.row(61).await.expect("row").client,
         guessed(61),
         "the push wins"
     );
-    assert_eq!(adoption.counts.leases_skipped, 2);
+    assert_eq!(adoption.counts.leases_skipped, 3);
+}
+
+/// A hold row (declined, or two clients) never replaces a row that still blocks: another
+/// client's binding or a hold that has not ended.
+#[tokio::test]
+async fn a_hold_row_never_replaces_a_row_that_blocks() {
+    let lab = Lab::new().await;
+    let later = secs(lab.now, 900);
+    let nobody = ClientKey {
+        htype: 0,
+        chaddr: HexBytes::default(),
+        client_id: None,
+    };
+    lab.put(57, &guessed(9), BindingState::Active, later).await;
+    lab.put(58, &nobody, BindingState::Abandoned, later).await;
+    let mut declined = lab.lease(57, 4, 0, 600);
+    declined.state = IrLeaseState::Declined;
+    let ours = lab.push(
+        lab.mirror,
+        7,
+        lab.now,
+        0,
+        vec![declined, lab.lease(58, 1, 0, 1_200)],
+    );
+    let theirs = lab.push(
+        MirrorId::generate(),
+        4,
+        lab.now,
+        0,
+        vec![lab.lease(58, 2, 0, 600)],
+    );
+    let adoption = lab.adopt(&[ours, theirs], &none(), &BTreeSet::new()).await;
+    lab.commit(&adoption).await;
+    assert_eq!(
+        codes(&adoption),
+        [
+            ("192.0.2.57".to_owned(), skip::HELD_OTHER.to_owned()),
+            ("192.0.2.58".to_owned(), skip::HELD_OTHER.to_owned())
+        ]
+    );
+    assert_eq!(lab.row(57).await.expect("row").client, guessed(9));
+    assert_eq!(lab.row(58).await.expect("row").ends, later);
+}
+
+/// A pushed lease at an address the scope cannot lease refuses the whole adoption.
+#[tokio::test]
+async fn a_lease_at_an_address_the_scope_cannot_lease_refuses_the_adoption() {
+    let lab = Lab::new().await;
+    for bad in ["192.0.2.0", "192.0.2.255", "198.51.100.5"] {
+        let mut lease = lab.lease(51, 1, 0, 600);
+        lease.ip = bad.parse().expect("ip");
+        let push = lab.push(
+            lab.mirror,
+            7,
+            lab.now,
+            0,
+            vec![lab.lease(52, 2, 0, 600), lease],
+        );
+        let error = lab
+            .try_adopt(&[push], &none(), &BTreeSet::new())
+            .await
+            .expect_err(bad);
+        assert!(error.is(MIRROR_INVALID), "{bad}: {error:?}");
+        assert_eq!(
+            error.coded().params.get("path").map(String::as_str),
+            Some("dhcp.leases[1].ip")
+        );
+    }
+}
+
+/// A row without an adopted name keeps the names recorded at the address, so the worker
+/// still removes them under the last client's DHCID.
+#[tokio::test]
+async fn a_row_without_an_adopted_name_keeps_the_names_recorded_at_the_address() {
+    let lab = Lab::new().await;
+    let mut old = lab.stored(69, &guessed(9), BindingState::Expired, lab.now);
+    old.ddns.forward = Some(DnsName::new("old.example.test").expect("name"));
+    let recorded = old.ddns.clone();
+    lab.write(old).await;
+    lab.run(vec![lab.lease(69, 1, 0, 600)], &none()).await;
+    assert_eq!(lab.row(69).await.expect("row").ddns, recorded);
+}
+
+/// The scope's rows are read up to its last address: a client's bound row there is ended.
+#[tokio::test]
+async fn the_last_address_of_the_scope_is_read() {
+    let lab = Lab::new().await;
+    lab.put(255, &guessed(5), BindingState::Active, secs(lab.now, 900))
+        .await;
+    lab.run(vec![lab.lease(65, 5, 0, 600)], &none()).await;
+    assert_eq!(
+        lab.row(255).await.expect("row").state,
+        BindingState::Expired
+    );
 }
 
 /// A Tenko reservation for another client skips the lease `reserved_other`; its own client
@@ -477,6 +653,7 @@ async fn a_reservation_and_a_conflict_are_skipped_apart() {
     let ours = lab.push(
         lab.mirror,
         7,
+        lab.now,
         0,
         vec![
             lab.lease(60, 0x21, 0, 600),
@@ -484,11 +661,15 @@ async fn a_reservation_and_a_conflict_are_skipped_apart() {
             lab.lease(63, 3, 0, 600),
         ],
     );
+    // The partner's later lease of client :03 carries no host name.
+    let mut later = lab.lease(63, 3, 0, 1_200);
+    later.hostname = None;
     let theirs = lab.push(
         partner,
         4,
+        lab.now,
         0,
-        vec![lab.lease(62, 2, 0, 900), lab.lease(63, 3, 0, 1_200)],
+        vec![lab.lease(62, 2, 0, 900), later],
     );
     let adoption = lab
         .adopt(&[ours.clone(), theirs.clone()], &none(), &BTreeSet::new())
@@ -514,10 +695,11 @@ async fn a_reservation_and_a_conflict_are_skipped_apart() {
         (same.ends, same.adopted.expect("adopted").mirror),
         (secs(lab.now, 1_200), partner)
     );
+    assert_eq!(same.hostname.as_deref(), Some("host3"), "not erased");
     // The reservation's own client is adopted at its address.
     let adoption = lab
         .adopt(
-            &[lab.push(lab.mirror, 8, 0, vec![lab.lease(60, 0x20, 0, 600)])],
+            &[lab.push(lab.mirror, 8, lab.now, 0, vec![lab.lease(60, 0x20, 0, 600)])],
             &none(),
             &BTreeSet::new(),
         )
@@ -564,8 +746,8 @@ async fn a_duplicate_address_within_one_push_follows_the_union_rule() {
 async fn the_ipam_check_reads_the_address() {
     let lab = Lab::new().await;
     let view = lab.store.read(ReadConsistency::Local).await.expect("view");
-    assert!(ipam_named(view.as_ref(), lab.vrf, ip(20)).expect("read"));
-    assert!(!ipam_named(view.as_ref(), lab.vrf, ip(60)).expect("read"));
+    assert!(ipam_named(view.as_ref(), lab.vrf, ip(20).into()).expect("read"));
+    assert!(!ipam_named(view.as_ref(), lab.vrf, ip(60).into()).expect("read"));
 }
 
 /// A declined lease becomes a hold row for the decline hold time.
