@@ -109,7 +109,7 @@
 ARG TENKO_BINARY_SOURCE=source
 
 # Stage: web UI bundle (local development only).
-FROM node:22-bookworm-slim@sha256:2f0e17f8955e766e776ae16d3ac47519ca3edf47c07e5c1423527926fdd5d568 AS ui
+FROM node:22-bookworm-slim@sha256:be979e5523c76fa4d5ca4ebd3099078f220aa47ec39c48ad5b5df9314debd6eb AS ui
 WORKDIR /src/ui
 # Copy the manifests first so the dependency layer is cached. No install scripts: the UI's
 # dependencies need none, and the release's UI job installs them the same way.
