@@ -102,6 +102,24 @@ fn a(address: Ipv4Addr) -> RecordData {
     RecordData::A { address }
 }
 
+/// A live owner row of `principal`, held until `hold_until`.
+fn owner_row(principal: &str, hold_until: Option<Timestamp>) -> NameOwner {
+    NameOwner {
+        sid: None,
+        principal: PrincipalName::parse(principal).expect("principal"),
+        since: Timestamp::now(),
+        hold_until,
+        how: OwnerSource::Created,
+    }
+}
+
+/// The principal the source's DHCP server updates DNS as.
+const DHCP_SERVER: &str = "dhcp1$@LAN.EXAMPLE.TEST";
+
+fn writers() -> BTreeSet<PrincipalName> {
+    BTreeSet::from([PrincipalName::parse(DHCP_SERVER).expect("principal")])
+}
+
 /// A lease at `last` named `label`, with Tenko's DHCID (an arbitrary RDATA here: the module
 /// copies what the caller computes).
 fn lease(last: u8, label: &str) -> LeaseName {
@@ -191,13 +209,7 @@ impl Lab {
             .await
             .expect("a DHCID");
         dhcid_set.principal = writer.map(|writer| PrincipalName::parse(writer).expect("writer"));
-        let row = NameOwner {
-            sid: None,
-            principal: PrincipalName::parse(principal).expect("principal"),
-            since: Timestamp::now(),
-            hold_until,
-            how: OwnerSource::Created,
-        };
+        let row = owner_row(principal, hold_until);
         let mut batch = WriteBatch::for_request(&cx());
         batch
             .put_typed(&RRSETS, &dhcid_set.key(), &dhcid_set)
@@ -305,10 +317,16 @@ impl Lab {
 
     /// One chunk of the adoption step, committed.
     async fn adopt(&self, leases: &[LeaseName]) -> Vec<Adoption> {
-        self.adopt_frozen(leases, &BTreeSet::new()).await
+        self.adopt_with(leases, &BTreeSet::new(), &BTreeSet::new())
+            .await
     }
 
-    async fn adopt_frozen(&self, leases: &[LeaseName], frozen: &BTreeSet<ZoneId>) -> Vec<Adoption> {
+    async fn adopt_with(
+        &self,
+        leases: &[LeaseName],
+        frozen: &BTreeSet<ZoneId>,
+        writers: &BTreeSet<PrincipalName>,
+    ) -> Vec<Adoption> {
         let view = self.store.read(ReadConsistency::Local).await.expect("view");
         let mut batch = WriteBatch::for_request(&cx());
         let adoptions = self
@@ -318,7 +336,7 @@ impl Lab {
                 &cx(),
                 (self.job, 7),
                 self.forward,
-                frozen,
+                (frozen, writers),
                 leases,
                 &mut batch,
             )
@@ -541,7 +559,7 @@ async fn a_signed_zone_is_refused() {
             &cx(),
             (lab.job, 7),
             lab.forward,
-            &BTreeSet::new(),
+            (&BTreeSet::new(), &BTreeSet::new()),
             &[lease(53, "pc4")],
             &mut batch,
         )
@@ -699,7 +717,7 @@ async fn an_owner_written_while_the_chunk_is_planned_fails_its_commit() {
             &cx(),
             (lab.job, 7),
             lab.forward,
-            &BTreeSet::new(),
+            (&BTreeSet::new(), &BTreeSet::new()),
             &[lease(77, "pc12")],
             &mut batch,
         )
@@ -775,6 +793,8 @@ struct Guard {
     lease: LeaseName,
     /// The RFC 2317 zone is frozen for this lease.
     frozen: bool,
+    /// The source's DHCP writers.
+    writers: BTreeSet<PrincipalName>,
     expected: Adoption,
 }
 
@@ -876,42 +896,22 @@ fn guard_sets(f: ZoneId, reverse: ZoneId, block: ZoneId) -> Vec<RrSet> {
     sets
 }
 
-#[tokio::test]
-async fn each_guard_leaves_the_stored_name_as_it_was() {
-    let lab = Lab::new().await;
-    let block = create(&lab.zones, BLOCK).await;
-    lab.store_sets(&guard_sets(lab.forward, lab.reverse, block))
-        .await;
-    for (last, label) in [
-        (68, "wpad"),
-        (69, "*.wild"),
-        (70, "pc.dn"),
-        (71, "owned"),
-        (72, "unwritten"),
-        (73, "expired"),
-    ] {
-        lab.frozen(last, label).await;
-    }
-    let other = Some("pc99$@LAN.EXAMPLE.TEST");
-    lab.own("owned", "pc71$@LAN.EXAMPLE.TEST", other, None)
-        .await;
-    lab.own("unwritten", "pc72$@LAN.EXAMPLE.TEST", None, None)
-        .await;
-    let past: Timestamp = "2026-01-01T00:00:00Z".parse().expect("time");
-    lab.own("expired", "pc73$@LAN.EXAMPLE.TEST", other, Some(past))
-        .await;
-
+/// The guard table: each lease, the frozen zones and DHCP writers it is adopted with, and
+/// what it gives.
+fn guard_rows() -> Vec<Guard> {
     let skipped = |lease, code| Guard {
         lease,
         frozen: false,
+        writers: BTreeSet::new(),
         expected: Adoption::Skipped(code),
     };
     let no_ptr = |lease, frozen| Guard {
         lease,
         frozen,
+        writers: BTreeSet::new(),
         expected: Adoption::Adopted { reverse: None },
     };
-    let rows = [
+    vec![
         skipped(lease(60, "manual"), skip::ORIGIN),
         skipped(lease(61, "ipam"), skip::ORIGIN),
         skipped(lease(62, "two"), skip::OTHER_ADDRESSES),
@@ -928,43 +928,95 @@ async fn each_guard_leaves_the_stored_name_as_it_was() {
         skipped(lease(70, "pc.dn"), skip::BELOW_DELEGATION),
         skipped(lease(71, "owned"), skip::OWNED_OTHER),
         skipped(lease(72, "unwritten"), skip::OWNED_OTHER),
+        // An owner that is not one of the source's DHCP writers.
+        Guard {
+            writers: writers(),
+            ..skipped(lease(71, "owned"), skip::OWNED_OTHER)
+        },
+        Guard {
+            writers: writers(),
+            ..skipped(lease(72, "unwritten"), skip::OWNED_OTHER)
+        },
+        no_ptr(lease(83, "ptrowned"), false),
         no_ptr(lease(74, "twoptr"), false),
         no_ptr(at(Ipv4Addr::new(203, 0, 113, 10), host("noreverse")), false),
         no_ptr(
             at(Ipv4Addr::new(198, 51, 100, 11), host("blockfrozen")),
             true,
         ),
-    ];
+    ]
+}
+
+#[tokio::test]
+async fn each_guard_leaves_the_stored_name_as_it_was() {
+    let lab = Lab::new().await;
+    let block = create(&lab.zones, BLOCK).await;
+    lab.store_sets(&guard_sets(lab.forward, lab.reverse, block))
+        .await;
+    for (last, label) in [
+        (68, "wpad"),
+        (69, "*.wild"),
+        (70, "pc.dn"),
+        (71, "owned"),
+        (72, "unwritten"),
+        (83, "ptrowned"),
+    ] {
+        lab.frozen(last, label).await;
+    }
+    let other = Some("pc99$@LAN.EXAMPLE.TEST");
+    lab.own("owned", "pc71$@LAN.EXAMPLE.TEST", other, None)
+        .await;
+    lab.own("unwritten", "pc72$@LAN.EXAMPLE.TEST", None, None)
+        .await;
+    // Another principal owns the PTR's name: the forward name is adopted, the PTR is not.
+    let reverse_owner = NAME_OWNERS.key(&NameOwnerKey {
+        zone: lab.reverse,
+        scope: ScopeName::DEFAULT,
+        name: ptr_name(83),
+    });
+    let mut batch = WriteBatch::for_request(&cx());
+    batch.put(
+        NAME_OWNERS.name().clone(),
+        reverse_owner.clone(),
+        NAME_OWNERS
+            .encode(&owner_row("pc99$@LAN.EXAMPLE.TEST", None))
+            .expect("owner"),
+    );
+    lab.store.propose(batch).await.expect("owner");
+
     let ptrs = [
         key(block, &blocked(11), Rtype::PTR),
         key(lab.reverse, &ptr_name(74), Rtype::PTR),
+        key(lab.reverse, &ptr_name(83), Rtype::PTR),
     ];
-    for row in rows {
+    let unchanged = async || {
+        let view = lab.store.read(ReadConsistency::Local).await.expect("view");
+        let owner = view.get(NAME_OWNERS.name(), &reverse_owner).expect("read");
+        (lab.bytes(&ptrs).await, owner.map(|row| row.value.to_vec()))
+    };
+    for row in guard_rows() {
         let before = lab.snapshot().await;
-        let ptr = lab.bytes(&ptrs).await;
+        let ptr = unchanged().await;
         let frozen = if row.frozen {
             BTreeSet::from([block])
         } else {
             BTreeSet::new()
         };
         let adopted = lab
-            .adopt_frozen(std::slice::from_ref(&row.lease), &frozen)
+            .adopt_with(std::slice::from_ref(&row.lease), &frozen, &row.writers)
             .await;
         let what = row.lease.name.as_str();
         assert_eq!(adopted, std::slice::from_ref(&row.expected), "{what}");
         if matches!(row.expected, Adoption::Skipped(_)) {
             assert_eq!(lab.snapshot().await, before, "{what}: nothing written");
         } else {
-            assert_eq!(lab.bytes(&ptrs).await, ptr, "{what}: no PTR converted");
+            assert_eq!(
+                unchanged().await,
+                ptr,
+                "{what}: no PTR or its owner changed"
+            );
         }
     }
-    // The owner's hold has passed: the name is the lease's.
-    assert_eq!(
-        lab.adopt(&[lease(73, "expired")]).await,
-        [Adoption::Adopted {
-            reverse: Some(ptr_name(73))
-        }]
-    );
     // The block's PTR, where the block is kept.
     assert_eq!(
         lab.adopt(&[at(Ipv4Addr::new(198, 51, 100, 10), host("block"))])
@@ -972,6 +1024,46 @@ async fn each_guard_leaves_the_stored_name_as_it_was() {
         [Adoption::Adopted {
             reverse: Some(blocked(10))
         }]
+    );
+}
+
+#[tokio::test]
+async fn an_owner_that_wrote_the_name_is_a_dhcp_writer_or_is_past_its_hold_lets_it_go() {
+    let lab = Lab::new().await;
+    for (last, label) in [(73, "expired"), (81, "writer"), (82, "assigned")] {
+        lab.frozen(last, label).await;
+    }
+    let past: Timestamp = "2026-01-01T00:00:00Z".parse().expect("time");
+    let other = Some("pc99$@LAN.EXAMPLE.TEST");
+    lab.own("expired", "pc73$@LAN.EXAMPLE.TEST", other, Some(past))
+        .await;
+    let machine = "pc81$@LAN.EXAMPLE.TEST";
+    lab.own("writer", machine, Some(machine), None).await;
+    // A frozen DHCID names no writer; the source's DHCP server owns the name.
+    lab.own("assigned", DHCP_SERVER, None, None).await;
+
+    let adopted = lab
+        .adopt_with(
+            &[
+                lease(73, "expired"),
+                lease(81, "writer"),
+                lease(82, "assigned"),
+            ],
+            &BTreeSet::new(),
+            &writers(),
+        )
+        .await;
+    let reverse = |last| Adoption::Adopted {
+        reverse: Some(ptr_name(last)),
+    };
+    assert_eq!(adopted, [reverse(73), reverse(81), reverse(82)]);
+    for label in ["expired", "writer", "assigned"] {
+        assert_eq!(lab.owner(label).await, None, "{label}");
+    }
+    assert_eq!(
+        lab.image_count(ImageKind::Owner).await,
+        3,
+        "each owner with its image"
     );
 }
 
@@ -990,12 +1082,36 @@ async fn a_signed_reverse_zone_is_refused() {
             &cx(),
             (lab.job, 7),
             lab.forward,
-            &BTreeSet::new(),
+            (&BTreeSet::new(), &BTreeSet::new()),
             &[lease(75, "signed")],
             &mut batch,
         )
         .expect_err("refused");
     assert!(error.is(TAKEOVER_SIGNED_ZONE), "{error:?}");
+}
+
+#[tokio::test]
+async fn a_forward_zone_that_is_not_primary_is_refused() {
+    let lab = Lab::new().await;
+    lab.frozen(84, "pc16").await;
+    lab.set_zone(lab.forward, ZoneKind::Secondary, DnssecMode::Off)
+        .await;
+    let view = lab.store.read(ReadConsistency::Local).await.expect("view");
+    let mut batch = WriteBatch::for_request(&cx());
+    let error = lab
+        .zones
+        .stage_adopt(
+            view.as_ref(),
+            &cx(),
+            (lab.job, 7),
+            lab.forward,
+            (&BTreeSet::new(), &BTreeSet::new()),
+            &[lease(84, "pc16")],
+            &mut batch,
+        )
+        .expect_err("refused");
+    assert!(error.is(codes::ZONE_INVALID), "{error:?}");
+    assert!(batch.is_empty());
 }
 
 #[tokio::test]
@@ -1011,7 +1127,7 @@ async fn a_dhcid_that_is_empty_or_too_long_is_refused() {
                 &cx(),
                 (lab.job, 7),
                 lab.forward,
-                &BTreeSet::new(),
+                (&BTreeSet::new(), &BTreeSet::new()),
                 &[LeaseName {
                     dhcid: vec![1; size],
                     ..lease(78, "pc13")

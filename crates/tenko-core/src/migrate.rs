@@ -807,7 +807,8 @@ pub mod codes {
         /// The name is not a valid host name label (WT-Q10).
         pub const INVALID_NAME: &str = "migrate.skip.invalid_name";
         /// Two clients hold the address in the push: one hold row without a client keeps it
-        /// until the later end.
+        /// until the later end; or an earlier lease of the same chunk converts an RRset of
+        /// the name.
         pub const CONFLICT: &str = "migrate.skip.conflict";
         /// IPAM names the address, so the name stays IPAM's; the lease is still adopted.
         pub const IPAM_NAME: &str = "migrate.skip.ipam_name";
