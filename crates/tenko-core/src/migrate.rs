@@ -30,6 +30,7 @@ use std::{collections::BTreeMap, fmt, time::Duration};
 
 use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
 use utoipa::ToSchema;
 
 pub use crate::id::{MirrorId, TakeoverId};
@@ -502,6 +503,8 @@ impl KeyCodec for ImageKind {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TakeoverImage {
     /// The row before the change, as its table encodes it; none when the change created it.
+    /// For an [`ImageKind::Owner`] image, none says the name had no owner row when the job
+    /// first adopted it, and the row the job deleted had been written since.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub before: Option<HexBytes>,
     /// The SHA-256 of the row the change wrote: a rollback restores only a row still equal
@@ -509,6 +512,14 @@ pub struct TakeoverImage {
     pub after_hash: HexBytes,
     /// The sequence of the push the change came from.
     pub push_seq: u64,
+}
+
+impl TakeoverImage {
+    /// The hash a row is compared by ([`after_hash`](Self::after_hash)): the SHA-256 of its
+    /// stored bytes, or of no bytes when the row is absent (a deletion's after-image).
+    pub fn row_hash(row: Option<&[u8]>) -> HexBytes {
+        HexBytes(Sha256::digest(row.unwrap_or_default()).to_vec())
+    }
 }
 
 /// The partner's push a takeover used (section 2.15): the mirror, the sequence and the hash
@@ -804,10 +815,16 @@ pub mod codes {
         pub const MIXED_NAME: &str = "migrate.skip.mixed_name";
         /// The name is at or below a delegation or a child zone.
         pub const BELOW_DELEGATION: &str = "migrate.skip.below_delegation";
+        /// A live owner of the name is not the writer of its DHCID: the name was written
+        /// over its owner, and adopting it would make that permanent.
+        pub const OWNED_OTHER: &str = "migrate.skip.owned_other";
+        /// The name is a protected service name or a wildcard, which only privileged
+        /// principals write.
+        pub const PROTECTED_NAME: &str = "migrate.skip.protected_name";
     }
 
     /// Every skip reason.
-    pub const SKIP_CODES: [&str; 13] = [
+    pub const SKIP_CODES: [&str; 15] = [
         skip::OUTSIDE_POOL,
         skip::RESERVED_OTHER,
         skip::HELD_OTHER,
@@ -821,6 +838,8 @@ pub mod codes {
         skip::IPAM_NAME,
         skip::MIXED_NAME,
         skip::BELOW_DELEGATION,
+        skip::OWNED_OTHER,
+        skip::PROTECTED_NAME,
     ];
 }
 
@@ -1443,8 +1462,20 @@ mod tests {
         let encoded = tables::TAKEOVER_IMAGES.key(&(job, ImageKind::RrSet, vec![0, 1, 2]));
         assert!(tables::TAKEOVER_IMAGES.key(&(job, ImageKind::Lease, vec![9])) < encoded);
         assert!(
-            ImageKind::decode_key(&mut [3u8].as_slice()).is_err(),
+            matches!(
+                ImageKind::decode_key(&mut [3u8].as_slice()),
+                Err(KeyError::Invalid("image kind"))
+            ),
             "an unknown kind is refused"
+        );
+        assert_eq!(
+            TakeoverImage::row_hash(None),
+            TakeoverImage::row_hash(Some(&[])),
+            "an absent row hashes as no bytes"
+        );
+        assert_ne!(
+            TakeoverImage::row_hash(Some(&[0])),
+            TakeoverImage::row_hash(None)
         );
         let image = TakeoverImage {
             before: None,
