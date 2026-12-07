@@ -74,7 +74,7 @@ pub mod testing;
 pub mod waiters;
 
 pub use clock::{Clock, MockClock, SystemClock};
-pub use engine::{EngineConfig, JobEngine, MAX_NOTE_BYTES};
+pub use engine::{EngineConfig, JobEngine, MAX_NOTE_BYTES, SetOutcome};
 pub use event::{JobEvent, StepStateKind};
 pub use manual::{MANUAL, ManualStep, RESERVED, TAKEOVER_SILENCE};
 pub use model::{

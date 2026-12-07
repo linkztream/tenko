@@ -527,13 +527,27 @@ impl<'a> Machine<'a> {
         started.checked_add(self.job.spec.timeout)
     }
 
-    /// Whether a manual task may still be completed now: only before its deadline, and only
-    /// on a trusted clock, since an untrusted one cannot tell that the deadline has not passed.
-    pub(crate) fn manual_open(&self, step: u16) -> bool {
+    /// Whether a deadline may pass in this cycle: the clock guard's answer.
+    pub(crate) fn trusted(&self) -> bool {
         self.trusted
-            && self
-                .manual_deadline(step)
-                .is_none_or(|deadline| self.now < deadline)
+    }
+
+    /// The error a manual task past its deadline ends the job with; `None` while it is open.
+    /// Read it only on a [trusted](Self::trusted) clock.
+    pub(crate) fn manual_passed(&self, step: u16) -> Option<CodedError> {
+        self.manual_deadline(step)
+            .filter(|deadline| self.now >= *deadline)
+            .map(|deadline| self.passed_error(step, deadline))
+    }
+
+    /// The error a waiting step ends with at `deadline`: the job timeout when the job
+    /// deadline is the cap, else the step's own deadline.
+    fn passed_error(&self, step: u16, deadline: Timestamp) -> CodedError {
+        if self.job_deadline().is_some_and(|job| job <= deadline) {
+            JobError::Timeout.to_coded_error()
+        } else {
+            deadline_passed(step)
+        }
     }
 
     /// The deadline of a manual task: the deadline set on the waiting task, else its step
@@ -742,11 +756,7 @@ impl<'a> Machine<'a> {
                 deadline: self.now.checked_add(HELD_RETRY),
             }),
             Some(deadline) if self.now >= deadline => {
-                let error = if self.job_deadline().is_some_and(|job| job <= deadline) {
-                    JobError::Timeout.to_coded_error()
-                } else {
-                    deadline_passed(step)
-                };
+                let error = self.passed_error(step, deadline);
                 self.abort_current(&error);
                 self.roll_back(error, JobAction::RollBack);
                 None

@@ -13,14 +13,14 @@ use std::{
 
 use tenko_core::{
     Coded, CodedError, IdempotencyKey, JobId, NodeId, Principal, RequestCtx, RequestId, Revision,
-    SystemComponent, Timestamp, codec::to_cbor, ipam::Stamp, observe::Observation,
+    SystemComponent, Timestamp, clock::HELD, codec::to_cbor, ipam::Stamp, observe::Observation,
 };
 use tenko_store::{ReadConsistency, ReadView, ReadViewExt, Store, StoreError};
 
 use crate::{
     clock::{Clock, SystemClock},
     drive::{self, run_compensate, run_execute},
-    machine::{Boundary, HandlerInfo, Machine, ResultOp},
+    machine::{Boundary, DEADLINE_PASSED, HandlerInfo, Machine, ResultOp},
     manual::{ManualStep, RESERVED},
     model::{
         GroupKey, Job, JobError, JobPreview, JobSpec, JobState, StepError, StepHandler, StepKind,
@@ -98,6 +98,16 @@ impl EngineConfig {
     pub fn group_limit(&self, group: &GroupKey) -> usize {
         self.limit_for(group, None)
     }
+}
+
+/// What [`JobEngine::complete_final_manual_set`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SetOutcome {
+    /// This call committed the jobs and the caller's writes.
+    Committed(Vec<Job>),
+    /// An earlier call had committed the set; this call wrote nothing, its writes neither.
+    /// The caller answers from the stored records, never from the writes it staged.
+    AlreadyDone(Vec<Job>),
 }
 
 /// Shared state of an engine and its runner.
@@ -234,10 +244,10 @@ fn step_not_found(id: JobId, step: u16) -> JobError {
     )))
 }
 
-/// A 409 refusal of a step of a job, naming both.
-fn refused(code: &'static str, id: JobId, step: u16, detail: &str) -> JobError {
+/// A refusal naming the job and the step.
+fn refused(error: CodedError, id: JobId, step: u16) -> JobError {
     JobError::Step(StepError::Coded(Box::new(
-        CodedError::new(code, 409, format!("job {id} step {step}: {detail}"))
+        error
             .with_param("job", id.to_string())
             .with_param("step", step.to_string()),
     )))
@@ -261,28 +271,25 @@ fn complete_final(
             StepState::WaitingForManual { .. }
         );
     if !waiting {
+        let detail = format!("step {step} of job {id} is not its last step waiting for a person");
         return Err(refused(
-            "jobs.step.not_waiting",
+            CodedError::new("jobs.step.not_waiting", 409, detail),
             id,
             step,
-            "not the last step waiting for a person",
         ));
     }
     if machine.job.cancel_requested.is_some() {
-        return Err(refused(
-            crate::machine::CANCELED,
-            id,
-            step,
-            "a cancel was requested",
-        ));
+        return Err(refused(crate::machine::canceled(), id, step));
     }
-    if !machine.manual_open(step) {
-        return Err(refused(
-            crate::machine::DEADLINE_PASSED,
-            id,
-            step,
-            "past its deadline, or the clock is not trusted",
-        ));
+    if !machine.trusted() {
+        // The job still waits: a held clock tells nothing about its deadline.
+        let detail = "the clock is held; the set can commit once it is trusted";
+        return Err(refused(CodedError::new(HELD, 503, detail), id, step));
+    }
+    if let Some(passed) = machine.manual_passed(step) {
+        let mut refusal = CodedError::new(DEADLINE_PASSED, 409, passed.detail);
+        refusal.code = passed.code;
+        return Err(refused(refusal, id, step));
     }
     machine.apply(&ResultOp::ManualDone { step });
     machine.note_step(step, note);
@@ -832,11 +839,11 @@ impl JobEngine {
                 .ok_or_else(|| step_not_found(id, step))?;
             // An undo task of a reserved step stays open to anyone: rollback must not hang.
             if machine.job.state == JobState::Waiting && RESERVED.contains(&record.kind) {
+                let detail = format!("step {step} of job {id} is completed only by its own route");
                 return Err(refused(
-                    "jobs.step.reserved",
+                    CodedError::new("jobs.step.reserved", 409, detail),
                     id,
                     step,
-                    "completed only by its own route",
                 ));
             }
             if !machine.apply(&ResultOp::ManualDone { step }) {
@@ -857,24 +864,29 @@ impl JobEngine {
     /// nothing does. Each job's record is written against the revision read, so a cancel
     /// request, a deadline rollback or another completion that commits first makes this one
     /// decide again on the new state, and after this one commits they find the jobs final.
-    /// When every listed job already succeeded with its listed step done, the set is
-    /// answered with the jobs and nothing is written (a retried call).
+    /// When every listed job already succeeded with its listed step done and that step is of
+    /// a [reserved](crate::manual::RESERVED) kind (so only a set completed it), the answer is
+    /// [`SetOutcome::AlreadyDone`] and nothing is written, `writes` included.
     ///
     /// # Errors
     ///
     /// Returns `jobs.set.invalid` (400) for an empty list or a job listed twice,
     /// `jobs.note.too_long` (400), [`JobError::NotFound`], `jobs.step.not_found` (404), and
-    /// for the whole set when any job refuses (409): `jobs.step.not_waiting` (not its last
-    /// step waiting for a person), `jobs.canceled` (a cancel was requested) or
-    /// `jobs.step.deadline_passed` (past the task's deadline, or the clock is not trusted);
-    /// a failed precondition of `writes` as [`JobError::Store`].
+    /// for the whole set when any job refuses: `jobs.step.not_waiting` (not its last step
+    /// waiting for a person, a job finished another way included), `jobs.canceled` (a cancel
+    /// was requested), `sys.clock.held` (503: the clock guard holds the clock, the jobs still
+    /// wait and can commit once it is trusted), `jobs.step.deadline_passed` (the task's own
+    /// deadline passed) or `jobs.timeout` (the job deadline passed). These refusals answer
+    /// 409, unlike the error the runner then stores on the rolled-back job (504): the refusal
+    /// says this call cannot commit, the stored error says why the job ended. A failed
+    /// precondition of `writes` is [`JobError::Store`].
     pub async fn complete_final_manual_set(
         &self,
         items: &[(JobId, u16)],
         note: Option<String>,
         cx: &RequestCtx,
         writes: StagedWrite,
-    ) -> Result<Vec<Job>, JobError> {
+    ) -> Result<SetOutcome, JobError> {
         check_note(note.as_ref())?;
         let distinct: std::collections::BTreeSet<_> = items.iter().map(|(id, _)| id).collect();
         if items.is_empty() || distinct.len() != items.len() {
@@ -898,9 +910,11 @@ impl JobEngine {
                 item.job.state == JobState::Succeeded
                     && usize::from(step) + 1 == item.job.steps.len()
                     && item.job.steps[usize::from(step)].state == StepState::Done
+                    && RESERVED.contains(&item.job.steps[usize::from(step)].kind)
             };
             if loaded.iter().zip(items).all(done) {
-                return Ok(loaded.into_iter().map(|item| item.job).collect());
+                let jobs = loaded.into_iter().map(|item| item.job).collect();
+                return Ok(SetOutcome::AlreadyDone(jobs));
             }
             let mut batch = tenko_store::WriteBatch::new(author.principal.clone(), author.now);
             batch.request = author.request;
@@ -928,7 +942,7 @@ impl JobEngine {
                         self.inner.track_waiter(job);
                         self.inner.wake(job.id, None);
                     }
-                    return Ok(jobs);
+                    return Ok(SetOutcome::Committed(jobs));
                 }
                 Err(error) if items.iter().any(|&(id, _)| job_changed(&error, id)) => {}
                 Err(error) => return Err(error.into()),

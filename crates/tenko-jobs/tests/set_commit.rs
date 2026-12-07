@@ -1,19 +1,30 @@
 //! The set commit (`complete_final_manual_set`), `submit_with`, the reserved step kind, the
 //! run in step audits and `job_in_run`: the contract the DHCP takeover's commit builds on.
 
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use std::{
+    collections::BTreeMap,
+    future::Future,
+    pin::Pin,
+    sync::{Arc, Mutex, PoisonError},
+    time::Duration,
+};
 
 use tenko_core::{
-    Coded, DelegationId, JobId, MessageKey, ObjectRef, Principal, RequestCtx, Revision, TableName,
+    Coded, DelegationId, JobId, MessageKey, ObjectRef, Principal, RequestCtx, Revision,
+    SystemComponent, TableName,
     audit::{AuditAction, AuditDraft},
-    clock::testing::hold_jump,
+    clock::{HELD, testing::hold_jump},
 };
 use tenko_jobs::{
-    Clock, JobError, JobKind, JobQuery, JobState, ManualTask, StagedWrite, StepOutcome, StepSpec,
-    job_in_run,
+    Clock, EngineConfig, Job, JobEngine, JobError, JobKind, JobQuery, JobState, ManualTask,
+    MockClock, SetOutcome, StagedWrite, StepOutcome, StepSpec, TAKEOVER_SILENCE, job_in_run,
+    tables::JOBS,
     testing::{Scripted, TestEngine, manual, spec, step},
 };
-use tenko_store::{ReadConsistency, Store, StoreError, WriteBatch};
+use tenko_store::{
+    ChangeStream, Committed, DerivedIndex, Leadership, MemStore, ReadConsistency, ReadView, Store,
+    StoreError, StoreStatus, WatchFilter, WriteBatch,
+};
 
 const ROWS: TableName = TableName::from_static("migrate.test_rows");
 const SILENCE: &str = "migrate.takeover.silence";
@@ -55,6 +66,123 @@ fn final_manual(timeout: Option<Duration>) -> Vec<StepSpec> {
     vec![manual("jobs.test.silence", None, timeout)]
 }
 
+/// The jobs of a committed set.
+fn committed(outcome: SetOutcome) -> Vec<Job> {
+    match outcome {
+        SetOutcome::Committed(jobs) => jobs,
+        SetOutcome::AlreadyDone(_) => panic!("the set was already done"),
+    }
+}
+
+/// An engine with the reserved silence step registered: a task for a person, whose undo
+/// message makes a rollback ask a person too.
+fn silence_engine(mut t: TestEngine) -> TestEngine {
+    let task = ManualTask {
+        instruction: MessageKey::from_static("jobs.test.silence"),
+        args: BTreeMap::new(),
+        undo: Some(MessageKey::from_static("jobs.test.unsilence")),
+    };
+    let silence = Scripted::new(SILENCE).outcomes(vec![Ok(StepOutcome::Manual(task))]);
+    assert_eq!(silence.kind(), TAKEOVER_SILENCE);
+    t.register(Arc::new(silence));
+    t
+}
+
+/// A waiting job whose one step is the reserved silence step.
+async fn silent(t: &TestEngine) -> JobId {
+    waiting(t, vec![step(&TAKEOVER_SILENCE)], &t.ctx()).await
+}
+
+type Hook = Pin<Box<dyn Future<Output = ()> + Send>>;
+
+/// A store that lets another writer in just before a proposal: once (`arm`), or a rewrite
+/// of one job's record before every proposal (`touch`).
+#[derive(Default)]
+struct Racing {
+    inner: MemStore,
+    once: Mutex<Option<Hook>>,
+    touch: Mutex<Option<JobId>>,
+}
+
+impl Racing {
+    fn arm(&self, hook: impl Future<Output = ()> + Send + 'static) {
+        *self.once.lock().unwrap_or_else(PoisonError::into_inner) = Some(Box::pin(hook));
+    }
+
+    fn touch(&self, job: Option<JobId>) {
+        *self.touch.lock().unwrap_or_else(PoisonError::into_inner) = job;
+    }
+
+    /// Writes the job's record again unchanged: only its revision moves.
+    async fn rewrite(&self, id: JobId) {
+        let view = self.inner.read(ReadConsistency::Local).await.expect("view");
+        let key = JOBS.key(&id);
+        let record = view.get(JOBS.name(), &key).expect("read").expect("job");
+        let mut batch = WriteBatch::new(
+            Principal::system(SystemComponent::Jobs),
+            tenko_core::Timestamp::UNIX_EPOCH,
+        );
+        batch.put(JOBS.name().clone(), key, record.value);
+        self.inner.propose(batch).await.expect("rewrite");
+    }
+}
+
+#[async_trait::async_trait]
+impl Store for Racing {
+    async fn propose(&self, batch: WriteBatch) -> Result<Committed, StoreError> {
+        let hook = self
+            .once
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(hook) = hook {
+            hook.await;
+        }
+        let touch = *self.touch.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(id) = touch {
+            self.rewrite(id).await;
+        }
+        self.inner.propose(batch).await
+    }
+
+    async fn read(&self, consistency: ReadConsistency) -> Result<Arc<dyn ReadView>, StoreError> {
+        self.inner.read(consistency).await
+    }
+
+    fn watch(
+        &self,
+        from: Option<Revision>,
+        filter: WatchFilter,
+    ) -> Result<ChangeStream, StoreError> {
+        self.inner.watch(from, filter)
+    }
+
+    fn register_index(&self, index: Arc<dyn DerivedIndex>) -> Result<(), StoreError> {
+        self.inner.register_index(index)
+    }
+
+    fn status(&self) -> StoreStatus {
+        self.inner.status()
+    }
+
+    fn leadership(&self) -> tokio::sync::watch::Receiver<Option<Leadership>> {
+        self.inner.leadership()
+    }
+}
+
+/// A test engine whose writes go through a [`Racing`] store, with the silence step.
+fn racing(config: EngineConfig) -> (TestEngine, Arc<Racing>) {
+    let racing = Arc::new(Racing::default());
+    let clock = MockClock::default();
+    let engine = JobEngine::with_clock(racing.clone(), config, Arc::new(clock.clone()));
+    let t = TestEngine {
+        engine,
+        store: racing.inner.clone(),
+        clock,
+    };
+    (silence_engine(t), racing)
+}
+
 fn delegated(t: &TestEngine, run: DelegationId) -> RequestCtx {
     let mut cx = t.ctx();
     if let Principal::User { delegation, .. } = &mut cx.principal {
@@ -78,6 +206,7 @@ async fn the_set_commits_every_job_and_the_writes_in_one_batch() {
             row_write(&t, b"scope", None),
         )
         .await
+        .map(committed)
         .expect("set");
     assert_eq!(
         t.revision(),
@@ -109,23 +238,145 @@ async fn the_set_commits_every_job_and_the_writes_in_one_batch() {
 }
 
 #[tokio::test]
-async fn a_repeated_set_answers_the_jobs_and_writes_nothing() {
-    let t = TestEngine::new();
-    let a = waiting(&t, final_manual(None), &t.ctx()).await;
+async fn a_repeated_set_of_reserved_steps_is_already_done_and_writes_nothing() {
+    let t = silence_engine(TestEngine::new());
+    let a = silent(&t).await;
     let set = [(a, 0)];
-    let write = || row_write(&t, b"scope", None);
-    t.engine
-        .complete_final_manual_set(&set, None, &t.ctx(), write())
+    let first = t
+        .engine
+        .complete_final_manual_set(&set, None, &t.ctx(), row_write(&t, b"first", None))
         .await
         .expect("first");
+    assert!(matches!(first, SetOutcome::Committed(_)));
     let after = t.revision();
-    let jobs = t
+    let again = t
         .engine
-        .complete_final_manual_set(&set, None, &t.ctx(), write())
+        .complete_final_manual_set(&set, None, &t.ctx(), row_write(&t, b"again", None))
         .await
         .expect("again");
+    let SetOutcome::AlreadyDone(jobs) = again else {
+        panic!("a repeated set is already done");
+    };
     assert_eq!(jobs[0].state, JobState::Succeeded);
     assert_eq!(t.revision(), after, "nothing written the second time");
+    assert_eq!(
+        row(&t, b"again").await,
+        None,
+        "the second call's writes are dropped"
+    );
+}
+
+#[tokio::test]
+async fn a_job_finished_another_way_is_not_already_done() {
+    let t = TestEngine::new();
+    let a = waiting(&t, final_manual(None), &t.ctx()).await;
+    t.engine
+        .complete_manual(a, 0, None, &t.ctx())
+        .await
+        .expect("generic");
+    let job = t.engine.drive_once(a).await.expect("drive");
+    assert_eq!(job.state, JobState::Succeeded);
+    let error = t
+        .engine
+        .complete_final_manual_set(&[(a, 0)], None, &t.ctx(), StagedWrite::default())
+        .await
+        .expect_err("not through the set");
+    assert_eq!(code(&error), "jobs.step.not_waiting");
+}
+
+#[tokio::test]
+async fn of_two_racing_sets_the_second_is_already_done_and_its_writes_are_absent() {
+    let (t, store) = racing(EngineConfig::default());
+    let a = silent(&t).await;
+    let b = silent(&t).await;
+    let (engine, cx, first) = (t.engine.clone(), t.ctx(), row_write(&t, b"first", None));
+    store.arm(async move {
+        let outcome = engine
+            .complete_final_manual_set(&[(a, 0), (b, 0)], None, &cx, first)
+            .await
+            .expect("the first set");
+        assert!(matches!(outcome, SetOutcome::Committed(_)));
+    });
+    let second = t
+        .engine
+        .complete_final_manual_set(
+            &[(a, 0), (b, 0)],
+            None,
+            &t.ctx(),
+            row_write(&t, b"second", None),
+        )
+        .await
+        .expect("the second set");
+    assert!(matches!(second, SetOutcome::AlreadyDone(_)));
+    assert!(row(&t, b"first").await.is_some());
+    assert_eq!(row(&t, b"second").await, None);
+}
+
+#[tokio::test]
+async fn a_cancel_landing_before_the_sets_write_refuses_it_on_the_retry() {
+    let (t, store) = racing(EngineConfig::default());
+    let a = silent(&t).await;
+    let b = silent(&t).await;
+    let (engine, cx) = (t.engine.clone(), t.ctx());
+    store.arm(async move { engine.cancel(b, &cx).await.expect("cancel") });
+    let error = t
+        .engine
+        .complete_final_manual_set(
+            &[(a, 0), (b, 0)],
+            None,
+            &t.ctx(),
+            row_write(&t, b"scope", None),
+        )
+        .await
+        .expect_err("canceled");
+    assert_eq!(code(&error), "jobs.canceled");
+    assert_eq!(t.engine.job(a).await.expect("job").state, JobState::Waiting);
+    assert_eq!(row(&t, b"scope").await, None);
+}
+
+#[tokio::test]
+async fn a_rollback_landing_before_the_sets_write_refuses_it_on_the_retry() {
+    let (t, store) = racing(EngineConfig::default());
+    let a = silent(&t).await;
+    let b = silent(&t).await;
+    let (engine, clock) = (t.engine.clone(), t.clock.clone());
+    store.arm(async move {
+        // Past the job deadline: the driver rolls the job back.
+        clock.advance(Duration::from_secs(3600));
+        let job = engine.drive_once(b).await.expect("drive");
+        assert_ne!(job.state, JobState::Waiting);
+    });
+    let error = t
+        .engine
+        .complete_final_manual_set(
+            &[(a, 0), (b, 0)],
+            None,
+            &t.ctx(),
+            row_write(&t, b"scope", None),
+        )
+        .await
+        .expect_err("rolled back");
+    assert_eq!(code(&error), "jobs.step.not_waiting");
+    assert_eq!(row(&t, b"scope").await, None);
+}
+
+#[tokio::test]
+async fn a_job_that_changes_before_every_write_ends_in_the_store_timeout() {
+    let (t, store) = racing(EngineConfig {
+        write_retries: 1,
+        ..EngineConfig::default()
+    });
+    let a = silent(&t).await;
+    store.touch(Some(a));
+    let error = t
+        .engine
+        .complete_final_manual_set(&[(a, 0)], None, &t.ctx(), row_write(&t, b"scope", None))
+        .await
+        .expect_err("no write lands");
+    assert!(matches!(error, JobError::Store(StoreError::Timeout)));
+    store.touch(None);
+    assert_eq!(t.engine.job(a).await.expect("job").state, JobState::Waiting);
+    assert_eq!(row(&t, b"scope").await, None);
 }
 
 #[tokio::test]
@@ -230,6 +481,51 @@ async fn the_set_closes_at_the_manual_deadline_not_the_job_deadline() {
 }
 
 #[tokio::test]
+async fn the_set_closes_at_a_deadline_set_on_the_waiting_task() {
+    let t = TestEngine::new();
+    let early = waiting(&t, final_manual(None), &t.ctx()).await;
+    let late = waiting(&t, final_manual(None), &t.ctx()).await;
+    let deadline = t
+        .clock
+        .now()
+        .checked_add(Duration::from_secs(60))
+        .expect("time");
+    for id in [early, late] {
+        t.engine
+            .set_manual_deadline(id, 0, deadline, None, &t.ctx())
+            .await
+            .expect("deadline");
+    }
+    t.clock.advance(Duration::from_secs(59));
+    t.engine
+        .complete_final_manual_set(&[(early, 0)], None, &t.ctx(), StagedWrite::default())
+        .await
+        .expect("one second before");
+    t.clock.advance(Duration::from_secs(1));
+    let error = t
+        .engine
+        .complete_final_manual_set(&[(late, 0)], None, &t.ctx(), StagedWrite::default())
+        .await
+        .expect_err("at the deadline");
+    assert_eq!(code(&error), "jobs.step.deadline_passed");
+    assert_eq!(error.http_status(), 409);
+}
+
+#[tokio::test]
+async fn the_set_closes_at_the_job_deadline_with_its_code() {
+    let t = TestEngine::new();
+    let a = waiting(&t, final_manual(None), &t.ctx()).await;
+    t.clock.advance(Duration::from_secs(3600));
+    let error = t
+        .engine
+        .complete_final_manual_set(&[(a, 0)], None, &t.ctx(), StagedWrite::default())
+        .await
+        .expect_err("past the job deadline");
+    assert_eq!(code(&error), "jobs.timeout");
+    assert_eq!(error.http_status(), 409);
+}
+
+#[tokio::test]
 async fn the_set_is_refused_while_the_clock_is_not_trusted() {
     let t = TestEngine::new();
     let a = waiting(&t, final_manual(None), &t.ctx()).await;
@@ -239,7 +535,9 @@ async fn the_set_is_refused_while_the_clock_is_not_trusted() {
         .complete_final_manual_set(&[(a, 0)], None, &t.ctx(), StagedWrite::default())
         .await
         .expect_err("untrusted");
-    assert_eq!(code(&error), "jobs.step.deadline_passed");
+    assert_eq!(code(&error), HELD, "the job still waits: not a deadline");
+    assert_eq!(error.http_status(), 503);
+    assert_eq!(t.engine.job(a).await.expect("job").state, JobState::Waiting);
     drop(held);
     t.engine
         .complete_final_manual_set(&[(a, 0)], None, &t.ctx(), StagedWrite::default())
@@ -318,6 +616,33 @@ async fn a_reserved_step_is_refused_by_the_generic_completion_only() {
         .complete_final_manual_set(&[(a, 0)], None, &t.ctx(), StagedWrite::default())
         .await
         .expect("the dedicated route");
+}
+
+#[tokio::test]
+async fn an_undo_task_of_a_reserved_step_is_completed_generically() {
+    let t = silence_engine(TestEngine::new());
+    let a = silent(&t).await;
+    t.engine.cancel(a, &t.ctx()).await.expect("cancel");
+    let job = t.engine.drive_once(a).await.expect("drive");
+    assert_eq!(job.state, JobState::RollingBack, "the undo task waits");
+    let before = t.revision();
+    t.engine
+        .complete_manual(a, 0, None, &t.ctx())
+        .await
+        .expect("an undo task is open to the generic completion");
+    assert_eq!(
+        t.revision(),
+        Revision(before.0 + 1),
+        "the job's own write only"
+    );
+    let error = t
+        .engine
+        .complete_final_manual_set(&[(a, 0)], None, &t.ctx(), StagedWrite::default())
+        .await
+        .expect_err("not waiting");
+    assert_eq!(code(&error), "jobs.step.not_waiting");
+    let job = t.engine.drive_once(a).await.expect("drive");
+    assert_eq!(job.state, JobState::Canceled);
 }
 
 #[tokio::test]
