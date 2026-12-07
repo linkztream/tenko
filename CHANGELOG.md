@@ -7,6 +7,7 @@ All notable changes to Tenko DDI are recorded here, one section per release, in 
 ### Changed
 
 - The audit records of a job started by a delegated run's session (a takeover script's run, ADR 0038) carry the run in their context as `run`, so every step of such a job can be traced to its run. `POST /api/v1/jobs/{id}/steps/{index}/complete` refuses a step that only its own route may complete with 409 `jobs.step.reserved` (`docs/jobs.md`).
+- The state of a takeover record (`TakeoverState` in the API schema) gains the value `silencing`: the takeover script announced that it is about to silence the source's DHCP servers. A release before this one cannot read a takeover record in that state, so do not downgrade while a takeover window is open (`docs/upgrades.md`, section 4.1).
 
 ### Security
 
