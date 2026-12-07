@@ -473,6 +473,8 @@ pub enum ImageKind {
     Lease,
     /// A DNS RRset.
     RrSet,
+    /// A `dns.name_owners` row.
+    Owner,
 }
 
 impl KeyCodec for ImageKind {
@@ -480,12 +482,14 @@ impl KeyCodec for ImageKind {
         out.push(match self {
             Self::Lease => 0,
             Self::RrSet => 1,
+            Self::Owner => 2,
         });
     }
     fn decode_key(input: &mut &[u8]) -> Result<Self, KeyError> {
         match u8::decode_key(input)? {
             0 => Ok(Self::Lease),
             1 => Ok(Self::RrSet),
+            2 => Ok(Self::Owner),
             _ => Err(KeyError::Invalid("image kind")),
         }
     }
@@ -1420,13 +1424,28 @@ mod tests {
     #[test]
     fn an_image_round_trips_and_sorts_by_job_then_kind() {
         let job = JobId::generate();
-        let key = (job, ImageKind::RrSet, vec![0, 1, 2]);
-        let encoded = tables::TAKEOVER_IMAGES.key(&key);
-        assert_eq!(
-            tables::TAKEOVER_IMAGES.decode_key(&encoded).expect("key"),
-            key
-        );
+        // The key bytes are stored: a kind keeps its byte for good.
+        for (kind, byte) in [
+            (ImageKind::Lease, 0),
+            (ImageKind::RrSet, 1),
+            (ImageKind::Owner, 2),
+        ] {
+            let key = (job, kind, vec![0, 1, 2]);
+            let encoded = tables::TAKEOVER_IMAGES.key(&key);
+            assert_eq!(
+                tables::TAKEOVER_IMAGES.decode_key(&encoded).expect("key"),
+                key
+            );
+            let mut alone = Vec::new();
+            kind.encode_key(&mut alone);
+            assert_eq!(alone, [byte]);
+        }
+        let encoded = tables::TAKEOVER_IMAGES.key(&(job, ImageKind::RrSet, vec![0, 1, 2]));
         assert!(tables::TAKEOVER_IMAGES.key(&(job, ImageKind::Lease, vec![9])) < encoded);
+        assert!(
+            ImageKind::decode_key(&mut [3u8].as_slice()).is_err(),
+            "an unknown kind is refused"
+        );
         let image = TakeoverImage {
             before: None,
             after_hash: HexBytes(vec![7; 32]),
