@@ -45762,7 +45762,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
-            /** @description The step is not waiting for a person (`jobs.invalid_transition`) */
+            /** @description The step is not waiting for a person (`jobs.invalid_transition`), or its kind is completed only by its own route (`jobs.step.reserved`) */
             409: {
                 headers: {
                     [name: string]: unknown;
