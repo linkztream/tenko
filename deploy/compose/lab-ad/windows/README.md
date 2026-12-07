@@ -372,16 +372,17 @@ foreach ($line in Get-Content "$env:SystemRoot\System32\config\netlogon.dns") {
   if ($fields.Count -lt 5 -or $fields[2] -ne 'IN') { continue }
   $name, $type = $fields[0].TrimEnd('.'), $fields[3]
   $want = ($fields[4..($fields.Count - 1)] -join ' ').TrimEnd('.')
-  $got = Resolve-DnsName -Name $name -Type $type -Server $server -DnsOnly -NoHostsFile -ErrorAction SilentlyContinue
-  $text = ($got | ForEach-Object {
-      switch ($_.Type) {
-        'SRV' { "$($_.Priority) $($_.Weight) $($_.Port) $($_.NameTarget)" }
-        'A' { $_.IPAddress }
-        'AAAA' { $_.IPAddress }
-        'CNAME' { $_.NameHost }
-        default { $_.ToString() }
-      } }) -join '|'
-  if (-not ($text -split '\|' | Where-Object { $_.TrimEnd('.') -eq $want })) { $missing += "$name $type $want" }
+  $got = Resolve-DnsName -Name $name -Type $type -Server $server -DnsOnly -NoHostsFile -ErrorAction SilentlyContinue |
+    Where-Object { $_.Section -eq 'Answer' }
+  $text = @(foreach ($record in $got) {
+      switch ([string]$record.Type) {
+        'SRV' { "$($record.Priority) $($record.Weight) $($record.Port) $($record.NameTarget)" }
+        'A' { $record.IPAddress }
+        'AAAA' { $record.IPAddress }
+        'CNAME' { $record.NameHost }
+        default { $record.ToString() }
+      } })
+  if (-not ($text | Where-Object { $_.TrimEnd('.') -eq $want })) { $missing += "$name $type $want" }
 }
 "records not in Tenko: $($missing.Count)"
 $missing
