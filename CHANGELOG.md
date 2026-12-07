@@ -4,6 +4,10 @@ All notable changes to Tenko DDI are recorded here, one section per release, in 
 
 ## [Unreleased]
 
+### Security
+
+- `serde_json` 1.0.157 closes RUSTSEC-2026-0649 and RUSTSEC-2026-0650: crafted JSON could pass the parser's nesting limit and exhaust the stack, or leave a raw value that is not one valid JSON value.
+
 ## [0.0.12-rc.8] - 2026-12-04
 
 ### Added
