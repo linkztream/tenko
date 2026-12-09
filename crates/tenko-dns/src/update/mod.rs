@@ -345,9 +345,15 @@ impl Answer {
     }
 }
 
+/// An update slower than this from admission to answer is logged with where its time went
+/// (the store commit, the index wait): half the default index wait, so a slow update shows
+/// before it nears a client's timeout, and rare enough not to flood the log.
+const SLOW_UPDATE: Duration = Duration::from_secs(1);
+
 /// An update waiting for its zone.
 struct Pending {
     message: UpdateMessage,
+    admitted: Instant,
     scope: ScopeName,
     signer: Signer,
     conn: Conn,
@@ -494,7 +500,9 @@ impl UpdatePath {
     /// answer. What [`UpdateSink::submit`] runs for each admitted message, for tests and
     /// tools.
     pub async fn answer(&self, message: &[u8], conn: &Conn) -> Option<Vec<u8>> {
-        Arc::clone(&self.inner).answer(message, conn).await
+        Arc::clone(&self.inner)
+            .answer(message, conn, Instant::now())
+            .await
     }
 
     /// The updates in flight on the node right now.
@@ -538,7 +546,7 @@ impl UpdateSink for UpdatePath {
         let conn = *conn;
         self.inner.runtime.spawn(async move {
             let _admitted = admitted;
-            if let Some(answer) = inner.answer(&message, &conn).await {
+            if let Some(answer) = inner.answer(&message, &conn, at).await {
                 // Handed over without waiting on the client's connection.
                 let _ = reply.deliver(conn.client, answer);
             }
@@ -657,7 +665,12 @@ impl Inner {
         crate::tkey::wire::write_header_answer(request, rcode::REFUSED, &mut out).then_some(out)
     }
 
-    async fn answer(self: Arc<Self>, request: &[u8], conn: &Conn) -> Option<Vec<u8>> {
+    async fn answer(
+        self: Arc<Self>,
+        request: &[u8],
+        conn: &Conn,
+        admitted: Instant,
+    ) -> Option<Vec<u8>> {
         if crate::tkey::wire::is_tkey(request) {
             return self.tkey(request, conn);
         }
@@ -726,7 +739,7 @@ impl Inner {
             }
         };
         let answer = match signer_of(signed.as_ref()) {
-            Ok(author) => self.decide(message.clone(), author, conn).await,
+            Ok(author) => self.decide(message.clone(), author, conn, admitted).await,
             Err(reason) => Answer::with(rcode::REFUSED, ede::PROHIBITED, reason),
         };
         finish(
@@ -745,6 +758,7 @@ impl Inner {
         message: UpdateMessage,
         signer: Signer,
         conn: &Conn,
+        admitted: Instant,
     ) -> Answer {
         let client = conn.client.ip();
         let zones = self.directory.zones();
@@ -795,6 +809,7 @@ impl Inner {
         let (done, wait) = oneshot::channel();
         let pending = Pending {
             message,
+            admitted,
             scope,
             signer,
             conn: *conn,
@@ -916,18 +931,22 @@ impl Inner {
         };
         let cx = RequestCtx::system(SystemComponent::Dns);
         let limits = self.zones.config().journal;
+        let started = Instant::now();
         let result = self
             .zones
             .execute(&cx, |view| {
                 apply::plan(view, zone, &items, &admit, &cx, limits, profile)
             })
             .await;
+        let commit = started.elapsed();
+        let mut index_wait = Duration::ZERO;
         let answers: Vec<Answer> = match result {
             Ok((outcomes, written)) => {
                 let ready = match &written {
                     Some(written) => self.reach(written.revision.0).await,
                     None => true,
                 };
+                index_wait = started.elapsed().saturating_sub(commit);
                 if !ready {
                     tracing::warn!(
                         zone = %zone,
@@ -956,6 +975,19 @@ impl Inner {
                     .collect()
             }
         };
+        let oldest = group.iter().map(|pending| pending.admitted).min();
+        if let Some(total) = oldest.map(|at| at.elapsed())
+            && total > SLOW_UPDATE
+        {
+            tracing::warn!(
+                zone = %zone,
+                total_ms = total.as_millis(),
+                commit_ms = commit.as_millis(),
+                index_wait_ms = index_wait.as_millis(),
+                "a dynamic update took over {} ms from admission to answer",
+                SLOW_UPDATE.as_millis()
+            );
+        }
         for (pending, answer) in group.into_iter().zip(answers) {
             let _ = pending.done.send(answer);
         }
