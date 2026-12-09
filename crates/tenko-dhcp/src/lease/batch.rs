@@ -142,9 +142,9 @@ pub fn held_by_other(change: &PendingChange, previous: Option<&Lease>, now: Time
     {
         return false;
     }
-    // WP14.2: the client of a guessed identity under either form, checked against the row
-    // held at the commit.
-    if change.is_guessed_form_of(previous) {
+    // WP14.2: the client of an adopted row by Windows' key, checked against the row held at
+    // the commit.
+    if change.is_adopted_client_of(previous) {
         return false;
     }
     let mut identity = [0u8; tenko_core::dhcp::lease::MAX_IDENTITY];
@@ -201,7 +201,7 @@ pub fn build(
     }
     let mut history = change.to_event(node);
     history.at = lease.cltt;
-    // WP14.2: the row's identity, which a guessed identity's client keeps in either form.
+    // WP14.2: the row's identity, which an adopted row keeps whatever form its client sends.
     history.client.clone_from(&lease.client);
     Ok(LeaseBatch {
         batch,

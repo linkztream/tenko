@@ -6865,11 +6865,10 @@ export interface components {
         };
         /**
          * @description Where an adopted lease row came from (WP14.0, plan section 2.8): the mirror and the
-         *     snapshot the takeover used, and whether the client's identity was guessed. A row carries
-         *     it from the takeover until the client's first REQUEST; a guessed identity's mark stays
-         *     until the row is released or ends, and while it stays a request with the row's hardware
-         *     address and no option 61, or option 61 of that hardware type and address, is the row's
-         *     client (the engine's guessed-identity rule; the row's identity is never rewritten).
+         *     snapshot the takeover used, and whether the client's identity was guessed. While it is
+         *     set and the row is bound, a request whose Windows key (option 61 without its type octet,
+         *     else the `chaddr`) equals the row's is the row's client, whatever its type octet; the
+         *     mark stays until the row is released or ends, and the row's identity is never rewritten.
          */
         Adopted: {
             /**

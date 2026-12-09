@@ -8,14 +8,13 @@
 //!   4361, RFC 6842); option 61 is echoed in every reply. Its reservation is found by that
 //!   identity first, then by its hardware address, so that a reservation keyed by MAC holds
 //!   for a client that sends option 61 (WP8.4, [`ConfigImage::client_reservation`]).
-//!   A row a takeover adopted with a guessed identity (option 61 of type 1 with the MAC
-//!   address) belongs to a client of its hardware address under either form that address
-//!   gives, no option 61 or option 61 of the hardware type and the address (RFC 2132
-//!   section 9.14), as Windows kept both forms as one key: on every path, while it is the
-//!   only adopted row of the scope with that address and until it is released or ends. Any
-//!   other identifier is another client. The row's identity is never rewritten. A deviation
-//!   from RFC 2131 section 4.2 (WP14.2, owner decision F210), with Kea's
-//!   `match-client-id false` as precedent ([`crate::lease::is_hardware_form`]).
+//!   A row a takeover adopted keeps Windows' key, option 61 without its type octet, else the
+//!   `chaddr`: while it is bound, a request whose key is the same is its client on every
+//!   path, whatever its type octet, `htype` or `chaddr`, as on Windows; of several such rows,
+//!   the one at the address asked for, else the latest. An adopted row that ended but was not
+//!   yet expired gives its address back to a request of its key. The row's identity is never
+//!   rewritten. A deviation from RFC 2131 section 4.2 (WP14.2, owner decision F210 and its
+//!   follow-up; [`crate::lease::windows_key`]).
 //! - **The relay trust** ([`crate::relay`]). A request with a `giaddr` from a sender that
 //!   is not a trusted relay is dropped (`untrusted_relay`), as is one whose `giaddr` is no
 //!   unicast address; option 82 and option 118 of a sender that is not trusted select no
@@ -923,7 +922,7 @@ fn request(
     };
     let home = home(ctx.image, scope, target);
     let row = home.and_then(|home| ctx.leases.get(home.vrf, target));
-    // WP14.2: by its identity, or as the client of a guessed identity.
+    // WP14.2: by its identity, or as the client of an adopted row by Windows' key.
     let holder = row.is_some_and(|lease| is_client(ctx, client, scope, &lease));
     let bound = row.filter(|lease| lease.is_bound(ctx.now) && holder);
     // A renewal routed from another network than the listener's renews only the client's
@@ -946,9 +945,9 @@ fn request(
                 ctx.leases
                     .by_client(sibling.prefix, client.identity)
                     .is_some()
-                    // WP14.2: both forms of a guessed identity get the same answer.
+                    // WP14.2: every form of an adopted row's key gets the same answer.
                     || ask(ctx, client, scope, None)
-                        .guessed_row(sibling.prefix)
+                        .adopted_holding(sibling.prefix, None)
                         .is_some()
             });
         if !known {
@@ -1005,8 +1004,7 @@ fn request(
     match &bound {
         // The renewal cache: an early renewal of the client's lease is answered from the
         // stored row for the time it has left; nothing is written.
-        // WP14.0: an adopted row commits its first REQUEST, which clears its mark.
-        Some(lease) if !ctx.leases.is_adopted_unguessed(lease) => {
+        Some(lease) => {
             if let Some(left) = cached(lease, limits.renew_cache_percent, granted, ctx.now) {
                 crate::limits::RENEWALS_CACHED.inc();
                 let grant = assemble::LeaseGrant {
@@ -1045,8 +1043,8 @@ fn request(
     }
     let until = later(ctx.now, ctx.settings.offer_secs);
     let key = offer_key(client, choice);
-    // WP14.2: the client's own bound row needs no hold; under a guessed identity the other
-    // form of its hardware address may hold an offer of it.
+    // WP14.2: the client's own bound row needs no hold; another form of an adopted row's key
+    // may hold an offer of it.
     if !ctx.offers.hold(home.prefix, target, key, until, ctx.now) && bound.is_none() {
         return refuse(scratch, b"the address is not available");
     }
@@ -1091,20 +1089,20 @@ fn request(
 }
 
 /// Whether the client holds a bound lease in the scope or its shared network, by its
-/// identity or as the client of a guessed identity.
+/// identity or as the client of an adopted row by Windows' key.
 fn holds_lease(ctx: &Context<'_>, client: &Inbound<'_, '_>, scope: &ScopeImage) -> bool {
     let bound = |lease: &LeaseView<'_>| lease.is_bound(ctx.now);
     let request = ask(ctx, client, scope, None);
     ctx.image.siblings(scope).any(|sibling| {
         (ctx.leases.by_client(sibling.prefix, client.identity))
             .filter(bound)
-            .or_else(|| request.guessed_row(sibling.prefix))
+            .or_else(|| request.adopted_holding(sibling.prefix, None))
             .is_some()
     })
 }
 
-/// Whether the client is `lease`'s: by its identity, or as the client of a guessed
-/// identity ([`crate::allocator::Request::is_client`]).
+/// Whether the client is `lease`'s: by its identity, or as the client of an adopted row
+/// ([`crate::allocator::Request::is_client`]).
 fn is_client(
     ctx: &Context<'_>,
     client: &Inbound<'_, '_>,

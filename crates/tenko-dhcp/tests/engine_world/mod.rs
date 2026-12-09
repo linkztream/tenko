@@ -443,6 +443,8 @@ pub struct Ask {
     pub subnet: Option<Ipv4Addr>,
     /// Option 61 as given, in place of the one of type 1 with the MAC.
     pub id: Option<Vec<u8>>,
+    /// The `chaddr`, in place of the client's MAC.
+    pub chaddr: Option<[u8; 6]>,
 }
 
 impl Ask {
@@ -462,6 +464,7 @@ impl Ask {
             relay: None,
             subnet: None,
             id: None,
+            chaddr: None,
         }
     }
 
@@ -478,7 +481,9 @@ impl Ask {
             .broadcast(self.broadcast)
             .ciaddr(self.ciaddr.unwrap_or(Ipv4Addr::UNSPECIFIED))
             .giaddr(self.giaddr.unwrap_or(Ipv4Addr::UNSPECIFIED));
-        builder.chaddr(&mac(self.client)).expect("chaddr");
+        builder
+            .chaddr(&self.chaddr.unwrap_or(mac(self.client)))
+            .expect("chaddr");
         builder.message_type(self.kind).expect("53");
         if let Some(id) = &self.id {
             builder.option(code::CLIENT_IDENTIFIER, id).expect("61");

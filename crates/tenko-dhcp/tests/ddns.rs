@@ -1498,12 +1498,13 @@ async fn names_come_on_ack_and_go_on_release_and_expiry() {
     .await;
 }
 
-/// WP14.2: a takeover's row whose identity was guessed (option 61 of type 1 with the MAC
-/// address) keeps that identity when its client renews or releases under either form of its
-/// hardware address, as the committer writes the row: the names stay under their DHCID,
-/// nothing is refused or written again, and the release removes them.
+/// WP14.2: a takeover's adopted row keeps the identity its DHCID was written for when its
+/// client renews or releases under any form of its Windows key (no option 61, or option 61
+/// of type 01, 00 or 06 with the MAC address), as the committer writes the row: the names
+/// stay under their DHCID, nothing is refused or written again, and the release removes
+/// them under that DHCID.
 #[tokio::test]
-async fn a_guessed_identity_keeps_its_names_under_either_form() {
+async fn an_adopted_rows_renewal_and_end_carry_the_windows_record() {
     let lab = lab(DdnsProfile::HOME, UpdatePolicy::default()).await;
     let type1 = [&[1][..], &mac(4)].concat();
     let mut adopted = lab.lease(53, 4, Some(("printer", ClientFqdn::FLAG_S)), None);
@@ -1554,7 +1555,15 @@ async fn a_guessed_identity_keeps_its_names_under_either_form() {
         lease.ddns = held.ddns;
         lease
     };
-    for client_id in [None, Some(type1.as_slice()), None] {
+    let type0 = [&[0][..], &mac(4)].concat();
+    let type6 = [&[6][..], &mac(4)].concat();
+    for client_id in [
+        None,
+        Some(type1.as_slice()),
+        Some(&type0),
+        Some(&type6),
+        None,
+    ] {
         let mut lease = written(LeaseEventKind::Renewed, BindingState::Active, client_id).await;
         lease.fqdn = Some("printer".to_owned());
         assert_eq!(lease.client, adopted.client, "{client_id:?}");
