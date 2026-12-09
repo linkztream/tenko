@@ -24,14 +24,14 @@ use tenko_core::{
     HostId, MacAddr, PrefixId, Revision, Timestamp, VrfId,
     dhcp::{
         BindingState, HistoryNames, HistoryRow, Lease, Lease6, Lease6Event, Lease6Kind, LeaseEvent,
-        LeaseEventKind, tables,
+        LeaseEventKind, lease::windows_key, tables,
     },
     net::Duid,
 };
 use tenko_store::{KeyRange, ReadView, ReadViewExt as _, StoreError};
 
 use crate::{
-    lease::{CommitStats, LeaseView},
+    lease::{ClientView, CommitStats, LeaseView},
     v4::engine::MetricsSnapshot,
 };
 
@@ -777,7 +777,9 @@ pub fn join_names(view: &dyn ReadView, items: &mut [LeaseEvent]) -> Result<(), S
         }
         let row = view.get_typed(&tables::LEASES, &(event.vrf, event.addr))?;
         event.names = Some(match row {
-            Some((lease, revision)) if lease.client == event.client => {
+            Some((lease, revision))
+                if lease.client == event.client || is_adopted_binding(&lease, event) =>
+            {
                 event.hostname = lease.hostname;
                 if Some(revision) == event.revision {
                     HistoryNames::Lease
@@ -789,6 +791,16 @@ pub fn join_names(view: &dyn ReadView, items: &mut [LeaseEvent]) -> Result<(), S
         });
     }
     Ok(())
+}
+
+// WP14.2: an adopted row keeps its stored client while each history event names its sender.
+/// Whether `event`'s sender has Windows' key of the form `lease` is stored under: the same
+/// client for the join, as an exact identity is. Not the mark (a release drops it) and not
+/// the revision (only the row's own write has it), so older events of the binding keep the
+/// row's names in every form.
+fn is_adopted_binding(lease: &Lease, event: &LeaseEvent) -> bool {
+    windows_key(&event.client.identity())
+        .is_some_and(|key| ClientView::of(&lease.client).adopted_key() == Some(key))
 }
 
 /// A page of `dhcp.history` alone.
