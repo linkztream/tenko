@@ -418,6 +418,21 @@ impl Lab {
         lease
     }
 
+    /// Writes `changes` to `zone` as Tenko's DHCP writer does.
+    async fn dhcp_names(&self, zone: ZoneId, changes: &[Vec<Change>], what: &str) {
+        self.zones
+            .change_dhcp_names(
+                &RequestCtx::system(SystemComponent::Dhcp),
+                zone,
+                changes,
+                true,
+                None,
+                &mut |_, _, _| Ok(()),
+            )
+            .await
+            .expect(what);
+    }
+
     /// Ends a binding as a release or the expiry service does.
     async fn end(&self, last: u8, state: BindingState) {
         let view = self.store.read(ReadConsistency::Local).await.expect("view");
@@ -1662,7 +1677,8 @@ async fn keeps_the_windows_record(
 /// WP14.2: a takeover's PTR-only row (`dhcid` none) gets its `dhcp` PTR handled at the
 /// worker's first pass over the adopted row, with no later lease event. Its forward name is
 /// another client's (DDNS off): the PTR goes, the other client's A and DHCID stay. Nothing
-/// stood at its forward name (DDNS on): the worker writes the name, and the PTR stays.
+/// stood at its forward name (DDNS on): the worker writes the name, and the PTR stays. Once
+/// the other client's name goes, the first row's DDNS stays off: its name is never written.
 #[tokio::test]
 async fn a_ptr_only_adopted_row_is_settled_at_the_first_pass() {
     let lab = lab(DdnsProfile::HOME, UpdatePolicy::default()).await;
@@ -1674,17 +1690,12 @@ async fn a_ptr_only_adopted_row_is_settled_at_the_first_pass() {
         rtype: DHCID,
         data: HexBytes(dhcid::dhcid(&client(9), &other)),
     }];
-    lab.zones
-        .change_dhcp_names(
-            &RequestCtx::system(SystemComponent::Dhcp),
-            lab.forward,
-            &[vec![dhcp_a(other.as_str(), 57), other_dhcid]],
-            true,
-            None,
-            &mut |_, _, _| Ok(()),
-        )
-        .await
-        .expect("the other client's name");
+    lab.dhcp_names(
+        lab.forward,
+        &[vec![dhcp_a(other.as_str(), 57), other_dhcid]],
+        "the other client's name",
+    )
+    .await;
     let ptr = |last: u8, target: &str| Change {
         name: name(&format!("{last}.2.0.192.in-addr.arpa")),
         rtype: Rtype::PTR,
@@ -1693,20 +1704,15 @@ async fn a_ptr_only_adopted_row_is_settled_at_the_first_pass() {
         }],
         ..dhcp_a("unused.lan.example.test", last)
     };
-    lab.zones
-        .change_dhcp_names(
-            &RequestCtx::system(SystemComponent::Dhcp),
-            lab.reverse,
-            &[
-                vec![ptr(56, other.as_str())],
-                vec![ptr(58, "absent.lan.example.test")],
-            ],
-            true,
-            None,
-            &mut |_, _, _| Ok(()),
-        )
-        .await
-        .expect("Windows' PTRs, adopted");
+    lab.dhcp_names(
+        lab.reverse,
+        &[
+            vec![ptr(56, other.as_str())],
+            vec![ptr(58, "absent.lan.example.test")],
+        ],
+        "Windows' PTRs, adopted",
+    )
+    .await;
     let before = (
         lab.rrset(lab.forward, other.as_str(), Rtype::A).await,
         lab.rrset(lab.forward, other.as_str(), DHCID).await,
@@ -1750,6 +1756,31 @@ async fn a_ptr_only_adopted_row_is_settled_at_the_first_pass() {
     assert_eq!(after, before, "the other client's name stays");
     assert_eq!(lab.ddns(56).await.forward, None);
     assert_eq!(lab.ddns(58).await.last_error, None);
+    // The other client's name goes; the row's DDNS stays off, so no later pass writes that
+    // name to this lease's address.
+    let gone = |rtype| Change {
+        op: Op::Delete,
+        rtype,
+        records: Vec::new(),
+        ..dhcp_a(other.as_str(), 57)
+    };
+    lab.dhcp_names(
+        lab.forward,
+        &[vec![gone(Rtype::A), gone(DHCID)]],
+        "the other client's name removed",
+    )
+    .await;
+    // A restart plans every row again, as a change of leader does; the probe's name shows
+    // the pass ran.
+    lab.restart();
+    lab.commit(lab.lease(59, 59, Some(("probe", ClientFqdn::FLAG_S)), None))
+        .await;
+    wait_until_async("a later pass", async || {
+        lab.a("probe.lan.example.test").await == vec![a_of(59)]
+    })
+    .await;
+    assert_eq!(lab.a(other.as_str()).await, Vec::<RecordData>::new());
+    assert!(lab.ptr(56).await.is_none());
 }
 
 /// WP14.2: a RELEASE of an adopted row and the same client's new lease at another address
