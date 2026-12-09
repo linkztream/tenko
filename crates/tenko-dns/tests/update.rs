@@ -1442,3 +1442,54 @@ async fn a_sender_has_its_own_update_bucket_at_the_node_defaults() {
         );
     }
 }
+
+/// E44 F-5, RFC 8945 section 5.3: a limited UPDATE that carries a TSIG record is dropped,
+/// never slipped, since the slip is an unsigned answer to a signed request (a Windows client
+/// under secure-only updates logs it as an unsecured packet); the client sends it again. A
+/// limited unsigned update keeps the slip.
+#[tokio::test]
+async fn a_limited_signed_update_is_dropped_never_slipped() {
+    let lab = lab().await;
+    let (_, responses, errors) = PROFILES[0];
+    let responder = limited(&lab, responses, errors);
+    let s = &mut Scratch::new();
+    let start = Instant::now();
+    let burst = usize::try_from(responses + UPDATE_BURST).expect("small");
+    let add = Msg::default().add("new.example.test", 1, 60, &A_9);
+    let mut signed = add.bytes(0x2136);
+    assert!(Signer::request(Arc::clone(&lab.key)).sign(
+        &mut signed,
+        now(),
+        0,
+        &[],
+        MAX_MESSAGE_LEN
+    ));
+    let dropped = || RRL_DROPPED_COUNTER.get(ResponseKind::Update.index());
+
+    assert_eq!(
+        admitted(&responder, s, &signed, "192.0.2.10", burst, start),
+        burst
+    );
+    let before = (RRL_SLIPPED_COUNTER.get(), dropped());
+    let replies: Vec<_> = (0..10)
+        .map(|_| ask(&responder, s, &signed, "192.0.2.10", start))
+        .collect();
+    assert!(
+        replies.iter().all(|reply| *reply == (Reply::Drop, false)),
+        "{replies:?}"
+    );
+    assert_eq!(
+        (RRL_SLIPPED_COUNTER.get() - before.0, dropped() - before.1),
+        (0, 10)
+    );
+
+    let unsigned = add.bytes(0x2137);
+    assert_eq!(
+        admitted(&responder, s, &unsigned, "192.0.2.20", burst, start),
+        burst
+    );
+    let slips = (0..10)
+        .filter(|_| ask(&responder, s, &unsigned, "192.0.2.20", start) == (Reply::Send, true))
+        .count();
+    assert_eq!(slips, 5, "every second limited unsigned update is the slip");
+}

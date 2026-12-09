@@ -114,6 +114,7 @@ fn key(kind: ResponseKind, name: &[u8], qtype: u16) -> ResponseKey<'_> {
         name,
         qtype,
         udp: true,
+        signed: false,
     }
 }
 
@@ -520,6 +521,7 @@ fn tcp_responses_are_never_limited() {
             name: &name,
             qtype: 1,
             udp: false,
+            signed: false,
         };
         let decisions = rig.flood(ip(VICTIM), &tcp, 1_000, 0);
         assert_eq!(tally(&decisions), (1_000, 0, 0), "{kind:?}");

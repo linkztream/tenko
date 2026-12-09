@@ -351,6 +351,7 @@ impl Resolver for Authoritative {
             },
             qtype: request.qtype,
             udp: query.transport == QueryTransport::Udp,
+            signed: false,
         };
         match self.rate.admit_response(client, &key, query.now) {
             RateDecision::Send => {}
@@ -366,27 +367,16 @@ impl Resolver for Authoritative {
     }
 
     /// An UPDATE or a TKEY query over UDP passes the per-client query limit and the
-    /// response rate limiter as a response of `kind` does (DNS-17): an UPDATE in its
+    /// response rate limiter as a response of `key` does (DNS-17): an UPDATE in its
     /// sender's own bucket, a TKEY query as an error of its prefix; a limited client gets
-    /// the slip (an empty truncated answer, so that a real client retries over TCP).
-    fn admit(
-        &self,
-        client: SocketAddr,
-        transport: QueryTransport,
-        kind: ResponseKind,
-        now: Instant,
-    ) -> RateDecision {
+    /// the slip (an empty truncated answer, so that a real client retries over TCP) unless
+    /// its request is signed.
+    fn admit(&self, client: SocketAddr, key: &ResponseKey<'_>, now: Instant) -> RateDecision {
         let client = client.ip();
         if !self.rate.admit_query(client, now) {
             return RateDecision::Drop;
         }
-        let key = ResponseKey {
-            kind,
-            name: &[0],
-            qtype: 0,
-            udp: transport == QueryTransport::Udp,
-        };
-        self.rate.admit_response(client, &key, now)
+        self.rate.admit_response(client, key, now)
     }
 }
 

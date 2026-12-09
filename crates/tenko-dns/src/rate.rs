@@ -85,6 +85,10 @@ pub struct ResponseKey<'a> {
     pub qtype: u16,
     /// Whether the query came over UDP (only UDP responses are limited).
     pub udp: bool,
+    /// Whether the request carries a TSIG record. A limited response to it is dropped,
+    /// never slipped: the slip is unsigned, and the answer to a signed request must be
+    /// signed (RFC 8945 section 5.3).
+    pub signed: bool,
 }
 
 /// What the limiter says about a response.

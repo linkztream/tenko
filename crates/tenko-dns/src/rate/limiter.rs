@@ -335,7 +335,7 @@ impl RateLimiter for Limiter {
         match table.take(hasher.finish(), self.now_ms(now), rate, cap, floor) {
             Take::Ok => RateDecision::Send,
             Take::Limited(count) => {
-                if rrl.slip > 0 && count % rrl.slip == 0 {
+                if !key.signed && rrl.slip > 0 && count % rrl.slip == 0 {
                     RRL_SLIPPED_COUNTER.inc();
                     RateDecision::Slip
                 } else {

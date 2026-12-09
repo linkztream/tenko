@@ -43,7 +43,7 @@ use crate::{
     cookie::{CookieMode, CookieSecret},
     log::{NullLog, QueryLogEntry, QueryLogSink},
     metrics,
-    rate::{RateDecision, ResponseKind},
+    rate::{RateDecision, ResponseKey, ResponseKind},
     resolver::{QueryContext, Resolution, Resolver},
     wire::{self, MAX_MESSAGE_LEN, SERVER_UDP_PAYLOAD},
 };
@@ -834,12 +834,18 @@ impl<R: Resolver> Responder<R> {
             answer.rcode = rcode::BADCOOKIE;
         } else {
             // An UPDATE counts in its sender's own bucket, a TKEY query as an error.
-            let kind = if request.opcode == crate::update::message::OPCODE_UPDATE {
-                ResponseKind::Update
-            } else {
-                ResponseKind::Error
+            let key = ResponseKey {
+                kind: if request.opcode == crate::update::message::OPCODE_UPDATE {
+                    ResponseKind::Update
+                } else {
+                    ResponseKind::Error
+                },
+                name: &[0],
+                qtype: 0,
+                udp: conn.transport == QueryTransport::Udp,
+                signed: request.tsig.is_some(),
             };
-            match self.resolver.admit(conn.client, conn.transport, kind, now) {
+            match self.resolver.admit(conn.client, &key, now) {
                 RateDecision::Send => {
                     return Reply::Forward {
                         view: None,
@@ -1092,25 +1098,19 @@ mod tests {
         }
         /// A resolver whose rate limiter says what the test sets, and keeps the kind it
         /// was asked about.
-        type Said = (RateDecision, Option<ResponseKind>);
+        type Said = (RateDecision, Option<(ResponseKind, bool)>);
         struct Gate(Arc<std::sync::Mutex<Said>>);
         impl Resolver for Gate {
             fn resolve(&self, _: &QueryContext<'_>, answer: &mut AnswerBuf) -> Resolution {
                 answer.rcode = rcode::NOTIMP;
                 Resolution::Answered { view: None }
             }
-            fn admit(
-                &self,
-                _: SocketAddr,
-                _: QueryTransport,
-                kind: ResponseKind,
-                _: Instant,
-            ) -> RateDecision {
+            fn admit(&self, _: SocketAddr, key: &ResponseKey<'_>, _: Instant) -> RateDecision {
                 let mut said = self
                     .0
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                said.1 = Some(kind);
+                said.1 = Some((key.kind, key.signed));
                 said.0
             }
         }
@@ -1162,8 +1162,8 @@ mod tests {
         assert_eq!(ask(&update, &udp, &mut scratch), forward);
         assert_eq!(
             kind(),
-            Some(ResponseKind::Update),
-            "the sender's own bucket"
+            Some((ResponseKind::Update, false)),
+            "the sender's own bucket, unsigned"
         );
 
         // A client cookie without a valid server cookie: BADCOOKIE with a fresh cookie, as
@@ -1238,14 +1238,8 @@ mod tests {
                 answer.rcode = rcode::NOTIMP;
                 Resolution::Answered { view: None }
             }
-            fn admit(
-                &self,
-                _: SocketAddr,
-                _: QueryTransport,
-                kind: ResponseKind,
-                _: Instant,
-            ) -> RateDecision {
-                assert_eq!(kind, ResponseKind::Error, "a TKEY query is an error");
+            fn admit(&self, _: SocketAddr, key: &ResponseKey<'_>, _: Instant) -> RateDecision {
+                assert_eq!(key.kind, ResponseKind::Error, "a TKEY query is an error");
                 *self
                     .0
                     .lock()
