@@ -121,6 +121,16 @@ impl Lab {
         id
     }
 
+    /// Binds `id`, named for the plan server `server`, in the run and its window at its
+    /// stored configuration.
+    async fn bind(&self, run: &mut RunRecord, id: MirrorId, server: &str) {
+        let hash = self.service.snapshot(id).await.expect("row").hash.clone();
+        let server = server.parse().expect("fqdn");
+        run.mirrors.push(RunMirror { server, mirror: id });
+        let window = run.window.as_mut().expect("window");
+        window.mirrors.push(WindowMirror { mirror: id, hash });
+    }
+
     /// The scope's prefix in the default tenant and VRF, where the diff looks it up.
     async fn put_prefix(&self) {
         let (tenant, vrf) = (TenantId::generate(), VrfId::generate());
@@ -157,7 +167,7 @@ impl Lab {
     }
 
     /// A push of the fixture read now, its scope bare and without losses so that its diff
-    /// asks no decision, with no binding on and no DNS credential, changed by `change`.
+    /// asks no decision, with no binding on, changed by `change`.
     async fn push(&self, sequence: u64, change: impl FnOnce(&mut MirrorSnapshot)) {
         self.push_as(self.mirror, &self.pusher, sequence, change)
             .await;
@@ -794,5 +804,33 @@ async fn writers_are_the_scopes_own_servers_only() {
     let run = lab.run().await;
     let checked = lab.check_with(&run, &plan, None).await.expect("ready");
     let expected = [writer("DHCP1$@CORP.EXAMPLE.TEST")];
+    assert_eq!(checked.writers.into_iter().collect::<Vec<_>>(), expected);
+}
+
+/// Another plan server's mirror in the window is no writer of the scope until it is the
+/// scope's partner.
+#[tokio::test]
+async fn a_window_mirror_writes_for_the_scope_only_as_its_partner() {
+    let lab = Lab::new().await;
+    let other = lab.second_mirror("dhcp2").await;
+    let mut run = lab.run().await;
+    lab.bind(&mut run, other, "dhcp2.corp.example.test").await;
+    let checked = lab.check_with(&run, &plan(), None).await.expect("ready");
+    let own = writer("DHCP1$@CORP.EXAMPLE.TEST");
+    assert_eq!(
+        checked.writers.into_iter().collect::<Vec<_>>(),
+        std::slice::from_ref(&own)
+    );
+
+    let pair = MirrorPatch {
+        partner: Some(Some(other)),
+        ..MirrorPatch::default()
+    };
+    lab.service
+        .update(&lab.admin, lab.mirror, pair)
+        .await
+        .expect("paired");
+    let checked = lab.check_with(&run, &plan(), None).await.expect("ready");
+    let expected = [own, writer("DHCP2$@CORP.EXAMPLE.TEST")];
     assert_eq!(checked.writers.into_iter().collect::<Vec<_>>(), expected);
 }

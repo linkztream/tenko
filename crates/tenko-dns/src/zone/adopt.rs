@@ -19,7 +19,7 @@
 //! | No DHCID | skipped `no_dhcid` |
 //! | No A (AAAA) RRset holding the lease's address and no other, or an RRset of the other address family | skipped `other_addresses` |
 //! | The A (AAAA) or the DHCID of an origin other than `transfer`, `dynamic` or `dhcp` | skipped `origin` |
-//! | A live owner that neither wrote the DHCID nor is one of the source's DHCP writers | skipped `owned_other` |
+//! | A live owner that neither wrote the DHCID nor is the computer account of one of the scope's source DHCP servers (the writers) | skipped `owned_other` |
 //! | An RRset an earlier lease of the chunk converts | skipped `conflict` |
 //! | Otherwise | the A (AAAA) and the DHCID become `dhcp`, the DHCID Tenko's; the PTR where [`crate::placement::ptr_place`] puts it, when it names the lease's name alone and its owner passes the same test |
 //!
@@ -260,9 +260,10 @@ impl Plan<'_> {
     }
 
     /// Whether a live owner row of the name of `set` holds a principal that neither wrote
-    /// `set` nor is one of the source's DHCP writers: someone wrote over the owner, and the
-    /// name is not the lease's alone. A frozen RRset names no writer, so the source's DHCP
-    /// servers, which own the names they register, are named apart.
+    /// `set` nor is the computer account of one of the scope's source DHCP servers (the
+    /// writers): someone wrote over the owner, and the name is not the lease's alone. A frozen
+    /// RRset names no writer, so those servers, which own the names they register under their
+    /// computer accounts, are named apart.
     fn owned_by_other(&self, set: &Stored) -> ZoneResult<bool> {
         let owner: Option<(NameOwner, Revision)> = self
             .view
@@ -441,7 +442,7 @@ impl ZoneService {
     /// Stages the adoption of the names of `leases` in the forward zone `zone` into `batch`,
     /// planned on `view`, for the takeover job `job` from the push `push_seq` (the module's
     /// rules). `frozen` are the RFC 2317 zones IPAM keeps no longer, as the DDNS worker reads
-    /// them; `writers` are the principals the source's DHCP servers update DNS as. One result
+    /// them; `writers` are the computer accounts of the scope's source DHCP servers. One result
     /// per lease, in order. On an error the batch is the caller's to drop.
     ///
     /// # Errors
