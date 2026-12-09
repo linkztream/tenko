@@ -320,11 +320,9 @@ impl Plan<'_> {
             &TAKEOVER_IMAGES,
             &(self.job, ImageKind::RrSet, encoded.to_vec()),
         )?;
-        // A re-run finds its own write unchanged and leaves it.
-        if found
-            .as_ref()
-            .is_some_and(|(image, _)| image.after_hash == TakeoverImage::row_hash(Some(&old.bytes)))
-        {
+        // A re-run leaves a set it already wrote as it would write it now; one it wrote for
+        // another client's DHCID is written again, its image keeping the first `before`.
+        if found.is_some() && old.set.origin == Origin::Dhcp && old.set.rdata == rdata {
             return Ok(());
         }
         let first = found.is_none();
