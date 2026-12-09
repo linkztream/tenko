@@ -22,8 +22,8 @@ use tenko_core::{
         tables::{LEASES, LEASES_BY_CLIENT, SCOPES},
     },
     dns::{
-        DnsName, Origin, Rdata, RecordData, RrSet, RrSetKey, Rtype, ScopeName, SerialPolicy,
-        SoaDefaults, ZoneId, ZoneKind,
+        DnsName, NameOwner, NameOwnerKey, Origin, OwnerSource, Rdata, RecordData, RrSet, RrSetKey,
+        Rtype, ScopeName, SerialPolicy, SoaDefaults, ZoneId, ZoneKind,
         tables::{NAME_OWNERS, RRSETS, ZONES},
     },
     ipam::{RangeRole, Stamp},
@@ -33,7 +33,7 @@ use tenko_core::{
         mirror::FORMAT,
     },
     migrate::{
-        Mirror, Snapshot, Takeover, TakeoverCounts, TakeoverId, TakeoverState, audit,
+        ImageKind, Mirror, Snapshot, Takeover, TakeoverCounts, TakeoverId, TakeoverState, audit,
         codes::skip,
         run::{RunMirror, RunRecord, RunWindow, WindowMirror},
         tables::{MIRRORS, RUNS, SNAPSHOTS, TAKEOVER_IMAGES, TAKEOVERS},
@@ -54,7 +54,7 @@ use tenko_ipam::{
     command::{PrefixInput, RangeInput},
 };
 use tenko_jobs::{
-    Clock, JobState, MockClock, StepHandler, TAKEOVER_SILENCE,
+    JobState, StepContext, StepHandler, TAKEOVER_SILENCE,
     tables::JOBS,
     testing::{TestEngine, manual},
 };
@@ -126,7 +126,15 @@ struct Probe {
     sizes: Mutex<Vec<usize>>,
     fail_at: Mutex<Option<usize>>,
     before: Mutex<Vec<Hook>>,
+    pause: Mutex<Option<Pause>>,
 }
+
+/// Before proposal `.0` the probe says so on `.1` and waits for `.2`.
+type Pause = (
+    usize,
+    tokio::sync::oneshot::Sender<()>,
+    tokio::sync::oneshot::Receiver<()>,
+);
 
 impl Probe {
     fn sizes(&self) -> Vec<usize> {
@@ -138,6 +146,10 @@ impl Probe {
 
     fn fail_at(&self, proposal: usize) {
         *self.fail_at.lock().unwrap_or_else(PoisonError::into_inner) = Some(proposal);
+    }
+
+    fn pause(&self, pause: Pause) {
+        *self.pause.lock().unwrap_or_else(PoisonError::into_inner) = Some(pause);
     }
 
     /// Before each of the next proposals, one hook's batch lands first.
@@ -174,6 +186,16 @@ impl Store for Probe {
             sizes.push(batch.payload_size());
             sizes.len()
         };
+        let pause = {
+            let mut pause = self.pause.lock().unwrap_or_else(PoisonError::into_inner);
+            pause
+                .take_if(|(at, ..)| *at == number)
+                .map(|(_, reached, go)| (reached, go))
+        };
+        if let Some((reached, go)) = pause {
+            reached.send(()).expect("the test waits");
+            go.await.expect("the test lets it go");
+        }
         if *self.fail_at.lock().unwrap_or_else(PoisonError::into_inner) == Some(number) {
             return Err(StoreError::Stopped);
         }
@@ -400,6 +422,122 @@ impl Lab {
         self.store.propose(batch).await.expect("written");
     }
 
+    /// The mirror's row, `stored` as its snapshot and `run` with its window bound to the
+    /// stored configuration.
+    async fn store_run(&self, run: DelegationId, stored: &Snapshot) {
+        let record = RunRecord {
+            id: run,
+            domain: name(FORWARD),
+            created_at: self.now,
+            sittings: Vec::new(),
+            mirrors: vec![RunMirror {
+                server: "dhcp1.lan.example.test".parse().expect("fqdn"),
+                mirror: self.mirror,
+            }],
+            window: Some(RunWindow {
+                started_by: "admin".to_owned(),
+                started_at: self.now,
+                mirrors: vec![WindowMirror {
+                    mirror: self.mirror,
+                    hash: stored.hash.clone(),
+                }],
+            }),
+        };
+        let mut batch = WriteBatch::for_request(&self.cx());
+        let mirror = mirror_row(self, ApiTokenId::generate());
+        batch
+            .put_typed(&MIRRORS, &self.mirror, &mirror)
+            .expect("mirror");
+        batch
+            .put_typed(&SNAPSHOTS, &self.mirror, stored)
+            .expect("snapshot");
+        batch.put_typed(&RUNS, &run, &record).expect("run");
+        self.propose(batch).await;
+    }
+
+    /// `job`'s takeover record, silencing.
+    async fn silencing(&self, job: JobId) -> TakeoverId {
+        let id = TakeoverId::for_job(job);
+        let record = Takeover {
+            id,
+            mirror: self.mirror,
+            scope: NET.parse().expect("net"),
+            sequence: 7,
+            state: TakeoverState::Silencing,
+            counts: TakeoverCounts::default(),
+            adopted_leases: Vec::new(),
+            adopted_names: Vec::new(),
+            frozen_names: Vec::new(),
+            skipped: Vec::new(),
+            before: Vec::new(),
+            partner: None,
+            job,
+            at: self.now,
+            by: UserId::generate(),
+            run: None,
+            silencing_at: Some(self.now),
+            source_back_at: None,
+            committed_at: None,
+            final_seq: BTreeMap::new(),
+            stopped_at: None,
+        };
+        let mut batch = WriteBatch::for_request(&self.cx());
+        batch.put_typed(&TAKEOVERS, &id, &record).expect("record");
+        self.propose(batch).await;
+        id
+    }
+
+    /// The commit as the DDNS worker sees it: the scope enabled, and the worker running
+    /// until the token is canceled.
+    async fn commit(
+        &self,
+    ) -> (
+        tokio_util::sync::CancellationToken,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use tenko_core::cluster::LeaderService as _;
+        ConfigService::with_direct_jobs(Arc::new(self.store.clone()))
+            .update_scope(
+                &person(),
+                self.scope,
+                ScopeChange {
+                    enabled: Some(true),
+                    ..ScopeChange::default()
+                },
+                None,
+            )
+            .await
+            .expect("commit");
+        let worker = DdnsService::new(
+            Arc::new(self.store.clone()),
+            Arc::clone(&self.zones),
+            Arc::new(|_: &dyn ReadView| DdnsProfile::HOME),
+            DdnsSettings {
+                spacing: Duration::from_millis(10),
+                ..DdnsSettings::default()
+            },
+        );
+        let stop = tokio_util::sync::CancellationToken::new();
+        let run = tokio::spawn({
+            let stop = stop.clone();
+            async move { worker.run(0, stop).await.expect("stopped") }
+        });
+        (stop, run)
+    }
+
+    /// The A, DHCID and PTR of `label` at `last`: none left.
+    async fn nothing_of(&self, label: &str, last: u8) {
+        assert_eq!(self.rrset(label, Rtype::A).await, None);
+        assert_eq!(self.rrset(label, DHCID).await, None);
+        let ptr = key(
+            self.reverse,
+            &name(&format!("{last}.{REVERSE}")),
+            Rtype::PTR,
+        );
+        let view = self.view().await;
+        assert_eq!(view.get_typed(&RRSETS, &ptr).expect("read"), None);
+    }
+
     /// The A, DHCID and PTR Windows wrote for client `k` at `last` named `label`, frozen by
     /// the flip (`transfer`).
     async fn windows(&self, last: u8, k: u8, label: &str) {
@@ -525,16 +663,41 @@ impl Lab {
         job: JobId,
         pushes: &[Snapshot],
     ) -> Result<images::Pass, tenko_jobs::StepError> {
+        self.pass_until(job, pushes, deadline(60)).await
+    }
+
+    async fn pass_until(
+        &self,
+        job: JobId,
+        pushes: &[Snapshot],
+        until: Timestamp,
+    ) -> Result<images::Pass, tenko_jobs::StepError> {
         let checked = self.checked().await;
-        adopt_pass(&self.writer, (&self.cx(), None), job, &checked, pushes, &[]).await
+        let (cx, fence) = (self.cx(), (&[][..], until));
+        adopt_pass(
+            &self.writer,
+            (&cx, None),
+            job,
+            &checked,
+            pushes.to_vec(),
+            fence,
+        )
+        .await
     }
 
     async fn restore(&self, job: JobId) {
         let checked = self.checked().await;
-        restore_job(&self.writer, &self.cx(), job, &checked)
+        restore_job(&self.writer, &self.cx(), job, &checked, deadline(60))
             .await
             .expect("restored");
     }
+}
+
+/// `secs` from now on the system clock, the lab writer's.
+fn deadline(secs: u64) -> Timestamp {
+    Timestamp::now()
+        .checked_add(Duration::from_secs(secs))
+        .expect("time")
 }
 
 async fn zone(zones: &ZoneService, apex: &str) -> ZoneId {
@@ -563,7 +726,6 @@ async fn zone(zones: &ZoneService, apex: &str) -> ZoneId {
 /// keeps B's, and touches no third party's record.
 #[tokio::test]
 async fn a_new_client_at_an_adopted_address_leaves_no_name_of_the_old_one() {
-    use tenko_core::cluster::LeaderService as _;
     let lab = Lab::new().await;
     lab.windows(51, 1, "pc1").await;
     lab.windows(99, 9, "other").await;
@@ -585,38 +747,13 @@ async fn a_new_client_at_an_adopted_address_leaves_no_name_of_the_old_one() {
         rows.iter().find(|(_, k, _)| *k == key).cloned()
     };
     let third = other(&lab.data().await);
-    ConfigService::with_direct_jobs(Arc::new(lab.store.clone()))
-        .update_scope(
-            &person(),
-            lab.scope,
-            ScopeChange {
-                enabled: Some(true),
-                ..ScopeChange::default()
-            },
-            None,
-        )
-        .await
-        .expect("commit");
-    let worker = DdnsService::new(
-        Arc::new(lab.store.clone()),
-        Arc::clone(&lab.zones),
-        Arc::new(|_: &dyn ReadView| DdnsProfile::HOME),
-        DdnsSettings {
-            spacing: Duration::from_millis(10),
-            ..DdnsSettings::default()
-        },
-    );
-    let stop = tokio_util::sync::CancellationToken::new();
-    let run = tokio::spawn({
-        let stop = stop.clone();
-        async move { worker.run(0, stop).await }
-    });
+    let (stop, run) = lab.commit().await;
     tenko_core::testing::wait_until_async("the old client's name removed", async || {
         lab.rrset("pc1", Rtype::A).await.is_none()
     })
     .await;
     stop.cancel();
-    run.await.expect("worker").expect("stopped");
+    run.await.expect("worker");
     assert_eq!(lab.rrset("pc1", DHCID).await, None);
     let ptr = (lab.view().await)
         .get_typed(
@@ -649,6 +786,37 @@ async fn a_new_client_at_an_adopted_address_leaves_no_name_of_the_old_one() {
         [Rdata::from_data(&RecordData::A { address: ip(51) })]
     );
     assert_eq!(other(&lab.data().await), third, "a third party's record");
+}
+
+/// The delta gives an adopted address to a new client under the same name: the name's
+/// DHCID becomes the new client's, so after the commit the worker removes the name at that
+/// client's release and leaves none of its records.
+#[tokio::test]
+async fn the_same_name_for_a_new_client_leaves_nothing_after_its_release() {
+    let lab = Lab::new().await;
+    lab.windows(53, 1, "pc1").await;
+    let job = JobId::generate();
+    lab.pass(job, &[lab.push(7, vec![lab.lease(53, 1, "pc1")])])
+        .await
+        .expect("pass");
+    lab.pass(job, &[lab.push(8, vec![lab.lease(53, 2, "pc1")])])
+        .await
+        .expect("delta");
+    let (stop, run) = lab.commit().await;
+    let row = lab.row(53).await.expect("row");
+    let mut batch = WriteBatch::for_request(&lab.cx());
+    let released = expired(&row, NodeId(1), Timestamp::now());
+    batch
+        .put_typed(&LEASES, &(row.vrf, ip(53)), &released)
+        .expect("row");
+    lab.propose(batch).await;
+    tenko_core::testing::wait_until_async("the name removed", async || {
+        lab.rrset("pc1", Rtype::A).await.is_none()
+    })
+    .await;
+    stop.cancel();
+    run.await.expect("worker");
+    lab.nothing_of("pc1", 53).await;
 }
 
 /// Step 1 stores `Checked` as CBOR, which steps 2 and 3 and the rollback read back whole.
@@ -875,35 +1043,7 @@ async fn rollback_after_crash_between_chunks_restores_all() {
         lab.windows(last, last, &format!("h{last}")).await;
     }
     let job = JobId::generate();
-    let takeover = TakeoverId::for_job(job);
-    let record = Takeover {
-        id: takeover,
-        mirror: lab.mirror,
-        scope: NET.parse().expect("net"),
-        sequence: 7,
-        state: TakeoverState::Silencing,
-        counts: TakeoverCounts::default(),
-        adopted_leases: Vec::new(),
-        adopted_names: Vec::new(),
-        frozen_names: Vec::new(),
-        skipped: Vec::new(),
-        before: Vec::new(),
-        partner: None,
-        job,
-        at: lab.now,
-        by: UserId::generate(),
-        run: None,
-        silencing_at: Some(lab.now),
-        source_back_at: None,
-        committed_at: None,
-        final_seq: BTreeMap::new(),
-        stopped_at: None,
-    };
-    let mut batch = WriteBatch::for_request(&lab.cx());
-    batch
-        .put_typed(&TAKEOVERS, &takeover, &record)
-        .expect("record");
-    lab.propose(batch).await;
+    let takeover = lab.silencing(job).await;
     let before = lab.data().await;
     lab.probe.fail_at(3);
     let leases = (90..95)
@@ -930,7 +1070,13 @@ async fn rollback_after_crash_between_chunks_restores_all() {
         .expect("read")
         .expect("row");
     assert_eq!(record.state, TakeoverState::RolledBack);
-    assert_ne!(lab.audits(audit::TAKEOVER_RESTORE.as_str()).await.len(), 0);
+    let audits = lab.audits(audit::TAKEOVER_RESTORE.as_str()).await;
+    let state = |record: &AuditRecord| record.draft.details.context.get("state").cloned();
+    assert_eq!(
+        audits.last().and_then(state).as_deref(),
+        Some("rolled_back"),
+        "the record's change is audited"
+    );
 }
 
 /// Step 3 twice, then the delta's end of a lease no push holds, then the rollback: the
@@ -952,6 +1098,14 @@ async fn step3_twice_end_then_rollback_restores_the_first_before() {
         .expect("delta");
     let ended = lab.row(102).await.expect("row");
     assert_eq!(ended.state, BindingState::Expired);
+    // The next delta finds .102 absent but ended already: its audit names nothing ended.
+    lab.pass(job, &[lab.push(9, vec![lab.lease(101, 1, "one")])])
+        .await
+        .expect("delta again");
+    let ends: Vec<String> = (lab.audits(audit::TAKEOVER_ADOPT.as_str()).await.iter())
+        .filter_map(|record| record.draft.details.context.get("ended").cloned())
+        .collect();
+    assert_eq!(ends, ["192.0.2.102", ""]);
     // The expiry service ends .101 since.
     let aged = expired(&lab.row(101).await.expect("row"), NodeId(1), lab.now);
     let view = lab.view().await;
@@ -966,27 +1120,27 @@ async fn step3_twice_end_then_rollback_restores_the_first_before() {
     assert_eq!(lab.data().await, before);
 }
 
-/// Another writer that moves a row a chunk read (the name's DHCID set) is waited out three times;
-/// the fourth attempt lands, and the counts are the chunk's once. A fourth loss fails the
-/// pass.
+/// Another writer that moves a row a chunk read (the name's DHCID set) is waited out as
+/// long as the deadline allows: five losses, then the chunk lands and counts once; past
+/// the deadline the pass fails.
 #[tokio::test]
-async fn another_writer_is_retried_three_times_then_fails() {
-    let soa = |lab: &Lab| {
+async fn another_writer_is_retried_until_the_deadline() {
+    let dhcid_set = |lab: &Lab| {
         let key = RRSETS.key(&lab.rrset_key("pc1", DHCID));
         move |store: &MemStore| rewrite(store, RRSETS.name(), &key)
     };
     let lab = Lab::new().await;
     lab.windows(111, 1, "pc1").await;
     lab.probe
-        .interfere((0..3).map(|_| Box::new(soa(&lab)) as Hook).collect());
+        .interfere((0..5).map(|_| Box::new(dhcid_set(&lab)) as Hook).collect());
     let pass = lab
         .pass(
             JobId::generate(),
             &[lab.push(7, vec![lab.lease(111, 1, "pc1")])],
         )
         .await
-        .expect("the fourth attempt lands");
-    assert_eq!(lab.probe.sizes().len(), 4);
+        .expect("the sixth attempt lands");
+    assert_eq!(lab.probe.sizes().len(), 6);
     assert_eq!(
         (pass.counts.leases_adopted, pass.counts.names_adopted),
         (1, 1)
@@ -994,17 +1148,61 @@ async fn another_writer_is_retried_three_times_then_fails() {
 
     let lab = Lab::new().await;
     lab.windows(111, 1, "pc1").await;
-    lab.probe
-        .interfere((0..4).map(|_| Box::new(soa(&lab)) as Hook).collect());
+    lab.probe.interfere(
+        (0..100)
+            .map(|_| Box::new(dhcid_set(&lab)) as Hook)
+            .collect(),
+    );
     let error = lab
-        .pass(
+        .pass_until(
             JobId::generate(),
             &[lab.push(7, vec![lab.lease(111, 1, "pc1")])],
+            deadline(1),
         )
         .await
-        .expect_err("four losses");
+        .expect_err("past the deadline");
     assert_eq!(version_failure(&error), [RRSETS.name().to_string()]);
-    assert_eq!(lab.probe.sizes().len(), 4);
+    let tries = lab.probe.sizes().len();
+    assert!((4..100).contains(&tries), "{tries}");
+}
+
+/// The restore waits out other writers as long as its deadline allows: four record batches
+/// refused on a moved image, and the takeover record moved before its write, still end in
+/// a full restore and a record rolled back.
+#[tokio::test]
+async fn the_restore_waits_out_other_writers() {
+    let lab = Lab::new().await;
+    lab.windows(161, 1, "pc1").await;
+    let job = JobId::generate();
+    let takeover = lab.silencing(job).await;
+    let before = lab.data().await;
+    lab.pass(job, &[lab.push(7, vec![lab.lease(161, 1, "pc1")])])
+        .await
+        .expect("pass");
+    let view = lab.view().await;
+    let range = KeyRange::prefix(tenko_core::codec::encode_key(&(job, ImageKind::RrSet)));
+    let (image, _) = (view
+        .scan(TAKEOVER_IMAGES.name(), range, 1, false)
+        .expect("scan"))
+    .into_iter()
+    .next()
+    .expect("an image");
+    drop(view);
+    let moved = move |store: &MemStore| rewrite(store, TAKEOVER_IMAGES.name(), &image);
+    let record = TAKEOVERS.key(&takeover);
+    let nothing =
+        |_: &MemStore| WriteBatch::new(Principal::system(SystemComponent::Jobs), Timestamp::now());
+    let mut hooks: Vec<Hook> = (0..4).map(|_| Box::new(moved.clone()) as Hook).collect();
+    hooks.extend([Box::new(nothing) as Hook, Box::new(nothing)]);
+    hooks.push(Box::new(move |store: &MemStore| {
+        rewrite(store, TAKEOVERS.name(), &record)
+    }));
+    lab.probe.interfere(hooks);
+    lab.restore(job).await;
+    assert_eq!(lab.data().await, before);
+    let view = lab.view().await;
+    let (record, _) = (view.get_typed(&TAKEOVERS, &takeover).expect("read")).expect("row");
+    assert_eq!(record.state, TakeoverState::RolledBack);
 }
 
 /// A row of `Checked` that moved fails the pass at once, without a retry.
@@ -1054,89 +1252,305 @@ async fn cancel_between_chunks_fences_late_chunk() {
     ]);
     let checked = lab.checked().await;
     let push = [lab.push(7, vec![lab.lease(131, 1, "a"), lab.lease(132, 2, "b")])];
-    let error = adopt_pass(&lab.writer, (&lab.cx(), None), job, &checked, &push, &fence)
-        .await
-        .expect_err("fenced");
+    let cx = lab.cx();
+    let error = adopt_pass(
+        &lab.writer,
+        (&cx, None),
+        job,
+        &checked,
+        push.to_vec(),
+        (&fence, deadline(60)),
+    )
+    .await
+    .expect_err("fenced");
     assert_eq!(version_failure(&error), [JOBS.name().to_string()]);
     assert_eq!(lab.probe.sizes().len(), 2, "no retry");
     assert!(lab.row(131).await.is_some() && lab.row(132).await.is_none());
 }
 
-/// The worst chunk a /24 gives (every address with a name of 250 octets, its A, DHCID and
-/// PTR converted, its DHCID replaced) stays under an eighth of the store's 16 MiB batch limit, scaled to a full
-/// chunk of `CHUNK_LEASES`.
+/// The worst chunk the delta can give: per lease a 250-octet name whose A, DHCID and PTR
+/// are converted and whose owner row is cleared, its DHCID replaced (another client than
+/// the one Windows' DHCID names), and the client's row at another address ended. Its size,
+/// scaled to `CHUNK_LEASES`, stays under 2 MiB, an eighth of the store's batch limit.
 #[tokio::test]
 async fn the_worst_chunk_stays_under_an_eighth_of_the_limit() {
+    // Half of the /24: each lease's client has its other row in the other half.
+    const N: u8 = 127;
     let lab = Lab::new().await;
     let long = |last: u8| {
         let label = |c: char| c.to_string().repeat(63);
         format!(
-            "{}{last:03}.{}.{}.{}",
+            "{}{last:03}.{}.{}.{}.{FORWARD}",
             "a".repeat(60),
             label('b'),
             label('c'),
             "d".repeat(40)
         )
     };
+    let vrf = (lab.view().await)
+        .get_typed(&tenko_ipam::tables::PREFIXES, &lab.scope)
+        .expect("read")
+        .expect("prefix")
+        .0
+        .vrf;
+    let writer = lab
+        .checked()
+        .await
+        .writers
+        .into_iter()
+        .next()
+        .expect("writer");
+    let mut batch = WriteBatch::for_request(&lab.cx());
     let mut leases = Vec::new();
-    for last in 1..=254 {
-        lab.windows(last, last, &long(last)).await;
-        // A host name with dots is adopted only in full, under the zone.
-        // Another client than Windows' DHCID names: the identity is guessed and every
-        // DHCID changes, so each name also gets its journal records.
-        leases.push(lab.lease(
-            last,
-            last.wrapping_add(1),
-            &format!("{}.{FORWARD}", long(last)),
-        ));
+    for last in 1..=N {
+        let host = long(last);
+        let label = host
+            .strip_suffix(&format!(".{FORWARD}"))
+            .expect("under the zone");
+        lab.windows(last, last, label).await;
+        let owner = NameOwnerKey {
+            zone: lab.forward,
+            scope: ScopeName::DEFAULT,
+            name: name(&host),
+        };
+        let held = NameOwner {
+            sid: None,
+            principal: writer.clone(),
+            since: lab.now,
+            hold_until: None,
+            how: OwnerSource::default(),
+        };
+        batch.put_typed(&NAME_OWNERS, &owner, &held).expect("owner");
+        let k = last + N;
+        let client = tenko_dhcp::adopt::identity(
+            &IrClientId {
+                mac: Some(MacAddr::new(mac(k))),
+                client_id: None,
+            },
+            None,
+        )
+        .0;
+        let other = tenko_dhcp::lease::PendingChange::new(
+            tenko_core::dhcp::LeaseEventKind::Granted,
+            vrf,
+            lab.scope,
+            ip(k),
+            client.htype,
+            &client.chaddr.0,
+            client.client_id.as_ref().map(|id| id.0.as_slice()),
+            BindingState::Active,
+            lab.now,
+            lab.now.checked_add(Duration::from_secs(900)).expect("time"),
+        )
+        .to_lease(NodeId(1), None);
+        batch
+            .put_typed(&LEASES, &(vrf, ip(k)), &other)
+            .expect("row");
+        leases.push(lab.lease(last, k, &host));
     }
+    lab.propose(batch).await;
     let pass = lab
         .pass(JobId::generate(), &[lab.push(7, leases)])
         .await
         .expect("pass");
-    assert_eq!(pass.counts.names_adopted, 254);
+    assert_eq!(
+        (pass.counts.names_adopted, pass.counts.leases_guessed),
+        (u32::from(N), u32::from(N))
+    );
+    assert_eq!(
+        lab.row(2 * N).await.expect("row").state,
+        BindingState::Expired,
+        "the client's other row is ended"
+    );
     let largest = lab.probe.sizes().into_iter().max().expect("a chunk");
-    let scaled = largest * images::CHUNK_LEASES / 254.min(images::CHUNK_LEASES);
-    println!("largest chunk payload_size: {largest} bytes; scaled to a full chunk: {scaled}");
-    assert!(scaled < 16 * 1024 * 1024 / 8, "{scaled}");
+    let per_lease = largest / usize::from(N);
+    let scaled = per_lease * images::CHUNK_LEASES;
+    println!(
+        "largest chunk payload_size: {largest} bytes for {N} leases; {per_lease} a lease; {scaled} for CHUNK_LEASES"
+    );
+    assert!(scaled < 2 * 1024 * 1024, "{scaled}");
 }
 
-/// Step 3 adopts from the stored snapshot with the leases of the newest push held on this
-/// node, when it carries the same configuration; another configuration is not used.
+/// Step 3 adopts only from pushes this node holds with the configuration the run's window
+/// bound, in the stored snapshot's frame; with another configuration or none held there is
+/// nothing to adopt from, never the stored snapshot's leases.
 #[tokio::test]
-async fn final_push_takes_the_newest_leases_of_the_same_configuration() {
+async fn final_pushes_take_only_held_pushes_of_the_bound_configuration() {
     let lab = Lab::new().await;
-    let token = ApiTokenId::generate();
-    let stored = lab.push(5, vec![lab.lease(141, 1, "a")]);
-    let mirror = mirror_row(&lab, token);
-    let mut batch = WriteBatch::for_request(&lab.cx());
-    batch
-        .put_typed(&MIRRORS, &lab.mirror, &mirror)
-        .expect("mirror");
-    batch
-        .put_typed(&SNAPSHOTS, &lab.mirror, &stored)
-        .expect("snapshot");
-    lab.propose(batch).await;
-    let newest = |hash: Vec<u8>| -> NewestFn {
-        let leases = vec![lab.lease(141, 1, "a"), lab.lease(142, 2, "b")];
-        let held = Arc::new(NewestLeases {
-            sequence: 6,
-            hash,
-            taken_at: lab.now,
-            received: lab.now,
-            leases,
-            losses: Vec::new(),
-            bindings: None,
-            dns_user: None,
-        });
-        Arc::new(move |_, got| (got == token).then(|| Arc::clone(&held)))
-    };
+    let run = DelegationId::generate();
+    lab.store_run(run, &lab.push(5, vec![lab.lease(141, 1, "a")]))
+        .await;
     let view = lab.view().await;
-    let push =
-        job::final_push(view.as_ref(), &newest(stored.hash.0.clone()), lab.mirror).expect("push");
-    assert_eq!((push.sequence, push.envelope.dhcp.leases.len()), (6, 2));
-    let push = job::final_push(view.as_ref(), &newest(vec![1; 32]), lab.mirror).expect("push");
-    assert_eq!((push.sequence, push.envelope.dhcp.leases.len()), (5, 1));
+    let pushes = |newest: NewestFn| {
+        job::final_pushes(view.as_ref(), &newest, run, &[lab.mirror]).expect("read")
+    };
+    let fresh = lab.push(6, vec![lab.lease(141, 1, "a"), lab.lease(142, 2, "b")]);
+    let got = pushes(held(&fresh)).expect("held");
+    assert_eq!((got[0].sequence, got[0].envelope.dhcp.leases.len()), (6, 2));
+    let mut other = fresh.clone();
+    other.hash = HexBytes(vec![1; 32]);
+    assert!(pushes(held(&other)).is_none(), "another configuration");
+    assert!(pushes(Arc::new(|_, _| None)).is_none(), "no push held");
+}
+
+/// After a restart between chunks this node holds no push: step 3 run again waits for the
+/// next one and changes no row.
+#[tokio::test]
+async fn step3_after_a_restart_waits_for_a_push_and_changes_nothing() {
+    let mut engine = TestEngine::new();
+    let (lab, spec, _) = takeover_job(&mut engine).await;
+    let id = engine
+        .engine
+        .submit(spec.clone(), &engine.ctx())
+        .await
+        .expect("job");
+    // Step 1 finished, and the first chunk landed before the restart.
+    let view = lab.view().await;
+    let (mut record, _) = (view.get_typed(&JOBS, &id).expect("read")).expect("job");
+    drop(view);
+    let output = tenko_core::codec::to_cbor(&lab.checked().await).expect("cbor");
+    record.steps[0].output = Some(HexBytes(output.to_vec()));
+    let mut batch = WriteBatch::for_request(&lab.cx());
+    batch.put_typed(&JOBS, &id, &record).expect("job");
+    lab.propose(batch).await;
+    lab.pass(id, &[lab.push(6, vec![lab.lease(151, 1, "a")])])
+        .await
+        .expect("the first chunk");
+    let before = lab.data().await;
+    let steps = Arc::new(TakeoverSteps {
+        writer: lab.writer.clone(),
+        newest: Arc::new(|_, _| None),
+        check: fixed(lab.checked().await),
+        poll: Duration::from_millis(10),
+    });
+    let adopt = (steps.handlers().into_iter())
+        .find(|handler| handler.kind() == job::ADOPT)
+        .expect("step 3");
+    let cx = step_cx(&lab, id, 2);
+    let waited = tokio::time::timeout(
+        // test-lint: allow deadline the step not ending in time is what this test checks
+        Duration::from_millis(300),
+        adopt.execute(&spec.steps[2].params.0, &cx),
+    )
+    .await;
+    // test-lint: allow is-err the only error is the timeout's Elapsed, which carries nothing
+    assert!(waited.is_err(), "step 3 waits: {waited:?}");
+    assert_eq!(lab.data().await, before);
+}
+
+/// Step 1's compensation without its output (step 1 never finished) writes nothing.
+#[tokio::test]
+async fn compensation_without_a_check_writes_nothing() {
+    let lab = Lab::new().await;
+    let steps = Arc::new(TakeoverSteps {
+        writer: lab.writer.clone(),
+        newest: Arc::new(|_, _| None),
+        check: fixed(lab.checked().await),
+        poll: Duration::from_millis(10),
+    });
+    let check = (steps.handlers().into_iter())
+        .find(|handler| handler.kind() == job::CHECK)
+        .expect("step 1");
+    let cx = step_cx(&lab, JobId::generate(), 0);
+    check
+        .compensate(&[], None, &cx)
+        .await
+        .expect("nothing to restore");
+    assert_eq!(lab.probe.sizes(), Vec::<usize>::new());
+}
+
+/// A cancel while step 3 runs: the next chunk fails on the job record, the step ends as
+/// the engine's cancel, and the job ends canceled with every row restored.
+#[tokio::test]
+async fn a_cancel_during_step3_ends_canceled_and_restores() {
+    let mut engine = TestEngine::new();
+    let (lab, spec, before) = takeover_job(&mut engine).await;
+    let (reached, at) = tokio::sync::oneshot::channel();
+    let (go, wait) = tokio::sync::oneshot::channel();
+    lab.probe.pause((2, reached, wait));
+    let id = engine
+        .engine
+        .submit(spec, &engine.ctx())
+        .await
+        .expect("job");
+    let driver = engine.engine.clone();
+    let drive = tokio::spawn(async move { driver.drive_once(id).await });
+    at.await.expect("the second chunk");
+    engine
+        .engine
+        .cancel(id, &engine.ctx())
+        .await
+        .expect("cancel");
+    go.send(()).expect("the chunk waits");
+    let job = drive.await.expect("drive").expect("driven");
+    assert_eq!(job.state, JobState::Canceled, "{:?}", job.error);
+    assert_eq!(lab.images(id).await, 0);
+    assert_eq!(lab.data().await, before);
+}
+
+/// The context a step of `job` runs with on the lab's store, without a deadline.
+fn step_cx(lab: &Lab, job: JobId, step: u16) -> StepContext {
+    StepContext {
+        job,
+        step,
+        attempt: 1,
+        request: lab.cx(),
+        store: Arc::new(lab.store.clone()),
+        deadline: None,
+    }
+}
+
+/// The newest push this node holds for every mirror: `push`'s leases and configuration.
+fn held(push: &Snapshot) -> NewestFn {
+    let newest = Arc::new(NewestLeases {
+        sequence: push.sequence,
+        hash: push.hash.0.clone(),
+        taken_at: push.envelope.taken_at,
+        received: push.received,
+        leases: push.envelope.dhcp.leases.clone(),
+        losses: Vec::new(),
+        bindings: None,
+    });
+    Arc::new(move |_, _| Some(Arc::clone(&newest)))
+}
+
+/// A takeover job of the lab's mirror on `engine`, one lease a chunk: Windows' records of
+/// .151 and .152, the mirror, its stored snapshot of both, the run with its window bound
+/// to it, a newer push of both held, the steps registered; with the job's spec and the
+/// data before it.
+async fn takeover_job(
+    engine: &mut TestEngine,
+) -> (Lab, tenko_jobs::JobSpec, Vec<(String, Vec<u8>, Vec<u8>)>) {
+    let mut lab = Lab::on(engine.store.clone()).await;
+    lab.writer.chunk = 1;
+    lab.writer.clock = Arc::new(engine.clock.clone());
+    lab.windows(151, 1, "a").await;
+    lab.windows(152, 2, "b").await;
+    let run = DelegationId::generate();
+    let stored = lab.push(5, vec![lab.lease(151, 1, "a"), lab.lease(152, 2, "b")]);
+    lab.store_run(run, &stored).await;
+    let before = lab.data().await;
+    let mut newer = stored.clone();
+    newer.sequence = 6;
+    let steps = Arc::new(TakeoverSteps {
+        writer: lab.writer.clone(),
+        newest: held(&newer),
+        check: fixed(lab.checked().await),
+        poll: Duration::from_millis(10),
+    });
+    for handler in steps.handlers() {
+        engine.register(handler);
+    }
+    let params = Params {
+        run,
+        mirror: lab.mirror,
+        scope: NET.parse().expect("net"),
+        starts: BTreeMap::from([(lab.mirror, 5)]),
+    };
+    let mut spec = no_plan_spec(&lab, &params);
+    spec.targets
+        .extend([ObjectRef::from(lab.forward), ObjectRef::from(lab.reverse)]);
+    (lab, spec, before)
 }
 
 fn mirror_row(lab: &Lab, token: ApiTokenId) -> Mirror {
@@ -1203,84 +1617,9 @@ async fn spec_targets_the_scope_and_the_zones_it_can_write() {
 #[tokio::test]
 async fn own_error_failure_still_restores() {
     let mut engine = TestEngine::new();
-    let mut lab = Lab::on(engine.store.clone()).await;
-    lab.writer.chunk = 1;
-    lab.windows(151, 1, "a").await;
-    lab.windows(152, 2, "b").await;
-    let token = ApiTokenId::generate();
-    let run = DelegationId::generate();
-    let stored = lab.push(5, vec![lab.lease(151, 1, "a"), lab.lease(152, 2, "b")]);
-    let mut batch = WriteBatch::for_request(&lab.cx());
-    batch
-        .put_typed(&MIRRORS, &lab.mirror, &mirror_row(&lab, token))
-        .expect("mirror");
-    batch
-        .put_typed(&SNAPSHOTS, &lab.mirror, &stored)
-        .expect("snapshot");
-    batch
-        .put_typed(
-            &RUNS,
-            &run,
-            &RunRecord {
-                id: run,
-                domain: name(FORWARD),
-                created_at: lab.now,
-                sittings: Vec::new(),
-                mirrors: vec![RunMirror {
-                    server: "dhcp1.lan.example.test".parse().expect("fqdn"),
-                    mirror: lab.mirror,
-                }],
-                window: Some(RunWindow {
-                    started_by: "admin".to_owned(),
-                    started_at: lab.now,
-                    mirrors: vec![WindowMirror {
-                        mirror: lab.mirror,
-                        hash: stored.hash.clone(),
-                    }],
-                }),
-            },
-        )
-        .expect("run");
-    lab.propose(batch).await;
-    let before = lab.data().await;
-    let held = Arc::new(NewestLeases {
-        sequence: 6,
-        hash: stored.hash.0.clone(),
-        taken_at: lab.now,
-        received: lab.now,
-        leases: stored.envelope.dhcp.leases.clone(),
-        losses: Vec::new(),
-        bindings: None,
-        dns_user: None,
-    });
-    let newest: NewestFn = Arc::new(move |_, _| Some(Arc::clone(&held)));
-    let checked = lab.checked().await;
-    let check = fixed(checked);
-    let clock: Arc<dyn Clock> = Arc::new(engine.clock.clone());
-    let steps = Arc::new(TakeoverSteps {
-        writer: lab.writer.clone(),
-        newest,
-        check,
-        clock,
-        poll: Duration::from_millis(10),
-    });
-    for handler in steps.handlers() {
-        engine.register(handler);
-    }
+    let (lab, spec, before) = takeover_job(&mut engine).await;
     // The second chunk's proposal fails: step 3's own error, not an abort.
     lab.probe.fail_at(2);
-    let params = Params {
-        run,
-        mirror: lab.mirror,
-        scope: NET.parse().expect("net"),
-        starts: BTreeMap::from([(lab.mirror, 5)]),
-    };
-    let view = lab.view().await;
-    let mut spec = job::spec(view.as_ref(), &params, lab.scope, Duration::from_secs(60))
-        .unwrap_or_else(|_| no_plan_spec(&lab, &params));
-    spec.targets
-        .extend([ObjectRef::from(lab.forward), ObjectRef::from(lab.reverse)]);
-    drop(view);
     let id = engine
         .engine
         .submit(spec, &engine.ctx())
@@ -1331,7 +1670,6 @@ async fn check_refuses_a_zone_outside_the_targets() {
         writer: lab.writer.clone(),
         newest: Arc::new(|_, _| None),
         check,
-        clock: Arc::new(MockClock::default()),
         poll: Duration::from_millis(10),
     });
     let handlers: Vec<Arc<dyn StepHandler>> = steps.handlers();
