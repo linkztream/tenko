@@ -15,6 +15,9 @@
 //! - A name that holds records of another origin of the other family (a manual A, a
 //!   manual AAAA, an IPAM host with only an IPv4 address) is refused, and the holder of a
 //!   name keeps updating it with its own DHCID.
+//! - A disabled scope of either family keeps the names its leases hold, by its domain
+//!   option when it names no forward zone, and creates none; DDNS turned off on it, or
+//!   its deletion, removes them.
 
 use std::{
     fmt::Write as _,
@@ -29,7 +32,7 @@ use tenko_core::{
     cluster::LeaderService as _,
     dhcp::{
         BindingState, ClientKey, DdnsConflict, DdnsPolicy, DdnsState, Lease, Lease6, Lease6Kind,
-        Scope6Settings,
+        OptionOwner, OptionSpace, Scope6Settings,
         tables::{LEASES, LEASES6},
     },
     dns::{
@@ -43,6 +46,7 @@ use tenko_core::{
 use tenko_dhcp::{
     config::{
         ConfigService,
+        options::OptionInput,
         scopes::{NewScope, ScopeChange},
     },
     ddns::{DdnsProfile, DdnsService, DdnsSettings, dhcid, plan::DHCID},
@@ -1064,4 +1068,144 @@ async fn a_steady_flow_of_both_families_writes_one_set_a_spacing_to_each_zone() 
         "the lone lease's name came {:?} after its commit",
         times[sets].saturating_since(asked)
     );
+}
+
+/// Changes the scope with `prefix` as an operator does.
+async fn change_scope(lab: &Lab, prefix: PrefixId, change: ScopeChange) {
+    lab.config
+        .update_scope(&cx(), prefix, change, None)
+        .await
+        .expect("scope");
+}
+
+fn disabled() -> ScopeChange {
+    ScopeChange {
+        enabled: Some(false),
+        ..ScopeChange::default()
+    }
+}
+
+// WP14.2 T4w (pending F213.2): names live as long as their lease row.
+/// Two disabled scopes that name no forward zone, the DHCPv4 one with the domain option of
+/// the server, the DHCPv6 one with its own: their leases keep the names they hold; a new
+/// client at an address whose earlier client's names are removed (the removal proves the
+/// new lease was planned) gets none; deleting the scopes removes the names.
+#[tokio::test]
+async fn disabled_scopes_of_both_families_keep_names_by_their_domain_option_and_create_none() {
+    let lab = lab().await;
+    for prefix in [lab.scope4, lab.scope6] {
+        let ddns = Some(DdnsPolicy {
+            enabled: true,
+            ..DdnsPolicy::default()
+        });
+        let change = ScopeChange {
+            ddns,
+            ..ScopeChange::default()
+        };
+        change_scope(&lab, prefix, change).await;
+    }
+    let domains = [
+        (
+            OptionOwner::Server,
+            OptionSpace::dhcp4(),
+            15,
+            &b"example.test"[..],
+        ),
+        (
+            OptionOwner::Scope(lab.scope6),
+            OptionSpace::dhcp6(),
+            24,
+            &b"\x07example\x04test\x00"[..],
+        ),
+    ];
+    for (owner, space, code, data) in domains {
+        let input = OptionInput {
+            space,
+            code,
+            data: Some(data.to_vec()),
+            typed: None,
+        };
+        lab.config
+            .set_option_set(&cx(), owner, vec![input], None)
+            .await
+            .expect("the domain option");
+    }
+    let flags = ClientFqdn::FLAG_S;
+    lab.commit4(lab.lease4_rfc4361(100, 1, 1, ("laptop", flags)))
+        .await;
+    lab.commit4(lab.lease4_rfc4361(101, 2, 1, ("old4", flags)))
+        .await;
+    lab.commit6(lab.lease6(0x100, 3, Some(("phone", FLAGS_S_E))))
+        .await;
+    lab.commit6(lab.lease6(0x101, 4, Some(("old6", FLAGS_S_E))))
+        .await;
+    let held = async |a: &str, aaaa: &str| {
+        !lab.a(&format!("{a}.{FORWARD}")).await.is_empty()
+            && !lab.aaaa(&format!("{aaaa}.{FORWARD}")).await.is_empty()
+    };
+    wait_until_async("the names by the domain options", async || {
+        held("laptop", "phone").await && held("old4", "old6").await
+    })
+    .await;
+
+    change_scope(&lab, lab.scope4, disabled()).await;
+    change_scope(&lab, lab.scope6, disabled()).await;
+    lab.commit4(lab.lease4_rfc4361(101, 5, 1, ("new4", flags)))
+        .await;
+    lab.commit6(lab.lease6(0x101, 6, Some(("new6", FLAGS_S_E))))
+        .await;
+    wait_until_async("the earlier clients' names gone", async || {
+        lab.a(&format!("old4.{FORWARD}")).await.is_empty()
+            && lab.aaaa(&format!("old6.{FORWARD}")).await.is_empty()
+            && lab.ptr4(101).await.is_none()
+            && lab.ptr6(0x101).await.is_none()
+    })
+    .await;
+    assert_eq!(
+        lab.a(&format!("new4.{FORWARD}")).await,
+        Vec::<RecordData>::new()
+    );
+    assert_eq!(
+        lab.aaaa(&format!("new6.{FORWARD}")).await,
+        Vec::<RecordData>::new()
+    );
+    assert!(held("laptop", "phone").await, "the held names stay");
+    assert!(lab.ptr6(0x100).await.is_some() && lab.ptr4(100).await.is_some());
+
+    for prefix in [lab.scope4, lab.scope6] {
+        lab.config
+            .delete_scope(&cx(), prefix, None)
+            .await
+            .expect("delete");
+    }
+    wait_until_async("the names gone with the scopes", async || {
+        lab.a(&format!("laptop.{FORWARD}")).await.is_empty()
+            && lab.aaaa(&format!("phone.{FORWARD}")).await.is_empty()
+            && lab.ptr4(100).await.is_none()
+            && lab.ptr6(0x100).await.is_none()
+    })
+    .await;
+}
+
+/// DDNS turned off on a disabled DHCPv6 scope removes its leases' names.
+#[tokio::test]
+async fn ddns_off_on_a_disabled_dhcpv6_scope_removes_its_names() {
+    let lab = lab().await;
+    lab.commit6(lab.lease6(0x100, 1, Some(("phone", FLAGS_S_E))))
+        .await;
+    wait_until_async("the name", async || {
+        lab.aaaa(&format!("phone.{FORWARD}")).await == vec![aaaa_of(0x100)]
+            && lab.ptr6(0x100).await.is_some()
+    })
+    .await;
+    change_scope(&lab, lab.scope6, disabled()).await;
+    let off = ScopeChange {
+        ddns: Some(DdnsPolicy::default()),
+        ..ScopeChange::default()
+    };
+    change_scope(&lab, lab.scope6, off).await;
+    wait_until_async("the name gone", async || {
+        lab.aaaa(&format!("phone.{FORWARD}")).await.is_empty() && lab.ptr6(0x100).await.is_none()
+    })
+    .await;
 }
