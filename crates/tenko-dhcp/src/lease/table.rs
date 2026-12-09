@@ -89,7 +89,7 @@ pub struct LeaseIndex {
     // WP14.2: membership stands in for the adoption mark on the DORA path, whose rows do not
     // decode it.
     /// The keyed hash of a scope, a hardware type and a `chaddr`, to the adopted rows of that
-    /// hardware address there and whether each one's identity was guessed (the rekey rule).
+    /// hardware address there and whether each one's identity was guessed (the guessed-identity rule).
     adopted: HashMap<u64, Vec<(Key, bool)>>,
     hasher: RandomState,
     revision: Revision,
@@ -508,7 +508,13 @@ impl LeaseTable for LeaseIndex {
             .map_or(0, |count| *count as usize)
     }
 
-    fn rekey(&self, scope: PrefixId, htype: u8, chaddr: &[u8]) -> Option<LeaseView<'_>> {
+    fn guessed(
+        &self,
+        scope: PrefixId,
+        htype: u8,
+        chaddr: &[u8],
+        now: Timestamp,
+    ) -> Option<LeaseView<'_>> {
         // Nothing to hash on a node without adopted rows: the miss of a new client.
         if self.adopted.is_empty() {
             return None;
@@ -523,7 +529,12 @@ impl LeaseTable for LeaseIndex {
                 continue;
             };
             let client = row.client();
-            if row.scope != scope || client.htype() != htype || client.chaddr() != chaddr {
+            if row.scope != scope
+                || client.htype() != htype
+                || client.chaddr() != chaddr
+                || row.state != BindingState::Active
+                || row.ends <= super::batch::reuse_now(now, row.cltt)
+            {
                 continue;
             }
             if found.is_some() {
@@ -540,7 +551,10 @@ impl LeaseTable for LeaseIndex {
             && self
                 .adopted
                 .get(&self.hardware_hash(lease.scope, lease.client.htype(), lease.client.chaddr()))
-                .is_some_and(|keys| keys.iter().any(|(key, _)| *key == (lease.vrf, lease.addr)))
+                .is_some_and(|keys| {
+                    keys.iter()
+                        .any(|(key, guessed)| *key == (lease.vrf, lease.addr) && !guessed)
+                })
     }
 }
 

@@ -44339,7 +44339,7 @@
       },
       "Adopted": {
         "type": "object",
-        "description": "Where an adopted lease row came from (WP14.0, plan section 2.8): the mirror and the\nsnapshot the takeover used, and whether the client's identity was guessed. A row carries\nit from the takeover until the client's first REQUEST, whatever key the request uses;\nthe engine's rekey rule reads it on a RENEWING, REBINDING or INIT-REBOOT request whose\n`chaddr` equals the row's MAC address while another identity keys the row.",
+        "description": "Where an adopted lease row came from (WP14.0, plan section 2.8): the mirror and the\nsnapshot the takeover used, and whether the client's identity was guessed. A row carries\nit from the takeover until the client's first REQUEST; a guessed identity's mark stays\nuntil the row is released or ends, and while it stays a request with the row's hardware\naddress and no option 61, or option 61 of that hardware type and address, is the row's\nclient (the engine's guessed-identity rule; the row's identity is never rewritten).",
         "required": [
           "mirror",
           "sequence"
@@ -61519,7 +61519,7 @@
             "oneOf": [
               {
                 "$ref": "#/components/schemas/Adopted",
-                "description": "Set by a takeover on a row it made from a mirrored lease, cleared by the client's\nfirst REQUEST; while set, the engine's rekey rule lets a request from the row's MAC\naddress claim the row under the identity it presents ([`Adopted`])."
+                "description": "Set by a takeover on a row it made from a mirrored lease and cleared by the client's\nfirst REQUEST; a guessed identity's mark stays while the same client holds the\nbinding, and while set the client of either form of the row's hardware address is\nthe row's client ([`Adopted`])."
               },
               {
                 "type": "null"

@@ -42,12 +42,12 @@ use std::{
 
 use tenko_core::testing::wait_until_async;
 use tenko_core::{
-    AddressId, NodeId, PrefixId, Principal, RangeId, RequestCtx, SystemComponent, Timestamp,
-    UserId, VrfId,
+    AddressId, MirrorId, NodeId, PrefixId, Principal, RangeId, RequestCtx, SystemComponent,
+    Timestamp, UserId, VrfId,
     cluster::{LEADER_EPOCH, LeaderService as _},
     dhcp::{
-        BindingState, ClientKey, DdnsConflict, DdnsNames, DdnsPolicy, DdnsState, Lease,
-        tables::LEASES,
+        Adopted, BindingState, ClientKey, DdnsConflict, DdnsNames, DdnsPolicy, DdnsState, Lease,
+        LeaseEventKind, tables::LEASES,
     },
     dns::{
         DnsName, Origin, RecordData, RrSet, RrSetKey, Rtype, ScopeName, SerialPolicy, SoaDefaults,
@@ -69,6 +69,7 @@ use tenko_dhcp::{
         metrics::{OLDEST, OUTCOMES, Outcome, QUEUE},
         plan::DHCID,
     },
+    lease::PendingChange,
     v4::ClientFqdn,
 };
 use tenko_dns::zone::{
@@ -1493,6 +1494,91 @@ async fn names_come_on_ack_and_go_on_release_and_expiry() {
         .await;
     wait_until_async("the name for the third client", async || {
         lab.a("laptop.lan.example.test").await == vec![a_of(52)]
+    })
+    .await;
+}
+
+/// WP14.2: a takeover's row whose identity was guessed (option 61 of type 1 with the MAC
+/// address) keeps that identity when its client renews or releases under either form of its
+/// hardware address, as the committer writes the row: the names stay under their DHCID,
+/// nothing is refused or written again, and the release removes them.
+#[tokio::test]
+async fn a_guessed_identity_keeps_its_names_under_either_form() {
+    let lab = lab(DdnsProfile::HOME, UpdatePolicy::default()).await;
+    let type1 = [&[1][..], &mac(4)].concat();
+    let mut adopted = lab.lease(53, 4, Some(("printer", ClientFqdn::FLAG_S)), None);
+    adopted.client.client_id = Some(HexBytes(type1.clone()));
+    adopted.adopted = Some(Adopted {
+        mirror: MirrorId::generate(),
+        sequence: 7,
+        guessed: true,
+    });
+    lab.commit(adopted.clone()).await;
+    let expected = dhcid::dhcid(&adopted.client, &name("printer.lan.example.test"));
+    wait_until_async("the names", async || {
+        lab.ddns(53).await.dhcid.as_ref().map(|id| &id.0) == Some(&expected)
+            && lab.a("printer.lan.example.test").await == vec![a_of(53)]
+    })
+    .await;
+    let sets = async || {
+        (
+            lab.rrset(lab.forward, "printer.lan.example.test", Rtype::A)
+                .await,
+            lab.rrset(lab.forward, "printer.lan.example.test", DHCID)
+                .await,
+        )
+    };
+    let before = sets().await;
+    // The committer's row for a change under each form, the option 81 name included.
+    let written = async |kind, state, client_id: Option<&[u8]>| {
+        let view = lab.store.read(ReadConsistency::Local).await.expect("view");
+        let (held, _) = view
+            .get_typed(&LEASES, &(lab.vrf, ip(53)))
+            .expect("row")
+            .expect("lease");
+        let now = Timestamp::now();
+        let ends = now.checked_add(Duration::from_secs(3_600)).expect("end");
+        let change = PendingChange::new(
+            kind,
+            lab.vrf,
+            lab.scope,
+            ip(53),
+            1,
+            &mac(4),
+            client_id,
+            state,
+            now,
+            ends,
+        );
+        let mut lease = change.to_lease(NodeId(1), Some(&held));
+        lease.ddns = held.ddns;
+        lease
+    };
+    for client_id in [None, Some(type1.as_slice()), None] {
+        let mut lease = written(LeaseEventKind::Renewed, BindingState::Active, client_id).await;
+        lease.fqdn = Some("printer".to_owned());
+        assert_eq!(lease.client, adopted.client, "{client_id:?}");
+        lab.commit(lease).await;
+    }
+    // A later client's name: once it is written, the worker has taken the renewals.
+    lab.commit(lab.lease(54, 5, Some(("probe", ClientFqdn::FLAG_S)), None))
+        .await;
+    wait_until_async("the later name", async || {
+        lab.a("probe.lan.example.test").await == vec![a_of(54)]
+    })
+    .await;
+    assert_eq!(sets().await, before, "nothing written again");
+    let state = lab.ddns(53).await;
+    assert_eq!(
+        (state.dhcid.map(|id| id.0), state.last_error),
+        (Some(expected), None)
+    );
+    assert_eq!(lab.a("printer.lan.example.test").await, vec![a_of(53)]);
+    let released = written(LeaseEventKind::Released, BindingState::Released, None).await;
+    assert_eq!(released.client, adopted.client);
+    lab.commit(released).await;
+    wait_until_async("the removal", async || {
+        lab.a("printer.lan.example.test").await.is_empty() && lab.ptr(53).await.is_none()
     })
     .await;
 }

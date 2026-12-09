@@ -6866,9 +6866,10 @@ export interface components {
         /**
          * @description Where an adopted lease row came from (WP14.0, plan section 2.8): the mirror and the
          *     snapshot the takeover used, and whether the client's identity was guessed. A row carries
-         *     it from the takeover until the client's first REQUEST, whatever key the request uses;
-         *     the engine's rekey rule reads it on a RENEWING, REBINDING or INIT-REBOOT request whose
-         *     `chaddr` equals the row's MAC address while another identity keys the row.
+         *     it from the takeover until the client's first REQUEST; a guessed identity's mark stays
+         *     until the row is released or ends, and while it stays a request with the row's hardware
+         *     address and no option 61, or option 61 of that hardware type and address, is the row's
+         *     client (the engine's guessed-identity rule; the row's identity is never rewritten).
          */
         Adopted: {
             /**

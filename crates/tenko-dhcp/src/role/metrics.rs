@@ -316,7 +316,6 @@ pub fn register(registry: &Registry) {
     registry.register(&lease::STORE_REFUSED);
     registry.register(&crate::limits::LIMITED);
     registry.register(&crate::limits::RENEWALS_CACHED);
-    registry.register(&lease::REKEYS);
     registry.register(&lease::EXPIRED);
     registry.register(&lease::HISTORY_ROWS);
     registry.register(&lease::HISTORY_PURGED);

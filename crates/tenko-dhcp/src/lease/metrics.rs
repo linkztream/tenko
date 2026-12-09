@@ -76,9 +76,6 @@ pub static DROPPED: CounterVec = CounterVec::fixed(
 /// `tenko_dhcp_store_refused_total`: lease writes the store refused.
 pub static STORE_REFUSED: Counter = Counter::new(families::STORE_REFUSED);
 
-/// `tenko_dhcp_rekeys_total`: adopted rows a client took by the rekey rule (WP14.2).
-pub static REKEYS: Counter = Counter::new(families::REKEYS);
-
 /// `tenko_dhcp_commit_duration_seconds`: from the hand-off to the commit, in microseconds.
 pub static COMMIT_DURATION: Histogram = Histogram::new(families::COMMIT_DURATION);
 

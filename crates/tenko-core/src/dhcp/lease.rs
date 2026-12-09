@@ -347,18 +347,20 @@ pub struct Lease {
     pub granted: Option<Timestamp>,
     // WP14.0: the adoption of a mirrored lease (Windows takeover plan section 2.8, ADR
     // 0034). A cold field with a serde default, as `granted`: the data format stays.
-    /// Set by a takeover on a row it made from a mirrored lease, cleared by the client's
-    /// first REQUEST; while set, the engine's rekey rule lets a request from the row's MAC
-    /// address claim the row under the identity it presents ([`Adopted`]).
+    /// Set by a takeover on a row it made from a mirrored lease and cleared by the client's
+    /// first REQUEST; a guessed identity's mark stays while the same client holds the
+    /// binding, and while set the client of either form of the row's hardware address is
+    /// the row's client ([`Adopted`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub adopted: Option<Adopted>,
 }
 
 /// Where an adopted lease row came from (WP14.0, plan section 2.8): the mirror and the
 /// snapshot the takeover used, and whether the client's identity was guessed. A row carries
-/// it from the takeover until the client's first REQUEST, whatever key the request uses;
-/// the engine's rekey rule reads it on a RENEWING, REBINDING or INIT-REBOOT request whose
-/// `chaddr` equals the row's MAC address while another identity keys the row.
+/// it from the takeover until the client's first REQUEST; a guessed identity's mark stays
+/// until the row is released or ends, and while it stays a request with the row's hardware
+/// address and no option 61, or option 61 of that hardware type and address, is the row's
+/// client (the engine's guessed-identity rule; the row's identity is never rewritten).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, ToSchema)]
 pub struct Adopted {
     /// The mirrored source the lease came from.
@@ -372,7 +374,7 @@ pub struct Adopted {
 }
 
 impl Lease {
-    /// Whether the row was made by a takeover and the client has not asked for it yet.
+    /// Whether the row carries a takeover's adoption mark ([`Lease::adopted`]).
     pub const fn is_adopted(&self) -> bool {
         self.adopted.is_some()
     }

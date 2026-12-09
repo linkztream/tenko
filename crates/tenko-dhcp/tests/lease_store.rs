@@ -493,10 +493,10 @@ async fn stopping_fails_what_is_still_queued() {
     assert!(done[0].outcome.is_err());
 }
 
-// WP14.2: the rekey rule at the committer.
+// WP14.2: a takeover's guessed identity at the committer.
 
-/// A bound row of client `k` at 192.0.2.60 with a host name, adopted by a takeover that
-/// guessed its identity (option 61 of type 1 with the MAC address) when `guessed`.
+/// A bound row of client `k` at 192.0.2.60 with a host name and the identity a takeover
+/// guesses (option 61 of type 1 with the MAC address), adopted with `guessed` when given.
 fn adopted_row(vrf: VrfId, scope: PrefixId, k: u32, adopted: Option<bool>) -> Lease {
     let granted = change(
         LeaseEventKind::Granted,
@@ -519,9 +519,10 @@ fn adopted_row(vrf: VrfId, scope: PrefixId, k: u32, adopted: Option<bool>) -> Le
     lease
 }
 
-/// Client `k`'s renewal of 192.0.2.60 under its own identity, flagged by the engine.
-fn rekeying(vrf: VrfId, scope: PrefixId, k: u32) -> PendingChange {
-    let mut renewal = change(
+/// Client `k`'s renewal of 192.0.2.60; an even `k` below 256 sends no option 61, the
+/// other form of its hardware address.
+fn renewal(vrf: VrfId, scope: PrefixId, k: u32) -> PendingChange {
+    change(
         LeaseEventKind::Renewed,
         vrf,
         scope,
@@ -530,12 +531,11 @@ fn rekeying(vrf: VrfId, scope: PrefixId, k: u32) -> PendingChange {
         BindingState::Active,
         from_now(1),
         from_now(7_200),
-    );
-    renewal.rekey_adopted = true;
-    renewal
+    )
 }
 
-/// Commits `change` on a committer whose table holds `held`; its outcome and the row after.
+/// Commits `change` on a committer whose table holds `held`: its outcome, the row after and
+/// the count of refusals for another client's row.
 async fn commit_over(
     held: Lease,
     change: &PendingChange,
@@ -556,32 +556,32 @@ async fn commit_over(
 }
 
 #[tokio::test]
-async fn a_rekey_takes_the_guessed_row_and_is_counted() {
+async fn the_other_form_renews_a_guessed_row_and_keeps_its_identity_and_mark() {
     let (vrf, scope) = (VrfId::generate(), PrefixId::generate());
-    let before = metrics::REKEYS.get();
-    let (outcome, row, _) = commit_over(
-        adopted_row(vrf, scope, 1, Some(true)),
-        &rekeying(vrf, scope, 1),
-    )
-    .await;
+    let held = adopted_row(vrf, scope, 2, Some(true));
+    let (outcome, row, _) = commit_over(held.clone(), &renewal(vrf, scope, 2)).await;
     assert!(outcome.is_ok(), "{outcome:?}");
-    assert_eq!(row.client.identity(), identity_of(1));
+    assert_eq!(
+        row.client, held.client,
+        "the stored identity, byte for byte"
+    );
+    assert_eq!(
+        row.adopted, held.adopted,
+        "the mark stays while the client holds it"
+    );
     assert_eq!(
         row.hostname.as_deref(),
         Some("printer"),
-        "the client's own names stay"
+        "the same client's names"
     );
-    assert_eq!(row.adopted, None);
-    assert_eq!(metrics::REKEYS.get(), before + 1);
 }
 
 #[tokio::test]
-async fn a_rekey_whose_row_lost_its_guess_before_the_commit_is_refused() {
+async fn the_other_form_of_a_row_that_lost_its_guess_before_the_commit_is_refused() {
     let (vrf, scope) = (VrfId::generate(), PrefixId::generate());
-    let before = metrics::REKEYS.get();
     for adopted in [None, Some(false)] {
-        let held = adopted_row(vrf, scope, 1, adopted);
-        let (outcome, row, refused) = commit_over(held.clone(), &rekeying(vrf, scope, 1)).await;
+        let held = adopted_row(vrf, scope, 2, adopted);
+        let (outcome, row, refused) = commit_over(held.clone(), &renewal(vrf, scope, 2)).await;
         assert!(
             matches!(outcome, Err(CommitError::Refused(_))),
             "{adopted:?}"
@@ -589,23 +589,16 @@ async fn a_rekey_whose_row_lost_its_guess_before_the_commit_is_refused() {
         assert_eq!(refused, 1);
         assert_eq!(row, held, "{adopted:?}");
     }
-    assert_eq!(metrics::REKEYS.get(), before);
 }
 
 #[tokio::test]
-async fn a_rekey_over_another_clients_released_row_carries_nothing_over() {
+async fn after_a_release_the_other_form_is_another_client_and_carries_nothing_over() {
     let (vrf, scope) = (VrfId::generate(), PrefixId::generate());
-    let mut released = adopted_row(vrf, scope, 2, None);
+    let mut released = adopted_row(vrf, scope, 2, Some(true));
     released.state = BindingState::Released;
     released.fqdn = Some("printer.example.com".to_owned());
-    let before = metrics::REKEYS.get();
-    let (outcome, row, _) = commit_over(released, &rekeying(vrf, scope, 1)).await;
+    let (outcome, row, _) = commit_over(released, &renewal(vrf, scope, 2)).await;
     assert!(outcome.is_ok(), "{outcome:?}");
-    assert_eq!(row.client.identity(), identity_of(1));
-    assert_eq!((row.hostname, row.fqdn), (None, None));
-    assert_eq!(
-        metrics::REKEYS.get(),
-        before,
-        "no rekey of another client's row"
-    );
+    assert_eq!(row.client.identity(), identity_of(2));
+    assert_eq!((row.hostname, row.fqdn, row.adopted), (None, None, None));
 }
