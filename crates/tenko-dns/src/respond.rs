@@ -778,9 +778,10 @@ impl<R: Resolver> Responder<R> {
             .is_err()
         {
             answer.clear();
-            // An UPDATE over UDP gets the empty TC answer and retries over TCP. It always
-            // fits the update's length: the header and zone are the update's own, and the
-            // bare OPT (11 octets) comes only where the update carried an OPT of 11 or more.
+            // An UPDATE over UDP gets the empty TC answer and retries over TCP. For a literal
+            // zone name it fits the update's length: the header and zone are copied from the
+            // update, and the bare OPT (11 octets) comes only where the update carried an OPT,
+            // which is at least 11 octets. Otherwise the `max_len` check drops the packet.
             if request.opcode == crate::update::message::OPCODE_UPDATE {
                 answer.truncated = true;
             } else {
