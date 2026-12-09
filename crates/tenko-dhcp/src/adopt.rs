@@ -10,8 +10,7 @@
 //! the rows, their client index entries and a version precondition on each row, built by
 //! [`batch::build`] as the role's own commits are, and the row bytes before and after for
 //! the job's before-images. [`end`] ends this job's rows at [`Plan::absent`], [`restore`]
-//! puts a rollback's rows back. [`adopt`] is the steps composed for one view. Nothing here
-//! writes to the store.
+//! puts a rollback's rows back. Nothing here writes to the store.
 //!
 //! | Row at the address | What happens |
 //! |---|---|
@@ -194,12 +193,14 @@ pub struct Image {
     pub after: Bytes,
 }
 
-/// The result of [`adopt`], and the tally of a pass of the takeover job.
+/// The tally of a pass of the takeover job, and its changes.
 #[derive(Debug, Clone, Default)]
 pub struct Adoption {
     /// The changes, in address order.
     pub changes: Vec<Change>,
-    /// The leases skipped and the names left to IPAM, by address.
+    /// What was skipped, with the reasons: the skipped leases and names, and the PTRs left
+    /// beside an adopted name, which no count holds (so the list can be longer than
+    /// `leases_skipped` and `names_skipped` together).
     pub skipped: Vec<SkippedItem>,
     /// The lease counts; the name counts are the zone side's, except `names_skipped` for the
     /// addresses IPAM names.
