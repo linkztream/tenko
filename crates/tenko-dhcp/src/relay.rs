@@ -312,7 +312,8 @@ pub struct RelayReport {
 impl RelayReport {
     /// When the entry of relay prefix `relay` last sent a packet for its `link` that no
     /// served scope took: what a takeover's check reads, `relay` and `link` as the stored
-    /// entry names them.
+    /// entry names them. A host that forges a trusted relay's source address can drive it,
+    /// so a consumer takes it as a hint only.
     pub fn seen_at(&self, relay: IpNet, link: IpNet) -> Option<Timestamp> {
         (self.seen.iter())
             .find(|seen| seen.relay == relay && seen.link == link)

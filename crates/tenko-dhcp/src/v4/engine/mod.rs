@@ -946,6 +946,10 @@ fn request(
                 ctx.leases
                     .by_client(sibling.prefix, client.identity)
                     .is_some()
+                    // WP14.2: both forms of a guessed identity get the same answer.
+                    || ask(ctx, client, scope, None)
+                        .guessed_row(sibling.prefix)
+                        .is_some()
             });
         if !known {
             return Action::Ignore(IgnoreReason::NoRecord);
@@ -1002,7 +1006,7 @@ fn request(
         // The renewal cache: an early renewal of the client's lease is answered from the
         // stored row for the time it has left; nothing is written.
         // WP14.0: an adopted row commits its first REQUEST, which clears its mark.
-        Some(lease) if !ctx.leases.is_adopted(lease) => {
+        Some(lease) if !ctx.leases.is_adopted_unguessed(lease) => {
             if let Some(left) = cached(lease, limits.renew_cache_percent, granted, ctx.now) {
                 crate::limits::RENEWALS_CACHED.inc();
                 let grant = assemble::LeaseGrant {
@@ -1043,8 +1047,7 @@ fn request(
     let key = offer_key(client, choice);
     // WP14.2: the client's own bound row needs no hold; under a guessed identity the other
     // form of its hardware address may hold an offer of it.
-    let own = holder && bound.is_some();
-    if !ctx.offers.hold(home.prefix, target, key, until, ctx.now) && !own {
+    if !ctx.offers.hold(home.prefix, target, key, until, ctx.now) && bound.is_none() {
         return refuse(scratch, b"the address is not available");
     }
     let kind = match (bound.is_some(), state) {

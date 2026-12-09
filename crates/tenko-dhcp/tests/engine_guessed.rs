@@ -474,8 +474,9 @@ fn a_third_identifier_is_another_client_on_every_path() {
 }
 
 /// No equivalence for a row whose identity was not guessed, or with two adopted rows of one
-/// MAC address in the scope: the other form's renewal gets a NAK as before, and the
-/// committer refuses such a change of either row.
+/// MAC address in the scope: the other form's renewal gets a NAK as before. The committer
+/// refuses the other form over a row not guessed or of another MAC address; that the row is
+/// the only one of its MAC address is the engine's check, which the committer cannot see.
 #[test]
 fn no_other_form_without_a_guess_or_with_two_rows() {
     let [renew, ..] = renewals(Form::Hardware, LOCAL, RELAYED);
@@ -549,6 +550,46 @@ fn an_ended_row_of_the_same_mac_does_not_block_the_other_form() {
     let (action, change) = tables.run(&renew);
     assert!(is_ack(action), "{action:?}");
     assert_eq!(change.addr, LOCAL);
+}
+
+/// An INIT-REBOOT for another address than the guessed row's gets the same answer under
+/// either form: both are known, so both get a NAK.
+#[test]
+fn an_init_reboot_for_another_address_gets_the_same_answer_under_either_form() {
+    let tables = guessed();
+    let answers = BOTH.map(|form| {
+        let [reboot, ..] = others(form, None, ip("198.51.100.140"));
+        outcome(tables.run(&reboot).0)
+    });
+    assert_eq!(answers[0], answers[1]);
+    assert_eq!(answers[0], "reply Nak");
+}
+
+/// The committer judges the guessed row bound by the clock guard's time as the engine does:
+/// during a forward hold, the other form's renewal 30 s after the row's end by the wall
+/// clock renews the row, keeping its identity and mark.
+#[test]
+fn the_commit_recheck_uses_the_clock_guard_as_the_engine_does() {
+    let mut tables = Tables::new();
+    tables.adopt(CLIENT, Form::Type1, LOCAL, true);
+    let held = tables.index.lease(tables.world.vrf, LOCAL).expect("a row");
+    let change = PendingChange::new(
+        LeaseEventKind::Renewed,
+        tables.world.vrf,
+        held.scope,
+        LOCAL,
+        1,
+        &mac(CLIENT),
+        None,
+        BindingState::Active,
+        at(3_630),
+        at(7_200),
+    );
+    let _hold = tenko_core::clock::testing::hold_jump(60_000, t0());
+    assert!(change.is_guessed_form_of(&held));
+    assert!(!batch::held_by_other(&change, Some(&held), at(3_630)));
+    let lease = change.to_lease(NodeId(1), Some(&held));
+    assert_eq!((lease.client, lease.adopted), (held.client, held.adopted));
 }
 
 /// The row's identity is byte-identical after any number of renewals under either form.
