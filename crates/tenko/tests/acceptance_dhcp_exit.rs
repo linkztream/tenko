@@ -209,13 +209,54 @@ fn e24_dhcp_07_twenty_kills_lose_no_acknowledged_lease() {
 #[ignore = "the five power-offs of the lab VM are the owner's step (phase-3-exit.md section 6)"]
 fn e24_ops_02_five_power_offs_of_the_lab_vm_lose_no_acknowledged_lease() {
     let path = newest_result("-m32-");
-    let (text, _) = verdict(&path, "E24 (OPS-02), M32");
-    let runs = text.matches("POWER-OFF OK").count();
+    let (text, line) = verdict(&path, "E24 (OPS-02), M32");
     assert!(
-        runs >= 5,
-        "E24 (OPS-02), M32: {} records {runs} checked power-offs, not 5",
+        says(&line, "PASS"),
+        "E24 (OPS-02), M32: {} carries `{line}`, not `Verdict: PASS`",
         path.display()
     );
+    let runs = power_off_runs(&text);
+    assert!(
+        five_power_offs(&runs),
+        "E24 (OPS-02), M32: {} records the checked runs {runs:?}, not five distinct rising ones",
+        path.display()
+    );
+}
+
+/// The run numbers of the lines that start with `POWER-OFF OK run <n>:` (the result line of
+/// `verify_after_power_off`), in file order; a line of prose never starts so.
+fn power_off_runs(text: &str) -> Vec<u64> {
+    text.lines()
+        .filter_map(|line| {
+            let (run, _) = line.strip_prefix("POWER-OFF OK run ")?.split_once(':')?;
+            run.parse().ok()
+        })
+        .collect()
+}
+
+/// Five checked power-offs: at least five runs, each above the one before (a re-check of
+/// one run, or a repeated line, is no second power-off).
+fn five_power_offs(runs: &[u64]) -> bool {
+    runs.len() >= 5 && runs.windows(2).all(|pair| pair[0] < pair[1])
+}
+
+#[test]
+fn only_five_distinct_rising_power_off_lines_count() {
+    let procedure = "Expect five `POWER-OFF OK run <n>:` lines. POWER-OFF OK\n\
+                     It prints `POWER-OFF OK` with the counts.\n";
+    assert_eq!(power_off_runs(procedure), Vec::<u64>::new());
+    let lines = |runs: &[u64]| {
+        let lines: Vec<String> = runs
+            .iter()
+            .map(|run| format!("POWER-OFF OK run {run}: residual 0 hand-overs {{}}"))
+            .collect();
+        lines.join("\n")
+    };
+    let checked = |runs: &[u64]| five_power_offs(&power_off_runs(&lines(runs)));
+    assert!(checked(&[1, 2, 4, 5, 6]));
+    assert!(!checked(&[1, 2, 2, 3, 4]));
+    assert!(!checked(&[1, 2, 3, 4]));
+    assert!(!checked(&[5, 4, 3, 2, 1]));
 }
 
 /// E31, API-14 and API-15: the DHCPv4 and DHCPv6 fuzz targets (wire formats, options,
