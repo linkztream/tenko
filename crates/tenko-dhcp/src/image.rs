@@ -60,6 +60,17 @@ impl PoolImage {
     }
 }
 
+// WP14.2 T4w: what the DDNS worker needs of a disabled scope; the role never serves it.
+/// The DDNS part of a disabled scope.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DisabledScope {
+    /// The scope's stored DDNS settings.
+    pub ddns: DdnsPolicy,
+    /// Its domain option as the scope would serve it, merged over the server's and its
+    /// shared network's levels: option 15 of a DHCPv4 scope, option 24 of a DHCPv6 one.
+    pub domain: Option<OptionValue>,
+}
+
 /// One enabled DHCPv4 scope, precompiled.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScopeImage {
@@ -184,8 +195,8 @@ pub struct ConfigImage {
     /// The limits as stored (`dhcp.settings.limits`); the profile fills the unset ones.
     limits: tenko_core::dhcp::DhcpLimits,
     // WP14.2 T4w: kept apart from `scopes`, so a disabled scope is never served.
-    /// The stored DDNS settings of each disabled scope of a live network, both families.
-    disabled_ddns: BTreeMap<PrefixId, DdnsPolicy>,
+    /// The DDNS part of each disabled scope of a live network, both families.
+    disabled: BTreeMap<PrefixId, DisabledScope>,
 }
 
 impl ConfigImage {
@@ -204,10 +215,10 @@ impl ConfigImage {
         self.scopes.iter().find(|scope| scope.prefix == prefix)
     }
 
-    /// The stored DDNS settings of the disabled scope with this prefix: its leases keep the
-    /// names they hold until they end, and get none.
-    pub fn disabled_ddns(&self, prefix: PrefixId) -> Option<&DdnsPolicy> {
-        self.disabled_ddns.get(&prefix)
+    /// The DDNS part of the disabled scope with this prefix: its leases keep the names
+    /// they hold, as long as its settings still want them, until they end, and get none.
+    pub fn disabled(&self, prefix: PrefixId) -> Option<&DisabledScope> {
+        self.disabled.get(&prefix)
     }
 
     /// The scope whose network holds `addr`: the selection by link selection, option 118,
@@ -383,9 +394,9 @@ impl ImageBuilder {
         self
     }
 
-    /// Records the DDNS settings of a disabled scope.
-    pub fn disabled_ddns(&mut self, prefix: PrefixId, ddns: DdnsPolicy) -> &mut Self {
-        self.image.disabled_ddns.insert(prefix, ddns);
+    /// Records the DDNS part of a disabled scope.
+    pub fn disabled(&mut self, prefix: PrefixId, scope: DisabledScope) -> &mut Self {
+        self.image.disabled.insert(prefix, scope);
         self
     }
 

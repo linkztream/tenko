@@ -37,7 +37,7 @@ use super::{
 };
 use crate::{
     feed::DhcpData,
-    image::{ImageBuilder, PoolImage, ReservationImage, ScopeImage},
+    image::{DisabledScope, ImageBuilder, PoolImage, ReservationImage, ScopeImage},
     v6::image::PdPool6Image,
 };
 
@@ -279,6 +279,31 @@ fn reference_identity(interface: &tenko_core::ipam::Interface) -> Option<Vec<u8>
     })
 }
 
+/// A disabled scope of a live network with the domain option of the most specific level
+/// that holds the family's code.
+fn reference_disabled(data: &DhcpData, id: PrefixId, scope: &Scope) -> Option<DisabledScope> {
+    let row = data.prefixes.get(&id).filter(|row| {
+        !scope.enabled && !row.meta.is_deleted() && row.role == PrefixRole::Network
+    })?;
+    let wanted = |value: &OptionValue| match row.cidr {
+        IpNet::V4(_) => value.space.is_dhcp4() && value.code == 15,
+        IpNet::V6(_) => value.space.is_dhcp6() && value.code == 24,
+    };
+    let owners = [
+        Some(OptionOwner::Scope(id)),
+        scope.shared_network.map(OptionOwner::SharedNetwork),
+        Some(OptionOwner::Server),
+    ];
+    let domain = owners
+        .into_iter()
+        .flatten()
+        .find_map(|owner| set(data, owner).into_iter().find(|value| wanted(value)));
+    Some(DisabledScope {
+        ddns: scope.ddns.clone(),
+        domain,
+    })
+}
+
 fn reference(data: &DhcpData) -> Built {
     let mut builder = ImageBuilder::new(data.revision);
     let mut served = BTreeSet::new();
@@ -286,13 +311,8 @@ fn reference(data: &DhcpData) -> Built {
         if let Some(image) = reference_scope(data, *id, scope) {
             served.insert(*id);
             builder.scope(image);
-        } else if !scope.enabled
-            && data
-                .prefixes
-                .get(id)
-                .is_some_and(|row| !row.meta.is_deleted() && row.role == PrefixRole::Network)
-        {
-            builder.disabled_ddns(*id, scope.ddns.clone());
+        } else if let Some(disabled) = reference_disabled(data, *id, scope) {
+            builder.disabled(*id, disabled);
         }
     }
     let mut candidates = Vec::new();
@@ -1358,18 +1378,52 @@ fn a_disabled_scope_of_a_live_network_gives_its_ddns_settings_apart_and_is_not_s
         );
         data.prefixes.insert(row.id, row);
     }
+    // The DHCPv4 domain from the server's level, the DHCPv6 one from the scope's own.
+    let v4_domain = OptionValue::v4(15, b"lan.example.test".to_vec());
+    let v6_domain = OptionValue {
+        space: OptionSpace::dhcp6(),
+        code: 24,
+        data: tenko_core::serde_util::HexBytes(b"\x03lan\x07example\x04test\x00".to_vec()),
+    };
+    for (owner, value) in [
+        (OptionOwner::Server, v4_domain.clone()),
+        (OptionOwner::Scope(v6_id), v6_domain.clone()),
+    ] {
+        data.option_sets.insert(
+            owner,
+            OptionSet {
+                owner,
+                values: vec![value],
+                updated: stamp(),
+            },
+        );
+    }
     let image = build(&data).image;
     assert_eq!(image.scopes(), &[] as &[ScopeImage]);
     assert!(image.select(Ipv4Addr::new(192, 0, 2, 10)).is_none());
     assert_eq!(image.v6().scopes().len(), 0);
-    assert_eq!(image.disabled_ddns(id), Some(&ddns));
-    assert_eq!(image.disabled_ddns(v6_id), Some(&ddns));
-    assert_eq!(image.disabled_ddns(supernet_id), None);
-    assert_eq!(image.disabled_ddns(deleted_id), None);
+    let held = |prefix| image.disabled(prefix).cloned();
+    assert_eq!(
+        held(id),
+        Some(DisabledScope {
+            ddns: ddns.clone(),
+            domain: Some(v4_domain)
+        })
+    );
+    assert_eq!(
+        held(v6_id),
+        Some(DisabledScope {
+            ddns: ddns.clone(),
+            domain: Some(v6_domain)
+        })
+    );
+    assert_eq!(held(supernet_id), None);
+    assert_eq!(held(deleted_id), None);
+    assert_same(&data);
     data.scopes.get_mut(&id).expect("scope").enabled = true;
     let image = build(&data).image;
     assert!(image.scope(id).is_some());
-    assert_eq!(image.disabled_ddns(id), None);
+    assert!(image.disabled(id).is_none());
     assert_same(&data);
 }
 

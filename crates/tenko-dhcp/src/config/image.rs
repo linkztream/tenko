@@ -26,7 +26,8 @@
 //! - **The rest.** Every filter and class by id; the enabled policies of the server and of
 //!   the scopes in the image, sorted by the builder; the clients of move jobs
 //!   (`dhcp.moving`, ADR 0027), as [`crate::moving`] serves them; apart from the scopes,
-//!   the DDNS settings of each disabled scope of a live network, for the DDNS worker only.
+//!   the DDNS settings and the domain option (15, or 24 for DHCPv6, merged as a scope's
+//!   options) of each disabled scope of a live network, for the DDNS worker only.
 //! - **DHCPv6** (WP9.1, [`crate::v6::image`]). An enabled scope whose prefix is a live IPv6
 //!   network, with the same rules for lease times, pools, exclusions and options (its
 //!   `dhcp6` values are the DHCPv6 options), its DHCPv6 settings and the Interface-Id that
@@ -46,7 +47,7 @@ use ipnet::IpNet;
 use tenko_core::{
     HostId, InterfaceId, PrefixId,
     dhcp::{
-        LeaseTimes, OptionOwner, OptionValue, ReservationCandidate, ReservationWarning,
+        LeaseTimes, OptionOwner, OptionValue, ReservationCandidate, ReservationWarning, Scope,
         check_reservations, merge, write_identity,
     },
     ipam::{Address, AssignmentMode, Interface, PrefixRole, Range, RangeRole, Status},
@@ -54,7 +55,7 @@ use tenko_core::{
 
 use crate::{
     feed::DhcpData,
-    image::{ConfigImage, ImageBuilder, PoolImage, ReservationImage, ScopeImage},
+    image::{ConfigImage, DisabledScope, ImageBuilder, PoolImage, ReservationImage, ScopeImage},
 };
 
 /// What [`build`] gives.
@@ -209,11 +210,6 @@ fn scope_image(data: &DhcpData, index: &Index<'_>, prefix: PrefixId) -> Option<S
             excluded.push((ip, ip));
         }
     }
-    let mut levels: Vec<&[OptionValue]> = vec![values(data, OptionOwner::Server)];
-    if let Some(network) = scope.shared_network {
-        levels.push(values(data, OptionOwner::SharedNetwork(network)));
-    }
-    levels.push(values(data, OptionOwner::Scope(prefix)));
     Some(ScopeImage {
         prefix,
         vrf: row.vrf,
@@ -225,18 +221,42 @@ fn scope_image(data: &DhcpData, index: &Index<'_>, prefix: PrefixId) -> Option<S
         shared_network: scope.shared_network,
         pools,
         excluded,
-        options: merge(levels),
+        options: scope_options(data, prefix, scope),
         classes: scope.classes.clone(),
         ddns: scope.ddns.clone(),
     })
 }
 
+/// A scope's options: the server's, its shared network's and its own, merged per code.
+fn scope_options(data: &DhcpData, prefix: PrefixId, scope: &Scope) -> Vec<OptionValue> {
+    let shared = scope
+        .shared_network
+        .map(|network| values(data, OptionOwner::SharedNetwork(network)));
+    merge(
+        std::iter::once(values(data, OptionOwner::Server))
+            .chain(shared)
+            .chain([values(data, OptionOwner::Scope(prefix))]),
+    )
+}
+
 // WP14.2 T4w: the DDNS worker keeps a disabled scope's names until their leases end.
-/// The DDNS settings of a disabled scope whose prefix is a live network, either family.
-fn disabled_ddns(data: &DhcpData, prefix: PrefixId) -> Option<tenko_core::dhcp::DdnsPolicy> {
+/// The DDNS part of a disabled scope whose prefix is a live network, either family.
+fn disabled(data: &DhcpData, prefix: PrefixId) -> Option<DisabledScope> {
     let scope = data.scopes.get(&prefix).filter(|scope| !scope.enabled)?;
     let row = data.prefixes.get(&prefix)?;
-    (!row.meta.is_deleted() && row.role == PrefixRole::Network).then(|| scope.ddns.clone())
+    if row.meta.is_deleted() || row.role != PrefixRole::Network {
+        return None;
+    }
+    let domain = scope_options(data, prefix, scope)
+        .into_iter()
+        .find(|value| match row.cidr {
+            IpNet::V4(_) => value.space.is_dhcp4() && value.code == 15,
+            IpNet::V6(_) => value.space.is_dhcp6() && value.code == 24,
+        });
+    Some(DisabledScope {
+        ddns: scope.ddns.clone(),
+        domain,
+    })
 }
 
 fn v6(address: IpAddr) -> Option<Ipv6Addr> {
@@ -323,11 +343,6 @@ fn scope6_image(
             excluded.push((ip, ip));
         }
     }
-    let mut levels: Vec<&[OptionValue]> = vec![values(data, OptionOwner::Server)];
-    if let Some(network) = scope.shared_network {
-        levels.push(values(data, OptionOwner::SharedNetwork(network)));
-    }
-    levels.push(values(data, OptionOwner::Scope(prefix)));
     let v6_settings = scope.v6.clone().unwrap_or_default();
     Some(Scope6Image {
         prefix,
@@ -345,7 +360,7 @@ fn scope6_image(
         pools,
         pd_pools,
         excluded,
-        options: merge(levels),
+        options: scope_options(data, prefix, scope),
         ddns: scope.ddns.clone(),
     })
 }
@@ -460,8 +475,8 @@ pub fn build(data: &DhcpData) -> Built {
         if let Some(scope) = scope_image(data, &index, *prefix) {
             served.insert(*prefix);
             builder.scope(scope);
-        } else if let Some(ddns) = disabled_ddns(data, *prefix) {
-            builder.disabled_ddns(*prefix, ddns);
+        } else if let Some(disabled) = disabled(data, *prefix) {
+            builder.disabled(*prefix, disabled);
         }
     }
     // WP9.1: the DHCPv6 part.

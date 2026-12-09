@@ -32,8 +32,10 @@
 //! loses nothing, and it never wakes on its own writes. A refusal is not retried until the
 //! lease's next change (a renewal), and a failure is retried after a pause. A change of the
 //! DHCP configuration or of the zones makes the worker read every lease again. A lease of a
-//! disabled scope keeps the names it holds until it ends, by the scope's stored settings,
-//! and gets none; one of a deleted scope loses them.
+//! disabled scope is planned by its row's policy, else by the scope's current stored
+//! settings and domain option, keep only: it keeps a name those still want until it ends,
+//! loses one they no longer want (DDNS turned off, a changed rule) and is never given one;
+//! a lease of a deleted scope loses its names.
 //!
 //! **The budget.** A batch starts when its first lease has waited the short window, but
 //! never sooner than a spacing (5 s) after the end of the last batch that proposed a change
@@ -285,7 +287,7 @@ pub fn request_of(
     trusted: bool,
 ) -> DdnsRequest {
     let served = image.scope(lease.scope).map(|scope| scope.ddns.clone());
-    let disabled = image.disabled_ddns(lease.scope);
+    let disabled = image.disabled(lease.scope).map(|scope| &scope.ddns);
     let active = lease.state == BindingState::Active
         && (!trusted || lease.ends > now)
         && (served.is_some() || disabled.is_some_and(|ddns| ddns.enabled));
@@ -332,7 +334,7 @@ pub fn request_of6(
         .v6()
         .scope(lease.scope)
         .map(|scope| scope.ddns.clone())
-        .or_else(|| image.disabled_ddns(lease.scope).cloned())
+        .or_else(|| image.disabled(lease.scope).map(|scope| scope.ddns.clone()))
         .unwrap_or_default();
     // A client time after `now` (raised after the clock stepped back) counts from now.
     let lease_secs = u32::try_from(lease.ends.saturating_since(lease.cltt.min(now)).as_secs())
@@ -359,13 +361,22 @@ pub fn request_of6(
 /// The zone of the scope's domain name: option 15 of a DHCPv4 scope, the first name of
 /// the domain list (option 24) of a DHCPv6 scope.
 fn domain_of(image: &ConfigImage, request: &DdnsRequest) -> Option<DnsName> {
+    // WP14.2 T4w: a disabled scope's domain option, merged as a served scope's.
+    let disabled = || image.disabled(request.scope)?.domain.as_ref();
     if request.addr.is_ipv6() {
-        let value = image.v6().scope(request.scope)?.option(24)?;
+        let value = image
+            .v6()
+            .scope(request.scope)
+            .and_then(|scope| scope.option(24))
+            .or_else(disabled)?;
         let list = crate::v6::option::DomainList::parse(24, &value.data.0).ok()?;
         let first = list.iter().next()?;
         return DnsName::new(&first.to_string()).ok();
     }
-    let value = image.scope(request.scope)?.option(15)?;
+    let value = image
+        .scope(request.scope)
+        .and_then(|scope| scope.option(15))
+        .or_else(disabled)?;
     let text = std::str::from_utf8(&value.data.0).ok()?;
     DnsName::new(text.trim_end_matches('\0')).ok()
 }
@@ -1253,12 +1264,6 @@ fn lease_of(
     .unzip();
     let legacy = legacy.unwrap_or_default();
     let (record, version) = record_of(view, key.0, key.1, &legacy)?;
-    // WP14.2 T4w: a disabled scope keeps the names its leases hold and creates none.
-    let request = request.filter(|request| {
-        image.disabled_ddns(request.scope).is_none()
-            || !record.forward.is_empty()
-            || record.ptr.is_some()
-    });
     if request.is_none() && version.is_none() {
         return Ok(None);
     }
@@ -1382,6 +1387,10 @@ fn plan_lease(
     let (Some(want), Some(request)) = (want, &lease.request) else {
         return parts;
     };
+    // WP14.2 T4w (pending F213.2): a disabled scope keeps or removes, never adds.
+    if image.is_some_and(|image| image.disabled(request.scope).is_some()) {
+        return parts;
+    }
     let forward_held = forward
         .as_ref()
         .is_none_or(|forward| lease.record.forward.contains(forward));
