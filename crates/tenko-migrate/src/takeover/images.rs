@@ -20,7 +20,7 @@ use std::{
 
 use bytes::Bytes;
 use tenko_core::{
-    JobId, ObjectRef, RequestCtx, Revision, TableName, Timestamp,
+    CodedError, JobId, ObjectRef, RequestCtx, Revision, TableName, Timestamp,
     audit::AuditDraft,
     codec::encode_key,
     dhcp::tables::{LEASES, SCOPES},
@@ -49,8 +49,9 @@ use tokio::sync::Mutex;
 use super::check::Checked;
 
 /// How many leases one chunk adopts. The worst lease (`tests/takeover_adopt.rs`) measured
-/// 10 300 bytes of batch, so 192 leases keep a chunk at 1.98 MiB, under 2 MiB, an eighth of the
-/// store's 16 MiB limit. Each chunk decodes the whole scope (see
+/// 10 300 bytes of batch, so 192 leases keep a chunk at 1.89 MiB, under 2 MiB, an eighth of the
+/// store's 16 MiB limit. That case leaves out another client's expired row at the lease's own
+/// address, about 600 bytes more a lease: 1.99 MiB, still under 2 MiB. Each chunk decodes the whole scope (see
 /// [`tenko_dhcp::adopt::Scope`]), so fewer chunks decode less.
 pub const CHUNK_LEASES: usize = 192;
 
@@ -116,9 +117,11 @@ pub struct Pass {
 pub(super) async fn off<T: Send + 'static>(
     work: impl FnOnce() -> Result<T, StepError> + Send + 'static,
 ) -> Result<T, StepError> {
-    tokio::task::spawn_blocking(work)
-        .await
-        .map_err(|error| StepError::InvalidParams(format!("the work stopped: {error}")))?
+    tokio::task::spawn_blocking(work).await.map_err(|error| {
+        StepError::Coded(Box::new(CodedError::internal(format!(
+            "the work stopped: {error}"
+        ))))
+    })?
 }
 
 /// The revision of `job`'s record now: a chunk that expects it fails once the job is
@@ -316,7 +319,9 @@ fn expect(batch: &mut WriteBatch, checked: &Checked, fence: &[(JobId, Revision)]
 /// Whether a refused batch is planned again: on a version precondition of a table not in
 /// `fatal`, or a store briefly without a quorum, while [`Writer::clock`] is before
 /// `deadline`, after a backoff that doubles from [`BACKOFF`] to [`MAX_BACKOFF`] with up to
-/// a quarter more, so sibling jobs do not retry in step. Returns the next attempt.
+/// a quarter more, so sibling jobs do not retry in step. Returns the next attempt. A batch
+/// retried after a `Timeout` that had in fact landed writes a second adopt audit for its
+/// chunk; the data stays right (rule 2.6 keeps the first image, `convert` skips its own set).
 async fn again(
     writer: &Writer,
     error: StepError,
@@ -624,7 +629,11 @@ fn restore_batch(
     );
     let mut batch = WriteBatch::for_request(cx);
     let records = images(view, job, ImageKind::RrSet, CHUNK_IMAGES)?;
-    let leases = images(view, job, ImageKind::Lease, CHUNK_IMAGES)?;
+    let leases = if records.is_empty() {
+        images(view, job, ImageKind::Lease, CHUNK_IMAGES)?
+    } else {
+        Vec::new()
+    };
     let left: Vec<String> = if !records.is_empty() {
         let keys = (records.iter())
             .map(|(key, ..)| RRSETS.decode_key(key).map_err(StoreError::from))

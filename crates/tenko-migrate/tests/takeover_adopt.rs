@@ -8,7 +8,10 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     net::{IpAddr, Ipv4Addr},
-    sync::{Arc, Mutex, PoisonError},
+    sync::{
+        Arc, Mutex, PoisonError,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 
@@ -54,7 +57,7 @@ use tenko_ipam::{
     command::{PrefixInput, RangeInput},
 };
 use tenko_jobs::{
-    JobState, StepContext, StepHandler, TAKEOVER_SILENCE,
+    JobState, MockClock, StepContext, StepHandler, TAKEOVER_SILENCE,
     tables::JOBS,
     testing::{TestEngine, manual},
 };
@@ -1146,24 +1149,30 @@ async fn another_writer_is_retried_until_the_deadline() {
         (1, 1)
     );
 
-    let lab = Lab::new().await;
+    // Each loss moves the writer's clock 300 ms: the fourth one is past a deadline 1 s on.
+    let mut lab = Lab::new().await;
+    let clock = MockClock::new(lab.now);
+    lab.writer.clock = Arc::new(clock.clone());
     lab.windows(111, 1, "pc1").await;
-    lab.probe.interfere(
-        (0..100)
-            .map(|_| Box::new(dhcid_set(&lab)) as Hook)
-            .collect(),
-    );
+    let hooks = (0..100).map(|_| {
+        let (clock, set) = (clock.clone(), dhcid_set(&lab));
+        Box::new(move |store: &MemStore| {
+            clock.advance(Duration::from_millis(300));
+            set(store)
+        }) as Hook
+    });
+    lab.probe.interfere(hooks.collect());
+    let until = lab.now.checked_add(Duration::from_secs(1)).expect("time");
     let error = lab
         .pass_until(
             JobId::generate(),
             &[lab.push(7, vec![lab.lease(111, 1, "pc1")])],
-            deadline(1),
+            until,
         )
         .await
         .expect_err("past the deadline");
     assert_eq!(version_failure(&error), [RRSETS.name().to_string()]);
-    let tries = lab.probe.sizes().len();
-    assert!((4..100).contains(&tries), "{tries}");
+    assert_eq!(lab.probe.sizes().len(), 4);
 }
 
 /// The restore waits out other writers as long as its deadline allows: four record batches
@@ -1381,8 +1390,9 @@ async fn final_pushes_take_only_held_pushes_of_the_bound_configuration() {
     lab.store_run(run, &lab.push(5, vec![lab.lease(141, 1, "a")]))
         .await;
     let view = lab.view().await;
+    let starts = BTreeMap::from([(lab.mirror, 5)]);
     let pushes = |newest: NewestFn| {
-        job::final_pushes(view.as_ref(), &newest, run, &[lab.mirror]).expect("read")
+        job::final_pushes(view.as_ref(), &newest, (run, &starts), &[lab.mirror]).expect("read")
     };
     let fresh = lab.push(6, vec![lab.lease(141, 1, "a"), lab.lease(142, 2, "b")]);
     let got = pushes(held(&fresh)).expect("held");
@@ -1391,6 +1401,12 @@ async fn final_pushes_take_only_held_pushes_of_the_bound_configuration() {
     other.hash = HexBytes(vec![1; 32]);
     assert!(pushes(held(&other)).is_none(), "another configuration");
     assert!(pushes(Arc::new(|_, _| None)).is_none(), "no push held");
+    let mut old = fresh.clone();
+    old.sequence = 5;
+    assert!(
+        pushes(held(&old)).is_none(),
+        "not newer than the job's start"
+    );
 }
 
 /// After a restart between chunks this node holds no push: step 3 run again waits for the
@@ -1398,7 +1414,7 @@ async fn final_pushes_take_only_held_pushes_of_the_bound_configuration() {
 #[tokio::test]
 async fn step3_after_a_restart_waits_for_a_push_and_changes_nothing() {
     let mut engine = TestEngine::new();
-    let (lab, spec, _) = takeover_job(&mut engine).await;
+    let (lab, spec, _) = takeover_job(&mut engine, held).await;
     let id = engine
         .engine
         .submit(spec.clone(), &engine.ctx())
@@ -1464,7 +1480,7 @@ async fn compensation_without_a_check_writes_nothing() {
 #[tokio::test]
 async fn a_cancel_during_step3_ends_canceled_and_restores() {
     let mut engine = TestEngine::new();
-    let (lab, spec, before) = takeover_job(&mut engine).await;
+    let (lab, spec, before) = takeover_job(&mut engine, held).await;
     let (reached, at) = tokio::sync::oneshot::channel();
     let (go, wait) = tokio::sync::oneshot::channel();
     lab.probe.pause((2, reached, wait));
@@ -1485,6 +1501,65 @@ async fn a_cancel_during_step3_ends_canceled_and_restores() {
     let job = drive.await.expect("drive").expect("driven");
     assert_eq!(job.state, JobState::Canceled, "{:?}", job.error);
     assert_eq!(lab.images(id).await, 0);
+    assert_eq!(lab.data().await, before);
+}
+
+/// A cancel while step 3 waits for a push ends the job canceled at once, not at the step's
+/// timeout, and changes no row.
+#[tokio::test]
+async fn a_cancel_while_step3_waits_ends_canceled_at_once() {
+    canceled_in_the_wait(false).await;
+}
+
+/// A cancel while step 3 waits, then a push: the step reads the cancel with the push, and
+/// no chunk is proposed under a fence that already holds the cancel.
+#[tokio::test]
+async fn a_push_after_a_cancel_in_the_wait_adopts_nothing() {
+    canceled_in_the_wait(true).await;
+}
+
+/// Step 2 sees a push at its first look; step 3 then holds none until the test cancels the
+/// job and, with `push`, holds one again.
+async fn canceled_in_the_wait(push: bool) {
+    let mut engine = TestEngine::new();
+    let (on, waiting) = (
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(tokio::sync::Notify::new()),
+    );
+    let (switch, waits) = (Arc::clone(&on), Arc::clone(&waiting));
+    let (lab, spec, before) = takeover_job(&mut engine, move |newer| {
+        let (inner, looks) = (held(newer), AtomicUsize::new(0));
+        Arc::new(move |mirror, token| {
+            if looks.fetch_add(1, Ordering::SeqCst) == 0 || switch.load(Ordering::SeqCst) {
+                return inner(mirror, token);
+            }
+            waits.notify_one();
+            None
+        })
+    })
+    .await;
+    let id = engine
+        .engine
+        .submit(spec, &engine.ctx())
+        .await
+        .expect("job");
+    let driver = engine.engine.clone();
+    let drive = tokio::spawn(async move { driver.drive_once(id).await });
+    waiting.notified().await;
+    engine
+        .engine
+        .cancel(id, &engine.ctx())
+        .await
+        .expect("cancel");
+    on.store(push, Ordering::SeqCst);
+    // Far below step 3's timeout (`ADOPT_SECS`, 600 s).
+    let job = tokio::time::timeout(Duration::from_secs(30), drive)
+        .await
+        .expect("ends before the step's timeout")
+        .expect("drive")
+        .expect("driven");
+    assert_eq!(job.state, JobState::Canceled, "{:?}", job.error);
+    assert_eq!(lab.probe.sizes(), Vec::<usize>::new(), "no chunk proposed");
     assert_eq!(lab.data().await, before);
 }
 
@@ -1516,10 +1591,11 @@ fn held(push: &Snapshot) -> NewestFn {
 
 /// A takeover job of the lab's mirror on `engine`, one lease a chunk: Windows' records of
 /// .151 and .152, the mirror, its stored snapshot of both, the run with its window bound
-/// to it, a newer push of both held, the steps registered; with the job's spec and the
+/// to it, a newer push of both as `newest` holds it, the steps registered; with the job's spec and the
 /// data before it.
 async fn takeover_job(
     engine: &mut TestEngine,
+    newest: impl FnOnce(&Snapshot) -> NewestFn,
 ) -> (Lab, tenko_jobs::JobSpec, Vec<(String, Vec<u8>, Vec<u8>)>) {
     let mut lab = Lab::on(engine.store.clone()).await;
     lab.writer.chunk = 1;
@@ -1534,7 +1610,7 @@ async fn takeover_job(
     newer.sequence = 6;
     let steps = Arc::new(TakeoverSteps {
         writer: lab.writer.clone(),
-        newest: held(&newer),
+        newest: newest(&newer),
         check: fixed(lab.checked().await),
         poll: Duration::from_millis(10),
     });
@@ -1617,7 +1693,7 @@ async fn spec_targets_the_scope_and_the_zones_it_can_write() {
 #[tokio::test]
 async fn own_error_failure_still_restores() {
     let mut engine = TestEngine::new();
-    let (lab, spec, before) = takeover_job(&mut engine).await;
+    let (lab, spec, before) = takeover_job(&mut engine, held).await;
     // The second chunk's proposal fails: step 3's own error, not an abort.
     lab.probe.fail_at(2);
     let id = engine
