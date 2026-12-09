@@ -226,18 +226,16 @@ fn reverse_name(scope: IpNet) -> Option<DnsName> {
     DnsName::new(&labels.join(".")).ok()
 }
 
-/// Each mirror with its newest push held on this node.
-type Held = Vec<(MirrorId, Arc<NewestLeases>)>;
-
-/// The newest push held on this node of each of `mirrors`, when each carries the
-/// configuration `run`'s window bound for its mirror; none while one is missing (the one
-/// source of a takeover's leases, design note section 2.2.2).
+/// The newest push held on this node of each of `mirrors`, in their order, when each carries the
+/// configuration `run`'s window bound for its mirror and is newer than the job's start
+/// (`starts`); none while one is missing (the one source of a takeover's leases, design
+/// note section 2.2.2).
 fn bound(
     view: &dyn ReadView,
     newest: &NewestFn,
-    run: DelegationId,
+    (run, starts): (DelegationId, &BTreeMap<MirrorId, u64>),
     mirrors: &[MirrorId],
-) -> Result<Option<Held>, StepError> {
+) -> Result<Option<Vec<Arc<NewestLeases>>>, StepError> {
     let (run, _) = view
         .get_typed(&RUNS, &run)?
         .ok_or_else(|| invalid(&format!("run {run} is gone")))?;
@@ -249,8 +247,11 @@ fn bound(
             .ok_or_else(|| invalid(&format!("mirror {mirror} is gone")))?;
         let hash = window.iter().find(|bound| bound.mirror == *mirror);
         match newest(*mirror, row.token) {
-            Some(push) if hash.is_some_and(|bound| bound.hash.0 == push.hash) => {
-                held.push((*mirror, push));
+            Some(push)
+                if hash.is_some_and(|bound| bound.hash.0 == push.hash)
+                    && push.sequence > starts.get(mirror).copied().unwrap_or(0) =>
+            {
+                held.push(push);
             }
             _ => return Ok(None),
         }
@@ -267,16 +268,16 @@ fn bound(
 pub fn final_pushes(
     view: &dyn ReadView,
     newest: &NewestFn,
-    run: DelegationId,
+    run: (DelegationId, &BTreeMap<MirrorId, u64>),
     mirrors: &[MirrorId],
 ) -> Result<Option<Vec<Snapshot>>, StepError> {
     let Some(held) = bound(view, newest, run, mirrors)? else {
         return Ok(None);
     };
     let mut pushes = Vec::with_capacity(held.len());
-    for (mirror, newest) in held {
+    for (mirror, newest) in mirrors.iter().zip(held) {
         let (mut push, _) = view
-            .get_typed(&SNAPSHOTS, &mirror)?
+            .get_typed(&SNAPSHOTS, mirror)?
             .ok_or_else(|| invalid(&format!("the snapshot of mirror {mirror} is gone")))?;
         push.sequence = newest.sequence;
         push.received = newest.received;
@@ -315,11 +316,15 @@ impl TakeoverSteps {
     }
 }
 
-/// [`Checked`] as step 1 of `job` returned it.
+/// [`Checked`] as step 1 of `job` returned it; the engine's cancel once the job is
+/// canceled, so a wait ends at once and no chunk is fenced by a canceled record.
 fn checked(view: &dyn ReadView, cx: &StepContext) -> Result<Checked, StepError> {
     let (job, _) = view
         .get_typed(&JOBS, &cx.job)?
         .ok_or_else(|| invalid(&format!("job {} is gone", cx.job)))?;
+    if job.cancel_requested.is_some() {
+        return Err(StepError::Coded(Box::new(tenko_jobs::machine::canceled())));
+    }
     let output = job.steps.first().and_then(|step| step.output.as_ref());
     decode(&output.ok_or_else(|| invalid(&"step 1 returned nothing"))?.0)
 }
@@ -360,16 +365,8 @@ impl Step {
         loop {
             let view = cx.store.read(ReadConsistency::Linearizable).await?;
             let checked = checked(view.as_ref(), cx)?;
-            let held = bound(
-                view.as_ref(),
-                &self.steps.newest,
-                params.run,
-                &checked.mirrors,
-            )?;
-            let after = |(mirror, push): &(MirrorId, Arc<NewestLeases>)| {
-                push.sequence > params.starts.get(mirror).copied().unwrap_or(0)
-            };
-            if held.is_some_and(|held| held.iter().all(after)) {
+            let run = (params.run, &params.starts);
+            if bound(view.as_ref(), &self.steps.newest, run, &checked.mirrors)?.is_some() {
                 return Ok(StepOutcome::Done { output: None });
             }
             // The step's timeout (`WAIT_SECS`) bounds the wait.
@@ -382,8 +379,8 @@ impl Step {
             let view = cx.store.read(ReadConsistency::Linearizable).await?;
             let checked = checked(view.as_ref(), cx)?;
             let newest = &self.steps.newest;
-            if let Some(pushes) = final_pushes(view.as_ref(), newest, params.run, &checked.mirrors)?
-            {
+            let run = (params.run, &params.starts);
+            if let Some(pushes) = final_pushes(view.as_ref(), newest, run, &checked.mirrors)? {
                 break (view, checked, pushes);
             }
             // As step 2: after a restart this node holds no push until the next one; the
