@@ -201,8 +201,6 @@ pub fn build(
     }
     let mut history = change.to_event(node);
     history.at = lease.cltt;
-    // WP14.2: the row's identity, which an adopted row keeps whatever form its client sends.
-    history.client.clone_from(&lease.client);
     Ok(LeaseBatch {
         batch,
         history,

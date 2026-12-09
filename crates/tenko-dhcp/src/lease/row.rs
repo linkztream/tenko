@@ -149,6 +149,17 @@ impl<'a> ClientView<'a> {
         self.parts().2
     }
 
+    /// Windows' key of the client when its identity is in one of the forms an adopted row
+    /// is stored under ([`super::ADOPTED_FORMS`]), read without encoding the identity.
+    pub fn adopted_key(&self) -> Option<&'a [u8]> {
+        let (form, key) = match self.parts() {
+            (_, _, Some([kind, key @ ..])) => ([1, *kind], key),
+            (htype, chaddr, None) => ([0, htype], chaddr),
+            (_, _, Some([])) => return None,
+        };
+        super::ADOPTED_FORMS.contains(&form).then_some(key)
+    }
+
     /// The client's identity ([`ClientKey::identity`]), written into `out`; its length.
     pub fn identity(&self, out: &mut [u8; MAX_IDENTITY]) -> usize {
         let (htype, chaddr, client_id) = self.parts();
