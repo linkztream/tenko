@@ -93,7 +93,7 @@ pub fn write_identity(
     }
 }
 
-// WP14.2 (owner decision F210 and its follow-up): a deviation from RFC 2131 section 4.2 for
+// WP14.2 (the owner's decision of 2026-12-09): a deviation from RFC 2131 section 4.2 for
 // a takeover's rows. Windows stores every client identifier without its type octet and keys
 // a client by it, so two identifiers that differ only in that octet are one client there.
 /// Windows' key of a client identity ([`ClientKey::identity`]): option 61 without its first
@@ -380,8 +380,9 @@ pub struct Adopted {
     pub mirror: MirrorId,
     /// The sequence of the snapshot the takeover used.
     pub sequence: u64,
-    /// Whether the identity of the row was guessed (option 61 of type 1 with the MAC
-    /// address, chosen because no DHCID told which key the client presents).
+    /// Whether the identity of the row was guessed: no DHCID record at the lease's name
+    /// verified for the identity restored from it, so the row holds option 61 `01` and the
+    /// client's Windows key.
     #[serde(default)]
     pub guessed: bool,
 }

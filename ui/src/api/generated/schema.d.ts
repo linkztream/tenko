@@ -6872,8 +6872,9 @@ export interface components {
          */
         Adopted: {
             /**
-             * @description Whether the identity of the row was guessed (option 61 of type 1 with the MAC
-             *     address, chosen because no DHCID told which key the client presents).
+             * @description Whether the identity of the row was guessed: no DHCID record at the lease's name
+             *     verified for the identity restored from it, so the row holds option 61 `01` and the
+             *     client's Windows key.
              */
             guessed?: boolean;
             /** @description The mirrored source the lease came from. */
@@ -19159,7 +19160,11 @@ export interface components {
                  * @description The snapshot's sequence.
                  */
                 sequence: number;
-                /** @description What was skipped, with the reasons. */
+                /**
+                 * @description What was skipped, with the reasons: the skipped leases and names, and the PTRs left
+                 *     beside an adopted name, which no count holds (so the list can be longer than
+                 *     `leases_skipped` and `names_skipped` together).
+                 */
                 skipped?: components["schemas"]["SkippedItem"][];
                 /** @description Where it ended. */
                 state: components["schemas"]["TakeoverState"];
@@ -24754,7 +24759,11 @@ export interface components {
              * @description The snapshot's sequence.
              */
             sequence: number;
-            /** @description What was skipped, with the reasons. */
+            /**
+             * @description What was skipped, with the reasons: the skipped leases and names, and the PTRs left
+             *     beside an adopted name, which no count holds (so the list can be longer than
+             *     `leases_skipped` and `names_skipped` together).
+             */
             skipped?: components["schemas"]["SkippedItem"][];
             /** @description Where it ended. */
             state: components["schemas"]["TakeoverState"];

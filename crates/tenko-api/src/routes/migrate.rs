@@ -210,7 +210,9 @@ pub struct TakeoverItem {
     /// The names left frozen.
     #[serde(default)]
     pub frozen_names: Vec<tenko_core::dns::DnsName>,
-    /// What was skipped, with the reasons.
+    /// What was skipped, with the reasons: the skipped leases and names, and the PTRs left
+    /// beside an adopted name, which no count holds (so the list can be longer than
+    /// `leases_skipped` and `names_skipped` together).
     #[serde(default)]
     pub skipped: Vec<SkippedItem>,
     /// The before-images of every RRset the takeover changed (only on `GET .../{id}`).

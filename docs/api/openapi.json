@@ -44347,7 +44347,7 @@
         "properties": {
           "guessed": {
             "type": "boolean",
-            "description": "Whether the identity of the row was guessed (option 61 of type 1 with the MAC\naddress, chosen because no DHCID told which key the client presents)."
+            "description": "Whether the identity of the row was guessed: no DHCID record at the lease's name\nverified for the identity restored from it, so the row holds option 61 `01` and the\nclient's Windows key."
           },
           "mirror": {
             "$ref": "#/components/schemas/MirrorId",
@@ -74824,7 +74824,7 @@
                   "items": {
                     "$ref": "#/components/schemas/SkippedItem"
                   },
-                  "description": "What was skipped, with the reasons."
+                  "description": "What was skipped, with the reasons: the skipped leases and names, and the PTRs left\nbeside an adopted name, which no count holds (so the list can be longer than\n`leases_skipped` and `names_skipped` together)."
                 },
                 "state": {
                   "$ref": "#/components/schemas/TakeoverState",
@@ -88170,7 +88170,7 @@
             "items": {
               "$ref": "#/components/schemas/SkippedItem"
             },
-            "description": "What was skipped, with the reasons."
+            "description": "What was skipped, with the reasons: the skipped leases and names, and the PTRs left\nbeside an adopted name, which no count holds (so the list can be longer than\n`leases_skipped` and `names_skipped` together)."
           },
           "state": {
             "$ref": "#/components/schemas/TakeoverState",

@@ -420,7 +420,9 @@ pub struct Takeover {
     /// The names left frozen, for the `release` action.
     #[serde(default)]
     pub frozen_names: Vec<DnsName>,
-    /// What was skipped, with the reasons.
+    /// What was skipped, with the reasons: the skipped leases and names, and the PTRs left
+    /// beside an adopted name, which no count holds (so the list can be longer than
+    /// `leases_skipped` and `names_skipped` together).
     #[serde(default)]
     pub skipped: Vec<SkippedItem>,
     /// Stays empty: a takeover keeps its before-images in `migrate.takeover_images`
