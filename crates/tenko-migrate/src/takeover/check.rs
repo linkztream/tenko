@@ -14,7 +14,6 @@
 //! | a window mirror without a push on this node | `migrate.takeover.not_fresh` |
 //! | an active scope of the window the plan leaves out | `migrate.takeover.scope_left` |
 //! | a push of the scope read more than [`CLOCK_SECS`] off Tenko's clock | `migrate.takeover.clock` |
-//! | a push of the scope that does not say its DNS credential, or names one of another realm or another computer than a plan server | `migrate.takeover.writers` |
 //! | the run's domain zone not primary or not flipped by the run | `migrate.takeover.zone` |
 //! | a signed forward zone, or a signed zone the PTR of an address of the scope goes to | `migrate.takeover.signed_zone` |
 //! | a relayed scope whose relay sent nothing within [`RELAY_SEEN_SECS`] | `migrate.takeover.relay` |
@@ -73,8 +72,8 @@ pub struct Checked {
     /// IPAM's frozen RFC 2317 zones (`tenko_ipam::dns::plan::frozen_zones`), which the PTR
     /// placement takes as an input.
     pub frozen: BTreeSet<ZoneId>,
-    /// The principals whose updates count as the source DHCP servers' own: each plan server's
-    /// computer account (`HOST$@REALM`) and the DNS credential the scope's pushes name.
+    /// The principals whose updates count as the source DHCP servers' own: the computer
+    /// accounts (`HOST$@REALM`) of the scope's own servers.
     pub writers: BTreeSet<PrincipalName>,
     /// The scope's window mirrors: its mirror and, for a pair, the partner.
     pub mirrors: Vec<MirrorId>,
@@ -161,72 +160,45 @@ fn signed(zone: &Zone) -> Result<(), MirrorError> {
 /// The most characters of a `NetBIOS` computer name.
 const NETBIOS_LEN: usize = 15;
 
-/// The computer accounts of the plan's servers, `HOST$@REALM`: the first label of each name
-/// cut to the 15 characters of a `NetBIOS` name, in upper case as Windows names computer
-/// accounts (`PrincipalName` compares case-sensitively; lab row V10 checks the case a ticket
-/// carries, and a miss fails safe: the name is skipped `owned_other`). Two servers whose
-/// names cut to one account name neither: that account is at most one of them, and leaving
-/// both out only skips their names, where naming the wrong one would adopt another's.
-fn server_accounts(plan: &TakeoverPlan, realm: &Realm) -> BTreeSet<PrincipalName> {
-    let mut accounts: BTreeMap<PrincipalName, usize> = BTreeMap::new();
-    for server in &plan.dhcp_servers {
-        let host = server.name.as_str().split('.').next().unwrap_or_default();
-        let account: String = host.chars().take(NETBIOS_LEN).collect();
-        let name = vec![format!("{}$", account.to_uppercase())];
-        if let Ok(principal) = PrincipalName::new(name, realm.clone()) {
-            *accounts.entry(principal).or_default() += 1;
-        }
-    }
-    accounts
-        .into_iter()
-        .filter(|(_, count)| *count == 1)
-        .map(|(account, _)| account)
-        .collect()
-}
-
-/// The DNS credential a push of the scope names, as a writer: none for an empty one (the
-/// server has none); refused when the push does not say it, when it is of another realm than
-/// the plan's, when it has more than one component (a service principal such as
-/// `host/<name>` is another computer account's alias), or when it is a computer account other
-/// than a plan server's own.
-// shortcut: an in-realm user principal that a compromised server names stays a writer of its
-// own scopes; the person-approved credential in the plan (owner question F207) closes it.
-fn pushed_writer(
-    user: Option<&str>,
-    realm: Option<&Realm>,
-    servers: &BTreeSet<PrincipalName>,
-    mirror: (MirrorId, &str),
-) -> Result<Option<PrincipalName>, MirrorError> {
-    let why = match user {
-        None => "does not say which DNS credential its server uses: update the exporter",
-        Some("") => return Ok(None),
-        Some(user) => match PrincipalName::parse(user) {
-            Ok(principal) if Some(principal.realm()) != realm => {
-                "names a DNS credential of another realm than the plan's"
-            }
-            Ok(principal) if principal.components().len() != 1 => {
-                "names a service principal, not an account, as its DNS credential"
-            }
-            // An account name compares without case, as Active Directory compares it.
-            Ok(principal) if principal.is_computer() => {
-                let primary = principal.primary();
-                match servers
-                    .iter()
-                    .find(|own| own.primary().eq_ignore_ascii_case(primary))
-                {
-                    Some(own) => return Ok(Some(own.clone())),
-                    None => {
-                        "names the computer account of another host than a plan server as its DNS credential"
-                    }
-                }
-            }
-            Ok(principal) => return Ok(Some(principal)),
-            Err(_) => "names a DNS credential that is no principal",
-        },
+/// The computer accounts of the scope's own servers, the plan servers the run names for
+/// `mirrors`, `HOST$@REALM`: the first label of each name cut to the 15 characters of a
+/// `NetBIOS` name, in upper case as Windows names computer accounts (`PrincipalName` compares
+/// case-sensitively; lab row V10 checks the case a ticket carries, and a miss fails safe: the
+/// name is skipped `owned_other`). The realm is the plan's, else its domain's. Two plan
+/// servers whose names cut to one account name neither: that account is at most one of them,
+/// and leaving both out only skips their names, where naming the wrong one would adopt
+/// another's.
+// Accepted residual (owner decisions F200 point 2 and F208): a compromised server or a stolen
+// exporter token can get the DHCID names of its own scope adopted and later deleted, the power
+// Windows DHCP has at lease expiry.
+fn writers(plan: &TakeoverPlan, run: &RunRecord, mirrors: &[MirrorId]) -> BTreeSet<PrincipalName> {
+    let realm = (plan.kerberos.as_ref()).map_or(plan.domain.as_str(), |kerberos| &kerberos.realm);
+    let Ok(realm) = Realm::new(realm) else {
+        return BTreeSet::new();
     };
-    let detail = format!("the newest push of the mirror {} {why}", mirror.1);
-    let params = [("mirror", mirror.0.to_string())];
-    Err(refuse(codes::TAKEOVER_WRITERS, detail, &params))
+    let account = |name: &str| {
+        let host: String = name
+            .split('.')
+            .next()
+            .unwrap_or_default()
+            .chars()
+            .take(NETBIOS_LEN)
+            .collect();
+        PrincipalName::new(vec![format!("{}$", host.to_uppercase())], realm.clone()).ok()
+    };
+    let mut counts: BTreeMap<PrincipalName, usize> = BTreeMap::new();
+    for server in plan
+        .dhcp_servers
+        .iter()
+        .filter_map(|server| account(server.name.as_str()))
+    {
+        *counts.entry(server).or_default() += 1;
+    }
+    (run.mirrors.iter())
+        .filter(|entry| mirrors.contains(&entry.mirror))
+        .filter_map(|entry| account(entry.server.as_str()))
+        .filter(|server| counts.get(server) == Some(&1))
+        .collect()
 }
 
 /// Checks `input.scope` for its takeover job (the module's table).
@@ -267,19 +239,6 @@ fn checked(view: &dyn ReadView, input: &CheckInput<'_>) -> Result<Checked, Mirro
     if let Some(item) = scope_item(scope.authoritative, cidr) {
         return Err(diff_item(item));
     }
-
-    // The source's own writers: each plan server's computer account, then the credential the
-    // scope's pushes name. The plan's realm, else its domain's.
-    let realm = plan
-        .kerberos
-        .as_ref()
-        .map_or(plan.domain.as_str(), |kerberos| &kerberos.realm);
-    let realm = Realm::new(realm).ok();
-    let servers = realm
-        .as_ref()
-        .map(|realm| server_accounts(plan, realm))
-        .unwrap_or_default();
-    let mut writers = servers.clone();
 
     // The window: its mirrors bound, a push of each held here, every active scope planned.
     let window = run
@@ -343,9 +302,6 @@ fn checked(view: &dyn ReadView, input: &CheckInput<'_>) -> Result<Checked, Mirro
             ];
             return Err(refuse(codes::TAKEOVER_CLOCK, detail, &params));
         }
-        let user = newest.dns_user.as_deref();
-        let mirror = (bound.mirror, row.name.as_str());
-        writers.extend(pushed_writer(user, realm.as_ref(), &servers, mirror)?);
     }
     let left: Vec<String> = (active.iter())
         .filter(|net| !matches!(net, IpNet::V4(v4) if plan.scopes.contains(v4)))
@@ -423,7 +379,7 @@ fn checked(view: &dyn ReadView, input: &CheckInput<'_>) -> Result<Checked, Mirro
         forward,
         reverse,
         frozen,
-        writers,
+        writers: writers(plan, run, &mirrors),
         mirrors,
         decline_hold_secs: input.decline_hold_secs,
         node: input.node,
@@ -482,25 +438,5 @@ mod tests {
         assert_eq!(scope_item(Some(false), net(MIN_PREFIX - 1)), Some("prefix"));
         assert_eq!(scope_item(Some(false), net(MIN_PREFIX)), None);
         assert_eq!(scope_item(None, net(24)), Some("authoritative"));
-    }
-
-    /// Push validation refuses a service principal first; the check refuses it too.
-    #[test]
-    fn a_service_principal_is_no_writer() {
-        let realm = Realm::new("CORP.EXAMPLE.TEST").expect("realm");
-        let servers = BTreeSet::new();
-        for user in [
-            "host/dc1.corp.example.test@CORP.EXAMPLE.TEST",
-            "DC99$/x@CORP.EXAMPLE.TEST",
-        ] {
-            let writer = pushed_writer(
-                Some(user),
-                Some(&realm),
-                &servers,
-                (MirrorId::generate(), "dhcp1"),
-            );
-            let error = writer.expect_err(user).to_coded_error();
-            assert_eq!(error.code, codes::TAKEOVER_WRITERS, "{user}");
-        }
     }
 }

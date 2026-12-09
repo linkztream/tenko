@@ -744,13 +744,9 @@ pub mod codes {
     /// A newest push of the scope was read by a clock that differs from Tenko's by more
     /// than the takeover allows (409). Params: `mirror`, `taken_at`, `received`.
     pub const TAKEOVER_CLOCK: &str = "migrate.takeover.clock";
-    /// A newest push of the scope does not say which DNS credential its server updates names
-    /// with (an exporter older than the takeover), or names one of another realm than the
-    /// plan's or another computer account than a plan server's (409). Params: `mirror`.
-    pub const TAKEOVER_WRITERS: &str = "migrate.takeover.writers";
 
     /// Every code of the module, for the contracts document and its test.
-    pub const ALL: [&str; 45] = [
+    pub const ALL: [&str; 44] = [
         MIRROR_NOT_FOUND,
         MIRROR_EXISTS,
         MIRROR_INVALID_SETTINGS,
@@ -795,7 +791,6 @@ pub mod codes {
         TAKEOVER_NOT_STOPPED,
         TAKEOVER_RELAY,
         TAKEOVER_CLOCK,
-        TAKEOVER_WRITERS,
     ];
 
     /// The reasons a takeover skips an item (plan section 2.8), the `code` of a

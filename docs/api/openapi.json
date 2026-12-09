@@ -50517,13 +50517,6 @@
             },
             "description": "Vendor and user classes."
           },
-          "dns_user": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "description": "The principal of the server's DNS update credential (`user@REALM`), empty when the\nserver has none; absent when it was not read."
-          },
           "failover": {
             "type": "array",
             "items": {

@@ -114,25 +114,11 @@ impl Lab {
         (item.mirror.id, pusher)
     }
 
-    /// Another mirror in the window, of no scope of the check, with its DNS user.
-    async fn second_mirror(&self, name: &str, user: Option<&str>) -> MirrorId {
+    /// Another mirror with one push.
+    async fn second_mirror(&self, name: &str) -> MirrorId {
         let (id, pusher) = self.create(name).await;
-        self.push_as(id, &pusher, 1, |snapshot| {
-            snapshot.dhcp.dns_user = user.map(str::to_owned);
-        })
-        .await;
+        self.push_as(id, &pusher, 1, |_| {}).await;
         id
-    }
-
-    /// Binds `id` in the run and its window at its stored configuration.
-    async fn bind(&self, run: &mut RunRecord, id: MirrorId) {
-        let hash = self.service.snapshot(id).await.expect("row").hash.clone();
-        run.mirrors.push(RunMirror {
-            server: "dhcp9.corp.example.test".parse().expect("fqdn"),
-            mirror: id,
-        });
-        let window = run.window.as_mut().expect("window");
-        window.mirrors.push(WindowMirror { mirror: id, hash });
     }
 
     /// The scope's prefix in the default tenant and VRF, where the diff looks it up.
@@ -200,7 +186,6 @@ impl Lab {
             address: "192.0.2.21".parse().expect("ip"),
             bound: false,
         }]);
-        snapshot.dhcp.dns_user = Some(String::new());
         change(&mut snapshot);
         let decoded = Decoded::of(snapshot).expect("decoded");
         let push = self.service.push(pusher, id, decoded, ());
@@ -433,11 +418,8 @@ async fn a_ready_scope_returns_its_rows_revisions_and_writers() {
         (checked.decline_hold_secs, checked.node),
         (3_600, NodeId(1))
     );
-    // The plan's two servers in its realm; an empty credential names none.
-    let expected = [
-        writer("DHCP1$@CORP.EXAMPLE.TEST"),
-        writer("DHCP2$@CORP.EXAMPLE.TEST"),
-    ];
+    // The scope's own server in the plan's realm.
+    let expected = [writer("DHCP1$@CORP.EXAMPLE.TEST")];
     assert_eq!(
         checked.writers.iter().cloned().collect::<Vec<_>>(),
         expected
@@ -451,75 +433,14 @@ async fn a_ready_scope_returns_its_rows_revisions_and_writers() {
 }
 
 #[tokio::test]
-async fn writers_take_the_pushed_credential_and_without_kerberos_the_domain_as_realm() {
+async fn without_kerberos_the_writers_realm_is_the_domain() {
     let lab = Lab::new().await;
-    lab.push(2, |snapshot| {
-        snapshot.dhcp.dns_user = Some("svc-dns@CORP.EXAMPLE.TEST".to_owned());
-    })
-    .await;
     let mut plan = plan();
     plan.kerberos = None;
     let run = lab.run().await;
     let checked = lab.check_with(&run, &plan, None).await.expect("ready");
-    let expected = [
-        writer("DHCP1$@CORP.EXAMPLE.TEST"),
-        writer("DHCP2$@CORP.EXAMPLE.TEST"),
-        writer("svc-dns@CORP.EXAMPLE.TEST"),
-    ];
+    let expected = [writer("DHCP1$@CORP.EXAMPLE.TEST")];
     assert_eq!(checked.writers.into_iter().collect::<Vec<_>>(), expected);
-}
-
-/// A compromised server names a controller's computer account, or a principal of another
-/// realm, as its DNS user, so that the takeover would treat their names as the source's own.
-#[tokio::test]
-async fn a_pushed_credential_of_another_computer_or_realm_is_refused() {
-    let lab = Lab::new().await;
-    // A service principal (`host/<name>`, another computer's alias) is refused at the push
-    // already: `mirror_model` and the check's own unit test.
-    let users = [
-        (2, "DC1$@CORP.EXAMPLE.TEST"),
-        (3, "svc-dns@OTHER.EXAMPLE.TEST"),
-    ];
-    for (sequence, user) in users {
-        lab.later(1);
-        lab.push(sequence, |snapshot| {
-            snapshot.dhcp.dns_user = Some(user.to_owned());
-        })
-        .await;
-        let (code, params) = refused(lab.check().await);
-        let expected = (codes::TAKEOVER_WRITERS, lab.mirror.to_string());
-        assert_eq!(
-            (code.as_str(), params["mirror"].clone()),
-            expected,
-            "{user}"
-        );
-    }
-    // A plan server's own account, in any case, is a writer already.
-    lab.later(1);
-    let own = "dhcp2$@CORP.EXAMPLE.TEST";
-    lab.push(6, |snapshot| snapshot.dhcp.dns_user = Some(own.to_owned()))
-        .await;
-    let checked = lab.check().await.expect("a plan server's account");
-    assert_eq!(checked.writers.len(), 2);
-}
-
-/// A window mirror of another scope names no writer of this one, and its push needs none.
-#[tokio::test]
-async fn only_the_scopes_own_mirrors_name_its_writers() {
-    let lab = Lab::new().await;
-    let mut run = lab.run().await;
-    let other = lab
-        .second_mirror("dhcp2", Some("svc-other@CORP.EXAMPLE.TEST"))
-        .await;
-    lab.bind(&mut run, other).await;
-    let quiet = lab.second_mirror("dhcp3", None).await;
-    lab.bind(&mut run, quiet).await;
-    let checked = lab.check_with(&run, &plan(), None).await.expect("ready");
-    assert!(
-        !checked
-            .writers
-            .contains(&writer("svc-other@CORP.EXAMPLE.TEST"))
-    );
 }
 
 /// Two plan servers whose names cut to one computer account name neither (it is at most
@@ -530,7 +451,8 @@ async fn plan_servers_whose_accounts_collide_are_no_writers() {
     let mut plan = plan();
     plan.dhcp_servers[0].name = "dhcp-server-0001.corp.example.test".parse().expect("fqdn");
     plan.dhcp_servers[1].name = "dhcp-server-0002.corp.example.test".parse().expect("fqdn");
-    let run = lab.run().await;
+    let mut run = lab.run().await;
+    run.mirrors[0].server = plan.dhcp_servers[0].name.clone();
     let checked = lab.check_with(&run, &plan, None).await.expect("ready");
     assert!(checked.writers.is_empty(), "{:?}", checked.writers);
 }
@@ -720,7 +642,7 @@ async fn the_window_binds_each_mirror_of_the_scope_to_its_configuration() {
     assert_eq!(reason, (codes::RUN_BINDING, "hash"));
 
     // The partner of a pair is the scope's mirror too.
-    let partner = lab.second_mirror("dhcp2", Some("")).await;
+    let partner = lab.second_mirror("dhcp2").await;
     let pair = MirrorPatch {
         partner: Some(Some(partner)),
         ..MirrorPatch::default()
@@ -747,7 +669,7 @@ async fn a_mirror_without_a_push_on_this_node_is_not_fresh() {
 }
 
 #[tokio::test]
-async fn a_push_read_off_tenko_s_clock_or_without_its_credential_is_refused() {
+async fn a_push_read_off_tenko_s_clock_is_refused() {
     let lab = Lab::new().await;
     let at = lab.env.now();
     lab.later(61);
@@ -764,11 +686,6 @@ async fn a_push_read_off_tenko_s_clock_or_without_its_credential_is_refused() {
         .expect("time");
     lab.push(3, |snapshot| snapshot.taken_at = ahead).await;
     assert_eq!(refused(lab.check().await).0, codes::TAKEOVER_CLOCK);
-
-    lab.push(4, |snapshot| snapshot.dhcp.dns_user = None).await;
-    let (code, params) = refused(lab.check().await);
-    let expected = (codes::TAKEOVER_WRITERS, lab.mirror.to_string());
-    assert_eq!((code.as_str(), params["mirror"].clone()), expected);
 }
 
 #[tokio::test]
@@ -822,25 +739,19 @@ async fn a_relayed_scope_needs_a_packet_from_its_relay_within_ten_minutes() {
 }
 
 #[test]
-fn the_ir_fields_hash_only_when_present_and_change_the_lease_side_alone() {
+fn the_bindings_hash_only_when_present_and_change_the_lease_side_alone() {
     use tenko_migrate::mirror::service::content_hashes;
+    // The fixture has no bindings: an older exporter's push keeps the hash it had.
     let plain = body::decode(FIXTURE.as_bytes(), false).expect("the fixture");
     let (configuration, leases) = content_hashes(&plain).expect("hashes");
-    let mut read = plain.clone();
-    read.dhcp.dns_user = Some(String::new());
+    let mut read = plain;
+    read.dhcp.bindings = Some(Vec::new());
     let (with_configuration, with_leases) = content_hashes(&read).expect("hashes");
     assert_eq!(
         with_configuration, configuration,
         "never the configuration side"
     );
     assert_ne!(with_leases, leases);
-    read.dhcp.bindings = Some(Vec::new());
-    assert_ne!(content_hashes(&read).expect("hashes").1, with_leases);
-    // An absent field leaves an older exporter's push with the hash it had.
-    let mut older = plain;
-    older.dhcp.bindings = None;
-    older.dhcp.dns_user = None;
-    assert_eq!(content_hashes(&older).expect("hashes").1, leases);
 }
 
 #[tokio::test]
@@ -850,12 +761,38 @@ async fn the_push_holds_the_ir_fields_in_memory_and_stores_none() {
         unreachable!("the pusher is a token");
     };
     let newest = lab.service.newest(lab.mirror, token).expect("held");
-    assert_eq!(newest.dns_user.as_deref(), Some(""));
     assert_eq!(newest.bindings.as_ref().map(Vec::len), Some(1));
     let stored = lab.service.snapshot(lab.mirror).await.expect("row");
-    let fields = (
-        &stored.envelope.dhcp.bindings,
-        &stored.envelope.dhcp.dns_user,
+    assert_eq!(stored.envelope.dhcp.bindings, None);
+}
+
+/// F208: nobody names the DNS account; a push says none and is checked like any other. A
+/// body that still sends `dhcp.dns_user` decodes as if it did not: the DHCP part of the IR
+/// ignores a field it does not know.
+#[tokio::test]
+async fn a_push_without_a_dns_credential_is_checked() {
+    let lab = Lab::new().await;
+    lab.check().await.expect("ready");
+    let mut json: serde_json::Value = serde_json::from_str(FIXTURE).expect("json");
+    json["dhcp"]["dns_user"] = "svc-dns@CORP.EXAMPLE.TEST".into();
+    let sent = body::decode(json.to_string().as_bytes(), false).expect("accepted");
+    assert_eq!(
+        sent,
+        body::decode(FIXTURE.as_bytes(), false).expect("the fixture")
     );
-    assert_eq!(fields, (&None, &None));
+}
+
+/// F208: the writers are the computer accounts of the scope's own servers, not of every
+/// server of the plan.
+#[tokio::test]
+async fn writers_are_the_scopes_own_servers_only() {
+    let lab = Lab::new().await;
+    let mut plan = plan();
+    let mut third = plan.dhcp_servers[1].clone();
+    third.name = "dhcp3.corp.example.test".parse().expect("fqdn");
+    plan.dhcp_servers.push(third);
+    let run = lab.run().await;
+    let checked = lab.check_with(&run, &plan, None).await.expect("ready");
+    let expected = [writer("DHCP1$@CORP.EXAMPLE.TEST")];
+    assert_eq!(checked.writers.into_iter().collect::<Vec<_>>(), expected);
 }

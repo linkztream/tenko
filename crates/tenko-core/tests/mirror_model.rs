@@ -394,7 +394,6 @@ fn fixture(active: bool) -> MirrorSnapshot {
         failover: Vec::new(),
         leases: leases(),
         bindings: None,
-        dns_user: None,
     };
     let losses = LossReport {
         entries: vec![
@@ -773,23 +772,9 @@ fn validation_names_the_path_of_the_first_error() {
 }
 
 #[test]
-fn the_servers_bindings_and_dns_credential_are_validated() {
-    let snapshot = fixture(true);
+fn the_servers_bindings_are_validated() {
     let path = |snapshot: &MirrorSnapshot| snapshot.validate().expect_err("invalid").path;
-    // The DNS credential: empty for none, else a principal with its realm.
-    let mut good = snapshot.clone();
-    good.dhcp.dns_user = Some(String::new());
-    good.validate().expect("no credential");
-    good.dhcp.dns_user = Some("svc-dns@CORP.EXAMPLE.TEST".to_owned());
-    good.validate().expect("a credential");
-    let mut bad = good;
-    bad.dhcp.dns_user = Some("svc-dns".to_owned());
-    assert_eq!(path(&bad), "dhcp.dns_user");
-    bad.dhcp.dns_user = Some("svc\u{202e}dns@CORP.EXAMPLE.TEST".to_owned());
-    assert_eq!(path(&bad), "dhcp.dns_user");
-    bad.dhcp.dns_user = Some("host/dc1.corp.example.test@CORP.EXAMPLE.TEST".to_owned());
-    assert_eq!(path(&bad), "dhcp.dns_user");
-    let mut bad = snapshot;
+    let mut bad = fixture(true);
     let binding = IrBinding {
         address: ip(10),
         bound: false,

@@ -9332,11 +9332,6 @@ export interface components {
             bindings?: components["schemas"]["IrBinding"][] | null;
             /** @description Vendor and user classes. */
             classes?: components["schemas"]["IrClass"][];
-            /**
-             * @description The principal of the server's DNS update credential (`user@REALM`), empty when the
-             *     server has none; absent when it was not read.
-             */
-            dns_user?: string | null;
             /** @description Failover relationships (kept for the Phase 5 pairing; the secret is never carried). */
             failover?: components["schemas"]["IrFailover"][];
             /** @description MAC filters. */

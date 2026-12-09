@@ -259,7 +259,6 @@ pub fn content_hashes(snapshot: &MirrorSnapshot) -> Result<(Vec<u8>, Vec<u8>), M
         failover,
         leases,
         bindings,
-        dns_user,
     } = &snapshot.dhcp;
     let (lease_losses, other_losses): (Vec<&LossEntry>, Vec<&LossEntry>) = snapshot
         .losses
@@ -274,10 +273,9 @@ pub fn content_hashes(snapshot: &MirrorSnapshot) -> Result<(Vec<u8>, Vec<u8>), M
         other_losses,
     ))?;
     // Hashed only when present, so a push of an older exporter keeps its hash (M69).
-    let leases = if bindings.is_none() && dns_user.is_none() {
-        canonical_sha256(&(leases, lease_losses))?
-    } else {
-        canonical_sha256(&(leases, lease_losses, bindings, dns_user))?
+    let leases = match bindings {
+        None => canonical_sha256(&(leases, lease_losses))?,
+        Some(bindings) => canonical_sha256(&(leases, lease_losses, bindings))?,
     };
     Ok((configuration.to_vec(), leases.to_vec()))
 }
@@ -390,9 +388,6 @@ pub struct NewestLeases {
     pub losses: Vec<LossEntry>,
     /// The server's interface bindings as the push read them; none when it did not.
     pub bindings: Option<Vec<IrBinding>>,
-    /// The server's DNS update credential as the push read it (empty: none); none when it did
-    /// not.
-    pub dns_user: Option<String>,
 }
 
 impl NewestLeases {
@@ -402,7 +397,7 @@ impl NewestLeases {
         envelope: MirrorSnapshot,
         received: Timestamp,
         hash: Vec<u8>,
-        (bindings, dns_user): (Option<Vec<IrBinding>>, Option<String>),
+        bindings: Option<Vec<IrBinding>>,
     ) -> Self {
         let (losses, _): (Vec<LossEntry>, Vec<LossEntry>) = envelope
             .losses
@@ -417,7 +412,6 @@ impl NewestLeases {
             leases: envelope.dhcp.leases,
             losses,
             bindings,
-            dns_user,
         }
     }
 }
@@ -1193,7 +1187,7 @@ impl MirrorService {
         let sequence = snapshot.sequence;
         // Held in memory only: the stored snapshot keeps the shape it had before them.
         let mut snapshot = snapshot;
-        let read = (snapshot.dhcp.bindings.take(), snapshot.dhcp.dns_user.take());
+        let read = snapshot.dhcp.bindings.take();
         let now = self.now();
         summary.stored_at = now;
         let summary = Arc::new(summary);
