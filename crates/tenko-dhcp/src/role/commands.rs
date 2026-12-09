@@ -794,12 +794,13 @@ pub fn join_names(view: &dyn ReadView, items: &mut [LeaseEvent]) -> Result<(), S
 }
 
 // WP14.2: an adopted row keeps its stored client while each history event names its sender.
-/// Whether `lease` carries the adoption mark and `event`'s sender has Windows' key of the
-/// form the row is stored under, the same client as the allocator sees it. A row without the
-/// mark matches its exact identity only, so after a release older events in another form
-/// read unknown.
+/// Whether `lease` is active with the adoption mark and `event`'s sender has Windows' key
+/// of the form the row is stored under, the same client as the allocator sees it. Another
+/// row matches its exact identity only, so after a release or an expiry older events in
+/// another form read unknown.
 fn is_adopted_client(lease: &Lease, event: &LeaseEvent) -> bool {
     lease.adopted.is_some()
+        && lease.state == BindingState::Active
         && windows_key(&event.client.identity())
             .is_some_and(|key| ClientView::of(&lease.client).adopted_key() == Some(key))
 }
