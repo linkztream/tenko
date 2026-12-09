@@ -1,4 +1,4 @@
-//! Windows' key on a takeover's rows (WP14.2, owner decision F210 and its follow-up, a
+//! Windows' key on a takeover's rows (WP14.2, the owner's decision of 2026-12-09, a
 //! deviation from RFC 2131 section 4.2) through the engine's entry point and the committer's
 //! batch, on the production table and the reference one. Windows stores every client
 //! identifier without its type octet and keys a client by it, else by its `chaddr`; the
