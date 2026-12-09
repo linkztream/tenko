@@ -227,8 +227,9 @@ function ConvertTo-HexText {
 }
 
 function ConvertFrom-ClientId {
-    # Windows writes a MAC address and any other option 61 identifier the same way, as
-    # dash-separated octets. Six octets are a MAC address, anything else client_id octets.
+    # Windows stores its key of a client: option 61 without its type octet, else the chaddr,
+    # as dash-separated octets; the type octet is not kept. Six octets go as a MAC address,
+    # anything else as client_id octets, both the key as it is.
     param([object]$Value)
     $client = [ordered]@{}
     $hex = ConvertTo-HexText $Value

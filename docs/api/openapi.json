@@ -58801,13 +58801,13 @@
       },
       "IrClientId": {
         "type": "object",
-        "description": "How a client is identified in the source: a MAC address, or other client identifier\noctets (Windows writes either in `ClientId`).",
+        "description": "How a client is identified in the source: Windows' stored key, option 61 without its type\noctet, else the `chaddr` (`ClientId`); six octets go in `mac`.",
         "properties": {
           "client_id": {
             "oneOf": [
               {
                 "$ref": "#/components/schemas/HexBytes",
-                "description": "The identifier octets otherwise (option 61 data)."
+                "description": "The key's octets otherwise."
               },
               {
                 "type": "null"
@@ -58818,7 +58818,7 @@
             "oneOf": [
               {
                 "$ref": "#/components/schemas/MacAddr",
-                "description": "The MAC address, when the identifier is six octets of an Ethernet address."
+                "description": "The key, when it is six octets (a MAC address, or option 61 data of six octets)."
               },
               {
                 "type": "null"

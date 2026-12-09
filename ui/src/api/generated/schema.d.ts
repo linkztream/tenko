@@ -12605,8 +12605,8 @@ export interface components {
          */
         IrClassKind: "vendor" | "user";
         /**
-         * @description How a client is identified in the source: a MAC address, or other client identifier
-         *     octets (Windows writes either in `ClientId`).
+         * @description How a client is identified in the source: Windows' stored key, option 61 without its type
+         *     octet, else the `chaddr` (`ClientId`); six octets go in `mac`.
          */
         IrClientId: {
             client_id?: components["schemas"]["HexBytes"] | null;

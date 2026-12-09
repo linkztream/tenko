@@ -114,14 +114,14 @@ pub struct IrRange {
     pub last: IpAddr,
 }
 
-/// How a client is identified in the source: a MAC address, or other client identifier
-/// octets (Windows writes either in `ClientId`).
+/// How a client is identified in the source: Windows' stored key, option 61 without its type
+/// octet, else the `chaddr` (`ClientId`); six octets go in `mac`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, ToSchema)]
 pub struct IrClientId {
-    /// The MAC address, when the identifier is six octets of an Ethernet address.
+    /// The key, when it is six octets (a MAC address, or option 61 data of six octets).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mac: Option<MacAddr>,
-    /// The identifier octets otherwise (option 61 data).
+    /// The key's octets otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_id: Option<HexBytes>,
 }
