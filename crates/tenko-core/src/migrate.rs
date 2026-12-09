@@ -830,8 +830,8 @@ pub mod codes {
         /// over its owner, and adopting it would make that permanent.
         pub const OWNED_OTHER: &str = "migrate.skip.owned_other";
         /// The DHCID at the name (the A's or the PTR's) is not the pushed client's own one
-        /// record: the name is another client's (RFC 4703, owner decision F209). The lease
-        /// is still adopted.
+        /// record: the name is another client's (RFC 4703 section 5). The lease is still
+        /// adopted, and so is the PTR of its address.
         pub const DHCID_MISMATCH: &str = "migrate.skip.dhcid_mismatch";
         /// The name is a protected service name or a wildcard, which only privileged
         /// principals write.

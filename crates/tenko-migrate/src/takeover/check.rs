@@ -168,11 +168,12 @@ const NETBIOS_LEN: usize = 15;
 /// servers whose names cut to one account name neither: that account is at most one of them,
 /// and leaving both out only skips their names, where naming the wrong one would adopt
 /// another's.
-// Accepted residual (owner decisions F200 point 2 and F208): a compromised server or a stolen
-// exporter token can get adopted, and later deleted, the DHCID names in the run's forward zone
-// whose only A is an address of the scope, transferred (frozen) names included, which carry no
-// owner; the Windows DHCID need not match the pushed client. That is the power Windows DHCP has
-// at lease expiry.
+// Accepted residual (owner decisions): a compromised server or a stolen exporter token can get
+// adopted, and later deleted, the DHCID names in the run's forward zone whose only A is an
+// address of the scope, transferred (frozen) names included, which carry no owner. The name's
+// DHCID must verify for the pushed client, but the push names that client and the DHCID is
+// public, so this binds nothing a push cannot claim. That is the power Windows DHCP has at
+// lease expiry.
 fn writers(plan: &TakeoverPlan, run: &RunRecord, mirrors: &[MirrorId]) -> BTreeSet<PrincipalName> {
     let realm = (plan.kerberos.as_ref()).map_or(plan.domain.as_str(), |kerberos| &kerberos.realm);
     let Ok(realm) = Realm::new(realm) else {

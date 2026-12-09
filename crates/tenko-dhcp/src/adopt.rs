@@ -40,7 +40,9 @@ use tenko_core::{
     JobId, MirrorId, NodeId, PrefixId, Principal, Revision, SystemComponent, Timestamp,
     dhcp::{
         Adopted, BindingState, ClientKey, DdnsPolicy, DdnsState, Lease, LeaseEventKind, LeaseRef,
-        codes, tables::LEASES,
+        codes,
+        lease::{MAX_CHADDR, windows_key},
+        tables::LEASES,
     },
     dns::{DnsName, ZoneId},
     error::codes::INTERNAL,
@@ -77,8 +79,8 @@ pub enum Names {
     /// No name was adopted: the worker writes one from option 12 once the scope serves.
     None,
     /// The A or AAAA and DHCID at `forward` and the PTR at `reverse` became `dhcp` records
-    /// in `zone`, with Tenko's DHCID of the identity [`identity`] chose against
-    /// `windows_dhcid`, the DHCID record Windows wrote there.
+    /// in `zone`; `windows_dhcid`, the DHCID record Windows wrote there, verified the
+    /// identity [`identity`] restored.
     Adopted {
         /// The forward zone.
         zone: ZoneId,
@@ -88,6 +90,17 @@ pub enum Names {
         reverse: Option<DnsName>,
         /// The DHCID RDATA Windows wrote at `forward`.
         windows_dhcid: HexBytes,
+    },
+    /// Only the PTR at `reverse`, naming `forward`, became `dhcp`: nothing stood at the
+    /// forward name (`ddns`: the worker writes it), or it is another client's (DDNS off: the
+    /// worker removes the PTR).
+    Ptr {
+        /// The forward name the PTR names.
+        forward: DnsName,
+        /// The PTR's name.
+        reverse: DnsName,
+        /// Whether the lease keeps the scope's DDNS.
+        ddns: bool,
     },
     /// The name was skipped (`mixed_name`, `below_delegation`), listed by the zone side.
     Skipped,
@@ -199,15 +212,20 @@ impl Adoption {
     /// Lists `item` with `code` and counts it: a name IPAM keeps or the zone side skipped
     /// (`name`), else a lease.
     pub fn skip(&mut self, item: String, code: &str, name: bool) {
-        self.skipped.push(SkippedItem {
-            item,
-            code: code.to_owned(),
-        });
+        self.list(item, code);
         if name {
             self.counts.names_skipped += 1;
         } else {
             self.counts.leases_skipped += 1;
         }
+    }
+
+    /// Lists `item` with `code` without a count: a PTR left beside its lease's name.
+    pub fn list(&mut self, item: String, code: &str) {
+        self.skipped.push(SkippedItem {
+            item,
+            code: code.to_owned(),
+        });
     }
 
     /// Counts `lease` as [`admit`] decided it, with the identity's `guessed`.
@@ -237,52 +255,49 @@ impl Adoption {
     }
 }
 
-/// The client key of a mirrored lease and whether it was guessed (plan section 2.8): an
-/// identifier that is not a MAC address is option 61 as the source shows it; a MAC address
-/// takes the candidate whose DHCID equals the record Windows wrote at the name
-/// (`at_name`; an empty record for a set of other than one record), else option 61 of type 1
-/// with the MAC address, guessed: only a match tells the form the client sends.
+/// The client key of a mirrored lease and whether it was guessed (plan section 2.8).
+/// Windows keeps every client as its key S, option 61 without its type octet, else the
+/// `chaddr` (the push's MAC address or identifier octets). The type octet is restored from
+/// the type code of the DHCID Windows wrote at the lease's name (`at_name`; an empty record
+/// for a set of other than one record): 0 is no option 61 with `htype` 1 and `chaddr` S, 1
+/// is option 61 `01` and S, 2 is `ff` and S, each taken only when the record's digest
+/// verifies for it. Otherwise option 61 `01` and S, guessed. Every form is one of
+/// [`crate::lease::ADOPTED_FORMS`], whose rows match any form of S while bound. A verified
+/// record proves only that Windows registered the name for the client it keys as S.
 pub fn identity(client: &IrClientId, at_name: Option<(&DnsName, &[u8])>) -> (ClientKey, bool) {
-    let Some(mac) = client.mac else {
-        let id = client.client_id.clone().unwrap_or_default();
-        // Type 1 and six octets is an Ethernet client: keep its chaddr, its hardware address.
-        let chaddr = match id.0.as_slice() {
-            [1, mac @ ..] if mac.len() == 6 => mac.to_vec(),
-            _ => Vec::new(),
-        };
-        let htype = u8::from(!chaddr.is_empty());
-        return (
-            ClientKey {
-                htype,
-                chaddr: HexBytes(chaddr),
-                client_id: Some(id),
-            },
-            false,
-        );
+    // The push refuses an empty identifier (`ir::mirror`), so S is never empty.
+    let key = client.mac.map_or_else(
+        || client.client_id.clone().unwrap_or_default().0,
+        |mac| mac.octets().to_vec(),
+    );
+    let tagged = |kind: u8| ClientKey {
+        htype: 0,
+        chaddr: HexBytes::default(),
+        client_id: Some(HexBytes([&[kind][..], &key].concat())),
     };
-    let hardware = ClientKey {
-        htype: 1,
-        chaddr: HexBytes(mac.octets().to_vec()),
-        client_id: None,
-    };
-    let with_id = ClientKey {
-        client_id: Some(HexBytes([&[1][..], &mac.octets()].concat())),
-        ..hardware.clone()
+    let restored = match at_name {
+        Some((_, [0, 0, ..])) if key.len() <= MAX_CHADDR => ClientKey {
+            htype: 1,
+            chaddr: HexBytes(key.clone()),
+            client_id: None,
+        },
+        Some((_, [0, 2, ..])) => tagged(0xff),
+        _ => tagged(1),
     };
     match at_name {
-        Some((name, record)) if dhcid(&hardware, name) == record => (hardware, false),
-        Some((name, record)) if dhcid(&with_id, name) == record => (with_id, false),
-        _ => (with_id, true),
+        Some((name, record)) if dhcid(&restored, name) == record => (restored, false),
+        _ => (tagged(1), true),
     }
 }
 
-/// Whether `reserved` is `client`'s, by its identity or its hardware address.
+/// Whether `reserved` is `client`'s: the same Windows key, the one key of an adopted row. A
+/// reservation the import took from Windows holds a key that is not a MAC address as option
+/// 61 data, S itself.
 fn reserved_for(reserved: &ReservationImage, client: &ClientKey) -> bool {
-    let hardware = ClientKey {
-        client_id: None,
-        ..client.clone()
-    };
-    reserved.identity == client.identity() || reserved.by_mac(&hardware.identity())
+    windows_key(&client.identity()).is_some_and(|key| {
+        windows_key(&reserved.identity) == Some(key)
+            || reserved.identity.strip_prefix(&[1]) == Some(key)
+    })
 }
 
 /// The scope's configuration as if it served: the image leaves a disabled scope out, and
@@ -540,7 +555,8 @@ pub fn stage(
                 .ddns
                 .forward
                 .as_ref()
-                .is_none_or(|held| Some(held) == ddns.forward.as_ref())
+                // A PTR-only adoption carries no DHCID and never replaces a recorded name.
+                .is_none_or(|held| ddns.dhcid.is_some() && Some(held) == ddns.forward.as_ref())
         {
             built.lease.ddns = ddns;
         }
@@ -818,6 +834,22 @@ fn ddns(
                 forward: Some(forward.clone()),
                 reverse: reverse.clone(),
                 dhcid: Some(HexBytes(dhcid(client, forward))),
+                last_error: None,
+                updated: Some(now),
+            })
+        }
+        Names::Ptr {
+            forward,
+            reverse,
+            ddns,
+        } if !ipam => {
+            if !ddns {
+                change.ddns_policy = Some(DdnsPolicy::default());
+            }
+            Some(DdnsState {
+                forward: Some(forward.clone()),
+                reverse: Some(reverse.clone()),
+                dhcid: None,
                 last_error: None,
                 updated: Some(now),
             })

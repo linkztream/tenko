@@ -10,20 +10,27 @@
 //!
 //! | At the lease's name | Result |
 //! |---|---|
-//! | Nothing | [`Adoption::Absent`] |
+//! | Nothing | [`Forward::Absent`] |
 //! | Outside the zone, or at its apex | skipped `foreign_name` |
 //! | A protected service name of the zone, or a wildcard | skipped `protected_name` |
 //! | In a child zone Tenko serves, at or below an NS set of the zone, or below a DNAME | skipped `below_delegation` |
 //! | A CNAME | skipped `cname` |
 //! | Any type beside A, AAAA and DHCID | skipped `mixed_name` |
 //! | No DHCID | skipped `no_dhcid` |
+//! | A DHCID RRset that is not exactly the lease's DHCID ([`LeaseName::dhcid`]), whatever its origin | skipped `dhcid_mismatch` |
 //! | No A (AAAA) RRset holding the lease's address and no other, or an RRset of the other address family | skipped `other_addresses` |
 //! | The A (AAAA) or the DHCID of an origin other than `transfer`, `dynamic` or `dhcp` | skipped `origin` |
 //! | A live owner that neither wrote the DHCID nor is the computer account of one of the scope's source DHCP servers (the writers) | skipped `owned_other` |
 //! | An RRset an earlier lease of the chunk converts | skipped `conflict` |
-//! | Otherwise | the A (AAAA) and the DHCID become `dhcp`, the DHCID Tenko's; the PTR where [`crate::placement::ptr_place`] puts it, when it names the lease's name alone; a PTR whose DHCID is another client's ([`other_client`]) or whose owner fails the same test stays, skipped `dhcid_mismatch` or `owned_other` |
+//! | Otherwise | the A (AAAA) and the DHCID become `dhcp`, their data kept |
 //!
-//! The caller skips a name whose forward DHCID is another client's before it gets here.
+//! The PTR, where [`crate::placement::ptr_place`] puts it, becomes `dhcp` when it names the
+//! lease's name alone, after a forward name adopted, absent, or skipped `dhcid_mismatch`
+//! (the PTR of a client without a name of its own, or the second client of a shared host
+//! name); a PTR with a DHCID that is not the lease's, or whose owner fails the owner test,
+//! stays, listed `dhcid_mismatch` or `owned_other`. The DHCID judges every pass and origin
+//! alike (RFC 4703 section 5): a `dhcp` set a re-run or another job finds holds Windows'
+//! bytes, kept, or the same bytes the DDNS worker writes for the same client.
 //!
 //! The other address family is skipped because the DDNS worker keeps a `dhcp` DHCID while
 //! any address of the name stands: half a name converted would keep the DHCID for good.
@@ -76,7 +83,8 @@ pub struct LeaseName {
     pub addr: IpAddr,
     /// The name, by the takeover's name rule, in the scope's forward zone.
     pub name: DnsName,
-    /// Tenko's DHCID of the lease row's client at `name` (RFC 4701 RDATA).
+    /// The DHCID of the lease row's client at `name` (RFC 4701 RDATA); for an identity
+    /// restored from Windows' record, that record's bytes.
     pub dhcid: Vec<u8>,
     /// The same client's DHCID at the address's `in-addr.arpa` name.
     // shortcut: an RFC 2317 PTR name gets no DHCID of its own here, so a DHCID there is
@@ -84,25 +92,30 @@ pub struct LeaseName {
     pub ptr_dhcid: Vec<u8>,
 }
 
-/// Whether `set`, a DHCID RRset Tenko has not made its own (`dhcp`), belongs to another
-/// client than the one whose DHCID is `dhcid`: anything but that one record. RFC 4703
-/// section 5: a DHCP server must not change or delete a name whose DHCID is another
-/// client's, so the takeover skips such a name (owner decision F209).
-pub fn other_client(set: &RrSet, dhcid: &[u8]) -> bool {
-    set.origin != Origin::Dhcp && !matches!(set.rdata.as_slice(), [one] if one.as_bytes() == dhcid)
+/// Whether the DHCID RRset `set` belongs to another client than the one whose DHCID is
+/// `dhcid`: anything but that one record. RFC 4703 section 5: a DHCP server must not change
+/// or delete a name whose DHCID is another client's, so the takeover leaves such a name.
+fn other_client(set: &RrSet, dhcid: &[u8]) -> bool {
+    !matches!(set.rdata.as_slice(), [one] if one.as_bytes() == dhcid)
 }
 
-/// What [`ZoneService::stage_adopt`] did with a lease's name.
+/// What [`ZoneService::stage_adopt`] did with a lease's names.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Adoption {
-    /// The A or AAAA and the DHCID are `dhcp`; so is the PTR at `reverse` when there is one.
-    Adopted {
-        /// The PTR's owner name.
-        reverse: Option<DnsName>,
-        /// The PTR's owner name and the reason when the PTR stays: `dhcid_mismatch` or
-        /// `owned_other`.
-        skipped_ptr: Option<(DnsName, &'static str)>,
-    },
+pub struct Adoption {
+    /// The forward name.
+    pub forward: Forward,
+    /// The PTR's owner name, when the PTR became `dhcp`.
+    pub reverse: Option<DnsName>,
+    /// The PTR's owner name and the reason when the PTR stays: `dhcid_mismatch` or
+    /// `owned_other`.
+    pub skipped_ptr: Option<(DnsName, &'static str)>,
+}
+
+/// What [`ZoneService::stage_adopt`] did at a lease's forward name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Forward {
+    /// The A or AAAA and the DHCID are `dhcp`.
+    Adopted,
     /// Nothing stands at the name.
     Absent,
     /// Not adopted, with the reason (one of `migrate.skip.*`).
@@ -197,14 +210,32 @@ struct Plan<'a> {
 }
 
 impl Plan<'_> {
+    /// The lease's forward name, then its PTR unless the forward name was skipped for
+    /// another reason than another client's DHCID.
     fn adopt(&mut self, zone: &Zone, lease: &LeaseName) -> ZoneResult<Adoption> {
+        let forward = self.forward(zone, lease)?;
+        let (reverse, skipped_ptr) = match forward {
+            Forward::Skipped(code) if code != skip::DHCID_MISMATCH => (None, None),
+            _ => match self.ptr(lease)? {
+                Ok(reverse) => (reverse, None),
+                Err(skipped) => (None, Some(skipped)),
+            },
+        };
+        Ok(Adoption {
+            forward,
+            reverse,
+            skipped_ptr,
+        })
+    }
+
+    fn forward(&mut self, zone: &Zone, lease: &LeaseName) -> ZoneResult<Forward> {
         let name = &lease.name;
         if name == &zone.name || !name.is_subdomain_of(&zone.name) {
-            return Ok(Adoption::Skipped(skip::FOREIGN_NAME));
+            return Ok(Forward::Skipped(skip::FOREIGN_NAME));
         }
         // The rule of the update path and the DDNS worker: such a name is a privileged one's.
         if zone.update.protects(name) || name.labels().next() == Some("*") {
-            return Ok(Adoption::Skipped(skip::PROTECTED_NAME));
+            return Ok(Forward::Skipped(skip::PROTECTED_NAME));
         }
         if self
             .zones
@@ -212,7 +243,7 @@ impl Plan<'_> {
             .is_some_and(|holder| holder.id != zone.id)
             || placement::cut(&rows(self.view), zone, name, &ScopeName::DEFAULT)?.is_some()
         {
-            return Ok(Adoption::Skipped(skip::BELOW_DELEGATION));
+            return Ok(Forward::Skipped(skip::BELOW_DELEGATION));
         }
         let range = super::rrset_range(zone.id, Some(&ScopeName::DEFAULT), Some(name));
         let sets = (self.view.scan(RRSETS.name(), range, usize::MAX, false)?)
@@ -220,7 +251,7 @@ impl Plan<'_> {
             .map(|(_, versioned)| Stored::decode(versioned))
             .collect::<ZoneResult<Vec<_>>>()?;
         if sets.is_empty() {
-            return Ok(Adoption::Absent);
+            return Ok(Forward::Absent);
         }
         let (family, other, address) = match lease.addr {
             IpAddr::V4(address) => (Rtype::A, Rtype::AAAA, RecordData::A { address }),
@@ -236,6 +267,8 @@ impl Plan<'_> {
             Some(skip::MIXED_NAME)
         } else if find(DHCID).is_none() {
             Some(skip::NO_DHCID)
+        } else if find(DHCID).is_some_and(|stored| other_client(&stored.set, &lease.dhcid)) {
+            Some(skip::DHCID_MISMATCH)
         } else if find(other).is_some()
             || find(family).is_none_or(|stored| stored.set.rdata != [Rdata::from_data(&address)])
         {
@@ -258,27 +291,15 @@ impl Plan<'_> {
             None
         };
         if let Some(code) = skipped {
-            return Ok(Adoption::Skipped(code));
+            return Ok(Forward::Skipped(code));
         }
-        let tenko = Rdata::from_data(&RecordData::Unknown {
-            rtype: DHCID,
-            data: HexBytes(lease.dhcid.clone()),
-        });
-        for stored in &sets {
-            match stored.set.rtype {
-                DHCID => self.convert(stored, vec![tenko.clone()])?,
-                rtype if rtype == family => self.convert(stored, stored.set.rdata.clone())?,
-                _ => {}
-            }
+        for stored in sets
+            .iter()
+            .filter(|s| [family, DHCID].contains(&s.set.rtype))
+        {
+            self.convert(stored)?;
         }
-        let (reverse, skipped_ptr) = match self.ptr(lease)? {
-            Ok(reverse) => (reverse, None),
-            Err(skipped) => (None, Some(skipped)),
-        };
-        Ok(Adoption::Adopted {
-            reverse,
-            skipped_ptr,
-        })
+        Ok(Forward::Adopted)
     }
 
     /// Whether a live owner row of the name of `set` holds a principal that neither wrote
@@ -337,12 +358,13 @@ impl Plan<'_> {
         if let Some(zone) = self.zones.get(zone) {
             writable(zone)?;
         }
-        self.convert(&ptr, ptr.set.rdata.clone())?;
+        self.convert(&ptr)?;
         Ok(Ok(Some(owner)))
     }
 
-    /// Stages `old` as a `dhcp` RRset of `rdata` with its image, and clears the name's owner.
-    fn convert(&mut self, old: &Stored, rdata: Vec<Rdata>) -> ZoneResult<()> {
+    /// Stages `old` as a `dhcp` RRset of the same data with its image, and clears the name's
+    /// owner.
+    fn convert(&mut self, old: &Stored) -> ZoneResult<()> {
         let key = old.set.key();
         self.converted.insert(key.clone());
         let encoded = RRSETS.key(&key);
@@ -350,14 +372,12 @@ impl Plan<'_> {
             &TAKEOVER_IMAGES,
             &(self.job, ImageKind::RrSet, encoded.to_vec()),
         )?;
-        // A re-run leaves a set it already wrote as it would write it now; one it wrote for
-        // another client's DHCID is written again, its image keeping the first `before`.
-        if found.is_some() && old.set.origin == Origin::Dhcp && old.set.rdata == rdata {
+        // A re-run leaves a set it already converted: the data never changes.
+        if found.is_some() && old.set.origin == Origin::Dhcp {
             return Ok(());
         }
         let first = found.is_none();
         let new = RrSet {
-            rdata,
             origin: Origin::Dhcp,
             key: None,
             principal: None,

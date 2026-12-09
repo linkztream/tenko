@@ -629,10 +629,10 @@ impl Lab {
         self.propose(batch).await;
     }
 
-    /// The F209 cases, one lease each, and their leases: .61 a MAC client and another
-    /// client's DHCID; .63 a DUID client and its own DHCID; .64 a DUID client and a DHCID by
-    /// its MAC address; .65 a MAC client's DHCID beside a second record; .66 no DHCID; .67 its
-    /// own forward DHCID and another client's at its PTR's name; .68 its own at both.
+    /// The DHCID cases, one lease each, and their leases: .61 a MAC client and another
+    /// client's DHCID; .63 a DUID client and its own DHCID (type 2); .64 a DUID client and a
+    /// DHCID by a MAC address; .65 a MAC client's DHCID beside a second record; .66 no DHCID;
+    /// .67 its own forward DHCID and another client's at its PTR's name; .68 its own at both.
     async fn dhcid_cases(&self) -> Vec<IrLease> {
         for (last, k, label) in [
             (61, 2, "pc1"),
@@ -645,7 +645,7 @@ impl Lab {
         ] {
             self.windows(last, k, label).await;
         }
-        let own = dhcid(&key_of(&duid(3)), &fqdn("pc3"));
+        let own = dhcid(&by_duid_key(3), &fqdn("pc3"));
         self.dhcid_set(self.forward, fqdn("pc3"), vec![own]).await;
         let two = [5, 9].map(|k| dhcid(&hardware(k), &fqdn("pc5")));
         self.dhcid_set(self.forward, fqdn("pc5"), two.to_vec())
@@ -886,20 +886,32 @@ async fn a_new_client_at_an_adopted_address_leaves_no_name_of_the_old_one() {
     assert_eq!(other(&lab.data().await), third, "a third party's record");
 }
 
-/// The delta gives an adopted address to a new client under the same name: the name's
-/// DHCID becomes the new client's, so after the commit the worker removes the name at that
-/// client's release and leaves none of its records.
+/// A second push gives an adopted address to another client under the same name: the
+/// name's DHCID is still the first client's, Windows' bytes, so the name is skipped
+/// `dhcid_mismatch` and keeps them. The row keeps the names recorded for the first client,
+/// so after the commit the worker removes them, and nothing is left after the release.
 #[tokio::test]
-async fn the_same_name_for_a_new_client_leaves_nothing_after_its_release() {
+async fn a_second_push_for_another_client_leaves_the_name() {
     let lab = Lab::new().await;
     lab.windows(53, 1, "pc1").await;
     let job = JobId::generate();
     lab.pass(job, &[lab.push(7, vec![lab.lease(53, 1, "pc1")])])
         .await
         .expect("pass");
-    lab.pass(job, &[lab.push(8, vec![lab.lease(53, 2, "pc1")])])
+    let delta = lab
+        .pass(job, &[lab.push(8, vec![lab.lease(53, 2, "pc1")])])
         .await
         .expect("delta");
+    let listed: Vec<_> = (delta.skipped.iter())
+        .map(|item| (item.item.clone(), item.code.as_str()))
+        .collect();
+    assert_eq!(listed, [(fqdn("pc1").to_string(), skip::DHCID_MISMATCH)]);
+    let windows = dhcid(&hardware(1), &fqdn("pc1"));
+    let stored = lab.rrset("pc1", DHCID).await.expect("the DHCID");
+    assert_eq!(
+        stored.rdata.iter().map(Rdata::as_bytes).collect::<Vec<_>>(),
+        [&windows[..]]
+    );
     let (stop, run) = lab.commit().await;
     let row = lab.row(53).await.expect("row");
     let mut batch = WriteBatch::for_request(&lab.cx());
@@ -917,17 +929,27 @@ async fn the_same_name_for_a_new_client_leaves_nothing_after_its_release() {
     lab.nothing_of("pc1", 53).await;
 }
 
-/// Client `k` as Windows knows it by an RFC 4361 DUID (option 61 of type 255).
+/// Windows' key S of client `k` that sends an RFC 4361 identifier (option 61 of type 255):
+/// the IAID and the DUID, the type octet dropped.
+fn duid_key(k: u8) -> Vec<u8> {
+    vec![0, 0, 0, 1, 0, 1, 0, 1, 0x2b, k]
+}
+
+/// Client `k` of [`duid_key`] as the exporter pushes it.
 fn duid(k: u8) -> IrClientId {
     IrClientId {
         mac: None,
-        client_id: Some(HexBytes(vec![255, 0, 0, 0, 1, 0, 1, 0, 1, 0x2b, k])),
+        client_id: Some(HexBytes(duid_key(k))),
     }
 }
 
-/// The key the adoption takes for `client` when no DHCID decides it.
-fn key_of(client: &IrClientId) -> ClientKey {
-    tenko_dhcp::adopt::identity(client, None).0
+/// The identity restored for client `k` of [`duid_key`] from a type 2 DHCID.
+fn by_duid_key(k: u8) -> ClientKey {
+    ClientKey {
+        htype: 0,
+        chaddr: HexBytes::default(),
+        client_id: Some(HexBytes([&[0xff][..], &duid_key(k)].concat())),
+    }
 }
 
 fn fqdn(label: &str) -> DnsName {
@@ -938,11 +960,12 @@ fn ptr_owner(last: u8) -> DnsName {
     name(&format!("{last}.{REVERSE}"))
 }
 
-/// F209: a name whose DHCID is not the pushed client's one record (by its MAC address or
-/// by another identifier, or beside a second record), forward or at the PTR's name, is
-/// skipped `dhcid_mismatch`, listed and counted, and gets no image; its lease is adopted,
-/// a MAC address's guessed as with no DHCID (skipped `no_dhcid`), since only a match tells
-/// the form. The rollback leaves the skipped names as they were.
+/// RFC 4703 section 5: a name whose DHCID is not the pushed client's one record (by
+/// another key, or beside a second record) is skipped `dhcid_mismatch`, listed and counted,
+/// and gets no image; its lease is adopted with DDNS off, guessed as with no DHCID (skipped
+/// `no_dhcid`), and its PTR is adopted for the worker to remove. A PTR beside an adopted name
+/// whose DHCID is another client's is listed, not counted. A DUID client's own type 2 record
+/// restores option 61 of type 255. The rollback leaves the skipped names as they were.
 #[tokio::test]
 async fn another_clients_dhcid_leaves_its_name_and_the_lease_is_adopted() {
     let lab = Lab::new().await;
@@ -968,22 +991,28 @@ async fn another_clients_dhcid_leaves_its_name_and_the_lease_is_adopted() {
         pass.counts,
         TakeoverCounts {
             leases_adopted: 7,
-            leases_guessed: 3,
+            leases_guessed: 4,
             names_adopted: 3,
-            ptrs_adopted: 2,
-            names_skipped: 5,
+            ptrs_adopted: 5,
+            names_skipped: 4,
             ..TakeoverCounts::default()
         }
     );
     for last in [61, 63, 64, 65, 66, 67, 68] {
         let row = lab.row(last).await.expect("adopted");
         let guessed = row.adopted.map(|mark| mark.guessed);
-        assert_eq!(guessed, Some([61, 65, 66].contains(&last)), "{last}");
+        assert_eq!(guessed, Some([61, 64, 65, 66].contains(&last)), "{last}");
     }
-    assert_eq!(lab.row(63).await.expect("row").client, key_of(&duid(3)));
+    assert_eq!(lab.row(63).await.expect("row").client, by_duid_key(3));
     for last in [61, 64, 65] {
         let row = lab.row(last).await.expect("row");
-        assert_eq!(row.ddns.forward, None, "{last}: DDNS off");
+        let off = row.ddns_policy.is_some_and(|policy| !policy.enabled);
+        let names = (row.ddns.dhcid, row.ddns.reverse);
+        assert_eq!(
+            (off, names),
+            (true, (None, Some(ptr_owner(last)))),
+            "{last}"
+        );
     }
     let view = lab.view().await;
     for set in lab.others() {
@@ -998,8 +1027,8 @@ async fn another_clients_dhcid_leaves_its_name_and_the_lease_is_adopted() {
     assert_eq!(lab.data().await, before);
 }
 
-/// The leases of the skipped names end: the DDNS worker removes the names it adopted with
-/// their leases and leaves the names of another client as they were.
+/// The leases of the skipped names end: the DDNS worker removes the names and the PTRs it
+/// adopted with their leases and leaves the names of another client as they were.
 #[tokio::test]
 async fn a_skipped_name_outlives_its_lease() {
     let lab = Lab::new().await;
@@ -1019,8 +1048,17 @@ async fn a_skipped_name_outlives_its_lease() {
         lab.expire(last).await;
     }
     lab.expire(68).await;
+    let ptrs_gone = async || {
+        let view = lab.view().await;
+        [61, 64, 65].into_iter().all(|last| {
+            let ptr = key(lab.reverse, &ptr_owner(last), Rtype::PTR);
+            view.get_typed(&RRSETS, &ptr).expect("read").is_none()
+        })
+    };
     tenko_core::testing::wait_until_async("the adopted names removed", async || {
-        lab.rrset("pc7", Rtype::A).await.is_none() && lab.rrset("pc8", Rtype::A).await.is_none()
+        lab.rrset("pc7", Rtype::A).await.is_none()
+            && lab.rrset("pc8", Rtype::A).await.is_none()
+            && ptrs_gone().await
     })
     .await;
     stop.cancel();
@@ -1217,11 +1255,10 @@ async fn skipped_leases_change_no_rrset() {
     assert_eq!(rrsets(&after), rrsets(&before));
 }
 
-/// A re-run reads Windows' DHCID from the job's image, never the DHCID Tenko wrote: the
-/// identity, the rows and the names stay; and a DHCID set Tenko wrote without an image of
-/// this job is no evidence (the identity is guessed).
+/// A re-run, or another job, reads Windows' DHCID from the set the takeover converted, which
+/// keeps Windows' bytes: the identity, the rows and the names stay.
 #[tokio::test]
-async fn rerun_keeps_the_identity_and_windows_dhcid_is_never_tenkos() {
+async fn a_rerun_or_another_job_reads_windows_dhcid_again() {
     let lab = Lab::new().await;
     lab.windows(81, 1, "pc1").await;
     let job = JobId::generate();

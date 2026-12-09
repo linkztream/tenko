@@ -15,6 +15,7 @@ use tenko_core::{
     Revision, SessionId, Timestamp, UserId, VrfId,
     dhcp::{
         Adopted, BindingState, ClientKey, DdnsNames, DdnsPolicy, DdnsState, Lease, LeaseTimes,
+        lease::windows_key,
         tables::{LEASES, LEASES_BY_CLIENT},
     },
     dns::{DnsName, ZoneId},
@@ -37,7 +38,7 @@ use tenko_dhcp::{
     },
     config::{ConfigError, ConfigService, scopes::NewScope},
     ddns::{dhcid::dhcid, worker::ipam_named},
-    lease::{PendingChange, expiry::expired},
+    lease::{ADOPTED_FORMS, PendingChange, expiry::expired},
     v4::ClientFqdn,
 };
 use tenko_ipam::{
@@ -47,6 +48,8 @@ use tenko_ipam::{
 use tenko_store::{MemStore, ReadConsistency, ReadViewExt as _, Store};
 
 const HOUR: u32 = 3_600;
+/// A Windows key that is not a MAC address.
+const SEVEN: [u8; 7] = [0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x10];
 const HOLD: u32 = 600;
 
 fn ip(last: u8) -> Ipv4Addr {
@@ -92,7 +95,27 @@ fn mirrored(k: u8) -> IrClientId {
 }
 
 /// `192.0.2.0/24` with the pool .50 to .99, a disabled scope of one-hour leases with DDNS
-/// on, client :20 reserved by its MAC address at .60, and IPAM naming .20.
+/// on, client :20 reserved by its MAC address at .60, the key [`SEVEN`] reserved as option 61
+/// data at .97 (as the import keeps Windows' reservations), and IPAM naming .20.
+fn nic(
+    id: InterfaceId,
+    name: &str,
+    mac: Option<MacAddr>,
+    client_id: Option<HexBytes>,
+) -> InterfaceInput {
+    InterfaceInput {
+        id: Some(id),
+        host: None,
+        name: name.to_owned(),
+        mac,
+        duid: None,
+        client_id,
+        tags: BTreeSet::new(),
+        custom: BTreeMap::new(),
+        description: None,
+    }
+}
+
 struct Lab {
     store: Arc<dyn Store>,
     scope: PrefixId,
@@ -106,7 +129,7 @@ impl Lab {
         let store: Arc<dyn Store> = Arc::new(MemStore::default());
         let ipam = IpamService::with_direct_jobs(Arc::clone(&store)).expect("ipam");
         let scope = PrefixId::generate();
-        let interface = InterfaceId::generate();
+        let (interface, by_id) = (InterfaceId::generate(), InterfaceId::generate());
         let commands = vec![
             IpamCommand::CreatePrefix(PrefixInput {
                 id: Some(scope),
@@ -142,22 +165,16 @@ impl Lab {
                 mode: Some(AssignmentMode::Reserved),
                 lock: None,
                 site: None,
-                interfaces: vec![InterfaceInput {
-                    id: Some(interface),
-                    host: None,
-                    name: "eth0".to_owned(),
-                    mac: Some(MacAddr::new(mac(0x20))),
-                    duid: None,
-                    client_id: None,
-                    tags: BTreeSet::new(),
-                    custom: BTreeMap::new(),
-                    description: None,
-                }],
+                interfaces: vec![
+                    nic(interface, "eth0", Some(MacAddr::new(mac(0x20))), None),
+                    nic(by_id, "eth1", None, Some(HexBytes(SEVEN.to_vec()))),
+                ],
                 tags: BTreeSet::new(),
                 custom: BTreeMap::new(),
                 description: None,
             }),
             address(ip(60), Some(interface), None),
+            address(ip(97), Some(by_id), None),
             address(ip(20), None, Some("nas.example.test")),
         ];
         ipam.execute(&commands, &person(), &PlanOptions::default())
@@ -803,6 +820,20 @@ async fn a_reservation_and_a_conflict_are_skipped_apart() {
         .await;
     assert_eq!(adoption.skipped, []);
     assert_eq!(adoption.counts.leases_adopted, 1);
+    // So is the client of a reservation that holds its key as option 61 data.
+    let mut keyed = lab.lease(97, 7, 0, 600);
+    keyed.client = pushed(&SEVEN);
+    let adoption = lab
+        .adopt(
+            &[lab.push(lab.mirror, 8, lab.now, 0, vec![keyed])],
+            &none(),
+            &BTreeSet::new(),
+        )
+        .await;
+    assert_eq!(
+        (adoption.skipped, adoption.counts.leases_adopted),
+        (vec![], 1)
+    );
 }
 
 /// A duplicate address within one push follows the union rule: the same client keeps the
@@ -960,27 +991,134 @@ async fn each_row_kind_carries_its_ddns_fields() {
     );
 }
 
-/// An identifier that is not a MAC address is option 61 as it is, never guessed.
+/// Windows' key S as the exporter sends it: six octets as a MAC address, else the octets.
+fn pushed(key: &[u8]) -> IrClientId {
+    let mac = <[u8; 6]>::try_from(key).ok().map(MacAddr::new);
+    IrClientId {
+        mac,
+        client_id: mac.is_none().then(|| HexBytes(key.to_vec())),
+    }
+}
+
+/// The stored form of S with the type octet `kind` (0: no option 61, `htype` 1, `chaddr` S).
+fn form(kind: u8, key: &[u8]) -> ClientKey {
+    match kind {
+        0 => ClientKey {
+            htype: 1,
+            chaddr: HexBytes(key.to_vec()),
+            client_id: None,
+        },
+        _ => ClientKey {
+            htype: 0,
+            chaddr: HexBytes::default(),
+            client_id: Some(HexBytes([&[kind][..], key].concat())),
+        },
+    }
+}
+
+/// The contract with the engine's lookups: whatever Windows' record at the name, every
+/// identity the adoption stores is one of [`ADOPTED_FORMS`] with Windows' key S, carries a
+/// `chaddr` only in the form without option 61, and is not guessed exactly when the record
+/// verifies for it: a record of type code 0, 1 or 2 for that form (an S too long for a
+/// `chaddr` has no type 0 form; one too short for an IAID has no type 2 one).
 #[test]
-fn a_client_identifier_is_taken_as_it_is() {
-    let duid = HexBytes(vec![255, 0, 0, 0, 1, 0, 1, 0, 1, 0x2b, 0x2c]);
-    let (key, guessed) = identity(
-        &IrClientId {
-            mac: None,
-            client_id: Some(duid.clone()),
-        },
-        None,
-    );
-    assert_eq!((key.client_id, guessed), (Some(duid), false));
-    let typed = HexBytes([&[1][..], &mac(3)].concat());
-    let (key, _) = identity(
-        &IrClientId {
-            mac: None,
-            client_id: Some(typed),
-        },
-        None,
-    );
-    assert_eq!((key.htype, key.chaddr.0), (1, mac(3).to_vec()));
+fn restore_then_key_gives_s_back() {
+    let name = DnsName::new("pc.corp.example.test").expect("a name");
+    let keys: [Vec<u8>; 5] = [
+        vec![7],
+        mac(3).to_vec(),
+        // An IAID starting ff, then a DUID: the type comes from the record, not the shape.
+        [&[0xff, 0, 0, 1][..], &[0, 1, 0, 1, 0x2b, 0x2c]].concat(),
+        (0..16).collect(),
+        (0..17).collect(),
+    ];
+    for key in &keys {
+        let records: Vec<Vec<u8>> = [0u8, 1, 0xff]
+            .map(|kind| dhcid(&form(kind, key), &name))
+            .into();
+        let verified: Vec<&Vec<u8>> = (records.iter().zip([0, 1, 2]))
+            .filter(|(record, code)| record[1] == *code && (*code != 0 || key.len() <= 16))
+            .map(|(record, _)| record)
+            .collect();
+        let others = [None, Some(Vec::new()), Some(vec![0, 3, 1])].into_iter();
+        for record in others.chain(records.iter().cloned().map(Some)) {
+            let (stored, guessed) = identity(&pushed(key), record.as_deref().map(|r| (&name, r)));
+            let id = stored.identity();
+            let what = format!("{key:02x?} {record:02x?}");
+            assert!(ADOPTED_FORMS.contains(&[id[0], id[1]]), "{what}");
+            assert_eq!(windows_key(&id), Some(key.as_slice()), "{what}");
+            assert_eq!(stored.chaddr.0.is_empty(), id[0] == 1, "{what}");
+            let matched = record.as_ref().is_some_and(|r| verified.contains(&r));
+            assert_eq!(guessed, !matched, "{what}");
+            if matched {
+                assert_eq!(Some(dhcid(&stored, &name)), record, "{what}");
+            } else {
+                assert_eq!(stored, form(1, key), "{what}: no record is 01 and S");
+            }
+        }
+    }
+}
+
+/// The lab's measured clients (fixture bytes of the WP14.2 lab order): the identity restored
+/// from Windows' DHCID gives that DHCID back. The engine's side of these rows is
+/// `engine_guessed.rs`, which builds its rows through [`identity`] too.
+#[test]
+fn identity_restores_the_type_octet_from_the_record() {
+    for (key, fqdn, record, kind) in [
+        (
+            "504c35420000000a",
+            "pl5b-a",
+            "00010106b3e493aad0cb0d4d23742fdcc90d1bdebf6272237c5588371a37b78298835c",
+            1,
+        ),
+        (
+            "0b0c0d0e00020000ab11504c3542",
+            "pl5b-b",
+            "000201851c257d85306868a3802efcd7c42a9d9149b5fa94281389fbbbc79fabd02264",
+            0xff,
+        ),
+        (
+            "02504cff0001",
+            "pl5b-c",
+            "0001019f752c50e5a372b1a9743d967e97c0072b253f13cd391800d71da50e4e3a3a44",
+            1,
+        ),
+        (
+            "0a0b0c0d0e0f",
+            "pl5b-d",
+            "00010140e53c0a80522a577300ae2048acd83a3d7a31267c077752e7d7733b8d81ee22",
+            1,
+        ),
+        (
+            "02504c000114",
+            "pl5c-g",
+            "0000017fe5ccba822bd62b8886a7de31eb9eff0634e4580be85f3711b67cddaf0e8c6e",
+            0,
+        ),
+        (
+            "0a1b2c3d4e5f",
+            "pl5c-i2",
+            "000101d256324b56bf00e666abc398bf62d65fd9c52154aa5fb6384100c84e80a766dd",
+            1,
+        ),
+    ] {
+        let (key, record) = (unhexed(key), unhexed(record));
+        let name = DnsName::new(&format!("{fqdn}.corp.example.test")).expect("a name");
+        let (stored, guessed) = identity(&pushed(&key), Some((&name, &record)));
+        assert_eq!(
+            (stored.clone(), guessed),
+            (form(kind, &key), false),
+            "{fqdn}"
+        );
+        assert_eq!(dhcid(&stored, &name), record, "{fqdn}");
+    }
+}
+
+fn unhexed(text: &str) -> Vec<u8> {
+    (0..text.len())
+        .step_by(2)
+        .map(|at| u8::from_str_radix(&text[at..at + 2], 16).expect("hex"))
+        .collect()
 }
 
 // ---------------------------------------------------------------------------------------

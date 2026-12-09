@@ -29,7 +29,7 @@ use tenko_dns::{
     placement::block_owner,
     zone::{
         NewZone, ZoneConfig, ZoneService, ZoneSummary,
-        adopt::{Adoption, LeaseName},
+        adopt::{Adoption, Forward, LeaseName},
         records::{Change, Op},
     },
 };
@@ -120,14 +120,18 @@ fn writers() -> BTreeSet<PrincipalName> {
     BTreeSet::from([PrincipalName::parse(DHCP_SERVER).expect("principal")])
 }
 
-/// A lease at `last` named `label`, with Tenko's DHCID (an arbitrary RDATA here: the module
-/// copies what the caller computes).
+/// A lease at `last` named `label` whose DHCID is the one [`Lab::frozen`] stores there (an
+/// arbitrary RDATA here: the module compares what the caller computes).
 fn lease(last: u8, label: &str) -> LeaseName {
-    LeaseName {
-        addr: ip(last),
-        name: host(label),
-        dhcid: vec![0, 1, 1, 0xee, last],
-        ptr_dhcid: vec![0, 1, 1, 0xef, last],
+    at(ip(last), host(label))
+}
+
+/// What a lease's names gave: the forward name, and the PTR adopted at `reverse`.
+fn named(forward: Forward, reverse: Option<DnsName>) -> Adoption {
+    Adoption {
+        forward,
+        reverse,
+        skipped_ptr: None,
     }
 }
 
@@ -425,13 +429,7 @@ async fn adoption_and_compensation_are_byte_equal() {
     let serials = (lab.serial(lab.forward).await, lab.serial(lab.reverse).await);
 
     let adopted = lab.adopt(&[lease(50, "pc1")]).await;
-    assert_eq!(
-        adopted,
-        [Adoption::Adopted {
-            reverse: Some(ptr_name(50)),
-            skipped_ptr: None,
-        }]
-    );
+    assert_eq!(adopted, [named(Forward::Adopted, Some(ptr_name(50)))]);
     for key in &keys {
         let set = lab.rrset(key).await.expect("the RRset stays");
         assert_eq!(set.origin, Origin::Dhcp, "{key:?}");
@@ -445,9 +443,11 @@ async fn adoption_and_compensation_are_byte_equal() {
             data: HexBytes(lease(50, "pc1").dhcid)
         }]
     );
-    // The DHCID changed what the forward zone serves; the PTR's data did not.
-    assert_eq!(lab.serial(lab.forward).await, serials.0 + 1);
-    assert_eq!(lab.serial(lab.reverse).await, serials.1);
+    // The data the zones serve did not change: Windows' DHCID is kept.
+    assert_eq!(
+        (lab.serial(lab.forward).await, lab.serial(lab.reverse).await),
+        serials
+    );
     assert_eq!(lab.images().await.len(), 3);
 
     // A re-run of the chunk finds its own writes and stages nothing.
@@ -507,13 +507,20 @@ async fn a_privileged_update_is_left_by_compensation_and_adopted_again_by_the_de
     lab.windows_update("pc3", 0x77).await;
     let updated = lab.bytes(&keys).await;
 
-    // The delta adopts the name again from the push; the first before-image stays.
+    // The delta adopts the name again for the client Windows wrote it for; the first
+    // before-image stays. The push's former client is another client now.
+    let rewritten = LeaseName {
+        dhcid: vec![0, 1, 1, 0x77],
+        ..lease(52, "pc3")
+    };
+    let mut stale = lab.adopt(&[lease(52, "pc3")]).await;
     assert_eq!(
-        lab.adopt(&[lease(52, "pc3")]).await,
-        [Adoption::Adopted {
-            reverse: Some(ptr_name(52)),
-            skipped_ptr: None,
-        }]
+        stale.pop().map(|adoption| adoption.forward),
+        Some(Forward::Skipped(skip::DHCID_MISMATCH))
+    );
+    assert_eq!(
+        lab.adopt(std::slice::from_ref(&rewritten)).await,
+        [named(Forward::Adopted, Some(ptr_name(52)))]
     );
     let dhcid_set = lab.rrset(&keys[1]).await.expect("dhcid");
     assert_eq!(dhcid_set.origin, Origin::Dhcp);
@@ -521,7 +528,7 @@ async fn a_privileged_update_is_left_by_compensation_and_adopted_again_by_the_de
         dhcid_set.records().expect("records"),
         [RecordData::Unknown {
             rtype: DHCID,
-            data: HexBytes(lease(52, "pc3").dhcid)
+            data: HexBytes(rewritten.dhcid)
         }]
     );
     assert_eq!(lab.restore().await, Vec::<DnsName>::new());
@@ -537,6 +544,65 @@ async fn a_privileged_update_is_left_by_compensation_and_adopted_again_by_the_de
     assert_eq!(after[1], updated_again[1], "Windows' DHCID stays");
     assert_eq!(after[0], before[0]);
     assert_eq!(after[2], before[2]);
+}
+
+/// One rule judges every name whatever its origin: a `dhcp` set without an image of this
+/// job (left by the DDNS worker before a revert) is the lease's only with its DHCID. The PTR
+/// follows a forward name that is absent (a client without a name of its own) or another
+/// client's (the second client of a shared host name), so that it does not block the next
+/// client's PTR.
+#[tokio::test]
+async fn the_dhcid_judges_every_origin_and_a_ptr_follows_an_absent_or_anothers_name() {
+    let lab = Lab::new().await;
+    lab.frozen(86, "shared").await;
+    let ptr = |last: u8, label: &str| {
+        (
+            lab.reverse,
+            ptr_name(last),
+            RecordData::Ptr {
+                target: host(label),
+            },
+        )
+    };
+    for (zone, owner, data) in [ptr(85, "workgroup"), ptr(87, "shared")] {
+        lab.put(&[(zone, &owner, Rtype::PTR, data, Origin::Transfer)])
+            .await;
+    }
+    let left = host("left");
+    lab.put(&[
+        (lab.forward, &left, Rtype::A, a(v4(88)), Origin::Dhcp),
+        (lab.forward, &left, DHCID, dhcid(99), Origin::Dhcp),
+    ])
+    .await;
+    let adopted = lab
+        .adopt(&[
+            lease(85, "workgroup"),
+            lease(86, "shared"),
+            lease(87, "shared"),
+            lease(88, "left"),
+        ])
+        .await;
+    let mismatch = Forward::Skipped(skip::DHCID_MISMATCH);
+    assert_eq!(
+        adopted,
+        [
+            named(Forward::Absent, Some(ptr_name(85))),
+            named(Forward::Adopted, Some(ptr_name(86))),
+            named(mismatch, Some(ptr_name(87))),
+            named(mismatch, None),
+        ]
+    );
+    let left_dhcid = lab.rrset(&key(lab.forward, &left, DHCID)).await;
+    assert_eq!(
+        left_dhcid.map(|set| set.rdata),
+        Some(vec![Rdata::from_data(&dhcid(99))])
+    );
+    // The same client's own `dhcp` name is adopted.
+    let own = LeaseName {
+        dhcid: vec![0, 1, 1, 99],
+        ..lease(88, "left")
+    };
+    assert_eq!(lab.adopt(&[own]).await, [named(Forward::Adopted, None)]);
 }
 
 #[tokio::test]
@@ -616,10 +682,10 @@ async fn mixed_names_and_names_below_a_delegation_or_child_zone_are_skipped() {
     assert_eq!(
         adopted,
         [
-            Adoption::Skipped(skip::MIXED_NAME),
-            Adoption::Skipped(skip::BELOW_DELEGATION),
-            Adoption::Skipped(skip::BELOW_DELEGATION),
-            Adoption::Absent,
+            named(Forward::Skipped(skip::MIXED_NAME), None),
+            named(Forward::Skipped(skip::BELOW_DELEGATION), None),
+            named(Forward::Skipped(skip::BELOW_DELEGATION), None),
+            named(Forward::Absent, None),
         ]
     );
     assert_eq!(lab.bytes(&keys).await, before, "nothing converted");
@@ -756,14 +822,12 @@ async fn the_same_lease_twice_in_a_chunk_converts_once() {
     assert_eq!(
         lab.adopt(&[lease(60, "twice"), lease(60, "twice")]).await,
         [
-            Adoption::Adopted {
-                reverse: Some(ptr_name(60)),
-                skipped_ptr: None,
-            },
-            Adoption::Skipped(skip::CONFLICT),
+            named(Forward::Adopted, Some(ptr_name(60))),
+            named(Forward::Skipped(skip::CONFLICT), None),
         ]
     );
-    assert_eq!(lab.serial(lab.forward).await, serial + 1);
+    // The data served does not change: no serial step.
+    assert_eq!(lab.serial(lab.forward).await, serial);
     let view = lab.store.read(ReadConsistency::Local).await.expect("view");
     let entries = view
         .scan_typed(
@@ -778,7 +842,10 @@ async fn the_same_lease_twice_in_a_chunk_converts_once() {
         .flat_map(|(_, entry, _)| &entry.removed)
         .filter(|record| record.rtype == DHCID)
         .count();
-    assert_eq!(removed, 1, "the DHCID leaves the journal once");
+    assert_eq!(
+        removed, 0,
+        "the served data, and so the journal, is unchanged"
+    );
     // The lab stores the frozen rows without their counters, so only the `dhcp` count,
     // which starts at none, shows the conversions: the A and the DHCID, once each.
     let after = ZoneService::summary(view.as_ref(), &row.zone).expect("summary");
@@ -812,12 +879,18 @@ fn blocked(last: u8) -> DnsName {
     block_owner(&name(BLOCK), Ipv4Addr::new(198, 51, 100, last))
 }
 
+/// A lease at `addr` named `owner` whose DHCID is [`dhcid`] of the address's last octet.
 fn at(addr: impl Into<IpAddr>, owner: DnsName) -> LeaseName {
+    let addr = addr.into();
+    let last = match addr {
+        IpAddr::V4(v4) => v4.octets()[3],
+        IpAddr::V6(v6) => v6.octets()[15],
+    };
     LeaseName {
-        addr: addr.into(),
+        addr,
         name: owner,
-        dhcid: vec![0, 1, 1, 0xee],
-        ptr_dhcid: vec![0, 1, 1, 0xef],
+        dhcid: vec![0, 1, 1, last],
+        ptr_dhcid: vec![0, 1, 1, 0xef, last],
     }
 }
 
@@ -908,16 +981,13 @@ fn guard_rows() -> Vec<Guard> {
         lease,
         frozen: false,
         writers: BTreeSet::new(),
-        expected: Adoption::Skipped(code),
+        expected: named(Forward::Skipped(code), None),
     };
     let no_ptr = |lease, frozen| Guard {
         lease,
         frozen,
         writers: BTreeSet::new(),
-        expected: Adoption::Adopted {
-            reverse: None,
-            skipped_ptr: None,
-        },
+        expected: named(Forward::Adopted, None),
     };
     vec![
         skipped(lease(60, "manual"), skip::ORIGIN),
@@ -946,9 +1016,9 @@ fn guard_rows() -> Vec<Guard> {
             ..skipped(lease(72, "unwritten"), skip::OWNED_OTHER)
         },
         Guard {
-            expected: Adoption::Adopted {
-                reverse: None,
+            expected: Adoption {
                 skipped_ptr: Some((ptr_name(83), skip::OWNED_OTHER)),
+                ..named(Forward::Adopted, None)
             },
             ..no_ptr(lease(83, "ptrowned"), false)
         },
@@ -1021,7 +1091,7 @@ async fn each_guard_leaves_the_stored_name_as_it_was() {
             .await;
         let what = row.lease.name.as_str();
         assert_eq!(adopted, std::slice::from_ref(&row.expected), "{what}");
-        if matches!(row.expected, Adoption::Skipped(_)) {
+        if matches!(row.expected.forward, Forward::Skipped(_)) {
             assert_eq!(lab.snapshot().await, before, "{what}: nothing written");
         } else {
             assert_eq!(
@@ -1035,10 +1105,7 @@ async fn each_guard_leaves_the_stored_name_as_it_was() {
     assert_eq!(
         lab.adopt(&[at(Ipv4Addr::new(198, 51, 100, 10), host("block"))])
             .await,
-        [Adoption::Adopted {
-            reverse: Some(blocked(10)),
-            skipped_ptr: None,
-        }]
+        [named(Forward::Adopted, Some(blocked(10)))]
     );
 }
 
@@ -1068,10 +1135,7 @@ async fn an_owner_that_wrote_the_name_is_a_dhcp_writer_or_is_past_its_hold_lets_
             &writers(),
         )
         .await;
-    let reverse = |last| Adoption::Adopted {
-        reverse: Some(ptr_name(last)),
-        skipped_ptr: None,
-    };
+    let reverse = |last| named(Forward::Adopted, Some(ptr_name(last)));
     assert_eq!(adopted, [reverse(73), reverse(81), reverse(82)]);
     for label in ["expired", "writer", "assigned"] {
         assert_eq!(lab.owner(label).await, None, "{label}");

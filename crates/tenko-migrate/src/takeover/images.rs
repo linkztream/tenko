@@ -27,7 +27,6 @@ use tenko_core::{
     dns::{DnsName, Origin, RrSetKey, ScopeName, tables::RRSETS, tables::ZONES},
     migrate::{
         ImageKind, Snapshot, TakeoverCounts, TakeoverId, TakeoverImage, TakeoverState, audit,
-        codes::skip,
         tables::{TAKEOVER_IMAGES, TAKEOVERS},
     },
     serde_util::HexBytes,
@@ -38,7 +37,7 @@ use tenko_dhcp::{
 };
 use tenko_dns::zone::{
     ZoneService,
-    adopt::{Adoption as Named, LeaseName, other_client},
+    adopt::{Adoption as Named, Forward, LeaseName},
 };
 use tenko_jobs::{Clock, JobError, StepContext, StepError, SystemClock, tables::JOBS};
 use tenko_net::reverse::ptr_name;
@@ -187,27 +186,20 @@ fn stage_image(
     Ok(())
 }
 
-/// The DHCID RDATA Windows wrote at `key` (G-H2): the `before` of this job's image of the
-/// set when the job changed it, else the stored set only when Windows' update or a transfer
-/// wrote it, never a set Tenko wrote. A set of other than one record gives an empty RDATA,
-/// which no client's DHCID equals: which record is the writer's cannot be told.
-fn windows_dhcid(
-    view: &dyn ReadView,
-    job: JobId,
-    key: &RrSetKey,
-) -> Result<Option<Vec<u8>>, StepError> {
-    let encoded = RRSETS.key(key);
-    let image = view.get_typed(&TAKEOVER_IMAGES, &(job, ImageKind::RrSet, encoded.to_vec()))?;
-    let set = match image {
-        Some((image, _)) => match image.before {
-            Some(bytes) => Some(RRSETS.decode(&bytes.0).map_err(StoreError::from)?),
-            None => None,
-        },
-        None => view
-            .get_typed(&RRSETS, key)?
-            .map(|(set, _)| set)
-            .filter(|set| matches!(set.origin, Origin::Transfer | Origin::Dynamic)),
-    };
+/// The DHCID RDATA at `key` that [`adopt::identity`] restores the type octet from: the
+/// stored set's one record when Windows' update, a transfer or a takeover wrote it. A set
+/// the takeover converted keeps Windows' bytes, so a re-run or another job reads them again.
+/// A set of other than one record gives an empty RDATA, which no client's DHCID equals:
+/// which record is the writer's cannot be told.
+fn windows_dhcid(view: &dyn ReadView, key: &RrSetKey) -> Result<Option<Vec<u8>>, StepError> {
+    let set = (view.get_typed(&RRSETS, key)?)
+        .map(|(set, _)| set)
+        .filter(|set| {
+            matches!(
+                set.origin,
+                Origin::Transfer | Origin::Dynamic | Origin::Dhcp
+            )
+        });
     Ok(set.map(|set| match set.rdata.as_slice() {
         [one] => one.as_bytes().to_vec(),
         _ => Vec::new(),
@@ -395,7 +387,7 @@ impl Shared {
         plan: &Plan,
         work: Work,
     ) -> Result<(WriteBatch, Adoption), StepError> {
-        let (cx, job, checked, input) = (&self.cx, self.job, &self.checked, self.input());
+        let (cx, checked, input) = (&self.cx, &self.checked, self.input());
         let mut scope =
             Scope::read(view, checked.scope).map_err(|error| StepError::coded(&error))?;
         let mut tally = Adoption::default();
@@ -421,7 +413,6 @@ impl Shared {
             }
         };
         let mut admitted: Vec<Admitted> = Vec::new();
-        let mut mismatched = BTreeSet::new();
         for lease in leases {
             let forward = (checked.forward.as_ref())
                 .zip(lease.hostname.as_deref())
@@ -434,7 +425,7 @@ impl Shared {
                     })
                 });
             let windows = match &forward {
-                Some(key) => windows_dhcid(view, job, key)?,
+                Some(key) => windows_dhcid(view, key)?,
                 None => None,
             };
             let at_name = forward.as_ref().zip(windows.as_deref());
@@ -448,17 +439,7 @@ impl Shared {
                 id.as_ref().is_some_and(|(_, guessed)| *guessed),
             );
             if let Admit::Write { ipam } = admit {
-                let mut named = forward.filter(|_| !ipam && id.is_some());
-                // Another client's name ([`other_client`]) stays, with no image, and its
-                // lease keeps DDNS off, so no expiry removes it.
-                if let (Some(key), Some((client, _))) = (&named, &id)
-                    && (view.get_typed(&RRSETS, key)?)
-                        .is_some_and(|(set, _)| other_client(&set, &dhcid(client, &key.name)))
-                {
-                    tally.skip(key.name.to_string(), skip::DHCID_MISMATCH, true);
-                    mismatched.insert(lease.addr);
-                    named = None;
-                }
+                let named = forward.filter(|_| !ipam && id.is_some());
                 admitted.push((
                     lease.clone(),
                     id,
@@ -471,13 +452,7 @@ impl Shared {
         let entries: Vec<_> = admitted
             .into_iter()
             .map(|(lease, id, _)| {
-                let names = names.get(&lease.addr).cloned().unwrap_or_else(|| {
-                    if mismatched.contains(&lease.addr) {
-                        Names::Skipped
-                    } else {
-                        Names::None
-                    }
-                });
+                let names = names.get(&lease.addr).cloned().unwrap_or(Names::None);
                 (lease, id, names)
             })
             .collect();
@@ -576,16 +551,22 @@ impl Shared {
             .map_err(|error| StepError::coded(&error))?;
         let mut out = BTreeMap::new();
         for ((lease, key, windows, _), result) in named.into_iter().zip(results) {
-            let at = match result {
-                Named::Adopted {
-                    reverse,
-                    skipped_ptr,
-                } => {
-                    if let Some((owner, code)) = skipped_ptr {
-                        tally.skip(owner.to_string(), code, true);
-                    }
+            let Named {
+                forward,
+                reverse,
+                skipped_ptr,
+            } = result;
+            // A PTR left beside its lease's name is listed; the name is counted once.
+            if let Some((owner, code)) = skipped_ptr {
+                tally.list(owner.to_string(), code);
+            }
+            tally.counts.ptrs_adopted += u32::from(reverse.is_some());
+            if let Forward::Skipped(code) = forward {
+                tally.skip(key.name.to_string(), code, true);
+            }
+            let at = match (forward, reverse) {
+                (Forward::Adopted, reverse) => {
                     tally.counts.names_adopted += 1;
-                    tally.counts.ptrs_adopted += u32::from(reverse.is_some());
                     Names::Adopted {
                         zone: *zone,
                         forward: key.name.clone(),
@@ -593,11 +574,13 @@ impl Shared {
                         windows_dhcid: HexBytes(windows.to_vec()),
                     }
                 }
-                Named::Absent => Names::None,
-                Named::Skipped(code) => {
-                    tally.skip(key.name.to_string(), code, true);
-                    Names::Skipped
-                }
+                (Forward::Absent, None) => Names::None,
+                (Forward::Skipped(_), None) => Names::Skipped,
+                (forward, Some(reverse)) => Names::Ptr {
+                    forward: key.name.clone(),
+                    reverse,
+                    ddns: forward == Forward::Absent,
+                },
             };
             out.insert(lease.addr, at);
         }

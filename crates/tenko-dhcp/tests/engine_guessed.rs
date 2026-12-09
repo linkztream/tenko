@@ -21,12 +21,14 @@ use std::net::{Ipv4Addr, SocketAddrV4};
 
 use engine_world::{Ask, RELAY, SERVER, World, at, ip, t0};
 use tenko_core::{
-    MirrorId, NodeId, Revision, Timestamp,
+    MacAddr, MirrorId, NodeId, Revision, Timestamp,
     dhcp::{Adopted, BindingState, ClientKey, Lease, LeaseEventKind, lease::windows_key},
     dns::DnsName,
+    ir::dhcp::IrClientId,
     serde_util::HexBytes,
 };
 use tenko_dhcp::{
+    adopt,
     allocator::{Allocator, ReferenceAllocator, SingleNode},
     ddns::dhcid::dhcid,
     feed::{Change, Delta, DhcpData},
@@ -117,24 +119,20 @@ impl Fixture {
         hex(self.key)
     }
 
-    /// The row's identity as the adoption stores it: S with the type octet the DHCID's type
-    /// code shows (0: no option 61, `htype` 1 and `chaddr` S; 2: ff; 1: 01).
+    /// The row's identity as the adoption stores it ([`adopt::identity`]) from the key the
+    /// exporter pushes (six octets as a MAC address) and Windows' DHCID at the name: S with
+    /// the type octet the DHCID's type code shows, the record verified.
     fn stored(self) -> ClientKey {
         let key = self.key();
-        let tagged = |kind: u8| ClientKey {
-            htype: 0,
-            chaddr: HexBytes(Vec::new()),
-            client_id: Some(HexBytes([&[kind][..], &key].concat())),
+        let mac = <[u8; 6]>::try_from(key.as_slice()).ok().map(MacAddr::new);
+        let pushed = IrClientId {
+            mac,
+            client_id: mac.is_none().then_some(HexBytes(key)),
         };
-        match hex(self.dhcid)[1] {
-            0 => ClientKey {
-                htype: 1,
-                chaddr: HexBytes(key.clone()),
-                client_id: None,
-            },
-            2 => tagged(0xff),
-            _ => tagged(1),
-        }
+        let name = DnsName::new(self.name).expect("a name");
+        let (stored, guessed) = adopt::identity(&pushed, Some((&name, &hex(self.dhcid))));
+        assert!(!guessed, "{}: Windows' DHCID verifies", self.name);
+        stored
     }
 
     /// The form the client sent in the lab.
