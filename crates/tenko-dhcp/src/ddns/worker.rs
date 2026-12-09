@@ -31,7 +31,9 @@
 //! The worker keeps nothing in memory across batches, so a restart or a change of leader
 //! loses nothing, and it never wakes on its own writes. A refusal is not retried until the
 //! lease's next change (a renewal), and a failure is retried after a pause. A change of the
-//! DHCP configuration or of the zones makes the worker read every lease again.
+//! DHCP configuration or of the zones makes the worker read every lease again. A lease of a
+//! disabled scope keeps the names it holds until it ends, by the scope's stored settings,
+//! and gets none; one of a deleted scope loses them.
 //!
 //! **The budget.** A batch starts when its first lease has waited the short window, but
 //! never sooner than a spacing (5 s) after the end of the last batch that proposed a change
@@ -273,19 +275,26 @@ fn among(leases: &[usize], index: usize) -> bool {
 /// The request a lease row asks for: add for a binding that holds its address now,
 /// remove otherwise; while the clock is not `trusted`, an active row holds it whatever its
 /// end says. The DDNS settings are those the class and policy matcher decided at the commit
-/// (the row's `ddns_policy`, the settings the reply's option 81 used), else the scope's.
+/// (the row's `ddns_policy`, the settings the reply's option 81 used), else the scope's,
+/// else a disabled scope's. A disabled scope's DDNS turned off, or a deleted scope, removes
+/// the names whatever the row says.
 pub fn request_of(
     lease: &Lease,
     image: &ConfigImage,
     now: Timestamp,
     trusted: bool,
 ) -> DdnsRequest {
-    let active = lease.state == BindingState::Active && (!trusted || lease.ends > now);
+    let served = image.scope(lease.scope).map(|scope| scope.ddns.clone());
+    let disabled = image.disabled_ddns(lease.scope);
+    let active = lease.state == BindingState::Active
+        && (!trusted || lease.ends > now)
+        && (served.is_some() || disabled.is_some_and(|ddns| ddns.enabled));
     // Slice 8 follow-ups: the policy's settings first.
     let policy = lease
         .ddns_policy
         .clone()
-        .or_else(|| image.scope(lease.scope).map(|scope| scope.ddns.clone()))
+        .or(served)
+        .or_else(|| disabled.cloned())
         .unwrap_or_default();
     // A client time after `now` (raised after the clock stepped back) counts from now.
     let lease_secs = u32::try_from(lease.ends.saturating_since(lease.cltt.min(now)).as_secs())
@@ -323,6 +332,7 @@ pub fn request_of6(
         .v6()
         .scope(lease.scope)
         .map(|scope| scope.ddns.clone())
+        .or_else(|| image.disabled_ddns(lease.scope).cloned())
         .unwrap_or_default();
     // A client time after `now` (raised after the clock stepped back) counts from now.
     let lease_secs = u32::try_from(lease.ends.saturating_since(lease.cltt.min(now)).as_secs())
@@ -1243,6 +1253,12 @@ fn lease_of(
     .unzip();
     let legacy = legacy.unwrap_or_default();
     let (record, version) = record_of(view, key.0, key.1, &legacy)?;
+    // WP14.2 T4w: a disabled scope keeps the names its leases hold and creates none.
+    let request = request.filter(|request| {
+        image.disabled_ddns(request.scope).is_none()
+            || !record.forward.is_empty()
+            || record.ptr.is_some()
+    });
     if request.is_none() && version.is_none() {
         return Ok(None);
     }
