@@ -42,7 +42,7 @@ use tenko_dns::{
             UPDATE_BURST,
         },
     },
-    respond::{Clock, Conn, Reply, ReplyPath, Responder, Scratch},
+    respond::{Clock, Conn, Reply, ReplyPath, Responder, Scratch, replies_dropped},
     store_feed,
     tsig::{self, Signer, TsigKey, Verifier},
     update::{
@@ -1150,6 +1150,27 @@ async fn updates_over_the_admission_bounds_are_refused_before_they_are_copied() 
     lab.path
         .submit(&signed(7), &client("2001:db8:1:3::1"), reply.clone());
     assert_eq!((lab.path.in_flight(), lab.path.refused()), (2, 3));
+    lab.stop.cancel();
+}
+
+/// An admitted update whose answer cannot be sent is counted as a dropped reply (and
+/// logged with the error's kind), like every other answer that is not handed over.
+#[tokio::test]
+async fn an_update_answer_that_cannot_be_sent_is_counted_as_dropped() {
+    let lab = lab_with(true, UpdateSettings::default(), UpdateProfile::Standard).await;
+    let message = Msg::default().add("new.example.test", 1, 60, &A_9).bytes(1);
+    let socket = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind");
+    let before = replies_dropped();
+    // An IPv4 socket refuses an IPv6 destination on every platform, before any packet.
+    lab.path.submit(
+        &message,
+        &client("2001:db8::1"),
+        ReplyPath::Udp(Arc::new(socket)),
+    );
+    wait_until_async("the failed send counted", async || {
+        replies_dropped() > before
+    })
+    .await;
     lab.stop.cancel();
 }
 

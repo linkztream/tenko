@@ -219,17 +219,26 @@ struct Lab {
 
 impl Lab {
     /// The answer of one exchange. A failed one panics with the step, the time since the
-    /// test started and the node's output, which tell a slow answer from a lost one.
+    /// test started and the node's output, which tell a slow answer from a lost one. Not a
+    /// retry: before the output is taken, a late commit gets 10 s to log its slow update
+    /// (`warn` reaches standard error under the node's default `info` filter).
     #[track_caller]
     fn answered(&self, step: &str, answer: io::Result<Vec<u8>>) -> Vec<u8> {
         match answer {
             Ok(answer) => answer,
-            Err(error) => panic!(
-                "{step}: {error}, {:?} into the test
+            Err(error) => {
+                let failed_at = self.started.elapsed();
+                self.server
+                    .wait_stderr_line(Duration::from_secs(10), |line| {
+                        line.contains("from admission to answer")
+                            || line.contains("the answer to a dynamic update was not sent")
+                    });
+                panic!(
+                    "{step}: {error}, {failed_at:?} into the test
 {}",
-                self.started.elapsed(),
-                self.server.diagnostics()
-            ),
+                    self.server.diagnostics()
+                )
+            }
         }
     }
 

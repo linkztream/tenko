@@ -547,8 +547,17 @@ impl UpdateSink for UpdatePath {
         self.inner.runtime.spawn(async move {
             let _admitted = admitted;
             if let Some(answer) = inner.answer(&message, &conn, at).await {
-                // Handed over without waiting on the client's connection.
-                let _ = reply.deliver(conn.client, answer);
+                // Handed over without waiting on the client's connection. At most one line
+                // per admitted update, so the admission bounds bound the log; the refusals
+                // over the bounds above are only counted, since a flood is what they answer.
+                if let Err(error) = reply.try_deliver(conn.client, answer) {
+                    tracing::warn!(
+                        client = %conn.client,
+                        transport = ?conn.transport,
+                        kind = ?error.kind(),
+                        "the answer to a dynamic update was not sent"
+                    );
+                }
             }
             let micros = u64::try_from(at.elapsed().as_micros()).unwrap_or(u64::MAX);
             UPDATE_LATENCY.observe(micros);

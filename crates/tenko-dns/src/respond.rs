@@ -27,6 +27,7 @@
 //!    ([`Scratch::flush_counts`]).
 
 use std::{
+    io,
     net::SocketAddr,
     sync::{
         Arc,
@@ -269,15 +270,30 @@ impl ReplyPath {
     /// Hands an answer to the client without waiting: a UDP answer is sent from the
     /// worker's socket to `client`; a stream answer is put into the connection's channel
     /// when the channel has room and the connection is open. An answer not handed over is
-    /// dropped and counted ([`replies_dropped`]). The caller never waits on a client's connection, so a
-    /// client that stops reading holds nothing but its own connection. Returns whether the
-    /// answer was handed over.
+    /// dropped and counted ([`replies_dropped`]). The caller never waits on a client's
+    /// connection, so a client that stops reading holds nothing but its own connection.
+    /// Returns whether the answer was handed over.
     pub fn deliver(&self, client: SocketAddr, message: Vec<u8>) -> bool {
+        self.try_deliver(client, message).is_ok()
+    }
+
+    /// [`ReplyPath::deliver`] with the reason an answer was not handed over: the error of
+    /// the UDP send, `WouldBlock` for a full stream channel, `BrokenPipe` for a closed one.
+    ///
+    /// # Errors
+    ///
+    /// The answer was dropped (and counted).
+    pub fn try_deliver(&self, client: SocketAddr, message: Vec<u8>) -> io::Result<()> {
         let handed = match self {
-            ReplyPath::Udp(socket) => socket.send_to(&message, client).is_ok(),
-            ReplyPath::Tcp(sender) => sender.try_send(message).is_ok(),
+            ReplyPath::Udp(socket) => socket.send_to(&message, client).map(drop),
+            ReplyPath::Tcp(sender) => sender.try_send(message).map_err(|error| match error {
+                tokio::sync::mpsc::error::TrySendError::Full(_) => io::ErrorKind::WouldBlock.into(),
+                tokio::sync::mpsc::error::TrySendError::Closed(_) => {
+                    io::ErrorKind::BrokenPipe.into()
+                }
+            }),
         };
-        if !handed {
+        if handed.is_err() {
             REPLIES_DROPPED.fetch_add(1, Ordering::Relaxed);
         }
         handed
