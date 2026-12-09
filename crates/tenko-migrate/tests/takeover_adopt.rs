@@ -44,8 +44,11 @@ use tenko_core::{
     serde_util::HexBytes,
 };
 use tenko_dhcp::{
-    config::{ConfigService, scopes::NewScope},
-    ddns::{dhcid::dhcid, plan::DHCID},
+    config::{
+        ConfigService,
+        scopes::{NewScope, ScopeChange},
+    },
+    ddns::{DdnsProfile, DdnsService, DdnsSettings, dhcid::dhcid, plan::DHCID},
     lease::expiry::expired,
 };
 use tenko_dns::zone::{NewZone, ZoneConfig, ZoneService};
@@ -222,6 +225,7 @@ struct Lab {
     store: MemStore,
     probe: Arc<Probe>,
     writer: Writer,
+    zones: Arc<ZoneService>,
     scope: PrefixId,
     forward: ZoneId,
     reverse: ZoneId,
@@ -299,11 +303,12 @@ impl Lab {
             inner: store.clone(),
             ..Probe::default()
         });
-        let writer = Writer::new(Arc::clone(&probe) as Arc<dyn Store>, zones);
+        let writer = Writer::new(Arc::clone(&probe) as Arc<dyn Store>, Arc::clone(&zones));
         Self {
             store,
             probe,
             writer,
+            zones,
             scope,
             forward,
             reverse,
@@ -554,6 +559,99 @@ async fn zone(zones: &ZoneService, apex: &str) -> ZoneId {
     };
     let cx = RequestCtx::system(SystemComponent::Jobs);
     zones.create(&cx, new).await.expect("zone").zone.id
+}
+
+/// A new client B at an address the job adopted for client A, named otherwise: after the
+/// commit the DDNS worker removes A's name, which only the job's conversion made Tenko's,
+/// keeps B's, and touches no third party's record.
+#[tokio::test]
+async fn a_new_client_at_an_adopted_address_leaves_no_name_of_the_old_one() {
+    use tenko_core::cluster::LeaderService as _;
+    let lab = Lab::new().await;
+    lab.windows(51, 1, "pc1").await;
+    lab.windows(99, 9, "other").await;
+    let job = JobId::generate();
+    lab.pass(job, &[lab.push(7, vec![lab.lease(51, 1, "pc1")])])
+        .await
+        .expect("pass");
+    assert_eq!(
+        lab.rrset("pc1", DHCID).await.expect("DHCID").origin,
+        Origin::Dhcp
+    );
+    // Before the final push A's lease ends at Windows and B takes .51 under its own name.
+    lab.windows(51, 2, "pc2").await;
+    lab.pass(job, &[lab.push(8, vec![lab.lease(51, 2, "pc2")])])
+        .await
+        .expect("delta");
+    let other = |rows: &[(String, Vec<u8>, Vec<u8>)]| {
+        let key = RRSETS.key(&lab.rrset_key("other", Rtype::A)).to_vec();
+        rows.iter().find(|(_, k, _)| *k == key).cloned()
+    };
+    let third = other(&lab.data().await);
+    ConfigService::with_direct_jobs(Arc::new(lab.store.clone()))
+        .update_scope(
+            &person(),
+            lab.scope,
+            ScopeChange {
+                enabled: Some(true),
+                ..ScopeChange::default()
+            },
+            None,
+        )
+        .await
+        .expect("commit");
+    let worker = DdnsService::new(
+        Arc::new(lab.store.clone()),
+        Arc::clone(&lab.zones),
+        Arc::new(|_: &dyn ReadView| DdnsProfile::HOME),
+        DdnsSettings {
+            spacing: Duration::from_millis(10),
+            ..DdnsSettings::default()
+        },
+    );
+    let stop = tokio_util::sync::CancellationToken::new();
+    let run = tokio::spawn({
+        let stop = stop.clone();
+        async move { worker.run(0, stop).await }
+    });
+    tenko_core::testing::wait_until_async("the old client's name removed", async || {
+        lab.rrset("pc1", Rtype::A).await.is_none()
+    })
+    .await;
+    stop.cancel();
+    run.await.expect("worker").expect("stopped");
+    assert_eq!(lab.rrset("pc1", DHCID).await, None);
+    let ptr = (lab.view().await)
+        .get_typed(
+            &RRSETS,
+            &key(lab.reverse, &name(&format!("51.{REVERSE}")), Rtype::PTR),
+        )
+        .expect("read")
+        .expect("PTR")
+        .0;
+    assert_eq!(
+        ptr.rdata,
+        [Rdata::from_data(&RecordData::Ptr {
+            target: name(&format!("pc2.{FORWARD}"))
+        })]
+    );
+    let pc2 = name(&format!("pc2.{FORWARD}"));
+    let dhcid_set = lab.rrset("pc2", DHCID).await.expect("B's DHCID");
+    assert_eq!(
+        (dhcid_set.origin, dhcid_set.rdata),
+        (
+            Origin::Dhcp,
+            vec![Rdata::from_data(&RecordData::Unknown {
+                rtype: DHCID,
+                data: HexBytes(dhcid(&hardware(2), &pc2)),
+            })]
+        )
+    );
+    assert_eq!(
+        lab.rrset("pc2", Rtype::A).await.expect("B's A").rdata,
+        [Rdata::from_data(&RecordData::A { address: ip(51) })]
+    );
+    assert_eq!(other(&lab.data().await), third, "a third party's record");
 }
 
 fn version_failure(error: &tenko_jobs::StepError) -> Vec<String> {

@@ -1119,8 +1119,8 @@ async fn end_only_absent_own_rows() {
     let view = lab.store.read(ReadConsistency::Local).await.expect("view");
     let plan = plan(view.as_ref(), &input, lab.now).expect("plan");
     assert_eq!(plan.absent, BTreeSet::from([ip(62), ip(63), ip(64)]));
-    let scope = Scope::read(view.as_ref(), lab.scope).expect("scope");
-    let changes = end(&scope, &input, &plan, lab.now).expect("end");
+    let mut scope = Scope::read(view.as_ref(), lab.scope).expect("scope");
+    let changes = end(&mut scope, &input, &plan, lab.now).expect("end");
     assert_eq!(
         changes.iter().map(|change| change.addr).collect::<Vec<_>>(),
         [ip(62)]
@@ -1212,26 +1212,56 @@ async fn restore_an_expired_row_with_the_mark() {
 // ---------------------------------------------------------------------------------------
 // T1b fix round 1.
 
-/// The job's own row taken by a new client without an adopted name keeps the names
-/// recorded at the address, so the worker still removes the old client's name.
+/// The job's own row taken by a new client keeps the names recorded at the address, so the
+/// worker still removes the old client's name: with no name, a skipped one, a hold row, and
+/// an adopted name other than the recorded one (one row holds one name). Only the recorded
+/// name adopted again takes the new block.
 #[tokio::test]
 async fn own_row_new_client_keeps_the_recorded_names() {
-    let lab = Lab::new().await;
-    let mut old = lab.stored(73, &guessed(1), BindingState::Active, secs(lab.now, 900));
-    old.ddns.forward = Some(DnsName::new("host1.example.test").expect("name"));
-    old.adopted = Some(Adopted {
-        mirror: lab.mirror,
-        sequence: 7,
-        guessed: true,
-    });
-    let recorded = old.ddns.clone();
-    lab.write(old).await;
-    let pushes = [lab.push(lab.mirror, 8, lab.now, 0, vec![lab.lease(73, 2, 0, 600)])];
-    let adoption = lab.adopt(&pushes, &none(), &BTreeSet::from([ip(73)])).await;
-    lab.commit(&adoption).await;
-    let row = lab.row(73).await.expect("row");
-    assert_eq!(row.client, guessed(2));
-    assert_eq!(row.ddns, recorded);
+    let host1 = DnsName::new("host1.example.test").expect("name");
+    let host2 = DnsName::new("host2.example.test").expect("name");
+    let adopted = |forward: &DnsName| Names::Adopted {
+        zone: ZoneId::generate(),
+        forward: forward.clone(),
+        reverse: None,
+        windows_dhcid: HexBytes(dhcid(&guessed(2), forward)),
+    };
+    for (case, names, state) in [
+        ("no name", Names::None, IrLeaseState::Active),
+        ("skipped", Names::Skipped, IrLeaseState::Active),
+        ("hold row", Names::None, IrLeaseState::Declined),
+        ("another name", adopted(&host2), IrLeaseState::Active),
+        ("the same name", adopted(&host1), IrLeaseState::Active),
+    ] {
+        let lab = Lab::new().await;
+        let mut old = lab.stored(73, &guessed(1), BindingState::Active, secs(lab.now, 900));
+        old.ddns.forward = Some(host1.clone());
+        old.adopted = Some(Adopted {
+            mirror: lab.mirror,
+            sequence: 7,
+            guessed: true,
+        });
+        let recorded = old.ddns.clone();
+        lab.write(old).await;
+        let mut lease = lab.lease(73, 2, 0, 600);
+        lease.state = state;
+        let pushes = [lab.push(lab.mirror, 8, lab.now, 0, vec![lease])];
+        let names = BTreeMap::from([(ip(73), names)]);
+        let adoption = lab.adopt(&pushes, &names, &BTreeSet::from([ip(73)])).await;
+        lab.commit(&adoption).await;
+        let row = lab.row(73).await.expect("row");
+        assert_ne!(row.client, guessed(1), "{case}");
+        if case == "the same name" {
+            assert_eq!(row.ddns.forward, Some(host1.clone()), "{case}");
+            assert_eq!(
+                row.ddns.dhcid,
+                Some(HexBytes(dhcid(&guessed(2), &host1))),
+                "{case}"
+            );
+        } else {
+            assert_eq!(row.ddns, recorded, "{case}");
+        }
+    }
 }
 
 /// A `Scope` read serves one `stage` or `restore`: a second one on it is refused, so a
@@ -1287,6 +1317,7 @@ async fn a_scope_read_serves_one_stage() {
             lab.now,
         )
         .expect_err("restore"),
+        end(&mut scope, &input, &plan, lab.now).expect_err("end"),
     ] {
         assert!(error.is(tenko_core::error::codes::INTERNAL), "{error:?}");
     }
@@ -1306,6 +1337,20 @@ async fn stage_refuses_an_identity_of_the_wrong_shape() {
     let entries = [(plan.leases[0].clone(), None, Names::None)];
     let error = stage(view.as_ref(), &mut scope, &input, &plan, &entries, lab.now)
         .expect_err("a client without an identity");
+    assert!(error.is(tenko_core::error::codes::INTERNAL), "{error:?}");
+    let mut declined = lab.lease(79, 9, 0, 600);
+    declined.state = IrLeaseState::Declined;
+    let pushes = [lab.push(lab.mirror, 7, lab.now, 0, vec![declined])];
+    let input = lab.input(&pushes, &own);
+    let held = tenko_dhcp::adopt::plan(view.as_ref(), &input, lab.now).expect("plan");
+    let mut scope = Scope::read(view.as_ref(), lab.scope).expect("scope");
+    let entries = [(
+        held.leases[0].clone(),
+        Some((guessed(9), true)),
+        Names::None,
+    )];
+    let error = stage(view.as_ref(), &mut scope, &input, &held, &entries, lab.now)
+        .expect_err("a hold row with an identity");
     assert!(error.is(tenko_core::error::codes::INTERNAL), "{error:?}");
 }
 
@@ -1439,8 +1484,8 @@ async fn end_passes_over_ended_rows_and_ends_a_hold_row() {
     let input = lab.input(&pushes, &own);
     let view = lab.store.read(ReadConsistency::Local).await.expect("view");
     let plan = plan(view.as_ref(), &input, lab.now).expect("plan");
-    let scope = Scope::read(view.as_ref(), lab.scope).expect("scope");
-    let changes = end(&scope, &input, &plan, lab.now).expect("end");
+    let mut scope = Scope::read(view.as_ref(), lab.scope).expect("scope");
+    let changes = end(&mut scope, &input, &plan, lab.now).expect("end");
     assert_eq!(
         changes.iter().map(|change| change.addr).collect::<Vec<_>>(),
         [ip(85)]
