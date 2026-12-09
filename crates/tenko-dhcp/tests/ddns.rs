@@ -23,7 +23,8 @@
 //!   the scope's, both ways.
 //! - A disabled scope keeps the names its leases hold until they end and creates none (no
 //!   name for a new client, no PTR to a forward-only record, no moved name after a rule
-//!   change); DDNS turned off on it, or its deletion, removes them.
+//!   change); DDNS turned off on it removes those that take its settings, its deletion
+//!   all of them.
 //! - A name that holds records of another origin of any type (a manual MX or TXT) is
 //!   refused like one with a manual A.
 //! - A name below a child zone Tenko serves, or below a delegation, is not the forward
@@ -1840,7 +1841,7 @@ async fn enable(lab: &Lab, enabled: bool) {
     .await;
 }
 
-// WP14.2 T4w (pending F213.2): names live as long as their lease row.
+// WP14.2 T4w: names live as long as their lease row.
 /// A disabled scope keeps the names its leases hold, by the scope's settings or a policy's,
 /// also across a restart, and creates none: a new client at an address whose earlier
 /// client's names are removed (the removal proves the new lease was planned) gets none,
@@ -1906,11 +1907,14 @@ async fn a_disabled_scope_adds_no_ptr_to_a_forward_only_record() {
         .expect("delete the reverse zone");
     lab.commit(lab.lease(50, 50, Some(("laptop", ClientFqdn::FLAG_S)), None))
         .await;
-    lab.commit(lab.lease(55, 55, Some(("old", ClientFqdn::FLAG_S)), None))
-        .await;
+    for (last, host) in [(55, "old"), (56, "older")] {
+        lab.commit(lab.lease(last, last, Some((host, ClientFqdn::FLAG_S)), None))
+            .await;
+    }
     wait_until_async("the forward names", async || {
         lab.a("laptop.lan.example.test").await == vec![a_of(50)]
             && lab.a("old.lan.example.test").await == vec![a_of(55)]
+            && lab.a("older.lan.example.test").await == vec![a_of(56)]
     })
     .await;
     enable(&lab, false).await;
@@ -1925,9 +1929,16 @@ async fn a_disabled_scope_adds_no_ptr_to_a_forward_only_record() {
         .zone
         .id;
     // A new client at .55 after the zone: its planning removes the earlier client's name.
+    // One at .56 once that shows goes to a later batch, so the first batch, its reverse
+    // zone included, is written when its removal shows.
     lab.commit(lab.lease(55, 155, None, None)).await;
     wait_until_async("the earlier client's name gone", async || {
         lab.a("old.lan.example.test").await.is_empty()
+    })
+    .await;
+    lab.commit(lab.lease(56, 156, None, None)).await;
+    wait_until_async("a later batch", async || {
+        lab.a("older.lan.example.test").await.is_empty()
     })
     .await;
     let ptr = |zone| lab.rrset(zone, "50.2.0.192.in-addr.arpa", Rtype::PTR);
@@ -1977,22 +1988,56 @@ async fn a_rule_change_of_a_disabled_scope_removes_a_name_and_creates_none() {
     assert!(moved.is_none(), "the name is not moved");
 }
 
-/// DDNS turned off on a disabled scope removes its leases' names, also a policy's.
+fn ddns_off() -> ScopeChange {
+    ScopeChange {
+        ddns: Some(DdnsPolicy::default()),
+        ..ScopeChange::default()
+    }
+}
+
+/// DDNS turned off on a disabled scope removes the names of the leases that take the
+/// scope's settings; a policy's lease keeps its name, as on a served scope. Both are in
+/// the same change set of the forward zone.
 #[tokio::test]
 async fn ddns_off_on_a_disabled_scope_removes_its_leases_names() {
     let lab = lab(DdnsProfile::HOME, UpdatePolicy::default()).await;
     two_named(&lab).await;
     enable(&lab, false).await;
-    change_scope(
-        &lab,
-        ScopeChange {
-            ddns: Some(DdnsPolicy::default()),
-            ..ScopeChange::default()
-        },
-    )
+    change_scope(&lab, ddns_off()).await;
+    wait_until_async("the scope's name gone", async || {
+        unnamed(&lab, "laptop", 50).await
+    })
     .await;
-    wait_until_async("both names gone", async || {
-        unnamed(&lab, "laptop", 50).await && unnamed(&lab, "sensor", 51).await
+    assert!(named(&lab, "sensor", 51).await, "the policy's name stays");
+}
+
+/// Where the scope has DDNS off, a policy with DDNS on keeps its lease's name when the
+/// scope is disabled; deleting the scope removes it.
+#[tokio::test]
+async fn a_policys_name_stays_on_a_disabled_scope_without_ddns_and_goes_with_the_scope() {
+    let lab = lab(DdnsProfile::HOME, UpdatePolicy::default()).await;
+    change_scope(&lab, ddns_off()).await;
+    commit_with_policy(&lab, 51, 51, "sensor").await;
+    commit_with_policy(&lab, 52, 52, "old").await;
+    wait_until_async("the policies' names", async || {
+        named(&lab, "sensor", 51).await && named(&lab, "old", 52).await
+    })
+    .await;
+    enable(&lab, false).await;
+    // A new client at .52: the earlier client's name goes, proof the batch was planned.
+    commit_with_policy(&lab, 52, 152, "new").await;
+    wait_until_async("the earlier client's name gone", async || {
+        unnamed(&lab, "old", 52).await
+    })
+    .await;
+    assert!(named(&lab, "sensor", 51).await, "the policy's name stays");
+    assert!(unnamed(&lab, "new", 52).await, "no name is created");
+    lab.config
+        .delete_scope(&cx(), lab.scope, None)
+        .await
+        .expect("delete");
+    wait_until_async("the name gone with the scope", async || {
+        unnamed(&lab, "sensor", 51).await
     })
     .await;
 }

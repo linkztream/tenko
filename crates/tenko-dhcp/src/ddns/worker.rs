@@ -32,10 +32,10 @@
 //! loses nothing, and it never wakes on its own writes. A refusal is not retried until the
 //! lease's next change (a renewal), and a failure is retried after a pause. A change of the
 //! DHCP configuration or of the zones makes the worker read every lease again. A lease of a
-//! disabled scope is planned by its row's policy, else by the scope's current stored
-//! settings and domain option, keep only: it keeps a name those still want until it ends,
-//! loses one they no longer want (DDNS turned off, a changed rule) and is never given one;
-//! a lease of a deleted scope loses its names.
+//! disabled scope is planned as one of a served scope (its row's policy, else the scope's
+//! current stored settings and domain option), keep only: it keeps a name those still want
+//! until it ends, loses one they no longer want (DDNS turned off, a changed rule) and is
+//! never given one; a lease of a deleted scope loses its names whatever its policy.
 //!
 //! **The budget.** A batch starts when its first lease has waited the short window, but
 //! never sooner than a spacing (5 s) after the end of the last batch that proposed a change
@@ -278,25 +278,25 @@ fn among(leases: &[usize], index: usize) -> bool {
 /// remove otherwise; while the clock is not `trusted`, an active row holds it whatever its
 /// end says. The DDNS settings are those the class and policy matcher decided at the commit
 /// (the row's `ddns_policy`, the settings the reply's option 81 used), else the scope's,
-/// else a disabled scope's. A disabled scope's DDNS turned off, or a deleted scope, removes
-/// the names whatever the row says.
+/// served or disabled. A lease whose scope is gone (deleted, or its prefix) asks for
+/// removal whatever the row says.
 pub fn request_of(
     lease: &Lease,
     image: &ConfigImage,
     now: Timestamp,
     trusted: bool,
 ) -> DdnsRequest {
-    let served = image.scope(lease.scope).map(|scope| scope.ddns.clone());
-    let disabled = image.disabled(lease.scope).map(|scope| &scope.ddns);
-    let active = lease.state == BindingState::Active
-        && (!trusted || lease.ends > now)
-        && (served.is_some() || disabled.is_some_and(|ddns| ddns.enabled));
+    let scope = image
+        .scope(lease.scope)
+        .map(|scope| &scope.ddns)
+        .or_else(|| image.disabled(lease.scope).map(|scope| &scope.ddns));
+    let active =
+        lease.state == BindingState::Active && (!trusted || lease.ends > now) && scope.is_some();
     // Slice 8 follow-ups: the policy's settings first.
     let policy = lease
         .ddns_policy
         .clone()
-        .or(served)
-        .or_else(|| disabled.cloned())
+        .or_else(|| scope.cloned())
         .unwrap_or_default();
     // A client time after `now` (raised after the clock stepped back) counts from now.
     let lease_secs = u32::try_from(lease.ends.saturating_since(lease.cltt.min(now)).as_secs())
@@ -1387,7 +1387,7 @@ fn plan_lease(
     let (Some(want), Some(request)) = (want, &lease.request) else {
         return parts;
     };
-    // WP14.2 T4w (pending F213.2): a disabled scope keeps or removes, never adds.
+    // WP14.2 T4w: a disabled scope keeps or removes, never adds.
     if image.is_some_and(|image| image.disabled(request.scope).is_some()) {
         return parts;
     }
