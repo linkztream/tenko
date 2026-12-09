@@ -9324,8 +9324,19 @@ export interface components {
         };
         /** @description The DHCP content of a migration source. */
         DhcpIr: {
+            /**
+             * @description The server's DHCPv4 interface bindings, read before the scopes and the leases: every
+             *     interface and whether the server answers on it. Absent when they were not read (an
+             *     older adapter, or a read that failed), never an empty list for that.
+             */
+            bindings?: components["schemas"]["IrBinding"][] | null;
             /** @description Vendor and user classes. */
             classes?: components["schemas"]["IrClass"][];
+            /**
+             * @description The principal of the server's DNS update credential (`user@REALM`), empty when the
+             *     server has none; absent when it was not read.
+             */
+            dns_user?: string | null;
             /** @description Failover relationships (kept for the Phase 5 pairing; the secret is never carried). */
             failover?: components["schemas"]["IrFailover"][];
             /** @description MAC filters. */
@@ -12564,6 +12575,16 @@ export interface components {
             data: components["schemas"]["CustomFieldDef"];
             /** @enum {string} */
             kind: "custom_field";
+        };
+        /** @description One interface of a DHCP server and whether the server answers DHCPv4 on it. */
+        IrBinding: {
+            /**
+             * @description The interface's address.
+             * @example 192.0.2.10
+             */
+            address: string;
+            /** @description Whether the server answers on it. */
+            bound: boolean;
         };
         /** @description A vendor or user class. */
         IrClass: {

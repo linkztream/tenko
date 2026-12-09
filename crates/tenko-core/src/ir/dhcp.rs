@@ -67,6 +67,27 @@ pub struct DhcpIr {
     /// Leases.
     #[serde(default)]
     pub leases: Vec<IrLease>,
+    // WP14.2: what a takeover's evidence and its writers read of the server (Windows takeover
+    // plan section 2.17); lease side, additive, with a serde default.
+    /// The server's DHCPv4 interface bindings, read before the scopes and the leases: every
+    /// interface and whether the server answers on it. Absent when they were not read (an
+    /// older adapter, or a read that failed), never an empty list for that.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bindings: Option<Vec<IrBinding>>,
+    /// The principal of the server's DNS update credential (`user@REALM`), empty when the
+    /// server has none; absent when it was not read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dns_user: Option<String>,
+}
+
+/// One interface of a DHCP server and whether the server answers DHCPv4 on it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, ToSchema)]
+pub struct IrBinding {
+    /// The interface's address.
+    #[schema(value_type = String, example = "192.0.2.10")]
+    pub address: IpAddr,
+    /// Whether the server answers on it.
+    pub bound: bool,
 }
 
 impl DhcpIr {
@@ -82,6 +103,8 @@ impl DhcpIr {
             && self.filters.is_empty()
             && self.failover.is_empty()
             && self.leases.is_empty()
+            && self.bindings.is_none()
+            && self.dns_user.is_none()
     }
 }
 

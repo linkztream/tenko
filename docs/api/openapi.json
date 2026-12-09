@@ -50500,12 +50500,29 @@
         "type": "object",
         "description": "The DHCP content of a migration source.",
         "properties": {
+          "bindings": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "$ref": "#/components/schemas/IrBinding"
+            },
+            "description": "The server's DHCPv4 interface bindings, read before the scopes and the leases: every\ninterface and whether the server answers on it. Absent when they were not read (an\nolder adapter, or a read that failed), never an empty list for that."
+          },
           "classes": {
             "type": "array",
             "items": {
               "$ref": "#/components/schemas/IrClass"
             },
             "description": "Vendor and user classes."
+          },
+          "dns_user": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The principal of the server's DNS update credential (`user@REALM`), empty when the\nserver has none; absent when it was not read."
           },
           "failover": {
             "type": "array",
@@ -58723,6 +58740,25 @@
           }
         ],
         "description": "Any IPAM object, tagged by kind.\n\nAdjacently tagged (`{\"kind\": \"prefix\", \"data\": {...}}`) because several variants\ncarry IP addresses (see the encoding rules in `tenko_core::codec`)."
+      },
+      "IrBinding": {
+        "type": "object",
+        "description": "One interface of a DHCP server and whether the server answers DHCPv4 on it.",
+        "required": [
+          "address",
+          "bound"
+        ],
+        "properties": {
+          "address": {
+            "type": "string",
+            "description": "The interface's address.",
+            "example": "192.0.2.10"
+          },
+          "bound": {
+            "type": "boolean",
+            "description": "Whether the server answers on it."
+          }
+        }
       },
       "IrClass": {
         "type": "object",

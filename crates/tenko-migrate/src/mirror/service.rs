@@ -48,7 +48,10 @@ use tenko_core::{
     audit::AuditDraft,
     codec::{canonical_sha256, encode_key},
     ipam::Stamp,
-    ir::{LossEntry, MirrorOrigin, MirrorSnapshot, SourceKindLabel, dhcp::IrLease},
+    ir::{
+        LossEntry, MirrorOrigin, MirrorSnapshot, SourceKindLabel,
+        dhcp::{IrBinding, IrLease},
+    },
     metrics::{GaugeVec, Registry},
     migrate::{
         DEFAULT_INTERVAL_SECS, LEASES_WRITE_SECS, LossAck, MAX_MIRRORS, MIN_PUSH_INTERVAL_SECS,
@@ -255,6 +258,8 @@ pub fn content_hashes(snapshot: &MirrorSnapshot) -> Result<(Vec<u8>, Vec<u8>), M
         filters,
         failover,
         leases,
+        bindings,
+        dns_user,
     } = &snapshot.dhcp;
     let (lease_losses, other_losses): (Vec<&LossEntry>, Vec<&LossEntry>) = snapshot
         .losses
@@ -268,7 +273,12 @@ pub fn content_hashes(snapshot: &MirrorSnapshot) -> Result<(Vec<u8>, Vec<u8>), M
         (superscopes, policies, filters, failover),
         other_losses,
     ))?;
-    let leases = canonical_sha256(&(leases, lease_losses))?;
+    // Hashed only when present, so a push of an older exporter keeps its hash (M69).
+    let leases = if bindings.is_none() && dns_user.is_none() {
+        canonical_sha256(&(leases, lease_losses))?
+    } else {
+        canonical_sha256(&(leases, lease_losses, bindings, dns_user))?
+    };
     Ok((configuration.to_vec(), leases.to_vec()))
 }
 
@@ -378,12 +388,22 @@ pub struct NewestLeases {
     pub leases: Vec<IrLease>,
     /// The loss entries of leases (`migrate.loss.lease_state`).
     pub losses: Vec<LossEntry>,
+    /// The server's interface bindings as the push read them; none when it did not.
+    pub bindings: Option<Vec<IrBinding>>,
+    /// The server's DNS update credential as the push read it (empty: none); none when it did
+    /// not.
+    pub dns_user: Option<String>,
 }
 
 impl NewestLeases {
     /// The lease side of an envelope accepted at `received` with its configuration's `hash`;
     /// the rest is dropped.
-    fn of(envelope: MirrorSnapshot, received: Timestamp, hash: Vec<u8>) -> Self {
+    fn of(
+        envelope: MirrorSnapshot,
+        received: Timestamp,
+        hash: Vec<u8>,
+        (bindings, dns_user): (Option<Vec<IrBinding>>, Option<String>),
+    ) -> Self {
         let (losses, _): (Vec<LossEntry>, Vec<LossEntry>) = envelope
             .losses
             .entries
@@ -396,6 +416,8 @@ impl NewestLeases {
             received,
             leases: envelope.dhcp.leases,
             losses,
+            bindings,
+            dns_user,
         }
     }
 }
@@ -1169,6 +1191,9 @@ impl MirrorService {
             mut summary,
         } = decoded;
         let sequence = snapshot.sequence;
+        // Held in memory only: the stored snapshot keeps the shape it had before them.
+        let mut snapshot = snapshot;
+        let read = (snapshot.dhcp.bindings.take(), snapshot.dhcp.dns_user.take());
         let now = self.now();
         summary.stored_at = now;
         let summary = Arc::new(summary);
@@ -1268,7 +1293,7 @@ impl MirrorService {
                 .unwrap_or(now);
             let newest = snapshot
                 .take()
-                .map(|envelope| (Arc::new(NewestLeases::of(envelope, now, hash)), until));
+                .map(|envelope| (Arc::new(NewestLeases::of(envelope, now, hash, read)), until));
             let mut memory = self.memory();
             let memory = memory.entry(id).or_default();
             if memory.token != Some(mirror.token) {

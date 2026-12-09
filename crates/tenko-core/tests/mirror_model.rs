@@ -38,10 +38,10 @@ use tenko_core::{
     ir::{
         LossEntry, LossReport, MirrorOrigin, MirrorSnapshot, SourceKindLabel, SourceLocation,
         dhcp::{
-            DhcpIr, IrClientId, IrLease, IrLeaseState, IrOption, IrOptionDef, IrRange,
+            DhcpIr, IrBinding, IrClientId, IrLease, IrLeaseState, IrOption, IrOptionDef, IrRange,
             IrReservation, IrScope,
         },
-        mirror::{FORMAT, MAX_LEASES, MAX_SCOPES},
+        mirror::{FORMAT, MAX_ITEMS, MAX_LEASES, MAX_SCOPES},
     },
     migrate::losses,
     net::HostName,
@@ -393,6 +393,8 @@ fn fixture(active: bool) -> MirrorSnapshot {
         filters: Vec::new(),
         failover: Vec::new(),
         leases: leases(),
+        bindings: None,
+        dns_user: None,
     };
     let losses = LossReport {
         entries: vec![
@@ -768,6 +770,30 @@ fn validation_names_the_path_of_the_first_error() {
     let template = bad.dhcp.scopes[0].clone();
     bad.dhcp.scopes = (0..=MAX_SCOPES).map(|_| template.clone()).collect();
     assert_eq!(path(&bad), "dhcp.scopes");
+}
+
+#[test]
+fn the_servers_bindings_and_dns_credential_are_validated() {
+    let snapshot = fixture(true);
+    let path = |snapshot: &MirrorSnapshot| snapshot.validate().expect_err("invalid").path;
+    // The DNS credential: empty for none, else a principal with its realm.
+    let mut good = snapshot.clone();
+    good.dhcp.dns_user = Some(String::new());
+    good.validate().expect("no credential");
+    good.dhcp.dns_user = Some("svc-dns@CORP.EXAMPLE.TEST".to_owned());
+    good.validate().expect("a credential");
+    let mut bad = good;
+    bad.dhcp.dns_user = Some("svc-dns".to_owned());
+    assert_eq!(path(&bad), "dhcp.dns_user");
+    bad.dhcp.dns_user = Some("svc\u{202e}dns@CORP.EXAMPLE.TEST".to_owned());
+    assert_eq!(path(&bad), "dhcp.dns_user");
+    let mut bad = snapshot;
+    let binding = IrBinding {
+        address: ip(10),
+        bound: false,
+    };
+    bad.dhcp.bindings = Some(vec![binding; MAX_ITEMS + 1]);
+    assert_eq!(path(&bad), "dhcp.bindings");
 }
 
 // ---------------------------------------------------------------------------------------

@@ -766,6 +766,15 @@ impl MirrorSnapshot {
             }
             check_location(&format!("{path}.origin"), &lease.origin)?;
         }
+        if let Some(bindings) = &dhcp.bindings {
+            check_count("dhcp.bindings", bindings.len(), MAX_ITEMS)?;
+        }
+        if let Some(user) = dhcp.dns_user.as_deref().filter(|user| !user.is_empty()) {
+            let max = crate::dns::identity::MAX_PRINCIPAL_LEN;
+            check_text("dhcp.dns_user", user, max, "the DNS user")?;
+            crate::dns::PrincipalName::parse(user)
+                .map_err(|error| SnapshotInvalid::new("dhcp.dns_user", error.reason))?;
+        }
 
         check_count("losses.entries", self.losses.entries.len(), MAX_LOSSES)?;
         for (index, entry) in self.losses.entries.iter().enumerate() {
