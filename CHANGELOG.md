@@ -4,17 +4,23 @@ All notable changes to Tenko DDI are recorded here, one section per release, in 
 
 ## [Unreleased]
 
+### Changed
+
+- Dynamic updates over UDP have a rate limit of their own per sender (DNS-17, `docs/dns-resolver.md` section 6.1). An UPDATE no longer counts as an error of the sender's /24, so two domain controllers of one network that register their records at start no longer limit each other or the network's error answers. Each sender, an IPv4 address or an IPv6 /64, may send `responses_per_second` updates a second (20 under Home and Standard, 5 under Hardened) above a burst of 64; a domain controller's registration round of 31 to 33 updates passes. A limited unsigned update gets the empty truncated answer, on which the client sends it again over TCP, or nothing. A limited signed update (TSIG or GSS-TSIG) gets no answer, never an unsigned one, and the client sends it again: a Windows client under secure-only updates no longer logs events 5774 and 9505 for it. A limited update is counted in `tenko_dns_rrl_dropped_total{kind="update"}` or `tenko_dns_rrl_slipped_total`, never in `tenko_dns_updates_total`.
+
+### Security
+
+- An unsigned answer to a dynamic update over UDP is never larger than the update, so a forged source address gains no amplification through the update path: the extended error is left out of such an answer when it would make it larger, and the slip, BADCOOKIE or BADVERS that would be larger (an update with few records carries less than the server cookie) is sent as the empty answer with TC set, on which the client sends the update again over TCP.
+
 ## [0.0.12-rc.9] - 2026-12-09
 
 ### Changed
 
 - The audit records of a job started by a delegated run's session (a takeover script's run, ADR 0038) carry the run in their context as `run`, so every step of such a job can be traced to its run. `POST /api/v1/jobs/{id}/steps/{index}/complete` refuses a step that only its own route may complete with 409 `jobs.step.reserved` (`docs/jobs.md`).
 - The state of a takeover record (`TakeoverState` in the API schema) gains the value `silencing`: the takeover script announced that it is about to silence the source's DHCP servers. A release before this one cannot read a takeover record in that state, so do not downgrade while a takeover window is open (`docs/upgrades.md`, section 4.1).
-- Dynamic updates over UDP have a rate limit of their own per sender (DNS-17, `docs/dns-resolver.md` section 6.1). An UPDATE no longer counts as an error of the sender's /24, so two domain controllers of one network that register their records at start no longer limit each other or the network's error answers. Each sender, an IPv4 address or an IPv6 /64, may send `responses_per_second` updates a second (20 under Home and Standard, 5 under Hardened) above a burst of 64; a domain controller's registration round of 31 to 33 updates passes. A limited unsigned update gets the empty truncated answer, on which the client sends it again over TCP, or nothing. A limited signed update (TSIG or GSS-TSIG) gets no answer, never an unsigned one, and the client sends it again: a Windows client under secure-only updates no longer logs events 5774 and 9505 for it. A limited update is counted in `tenko_dns_rrl_dropped_total{kind="update"}` or `tenko_dns_rrl_slipped_total`, never in `tenko_dns_updates_total`.
 
 ### Security
 
-- An unsigned answer to a dynamic update over UDP is never larger than the update, so a forged source address gains no amplification through the update path: the extended error is left out of such an answer when it would make it larger, and the truncated answer or BADCOOKIE to an update with no records becomes a SERVFAIL when it would be larger.
 - `serde_json` 1.0.157 closes RUSTSEC-2026-0649 and RUSTSEC-2026-0650: crafted JSON could pass the parser's nesting limit and exhaust the stack, or leave a raw value that is not one valid JSON value.
 
 ### Added

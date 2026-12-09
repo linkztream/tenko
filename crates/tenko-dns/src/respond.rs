@@ -778,7 +778,14 @@ impl<R: Resolver> Responder<R> {
             .is_err()
         {
             answer.clear();
-            answer.rcode = rcode::SERVFAIL;
+            // An UPDATE over UDP gets the empty TC answer and retries over TCP. It always
+            // fits the update's length: the header and zone are the update's own, and the
+            // bare OPT (11 octets) comes only where the update carried an OPT of 11 or more.
+            if request.opcode == crate::update::message::OPCODE_UPDATE {
+                answer.truncated = true;
+            } else {
+                answer.rcode = rcode::SERVFAIL;
+            }
             if self
                 .codec
                 .build(query, request, answer, max_len, out)
@@ -809,8 +816,8 @@ impl<R: Resolver> Responder<R> {
     /// query): BADVERS, the cookie where the profile requires one, the rate limiter; it
     /// goes on ([`Reply::Forward`]) or is answered here like any query, in at most
     /// `max_len` octets. An UPDATE passes its own length: no answer from here is larger than
-    /// the update (DNS-17, no amplification); one that would be becomes the SERVFAIL of the
-    /// header, the zone and a bare OPT record.
+    /// the update (DNS-17, no amplification); one that would be (BADCOOKIE or BADVERS with
+    /// their options, the slip with a cookie) becomes the empty TC answer of [`Self::build`].
     #[allow(
         clippy::too_many_arguments,
         reason = "the parts of one query the admission reads and writes"
@@ -1217,7 +1224,8 @@ mod tests {
         );
         // No answer of the admission is larger than its update (DNS-17, no amplification):
         // to an empty update the BADCOOKIE with its server cookie would be, so it is the
-        // SERVFAIL of the header, the zone and a bare OPT record.
+        // empty TC answer of the header, the zone and a bare OPT record; the client sends
+        // the update again over TCP.
         let empty_cookie = cookie(&empty);
         assert_eq!(ask(&empty_cookie, &udp, &mut scratch), Reply::Send);
         assert!(
@@ -1226,10 +1234,11 @@ mod tests {
             scratch.out.len(),
             empty_cookie.len()
         );
+        let header = wire::parse_header(&scratch.out).expect("header");
         assert_eq!(
-            wire::parse_header(&scratch.out).expect("header").rcode,
-            2,
-            "SERVFAIL"
+            (header.tc, header.rcode, header.ancount, header.arcount),
+            (true, 0, 0, 1),
+            "the empty TC answer, not SERVFAIL"
         );
         // Over a stream the cookie is not required: forwarded as it is.
         assert_eq!(
