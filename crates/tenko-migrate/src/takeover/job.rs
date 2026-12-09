@@ -14,12 +14,12 @@
 //! step started, so a chunk proposed after a cancel or a timeout fails instead of landing
 //! after the restore read the images.
 
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use std::{collections::BTreeMap, future::Future, pin::Pin, sync::Arc, time::Duration};
 
 use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
 use tenko_core::{
-    ApiTokenId, Coded, CodedError, DelegationId, MessageKey, MirrorId, ObjectRef, PrefixId,
+    ApiTokenId, Coded, CodedError, DelegationId, MessageKey, MirrorId, NodeId, ObjectRef, PrefixId,
     Timestamp,
     codec::{from_cbor, to_cbor},
     dns::{DnsName, tables::ZONES},
@@ -33,13 +33,13 @@ use tenko_jobs::{
     Clock, JobKind, JobSpec, ManualTask, StepContext, StepError, StepHandler, StepKind,
     StepOutcome, StepPreview, StepSpec, TAKEOVER_SILENCE, tables::JOBS,
 };
-use tenko_store::{ReadConsistency, ReadView, ReadViewExt as _};
+use tenko_store::{ReadConsistency, ReadView, ReadViewExt as _, Store};
 
 use super::{
-    check::Checked,
+    check::{self, CheckInput, Checked},
     images::{self, Writer},
 };
-use crate::mirror::service::NewestLeases;
+use crate::mirror::{MirrorService, service::NewestLeases};
 
 /// The job kind of a scope's takeover.
 pub const TAKEOVER_JOB: &str = "migrate.takeover";
@@ -75,9 +75,62 @@ pub struct Params {
 /// ([`MirrorService::newest`](crate::mirror::MirrorService::newest)).
 pub type NewestFn = Arc<dyn Fn(MirrorId, ApiTokenId) -> Option<Arc<NewestLeases>> + Send + Sync>;
 
-/// Step 1's check over a view at a time (`check::check` with its inputs).
-pub type CheckFn =
-    Arc<dyn Fn(&dyn ReadView, &Params, Timestamp) -> Result<Checked, CodedError> + Send + Sync>;
+/// Step 1's check of a scope's takeover ([`check_with`] in the server).
+pub type CheckFn = Arc<
+    dyn Fn(Params) -> Pin<Box<dyn Future<Output = Result<Checked, StepError>> + Send>>
+        + Send
+        + Sync,
+>;
+
+/// When the DHCP role last dropped a trusted relayed packet for a switched-off scope, by
+/// relay entry and link ([`CheckInput::relay_seen`]).
+pub type RelaySeen = Arc<dyn Fn(IpNet, IpNet) -> Option<Timestamp> + Send + Sync>;
+
+/// [`check::check`] as step 1 runs it: under the node's one read of a stored snapshot, in a
+/// view read after it, off the runtime's threads (a /16's PTR placement is CPU work).
+pub fn check_with(
+    service: Arc<MirrorService>,
+    store: Arc<dyn Store>,
+    relay_seen: RelaySeen,
+    decline_hold_secs: u32,
+    node: NodeId,
+) -> CheckFn {
+    Arc::new(move |params: Params| {
+        let (service, store, relay_seen) = (
+            Arc::clone(&service),
+            Arc::clone(&store),
+            Arc::clone(&relay_seen),
+        );
+        Box::pin(async move {
+            // The permit borrows the service, so it stays here while the blocking check runs.
+            let _reading = service
+                .reading()
+                .await
+                .map_err(|error| StepError::Coded(Box::new(error.to_coded_error())))?;
+            let view = store.read(ReadConsistency::Linearizable).await?;
+            let blocking = Arc::clone(&service);
+            tokio::task::spawn_blocking(move || {
+                let gone = || invalid(&format!("run {} or its plan is gone", params.run));
+                let (run, _) = view.get_typed(&RUNS, &params.run)?.ok_or_else(gone)?;
+                let (plan, _) = view.get_typed(&RUN_PLANS, &params.run)?.ok_or_else(gone)?;
+                let input = CheckInput {
+                    service: &blocking,
+                    run: &run,
+                    plan: &plan,
+                    mirror: params.mirror,
+                    scope: params.scope,
+                    relay_seen: relay_seen.as_ref(),
+                    decline_hold_secs,
+                    node,
+                };
+                check::check(view.as_ref(), &input)
+                    .map_err(|error| StepError::Coded(Box::new(error)))
+            })
+            .await
+            .map_err(|error| invalid(&format!("the check stopped: {error}")))?
+        })
+    })
+}
 
 fn invalid(error: &dyn std::fmt::Display) -> StepError {
     StepError::InvalidParams(error.to_string())
@@ -246,14 +299,8 @@ struct Step {
 
 impl Step {
     async fn check(&self, params: Params, cx: &StepContext) -> Result<StepOutcome, StepError> {
-        let view = cx.store.read(ReadConsistency::Linearizable).await?;
-        let (check, now) = (Arc::clone(&self.steps.check), self.steps.clock.now());
-        // A /16's PTR placement is CPU work: off the runtime's threads.
-        let (checked, view) =
-            tokio::task::spawn_blocking(move || (check(view.as_ref(), &params, now), view))
-                .await
-                .map_err(|error| invalid(&format!("the check stopped: {error}")))?;
-        let checked = checked.map_err(|error| StepError::Coded(Box::new(error)))?;
+        let checked = (self.steps.check)(params).await?;
+        let view = cx.store.read(ReadConsistency::Local).await?;
         let (job, _) = view
             .get_typed(&JOBS, &cx.job)?
             .ok_or_else(|| invalid(&format!("job {} is gone", cx.job)))?;
