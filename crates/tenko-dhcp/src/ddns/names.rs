@@ -64,6 +64,22 @@ pub fn under(zone: &DnsName, label: &str) -> Result<DnsName, NameRefusal> {
         .map_err(|_| NameRefusal::Invalid(format!("{label}.{}", zone.as_str())))
 }
 
+/// The name at which a takeover adopts the records of a lease whose source host name is
+/// `hostname` (plan section 2.9): a name below `zone` is kept, lowercase; a bare label goes
+/// under `zone`; any other name gives none. Unlike [`forward_name`], a foreign name is never
+/// cut to its first label: the record Windows wrote is at the name itself, and the label
+/// under `zone` could be another client's record.
+pub fn adopted_name(hostname: &str, zone: &DnsName) -> Option<DnsName> {
+    let text = hostname.trim();
+    let text = text.strip_suffix('.').unwrap_or(text);
+    if !text.contains('.') {
+        return under(zone, text).ok();
+    }
+    let name = DnsName::new(text).ok()?;
+    (name != *zone && name.is_subdomain_of(zone) && name.labels().all(is_host_label))
+        .then_some(name)
+}
+
 /// The forward name of a lease: from option 81 (`fqdn`), else option 12 (`hostname`),
 /// under `zone`, unless the zone's update policy `update` protects it.
 ///
@@ -151,6 +167,32 @@ mod tests {
         match forward_name(fqdn, hostname, policy, &zone(), update) {
             Ok(name) => name.as_str().to_owned(),
             Err(refusal) => format!("refused: {refusal}"),
+        }
+    }
+
+    #[test]
+    fn an_adopted_name_is_kept_under_the_zone_and_never_cut() {
+        let adopted = |hostname: &str| adopted_name(hostname, &zone()).map(|n| n.to_string());
+        assert_eq!(
+            adopted("Laptop").as_deref(),
+            Some("laptop.lan.example.test")
+        );
+        assert_eq!(
+            adopted(" PC1.Lan.Example.Test. ").as_deref(),
+            Some("pc1.lan.example.test")
+        );
+        assert_eq!(
+            adopted("a.b.lan.example.test").as_deref(),
+            Some("a.b.lan.example.test")
+        );
+        for none in [
+            "laptop.other.example.test",
+            "lan.example.test",
+            "ESP_3A1F2B",
+            "bad_label.lan.example.test",
+            "",
+        ] {
+            assert_eq!(adopted(none), None, "{none:?}");
         }
     }
 
