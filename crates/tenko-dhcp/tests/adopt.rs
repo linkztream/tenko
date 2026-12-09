@@ -1024,13 +1024,15 @@ fn form(kind: u8, key: &[u8]) -> ClientKey {
 #[test]
 fn restore_then_key_gives_s_back() {
     let name = DnsName::new("pc.corp.example.test").expect("a name");
-    let keys: [Vec<u8>; 5] = [
+    let keys: [Vec<u8>; 6] = [
         vec![7],
         mac(3).to_vec(),
         // An IAID starting ff, then a DUID: the type comes from the record, not the shape.
         [&[0xff, 0, 0, 1][..], &[0, 1, 0, 1, 0x2b, 0x2c]].concat(),
         (0..16).collect(),
         (0..17).collect(),
+        // The longest S a push carries (`ir::mirror`): `01` and S still fit option 61.
+        (0..254).collect(),
     ];
     for key in &keys {
         let records: Vec<Vec<u8>> = [0u8, 1, 0xff]

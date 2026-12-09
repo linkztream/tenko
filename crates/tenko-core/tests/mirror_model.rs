@@ -771,6 +771,22 @@ fn validation_names_the_path_of_the_first_error() {
     assert_eq!(path(&bad), "dhcp.scopes");
 }
 
+/// A pushed identifier is Windows' key S, option 61 without its type octet: 254 octets at
+/// most, so that the type octet a takeover restores in front of it still fits option 61.
+#[test]
+fn a_client_identifier_leaves_room_for_its_type_octet() {
+    let mut snapshot = fixture(true);
+    let client = |len: usize| IrClientId {
+        mac: None,
+        client_id: Some(HexBytes(vec![0x5a; len])),
+    };
+    snapshot.dhcp.leases[3].client = client(254);
+    snapshot.validate().expect("254 octets");
+    snapshot.dhcp.leases[3].client = client(255);
+    let error = snapshot.validate().expect_err("255 octets");
+    assert_eq!(error.path, "dhcp.leases[3].client.client_id");
+}
+
 #[test]
 fn the_servers_bindings_are_validated() {
     let path = |snapshot: &MirrorSnapshot| snapshot.validate().expect_err("invalid").path;

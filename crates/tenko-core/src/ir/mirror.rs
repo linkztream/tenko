@@ -382,10 +382,12 @@ fn check_client(path: &str, client: &IrClientId) -> Result<(), SnapshotInvalid> 
             format!("{path}.client_id"),
             "a client identifier is not empty",
         )),
-        (_, Some(id)) if id.0.len() > crate::dhcp::lease::MAX_CLIENT_ID => {
+        // Windows' key S is option 61 without its type octet: the type octet a takeover
+        // restores in front of it must still fit, or two keys would cut to one.
+        (_, Some(id)) if id.0.len() >= crate::dhcp::lease::MAX_CLIENT_ID => {
             Err(SnapshotInvalid::new(
                 format!("{path}.client_id"),
-                "a client identifier has at most 255 octets",
+                "a client identifier has at most 254 octets",
             ))
         }
         _ => Ok(()),
