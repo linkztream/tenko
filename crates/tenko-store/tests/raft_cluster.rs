@@ -18,7 +18,7 @@ use tenko_store::{
     QuorumState, ReadConsistency, ReadView, Store, StoreError, StoreRole, WriteBatch,
     api::APPLY_STOPPED,
     raft::{
-        RaftStore, RaftStoreConfig,
+        NODE_ID_FILE, RaftStore, RaftStoreConfig,
         fixture::InProcessCluster,
         is_joining, mark_joining,
         types::{Proposal, ProposedBatch},
@@ -582,4 +582,50 @@ async fn a_store_directory_keeps_its_node_id_and_its_join_marker() {
     let store = RaftStore::open(learner).await.expect("open as a learner");
     assert_eq!(store.membership().voters, BTreeSet::new());
     store.shutdown().await.expect("shutdown");
+}
+
+/// The node id is recorded with the durable atomic write: the temporary file a write cut
+/// by a crash left is replaced, and none is left behind.
+///
+/// Regression: a lab node powered off 15 seconds after its first start kept an empty
+/// `node-id` (the plain write's directory entry survived, its data did not).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_node_id_is_recorded_atomically() {
+    let dir = TempDir::new("raft-node-id-atomic");
+    let file = dir.path().join(NODE_ID_FILE);
+    let tmp = dir.path().join(format!("{NODE_ID_FILE}.tmp"));
+    std::fs::create_dir_all(dir.path()).expect("dir");
+    std::fs::write(&tmp, "").expect("the cut write");
+    let store = RaftStore::open(config(dir.path(), 7)).await.expect("open");
+    store.shutdown().await.expect("shutdown");
+    assert_eq!(std::fs::read_to_string(&file).expect("node id"), "7\n");
+    assert!(!tmp.exists(), "no temporary file is left");
+}
+
+/// An empty or blank node id file is the footprint of the old cut write. Nothing else in
+/// the store says which node it is (votes and memberships name leaders and voters, not
+/// this node), so it is refused with the repair, never re-derived.
+///
+/// Regression: the lab node refused with "belongs to node , but this node is 1".
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_empty_node_id_file_is_refused_with_the_repair() {
+    for blank in ["", "\n"] {
+        let dir = TempDir::new("raft-node-id-empty");
+        let file = dir.path().join(NODE_ID_FILE);
+        std::fs::create_dir_all(dir.path()).expect("dir");
+        std::fs::write(&file, blank).expect("empty file");
+        let refused = RaftStore::open(config(dir.path(), 1))
+            .await
+            .expect_err("an empty node id file is refused");
+        assert_eq!(
+            refused.to_string(),
+            format!(
+                "storage failure: the node id file {} is empty: a power loss cut its write at \
+                 the first start. If this data directory belongs to this node, write its id \
+                 (1, [node] id) into the file and start again",
+                file.display()
+            )
+        );
+        assert_eq!(std::fs::read_to_string(&file).expect("kept"), blank);
+    }
 }
