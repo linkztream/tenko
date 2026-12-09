@@ -59,7 +59,7 @@ use tenko_core::{
     NodeId, PrefixId, Timestamp, VrfId,
     dhcp::{
         BindingState, ClientKey, Fingerprint, Lease, LeaseEvent, LeaseEventKind, RelayInfo,
-        lease::{MAX_CHADDR, MAX_CLIENT_ID, MAX_IDENTITY, write_identity},
+        lease::{MAX_CHADDR, MAX_CLIENT_ID, MAX_IDENTITY, windows_key, write_identity},
     },
     serde_util::HexBytes,
 };
@@ -129,21 +129,7 @@ pub trait LeaseTable {
     }
 }
 
-// WP14.2 (owner decision F210 and its follow-up): a deviation from RFC 2131 section 4.2 for
-// a takeover's rows. Windows stores every client identifier without its type octet and keys
-// a client by it, so two identifiers that differ only in that octet are one client there.
-/// Windows' key of a client identity ([`ClientKey::identity`]): option 61 without its first
-/// (type) octet, else the `chaddr`; none when empty. A request is the client of a bound
-/// adopted row when the keys are equal, whatever its type octet, `htype` or `chaddr`. The one
-/// home of the rule.
-pub fn windows_key(identity: &[u8]) -> Option<&[u8]> {
-    // The identity is `0`, `htype`, `chaddr`, or `1` and option 61 (`write_identity`).
-    match identity {
-        [0 | 1, _, key @ ..] if !key.is_empty() => Some(key),
-        _ => None,
-    }
-}
-
+// WP14.2: Windows' key on a takeover's rows ([`windows_key`], the one home of the rule).
 /// The first two octets of the identities an adopted row is stored under: option 61 of type
 /// 1 or 255, or no option 61 with `htype` 1 (the type octet the adoption restores from
 /// Windows' DHCID). The lookups probe these and nothing else.

@@ -18,12 +18,15 @@ use std::net::Ipv4Addr;
 
 use tenko_core::{
     PrefixId, Timestamp,
-    dhcp::{LeaseTimes, lease::MAX_IDENTITY},
+    dhcp::{
+        LeaseTimes,
+        lease::{MAX_IDENTITY, windows_key},
+    },
 };
 
 use crate::{
     image::{ConfigImage, PoolImage, ReservationImage, ScopeImage},
-    lease::{LeaseTable, LeaseView, batch::reuse_now, is_adopted_form, windows_key},
+    lease::{LeaseTable, LeaseView, batch::reuse_now, is_adopted_form},
 };
 
 // WP8.4: the class and policy restrictions on which addresses a client may get.
@@ -221,7 +224,7 @@ impl<'a> Request<'a> {
             .held_for_other(scope.prefix, addr, mac.unwrap_or(self.identity), self.now)
     }
 
-    // WP14.2: a takeover's adopted rows ([`crate::lease::windows_key`]).
+    // WP14.2: a takeover's adopted rows ([`tenko_core::dhcp::lease::windows_key`]).
     /// The client's row in `scope`: its bound row by its identity, else the adopted row of
     /// its Windows key, also one that ended but was not yet expired by the expiry round, so
     /// that the client gets that address and its names back.
