@@ -24,7 +24,7 @@
 
 use tenko_core::{
     NodeId, Principal, Revision, SystemComponent, Timestamp,
-    dhcp::{ClientKey, HistoryRow, Lease, LeaseEvent, LeaseEventKind, tables},
+    dhcp::{HistoryRow, Lease, LeaseEvent, LeaseEventKind, tables},
 };
 use tenko_store::{StoreError, WriteBatch};
 
@@ -52,10 +52,6 @@ pub struct LeaseBatch {
     pub history: LeaseEvent,
     /// The lease row after the change, for the table once the batch commits.
     pub lease: Lease,
-    // WP14.2: a rekey leaves no event kind of its own (a stored format); the committer
-    // logs and counts it.
-    /// The client of the adopted row the change takes by the rekey rule.
-    pub rekeyed: Option<ClientKey>,
 }
 
 impl LeaseBatch {
@@ -146,8 +142,9 @@ pub fn held_by_other(change: &PendingChange, previous: Option<&Lease>, now: Time
     {
         return false;
     }
-    // WP14.2: the rekey rule, checked again against the row held at the commit.
-    if change.rekeys(previous) {
+    // WP14.2: the client of a guessed identity under either form, checked against the row
+    // held at the commit.
+    if change.is_guessed_form_of(previous) {
         return false;
     }
     let mut identity = [0u8; tenko_core::dhcp::lease::MAX_IDENTITY];
@@ -174,9 +171,6 @@ pub fn build(
     if held_by_other(change, previous, now) {
         return Err(BuildError::HeldByOther);
     }
-    let rekeyed = previous
-        .filter(|previous| change.rekeys(previous))
-        .map(|previous| previous.client.clone());
     let mut lease = change.to_lease(node, previous);
     // A row never moves back in client time, so that the table's rule (the later `cltt`
     // wins) and the store agree even if the clock stepped back; its end stays the one the
@@ -207,11 +201,12 @@ pub fn build(
     }
     let mut history = change.to_event(node);
     history.at = lease.cltt;
+    // WP14.2: the row's identity, which a guessed identity's client keeps in either form.
+    history.client.clone_from(&lease.client);
     Ok(LeaseBatch {
         batch,
         history,
         lease,
-        rekeyed,
     })
 }
 

@@ -112,21 +112,42 @@ pub trait LeaseTable {
         0
     }
 
-    // WP14.2: the rekey rule of a takeover (RFC 2131 section 4.2 deviation, Q7).
-    /// The adopted row of `scope` a client of `htype` and `chaddr` takes as its own when
-    /// its identity finds no row: only when exactly one adopted row of the scope carries
-    /// that hardware address and its identity was guessed at adoption. A table without
+    // WP14.2: the guessed identity of a takeover's row ([`is_hardware_form`]).
+    /// The adopted row of `scope` with hardware address `htype` and `chaddr` whose
+    /// identity was guessed, when it is the only adopted row of the scope with that address
+    /// bound at `now` (an ended row that keeps its mark does not count). A table without
     /// adopted rows answers none.
-    fn rekey(&self, scope: PrefixId, htype: u8, chaddr: &[u8]) -> Option<LeaseView<'_>> {
-        let _ = (scope, htype, chaddr);
+    fn guessed(
+        &self,
+        scope: PrefixId,
+        htype: u8,
+        chaddr: &[u8],
+        now: Timestamp,
+    ) -> Option<LeaseView<'_>> {
+        let _ = (scope, htype, chaddr, now);
         None
     }
 
-    /// Whether `lease` is an adopted row, which its first REQUEST commits.
+    /// Whether `lease` is an adopted row whose identity was not guessed, which its first
+    /// REQUEST commits to clear the mark (a guessed identity's mark stays, so the renewal
+    /// cache serves it).
     fn is_adopted(&self, lease: &LeaseView<'_>) -> bool {
         let _ = lease;
         false
     }
+}
+
+// WP14.2 (owner decision F210): a deviation from RFC 2131 section 4.2 for a takeover's
+// rows, as Windows kept both forms as one key; Kea's `match-client-id false` is the
+// precedent.
+/// Whether a request of hardware address `request` and identity `identity` is the client of
+/// a row of hardware address `row` whose identity a takeover guessed: the hardware addresses
+/// are equal and `identity` is one of the two forms that address gives, no option 61 or
+/// option 61 of the hardware type and the address (RFC 2132 section 9.14). Any other
+/// identifier is another client. The one test of the rule; the callers check the mark.
+pub fn is_hardware_form(row: (u8, &[u8]), request: (u8, &[u8]), identity: &[u8]) -> bool {
+    // The identity is `0`, `htype`, `chaddr`, or `1` and option 61 (`write_identity`).
+    row == request && matches!(identity, [0 | 1, htype, chaddr @ ..] if (*htype, chaddr) == row)
 }
 
 /// The MAC address of a lease's client for the limits: the six octets of an Ethernet or
@@ -240,9 +261,16 @@ impl LeaseTable for MemLeaseTable {
             .count()
     }
 
-    fn rekey(&self, scope: PrefixId, htype: u8, chaddr: &[u8]) -> Option<LeaseView<'_>> {
+    fn guessed(
+        &self,
+        scope: PrefixId,
+        htype: u8,
+        chaddr: &[u8],
+        now: Timestamp,
+    ) -> Option<LeaseView<'_>> {
         let mut adopted = self.rows.values().filter(|lease| {
             lease.adopted.is_some()
+                && lease.is_bound(batch::reuse_now(now, lease.cltt))
                 && lease.scope == scope
                 && lease.client.htype == htype
                 && lease.client.chaddr.0 == chaddr
@@ -258,7 +286,8 @@ impl LeaseTable for MemLeaseTable {
     fn is_adopted(&self, lease: &LeaseView<'_>) -> bool {
         self.rows
             .get(&(lease.vrf, lease.addr))
-            .is_some_and(Lease::is_adopted)
+            .and_then(|row| row.adopted)
+            .is_some_and(|mark| !mark.guessed)
     }
 }
 
@@ -390,12 +419,6 @@ pub struct PendingChange {
     /// the commit may replace a row of the same hardware type and address under another
     /// identity form, and never a row of another hardware address.
     pub reserved_by_mac: bool,
-    // WP14.2: the rekey rule (Windows takeover plan section 2.8, RFC 2131 section 4.2
-    // deviation Q7).
-    /// The change takes the adopted row of its hardware address whose identity was guessed:
-    /// the commit may replace that row under the client's own identity, and it keeps the
-    /// row's names as the same client's.
-    pub rekey_adopted: bool,
 }
 
 impl PendingChange {
@@ -436,18 +459,21 @@ impl PendingChange {
             relay: None,
             fingerprint: None,
             reserved_by_mac: false,
-            rekey_adopted: false,
         }
     }
 
-    /// Whether the change takes `previous` by the rekey rule: flagged by the engine, and
-    /// `previous` is still an adopted row of the same hardware address whose identity was
-    /// guessed. The committer's guard and the row after the change read this one test.
-    pub fn rekeys(&self, previous: &Lease) -> bool {
-        self.rekey_adopted
-            && previous.adopted.is_some_and(|mark| mark.guessed)
-            && previous.client.htype == self.htype
-            && previous.client.chaddr.0 == self.chaddr.as_slice()
+    /// Whether the change's client is the client of `held`, a bound adopted row whose
+    /// identity was guessed, by either form of its hardware address ([`is_hardware_form`]).
+    pub fn is_guessed_form_of(&self, held: &Lease) -> bool {
+        let mut identity = [0u8; MAX_IDENTITY];
+        let len = self.identity(&mut identity);
+        held.adopted.is_some_and(|mark| mark.guessed)
+            && held.is_bound(self.cltt)
+            && is_hardware_form(
+                (held.client.htype, &held.client.chaddr.0),
+                (self.htype, self.chaddr.as_slice()),
+                &identity[..len],
+            )
     }
 
     /// The client identity, written into `out`; its length.
@@ -499,13 +525,15 @@ impl PendingChange {
             client_fqdn: fp.client_fqdn,
             architecture: fp.architecture,
         });
+        // WP14.2: the row of a guessed identity keeps it; the client may present either form.
+        let guessed = previous.filter(|held| self.is_guessed_form_of(held));
         let same_client =
-            previous.is_some_and(|held| held.client == self.client() || self.rekeys(held));
+            guessed.is_some() || previous.is_some_and(|held| held.client == self.client());
         Lease {
             addr: self.addr,
             vrf: self.vrf,
             scope: self.scope,
-            client: self.client(),
+            client: guessed.map_or_else(|| self.client(), |held| held.client.clone()),
             state: self.state,
             cltt: self.cltt,
             ends: self.ends,
@@ -555,9 +583,15 @@ impl PendingChange {
             // ADR 0031: the lease row is the observation; nothing records a fact's write.
             observed_at: None,
             granted: Some(self.granted(previous.filter(|_| same_client))),
-            // WP14.0: the first REQUEST of an adopted client clears the adoption mark,
-            // whatever key it uses (Windows takeover plan section 2.8).
-            adopted: None,
+            // WP14.0: the first REQUEST of an adopted client clears the adoption mark; WP14.2:
+            // a guessed identity's mark stays while the same client holds the binding, so
+            // that both forms stay its own until the row is released or ends.
+            adopted: previous
+                .filter(|held| {
+                    same_client && self.state == BindingState::Active && held.is_bound(self.cltt)
+                })
+                .and_then(|held| held.adopted)
+                .filter(|mark| mark.guessed),
         }
     }
 

@@ -612,6 +612,52 @@ async fn a_rerun_keeps_the_same_clients_later_end() {
     assert_eq!(lab.row(67).await.expect("row").ends, later);
 }
 
+/// WP14.2: a guessed row its client renewed under either form keeps its identity and mark,
+/// so a later pass of the same job still finds it the job's own, and the push never
+/// shortens the end the renewal wrote.
+#[tokio::test]
+async fn a_guessed_row_renewed_under_either_form_stays_the_jobs_own() {
+    for client_id in [None, Some([&[1][..], &mac(68)].concat())] {
+        let lab = Lab::new().await;
+        let push = lab.push(lab.mirror, 7, lab.now, 0, vec![lab.lease(68, 68, 0, 600)]);
+        let first = lab
+            .adopt(std::slice::from_ref(&push), &none(), &BTreeSet::new())
+            .await;
+        lab.commit(&first).await;
+        let adopted = lab.row(68).await.expect("row");
+        assert!(adopted.adopted.is_some_and(|mark| mark.guessed));
+        // The client's renewal as the committer writes it.
+        let later = secs(lab.now, 1_800);
+        let renewal = PendingChange::new(
+            tenko_core::dhcp::LeaseEventKind::Renewed,
+            lab.vrf,
+            lab.scope,
+            ip(68),
+            1,
+            &mac(68),
+            client_id.as_deref(),
+            BindingState::Active,
+            secs(lab.now, 10),
+            later,
+        )
+        .to_lease(NodeId(1), Some(&adopted));
+        assert_eq!(renewal.client, adopted.client, "{client_id:?}");
+        lab.write(renewal).await;
+        let again = lab.adopt(&[push], &none(), &BTreeSet::from([ip(68)])).await;
+        lab.commit(&again).await;
+        let row = lab.row(68).await.expect("row");
+        assert_eq!(
+            (&row.client, row.ends),
+            (&adopted.client, later),
+            "{client_id:?}"
+        );
+        assert_eq!(
+            row.adopted, adopted.adopted,
+            "{client_id:?}: still the job's own"
+        );
+    }
+}
+
 /// A lease that ran out between the push and the adoption is the source's expired lease:
 /// no row, no skip, and the client's other bound row is not ended.
 #[tokio::test]

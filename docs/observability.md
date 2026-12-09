@@ -233,7 +233,6 @@ The `dhcp` role ([dhcp.md](dhcp.md)), registered when the role starts:
 | `tenko_dhcp_conflicts_total` | counter | | Addresses a probe found in use before an offer |
 | `tenko_dhcp_probe_duration_seconds` | histogram | | Duration of the conflict probes |
 | `tenko_dhcp_renewals_cached_total` | counter | | Renewals answered from the stored lease without a commit |
-| `tenko_dhcp_rekeys_total` | counter | | Adopted leases of a takeover a client took by its hardware address under its own identity (the rekey rule); each is also logged at info |
 | `tenko_dhcp_store_refused_total` | counter | | Lease writes the store refused |
 | `tenko_dhcp_expired_total` | counter | | Leases the expiry service marked expired |
 | `tenko_dhcp_history_rows` | gauge | | Rows in the lease history |

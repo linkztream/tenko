@@ -159,7 +159,7 @@ impl Adoption {
 pub fn identity(client: &IrClientId, at_name: Option<(&DnsName, &[u8])>) -> (ClientKey, bool) {
     let Some(mac) = client.mac else {
         let id = client.client_id.clone().unwrap_or_default();
-        // Type 1 and six octets is an Ethernet client: keep its chaddr for the rekey rule.
+        // Type 1 and six octets is an Ethernet client: keep its chaddr, its hardware address.
         let chaddr = match id.0.as_slice() {
             [1, mac @ ..] if mac.len() == 6 => mac.to_vec(),
             _ => Vec::new(),

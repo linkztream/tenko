@@ -2,8 +2,8 @@
 //!
 //! The order is fixed by the plan: the client's reservation wins while no other client's lease
 //! or offer holds it ([`Request::free_reservation`], where a reservation by MAC counts every
-//! identity form of its hardware address as the client); then its unexpired lease, or the
-//! adopted row its hardware address takes in a takeover ([`Request::own_lease`]); then the
+//! identity form of its hardware address as the client); then its unexpired lease, by its
+//! identity or as the client of a takeover's guessed identity ([`Request::own_lease`]); then the
 //! address it asks for (option 50 or `ciaddr`) when that one is free; then a free
 //! address of a pool. An address is free when it lies in a pool of the scope, is not
 //! excluded, is not reserved for another client, no committed lease of another client
@@ -20,7 +20,7 @@ use tenko_core::{PrefixId, Timestamp, dhcp::LeaseTimes};
 
 use crate::{
     image::{ConfigImage, PoolImage, ReservationImage, ScopeImage},
-    lease::{LeaseTable, LeaseView, batch::reuse_now},
+    lease::{LeaseTable, LeaseView, batch::reuse_now, is_hardware_form},
 };
 
 // WP8.4: the class and policy restrictions on which addresses a client may get.
@@ -200,17 +200,16 @@ impl<'a> Request<'a> {
     fn taken(&self, scope: &ScopeImage, addr: Ipv4Addr, mac: Option<&[u8]>) -> bool {
         let row = self.leases.get(scope.vrf, addr);
         let blocks = |lease: &LeaseView<'_>| lease.blocks(reuse_now(self.now, lease.cltt));
-        // WP14.2: the client's own row is never taken by an offer: another host's DISCOVER
-        // with its MAC address may hold the address of a guessed row under its identifier.
+        // WP14.2: the client's own row is never taken by an offer: under a guessed identity
+        // the other form of its hardware address may hold an offer of it.
         if row
             .as_ref()
-            .is_some_and(|lease| blocks(lease) && is_client(lease, self.identity))
+            .is_some_and(|lease| blocks(lease) && self.is_client(lease))
         {
             return false;
         }
         row.is_some_and(|lease| {
             blocks(&lease)
-                && !self.is_rekey(&lease)
                 && !mac.is_some_and(|mac| {
                     mac[1] == lease.client.htype() && mac[2..] == *lease.client.chaddr()
                 })
@@ -219,32 +218,38 @@ impl<'a> Request<'a> {
             .held_for_other(scope.prefix, addr, mac.unwrap_or(self.identity), self.now)
     }
 
-    // WP14.2: the rekey rule of a takeover (RFC 2131 section 4.2 deviation, Q7).
-    /// The client's bound row in `scope`: by its identity, else the adopted row its hardware
-    /// address takes ([`LeaseTable::rekey`]).
+    // WP14.2: a takeover's guessed identity ([`crate::lease::is_hardware_form`]).
+    /// The client's bound row in `scope`: by its identity, else the row of a guessed
+    /// identity whose client it is ([`Request::guessed_row`]).
     pub fn own_lease(&self, scope: &ScopeImage) -> Option<LeaseView<'a>> {
         let bound = |lease: &LeaseView<'_>| lease.is_bound(reuse_now(self.now, lease.cltt));
         self.leases
             .by_client(scope.prefix, self.identity)
             .filter(bound)
-            .or_else(|| self.rekey(scope.prefix).filter(bound))
+            .or_else(|| self.guessed_row(scope.prefix))
     }
 
-    /// The adopted row of `scope` the client's hardware address takes.
-    pub fn rekey(&self, scope: PrefixId) -> Option<LeaseView<'a>> {
+    /// The only adopted row of `scope` with the client's hardware address, when its
+    /// identity was guessed, it is bound, and the client presents either form of that
+    /// address.
+    pub fn guessed_row(&self, scope: PrefixId) -> Option<LeaseView<'a>> {
         // The hardware identity is `0`, `htype`, `chaddr` (`write_identity`).
         let [_, htype, chaddr @ ..] = self.hardware else {
             return None;
         };
-        self.leases.rekey(scope, *htype, chaddr)
+        self.leases
+            .guessed(scope, *htype, chaddr, self.now)
+            .filter(|row| {
+                let row_hardware = (row.client.htype(), row.client.chaddr());
+                is_hardware_form(row_hardware, (*htype, chaddr), self.identity)
+            })
     }
 
-    /// Whether `lease`, held under another identity, is the adopted row the client takes.
-    pub fn is_rekey(&self, lease: &LeaseView<'_>) -> bool {
-        self.hardware.get(1) == Some(&lease.client.htype())
-            && self.hardware.get(2..) == Some(lease.client.chaddr())
-            && self
-                .rekey(lease.scope)
+    /// Whether the client is `lease`'s: by its identity, or by a guessed identity's rule.
+    pub fn is_client(&self, lease: &LeaseView<'_>) -> bool {
+        is_client(lease, self.identity)
+            || self
+                .guessed_row(lease.scope)
                 .is_some_and(|row| (row.vrf, row.addr) == (lease.vrf, lease.addr))
     }
 
