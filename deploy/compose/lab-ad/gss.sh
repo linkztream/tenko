@@ -347,14 +347,14 @@ row gss.replace "prereq yxrrset, delete and add in one signed update replace the
 row gss.add.tcp "nsupdate -g -v adds ws-tcp over TCP" adds_tcp
 row gss.delete "a signed update deletes ws-tcp: NXDOMAIN at once" deletes
 row gss.unsigned "an unsigned update is REFUSED" unsigned_refused
-row gss.badkey "an update signed on a context the node never held is NOTAUTH with BADKEY" \
-  expect_client "rcode=9 tsig_error=17 verified=0" update ws-alice.lab.example.test 198.51.100.45 --key-name unknown.lab.example.test
+row gss.badkey "an update signed on a context the node never held is REFUSED with BADKEY" \
+  expect_client "rcode=5 tsig_error=17 verified=0" update ws-alice.lab.example.test 198.51.100.45 --key-name unknown.lab.example.test
 row gss.badtime "an update signed 600 s in the past is NOTAUTH with BADTIME" \
   expect_client "rcode=9 tsig_error=18 verified=1" update ws-alice.lab.example.test 198.51.100.45 --skew -600
 row gss.replay "a signed update sent twice is applied once; the replay is NOTAUTH with BADSIG" \
   expect_client "rcode=0 tsig_error=0 verified=1 | rcode=9 tsig_error=16 verified=0" update ws-alice.lab.example.test 198.51.100.46 --twice
-row gss.expired "an update on a context past its lifetime (60 s) is NOTAUTH with BADKEY" \
-  expect_client "rcode=9 tsig_error=17 verified=0" update ws-alice.lab.example.test 198.51.100.47 --wait 65
+row gss.expired "an update on a context past its lifetime (60 s) is REFUSED with BADKEY" \
+  expect_client "rcode=5 tsig_error=17 verified=0" update ws-alice.lab.example.test 198.51.100.47 --wait 65
 row gss.second "a second principal (bob) is REFUSED on the name alice owns" second_refused
 row gss.ntlm "a TKEY offer of NTLM alone is refused (BADKEY)" expect_client "rcode=0 tkey_error=17" ntlm
 
