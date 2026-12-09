@@ -36,7 +36,7 @@
 //! [`GssSettings::context_max_secs`] after its establishment; when
 //! [`GssSettings::contexts_max`] are held, the expired ones go and then the one idle
 //! longest. Contexts are neither stored nor replicated: a restart drops them and the
-//! clients negotiate again (BADKEY on the old context).
+//! clients negotiate again (REFUSED with BADKEY on the old context).
 //!
 //! **The seam with the account's lifecycle.** The keys of the account arrive through a
 //! [`KeyHandle`]: the controller's watcher of the vault secret `dns.krb` calls

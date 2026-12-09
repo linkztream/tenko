@@ -19,7 +19,8 @@
 //! without waiting ([`ReplyPath::deliver`]). The path then, on the runtime:
 //!
 //! 1. reads the TSIG record and verifies it (BADKEY, BADSIG, BADTIME are answered NOTAUTH
-//!    with the TSIG error, a truncated MAC FORMERR), then parses the message (FORMERR,
+//!    with the TSIG error, a truncated MAC FORMERR; BADKEY on a GSS-TSIG context the node
+//!    does not hold is REFUSED, a recorded deviation), then parses the message (FORMERR,
 //!    NOTZONE, NOTAUTH for a class other than IN); every later answer to a signed request
 //!    is signed;
 //! 2. finds the zone among the zones the node serves (NOTAUTH when it does not) and checks
@@ -720,21 +721,22 @@ impl Inner {
                 match tsig::verify_request(&keys, request, &view, now) {
                     Ok(verified) => Some(verified),
                     Err(refused) => {
-                        let code = if refused.error == tsig::TsigError::Truncated {
-                            rcode::FORMERR
+                        let auth = if view.algorithm.eq_ignore_ascii_case(tsig::GSS_TSIG) {
+                            Auth::Gss
                         } else {
-                            rcode::NOTAUTH
+                            Auth::Tsig
+                        };
+                        let code = match refused.error {
+                            tsig::TsigError::Truncated => rcode::FORMERR,
+                            // Deviation (docs/CONFORMANCE.md, RFC 3645 row): Windows renegotiates on REFUSED.
+                            tsig::TsigError::BadKey if auth == Auth::Gss => rcode::REFUSED,
+                            _ => rcode::NOTAUTH,
                         };
                         let mut out = Vec::with_capacity(512);
                         if !message::write_answer(request, zone_end, code, None, &mut out) {
                             return None;
                         }
                         tsig::refusal_tsig(&mut out, &refused, &view, now, MAX_MESSAGE_LEN);
-                        let auth = if view.algorithm.eq_ignore_ascii_case(tsig::GSS_TSIG) {
-                            Auth::Gss
-                        } else {
-                            Auth::Tsig
-                        };
                         count(outcome_of(code), auth);
                         tracing::debug!(client = %conn.client, error = %refused.error, "dynamic update with a TSIG that does not verify");
                         return Some(out);
