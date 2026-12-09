@@ -22,8 +22,9 @@ use lease_support::{
 };
 use proptest::prelude::*;
 use tenko_core::{
-    PrefixId, Revision, Timestamp, VrfId,
-    dhcp::{BindingState, Lease, LeaseEventKind},
+    MirrorId, PrefixId, Revision, Timestamp, VrfId,
+    dhcp::{Adopted, BindingState, Lease, LeaseEventKind},
+    serde_util::HexBytes,
 };
 use tenko_dhcp::{
     lease::{
@@ -490,4 +491,121 @@ async fn stopping_fails_what_is_still_queued() {
     leases_store.completions(&mut done);
     assert_eq!(done.len(), 1);
     assert!(done[0].outcome.is_err());
+}
+
+// WP14.2: the rekey rule at the committer.
+
+/// A bound row of client `k` at 192.0.2.60 with a host name, adopted by a takeover that
+/// guessed its identity (option 61 of type 1 with the MAC address) when `guessed`.
+fn adopted_row(vrf: VrfId, scope: PrefixId, k: u32, adopted: Option<bool>) -> Lease {
+    let granted = change(
+        LeaseEventKind::Granted,
+        vrf,
+        scope,
+        addr(60),
+        k,
+        BindingState::Active,
+        Timestamp::now(),
+        from_now(3_600),
+    );
+    let mut lease = granted.to_lease(NODE, None);
+    lease.client.client_id = Some(HexBytes([&[1][..], &lease_support::mac(k)].concat()));
+    lease.hostname = Some("printer".to_owned());
+    lease.adopted = adopted.map(|guessed| Adopted {
+        mirror: MirrorId::generate(),
+        sequence: 7,
+        guessed,
+    });
+    lease
+}
+
+/// Client `k`'s renewal of 192.0.2.60 under its own identity, flagged by the engine.
+fn rekeying(vrf: VrfId, scope: PrefixId, k: u32) -> PendingChange {
+    let mut renewal = change(
+        LeaseEventKind::Renewed,
+        vrf,
+        scope,
+        addr(60),
+        k,
+        BindingState::Active,
+        from_now(1),
+        from_now(7_200),
+    );
+    renewal.rekey_adopted = true;
+    renewal
+}
+
+/// Commits `change` on a committer whose table holds `held`; its outcome and the row after.
+async fn commit_over(
+    held: Lease,
+    change: &PendingChange,
+) -> (Result<Revision, CommitError>, Lease, u64) {
+    let (leases_store, leases, stop, task) = start(mem_store(), CommitSettings::default());
+    let (vrf, at) = (held.vrf, held.addr);
+    leases.apply_at(held, Revision(1));
+    leases_store.submit(change, Ticket(1)).expect("queued");
+    let done = completions(&leases_store, 1, Duration::from_secs(10)).await;
+    let row = leases.read().lease(vrf, at).expect("a row");
+    stop.cancel();
+    task.await.expect("the committer");
+    (
+        done[0].outcome.clone(),
+        row,
+        leases_store.stats().held_by_other,
+    )
+}
+
+#[tokio::test]
+async fn a_rekey_takes_the_guessed_row_and_is_counted() {
+    let (vrf, scope) = (VrfId::generate(), PrefixId::generate());
+    let before = metrics::REKEYS.get();
+    let (outcome, row, _) = commit_over(
+        adopted_row(vrf, scope, 1, Some(true)),
+        &rekeying(vrf, scope, 1),
+    )
+    .await;
+    assert!(outcome.is_ok(), "{outcome:?}");
+    assert_eq!(row.client.identity(), identity_of(1));
+    assert_eq!(
+        row.hostname.as_deref(),
+        Some("printer"),
+        "the client's own names stay"
+    );
+    assert_eq!(row.adopted, None);
+    assert_eq!(metrics::REKEYS.get(), before + 1);
+}
+
+#[tokio::test]
+async fn a_rekey_whose_row_lost_its_guess_before_the_commit_is_refused() {
+    let (vrf, scope) = (VrfId::generate(), PrefixId::generate());
+    let before = metrics::REKEYS.get();
+    for adopted in [None, Some(false)] {
+        let held = adopted_row(vrf, scope, 1, adopted);
+        let (outcome, row, refused) = commit_over(held.clone(), &rekeying(vrf, scope, 1)).await;
+        assert!(
+            matches!(outcome, Err(CommitError::Refused(_))),
+            "{adopted:?}"
+        );
+        assert_eq!(refused, 1);
+        assert_eq!(row, held, "{adopted:?}");
+    }
+    assert_eq!(metrics::REKEYS.get(), before);
+}
+
+#[tokio::test]
+async fn a_rekey_over_another_clients_released_row_carries_nothing_over() {
+    let (vrf, scope) = (VrfId::generate(), PrefixId::generate());
+    let mut released = adopted_row(vrf, scope, 2, None);
+    released.state = BindingState::Released;
+    released.fqdn = Some("printer.example.com".to_owned());
+    let before = metrics::REKEYS.get();
+    let (outcome, row, _) = commit_over(released, &rekeying(vrf, scope, 1)).await;
+    assert!(outcome.is_ok(), "{outcome:?}");
+    assert_eq!(row.client.identity(), identity_of(1));
+    assert_eq!((row.hostname, row.fqdn), (None, None));
+    assert_eq!(
+        metrics::REKEYS.get(),
+        before,
+        "no rekey of another client's row"
+    );
 }

@@ -340,6 +340,27 @@ pub(crate) fn grow_queue<T>(queue: &Mutex<VecDeque<T>>, capacity: &AtomicUsize, 
     drop(old);
 }
 
+// WP14.2: a rekey writes no event kind of its own (a stored format), so it is logged and
+// counted here, once it committed.
+/// Logs and counts an adopted row that `lease`'s client took from `old` by the rekey rule.
+fn note_rekey(old: &tenko_core::dhcp::ClientKey, lease: &tenko_core::dhcp::Lease) {
+    let id = |key: &tenko_core::dhcp::ClientKey| {
+        key.client_id
+            .as_ref()
+            .map_or_else(|| "none".to_owned(), ToString::to_string)
+    };
+    metrics::REKEYS.inc();
+    tracing::info!(
+        scope = %lease.scope,
+        addr = %lease.addr,
+        mac = %<[u8; 6]>::try_from(lease.client.chaddr.0.as_slice())
+            .map_or_else(|_| lease.client.chaddr.to_string(), |mac| tenko_core::MacAddr::new(mac).to_string()),
+        old_client_id = %id(old),
+        new_client_id = %id(&lease.client),
+        "a DHCP client took an adopted lease by its hardware address under its own identity"
+    );
+}
+
 /// Whether a store error means the store cannot commit now (P3-Q14), rather than a fault
 /// of the batch.
 fn is_refusal(error: &StoreError) -> bool {
@@ -563,6 +584,9 @@ impl Running {
                 Ok(committed) => {
                     let derived =
                         batch::history_batch(&built.history, Some(committed.revision), proposed_at);
+                    if let Some(old) = &built.rekeyed {
+                        note_rekey(old, &built.lease);
+                    }
                     shared.leases.apply_at(built.lease, committed.revision);
                     shared.gate.committed();
                     shared.counters.committed.fetch_add(1, Ordering::Relaxed);

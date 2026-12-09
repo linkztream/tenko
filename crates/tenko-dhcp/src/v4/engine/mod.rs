@@ -11,7 +11,9 @@
 //!   A row a takeover adopted with a guessed identity is the row of a client of its
 //!   hardware address whose identity finds no row, while no other adopted row of the scope
 //!   has that address (the rekey rule, WP14.2, a deviation from RFC 2131 section 4.2); its
-//!   first REQUEST commits, past the renewal cache, and writes the client's identity.
+//!   first REQUEST commits, past the renewal cache, and writes the client's identity. A
+//!   renewal routed from another network never takes such a row; each rekey is logged and
+//!   counted (`tenko_dhcp_rekeys_total`) when it commits.
 //! - **The relay trust** ([`crate::relay`]). A request with a `giaddr` from a sender that
 //!   is not a trusted relay is dropped (`untrusted_relay`), as is one whose `giaddr` is no
 //!   unicast address; option 82 and option 118 of a sender that is not trusted select no
@@ -525,10 +527,14 @@ fn note_unserved_relay(
     received: &Received<'_>,
     trusted: bool,
 ) {
-    let giaddr = message.giaddr();
-    if trusted && !giaddr.is_unspecified() {
-        let sender = IpAddr::V4(*received.source.ip());
-        (ctx.guard).note_relay_seen(ctx.image, sender, IpAddr::V4(giaddr), ctx.now);
+    let (sender, giaddr) = (*received.source.ip(), message.giaddr());
+    // Under the entry and the entry's link that holds `giaddr`; nothing without a list.
+    if trusted
+        && !giaddr.is_unspecified()
+        && let Some((relay, link)) =
+            (ctx.image.relay_trust()).link_of(IpAddr::V4(sender), IpAddr::V4(giaddr))
+    {
+        ctx.guard.relays().note_seen(relay, link, ctx.now);
     }
 }
 
@@ -917,7 +923,11 @@ fn request(
     let row = home.and_then(|home| ctx.leases.get(home.vrf, target));
     // WP14.2: the adopted row the client's hardware address takes (the rekey rule).
     let holder = row.is_some_and(|lease| is_holder(&lease, client.identity));
-    let rekey = !holder && row.is_some_and(|lease| ask(ctx, client, scope, None).is_rekey(&lease));
+    // Never for a renewal routed from another network: a host off the link could take the
+    // row with the client's address and MAC address and renew it remotely.
+    let rekey = !client.remote
+        && !holder
+        && row.is_some_and(|lease| ask(ctx, client, scope, None).is_rekey(&lease));
     let bound = row.filter(|lease| lease.is_bound(ctx.now) && (holder || rekey));
     // A renewal routed from another network than the listener's renews only the client's
     // own lease: anything else waits for its rebinding through the relay of its link. A NAK
@@ -1034,7 +1044,10 @@ fn request(
     }
     let until = later(ctx.now, ctx.settings.offer_secs);
     let key = offer_key(client, choice);
-    if !ctx.offers.hold(home.prefix, target, key, until, ctx.now) {
+    // WP14.2: the client's own bound row needs no hold; another host's DISCOVER with its
+    // MAC address may hold the address of a guessed row under its own identifier.
+    let own = holder && bound.is_some();
+    if !ctx.offers.hold(home.prefix, target, key, until, ctx.now) && !own {
         return refuse(scratch, b"the address is not available");
     }
     let kind = match (bound.is_some(), state) {
