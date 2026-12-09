@@ -16,10 +16,10 @@
 mod serve_support;
 
 use std::{
-    io::{Read, Write},
+    io::{self, Read, Write},
     net::{Ipv4Addr, SocketAddr, TcpStream, UdpSocket},
     sync::Arc,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use serde_json::{Value, json};
@@ -178,38 +178,27 @@ fn read(answer: &[u8], signer: Option<&Signer>) -> Got {
     }
 }
 
-fn udp_exchange(server: SocketAddr, message: &[u8]) -> Vec<u8> {
-    let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind a client");
-    socket
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .expect("timeout");
-    socket.send_to(message, server).expect("send");
+fn udp_exchange(server: SocketAddr, message: &[u8]) -> io::Result<Vec<u8>> {
+    let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?;
+    socket.set_read_timeout(Some(Duration::from_secs(5)))?;
+    socket.send_to(message, server)?;
     let mut buf = vec![0u8; 4096];
-    let (len, _) = socket.recv_from(&mut buf).expect("an answer");
+    let (len, _) = socket.recv_from(&mut buf)?;
     buf.truncate(len);
-    buf
+    Ok(buf)
 }
 
-fn tcp_exchange(server: SocketAddr, message: &[u8]) -> Vec<u8> {
-    let mut stream =
-        TcpStream::connect_timeout(&server, Duration::from_secs(3)).expect("connect over TCP");
-    stream
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .expect("timeout");
+fn tcp_exchange(server: SocketAddr, message: &[u8]) -> io::Result<Vec<u8>> {
+    let mut stream = TcpStream::connect_timeout(&server, Duration::from_secs(3))?;
+    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
     let len = u16::try_from(message.len()).expect("length");
-    stream.write_all(&len.to_be_bytes()).expect("write");
-    stream.write_all(message).expect("write");
+    stream.write_all(&len.to_be_bytes())?;
+    stream.write_all(message)?;
     let mut prefix = [0u8; 2];
-    stream.read_exact(&mut prefix).expect("the answer's length");
+    stream.read_exact(&mut prefix)?;
     let mut answer = vec![0u8; usize::from(u16::from_be_bytes(prefix))];
-    stream.read_exact(&mut answer).expect("the answer");
-    answer
-}
-
-fn query_a(server: SocketAddr, name: &str) -> Vec<u8> {
-    let mut query = Vec::new();
-    wire::write_query(&mut query, 7, name, TYPE_A, Some(1232));
-    udp_exchange(server, &query)
+    stream.read_exact(&mut answer)?;
+    Ok(answer)
 }
 
 fn holds(answer: &[u8], address: [u8; 4]) -> bool {
@@ -218,8 +207,9 @@ fn holds(answer: &[u8], address: [u8; 4]) -> bool {
 }
 
 struct Lab {
+    started: Instant,
     node: Node,
-    _server: Proc,
+    server: Proc,
     api: Api,
     dns: SocketAddr,
     key: Arc<TsigKey>,
@@ -228,13 +218,41 @@ struct Lab {
 }
 
 impl Lab {
-    fn send(&self, msg: &Msg, key: Option<&Arc<TsigKey>>) -> Got {
-        let (message, signer) = msg.bytes(key);
-        read(&udp_exchange(self.dns, &message), signer.as_ref())
+    /// The answer of one exchange. A failed one panics with the step, the time since the
+    /// test started and the node's output, which tell a slow answer from a lost one.
+    #[track_caller]
+    fn answered(&self, step: &str, answer: io::Result<Vec<u8>>) -> Vec<u8> {
+        match answer {
+            Ok(answer) => answer,
+            Err(error) => panic!(
+                "{step}: {error}, {:?} into the test
+{}",
+                self.started.elapsed(),
+                self.server.diagnostics()
+            ),
+        }
     }
 
+    #[track_caller]
+    fn send(&self, msg: &Msg, key: Option<&Arc<TsigKey>>) -> Got {
+        let (message, signer) = msg.bytes(key);
+        let step = format!("UPDATE of {} over UDP", msg.zone);
+        read(
+            &self.answered(&step, udp_exchange(self.dns, &message)),
+            signer.as_ref(),
+        )
+    }
+
+    #[track_caller]
     fn signed(&self, msg: &Msg) -> Got {
         self.send(msg, Some(&self.key))
+    }
+
+    #[track_caller]
+    fn query_a(&self, name: &str) -> Vec<u8> {
+        let mut query = Vec::new();
+        wire::write_query(&mut query, 7, name, TYPE_A, Some(1232));
+        self.answered(&format!("query A {name}"), udp_exchange(self.dns, &query))
     }
 
     fn refuse_file(&self) -> std::path::PathBuf {
@@ -254,6 +272,7 @@ fn zone_body(name: &str, allowed: &[&str], may_replace_ipam: bool) -> Value {
 }
 
 fn start() -> Lab {
+    let started = Instant::now();
     let dns: SocketAddr = (Ipv4Addr::LOCALHOST, free_port().release()).into();
     let node = Node::new()
         .with_args(&["--roles", "controller,dns"])
@@ -292,8 +311,9 @@ fn start() -> Lab {
         .expect(201);
     let zone = zone["id"].as_str().expect("zone id").to_owned();
     Lab {
+        started,
         node,
-        _server: server,
+        server,
         api,
         dns,
         key,
@@ -317,10 +337,7 @@ fn updates_are_applied_through_the_store_and_answered_from_the_index() {
     // Add: NOERROR, and the very next query is answered with it.
     let got = lab.signed(&Msg::of(ZONE).add(new, 120, A_9));
     assert_eq!(got.rcode, 0, "{got:?}");
-    assert!(
-        holds(&query_a(lab.dns, new), A_9),
-        "the index holds the add"
-    );
+    assert!(holds(&lab.query_a(new), A_9), "the index holds the add");
     let records = lab
         .api
         .list_all(&format!("/dns/zones/{}/records", lab.zone));
@@ -338,22 +355,21 @@ fn updates_are_applied_through_the_store_and_answered_from_the_index() {
         .delete(new, TYPE_A)
         .add(new, 120, A_10)
         .bytes(Some(&lab.key));
-    let got = read(&tcp_exchange(lab.dns, &message), signer.as_ref());
+    let answer = lab.answered("UPDATE over TCP", tcp_exchange(lab.dns, &message));
+    let got = read(&answer, signer.as_ref());
     assert_eq!(got.rcode, 0, "{got:?}");
-    let answer = query_a(lab.dns, new);
+    let answer = lab.query_a(new);
     assert!(holds(&answer, A_10) && !holds(&answer, A_9), "replaced");
 
     // Delete one record, then a name.
     let got = lab.signed(&Msg::of(ZONE).add(new, 120, A_9).delete_record(new, A_10));
     assert_eq!(got.rcode, 0, "{got:?}");
-    let answer = query_a(lab.dns, new);
+    let answer = lab.query_a(new);
     assert!(holds(&answer, A_9) && !holds(&answer, A_10));
     let got = lab.signed(&Msg::of(ZONE).delete(new, TYPE_ANY));
     assert_eq!(got.rcode, 0, "{got:?}");
     assert_eq!(
-        wire::parse_header(&query_a(lab.dns, new))
-            .expect("header")
-            .rcode,
+        wire::parse_header(&lab.query_a(new)).expect("header").rcode,
         3,
         "NXDOMAIN"
     );
@@ -403,7 +419,7 @@ fn updates_are_applied_through_the_store_and_answered_from_the_index() {
     );
     assert_eq!(u16::from(got.rcode), rcode::NXDOMAIN);
     assert!(
-        !holds(&query_a(lab.dns, absent), A_9),
+        !holds(&lab.query_a(absent), A_9),
         "a prerequisite stops the update"
     );
 
@@ -437,7 +453,7 @@ fn updates_are_applied_through_the_store_and_answered_from_the_index() {
         got.text.as_deref(),
         Some("no update access list allows the client, or one denies it")
     );
-    assert!(!holds(&query_a(lab.dns, new), A_9));
+    assert!(!holds(&lab.query_a(new), A_9));
 
     // The origin rule: the actuator's record is refused, until the zone allows it.
     lab.api
@@ -454,10 +470,7 @@ fn updates_are_applied_through_the_store_and_answered_from_the_index() {
         .post_unkeyed("/proposals/reconcile", &json!({}))
         .expect(200);
     assert!(run["dns"]["failures"].is_null(), "{run}");
-    assert!(holds(
-        &query_a(lab.dns, "cam.example.test"),
-        [192, 0, 2, 70]
-    ));
+    assert!(holds(&lab.query_a("cam.example.test"), [192, 0, 2, 70]));
     let replace = Msg::of(ZONE)
         .delete("cam.example.test", TYPE_A)
         .add("cam.example.test", 60, A_9);
@@ -481,7 +494,7 @@ fn updates_are_applied_through_the_store_and_answered_from_the_index() {
         let got = lab.signed(&replace);
         if got.rcode == 0 { Ok(()) } else { Err(got) }
     });
-    assert!(holds(&query_a(lab.dns, "cam.example.test"), A_9));
+    assert!(holds(&lab.query_a("cam.example.test"), A_9));
 
     // A write the store refuses: SERVFAIL, nothing written; then the retry goes through.
     if cfg!(feature = "test-hooks") {
@@ -494,10 +507,10 @@ fn updates_are_applied_through_the_store_and_answered_from_the_index() {
                 .is_some_and(|text| text.contains("sys.store.no_quorum")),
             "{got:?}"
         );
-        assert!(!holds(&query_a(lab.dns, "late.example.test"), A_9));
+        assert!(!holds(&lab.query_a("late.example.test"), A_9));
         std::fs::remove_file(lab.refuse_file()).expect("heal");
         let got = lab.signed(&Msg::of(ZONE).add("late.example.test", 60, A_9));
         assert_eq!(got.rcode, 0, "{got:?}");
-        assert!(holds(&query_a(lab.dns, "late.example.test"), A_9));
+        assert!(holds(&lab.query_a("late.example.test"), A_9));
     }
 }
