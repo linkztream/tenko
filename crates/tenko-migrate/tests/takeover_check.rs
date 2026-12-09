@@ -37,7 +37,10 @@ use tenko_core::{
 use tenko_ipam::tables::{PREFIX_CIDRS, PREFIXES, TENANT_NAMES, VRF_NAMES};
 use tenko_migrate::{
     mirror::{DiffAction, MirrorPatch, MirrorService, body, service::Decoded},
-    takeover::check::{CheckInput, Checked, check},
+    takeover::{
+        check::{CheckInput, Checked, check},
+        job::{Params, check_with},
+    },
 };
 use tenko_store::{KeyRange, ReadConsistency, ReadViewExt, Store, WriteBatch};
 
@@ -833,4 +836,40 @@ async fn a_window_mirror_writes_for_the_scope_only_as_its_partner() {
     let checked = lab.check_with(&run, &plan(), None).await.expect("ready");
     let expected = [own, writer("DHCP2$@CORP.EXAMPLE.TEST")];
     assert_eq!(checked.writers.into_iter().collect::<Vec<_>>(), expected);
+}
+
+/// Step 1's check as the job runs it reads the run and its plan from the store and returns
+/// what `check` returns; a run without its plan is a parameter error.
+#[tokio::test]
+async fn the_jobs_check_reads_the_run_and_its_plan() {
+    use tenko_core::migrate::tables::{RUN_PLANS, RUNS};
+    let lab = Lab::new().await;
+    let params = Params {
+        run: lab.run,
+        mirror: lab.mirror,
+        scope: SCOPE.parse().expect("net"),
+        starts: BTreeMap::new(),
+    };
+    let store: Arc<dyn Store> = lab.env.store.clone();
+    let job = check_with(
+        Arc::clone(&lab.service),
+        Arc::clone(&store),
+        Arc::new(|_, _| None),
+        3_600,
+        NodeId(1),
+    );
+    let error = job(params.clone()).await.expect_err("no run");
+    assert!(
+        matches!(error, tenko_jobs::StepError::InvalidParams(_)),
+        "{error:?}"
+    );
+    let run = lab.run().await;
+    let mut batch = WriteBatch::for_request(&lab.admin);
+    batch.put_typed(&RUNS, &run.id, &run).expect("run");
+    batch.put_typed(&RUN_PLANS, &run.id, &plan()).expect("plan");
+    store.propose(batch).await.expect("written");
+    assert_eq!(
+        job(params).await.expect("ready"),
+        lab.check().await.expect("ready")
+    );
 }

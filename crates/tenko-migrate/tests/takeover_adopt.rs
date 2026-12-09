@@ -5,9 +5,6 @@
 //! store in front of the writer counts the proposals, fails one, or lets another writer in.
 //! Documentation addresses (RFC 5737), MACs (RFC 7042) and names (`example.test`).
 
-// The check's error is the job step's coded error, as the step takes it.
-#![allow(clippy::result_large_err)]
-
 use std::{
     collections::{BTreeMap, BTreeSet},
     net::{IpAddr, Ipv4Addr},
@@ -17,8 +14,8 @@ use std::{
 
 use bytes::Bytes;
 use tenko_core::{
-    ApiTokenId, CodedError, DelegationId, JobId, MacAddr, MirrorId, NodeId, ObjectRef, PrefixId,
-    Principal, RequestCtx, Revision, SessionId, SystemComponent, TableName, Timestamp, UserId,
+    ApiTokenId, DelegationId, JobId, MacAddr, MirrorId, NodeId, ObjectRef, PrefixId, Principal,
+    RequestCtx, Revision, SessionId, SystemComponent, TableName, Timestamp, UserId,
     audit::AuditRecord,
     dhcp::{
         BindingState, ClientKey, DdnsPolicy, LeaseTimes,
@@ -654,6 +651,14 @@ async fn a_new_client_at_an_adopted_address_leaves_no_name_of_the_old_one() {
     assert_eq!(other(&lab.data().await), third, "a third party's record");
 }
 
+/// A check that returns `checked`.
+fn fixed(checked: Checked) -> CheckFn {
+    Arc::new(move |_| {
+        let checked = checked.clone();
+        Box::pin(async move { Ok(checked) })
+    })
+}
+
 fn version_failure(error: &tenko_jobs::StepError) -> Vec<String> {
     match error {
         tenko_jobs::StepError::Store(StoreError::PreconditionFailed(failed)) => failed
@@ -1239,7 +1244,7 @@ async fn own_error_failure_still_restores() {
     });
     let newest: NewestFn = Arc::new(move |_, _| Some(Arc::clone(&held)));
     let checked = lab.checked().await;
-    let check: CheckFn = Arc::new(move |_, _, _| Ok::<_, CodedError>(checked.clone()));
+    let check = fixed(checked);
     let clock: Arc<dyn Clock> = Arc::new(engine.clock.clone());
     let steps = Arc::new(TakeoverSteps {
         writer: lab.writer.clone(),
@@ -1310,7 +1315,7 @@ async fn check_refuses_a_zone_outside_the_targets() {
     let mut engine = TestEngine::new();
     let lab = Lab::on(engine.store.clone()).await;
     let checked = lab.checked().await;
-    let check: CheckFn = Arc::new(move |_, _, _| Ok(checked.clone()));
+    let check = fixed(checked);
     let steps = Arc::new(TakeoverSteps {
         writer: lab.writer.clone(),
         newest: Arc::new(|_, _| None),
