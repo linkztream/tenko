@@ -570,7 +570,8 @@ per_source = 16
 # Standard (20 and 10 per second) and Hardened (5 and 5), off under Lab; the per-client
 # limit on only under Hardened (200 queries per second, a burst of 400).
 # rrl = true
-# Identical answers, NODATA and referrals per second to one client prefix (1 to 10000).
+# Identical answers, NODATA and referrals per second to one client prefix, and UDP
+# updates per second per sender above a burst of 64 (1 to 10000).
 # responses_per_second = 20
 # NXDOMAIN and error responses per second to one client prefix (1 to 10000).
 # errors_per_second = 10
