@@ -40,8 +40,7 @@ use tenko_core::{
     JobId, MirrorId, NodeId, PrefixId, Principal, Revision, SystemComponent, Timestamp,
     dhcp::{
         Adopted, BindingState, ClientKey, DdnsPolicy, DdnsState, Lease, LeaseEventKind, LeaseRef,
-        codes,
-        tables::{LEASES, LEASES_BY_CLIENT},
+        codes, tables::LEASES,
     },
     dns::{DnsName, ZoneId},
     error::codes::INTERNAL,
@@ -615,7 +614,7 @@ pub fn restore(
         batch.expect_version(LEASES.name().clone(), key.clone(), Some(stored.revision));
         if let Some(bytes) = &image.before {
             let before = LEASES.decode(&bytes.0).map_err(StoreError::from)?;
-            index(&mut batch, scope.index.index_after(&before))?;
+            batch::stage_index(&mut batch, scope.index.index_after(&before))?;
             // The stored bytes, not a new encoding: byte-equal also for a row an older
             // release wrote.
             batch.put(LEASES.name().clone(), key.clone(), bytes.0.clone());
@@ -640,7 +639,7 @@ pub fn restore(
                     identity,
                     target,
                 };
-                index(&mut batch, vec![update])?;
+                batch::stage_index(&mut batch, vec![update])?;
             }
         }
         out.push(Change {
@@ -651,22 +650,6 @@ pub fn restore(
         });
     }
     Ok((out, left))
-}
-
-/// Writes client index updates into `batch`, as [`batch::build`] does.
-fn index(batch: &mut WriteBatch, updates: Vec<IndexUpdate>) -> ConfigResult<()> {
-    for update in updates {
-        let key = (update.scope, update.identity);
-        match update.target {
-            Some(target) => {
-                batch.put_typed(&LEASES_BY_CLIENT, &key, &target)?;
-            }
-            None => {
-                batch.delete_typed(&LEASES_BY_CLIENT, &key);
-            }
-        }
-    }
-    Ok(())
 }
 
 /// The changes that adopt the pushes' leases of `input.scope` at `now`, in one view, with
