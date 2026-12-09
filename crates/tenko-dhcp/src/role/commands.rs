@@ -777,15 +777,15 @@ pub fn join_names(view: &dyn ReadView, items: &mut [LeaseEvent]) -> Result<(), S
         }
         let row = view.get_typed(&tables::LEASES, &(event.vrf, event.addr))?;
         event.names = Some(match row {
-            Some((lease, revision))
-                if lease.client == event.client || is_adopted_binding(&lease, event) =>
+            Some((lease, revision)) if Some(revision) == event.revision => {
+                event.hostname = lease.hostname;
+                HistoryNames::Lease
+            }
+            Some((lease, _))
+                if lease.client == event.client || is_adopted_client(&lease, event) =>
             {
                 event.hostname = lease.hostname;
-                if Some(revision) == event.revision {
-                    HistoryNames::Lease
-                } else {
-                    HistoryNames::LeaseNow
-                }
+                HistoryNames::LeaseNow
             }
             _ => HistoryNames::Unknown,
         });
@@ -794,13 +794,14 @@ pub fn join_names(view: &dyn ReadView, items: &mut [LeaseEvent]) -> Result<(), S
 }
 
 // WP14.2: an adopted row keeps its stored client while each history event names its sender.
-/// Whether `event`'s sender has Windows' key of the form `lease` is stored under: the same
-/// client for the join, as an exact identity is. Not the mark (a release drops it) and not
-/// the revision (only the row's own write has it), so older events of the binding keep the
-/// row's names in every form.
-fn is_adopted_binding(lease: &Lease, event: &LeaseEvent) -> bool {
-    windows_key(&event.client.identity())
-        .is_some_and(|key| ClientView::of(&lease.client).adopted_key() == Some(key))
+/// Whether `lease` carries the adoption mark and `event`'s sender has Windows' key of the
+/// form the row is stored under, the same client as the allocator sees it. A row without the
+/// mark matches its exact identity only, so after a release older events in another form
+/// read unknown.
+fn is_adopted_client(lease: &Lease, event: &LeaseEvent) -> bool {
+    lease.adopted.is_some()
+        && windows_key(&event.client.identity())
+            .is_some_and(|key| ClientView::of(&lease.client).adopted_key() == Some(key))
 }
 
 /// A page of `dhcp.history` alone.
