@@ -351,9 +351,9 @@ enum Work {
     End(Vec<Ipv4Addr>),
 }
 
-/// A lease `admit` lets write, the identity decided for it, and its name's DHCID set with
-/// Windows' DHCID there when the zone side is to adopt the name.
-type Admitted = (Planned, Option<Identity>, Option<(RrSetKey, Vec<u8>)>);
+/// A lease `admit` lets write, the identity decided for it, and its name's DHCID set when
+/// the zone side is to adopt the name.
+type Admitted = (Planned, Option<Identity>, Option<RrSetKey>);
 
 /// What every chunk of a pass shares, owned so a chunk's planning can run off the
 /// runtime's threads.
@@ -440,11 +440,7 @@ impl Shared {
             );
             if let Admit::Write { ipam } = admit {
                 let named = forward.filter(|_| !ipam && id.is_some());
-                admitted.push((
-                    lease.clone(),
-                    id,
-                    named.map(|key| (key, windows.unwrap_or_default())),
-                ));
+                admitted.push((lease.clone(), id, named));
             }
         }
         let mut batch = WriteBatch::for_request(cx);
@@ -512,10 +508,10 @@ impl Shared {
         let Some((zone, _, _)) = self.checked.forward.as_ref() else {
             return Ok(BTreeMap::new());
         };
-        let named: Vec<(&Planned, &RrSetKey, &[u8], LeaseName)> = admitted
+        let named: Vec<(&Planned, &RrSetKey, LeaseName)> = admitted
             .iter()
             .filter_map(|(lease, id, named)| {
-                let ((client, _), (key, windows)) = (id.as_ref()?, named.as_ref()?);
+                let ((client, _), key) = (id.as_ref()?, named.as_ref()?);
                 let reverse = DnsName::new(&ptr_name(lease.addr.into())).ok();
                 let name = LeaseName {
                     addr: lease.addr.into(),
@@ -524,7 +520,7 @@ impl Shared {
                     // None never happens; an empty DHCID would leave any PTR with one.
                     ptr_dhcid: reverse.map(|at| dhcid(client, &at)).unwrap_or_default(),
                 };
-                Some((lease, key, windows.as_slice(), name))
+                Some((lease, key, name))
             })
             .collect();
         if named.is_empty() {
@@ -550,7 +546,7 @@ impl Shared {
             )
             .map_err(|error| StepError::coded(&error))?;
         let mut out = BTreeMap::new();
-        for ((lease, key, windows, _), result) in named.into_iter().zip(results) {
+        for ((lease, key, _), result) in named.into_iter().zip(results) {
             let Named {
                 forward,
                 reverse,
@@ -571,7 +567,6 @@ impl Shared {
                         zone: *zone,
                         forward: key.name.clone(),
                         reverse,
-                        windows_dhcid: HexBytes(windows.to_vec()),
                     }
                 }
                 (Forward::Absent, None) => Names::None,

@@ -79,8 +79,8 @@ pub enum Names {
     /// No name was adopted: the worker writes one from option 12 once the scope serves.
     None,
     /// The A or AAAA and DHCID at `forward` and the PTR at `reverse` became `dhcp` records
-    /// in `zone`; `windows_dhcid`, the DHCID record Windows wrote there, verified the
-    /// identity [`identity`] restored.
+    /// in `zone`: the DHCID record Windows wrote there verified the identity [`identity`]
+    /// restored.
     Adopted {
         /// The forward zone.
         zone: ZoneId,
@@ -88,8 +88,6 @@ pub enum Names {
         forward: DnsName,
         /// The PTR's name, when one was adopted.
         reverse: Option<DnsName>,
-        /// The DHCID RDATA Windows wrote at `forward`.
-        windows_dhcid: HexBytes,
     },
     /// Only the PTR at `reverse`, naming `forward`, became `dhcp`: nothing stood at the
     /// forward name (`ddns`: the worker writes it), or it is another client's (DDNS off: the
@@ -718,52 +716,6 @@ pub fn restore(
         });
     }
     Ok((out, left))
-}
-
-/// The changes that adopt the pushes' leases of `input.scope` at `now`, in one view, with
-/// the names the zone side adopted by address (an address not listed has [`Names::None`]):
-/// [`plan`], then per lease [`identity`] against Windows' DHCID at its name and [`admit`],
-/// then [`stage`].
-///
-/// # Errors
-///
-/// As [`plan`] and [`stage`].
-pub fn adopt(
-    view: &dyn ReadView,
-    input: &Input<'_>,
-    names: &BTreeMap<Ipv4Addr, Names>,
-    now: Timestamp,
-) -> ConfigResult<Adoption> {
-    let plan = plan(view, input, now)?;
-    let mut scope = Scope::read(view, input.scope)?;
-    let mut out = Adoption::default();
-    let mut entries = Vec::new();
-    for lease in &plan.leases {
-        let at_name = match names.get(&lease.addr) {
-            Some(Names::Adopted {
-                forward,
-                windows_dhcid,
-                ..
-            }) => Some((forward, windows_dhcid.0.as_slice())),
-            _ => None,
-        };
-        let id = lease
-            .client
-            .as_ref()
-            .map(|client| identity(client, at_name));
-        let admit = admit(view, &scope, input, lease, id.as_ref(), now)?;
-        out.tally(
-            lease,
-            admit,
-            id.as_ref().is_some_and(|(_, guessed)| *guessed),
-        );
-        if matches!(admit, Admit::Write { .. }) {
-            let names = names.get(&lease.addr).cloned().unwrap_or(Names::None);
-            entries.push((lease.clone(), id, names));
-        }
-    }
-    out.changes = stage(view, &mut scope, input, &plan, &entries, now)?;
-    Ok(out)
 }
 
 /// The change of `lease` at its address for `client` (none: a hold row).

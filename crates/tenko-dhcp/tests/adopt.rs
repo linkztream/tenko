@@ -33,9 +33,7 @@ use tenko_core::{
     serde_util::HexBytes,
 };
 use tenko_dhcp::{
-    adopt::{
-        Admit, Adoption, Input, Names, Scope, admit, adopt, end, identity, plan, restore, stage,
-    },
+    adopt::{Admit, Adoption, Input, Names, Scope, admit, end, identity, plan, restore, stage},
     config::{ConfigError, ConfigService, scopes::NewScope},
     ddns::{dhcid::dhcid, worker::ipam_named},
     lease::{ADOPTED_FORMS, PendingChange, expiry::expired},
@@ -303,15 +301,46 @@ impl Lab {
         names: &BTreeMap<Ipv4Addr, Names>,
         own: &BTreeSet<Ipv4Addr>,
     ) -> Result<Adoption, ConfigError> {
+        self.adopt_at(pushes, names, &BTreeMap::new(), own).await
+    }
+
+    /// The takeover job's steps in one view: [`plan`], per lease [`identity`] against the
+    /// DHCID Windows wrote at its adopted name (`records`, by address), [`admit`] and the
+    /// tally, then [`stage`].
+    async fn adopt_at(
+        &self,
+        pushes: &[Snapshot],
+        names: &BTreeMap<Ipv4Addr, Names>,
+        records: &BTreeMap<Ipv4Addr, Vec<u8>>,
+        own: &BTreeSet<Ipv4Addr>,
+    ) -> Result<Adoption, ConfigError> {
         let view = self.store.read(ReadConsistency::Local).await.expect("view");
-        let input = Input {
-            scope: self.scope,
-            pushes,
-            own,
-            decline_hold_secs: HOLD,
-            node: NodeId(1),
-        };
-        adopt(view.as_ref(), &input, names, self.now)
+        let input = self.input(pushes, own);
+        let plan = plan(view.as_ref(), &input, self.now)?;
+        let mut scope = Scope::read(view.as_ref(), self.scope)?;
+        let mut out = Adoption::default();
+        let mut entries = Vec::new();
+        for lease in &plan.leases {
+            let at = names.get(&lease.addr).cloned().unwrap_or(Names::None);
+            let at_name = match (&at, records.get(&lease.addr)) {
+                (Names::Adopted { forward, .. }, Some(record)) => {
+                    Some((forward, record.as_slice()))
+                }
+                _ => None,
+            };
+            let id = (lease.client.as_ref()).map(|client| identity(client, at_name));
+            let admit = admit(view.as_ref(), &scope, &input, lease, id.as_ref(), self.now)?;
+            out.tally(
+                lease,
+                admit,
+                id.as_ref().is_some_and(|(_, guessed)| *guessed),
+            );
+            if matches!(admit, Admit::Write { .. }) {
+                entries.push((lease.clone(), id, at));
+            }
+        }
+        out.changes = stage(view.as_ref(), &mut scope, &input, &plan, &entries, self.now)?;
+        Ok(out)
     }
 
     async fn adopt(
@@ -932,18 +961,23 @@ async fn each_row_kind_carries_its_ddns_fields() {
                 zone,
                 forward: forward.clone(),
                 reverse: Some(reverse.clone()),
-                windows_dhcid: HexBytes(dhcid(&hardware, &forward)),
             },
         ),
         (ip(67), Names::Skipped),
     ]);
+    let records = BTreeMap::from([(ip(66), dhcid(&hardware, &forward))]);
     let leases = vec![
         lab.lease(66, 6, 0, 600),
         lab.lease(67, 7, 0, 600),
         lab.lease(68, 8, 0, 600),
         lab.lease(20, 9, 0, 600),
     ];
-    let adoption = lab.run(leases, &names).await;
+    let push = lab.push(lab.mirror, 7, lab.now, 0, leases);
+    let adoption = (lab
+        .adopt_at(&[push], &names, &records, &BTreeSet::new())
+        .await)
+        .expect("adoption");
+    lab.commit(&adoption).await;
 
     let with_name = lab.row(66).await.expect("row");
     assert_eq!(with_name.client, hardware);
@@ -1410,7 +1444,6 @@ async fn own_row_new_client_keeps_the_recorded_names() {
         zone: ZoneId::generate(),
         forward: forward.clone(),
         reverse: None,
-        windows_dhcid: HexBytes(dhcid(&guessed(2), forward)),
     };
     for (case, names, state) in [
         ("no name", Names::None, IrLeaseState::Active),
