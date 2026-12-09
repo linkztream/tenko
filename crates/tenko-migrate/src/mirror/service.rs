@@ -437,18 +437,19 @@ pub struct MirrorService {
     memory: Mutex<HashMap<MirrorId, Memory>>,
     clock: Arc<dyn Clock>,
     decoding: Arc<tokio::sync::Semaphore>,
-    /// The node's one decode of a stored snapshot ([`MirrorService::reading`]).
-    reading: tokio::sync::Semaphore,
+    /// The node's one decode of a stored snapshot ([`MirrorService::reading`]); shared, so
+    /// a permit outlives a dropped caller while a blocking decode still runs.
+    reading: Arc<tokio::sync::Semaphore>,
 }
 
 /// A stored snapshot with the node's one read of a stored snapshot, held until this is
 /// dropped, so that the caller serializes it before the next read decodes one.
-pub struct Held<'a> {
-    _reading: tokio::sync::SemaphorePermit<'a>,
+pub struct Held {
+    _reading: tokio::sync::OwnedSemaphorePermit,
     snapshot: Snapshot,
 }
 
-impl std::ops::Deref for Held<'_> {
+impl std::ops::Deref for Held {
     type Target = Snapshot;
 
     fn deref(&self) -> &Snapshot {
@@ -497,7 +498,7 @@ impl MirrorService {
             memory: Mutex::new(HashMap::new()),
             clock: Arc::new(SystemClock),
             decoding: Arc::new(tokio::sync::Semaphore::new(1)),
-            reading: tokio::sync::Semaphore::new(1),
+            reading: Arc::new(tokio::sync::Semaphore::new(1)),
         }
     }
 
@@ -1361,10 +1362,10 @@ impl MirrorService {
     /// # Errors
     ///
     /// [`MirrorError::Busy`] when another read held it that long.
-    pub(crate) async fn reading(&self) -> Result<tokio::sync::SemaphorePermit<'_>, MirrorError> {
+    pub(crate) async fn reading(&self) -> Result<tokio::sync::OwnedSemaphorePermit, MirrorError> {
         tokio::time::timeout(
             Duration::from_secs(DECODE_WAIT_SECS),
-            self.reading.acquire(),
+            Arc::clone(&self.reading).acquire_owned(),
         )
         .await
         .ok()
@@ -1391,7 +1392,7 @@ impl MirrorService {
     ///
     /// [`MirrorError::NotFound`], [`MirrorError::NoSnapshot`], [`MirrorError::Busy`], a
     /// store error.
-    pub async fn snapshot(&self, id: MirrorId) -> Result<Held<'_>, MirrorError> {
+    pub async fn snapshot(&self, id: MirrorId) -> Result<Held, MirrorError> {
         let reading = self.reading().await?;
         let (_, snapshot, _) = Self::stored_in(self.view().await?.as_ref(), id)?;
         Ok(Held {
