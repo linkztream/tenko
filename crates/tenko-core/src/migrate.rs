@@ -737,9 +737,22 @@ pub mod codes {
     /// No stop report came within [`NOT_STOPPED_AFTER_SECS`](super::NOT_STOPPED_AFTER_SECS)
     /// of a takeover's commit (the finding). Params: `id`, `scope`.
     pub const TAKEOVER_NOT_STOPPED: &str = "migrate.takeover.not_stopped";
+    /// A relayed scope's relay agents sent Tenko no packet for it lately, so its clients
+    /// would not reach Tenko after the takeover: the gateway's relay is not pointed at Tenko
+    /// yet (409). Params: `scope`, `relays`.
+    pub const TAKEOVER_RELAY: &str = "migrate.takeover.relay";
+    /// A window mirror's newest push was read by a clock that differs from Tenko's by more
+    /// than the takeover allows (409). Params: `mirror`, `taken_at`, `received`.
+    pub const TAKEOVER_CLOCK: &str = "migrate.takeover.clock";
+    /// A window mirror's newest push does not say which DNS credential its server updates
+    /// names with: an exporter older than the takeover (409). Params: `mirror`.
+    pub const TAKEOVER_WRITERS: &str = "migrate.takeover.writers";
+    /// The window's mirrors hold more active scopes than one commit takes (409). Params:
+    /// `scopes`, `max`.
+    pub const TAKEOVER_WINDOW: &str = "migrate.takeover.window";
 
     /// Every code of the module, for the contracts document and its test.
-    pub const ALL: [&str; 42] = [
+    pub const ALL: [&str; 46] = [
         MIRROR_NOT_FOUND,
         MIRROR_EXISTS,
         MIRROR_INVALID_SETTINGS,
@@ -782,6 +795,10 @@ pub mod codes {
         TAKEOVER_BUDGET,
         TAKEOVER_BOTH_SILENT,
         TAKEOVER_NOT_STOPPED,
+        TAKEOVER_RELAY,
+        TAKEOVER_CLOCK,
+        TAKEOVER_WRITERS,
+        TAKEOVER_WINDOW,
     ];
 
     /// The reasons a takeover skips an item (plan section 2.8), the `code` of a

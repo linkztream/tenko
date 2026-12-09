@@ -272,13 +272,7 @@ impl MirrorService {
             (view, diff, ir, snapshot)
         };
         let server_ddns = snapshot.envelope.dhcp.server_ddns.clone();
-        if diff.losses_open > 0 {
-            let count = diff.losses_open;
-            return Err(MirrorError::Losses { scope: cidr, count });
-        }
-        if let Some(row) = (diff.rows.iter()).find(|row| row.action == DiffAction::Decide) {
-            return Err(refused(codes::TAKEOVER_DIFF, &row.item));
-        }
+        crate::takeover::check::ready(&diff)?;
         let [pool] = ir.ranges.as_slice() else {
             return Err(refused(codes::TAKEOVER_DIFF, &"ranges"));
         };
