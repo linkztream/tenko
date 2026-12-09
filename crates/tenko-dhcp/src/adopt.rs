@@ -240,7 +240,8 @@ impl Adoption {
 /// The client key of a mirrored lease and whether it was guessed (plan section 2.8): an
 /// identifier that is not a MAC address is option 61 as the source shows it; a MAC address
 /// takes the candidate whose DHCID equals the record Windows wrote at the name
-/// (`at_name`), else option 61 of type 1 with the MAC address, guessed.
+/// (`at_name`; an empty record for a set of other than one record), else option 61 of type 1
+/// with the MAC address, guessed: only a match tells the form the client sends.
 pub fn identity(client: &IrClientId, at_name: Option<(&DnsName, &[u8])>) -> (ClientKey, bool) {
     let Some(mac) = client.mac else {
         let id = client.client_id.clone().unwrap_or_default();

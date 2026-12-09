@@ -829,13 +829,17 @@ pub mod codes {
         /// A live owner of the name is not the writer of its DHCID: the name was written
         /// over its owner, and adopting it would make that permanent.
         pub const OWNED_OTHER: &str = "migrate.skip.owned_other";
+        /// The DHCID at the name (the A's or the PTR's) is not the pushed client's own one
+        /// record: the name is another client's (RFC 4703, owner decision F209). The lease
+        /// is still adopted.
+        pub const DHCID_MISMATCH: &str = "migrate.skip.dhcid_mismatch";
         /// The name is a protected service name or a wildcard, which only privileged
         /// principals write.
         pub const PROTECTED_NAME: &str = "migrate.skip.protected_name";
     }
 
     /// Every skip reason.
-    pub const SKIP_CODES: [&str; 15] = [
+    pub const SKIP_CODES: [&str; 16] = [
         skip::OUTSIDE_POOL,
         skip::RESERVED_OTHER,
         skip::HELD_OTHER,
@@ -850,6 +854,7 @@ pub mod codes {
         skip::MIXED_NAME,
         skip::BELOW_DELEGATION,
         skip::OWNED_OTHER,
+        skip::DHCID_MISMATCH,
         skip::PROTECTED_NAME,
     ];
 }

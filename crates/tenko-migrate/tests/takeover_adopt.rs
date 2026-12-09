@@ -587,6 +587,101 @@ impl Lab {
         self.propose(batch).await;
     }
 
+    /// A frozen DHCID set of `records` at `owner` in `zone`, as Windows left one; none
+    /// deletes the set.
+    async fn dhcid_set(&self, zone: ZoneId, owner: DnsName, records: Vec<Vec<u8>>) {
+        let set = RrSet {
+            zone,
+            scope: ScopeName::DEFAULT,
+            name: owner,
+            rtype: DHCID,
+            ttl: WINDOWS_TTL,
+            rdata: (records.into_iter())
+                .map(|data| {
+                    Rdata::from_data(&RecordData::Unknown {
+                        rtype: DHCID,
+                        data: HexBytes(data),
+                    })
+                })
+                .collect(),
+            origin: Origin::Transfer,
+            key: None,
+            principal: None,
+            updated: Stamp::new(self.now, Principal::system(SystemComponent::Dns)),
+        };
+        let mut batch = WriteBatch::for_request(&self.cx());
+        if set.rdata.is_empty() {
+            batch.delete_typed(&RRSETS, &set.key());
+        } else {
+            batch.put_typed(&RRSETS, &set.key(), &set).expect("rrset");
+        }
+        self.propose(batch).await;
+    }
+
+    /// The lease row at `last` ended now, as the engine ends one.
+    async fn expire(&self, last: u8) {
+        let row = self.row(last).await.expect("row");
+        let mut batch = WriteBatch::for_request(&self.cx());
+        let ended = expired(&row, NodeId(1), Timestamp::now());
+        batch
+            .put_typed(&LEASES, &(row.vrf, ip(last)), &ended)
+            .expect("row");
+        self.propose(batch).await;
+    }
+
+    /// The F209 cases, one lease each, and their leases: .61 a MAC client and another
+    /// client's DHCID; .63 a DUID client and its own DHCID; .64 a DUID client and a DHCID by
+    /// its MAC address; .65 a MAC client's DHCID beside a second record; .66 no DHCID; .67 its
+    /// own forward DHCID and another client's at its PTR's name; .68 its own at both.
+    async fn dhcid_cases(&self) -> Vec<IrLease> {
+        for (last, k, label) in [
+            (61, 2, "pc1"),
+            (63, 3, "pc3"),
+            (64, 4, "pc4"),
+            (65, 5, "pc5"),
+            (66, 6, "pc6"),
+            (67, 7, "pc7"),
+            (68, 8, "pc8"),
+        ] {
+            self.windows(last, k, label).await;
+        }
+        let own = dhcid(&key_of(&duid(3)), &fqdn("pc3"));
+        self.dhcid_set(self.forward, fqdn("pc3"), vec![own]).await;
+        let two = [5, 9].map(|k| dhcid(&hardware(k), &fqdn("pc5")));
+        self.dhcid_set(self.forward, fqdn("pc5"), two.to_vec())
+            .await;
+        self.dhcid_set(self.forward, fqdn("pc6"), Vec::new()).await;
+        for (last, k) in [(67, 9), (68, 8)] {
+            let at = ptr_owner(last);
+            self.dhcid_set(self.reverse, at.clone(), vec![dhcid(&hardware(k), &at)])
+                .await;
+        }
+        let by_duid = |last, k, label| IrLease {
+            client: duid(k),
+            ..self.lease(last, k, label)
+        };
+        vec![
+            self.lease(61, 1, "pc1"),
+            by_duid(63, 3, "pc3"),
+            by_duid(64, 4, "pc4"),
+            self.lease(65, 5, "pc5"),
+            self.lease(66, 6, "pc6"),
+            self.lease(67, 7, "pc7"),
+            self.lease(68, 8, "pc8"),
+        ]
+    }
+
+    /// The RRsets of the names [`Self::dhcid_cases`] skips as another client's.
+    fn others(&self) -> Vec<RrSetKey> {
+        let mut keys: Vec<RrSetKey> = ["pc1", "pc4", "pc5"]
+            .into_iter()
+            .flat_map(|label| [Rtype::A, DHCID].map(|rtype| self.rrset_key(label, rtype)))
+            .collect();
+        keys.push(key(self.reverse, &ptr_owner(67), Rtype::PTR));
+        keys.push(key(self.reverse, &ptr_owner(67), DHCID));
+        keys
+    }
+
     fn rrset_key(&self, label: &str, rtype: Rtype) -> RrSetKey {
         key(self.forward, &name(&format!("{label}.{FORWARD}")), rtype)
     }
@@ -820,6 +915,117 @@ async fn the_same_name_for_a_new_client_leaves_nothing_after_its_release() {
     stop.cancel();
     run.await.expect("worker");
     lab.nothing_of("pc1", 53).await;
+}
+
+/// Client `k` as Windows knows it by an RFC 4361 DUID (option 61 of type 255).
+fn duid(k: u8) -> IrClientId {
+    IrClientId {
+        mac: None,
+        client_id: Some(HexBytes(vec![255, 0, 0, 0, 1, 0, 1, 0, 1, 0x2b, k])),
+    }
+}
+
+/// The key the adoption takes for `client` when no DHCID decides it.
+fn key_of(client: &IrClientId) -> ClientKey {
+    tenko_dhcp::adopt::identity(client, None).0
+}
+
+fn fqdn(label: &str) -> DnsName {
+    name(&format!("{label}.{FORWARD}"))
+}
+
+fn ptr_owner(last: u8) -> DnsName {
+    name(&format!("{last}.{REVERSE}"))
+}
+
+/// F209: a name whose DHCID is not the pushed client's one record (by its MAC address or
+/// by another identifier, or beside a second record), forward or at the PTR's name, is
+/// skipped `dhcid_mismatch`, listed and counted, and gets no image; its lease is adopted,
+/// a MAC address's guessed as with no DHCID (skipped `no_dhcid`), since only a match tells
+/// the form. The rollback leaves the skipped names as they were.
+#[tokio::test]
+async fn another_clients_dhcid_leaves_its_name_and_the_lease_is_adopted() {
+    let lab = Lab::new().await;
+    let leases = lab.dhcid_cases().await;
+    let before = lab.data().await;
+    let job = JobId::generate();
+    let pass = lab.pass(job, &[lab.push(7, leases)]).await.expect("pass");
+    let listed: BTreeSet<(String, &str)> = (pass.skipped.iter())
+        .map(|item| (item.item.clone(), item.code.as_str()))
+        .collect();
+    let other = skip::DHCID_MISMATCH;
+    assert_eq!(
+        listed,
+        BTreeSet::from([
+            (fqdn("pc1").to_string(), other),
+            (fqdn("pc4").to_string(), other),
+            (fqdn("pc5").to_string(), other),
+            (fqdn("pc6").to_string(), skip::NO_DHCID),
+            (ptr_owner(67).to_string(), other),
+        ])
+    );
+    assert_eq!(
+        pass.counts,
+        TakeoverCounts {
+            leases_adopted: 7,
+            leases_guessed: 3,
+            names_adopted: 3,
+            ptrs_adopted: 2,
+            names_skipped: 5,
+            ..TakeoverCounts::default()
+        }
+    );
+    for last in [61, 63, 64, 65, 66, 67, 68] {
+        let row = lab.row(last).await.expect("adopted");
+        let guessed = row.adopted.map(|mark| mark.guessed);
+        assert_eq!(guessed, Some([61, 65, 66].contains(&last)), "{last}");
+    }
+    assert_eq!(lab.row(63).await.expect("row").client, key_of(&duid(3)));
+    for last in [61, 64, 65] {
+        let row = lab.row(last).await.expect("row");
+        assert_eq!(row.ddns.forward, None, "{last}: DDNS off");
+    }
+    let view = lab.view().await;
+    for set in lab.others() {
+        let image = (job, ImageKind::RrSet, RRSETS.key(&set).to_vec());
+        let found = view.get_typed(&TAKEOVER_IMAGES, &image).expect("read");
+        assert_eq!(found, None, "{set:?}: no image");
+        let stored = (view.get_typed(&RRSETS, &set).expect("read")).expect("stands");
+        assert_eq!(stored.0.origin, Origin::Transfer, "{set:?}");
+    }
+    drop(view);
+    lab.restore(job).await;
+    assert_eq!(lab.data().await, before);
+}
+
+/// The leases of the skipped names end: the DDNS worker removes the names it adopted with
+/// their leases and leaves the names of another client as they were.
+#[tokio::test]
+async fn a_skipped_name_outlives_its_lease() {
+    let lab = Lab::new().await;
+    let leases = lab.dhcid_cases().await;
+    lab.pass(JobId::generate(), &[lab.push(7, leases)])
+        .await
+        .expect("pass");
+    let sets = async || {
+        let view = lab.view().await;
+        (lab.others().iter())
+            .map(|set| view.get_typed(&RRSETS, set).expect("read"))
+            .collect::<Vec<_>>()
+    };
+    let kept = sets().await;
+    let (stop, run) = lab.commit().await;
+    for last in [61, 64, 65, 67] {
+        lab.expire(last).await;
+    }
+    lab.expire(68).await;
+    tenko_core::testing::wait_until_async("the adopted names removed", async || {
+        lab.rrset("pc7", Rtype::A).await.is_none() && lab.rrset("pc8", Rtype::A).await.is_none()
+    })
+    .await;
+    stop.cancel();
+    run.await.expect("worker");
+    assert_eq!(sets().await, kept);
 }
 
 /// Step 1 stores `Checked` as CBOR, which steps 2 and 3 and the rollback read back whole.
@@ -1278,9 +1484,9 @@ async fn cancel_between_chunks_fences_late_chunk() {
 }
 
 /// The worst chunk the delta can give: per lease a 250-octet name whose A, DHCID and PTR
-/// are converted and whose owner row is cleared, its DHCID replaced (another client than
-/// the one Windows' DHCID names), and the client's row at another address ended. Its size,
-/// scaled to `CHUNK_LEASES`, stays under 2 MiB, an eighth of the store's batch limit.
+/// are converted and whose owner row is cleared, and the client's row at another address
+/// ended. Its size, scaled to `CHUNK_LEASES`, stays under 2 MiB, an eighth of the store's
+/// batch limit.
 #[tokio::test]
 async fn the_worst_chunk_stays_under_an_eighth_of_the_limit() {
     // Half of the /24: each lease's client has its other row in the other half.
@@ -1316,7 +1522,8 @@ async fn the_worst_chunk_stays_under_an_eighth_of_the_limit() {
         let label = host
             .strip_suffix(&format!(".{FORWARD}"))
             .expect("under the zone");
-        lab.windows(last, last, label).await;
+        let k = last + N;
+        lab.windows(last, k, label).await;
         let owner = NameOwnerKey {
             zone: lab.forward,
             scope: ScopeName::DEFAULT,
@@ -1330,15 +1537,8 @@ async fn the_worst_chunk_stays_under_an_eighth_of_the_limit() {
             how: OwnerSource::default(),
         };
         batch.put_typed(&NAME_OWNERS, &owner, &held).expect("owner");
-        let k = last + N;
-        let client = tenko_dhcp::adopt::identity(
-            &IrClientId {
-                mac: Some(MacAddr::new(mac(k))),
-                client_id: None,
-            },
-            None,
-        )
-        .0;
+        // The key Windows' DHCID decides for the lease: the same client.
+        let client = hardware(k);
         let other = tenko_dhcp::lease::PendingChange::new(
             tenko_core::dhcp::LeaseEventKind::Granted,
             vrf,
@@ -1364,7 +1564,7 @@ async fn the_worst_chunk_stays_under_an_eighth_of_the_limit() {
         .expect("pass");
     assert_eq!(
         (pass.counts.names_adopted, pass.counts.leases_guessed),
-        (u32::from(N), u32::from(N))
+        (u32::from(N), 0)
     );
     assert_eq!(
         lab.row(2 * N).await.expect("row").state,

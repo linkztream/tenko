@@ -29,6 +29,8 @@ tenko-dns = { workspace = true }
 tenko-ipam = { workspace = true }
 # WP14.2: the takeover job's engine types; already in the graph through `tenko-dns`.
 tenko-jobs = { workspace = true }
+# WP14.2: an address's reverse name for its PTR's DHCID; already in the graph through `tenko-dns`.
+tenko-net = { workspace = true }
 tenko-store = { workspace = true }
 # The vault's secret bindings of hosts: a person's attachment to a run host (mirror::reservations).
 tenko-vault = { workspace = true }
