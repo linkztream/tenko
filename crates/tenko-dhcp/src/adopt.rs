@@ -530,7 +530,17 @@ pub fn stage(
         {
             built.lease.ddns = row.ddns.clone();
         }
-        if let Some(ddns) = ddns {
+        // A recorded name other than the adopted one stays recorded, as one row holds one
+        // name: the worker then removes it under its DHCID, the only remover left once the
+        // job made it `dhcp`, and finds the adopted name already the client's by its DHCID.
+        if let Some(ddns) = ddns
+            && built
+                .lease
+                .ddns
+                .forward
+                .as_ref()
+                .is_none_or(|held| Some(held) == ddns.forward.as_ref())
+        {
             built.lease.ddns = ddns;
         }
         let mut images = Vec::new();
@@ -575,11 +585,12 @@ fn refused(addr: Ipv4Addr, why: &str) -> ConfigError {
 ///
 /// A row that does not encode.
 pub fn end(
-    scope: &Scope,
+    scope: &mut Scope,
     input: &Input<'_>,
     plan: &Plan,
     now: Timestamp,
 ) -> ConfigResult<Vec<Change>> {
+    scope.spend()?;
     let mut out = Vec::new();
     for addr in &plan.absent {
         let Some((row, stored)) = scope.rows.get(addr) else {
@@ -768,12 +779,9 @@ fn change(
         lease.ends,
     );
     // A name option 12 cannot hold is dropped, never cut: `tally` lists it.
-    if !fits(lease.hostname.as_deref()) {
-        return change;
+    if let Some(hostname) = lease.hostname.as_deref().filter(|name| fits(Some(name))) {
+        change.hostname.set(hostname.as_bytes());
     }
-    change
-        .hostname
-        .set(lease.hostname.as_deref().unwrap_or_default().as_bytes());
     change
 }
 

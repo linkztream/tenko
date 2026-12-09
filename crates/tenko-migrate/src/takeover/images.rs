@@ -361,7 +361,7 @@ impl Chunk<'_> {
                     ..Plan::default()
                 };
                 let changes =
-                    adopt::end(&scope, self.input, &part, cx.now).map_err(|error| coded(&error))?;
+                    adopt::end(&mut scope, self.input, &part, cx.now).map_err(|error| coded(&error))?;
                 let mut batch = WriteBatch::for_request(cx);
                 for change in changes {
                     self.seal(view, &mut batch, change)?;

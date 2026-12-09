@@ -44,6 +44,9 @@ tenko-auth = { workspace = true, features = ["testing"] }
 tenko-core = { workspace = true, features = ["testing"] }
 # The job engine on a mock clock for tests/takeover_adopt.rs.
 tenko-jobs = { workspace = true, features = ["testing"] }
+# The stop token of the DDNS worker that tests/takeover_adopt.rs runs after a commit; already in
+# the graph through `tenko-dhcp`.
+tokio-util = { workspace = true }
 
 # The allocation test is its own harness: the counting allocator counts every thread.
 [[test]]
