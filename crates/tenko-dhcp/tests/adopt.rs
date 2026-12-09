@@ -11,8 +11,8 @@ use std::{
 };
 
 use tenko_core::{
-    HostId, InterfaceId, MacAddr, MirrorId, NodeId, PrefixId, Principal, RequestCtx, SessionId,
-    Timestamp, UserId, VrfId,
+    HostId, InterfaceId, JobId, MacAddr, MirrorId, NodeId, PrefixId, Principal, RequestCtx,
+    Revision, SessionId, Timestamp, UserId, VrfId,
     dhcp::{
         Adopted, BindingState, ClientKey, DdnsNames, DdnsPolicy, DdnsState, Lease, LeaseTimes,
         tables::{LEASES, LEASES_BY_CLIENT},
@@ -25,16 +25,19 @@ use tenko_core::{
         mirror::FORMAT,
     },
     migrate::{
-        Snapshot,
+        ImageKind, Snapshot, TakeoverImage,
         codes::{MIRROR_INVALID, skip},
+        tables::TAKEOVER_IMAGES,
     },
     serde_util::HexBytes,
 };
 use tenko_dhcp::{
-    adopt::{Adoption, Input, Names, adopt, identity},
+    adopt::{
+        Admit, Adoption, Input, Names, Scope, admit, adopt, end, identity, plan, restore, stage,
+    },
     config::{ConfigError, ConfigService, scopes::NewScope},
     ddns::{dhcid::dhcid, worker::ipam_named},
-    lease::PendingChange,
+    lease::{PendingChange, expiry::expired},
     v4::ClientFqdn,
 };
 use tenko_ipam::{
@@ -287,12 +290,11 @@ impl Lab {
         let input = Input {
             scope: self.scope,
             pushes,
-            names,
             own,
             decline_hold_secs: HOLD,
             node: NodeId(1),
         };
-        adopt(view.as_ref(), &input, self.now)
+        adopt(view.as_ref(), &input, names, self.now)
     }
 
     async fn adopt(
@@ -979,4 +981,276 @@ fn a_client_identifier_is_taken_as_it_is() {
         None,
     );
     assert_eq!((key.htype, key.chaddr.0), (1, mac(3).to_vec()));
+}
+
+// ---------------------------------------------------------------------------------------
+// T1b: the steps the takeover job runs per chunk, and the rollback's restore.
+
+impl Lab {
+    fn input<'a>(&self, pushes: &'a [Snapshot], own: &'a BTreeSet<Ipv4Addr>) -> Input<'a> {
+        Input {
+            scope: self.scope,
+            pushes,
+            own,
+            decline_hold_secs: HOLD,
+            node: NodeId(1),
+        }
+    }
+
+    /// Writes the images of `adoption`'s changes for `job` as the job does on a first write,
+    /// and returns them as `restore` takes them.
+    async fn imaged(
+        &self,
+        job: JobId,
+        adoption: &Adoption,
+    ) -> Vec<(bytes::Bytes, TakeoverImage, Revision)> {
+        let mut batch = tenko_store::WriteBatch::new(
+            Principal::system(tenko_core::SystemComponent::Dhcp),
+            self.now,
+        );
+        for change in &adoption.changes {
+            for image in &change.images {
+                let row = TakeoverImage {
+                    before: image.before.as_ref().map(|bytes| HexBytes(bytes.to_vec())),
+                    after_hash: TakeoverImage::row_hash(Some(&image.after)),
+                    push_seq: change.push_seq,
+                };
+                batch
+                    .put_typed(
+                        &TAKEOVER_IMAGES,
+                        &(job, ImageKind::Lease, image.key.to_vec()),
+                        &row,
+                    )
+                    .expect("image");
+            }
+        }
+        self.store.propose(batch).await.expect("images");
+        let view = self.store.read(ReadConsistency::Local).await.expect("view");
+        let mut out = Vec::new();
+        for change in &adoption.changes {
+            for image in &change.images {
+                let key = (job, ImageKind::Lease, image.key.to_vec());
+                let (row, revision) = view
+                    .get_typed(&TAKEOVER_IMAGES, &key)
+                    .expect("read")
+                    .expect("image");
+                out.push((image.key.clone(), row, revision));
+            }
+        }
+        out
+    }
+
+    async fn restore(
+        &self,
+        job: JobId,
+        mirrors: &BTreeSet<MirrorId>,
+        images: &[(bytes::Bytes, TakeoverImage, Revision)],
+    ) -> Vec<Ipv4Addr> {
+        let view = self.store.read(ReadConsistency::Local).await.expect("view");
+        let mut scope = Scope::read(view.as_ref(), self.scope).expect("scope");
+        let (changes, left) = restore(&mut scope, job, mirrors, images, self.now).expect("restore");
+        for change in changes {
+            self.store.propose(change.batch).await.expect("restored");
+        }
+        left
+    }
+
+    async fn raw(&self, last: u8) -> Option<bytes::Bytes> {
+        let view = self.store.read(ReadConsistency::Local).await.expect("view");
+        view.get(LEASES.name(), &LEASES.key(&(self.vrf, ip(last))))
+            .expect("read")
+            .map(|stored| stored.value)
+    }
+}
+
+/// `stage` builds exactly the identity it is given and sets `guessed` from it; it never
+/// decides one itself.
+#[tokio::test]
+async fn stage_takes_the_given_identity_never_its_own() {
+    let lab = Lab::new().await;
+    let pushes = [lab.push(lab.mirror, 7, lab.now, 0, vec![lab.lease(70, 7, 0, 600)])];
+    let own = BTreeSet::new();
+    let input = lab.input(&pushes, &own);
+    let view = lab.store.read(ReadConsistency::Local).await.expect("view");
+    let plan = plan(view.as_ref(), &input, lab.now).expect("plan");
+    let hardware = ClientKey {
+        htype: 1,
+        chaddr: HexBytes(mac(7).to_vec()),
+        client_id: None,
+    };
+    for (given, guessed) in [(hardware, false), (guessed(7), true)] {
+        let mut scope = Scope::read(view.as_ref(), lab.scope).expect("scope");
+        let lease = plan.leases[0].clone();
+        let entries = [(lease, Some((given.clone(), guessed)), Names::None)];
+        let changes =
+            stage(view.as_ref(), &mut scope, &input, &plan, &entries, lab.now).expect("stage");
+        let row = tenko_core::dhcp::tables::LEASES
+            .decode(&changes[0].images[0].after)
+            .expect("row");
+        assert_eq!(row.client, given);
+        assert_eq!(row.adopted.expect("mark").guessed, guessed);
+        assert_eq!(changes[0].addr, ip(70));
+    }
+}
+
+/// An entry `admit` would skip is refused by `stage`: in one view they agree.
+#[tokio::test]
+async fn stage_refuses_an_entry_admit_skips() {
+    let lab = Lab::new().await;
+    lab.put(58, &guessed(9), BindingState::Active, secs(lab.now, 900))
+        .await;
+    let pushes = [lab.push(lab.mirror, 7, lab.now, 0, vec![lab.lease(58, 58, 0, 600)])];
+    let own = BTreeSet::new();
+    let input = lab.input(&pushes, &own);
+    let view = lab.store.read(ReadConsistency::Local).await.expect("view");
+    let plan = plan(view.as_ref(), &input, lab.now).expect("plan");
+    let mut scope = Scope::read(view.as_ref(), lab.scope).expect("scope");
+    let id = Some((guessed(58), true));
+    let lease = plan.leases[0].clone();
+    assert_eq!(
+        admit(view.as_ref(), &scope, &input, &lease, id.as_ref(), lab.now).expect("admit"),
+        Admit::Skip(skip::HELD_OTHER)
+    );
+    let error = stage(
+        view.as_ref(),
+        &mut scope,
+        &input,
+        &plan,
+        &[(lease, id, Names::None)],
+        lab.now,
+    )
+    .expect_err("not admitted");
+    assert!(error.is(tenko_core::error::codes::INTERNAL), "{error:?}");
+}
+
+/// The partners' merge goes by the pushed identifier: a MAC address on one partner and the
+/// same MAC as option 61 on the other are two clients, a `conflict` hold row.
+#[tokio::test]
+async fn partners_mac_vs_client_id_conflict() {
+    let lab = Lab::new().await;
+    let ours = lab.push(lab.mirror, 7, lab.now, 0, vec![lab.lease(72, 7, 0, 600)]);
+    let mut typed = lab.lease(72, 7, 0, 900);
+    typed.client = IrClientId {
+        mac: None,
+        client_id: Some(HexBytes([&[1][..], &mac(7)].concat())),
+    };
+    let theirs = lab.push(MirrorId::generate(), 4, lab.now, 0, vec![typed]);
+    let adoption = lab.adopt(&[ours, theirs], &none(), &BTreeSet::new()).await;
+    lab.commit(&adoption).await;
+    assert_eq!(
+        codes(&adoption),
+        [("192.0.2.72".to_owned(), skip::CONFLICT.to_owned())]
+    );
+    assert_eq!(
+        lab.row(72).await.expect("hold").state,
+        BindingState::Abandoned
+    );
+}
+
+/// `end` ends only this job's rows at the addresses no push holds any more.
+#[tokio::test]
+async fn end_only_absent_own_rows() {
+    let lab = Lab::new().await;
+    lab.run(
+        vec![lab.lease(61, 1, 0, 600), lab.lease(62, 2, 0, 600)],
+        &none(),
+    )
+    .await;
+    // .63 is someone else's binding, in `own` but without the job's mark.
+    lab.put(63, &guessed(3), BindingState::Active, secs(lab.now, 900))
+        .await;
+    let pushes = [lab.push(lab.mirror, 8, lab.now, 0, vec![lab.lease(61, 1, 0, 600)])];
+    let own = BTreeSet::from([ip(61), ip(62), ip(63), ip(64)]);
+    let input = lab.input(&pushes, &own);
+    let view = lab.store.read(ReadConsistency::Local).await.expect("view");
+    let plan = plan(view.as_ref(), &input, lab.now).expect("plan");
+    assert_eq!(plan.absent, BTreeSet::from([ip(62), ip(63), ip(64)]));
+    let scope = Scope::read(view.as_ref(), lab.scope).expect("scope");
+    let changes = end(&scope, &input, &plan, lab.now).expect("end");
+    assert_eq!(
+        changes.iter().map(|change| change.addr).collect::<Vec<_>>(),
+        [ip(62)]
+    );
+    for change in changes {
+        lab.store.propose(change.batch).await.expect("ended");
+    }
+    let ended = lab.row(62).await.expect("row");
+    assert_eq!((ended.state, ended.ends), (BindingState::Expired, lab.now));
+    assert_eq!(lab.row(61).await.expect("row").state, BindingState::Active);
+    assert_eq!(lab.row(63).await.expect("row").state, BindingState::Active);
+}
+
+/// A rollback puts back every row still as the job wrote it, byte for byte, deletes the
+/// rows it created, moves the client index back, deletes every image, and leaves a row
+/// changed since.
+#[tokio::test]
+async fn restore_by_hash_rebuilds_by_client() {
+    let lab = Lab::new().await;
+    let job = JobId::generate();
+    lab.put(53, &guessed(9), BindingState::Expired, lab.now)
+        .await;
+    let before = lab.raw(53).await;
+    let adoption = lab
+        .run(
+            vec![
+                lab.lease(51, 1, 0, 600),
+                lab.lease(53, 3, 0, 600),
+                lab.lease(54, 4, 0, 600),
+            ],
+            &none(),
+        )
+        .await;
+    let images = lab.imaged(job, &adoption).await;
+    assert_eq!(lab.index(&guessed(3)).await, Some(ip(53)));
+    // A person changed .54 since.
+    lab.put(54, &guessed(8), BindingState::Active, secs(lab.now, 900))
+        .await;
+    let left = lab
+        .restore(job, &BTreeSet::from([lab.mirror]), &images)
+        .await;
+    assert_eq!(left, [ip(54)]);
+    assert_eq!(lab.raw(53).await, before, "byte for byte");
+    assert!(lab.row(51).await.is_none(), "created, so deleted");
+    assert_eq!(lab.row(54).await.expect("left").client, guessed(8));
+    assert_eq!(lab.index(&guessed(1)).await, None);
+    assert_eq!(lab.index(&guessed(3)).await, None);
+    assert_eq!(lab.index(&guessed(9)).await, Some(ip(53)));
+    let view = lab.store.read(ReadConsistency::Local).await.expect("view");
+    for (key, ..) in &images {
+        let key = (job, ImageKind::Lease, key.to_vec());
+        assert!(
+            view.get_typed(&TAKEOVER_IMAGES, &key)
+                .expect("read")
+                .is_none()
+        );
+    }
+}
+
+/// The job's row ended by the expiry service since is still the job's: it is restored by
+/// the image's mark. A mark of another mirror is left.
+#[tokio::test]
+async fn restore_an_expired_row_with_the_mark() {
+    let lab = Lab::new().await;
+    let job = JobId::generate();
+    let adoption = lab.run(vec![lab.lease(55, 5, 0, 600)], &none()).await;
+    let images = lab.imaged(job, &adoption).await;
+    let aged = expired(&lab.row(55).await.expect("row"), NodeId(1), lab.now);
+    lab.write(aged).await;
+    let left = lab
+        .restore(job, &BTreeSet::from([MirrorId::generate()]), &images)
+        .await;
+    assert_eq!(left, [ip(55)], "another mirror's mark is not the job's");
+    let adoption = lab.run(vec![lab.lease(56, 6, 0, 600)], &none()).await;
+    let images = lab.imaged(job, &adoption).await;
+    lab.write(expired(
+        &lab.row(56).await.expect("row"),
+        NodeId(1),
+        lab.now,
+    ))
+    .await;
+    let left = lab
+        .restore(job, &BTreeSet::from([lab.mirror]), &images)
+        .await;
+    assert!(left.is_empty(), "{left:?}");
+    assert!(lab.row(56).await.is_none());
 }

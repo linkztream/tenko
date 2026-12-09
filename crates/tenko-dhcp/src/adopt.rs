@@ -1,12 +1,17 @@
 //! The lease rows a DHCP takeover adopts from a mirrored push: one row per lease at its
 //! address, its end mapped to Tenko's clock, the DDNS fields of each row and the skips
-//! (`docs/plans/windows-takeover-plan.md` section 2.8). Package T1 of WP14.2 builds it.
+//! (`docs/plans/windows-takeover-plan.md` section 2.8). Package T1 of WP14.2 builds it;
+//! T1b splits it into the steps the takeover job runs per chunk.
 //!
-//! [`adopt`] reads the scope's configuration and lease rows from a view and returns one
-//! [`Change`] per address: the rows, their client index entries and a version precondition
-//! on each row, built by [`batch::build`] as the role's own commits are, and the row bytes
-//! before and after for the job's before-images. The job writes the images and packs the
-//! changes into its chunks; nothing here writes to the store.
+//! [`plan`] reads the pushes once per step: the partners' merge, the mapped ends and the
+//! addresses this job wrote that no push holds any more ([`Plan::absent`]). Per chunk, in one
+//! view ([`Scope::read`]): [`admit`] decides each lease against the stored rows for the
+//! identity the caller decided, and [`stage`] returns one [`Change`] per admitted address:
+//! the rows, their client index entries and a version precondition on each row, built by
+//! [`batch::build`] as the role's own commits are, and the row bytes before and after for
+//! the job's before-images. [`end`] ends this job's rows at [`Plan::absent`], [`restore`]
+//! puts a rollback's rows back. [`adopt`] is the steps composed for one view. Nothing here
+//! writes to the store.
 //!
 //! | Row at the address | What happens |
 //! |---|---|
@@ -17,11 +22,11 @@
 //! | active for another client, or a hold that has not ended | skipped, `held_other` |
 //! | any, the address reserved in Tenko for another client | skipped, `reserved_other` |
 //!
-//! Two clients at one address across the pushes give one `abandoned` hold row without a
-//! client until the later end (`conflict`); a declined lease gives a hold row for the
-//! decline hold time. A client's other bound row in the scope is ended in the same change,
-//! so its index entry points at one row. `leases_per_mac` is not applied: the push's state
-//! wins.
+//! Two clients at one address across the pushes (by the pushed client identifier) give one
+//! `abandoned` hold row without a client until the later end (`conflict`); a declined lease
+//! gives a hold row for the decline hold time. A client's other bound row in the scope is
+//! ended in the same change, so its index entry points at one row. `leases_per_mac` is not
+//! applied: the push's state wins.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -32,16 +37,19 @@ use std::{
 use bytes::Bytes;
 use ipnet::IpNet;
 use tenko_core::{
-    NodeId, PrefixId, Timestamp,
+    JobId, MirrorId, NodeId, PrefixId, Principal, Revision, SystemComponent, Timestamp,
     dhcp::{
-        Adopted, BindingState, ClientKey, DdnsPolicy, DdnsState, Lease, LeaseEventKind, codes,
-        tables::LEASES,
+        Adopted, BindingState, ClientKey, DdnsPolicy, DdnsState, Lease, LeaseEventKind, LeaseRef,
+        codes,
+        tables::{LEASES, LEASES_BY_CLIENT},
     },
     dns::{DnsName, ZoneId},
+    error::codes::INTERNAL,
     ir::dhcp::{IrClientId, IrLeaseState},
     migrate::{
-        SkippedItem, Snapshot, TakeoverCounts,
+        ImageKind, SkippedItem, Snapshot, TakeoverCounts, TakeoverImage,
         codes::{MIRROR_INVALID, skip},
+        tables::TAKEOVER_IMAGES,
     },
     serde_util::HexBytes,
 };
@@ -54,11 +62,12 @@ use crate::{
         load::{address_range, scope_data},
     },
     ddns::{dhcid::dhcid, worker::ipam_named},
-    image::{ReservationImage, ScopeImage},
+    image::{ConfigImage, ReservationImage, ScopeImage},
     lease::{
         LeaseIndex, LeaseTable as _, PendingChange,
-        batch::{self, BuildError, reuse_now},
+        batch::{self, BuildError, held_by_other, reuse_now},
         expiry::expired,
+        table::IndexUpdate,
     },
     v4::ClientFqdn,
 };
@@ -92,10 +101,8 @@ pub struct Input<'a> {
     pub scope: PrefixId,
     /// The newest push of each mirror of the scope (both partners of a pair).
     pub pushes: &'a [Snapshot],
-    /// What the zone side did per address; an address not listed has [`Names::None`].
-    pub names: &'a BTreeMap<Ipv4Addr, Names>,
-    /// The addresses whose rows this job already changed: the push wins over a row there
-    /// that still carries the adopted mark of one of `pushes`' mirrors.
+    /// The addresses of this job's lease images: the push wins over a row there that still
+    /// carries the adopted mark of one of `pushes`' mirrors.
     pub own: &'a BTreeSet<Ipv4Addr>,
     /// `[dhcp.decline] hold_secs`, the hold of a declined lease's row.
     pub decline_hold_secs: u32,
@@ -103,9 +110,61 @@ pub struct Input<'a> {
     pub node: NodeId,
 }
 
+/// The client key of a lease and whether it was guessed: [`identity`]'s result, decided
+/// once per lease by the caller.
+pub type Identity = (ClientKey, bool);
+
+/// One address's lease as the pushes give it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Planned {
+    /// The address.
+    pub addr: Ipv4Addr,
+    /// The client as pushed; none for a hold row (a declined lease, or two clients).
+    pub client: Option<IrClientId>,
+    /// The host name: the later end's, none on a conflict.
+    pub hostname: Option<String>,
+    /// The end on Tenko's clock (design note section 2.4).
+    pub ends: Timestamp,
+    /// The mirror and sequence of the push of the later end; `guessed` is set from the
+    /// identity when the row is staged.
+    pub mark: Adopted,
+    /// Two clients at the address across the pushes.
+    pub conflict: bool,
+}
+
+/// The pushes' leases of a scope, decided once per step.
+#[derive(Debug, Clone, Default)]
+pub struct Plan {
+    /// The leases, in address order.
+    pub leases: Vec<Planned>,
+    /// Their addresses.
+    pub merged: BTreeSet<Ipv4Addr>,
+    /// The addresses of [`Input::own`] that no push holds any more.
+    pub absent: BTreeSet<Ipv4Addr>,
+}
+
+/// What [`admit`] decided for a lease.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Admit {
+    /// A row is written; `ipam` says IPAM names the address (DDNS off, the name listed).
+    Write {
+        /// IPAM names the address.
+        ipam: bool,
+    },
+    /// The job's own row already holds the lease: nothing is written, the lease counts.
+    Unchanged {
+        /// The stored row's mark says the identity was guessed.
+        guessed: bool,
+    },
+    /// Skipped with the code.
+    Skip(&'static str),
+}
+
 /// The rows at one address, and a client's other row it ends: one unit of a chunk.
 #[derive(Debug, Clone)]
 pub struct Change {
+    /// The address.
+    pub addr: Ipv4Addr,
     /// The rows, their client index entries and a version precondition on each row.
     pub batch: WriteBatch,
     /// Each row the batch writes, for its before-image.
@@ -125,7 +184,7 @@ pub struct Image {
     pub after: Bytes,
 }
 
-/// The result of [`adopt`].
+/// The result of [`adopt`], and the tally of a pass of the takeover job.
 #[derive(Debug, Clone, Default)]
 pub struct Adoption {
     /// The changes, in address order.
@@ -138,16 +197,41 @@ pub struct Adoption {
 }
 
 impl Adoption {
-    /// Lists `addr` with `code` and counts it: a name IPAM keeps, else a lease.
-    fn skip(&mut self, addr: Ipv4Addr, code: &str) {
+    /// Lists `item` with `code` and counts it: a name IPAM keeps or the zone side skipped
+    /// (`name`), else a lease.
+    pub fn skip(&mut self, item: String, code: &str, name: bool) {
         self.skipped.push(SkippedItem {
-            item: addr.to_string(),
+            item,
             code: code.to_owned(),
         });
-        if code == skip::IPAM_NAME {
+        if name {
             self.counts.names_skipped += 1;
         } else {
             self.counts.leases_skipped += 1;
+        }
+    }
+
+    /// Counts `lease` as [`admit`] decided it, with the identity's `guessed`.
+    pub fn tally(&mut self, lease: &Planned, admit: Admit, guessed: bool) {
+        match admit {
+            Admit::Skip(code) => self.skip(lease.addr.to_string(), code, false),
+            Admit::Unchanged { guessed } => {
+                self.counts.leases_adopted += 1;
+                self.counts.leases_guessed += u32::from(guessed);
+            }
+            Admit::Write { ipam } => {
+                if ipam {
+                    self.skip(lease.addr.to_string(), skip::IPAM_NAME, true);
+                }
+                if lease.conflict {
+                    self.skip(lease.addr.to_string(), skip::CONFLICT, false);
+                } else if lease.client.is_none() {
+                    self.counts.leases_declined += 1;
+                } else {
+                    self.counts.leases_adopted += 1;
+                    self.counts.leases_guessed += u32::from(guessed);
+                }
+            }
         }
     }
 }
@@ -199,229 +283,516 @@ fn reserved_for(reserved: &ReservationImage, client: &ClientKey) -> bool {
     reserved.identity == client.identity() || reserved.by_mac(&hardware.identity())
 }
 
-/// One address's lease as the pushes give it.
-struct Wanted {
-    /// None for a hold row: a declined lease or two clients.
-    client: Option<ClientKey>,
-    ends: Timestamp,
-    hostname: Option<String>,
-    adopted: Adopted,
-    conflict: bool,
+/// The scope's configuration as if it served: the image leaves a disabled scope out, and
+/// the takeover's scope is disabled until its commit.
+fn image(view: &dyn ReadView, scope: PrefixId) -> ConfigResult<ConfigImage> {
+    let mut data = scope_data(view, scope)?;
+    if let Some(row) = data.scopes.get_mut(&scope) {
+        row.enabled = true;
+    }
+    let image = build(&data).image;
+    held(&image, scope)?;
+    Ok(image)
 }
 
-impl Wanted {
-    /// Whether `row` already holds this lease: its client, ending at `ends`.
-    fn is_at(&self, row: &Lease, ends: Timestamp) -> bool {
-        self.client.as_ref() == Some(&row.client) && ends == row.ends
+fn held(image: &ConfigImage, scope: PrefixId) -> ConfigResult<&ScopeImage> {
+    image
+        .scope(scope)
+        .ok_or_else(|| ConfigError::not_found(codes::SCOPE_NOT_FOUND, "the DHCPv4 scope", scope))
+}
+
+/// The scope's configuration and every stored row of it, read in one view: what a chunk
+/// decides and builds against. The whole scope, not the chunk's addresses: the client index
+/// entry a change moves is the best of all the client's rows in the scope, and the previous
+/// holder of an address may have its next best row anywhere in it.
+pub struct Scope {
+    id: PrefixId,
+    image: ConfigImage,
+    rows: BTreeMap<Ipv4Addr, (Lease, Versioned)>,
+    index: LeaseIndex,
+}
+
+impl Scope {
+    /// Reads `scope` from `view`.
+    ///
+    /// # Errors
+    ///
+    /// The scope is not a DHCPv4 scope Tenko holds, or the store's error.
+    pub fn read(view: &dyn ReadView, scope: PrefixId) -> ConfigResult<Self> {
+        let image = image(view, scope)?;
+        let at = held(&image, scope)?;
+        let range = address_range(at.vrf, at.network.network(), at.network.broadcast());
+        let mut index = LeaseIndex::default();
+        let mut rows = BTreeMap::new();
+        for (_, stored) in view.scan(LEASES.name(), range, usize::MAX, false)? {
+            let lease = LEASES.decode(&stored.value).map_err(StoreError::from)?;
+            index.apply(lease.clone());
+            rows.insert(lease.addr, (lease, stored));
+        }
+        Ok(Self {
+            id: scope,
+            image,
+            rows,
+            index,
+        })
+    }
+
+    fn scope(&self) -> &ScopeImage {
+        self.image.scope(self.id).expect("checked by read()")
     }
 }
 
-/// The changes that adopt the pushes' leases of `input.scope` at `now`.
+/// The pushes' leases of `input.scope` at `now`, merged and mapped (design note section 2.4).
 ///
 /// # Errors
 ///
-/// The scope is not a DHCPv4 scope Tenko holds, or the store's error.
-pub fn adopt(view: &dyn ReadView, input: &Input<'_>, now: Timestamp) -> ConfigResult<Adoption> {
-    let mut data = scope_data(view, input.scope)?;
-    // The image leaves a disabled scope out; the takeover's scope is disabled until its
-    // commit, and its pools, lease times and reservations are read as if it served.
-    if let Some(scope) = data.scopes.get_mut(&input.scope) {
-        scope.enabled = true;
+/// A lease at an address the scope cannot lease refuses the push (`migrate.mirror.invalid`);
+/// the scope is not a DHCPv4 scope Tenko holds; the store's error.
+pub fn plan(view: &dyn ReadView, input: &Input<'_>, now: Timestamp) -> ConfigResult<Plan> {
+    let image = image(view, input.scope)?;
+    let wanted = wanted(input, held(&image, input.scope)?, now)?;
+    let merged: BTreeSet<_> = wanted.keys().copied().collect();
+    Ok(Plan {
+        absent: input.own.difference(&merged).copied().collect(),
+        leases: wanted.into_values().collect(),
+        merged,
+    })
+}
+
+/// What [`admit`] and [`stage`] both decide from the stored row.
+struct Judged<'a> {
+    admit: Admit,
+    /// The row a change replaces, as `batch::build` reads it: none for the job's own row.
+    previous: Option<&'a Lease>,
+    ends: Timestamp,
+}
+
+fn judge<'a>(
+    view: &dyn ReadView,
+    scope: &'a Scope,
+    input: &Input<'_>,
+    lease: &Planned,
+    client: Option<&ClientKey>,
+    now: Timestamp,
+) -> ConfigResult<Judged<'a>> {
+    let stored = scope.rows.get(&lease.addr).map(|(row, _)| row);
+    let own = input.own.contains(&lease.addr) && stored.is_some_and(|row| marked(input, row));
+    // The same client's binding is never shortened below what Tenko holds for it, own row
+    // or not: a re-run with the same push would otherwise cut the end it wrote.
+    let ends = stored
+        .filter(|row| client == Some(&row.client))
+        .filter(|row| row.blocks(reuse_now(now, row.cltt)))
+        .map_or(lease.ends, |row| lease.ends.max(row.ends));
+    let previous = stored.filter(|_| !own);
+    let judged = |admit| Judged {
+        admit,
+        previous,
+        ends,
+    };
+    if own
+        && let Some(row) = stored
+        && client == Some(&row.client)
+        && ends == row.ends
+    {
+        let guessed = row.adopted.is_some_and(|mark| mark.guessed);
+        return Ok(judged(Admit::Unchanged { guessed }));
     }
-    let image = build(&data).image;
-    let scope = image.scope(input.scope).ok_or_else(|| {
-        ConfigError::not_found(codes::SCOPE_NOT_FOUND, "the DHCPv4 scope", input.scope)
-    })?;
-    let (mut index, rows) = stored(view, scope)?;
-    let wanted = wanted(input, scope, now)?;
+    if let Some(client) = client
+        && let Some(reserved) = scope.image.reserved_at(input.scope, lease.addr)
+        && !reserved_for(reserved, client)
+    {
+        return Ok(judged(Admit::Skip(skip::RESERVED_OTHER)));
+    }
+    // `held_by_other` decides the table's rows; the job's own row is built as if absent, so
+    // the push wins whatever client it holds. A hold row's change belongs to no client,
+    // which `held_by_other` lets end any binding: it stops here at a row that blocks.
+    let blocking = previous.is_some_and(|row| row.blocks(reuse_now(now, row.cltt)));
+    let change = change(scope.scope(), input.scope, lease, client, now);
+    if (client.is_none() && blocking) || held_by_other(&change, previous, now) {
+        return Ok(judged(Admit::Skip(skip::HELD_OTHER)));
+    }
+    let ipam = client.is_some() && ipam_named(view, scope.scope().vrf, lease.addr.into())?;
+    Ok(judged(Admit::Write { ipam }))
+}
+
+/// Whether `row` carries the adopted mark of one of `input`'s pushes' mirrors.
+fn marked(input: &Input<'_>, row: &Lease) -> bool {
+    row.adopted
+        .is_some_and(|mark| input.pushes.iter().any(|push| push.mirror == mark.mirror))
+}
+
+/// Decides `lease` for the identity `id` (none for a hold row) against `scope`'s stored
+/// rows: the skips that depend on the stored row or the identity.
+///
+/// # Errors
+///
+/// The store's error.
+pub fn admit(
+    view: &dyn ReadView,
+    scope: &Scope,
+    input: &Input<'_>,
+    lease: &Planned,
+    id: Option<&Identity>,
+    now: Timestamp,
+) -> ConfigResult<Admit> {
+    Ok(judge(view, scope, input, lease, id.map(|(key, _)| key), now)?.admit)
+}
+
+/// The changes that write `entries` (each a lease, the identity decided for it, and what
+/// the zone side did at its name) into `scope`'s rows, in order. Each identity is taken as
+/// given; an entry [`admit`] does not admit for writing is refused, which in the view
+/// `admit` read cannot happen. The client index of `scope` follows the changes, so a later
+/// chunk on the same `Scope` builds on them.
+///
+/// # Errors
+///
+/// `sys.internal` for an entry `admit` would not write; a row that does not encode; the
+/// store's error.
+pub fn stage(
+    view: &dyn ReadView,
+    scope: &mut Scope,
+    input: &Input<'_>,
+    plan: &Plan,
+    entries: &[(Planned, Option<Identity>, Names)],
+    now: Timestamp,
+) -> ConfigResult<Vec<Change>> {
     let mut bound = BTreeMap::<Vec<u8>, Vec<Ipv4Addr>>::new();
-    for (addr, (lease, _)) in &rows {
-        if lease.is_bound(now) && !wanted.contains_key(addr) {
-            let client = lease.client.identity();
-            bound.entry(client).or_default().push(*addr);
+    for (addr, (lease, _)) in &scope.rows {
+        if lease.is_bound(now) && !plan.merged.contains(addr) {
+            bound
+                .entry(lease.client.identity())
+                .or_default()
+                .push(*addr);
         }
     }
-    let mut out = Adoption::default();
-    let mirrors: BTreeSet<_> = input.pushes.iter().map(|push| push.mirror).collect();
-    for (addr, want) in &wanted {
-        let stored = rows.get(addr).map(|(row, _)| row);
-        let own = input.own.contains(addr)
-            && stored
-                .and_then(|row| row.adopted)
-                .is_some_and(|mark| mirrors.contains(&mark.mirror));
-        // The same client's binding is never shortened below what Tenko holds for it, own
-        // row or not: a re-run with the same push would otherwise cut the end it wrote.
-        let ends = stored
-            .filter(|row| want.client.as_ref() == Some(&row.client))
-            .filter(|row| row.blocks(reuse_now(now, row.cltt)))
-            .map_or(want.ends, |row| want.ends.max(row.ends));
-        if own && stored.is_some_and(|row| want.is_at(row, ends)) {
-            continue;
-        }
-        if let Some(client) = &want.client
-            && let Some(reserved) = image.reserved_at(input.scope, *addr)
-            && !reserved_for(reserved, client)
-        {
-            out.skip(*addr, skip::RESERVED_OTHER);
-            continue;
-        }
-        // `held_by_other` decides the table's rows; the job's own row is built as if absent,
-        // so the push wins whatever client it holds. A hold row's change belongs to no client,
-        // which `held_by_other` lets end any binding: it stops here at a row that blocks.
-        let previous = stored.filter(|_| !own);
-        let blocking = previous.filter(|row| row.blocks(reuse_now(now, row.cltt)));
-        if want.client.is_none() && blocking.is_some() {
-            out.skip(*addr, skip::HELD_OTHER);
-            continue;
-        }
-        let (change, ddns, ipam) = pending(view, input, scope, *addr, want, now)?;
-        let mut built =
-            match batch::build(&change, input.node, previous, |l| index.index_after(l), now) {
-                Ok(built) => built,
-                Err(BuildError::HeldByOther) => {
-                    out.skip(*addr, skip::HELD_OTHER);
-                    continue;
-                }
-                Err(error) => {
-                    return Err(ConfigError::new(StoreError::CODEC, 500, error.to_string()));
-                }
-            };
-        built.lease.adopted = Some(want.adopted);
+    let mut out = Vec::with_capacity(entries.len());
+    for (lease, id, names) in entries {
+        let client = id.as_ref().map(|(key, _)| key);
+        let Judged {
+            admit,
+            previous,
+            ends,
+        } = judge(view, scope, input, lease, client, now)?;
+        let Admit::Write { ipam } = admit else {
+            return Err(refused(lease.addr, "is not admitted for writing"));
+        };
+        let mut change = change(scope.scope(), input.scope, lease, client, now);
+        let ddns = client.and_then(|c| ddns(&mut change, scope.scope(), c, names, ipam, now));
+        let built = batch::build(
+            &change,
+            input.node,
+            previous,
+            |l| scope.index.index_after(l),
+            now,
+        );
+        let mut built = match built {
+            Ok(built) => built,
+            Err(BuildError::HeldByOther) => return Err(refused(lease.addr, "is held")),
+            Err(error) => return Err(ConfigError::new(StoreError::CODEC, 500, error.to_string())),
+        };
+        built.lease.adopted = Some(Adopted {
+            guessed: id.as_ref().is_some_and(|(_, guessed)| *guessed),
+            ..lease.mark
+        });
         built.lease.ends = ends;
         if let Some(ddns) = ddns {
             built.lease.ddns = ddns;
         }
-        if ipam {
-            out.skip(*addr, skip::IPAM_NAME);
-        }
         let mut images = Vec::new();
-        seal(
-            &mut built.batch,
-            &built.lease,
-            rows.get(addr).map(|(_, stored)| stored),
-            &mut images,
-        )?;
-        index.apply(built.lease.clone());
+        let stored = scope.rows.get(&lease.addr).map(|(_, stored)| stored);
+        seal(&mut built.batch, &built.lease, stored, &mut images)?;
+        scope.index.apply(built.lease.clone());
         let mut unit = built.batch;
         // Ended as the expiry service ends a row: its `cltt` kept, so the adopted row is
         // the client's latest and the index entry above already points at it.
-        let others = want
-            .client
-            .as_ref()
-            .and_then(|c| bound.remove(&c.identity()));
+        let others = client.and_then(|c| bound.remove(&c.identity()));
         for other in others.unwrap_or_default() {
-            let (row, stored) = &rows[&other];
+            let (row, stored) = &scope.rows[&other];
             let ended = expired(row, input.node, now);
             seal(&mut unit, &ended, Some(stored), &mut images)?;
-            index.apply(ended);
+            scope.index.apply(ended);
         }
-        if want.conflict {
-            out.skip(*addr, skip::CONFLICT);
-        } else if want.client.is_none() {
-            out.counts.leases_declined += 1;
-        } else {
-            out.counts.leases_adopted += 1;
-            out.counts.leases_guessed += u32::from(want.adopted.guessed);
-        }
-        out.changes.push(Change {
+        out.push(Change {
+            addr: lease.addr,
             batch: unit,
             images,
-            push_seq: want.adopted.sequence,
+            push_seq: lease.mark.sequence,
         });
     }
     Ok(out)
 }
 
-/// The scope's stored rows by address, decoded and as read.
-type Rows = BTreeMap<Ipv4Addr, (Lease, Versioned)>;
-
-/// The scope's stored rows and the client index over them.
-fn stored(view: &dyn ReadView, scope: &ScopeImage) -> ConfigResult<(LeaseIndex, Rows)> {
-    let range = address_range(
-        scope.vrf,
-        scope.network.network(),
-        scope.network.broadcast(),
-    );
-    let mut index = LeaseIndex::default();
-    let mut rows = BTreeMap::new();
-    for (_, stored) in view.scan(LEASES.name(), range, usize::MAX, false)? {
-        let lease = LEASES.decode(&stored.value).map_err(StoreError::from)?;
-        index.apply(lease.clone());
-        rows.insert(lease.addr, (lease, stored));
-    }
-    Ok((index, rows))
+fn refused(addr: Ipv4Addr, why: &str) -> ConfigError {
+    ConfigError::new(
+        INTERNAL,
+        500,
+        format!("the lease at {addr} {why} in the view it was admitted in"),
+    )
 }
 
-/// The change of `want` at `addr` and the `ddns` block its row carries (design note
-/// section 2.4), and whether IPAM names the address.
-fn pending(
+/// The changes that end this job's rows at `plan.absent`: a row there that still holds its
+/// address and carries the mark of one of `input`'s mirrors ends now, as the expiry service
+/// ends it, so the worker removes the names Windows deleted since.
+///
+/// # Errors
+///
+/// A row that does not encode.
+pub fn end(
+    scope: &Scope,
+    input: &Input<'_>,
+    plan: &Plan,
+    now: Timestamp,
+) -> ConfigResult<Vec<Change>> {
+    let mut out = Vec::new();
+    for addr in &plan.absent {
+        let Some((row, stored)) = scope.rows.get(addr) else {
+            continue;
+        };
+        if !marked(input, row) || !row.blocks(reuse_now(now, row.cltt)) {
+            continue;
+        }
+        let mut batch = WriteBatch::new(Principal::system(SystemComponent::Dhcp), now);
+        let mut images = Vec::new();
+        seal(
+            &mut batch,
+            &expired(row, input.node, now),
+            Some(stored),
+            &mut images,
+        )?;
+        out.push(Change {
+            addr: *addr,
+            batch,
+            images,
+            push_seq: row.adopted.map_or(0, |mark| mark.sequence),
+        });
+    }
+    Ok(out)
+}
+
+/// The changes that put back the rows of `job`'s lease images (each the row's key, the
+/// image and its revision) in `scope` (design note section 2.6). A row still byte-equal to
+/// what the job wrote, or ended since and carrying the job's mark (one of `mirrors`, the
+/// image's push), gets its row from before, or is deleted when there was none, with its
+/// client index entries; any other row is left and its address returned. Every image is
+/// deleted, expected at its revision.
+///
+/// # Errors
+///
+/// A key or row that does not decode or encode.
+pub fn restore(
+    scope: &mut Scope,
+    job: JobId,
+    mirrors: &BTreeSet<MirrorId>,
+    images: &[(Bytes, TakeoverImage, Revision)],
+    now: Timestamp,
+) -> ConfigResult<(Vec<Change>, Vec<Ipv4Addr>)> {
+    let (mut out, mut left) = (Vec::new(), Vec::new());
+    for (key, image, revision) in images {
+        let (vrf, addr) = LEASES.decode_key(key).map_err(StoreError::from)?;
+        let mut batch = WriteBatch::new(Principal::system(SystemComponent::Dhcp), now);
+        let image_key = (job, ImageKind::Lease, key.to_vec());
+        batch.expect_typed(&TAKEOVER_IMAGES, &image_key, Some(*revision));
+        batch.delete_typed(&TAKEOVER_IMAGES, &image_key);
+        let current = scope.rows.get(&addr).filter(|(row, stored)| {
+            TakeoverImage::row_hash(Some(&stored.value)) == image.after_hash
+                // The job's row aged by the expiry service: nobody else writes a row with the
+                // job's mark in a disabled scope.
+                || (row.state == BindingState::Expired
+                    && row.adopted.is_some_and(|mark| {
+                        mirrors.contains(&mark.mirror) && mark.sequence == image.push_seq
+                    }))
+        });
+        let Some((row, stored)) = current else {
+            left.push(addr);
+            out.push(Change {
+                addr,
+                batch,
+                images: Vec::new(),
+                push_seq: image.push_seq,
+            });
+            continue;
+        };
+        batch.expect_version(LEASES.name().clone(), key.clone(), Some(stored.revision));
+        if let Some(bytes) = &image.before {
+            let before = LEASES.decode(&bytes.0).map_err(StoreError::from)?;
+            index(&mut batch, scope.index.index_after(&before))?;
+            // The stored bytes, not a new encoding: byte-equal also for a row an older
+            // release wrote.
+            batch.put(LEASES.name().clone(), key.clone(), bytes.0.clone());
+            // Taken first: the index keeps a row with a later `cltt`, the job's.
+            scope.index.take(vrf, addr);
+            scope.index.apply(before);
+        } else {
+            batch.delete(LEASES.name().clone(), key.clone());
+            let (prefix, identity) = (row.scope, row.client.identity());
+            let best = |index: &LeaseIndex| {
+                index.by_client(prefix, &identity).map(|view| LeaseRef {
+                    vrf: view.vrf,
+                    addr: view.addr,
+                })
+            };
+            let was = best(&scope.index);
+            scope.index.take(vrf, addr);
+            let target = best(&scope.index);
+            if target != was {
+                let update = IndexUpdate {
+                    scope: prefix,
+                    identity,
+                    target,
+                };
+                index(&mut batch, vec![update])?;
+            }
+        }
+        out.push(Change {
+            addr,
+            batch,
+            images: Vec::new(),
+            push_seq: image.push_seq,
+        });
+    }
+    Ok((out, left))
+}
+
+/// Writes client index updates into `batch`, as [`batch::build`] does.
+fn index(batch: &mut WriteBatch, updates: Vec<IndexUpdate>) -> ConfigResult<()> {
+    for update in updates {
+        let key = (update.scope, update.identity);
+        match update.target {
+            Some(target) => {
+                batch.put_typed(&LEASES_BY_CLIENT, &key, &target)?;
+            }
+            None => {
+                batch.delete_typed(&LEASES_BY_CLIENT, &key);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The changes that adopt the pushes' leases of `input.scope` at `now`, in one view, with
+/// the names the zone side adopted by address (an address not listed has [`Names::None`]):
+/// [`plan`], then per lease [`identity`] against Windows' DHCID at its name and [`admit`],
+/// then [`stage`].
+///
+/// # Errors
+///
+/// As [`plan`] and [`stage`].
+pub fn adopt(
     view: &dyn ReadView,
     input: &Input<'_>,
-    scope: &ScopeImage,
-    addr: Ipv4Addr,
-    want: &Wanted,
+    names: &BTreeMap<Ipv4Addr, Names>,
     now: Timestamp,
-) -> ConfigResult<(PendingChange, Option<DdnsState>, bool)> {
+) -> ConfigResult<Adoption> {
+    let plan = plan(view, input, now)?;
+    let mut scope = Scope::read(view, input.scope)?;
+    let mut out = Adoption::default();
+    let mut entries = Vec::new();
+    for lease in &plan.leases {
+        let at_name = match names.get(&lease.addr) {
+            Some(Names::Adopted {
+                forward,
+                windows_dhcid,
+                ..
+            }) => Some((forward, windows_dhcid.0.as_slice())),
+            _ => None,
+        };
+        let id = lease
+            .client
+            .as_ref()
+            .map(|client| identity(client, at_name));
+        let admit = admit(view, &scope, input, lease, id.as_ref(), now)?;
+        out.tally(
+            lease,
+            admit,
+            id.as_ref().is_some_and(|(_, guessed)| *guessed),
+        );
+        if matches!(admit, Admit::Write { .. }) {
+            let names = names.get(&lease.addr).cloned().unwrap_or(Names::None);
+            entries.push((lease.clone(), id, names));
+        }
+    }
+    out.changes = stage(view, &mut scope, input, &plan, &entries, now)?;
+    Ok(out)
+}
+
+/// The change of `lease` at its address for `client` (none: a hold row).
+fn change(
+    scope: &ScopeImage,
+    prefix: PrefixId,
+    lease: &Planned,
+    client: Option<&ClientKey>,
+    now: Timestamp,
+) -> PendingChange {
     let hold = ClientKey {
         htype: 0,
         chaddr: HexBytes::default(),
         client_id: None,
     };
-    let (client, kind, state) = match &want.client {
+    let (client, kind, state) = match client {
         Some(client) => (client, LeaseEventKind::Granted, BindingState::Active),
         None => (&hold, LeaseEventKind::Declined, BindingState::Abandoned),
     };
     let mut change = PendingChange::new(
         kind,
         scope.vrf,
-        input.scope,
-        addr,
+        prefix,
+        lease.addr,
         client.htype,
         &client.chaddr.0,
         client.client_id.as_ref().map(|id| id.0.as_slice()),
         state,
         now,
-        want.ends,
+        lease.ends,
     );
     change
         .hostname
-        .set(want.hostname.as_deref().unwrap_or_default().as_bytes());
-    let mut ddns = None;
-    if want.client.is_none() {
-        return Ok((change, ddns, false));
-    }
-    let ipam = ipam_named(view, scope.vrf, addr.into())?;
-    match input.names.get(&addr) {
-        Some(Names::Adopted {
+        .set(lease.hostname.as_deref().unwrap_or_default().as_bytes());
+    change
+}
+
+/// Sets the DDNS fields of `client`'s `change` and returns the `ddns` block its row carries
+/// (design note section 2.4).
+fn ddns(
+    change: &mut PendingChange,
+    scope: &ScopeImage,
+    client: &ClientKey,
+    names: &Names,
+    ipam: bool,
+    now: Timestamp,
+) -> Option<DdnsState> {
+    match names {
+        Names::Adopted {
             zone,
             forward,
             reverse,
             ..
-        }) if !ipam => {
+        } if !ipam => {
             change.fqdn.set(forward.to_string().as_bytes());
             change.fqdn_flags = Some(ClientFqdn::FLAG_S);
             change.ddns_policy = Some(DdnsPolicy {
                 forward_zone: Some(*zone),
                 ..scope.ddns.clone()
             });
-            ddns = Some(DdnsState {
+            Some(DdnsState {
                 forward: Some(forward.clone()),
                 reverse: reverse.clone(),
                 dhcid: Some(HexBytes(dhcid(client, forward))),
                 last_error: None,
                 updated: Some(now),
-            });
+            })
         }
-        None | Some(Names::None) if !ipam => {}
+        Names::None if !ipam => None,
         // A skipped name, or one IPAM keeps: the lease is adopted with DDNS off.
-        _ => change.ddns_policy = Some(DdnsPolicy::default()),
+        _ => {
+            change.ddns_policy = Some(DdnsPolicy::default());
+            None
+        }
     }
-    Ok((change, ddns, ipam))
 }
 
-/// The pushes' leases of `scope` by address: the same client's later end, or a hold row
-/// for two clients (plan section 2.15). An end is the push's reception plus the source's
-/// remaining time (`expires` - `taken_at`, one clock).
+/// The pushes' leases of `scope` by address: the same client (by the pushed identifier)
+/// keeps the later end, two clients give a hold row (plan section 2.15). An end is the
+/// push's reception plus the source's remaining time (`expires` - `taken_at`, one clock).
 ///
 /// # Errors
 ///
@@ -431,7 +802,7 @@ fn wanted(
     input: &Input<'_>,
     scope: &ScopeImage,
     now: Timestamp,
-) -> ConfigResult<BTreeMap<Ipv4Addr, Wanted>> {
+) -> ConfigResult<BTreeMap<Ipv4Addr, Planned>> {
     let (net, first, last) = (
         IpNet::V4(scope.network),
         scope.network.network(),
@@ -440,7 +811,7 @@ fn wanted(
     // Never cut to Tenko's maximum: a lease ending early in Tenko would give its address to
     // a second client while the first still uses it. `u32::MAX` keeps a hostile end finite.
     let longest = Duration::from_secs(u32::MAX.into());
-    let mut out = BTreeMap::<Ipv4Addr, Wanted>::new();
+    let mut out = BTreeMap::<Ipv4Addr, Planned>::new();
     for push in input.pushes {
         let leases = push.envelope.dhcp.leases.iter().enumerate();
         for (at, lease) in leases.filter(|(_, l)| l.scope == net) {
@@ -458,7 +829,7 @@ fn wanted(
                     .param("reason", "not an address of the scope"));
                 }
             };
-            let (client, guessed, ends) = match lease.state {
+            let (client, ends) = match lease.state {
                 IrLeaseState::Active | IrLeaseState::ActiveReservation => {
                     let left = lease.expires.map_or(
                         Duration::from_secs(scope.lease.max_secs.into()),
@@ -468,37 +839,28 @@ fn wanted(
                                 .min(longest)
                         },
                     );
-                    let at_name = match input.names.get(&addr) {
-                        Some(Names::Adopted {
-                            forward,
-                            windows_dhcid,
-                            ..
-                        }) => Some((forward, windows_dhcid.0.as_slice())),
-                        _ => None,
-                    };
                     let ends = later(push.received, left);
                     // Run out since the push: the source's expired lease, which has no row.
                     if ends <= now {
                         continue;
                     }
-                    let (client, guessed) = identity(&lease.client, at_name);
-                    (Some(client), guessed, ends)
+                    (Some(lease.client.clone()), ends)
                 }
                 IrLeaseState::Declined => (
                     None,
-                    false,
                     later(now, Duration::from_secs(input.decline_hold_secs.into())),
                 ),
                 IrLeaseState::Expired | IrLeaseState::Other => continue,
             };
-            let this = Wanted {
+            let this = Planned {
+                addr,
                 client,
                 ends,
                 hostname: lease.hostname.clone(),
-                adopted: Adopted {
+                mark: Adopted {
                     mirror: push.mirror,
                     sequence: push.sequence,
-                    guessed,
+                    guessed: false,
                 },
                 conflict: false,
             };
@@ -513,14 +875,13 @@ fn wanted(
             let mut hostname = this.hostname;
             if this.ends > held.ends {
                 held.ends = this.ends;
-                held.adopted = this.adopted;
+                held.mark = this.mark;
                 std::mem::swap(&mut held.hostname, &mut hostname);
             }
             // The later end's host name wins; a push without one keeps the other's.
             held.hostname = held.hostname.take().or(hostname);
             if held.conflict {
                 held.hostname = None;
-                held.adopted.guessed = false;
             }
         }
     }
