@@ -620,8 +620,8 @@ async fn an_empty_node_id_file_is_refused_with_the_repair() {
         assert_eq!(
             refused.to_string(),
             format!(
-                "storage failure: the node id file {} is empty: a power loss cut its write at \
-                 the first start. If this data directory belongs to this node, write its id \
+                "storage failure: the node id file {} is empty (a write cut by a power loss \
+                 leaves it so). If this data directory belongs to this node, write its id \
                  (1, [node] id) into the file and start again",
                 file.display()
             )
