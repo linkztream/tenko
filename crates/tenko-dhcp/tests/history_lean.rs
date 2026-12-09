@@ -240,9 +240,9 @@ async fn commit_all(
 /// MAC address) while each history event names its sender. While the row carries the mark,
 /// its client's events without option 61 show the row's host name; the release drops the
 /// mark, so then only the release, the row's own write, shows it.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_adopted_rows_events_in_another_form_keep_the_rows_names_while_marked() {
-    let store = mem_store();
+/// A row adopted under option 61 of type 1 with `mac(2)`, renewed twice without option 61;
+/// the scope and the row's stored identity.
+async fn marked_and_renewed(store: &Arc<dyn Store>) -> ((VrfId, PrefixId), Vec<u8>) {
     let at_scope = (VrfId::generate(), PrefixId::generate());
     let type1 = [&[1][..], &lease_support::mac(2)].concat();
     let mut adopted = machine(
@@ -267,12 +267,14 @@ async fn an_adopted_rows_events_in_another_form_keep_the_rows_names_while_marked
             second,
         )
     };
-    commit_all(
-        &store,
-        Some((adopted, Revision(1))),
-        &[renew(20), renew(25)],
-    )
-    .await;
+    commit_all(store, Some((adopted, Revision(1))), &[renew(20), renew(25)]).await;
+    (at_scope, type1)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_adopted_rows_events_in_another_form_keep_the_rows_names_while_marked() {
+    let store = mem_store();
+    let (at_scope, type1) = marked_and_renewed(&store).await;
     let (lease, now) = (Some(HistoryNames::Lease), Some(HistoryNames::LeaseNow));
     let renewed = LeaseEventKind::Renewed;
     let history = history_of(&store, addr(10)).await;
@@ -310,6 +312,27 @@ async fn an_adopted_rows_events_in_another_form_keep_the_rows_names_while_marked
             unknown,
             unknown
         ]
+    );
+}
+
+/// An expired adopted row keeps its mark, but no lookup matches it any more: its events in
+/// another form read unknown, as they do after a release.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_expired_adopted_rows_events_in_another_form_read_unknown() {
+    let store = mem_store();
+    let (at_scope, _) = marked_and_renewed(&store).await;
+    let row = &rows(store.as_ref()).await.leases[&(at_scope.0, addr(10))];
+    let expired = tenko_dhcp::lease::expiry::expired(row, NODE, at(4_000));
+    assert!(expired.adopted.is_some(), "the expiry keeps the mark");
+    let mut batch = WriteBatch::new(Principal::system(SystemComponent::Dhcp), Timestamp::now());
+    batch
+        .put_typed(&tables::LEASES, &(at_scope.0, addr(10)), &expired)
+        .expect("encodes");
+    store.propose(batch).await.expect("the row is written");
+    let unknown = (LeaseEventKind::Renewed, Some(HistoryNames::Unknown), None);
+    assert_eq!(
+        names(&history_of(&store, addr(10)).await),
+        [unknown, unknown]
     );
 }
 
