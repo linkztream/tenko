@@ -445,6 +445,8 @@ pub struct Ask {
     pub id: Option<Vec<u8>>,
     /// The `chaddr`, in place of the client's MAC.
     pub chaddr: Option<[u8; 6]>,
+    /// The `htype`, in place of 1 (Ethernet).
+    pub htype: Option<u8>,
 }
 
 impl Ask {
@@ -465,6 +467,7 @@ impl Ask {
             subnet: None,
             id: None,
             chaddr: None,
+            htype: None,
         }
     }
 
@@ -474,7 +477,7 @@ impl Ask {
         let mut builder = MessageBuilder::new(&mut buf, 1024).expect("a builder");
         builder
             .op(BOOTREQUEST)
-            .htype(1)
+            .htype(self.htype.unwrap_or(1))
             .hlen(6)
             .hops(u8::from(self.giaddr.is_some()))
             .xid(0x5e00_5300 | u32::from(self.client))

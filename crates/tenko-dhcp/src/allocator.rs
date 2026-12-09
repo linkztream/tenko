@@ -18,15 +18,12 @@ use std::net::Ipv4Addr;
 
 use tenko_core::{
     PrefixId, Timestamp,
-    dhcp::{
-        LeaseTimes,
-        lease::{MAX_IDENTITY, windows_key},
-    },
+    dhcp::{LeaseTimes, lease::windows_key},
 };
 
 use crate::{
     image::{ConfigImage, PoolImage, ReservationImage, ScopeImage},
-    lease::{LeaseTable, LeaseView, batch::reuse_now, is_adopted_form},
+    lease::{LeaseTable, LeaseView, batch::reuse_now},
 };
 
 // WP8.4: the class and policy restrictions on which addresses a client may get.
@@ -258,9 +255,7 @@ impl<'a> Request<'a> {
         }
         // Only a row stored under the client's key can be its adopted row: a pool scan looks
         // the row up for that one alone.
-        let mut held = [0u8; MAX_IDENTITY];
-        let len = lease.client.identity(&mut held);
-        windows_key(self.identity).is_some_and(|key| is_adopted_form(&held[..len], key))
+        windows_key(self.identity).is_some_and(|key| lease.client.adopted_key() == Some(key))
             && self
                 .adopted_holding(lease.scope, Some(lease.addr))
                 .is_some_and(|row| (row.vrf, row.addr) == (lease.vrf, lease.addr))

@@ -324,10 +324,7 @@ impl Tables {
             |lease| self.index.index_after(lease),
             at(600),
         )?;
-        assert_eq!(
-            built.history.client, built.lease.client,
-            "the row's identity"
-        );
+        assert_eq!(built.history.client, change.client(), "the sender");
         self.index.apply_at(built.lease.clone(), Revision(3));
         self.world.leases.apply(built.lease.clone());
         Ok(built.lease)
@@ -610,6 +607,42 @@ fn several_rows_of_one_s_pick_the_asked_else_the_latest_on_every_path() {
     }
 }
 
+/// The audit names the sender: an adopted row renewed by its key from another `chaddr`
+/// keeps its own identity, and the history event carries the sender's `chaddr`.
+#[test]
+fn the_history_names_the_sender_and_the_row_keeps_its_identity() {
+    let tables = adopted(C);
+    let sender = [0x02, 0x50, 0x4c, 0x00, 0x09, 0x42];
+    let [renew, ..] = renewals(&(sender, C.measured().1), LOCAL, RELAYED);
+    let (action, change) = tables.run(&renew);
+    assert!(is_ack(action), "{action:?}");
+    let previous = tables.held(LOCAL);
+    let built = batch::build(
+        &change,
+        NodeId(1),
+        Some(&previous),
+        |lease| tables.index.index_after(lease),
+        at(600),
+    )
+    .expect("built");
+    assert_eq!(built.lease.client, previous.client, "the row's own");
+    assert_eq!(built.history.client.chaddr.0, sender, "the sender");
+    assert_eq!(built.history.client.client_id, C.stored().client_id);
+}
+
+/// A request without option 61 of `htype` 6 (IEEE 802) whose `chaddr` is S is the client of
+/// the row stored without option 61, `htype` 1 and `chaddr` S: the key ignores `htype`.
+#[test]
+fn another_htype_without_option_61_matches_the_hardware_row() {
+    let mut tables = adopted(G);
+    let [mut renew, ..] = renewals(&(G.chaddr, None), LOCAL, RELAYED);
+    renew.htype = Some(6);
+    let (action, change) = tables.run(&renew);
+    assert!(is_ack(action), "{action:?}");
+    let held = tables.held(LOCAL);
+    assert_eq!(tables.commit(&change).expect("renewed").client, held.client);
+}
+
 /// A bound row of the key wins over an ended one, also one with a later `cltt`.
 #[test]
 fn a_bound_row_wins_over_an_ended_one_of_its_key() {
@@ -872,7 +905,7 @@ fn the_adopted_rows_follow_the_feed() {
     let second = Lease {
         addr: SECOND,
         cltt: at(60),
-        ..adopted
+        ..adopted.clone()
     };
     let row_key = (second.vrf, second.addr);
     follower
@@ -892,6 +925,20 @@ fn the_adopted_rows_follow_the_feed() {
         })
         .expect("applied");
     assert_eq!(found(&follower, None), Some(LOCAL), "the second removed");
+    // A row Tenko made itself at the address, the same key without the mark.
+    let unmarked = Lease {
+        adopted: None,
+        cltt: at(120),
+        ..adopted
+    };
+    follower
+        .apply(&Delta {
+            from: Revision(7),
+            to: Revision(8),
+            changes: vec![Change::Lease((unmarked.vrf, LOCAL), Some(unmarked))],
+        })
+        .expect("applied");
+    assert_eq!(found(&follower, None), None, "an unmarked row");
     assert!(
         MemLeaseTable::default()
             .adopted_row(scope, &key, None, at(600))
