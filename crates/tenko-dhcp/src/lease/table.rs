@@ -28,7 +28,7 @@
 //! when the table reaches a revision.
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     hash::{BuildHasher, RandomState},
     net::Ipv4Addr,
     sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard},
@@ -88,9 +88,8 @@ pub struct LeaseIndex {
     macs: HashMap<u64, u32>,
     // WP14.2: membership stands in for the adoption mark on the DORA path, whose rows do not
     // decode it.
-    /// The keyed hash of a scope, a hardware type and a `chaddr`, to the adopted rows of that
-    /// hardware address there and whether each one's identity was guessed (the guessed-identity rule).
-    adopted: HashMap<u64, Vec<(Key, bool)>>,
+    /// The rows that carry an adoption mark.
+    adopted: HashSet<Key>,
     hasher: RandomState,
     revision: Revision,
     /// The revision up to which the table holds every change of the rows: the image it was
@@ -271,19 +270,14 @@ impl LeaseIndex {
         let counted = (lease.state == BindingState::Active)
             .then(|| super::client_mac(&lease.client))
             .flatten();
-        let adopted = lease.adopted.map(|mark| {
-            let hash = self.hardware_hash(scope, lease.client.htype, &lease.client.chaddr.0);
-            (hash, mark.guessed)
-        });
+        if lease.adopted.is_some() {
+            self.adopted.insert(key);
+        } else if !self.adopted.is_empty() {
+            self.adopted.remove(&key);
+        }
         let row = Row::new(&lease, revision, &mut self.scratch);
         drop(lease);
         let previous = self.rows.insert(key, row);
-        if let Some(previous) = &previous {
-            self.unadopt(previous, key);
-        }
-        if let Some((hash, guessed)) = adopted {
-            self.adopted.entry(hash).or_default().push((key, guessed));
-        }
         if revision > self.revision {
             self.revision = revision;
         }
@@ -308,7 +302,7 @@ impl LeaseIndex {
     pub fn take(&mut self, vrf: VrfId, addr: Ipv4Addr) -> Option<Lease> {
         let row = self.rows.remove(&(vrf, addr))?;
         self.uncount(&row);
-        self.unadopt(&row, (vrf, addr));
+        self.adopted.remove(&(vrf, addr));
         let mut identity = [0u8; MAX_IDENTITY];
         let len = row.client().identity(&mut identity);
         self.detach(row.scope, &identity[..len], (vrf, addr));
@@ -334,25 +328,6 @@ impl LeaseIndex {
             && let Some(mac) = row.client().mac_for_limits()
         {
             self.count_mac(row.scope, mac, false);
-        }
-    }
-
-    fn hardware_hash(&self, scope: PrefixId, htype: u8, chaddr: &[u8]) -> u64 {
-        self.hasher.hash_one((scope, b'a', htype, chaddr))
-    }
-
-    /// Takes the row at `key` that leaves the table out of the adopted rows.
-    fn unadopt(&mut self, row: &Row, key: Key) {
-        if self.adopted.is_empty() {
-            return;
-        }
-        let client = row.client();
-        let hash = self.hardware_hash(row.scope, client.htype(), client.chaddr());
-        if let Some(keys) = self.adopted.get_mut(&hash) {
-            keys.retain(|(held, _)| *held != key);
-            if keys.is_empty() {
-                self.adopted.remove(&hash);
-            }
         }
     }
 
@@ -508,53 +483,47 @@ impl LeaseTable for LeaseIndex {
             .map_or(0, |count| *count as usize)
     }
 
-    fn guessed(
+    fn adopted_row(
         &self,
         scope: PrefixId,
-        htype: u8,
-        chaddr: &[u8],
+        key: &[u8],
+        at: Option<Ipv4Addr>,
         now: Timestamp,
     ) -> Option<LeaseView<'_>> {
-        // Nothing to hash on a node without adopted rows: the miss of a new client.
-        if self.adopted.is_empty() {
+        // Nothing to probe on a node without adopted rows: the miss of a new client.
+        if self.adopted.is_empty() || 2 + key.len() > MAX_IDENTITY {
             return None;
         }
-        let keys = self
-            .adopted
-            .get(&self.hardware_hash(scope, htype, chaddr))?;
-        let mut found = None;
-        // A hash collision shares an entry: only the rows of this hardware address count.
-        for (key, guessed) in keys {
-            let Some(row) = self.rows.get(key) else {
+        let mut best = None;
+        let mut probe = [0u8; MAX_IDENTITY];
+        // At most three probes of the client index, one per stored form of the key.
+        for form in super::ADOPTED_FORMS {
+            let len = 2 + key.len();
+            probe[..2].copy_from_slice(&form);
+            probe[2..len].copy_from_slice(key);
+            let Some(keys) = self.clients.get(&self.client_hash(scope, &probe[..len])) else {
                 continue;
             };
-            let client = row.client();
-            if row.scope != scope
-                || client.htype() != htype
-                || client.chaddr() != chaddr
-                || row.state != BindingState::Active
-                || row.ends <= super::batch::reuse_now(now, row.cltt)
-            {
-                continue;
+            for held in keys.as_slice() {
+                let Some(row) = self.rows.get(held) else {
+                    continue;
+                };
+                if !self.adopted.contains(held)
+                    || row.scope != scope
+                    || row.state != BindingState::Active
+                    || !row.client().is(&probe[..len])
+                {
+                    continue;
+                }
+                let bound = row.ends > super::batch::reuse_now(now, row.cltt);
+                let rank = super::adopted_rank(bound, held.1, at, row.cltt);
+                if best.is_none_or(|(top, _)| rank > top) {
+                    best = Some((rank, *held));
+                }
             }
-            if found.is_some() {
-                return None;
-            }
-            found = Some((*key, *guessed, row));
         }
-        let (key, guessed, row) = found?;
-        guessed.then(|| row.view(key.0, key.1))
-    }
-
-    fn is_adopted_unguessed(&self, lease: &LeaseView<'_>) -> bool {
-        !self.adopted.is_empty()
-            && self
-                .adopted
-                .get(&self.hardware_hash(lease.scope, lease.client.htype(), lease.client.chaddr()))
-                .is_some_and(|keys| {
-                    keys.iter()
-                        .any(|(key, guessed)| *key == (lease.vrf, lease.addr) && !guessed)
-                })
+        let (_, (vrf, addr)) = best?;
+        self.get(vrf, addr)
     }
 }
 

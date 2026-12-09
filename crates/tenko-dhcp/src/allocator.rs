@@ -3,12 +3,12 @@
 //! The order is fixed by the plan: the client's reservation wins while no other client's lease
 //! or offer holds it ([`Request::free_reservation`], where a reservation by MAC counts every
 //! identity form of its hardware address as the client); then its unexpired lease, by its
-//! identity or as the client of a takeover's guessed identity ([`Request::own_lease`]); then the
-//! address it asks for (option 50 or `ciaddr`) when that one is free; then a free
-//! address of a pool. An address is free when it lies in a pool of the scope, is not
-//! excluded, is not reserved for another client, no committed lease of another client
-//! blocks it, no unexpired offer holds it for another client ([`OfferHold`]) and this node
-//! owns it ([`PoolOwnership`]). Every lease time comes from [`grant_time`].
+//! identity or as the client of a takeover's adopted row by Windows' key
+//! ([`Request::own_lease`]); then the address it asks for (option 50 or `ciaddr`) when that
+//! one is free; then a free address of a pool. An address is free when it lies in a pool of
+//! the scope, is not excluded, is not reserved for another client, no committed lease of
+//! another client blocks it, no unexpired offer holds it for another client ([`OfferHold`])
+//! and this node owns it ([`PoolOwnership`]). Every lease time comes from [`grant_time`].
 //!
 //! [`ReferenceAllocator`] walks the pools in address order and is the oracle; WP7.3's
 //! allocator walks them in a hashed order (so two nodes in Phase 5 do not collide on the
@@ -16,11 +16,14 @@
 
 use std::net::Ipv4Addr;
 
-use tenko_core::{PrefixId, Timestamp, dhcp::LeaseTimes};
+use tenko_core::{
+    PrefixId, Timestamp,
+    dhcp::{LeaseTimes, lease::MAX_IDENTITY},
+};
 
 use crate::{
     image::{ConfigImage, PoolImage, ReservationImage, ScopeImage},
-    lease::{LeaseTable, LeaseView, batch::reuse_now, is_hardware_form},
+    lease::{LeaseTable, LeaseView, batch::reuse_now, is_adopted_form, windows_key},
 };
 
 // WP8.4: the class and policy restrictions on which addresses a client may get.
@@ -200,8 +203,8 @@ impl<'a> Request<'a> {
     fn taken(&self, scope: &ScopeImage, addr: Ipv4Addr, mac: Option<&[u8]>) -> bool {
         let row = self.leases.get(scope.vrf, addr);
         let blocks = |lease: &LeaseView<'_>| lease.blocks(reuse_now(self.now, lease.cltt));
-        // WP14.2: the client's own row is never taken by an offer: under a guessed identity
-        // the other form of its hardware address may hold an offer of it.
+        // WP14.2: the client's own row is never taken by an offer: another form of an adopted
+        // row's key may hold an offer of it.
         if row
             .as_ref()
             .is_some_and(|lease| blocks(lease) && self.is_client(lease))
@@ -218,44 +221,46 @@ impl<'a> Request<'a> {
             .held_for_other(scope.prefix, addr, mac.unwrap_or(self.identity), self.now)
     }
 
-    // WP14.2: a takeover's guessed identity ([`crate::lease::is_hardware_form`]).
-    /// The client's bound row in `scope`: by its identity, else the row of a guessed
-    /// identity whose client it is ([`Request::guessed_row`]).
+    // WP14.2: a takeover's adopted rows ([`crate::lease::windows_key`]).
+    /// The client's row in `scope`: its bound row by its identity, else the adopted row of
+    /// its Windows key, also one that ended but was not yet expired by the expiry round, so
+    /// that the client gets that address and its names back.
     pub fn own_lease(&self, scope: &ScopeImage) -> Option<LeaseView<'a>> {
         let bound = |lease: &LeaseView<'_>| lease.is_bound(reuse_now(self.now, lease.cltt));
         self.leases
             .by_client(scope.prefix, self.identity)
             .filter(bound)
-            .or_else(|| self.guessed_row(scope.prefix))
+            .or_else(|| self.adopted_row(scope.prefix, self.requested))
     }
 
-    /// The only adopted row of `scope` with the client's hardware address, when its
-    /// identity was guessed, it is bound, and the client presents either form of that
-    /// address.
-    pub fn guessed_row(&self, scope: PrefixId) -> Option<LeaseView<'a>> {
-        // The hardware identity is `0`, `htype`, `chaddr` (`write_identity`).
-        let [_, htype, chaddr @ ..] = self.hardware else {
-            return None;
-        };
-        self.leases
-            .guessed(scope, *htype, chaddr, self.now)
-            .filter(|row| {
-                let row_hardware = (row.client.htype(), row.client.chaddr());
-                is_hardware_form(row_hardware, (*htype, chaddr), self.identity)
-            })
+    /// The adopted row of `scope` of the client's Windows key, bound or not
+    /// ([`LeaseTable::adopted_row`]); of several, the one at `at` when given.
+    fn adopted_row(&self, scope: PrefixId, at: Option<Ipv4Addr>) -> Option<LeaseView<'a>> {
+        let key = windows_key(self.identity)?;
+        self.leases.adopted_row(scope, key, at, self.now)
     }
 
-    /// Whether the client is `lease`'s: by its identity, or by a guessed identity's rule.
+    /// The bound adopted row of `scope` whose client this is by Windows' key: the row the
+    /// client holds; of several, the one at `at` when given, else the latest.
+    pub fn adopted_holding(&self, scope: PrefixId, at: Option<Ipv4Addr>) -> Option<LeaseView<'a>> {
+        self.adopted_row(scope, at)
+            .filter(|row| row.is_bound(reuse_now(self.now, row.cltt)))
+    }
+
+    /// Whether the client is `lease`'s: by its identity, or as the client of the adopted row
+    /// [`Request::adopted_holding`] picks at its address.
     pub fn is_client(&self, lease: &LeaseView<'_>) -> bool {
-        // Only a row of the client's MAC address can be its guessed row: a pool scan looks
-        // it up for that row alone.
-        let same_mac = matches!(self.hardware, [_, htype, chaddr @ ..]
-            if *htype == lease.client.htype() && chaddr == lease.client.chaddr());
-        is_client(lease, self.identity)
-            || same_mac
-                && self
-                    .guessed_row(lease.scope)
-                    .is_some_and(|row| (row.vrf, row.addr) == (lease.vrf, lease.addr))
+        if is_client(lease, self.identity) {
+            return true;
+        }
+        // Only a row stored under the client's key can be its adopted row: a pool scan looks
+        // the row up for that one alone.
+        let mut held = [0u8; MAX_IDENTITY];
+        let len = lease.client.identity(&mut held);
+        windows_key(self.identity).is_some_and(|key| is_adopted_form(&held[..len], key))
+            && self
+                .adopted_holding(lease.scope, Some(lease.addr))
+                .is_some_and(|row| (row.vrf, row.addr) == (lease.vrf, lease.addr))
     }
 
     /// Whether `reservation` is the client's own.

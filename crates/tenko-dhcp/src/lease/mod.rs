@@ -112,42 +112,59 @@ pub trait LeaseTable {
         0
     }
 
-    // WP14.2: the guessed identity of a takeover's row ([`is_hardware_form`]).
-    /// The adopted row of `scope` with hardware address `htype` and `chaddr` whose
-    /// identity was guessed, when it is the only adopted row of the scope with that address
-    /// bound at `now` (an ended row that keeps its mark does not count). A table without
-    /// adopted rows answers none.
-    fn guessed(
+    // WP14.2: Windows' key on a takeover's rows ([`windows_key`]).
+    /// The adopted row of `scope` stored under Windows' key `key` ([`is_adopted_form`]),
+    /// active and not yet expired by the expiry round: of several, the one [`adopted_rank`]
+    /// puts first. Bound or not; the caller decides. A table without adopted rows answers
+    /// none.
+    fn adopted_row(
         &self,
         scope: PrefixId,
-        htype: u8,
-        chaddr: &[u8],
+        key: &[u8],
+        at: Option<Ipv4Addr>,
         now: Timestamp,
     ) -> Option<LeaseView<'_>> {
-        let _ = (scope, htype, chaddr, now);
+        let _ = (scope, key, at, now);
         None
-    }
-
-    /// Whether `lease` is an adopted row whose identity was not guessed, which its first
-    /// REQUEST commits to clear the mark (a guessed identity's mark stays, so the renewal
-    /// cache serves it).
-    fn is_adopted_unguessed(&self, lease: &LeaseView<'_>) -> bool {
-        let _ = lease;
-        false
     }
 }
 
-// WP14.2 (owner decision F210): a deviation from RFC 2131 section 4.2 for a takeover's
-// rows, as Windows kept both forms as one key; Kea's `match-client-id false` is the
-// precedent.
-/// Whether a request of hardware address `request` and identity `identity` is the client of
-/// a row of hardware address `row` whose identity a takeover guessed: the hardware addresses
-/// are equal and `identity` is one of the two forms that address gives, no option 61 or
-/// option 61 of the hardware type and the address (RFC 2132 section 9.14). Any other
-/// identifier is another client. The one test of the rule; the callers check the mark.
-pub fn is_hardware_form(row: (u8, &[u8]), request: (u8, &[u8]), identity: &[u8]) -> bool {
+// WP14.2 (owner decision F210 and its follow-up): a deviation from RFC 2131 section 4.2 for
+// a takeover's rows. Windows stores every client identifier without its type octet and keys
+// a client by it, so two identifiers that differ only in that octet are one client there.
+/// Windows' key of a client identity ([`ClientKey::identity`]): option 61 without its first
+/// (type) octet, else the `chaddr`; none when empty. A request is the client of a bound
+/// adopted row when the keys are equal, whatever its type octet, `htype` or `chaddr`. The one
+/// home of the rule.
+pub fn windows_key(identity: &[u8]) -> Option<&[u8]> {
     // The identity is `0`, `htype`, `chaddr`, or `1` and option 61 (`write_identity`).
-    row == request && matches!(identity, [0 | 1, htype, chaddr @ ..] if (*htype, chaddr) == row)
+    match identity {
+        [0 | 1, _, key @ ..] if !key.is_empty() => Some(key),
+        _ => None,
+    }
+}
+
+/// The first two octets of the identities an adopted row is stored under: option 61 of type
+/// 1 or 255, or no option 61 with `htype` 1 (the type octet the adoption restores from
+/// Windows' DHCID). The lookups probe these and nothing else.
+pub const ADOPTED_FORMS: [[u8; 2]; 3] = [[1, 1], [1, 0xff], [0, 1]];
+
+/// Whether `identity` is an adopted row's stored form of Windows' key `key`.
+pub fn is_adopted_form(identity: &[u8], key: &[u8]) -> bool {
+    matches!(identity, [tag, kind, rest @ ..]
+        if rest == key && ADOPTED_FORMS.contains(&[*tag, *kind]))
+}
+
+/// The order of the adopted rows of one key: a bound row first, then the one at the address
+/// asked for (`ciaddr` or option 50), then the latest `cltt` and the highest address, as
+/// [`LeaseTable::by_client`] picks among a client's rows. Every path takes the first.
+pub fn adopted_rank(
+    bound: bool,
+    addr: Ipv4Addr,
+    at: Option<Ipv4Addr>,
+    cltt: Timestamp,
+) -> (bool, bool, Timestamp, Ipv4Addr) {
+    (bound, at == Some(addr), cltt, addr)
 }
 
 /// The MAC address of a lease's client for the limits: the six octets of an Ethernet or
@@ -261,33 +278,26 @@ impl LeaseTable for MemLeaseTable {
             .count()
     }
 
-    fn guessed(
+    fn adopted_row(
         &self,
         scope: PrefixId,
-        htype: u8,
-        chaddr: &[u8],
+        key: &[u8],
+        at: Option<Ipv4Addr>,
         now: Timestamp,
     ) -> Option<LeaseView<'_>> {
-        let mut adopted = self.rows.values().filter(|lease| {
-            lease.adopted.is_some()
-                && lease.is_bound(batch::reuse_now(now, lease.cltt))
-                && lease.scope == scope
-                && lease.client.htype == htype
-                && lease.client.chaddr.0 == chaddr
-        });
-        match (adopted.next(), adopted.next()) {
-            (Some(lease), None) if lease.adopted.is_some_and(|mark| mark.guessed) => {
-                Some(LeaseView::of(lease))
-            }
-            _ => None,
-        }
-    }
-
-    fn is_adopted_unguessed(&self, lease: &LeaseView<'_>) -> bool {
         self.rows
-            .get(&(lease.vrf, lease.addr))
-            .and_then(|row| row.adopted)
-            .is_some_and(|mark| !mark.guessed)
+            .values()
+            .filter(|lease| {
+                lease.adopted.is_some()
+                    && lease.scope == scope
+                    && lease.state == BindingState::Active
+                    && is_adopted_form(&lease.client.identity(), key)
+            })
+            .max_by_key(|lease| {
+                let bound = lease.is_bound(batch::reuse_now(now, lease.cltt));
+                adopted_rank(bound, lease.addr, at, lease.cltt)
+            })
+            .map(LeaseView::of)
     }
 }
 
@@ -462,21 +472,17 @@ impl PendingChange {
         }
     }
 
-    /// Whether the change's client is the client of `held`, a bound adopted row whose
-    /// identity was guessed, by either form of its hardware address ([`is_hardware_form`]).
-    /// This is the commit-time recheck against the row held then; that `held` is the only
-    /// bound adopted row of its MAC address in the scope is the engine's check
-    /// ([`LeaseTable::guessed`]), which the committer cannot see.
-    pub fn is_guessed_form_of(&self, held: &Lease) -> bool {
+    /// Whether the change's client is the client of `held`, a bound adopted row, by Windows'
+    /// key ([`windows_key`]). The commit-time recheck against the row held then; which of
+    /// several rows of one key the client asked for is the engine's choice
+    /// ([`adopted_rank`]), which the committer cannot see.
+    pub fn is_adopted_client_of(&self, held: &Lease) -> bool {
         let mut identity = [0u8; MAX_IDENTITY];
         let len = self.identity(&mut identity);
-        held.adopted.is_some_and(|mark| mark.guessed)
+        held.adopted.is_some()
             && held.is_bound(batch::reuse_now(self.cltt, held.cltt))
-            && is_hardware_form(
-                (held.client.htype, &held.client.chaddr.0),
-                (self.htype, self.chaddr.as_slice()),
-                &identity[..len],
-            )
+            && windows_key(&identity[..len])
+                .is_some_and(|key| is_adopted_form(&held.client.identity(), key))
     }
 
     /// The client identity, written into `out`; its length.
@@ -528,15 +534,15 @@ impl PendingChange {
             client_fqdn: fp.client_fqdn,
             architecture: fp.architecture,
         });
-        // WP14.2: the row of a guessed identity keeps it; the client may present either form.
-        let guessed = previous.filter(|held| self.is_guessed_form_of(held));
+        // WP14.2: an adopted row keeps its identity, whatever form of its key the client sends.
+        let adopted = previous.filter(|held| self.is_adopted_client_of(held));
         let same_client =
-            guessed.is_some() || previous.is_some_and(|held| held.client == self.client());
+            adopted.is_some() || previous.is_some_and(|held| held.client == self.client());
         Lease {
             addr: self.addr,
             vrf: self.vrf,
             scope: self.scope,
-            client: guessed.map_or_else(|| self.client(), |held| held.client.clone()),
+            client: adopted.map_or_else(|| self.client(), |held| held.client.clone()),
             state: self.state,
             cltt: self.cltt,
             ends: self.ends,
@@ -586,17 +592,15 @@ impl PendingChange {
             // ADR 0031: the lease row is the observation; nothing records a fact's write.
             observed_at: None,
             granted: Some(self.granted(previous.filter(|_| same_client))),
-            // WP14.0: the first REQUEST of an adopted client clears the adoption mark; WP14.2:
-            // a guessed identity's mark stays while the same client holds the binding, so
-            // that both forms stay its own until the row is released or ends.
+            // WP14.2: the adoption mark stays while the same client holds the binding, so that
+            // every form of its key stays its own until the row is released or ends.
             adopted: previous
                 .filter(|held| {
                     same_client
                         && self.state == BindingState::Active
                         && held.is_bound(batch::reuse_now(self.cltt, held.cltt))
                 })
-                .and_then(|held| held.adopted)
-                .filter(|mark| mark.guessed),
+                .and_then(|held| held.adopted),
         }
     }
 

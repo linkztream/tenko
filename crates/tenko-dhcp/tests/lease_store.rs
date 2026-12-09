@@ -493,7 +493,7 @@ async fn stopping_fails_what_is_still_queued() {
     assert!(done[0].outcome.is_err());
 }
 
-// WP14.2: a takeover's guessed identity at the committer.
+// WP14.2: a takeover's adopted row at the committer.
 
 /// A bound row of client `k` at 192.0.2.60 with a host name and the identity a takeover
 /// guesses (option 61 of type 1 with the MAC address), adopted with `guessed` when given.
@@ -519,8 +519,8 @@ fn adopted_row(vrf: VrfId, scope: PrefixId, k: u32, adopted: Option<bool>) -> Le
     lease
 }
 
-/// Client `k`'s renewal of 192.0.2.60; an even `k` below 256 sends no option 61, the
-/// other form of its hardware address.
+/// Client `k`'s renewal of 192.0.2.60; an even `k` below 256 sends no option 61, another
+/// form of the row's Windows key.
 fn renewal(vrf: VrfId, scope: PrefixId, k: u32) -> PendingChange {
     change(
         LeaseEventKind::Renewed,
@@ -556,7 +556,7 @@ async fn commit_over(
 }
 
 #[tokio::test]
-async fn the_other_form_renews_a_guessed_row_and_keeps_its_identity_and_mark() {
+async fn another_form_renews_an_adopted_row_and_keeps_its_identity_and_mark() {
     let (vrf, scope) = (VrfId::generate(), PrefixId::generate());
     let held = adopted_row(vrf, scope, 2, Some(true));
     let (outcome, row, _) = commit_over(held.clone(), &renewal(vrf, scope, 2)).await;
@@ -577,22 +577,20 @@ async fn the_other_form_renews_a_guessed_row_and_keeps_its_identity_and_mark() {
 }
 
 #[tokio::test]
-async fn the_other_form_of_a_row_that_lost_its_guess_before_the_commit_is_refused() {
+async fn another_form_of_a_row_that_lost_its_mark_before_the_commit_is_refused() {
     let (vrf, scope) = (VrfId::generate(), PrefixId::generate());
-    for adopted in [None, Some(false)] {
-        let held = adopted_row(vrf, scope, 2, adopted);
-        let (outcome, row, refused) = commit_over(held.clone(), &renewal(vrf, scope, 2)).await;
-        assert!(
-            matches!(outcome, Err(CommitError::Refused(_))),
-            "{adopted:?}"
-        );
-        assert_eq!(refused, 1);
-        assert_eq!(row, held, "{adopted:?}");
-    }
+    let held = adopted_row(vrf, scope, 2, None);
+    let (outcome, row, refused) = commit_over(held.clone(), &renewal(vrf, scope, 2)).await;
+    assert!(
+        matches!(outcome, Err(CommitError::Refused(_))),
+        "{outcome:?}"
+    );
+    assert_eq!(refused, 1);
+    assert_eq!(row, held);
 }
 
 #[tokio::test]
-async fn after_a_release_the_other_form_is_another_client_and_carries_nothing_over() {
+async fn after_a_release_another_form_is_another_client_and_carries_nothing_over() {
     let (vrf, scope) = (VrfId::generate(), PrefixId::generate());
     let mut released = adopted_row(vrf, scope, 2, Some(true));
     released.state = BindingState::Released;
