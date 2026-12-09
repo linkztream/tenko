@@ -1363,8 +1363,11 @@ impl UpdateSink for Nowhere {
     fn submit(&self, _: &[u8], _: &Conn, _: ReplyPath) {}
 }
 
+/// A sender in a prefix IPAM knows: the node's default `exempt_known` exempts it.
+const KNOWN: &str = "198.51.100.10";
+
 /// A responder over the lab's catalog with an update path and the node's limiter at
-/// `responses` and `errors` a second.
+/// `responses` and `errors` a second, exempting the prefix of [`KNOWN`] as IPAM would.
 fn limited(lab: &Lab, responses: u32, errors: u32) -> Responder<Authoritative> {
     let settings = LimitSettings {
         rrl: Some(RrlSettings {
@@ -1375,7 +1378,11 @@ fn limited(lab: &Lab, responses: u32, errors: u32) -> Responder<Authoritative> {
         ..LimitSettings::default()
     };
     Responder::new(
-        Authoritative::new(lab.catalog.clone()).with_rate_limiter(Arc::new(Limiter::new(settings))),
+        Authoritative::new(lab.catalog.clone()).with_rate_limiter(Arc::new(
+            Limiter::new(settings).with_known_exempt(Arc::new(|client: IpAddr| {
+                matches!(client, IpAddr::V4(v4) if v4.octets()[..3] == [198, 51, 100])
+            })),
+        )),
         CookieSecret::with_secret([5; 16]),
     )
     .with_updates(Arc::new(Nowhere))
@@ -1418,8 +1425,9 @@ fn admitted(
 /// DNS-17: UDP updates through the responder at each profile's defaults. A domain
 /// controller's registration round passes, and the sender's own bucket limits it above
 /// its rate plus the burst; another sender of its /24 and the /24's error answers are not
-/// limited by it; a second later the sender has a second's tokens again. A limited update
-/// counts in the limiter and never leaves the query path.
+/// limited by it; a sender the node exempts (here one IPAM knows) is never limited; a second
+/// later the sender has a second's tokens again. A limited update counts in the limiter and
+/// never leaves the query path.
 #[tokio::test]
 async fn a_sender_has_its_own_update_bucket_at_the_node_defaults() {
     let lab = lab().await;
@@ -1463,6 +1471,11 @@ async fn a_sender_has_its_own_update_bucket_at_the_node_defaults() {
             ask(&responder, s, &outside, "192.0.2.12", start),
             (Reply::Send, false),
             "{profile}: the /24's error answers"
+        );
+        assert_eq!(
+            admitted(&responder, s, &update, KNOWN, 1_000, start),
+            1_000,
+            "{profile}: an exempt sender is never limited"
         );
         let later = start + Duration::from_secs(1);
         let rate = usize::try_from(responses).expect("small");

@@ -17,7 +17,9 @@
 //!   IPv6 /64), apart from the errors of its prefix: it fills at `responses_per_second`,
 //!   holds [`limiter::UPDATE_BURST`] more and never runs into debt, so that the burst of a
 //!   domain controller registering its records at start passes and a flood is limited to
-//!   the rate. No sender is exempt: the source of a UDP packet can be spoofed.
+//!   the rate. An exempt sender (below) skips the bucket as it skips RRL: its source can be
+//!   forged, but no unsigned UDP answer to an update is larger than the update, so a
+//!   forger gains no amplification.
 //! - **Per-client limits**: queries per second per client address (an IPv6 client by its
 //!   /64) with a burst; a query over the limit is dropped before the lookup.
 //!
