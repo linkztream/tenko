@@ -204,14 +204,16 @@ pub enum AuthError {
         /// The open run.
         run: tenko_core::DelegationId,
     },
-    /// A takeover run still has a mirror or an unserved zone: a person deletes them before
-    /// closing the run.
-    #[error("the run still has mirrors or unserved zones; delete them first")]
+    /// A takeover run still has an open takeover job, a mirror or an unserved zone: they end,
+    /// or a person deletes them, before the run is closed.
+    #[error("the run still has open takeover jobs, mirrors or unserved zones")]
     RunBusy {
         /// The mirrors, comma-separated.
         mirrors: String,
         /// The names of the unserved zones, comma-separated.
         zones: String,
+        /// The open takeover and revert jobs of the run, comma-separated.
+        jobs: String,
     },
     /// A takeover run's window cannot be bound: what is not ready (`missing`, `hash`, `losses`,
     /// `pair`, `zones`, `extra`), the parameter that names the plan's object (`server`, `zone`)
@@ -414,9 +416,15 @@ impl Coded for AuthError {
             }
             Self::RunPlan { run } => BTreeMap::from([("run", run.to_string())]),
             Self::RunSite(controller) => BTreeMap::from([("controller", controller.clone())]),
-            Self::RunBusy { mirrors, zones } => {
-                BTreeMap::from([("mirrors", mirrors.clone()), ("zones", zones.clone())])
-            }
+            Self::RunBusy {
+                mirrors,
+                zones,
+                jobs,
+            } => BTreeMap::from([
+                ("mirrors", mirrors.clone()),
+                ("zones", zones.clone()),
+                ("jobs", jobs.clone()),
+            ]),
             Self::RunBinding(reason, key, name) => {
                 BTreeMap::from([("reason", (*reason).to_owned()), (*key, name.clone())])
             }

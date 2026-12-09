@@ -4148,7 +4148,7 @@ export interface paths {
         put?: never;
         /**
          * Close a takeover run
-         * @description Scope: `migrate.write`, an interactive session that signed in within five minutes. A person decides that the run is over, done or abandoned: its record and plan are deleted and the delegated sessions of its sittings end, so that its domain takes a new run, with any plan. Refused while a mirror of the run exists, or an unserved zone the run created (a served one is what the run produced and does not count). Audited as `migrate.run.close`.
+         * @description Scope: `migrate.write`, an interactive session that signed in within five minutes. A person decides that the run is over, done or abandoned: its record and plan are deleted and the delegated sessions of its sittings end, so that its domain takes a new run, with any plan. Refused while a takeover or revert job its delegated session started is not final, a mirror of the run exists, or an unserved zone the run created (a served one is what the run produced and does not count). Audited as `migrate.run.close`.
          */
         post: operations["close_run"];
         delete?: never;
@@ -46970,7 +46970,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
-            /** @description A mirror of the run or an unserved zone it created exists; `params.mirrors` names the mirrors and `params.zones` the zones, comma-separated (`migrate.run.busy`); or a sitting joined meanwhile (`auth.conflict`) */
+            /** @description A takeover or revert job of the run is not final, or a mirror of the run or an unserved zone it created exists; `params.jobs` names the jobs, `params.mirrors` the mirrors and `params.zones` the zones, comma-separated, the jobs checked first (`migrate.run.busy`); or the run changed meanwhile: a sitting joined or a takeover started (`auth.conflict`) */
             409: {
                 headers: {
                     [name: string]: unknown;

@@ -1315,6 +1315,94 @@ async fn a_person_closes_a_run_once_its_mirrors_are_gone() {
     assert_ne!(next.delegation, session.delegation);
 }
 
+/// The close expects the run row at the revision its caller read: a takeover started in
+/// between (its start puts the run row unchanged) fails the close, which changes nothing.
+#[tokio::test]
+async fn a_close_fails_against_a_takeover_started_after_its_read() {
+    use tenko_core::migrate::tables::{RUN_PLANS, RUNS};
+    use tenko_store::ReadViewExt as _;
+    let (env, admin, _app) = served().await;
+    let run = delegated(&env, &admin, SCRIPT).await.delegation;
+    let person = env
+        .ctx_for(&tenko_core::Credentials::Session(admin))
+        .await
+        .expect("the administrator");
+    let view = || env.store.read(tenko_store::ReadConsistency::Local);
+    let (row, read) = (view().await.expect("a view"))
+        .get_typed(&RUNS, &run)
+        .expect("read")
+        .expect("the run");
+    let mut start = tenko_store::WriteBatch::new(person.principal.clone(), Timestamp::now());
+    start.put_typed(&RUNS, &run, &row).expect("encode");
+    env.store.propose(start).await.expect("the start");
+    let stale = env.service.close_run(&person, run, read).await;
+    assert!(
+        matches!(stale, Err(tenko_auth::AuthError::Conflict)),
+        "{stale:?}"
+    );
+    let after = view().await.expect("a view");
+    let (_, now) = (after.get_typed(&RUNS, &run).expect("read")).expect("the run stays");
+    assert!(after.get_typed(&RUN_PLANS, &run).expect("read").is_some());
+    env.service
+        .close_run(&person, run, now)
+        .await
+        .expect("closed at the revision read");
+}
+
+/// A run whose delegated session has a takeover or revert job that is not final is busy,
+/// `params.jobs` naming them; its cleanup job and a person's takeover job do not count.
+#[tokio::test]
+async fn a_run_with_an_open_takeover_job_is_busy() {
+    use tenko_jobs::{JobEngine, JobSpec, ManualStep, ManualTask};
+    let (env, admin, app) = served().await;
+    let run = delegated(&env, &admin, SCRIPT).await.delegation;
+    let person = env
+        .ctx_for(&tenko_core::Credentials::Session(admin.clone()))
+        .await
+        .expect("the administrator");
+    let session = tenko_core::RequestCtx::new(tenko_core::Principal::User {
+        id: tenko_core::UserId::generate(),
+        session: tenko_core::SessionId::generate(),
+        strength: tenko_core::AuthStrength::Password,
+        delegation: Some(run),
+    });
+    let engine = JobEngine::new(env.store.clone(), tenko_jobs::EngineConfig::default());
+    let submit = |kind: &'static str, cx| {
+        let task = ManualTask {
+            instruction: tenko_core::MessageKey::from_static("migrate.test.step"),
+            args: std::collections::BTreeMap::new(),
+            undo: None,
+        };
+        let spec = JobSpec {
+            kind: tenko_jobs::JobKind::from_static(kind),
+            title: tenko_core::MessageKey::from_static("migrate.test.title"),
+            targets: Vec::new(),
+            steps: vec![ManualStep::spec(&task, None).expect("task encodes")],
+            timeout: Duration::from_secs(3_600),
+            group: None,
+            group_limit: None,
+            idempotency: None,
+            node: None,
+        };
+        let engine = engine.clone();
+        async move { engine.submit(spec, cx).await.expect("submit") }
+    };
+    let takeover = submit("migrate.takeover", &session).await;
+    let revert = submit("migrate.takeover.revert", &session).await;
+    submit("migrate.takeover.cleanup", &session).await;
+    submit("migrate.takeover", &person).await;
+    let close = format!("/migrate/runs/{run}/close");
+    let busy = send(&app, from(SCRIPT, "POST", &close, Cookie(&admin), None)).await;
+    busy.assert_problem(409, "migrate.run.busy");
+    assert_eq!(busy.body["params"]["jobs"], format!("{takeover},{revert}"));
+    for job in [takeover, revert] {
+        engine.cancel(job, &person).await.expect("cancel");
+    }
+    send(&app, from(SCRIPT, "POST", &close, Cookie(&admin), None))
+        .await
+        .assert_status(204);
+}
+
 mod mirrors;
 mod prepare;
 mod window;

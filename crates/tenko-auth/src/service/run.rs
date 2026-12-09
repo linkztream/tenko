@@ -4,7 +4,7 @@
 use std::{collections::BTreeMap, net::IpAddr};
 
 use tenko_core::{
-    Authenticated, DelegationId, MirrorId, ObjectRef, Principal, RequestCtx, Timestamp,
+    Authenticated, DelegationId, MirrorId, ObjectRef, Principal, RequestCtx, Revision, Timestamp,
     audit::AuditDraft,
     auth::Delegated,
     dns::{Zone, ZoneId, tables::ZONES},
@@ -195,16 +195,24 @@ impl AuthService {
     /// abandoned. Its three rows and the delegated sessions of its sittings are deleted in one
     /// batch, so that its domain takes a new run with any plan. A session of a sitting the run
     /// no longer lists reaches nothing but its own sign-out, as every session without a run.
-    /// The caller has checked the person's right and fresh sign-in.
+    /// The caller has checked the person's right and fresh sign-in, and, in the view in which
+    /// it read the run row at `expected`, that no job of the run is open: the batch expects
+    /// that revision, so a takeover started since (its start puts the run row) fails the close.
     ///
     /// # Errors
     ///
     /// [`AuthError::NoObject`] (`migrate.run.not_found`), [`AuthError::RunBusy`] while a
-    /// mirror of the run or an unserved zone it created exists, [`AuthError::Conflict`] when a
-    /// sitting joined meanwhile, or a store error.
-    pub async fn close_run(&self, ctx: &RequestCtx, id: DelegationId) -> Result<(), AuthError> {
+    /// mirror of the run or an unserved zone it created exists, [`AuthError::Conflict`] when
+    /// the run row is no longer at `expected` (a sitting joined, a takeover started), or a
+    /// store error.
+    pub async fn close_run(
+        &self,
+        ctx: &RequestCtx,
+        id: DelegationId,
+        expected: Revision,
+    ) -> Result<(), AuthError> {
         let view = self.view().await?;
-        let (run, revision) = view.get_typed(&RUNS, &id)?.ok_or(NO_RUN)?;
+        let (run, _) = view.get_typed(&RUNS, &id)?.ok_or(NO_RUN)?;
         let mut mirrors = Vec::new();
         for entry in &run.mirrors {
             if view.get_typed(&MIRRORS, &entry.mirror)?.is_some() {
@@ -221,6 +229,7 @@ impl AuthService {
             return Err(AuthError::RunBusy {
                 mirrors: mirrors.join(","),
                 zones: zones.join(","),
+                jobs: String::new(),
             });
         }
         let mut sessions = Vec::new();
@@ -232,7 +241,7 @@ impl AuthService {
             )?);
         }
         let mut batch = WriteBatch::for_request(ctx);
-        batch.expect_typed(&RUNS, &id, Some(revision));
+        batch.expect_typed(&RUNS, &id, Some(expected));
         batch.delete_typed(&RUNS, &id);
         batch.delete_typed(&RUN_PLANS, &id);
         batch.delete_typed(&RUN_DOMAINS, &run.domain.as_str().to_owned());

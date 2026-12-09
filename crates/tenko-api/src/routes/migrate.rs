@@ -57,7 +57,7 @@ use axum::{
 use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
 use tenko_auth::{
-    AuthService,
+    AuthError, AuthService,
     authz::anywhere,
     service::{MirrorTokenTerms, types::SecretString},
 };
@@ -84,6 +84,7 @@ use tenko_migrate::mirror::{
     body::{self, MAX_BODY_BYTES},
     service::{Decoded, NewMirror, blocking},
 };
+use tenko_store::{KeyRange, ReadConsistency, ReadViewExt as _};
 use utoipa::{IntoParams, ToSchema};
 use utoipa_axum::{router::OpenApiRouter, routes};
 
@@ -1183,7 +1184,7 @@ async fn get_run(
     tag = "migrate",
     operation_id = "close_run",
     summary = "Close a takeover run",
-    description = "Scope: `migrate.write`, an interactive session that signed in within five minutes. A person decides that the run is over, done or abandoned: its record and plan are deleted and the delegated sessions of its sittings end, so that its domain takes a new run, with any plan. Refused while a mirror of the run exists, or an unserved zone the run created (a served one is what the run produced and does not count). Audited as `migrate.run.close`.",
+    description = "Scope: `migrate.write`, an interactive session that signed in within five minutes. A person decides that the run is over, done or abandoned: its record and plan are deleted and the delegated sessions of its sittings end, so that its domain takes a new run, with any plan. Refused while a takeover or revert job its delegated session started is not final, a mirror of the run exists, or an unserved zone the run created (a served one is what the run produced and does not count). Audited as `migrate.run.close`.",
     params(("id" = String, Path, description = "Run identifier (UUID)")),
     security(("session" = [])),
     responses(
@@ -1192,7 +1193,7 @@ async fn get_run(
         (status = 401, description = "No valid session", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 403, description = "The principal lacks the scope `migrate.write`, a token was used, or the sign-in is older than five minutes (`auth.step_up_required`)", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 404, description = "No such open run (`migrate.run.not_found`)", body = ProblemDetails, content_type = "application/problem+json"),
-        (status = 409, description = "A mirror of the run or an unserved zone it created exists; `params.mirrors` names the mirrors and `params.zones` the zones, comma-separated (`migrate.run.busy`); or a sitting joined meanwhile (`auth.conflict`)", body = ProblemDetails, content_type = "application/problem+json"),
+        (status = 409, description = "A takeover or revert job of the run is not final, or a mirror of the run or an unserved zone it created exists; `params.jobs` names the jobs, `params.mirrors` the mirrors and `params.zones` the zones, comma-separated, the jobs checked first (`migrate.run.busy`); or the run changed meanwhile: a sitting joined or a takeover started (`auth.conflict`)", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 501, description = "No authentication service (`sys.not_implemented`)", body = ProblemDetails, content_type = "application/problem+json")
     )
 )]
@@ -1209,10 +1210,57 @@ async fn close_run(
     )?;
     let id = parse_id::<DelegationId>("id", &id)?;
     super::needs_a_fresh_session(auth.clone(), &cx, "/migrate/runs/{id}/close").await?;
-    runs_of(auth, "POST", "/migrate/runs/{id}/close")?
-        .close_run(&cx, id)
-        .await?;
+    let runs = runs_of(auth, "POST", "/migrate/runs/{id}/close")?;
+    let view = app.store.read(ReadConsistency::Local).await?;
+    let (_, revision) = view
+        .get_typed(&tenko_core::migrate::tables::RUNS, &id)?
+        .ok_or(AuthError::NoObject {
+            code: tenko_core::migrate::codes::RUN_NOT_FOUND,
+        })?;
+    let jobs = open_run_jobs(view.as_ref(), id)?;
+    if !jobs.is_empty() {
+        return Err(AuthError::RunBusy {
+            mirrors: String::new(),
+            zones: String::new(),
+            jobs: jobs.join(","),
+        }
+        .into());
+    }
+    // The close expects the revision these jobs were read at: a takeover started since puts
+    // the run row, so the close fails instead of ending a run with a job in flight.
+    runs.close_run(&cx, id, revision).await?;
     Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+/// The run's takeover and revert jobs that are not final: those its delegated session
+/// created. A cleanup job (`migrate.takeover.cleanup`) does not count: it needs no session.
+fn open_run_jobs(
+    view: &dyn tenko_store::ReadView,
+    run: DelegationId,
+) -> Result<Vec<String>, tenko_store::StoreError> {
+    use tenko_jobs::{
+        JobState,
+        tables::{BY_STATE, JOBS},
+    };
+    use tenko_migrate::takeover::{job::TAKEOVER_JOB, revert::REVERT_JOB};
+    let mut open = Vec::new();
+    // By the state index: only the jobs not yet final are read, never the whole history.
+    for state in JobState::ALL
+        .into_iter()
+        .filter(|state| !state.is_terminal())
+    {
+        let range = KeyRange::prefix(tenko_core::codec::encode_key(&state));
+        for ((_, id), (), _) in view.scan_typed(&BY_STATE, range, usize::MAX, false)? {
+            let job = view.get_typed(&JOBS, &id)?.map(|(job, _)| job);
+            if job.is_some_and(|job| {
+                job.created.by.delegation() == Some(run)
+                    && [TAKEOVER_JOB, REVERT_JOB].contains(&job.spec.kind.as_str())
+            }) {
+                open.push(id.to_string());
+            }
+        }
+    }
+    Ok(open)
 }
 
 /// `POST /migrate/runs/{id}/window`: the configurations a person binds.
