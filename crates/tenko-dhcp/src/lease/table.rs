@@ -546,7 +546,7 @@ impl LeaseTable for LeaseIndex {
         guessed.then(|| row.view(key.0, key.1))
     }
 
-    fn is_adopted(&self, lease: &LeaseView<'_>) -> bool {
+    fn is_adopted_unguessed(&self, lease: &LeaseView<'_>) -> bool {
         !self.adopted.is_empty()
             && self
                 .adopted

@@ -247,10 +247,15 @@ impl<'a> Request<'a> {
 
     /// Whether the client is `lease`'s: by its identity, or by a guessed identity's rule.
     pub fn is_client(&self, lease: &LeaseView<'_>) -> bool {
+        // Only a row of the client's MAC address can be its guessed row: a pool scan looks
+        // it up for that row alone.
+        let same_mac = matches!(self.hardware, [_, htype, chaddr @ ..]
+            if *htype == lease.client.htype() && chaddr == lease.client.chaddr());
         is_client(lease, self.identity)
-            || self
-                .guessed_row(lease.scope)
-                .is_some_and(|row| (row.vrf, row.addr) == (lease.vrf, lease.addr))
+            || same_mac
+                && self
+                    .guessed_row(lease.scope)
+                    .is_some_and(|row| (row.vrf, row.addr) == (lease.vrf, lease.addr))
     }
 
     /// Whether `reservation` is the client's own.

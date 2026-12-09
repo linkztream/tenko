@@ -131,7 +131,7 @@ pub trait LeaseTable {
     /// Whether `lease` is an adopted row whose identity was not guessed, which its first
     /// REQUEST commits to clear the mark (a guessed identity's mark stays, so the renewal
     /// cache serves it).
-    fn is_adopted(&self, lease: &LeaseView<'_>) -> bool {
+    fn is_adopted_unguessed(&self, lease: &LeaseView<'_>) -> bool {
         let _ = lease;
         false
     }
@@ -283,7 +283,7 @@ impl LeaseTable for MemLeaseTable {
         }
     }
 
-    fn is_adopted(&self, lease: &LeaseView<'_>) -> bool {
+    fn is_adopted_unguessed(&self, lease: &LeaseView<'_>) -> bool {
         self.rows
             .get(&(lease.vrf, lease.addr))
             .and_then(|row| row.adopted)
@@ -464,11 +464,14 @@ impl PendingChange {
 
     /// Whether the change's client is the client of `held`, a bound adopted row whose
     /// identity was guessed, by either form of its hardware address ([`is_hardware_form`]).
+    /// This is the commit-time recheck against the row held then; that `held` is the only
+    /// bound adopted row of its MAC address in the scope is the engine's check
+    /// ([`LeaseTable::guessed`]), which the committer cannot see.
     pub fn is_guessed_form_of(&self, held: &Lease) -> bool {
         let mut identity = [0u8; MAX_IDENTITY];
         let len = self.identity(&mut identity);
         held.adopted.is_some_and(|mark| mark.guessed)
-            && held.is_bound(self.cltt)
+            && held.is_bound(batch::reuse_now(self.cltt, held.cltt))
             && is_hardware_form(
                 (held.client.htype, &held.client.chaddr.0),
                 (self.htype, self.chaddr.as_slice()),
@@ -588,7 +591,9 @@ impl PendingChange {
             // that both forms stay its own until the row is released or ends.
             adopted: previous
                 .filter(|held| {
-                    same_client && self.state == BindingState::Active && held.is_bound(self.cltt)
+                    same_client
+                        && self.state == BindingState::Active
+                        && held.is_bound(batch::reuse_now(self.cltt, held.cltt))
                 })
                 .and_then(|held| held.adopted)
                 .filter(|mark| mark.guessed),
