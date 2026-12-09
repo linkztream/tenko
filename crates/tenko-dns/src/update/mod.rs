@@ -350,6 +350,12 @@ impl Answer {
 /// before it nears a client's timeout, and rare enough not to flood the log.
 const SLOW_UPDATE: Duration = Duration::from_secs(1);
 
+/// The log message of an update slower than [`SLOW_UPDATE`]; tests wait for it.
+pub const SLOW_UPDATE_LOG: &str = "a dynamic update was slow from admission to answer";
+
+/// The log message of an update's answer that was not sent; tests wait for it.
+pub const UNSENT_ANSWER_LOG: &str = "the answer to a dynamic update was not sent";
+
 /// An update waiting for its zone.
 struct Pending {
     message: UpdateMessage,
@@ -389,6 +395,8 @@ struct Inner {
     sources: Mutex<HashMap<Source, usize>>,
     /// The updates refused by the admission bounds.
     refused: AtomicU64,
+    /// The Unix minute of the last unsent answer logged.
+    unsent_logged: AtomicU64,
     // WP13.2: the node's TKEY handler and GSS-TSIG contexts.
     gss: OnceLock<Arc<Tkey>>,
 }
@@ -476,6 +484,7 @@ impl UpdatePath {
                 in_flight: AtomicUsize::new(0),
                 sources: Mutex::new(HashMap::new()),
                 refused: AtomicU64::new(0),
+                unsent_logged: AtomicU64::new(0),
                 gss: OnceLock::new(),
             }),
         }
@@ -546,17 +555,23 @@ impl UpdateSink for UpdatePath {
         let conn = *conn;
         self.inner.runtime.spawn(async move {
             let _admitted = admitted;
-            if let Some(answer) = inner.answer(&message, &conn, at).await {
-                // Handed over without waiting on the client's connection. At most one line
-                // per admitted update, so the admission bounds bound the log; the refusals
-                // over the bounds above are only counted, since a flood is what they answer.
+            if let Some(answer) = Arc::clone(&inner).answer(&message, &conn, at).await {
+                // Handed over without waiting on the client's connection. A full stream
+                // channel is a client that stops reading: counted only. Other failures are
+                // logged at most once a minute, since a spoofed source the system refuses
+                // to send to (port 0, a broadcast address) fails a send at the sender's will.
                 if let Err(error) = reply.try_deliver(conn.client, answer) {
-                    tracing::warn!(
-                        client = %conn.client,
-                        transport = ?conn.transport,
-                        kind = ?error.kind(),
-                        "the answer to a dynamic update was not sent"
-                    );
+                    let full = matches!(reply, ReplyPath::Tcp(_))
+                        && error.kind() == std::io::ErrorKind::WouldBlock;
+                    let minute = unix_now() / 60;
+                    if !full && inner.unsent_logged.swap(minute, Ordering::Relaxed) != minute {
+                        tracing::warn!(
+                            client = %conn.client,
+                            transport = ?conn.transport,
+                            kind = ?error.kind(),
+                            "{UNSENT_ANSWER_LOG}"
+                        );
+                    }
                 }
             }
             let micros = u64::try_from(at.elapsed().as_micros()).unwrap_or(u64::MAX);
@@ -993,8 +1008,8 @@ impl Inner {
                 total_ms = total.as_millis(),
                 commit_ms = commit.as_millis(),
                 index_wait_ms = index_wait.as_millis(),
-                "a dynamic update took over {} ms from admission to answer",
-                SLOW_UPDATE.as_millis()
+                slow_ms = SLOW_UPDATE.as_millis(),
+                "{SLOW_UPDATE_LOG}"
             );
         }
         for (pending, answer) in group.into_iter().zip(answers) {

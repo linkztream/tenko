@@ -30,8 +30,9 @@ use tenko_core::{
 };
 use tenko_dns::{
     tsig::{self, Signer, TsigKey, Verifier},
-    update::message::{
-        CLASS_ANY, CLASS_IN, CLASS_NONE, TYPE_ANY, push_record, rcode, write_request,
+    update::{
+        self,
+        message::{CLASS_ANY, CLASS_IN, CLASS_NONE, TYPE_ANY, push_record, rcode, write_request},
     },
     wire::{self, MAX_MESSAGE_LEN},
 };
@@ -228,10 +229,13 @@ impl Lab {
             Ok(answer) => answer,
             Err(error) => {
                 let failed_at = self.started.elapsed();
+                // Only a line written after the failure: an older slow update is no answer.
+                let seen = self.server.stderr_text();
                 self.server
                     .wait_stderr_line(Duration::from_secs(10), |line| {
-                        line.contains("from admission to answer")
-                            || line.contains("the answer to a dynamic update was not sent")
+                        (line.contains(update::SLOW_UPDATE_LOG)
+                            || line.contains(update::UNSENT_ANSWER_LOG))
+                            && !seen.contains(line)
                     });
                 panic!(
                     "{step}: {error}, {failed_at:?} into the test
