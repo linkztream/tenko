@@ -1085,7 +1085,7 @@ fn disabled() -> ScopeChange {
     }
 }
 
-// WP14.2 T4w (pending F213.2): names live as long as their lease row.
+// WP14.2 T4w: names live as long as their lease row.
 /// Two disabled scopes that name no forward zone, the DHCPv4 one with the domain option of
 /// the server, the DHCPv6 one with its own: their leases keep the names they hold; a new
 /// client at an address whose earlier client's names are removed (the removal proves the
