@@ -256,8 +256,8 @@ pub enum ReplyPath {
     Tcp(tokio::sync::mpsc::Sender<Vec<u8>>),
 }
 
-/// Answers to a stream connection that were dropped because the connection's channel was
-/// full or the connection had closed ([`ReplyPath::deliver`]).
+/// Answers [`ReplyPath::deliver`] did not hand over: a UDP send that failed, or a stream
+/// connection whose channel was full or closed.
 static REPLIES_DROPPED: AtomicU64 = AtomicU64::new(0);
 
 /// How many answers [`ReplyPath::deliver`] dropped since the process started.
@@ -268,22 +268,19 @@ pub fn replies_dropped() -> u64 {
 impl ReplyPath {
     /// Hands an answer to the client without waiting: a UDP answer is sent from the
     /// worker's socket to `client`; a stream answer is put into the connection's channel
-    /// when the channel has room and the connection is open, else it is dropped and
-    /// counted ([`replies_dropped`]). The caller never waits on a client's connection, so a
+    /// when the channel has room and the connection is open. An answer not handed over is
+    /// dropped and counted ([`replies_dropped`]). The caller never waits on a client's connection, so a
     /// client that stops reading holds nothing but its own connection. Returns whether the
     /// answer was handed over.
     pub fn deliver(&self, client: SocketAddr, message: Vec<u8>) -> bool {
-        match self {
+        let handed = match self {
             ReplyPath::Udp(socket) => socket.send_to(&message, client).is_ok(),
-            ReplyPath::Tcp(sender) => {
-                if sender.try_send(message).is_ok() {
-                    true
-                } else {
-                    REPLIES_DROPPED.fetch_add(1, Ordering::Relaxed);
-                    false
-                }
-            }
+            ReplyPath::Tcp(sender) => sender.try_send(message).is_ok(),
+        };
+        if !handed {
+            REPLIES_DROPPED.fetch_add(1, Ordering::Relaxed);
         }
+        handed
     }
 }
 
@@ -1379,5 +1376,15 @@ mod tests {
             UDP_BUCKETS - 1,
             "+Inf is the last bucket"
         );
+    }
+
+    #[test]
+    fn a_udp_answer_that_cannot_be_sent_is_counted_as_dropped() {
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind");
+        let before = replies_dropped();
+        // An IPv4 socket refuses an IPv6 destination on every platform, before any packet.
+        let ipv6 = "[::1]:53".parse().expect("address");
+        assert!(!ReplyPath::Udp(Arc::new(socket)).deliver(ipv6, vec![0; 12]));
+        assert!(replies_dropped() > before);
     }
 }
