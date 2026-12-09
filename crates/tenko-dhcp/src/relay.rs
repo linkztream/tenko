@@ -30,6 +30,9 @@
 //!   relay, with the relay addresses seen, so that an installation that relied on relays
 //!   before the list existed sees them at the first start, before any client is refused.
 //!   The list of seen relays trusts nothing: only the operator's list does.
+//! - **What a takeover reads** ([`RelaySeen`], WP14.2): the requests of a trusted relay for
+//!   a link no served scope covers, counted by entry and link, so that a takeover's check
+//!   sees that the gateway of a switched-off scope already relays to the node.
 //!
 //! Nothing here allocates on the request path: the trust check walks the image's list,
 //! and a refusal takes the log's lock only when it is free (a refusal that finds it taken
@@ -73,6 +76,11 @@ pub const MAX_RELAYED: usize = 32;
 
 /// The relay addresses kept per relayed network.
 pub const MAX_RELAYS_PER_NETWORK: usize = 8;
+
+// WP14.2: the relay counter a takeover's check reads (note 2.12).
+/// The (relay entry, link) pairs [`RelayLog`] counts: every link the largest list names.
+pub const MAX_SEEN: usize =
+    tenko_core::dhcp::MAX_TRUSTED_RELAYS * tenko_core::dhcp::MAX_RELAY_LINKS;
 
 /// One entry of the list: the relay prefix and the links it may name.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -128,6 +136,17 @@ impl RelayTrust {
             .flatten()
             .filter(|entry| entry.relay.contains(&addr))
             .max_by_key(|entry| entry.relay.prefix_len())
+    }
+
+    /// The entry that judges the relay at `sender` (its relay prefix) and the most specific
+    /// of its links that holds `addr`.
+    pub fn link_of(&self, sender: IpAddr, addr: IpAddr) -> Option<(IpNet, IpNet)> {
+        let entry = self.holder(sender)?;
+        let addr = canonical(addr);
+        (entry.links.iter())
+            .filter(|link| link.contains(&addr))
+            .max_by_key(|link| link.prefix_len())
+            .map(|link| (entry.relay, *link))
     }
 
     /// Whether the sender of a datagram is a trusted relay: as [`RelayTrust::trusts`], except
@@ -221,6 +240,20 @@ pub struct RefusedRelay {
     pub last: Timestamp,
 }
 
+/// The packets a trusted relay sent for a link no served scope covers (a scope switched off
+/// before a takeover), by the relay prefix of its entry and the entry's link.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RelaySeen {
+    /// The relay prefix of the entry.
+    pub relay: IpNet,
+    /// The link of the entry that holds the relay's `giaddr`.
+    pub link: IpNet,
+    /// Packets since the start.
+    pub count: u64,
+    /// The last one.
+    pub last: Timestamp,
+}
+
 /// A network that lease rows say was served through a relay.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RelayedNetwork {
@@ -267,9 +300,20 @@ pub struct RelayReport {
     pub wrong_network: Vec<RefusedRelay>,
     /// Such refusals not kept in [`RelayReport::wrong_network`] (the room was full or busy).
     pub wrong_network_unlogged: u64,
+    /// The packets of trusted relays for links no served scope covers.
+    pub seen: Vec<RelaySeen>,
 }
 
 impl RelayReport {
+    /// When the entry of relay prefix `relay` last sent a packet for its `link` that no
+    /// served scope took: what a takeover's check reads, `relay` and `link` as the stored
+    /// entry names them.
+    pub fn seen_at(&self, relay: IpNet, link: IpNet) -> Option<Timestamp> {
+        (self.seen.iter())
+            .find(|seen| seen.relay == relay && seen.link == link)
+            .map(|seen| seen.last)
+    }
+
     /// Whether the warning [`UNTRUSTED`] is raised.
     pub fn untrusted(&self) -> bool {
         self.refused.iter().any(|refused| refused.link.is_none())
@@ -676,6 +720,7 @@ pub struct RelayLog {
     /// one they were served on: a room of their own, so that they never push out a relay.
     clients: Room,
     relayed: Mutex<Vec<RelayedNetwork>>,
+    seen: Mutex<Vec<RelaySeen>>,
 }
 
 impl RelayLog {
@@ -685,6 +730,27 @@ impl RelayLog {
             relays: Room::new(),
             clients: Room::new(),
             relayed: Mutex::new(Vec::new()),
+            seen: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Counts a packet of the entry of relay prefix `relay` for its `link` that no served
+    /// scope took. A packet that finds the lock taken is not counted: the next one is.
+    pub fn note_seen(&self, relay: IpNet, link: IpNet, now: Timestamp) {
+        let Ok(mut seen) = self.seen.try_lock() else {
+            return;
+        };
+        if let Some(slot) = (seen.iter_mut()).find(|slot| slot.relay == relay && slot.link == link)
+        {
+            slot.count = slot.count.saturating_add(1);
+            slot.last = now;
+        } else if seen.len() < MAX_SEEN {
+            seen.push(RelaySeen {
+                relay,
+                link,
+                count: 1,
+                last: now,
+            });
         }
     }
 
@@ -734,6 +800,11 @@ impl RelayLog {
             },
             any_link: Vec::new(),
             hardened: false,
+            seen: self
+                .seen
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone(),
         }
     }
 
