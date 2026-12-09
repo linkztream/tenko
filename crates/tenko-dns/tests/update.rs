@@ -688,18 +688,49 @@ async fn each_prerequisite_is_tested() {
     assert!(lab.rrset(nothing, Rtype::A).await.is_none());
 }
 
+/// DNS-17: an unsigned answer over UDP is never larger than the update it answers, so a
+/// forged source gains no amplification through the update path: the extended error is left
+/// out when it would make the answer larger. Over TCP it stays.
+#[tokio::test]
+async fn an_unsigned_udp_answer_is_never_larger_than_its_update() {
+    let lab = lab().await;
+    let mut message = Msg::default()
+        .add("new.example.test", 1, 60, &A_9)
+        .bytes(0x2136);
+    message.extend_from_slice(&[0, 0, 41, 4, 208, 0, 0, 0, 0, 0, 0]);
+    message[11] = 1;
+    let udp = lab
+        .path
+        .answer(&message, &client("192.0.2.10"))
+        .await
+        .expect("answer");
+    assert!(
+        udp.len() <= message.len(),
+        "{} > {}",
+        udp.len(),
+        message.len()
+    );
+    let got = read(&udp);
+    assert_eq!((got.rcode, got.ede), (rcode::REFUSED, None), "{got:?}");
+    let tcp = Conn {
+        transport: QueryTransport::Tcp,
+        ..client("192.0.2.10")
+    };
+    let got = read(&lab.path.answer(&message, &tcp).await.expect("answer"));
+    assert_eq!(
+        got.text.as_deref(),
+        Some("the zone's updates need a TSIG key")
+    );
+}
+
 /// DNS-11: TSIG and the access lists decide.
 #[tokio::test]
 async fn the_key_and_the_access_lists_decide() {
     let lab = lab().await;
     let add = Msg::default().add("new.example.test", 1, 60, &A_9);
-    // Unsigned: the zone requires TSIG.
+    // Unsigned: the zone requires TSIG (the reason over UDP: see the test above).
     let got = lab.send(&add, "192.0.2.10", None).await;
     assert_eq!(got.rcode, rcode::REFUSED);
-    assert_eq!(
-        got.text.as_deref(),
-        Some("the zone's updates need a TSIG key")
-    );
     // Signed, but from an address the first entry of `updaters` denies and `lan` does
     // not hold.
     let got = lab.signed(&add, "203.0.113.5").await;

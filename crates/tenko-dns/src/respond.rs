@@ -559,7 +559,10 @@ impl<R: Resolver> Responder<R> {
                     return Reply::Send;
                 }
             };
-            return self.admit_off_path(conn, clock, now, request, &query, answer, out, batch);
+            let max_len = request.udp_len(self.udp_size).min(message.len());
+            return self.admit_off_path(
+                conn, clock, now, request, &query, max_len, answer, out, batch,
+            );
         }
         // WP6.1: NOTIFY, IXFR (the SOA only) and signed SOA queries over UDP.
         if conn.transport == QueryTransport::Udp
@@ -609,7 +612,10 @@ impl<R: Resolver> Responder<R> {
                     rule: None,
                 };
             }
-            return self.admit_off_path(conn, clock, now, request, &query, answer, out, batch);
+            let max_len = request.udp_len(self.udp_size);
+            return self.admit_off_path(
+                conn, clock, now, request, &query, max_len, answer, out, batch,
+            );
         }
         // WP13.2: end.
         answer.clear();
@@ -801,7 +807,10 @@ impl<R: Resolver> Responder<R> {
     // WP13.2: shared by an UPDATE and a TKEY query over UDP.
     /// The admission of a UDP message that leaves the query path (an UPDATE, a TKEY
     /// query): BADVERS, the cookie where the profile requires one, the rate limiter; it
-    /// goes on ([`Reply::Forward`]) or is answered here like any query.
+    /// goes on ([`Reply::Forward`]) or is answered here like any query, in at most
+    /// `max_len` octets. An UPDATE passes its own length: no answer from here is larger than
+    /// the update (DNS-17, no amplification); one that would be becomes the SERVFAIL of the
+    /// header, the zone and a bare OPT record.
     #[allow(
         clippy::too_many_arguments,
         reason = "the parts of one query the admission reads and writes"
@@ -813,13 +822,13 @@ impl<R: Resolver> Responder<R> {
         now: Instant,
         request: &Request,
         query: &<DomainCodec as Codec>::Query<'_>,
+        max_len: usize,
         answer: &mut AnswerBuf,
         out: &mut Vec<u8>,
         batch: &mut Batch,
     ) -> Reply {
         answer.clear();
         answer.udp_payload = self.udp_size;
-        let max_len = request.udp_len(self.udp_size);
         let client = conn.client.ip();
         let cookie = match self.cookie_mode {
             CookieMode::Off => None,
@@ -1134,9 +1143,26 @@ mod tests {
         .with_cookie_mode(CookieMode::Required)
         .with_updates(Arc::new(Sink))
         .with_metrics(false);
-        let mut update = Vec::new();
+        // An update that deletes one RRset, and an empty one.
+        let mut delete = Vec::new();
+        crate::update::message::push_record(
+            &mut delete,
+            b"\x03www\x07example\x04test\x00",
+            1,
+            crate::update::message::CLASS_ANY,
+            0,
+            &[],
+        );
+        let (mut update, mut empty) = (Vec::new(), Vec::new());
         crate::update::message::write_request(
             &mut update,
+            0x2136,
+            b"\x07example\x04test\x00",
+            (0, &[]),
+            (1, &delete),
+        );
+        crate::update::message::write_request(
+            &mut empty,
             0x2136,
             b"\x07example\x04test\x00",
             (0, &[]),
@@ -1168,11 +1194,16 @@ mod tests {
 
         // A client cookie without a valid server cookie: BADCOOKIE with a fresh cookie, as
         // for a query; the update path never sees the message.
-        let mut with_cookie = update.clone();
-        with_cookie[11] = 1;
-        with_cookie.extend_from_slice(&[0, 0, 41, 4, 208, 0, 0, 0, 0, 0, 12, 0, 10, 0, 8]);
-        with_cookie.extend_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+        let cookie = |message: &[u8]| {
+            let mut with_cookie = message.to_vec();
+            with_cookie[11] = 1;
+            with_cookie.extend_from_slice(&[0, 0, 41, 4, 208, 0, 0, 0, 0, 0, 12, 0, 10, 0, 8]);
+            with_cookie.extend_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+            with_cookie
+        };
+        let with_cookie = cookie(&update);
         assert_eq!(ask(&with_cookie, &udp, &mut scratch), Reply::Send);
+        assert!(scratch.out.len() <= with_cookie.len());
         let header = wire::parse_header(&scratch.out).expect("header");
         assert_eq!(
             (
@@ -1183,6 +1214,22 @@ mod tests {
                 header.arcount
             ),
             (0x2136, true, 5, rcode::BADCOOKIE & 0x0f, 1)
+        );
+        // No answer of the admission is larger than its update (DNS-17, no amplification):
+        // to an empty update the BADCOOKIE with its server cookie would be, so it is the
+        // SERVFAIL of the header, the zone and a bare OPT record.
+        let empty_cookie = cookie(&empty);
+        assert_eq!(ask(&empty_cookie, &udp, &mut scratch), Reply::Send);
+        assert!(
+            scratch.out.len() <= empty_cookie.len(),
+            "{} > {}",
+            scratch.out.len(),
+            empty_cookie.len()
+        );
+        assert_eq!(
+            wire::parse_header(&scratch.out).expect("header").rcode,
+            2,
+            "SERVFAIL"
         );
         // Over a stream the cookie is not required: forwarded as it is.
         assert_eq!(

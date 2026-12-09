@@ -589,7 +589,7 @@ fn finish(
     conn: &Conn,
 ) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(512);
-    let edns_out = edns.map(|_| AnswerEdns {
+    let mut edns_out = edns.map(|_| AnswerEdns {
         udp_size: SERVER_UDP_PAYLOAD,
         error: answer
             .error
@@ -598,6 +598,17 @@ fn finish(
     });
     if !message::write_answer(request, zone_end, answer.rcode, edns_out, &mut out) {
         return None;
+    }
+    // No amplification over UDP (DNS-17): an unsigned answer is never larger than its
+    // request. Without the extended error it holds the request's header, zone and at most
+    // a bare OPT record where the request had one, so it fits.
+    if signed.is_none() && conn.transport == QueryTransport::Udp && out.len() > request.len() {
+        if let Some(edns) = &mut edns_out {
+            edns.error = None;
+        }
+        if !message::write_answer(request, zone_end, answer.rcode, edns_out, &mut out) {
+            return None;
+        }
     }
     if let Some(verified) = signed {
         let mut chain = TsigSigner::answer(verified.key.clone(), verified.mac);
