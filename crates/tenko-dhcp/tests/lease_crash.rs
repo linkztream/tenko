@@ -39,7 +39,7 @@
 mod lease_support;
 
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     fmt::Write as _,
     io::{BufRead, BufReader, Write as _},
     net::Ipv4Addr,
@@ -64,7 +64,7 @@ use tenko_dhcp::{
     image::{ConfigImage, ImageBuilder, PoolImage, ScopeImage},
     lease::{
         CommitSettings, LeaseTable, MemLeaseTable, OfferTable, PendingChange, SharedLeases,
-        StoreLeases, derived, rebuild_from_view,
+        StoreLeases, batch, derived, rebuild_from_view,
     },
     store::{LeaseStore, Ticket},
 };
@@ -79,6 +79,9 @@ type HistoryKey = (Timestamp, VrfId, Ipv4Addr);
 
 const CHILD: &str = "TENKO_LEASE_CRASH_CHILD";
 const SEED: &str = "TENKO_LEASE_CRASH_SEED";
+/// How long the node holds each ACK line before it prints it (milliseconds; the lab runs
+/// with 0): a slow link to the collecting host, for the local test.
+const HOLD: &str = "TENKO_LEASE_CRASH_HOLD_MS";
 const CLIENTS: u32 = 200;
 const OUTSTANDING: usize = 64;
 const LEASE_SECS: u64 = 3_600;
@@ -222,14 +225,22 @@ async fn node(dir: PathBuf, seed: u64) {
     let mut outstanding: HashMap<Ticket, (u32, PendingChange)> = HashMap::new();
     let mut ticket = 0u64;
     let mut done = Vec::new();
+    let hold: u64 = std::env::var(HOLD)
+        .ok()
+        .and_then(|hold| hold.parse().ok())
+        .unwrap_or(0);
+    // Drained in order on each pass of the load: a sleep would stall the load, a timer per
+    // line could reorder the lines.
+    let mut waiting: VecDeque<(Instant, String)> = VecDeque::new();
     let stdout = std::io::stdout();
     {
         let mut out = stdout.lock();
         writeln!(
             out,
-            "READY rows={rows} open_ms={} rebuild_ms={}",
+            "READY rows={rows} open_ms={} rebuild_ms={} hold_ms={hold} clock={}",
             opened.as_millis(),
-            rebuilt.as_millis()
+            rebuilt.as_millis(),
+            Timestamp::now().unix_nanos()
         )
         .expect("stdout");
         out.flush().expect("stdout");
@@ -310,10 +321,6 @@ async fn node(dir: PathBuf, seed: u64) {
         }
         let _ = tokio::time::timeout(Duration::from_millis(50), lease_store.completed()).await;
         lease_store.completions(&mut done);
-        if done.is_empty() {
-            continue;
-        }
-        let mut out = stdout.lock();
         for completion in done.drain(..) {
             let Some((client, change)) = outstanding.remove(&completion.ticket) else {
                 continue;
@@ -329,8 +336,16 @@ async fn node(dir: PathBuf, seed: u64) {
                     ends: change.ends.unix_nanos(),
                     cltt: change.cltt.unix_nanos(),
                 };
-                writeln!(out, "{}", ack_line(&ack)).expect("stdout");
+                waiting.push_back((Instant::now() + Duration::from_millis(hold), ack_line(&ack)));
             }
+        }
+        let mut out = stdout.lock();
+        while waiting
+            .front()
+            .is_some_and(|(due, _)| *due <= Instant::now())
+        {
+            let (_, line) = waiting.pop_front().expect("a held line");
+            writeln!(out, "{line}").expect("stdout");
         }
         out.flush().expect("stdout");
     }
@@ -365,13 +380,37 @@ fn parse_ack(line: &str) -> Option<Ack> {
     (parts.next() == Some("END") && parts.next().is_none()).then_some(ack)
 }
 
+/// One run of the ACK log: the node's clock from its `READY` line, and the run's ACKs.
+#[derive(Debug, Clone, Default)]
+struct Logged {
+    clock: i128,
+    acks: Vec<Ack>,
+}
+
+/// A run of the regression tests: no hold, its clock now.
+fn logged(acks: Vec<Ack>) -> Logged {
+    Logged {
+        clock: Timestamp::now().unix_nanos(),
+        acks,
+    }
+}
+
+/// The hold and the clock of a `READY` line (from `READY` on).
+fn parse_ready(line: &str) -> Option<(u64, i128)> {
+    let field = |name: &str| line.split(' ').find_map(|word| word.strip_prefix(name));
+    Some((
+        field("hold_ms=")?.parse().ok()?,
+        field("clock=")?.parse().ok()?,
+    ))
+}
+
 /// One run of the node: started, killed after `after`, its lines collected.
 struct Run {
     ready: String,
     acks: Vec<Ack>,
 }
 
-fn run_node(dir: &Path, seed: u64, after: Duration) -> Run {
+fn run_node(dir: &Path, seed: u64, after: Duration, hold: u64) -> Run {
     let mut child = Command::new(std::env::current_exe().expect("the test binary"))
         .args([
             "child_node",
@@ -383,6 +422,7 @@ fn run_node(dir: &Path, seed: u64, after: Duration) -> Run {
         ])
         .env(CHILD, dir)
         .env(SEED, seed.to_string())
+        .env(HOLD, hold.to_string())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
@@ -473,36 +513,32 @@ fn promised_delay() -> Duration {
     derived::DerivedSettings::default().tolerance
 }
 
-/// One commit on an address after its last ACK, from the store's journal: its revision, its
-/// proposer's time and the clients whose client index entry it moved (hex identities).
+/// A lease commit of a run with neither an ACK nor a history row at its cut, from the
+/// store's journal: its revision, its proposer's time, its address, and the clients whose
+/// client index entry it moved (hex identities).
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Commit {
     revision: u64,
     at: i128,
+    addr: Ipv4Addr,
     moved: Vec<String>,
 }
 
-/// An address's commits after its last ACK at a cut, and its lease row after the last one.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct Tail {
-    commits: Vec<Commit>,
-    row: Ack,
-}
+/// A step of the walk of check 4: the revision, the ACK or the commit known from its
+/// history row (or the lease row a journal commit wrote last), and the journal commit.
+type Step<'a> = (u64, Option<&'a Ack>, Option<&'a Commit>);
 
-/// A step of the walk of check 5: the revision, the ACK or the tail's final row, and the
-/// tail commit.
-type Step<'a> = (u64, &'a Ack, Option<&'a Commit>);
-
-/// One cut, as the check right after it saw it: the highest lease revision a surviving
-/// history row names (`flushed`), the highest lease revision (`head`), the proposer's time
-/// of the journal's newest change set (`at`, the end of the run), and the run's
-/// unacknowledged commits per address.
+/// One cut, as the check right after it saw it: the highest lease revision (`head`), the
+/// proposer's time of the journal's newest change set (`at`, the end of the run), the
+/// acknowledged commits whose history row the cut lost with their journal time, the
+/// commits known only from the journal, and the lease rows such a commit wrote last.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Cut {
-    flushed: u64,
     head: u64,
     at: i128,
-    tail: Vec<Tail>,
+    lost: Vec<(u64, i128)>,
+    commits: Vec<Commit>,
+    rows: Vec<Ack>,
 }
 
 /// What the checks of one data directory carry from cut to cut: the directory's identity,
@@ -514,7 +550,7 @@ struct Carried {
     cuts: Vec<Cut>,
 }
 
-const GAPS_MAGIC: &str = "tenko-lease-crash-gaps 3";
+const GAPS_MAGIC: &str = "tenko-lease-crash-gaps 4";
 
 /// The ACK line of `ack`, as the node prints it; the end marker shows a whole line.
 fn ack_line(ack: &Ack) -> String {
@@ -543,32 +579,37 @@ fn load_carried(path: &Path) -> Carried {
         let (word, rest) = line.split_once(' ').unwrap_or((line, ""));
         let fields: Vec<&str> = rest.split(' ').collect();
         let cut = carried.cuts.last_mut();
+        let number = |field: &str| field.parse::<i128>().expect("a number");
         match (word, fields.as_slice()) {
             ("identity", _) => carried.identity = Some(rest.to_owned()),
             ("checked", _) => carried.checked = Some(rest.parse().expect("a revision")),
-            ("cut", [flushed, head, at]) => carried.cuts.push(Cut {
-                flushed: flushed.parse().expect("a revision"),
+            ("cut", [head, at]) => carried.cuts.push(Cut {
                 head: head.parse().expect("a revision"),
-                at: at.parse().expect("a time"),
-                tail: Vec::new(),
-            }),
-            ("tail", _) => cut.expect("a cut before its tail").tail.push(Tail {
+                at: number(at),
+                lost: Vec::new(),
                 commits: Vec::new(),
-                row: parse_ack(rest).expect("an ACK line"),
+                rows: Vec::new(),
             }),
-            ("commit", [revision, at, moved]) => cut
-                .and_then(|cut| cut.tail.last_mut())
-                .expect("a tail before its commit")
-                .commits
-                .push(Commit {
+            ("lost", [revision, at]) => cut
+                .expect("a cut first")
+                .lost
+                .push((revision.parse().expect("a revision"), number(at))),
+            ("commit", [revision, at, addr, moved]) => {
+                cut.expect("a cut first").commits.push(Commit {
                     revision: revision.parse().expect("a revision"),
-                    at: at.parse().expect("a time"),
+                    at: number(at),
+                    addr: addr.parse().expect("an address"),
                     moved: moved
                         .split(',')
                         .filter(|id| *id != "-")
                         .map(str::to_owned)
                         .collect(),
-                }),
+                });
+            }
+            ("row", _) => cut
+                .expect("a cut first")
+                .rows
+                .push(parse_ack(rest).expect("an ACK line")),
             _ => panic!("an unknown line in the gaps file: {line}"),
         }
     }
@@ -585,32 +626,48 @@ fn save_carried(path: &Path, carried: &Carried) {
         let _ = writeln!(text, "checked {checked}");
     }
     for cut in &carried.cuts {
-        let _ = writeln!(text, "cut {} {} {}", cut.flushed, cut.head, cut.at);
-        for tail in &cut.tail {
-            let _ = writeln!(text, "tail {}", ack_line(&tail.row));
-            for commit in &tail.commits {
-                let moved = if commit.moved.is_empty() {
-                    "-".to_owned()
-                } else {
-                    commit.moved.join(",")
-                };
-                let _ = writeln!(text, "commit {} {} {moved}", commit.revision, commit.at);
-            }
+        let _ = writeln!(text, "cut {} {}", cut.head, cut.at);
+        for (revision, at) in &cut.lost {
+            let _ = writeln!(text, "lost {revision} {at}");
+        }
+        for commit in &cut.commits {
+            let moved = if commit.moved.is_empty() {
+                "-".to_owned()
+            } else {
+                commit.moved.join(",")
+            };
+            let (revision, at, addr) = (commit.revision, commit.at, commit.addr);
+            let _ = writeln!(text, "commit {revision} {at} {addr} {moved}");
+        }
+        for row in &cut.rows {
+            let _ = writeln!(text, "row {}", ack_line(row));
         }
     }
     tenko_store::fs::write_private(path, text.as_bytes()).expect("the gaps file");
 }
 
-/// The runs of an ACK file: a `READY` line starts a run, an `ACK` line belongs to the run
-/// before it. A line the power-off cut short lacks the end marker: it is dropped as the
-/// last line of a run (before the next `READY` line, or at the end of the file), and
-/// refused anywhere else.
-fn parse_runs(text: &str) -> Vec<Vec<Ack>> {
+/// The runs of an ACK file: a `READY` line starts a run (it carries the node's hold of its
+/// ACK lines and its clock), an `ACK` line belongs to the run before it. A line the
+/// power-off cut short lacks the end marker: it is dropped as the last line of a run (before
+/// the next `READY` line, or at the end of the file), and refused anywhere else. A run that
+/// held its ACK lines is refused: the lab runs with a hold of 0.
+fn parse_runs(text: &str) -> Vec<Logged> {
     let lines: Vec<&str> = text.lines().collect();
-    let mut runs: Vec<Vec<Ack>> = Vec::new();
+    let mut runs: Vec<Logged> = Vec::new();
     for (index, line) in lines.iter().enumerate() {
-        if line.contains("READY") {
-            runs.push(Vec::new());
+        if let Some(at) = line.find("READY") {
+            let (hold, clock) = parse_ready(&line[at..])
+                .unwrap_or_else(|| panic!("a READY line without its hold and clock: {line}"));
+            assert_eq!(
+                hold,
+                0,
+                "run {} held its ACK lines (READY hold_ms): the lab runs with 0",
+                runs.len() + 1
+            );
+            runs.push(Logged {
+                clock,
+                acks: Vec::new(),
+            });
         } else if let Some(at) = line.find("ACK ") {
             let Some(ack) = parse_ack(line[at..].trim_end()) else {
                 assert!(
@@ -621,10 +678,10 @@ fn parse_runs(text: &str) -> Vec<Vec<Ack>> {
                 );
                 continue;
             };
-            if runs.is_empty() {
-                runs.push(Vec::new());
-            }
-            runs.last_mut().expect("a run").push(ack);
+            runs.last_mut()
+                .expect("an ACK line after a READY line")
+                .acks
+                .push(ack);
         }
     }
     runs
@@ -637,54 +694,56 @@ struct Verified {
     rows: usize,
     /// Check 2: the excused ACKs and the largest age before the end of their run.
     excused: (usize, Duration),
-    /// Check 4: rows compared with the holder before them, rows taken as rebuilt.
-    compared: usize,
-    rebuilt: usize,
-    /// Check 5: ACKs and tail commits walked; the addresses with tails; acknowledged
-    /// hand-overs (each passed the commit's guard); hand-overs in the tails, and the
-    /// address of each one left residual.
+    /// Check 4: steps walked; commits without an ACK known from their history row; commits
+    /// known only from the journal; acknowledged hand-overs (each passed the commit's
+    /// guard); hand-overs from a holder that are a journal commit or follow the holder's
+    /// journal commit, and the address of each one left residual.
     walked: usize,
-    tails: usize,
+    known: usize,
+    inferred: usize,
     acked_hand_overs: usize,
-    tail_hand_overs: usize,
+    journal_hand_overs: usize,
     residual: Vec<Ipv4Addr>,
+    /// Why this cut does not count, when it does not.
+    not_counted: Option<String>,
 }
 
 impl Verified {
     fn line(&self, name: &str) -> String {
+        let verdict = self
+            .not_counted
+            .as_ref()
+            .map_or_else(|| "OK".to_owned(), |why| format!("NOT COUNTED ({why})"));
         let addresses: BTreeSet<_> = self.residual.iter().collect();
         format!(
-            "{name} OK: residual {} of {} tail hand-overs {addresses:?}, {} acknowledged \
-             hand-overs passed the guard; 1: {} ACKs in the rows; 2: their history rows, {} \
-             excused (the oldest {} ms before the end of its run); 3: the table equals the {} \
-             rows and the index; 4: {} history rows agree with the holder before them, {} \
-             rebuilt rows taken as the state at their cut; 5: {} ACKs and tail commits walked \
-             ({} addresses with tails), no address given to a second client within the first \
-             one's binding",
+            "{name} {verdict}: residual {} of {} hand-overs next to journal commits \
+             {addresses:?}, {} \
+             acknowledged hand-overs passed the guard, {} commits without an ACK known from \
+             history; 1: {} ACKs in the rows; 2: their history rows, {} excused (the oldest \
+             {} ms before the end of its run); 3: the table equals the {} rows and the index; \
+             4: {} steps walked ({} commits inferred from the journal), no address given to a \
+             second client within the first one's binding",
             self.residual.len(),
-            self.tail_hand_overs,
+            self.journal_hand_overs,
             self.acked_hand_overs,
+            self.known,
             self.acks,
             self.excused.0,
             self.excused.1.as_millis(),
             self.rows,
-            self.compared,
-            self.rebuilt,
             self.walked,
-            self.tails
+            self.inferred
         )
     }
 }
 
-/// Reads this cut from the store before the catch-up writes anything: the window of the
-/// history writer, the end of the run and its unacknowledged commits.
-#[allow(clippy::too_many_lines, reason = "one cut, read top to bottom")]
-fn read_cut(view: &dyn ReadView, runs: &[Vec<Ack>], previous: u64) -> Cut {
-    let flushed = read_history(view)
+/// Reads this cut from the store before the catch-up writes anything: the end of the run,
+/// and from the journal the run's commits whose history row is missing.
+fn read_cut(view: &dyn ReadView, acked: &HashSet<u64>, previous: u64) -> Cut {
+    let named: HashSet<u64> = read_history(view)
         .iter()
         .filter_map(|(_, event, _)| event.revision.map(|revision| revision.0))
-        .max()
-        .unwrap_or(0);
+        .collect();
     let leases = view
         .scan_typed(&tables::LEASES, KeyRange::all(), usize::MAX, false)
         .expect("the leases");
@@ -699,146 +758,133 @@ fn read_cut(view: &dyn ReadView, runs: &[Vec<Ack>], previous: u64) -> Cut {
         .expect("the journal")
         .first()
         .map_or(0, |(_, set, _)| set.at.unix_nanos());
-    let mut last: HashMap<Ipv4Addr, u64> = HashMap::new();
-    for ack in runs.iter().flatten() {
-        let at = last.entry(ack.addr).or_default();
-        *at = (*at).max(ack.revision);
-    }
-    // A lease row above its address's last ACK (and above the cut before) was committed in
-    // this run without an ACK line: the commits on one address run one after another, so
-    // such commits come after the address's last ACK.
-    let above: Vec<_> = leases
-        .into_iter()
-        .filter_map(|(key, lease, revision)| {
-            let after = previous.max(last.get(&key.1).copied().unwrap_or(0));
-            (revision.0 > after).then_some((key, lease, revision.0, after))
+    // A lease commit is one change set (one batch, `batch::build`) with the client index
+    // entries it moves: a commit that moves a client's entry gives it the address.
+    let clients: HashMap<_, _> = (0..CLIENTS)
+        .map(identity)
+        .map(|id| {
+            (
+                tables::LEASES_BY_CLIENT.key(&(scope_id(), id.clone())),
+                hex(&id),
+            )
         })
         .collect();
-    let mut tail = Vec::new();
-    if let Some(from) = above.iter().map(|(_, _, _, after)| *after).min() {
-        let oldest = view
-            .scan_typed(journal, KeyRange::all(), 1, false)
-            .expect("the journal")
-            .first()
-            .map_or(u64::MAX, |(revision, _, _)| revision.0);
-        assert!(
-            oldest <= from + 1,
-            "the journal starts at revision {oldest}, after the tail from {from}: the \
-             unacknowledged commits cannot be read"
-        );
-        let changes = view
-            .scan_typed(
-                journal,
-                KeyRange::between(
-                    journal.key(&Revision(from + 1)),
-                    journal.key(&Revision(head + 1)),
-                ),
-                usize::MAX,
-                false,
-            )
-            .expect("the journal");
-        // A lease commit is one change set (one batch, `batch::build`) with the client index
-        // entries it moves: a commit that moves a client's entry gives it the address.
-        let clients: HashMap<_, _> = (0..CLIENTS)
-            .map(identity)
-            .map(|id| {
-                (
-                    tables::LEASES_BY_CLIENT.key(&(scope_id(), id.clone())),
-                    hex(&id),
-                )
-            })
-            .collect();
-        for (key, lease, revision, after) in above {
-            let encoded = tables::LEASES.key(&key);
-            let commits: Vec<Commit> = changes
-                .iter()
-                .filter(|(at, set, _)| {
-                    at.0 > after
-                        && set.changes.iter().any(|change| {
-                            change.table == *tables::LEASES.name() && change.key == encoded
-                        })
-                })
-                .map(|(at, set, _)| Commit {
-                    revision: at.0,
-                    at: set.at.unix_nanos(),
-                    moved: set
-                        .changes
-                        .iter()
-                        .filter(|change| change.table == *tables::LEASES_BY_CLIENT.name())
-                        .map(|change| {
-                            clients.get(&change.key).cloned().unwrap_or_else(|| {
-                                panic!("revision {} moves the entry of no known client", at.0)
-                            })
-                        })
-                        .collect(),
-                })
-                .collect();
-            assert!(
-                !commits.is_empty(),
-                "the row of {} at revision {revision} has no commit in the journal",
-                key.1
-            );
-            tail.push(Tail {
-                commits,
-                row: Ack {
-                    revision,
-                    kind: "Unacknowledged".to_owned(),
-                    addr: key.1,
-                    identity: hex(&lease.client.identity()),
-                    state: format!("{:?}", lease.state),
-                    ends: lease.ends.unix_nanos(),
-                    cltt: lease.cltt.unix_nanos(),
-                },
-            });
-        }
-    }
-    Cut {
-        flushed,
+    let addrs: HashMap<_, _> = leases
+        .iter()
+        .map(|(key, _, _)| (tables::LEASES.key(key), key.1))
+        .collect();
+    let rows: HashMap<u64, Ack> = leases
+        .into_iter()
+        .map(|(key, lease, revision)| {
+            let row = Ack {
+                revision: revision.0,
+                kind: "Unacknowledged".to_owned(),
+                addr: key.1,
+                identity: hex(&lease.client.identity()),
+                state: format!("{:?}", lease.state),
+                ends: lease.ends.unix_nanos(),
+                cltt: lease.cltt.unix_nanos(),
+            };
+            (revision.0, row)
+        })
+        .collect();
+    let mut cut = Cut {
         head,
         at,
-        tail,
+        lost: Vec::new(),
+        commits: Vec::new(),
+        rows: Vec::new(),
+    };
+    let range = KeyRange::between(
+        journal.key(&Revision(previous + 1)),
+        journal.key(&Revision(head + 1)),
+    );
+    for (revision, set, _) in view
+        .scan_typed(journal, range, usize::MAX, false)
+        .expect("the journal")
+    {
+        let (revision, at) = (revision.0, set.at.unix_nanos());
+        let Some(addr) = set
+            .changes
+            .iter()
+            .find(|change| change.table == *tables::LEASES.name())
+            .map(|change| addrs[&change.key])
+        else {
+            continue;
+        };
+        if named.contains(&revision) {
+            continue;
+        }
+        if acked.contains(&revision) {
+            cut.lost.push((revision, at));
+            continue;
+        }
+        let moved = set
+            .changes
+            .iter()
+            .filter(|change| change.table == *tables::LEASES_BY_CLIENT.name())
+            .map(|change| {
+                clients.get(&change.key).cloned().unwrap_or_else(|| {
+                    panic!("revision {revision} moves the entry of no known client")
+                })
+            })
+            .collect();
+        cut.commits.push(Commit {
+            revision,
+            at,
+            addr,
+            moved,
+        });
+        cut.rows.extend(rows.get(&revision).cloned());
     }
+    cut
 }
 
 /// Checks the data directory against the ACKs of every run so far (`runs`, the last one
 /// ended by this cut) and records the cut in `carried`.
 ///
 /// What each check proves. 1: every ACK is in the rows at its revision or later. 2: every
-/// ACK has its history row, except one that a later change of its address superseded
-/// inside its run's cut window (flushed, head] and no longer than the promised delay before
-/// the end of its run (the time of the journal's newest change set at the cut): a loss
-/// beyond the writer's promise (ADR 0030) fails. 3: the table equals the rows and the
-/// index. 4: the history agrees with the leases: every surviving row is compared with the
-/// holder before it; a rebuilt row (inside a window) is the lease row's state at its cut and
-/// is taken without comparison, since the rows between were lost. 5, the proof of no
-/// address on two clients, from the ACK log and each cut's tail: the commits on an address
-/// after its last ACK, read from the store's journal (a lease commit is one change set; it
-/// moves the client index entry of a client that takes the address, and none for a renewal
-/// or a release by the row's client), with the address's final lease row. Per address in
-/// revision order: a grant to client B (an `Active` ACK, or a tail commit naming B) fails
-/// while another client A still holds the address (A's end later than the grant's time)
-/// and A made no commit of its own since its last known `Active` state; A stops holding by
-/// its `Released` ACK, its end (the node acknowledges no expiry), or a final row that is not
-/// `Active`; a `Released` ACK of a client that does not hold the address fails; a tail's
-/// final row must name the client the walk reached. A tail in which one client takes part
-/// is proven whatever its length. Residual: a hand-over in a tail that follows a tail
-/// commit of the holder, which the journal cannot tell as a release (the load's path) or a
-/// renewal (a defect of the guard); it is counted, with its address, beside the
-/// acknowledged hand-overs, each of which passed the same guard. Blind: the check that a
-/// client holds one bound row sees the final rows only.
-#[allow(clippy::too_many_lines, reason = "the five checks, read top to bottom")]
-async fn verify(dir: &Path, runs: &[Vec<Ack>], carried: &mut Carried) -> Verified {
+/// ACK has its history row, except one that a later change of its address superseded and
+/// whose row the cut lost no longer than the promised delay (ADR 0030) before the end of
+/// its run (both times from the journal at the cut: the commit's and the newest change
+/// set's): a loss beyond the writer's promise fails. 3: the table equals the rows and the
+/// index. 4, the proof of no address on two clients, walks per address in revision order
+/// every lease commit of the runs: an ACK; a commit without an ACK known from its history
+/// row (a commit slower than the commit's wait completes without an ACK and still lands:
+/// the product's path, not a failure); and a commit whose history row the cut lost, read
+/// from the journal (a lease commit is one change set and moves the client index entry of
+/// the client that takes the address; a renewal or a release by the row's client moves
+/// none) with the lease row it wrote last. A grant to client B fails while another client A
+/// still holds the address (A's end later than the grant's time) and A made no commit of
+/// its own since its last known `Active` state; A stops holding by a release, its end (the
+/// node acknowledges no expiry), or a final row that is not `Active`; a release by a client
+/// that does not hold the address fails; a final row must name the client the walk
+/// reached. Residual: a hand-over read from the journal that follows a journal commit of
+/// the holder, which the journal cannot tell as a release (the load's path) or a renewal (a
+/// defect of the guard). A grant that moves no index entry of its client is read as the
+/// holder's own commit: such a misread can occur only inside the journal's part, and it
+/// lands in the residual or fails at the final row. The residual is counted, with its
+/// address, beside the acknowledged hand-overs, each of which passed the same guard.
+///
+/// Blind: a commit without an ACK whose history row is lost and whose change set the
+/// journal no longer holds (the writer's promise broken for it alone); a clock step inside
+/// a run; the check that a client holds one bound row sees the final rows only. A cut does
+/// not count when its run committed nothing, or when the run's clock (its `READY` line) is
+/// earlier than the end of the run before (the clock stepped back across the reboot).
+#[allow(clippy::too_many_lines, reason = "the four checks, read top to bottom")]
+async fn verify(dir: &Path, runs: &[Logged], carried: &mut Carried) -> Verified {
     assert!(
         carried.cuts.len() + 1 == runs.len() || carried.cuts.len() == runs.len(),
         "the gaps file holds {} cuts, the ACK file {} runs",
         carried.cuts.len(),
         runs.len()
     );
-    let acks: Vec<Ack> = runs.iter().flatten().cloned().collect();
+    let acks: Vec<Ack> = runs.iter().flat_map(|run| run.acks.clone()).collect();
+    let acked: HashSet<u64> = acks.iter().map(|ack| ack.revision).collect();
     assert!(
         carried
             .checked
-            .is_none_or(|checked| acks.iter().any(|ack| ack.revision == checked)),
+            .is_none_or(|checked| acked.contains(&checked)),
         "the gaps file was written after the ACK of revision {:?}, which the ACK file lacks: \
          it belongs to another campaign",
         carried.checked
@@ -847,9 +893,19 @@ async fn verify(dir: &Path, runs: &[Vec<Ack>], carried: &mut Carried) -> Verifie
         .await
         .expect("the store reopens");
     let before = raft.read(ReadConsistency::Local).await.expect("a view");
-    let previous = carried.cuts.last().map_or(0, |cut| cut.head);
+    let (previous, ended) = carried
+        .cuts
+        .last()
+        .map_or((0, i128::MIN), |cut| (cut.head, cut.at));
+    let mut not_counted = None;
     if carried.cuts.len() < runs.len() {
-        carried.cuts.push(read_cut(before.as_ref(), runs, previous));
+        let cut = read_cut(before.as_ref(), &acked, previous);
+        if cut.head == previous {
+            not_counted = Some("the run committed nothing; repeat the power-off");
+        } else if runs.last().is_some_and(|run| run.clock < ended) {
+            not_counted = Some("the clock stepped back across the reboot");
+        }
+        carried.cuts.push(cut);
     } else {
         let head = before
             .scan_typed(&tables::LEASES, KeyRange::all(), usize::MAX, false)
@@ -906,6 +962,7 @@ async fn verify(dir: &Path, runs: &[Vec<Ack>], carried: &mut Carried) -> Verifie
     let mut verified = Verified {
         acks: acks.len(),
         rows: rows.len(),
+        not_counted: not_counted.map(str::to_owned),
         ..Verified::default()
     };
 
@@ -928,12 +985,12 @@ async fn verify(dir: &Path, runs: &[Vec<Ack>], carried: &mut Carried) -> Verifie
         }
     }
     // 2. Every ACK's history row is there, or a later change of its address superseded it
-    // inside its cut's window, within the promised delay (ADR 0030). A rebuilt row records
-    // the state of the lease row; a renewal's rebuilt row reads as a grant.
+    // and the cut lost it within the promised delay (ADR 0030). A rebuilt row records the
+    // state of the lease row; a renewal's rebuilt row reads as a grant.
     let events = history_events(&history);
     let promised = promised_delay();
     for (run, cut) in runs.iter().zip(&carried.cuts) {
-        for ack in run {
+        for ack in &run.acks {
             let kinds = if ack.kind == "Renewed" {
                 vec![ack.kind.clone(), "Granted".to_owned()]
             } else {
@@ -947,13 +1004,14 @@ async fn verify(dir: &Path, runs: &[Vec<Ack>], carried: &mut Carried) -> Verifie
             }
             let superseded = revisions[&(vrf, ack.addr)].0 > ack.revision;
             assert!(superseded, "the history row of {ack:?} is missing");
-            assert!(
-                cut.flushed < ack.revision && ack.revision <= cut.head,
-                "{ack:?} lost its history row outside its cut window ({}, {}]",
-                cut.flushed,
-                cut.head
-            );
-            let age = Duration::from_nanos(u64::try_from(cut.at - ack.cltt).unwrap_or(0));
+            let (_, committed) = cut
+                .lost
+                .iter()
+                .find(|(revision, _)| *revision == ack.revision)
+                .unwrap_or_else(|| {
+                    panic!("{ack:?} lost its history row, but not in the cut of its run")
+                });
+            let age = Duration::from_nanos(u64::try_from(cut.at - committed).unwrap_or(0));
             assert!(
                 age <= promised,
                 "{ack:?} lost its history row {} ms before the end of its run, beyond the \
@@ -974,97 +1032,92 @@ async fn verify(dir: &Path, runs: &[Vec<Ack>], carried: &mut Carried) -> Verifie
         let lease = implied.by_client(*scope, identity).expect("indexed");
         assert_eq!((lease.vrf, lease.addr), (target.vrf, target.addr));
     }
-    // 4. The history agrees with the leases: a surviving row never gives an address to a
-    // second client while the first one's binding had not ended.
-    let mut holder: HashMap<Ipv4Addr, (Vec<u8>, BindingState, Timestamp)> = HashMap::new();
-    for (_, event, _) in &history {
-        let identity = event.client.identity();
-        let rebuilt = event.revision.is_some_and(|revision| {
-            carried
-                .cuts
-                .iter()
-                .any(|cut| cut.flushed < revision.0 && revision.0 <= cut.head)
-        });
-        if rebuilt {
-            verified.rebuilt += 1;
-        } else {
-            verified.compared += 1;
-            if event.state.holds_address()
-                && let Some((held, state, ends)) = holder.get(&event.addr)
-            {
-                assert!(
-                    !(state.holds_address() && *held != identity && *ends > event.at),
-                    "{} was given to a second client while the first held it: {event:?}",
-                    event.addr
-                );
-            }
-        }
-        holder.insert(event.addr, (identity, event.state, event.ends));
-    }
-    // 5. No address on two clients, from the ACK log and the journal's tail commits.
+    // 4. No address on two clients, from the ACKs, the history and the journal.
+    let commits: Vec<&Commit> = carried.cuts.iter().flat_map(|cut| &cut.commits).collect();
+    let inferred: HashSet<u64> = commits.iter().map(|commit| commit.revision).collect();
+    let known: BTreeMap<u64, Ack> = history
+        .iter()
+        .filter_map(|(_, event, _)| {
+            let revision = event.revision?.0;
+            (!acked.contains(&revision) && !inferred.contains(&revision)).then(|| {
+                let known = Ack {
+                    revision,
+                    kind: "Known".to_owned(),
+                    addr: event.addr,
+                    identity: hex(&event.client.identity()),
+                    state: format!("{:?}", event.state),
+                    ends: event.ends.unix_nanos(),
+                    cltt: event.at.unix_nanos(),
+                };
+                (revision, known)
+            })
+        })
+        .collect();
+    verified.known = known.len();
+    let finals: HashMap<u64, &Ack> = carried
+        .cuts
+        .iter()
+        .flat_map(|cut| &cut.rows)
+        .map(|row| (row.revision, row))
+        .collect();
     let mut walk: BTreeMap<Ipv4Addr, Vec<Step>> = BTreeMap::new();
-    for ack in &acks {
-        walk.entry(ack.addr)
-            .or_default()
-            .push((ack.revision, ack, None));
+    for ack in acks.iter().chain(known.values()) {
+        let steps = walk.entry(ack.addr).or_default();
+        steps.push((ack.revision, Some(ack), None));
     }
-    for tail in carried.cuts.iter().flat_map(|cut| &cut.tail) {
-        verified.tails += 1;
-        for commit in &tail.commits {
-            let steps = walk.entry(tail.row.addr).or_default();
-            steps.push((commit.revision, &tail.row, Some(commit)));
-        }
+    for commit in commits {
+        verified.inferred += 1;
+        let last = finals.get(&commit.revision).copied();
+        let steps = walk.entry(commit.addr).or_default();
+        steps.push((commit.revision, last, Some(commit)));
     }
     let unbounded = i128::MAX;
     for (addr, mut steps) in walk {
         steps.sort_by_key(|(revision, _, _)| *revision);
         // The client of the row, the client that may hold the address with its end, and
-        // whether the holder made a commit of its own since its last known `Active` state
-        // (a release or a renewal: the journal cannot tell which).
+        // whether the holder made a journal commit of its own since its last known
+        // `Active` state (a release or a renewal: the journal cannot tell which).
         let mut row: Option<&str> = None;
         let mut holder: Option<(&str, i128)> = None;
         let mut own = false;
         for (revision, entry, commit) in steps {
             verified.walked += 1;
-            let (client, at, active, ends) = match commit {
-                None => (
-                    entry.identity.as_str(),
-                    entry.cltt,
-                    entry.state == "Active",
-                    entry.ends,
-                ),
-                Some(commit) => {
-                    let mut moved = commit.moved.iter().map(String::as_str);
-                    if let Some(client) = moved.find(|id| Some(*id) != row) {
-                        (client, commit.at, true, unbounded)
-                    } else {
-                        let client = row.unwrap_or_else(|| {
-                            panic!("{addr} at revision {revision}: a commit of no client")
-                        });
-                        // A commit of the row's client: it holds the address again or
-                        // still, or released it.
-                        if holder.is_none() {
-                            holder = Some((client, unbounded));
-                        }
-                        own = true;
-                        (client, commit.at, false, unbounded)
+            let (client, at, active, ends) = if let Some(commit) = commit {
+                let mut moved = commit.moved.iter().map(String::as_str);
+                if let Some(client) = moved.find(|id| Some(*id) != row) {
+                    (client, commit.at, true, unbounded)
+                } else {
+                    let client = row.unwrap_or_else(|| {
+                        panic!("{addr} at revision {revision}: a commit of no client")
+                    });
+                    // A commit of the row's client: it holds the address again or still,
+                    // or released it.
+                    if holder.is_none() {
+                        holder = Some((client, unbounded));
                     }
+                    own = true;
+                    (client, commit.at, false, unbounded)
                 }
+            } else {
+                let entry = entry.expect("an ACK or a known commit");
+                let active = entry.state == "Active";
+                (entry.identity.as_str(), entry.cltt, active, entry.ends)
             };
             let handed = row.is_some_and(|row| row != client);
-            if commit.is_none() && active && handed {
+            let acknowledged = commit.is_none() && entry.is_some_and(|e| e.kind != "Known");
+            if acknowledged && active && handed {
                 verified.acked_hand_overs += 1;
             }
-            if commit.is_some() && handed && holder.is_some() {
-                verified.tail_hand_overs += 1;
+            if active && handed && holder.is_some() && (commit.is_some() || own) {
+                verified.journal_hand_overs += 1;
             }
             if active {
                 if let Some((held, held_ends)) = holder
                     && held != client
                     && at < held_ends
                 {
-                    // A hand-over after the holder's own commit: its release (the load's
-                    // path) or its renewal (a defect of the guard); the residual.
+                    // A hand-over after the holder's own journal commit: its release (the
+                    // load's path) or its renewal (a defect of the guard); the residual.
                     assert!(
                         own,
                         "{addr} was given to a second client while the first held it: \
@@ -1083,15 +1136,13 @@ async fn verify(dir: &Path, runs: &[Vec<Ack>], carried: &mut Carried) -> Verifie
                 holder = None;
             }
             row = Some(client);
-            // The tail's last commit wrote the lease row: the one whole row known.
-            if let Some(commit) = commit
-                && commit.revision == entry.revision
-            {
+            // The lease row the journal commit wrote last: the one whole row known.
+            if let (Some(_), Some(last)) = (commit, entry) {
                 assert_eq!(
-                    client, entry.identity,
+                    client, last.identity,
                     "{addr}: the final row's client differs from the walk's"
                 );
-                holder = (entry.state == "Active").then_some((client, entry.ends));
+                holder = (last.state == "Active").then_some((client, last.ends));
                 own = false;
             }
         }
@@ -1120,17 +1171,26 @@ async fn verify(dir: &Path, runs: &[Vec<Ack>], carried: &mut Carried) -> Verifie
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_node_loses_no_acknowledged_lease() {
-    let kills: u64 = std::env::var("TENKO_CRASH_KILLS")
-        .ok()
-        .and_then(|kills| kills.parse().ok())
-        .unwrap_or(3);
+    let setting = |name: &str, default: u64| {
+        std::env::var(name)
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(default)
+    };
+    let (kills, hold) = (
+        setting("TENKO_CRASH_KILLS", 3),
+        setting("TENKO_CRASH_HOLD_MS", 0),
+    );
+    let started = Instant::now();
     let dir = tempfile::tempdir().expect("a directory");
     let data = dir.path().join("data");
     let mut rng = Rng(0x00E2_4C4A);
-    let mut runs: Vec<Vec<Ack>> = Vec::new();
+    let mut runs: Vec<Logged> = Vec::new();
     let mut carried = Carried::default();
     let mut report = String::new();
+    let mut last = Verified::default();
     for kill in 1..=kills {
+        // Every fifth kill comes 20 ms after READY: its run may commit nothing (not counted).
         let after = Duration::from_millis(if kill % 5 == 0 {
             20
         } else {
@@ -1138,25 +1198,47 @@ async fn the_node_loses_no_acknowledged_lease() {
         });
         let seed = rng.next();
         let data_dir = data.clone();
-        let run = tokio::task::spawn_blocking(move || run_node(&data_dir, seed, after))
+        let run = tokio::task::spawn_blocking(move || run_node(&data_dir, seed, after, hold))
             .await
             .expect("the run");
+        let (printed, clock) = parse_ready(&run.ready).expect("the READY line");
+        assert_eq!(printed, hold, "the node's hold");
         let acked = run.acks.len();
-        runs.push(run.acks);
-        let verified = verify(&data, &runs, &mut carried).await;
+        runs.push(Logged {
+            clock,
+            acks: run.acks,
+        });
+        last = verify(&data, &runs, &mut carried).await;
         let line = format!(
             "kill {kill}: after {} ms, {acked} ACKs; {}; {}",
             after.as_millis(),
-            verified.line("CRASH"),
+            last.line("CRASH"),
             run.ready
         );
         println!("{line}");
         report.push_str(&line);
         report.push('\n');
     }
-    let total: usize = runs.iter().map(Vec::len).sum();
+    let total: usize = runs.iter().map(|run| run.acks.len()).sum();
     assert!(total > 0, "the load produced ACKs");
-    let summary = format!("CRASH OK: {kills} kills, {total} ACKs checked");
+    if hold > 0 {
+        assert!(
+            last.known + last.inferred > 0,
+            "a hold of {hold} ms left no commit without an ACK"
+        );
+    }
+    let summary = format!(
+        "CRASH OK: {kills} kills, {total} ACKs checked, hold {hold} ms, {} known from \
+         history, {} inferred from the journal, residual {} of {} hand-overs next to journal \
+         commits, {} \
+         acknowledged hand-overs, {} s",
+        last.known,
+        last.inferred,
+        last.residual.len(),
+        last.journal_hand_overs,
+        last.acked_hand_overs,
+        started.elapsed().as_secs()
+    );
     println!("{summary}");
     report.push_str(&summary);
     report.push('\n');
@@ -1175,7 +1257,7 @@ async fn the_node_loses_no_acknowledged_lease() {
 /// The file `TENKO_LEASE_CRASH_GAPS` carries one cut per run ([`verify`] says what the
 /// checks prove), with the directory's identity and the last ACK revision checked: a file
 /// of another directory or campaign is refused. Absent, it starts empty; it is rewritten
-/// after a pass.
+/// after the check, also for a cut that does not count.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "the check of a power-off run; run by hand on the lab VM"]
 async fn verify_after_power_off() {
@@ -1309,7 +1391,7 @@ fn plus(start: Timestamp, millis: u64) -> Timestamp {
 }
 
 /// The panic message of a check that must fail.
-async fn refused(dir: PathBuf, runs: Vec<Vec<Ack>>, mut carried: Carried) -> String {
+async fn refused(dir: PathBuf, runs: Vec<Logged>, mut carried: Carried) -> String {
     let panic = tokio::spawn(async move {
         verify(&dir, &runs, &mut carried).await;
     })
@@ -1319,14 +1401,10 @@ async fn refused(dir: PathBuf, runs: Vec<Vec<Ack>>, mut carried: Carried) -> Str
     panic.downcast_ref::<String>().cloned().unwrap_or_default()
 }
 
-/// One run: a grant and its renewal `gap` milliseconds later, both history rows lost in
-/// the cut.
-async fn grant_and_renew_lost(data: &Path, gap: u64) -> Vec<Vec<Ack>> {
+/// One run: a grant and its renewal, both history rows lost in the cut.
+async fn grant_and_renew_lost(data: &Path) -> Vec<Logged> {
     let mut node = TestNode::open(data).await;
-    // The grant `gap` before now: the end of the run is the journal's real time.
-    let start = Timestamp::now()
-        .checked_sub(Duration::from_millis(gap))
-        .expect("a time");
+    let start = Timestamp::now();
     let ends = plus(start, LEASE_SECS * 1_000);
     let run = vec![
         node.commit(0, X, LeaseEventKind::Granted, start, ends)
@@ -1335,17 +1413,17 @@ async fn grant_and_renew_lost(data: &Path, gap: u64) -> Vec<Vec<Ack>> {
             0,
             X,
             LeaseEventKind::Renewed,
-            plus(start, gap),
-            plus(ends, gap),
+            plus(start, 100),
+            plus(ends, 100),
         )
         .await,
     ];
     node.cut(|_| true).await;
-    vec![run]
+    vec![logged(run)]
 }
 
 /// A history row lost at a cut stays excused at later checks through the gaps file (saved
-/// and loaded between them); a check without it fails.
+/// and loaded between them).
 ///
 /// Regression: the lab's fourth power-off of one directory failed with "lost its history
 /// row outside a cut" because each check started from an empty set.
@@ -1353,7 +1431,7 @@ async fn grant_and_renew_lost(data: &Path, gap: u64) -> Vec<Vec<Ack>> {
 async fn a_superseded_history_row_lost_at_an_earlier_cut_stays_excused() {
     let dir = tempfile::tempdir().expect("a directory");
     let (data, gaps) = (dir.path().join("data"), dir.path().join("gaps"));
-    let runs = grant_and_renew_lost(&data, 100).await;
+    let runs = grant_and_renew_lost(&data).await;
     let mut carried = load_carried(&gaps);
     let first = verify(&data, &runs, &mut carried).await;
     assert_eq!(first.excused.0, 1);
@@ -1361,56 +1439,28 @@ async fn a_superseded_history_row_lost_at_an_earlier_cut_stays_excused() {
     let mut loaded = load_carried(&gaps);
     assert_eq!(loaded, carried);
     let again = verify(&data, &runs, &mut loaded).await;
-    assert_eq!((again.excused.0, again.rebuilt), (1, 1));
-    let message = refused(data, runs, Carried::default()).await;
-    assert!(message.contains("outside its cut window"), "{message}");
+    assert_eq!(again.excused.0, 1);
 }
 
-/// A run whose history rows were lost further back than the promised delay fails: the
-/// writer's promise of ADR 0030 is tested.
+/// A history row lost further back than the promised delay before the end of its run
+/// fails: the writer's promise of ADR 0030 is tested (the commit's time in the carried cut
+/// is moved back, as an old loss would read).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_history_loss_beyond_the_promised_delay_fails() {
     let dir = tempfile::tempdir().expect("a directory");
     let data = dir.path().join("data");
-    let gap = u64::try_from(promised_delay().as_millis()).expect("small") * 2;
-    let runs = grant_and_renew_lost(&data, gap).await;
-    let message = refused(data, runs, Carried::default()).await;
+    let runs = grant_and_renew_lost(&data).await;
+    let mut carried = Carried::default();
+    verify(&data, &runs, &mut carried).await;
+    let grant = runs[0].acks[0].revision;
+    let back = i128::try_from(promised_delay().as_nanos()).expect("small") * 2;
+    for (revision, at) in &mut carried.cuts[0].lost {
+        if *revision == grant {
+            *at -= back;
+        }
+    }
+    let message = refused(data, runs, carried).await;
     assert!(message.contains("beyond the promised"), "{message}");
-}
-
-/// Check 5 finds a second client on an address whose first client's binding runs on,
-/// although the history hides it: the first grant's row survived, the second's was lost
-/// and rebuilt (check 4 takes a rebuilt row without comparison). The release between them
-/// was committed but its ACK line is left out, which is how the log reads a commit that
-/// took the address from a bound client (the commit's guard refuses to make one).
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_second_client_inside_the_window_fails_check_5() {
-    let dir = tempfile::tempdir().expect("a directory");
-    let data = dir.path().join("data");
-    let mut node = TestNode::open(&data).await;
-    let start = Timestamp::now();
-    let ends = plus(start, LEASE_SECS * 1_000);
-    let first = node
-        .commit(1, X, LeaseEventKind::Granted, start, ends)
-        .await;
-    node.commit(
-        1,
-        X,
-        LeaseEventKind::Released,
-        plus(start, 10),
-        plus(start, 10),
-    )
-    .await;
-    let second = node
-        .commit(2, X, LeaseEventKind::Granted, plus(start, 20), ends)
-        .await;
-    let kept = first.revision;
-    node.cut(|revision| revision > kept).await;
-    let message = refused(data, vec![vec![first, second]], Carried::default()).await;
-    assert!(
-        message.contains("was given to a second client"),
-        "{message}"
-    );
 }
 
 /// The load's hand-overs pass: a release then another client's grant, and another
@@ -1435,7 +1485,7 @@ async fn legitimate_hand_overs_pass() {
             .await,
     ];
     node.cut(|_| false).await;
-    let verified = verify(&data, &[run], &mut Carried::default()).await;
+    let verified = verify(&data, &[logged(run)], &mut Carried::default()).await;
     assert_eq!(
         (
             verified.walked,
@@ -1446,13 +1496,200 @@ async fn legitimate_hand_overs_pass() {
     );
 }
 
-/// One run: client 1 granted `X` (acknowledged), then, unacknowledged, its release and
-/// client 2's grant and release.
-async fn hidden_hand_over(data: &Path) -> Vec<Ack> {
+/// One run with two commits that complete without an ACK and still land (a commit slower
+/// than the commit's wait): on `X` client 1's release between its acknowledged grant and
+/// client 2's acknowledged grant; on `Y` client 3's grant before its acknowledged release.
+/// The cut loses the history rows of the two when `lose` is set. Returns the run and the
+/// two revisions without an ACK.
+async fn late_commits(data: &Path, lose: bool) -> (Vec<Ack>, [u64; 2]) {
     let mut node = TestNode::open(data).await;
     let now = Timestamp::now();
     let ends = plus(now, LEASE_SECS * 1_000);
+    let mut run = vec![node.commit(1, X, LeaseEventKind::Granted, now, ends).await];
+    let release = plus(now, 10);
+    let late = [
+        node.commit(1, X, LeaseEventKind::Released, release, release)
+            .await
+            .revision,
+        node.commit(3, Y, LeaseEventKind::Granted, plus(now, 20), ends)
+            .await
+            .revision,
+    ];
+    run.push(
+        node.commit(2, X, LeaseEventKind::Granted, plus(now, 30), ends)
+            .await,
+    );
+    let gone = plus(now, 40);
+    run.push(
+        node.commit(3, Y, LeaseEventKind::Released, gone, gone)
+            .await,
+    );
+    node.cut(|revision| lose && late.contains(&revision)).await;
+    (run, late)
+}
+
+/// A commit without an ACK whose history row survived is a known step: a late release
+/// before another client's grant, and a late grant before its client's release, pass.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn late_commits_are_known_from_history() {
+    let dir = tempfile::tempdir().expect("a directory");
+    let data = dir.path().join("data");
+    let (run, _) = late_commits(&data, false).await;
+    let verified = verify(&data, &[logged(run)], &mut Carried::default()).await;
+    assert_eq!(
+        (verified.known, verified.inferred, verified.residual.len()),
+        (2, 0, 0)
+    );
+}
+
+/// The same commits with their history rows lost are read from the journal: the late grant
+/// names its client and passes; the late release is the holder's own commit, so the grant
+/// after it is the residual (rule b). Without that commit the grant fails while the first
+/// client held the address (rule a: the commit is taken out of the carried cut).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn late_commits_with_lost_rows_are_read_from_the_journal() {
+    let dir = tempfile::tempdir().expect("a directory");
+    let data = dir.path().join("data");
+    let (run, [release, _]) = late_commits(&data, true).await;
+    let runs = vec![logged(run)];
+    let mut carried = Carried::default();
+    let verified = verify(&data, &runs, &mut carried).await;
+    assert_eq!(
+        (verified.known, verified.inferred, verified.residual.clone()),
+        (0, 2, vec![X])
+    );
+    assert!(
+        verified
+            .line("POWER-OFF")
+            .starts_with("POWER-OFF OK: residual 1 of 1 ")
+    );
+    carried.cuts[0]
+        .commits
+        .retain(|commit| commit.revision != release);
+    let message = refused(data, runs, carried).await;
+    assert!(
+        message.contains("was given to a second client"),
+        "{message}"
+    );
+}
+
+/// A history row that names a commit the ACK log contradicts (a second client's grant
+/// while the first held the address) fails.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_known_commit_that_contradicts_the_log_fails() {
+    let dir = tempfile::tempdir().expect("a directory");
+    let data = dir.path().join("data");
+    let mut node = TestNode::open(&data).await;
+    let now = Timestamp::now();
+    let ends = plus(now, LEASE_SECS * 1_000);
+    let first = node.commit(1, X, LeaseEventKind::Granted, now, ends).await;
+    node.cut(|_| false).await;
+    let raft = RaftStore::open(store_config(&data)).await.expect("opens");
+    let forged = LeaseEvent {
+        at: plus(now, 10),
+        kind: LeaseEventKind::Granted,
+        addr: X,
+        vrf: vrf_id(),
+        scope: scope_id(),
+        client: ClientKey {
+            htype: 1,
+            chaddr: HexBytes(mac(2).to_vec()),
+            client_id: client_id(2).map(HexBytes),
+        },
+        state: BindingState::Active,
+        ends,
+        hostname: None,
+        node: NODE,
+        revision: None,
+        names: None,
+    };
+    let row = batch::history_batch(&forged, Some(Revision(first.revision + 1)), now);
+    raft.propose(row.expect("encodes")).await.expect("forged");
+    raft.shutdown().await.expect("shuts down");
+    drop(raft);
+    let message = refused(data, vec![logged(vec![first])], Carried::default()).await;
+    assert!(
+        message.contains("was given to a second client"),
+        "{message}"
+    );
+}
+
+/// A run of journal commits in which one client takes part is proven whatever its length
+/// (rule c); a final row naming another client than the walk reached fails (rule e).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn journal_commits_of_one_client_are_proven() {
+    let dir = tempfile::tempdir().expect("a directory");
+    let data = dir.path().join("data");
+    let mut node = TestNode::open(&data).await;
+    let now = Timestamp::now();
+    let ends = plus(now, LEASE_SECS * 1_000);
     let run = vec![node.commit(1, X, LeaseEventKind::Granted, now, ends).await];
+    for millis in 1..=4 {
+        node.commit(1, X, LeaseEventKind::Renewed, plus(now, millis), ends)
+            .await;
+    }
+    node.commit(1, X, LeaseEventKind::Released, plus(now, 5), plus(now, 5))
+        .await;
+    let acked = run[0].revision;
+    node.cut(|revision| revision > acked).await;
+    let runs = vec![logged(run)];
+    let mut carried = Carried::default();
+    let verified = verify(&data, &runs, &mut carried).await;
+    assert_eq!(
+        (
+            verified.inferred,
+            verified.journal_hand_overs,
+            verified.residual.len()
+        ),
+        (5, 0, 0)
+    );
+    carried.cuts[0].rows[0].identity = hex(&identity(9));
+    let message = refused(data, runs, carried).await;
+    assert!(message.contains("final row"), "{message}");
+}
+
+/// A journal grant to another client after the holder's binding ended passes (rule d); the
+/// same grant read as moving no index entry (a misread) is taken as the holder's own commit
+/// and fails at the final row.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_journal_grant_after_an_expired_binding_passes() {
+    let dir = tempfile::tempdir().expect("a directory");
+    let data = dir.path().join("data");
+    let mut node = TestNode::open(&data).await;
+    let now = Timestamp::now();
+    let past = now.checked_sub(Duration::from_secs(10)).expect("a time");
+    let run = vec![
+        node.commit(1, X, LeaseEventKind::Granted, past, plus(past, 5_000))
+            .await,
+    ];
+    let ends = plus(now, LEASE_SECS * 1_000);
+    node.commit(2, X, LeaseEventKind::Granted, now, ends).await;
+    let acked = run[0].revision;
+    node.cut(|revision| revision > acked).await;
+    let runs = vec![logged(run)];
+    let mut carried = Carried::default();
+    let verified = verify(&data, &runs, &mut carried).await;
+    assert_eq!(
+        (verified.journal_hand_overs, verified.residual.len()),
+        (1, 0)
+    );
+    carried.cuts[0].commits[0].moved.clear();
+    let message = refused(data, runs, carried).await;
+    assert!(message.contains("final row"), "{message}");
+}
+
+/// Journal commits that end in a release leave no holder: the next run's grant to another
+/// client passes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn journal_commits_ending_in_a_release_leave_no_holder() {
+    let dir = tempfile::tempdir().expect("a directory");
+    let data = dir.path().join("data");
+    let mut node = TestNode::open(&data).await;
+    let now = Timestamp::now();
+    let ends = plus(now, LEASE_SECS * 1_000);
+    let mut runs = vec![logged(vec![
+        node.commit(1, X, LeaseEventKind::Granted, now, ends).await,
+    ])];
     for (client, kind, millis) in [
         (1, LeaseEventKind::Released, 10),
         (2, LeaseEventKind::Granted, 20),
@@ -1466,142 +1703,51 @@ async fn hidden_hand_over(data: &Path) -> Vec<Ack> {
         };
         node.commit(client, X, kind, at, ends).await;
     }
-    node.cut(|_| false).await;
-    run
-}
-
-/// The journal names the client of each tail commit. A hand-over after the holder's own
-/// commit is the residual (rule b); without that commit, while the holder's binding runs, it
-/// fails (rule a: the release is taken out of the carried tail, as a lost one would read).
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn tail_commits_are_attributed_from_the_journal() {
-    let dir = tempfile::tempdir().expect("a directory");
-    let data = dir.path().join("data");
-    let runs = vec![hidden_hand_over(&data).await];
-    let mut carried = Carried::default();
-    let verified = verify(&data, &runs, &mut carried).await;
-    let moved: Vec<usize> = carried.cuts[0].tail[0]
-        .commits
-        .iter()
-        .map(|commit| commit.moved.len())
-        .collect();
-    assert_eq!(
-        moved,
-        [0, 2, 0],
-        "release, hand-over (both entries), release"
-    );
-    assert_eq!(
-        (verified.residual.clone(), verified.tail_hand_overs),
-        (vec![X], 1)
-    );
-    assert!(
-        verified
-            .line("POWER-OFF")
-            .starts_with("POWER-OFF OK: residual 1 of 1 ")
-    );
-    carried.cuts[0].tail[0].commits.remove(0);
-    let message = refused(data, runs, carried).await;
-    assert!(
-        message.contains("was given to a second client"),
-        "{message}"
-    );
-}
-
-/// A tail in which one client takes part is proven whatever its length (rule c); a final
-/// row naming another client than the walk reached fails (rule e).
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_tail_of_one_client_is_proven() {
-    let dir = tempfile::tempdir().expect("a directory");
-    let data = dir.path().join("data");
-    let mut node = TestNode::open(&data).await;
-    let now = Timestamp::now();
-    let ends = plus(now, LEASE_SECS * 1_000);
-    let run = vec![node.commit(1, X, LeaseEventKind::Granted, now, ends).await];
-    for millis in 1..=4 {
-        node.commit(1, X, LeaseEventKind::Renewed, plus(now, millis), ends)
-            .await;
-    }
-    node.commit(1, X, LeaseEventKind::Released, plus(now, 5), plus(now, 5))
-        .await;
-    node.cut(|_| false).await;
-    let runs = vec![run];
-    let mut carried = Carried::default();
-    let verified = verify(&data, &runs, &mut carried).await;
-    assert_eq!(
-        (
-            verified.walked,
-            verified.tail_hand_overs,
-            verified.residual.len()
-        ),
-        (6, 0, 0)
-    );
-    carried.cuts[0].tail[0].row.identity = hex(&identity(9));
-    let message = refused(data, runs, carried).await;
-    assert!(message.contains("final row"), "{message}");
-}
-
-/// A tail grant to another client after the holder's binding ended passes (rule d).
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_tail_grant_after_an_expired_binding_passes() {
-    let dir = tempfile::tempdir().expect("a directory");
-    let data = dir.path().join("data");
-    let mut node = TestNode::open(&data).await;
-    let now = Timestamp::now();
-    let past = now.checked_sub(Duration::from_secs(10)).expect("a time");
-    let run = vec![
-        node.commit(1, X, LeaseEventKind::Granted, past, plus(past, 5_000))
-            .await,
-    ];
-    let ends = plus(now, LEASE_SECS * 1_000);
-    node.commit(2, X, LeaseEventKind::Granted, now, ends).await;
-    node.cut(|_| false).await;
-    let verified = verify(&data, &[run], &mut Carried::default()).await;
-    assert_eq!((verified.tail_hand_overs, verified.residual.len()), (1, 0));
-}
-
-/// A tail that ends in a release leaves no holder: the next run's grant to another client
-/// passes.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_tail_ending_in_a_release_leaves_no_holder() {
-    let dir = tempfile::tempdir().expect("a directory");
-    let data = dir.path().join("data");
-    let mut runs = vec![hidden_hand_over(&data).await];
+    let acked = runs[0].acks[0].revision;
+    node.cut(|revision| revision > acked).await;
     let mut carried = Carried::default();
     verify(&data, &runs, &mut carried).await;
     let mut node = TestNode::open(&data).await;
     let now = Timestamp::now();
-    let ends = plus(now, LEASE_SECS * 1_000);
-    runs.push(vec![
-        node.commit(3, X, LeaseEventKind::Granted, now, ends).await,
-    ]);
+    runs.push(logged(vec![
+        node.commit(3, X, LeaseEventKind::Granted, now, plus(now, 1_000))
+            .await,
+    ]));
     node.cut(|_| false).await;
     let verified = verify(&data, &runs, &mut carried).await;
-    assert_eq!(verified.acked_hand_overs, 1);
+    assert_eq!((verified.inferred, verified.acked_hand_overs), (3, 1));
 }
 
-/// A holder known only from a tail row holds across runs: the next run's acknowledged
-/// grant to another client within its binding fails. The release between was committed but
-/// its ACK line is left out, as in `a_second_client_inside_the_window_fails_check_5`.
+/// A holder known only from the journal holds across runs: the next run's acknowledged
+/// grant to another client within its binding fails without the release between (taken out
+/// of the carried cut, as a lost one would read).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_holder_from_a_tail_row_holds_across_runs() {
+async fn a_holder_from_the_journal_holds_across_runs() {
     let dir = tempfile::tempdir().expect("a directory");
     let data = dir.path().join("data");
     let mut node = TestNode::open(&data).await;
     let now = Timestamp::now();
     let ends = plus(now, LEASE_SECS * 1_000);
     node.commit(1, X, LeaseEventKind::Granted, now, ends).await;
-    node.cut(|_| false).await;
-    let mut runs = vec![Vec::new()];
+    node.cut(|_| true).await;
+    let mut runs = vec![logged(Vec::new())];
     let mut carried = Carried::default();
     verify(&data, &runs, &mut carried).await;
     let mut node = TestNode::open(&data).await;
-    node.commit(1, X, LeaseEventKind::Released, plus(now, 10), plus(now, 10))
-        .await;
-    runs.push(vec![
+    let release = plus(now, 10);
+    let late = node
+        .commit(1, X, LeaseEventKind::Released, release, release)
+        .await
+        .revision;
+    runs.push(logged(vec![
         node.commit(2, X, LeaseEventKind::Granted, plus(now, 20), ends)
             .await,
-    ]);
-    node.cut(|_| false).await;
+    ]));
+    node.cut(|revision| revision == late).await;
+    verify(&data, &runs, &mut carried).await;
+    carried.cuts[1]
+        .commits
+        .retain(|commit| commit.revision != late);
     let message = refused(data, runs, carried).await;
     assert!(
         message.contains("was given to a second client"),
@@ -1609,22 +1755,69 @@ async fn a_holder_from_a_tail_row_holds_across_runs() {
     );
 }
 
+/// A cut whose run committed nothing, and one whose run's clock is earlier than the end of
+/// the run before, do not count; the checks still run and the cut is carried.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cuts_that_do_not_count() {
+    let dir = tempfile::tempdir().expect("a directory");
+    let data = dir.path().join("data");
+    let mut node = TestNode::open(&data).await;
+    let now = Timestamp::now();
+    let ends = plus(now, LEASE_SECS * 1_000);
+    let mut runs = vec![logged(vec![
+        node.commit(1, X, LeaseEventKind::Granted, now, ends).await,
+    ])];
+    node.cut(|_| false).await;
+    let mut carried = Carried::default();
+    let counted = verify(&data, &runs, &mut carried).await;
+    assert_eq!(counted.not_counted, None);
+    TestNode::open(&data).await.cut(|_| false).await;
+    runs.push(logged(Vec::new()));
+    let idle = verify(&data, &runs, &mut carried).await;
+    assert!(
+        idle.line("POWER-OFF")
+            .starts_with("POWER-OFF NOT COUNTED (the run committed nothing"),
+        "{}",
+        idle.line("POWER-OFF")
+    );
+    let mut node = TestNode::open(&data).await;
+    let ack = node.commit(2, Y, LeaseEventKind::Granted, now, ends).await;
+    node.cut(|_| false).await;
+    runs.push(Logged {
+        clock: 0,
+        ..logged(vec![ack])
+    });
+    let stepped = verify(&data, &runs, &mut carried).await;
+    assert_eq!(
+        stepped.not_counted.as_deref(),
+        Some("the clock stepped back across the reboot")
+    );
+    assert_eq!(carried.cuts.len(), 3);
+}
+
 /// An ACK line the power-off cut short is dropped (at the end of the file, or run into the
-/// next `READY` line); a malformed line anywhere else is refused.
+/// next `READY` line); a malformed line anywhere else, and a run that held its ACK lines,
+/// are refused.
 #[test]
-fn an_ack_line_cut_short_is_dropped_and_a_malformed_one_refused() {
+fn the_ack_file_is_read_strictly() {
     let ack = "ACK 7 Granted 192.0.2.10 aa Active 2 1 END";
     // The last line was cut inside its final number: every field parses, the marker lacks.
     let cut = "ACK 9 Granted 192.0.2.10 aa Active 2 1";
-    let runs = parse_runs(&format!("READY\n{ack}\nACK 8 GrREADY\n{ack}\n{cut}"));
-    assert_eq!(runs.iter().map(Vec::len).collect::<Vec<_>>(), [1, 1]);
-    let inside = format!("READY\nACK 9 Gra\n{ack}\n");
-    let panic = std::panic::catch_unwind(|| parse_runs(&inside)).expect_err("refused");
-    let message = panic.downcast_ref::<String>().cloned().unwrap_or_default();
+    let ready = "READY rows=0 hold_ms=0 clock=1";
+    let runs = parse_runs(&format!("{ready}\n{ack}\nACK 8 Gr{ready}\n{ack}\n{cut}"));
+    let lengths: Vec<_> = runs.iter().map(|run| (run.acks.len(), run.clock)).collect();
+    assert_eq!(lengths, [(1, 1), (1, 1)]);
+    let refusal = |text: String| {
+        let panic = std::panic::catch_unwind(|| parse_runs(&text)).expect_err("refused");
+        panic.downcast_ref::<String>().cloned().unwrap_or_default()
+    };
+    let inside = refusal(format!("{ready}\nACK 9 Gra\n{ack}\n"));
     assert!(
-        message.contains("a malformed ACK line inside a run"),
-        "{message}"
+        inside.contains("a malformed ACK line inside a run"),
+        "{inside}"
     );
+    let held = refusal("READY hold_ms=50 clock=1\n".to_owned());
+    assert!(held.contains("the lab runs with 0"), "{held}");
 }
 
 /// A gaps file of another data directory or another campaign is refused.
@@ -1632,7 +1825,7 @@ fn an_ack_line_cut_short_is_dropped_and_a_malformed_one_refused() {
 async fn a_stale_gaps_file_is_refused() {
     let dir = tempfile::tempdir().expect("a directory");
     let (data, gaps) = (dir.path().join("data"), dir.path().join("gaps"));
-    let runs = grant_and_renew_lost(&data, 100).await;
+    let runs = grant_and_renew_lost(&data).await;
     let mut carried = Carried::default();
     verify(&data, &runs, &mut carried).await;
     let mut other = carried.clone();
