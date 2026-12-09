@@ -184,7 +184,7 @@ A scope serves exactly one IPAM prefix of role network and is keyed by it; `POST
 
 | Setting | Default | Notes |
 |---|---|---|
-| `enabled` | true | a disabled scope stays in the store and is not served |
+| `enabled` | true | a disabled scope stays in the store and is not served; its leases keep the DNS names they hold until they end (section 13.3) |
 | `lease` | the server's | `default_secs`, `min_secs`, `max_secs`, optional `t1_secs` and `t2_secs` (half and seven eighths when absent); `0 < min <= default <= max <= one year`, `t1 < t2 < default` |
 | `authoritative` | the server's (true) | NAK for addresses of other networks |
 | `server_id` | the listener's address | of the prefix's family |
@@ -713,6 +713,8 @@ For a lease with a name, as soon as its commit is durable:
 The A and DHCID sets are one change set in the forward zone; the PTR is a change set of the reverse zone, written once the forward name is. A forward name that is refused gets no PTR. Where the client writes its A record itself (`client_may_update_a`), only the PTR is written. The lease row keeps the option 81 flags the client sent (`fqdn_flags`) for this decision.
 
 The DDNS settings a lease is written by are those its reply's option 81 used: the first matching policy's that sets them (WP8.4's matcher at the REQUEST), else the scope's. The engine records the policy's settings on the lease row at the commit (`ddns_policy`; absent when the scope's apply, and kept on a release or an expiry for the same client), and the worker takes them from the row, so a policy that turns DDNS off for a vendor class keeps its clients out of the zones while the scope has it on, and one that turns it on writes names where the scope has it off. A policy edited later applies from the client's next REQUEST.
+
+Names live as long as their lease row. A lease of a disabled scope keeps the names it holds, by the settings that wrote them, until the lease ends, and gets none, also when its row carries a policy's settings; enabling the scope writes the missing names. Turning DDNS off on the disabled scope removes its leases' names, whatever their policy. A deleted scope's leases lose their names.
 
 The reply's option 81 says what the server does (RFC 4702 section 4): S when the server writes the A record (and O when that overrides the client's wish), none of S, O and N when the client writes it, N when DDNS is off for the scope. The reply leaves before the update runs, so a name refused later shows on the lease, not in the reply.
 
