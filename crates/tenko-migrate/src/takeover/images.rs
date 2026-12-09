@@ -46,11 +46,11 @@ use tokio::sync::Mutex;
 use super::check::Checked;
 
 /// How many leases one chunk adopts. The worst lease (a 250-octet name whose A, DHCID and
-/// PTR are converted and its DHCID replaced) measured 8.6 KB of batch, so 128 keep a chunk
-/// near 1.1 MB, under an eighth of the store's 16 MiB limit (`tests/takeover_adopt.rs`);
-/// 256 would not. Each chunk reads the whole scope (see [`tenko_dhcp::adopt::Scope`]):
-/// package M measures what that costs for a /16.
-pub const CHUNK_LEASES: usize = 128;
+/// PTR are converted and its DHCID replaced) measured 8.6 KB of batch, so 192 keep a chunk
+/// near 1.6 MB, under an eighth of the store's 16 MiB limit (`tests/takeover_adopt.rs`);
+/// 256 would not. Each chunk decodes the whole scope (see [`tenko_dhcp::adopt::Scope`]), so
+/// fewer chunks decode less: 10,000 leases take 53 chunks.
+pub const CHUNK_LEASES: usize = 192;
 
 /// How many images one restore batch puts back.
 pub const CHUNK_IMAGES: usize = 256;
@@ -360,8 +360,8 @@ impl Chunk<'_> {
                     absent: absent.iter().copied().collect(),
                     ..Plan::default()
                 };
-                let changes =
-                    adopt::end(&mut scope, self.input, &part, cx.now).map_err(|error| coded(&error))?;
+                let changes = adopt::end(&mut scope, self.input, &part, cx.now)
+                    .map_err(|error| coded(&error))?;
                 let mut batch = WriteBatch::for_request(cx);
                 for change in changes {
                     self.seal(view, &mut batch, change)?;
