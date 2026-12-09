@@ -37,7 +37,7 @@
 mod lease_support;
 
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fmt::Write as _,
     io::{BufRead, BufReader, Write as _},
     net::Ipv4Addr,
@@ -68,7 +68,7 @@ use tenko_dhcp::{
 };
 use tenko_store::{
     KeyRange, ReadConsistency, ReadView, ReadViewExt, Store, WriteBatch,
-    raft::{RaftStore, RaftStoreConfig},
+    raft::{NODE_ID_FILE, RaftStore, RaftStoreConfig},
 };
 use tokio_util::sync::CancellationToken;
 
@@ -463,26 +463,186 @@ fn history_events(
         .collect()
 }
 
-/// Checks the data directory against every ACK received so far; `gaps` collects the
-/// addresses whose history a kill cut (the catch-up rebuilt their last row). Returns the
-/// rows, the history rows and the ACKs (revision, address) whose history row a later change
-/// superseded.
+/// One cut of the data directory, as the check right after it saw it: the highest lease
+/// revision a surviving history row names (`flushed`), the highest lease revision
+/// (`head`), and the addresses whose history the start's catch-up rebuilt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Cut {
+    flushed: u64,
+    head: u64,
+    rebuilt: BTreeSet<Ipv4Addr>,
+}
+
+/// What the checks of one data directory carry from cut to cut: the directory's identity,
+/// the highest ACK revision checked, and the cuts.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct Carried {
+    identity: Option<String>,
+    checked: Option<u64>,
+    cuts: Vec<Cut>,
+}
+
+impl Carried {
+    /// The cut whose window excuses a lost history row of `addr` at `revision`: a cut that
+    /// rebuilt the address, with `flushed < revision <= head`.
+    fn excused(&self, addr: Ipv4Addr, revision: u64) -> Option<usize> {
+        self.cuts.iter().position(|cut| {
+            cut.flushed < revision && revision <= cut.head && cut.rebuilt.contains(&addr)
+        })
+    }
+
+    /// Refuses carried state of another directory or another campaign.
+    fn refuse_stale(&self, identity: Option<&str>, acks: &[Ack]) -> Result<(), String> {
+        if let (Some(known), Some(identity)) = (self.identity.as_deref(), identity)
+            && known != identity
+        {
+            return Err(format!(
+                "the gaps file belongs to another data directory ({known}; this one is \
+                 {identity}): remove it before the first run of a campaign"
+            ));
+        }
+        if let Some(checked) = self.checked
+            && !acks.iter().any(|ack| ack.revision == checked)
+        {
+            return Err(format!(
+                "the gaps file was written after the ACK of revision {checked}, which the ACK \
+                 file lacks: it belongs to another campaign"
+            ));
+        }
+        Ok(())
+    }
+}
+
+const GAPS_MAGIC: &str = "tenko-lease-crash-gaps 1";
+
+/// The carried state in `path`; an absent file is the empty state of a first run.
+fn load_carried(path: &Path) -> Carried {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Carried::default(),
+        Err(error) => panic!("the gaps file {}: {error}", path.display()),
+    };
+    let mut lines = text.lines();
+    assert_eq!(
+        lines.next(),
+        Some(GAPS_MAGIC),
+        "{} is no gaps file",
+        path.display()
+    );
+    let mut carried = Carried::default();
+    for line in lines {
+        let (word, rest) = line.split_once(' ').unwrap_or((line, ""));
+        match word {
+            "identity" => carried.identity = Some(rest.to_owned()),
+            "checked" => carried.checked = Some(rest.parse().expect("a revision")),
+            "cut" => {
+                let mut parts = rest.split(' ');
+                let mut revision = || {
+                    parts
+                        .next()
+                        .and_then(|part| part.parse().ok())
+                        .expect("a revision")
+                };
+                let (flushed, head) = (revision(), revision());
+                carried.cuts.push(Cut {
+                    flushed,
+                    head,
+                    rebuilt: parts
+                        .map(|addr| addr.parse().expect("an address"))
+                        .collect(),
+                });
+            }
+            _ => panic!("an unknown line in the gaps file: {line}"),
+        }
+    }
+    carried
+}
+
+/// Writes the carried state to `path` atomically.
+fn save_carried(path: &Path, carried: &Carried) {
+    let mut text = format!("{GAPS_MAGIC}\n");
+    if let Some(identity) = &carried.identity {
+        let _ = writeln!(text, "identity {identity}");
+    }
+    if let Some(checked) = carried.checked {
+        let _ = writeln!(text, "checked {checked}");
+    }
+    for cut in &carried.cuts {
+        let _ = write!(text, "cut {} {}", cut.flushed, cut.head);
+        for addr in &cut.rebuilt {
+            let _ = write!(text, " {addr}");
+        }
+        text.push('\n');
+    }
+    tenko_store::fs::write_private(path, text.as_bytes()).expect("the gaps file");
+}
+
+/// The excused ACKs per cut, as "cut 1: 3, cut 2: 0".
+fn per_cut(carried: &Carried, lost: &[(u64, Ipv4Addr, usize)]) -> String {
+    (0..carried.cuts.len())
+        .map(|index| {
+            let count = lost.iter().filter(|(_, _, cut)| *cut == index).count();
+            format!("cut {}: {count}", index + 1)
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// What one check found.
+struct Verified {
+    rows: usize,
+    history: usize,
+    /// The ACKs whose history row a later change superseded within a cut: revision,
+    /// address and the index of the cut that excuses it.
+    lost: Vec<(u64, Ipv4Addr, usize)>,
+}
+
+/// Checks the data directory against every ACK received so far and records this cut in
+/// `carried` (the module comment lists the four checks).
+///
+/// What the windows leave checked. Check 1 and the bound-row check hold for every ACK and
+/// row. Check 2 excuses a missing history row only for an address the catch-up of some cut
+/// rebuilt, and only for an ACK inside that cut's window (flushed, head]: an ACK before the
+/// window must have its row, and so must every ACK of a later run. Check 4 reads every
+/// history row: a row inside a window of its address is the catch-up's rebuilt row, the
+/// lease row's state at the cut, so it sets the address's holder without being checked
+/// against the holder before it (the rows between are lost). What they cannot check: a
+/// double allocation whose rows were all lost in a window, which check 1 and the bound-row
+/// check cover only for the end state. The window rests on the history rows reaching the
+/// log in the order of their lease revisions (the writer's queue is in commit order); a row
+/// below `flushed` lost out of that order fails check 2, naming the window.
 #[allow(clippy::too_many_lines, reason = "the four checks, read top to bottom")]
-async fn verify(
-    dir: &Path,
-    acks: &[Ack],
-    gaps: &mut HashSet<Ipv4Addr>,
-) -> (usize, usize, Vec<(u64, Ipv4Addr)>) {
+async fn verify(dir: &Path, acks: &[Ack], carried: &mut Carried) -> Verified {
     let raft = RaftStore::open(store_config(dir))
         .await
         .expect("the store reopens");
-    gaps.extend(
-        catch_up(&raft)
-            .await
-            .addresses
-            .into_iter()
-            .map(|(_, addr)| addr),
-    );
+    let before = raft.read(ReadConsistency::Local).await.expect("a view");
+    let flushed = read_history(before.as_ref())
+        .iter()
+        .filter_map(|(_, event, _)| event.revision.map(|revision| revision.0))
+        .max()
+        .unwrap_or(0);
+    let head = before
+        .scan_typed(&tables::LEASES, KeyRange::all(), usize::MAX, false)
+        .expect("the leases")
+        .into_iter()
+        .map(|(_, _, revision)| revision.0)
+        .max()
+        .unwrap_or(0);
+    drop(before);
+    let rebuilt: BTreeSet<Ipv4Addr> = catch_up(&raft)
+        .await
+        .addresses
+        .into_iter()
+        .map(|(_, addr)| addr)
+        .collect();
+    if !rebuilt.is_empty() {
+        carried.cuts.push(Cut {
+            flushed,
+            head,
+            rebuilt,
+        });
+    }
     let view = raft.read(ReadConsistency::Local).await.expect("a view");
     let mut rows = BTreeMap::new();
     let mut revisions = BTreeMap::new();
@@ -505,6 +665,14 @@ async fn verify(
         .map(|(key, value, _)| (key, value))
         .collect();
     let history = read_history(view.as_ref());
+    // The node id and the oldest history row: equal on the copies of one directory.
+    let node = std::fs::read_to_string(dir.join(NODE_ID_FILE)).unwrap_or_default();
+    let identity = history.first().map(|((at, _, addr), _, _)| {
+        format!("node={} first={}/{addr}", node.trim(), at.unix_nanos())
+    });
+    if let Err(reason) = carried.refuse_stale(identity.as_deref(), acks) {
+        panic!("{reason}");
+    }
 
     // 1. No acknowledged lease lost.
     let vrf = vrf_id();
@@ -525,8 +693,8 @@ async fn verify(
         }
     }
     // 2. Every ACK's history row is there, or a later ACK of its address superseded it
-    // within the interval the kill lost (ADR 0030). A rebuilt row records the state of the
-    // lease row; a renewal's rebuilt row reads as a grant.
+    // within the window of a cut (ADR 0030). A rebuilt row records the state of the lease
+    // row; a renewal's rebuilt row reads as a grant.
     let events = history_events(&history);
     let mut lost = Vec::new();
 
@@ -546,11 +714,13 @@ async fn verify(
         // lease row on; the catch-up rebuilt its history row only.
         let superseded = revisions[&(vrf, ack.addr)].0 > ack.revision;
         assert!(superseded, "the history row of {ack:?} is missing");
-        lost.push((ack.revision, ack.addr));
-        assert!(
-            gaps.contains(&ack.addr),
-            "{ack:?} lost its history row outside a cut"
-        );
+        let Some(cut) = carried.excused(ack.addr, ack.revision) else {
+            panic!(
+                "{ack:?} lost its history row outside its cut window; the cuts: {:?}",
+                carried.cuts
+            );
+        };
+        lost.push((ack.revision, ack.addr, cut));
     }
     // 3. The rebuilt table equals the rows and the index.
     let table = rebuild_from_view(view.as_ref()).expect("rebuilt");
@@ -561,15 +731,16 @@ async fn verify(
         let lease = implied.by_client(*scope, identity).expect("indexed");
         assert_eq!((lease.vrf, lease.addr), (target.vrf, target.addr));
     }
-    // 4. No address on two clients, read from the history of every address whose history
-    // has no lost row (an address with a gap is held to checks 1 and the bound rows).
+    // 4. No address on two clients, read from the history; a rebuilt row (inside a window
+    // of its address) starts the address's holder anew.
     let mut holder: HashMap<Ipv4Addr, (Vec<u8>, BindingState, Timestamp)> = HashMap::new();
-    for (_, event, _) in history
-        .iter()
-        .filter(|(_, event, _)| !gaps.contains(&event.addr))
-    {
+    for (_, event, _) in &history {
         let identity = event.client.identity();
-        if event.state.holds_address()
+        let rebuilt = event
+            .revision
+            .is_some_and(|revision| carried.excused(event.addr, revision.0).is_some());
+        if !rebuilt
+            && event.state.holds_address()
             && let Some((held, state, ends)) = holder.get(&event.addr)
         {
             assert!(
@@ -591,10 +762,22 @@ async fn verify(
         bound.values().all(|count| *count == 1),
         "a client holds two bound rows"
     );
-    let counts = (rows.len(), history.len(), lost);
+    let verified = Verified {
+        rows: rows.len(),
+        history: history.len(),
+        lost,
+    };
     drop(view);
     raft.shutdown().await.expect("the store shuts down");
-    counts
+    if identity.is_some() {
+        carried.identity = identity;
+    }
+    carried.checked = acks
+        .iter()
+        .map(|ack| ack.revision)
+        .max()
+        .or(carried.checked);
+    verified
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -607,7 +790,7 @@ async fn the_node_loses_no_acknowledged_lease() {
     let data = dir.path().join("data");
     let mut rng = Rng(0x00E2_4C4A);
     let mut acks: Vec<Ack> = Vec::new();
-    let mut gaps: HashSet<Ipv4Addr> = HashSet::new();
+    let mut carried = Carried::default();
     let mut report = String::new();
     for kill in 1..=kills {
         let after = Duration::from_millis(if kill % 5 == 0 {
@@ -621,16 +804,17 @@ async fn the_node_loses_no_acknowledged_lease() {
             .await
             .expect("the run");
         acks.extend(run.acks.iter().cloned());
-        let (rows, history, lost) = verify(&data, &acks, &mut gaps).await;
+        let verified = verify(&data, &acks, &mut carried).await;
         let line = format!(
             "kill {kill}: after {} ms, {} ACKs (total {}), {} rows, {} history rows, \
-             {} superseded history rows lost; {}",
+             {} superseded history rows lost ({}); {}",
             after.as_millis(),
             run.acks.len(),
             acks.len(),
-            rows,
-            history,
-            lost.len(),
+            verified.rows,
+            verified.history,
+            verified.lost.len(),
+            per_cut(&carried, &verified.lost),
             run.ready
         );
         println!("{line}");
@@ -652,15 +836,15 @@ async fn the_node_loses_no_acknowledged_lease() {
 
 /// The check after a power-off (the lab VM runs of M32, the owner's step): the node ran as
 /// `child_node` on the VM with its standard output kept on another host, the VM was powered
-/// off and on again, and this checks the data directory `TENKO_LEASE_CRASH_VERIFY` against
-/// the ACK lines in the file `TENKO_LEASE_CRASH_ACKS` (the procedure is in
+/// off and on again, and this checks the data directory `TENKO_LEASE_CRASH_VERIFY` (a copy
+/// of the directory the cut left: the check opens the store and writes) against the ACK
+/// lines in the file `TENKO_LEASE_CRASH_ACKS` (the procedure is in
 /// `bench/phase3-dhcp/results/`).
 ///
-/// Check 2 excuses a lost history row only for an address whose history a cut broke, and
-/// only the verify right after that cut sees the catch-up rebuild it. Over several cuts of
-/// one directory the file `TENKO_LEASE_CRASH_GAPS` (one address a line; absent is empty)
-/// carries these addresses from run to run; it is rewritten after a pass. Known limit: over
-/// many cuts the set grows toward every address, and check 2 (and check 4) checks less.
+/// The file `TENKO_LEASE_CRASH_GAPS` carries the cut windows from run to run ([`verify`]
+/// says what they leave checked), with the directory's identity and the last ACK revision
+/// checked: a file of another directory or campaign is refused. Absent, it starts empty;
+/// it is rewritten after a pass.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "the check of a power-off run; run by hand on the lab VM"]
 async fn verify_after_power_off() {
@@ -677,47 +861,34 @@ async fn verify_after_power_off() {
         .lines()
         .filter_map(|line| line.find("ACK ").and_then(|at| parse_ack(&line[at..])))
         .collect();
-    let mut gaps: HashSet<Ipv4Addr> = match gaps_file.as_deref().map(std::fs::read_to_string) {
-        None => HashSet::new(),
-        Some(Err(error)) if error.kind() == std::io::ErrorKind::NotFound => HashSet::new(),
-        Some(text) => text
-            .expect("the gaps file")
-            .lines()
-            .filter(|line| !line.trim().is_empty())
-            .map(|line| line.trim().parse().expect("an address in the gaps file"))
-            .collect(),
-    };
-    let (rows, history, lost) = verify(&dir, &acks, &mut gaps).await;
-    for (revision, addr) in lost.iter().take(SHOWN) {
-        println!("superseded history row lost: revision {revision}, {addr}");
+    let mut carried = gaps_file.as_deref().map(load_carried).unwrap_or_default();
+    let verified = verify(&dir, &acks, &mut carried).await;
+    for (revision, addr, cut) in verified.lost.iter().take(SHOWN) {
+        println!(
+            "superseded history row lost: revision {revision}, {addr}, cut {}",
+            cut + 1
+        );
     }
-    if lost.len() > SHOWN {
-        println!("... and {} more", lost.len() - SHOWN);
+    if verified.lost.len() > SHOWN {
+        println!("... and {} more", verified.lost.len() - SHOWN);
     }
     if let Some(path) = gaps_file {
-        let mut sorted: Vec<_> = gaps.iter().map(ToString::to_string).collect();
-        sorted.sort();
-        let text = sorted.join("\n") + "\n";
-        tenko_store::fs::write_private(&path, text.as_bytes()).expect("the gaps file");
+        save_carried(&path, &carried);
     }
     println!(
-        "POWER-OFF OK: {} ACKs checked, {rows} rows, {history} history rows ({} superseded lost, {} addresses excused), none lost, no address on two clients",
+        "POWER-OFF OK: {} ACKs checked, {} rows, {} history rows ({} superseded lost: {}), none lost, no address on two clients",
         acks.len(),
-        lost.len(),
-        gaps.len()
+        verified.rows,
+        verified.history,
+        verified.lost.len(),
+        per_cut(&carried, &verified.lost)
     );
 }
 
-/// A history row lost at an earlier cut stays excused at later verifies only through the
-/// carried set: the second open's catch-up rebuilds nothing.
-///
-/// Regression: the lab's fourth power-off of one directory failed with "lost its history
-/// row outside a cut" because each verify started from an empty set.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_superseded_history_row_lost_at_an_earlier_cut_stays_excused() {
-    let dir = tempfile::tempdir().expect("a directory");
-    let data = dir.path().join("data");
-    let raft = RaftStore::open(store_config(&data)).await.expect("opens");
+/// A data directory after one cut: one address granted and renewed, both history rows
+/// lost; returns the two ACKs.
+async fn one_cut(data: &Path) -> Vec<Ack> {
+    let raft = RaftStore::open(store_config(data)).await.expect("opens");
     let store: Arc<dyn Store> = Arc::new(raft.clone());
     let view = raft.read(ReadConsistency::Local).await.expect("a view");
     let table = rebuild_from_view(view.as_ref()).expect("the table rebuilds");
@@ -730,7 +901,6 @@ async fn a_superseded_history_row_lost_at_an_earlier_cut_stays_excused() {
     );
     let stop = CancellationToken::new();
     let task = tokio::spawn(committer.run(stop.clone()));
-    let addr = Ipv4Addr::new(192, 0, 2, 10);
     let start = Timestamp::now();
     let mut acks = Vec::new();
     for (ticket, kind) in [(1, LeaseEventKind::Granted), (2, LeaseEventKind::Renewed)] {
@@ -744,7 +914,7 @@ async fn a_superseded_history_row_lost_at_an_earlier_cut_stays_excused() {
             kind,
             vrf_id(),
             scope_id(),
-            addr,
+            CUT_ADDR,
             1,
             &mac(0),
             client_id(0).as_deref(),
@@ -765,7 +935,7 @@ async fn a_superseded_history_row_lost_at_an_earlier_cut_stays_excused() {
         acks.push(Ack {
             revision: revision.0,
             kind: format!("{kind:?}"),
-            addr,
+            addr: CUT_ADDR,
             identity: hex(&identity(0)),
             state: "Active".to_owned(),
             ends: ends.unix_nanos(),
@@ -773,7 +943,6 @@ async fn a_superseded_history_row_lost_at_an_earlier_cut_stays_excused() {
     }
     stop.cancel();
     task.await.expect("the committer");
-    // The cut: both history rows lost; the lease row is the renewal's.
     let view = raft.read(ReadConsistency::Local).await.expect("a view");
     let mut cut = WriteBatch::new(Principal::system(SystemComponent::Dhcp), Timestamp::now());
     for (key, _, _) in read_history(view.as_ref()) {
@@ -782,22 +951,120 @@ async fn a_superseded_history_row_lost_at_an_earlier_cut_stays_excused() {
     drop(view);
     raft.propose(cut).await.expect("the history is cut");
     raft.shutdown().await.expect("shuts down");
-    drop((raft, store, lease_store));
+    acks
+}
 
-    let mut gaps = HashSet::new();
-    let (_, _, lost) = verify(&data, &acks, &mut gaps).await;
-    assert_eq!(lost, [(acks[0].revision, addr)]);
-    let (_, _, lost) = verify(&data, &acks, &mut gaps.clone()).await;
-    assert_eq!(lost, [(acks[0].revision, addr)], "carried, still excused");
-    let fresh = tokio::spawn(async move { verify(&data, &acks, &mut HashSet::new()).await })
-        .await
-        .expect_err("without the carried set the ACK is not excused")
-        .into_panic();
-    let message = fresh.downcast_ref::<String>().map_or("", String::as_str);
+const CUT_ADDR: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 10);
+
+/// The panic message of a check that must fail.
+async fn refused(dir: PathBuf, acks: Vec<Ack>, mut carried: Carried) -> String {
+    let panic = tokio::spawn(async move {
+        verify(&dir, &acks, &mut carried).await;
+    })
+    .await
+    .expect_err("the check fails")
+    .into_panic();
+    panic.downcast_ref::<String>().cloned().unwrap_or_default()
+}
+
+/// A history row lost at an earlier cut stays excused at later checks through the gaps
+/// file (saved and loaded between them); without it the check fails.
+///
+/// Regression: the lab's fourth power-off of one directory failed with "lost its history
+/// row outside a cut" because each check started from an empty set.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_superseded_history_row_lost_at_an_earlier_cut_stays_excused() {
+    let dir = tempfile::tempdir().expect("a directory");
+    let (data, gaps) = (dir.path().join("data"), dir.path().join("gaps"));
+    let acks = one_cut(&data).await;
+    let excused = [(acks[0].revision, CUT_ADDR, 0)];
+    let mut carried = load_carried(&gaps);
+    assert_eq!(verify(&data, &acks, &mut carried).await.lost, excused);
+    save_carried(&gaps, &carried);
+    let mut loaded = load_carried(&gaps);
+    assert_eq!(loaded, carried);
+    assert_eq!(verify(&data, &acks, &mut loaded).await.lost, excused);
+    assert_eq!(loaded.cuts.len(), 1, "the second open rebuilt nothing");
+    let message = refused(data, acks, Carried::default()).await;
+    assert!(message.contains("outside its cut window"), "{message}");
+}
+
+/// An address with an excused row is still checked outside its window: a second client
+/// granted it while the first one's binding had not ended fails check 4.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_double_allocation_outside_the_window_is_found() {
+    let dir = tempfile::tempdir().expect("a directory");
+    let data = dir.path().join("data");
+    let acks = one_cut(&data).await;
+    let mut carried = Carried::default();
+    let head = verify(&data, &acks, &mut carried).await;
+    assert_eq!(head.lost.len(), 1);
+    let raft = RaftStore::open(store_config(&data)).await.expect("opens");
+    let mut batch = WriteBatch::new(Principal::system(SystemComponent::Dhcp), Timestamp::now());
+    let later = carried.cuts[0].head + 100;
+    for (offset, client) in [(0, 1), (1, 2)] {
+        let at = Timestamp::now()
+            .checked_add(Duration::from_secs(10 + offset))
+            .expect("a time");
+        let event = LeaseEvent {
+            at,
+            kind: LeaseEventKind::Granted,
+            addr: CUT_ADDR,
+            vrf: vrf_id(),
+            scope: scope_id(),
+            client: ClientKey {
+                htype: 1,
+                chaddr: HexBytes(mac(client).to_vec()),
+                client_id: client_id(client).map(HexBytes),
+            },
+            state: BindingState::Active,
+            ends: at
+                .checked_add(Duration::from_secs(LEASE_SECS))
+                .expect("a time"),
+            hostname: None,
+            node: NODE,
+            revision: Some(Revision(later + offset)),
+            names: None,
+        };
+        batch
+            .put_typed(
+                &tables::HISTORY,
+                &(event.at, event.vrf, event.addr),
+                &HistoryRow::of(&event),
+            )
+            .expect("the row encodes");
+    }
+    raft.propose(batch).await.expect("written");
+    raft.shutdown().await.expect("shuts down");
+    drop(raft);
+    let message = refused(data, acks, carried).await;
     assert!(
-        message.contains("lost its history row outside a cut"),
+        message.contains("was given to a second client"),
         "{message}"
     );
+}
+
+/// A gaps file of another data directory or another campaign is refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stale_gaps_file_is_refused() {
+    let dir = tempfile::tempdir().expect("a directory");
+    let (data, gaps) = (dir.path().join("data"), dir.path().join("gaps"));
+    let acks = one_cut(&data).await;
+    let mut carried = Carried::default();
+    verify(&data, &acks, &mut carried).await;
+    let mut other = carried.clone();
+    other.checked = Some(u64::MAX);
+    assert!(
+        other
+            .refuse_stale(carried.identity.as_deref(), &acks)
+            .expect_err("another campaign")
+            .contains("another campaign")
+    );
+    other = carried.clone();
+    other.identity = Some("node=1 first=0/192.0.2.99".to_owned());
+    save_carried(&gaps, &other);
+    let message = refused(data, acks, load_carried(&gaps)).await;
+    assert!(message.contains("another data directory"), "{message}");
 }
 
 /// A history row written before ADR 0031 (a whole `LeaseEvent` as a CBOR map, put as raw
