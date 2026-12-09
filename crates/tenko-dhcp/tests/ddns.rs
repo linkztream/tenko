@@ -380,6 +380,44 @@ impl Lab {
             .collect()
     }
 
+    /// The committer's row at `last` for a change `kind` from `chaddr` with option 61
+    /// `client_id`, the held row's names kept.
+    async fn written(
+        &self,
+        last: u8,
+        kind: LeaseEventKind,
+        chaddr: &[u8],
+        client_id: Option<&HexBytes>,
+    ) -> Lease {
+        let view = self.store.read(ReadConsistency::Local).await.expect("view");
+        let (held, _) = view
+            .get_typed(&LEASES, &(self.vrf, ip(last)))
+            .expect("row")
+            .expect("lease");
+        let now = Timestamp::now();
+        let ends = now.checked_add(Duration::from_secs(3_600)).expect("end");
+        let state = if kind == LeaseEventKind::Released {
+            BindingState::Released
+        } else {
+            BindingState::Active
+        };
+        let change = PendingChange::new(
+            kind,
+            self.vrf,
+            self.scope,
+            ip(last),
+            1,
+            chaddr,
+            client_id.map(|id| id.0.as_slice()),
+            state,
+            now,
+            ends,
+        );
+        let mut lease = change.to_lease(NodeId(1), Some(&held));
+        lease.ddns = held.ddns;
+        lease
+    }
+
     /// Ends a binding as a release or the expiry service does.
     async fn end(&self, last: u8, state: BindingState) {
         let view = self.store.read(ReadConsistency::Local).await.expect("view");
@@ -1499,97 +1537,219 @@ async fn names_come_on_ack_and_go_on_release_and_expiry() {
 }
 
 /// WP14.2: a takeover's adopted row keeps the identity its DHCID was written for when its
-/// client renews or releases under any form of its Windows key (no option 61, or option 61
-/// of type 01, 00 or 06 with the MAC address), as the committer writes the row: the names
-/// stay under their DHCID, nothing is refused or written again, and the release removes
-/// them under that DHCID.
+/// client renews or releases under any form of its Windows key S, as the committer writes
+/// the row: the names stay under Windows' DHCID bytes, nothing is refused or written again,
+/// and the release removes exactly them. For each stored form a takeover restores: option
+/// 61 `01` and S, no option 61 (the lab's fixture g, DHCID type code 0000) and `ff` and S
+/// (fixture b, type code 0002).
 #[tokio::test]
 async fn an_adopted_rows_renewal_and_end_carry_the_windows_record() {
     let lab = lab(DdnsProfile::HOME, UpdatePolicy::default()).await;
-    let type1 = [&[1][..], &mac(4)].concat();
-    let mut adopted = lab.lease(53, 4, Some(("printer", ClientFqdn::FLAG_S)), None);
-    adopted.client.client_id = Some(HexBytes(type1.clone()));
+    let g = [0x02, 0x50, 0x4c, 0x00, 0x01, 0x14];
+    let b = [
+        0x0b, 0x0c, 0x0d, 0x0e, 0, 2, 0, 0, 0xab, 0x11, 0x50, 0x4c, 0x35, 0x42,
+    ];
+    let tagged = |kind: u8, key: &[u8]| Some(HexBytes([&[kind][..], key].concat()));
+    // The stored identity, the request's chaddr and the option 61 forms its client renews with.
+    let forms = [
+        (
+            tagged(1, &mac(4)),
+            mac(4),
+            vec![
+                None,
+                tagged(1, &mac(4)),
+                tagged(0, &mac(4)),
+                tagged(6, &mac(4)),
+            ],
+        ),
+        (None, g.to_vec(), vec![None, tagged(1, &g), tagged(0, &g)]),
+        (
+            tagged(0xff, &b),
+            mac(6),
+            vec![tagged(0xff, &b), tagged(1, &b)],
+        ),
+    ];
+    for (index, (client_id, chaddr, renewals)) in forms.into_iter().enumerate() {
+        let index = u8::try_from(index).expect("index");
+        keeps_the_windows_record(&lab, index, client_id, &chaddr, &renewals).await;
+    }
+}
+
+/// One stored form of [`an_adopted_rows_renewal_and_end_carry_the_windows_record`]: the row
+/// at `60 + 2 index` with option 61 `client_id` (none: `htype` 1 and `chaddr`), renewed with
+/// each of `renewals` from `chaddr`, then released.
+async fn keeps_the_windows_record(
+    lab: &Lab,
+    index: u8,
+    client_id: Option<HexBytes>,
+    chaddr: &[u8],
+    renewals: &[Option<HexBytes>],
+) {
+    let last = 60 + 2 * index;
+    let host = format!("printer{index}");
+    let owner = format!("{host}.lan.example.test");
+    let mut adopted = lab.lease(last, 4, Some((host.as_str(), ClientFqdn::FLAG_S)), None);
+    adopted.client = ClientKey {
+        htype: u8::from(client_id.is_none()),
+        chaddr: HexBytes(if client_id.is_some() {
+            Vec::new()
+        } else {
+            chaddr.to_vec()
+        }),
+        client_id,
+    };
     adopted.adopted = Some(Adopted {
         mirror: MirrorId::generate(),
         sequence: 7,
-        guessed: true,
+        guessed: false,
     });
     lab.commit(adopted.clone()).await;
-    let expected = dhcid::dhcid(&adopted.client, &name("printer.lan.example.test"));
+    let expected = dhcid::dhcid(&adopted.client, &name(&owner));
     wait_until_async("the names", async || {
-        lab.ddns(53).await.dhcid.as_ref().map(|id| &id.0) == Some(&expected)
-            && lab.a("printer.lan.example.test").await == vec![a_of(53)]
+        lab.ddns(last).await.dhcid.as_ref().map(|id| &id.0) == Some(&expected)
+            && lab.a(&owner).await == vec![a_of(last)]
     })
     .await;
     let sets = async || {
         (
-            lab.rrset(lab.forward, "printer.lan.example.test", Rtype::A)
-                .await,
-            lab.rrset(lab.forward, "printer.lan.example.test", DHCID)
-                .await,
+            lab.rrset(lab.forward, &owner, Rtype::A).await,
+            lab.rrset(lab.forward, &owner, DHCID).await,
+            lab.ptr(last).await,
         )
     };
     let before = sets().await;
-    // The committer's row for a change under each form, the option 81 name included.
-    let written = async |kind, state, client_id: Option<&[u8]>| {
-        let view = lab.store.read(ReadConsistency::Local).await.expect("view");
-        let (held, _) = view
-            .get_typed(&LEASES, &(lab.vrf, ip(53)))
-            .expect("row")
-            .expect("lease");
-        let now = Timestamp::now();
-        let ends = now.checked_add(Duration::from_secs(3_600)).expect("end");
-        let change = PendingChange::new(
-            kind,
-            lab.vrf,
-            lab.scope,
-            ip(53),
-            1,
-            &mac(4),
-            client_id,
-            state,
-            now,
-            ends,
-        );
-        let mut lease = change.to_lease(NodeId(1), Some(&held));
-        lease.ddns = held.ddns;
-        lease
-    };
-    let type0 = [&[0][..], &mac(4)].concat();
-    let type6 = [&[6][..], &mac(4)].concat();
-    for client_id in [
-        None,
-        Some(type1.as_slice()),
-        Some(&type0),
-        Some(&type6),
-        None,
-    ] {
-        let mut lease = written(LeaseEventKind::Renewed, BindingState::Active, client_id).await;
-        lease.fqdn = Some("printer".to_owned());
-        assert_eq!(lease.client, adopted.client, "{client_id:?}");
+    for client_id in renewals {
+        let mut lease =
+            (lab.written(last, LeaseEventKind::Renewed, chaddr, client_id.as_ref())).await;
+        lease.fqdn = Some(host.clone());
+        assert_eq!(lease.client, adopted.client, "{owner} {client_id:?}");
         lab.commit(lease).await;
     }
     // A later client's name: once it is written, the worker has taken the renewals.
-    lab.commit(lab.lease(54, 5, Some(("probe", ClientFqdn::FLAG_S)), None))
-        .await;
+    let probe = format!("probe{index}");
+    lab.commit(lab.lease(
+        last + 1,
+        5 + index,
+        Some((probe.as_str(), ClientFqdn::FLAG_S)),
+        None,
+    ))
+    .await;
     wait_until_async("the later name", async || {
-        lab.a("probe.lan.example.test").await == vec![a_of(54)]
+        lab.a(&format!("{probe}.lan.example.test")).await == vec![a_of(last + 1)]
     })
     .await;
-    assert_eq!(sets().await, before, "nothing written again");
-    let state = lab.ddns(53).await;
+    assert_eq!(sets().await, before, "{owner}: nothing written again");
+    let state = lab.ddns(last).await;
     assert_eq!(
         (state.dhcid.map(|id| id.0), state.last_error),
-        (Some(expected), None)
+        (Some(expected), None),
+        "{owner}"
     );
-    assert_eq!(lab.a("printer.lan.example.test").await, vec![a_of(53)]);
-    let released = written(LeaseEventKind::Released, BindingState::Released, None).await;
-    assert_eq!(released.client, adopted.client);
+    let released =
+        (lab.written(last, LeaseEventKind::Released, chaddr, renewals[0].as_ref())).await;
+    assert_eq!(released.client, adopted.client, "{owner}");
     lab.commit(released).await;
-    wait_until_async("the removal", async || {
-        lab.a("printer.lan.example.test").await.is_empty() && lab.ptr(53).await.is_none()
-    })
+    wait_until_async("the removal", async || sets().await == (None, None, None)).await;
+    // Exactly its own: the later client's names stay.
+    assert_eq!(
+        lab.a(&format!("{probe}.lan.example.test")).await,
+        vec![a_of(last + 1)],
+        "{owner}"
+    );
+    assert!(lab.ptr(last + 1).await.is_some(), "{owner}");
+}
+
+/// WP14.2: a takeover's PTR-only row (`dhcid` none) gets its `dhcp` PTR handled at the
+/// worker's first pass over the adopted row, with no later lease event. Its forward name is
+/// another client's (DDNS off): the PTR goes, the other client's A and DHCID stay. Nothing
+/// stood at its forward name (DDNS on): the worker writes the name, and the PTR stays.
+#[tokio::test]
+async fn a_ptr_only_adopted_row_is_settled_at_the_first_pass() {
+    let lab = lab(DdnsProfile::HOME, UpdatePolicy::default()).await;
+    lab.stop.cancel();
+    let other = name("other.lan.example.test");
+    let mut other_dhcid = dhcp_a(other.as_str(), 57);
+    other_dhcid.rtype = DHCID;
+    other_dhcid.records = vec![RecordData::Unknown {
+        rtype: DHCID,
+        data: HexBytes(dhcid::dhcid(&client(9), &other)),
+    }];
+    lab.zones
+        .change_dhcp_names(
+            &RequestCtx::system(SystemComponent::Dhcp),
+            lab.forward,
+            &[vec![dhcp_a(other.as_str(), 57), other_dhcid]],
+            true,
+            None,
+            &mut |_, _, _| Ok(()),
+        )
+        .await
+        .expect("the other client's name");
+    let ptr = |last: u8, target: &str| Change {
+        name: name(&format!("{last}.2.0.192.in-addr.arpa")),
+        rtype: Rtype::PTR,
+        records: vec![RecordData::Ptr {
+            target: name(target),
+        }],
+        ..dhcp_a("unused.lan.example.test", last)
+    };
+    lab.zones
+        .change_dhcp_names(
+            &RequestCtx::system(SystemComponent::Dhcp),
+            lab.reverse,
+            &[
+                vec![ptr(56, other.as_str())],
+                vec![ptr(58, "absent.lan.example.test")],
+            ],
+            true,
+            None,
+            &mut |_, _, _| Ok(()),
+        )
+        .await
+        .expect("Windows' PTRs, adopted");
+    let before = (
+        lab.rrset(lab.forward, other.as_str(), Rtype::A).await,
+        lab.rrset(lab.forward, other.as_str(), DHCID).await,
+    );
+    let ptr_only = |last: u8, host: &str, ddns: bool| {
+        let mut lease = lab.lease(last, last, None, Some(host));
+        if !ddns {
+            lease.ddns_policy = Some(DdnsPolicy::default());
+        }
+        lease.ddns = DdnsState {
+            forward: Some(name(&format!("{host}.lan.example.test"))),
+            reverse: Some(name(&format!("{last}.2.0.192.in-addr.arpa"))),
+            dhcid: None,
+            last_error: None,
+            updated: Some(Timestamp::now()),
+        };
+        lease.adopted = Some(Adopted {
+            mirror: MirrorId::generate(),
+            sequence: 7,
+            guessed: true,
+        });
+        lease
+    };
+    lab.commit_all([ptr_only(56, "other", false), ptr_only(58, "absent", true)])
+        .await;
+    let mut lab = lab;
+    lab.restart();
+    wait_until_async(
+        "the mismatch's PTR removed, the absent name written",
+        async || {
+            lab.ptr(56).await.is_none()
+                && lab.a("absent.lan.example.test").await == vec![a_of(58)]
+                && lab.ptr(58).await.is_some()
+        },
+    )
     .await;
+    let after = (
+        lab.rrset(lab.forward, other.as_str(), Rtype::A).await,
+        lab.rrset(lab.forward, other.as_str(), DHCID).await,
+    );
+    assert_eq!(after, before, "the other client's name stays");
+    assert_eq!(lab.ddns(56).await.forward, None);
+    assert_eq!(lab.ddns(58).await.last_error, None);
 }
 
 /// WP14.2: a RELEASE of an adopted row and the same client's new lease at another address
