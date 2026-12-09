@@ -25,7 +25,8 @@
 //!   wins; the check reports the collision (IPAM-23).
 //! - **The rest.** Every filter and class by id; the enabled policies of the server and of
 //!   the scopes in the image, sorted by the builder; the clients of move jobs
-//!   (`dhcp.moving`, ADR 0027), as [`crate::moving`] serves them.
+//!   (`dhcp.moving`, ADR 0027), as [`crate::moving`] serves them; apart from the scopes,
+//!   the DDNS settings of each disabled scope of a live network, for the DDNS worker only.
 //! - **DHCPv6** (WP9.1, [`crate::v6::image`]). An enabled scope whose prefix is a live IPv6
 //!   network, with the same rules for lease times, pools, exclusions and options (its
 //!   `dhcp6` values are the DHCPv6 options), its DHCPv6 settings and the Interface-Id that
@@ -228,6 +229,14 @@ fn scope_image(data: &DhcpData, index: &Index<'_>, prefix: PrefixId) -> Option<S
         classes: scope.classes.clone(),
         ddns: scope.ddns.clone(),
     })
+}
+
+// WP14.2 T4w: the DDNS worker keeps a disabled scope's names until their leases end.
+/// The DDNS settings of a disabled scope whose prefix is a live network, either family.
+fn disabled_ddns(data: &DhcpData, prefix: PrefixId) -> Option<tenko_core::dhcp::DdnsPolicy> {
+    let scope = data.scopes.get(&prefix).filter(|scope| !scope.enabled)?;
+    let row = data.prefixes.get(&prefix)?;
+    (!row.meta.is_deleted() && row.role == PrefixRole::Network).then(|| scope.ddns.clone())
 }
 
 fn v6(address: IpAddr) -> Option<Ipv6Addr> {
@@ -451,6 +460,8 @@ pub fn build(data: &DhcpData) -> Built {
         if let Some(scope) = scope_image(data, &index, *prefix) {
             served.insert(*prefix);
             builder.scope(scope);
+        } else if let Some(ddns) = disabled_ddns(data, *prefix) {
+            builder.disabled_ddns(*prefix, ddns);
         }
     }
     // WP9.1: the DHCPv6 part.

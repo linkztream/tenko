@@ -286,6 +286,13 @@ fn reference(data: &DhcpData) -> Built {
         if let Some(image) = reference_scope(data, *id, scope) {
             served.insert(*id);
             builder.scope(image);
+        } else if !scope.enabled
+            && data
+                .prefixes
+                .get(id)
+                .is_some_and(|row| !row.meta.is_deleted() && row.role == PrefixRole::Network)
+        {
+            builder.disabled_ddns(*id, scope.ddns.clone());
         }
     }
     let mut candidates = Vec::new();
@@ -1321,6 +1328,48 @@ fn disabled_scopes_supernets_and_ipv6_prefixes_are_not_served() {
         data.prefixes.insert(row.id, row);
     }
     assert_eq!(build(&data).image.scopes(), &[] as &[ScopeImage]);
+    assert_same(&data);
+}
+
+// WP14.2 T4w: the DDNS worker keeps a disabled scope's names; the role never serves it.
+#[test]
+fn a_disabled_scope_of_a_live_network_gives_its_ddns_settings_apart_and_is_not_served() {
+    let (mut data, id) = one_scope();
+    let ddns = DdnsPolicy {
+        enabled: true,
+        ..DdnsPolicy::default()
+    };
+    let scope = data.scopes.get_mut(&id).expect("scope");
+    scope.enabled = false;
+    scope.ddns = ddns.clone();
+    let template = data.scopes[&id].clone();
+    let v6 = prefix(VrfId::generate(), "2001:db8::/64", PrefixRole::Network);
+    let supernet = prefix(VrfId::generate(), "198.51.100.0/24", PrefixRole::Supernet);
+    let mut deleted = prefix(VrfId::generate(), "203.0.113.0/24", PrefixRole::Network);
+    deleted.meta = meta(true);
+    let (v6_id, supernet_id, deleted_id) = (v6.id, supernet.id, deleted.id);
+    for row in [v6, supernet, deleted] {
+        data.scopes.insert(
+            row.id,
+            Scope {
+                prefix: row.id,
+                ..template.clone()
+            },
+        );
+        data.prefixes.insert(row.id, row);
+    }
+    let image = build(&data).image;
+    assert_eq!(image.scopes(), &[] as &[ScopeImage]);
+    assert!(image.select(Ipv4Addr::new(192, 0, 2, 10)).is_none());
+    assert_eq!(image.v6().scopes().len(), 0);
+    assert_eq!(image.disabled_ddns(id), Some(&ddns));
+    assert_eq!(image.disabled_ddns(v6_id), Some(&ddns));
+    assert_eq!(image.disabled_ddns(supernet_id), None);
+    assert_eq!(image.disabled_ddns(deleted_id), None);
+    data.scopes.get_mut(&id).expect("scope").enabled = true;
+    let image = build(&data).image;
+    assert!(image.scope(id).is_some());
+    assert_eq!(image.disabled_ddns(id), None);
     assert_same(&data);
 }
 
