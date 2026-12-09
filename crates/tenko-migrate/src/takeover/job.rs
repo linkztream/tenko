@@ -34,6 +34,7 @@ use tenko_jobs::{
     JobKind, JobSpec, ManualTask, StepContext, StepError, StepHandler, StepKind, StepOutcome,
     StepPreview, StepSpec, TAKEOVER_SILENCE, tables::JOBS,
 };
+use tenko_net::reverse::ptr_name;
 use tenko_store::{ReadConsistency, ReadView, ReadViewExt as _, Store};
 
 use super::{
@@ -169,7 +170,7 @@ pub fn spec(
                 format!("run {} has no plan", params.run),
             )
         })?;
-    let reverse = reverse_name(params.scope);
+    let reverse = reverse_zone(params.scope);
     let mut targets = vec![ObjectRef::from(prefix)];
     for (id, zone, _) in view
         .scan_typed(&ZONES, tenko_store::KeyRange::all(), usize::MAX, false)
@@ -210,20 +211,16 @@ pub fn spec(
     })
 }
 
-/// The reverse name of the whole octets of `scope` (`2.0.192.in-addr.arpa` for a /24 or a
-/// /26 in it); none for IPv6 (no IPv6 scope is taken over).
-fn reverse_name(scope: IpNet) -> Option<DnsName> {
+/// The reverse zone name of the whole octets of `scope` (`2.0.192.in-addr.arpa` for a /24 or
+/// a /26 in it): its network's PTR name without the labels of the host octets; none for IPv6
+/// (no IPv6 scope is taken over).
+fn reverse_zone(scope: IpNet) -> Option<DnsName> {
     let IpNet::V4(net) = scope else {
         return None;
     };
-    let octets = usize::from(net.prefix_len() / 8);
-    let labels: Vec<String> = net.network().octets()[..octets]
-        .iter()
-        .rev()
-        .map(ToString::to_string)
-        .chain(["in-addr".to_owned(), "arpa".to_owned()])
-        .collect();
-    DnsName::new(&labels.join(".")).ok()
+    let hosts = 4 - usize::from(net.prefix_len() / 8);
+    let name = ptr_name(net.network().into());
+    DnsName::new(name.splitn(hosts + 1, '.').last()?).ok()
 }
 
 /// The newest push held on this node of each of `mirrors`, in their order, when each carries the
