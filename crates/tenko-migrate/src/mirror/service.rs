@@ -514,7 +514,7 @@ impl MirrorService {
         self
     }
 
-    fn now(&self) -> Timestamp {
+    pub(crate) fn now(&self) -> Timestamp {
         self.clock.now()
     }
 
@@ -1367,7 +1367,7 @@ impl MirrorService {
     /// # Errors
     ///
     /// [`MirrorError::Busy`] when another read held it that long.
-    pub(super) async fn reading(&self) -> Result<tokio::sync::SemaphorePermit<'_>, MirrorError> {
+    pub(crate) async fn reading(&self) -> Result<tokio::sync::SemaphorePermit<'_>, MirrorError> {
         tokio::time::timeout(
             Duration::from_secs(DECODE_WAIT_SECS),
             self.reading.acquire(),
@@ -1535,7 +1535,7 @@ impl MirrorService {
 
     /// The diff of a mirrored scope in `view`, with the stored snapshot it was made from; the
     /// caller holds the node's one read of a stored snapshot.
-    pub(super) fn diff_in(
+    pub(crate) fn diff_in(
         &self,
         view: &dyn ReadView,
         id: MirrorId,
