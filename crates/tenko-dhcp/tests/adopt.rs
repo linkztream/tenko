@@ -1376,3 +1376,119 @@ async fn a_host_name_too_long_is_dropped_and_listed() {
         (1, 1)
     );
 }
+
+/// The client's other row that `stage` ended is put back by the restore, and its index
+/// entry moves back to it.
+#[tokio::test]
+async fn restore_puts_back_the_other_row_stage_ended() {
+    let lab = Lab::new().await;
+    let job = JobId::generate();
+    lab.put(80, &guessed(3), BindingState::Active, secs(lab.now, 900))
+        .await;
+    let before = lab.raw(80).await;
+    let adoption = lab.run(vec![lab.lease(81, 3, 0, 600)], &none()).await;
+    assert_eq!(
+        lab.row(80).await.expect("ended").state,
+        BindingState::Expired
+    );
+    let images = lab.imaged(job, &adoption).await;
+    let left = lab
+        .restore(job, &BTreeSet::from([lab.mirror]), &images)
+        .await;
+    assert!(left.is_empty(), "{left:?}");
+    assert_eq!(lab.raw(80).await, before, "byte for byte");
+    assert!(lab.row(81).await.is_none());
+    assert_eq!(lab.index(&guessed(3)).await, Some(ip(80)));
+}
+
+/// Rows the restore leaves: an expired row whose mark is of another push, a row deleted
+/// since, and an own row a person released. Every image is deleted all the same, so a
+/// second restore from the same images is refused and changes nothing.
+#[tokio::test]
+async fn restore_leaves_what_is_no_longer_the_jobs() {
+    let lab = Lab::new().await;
+    let job = JobId::generate();
+    let adoption = lab
+        .run(
+            vec![
+                lab.lease(82, 2, 0, 600),
+                lab.lease(83, 3, 0, 600),
+                lab.lease(84, 4, 0, 600),
+            ],
+            &none(),
+        )
+        .await;
+    let mut images = lab.imaged(job, &adoption).await;
+    lab.write(expired(
+        &lab.row(82).await.expect("row"),
+        NodeId(1),
+        lab.now,
+    ))
+    .await;
+    images[0].1.push_seq = 99;
+    let mut batch = tenko_store::WriteBatch::new(
+        Principal::system(tenko_core::SystemComponent::Dhcp),
+        lab.now,
+    );
+    batch.delete(LEASES.name().clone(), LEASES.key(&(lab.vrf, ip(83))));
+    lab.store.propose(batch).await.expect("deleted");
+    let mut released = lab.row(84).await.expect("row");
+    released.state = BindingState::Released;
+    lab.write(released).await;
+    let left = lab
+        .restore(job, &BTreeSet::from([lab.mirror]), &images)
+        .await;
+    assert_eq!(left, [ip(82), ip(83), ip(84)]);
+    let rows = (lab.raw(82).await, lab.raw(84).await);
+    let view = lab.store.read(ReadConsistency::Local).await.expect("view");
+    let mut scope = Scope::read(view.as_ref(), lab.scope).expect("scope");
+    let (changes, _) = restore(
+        &mut scope,
+        job,
+        &BTreeSet::from([lab.mirror]),
+        &images,
+        lab.now,
+    )
+    .expect("restore");
+    for change in changes {
+        lab.store
+            .propose(change.batch)
+            .await
+            .expect_err("its image is gone");
+    }
+    assert_eq!((lab.raw(82).await, lab.raw(84).await), rows);
+}
+
+/// `end` passes over an own row that no longer blocks (expired, released) and ends the
+/// job's own hold row.
+#[tokio::test]
+async fn end_passes_over_ended_rows_and_ends_a_hold_row() {
+    let lab = Lab::new().await;
+    let mut declined = lab.lease(85, 5, 0, 600);
+    declined.state = IrLeaseState::Declined;
+    lab.run(
+        vec![lab.lease(86, 6, 0, 600), lab.lease(87, 7, 0, 600), declined],
+        &none(),
+    )
+    .await;
+    lab.write(expired(
+        &lab.row(86).await.expect("row"),
+        NodeId(1),
+        lab.now,
+    ))
+    .await;
+    let mut released = lab.row(87).await.expect("row");
+    released.state = BindingState::Released;
+    lab.write(released).await;
+    let pushes = [lab.push(lab.mirror, 8, lab.now, 0, Vec::new())];
+    let own = BTreeSet::from([ip(85), ip(86), ip(87)]);
+    let input = lab.input(&pushes, &own);
+    let view = lab.store.read(ReadConsistency::Local).await.expect("view");
+    let plan = plan(view.as_ref(), &input, lab.now).expect("plan");
+    let scope = Scope::read(view.as_ref(), lab.scope).expect("scope");
+    let changes = end(&scope, &input, &plan, lab.now).expect("end");
+    assert_eq!(
+        changes.iter().map(|change| change.addr).collect::<Vec<_>>(),
+        [ip(85)]
+    );
+}
