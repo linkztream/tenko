@@ -24,8 +24,8 @@ use ipnet::IpNet;
 use tenko_core::ir::{
     LossEntry, MirrorSnapshot,
     dhcp::{
-        IrClass, IrCondition, IrFailover, IrFilter, IrLease, IrOption, IrOptionDef, IrPolicy,
-        IrRange, IrReservation, IrScope, IrSuperscope,
+        IrBinding, IrClass, IrCondition, IrFailover, IrFilter, IrLease, IrOption, IrOptionDef,
+        IrPolicy, IrRange, IrReservation, IrScope, IrSuperscope,
     },
     mirror::{MAX_ELEMENTS, MAX_INFLATED_BYTES, MAX_LOSS_DETAIL_LEN, MAX_OPTION_VALUE_LEN},
 };
@@ -65,6 +65,7 @@ const _: () = {
         size_of::<IrFailover>(),
         size_of::<IrLease>(),
         size_of::<LossEntry>(),
+        size_of::<IrBinding>(),
     ];
     let nested = [
         size_of::<IrReservation>(),
@@ -87,7 +88,7 @@ const _: () = {
 };
 
 /// What the bound adds besides the text and the items: the scratch of a string with escapes
-/// (twice [`MAX_STRING_OCTETS`]), the first slots of the ten top-level lists, and the path and
+/// (twice [`MAX_STRING_OCTETS`]), the first slots of the eleven top-level lists, and the path and
 /// reason of a refusal.
 const SLACK_BYTES: usize = 1 << 20;
 

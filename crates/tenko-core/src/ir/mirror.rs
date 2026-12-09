@@ -15,7 +15,12 @@
 //! [`MAX_INFLATED_BYTES`] inflated), at most [`MAX_SCOPES`] scopes, [`MAX_RESERVATIONS`]
 //! reservations and [`MAX_LEASES`] leases.
 
-use std::{borrow::Cow, collections::BTreeMap, fmt, str::FromStr};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet},
+    fmt,
+    str::FromStr,
+};
 
 use ipnet::IpNet;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -768,6 +773,10 @@ impl MirrorSnapshot {
         }
         if let Some(bindings) = &dhcp.bindings {
             check_count("dhcp.bindings", bindings.len(), MAX_ITEMS)?;
+            let addresses: BTreeSet<_> = bindings.iter().map(|binding| binding.address).collect();
+            if addresses.len() != bindings.len() {
+                return Err(SnapshotInvalid::new("dhcp.bindings", "an address twice"));
+            }
         }
         if let Some(user) = dhcp.dns_user.as_deref().filter(|user| !user.is_empty()) {
             let max = crate::dns::identity::MAX_PRINCIPAL_LEN;

@@ -794,6 +794,15 @@ fn the_servers_bindings_and_dns_credential_are_validated() {
     };
     bad.dhcp.bindings = Some(vec![binding; MAX_ITEMS + 1]);
     assert_eq!(path(&bad), "dhcp.bindings");
+    // One interface twice is refused; no interface read is the takeover's to refuse.
+    bad.dhcp.bindings = Some(vec![binding; 2]);
+    let error = bad.validate().expect_err("an address twice");
+    assert_eq!(
+        (error.path.as_str(), &*error.reason),
+        ("dhcp.bindings", "an address twice")
+    );
+    bad.dhcp.bindings = Some(Vec::new());
+    bad.validate().expect("no interface");
 }
 
 // ---------------------------------------------------------------------------------------
