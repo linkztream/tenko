@@ -1414,6 +1414,10 @@
         <notes><note category="description">What the audit action migrate.takeover.restore is called in the audit log, on a record page and on the dashboard.</note></notes>
         <segment><source>Restore the state before a takeover</source><target>Återställ läget före ett övertagande</target></segment>
       </unit>
+      <unit id="audit.action.migrate.takeover.adopt">
+        <notes><note category="description">What the audit action migrate.takeover.adopt is called in the audit log, on a record page and on the dashboard.</note></notes>
+        <segment><source>Adopt a chunk of a scope's leases and names</source><target>Ta över en del av ett omfångs lån och namn</target></segment>
+      </unit>
       <unit id="audit.action.dhcp.scope.resume">
         <notes><note category="description">What the audit action dhcp.scope.resume is called in the audit log, on a record page and on the dashboard.</note></notes>
         <segment><source>Resume the takeover of a DHCP scope</source><target>Återuppta övertagandet av ett DHCP-omfång</target></segment>

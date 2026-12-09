@@ -497,9 +497,10 @@ impl KeyCodec for ImageKind {
 }
 
 /// The before-image of one row a takeover job changed (`migrate.takeover_images`, keyed by
-/// the job, the kind and the row's key in its table). Written "expect absent" in the batch
-/// of the change, so the first before-image wins; deleted by the commit or by the restore of
-/// a rollback. Never served.
+/// the job, the kind and the row's key in its table), staged in the batch of the change: the
+/// job's first write of the row expects the image absent; a later one keeps `before`,
+/// replaces `after_hash` and `push_seq`, and expects the image's revision. Deleted by the
+/// restore of a rollback or, after the commit, by the cleanup job. Never served.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TakeoverImage {
     /// The row before the change, as its table encodes it; none when the change created it.
@@ -1012,12 +1013,16 @@ pub mod audit {
     /// A rollback restored one chunk of a takeover job's before-images, with the items it
     /// left as found (`left`) in the context.
     pub const TAKEOVER_RESTORE: AuditAction = AuditAction::from_static("migrate.takeover.restore");
+    /// A takeover job adopted one chunk of a scope's leases and their names, with the
+    /// chunk's addresses (`addresses`) and what it skipped (`skipped`, `item=code` pairs) in
+    /// the context.
+    pub const TAKEOVER_ADOPT: AuditAction = AuditAction::from_static("migrate.takeover.adopt");
 
     /// Every action of the module, for the contracts document and its test. The scope
     /// actions (`dhcp.scope.prepare`, `dhcp.scope.takeover`, `dhcp.scope.revert`) are in
     /// [`crate::dhcp::audit`] and the zone actions (`dns.zone.flip`, `dns.zone.release`) in
     /// [`crate::dns::audit`], in the namespaces of what they change.
-    pub const ALL: [&AuditAction; 13] = [
+    pub const ALL: [&AuditAction; 14] = [
         &MIRROR_CREATE,
         &MIRROR_UPDATE,
         &MIRROR_DELETE,
@@ -1031,6 +1036,7 @@ pub mod audit {
         &RUN_WINDOW,
         &TAKEOVER_NOTICE,
         &TAKEOVER_RESTORE,
+        &TAKEOVER_ADOPT,
     ];
 }
 
