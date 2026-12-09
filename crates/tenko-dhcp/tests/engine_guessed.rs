@@ -22,7 +22,7 @@ use std::net::{Ipv4Addr, SocketAddrV4};
 use engine_world::{Ask, RELAY, SERVER, World, at, ip, t0};
 use tenko_core::{
     MirrorId, NodeId, Revision, Timestamp,
-    dhcp::{Adopted, BindingState, ClientKey, Lease, LeaseEventKind},
+    dhcp::{Adopted, BindingState, ClientKey, Lease, LeaseEventKind, lease::windows_key},
     dns::DnsName,
     serde_util::HexBytes,
 };
@@ -33,7 +33,6 @@ use tenko_dhcp::{
     lease::expiry::expired,
     lease::{
         LeaseFollower, LeaseIndex, LeaseTable, MemLeaseTable, PendingChange, SharedLeases, batch,
-        windows_key,
     },
     v4::{
         MessageType,
@@ -435,14 +434,9 @@ fn stranger(ask: &Ask) -> Ask {
     ask
 }
 
+/// Every stored form and every request form of a measured client has its key S.
 #[test]
-fn windows_key_strips_the_tag_and_type_octet() {
-    assert_eq!(windows_key(&[1, 0, 9, 8]), Some(&[9, 8][..]));
-    assert_eq!(windows_key(&[1, 0xff, 9]), Some(&[9][..]));
-    assert_eq!(windows_key(&[0, 1, 2, 3]), Some(&[2, 3][..]));
-    assert_eq!(windows_key(&[1, 6]), None, "an empty key");
-    assert_eq!(windows_key(&[2, 1, 2]), None, "no identity tag");
-    assert_eq!(windows_key(&[]), None);
+fn every_form_of_a_measured_client_has_its_key() {
     for fixture in FIXTURES {
         let key = fixture.key();
         assert_eq!(windows_key(&fixture.stored().identity()), Some(&key[..]));

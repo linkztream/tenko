@@ -93,6 +93,21 @@ pub fn write_identity(
     }
 }
 
+// WP14.2 (owner decision F210 and its follow-up): a deviation from RFC 2131 section 4.2 for
+// a takeover's rows. Windows stores every client identifier without its type octet and keys
+// a client by it, so two identifiers that differ only in that octet are one client there.
+/// Windows' key of a client identity ([`ClientKey::identity`]): option 61 without its first
+/// (type) octet, else the `chaddr`; none when empty. A request is the client of a bound
+/// adopted row when the keys are equal, whatever its type octet, `htype` or `chaddr`. The one
+/// home of the rule.
+pub fn windows_key(identity: &[u8]) -> Option<&[u8]> {
+    // The identity is `0`, `htype`, `chaddr`, or `1` and option 61 (`write_identity`).
+    match identity {
+        [0 | 1, _, key @ ..] if !key.is_empty() => Some(key),
+        _ => None,
+    }
+}
+
 /// The state of a binding (the failover draft's binding states).
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, ToSchema,

@@ -1129,3 +1129,14 @@ fn a_ddns_record_reads_through_to_the_names_of_an_earlier_version() {
         DdnsNames::default()
     );
 }
+
+#[test]
+fn windows_key_strips_the_tag_and_type_octet() {
+    use lease::windows_key;
+    assert_eq!(windows_key(&[1, 0, 9, 8]), Some(&[9, 8][..]));
+    assert_eq!(windows_key(&[1, 0xff, 9]), Some(&[9][..]));
+    assert_eq!(windows_key(&[0, 1, 2, 3]), Some(&[2, 3][..]));
+    assert_eq!(windows_key(&[1, 6]), None, "an empty key");
+    assert_eq!(windows_key(&[2, 1, 2]), None, "no identity tag");
+    assert_eq!(windows_key(&[]), None);
+}

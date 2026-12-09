@@ -14,7 +14,7 @@
 //!   the one at the address asked for, else the latest. An adopted row that ended but was not
 //!   yet expired gives its address back to a request of its key. The row's identity is never
 //!   rewritten. A deviation from RFC 2131 section 4.2 (WP14.2, owner decision F210 and its
-//!   follow-up; [`crate::lease::windows_key`]).
+//!   follow-up; [`tenko_core::dhcp::lease::windows_key`]).
 //! - **The relay trust** ([`crate::relay`]). A request with a `giaddr` from a sender that
 //!   is not a trusted relay is dropped (`untrusted_relay`), as is one whose `giaddr` is no
 //!   unicast address; option 82 and option 118 of a sender that is not trusted select no
