@@ -17,8 +17,7 @@
 //!   IPv6 /64), apart from the errors of its prefix: it fills at `responses_per_second`,
 //!   holds [`limiter::UPDATE_BURST`] more and never runs into debt, so that the burst of a
 //!   domain controller registering its records at start passes and a flood is limited to
-//!   the rate. The responder exempts the zone's secondaries (its `transfer.notify`
-//!   addresses) for the zone's updates ([`crate::update::UpdateSink::in_transfer_list`]).
+//!   the rate. No sender is exempt: the source of a UDP packet can be spoofed.
 //! - **Per-client limits**: queries per second per client address (an IPv6 client by its
 //!   /64) with a burst; a query over the limit is dropped before the lookup.
 //!

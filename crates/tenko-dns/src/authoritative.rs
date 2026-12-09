@@ -373,16 +373,13 @@ impl Resolver for Authoritative {
         &self,
         client: SocketAddr,
         transport: QueryTransport,
-        kind: Option<ResponseKind>,
+        kind: ResponseKind,
         now: Instant,
     ) -> RateDecision {
         let client = client.ip();
         if !self.rate.admit_query(client, now) {
             return RateDecision::Drop;
         }
-        let Some(kind) = kind else {
-            return RateDecision::Send;
-        };
         let key = ResponseKey {
             kind,
             name: &[0],

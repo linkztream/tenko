@@ -69,13 +69,13 @@ pub trait Resolver: Send + Sync {
     /// What the rate limiter says about a message that leaves the query path before the
     /// resolver sees it (an UPDATE or a TKEY query over UDP, answered later by the update
     /// path): the per-client query limit, then the response rate limiter, applied as to a
-    /// response of `kind` over `transport`, or not at all for `None` (an exempt message)
-    /// (DNS-17). Allocates nothing. The default admits every message.
+    /// response of `kind` over `transport` (DNS-17). Allocates nothing. The default admits
+    /// every message.
     fn admit(
         &self,
         client: SocketAddr,
         transport: QueryTransport,
-        kind: Option<ResponseKind>,
+        kind: ResponseKind,
         now: Instant,
     ) -> RateDecision {
         let _ = (client, transport, kind, now);
