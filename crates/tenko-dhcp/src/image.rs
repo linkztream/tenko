@@ -183,6 +183,9 @@ pub struct ConfigImage {
     relays: crate::relay::RelayTrust,
     /// The limits as stored (`dhcp.settings.limits`); the profile fills the unset ones.
     limits: tenko_core::dhcp::DhcpLimits,
+    // WP14.2 T4w: kept apart from `scopes`, so a disabled scope is never served.
+    /// The stored DDNS settings of each disabled scope of a live network, both families.
+    disabled_ddns: BTreeMap<PrefixId, DdnsPolicy>,
 }
 
 impl ConfigImage {
@@ -199,6 +202,12 @@ impl ConfigImage {
     /// The scope with this prefix.
     pub fn scope(&self, prefix: PrefixId) -> Option<&ScopeImage> {
         self.scopes.iter().find(|scope| scope.prefix == prefix)
+    }
+
+    /// The stored DDNS settings of the disabled scope with this prefix: its leases keep the
+    /// names they hold until they end, and get none.
+    pub fn disabled_ddns(&self, prefix: PrefixId) -> Option<&DdnsPolicy> {
+        self.disabled_ddns.get(&prefix)
     }
 
     /// The scope whose network holds `addr`: the selection by link selection, option 118,
@@ -371,6 +380,12 @@ impl ImageBuilder {
         self.image
             .scopes
             .sort_by_key(|scope| (scope.network.network(), scope.network.prefix_len()));
+        self
+    }
+
+    /// Records the DDNS settings of a disabled scope.
+    pub fn disabled_ddns(&mut self, prefix: PrefixId, ddns: DdnsPolicy) -> &mut Self {
+        self.image.disabled_ddns.insert(prefix, ddns);
         self
     }
 
