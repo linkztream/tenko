@@ -12,10 +12,10 @@ use std::{net::Ipv4Addr, sync::Arc, time::Duration};
 
 use lease_support::{NODE, addr, at, change, completions, mem_store, rows, start};
 use tenko_core::{
-    PrefixId, Principal, SystemComponent, Timestamp, VrfId,
+    MirrorId, PrefixId, Principal, SystemComponent, Timestamp, VrfId,
     codec::to_cbor,
     dhcp::{
-        BindingState, ClientKey, DhcpSettings, HistoryNames, HistoryRow, LeaseEvent,
+        Adopted, BindingState, ClientKey, DhcpSettings, HistoryNames, HistoryRow, LeaseEvent,
         LeaseEventKind, tables,
     },
     serde_util::HexBytes,
@@ -177,6 +177,104 @@ async fn the_history_read_joins_the_host_name_from_the_lease_row() {
             (LeaseEventKind::Released, Some(HistoryNames::Unknown), None),
             (LeaseEventKind::Renewed, Some(HistoryNames::Unknown), None),
             (LeaseEventKind::Granted, Some(HistoryNames::Unknown), None),
+        ]
+    );
+    stop.cancel();
+    task.await.expect("the committer");
+}
+
+/// WP14.2: a takeover's adopted row keeps its stored client (option 61 of type 1 with the
+/// MAC address) while each history event names its sender. Its client renews and releases
+/// it without option 61: every event of that binding shows the row's host name, also after
+/// the release; once another client holds the address, they show none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_adopted_rows_events_in_another_form_keep_the_rows_names() {
+    let store = mem_store();
+    let (lease_store, leases, stop, task) = start(Arc::clone(&store), CommitSettings::default());
+    let (vrf, scope) = (VrfId::generate(), PrefixId::generate());
+    let type1 = [&[1][..], &lease_support::mac(2)].concat();
+    let mut adopted = PendingChange::new(
+        LeaseEventKind::Granted,
+        vrf,
+        scope,
+        addr(10),
+        1,
+        &lease_support::mac(2),
+        Some(&type1),
+        BindingState::Active,
+        at(5),
+        at(3_605),
+    )
+    .to_lease(NODE, None);
+    adopted.adopted = Some(Adopted {
+        mirror: MirrorId::generate(),
+        sequence: 7,
+        guessed: true,
+    });
+    leases.write().apply_at(adopted, tenko_core::Revision(1));
+    let mut ticket = 0;
+    let mut commit = async |pending: PendingChange| {
+        ticket += 1;
+        lease_store
+            .submit(&pending, Ticket(ticket))
+            .expect("the queue has room");
+        let done = completions(&lease_store, 1, Duration::from_secs(10)).await;
+        assert!(done[0].outcome.is_ok(), "{:?}", done[0].outcome);
+        lease_store.derived().flush().await;
+    };
+    // Client 2 sends no option 61: the other form of the row's key.
+    for (kind, state, second) in [
+        (LeaseEventKind::Renewed, BindingState::Active, 20),
+        (LeaseEventKind::Renewed, BindingState::Active, 25),
+        (LeaseEventKind::Released, BindingState::Released, 30),
+    ] {
+        commit(named(kind, vrf, scope, 2, state, second, "printer")).await;
+    }
+    let stored = &rows(store.as_ref()).await.leases[&(vrf, addr(10))].client;
+    assert_eq!(
+        stored.client_id,
+        Some(HexBytes::from(type1)),
+        "the row keeps its client"
+    );
+    let history = history_of(&store, addr(10)).await;
+    assert_eq!(
+        names(&history),
+        [
+            (
+                LeaseEventKind::Released,
+                Some(HistoryNames::Lease),
+                Some("printer")
+            ),
+            (
+                LeaseEventKind::Renewed,
+                Some(HistoryNames::LeaseNow),
+                Some("printer")
+            ),
+            (
+                LeaseEventKind::Renewed,
+                Some(HistoryNames::LeaseNow),
+                Some("printer")
+            ),
+        ]
+    );
+    assert_eq!(history[0].client.client_id, None, "the sender");
+    commit(named(
+        LeaseEventKind::Granted,
+        vrf,
+        scope,
+        4,
+        BindingState::Active,
+        40,
+        "beta",
+    ))
+    .await;
+    let history = history_of(&store, addr(10)).await;
+    assert_eq!(
+        names(&history)[1..],
+        [
+            (LeaseEventKind::Released, Some(HistoryNames::Unknown), None),
+            (LeaseEventKind::Renewed, Some(HistoryNames::Unknown), None),
+            (LeaseEventKind::Renewed, Some(HistoryNames::Unknown), None),
         ]
     );
     stop.cancel();

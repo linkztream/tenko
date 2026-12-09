@@ -113,7 +113,7 @@ pub trait LeaseTable {
     }
 
     // WP14.2: Windows' key on a takeover's rows ([`windows_key`]).
-    /// The adopted row of `scope` stored under Windows' key `key` ([`is_adopted_form`]),
+    /// The adopted row of `scope` stored under Windows' key `key` ([`ClientView::adopted_key`]),
     /// active and not yet expired by the expiry round: of several, the one [`adopted_rank`]
     /// puts first. Bound or not; the caller decides. A table without adopted rows answers
     /// none.
@@ -134,12 +134,6 @@ pub trait LeaseTable {
 /// 1 or 255, or no option 61 with `htype` 1 (the type octet the adoption restores from
 /// Windows' DHCID). The lookups probe these and nothing else.
 pub const ADOPTED_FORMS: [[u8; 2]; 3] = [[1, 1], [1, 0xff], [0, 1]];
-
-/// Whether `identity` is an adopted row's stored form of Windows' key `key`.
-pub fn is_adopted_form(identity: &[u8], key: &[u8]) -> bool {
-    matches!(identity, [tag, kind, rest @ ..]
-        if rest == key && ADOPTED_FORMS.contains(&[*tag, *kind]))
-}
 
 /// The order of the adopted rows of one key: a bound row first, then the one at the address
 /// asked for (`ciaddr` or option 50), then the latest `cltt` and the highest address, as
@@ -277,7 +271,7 @@ impl LeaseTable for MemLeaseTable {
                 lease.adopted.is_some()
                     && lease.scope == scope
                     && lease.state == BindingState::Active
-                    && is_adopted_form(&lease.client.identity(), key)
+                    && ClientView::of(&lease.client).adopted_key() == Some(key)
             })
             .max_by_key(|lease| {
                 let bound = lease.is_bound(batch::reuse_now(now, lease.cltt));
@@ -468,7 +462,7 @@ impl PendingChange {
         held.adopted.is_some()
             && held.is_bound(batch::reuse_now(self.cltt, held.cltt))
             && windows_key(&identity[..len])
-                .is_some_and(|key| is_adopted_form(&held.client.identity(), key))
+                .is_some_and(|key| ClientView::of(&held.client).adopted_key() == Some(key))
     }
 
     /// The client identity, written into `out`; its length.
