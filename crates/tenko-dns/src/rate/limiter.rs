@@ -27,9 +27,8 @@ pub static RRL_DROPPED_COUNTER: CounterVec = CounterVec::fixed(
 );
 
 /// UPDATEs one sender may send at once above `responses_per_second`. A domain controller
-/// registers its locator records at start, about 25 names, and sends each first unsigned
-/// and then signed (RFC 3645's order, seen in the Windows lab): about 50 messages back to
-/// back, which pass with room to spare.
+/// sends 31 to 33 UDP updates in one registration round (measured in the Windows lab,
+/// E44), which pass with room to spare under every profile.
 pub const UPDATE_BURST: u32 = 64;
 
 /// `tenko_dns_rrl_slipped`.

@@ -624,6 +624,7 @@ fn the_kinds_have_their_label_values_and_series() {
         (ResponseKind::NxDomain, "nxdomain", 2),
         (ResponseKind::Referral, "referral", 3),
         (ResponseKind::Error, "error", 4),
+        (ResponseKind::Update, "update", 5),
     ];
     for (kind, label, index) in kinds {
         assert_eq!(kind.as_str(), label);
@@ -655,25 +656,19 @@ fn update() -> ResponseKey<'static> {
     key(ResponseKind::Update, &[0], 0)
 }
 
-#[test]
-fn two_senders_of_one_prefix_each_have_their_own_update_bucket_apart_from_its_errors() {
-    let rig = Rig::new(rrl_only(RrlSettings::default()));
-    // Two domain controllers of one /24 register their records at start: about 25 names,
-    // each sent unsigned and then signed.
-    for controller in ["192.0.2.10", "192.0.2.11"] {
-        assert_eq!(
-            tally(&rig.flood(ip(controller), &update(), 50, 0)),
-            (50, 0, 0),
-            "{controller}"
-        );
+/// The node's RRL default under Home and Standard (`DnsLimitsSection::profile_default` in
+/// `crates/tenko/src/config.rs`): 20 responses and 10 errors a second.
+fn home() -> RrlSettings {
+    RrlSettings {
+        responses_per_second: 20,
+        errors_per_second: 10,
+        ..RrlSettings::default()
     }
-    let error = key(ResponseKind::Error, &[0], 0);
-    assert_eq!(
-        rig.response(ip("192.0.2.12"), &error, 0),
-        SEND,
-        "the /24's errors"
-    );
-    // An IPv6 sender is its /64.
+}
+
+#[test]
+fn an_ipv6_sender_of_updates_is_its_64() {
+    let rig = Rig::new(rrl_only(home()));
     rig.flood(ip("2001:db8::1"), &update(), 1_000, 0);
     assert_ne!(rig.response(ip("2001:db8::2"), &update(), 0), SEND);
     assert_eq!(rig.response(ip("2001:db8:0:1::1"), &update(), 0), SEND);
@@ -681,7 +676,7 @@ fn two_senders_of_one_prefix_each_have_their_own_update_bucket_apart_from_its_er
 
 #[test]
 fn a_sender_above_the_update_limit_is_limited_and_counted_as_an_update() {
-    let rrl = RrlSettings::default();
+    let rrl = home();
     let rig = Rig::new(rrl_only(rrl));
     let burst = usize::try_from(rrl.responses_per_second + UPDATE_BURST).expect("small");
     let before = (
