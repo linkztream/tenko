@@ -19,7 +19,7 @@ use tenko_core::{
     dhcp::{Adopted, BindingState, Lease, LeaseEventKind},
 };
 use tenko_dhcp::{
-    allocator::SingleNode,
+    allocator::{Allocator, ReferenceAllocator, SingleNode},
     feed::{Change, Delta, DhcpData},
     lease::{
         LeaseFollower, LeaseIndex, LeaseTable, MemLeaseTable, PendingChange, SharedLeases, batch,
@@ -118,17 +118,29 @@ impl Tables {
         [&self.index, &self.world.leases]
     }
 
-    /// Runs `ask` against `leases` at `now`.
+    /// Runs `ask` against `leases`, with offers of its own so that each run starts without
+    /// one.
     fn run_on(&self, leases: &dyn LeaseTable, ask: &Ask, scratch: &mut Scratch) -> Action {
-        let bytes = ask.bytes();
-        // Offers of their own, so that each run starts without one.
         let offers = engine::OfferTable::with_capacity(64);
+        self.run_with(leases, &offers, &HashedAllocator, ask, scratch)
+    }
+
+    /// Runs `ask` against `leases` and `offers` with `allocator` at `now`.
+    fn run_with(
+        &self,
+        leases: &dyn LeaseTable,
+        offers: &engine::OfferTable,
+        allocator: &dyn Allocator,
+        ask: &Ask,
+        scratch: &mut Scratch,
+    ) -> Action {
+        let bytes = ask.bytes();
         let ctx = Context {
             image: &self.world.image,
             leases,
-            offers: &offers,
+            offers,
             ownership: &SingleNode,
-            allocator: &HashedAllocator,
+            allocator,
             settings: &self.world.settings,
             guard: &self.world.guard,
             accepting: true,
@@ -264,15 +276,29 @@ fn an_adopted_row_bypasses_the_renewal_cache() {
 
 /// E76 with the identity guessed wrong (option 61 of type 1 adopted, the client sends none
 /// or a DUID): renewing and rebinding, local and relayed, acknowledged; the commit writes the
-/// client's identity, keeps the row's name and clears the mark.
+/// client's identity, keeps the row's name and clears the mark. A renewal routed from
+/// another network is ignored (the rekey rule never applies to it), and the REBINDING that
+/// follows through the relay takes the row.
 #[test]
 fn a_wrong_guess_is_renewed_and_rebound_on_every_path() {
     for form in [Form::Hardware, Form::Duid] {
-        for (n, ask) in renewals(form, LOCAL, RELAYED).iter().enumerate() {
+        let [renew, rebind, routed] = renewals(form, LOCAL, RELAYED);
+        for (n, ask) in [&renew, &rebind, &routed].into_iter().enumerate() {
             let mut tables = Tables::new();
             tables.adopt(CLIENT, Form::Type1, LOCAL, true);
             tables.adopt(CLIENT, Form::Type1, RELAYED, true);
-            let (action, change) = tables.run(ask);
+            let (mut action, mut change) = tables.run(ask);
+            let ask = if n == 2 {
+                assert_eq!(
+                    action,
+                    Action::Ignore(engine::IgnoreReason::NoRecord),
+                    "{form:?} routed"
+                );
+                (action, change) = tables.run(&rebind);
+                &rebind
+            } else {
+                ask
+            };
             assert!(is_ack(action), "{form:?} path {n}: {action:?}");
             assert!(change.rekey_adopted);
             let lease = tables
@@ -292,6 +318,99 @@ fn a_wrong_guess_is_renewed_and_rebound_on_every_path() {
             let (action, change) = tables.run(ask);
             assert!(is_ack(action), "{form:?} path {n} again: {action:?}");
             assert!(!change.rekey_adopted);
+        }
+    }
+}
+
+/// The attack the routed exclusion closes: a host off the link sends a unicast REQUEST with
+/// the victim's address and MAC address and an identifier of its own. It is ignored, and
+/// the row is unchanged.
+#[test]
+fn a_routed_renewal_never_takes_a_guessed_row() {
+    let tables = {
+        let mut tables = Tables::new();
+        tables.adopt(CLIENT, Form::Type1, RELAYED, true);
+        tables
+    };
+    let held = |tables: &Tables| tables.index.lease(tables.world.vrf, RELAYED);
+    let before = held(&tables);
+    for form in [Form::Hardware, Form::Duid] {
+        let [.., routed] = renewals(form, LOCAL, RELAYED);
+        let (action, change) = tables.run(&routed);
+        assert_eq!(
+            action,
+            Action::Ignore(engine::IgnoreReason::NoRecord),
+            "{form:?}"
+        );
+        assert!(!change.rekey_adopted, "{form:?}");
+    }
+    assert_eq!(held(&tables), before);
+}
+
+/// A DISCOVER alone takes nothing from the real holder: another host broadcasts a DISCOVER
+/// with the holder's MAC address and an identifier of its own and is offered the guessed
+/// row's address; the holder's renewal that follows is still acknowledged with that address,
+/// with both allocators.
+#[test]
+fn a_discover_with_the_holders_mac_never_gets_the_holder_a_nak() {
+    let mut tables = Tables::new();
+    tables.adopt(CLIENT, Form::Type1, LOCAL, true);
+    let mut discover = Form::Duid.ask(MessageType::Discover, CLIENT);
+    discover.giaddr = None;
+    let [renew, ..] = renewals(Form::Type1, LOCAL, RELAYED);
+    let allocators: [&dyn Allocator; 2] = [&HashedAllocator, &ReferenceAllocator];
+    for allocator in allocators {
+        for leases in tables.tables() {
+            let offers = engine::OfferTable::with_capacity(64);
+            let mut scratch = Scratch::new();
+            let action = tables.run_with(leases, &offers, allocator, &discover, &mut scratch);
+            assert!(
+                matches!(
+                    action,
+                    Action::Reply {
+                        kind: MessageType::Offer,
+                        ..
+                    }
+                ),
+                "{action:?}"
+            );
+            let action = tables.run_with(leases, &offers, allocator, &renew, &mut scratch);
+            assert!(is_ack(action), "{action:?}");
+            assert_eq!(scratch.change.addr, LOCAL);
+            assert!(!scratch.change.rekey_adopted, "the holder's own row");
+        }
+    }
+}
+
+/// A client the rekey rule gives a row is exempt from the limits on new clients in a
+/// DISCOVER (`leases_per_mac`, which counts the adopted row of its MAC address, and the
+/// offer rate), as a client that holds a lease by its identity is.
+#[test]
+fn a_rekey_client_is_exempt_from_the_limits_on_new_clients() {
+    let mut tables = Tables::of(World::limited(
+        tenko_dhcp::guard::DhcpProfile::Lab,
+        tenko_core::dhcp::DhcpLimits {
+            leases_per_mac: Some(1),
+            offers_per_second: Some(1),
+            ..tenko_core::dhcp::DhcpLimits::default()
+        },
+    ));
+    tables.adopt(CLIENT, Form::Type1, LOCAL, true);
+    let mut discover = Form::Hardware.ask(MessageType::Discover, CLIENT);
+    discover.giaddr = None;
+    for n in 0..3 {
+        for leases in tables.tables() {
+            let action = tables.run_on(leases, &discover, &mut Scratch::new());
+            assert!(
+                matches!(
+                    action,
+                    Action::Reply {
+                        kind: MessageType::Offer,
+                        ..
+                    }
+                ),
+                "DISCOVER {n}: {action:?}"
+            );
         }
     }
 }

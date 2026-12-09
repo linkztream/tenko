@@ -214,6 +214,7 @@ The system component `dhcp` (`SystemComponent::Dhcp`) is the principal of the ro
 | `tenko_dhcp_store_refused_total` | counter | |
 | `tenko_dhcp_limited_total` | counter | `limit` (`leases_per_mac`, `addresses_per_duid`, `prefixes_per_duid`, `offers_per_second`, `conflicts_per_mac`, `conflict_share`, `bindings_per_scope`) |
 | `tenko_dhcp_renewals_cached_total` | counter | |
+| `tenko_dhcp_rekeys_total` | counter | |
 
 ## 9. Configuration keys
 

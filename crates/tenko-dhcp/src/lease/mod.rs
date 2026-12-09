@@ -440,6 +440,16 @@ impl PendingChange {
         }
     }
 
+    /// Whether the change takes `previous` by the rekey rule: flagged by the engine, and
+    /// `previous` is still an adopted row of the same hardware address whose identity was
+    /// guessed. The committer's guard and the row after the change read this one test.
+    pub fn rekeys(&self, previous: &Lease) -> bool {
+        self.rekey_adopted
+            && previous.adopted.is_some_and(|mark| mark.guessed)
+            && previous.client.htype == self.htype
+            && previous.client.chaddr.0 == self.chaddr.as_slice()
+    }
+
     /// The client identity, written into `out`; its length.
     pub fn identity(&self, out: &mut [u8; MAX_IDENTITY]) -> usize {
         write_identity(
@@ -490,7 +500,7 @@ impl PendingChange {
             architecture: fp.architecture,
         });
         let same_client =
-            previous.is_some_and(|held| self.rekey_adopted || held.client == self.client());
+            previous.is_some_and(|held| held.client == self.client() || self.rekeys(held));
         Lease {
             addr: self.addr,
             vrf: self.vrf,

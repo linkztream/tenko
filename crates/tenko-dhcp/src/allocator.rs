@@ -198,9 +198,18 @@ impl<'a> Request<'a> {
     /// that hardware address is the client's whatever its option 61, and the offer is held
     /// under it.
     fn taken(&self, scope: &ScopeImage, addr: Ipv4Addr, mac: Option<&[u8]>) -> bool {
-        self.leases.get(scope.vrf, addr).is_some_and(|lease| {
-            lease.blocks(reuse_now(self.now, lease.cltt))
-                && !is_client(&lease, self.identity)
+        let row = self.leases.get(scope.vrf, addr);
+        let blocks = |lease: &LeaseView<'_>| lease.blocks(reuse_now(self.now, lease.cltt));
+        // WP14.2: the client's own row is never taken by an offer: another host's DISCOVER
+        // with its MAC address may hold the address of a guessed row under its identifier.
+        if row
+            .as_ref()
+            .is_some_and(|lease| blocks(lease) && is_client(lease, self.identity))
+        {
+            return false;
+        }
+        row.is_some_and(|lease| {
+            blocks(&lease)
                 && !self.is_rekey(&lease)
                 && !mac.is_some_and(|mac| {
                     mac[1] == lease.client.htype() && mac[2..] == *lease.client.chaddr()

@@ -103,8 +103,15 @@ pub const RENEWALS_CACHED: Desc = Desc::counter(
     "DHCP renewals answered from the stored lease without a commit",
 );
 
+/// Adopted leases of a takeover that a client took by its hardware address (the rekey rule,
+/// WP14.2).
+pub const REKEYS: Desc = Desc::counter(
+    "tenko_dhcp_rekeys",
+    "Adopted DHCP leases a client took by its hardware address under its own identity",
+);
+
 /// Every family of the role, for registration and the contracts document.
-pub const ALL: [&Desc; 16] = [
+pub const ALL: [&Desc; 17] = [
     &PACKETS,
     &EXCHANGE_DURATION,
     &COMMIT_DURATION,
@@ -121,6 +128,7 @@ pub const ALL: [&Desc; 16] = [
     &LIMITED,
     &RENEWALS_CACHED,
     &DDNS_OLDEST,
+    &REKEYS,
 ];
 
 #[cfg(test)]
