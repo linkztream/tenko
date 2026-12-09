@@ -5,14 +5,15 @@
 //! |---|---|---|---|
 //! | 1 | [`CHECK`] | the check ([`CheckFn`]), returns [`Checked`] | restores every image of the job and marks its takeover record `rolled_back` |
 //! | 2 | [`PUSH`] | waits for a push of each window mirror after the start, with the bound configuration | none |
-//! | 3 | [`ADOPT`] | [`images::adopt_pass`] from the newest pushes | none: step 1's restores |
+//! | 3 | [`ADOPT`] | waits as step 2 for the pushes with the bound configuration, then [`images::adopt_pass`] from them | none: step 1's restores |
 //! | 4 | [`TAKEOVER_SILENCE`] | waits; only the silence route completes it | none |
 //!
 //! The restore is step 1's compensation, not step 3's: the engine compensates a finished
 //! step on every rollback, but not a step that failed with its own error, and step 3 writes
 //! its chunks itself. Each chunk of step 3 expects the job record's revision read when the
 //! step started, so a chunk proposed after a cancel or a timeout fails instead of landing
-//! after the restore read the images.
+//! after the restore read the images; a chunk refused so after a cancel ends the step as
+//! canceled.
 
 use std::{collections::BTreeMap, future::Future, pin::Pin, sync::Arc, time::Duration};
 
@@ -30,8 +31,8 @@ use tenko_core::{
     serde_util::HexBytes,
 };
 use tenko_jobs::{
-    Clock, JobKind, JobSpec, ManualTask, StepContext, StepError, StepHandler, StepKind,
-    StepOutcome, StepPreview, StepSpec, TAKEOVER_SILENCE, tables::JOBS,
+    JobKind, JobSpec, ManualTask, StepContext, StepError, StepHandler, StepKind, StepOutcome,
+    StepPreview, StepSpec, TAKEOVER_SILENCE, tables::JOBS,
 };
 use tenko_store::{ReadConsistency, ReadView, ReadViewExt as _, Store};
 
@@ -102,19 +103,19 @@ pub fn check_with(
             Arc::clone(&relay_seen),
         );
         Box::pin(async move {
-            // The permit borrows the service, so it stays here while the blocking check runs.
-            let _reading = service
+            let reading = service
                 .reading()
                 .await
-                .map_err(|error| StepError::Coded(Box::new(error.to_coded_error())))?;
+                .map_err(|error| StepError::coded(&error))?;
             let view = store.read(ReadConsistency::Linearizable).await?;
-            let blocking = Arc::clone(&service);
-            tokio::task::spawn_blocking(move || {
+            images::off(move || {
+                // The permit goes with the decode: a dropped step does not end the read early.
+                let _reading = reading;
                 let gone = || invalid(&format!("run {} or its plan is gone", params.run));
                 let (run, _) = view.get_typed(&RUNS, &params.run)?.ok_or_else(gone)?;
                 let (plan, _) = view.get_typed(&RUN_PLANS, &params.run)?.ok_or_else(gone)?;
                 let input = CheckInput {
-                    service: &blocking,
+                    service: &service,
                     run: &run,
                     plan: &plan,
                     mirror: params.mirror,
@@ -127,7 +128,6 @@ pub fn check_with(
                     .map_err(|error| StepError::Coded(Box::new(error)))
             })
             .await
-            .map_err(|error| invalid(&format!("the check stopped: {error}")))?
         })
     })
 }
@@ -226,32 +226,66 @@ fn reverse_name(scope: IpNet) -> Option<DnsName> {
     DnsName::new(&labels.join(".")).ok()
 }
 
-/// The push step 3 adopts from for `mirror`: the stored snapshot, with the leases of the
-/// newest push this node holds when that push carries the same configuration and is newer
-/// (the one source of a takeover's push, design note section 2.2.2).
+/// Each mirror with its newest push held on this node.
+type Held = Vec<(MirrorId, Arc<NewestLeases>)>;
+
+/// The newest push held on this node of each of `mirrors`, when each carries the
+/// configuration `run`'s window bound for its mirror; none while one is missing (the one
+/// source of a takeover's leases, design note section 2.2.2).
+fn bound(
+    view: &dyn ReadView,
+    newest: &NewestFn,
+    run: DelegationId,
+    mirrors: &[MirrorId],
+) -> Result<Option<Held>, StepError> {
+    let (run, _) = view
+        .get_typed(&RUNS, &run)?
+        .ok_or_else(|| invalid(&format!("run {run} is gone")))?;
+    let window = run.window.map(|window| window.mirrors).unwrap_or_default();
+    let mut held = Vec::new();
+    for mirror in mirrors {
+        let (row, _) = view
+            .get_typed(&MIRRORS, mirror)?
+            .ok_or_else(|| invalid(&format!("mirror {mirror} is gone")))?;
+        let hash = window.iter().find(|bound| bound.mirror == *mirror);
+        match newest(*mirror, row.token) {
+            Some(push) if hash.is_some_and(|bound| bound.hash.0 == push.hash) => {
+                held.push((*mirror, push));
+            }
+            _ => return Ok(None),
+        }
+    }
+    Ok(Some(held))
+}
+
+/// The pushes step 3 adopts from: [`bound`]'s, each in its mirror's stored snapshot, whose
+/// leases are never read; none while a push is missing.
 ///
 /// # Errors
 ///
-/// A mirror or snapshot that is gone; the store's error.
-pub fn final_push(
+/// A run, mirror or snapshot that is gone; the store's error.
+pub fn final_pushes(
     view: &dyn ReadView,
     newest: &NewestFn,
-    mirror: MirrorId,
-) -> Result<Snapshot, StepError> {
-    let gone = || invalid(&format!("mirror {mirror} or its snapshot is gone"));
-    let (row, _) = view.get_typed(&MIRRORS, &mirror)?.ok_or_else(gone)?;
-    let (mut push, _) = view.get_typed(&SNAPSHOTS, &mirror)?.ok_or_else(gone)?;
-    if let Some(newest) = newest(mirror, row.token)
-        && newest.hash == push.hash.0
-        && newest.sequence > push.sequence
-    {
+    run: DelegationId,
+    mirrors: &[MirrorId],
+) -> Result<Option<Vec<Snapshot>>, StepError> {
+    let Some(held) = bound(view, newest, run, mirrors)? else {
+        return Ok(None);
+    };
+    let mut pushes = Vec::with_capacity(held.len());
+    for (mirror, newest) in held {
+        let (mut push, _) = view
+            .get_typed(&SNAPSHOTS, &mirror)?
+            .ok_or_else(|| invalid(&format!("the snapshot of mirror {mirror} is gone")))?;
         push.sequence = newest.sequence;
         push.received = newest.received;
         push.envelope.sequence = newest.sequence;
         push.envelope.taken_at = newest.taken_at;
         push.envelope.dhcp.leases.clone_from(&newest.leases);
+        pushes.push(push);
     }
-    Ok(push)
+    Ok(Some(pushes))
 }
 
 /// What the takeover job's steps share.
@@ -262,9 +296,7 @@ pub struct TakeoverSteps {
     pub newest: NewestFn,
     /// Step 1's check.
     pub check: CheckFn,
-    /// The engine's clock: the time each step writes with.
-    pub clock: Arc<dyn Clock>,
-    /// How often step 2 looks for the push.
+    /// How often steps 2 and 3 look for the pushes.
     pub poll: Duration,
 }
 
@@ -328,23 +360,16 @@ impl Step {
         loop {
             let view = cx.store.read(ReadConsistency::Linearizable).await?;
             let checked = checked(view.as_ref(), cx)?;
-            let (run, _) = view
-                .get_typed(&RUNS, &params.run)?
-                .ok_or_else(|| invalid(&format!("run {} is gone", params.run)))?;
-            let window = run.window.map(|window| window.mirrors).unwrap_or_default();
-            let mut pushed = true;
-            for mirror in &checked.mirrors {
-                let (row, _) = view
-                    .get_typed(&MIRRORS, mirror)?
-                    .ok_or_else(|| invalid(&format!("mirror {mirror} is gone")))?;
-                let bound = window.iter().find(|bound| bound.mirror == *mirror);
-                let start = params.starts.get(mirror).copied().unwrap_or(0);
-                pushed &= (self.steps.newest)(*mirror, row.token).is_some_and(|newest| {
-                    newest.sequence > start
-                        && bound.is_some_and(|bound| bound.hash.0 == newest.hash)
-                });
-            }
-            if pushed {
+            let held = bound(
+                view.as_ref(),
+                &self.steps.newest,
+                params.run,
+                &checked.mirrors,
+            )?;
+            let after = |(mirror, push): &(MirrorId, Arc<NewestLeases>)| {
+                push.sequence > params.starts.get(mirror).copied().unwrap_or(0)
+            };
+            if held.is_some_and(|held| held.iter().all(after)) {
                 return Ok(StepOutcome::Done { output: None });
             }
             // The step's timeout (`WAIT_SECS`) bounds the wait.
@@ -352,26 +377,46 @@ impl Step {
         }
     }
 
-    async fn adopt(&self, cx: &StepContext) -> Result<StepOutcome, StepError> {
-        let view = cx.store.read(ReadConsistency::Linearizable).await?;
-        let checked = checked(view.as_ref(), cx)?;
+    async fn adopt(&self, params: &Params, cx: &StepContext) -> Result<StepOutcome, StepError> {
+        let (view, checked, pushes) = loop {
+            let view = cx.store.read(ReadConsistency::Linearizable).await?;
+            let checked = checked(view.as_ref(), cx)?;
+            let newest = &self.steps.newest;
+            if let Some(pushes) = final_pushes(view.as_ref(), newest, params.run, &checked.mirrors)?
+            {
+                break (view, checked, pushes);
+            }
+            // As step 2: after a restart this node holds no push until the next one; the
+            // step's timeout (`ADOPT_SECS`) bounds the wait.
+            tokio::time::sleep(self.steps.poll).await;
+        };
         let fence = [(cx.job, images::job_revision(view.as_ref(), cx.job)?)];
-        let pushes = (checked.mirrors.iter())
-            .map(|mirror| final_push(view.as_ref(), &self.steps.newest, *mirror))
-            .collect::<Result<Vec<_>, _>>()?;
         drop(view);
-        let request = cx.request.clone().at(self.steps.clock.now());
         let writer = &self.steps.writer;
-        images::adopt_pass(
+        let request = cx.request.clone().at(writer.clock.now());
+        let deadline = cx.deadline.unwrap_or(request.now);
+        let pass = images::adopt_pass(
             writer,
             (&request, Some(cx)),
             cx.job,
             &checked,
-            &pushes,
-            &fence,
+            pushes,
+            (&fence, deadline),
         )
-        .await?;
-        Ok(StepOutcome::Done { output: None })
+        .await;
+        let Err(error) = pass else {
+            return Ok(StepOutcome::Done { output: None });
+        };
+        // A cancel writes the job record, so the chunk after it fails on the record's
+        // version: the step then ends as the engine's cancel, and the job as canceled.
+        let view = cx.store.read(ReadConsistency::Linearizable).await?;
+        let (job, _) = view
+            .get_typed(&JOBS, &cx.job)?
+            .ok_or_else(|| invalid(&format!("job {} is gone", cx.job)))?;
+        Err(match job.cancel_requested {
+            Some(_) => StepError::Coded(Box::new(tenko_jobs::machine::canceled())),
+            None => error,
+        })
     }
 }
 
@@ -405,7 +450,7 @@ impl StepHandler for Step {
         } else if self.kind == PUSH {
             self.push(&params, cx).await
         } else if self.kind == ADOPT {
-            self.adopt(cx).await
+            self.adopt(&params, cx).await
         } else {
             Ok(StepOutcome::Manual(ManualTask {
                 instruction: MessageKey::from_static(TITLE),
@@ -421,11 +466,14 @@ impl StepHandler for Step {
         output: Option<&[u8]>,
         cx: &StepContext,
     ) -> Result<(), StepError> {
-        if self.kind != CHECK {
+        // Without an output step 1 did not finish, and no step after it wrote anything.
+        let (true, Some(output)) = (self.kind == CHECK, output) else {
             return Ok(());
-        }
-        let checked: Checked = decode(output.ok_or_else(|| invalid(&"step 1 returned nothing"))?)?;
-        let request = cx.request.clone().at(self.steps.clock.now());
-        images::restore_job(&self.steps.writer, &request, cx.job, &checked).await
+        };
+        let checked: Checked = decode(output)?;
+        let writer = &self.steps.writer;
+        let request = cx.request.clone().at(writer.clock.now());
+        let deadline = cx.deadline.unwrap_or(request.now);
+        images::restore_job(writer, &request, cx.job, &checked, deadline).await
     }
 }

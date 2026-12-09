@@ -4,20 +4,23 @@
 //!
 //! A chunk is one view and one batch: the leases' rows (`tenko_dhcp::adopt`), their names
 //! (`tenko_dns::zone::adopt`) and a before-image of every row it changes
-//! (`migrate.takeover_images`). A chunk refused because another writer moved a row it read is
-//! planned again from a new view, at most [`RETRIES`] times; a chunk refused on a row of
-//! [`Checked`] or on a job record fails at once.
+//! (`migrate.takeover_images`). A chunk refused because another writer moved a row it read,
+//! or by a store briefly unavailable, is planned again from a new view until the caller's
+//! deadline; a chunk refused on a row of [`Checked`] or on a job record fails at once. A
+//! chunk's planning runs off the runtime's threads: it decodes the whole scope.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
+    hash::{BuildHasher as _, RandomState},
     net::Ipv4Addr,
+    ops::Range,
     sync::Arc,
     time::Duration,
 };
 
 use bytes::Bytes;
 use tenko_core::{
-    Coded, JobId, ObjectRef, RequestCtx, Revision,
+    JobId, ObjectRef, RequestCtx, Revision, TableName, Timestamp,
     audit::AuditDraft,
     codec::encode_key,
     dhcp::tables::{LEASES, SCOPES},
@@ -36,7 +39,7 @@ use tenko_dns::zone::{
     ZoneService,
     adopt::{Adoption as Named, LeaseName},
 };
-use tenko_jobs::{StepContext, StepError, tables::JOBS};
+use tenko_jobs::{Clock, JobError, StepContext, StepError, SystemClock, tables::JOBS};
 use tenko_store::{
     FailedPrecondition, KeyRange, ReadConsistency, ReadView, ReadViewExt as _, Store, StoreError,
     WriteBatch,
@@ -45,22 +48,21 @@ use tokio::sync::Mutex;
 
 use super::check::Checked;
 
-/// How many leases one chunk adopts. The worst lease (a 250-octet name whose A, DHCID and
-/// PTR are converted and its DHCID replaced) measured 8.6 KB of batch, so 192 keep a chunk
-/// near 1.6 MB, under an eighth of the store's 16 MiB limit (`tests/takeover_adopt.rs`);
-/// 256 would not. Each chunk decodes the whole scope (see [`tenko_dhcp::adopt::Scope`]), so
-/// fewer chunks decode less: 10,000 leases take 53 chunks.
+/// How many leases one chunk adopts. The worst lease (`tests/takeover_adopt.rs`) measured
+/// 10 300 bytes of batch, so 192 leases keep a chunk at 1.98 MiB, under 2 MiB, an eighth of the
+/// store's 16 MiB limit. Each chunk decodes the whole scope (see
+/// [`tenko_dhcp::adopt::Scope`]), so fewer chunks decode less.
 pub const CHUNK_LEASES: usize = 192;
 
 /// How many images one restore batch puts back.
 pub const CHUNK_IMAGES: usize = 256;
 
-/// How many times a chunk another writer got in before is planned again.
-pub const RETRIES: u32 = 3;
-
-/// The wait before the first new plan of a refused chunk; it doubles each time (100, 200,
-/// 400 ms).
+/// The wait before the first new plan of a refused batch; it doubles each time up to
+/// [`MAX_BACKOFF`].
 const BACKOFF: Duration = Duration::from_millis(100);
+
+/// The longest wait between two plans of a refused batch.
+const MAX_BACKOFF: Duration = Duration::from_secs(2);
 
 /// What writes a takeover job's chunks, shared by step 3, the compensation and the delta.
 #[derive(Clone)]
@@ -75,16 +77,20 @@ pub struct Writer {
     pub lock: Arc<Mutex<()>>,
     /// Leases per chunk: [`CHUNK_LEASES`]; a test sets fewer to see chunks in a /24.
     pub chunk: usize,
+    /// The clock the batches are stamped with and the deadlines are read on: the job
+    /// engine's.
+    pub clock: Arc<dyn Clock>,
 }
 
 impl Writer {
-    /// A writer with its own lock.
+    /// A writer with its own lock, on the system clock.
     pub fn new(store: Arc<dyn Store>, zones: Arc<ZoneService>) -> Self {
         Self {
             store,
             zones,
             lock: Arc::default(),
             chunk: CHUNK_LEASES,
+            clock: Arc::new(SystemClock),
         }
     }
 
@@ -102,8 +108,17 @@ pub struct Pass {
     pub skipped: Vec<tenko_core::migrate::SkippedItem>,
 }
 
-fn coded(error: &(impl Coded + ?Sized)) -> StepError {
-    StepError::coded(error)
+/// Runs `work` off the runtime's threads.
+///
+/// # Errors
+///
+/// `work`'s error, or `InvalidParams` when it panicked.
+pub(super) async fn off<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, StepError> + Send + 'static,
+) -> Result<T, StepError> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(|error| StepError::InvalidParams(format!("the work stopped: {error}")))?
 }
 
 /// The revision of `job`'s record now: a chunk that expects it fails once the job is
@@ -111,17 +126,11 @@ fn coded(error: &(impl Coded + ?Sized)) -> StepError {
 ///
 /// # Errors
 ///
-/// The store's error; `jobs.job.not_found` when the record is gone.
+/// The store's error; `jobs.not_found` when the record is gone.
 pub fn job_revision(view: &dyn ReadView, job: JobId) -> Result<Revision, StepError> {
     view.get_typed(&JOBS, &job)?
         .map(|(_, revision)| revision)
-        .ok_or_else(|| {
-            StepError::Coded(Box::new(tenko_core::CodedError::new(
-                "jobs.job.not_found",
-                404,
-                format!("job {job} not found"),
-            )))
-        })
+        .ok_or_else(|| StepError::coded(&JobError::NotFound(job)))
 }
 
 /// The addresses of `job`'s lease images.
@@ -203,72 +212,76 @@ fn windows_dhcid(
 /// chunks of [`Writer::chunk`] leases in address order (design note section 2.3.3).
 /// [`adopt::plan`] runs once; each chunk's addresses are fixed before the names are
 /// adopted. Every chunk expects `checked`'s rows and `fence`'s job records at their
-/// revisions; `step` adds the runner's leader fence when a job step proposes.
+/// revisions; `step` adds the runner's leader fence when a job step proposes. A refused
+/// chunk is planned again until `deadline` (on [`Writer::clock`]).
 ///
 /// # Errors
 ///
-/// A chunk refused on `checked`'s rows or a job record, one refused more than [`RETRIES`]
-/// times, or a planning error. The chunks that landed stay: the job's rollback restores
-/// them.
+/// A chunk refused on `checked`'s rows or a job record, one still refused at `deadline`,
+/// or a planning error. The chunks that landed stay: the job's rollback restores them.
 pub async fn adopt_pass(
     writer: &Writer,
     (cx, step): (&RequestCtx, Option<&StepContext>),
     job: JobId,
     checked: &Checked,
-    pushes: &[Snapshot],
-    fence: &[(JobId, Revision)],
+    pushes: Vec<Snapshot>,
+    (fence, deadline): (&[(JobId, Revision)], Timestamp),
 ) -> Result<Pass, StepError> {
-    let now = cx.now;
     let view = writer.view().await?;
-    let own = own(view.as_ref(), job)?;
-    let input = Input {
-        scope: checked.scope,
+    let pass = Arc::new(Shared {
+        own: own(view.as_ref(), job)?,
+        writer: writer.clone(),
+        cx: cx.clone(),
+        job,
+        checked: checked.clone(),
         pushes,
-        own: &own,
-        decline_hold_secs: checked.decline_hold_secs,
-        node: checked.node,
-    };
-    let plan = adopt::plan(view.as_ref(), &input, now).map_err(|error| coded(&error))?;
-    drop(view);
+    });
+    let plan = Arc::new(
+        off({
+            let pass = Arc::clone(&pass);
+            move || {
+                adopt::plan(view.as_ref(), &pass.input(), pass.cx.now)
+                    .map_err(|error| StepError::coded(&error))
+            }
+        })
+        .await?,
+    );
+    let size = writer.chunk.max(1);
+    let leases = (0..plan.leases.len()).step_by(size);
     let absent: Vec<Ipv4Addr> = plan.absent.iter().copied().collect();
-    let work = (plan.leases.chunks(writer.chunk).map(Work::Adopt))
-        .chain(absent.chunks(writer.chunk).map(Work::End));
-    let mut pass = Pass::default();
+    let work: Vec<Work> = (leases.map(|at| Work::Adopt(at..(at + size).min(plan.leases.len()))))
+        .chain(absent.chunks(size).map(|part| Work::End(part.to_vec())))
+        .collect();
+    let mut done = Pass::default();
     for work in work {
         let mut attempt = 0;
         let tally = loop {
-            let chunk = Chunk {
-                writer,
-                cx,
-                job,
-                checked,
-                input: &input,
-                plan: &plan,
-            };
-            let result = {
+            let result = async {
                 let _held = writer.lock.lock().await;
-                match chunk.stage(work).await {
-                    Ok((mut batch, tally)) => {
-                        expect(&mut batch, checked, fence);
-                        if let Some(step) = step {
-                            tenko_jobs::fence(step, &mut batch);
-                        }
-                        writer.store.propose(batch).await.map(|_| tally)
-                    }
-                    Err(error) => return Err(error),
+                let view = writer.view().await?;
+                let (pass, plan, work) = (Arc::clone(&pass), Arc::clone(&plan), work.clone());
+                let (mut batch, tally) =
+                    off(move || pass.stage(view.as_ref(), &plan, work)).await?;
+                expect(&mut batch, checked, fence);
+                if let Some(step) = step {
+                    tenko_jobs::fence(step, &mut batch);
                 }
-            };
+                writer.store.propose(batch).await?;
+                Ok::<_, StepError>(tally)
+            }
+            .await;
             match result {
                 Ok(tally) => break tally,
                 Err(error) => {
-                    attempt =
-                        again(error, attempt, &[SCOPES.name(), ZONES.name(), JOBS.name()]).await?;
+                    let jobs = JOBS;
+                    let fatal = [SCOPES.name(), ZONES.name(), jobs.name()];
+                    attempt = again(writer, error, attempt, &fatal, deadline).await?;
                 }
             }
         };
-        add(&mut pass, tally);
+        add(&mut done, tally);
     }
-    Ok(pass)
+    Ok(done)
 }
 
 /// Adds a landed chunk's tally to the pass.
@@ -301,72 +314,100 @@ fn expect(batch: &mut WriteBatch, checked: &Checked, fence: &[(JobId, Revision)]
 }
 
 /// Whether a refused batch is planned again: on a version precondition of a table not in
-/// `fatal`, the `attempt`th time, after the backoff. Returns the next attempt.
+/// `fatal`, or a store briefly without a quorum, while [`Writer::clock`] is before
+/// `deadline`, after a backoff that doubles from [`BACKOFF`] to [`MAX_BACKOFF`] with up to
+/// a quarter more, so sibling jobs do not retry in step. Returns the next attempt.
 async fn again(
-    error: StoreError,
+    writer: &Writer,
+    error: StepError,
     attempt: u32,
-    fatal: &[&tenko_core::TableName],
+    fatal: &[&TableName],
+    deadline: Timestamp,
 ) -> Result<u32, StepError> {
     let retry = match &error {
-        StoreError::PreconditionFailed(failed) => failed.iter().all(|failed| {
+        StepError::Store(StoreError::PreconditionFailed(failed)) => failed.iter().all(|failed| {
             matches!(failed, FailedPrecondition::Version { table, .. } if !fatal.contains(&table))
         }),
+        StepError::Store(StoreError::NoQuorum | StoreError::Timeout) => true,
         _ => false,
     };
-    if !retry || attempt >= RETRIES {
-        return Err(error.into());
+    if !retry || writer.clock.now() >= deadline {
+        return Err(error);
     }
-    tokio::time::sleep(BACKOFF * 2u32.pow(attempt)).await;
+    let backoff = BACKOFF
+        .saturating_mul(2u32.saturating_pow(attempt))
+        .min(MAX_BACKOFF);
+    let quarter = u64::try_from(backoff.as_millis() / 4).unwrap_or(u64::MAX);
+    let jitter = RandomState::new().hash_one(attempt) % (quarter + 1);
+    tokio::time::sleep(backoff + Duration::from_millis(jitter)).await;
     Ok(attempt + 1)
 }
 
-/// What one chunk does: adopt leases, or end the job's rows no push holds any more (the
-/// delta's rule; also a re-run's of step 3).
-#[derive(Clone, Copy)]
-enum Work<'a> {
-    Adopt(&'a [Planned]),
-    End(&'a [Ipv4Addr]),
+/// What one chunk does: adopt the plan's leases in a range, or end the job's rows no push
+/// holds any more (the delta's rule; also a re-run's of step 3).
+#[derive(Clone)]
+enum Work {
+    Adopt(Range<usize>),
+    End(Vec<Ipv4Addr>),
 }
 
 /// A lease `admit` lets write, the identity decided for it, and its name's DHCID set with
 /// Windows' DHCID there when the zone side is to adopt the name.
 type Admitted = (Planned, Option<Identity>, Option<(RrSetKey, Vec<u8>)>);
 
-/// One chunk of a pass, planned in its own view.
-struct Chunk<'a> {
-    writer: &'a Writer,
-    cx: &'a RequestCtx,
+/// What every chunk of a pass shares, owned so a chunk's planning can run off the
+/// runtime's threads.
+struct Shared {
+    writer: Writer,
+    cx: RequestCtx,
     job: JobId,
-    checked: &'a Checked,
-    input: &'a Input<'a>,
-    plan: &'a Plan,
+    checked: Checked,
+    pushes: Vec<Snapshot>,
+    own: BTreeSet<Ipv4Addr>,
 }
 
-impl Chunk<'_> {
-    /// The batch of `work` and its tally, planned in a new view and a new [`Scope`] read
-    /// (one per chunk and per attempt). Adopting: per lease the identity once, against
-    /// Windows' DHCID at its name, then `admit`; the names of the admitted leases; then
-    /// their rows.
-    async fn stage(&self, work: Work<'_>) -> Result<(WriteBatch, Adoption), StepError> {
-        let (cx, job, checked) = (self.cx, self.job, self.checked);
-        let view = self.writer.view().await?;
-        let view = view.as_ref();
-        let mut scope = Scope::read(view, checked.scope).map_err(|error| coded(&error))?;
+impl Shared {
+    fn input(&self) -> Input<'_> {
+        Input {
+            scope: self.checked.scope,
+            pushes: &self.pushes,
+            own: &self.own,
+            decline_hold_secs: self.checked.decline_hold_secs,
+            node: self.checked.node,
+        }
+    }
+
+    /// The batch of `work` and its tally, planned in `view` (read for this chunk and this
+    /// attempt) and a new [`Scope`] read of it. Adopting: per lease the identity once,
+    /// against Windows' DHCID at its name, then `admit`; the names of the admitted leases;
+    /// then their rows.
+    fn stage(
+        &self,
+        view: &dyn ReadView,
+        plan: &Plan,
+        work: Work,
+    ) -> Result<(WriteBatch, Adoption), StepError> {
+        let (cx, job, checked, input) = (&self.cx, self.job, &self.checked, self.input());
+        let mut scope =
+            Scope::read(view, checked.scope).map_err(|error| StepError::coded(&error))?;
         let mut tally = Adoption::default();
         let leases = match work {
-            Work::Adopt(leases) => leases,
+            Work::Adopt(range) => &plan.leases[range],
             Work::End(absent) => {
                 let part = Plan {
-                    absent: absent.iter().copied().collect(),
+                    absent: absent.into_iter().collect(),
                     ..Plan::default()
                 };
-                let changes = adopt::end(&mut scope, self.input, &part, cx.now)
-                    .map_err(|error| coded(&error))?;
+                let changes = adopt::end(&mut scope, &input, &part, cx.now)
+                    .map_err(|error| StepError::coded(&error))?;
+                let ended: Vec<String> = changes
+                    .iter()
+                    .map(|change| change.addr.to_string())
+                    .collect();
                 let mut batch = WriteBatch::for_request(cx);
                 for change in changes {
                     self.seal(view, &mut batch, change)?;
                 }
-                let ended: Vec<String> = absent.iter().map(ToString::to_string).collect();
                 batch.audit(self.audited().with_context("ended", ended.join(",")));
                 return Ok((batch, tally));
             }
@@ -390,8 +431,8 @@ impl Chunk<'_> {
             let at_name = forward.as_ref().zip(windows.as_deref());
             let id = (lease.client.as_ref())
                 .map(|client| adopt::identity(client, at_name.map(|(key, d)| (&key.name, d))));
-            let admit = adopt::admit(view, &scope, self.input, lease, id.as_ref(), cx.now)
-                .map_err(|error| coded(&error))?;
+            let admit = adopt::admit(view, &scope, &input, lease, id.as_ref(), cx.now)
+                .map_err(|error| StepError::coded(&error))?;
             tally.tally(
                 lease,
                 admit,
@@ -415,8 +456,8 @@ impl Chunk<'_> {
                 (lease, id, names)
             })
             .collect();
-        let changes = adopt::stage(view, &mut scope, self.input, self.plan, &entries, cx.now)
-            .map_err(|error| coded(&error))?;
+        let changes = adopt::stage(view, &mut scope, &input, plan, &entries, cx.now)
+            .map_err(|error| StepError::coded(&error))?;
         for change in changes {
             self.seal(view, &mut batch, change)?;
         }
@@ -487,23 +528,24 @@ impl Chunk<'_> {
             return Ok(BTreeMap::new());
         }
         // The frozen RFC 2317 zones have no revision in `Checked`: read in the chunk's view.
-        let frozen = tenko_ipam::dns::plan::frozen_zones(view).map_err(|error| coded(&error))?;
+        let frozen =
+            tenko_ipam::dns::plan::frozen_zones(view).map_err(|error| StepError::coded(&error))?;
         let leases: Vec<LeaseName> = named.iter().map(|(.., name)| name.clone()).collect();
         // The job's own mirror's sequence: the restore never reads it for a record.
-        let push_seq = self.input.pushes.first().map_or(0, |push| push.sequence);
+        let push_seq = self.pushes.first().map_or(0, |push| push.sequence);
         let results = self
             .writer
             .zones
             .stage_adopt(
                 view,
-                self.cx,
+                &self.cx,
                 (self.job, push_seq),
                 *zone,
                 (&frozen, &self.checked.writers),
                 &leases,
                 batch,
             )
-            .map_err(|error| coded(&error))?;
+            .map_err(|error| StepError::coded(&error))?;
         let mut out = BTreeMap::new();
         for ((lease, key, windows, _), result) in named.into_iter().zip(results) {
             let at = match result {
@@ -531,76 +573,91 @@ impl Chunk<'_> {
 
 /// Restores what `job` changed (design note section 2.6), records first, then leases, one
 /// batch of up to [`CHUNK_IMAGES`] images each, each with a `migrate.takeover.restore` audit
-/// naming what it left; last, the job's takeover record, if one exists, becomes
-/// `rolled_back`. Every image is deleted. Idempotent: a re-run finds the images left.
+/// naming what it left; last, the job's takeover record, if one is still `silencing`,
+/// becomes `rolled_back`. Every image is deleted. A batch refused by another writer or by a
+/// store briefly without a quorum is planned again from a new view until `deadline`.
+/// Idempotent: a re-run finds the images left.
 ///
 /// # Errors
 ///
-/// A batch refused more than [`RETRIES`] times, the scope gone, or the store's error.
+/// A batch still refused at `deadline`, the scope gone, or another store error.
+// shortcut: the restore's batches carry no leader fence; the cluster phase adds one.
 pub async fn restore_job(
     writer: &Writer,
     cx: &RequestCtx,
     job: JobId,
     checked: &Checked,
+    deadline: Timestamp,
 ) -> Result<(), StepError> {
-    let mirrors: BTreeSet<_> = checked.mirrors.iter().copied().collect();
-    for kind in [ImageKind::RrSet, ImageKind::Lease] {
-        let mut attempt = 0;
-        loop {
-            let result = {
-                let _held = writer.lock.lock().await;
-                let view = writer.view().await?;
-                let view = view.as_ref();
-                let found = images(view, job, kind, CHUNK_IMAGES)?;
-                if found.is_empty() {
-                    break;
-                }
-                let mut batch = WriteBatch::for_request(cx);
-                let left: Vec<String> = if kind == ImageKind::RrSet {
-                    let keys = (found.iter())
-                        .map(|(key, ..)| RRSETS.decode_key(key).map_err(StoreError::from))
-                        .collect::<Result<Vec<_>, _>>()?;
-                    let left = (writer.zones)
-                        .stage_restore(view, cx, job, &keys, &mut batch)
-                        .map_err(|error| coded(&error))?;
-                    left.iter().map(ToString::to_string).collect()
-                } else {
-                    let mut scope =
-                        Scope::read(view, checked.scope).map_err(|error| coded(&error))?;
-                    let (changes, left) = adopt::restore(&mut scope, job, &mirrors, &found, cx.now)
-                        .map_err(|error| coded(&error))?;
-                    for change in changes {
-                        batch.preconditions.extend(change.batch.preconditions);
-                        batch.mutations.extend(change.batch.mutations);
-                    }
-                    left.iter().map(ToString::to_string).collect()
-                };
-                batch.audit(
-                    AuditDraft::success(
-                        audit::TAKEOVER_RESTORE,
-                        vec![ObjectRef::from(checked.scope), ObjectRef::from(job)],
-                    )
-                    .with_context("left", left.join(",")),
-                );
-                writer.store.propose(batch).await
+    let mut attempt = 0;
+    loop {
+        let result = async {
+            let _held = writer.lock.lock().await;
+            let view = writer.view().await?;
+            let Some(batch) = restore_batch(writer, cx, job, checked, view.as_ref())? else {
+                return Ok(false);
             };
-            match result {
-                Ok(_) => attempt = 0,
-                Err(error) => attempt = again(error, attempt, &[]).await?,
-            }
+            writer.store.propose(batch).await?;
+            Ok::<_, StepError>(true)
+        }
+        .await;
+        match result {
+            Ok(true) => attempt = 0,
+            Ok(false) => return Ok(()),
+            Err(error) => attempt = again(writer, error, attempt, &[], deadline).await?,
         }
     }
-    let view = writer.view().await?;
-    let id = TakeoverId::for_job(job);
-    if let Some((mut row, revision)) = view.get_typed(&TAKEOVERS, &id)?
-        && row.state == TakeoverState::Silencing
-    {
+}
+
+/// The next batch of `job`'s restore in `view`: record images first, then lease images,
+/// then the takeover record still `silencing`; none when nothing is left.
+fn restore_batch(
+    writer: &Writer,
+    cx: &RequestCtx,
+    job: JobId,
+    checked: &Checked,
+    view: &dyn ReadView,
+) -> Result<Option<WriteBatch>, StepError> {
+    let audited = AuditDraft::success(
+        audit::TAKEOVER_RESTORE,
+        vec![ObjectRef::from(checked.scope), ObjectRef::from(job)],
+    );
+    let mut batch = WriteBatch::for_request(cx);
+    let records = images(view, job, ImageKind::RrSet, CHUNK_IMAGES)?;
+    let leases = images(view, job, ImageKind::Lease, CHUNK_IMAGES)?;
+    let left: Vec<String> = if !records.is_empty() {
+        let keys = (records.iter())
+            .map(|(key, ..)| RRSETS.decode_key(key).map_err(StoreError::from))
+            .collect::<Result<Vec<_>, _>>()?;
+        let left = (writer.zones)
+            .stage_restore(view, cx, job, &keys, &mut batch)
+            .map_err(|error| StepError::coded(&error))?;
+        left.iter().map(ToString::to_string).collect()
+    } else if !leases.is_empty() {
+        let mirrors: BTreeSet<_> = checked.mirrors.iter().copied().collect();
+        let mut scope =
+            Scope::read(view, checked.scope).map_err(|error| StepError::coded(&error))?;
+        let (changes, left) = adopt::restore(&mut scope, job, &mirrors, &leases, cx.now)
+            .map_err(|error| StepError::coded(&error))?;
+        for change in changes {
+            batch.preconditions.extend(change.batch.preconditions);
+            batch.mutations.extend(change.batch.mutations);
+        }
+        left.iter().map(ToString::to_string).collect()
+    } else {
+        let id = TakeoverId::for_job(job);
+        let Some((mut row, revision)) = (view.get_typed(&TAKEOVERS, &id)?)
+            .filter(|(row, _)| row.state == TakeoverState::Silencing)
+        else {
+            return Ok(None);
+        };
         row.state = TakeoverState::RolledBack;
         row.at = cx.now;
-        let mut batch = WriteBatch::for_request(cx);
         batch.expect_typed(&TAKEOVERS, &id, Some(revision));
         batch.put_typed(&TAKEOVERS, &id, &row)?;
-        writer.store.propose(batch).await?;
-    }
-    Ok(())
+        batch.audit(audited.with_context("state", "rolled_back".to_owned()));
+        return Ok(Some(batch));
+    };
+    batch.audit(audited.with_context("left", left.join(",")));
+    Ok(Some(batch))
 }
