@@ -189,7 +189,7 @@ fn e22_ops_21_the_perfdhcp_figures_with_and_without_metrics_pass() {
 /// put no address on two clients and leave the table equal to the rows (M32).
 #[test]
 fn e24_dhcp_07_twenty_kills_lose_no_acknowledged_lease() {
-    let path = newest_result("-m32-");
+    let path = newest_result("-m32-crash");
     let (text, line) = verdict(&path, "E24 (DHCP-07), M32");
     assert!(
         says(&line, "PASS"),
@@ -203,60 +203,47 @@ fn e24_dhcp_07_twenty_kills_lose_no_acknowledged_lease() {
     );
 }
 
-/// E24 and OPS-02: five power-offs of the lab VM under load, each checked with
+/// E24 and OPS-02: five power-offs of the lab VM under load, checked with
 /// `verify_after_power_off` (M32, the owner's step).
 #[test]
 #[ignore = "the five power-offs of the lab VM are the owner's step (phase-3-exit.md section 6)"]
 fn e24_ops_02_five_power_offs_of_the_lab_vm_lose_no_acknowledged_lease() {
-    let path = newest_result("-m32-");
+    let path = newest_result("-m32-power-off");
     let (text, line) = verdict(&path, "E24 (OPS-02), M32");
     assert!(
         says(&line, "PASS"),
         "E24 (OPS-02), M32: {} carries `{line}`, not `Verdict: PASS`",
         path.display()
     );
-    let runs = power_off_runs(&text);
+    let cuts = power_off_cuts(&text);
     assert!(
-        five_power_offs(&runs),
-        "E24 (OPS-02), M32: {} records the checked runs {runs:?}, not five distinct rising ones",
+        cuts >= 5,
+        "E24 (OPS-02), M32: {} records {cuts} checked power-offs, not 5",
         path.display()
     );
 }
 
-/// The run numbers of the lines that start with `POWER-OFF OK run <n>:` (the result line of
-/// `verify_after_power_off`), in file order; a line of prose never starts so.
-fn power_off_runs(text: &str) -> Vec<u64> {
+/// The cuts of the campaign: the largest `cuts=` of a line that starts with `POWER-OFF OK
+/// cuts=` (the result line of `verify_after_power_off`, which checks every cut of the log
+/// from the start); a line of prose never starts so.
+fn power_off_cuts(text: &str) -> u64 {
     text.lines()
         .filter_map(|line| {
-            let (run, _) = line.strip_prefix("POWER-OFF OK run ")?.split_once(':')?;
-            run.parse().ok()
+            let rest = line.strip_prefix("POWER-OFF OK cuts=")?;
+            rest.split(' ').next()?.parse().ok()
         })
-        .collect()
-}
-
-/// Five checked power-offs: at least five runs, each above the one before (a re-check of
-/// one run, or a repeated line, is no second power-off).
-fn five_power_offs(runs: &[u64]) -> bool {
-    runs.len() >= 5 && runs.windows(2).all(|pair| pair[0] < pair[1])
+        .max()
+        .unwrap_or(0)
 }
 
 #[test]
-fn only_five_distinct_rising_power_off_lines_count() {
-    let procedure = "Expect five `POWER-OFF OK run <n>:` lines. POWER-OFF OK\n\
-                     It prints `POWER-OFF OK` with the counts.\n";
-    assert_eq!(power_off_runs(procedure), Vec::<u64>::new());
-    let lines = |runs: &[u64]| {
-        let lines: Vec<String> = runs
-            .iter()
-            .map(|run| format!("POWER-OFF OK run {run}: residual 0 hand-overs {{}}"))
-            .collect();
-        lines.join("\n")
-    };
-    let checked = |runs: &[u64]| five_power_offs(&power_off_runs(&lines(runs)));
-    assert!(checked(&[1, 2, 4, 5, 6]));
-    assert!(!checked(&[1, 2, 2, 3, 4]));
-    assert!(!checked(&[1, 2, 3, 4]));
-    assert!(!checked(&[5, 4, 3, 2, 1]));
+fn only_the_result_line_counts_power_offs() {
+    let procedure = "It prints `POWER-OFF OK cuts=<n> node=<id>`. POWER-OFF OK cuts=9\n\
+                     POWER-OFF OK run 5: residual 0\n";
+    assert_eq!(power_off_cuts(procedure), 0);
+    let lines = "POWER-OFF OK cuts=4 node=1 acks=9 residual=[]\n\
+                 POWER-OFF OK cuts=5 node=1 acks=12 residual=[]\n";
+    assert_eq!(power_off_cuts(lines), 5);
 }
 
 /// E31, API-14 and API-15: the DHCPv4 and DHCPv6 fuzz targets (wire formats, options,
