@@ -88,7 +88,9 @@ pub struct Checked {
 pub struct CheckInput<'a> {
     /// The mirror service: the scope's diff, made in the check's view, the newest pushes held
     /// on this node and the clock. The caller holds its read of a stored snapshot
-    /// ([`MirrorService::reading`]) across the call.
+    /// ([`MirrorService::reading`]) across the call. That permit bounds snapshot decodes; it
+    /// does not order pushes: one may land between the view and the in-memory read, and every
+    /// such case refuses or is caught by the window's bound hash.
     pub service: &'a MirrorService,
     /// The run the job belongs to; its window is set.
     pub run: &'a RunRecord,
@@ -184,7 +186,9 @@ fn server_accounts(plan: &TakeoverPlan, realm: &Realm) -> BTreeSet<PrincipalName
 
 /// The DNS credential a push of the scope names, as a writer: none for an empty one (the
 /// server has none); refused when the push does not say it, when it is of another realm than
-/// the plan's, or when it is a computer account other than a plan server's own.
+/// the plan's, when it has more than one component (a service principal such as
+/// `host/<name>` is another computer account's alias), or when it is a computer account other
+/// than a plan server's own.
 // shortcut: an in-realm user principal that a compromised server names stays a writer of its
 // own scopes; the person-approved credential in the plan (owner question F207) closes it.
 fn pushed_writer(
@@ -199,6 +203,9 @@ fn pushed_writer(
         Some(user) => match PrincipalName::parse(user) {
             Ok(principal) if Some(principal.realm()) != realm => {
                 "names a DNS credential of another realm than the plan's"
+            }
+            Ok(principal) if principal.components().len() != 1 => {
+                "names a service principal, not an account, as its DNS credential"
             }
             // An account name compares without case, as Active Directory compares it.
             Ok(principal) if principal.is_computer() => {
@@ -475,5 +482,25 @@ mod tests {
         assert_eq!(scope_item(Some(false), net(MIN_PREFIX - 1)), Some("prefix"));
         assert_eq!(scope_item(Some(false), net(MIN_PREFIX)), None);
         assert_eq!(scope_item(None, net(24)), Some("authoritative"));
+    }
+
+    /// Push validation refuses a service principal first; the check refuses it too.
+    #[test]
+    fn a_service_principal_is_no_writer() {
+        let realm = Realm::new("CORP.EXAMPLE.TEST").expect("realm");
+        let servers = BTreeSet::new();
+        for user in [
+            "host/dc1.corp.example.test@CORP.EXAMPLE.TEST",
+            "DC99$/x@CORP.EXAMPLE.TEST",
+        ] {
+            let writer = pushed_writer(
+                Some(user),
+                Some(&realm),
+                &servers,
+                (MirrorId::generate(), "dhcp1"),
+            );
+            let error = writer.expect_err(user).to_coded_error();
+            assert_eq!(error.code, codes::TAKEOVER_WRITERS, "{user}");
+        }
     }
 }

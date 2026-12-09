@@ -781,8 +781,15 @@ impl MirrorSnapshot {
         if let Some(user) = dhcp.dns_user.as_deref().filter(|user| !user.is_empty()) {
             let max = crate::dns::identity::MAX_PRINCIPAL_LEN;
             check_text("dhcp.dns_user", user, max, "the DNS user")?;
-            crate::dns::PrincipalName::parse(user)
+            let principal = crate::dns::PrincipalName::parse(user)
                 .map_err(|error| SnapshotInvalid::new("dhcp.dns_user", error.reason))?;
+            // A service principal (`host/<name>`) is another computer account's alias.
+            if principal.components().len() != 1 {
+                return Err(SnapshotInvalid::new(
+                    "dhcp.dns_user",
+                    "an account, `name@REALM`",
+                ));
+            }
         }
 
         check_count("losses.entries", self.losses.entries.len(), MAX_LOSSES)?;

@@ -787,6 +787,8 @@ fn the_servers_bindings_and_dns_credential_are_validated() {
     assert_eq!(path(&bad), "dhcp.dns_user");
     bad.dhcp.dns_user = Some("svc\u{202e}dns@CORP.EXAMPLE.TEST".to_owned());
     assert_eq!(path(&bad), "dhcp.dns_user");
+    bad.dhcp.dns_user = Some("host/dc1.corp.example.test@CORP.EXAMPLE.TEST".to_owned());
+    assert_eq!(path(&bad), "dhcp.dns_user");
     let mut bad = snapshot;
     let binding = IrBinding {
         address: ip(10),

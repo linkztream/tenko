@@ -474,6 +474,8 @@ async fn writers_take_the_pushed_credential_and_without_kerberos_the_domain_as_r
 #[tokio::test]
 async fn a_pushed_credential_of_another_computer_or_realm_is_refused() {
     let lab = Lab::new().await;
+    // A service principal (`host/<name>`, another computer's alias) is refused at the push
+    // already: `mirror_model` and the check's own unit test.
     let users = [
         (2, "DC1$@CORP.EXAMPLE.TEST"),
         (3, "svc-dns@OTHER.EXAMPLE.TEST"),
@@ -495,7 +497,7 @@ async fn a_pushed_credential_of_another_computer_or_realm_is_refused() {
     // A plan server's own account, in any case, is a writer already.
     lab.later(1);
     let own = "dhcp2$@CORP.EXAMPLE.TEST";
-    lab.push(4, |snapshot| snapshot.dhcp.dns_user = Some(own.to_owned()))
+    lab.push(6, |snapshot| snapshot.dhcp.dns_user = Some(own.to_owned()))
         .await;
     let checked = lab.check().await.expect("a plan server's account");
     assert_eq!(checked.writers.len(), 2);
