@@ -32,7 +32,10 @@
 //!   The list of seen relays trusts nothing: only the operator's list does.
 //! - **What a takeover reads** ([`RelaySeen`], WP14.2): the requests of a trusted relay for
 //!   a link no served scope covers, counted by entry and link, so that a takeover's check
-//!   sees that the gateway of a switched-off scope already relays to the node.
+//!   sees that the gateway of a switched-off scope already relays to the node. A relay
+//!   that uses RFC 3527 link selection (`giaddr` its own server-facing address, the link in
+//!   option 82) names a served or no link by `giaddr`, so nothing is counted for it and the
+//!   check sees no evidence: it refuses (fails closed); link selection is not supported.
 //!
 //! Nothing here allocates on the request path: the trust check walks the image's list,
 //! and a refusal takes the log's lock only when it is free (a refusal that finds it taken
@@ -302,6 +305,8 @@ pub struct RelayReport {
     pub wrong_network_unlogged: u64,
     /// The packets of trusted relays for links no served scope covers.
     pub seen: Vec<RelaySeen>,
+    /// Such packets not counted in [`RelayReport::seen`] (its room was full).
+    pub seen_unlogged: u64,
 }
 
 impl RelayReport {
@@ -721,6 +726,7 @@ pub struct RelayLog {
     clients: Room,
     relayed: Mutex<Vec<RelayedNetwork>>,
     seen: Mutex<Vec<RelaySeen>>,
+    seen_unlogged: AtomicU64,
 }
 
 impl RelayLog {
@@ -731,11 +737,14 @@ impl RelayLog {
             clients: Room::new(),
             relayed: Mutex::new(Vec::new()),
             seen: Mutex::new(Vec::new()),
+            seen_unlogged: AtomicU64::new(0),
         }
     }
 
     /// Counts a packet of the entry of relay prefix `relay` for its `link` that no served
-    /// scope took. A packet that finds the lock taken is not counted: the next one is.
+    /// scope took. A packet that finds the lock taken is not counted: the next one is. One
+    /// for a slot the full room has no space for is counted as unlogged (the slots of
+    /// entries an earlier list held stay until a restart).
     pub fn note_seen(&self, relay: IpNet, link: IpNet, now: Timestamp) {
         let Ok(mut seen) = self.seen.try_lock() else {
             return;
@@ -751,6 +760,8 @@ impl RelayLog {
                 count: 1,
                 last: now,
             });
+        } else {
+            self.seen_unlogged.fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -805,6 +816,7 @@ impl RelayLog {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .clone(),
+            seen_unlogged: self.seen_unlogged.load(Ordering::Relaxed),
         }
     }
 
@@ -1178,6 +1190,21 @@ mod tests {
             .map(|row| row.code)
             .collect();
         assert_eq!(codes, [LINK_REFUSED, UNTRUSTED]);
+    }
+
+    #[test]
+    fn a_full_seen_room_counts_what_it_cannot_keep() {
+        let log = RelayLog::new();
+        let at = Timestamp::now();
+        let relay = |n: usize| net(&format!("2001:db8::{n:x}/128"));
+        for n in 0..=MAX_SEEN {
+            log.note_seen(relay(n), net("198.18.0.0/24"), at);
+        }
+        log.note_seen(relay(0), net("198.18.0.0/24"), at);
+        let report = log.report(true, false);
+        assert_eq!(report.seen.len(), MAX_SEEN);
+        assert_eq!(report.seen_unlogged, 1);
+        assert_eq!(report.seen_at(relay(0), net("198.18.0.0/24")), Some(at));
     }
 
     #[test]
