@@ -3407,6 +3407,8 @@ dependencies = [
 name = "tenko-migrate"
 version = "0.0.12-rc.9"
 dependencies = [
+ "async-trait",
+ "bytes",
  "flate2",
  "ipnet",
  "serde",
@@ -3416,6 +3418,7 @@ dependencies = [
  "tenko-dhcp",
  "tenko-dns",
  "tenko-ipam",
+ "tenko-jobs",
  "tenko-store",
  "tenko-vault",
  "tokio",

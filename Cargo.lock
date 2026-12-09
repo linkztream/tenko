@@ -3641,6 +3641,7 @@ dependencies = [
  "tenko-dhcp",
  "tenko-dns",
  "tenko-ipam",
+ "tenko-jobs",
  "tenko-store",
  "tenko-vault",
  "tokio",

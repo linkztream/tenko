@@ -12,6 +12,10 @@ publish = false
 # diff reads, `flate2` for a gzip push body (as `tenko-cluster` and `tenko-dns` inflate), and
 # `tokio` for the one decode at a time.
 [dependencies]
+# WP14.2: the takeover job's step handlers (src/takeover/job.rs) and the row keys of its
+# before-images; all three are already in the graph through `tenko-dns`.
+async-trait = { workspace = true }
+bytes = { workspace = true }
 flate2 = "1.1.10"
 ipnet = { workspace = true }
 serde = { workspace = true }
@@ -23,6 +27,7 @@ tenko-dhcp = { path = "../tenko-dhcp" }
 # record adoption place a PTR; already in the graph through `tenko-dhcp`.
 tenko-dns = { workspace = true }
 tenko-ipam = { workspace = true }
+tenko-jobs = { workspace = true }
 tenko-store = { workspace = true }
 # The vault's secret bindings of hosts: a person's attachment to a run host (mirror::reservations).
 tenko-vault = { workspace = true }
@@ -31,16 +36,14 @@ tracing = { workspace = true }
 utoipa = { workspace = true }
 
 [dev-dependencies]
-# The store of tests/mirror_service.rs that lets a write wait for the test.
-async-trait = { workspace = true }
-# The key type of `ReadView::scan`, for the view of tests/mirror_diff.rs that counts a read.
-bytes = { workspace = true }
 proptest = { workspace = true }
 # The counting allocator of tests/decode_alloc.rs (the bound of what decoding allocates).
 stats_alloc = { workspace = true }
 tenko-auth = { workspace = true, features = ["testing"] }
 # The held clock of tests/mirror_service.rs (`tenko_core::clock::testing`).
 tenko-core = { workspace = true, features = ["testing"] }
+# The job engine on a mock clock for tests/takeover_adopt.rs.
+tenko-jobs = { workspace = true, features = ["testing"] }
 
 # The allocation test is its own harness: the counting allocator counts every thread.
 [[test]]
