@@ -1713,8 +1713,8 @@ fn check_node_id(dir: &Path, node: NodeId) -> Result<(), StoreError> {
             // names this node (votes and memberships name leaders and voters), so the id is
             // never re-derived: only the operator knows whose directory this is.
             "" => Err(StoreError::Storage(format!(
-                "the node id file {} is empty: a power loss cut its write at the first \
-                 start. If this data directory belongs to this node, write its id ({node}, \
+                "the node id file {} is empty (a write cut by a power loss leaves it \
+                 so). If this data directory belongs to this node, write its id ({node}, \
                  [node] id) into the file and start again",
                 path.display()
             ))),

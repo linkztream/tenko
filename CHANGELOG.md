@@ -11,7 +11,7 @@ All notable changes to Tenko DDI are recorded here, one section per release, in 
 
 ### Fixed
 
-- A node that lost power just after its first start no longer refuses to start with "belongs to node , but this node is …": the store's `node-id` file and the join marker are written atomically and synced, so after a power loss they are absent or complete. A `node-id` file that an older release left empty is still refused, now with a message that names the file and says to write the node's `[node] id` into it (`docs/cluster.md` section 12.1). A new snapshot's file name is also synced before an older snapshot is removed.
+- A node that lost power just after its first start no longer refuses to start with "belongs to node , but this node is …": the store's `node-id` file and the join marker are written atomically and synced, so after a power loss they are absent or complete. An empty `node-id` file (as a cut write of an older release leaves it) is still refused, now with a message that names the file and says to write the node's `[node] id` into it (`docs/cluster.md` section 12.1). A new snapshot's file name is also synced before an older snapshot is removed.
 
 ### Security
 
