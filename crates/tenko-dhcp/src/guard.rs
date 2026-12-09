@@ -207,6 +207,21 @@ impl Guard {
         self.relays.refuse_client(sender, named, network, now);
     }
 
+    // WP14.2: the relay counter of a takeover's check.
+    /// Counts a packet of the trusted relay `sender` with `giaddr` that no served scope took,
+    /// under its entry and the entry's link that holds `giaddr`; nothing without a list.
+    pub fn note_relay_seen(
+        &self,
+        image: &ConfigImage,
+        sender: IpAddr,
+        giaddr: IpAddr,
+        now: Timestamp,
+    ) {
+        if let Some((relay, link)) = image.relay_trust().link_of(sender, giaddr) {
+            self.relays.note_seen(relay, link, now);
+        }
+    }
+
     /// The relay log.
     pub fn relays(&self) -> &RelayLog {
         &self.relays

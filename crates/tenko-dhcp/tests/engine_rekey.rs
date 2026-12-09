@@ -3,7 +3,7 @@
 //! the reference one: an adopted row whose identity was guessed is the client's row when its
 //! hardware address asks and no other adopted row of the scope carries that address, on
 //! every path, local and relayed; the commit goes through the committer's batch and clears
-//! the mark. Rows of E76 and E78.
+//! the mark. Rows of E76 and E78; and the relay counter a takeover's check reads.
 //!
 //! The world is `engine_world`'s: scope A `192.0.2.0/24` behind the relay 192.0.2.1, scope B
 //! `198.51.100.0/24` on the listener's link; both authoritative, so that a request the rule
@@ -11,7 +11,7 @@
 
 mod engine_world;
 
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, SocketAddrV4};
 
 use engine_world::{Ask, RELAY, SERVER, World, at, ip, mac, t0};
 use tenko_core::{
@@ -470,5 +470,46 @@ fn the_adopted_index_follows_the_feed() {
         MemLeaseTable::default()
             .rekey(scope, 1, &mac(CLIENT))
             .is_none()
+    );
+}
+
+/// The relay counter: a trusted relay's packet for a link no served scope covers counts
+/// under its entry and that link; a served scope's packet, an untrusted sender, or a link
+/// outside the entry's links count nothing.
+#[test]
+fn the_relay_counter_counts_per_entry_and_link_only_for_unserved_links() {
+    let world = World::trusting(
+        tenko_dhcp::guard::DhcpProfile::Standard,
+        Some(&["192.0.2.1/32=192.0.2.0/24+198.18.0.0/24"]),
+    );
+    let relay = "192.0.2.1/32".parse().expect("a prefix");
+    let off: Ipv4Addr = ip("198.18.0.1");
+    let send = |giaddr: Ipv4Addr, source: Ipv4Addr| {
+        let mut ask = Ask::new(MessageType::Discover, CLIENT);
+        ask.giaddr = Some(giaddr);
+        world.run_from(
+            &ask.bytes(),
+            SocketAddrV4::new(source, 67),
+            at(60),
+            &mut Scratch::new(),
+        )
+    };
+    for _ in 0..3 {
+        send(off, RELAY);
+    }
+    send(RELAY, RELAY);
+    send(ip("198.18.1.1"), RELAY);
+    send(off, ip("192.0.2.2"));
+    let report = world.guard.relay_report(Some(&world.image));
+    assert_eq!(report.seen.len(), 1, "{:?}", report.seen);
+    let seen = &report.seen[0];
+    assert_eq!(
+        (seen.relay, seen.link, seen.count, seen.last),
+        (relay, "198.18.0.0/24".parse().expect("a link"), 3, at(60))
+    );
+    assert_eq!(report.seen_at(relay, seen.link), Some(at(60)));
+    assert_eq!(
+        report.seen_at(relay, "192.0.2.0/24".parse().expect("a link")),
+        None
     );
 }

@@ -412,6 +412,7 @@ pub fn handle(ctx: &Context<'_>, received: &Received<'_>, scratch: &mut Scratch)
     let Some((scope, selector)) =
         select::select(ctx.image, &message, kind, relay, trusted, received)
     else {
+        note_unserved_relay(ctx, &message, received, trusted);
         return answer(request, Action::Drop(DropReason::NoScope));
     };
     let (trusted, remote) = match gate(ctx, &message, received, scope, selector, trusted) {
@@ -513,6 +514,22 @@ pub(super) fn relay_gate(
         return Err(DropReason::Malformed);
     }
     Ok(true)
+}
+
+// WP14.2: the relay counter of a takeover's check (note 2.12).
+/// Counts a request of a trusted relay that no served scope took: a scope switched off
+/// before a takeover is not in the image. A forged `giaddr` counts too: a usability guard.
+fn note_unserved_relay(
+    ctx: &Context<'_>,
+    message: &Message<'_>,
+    received: &Received<'_>,
+    trusted: bool,
+) {
+    let giaddr = message.giaddr();
+    if trusted && !giaddr.is_unspecified() {
+        let sender = IpAddr::V4(*received.source.ip());
+        (ctx.guard).note_relay_seen(ctx.image, sender, IpAddr::V4(giaddr), ctx.now);
+    }
 }
 
 /// What selected the scope, checked against where the request came from (the table of
