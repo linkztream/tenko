@@ -1254,3 +1254,125 @@ async fn restore_an_expired_row_with_the_mark() {
     assert!(left.is_empty(), "{left:?}");
     assert!(lab.row(56).await.is_none());
 }
+
+// ---------------------------------------------------------------------------------------
+// T1b fix round 1.
+
+/// The job's own row taken by a new client without an adopted name keeps the names
+/// recorded at the address, so the worker still removes the old client's name.
+#[tokio::test]
+async fn own_row_new_client_keeps_the_recorded_names() {
+    let lab = Lab::new().await;
+    let mut old = lab.stored(73, &guessed(1), BindingState::Active, secs(lab.now, 900));
+    old.ddns.forward = Some(DnsName::new("host1.example.test").expect("name"));
+    old.adopted = Some(Adopted {
+        mirror: lab.mirror,
+        sequence: 7,
+        guessed: true,
+    });
+    let recorded = old.ddns.clone();
+    lab.write(old).await;
+    let pushes = [lab.push(lab.mirror, 8, lab.now, 0, vec![lab.lease(73, 2, 0, 600)])];
+    let adoption = lab.adopt(&pushes, &none(), &BTreeSet::from([ip(73)])).await;
+    lab.commit(&adoption).await;
+    let row = lab.row(73).await.expect("row");
+    assert_eq!(row.client, guessed(2));
+    assert_eq!(row.ddns, recorded);
+}
+
+/// A `Scope` read serves one `stage` or `restore`: a second one on it is refused, so a
+/// stale read never ends a row again at its old revision.
+#[tokio::test]
+async fn a_scope_read_serves_one_stage() {
+    let lab = Lab::new().await;
+    lab.put(75, &guessed(5), BindingState::Active, secs(lab.now, 900))
+        .await;
+    let pushes = [lab.push(
+        lab.mirror,
+        7,
+        lab.now,
+        0,
+        vec![lab.lease(76, 5, 0, 600), lab.lease(77, 6, 0, 600)],
+    )];
+    let own = BTreeSet::new();
+    let input = lab.input(&pushes, &own);
+    let view = lab.store.read(ReadConsistency::Local).await.expect("view");
+    let plan = plan(view.as_ref(), &input, lab.now).expect("plan");
+    let mut scope = Scope::read(view.as_ref(), lab.scope).expect("scope");
+    let entry = |at: usize, k: u8| {
+        (
+            plan.leases[at].clone(),
+            Some((guessed(k), true)),
+            Names::None,
+        )
+    };
+    stage(
+        view.as_ref(),
+        &mut scope,
+        &input,
+        &plan,
+        &[entry(0, 5)],
+        lab.now,
+    )
+    .expect("first");
+    for error in [
+        stage(
+            view.as_ref(),
+            &mut scope,
+            &input,
+            &plan,
+            &[entry(1, 6)],
+            lab.now,
+        )
+        .expect_err("second"),
+        restore(
+            &mut scope,
+            JobId::generate(),
+            &BTreeSet::new(),
+            &[],
+            lab.now,
+        )
+        .expect_err("restore"),
+    ] {
+        assert!(error.is(tenko_core::error::codes::INTERNAL), "{error:?}");
+    }
+}
+
+/// `stage` refuses an identity that does not match the lease: one for a hold row, or none
+/// for a client.
+#[tokio::test]
+async fn stage_refuses_an_identity_of_the_wrong_shape() {
+    let lab = Lab::new().await;
+    let pushes = [lab.push(lab.mirror, 7, lab.now, 0, vec![lab.lease(78, 8, 0, 600)])];
+    let own = BTreeSet::new();
+    let input = lab.input(&pushes, &own);
+    let view = lab.store.read(ReadConsistency::Local).await.expect("view");
+    let plan = plan(view.as_ref(), &input, lab.now).expect("plan");
+    let mut scope = Scope::read(view.as_ref(), lab.scope).expect("scope");
+    let entries = [(plan.leases[0].clone(), None, Names::None)];
+    let error = stage(view.as_ref(), &mut scope, &input, &plan, &entries, lab.now)
+        .expect_err("a client without an identity");
+    assert!(error.is(tenko_core::error::codes::INTERNAL), "{error:?}");
+}
+
+/// A host name longer than option 12 holds is never cut: the row gets none and the name is
+/// listed `invalid_name`; the lease is adopted.
+#[tokio::test]
+async fn a_host_name_too_long_is_dropped_and_listed() {
+    let lab = Lab::new().await;
+    let mut lease = lab.lease(74, 4, 0, 600);
+    lease.hostname = Some("€".repeat(100));
+    let adoption = lab.run(vec![lease], &none()).await;
+    assert_eq!(lab.row(74).await.expect("row").hostname, None);
+    assert_eq!(
+        codes(&adoption),
+        [("192.0.2.74".to_owned(), skip::INVALID_NAME.to_owned())]
+    );
+    assert_eq!(
+        (
+            adoption.counts.leases_adopted,
+            adoption.counts.names_skipped
+        ),
+        (1, 1)
+    );
+}

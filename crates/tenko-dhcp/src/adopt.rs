@@ -63,7 +63,7 @@ use crate::{
     ddns::{dhcid::dhcid, worker::ipam_named},
     image::{ConfigImage, ReservationImage, ScopeImage},
     lease::{
-        LeaseIndex, LeaseTable as _, PendingChange,
+        LeaseIndex, LeaseTable as _, PendingChange, TextBytes,
         batch::{self, BuildError, held_by_other, reuse_now},
         expiry::expired,
         table::IndexUpdate,
@@ -221,6 +221,8 @@ impl Adoption {
             Admit::Write { ipam } => {
                 if ipam {
                     self.skip(lease.addr.to_string(), skip::IPAM_NAME, true);
+                } else if !fits(lease.hostname.as_deref()) {
+                    self.skip(lease.addr.to_string(), skip::INVALID_NAME, true);
                 }
                 if lease.conflict {
                     self.skip(lease.addr.to_string(), skip::CONFLICT, false);
@@ -304,11 +306,16 @@ fn held(image: &ConfigImage, scope: PrefixId) -> ConfigResult<&ScopeImage> {
 /// decides and builds against. The whole scope, not the chunk's addresses: the client index
 /// entry a change moves is the best of all the client's rows in the scope, and the previous
 /// holder of an address may have its next best row anywhere in it.
+///
+/// One read serves one [`stage`] or [`restore`]: its rows keep the revisions read, so a
+/// second call on it would expect rows the first one changed at their old revisions. Read
+/// it again for each chunk and after any refused batch; a second call is refused.
 pub struct Scope {
     id: PrefixId,
     image: ConfigImage,
     rows: BTreeMap<Ipv4Addr, (Lease, Versioned)>,
     index: LeaseIndex,
+    spent: bool,
 }
 
 impl Scope {
@@ -333,7 +340,20 @@ impl Scope {
             image,
             rows,
             index,
+            spent: false,
         })
+    }
+
+    /// Marks the read used by a [`stage`] or a [`restore`]; refuses a second use.
+    fn spend(&mut self) -> ConfigResult<()> {
+        if std::mem::replace(&mut self.spent, true) {
+            return Err(ConfigError::new(
+                INTERNAL,
+                500,
+                "a scope read serves one stage or restore: read it again",
+            ));
+        }
+        Ok(())
     }
 
     fn scope(&self) -> &ScopeImage {
@@ -388,6 +408,8 @@ fn judge<'a>(
         previous,
         ends,
     };
+    // Known: only the client and the end are compared, as the rows' other fields follow
+    // from them in a disabled scope.
     if own
         && let Some(row) = stored
         && client == Some(&row.client)
@@ -410,6 +432,8 @@ fn judge<'a>(
     if (client.is_none() && blocking) || held_by_other(&change, previous, now) {
         return Ok(judged(Admit::Skip(skip::HELD_OTHER)));
     }
+    // Read once by `admit` and again by `stage`: two point reads per lease, kept for one
+    // rule in one place.
     let ipam = client.is_some() && ipam_named(view, scope.scope().vrf, lease.addr.into())?;
     Ok(judged(Admit::Write { ipam }))
 }
@@ -440,13 +464,14 @@ pub fn admit(
 /// The changes that write `entries` (each a lease, the identity decided for it, and what
 /// the zone side did at its name) into `scope`'s rows, in order. Each identity is taken as
 /// given; an entry [`admit`] does not admit for writing is refused, which in the view
-/// `admit` read cannot happen. The client index of `scope` follows the changes, so a later
-/// chunk on the same `Scope` builds on them.
+/// `admit` read cannot happen; so is an identity that does not match the lease (one for a
+/// hold row, none for a client). Within the call each change builds on the client index of
+/// the ones before; `scope` serves this one call (see [`Scope`]).
 ///
 /// # Errors
 ///
-/// `sys.internal` for an entry `admit` would not write; a row that does not encode; the
-/// store's error.
+/// `sys.internal` for an entry `admit` would not write or of the wrong shape, and for a
+/// `scope` already used; a row that does not encode; the store's error.
 pub fn stage(
     view: &dyn ReadView,
     scope: &mut Scope,
@@ -455,6 +480,7 @@ pub fn stage(
     entries: &[(Planned, Option<Identity>, Names)],
     now: Timestamp,
 ) -> ConfigResult<Vec<Change>> {
+    scope.spend()?;
     let mut bound = BTreeMap::<Vec<u8>, Vec<Ipv4Addr>>::new();
     for (addr, (lease, _)) in &scope.rows {
         if lease.is_bound(now) && !plan.merged.contains(addr) {
@@ -466,6 +492,9 @@ pub fn stage(
     }
     let mut out = Vec::with_capacity(entries.len());
     for (lease, id, names) in entries {
+        if id.is_some() != lease.client.is_some() {
+            return Err(refused(lease.addr, "has an identity of the wrong shape"));
+        }
         let client = id.as_ref().map(|(key, _)| key);
         let Judged {
             admit,
@@ -494,6 +523,13 @@ pub fn stage(
             ..lease.mark
         });
         built.lease.ends = ends;
+        // The job's own row is built as if absent: the names recorded at the address stay,
+        // so the worker still removes the last client's names.
+        if previous.is_none()
+            && let Some((row, _)) = scope.rows.get(&lease.addr)
+        {
+            built.lease.ddns = row.ddns.clone();
+        }
         if let Some(ddns) = ddns {
             built.lease.ddns = ddns;
         }
@@ -531,7 +567,9 @@ fn refused(addr: Ipv4Addr, why: &str) -> ConfigError {
 
 /// The changes that end this job's rows at `plan.absent`: a row there that still holds its
 /// address and carries the mark of one of `input`'s mirrors ends now, as the expiry service
-/// ends it, so the worker removes the names Windows deleted since.
+/// ends it, so the worker removes the names Windows deleted since. The changes expect the
+/// rows at the revisions `scope` read: after a refused batch, read it again and recompute.
+/// Known and not fixed: a marked row whose end a later Tenko binding set is ended too.
 ///
 /// # Errors
 ///
@@ -573,11 +611,12 @@ pub fn end(
 /// what the job wrote, or ended since and carrying the job's mark (one of `mirrors`, the
 /// image's push), gets its row from before, or is deleted when there was none, with its
 /// client index entries; any other row is left and its address returned. Every image is
-/// deleted, expected at its revision.
+/// deleted, expected at its revision. `scope` serves this one call (see [`Scope`]): after a
+/// refused batch, read the scope and the images left again.
 ///
 /// # Errors
 ///
-/// A key or row that does not decode or encode.
+/// A key or row that does not decode or encode; `sys.internal` for a `scope` already used.
 pub fn restore(
     scope: &mut Scope,
     job: JobId,
@@ -585,6 +624,7 @@ pub fn restore(
     images: &[(Bytes, TakeoverImage, Revision)],
     now: Timestamp,
 ) -> ConfigResult<(Vec<Change>, Vec<Ipv4Addr>)> {
+    scope.spend()?;
     let (mut out, mut left) = (Vec::new(), Vec::new());
     for (key, image, revision) in images {
         let (vrf, addr) = LEASES.decode_key(key).map_err(StoreError::from)?;
@@ -727,10 +767,19 @@ fn change(
         now,
         lease.ends,
     );
+    // A name option 12 cannot hold is dropped, never cut: `tally` lists it.
+    if !fits(lease.hostname.as_deref()) {
+        return change;
+    }
     change
         .hostname
         .set(lease.hostname.as_deref().unwrap_or_default().as_bytes());
     change
+}
+
+/// Whether `hostname` fits option 12 (`TextBytes`) whole.
+fn fits(hostname: Option<&str>) -> bool {
+    !TextBytes::default().set(hostname.unwrap_or_default().as_bytes())
 }
 
 /// Sets the DDNS fields of `client`'s `change` and returns the `ddns` block its row carries
