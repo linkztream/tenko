@@ -12,11 +12,11 @@ use std::{net::Ipv4Addr, sync::Arc, time::Duration};
 
 use lease_support::{NODE, addr, at, change, completions, mem_store, rows, start};
 use tenko_core::{
-    MirrorId, PrefixId, Principal, SystemComponent, Timestamp, VrfId,
+    MirrorId, PrefixId, Principal, Revision, SystemComponent, Timestamp, VrfId,
     codec::to_cbor,
     dhcp::{
-        Adopted, BindingState, ClientKey, DhcpSettings, HistoryNames, HistoryRow, LeaseEvent,
-        LeaseEventKind, tables,
+        Adopted, BindingState, ClientKey, DhcpSettings, HistoryNames, HistoryRow, Lease,
+        LeaseEvent, LeaseEventKind, tables,
     },
     serde_util::HexBytes,
 };
@@ -183,27 +183,74 @@ async fn the_history_read_joins_the_host_name_from_the_lease_row() {
     task.await.expect("the committer");
 }
 
-/// WP14.2: a takeover's adopted row keeps its stored client (option 61 of type 1 with the
-/// MAC address) while each history event names its sender. Its client renews and releases
-/// it without option 61: every event of that binding shows the row's host name, also after
-/// the release; once another client holds the address, they show none.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_adopted_rows_events_in_another_form_keep_the_rows_names() {
-    let store = mem_store();
-    let (lease_store, leases, stop, task) = start(Arc::clone(&store), CommitSettings::default());
-    let (vrf, scope) = (VrfId::generate(), PrefixId::generate());
-    let type1 = [&[1][..], &lease_support::mac(2)].concat();
-    let mut adopted = PendingChange::new(
-        LeaseEventKind::Granted,
+/// A change of the machine with `mac(2)` at `addr(10)`, sending option 61 `id` or none.
+fn machine(
+    kind: LeaseEventKind,
+    (vrf, scope): (VrfId, PrefixId),
+    id: Option<&[u8]>,
+    state: BindingState,
+    second: u64,
+) -> PendingChange {
+    let ends = at(second
+        + if state == BindingState::Active {
+            3_600
+        } else {
+            0
+        });
+    let mac = lease_support::mac(2);
+    let mut pending = PendingChange::new(
+        kind,
         vrf,
         scope,
         addr(10),
         1,
-        &lease_support::mac(2),
+        &mac,
+        id,
+        state,
+        at(second),
+        ends,
+    );
+    pending.hostname.set(b"printer");
+    pending
+}
+
+/// Commits each change through a lease store whose table holds `held` at its revision.
+async fn commit_all(
+    store: &Arc<dyn Store>,
+    held: Option<(Lease, Revision)>,
+    changes: &[PendingChange],
+) {
+    let (lease_store, leases, stop, task) = start(Arc::clone(store), CommitSettings::default());
+    if let Some((row, revision)) = held {
+        leases.write().apply_at(row, revision);
+    }
+    for (ticket, pending) in (1..).zip(changes) {
+        lease_store
+            .submit(pending, Ticket(ticket))
+            .expect("the queue has room");
+        let done = completions(&lease_store, 1, Duration::from_secs(10)).await;
+        assert!(done[0].outcome.is_ok(), "{:?}", done[0].outcome);
+        lease_store.derived().flush().await;
+    }
+    stop.cancel();
+    task.await.expect("the committer");
+}
+
+/// WP14.2: a takeover's adopted row keeps its stored client (option 61 of type 1 with the
+/// MAC address) while each history event names its sender. While the row carries the mark,
+/// its client's events without option 61 show the row's host name; the release drops the
+/// mark, so then only the release, the row's own write, shows it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_adopted_rows_events_in_another_form_keep_the_rows_names_while_marked() {
+    let store = mem_store();
+    let at_scope = (VrfId::generate(), PrefixId::generate());
+    let type1 = [&[1][..], &lease_support::mac(2)].concat();
+    let mut adopted = machine(
+        LeaseEventKind::Granted,
+        at_scope,
         Some(&type1),
         BindingState::Active,
-        at(5),
-        at(3_605),
+        5,
     )
     .to_lease(NODE, None);
     adopted.adopted = Some(Adopted {
@@ -211,74 +258,95 @@ async fn an_adopted_rows_events_in_another_form_keep_the_rows_names() {
         sequence: 7,
         guessed: true,
     });
-    leases.write().apply_at(adopted, tenko_core::Revision(1));
-    let mut ticket = 0;
-    let mut commit = async |pending: PendingChange| {
-        ticket += 1;
-        lease_store
-            .submit(&pending, Ticket(ticket))
-            .expect("the queue has room");
-        let done = completions(&lease_store, 1, Duration::from_secs(10)).await;
-        assert!(done[0].outcome.is_ok(), "{:?}", done[0].outcome);
-        lease_store.derived().flush().await;
+    let renew = |second| {
+        machine(
+            LeaseEventKind::Renewed,
+            at_scope,
+            None,
+            BindingState::Active,
+            second,
+        )
     };
-    // Client 2 sends no option 61: the other form of the row's key.
-    for (kind, state, second) in [
-        (LeaseEventKind::Renewed, BindingState::Active, 20),
-        (LeaseEventKind::Renewed, BindingState::Active, 25),
-        (LeaseEventKind::Released, BindingState::Released, 30),
-    ] {
-        commit(named(kind, vrf, scope, 2, state, second, "printer")).await;
-    }
-    let stored = &rows(store.as_ref()).await.leases[&(vrf, addr(10))].client;
+    commit_all(
+        &store,
+        Some((adopted, Revision(1))),
+        &[renew(20), renew(25)],
+    )
+    .await;
+    let (lease, now) = (Some(HistoryNames::Lease), Some(HistoryNames::LeaseNow));
+    let renewed = LeaseEventKind::Renewed;
+    let history = history_of(&store, addr(10)).await;
+    assert_eq!(
+        names(&history),
+        [
+            (renewed, lease, Some("printer")),
+            (renewed, now, Some("printer"))
+        ]
+    );
+    assert_eq!(history[0].client.client_id, None, "the sender");
+
+    let release = machine(
+        LeaseEventKind::Released,
+        at_scope,
+        None,
+        BindingState::Released,
+        30,
+    );
+    let found = rows(store.as_ref()).await;
+    let key = (at_scope.0, addr(10));
+    let held = (found.leases[&key].clone(), found.revisions[&key]);
+    commit_all(&store, Some(held), &[release]).await;
+    let stored = &rows(store.as_ref()).await.leases[&(at_scope.0, addr(10))].client;
     assert_eq!(
         stored.client_id,
         Some(HexBytes::from(type1)),
         "the row keeps its client"
     );
-    let history = history_of(&store, addr(10)).await;
+    let unknown = (renewed, Some(HistoryNames::Unknown), None);
     assert_eq!(
-        names(&history),
+        names(&history_of(&store, addr(10)).await),
         [
-            (
-                LeaseEventKind::Released,
-                Some(HistoryNames::Lease),
-                Some("printer")
-            ),
-            (
-                LeaseEventKind::Renewed,
-                Some(HistoryNames::LeaseNow),
-                Some("printer")
-            ),
-            (
-                LeaseEventKind::Renewed,
-                Some(HistoryNames::LeaseNow),
-                Some("printer")
-            ),
+            (LeaseEventKind::Released, lease, Some("printer")),
+            unknown,
+            unknown
         ]
     );
-    assert_eq!(history[0].client.client_id, None, "the sender");
-    commit(named(
-        LeaseEventKind::Granted,
-        vrf,
-        scope,
-        4,
-        BindingState::Active,
-        40,
-        "beta",
-    ))
+}
+
+/// A row Tenko made itself, stored as option 61 of type 1 with the MAC address, is never
+/// joined to the events of the same `chaddr` without option 61 or with option 61 of type 0:
+/// the allocator sees those as other clients, and so does the history.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_row_never_adopted_joins_its_exact_identity_only() {
+    let store = mem_store();
+    let at_scope = (VrfId::generate(), PrefixId::generate());
+    let type0 = [&[0][..], &lease_support::mac(2)].concat();
+    let type1 = [&[1][..], &lease_support::mac(2)].concat();
+    let (granted, released) = (LeaseEventKind::Granted, LeaseEventKind::Released);
+    let (active, gone) = (BindingState::Active, BindingState::Released);
+    commit_all(
+        &store,
+        None,
+        &[
+            machine(granted, at_scope, None, active, 10),
+            machine(released, at_scope, None, gone, 11),
+            machine(granted, at_scope, Some(&type0), active, 20),
+            machine(released, at_scope, Some(&type0), gone, 21),
+            machine(granted, at_scope, Some(&type1), active, 30),
+        ],
+    )
     .await;
-    let history = history_of(&store, addr(10)).await;
+    let other = |kind| (kind, Some(HistoryNames::Unknown), None);
     assert_eq!(
-        names(&history)[1..],
+        names(&history_of(&store, addr(10)).await),
         [
-            (LeaseEventKind::Released, Some(HistoryNames::Unknown), None),
-            (LeaseEventKind::Renewed, Some(HistoryNames::Unknown), None),
-            (LeaseEventKind::Renewed, Some(HistoryNames::Unknown), None),
+            (granted, Some(HistoryNames::Lease), Some("printer")),
+            other(released),
+            other(granted),
+            other(released),
+            other(granted),
         ]
     );
-    stop.cancel();
-    task.await.expect("the committer");
 }
 
 /// A whole `LeaseEvent` as an earlier version wrote it: a CBOR map put as raw octets.
