@@ -512,14 +512,19 @@ impl UpdateSink for UpdatePath {
     fn submit(&self, message: &[u8], conn: &Conn, reply: ReplyPath) {
         let at = Instant::now();
         let Some(admitted) = self.inner.admit(conn.client.ip()) else {
-            // Over a bound: a header-only SERVFAIL (no larger than the request), nothing
-            // copied and nothing started.
+            // Over a bound: a header-only SERVFAIL (no larger than the request) or, to a
+            // signed request, nothing; nothing copied and nothing started.
             let mut out = Vec::with_capacity(HEADER_LEN);
             // WP13.2: a TKEY query is a QUERY; its answer keeps the opcode.
             if crate::tkey::wire::is_tkey(message) {
                 if crate::tkey::wire::write_header_answer(message, rcode::SERVFAIL, &mut out) {
                     let _ = reply.deliver(conn.client, out);
                 }
+                return;
+            }
+            // RFC 8945 section 5.3: no unsigned answer to a signed request.
+            if matches!(tsig::find(message), Ok(Some(_))) {
+                count(MetricOutcome::Failed, Auth::None);
                 return;
             }
             if message::write_answer(message, None, rcode::SERVFAIL, None, &mut out) {

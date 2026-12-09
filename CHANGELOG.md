@@ -11,6 +11,7 @@ All notable changes to Tenko DDI are recorded here, one section per release, in 
 ### Security
 
 - An unsigned answer to a dynamic update over UDP is never larger than the update, so a forged source address gains no amplification through the update path: the extended error is left out of such an answer when it would make it larger, and the slip, BADCOOKIE or BADVERS that would be larger (an update with few records carries less than the server cookie) is sent as the empty answer with TC set, on which the client sends the update again over TCP.
+- A signed dynamic update over the admission bounds (`update.in_flight`, `update.per_source`) gets no answer, never the unsigned header-only SERVFAIL (RFC 8945 section 5.3); the client sends it again (`docs/dns.md` section 13.5).
 
 ## [0.0.12-rc.9] - 2026-12-09
 

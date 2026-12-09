@@ -1055,10 +1055,11 @@ async fn cname_rules_and_the_soa_are_kept() {
 }
 
 /// DNS-11: the sink admits an UPDATE before it copies it. Over the node's bound or the
-/// client's, the answer is a header-only SERVFAIL written at once on the caller's thread
-/// (the runtime of this test runs no task until it is awaited, so nothing was started for
-/// it), and the places come back when the admitted updates are answered. A client is an
-/// IPv4 address or an IPv6 /64.
+/// client's, an unsigned update gets a header-only SERVFAIL written at once on the caller's
+/// thread (the runtime of this test runs no task until it is awaited, so nothing was started
+/// for it) and a signed one gets nothing, never an unsigned answer (RFC 8945 section 5.3);
+/// the places come back when the admitted updates are answered. A client is an IPv4
+/// address or an IPv6 /64.
 #[tokio::test]
 async fn updates_over_the_admission_bounds_are_refused_before_they_are_copied() {
     let settings = UpdateSettings {
@@ -1096,13 +1097,21 @@ async fn updates_over_the_admission_bounds_are_refused_before_they_are_copied() 
             "a header-only SERVFAIL"
         );
     };
+    let dropped = |receiver: &mut tokio::sync::mpsc::Receiver<Vec<u8>>| {
+        assert_eq!(
+            receiver.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty),
+            "a signed update gets no answer"
+        );
+    };
 
     lab.path
         .submit(&signed(1), &client("192.0.2.10"), reply.clone());
     assert_eq!((lab.path.in_flight(), lab.path.refused()), (1, 0));
     // The same client's second update is over its bound.
+    let unsigned = Msg::default().add("new.example.test", 1, 60, &A_9).bytes(2);
     lab.path
-        .submit(&signed(2), &client("192.0.2.10"), reply.clone());
+        .submit(&unsigned, &client("192.0.2.10"), reply.clone());
     assert_eq!((lab.path.in_flight(), lab.path.refused()), (1, 1));
     refusal(&mut receiver, 2);
     // Another client fits under the node's bound; a third client does not.
@@ -1112,7 +1121,7 @@ async fn updates_over_the_admission_bounds_are_refused_before_they_are_copied() 
     lab.path
         .submit(&signed(4), &client("192.0.2.12"), reply.clone());
     assert_eq!((lab.path.in_flight(), lab.path.refused()), (2, 2));
-    refusal(&mut receiver, 4);
+    dropped(&mut receiver);
 
     // The admitted updates are answered and give their places back.
     for _ in 0..2 {
@@ -1137,7 +1146,7 @@ async fn updates_over_the_admission_bounds_are_refused_before_they_are_copied() 
     lab.path
         .submit(&signed(6), &client("2001:db8:1:2:ffff::6"), reply.clone());
     assert_eq!((lab.path.in_flight(), lab.path.refused()), (1, 3));
-    refusal(&mut receiver, 6);
+    dropped(&mut receiver);
     lab.path
         .submit(&signed(7), &client("2001:db8:1:3::1"), reply.clone());
     assert_eq!((lab.path.in_flight(), lab.path.refused()), (2, 3));
