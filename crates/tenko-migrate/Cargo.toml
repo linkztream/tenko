@@ -19,6 +19,9 @@ serde_json = { workspace = true }
 tenko-auth = { workspace = true }
 tenko-core = { workspace = true }
 tenko-dhcp = { path = "../tenko-dhcp" }
+# WP14.2: the zone that answers an address (`placement::ptr_place`), as the DDNS worker and the
+# record adoption place a PTR; already in the graph through `tenko-dhcp`.
+tenko-dns = { workspace = true }
 tenko-ipam = { workspace = true }
 tenko-store = { workspace = true }
 # The vault's secret bindings of hosts: a person's attachment to a run host (mirror::reservations).
