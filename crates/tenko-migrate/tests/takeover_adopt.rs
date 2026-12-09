@@ -651,6 +651,17 @@ async fn a_new_client_at_an_adopted_address_leaves_no_name_of_the_old_one() {
     assert_eq!(other(&lab.data().await), third, "a third party's record");
 }
 
+/// Step 1 stores `Checked` as CBOR, which steps 2 and 3 and the rollback read back whole.
+#[tokio::test]
+async fn checked_round_trips_in_cbor() {
+    let lab = Lab::new().await;
+    let mut checked = lab.checked().await;
+    checked.frozen.insert(lab.reverse);
+    let bytes = tenko_core::codec::to_cbor(&checked).expect("encoded");
+    let back: Checked = tenko_core::codec::from_cbor(&bytes).expect("decoded");
+    assert_eq!(back, checked);
+}
+
 /// A check that returns `checked`.
 fn fixed(checked: Checked) -> CheckFn {
     Arc::new(move |_| {
