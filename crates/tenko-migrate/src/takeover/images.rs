@@ -24,9 +24,10 @@ use tenko_core::{
     audit::AuditDraft,
     codec::encode_key,
     dhcp::tables::{LEASES, SCOPES},
-    dns::{Origin, RrSetKey, ScopeName, tables::RRSETS, tables::ZONES},
+    dns::{DnsName, Origin, RrSetKey, ScopeName, tables::RRSETS, tables::ZONES},
     migrate::{
         ImageKind, Snapshot, TakeoverCounts, TakeoverId, TakeoverImage, TakeoverState, audit,
+        codes::skip,
         tables::{TAKEOVER_IMAGES, TAKEOVERS},
     },
     serde_util::HexBytes,
@@ -37,9 +38,10 @@ use tenko_dhcp::{
 };
 use tenko_dns::zone::{
     ZoneService,
-    adopt::{Adoption as Named, LeaseName},
+    adopt::{Adoption as Named, LeaseName, other_client},
 };
 use tenko_jobs::{Clock, JobError, StepContext, StepError, SystemClock, tables::JOBS};
+use tenko_net::reverse::ptr_name;
 use tenko_store::{
     FailedPrecondition, KeyRange, ReadConsistency, ReadView, ReadViewExt as _, Store, StoreError,
     WriteBatch,
@@ -49,9 +51,9 @@ use tokio::sync::Mutex;
 use super::check::Checked;
 
 /// How many leases one chunk adopts. The worst lease (`tests/takeover_adopt.rs`) measured
-/// 10 300 bytes of batch, so 192 leases keep a chunk at 1.89 MiB, under 2 MiB, an eighth of the
+/// 9 582 bytes of batch, so 192 leases keep a chunk at 1.75 MiB, under 2 MiB, an eighth of the
 /// store's 16 MiB limit. That case leaves out another client's expired row at the lease's own
-/// address, about 600 bytes more a lease: 1.99 MiB, still under 2 MiB. Each chunk decodes the whole scope (see
+/// address, about 600 bytes more a lease: 1.86 MiB, still under 2 MiB. Each chunk decodes the whole scope (see
 /// [`tenko_dhcp::adopt::Scope`]), so fewer chunks decode less.
 pub const CHUNK_LEASES: usize = 192;
 
@@ -187,8 +189,8 @@ fn stage_image(
 
 /// The DHCID RDATA Windows wrote at `key` (G-H2): the `before` of this job's image of the
 /// set when the job changed it, else the stored set only when Windows' update or a transfer
-/// wrote it, never a set Tenko wrote. A set of other than one record gives none: which
-/// record is the writer's cannot be told.
+/// wrote it, never a set Tenko wrote. A set of other than one record gives an empty RDATA,
+/// which no client's DHCID equals: which record is the writer's cannot be told.
 fn windows_dhcid(
     view: &dyn ReadView,
     job: JobId,
@@ -206,9 +208,10 @@ fn windows_dhcid(
             .map(|(set, _)| set)
             .filter(|set| matches!(set.origin, Origin::Transfer | Origin::Dynamic)),
     };
-    Ok(set
-        .filter(|set| set.rdata.len() == 1)
-        .map(|set| set.rdata[0].as_bytes().to_vec()))
+    Ok(set.map(|set| match set.rdata.as_slice() {
+        [one] => one.as_bytes().to_vec(),
+        _ => Vec::new(),
+    }))
 }
 
 /// Adopts `pushes` (the newest push of each of the scope's window mirrors) for `job` in
@@ -418,6 +421,7 @@ impl Shared {
             }
         };
         let mut admitted: Vec<Admitted> = Vec::new();
+        let mut mismatched = BTreeSet::new();
         for lease in leases {
             let forward = (checked.forward.as_ref())
                 .zip(lease.hostname.as_deref())
@@ -444,7 +448,17 @@ impl Shared {
                 id.as_ref().is_some_and(|(_, guessed)| *guessed),
             );
             if let Admit::Write { ipam } = admit {
-                let named = forward.filter(|_| !ipam && id.is_some());
+                let mut named = forward.filter(|_| !ipam && id.is_some());
+                // Another client's name ([`other_client`]) stays, with no image, and its
+                // lease keeps DDNS off, so no expiry removes it.
+                if let (Some(key), Some((client, _))) = (&named, &id)
+                    && (view.get_typed(&RRSETS, key)?)
+                        .is_some_and(|(set, _)| other_client(&set, &dhcid(client, &key.name)))
+                {
+                    tally.skip(key.name.to_string(), skip::DHCID_MISMATCH, true);
+                    mismatched.insert(lease.addr);
+                    named = None;
+                }
                 admitted.push((
                     lease.clone(),
                     id,
@@ -457,7 +471,13 @@ impl Shared {
         let entries: Vec<_> = admitted
             .into_iter()
             .map(|(lease, id, _)| {
-                let names = names.get(&lease.addr).cloned().unwrap_or(Names::None);
+                let names = names.get(&lease.addr).cloned().unwrap_or_else(|| {
+                    if mismatched.contains(&lease.addr) {
+                        Names::Skipped
+                    } else {
+                        Names::None
+                    }
+                });
                 (lease, id, names)
             })
             .collect();
@@ -521,10 +541,13 @@ impl Shared {
             .iter()
             .filter_map(|(lease, id, named)| {
                 let ((client, _), (key, windows)) = (id.as_ref()?, named.as_ref()?);
+                let reverse = DnsName::new(&ptr_name(lease.addr.into())).ok();
                 let name = LeaseName {
                     addr: lease.addr.into(),
                     name: key.name.clone(),
                     dhcid: dhcid(client, &key.name),
+                    // None never happens; an empty DHCID would leave any PTR with one.
+                    ptr_dhcid: reverse.map(|at| dhcid(client, &at)).unwrap_or_default(),
                 };
                 Some((lease, key, windows.as_slice(), name))
             })
@@ -554,7 +577,13 @@ impl Shared {
         let mut out = BTreeMap::new();
         for ((lease, key, windows, _), result) in named.into_iter().zip(results) {
             let at = match result {
-                Named::Adopted { reverse } => {
+                Named::Adopted {
+                    reverse,
+                    skipped_ptr,
+                } => {
+                    if let Some((owner, code)) = skipped_ptr {
+                        tally.skip(owner.to_string(), code, true);
+                    }
                     tally.counts.names_adopted += 1;
                     tally.counts.ptrs_adopted += u32::from(reverse.is_some());
                     Names::Adopted {

@@ -127,6 +127,7 @@ fn lease(last: u8, label: &str) -> LeaseName {
         addr: ip(last),
         name: host(label),
         dhcid: vec![0, 1, 1, 0xee, last],
+        ptr_dhcid: vec![0, 1, 1, 0xef, last],
     }
 }
 
@@ -427,7 +428,8 @@ async fn adoption_and_compensation_are_byte_equal() {
     assert_eq!(
         adopted,
         [Adoption::Adopted {
-            reverse: Some(ptr_name(50))
+            reverse: Some(ptr_name(50)),
+            skipped_ptr: None,
         }]
     );
     for key in &keys {
@@ -509,7 +511,8 @@ async fn a_privileged_update_is_left_by_compensation_and_adopted_again_by_the_de
     assert_eq!(
         lab.adopt(&[lease(52, "pc3")]).await,
         [Adoption::Adopted {
-            reverse: Some(ptr_name(52))
+            reverse: Some(ptr_name(52)),
+            skipped_ptr: None,
         }]
     );
     let dhcid_set = lab.rrset(&keys[1]).await.expect("dhcid");
@@ -754,7 +757,8 @@ async fn the_same_lease_twice_in_a_chunk_converts_once() {
         lab.adopt(&[lease(60, "twice"), lease(60, "twice")]).await,
         [
             Adoption::Adopted {
-                reverse: Some(ptr_name(60))
+                reverse: Some(ptr_name(60)),
+                skipped_ptr: None,
             },
             Adoption::Skipped(skip::CONFLICT),
         ]
@@ -813,6 +817,7 @@ fn at(addr: impl Into<IpAddr>, owner: DnsName) -> LeaseName {
         addr: addr.into(),
         name: owner,
         dhcid: vec![0, 1, 1, 0xee],
+        ptr_dhcid: vec![0, 1, 1, 0xef],
     }
 }
 
@@ -909,7 +914,10 @@ fn guard_rows() -> Vec<Guard> {
         lease,
         frozen,
         writers: BTreeSet::new(),
-        expected: Adoption::Adopted { reverse: None },
+        expected: Adoption::Adopted {
+            reverse: None,
+            skipped_ptr: None,
+        },
     };
     vec![
         skipped(lease(60, "manual"), skip::ORIGIN),
@@ -937,7 +945,13 @@ fn guard_rows() -> Vec<Guard> {
             writers: writers(),
             ..skipped(lease(72, "unwritten"), skip::OWNED_OTHER)
         },
-        no_ptr(lease(83, "ptrowned"), false),
+        Guard {
+            expected: Adoption::Adopted {
+                reverse: None,
+                skipped_ptr: Some((ptr_name(83), skip::OWNED_OTHER)),
+            },
+            ..no_ptr(lease(83, "ptrowned"), false)
+        },
         no_ptr(lease(74, "twoptr"), false),
         no_ptr(at(Ipv4Addr::new(203, 0, 113, 10), host("noreverse")), false),
         no_ptr(
@@ -1022,7 +1036,8 @@ async fn each_guard_leaves_the_stored_name_as_it_was() {
         lab.adopt(&[at(Ipv4Addr::new(198, 51, 100, 10), host("block"))])
             .await,
         [Adoption::Adopted {
-            reverse: Some(blocked(10))
+            reverse: Some(blocked(10)),
+            skipped_ptr: None,
         }]
     );
 }
@@ -1055,6 +1070,7 @@ async fn an_owner_that_wrote_the_name_is_a_dhcp_writer_or_is_past_its_hold_lets_
         .await;
     let reverse = |last| Adoption::Adopted {
         reverse: Some(ptr_name(last)),
+        skipped_ptr: None,
     };
     assert_eq!(adopted, [reverse(73), reverse(81), reverse(82)]);
     for label in ["expired", "writer", "assigned"] {
