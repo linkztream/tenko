@@ -111,6 +111,22 @@ pub trait LeaseTable {
         let _ = (scope, mac);
         0
     }
+
+    // WP14.2: the rekey rule of a takeover (RFC 2131 section 4.2 deviation, Q7).
+    /// The adopted row of `scope` a client of `htype` and `chaddr` takes as its own when
+    /// its identity finds no row: only when exactly one adopted row of the scope carries
+    /// that hardware address and its identity was guessed at adoption. A table without
+    /// adopted rows answers none.
+    fn rekey(&self, scope: PrefixId, htype: u8, chaddr: &[u8]) -> Option<LeaseView<'_>> {
+        let _ = (scope, htype, chaddr);
+        None
+    }
+
+    /// Whether `lease` is an adopted row, which its first REQUEST commits.
+    fn is_adopted(&self, lease: &LeaseView<'_>) -> bool {
+        let _ = lease;
+        false
+    }
 }
 
 /// The MAC address of a lease's client for the limits: the six octets of an Ethernet or
@@ -222,6 +238,27 @@ impl LeaseTable for MemLeaseTable {
                     && client_mac(&lease.client) == Some(mac)
             })
             .count()
+    }
+
+    fn rekey(&self, scope: PrefixId, htype: u8, chaddr: &[u8]) -> Option<LeaseView<'_>> {
+        let mut adopted = self.rows.values().filter(|lease| {
+            lease.adopted.is_some()
+                && lease.scope == scope
+                && lease.client.htype == htype
+                && lease.client.chaddr.0 == chaddr
+        });
+        match (adopted.next(), adopted.next()) {
+            (Some(lease), None) if lease.adopted.is_some_and(|mark| mark.guessed) => {
+                Some(LeaseView::of(lease))
+            }
+            _ => None,
+        }
+    }
+
+    fn is_adopted(&self, lease: &LeaseView<'_>) -> bool {
+        self.rows
+            .get(&(lease.vrf, lease.addr))
+            .is_some_and(Lease::is_adopted)
     }
 }
 
@@ -353,6 +390,12 @@ pub struct PendingChange {
     /// the commit may replace a row of the same hardware type and address under another
     /// identity form, and never a row of another hardware address.
     pub reserved_by_mac: bool,
+    // WP14.2: the rekey rule (Windows takeover plan section 2.8, RFC 2131 section 4.2
+    // deviation Q7).
+    /// The change takes the adopted row of its hardware address whose identity was guessed:
+    /// the commit may replace that row under the client's own identity, and it keeps the
+    /// row's names as the same client's.
+    pub rekey_adopted: bool,
 }
 
 impl PendingChange {
@@ -393,6 +436,7 @@ impl PendingChange {
             relay: None,
             fingerprint: None,
             reserved_by_mac: false,
+            rekey_adopted: false,
         }
     }
 
@@ -445,7 +489,8 @@ impl PendingChange {
             client_fqdn: fp.client_fqdn,
             architecture: fp.architecture,
         });
-        let same_client = previous.is_some_and(|held| held.client == self.client());
+        let same_client =
+            previous.is_some_and(|held| self.rekey_adopted || held.client == self.client());
         Lease {
             addr: self.addr,
             vrf: self.vrf,
