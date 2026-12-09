@@ -694,6 +694,8 @@ impl StateMachine {
             let _ = fs::remove_file(&part);
             return Ok(Err(storage(error)));
         }
+        // Durable before `set_current` removes an older snapshot.
+        sync_dir(&shared.snapshot_dir);
         self.set_current(meta.clone(), path.clone());
         let counters = &shared.stats;
         counters.snapshots_built.fetch_add(1, Ordering::Relaxed);
@@ -849,6 +851,7 @@ impl StateMachine {
             .join(format!("snap-{}.tnks", file_safe(&meta.snapshot_id)));
         if path != final_path {
             fs::rename(path, &final_path).map_err(storage)?;
+            sync_dir(&shared.snapshot_dir);
         }
         self.set_current(meta.clone(), final_path);
         shared.applied.send_if_modified(|current| {

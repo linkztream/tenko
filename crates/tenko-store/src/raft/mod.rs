@@ -216,7 +216,8 @@ pub static COMMIT_STAGES: tenko_core::metrics::HistogramVec =
 /// The I/O error.
 pub fn mark_joining(dir: &Path) -> io::Result<()> {
     fs::create_dir_all(dir)?;
-    fs::write(dir.join(JOINING_MARKER), b"tenko cluster join\n")
+    crate::fs::write_private(&dir.join(JOINING_MARKER), b"tenko cluster join\n")
+        .map_err(io::Error::other)
 }
 
 /// Removes the join marker of `dir` (the join completed).
@@ -1706,21 +1707,26 @@ fn sole_voter(raft: &Raft, node: RaftNodeId) -> bool {
 fn check_node_id(dir: &Path, node: NodeId) -> Result<(), StoreError> {
     let path = dir.join(NODE_ID_FILE);
     match fs::read_to_string(&path) {
-        Ok(text) => {
-            let recorded = text.trim();
-            if recorded == node.0.to_string() {
-                Ok(())
-            } else {
-                Err(StoreError::Storage(format!(
-                    "the store in {} belongs to node {recorded}, but this node is {node} \
-                     ([node] id); start it with the configuration that `tenko cluster join` \
-                     wrote",
-                    dir.display()
-                )))
-            }
-        }
+        Ok(text) => match text.trim() {
+            recorded if recorded == node.0.to_string() => Ok(()),
+            // The footprint of a plain write cut by a power loss. Nothing else in the store
+            // names this node (votes and memberships name leaders and voters), so the id is
+            // never re-derived: only the operator knows whose directory this is.
+            "" => Err(StoreError::Storage(format!(
+                "the node id file {} is empty: a power loss cut its write at the first \
+                 start. If this data directory belongs to this node, write its id ({node}, \
+                 [node] id) into the file and start again",
+                path.display()
+            ))),
+            recorded => Err(StoreError::Storage(format!(
+                "the store in {} belongs to node {recorded}, but this node is {node} \
+                 ([node] id); start it with the configuration that `tenko cluster join` \
+                 wrote",
+                dir.display()
+            ))),
+        },
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            fs::write(&path, format!("{}\n", node.0))
+            crate::fs::write_private(&path, format!("{}\n", node.0).as_bytes())
                 .map_err(|error| open_error("node id file", error))
         }
         Err(error) => Err(open_error("node id file", error)),
