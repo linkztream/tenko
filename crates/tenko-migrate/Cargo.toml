@@ -13,7 +13,7 @@ publish = false
 # `tokio` for the one decode at a time.
 [dependencies]
 # WP14.2: the takeover job's step handlers (src/takeover/job.rs) and the row keys of its
-# before-images; all three are already in the graph through `tenko-dns`.
+# before-images; both are already in the graph through `tenko-dns`.
 async-trait = { workspace = true }
 bytes = { workspace = true }
 flate2 = "1.1.10"
@@ -27,6 +27,7 @@ tenko-dhcp = { path = "../tenko-dhcp" }
 # record adoption place a PTR; already in the graph through `tenko-dhcp`.
 tenko-dns = { workspace = true }
 tenko-ipam = { workspace = true }
+# WP14.2: the takeover job's engine types; already in the graph through `tenko-dns`.
 tenko-jobs = { workspace = true }
 tenko-store = { workspace = true }
 # The vault's secret bindings of hosts: a person's attachment to a run host (mirror::reservations).
