@@ -1592,6 +1592,58 @@ async fn an_adopted_rows_renewal_and_end_carry_the_windows_record() {
     .await;
 }
 
+/// WP14.2: a RELEASE of an adopted row and the same client's new lease at another address
+/// under another form (no option 61, so another DHCID) reach the worker in one window: it
+/// removes the released row's names under Windows' DHCID before it writes the new lease's,
+/// so the name moves to the new address and nothing is refused (RFC 4703 section 5).
+#[tokio::test]
+async fn a_release_then_discover_moves_the_name() {
+    let lab = lab(DdnsProfile::HOME, UpdatePolicy::default()).await;
+    let printer = name("printer.lan.example.test");
+    let mut adopted = lab.lease(53, 4, Some(("printer", ClientFqdn::FLAG_S)), None);
+    adopted.client = ClientKey {
+        htype: 0,
+        chaddr: HexBytes::default(),
+        client_id: Some(HexBytes([&[1][..], &mac(4)].concat())),
+    };
+    adopted.adopted = Some(Adopted {
+        mirror: MirrorId::generate(),
+        sequence: 7,
+        guessed: false,
+    });
+    lab.commit(adopted.clone()).await;
+    wait_until_async("the adopted names", async || {
+        lab.a("printer.lan.example.test").await == vec![a_of(53)] && lab.ptr(53).await.is_some()
+    })
+    .await;
+    // The release as the committer writes it: the mark dropped, the identity kept.
+    let view = lab.store.read(ReadConsistency::Local).await.expect("view");
+    let (mut released, _) = (view.get_typed(&LEASES, &(lab.vrf, ip(53))))
+        .expect("row")
+        .expect("lease");
+    (released.state, released.ends, released.adopted) =
+        (BindingState::Released, Timestamp::now(), None);
+    let moved = lab.lease(55, 4, Some(("printer", ClientFqdn::FLAG_S)), None);
+    lab.commit_all([released, moved]).await;
+    wait_until_async("the name at the new address", async || {
+        lab.a("printer.lan.example.test").await == vec![a_of(55)]
+            && lab.ptr(53).await.is_none()
+            && lab.ptr(55).await.is_some()
+    })
+    .await;
+    let set = (lab
+        .rrset(lab.forward, "printer.lan.example.test", DHCID)
+        .await)
+        .expect("DHCID");
+    let rdata: Vec<&[u8]> = set
+        .rdata
+        .iter()
+        .map(tenko_core::dns::Rdata::as_bytes)
+        .collect();
+    assert_eq!(rdata, [dhcid::dhcid(&client(4), &printer).as_slice()]);
+    assert_eq!(lab.ddns(55).await.last_error, None);
+}
+
 /// While the clock guard holds the clock, an active row past its end still holds its
 /// address, so it keeps (here: gets) its names; a release removes them all the same.
 #[tokio::test]
