@@ -8,6 +8,10 @@
 //!   4361, RFC 6842); option 61 is echoed in every reply. Its reservation is found by that
 //!   identity first, then by its hardware address, so that a reservation keyed by MAC holds
 //!   for a client that sends option 61 (WP8.4, [`ConfigImage::client_reservation`]).
+//!   A row a takeover adopted with a guessed identity is the row of a client of its
+//!   hardware address whose identity finds no row, while no other adopted row of the scope
+//!   has that address (the rekey rule, WP14.2, a deviation from RFC 2131 section 4.2); its
+//!   first REQUEST commits, past the renewal cache, and writes the client's identity.
 //! - **The relay trust** ([`crate::relay`]). A request with a `giaddr` from a sender that
 //!   is not a trusted relay is dropped (`untrusted_relay`), as is one whose `giaddr` is no
 //!   unicast address; option 82 and option 118 of a sender that is not trusted select no
@@ -894,7 +898,10 @@ fn request(
     };
     let home = home(ctx.image, scope, target);
     let row = home.and_then(|home| ctx.leases.get(home.vrf, target));
-    let bound = row.filter(|lease| lease.is_bound(ctx.now) && is_holder(lease, client.identity));
+    // WP14.2: the adopted row the client's hardware address takes (the rekey rule).
+    let holder = row.is_some_and(|lease| is_holder(&lease, client.identity));
+    let rekey = !holder && row.is_some_and(|lease| ask(ctx, client, scope, None).is_rekey(&lease));
+    let bound = row.filter(|lease| lease.is_bound(ctx.now) && (holder || rekey));
     // A renewal routed from another network than the listener's renews only the client's
     // own lease: anything else waits for its rebinding through the relay of its link. A NAK
     // would be broadcast on the listener's link, which the client is not on.
@@ -906,10 +913,11 @@ fn request(
     };
     if state == State::InitReboot {
         // WP8.4: a reservation by client identity or by hardware address.
-        let known = ctx
-            .image
-            .client_reservation(scope, client.identity, client.hardware)
-            .is_some()
+        let known = bound.is_some()
+            || ctx
+                .image
+                .client_reservation(scope, client.identity, client.hardware)
+                .is_some()
             || ctx.image.siblings(scope).any(|sibling| {
                 ctx.leases
                     .by_client(sibling.prefix, client.identity)
@@ -969,7 +977,8 @@ fn request(
     match &bound {
         // The renewal cache: an early renewal of the client's lease is answered from the
         // stored row for the time it has left; nothing is written.
-        Some(lease) => {
+        // WP14.2: an adopted row always commits, which clears its mark.
+        Some(lease) if !ctx.leases.is_adopted(lease) => {
             if let Some(left) = cached(lease, limits.renew_cache_percent, granted, ctx.now) {
                 crate::limits::RENEWALS_CACHED.inc();
                 let grant = assemble::LeaseGrant {
@@ -1003,7 +1012,8 @@ fn request(
         {
             return Action::Drop(DropReason::Limited);
         }
-        None => {}
+        // A bound adopted row, and a new binding within the limits.
+        _ => {}
     }
     let until = later(ctx.now, ctx.settings.offer_secs);
     let key = offer_key(client, choice);
@@ -1029,6 +1039,7 @@ fn request(
     );
     describe(client, &mut scratch.change);
     scratch.change.reserved_by_mac = client.by_mac && takeover;
+    scratch.change.rekey_adopted = rekey;
     // Slice 8 follow-ups: the DDNS settings the reply's option 81 uses go to the row, so
     // that the DDNS worker writes the names by the same decision.
     scratch.change.ddns_policy = client.decision.ddns().cloned();
@@ -1050,12 +1061,16 @@ fn request(
     }
 }
 
-/// Whether the client holds a bound lease in the scope or its shared network.
+/// Whether the client holds a bound lease in the scope or its shared network, by its
+/// identity or by the rekey rule.
 fn holds_lease(ctx: &Context<'_>, client: &Inbound<'_, '_>, scope: &ScopeImage) -> bool {
+    let bound = |lease: &LeaseView<'_>| lease.is_bound(ctx.now);
+    let request = ask(ctx, client, scope, None);
     ctx.image.siblings(scope).any(|sibling| {
-        ctx.leases
-            .by_client(sibling.prefix, client.identity)
-            .is_some_and(|lease| lease.is_bound(ctx.now))
+        (ctx.leases.by_client(sibling.prefix, client.identity))
+            .filter(bound)
+            .or_else(|| request.rekey(sibling.prefix).filter(bound))
+            .is_some()
     })
 }
 

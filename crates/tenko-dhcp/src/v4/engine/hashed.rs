@@ -37,8 +37,7 @@ impl Allocator for HashedAllocator {
             return Some(Choice::Reservation(reservation.addr));
         }
         for scope in image.siblings(request.scope) {
-            if let Some(lease) = request.leases.by_client(scope.prefix, request.identity)
-                && lease.is_bound(crate::lease::batch::reuse_now(request.now, lease.cltt))
+            if let Some(lease) = request.own_lease(scope)
                 && request.is_free(scope, lease.addr)
             {
                 return Some(Choice::Lease(lease.addr));

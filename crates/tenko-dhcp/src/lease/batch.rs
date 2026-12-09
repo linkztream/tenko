@@ -136,9 +136,13 @@ pub fn held_by_other(change: &PendingChange, previous: Option<&Lease>, now: Time
     }
     // RFC 4361 section 6.3: a reservation by MAC replaces its own hardware address's row
     // under another identity form; the flag alone never replaces another one's.
-    if change.reserved_by_mac
-        && previous.client.htype == change.htype
-        && previous.client.chaddr.0 == change.chaddr.as_slice()
+    // WP14.2: the rekey rule takes an adopted row whose identity was guessed for the client
+    // of its hardware address; checked again against the row held at the commit.
+    let same_hardware = previous.client.htype == change.htype
+        && previous.client.chaddr.0 == change.chaddr.as_slice();
+    if same_hardware
+        && (change.reserved_by_mac
+            || (change.rekey_adopted && previous.adopted.is_some_and(|mark| mark.guessed)))
     {
         return false;
     }
