@@ -181,19 +181,7 @@ pub fn build(
     batch
         .put_typed(&tables::LEASES, &(lease.vrf, lease.addr), &lease)
         .map_err(encode)?;
-    for update in index(&lease) {
-        let key = (update.scope, update.identity);
-        match update.target {
-            Some(target) => {
-                batch
-                    .put_typed(&tables::LEASES_BY_CLIENT, &key, &target)
-                    .map_err(encode)?;
-            }
-            None => {
-                batch.delete_typed(&tables::LEASES_BY_CLIENT, &key);
-            }
-        }
-    }
+    stage_index(&mut batch, index(&lease)).map_err(encode)?;
     let mut history = change.to_event(node);
     history.at = lease.cltt;
     Ok(LeaseBatch {
@@ -201,6 +189,27 @@ pub fn build(
         history,
         lease,
     })
+}
+
+/// Stages the client index entries `updates` into `batch`: a put of each target, a delete
+/// of each entry left without one. They carry no expectation: no write is decided on a
+/// `by_client` entry, and `held_by_other` keeps two clients off one address.
+pub(crate) fn stage_index(
+    batch: &mut WriteBatch,
+    updates: Vec<IndexUpdate>,
+) -> Result<(), StoreError> {
+    for update in updates {
+        let key = (update.scope, update.identity);
+        match update.target {
+            Some(target) => {
+                batch.put_typed(&tables::LEASES_BY_CLIENT, &key, &target)?;
+            }
+            None => {
+                batch.delete_typed(&tables::LEASES_BY_CLIENT, &key);
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
