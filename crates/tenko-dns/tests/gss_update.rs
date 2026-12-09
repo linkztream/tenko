@@ -843,7 +843,9 @@ async fn refusal(path: &UpdatePath, message: &[u8], conn: &Conn) -> (u8, u16, us
     )
 }
 
-/// The `tenko_dns_updates_total` count of one outcome with GSS-TSIG.
+/// The `tenko_dns_updates_total` count of one outcome with GSS-TSIG; the row layout is
+/// `count` in `update/mod.rs` (outcome * 3 + auth). The exact deltas a test asserts hold
+/// because nextest runs each test in its own process.
 fn gss_count(outcome: &str) -> u64 {
     use tenko_dns::update::{OUTCOMES, UPDATE_COUNTER};
     let row = OUTCOMES

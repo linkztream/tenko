@@ -578,7 +578,7 @@ The algorithms are `hmac-sha256` (the default), `hmac-sha384`, `hmac-sha512` and
 
 | Check | Failure | Answer |
 |---|---|---|
-| The key is known and is the one the algorithm names | BADKEY (17) | NOTAUTH, the TSIG record with an empty MAC |
+| The key is known and is the one the algorithm names | BADKEY (17) | NOTAUTH, the TSIG record with an empty MAC (an update on a GSS-TSIG context the node does not hold: REFUSED, section 13.11) |
 | The MAC verifies (a MAC shorter than half the hash or 10 octets is not accepted) | BADSIG (16); FORMERR for a short MAC | NOTAUTH with an empty MAC; FORMERR |
 | The time signed is within the fudge | BADTIME (18) | NOTAUTH, signed, with the server's time in Other Data |
 
