@@ -3414,6 +3414,7 @@ dependencies = [
  "tenko-auth",
  "tenko-core",
  "tenko-dhcp",
+ "tenko-dns",
  "tenko-ipam",
  "tenko-store",
  "tenko-vault",
