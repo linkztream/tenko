@@ -8,6 +8,7 @@
 //! |---|---|
 //! | an IPv6 scope | `migrate.takeover.diff` (`family`) |
 //! | open loss entries, a row to decide | `migrate.takeover.losses`, `migrate.takeover.diff` |
+//! | a reservation row to create, update or attach (the prepare has not written it) | `migrate.takeover.diff` (the addresses) |
 //! | Tenko's scope missing, switched on, or authoritative | `dhcp.scope.not_found`, `migrate.takeover.scope_enabled`, `migrate.takeover.diff` (`authoritative`) |
 //! | a scope wider than [`MIN_PREFIX`] | `migrate.takeover.diff` (`prefix`) |
 //! | a mirror of the scope not in the window, or a push with another configuration than the window bound | `migrate.run.binding` (`missing`, `hash`) |
@@ -39,7 +40,7 @@ use tenko_dhcp::config::ConfigError;
 use tenko_dns::placement::{Zones, ptr_place};
 use tenko_store::{KeyRange, ReadView, ReadViewExt};
 
-use crate::mirror::{DiffAction, MirrorError, MirrorService, ScopeDiff};
+use crate::mirror::{DiffAction, DiffKind, MirrorError, MirrorService, ScopeDiff};
 
 /// How far a push's reading time (the source's clock) may be from its reception (Tenko's
 /// clock). The read and the upload count against it too; the lab measures them (V7).
@@ -229,6 +230,21 @@ fn checked(view: &dyn ReadView, input: &CheckInput<'_>) -> Result<Checked, Mirro
     // The diff in this view, so its verdict and the revisions below are of one state.
     let (diff, _) = input.service.diff_in(view, input.mirror, input.scope)?;
     ready(&diff)?;
+    // A reservation the prepare has not written would go unserved once Windows is silenced;
+    // a removal leaves a person's row, never a client without its address.
+    let unwritten: Vec<&str> = (diff.rows.iter())
+        .filter(|row| row.kind == DiffKind::Reservation)
+        .filter(|row| {
+            matches!(
+                row.action,
+                DiffAction::Create | DiffAction::Update | DiffAction::Attach
+            )
+        })
+        .map(|row| row.item.as_str())
+        .collect();
+    if !unwritten.is_empty() {
+        return Err(diff_item(&unwritten.join(",")));
+    }
     let not_found = || {
         ConfigError::new(SCOPE_NOT_FOUND, 404, format!("{cidr} has no DHCP scope"))
             .param("prefix", cidr.to_string())

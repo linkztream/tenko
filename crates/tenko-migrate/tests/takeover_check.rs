@@ -11,8 +11,9 @@ use std::{collections::BTreeMap, sync::Arc, time::Duration};
 use ipnet::IpNet;
 use tenko_auth::{clock::Clock, settings::Profile, testing::TestEnv};
 use tenko_core::{
-    AuthStrength, CodedError, DelegationId, MirrorId, NodeId, PrefixId, Principal, RequestCtx,
-    Revision, SessionId, TenantId, Timestamp, UserId, VrfId,
+    AddressId, AuthStrength, CodedError, DelegationId, HostId, InterfaceId, MacAddr, MirrorId,
+    NodeId, PrefixId, Principal, RequestCtx, Revision, SessionId, TenantId, Timestamp, UserId,
+    VrfId,
     dhcp::{
         DdnsPolicy, DhcpSettings, OptionOwner, OptionSet, OptionValue, Scope, TrustedRelay,
         tables::{OPTION_SETS, SCOPES, SETTINGS},
@@ -23,20 +24,28 @@ use tenko_core::{
         ZoneScope,
         tables::{RRSETS, ZONES},
     },
-    ipam::{AllocPolicy, Meta, Prefix, PrefixRole, Stamp, Status},
+    ipam::{
+        Address, AllocPolicy, AssignmentMode, Host, Interface, Meta, Prefix, PrefixRole, Stamp,
+        Status,
+    },
     ir::{
         MirrorSnapshot, SourceKindLabel, SourceLocation,
-        dhcp::{IrBinding, IrOption},
+        dhcp::{IrBinding, IrClientId, IrOption, IrReservation},
     },
     migrate::{
         codes,
         plan::TakeoverPlan,
         run::{RunMirror, RunRecord, RunWindow, WindowMirror},
+        tables::MIRRORS,
     },
+    net::HostName,
 };
-use tenko_ipam::tables::{PREFIX_CIDRS, PREFIXES, TENANT_NAMES, VRF_NAMES};
+use tenko_ipam::tables::{
+    ADDRESS_IPS, ADDRESSES, HOST_INTERFACES, HOST_NAMES, HOSTS, INTERFACE_ADDRESSES,
+    INTERFACE_MACS, INTERFACES, PREFIX_CIDRS, PREFIXES, TENANT_NAMES, VRF_NAMES,
+};
 use tenko_migrate::{
-    mirror::{DiffAction, MirrorPatch, MirrorService, body, service::Decoded},
+    mirror::{DiffAction, DiffKind, MirrorPatch, MirrorService, body, service::Decoded},
     takeover::{
         check::{CheckInput, Checked, check},
         job::{Params, check_with},
@@ -872,4 +881,179 @@ async fn the_jobs_check_reads_the_run_and_its_plan() {
         job(params).await.expect("ready"),
         lab.check().await.expect("ready")
     );
+}
+
+impl Lab {
+    /// A host of `mode` stamped by `by`, its `eth0` of the MAC address `00:00:5e:00:53:<k>`
+    /// (an earlier build's row of a run), at `192.0.2.<last>` in the scope's prefix.
+    async fn host_at(&self, by: Principal, mode: AssignmentMode, k: u8, last: u8) {
+        let view = self.view().await;
+        let default = "default".to_owned();
+        let (tenant, _) = (view.get_typed(&TENANT_NAMES, &default).expect("read")).expect("tenant");
+        let (prefix, _) = (view.get_typed(&PREFIXES, &self.scope).expect("read")).expect("prefix");
+        let meta = || Meta::new(Stamp::new(self.env.now(), by.clone()));
+        let host = Host {
+            id: HostId::generate(),
+            tenant,
+            name: HostName::new(&format!("h{k}")).expect("a name"),
+            mode,
+            lock: false,
+            site: None,
+            decommissioned: None,
+            meta: meta(),
+        };
+        let mac = MacAddr::new([0, 0, 0x5e, 0, 0x53, k]);
+        let interface = Interface {
+            id: InterfaceId::generate(),
+            host: host.id,
+            name: "eth0".to_owned(),
+            mac: Some(mac),
+            duid: None,
+            client_id: None,
+            windows_key: None,
+            meta: meta(),
+        };
+        let address = Address {
+            id: AddressId::generate(),
+            vrf: prefix.vrf,
+            ip: [192, 0, 2, last].into(),
+            prefix: prefix.id,
+            status: Status::Active,
+            interface: Some(interface.id),
+            dns_name: None,
+            meta: meta(),
+        };
+        self.write(|batch| {
+            let (h, i, a) = (host.id, interface.id, address.id);
+            batch.put_typed(&HOSTS, &h, &host).expect("host");
+            let name = (tenant, host.name.clone());
+            batch.put_typed(&HOST_NAMES, &name, &h).expect("index");
+            batch.put_typed(&INTERFACES, &i, &interface).expect("eth0");
+            batch
+                .put_typed(&HOST_INTERFACES, &(h, i), &())
+                .expect("index");
+            batch
+                .put_typed(&INTERFACE_MACS, &(mac, i), &())
+                .expect("index");
+            batch.put_typed(&ADDRESSES, &a, &address).expect("address");
+            let at = (address.vrf, address.ip);
+            batch.put_typed(&ADDRESS_IPS, &at, &a).expect("index");
+            batch
+                .put_typed(&INTERFACE_ADDRESSES, &(i, a), &())
+                .expect("index");
+        })
+        .await;
+    }
+
+    /// The diff's (item, action) of the reservation and option rows.
+    async fn rows(&self) -> Vec<(String, DiffAction)> {
+        let diff = self
+            .service
+            .diff(self.mirror, SCOPE.parse().expect("net"))
+            .await;
+        (diff.expect("diff").rows.into_iter())
+            .filter(|row| matches!(row.kind, DiffKind::Reservation | DiffKind::Option))
+            .map(|row| (row.item, row.action))
+            .collect()
+    }
+}
+
+/// A push of the scope with a reservation of `00:00:5e:00:53:<k>` at each `192.0.2.<last>`.
+fn reserving(reserved: &[(u8, u8)]) -> impl FnOnce(&mut MirrorSnapshot) {
+    let reservations = (reserved.iter())
+        .map(|&(last, k)| IrReservation {
+            ip: [192, 0, 2, last].into(),
+            client: IrClientId {
+                mac: Some(MacAddr::new([0, 0, 0x5e, 0, 0x53, k])),
+                client_id: None,
+            },
+            name: None,
+            source_name: None,
+            description: None,
+            bootp: false,
+            options: Vec::new(),
+            origin: SourceLocation::default(),
+        })
+        .collect();
+    |snapshot| snapshot.dhcp.scopes[0].reservations = reservations
+}
+
+/// D2: step 1 refuses while a reservation row is to create, update or attach (the prepare
+/// has not written it, and Windows' silence would leave the client without its address),
+/// naming the addresses; a reservation to remove and an option to create do not block.
+#[tokio::test]
+async fn takeover_refuses_an_unwritten_reservation_row() {
+    let refused_at = |result| {
+        let (code, params) = refused(result);
+        (code, params["item"].clone())
+    };
+    let diff = |item: &str| (codes::TAKEOVER_DIFF.to_owned(), item.to_owned());
+    let lab = Lab::new().await;
+    lab.push(2, reserving(&[(10, 1), (11, 2)])).await;
+    assert!(
+        lab.rows()
+            .await
+            .iter()
+            .all(|(_, action)| *action == DiffAction::Create)
+    );
+    assert_eq!(refused_at(lab.check().await), diff("192.0.2.10,192.0.2.11"));
+
+    let lab = Lab::new().await;
+    lab.host_at(lab.admin.principal.clone(), AssignmentMode::Static, 1, 10)
+        .await;
+    lab.push(2, reserving(&[(10, 1)])).await;
+    assert_eq!(
+        lab.rows().await,
+        [("192.0.2.10".to_owned(), DiffAction::Attach)]
+    );
+    assert_eq!(refused_at(lab.check().await), diff("192.0.2.10"));
+
+    // The run's row of an earlier build, keyed by its MAC address, to convert.
+    let lab = Lab::new().await;
+    let view = lab.view().await;
+    let (mut mirror, _) = (view.get_typed(&MIRRORS, &lab.mirror).expect("read")).expect("row");
+    mirror.created = Stamp::new(lab.env.now(), lab.principal());
+    lab.write(|batch| {
+        batch
+            .put_typed(&MIRRORS, &mirror.id, &mirror)
+            .expect("mirror");
+    })
+    .await;
+    lab.host_at(lab.principal(), AssignmentMode::Reserved, 1, 10)
+        .await;
+    lab.push(2, reserving(&[(10, 1)])).await;
+    assert_eq!(
+        lab.rows().await,
+        [("192.0.2.10".to_owned(), DiffAction::Update)]
+    );
+    assert_eq!(refused_at(lab.check().await), diff("192.0.2.10"));
+
+    let lab = Lab::new().await;
+    lab.host_at(
+        lab.admin.principal.clone(),
+        AssignmentMode::Reserved,
+        0x40,
+        40,
+    )
+    .await;
+    lab.push(2, |snapshot| {
+        snapshot.dhcp.scopes[0].options.push(IrOption {
+            code: 6,
+            vendor_class: None,
+            user_class: None,
+            values: vec!["192.0.2.53".to_owned()],
+            origin: SourceLocation::default(),
+        });
+    })
+    .await;
+    let rows = lab.rows().await;
+    assert!(
+        rows.contains(&("192.0.2.40".to_owned(), DiffAction::Remove)),
+        "{rows:?}"
+    );
+    assert!(
+        rows.contains(&("scope:6".to_owned(), DiffAction::Create)),
+        "{rows:?}"
+    );
+    lab.check().await.expect("ready");
 }
