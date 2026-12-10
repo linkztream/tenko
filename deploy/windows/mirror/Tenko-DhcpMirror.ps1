@@ -943,7 +943,9 @@ function ConvertTo-MirrorSnapshot {
     $dhcp.filters = $filters
     $dhcp.failover = @()
     $dhcp.leases = $leases
-    if ($null -ne $Raw.bindings) { $dhcp.bindings = $Raw.bindings }
+    # By index: a table without the key (the takeover script maps its own reads, which hold
+    # no bindings) is not read, where a member access would stop under strict mode.
+    if ($null -ne $Raw['bindings']) { $dhcp.bindings = $Raw['bindings'] }
     foreach ($superscope in $Raw.superscopes) { Add-SuperscopeLoss -Superscope $superscope -Losses $losses }
     foreach ($failover in $Raw.failover) { Add-FailoverLoss -Failover $failover -Losses $losses }
 
