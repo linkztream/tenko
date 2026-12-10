@@ -1031,6 +1031,21 @@ manifest and every message use the version without it. Versions are ordered by S
 precedence: a pre-release ranks below its release, and build metadata after `+` is shown but
 ignored in comparisons.
 
+From version 0.1.0 on, the three numbers say what an upgrade does to the data directory:
+
+- **Patch** (the last number, `0.1.0` to `0.1.1`): fixes and small improvements. A patch
+  release never changes the format of the data directory (section 3). An upgrade to it
+  migrates nothing, and the step back to the previous patch release is the case "the format
+  is the same" of section 7.6: switch the binary back, without restoring the store.
+- **Minor** (the middle number, `0.1.x` to `0.2.0`): features, and every release that
+  changes the format of the data directory, whatever else it carries. Such an upgrade
+  migrates the data when the new binary starts (section 3.2), and the step back needs the
+  copy taken before the migration (section 3.4, section 7.6).
+- **Major** (the first number): a significant change.
+
+Before 0.1.0, in the 0.0.x series, any release may change the format; the number says
+nothing about it, so run `tenko upgrade check` before each upgrade (section 5).
+
 A pre-release tag has the form `vX.Y.Z-rc.N`, with `N` from 1 to 30 and no leading zero; the
 release workflow refuses any other pre-release part, so that the search for release
 candidates of section 8.13 finds every pre-release.
