@@ -5,9 +5,10 @@
 //!
 //! With option 61 the order is: the exact identity (the whole option 61), then a marked row
 //! whose key is option 61 without its type octet, then the hardware identity (`chaddr`).
-//! Without option 61 it is: the hardware identity, then a marked row whose key is the
-//! `chaddr`. Each step searches the scope and its shared network's siblings before the next
-//! step starts. Every case without a marked row keeps its old precedence.
+//! Without option 61 it is: a marked row whose key is the `chaddr`, then the hardware
+//! identity, so one machine gets the same address with and without option 61. Each step
+//! searches the scope and its shared network's siblings before the next step starts. Every
+//! case without a marked row of the request's key keeps its old precedence.
 //!
 //! Each case runs through the image builder and both lookups: `client_reservation` (the
 //! scope and its siblings) and `reservation_of` (the one scope). Documentation addresses
@@ -246,10 +247,11 @@ fn with_option_61_a_marked_row_wins_over_a_hardware_row_across_siblings() {
     check(&cases);
 }
 
-/// Without option 61 the hardware row wins over a marked row of another key, in the same
-/// scope and from a sibling.
+/// Without option 61 a marked row of another key (not the `chaddr`) never matches: the
+/// hardware row wins, in the same scope and from a sibling, and with no hardware row
+/// nothing is found.
 #[test]
-fn without_option_61_the_hardware_row_wins() {
+fn without_option_61_a_marked_row_of_another_key_never_matches() {
     let cases = [
         Case {
             name: "same scope".into(),
@@ -275,15 +277,25 @@ fn without_option_61_the_hardware_row_wins() {
             across: Some("192.0.2.150"),
             within: None,
         },
+        Case {
+            name: "marked S9 only".into(),
+            rows: vec![(Scope::A, "192.0.2.40", marked(&S9))],
+            at: Scope::A,
+            option: None,
+            chaddr: M,
+            across: None,
+            within: None,
+        },
     ];
     check(&cases);
 }
 
-/// A six-octet key S equal to the `chaddr` M, marked at R, beside a hardware row of M at P.
-/// With option 61 `01`+M (no exact row): the marked row. Without option 61: the hardware
-/// row, as before.
+/// A six-octet key S equal to the `chaddr` M, marked at R, beside a hardware row of M at P:
+/// the marked row wins both with option 61 `01`+M (no exact row) and without option 61, in
+/// the same scope and when either row is in a sibling (the network boot and the operating
+/// system get the same address). An exact row of `01`+M in a sibling still wins over R.
 #[test]
-fn a_marked_mac_key_wins_with_option_61_and_loses_without() {
+fn a_marked_mac_key_wins_with_and_without_option_61() {
     let rows = |hardware_in: Scope| {
         vec![
             (Scope::A, "192.0.2.40", marked(&M)),
@@ -323,16 +335,39 @@ fn a_marked_mac_key_wins_with_option_61_and_loses_without() {
             at: Scope::A,
             option: None,
             chaddr: M,
-            across: Some("192.0.2.20"),
-            within: Some("192.0.2.20"),
+            across: Some("192.0.2.40"),
+            within: Some("192.0.2.40"),
         },
         Case {
-            name: "sibling, no option 61".into(),
+            name: "hardware in sibling B, no option 61, from A".into(),
             rows: rows(Scope::B),
             at: Scope::A,
             option: None,
             chaddr: M,
-            across: Some("192.0.2.150"),
+            across: Some("192.0.2.40"),
+            within: Some("192.0.2.40"),
+        },
+        Case {
+            // The marked step searches every sibling before the hardware step starts.
+            name: "marked in sibling A, hardware in own scope B, no option 61, from B".into(),
+            rows: rows(Scope::B),
+            at: Scope::B,
+            option: None,
+            chaddr: M,
+            across: Some("192.0.2.40"),
+            within: Some("192.0.2.150"),
+        },
+        Case {
+            name: "exact 01+M in sibling B beats marked M in A, option 61 01+M, from A".into(),
+            rows: vec![
+                (Scope::B, "192.0.2.130", exact(&option61(1, &M))),
+                (Scope::A, "192.0.2.40", marked(&M)),
+                (Scope::A, "192.0.2.20", hardware(&M)),
+            ],
+            at: Scope::A,
+            option: Some(option61(1, &M)),
+            chaddr: M,
+            across: Some("192.0.2.130"),
             within: Some("192.0.2.40"),
         },
     ];
