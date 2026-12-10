@@ -1,7 +1,7 @@
 import { fireEvent, screen, waitFor, within } from "@solidjs/testing-library";
 import { http, HttpResponse } from "msw";
 import { beforeEach, describe, expect, it } from "vitest";
-import { HOST_IDS, ipamState } from "../api/mock/ipam/api";
+import { HOST_IDS, INTERFACE_IDS, ipamState } from "../api/mock/ipam/api";
 import { server } from "../api/mock/node";
 import { paths } from "../app/paths";
 import { axeViolations } from "../app/testing/axe";
@@ -159,6 +159,20 @@ describe("the hosts list", () => {
     fireEvent.click(chip);
     await waitFor(() => expect(names()).toEqual(["nas"]));
     expect(chip.getAttribute("aria-pressed")).toBe("true");
+  });
+
+  it("shows only hosts with a Windows key with the Windows key chip, in the address of the page", async () => {
+    const data = ipamState().data;
+    const id = INTERFACE_IDS.nas as string;
+    data.interface.set(id, { ...data.interface.get(id)!, mac: null, windows_key: "0100005e005301" });
+    const view = renderList();
+    await listed();
+    const chip = screen.getByTestId("filter-windows-key");
+    expect(chip.getAttribute("aria-pressed")).toBe("false");
+    fireEvent.click(chip);
+    await waitFor(() => expect(names()).toEqual(["nas"]));
+    expect(chip.getAttribute("aria-pressed")).toBe("true");
+    expect(view.location()).toContain("windows_key=true");
   });
 
   it("opens the host with Enter on the focused row", async () => {

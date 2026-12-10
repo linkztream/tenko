@@ -25,6 +25,12 @@ describe("the identity of an interface", () => {
     expect(identityOf({})).toBeUndefined();
   });
 
+  it("keys an interface without a client identifier and a MAC address by its Windows key", () => {
+    expect(identityOf({ windows_key: "0100005e005329" })).toEqual({ kind: "windows", value: "0100005e005329" });
+    expect(identityOf({ mac: MAC, windows_key: "0100005e005329" })).toEqual({ kind: "mac", value: MAC });
+    expect(identityOf({ windows_key: "" })).toBeUndefined();
+  });
+
   it("reads hexadecimal with or without separators", () => {
     expect(hexDigits("00:00:5E:00:53:29")).toBe("00005e005329");
     expect(hexDigits("00005e005329")).toBe("00005e005329");
@@ -167,6 +173,21 @@ describe("whether the lease is held by the client of the reservation", () => {
     // A lease without a client identifier is compared by the interface's MAC address.
     expect(sameClient(identity, { mac: MAC, client_id: identity.value }, client("00005e005329"))).toBe(true);
     expect(sameClient(identity, { mac: MAC, client_id: identity.value }, client("00005e00532b"))).toBe(false);
+  });
+
+  it("compares a Windows key with the client identifier without its type octet, else with the hardware address", () => {
+    const key = { kind: "windows", value: "00005e005329" } as const;
+    for (const type of ["00", "01", "ff"]) expect(sameClient(key, {}, client("00005e00532b", `${type}00005e005329`))).toBe(true);
+    expect(sameClient(key, {}, client("00005e005329"))).toBe(true);
+    expect(sameClient(key, {}, client("00005e005329", "0100005e00532b"))).toBe(false);
+    expect(sameClient(key, {}, client("00005e00532b"))).toBe(false);
+  });
+
+  it("reads a 7-octet Windows key that starts with 01 as one key, not as a type and a MAC address", () => {
+    const key = { kind: "windows", value: "0100005e005329" } as const;
+    expect(sameClient(key, {}, client("00005e005329", "ff0100005e005329"))).toBe(true);
+    expect(sameClient(key, {}, client("00005e005329", "0100005e005329"))).toBe(false);
+    expect(sameClient(key, {}, client("00005e005329"))).toBe(false);
   });
 
   it("does not warn when there is nothing to compare", () => {

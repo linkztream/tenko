@@ -19,12 +19,17 @@ All notable changes to Tenko DDI are recorded here, one section per release, in 
 
 ### Fixed
 
+- The web UI's text of an address conflict leaves out the parentheses when the proposal names no MAC address for the device the address is intended for, instead of showing them empty. The server's rule names one today.
 - A node that lost power just after its first start no longer refuses to start with "belongs to node , but this node is …": the store's `node-id` file and the join marker are written atomically and synced, so after a power loss they are absent or complete. An empty `node-id` file (as a cut write of an older release leaves it) is still refused, now with a message that names the file and says to write the node's `[node] id` into it (`docs/cluster.md` section 12.1). A new snapshot's file name is also synced before an older snapshot is removed.
 
 ### Security
 
 - An unsigned answer to a dynamic update over UDP is never larger than the update, so a forged source address gains no amplification through the update path: the extended error is left out of such an answer when it would make it larger, and the slip, BADCOOKIE or BADVERS that would be larger (an update with few records carries less than the server cookie) is sent as the empty answer with TC set, on which the client sends the update again over TCP.
 - A signed dynamic update over the admission bounds (`update.in_flight`, `update.per_source`) gets no answer, never the unsigned header-only SERVFAIL (RFC 8945 section 5.3); the client sends it again (`docs/dns.md` section 13.5).
+
+### Added
+
+- The host page shows a DHCP reservation that a mirror of a Windows DHCP server imported by its Windows key, in hexadecimal, with what it matches: a client whose client identifier without its first octet is the key, else one whose MAC address is the key. When the active lease on the address is that client's, the button "Use the lease's identifier" opens the reserve dialog with the lease's client identifier and MAC address, which replace the key; the dialog warns when the key itself is typed as the client identifier. While a mirror's latest snapshot covers the scope, or when the mirrors cannot be read, the page says to replace the key after the cut-over instead. The hosts list has the filter `windows_key` (`GET /api/v1/hosts?windows_key=true`) and a chip for it.
 
 ## [0.0.12-rc.9] - 2026-12-09
 

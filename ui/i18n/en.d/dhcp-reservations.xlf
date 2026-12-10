@@ -74,6 +74,26 @@
         <notes><note category="description">Warning: the lease is held by another client than the reservation is for; {client} is its hardware address.</note></notes>
         <segment><source>Held by another client: {client}</source></segment>
       </unit>
+      <unit id="dhcp.reservations.identity_windows">
+        <notes><note category="description">What a reservation imported from a Windows DHCP server is keyed by: the key that server stored.</note></notes>
+        <segment><source>Windows key</source></segment>
+      </unit>
+      <unit id="dhcp.reservations.windows_hint">
+        <notes><note category="description">Hint under a Windows key on the host page: which clients it matches.</note></notes>
+        <segment><source>Imported from a Windows DHCP server. It matches a client whose client identifier, without its first octet, is this value. Without a client identifier, it matches a client whose MAC address is this value.</source></segment>
+      </unit>
+      <unit id="dhcp.reservations.windows_replace">
+        <notes><note category="description">Button: open the reserve dialog with the identifier of the active lease, which replaces the Windows key.</note></notes>
+        <segment><source>Use the lease's identifier</source></segment>
+      </unit>
+      <unit id="dhcp.reservations.windows_after_cutover">
+        <notes><note category="description">Why the button that replaces a Windows key is not offered: a mirror of a Windows DHCP server covers the scope, or the mirrors cannot be read.</note></notes>
+        <segment><source>Replace the key with the lease's identifier after the cut-over. Until then, a takeover can compare this reservation with the Windows server's.</source></segment>
+      </unit>
+      <unit id="hosts.filter.windows_key">
+        <notes><note category="description">Filter chip on the hosts list: only hosts with an interface that carries a Windows key.</note></notes>
+        <segment><source>Windows key</source></segment>
+      </unit>
     </group>
   </file>
 </xliff>

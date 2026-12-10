@@ -47,6 +47,7 @@ import {
   type ReserveDraft,
   type ReserveResponse,
   type ReserveStatus,
+  windowsSame,
 } from "./reserve";
 import "../dhcp.css";
 import "./reservations.css";
@@ -243,7 +244,7 @@ function ReserveForm(props: { data: Loaded; fromLease: boolean; onClose: () => v
     async (host) => (await fetchAll<Interface>("/api/v1/hosts/{id}/interfaces", { path: { id: host } })).items.filter((i) => !i.meta.deleted),
   );
   const choices = createMemo((): InterfaceChoice[] =>
-    hostId() === "new" ? [] : (interfaces.latest ?? []).map((i) => ({ id: i.id, name: i.name, mac: i.mac ?? null, client_id: i.client_id ?? null })),
+    hostId() === "new" ? [] : (interfaces.latest ?? []).map((i) => ({ id: i.id, name: i.name, mac: i.mac ?? null, client_id: i.client_id ?? null, windows_key: i.windows_key ?? null })),
   );
 
   // The interface the dialog starts with for a host: the address's on that host, else its only one, else a new one.
@@ -292,6 +293,10 @@ function ReserveForm(props: { data: Loaded; fromLease: boolean; onClose: () => v
     const c = ctx();
     return c ? preview(draft(), c) : [];
   });
+  const keyRetyped = () => {
+    const c = ctx();
+    return !!c && windowsSame(draft(), c);
+  };
   const blocked = () => !ctx() || outside() || (draft().host !== "new" && interfaces.loading);
 
   const save = async (event: Event) => {
@@ -443,6 +448,11 @@ function ReserveForm(props: { data: Loaded; fromLease: boolean; onClose: () => v
           onInput={(e) => set("clientId", e.currentTarget.value)}
         />
       </Field>
+      <Show when={keyRetyped()}>
+        <Notice kind="warn" role="status" testid="reserve-windows-same">
+          {t("dhcp.reserve.check.windows_same")}
+        </Notice>
+      </Show>
       <fieldset class="field" data-testid="field-reserve-status">
         <legend>{t("dhcp.reserve.field.status")}</legend>
         <For each={statusChoices(address()?.status)}>

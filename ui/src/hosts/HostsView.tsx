@@ -1,5 +1,5 @@
 // The hosts (/ipam/hosts): the unit of intent (IPAM-12) with its assignment mode (IPAM-14)
-// and lock (IPAM-16). The server filters (`mode`, `locked`, `tag`, `site`, `q`, `deleted`)
+// and lock (IPAM-16). The server filters (`mode`, `locked`, `windows_key`, `tag`, `site`, `q`, `deleted`)
 // and sorts (`name`, `mode`). Bulk actions on the selection: move to a network (M), set the
 // mode (Shift+M), lock or unlock (L), decommission, reinstate, delete, export CSV; each one
 // previews its plan first. The lifecycle filter (`lifecycle`: active, decommissioned or all,
@@ -66,6 +66,7 @@ export default function HostsView() {
   const [text, setText] = createSignal(initial);
   const [applied, setApplied] = createSignal(initial);
   const [locked, setLocked] = createSignal(params.locked === "true");
+  const [windowsKey, setWindowsKey] = createSignal(params.windows_key === "true");
   const [deleted, setDeleted] = createSignal<DeletedFilter>(
     params.deleted === "include" || params.deleted === "only" ? params.deleted : "exclude",
   );
@@ -120,6 +121,7 @@ export default function HostsView() {
       return {
         ...p,
         locked: locked() ? true : undefined,
+        windows_key: windowsKey() ? true : undefined,
         deleted: deleted() === "exclude" ? undefined : deleted(),
         lifecycle: lifecycle() === "active" ? undefined : lifecycle(),
         sort: sortParam(sort()),
@@ -331,6 +333,16 @@ export default function HostsView() {
           <Icon name="lock" />
           {t("hosts.filter.locked")}
         </ToggleChip>
+        <ToggleChip
+          pressed={windowsKey()}
+          testid="filter-windows-key"
+          onToggle={() => {
+            setWindowsKey(!windowsKey());
+            setParams({ windows_key: windowsKey() ? "true" : undefined });
+          }}
+        >
+          {t("hosts.filter.windows_key")}
+        </ToggleChip>
       </FilterBar>
       <div class="list-body">
         <DataGrid
@@ -368,7 +380,7 @@ export default function HostsView() {
           empty={
             <div class="empty">
               <h3>
-                {applied() || locked()
+                {applied() || locked() || windowsKey()
                   ? t("grid.empty.filtered")
                   : lifecycle() === "decommissioned"
                     ? t("hosts.empty_decommissioned")

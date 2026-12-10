@@ -33,6 +33,8 @@ export interface InterfaceChoice {
   name: string;
   mac: string | null;
   client_id: string | null;
+  /** The key a Windows DHCP server stored for an imported reservation. */
+  windows_key?: string | null;
 }
 
 /** What the operator has chosen and typed. */
@@ -147,6 +149,16 @@ export function identity(draft: ReserveDraft, ctx: ReserveContext): { kind: "cli
   if (clientId) return { kind: "client_id", value: colons(clientId) };
   const mac = macAfter(draft, ctx);
   return mac ? { kind: "mac", value: mac } : undefined;
+}
+
+/**
+ * Whether the typed client identifier is the chosen interface's Windows key itself: a client sends
+ * the key after a type octet, so a reservation by the bare key no longer matches it.
+ */
+export function windowsSame(draft: ReserveDraft, ctx: ReserveContext): boolean {
+  const key = chosenInterface(draft, ctx)?.windows_key;
+  const typed = clientIdAfter(draft);
+  return !!key && !!typed && hexDigits(typed) === hexDigits(key);
 }
 
 /** The request of the draft: the path to post to and the body. */

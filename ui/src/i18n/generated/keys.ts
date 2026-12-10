@@ -2408,6 +2408,7 @@ export type MessageKey =
   | "dhcp.reservations.identity_mac"
   | "dhcp.reservations.identity_none"
   | "dhcp.reservations.identity_none6"
+  | "dhcp.reservations.identity_windows"
   | "dhcp.reservations.lease_ends"
   | "dhcp.reservations.lease_failed"
   | "dhcp.reservations.lease_none"
@@ -2418,12 +2419,16 @@ export type MessageKey =
   | "dhcp.reservations.state_scope_disabled"
   | "dhcp.reservations.state_served"
   | "dhcp.reservations.title"
+  | "dhcp.reservations.windows_after_cutover"
+  | "dhcp.reservations.windows_hint"
+  | "dhcp.reservations.windows_replace"
   | "dhcp.reserve.check.client_id"
   | "dhcp.reserve.check.host_name"
   | "dhcp.reserve.check.identity"
   | "dhcp.reserve.check.interface_name"
   | "dhcp.reserve.check.ip"
   | "dhcp.reserve.check.mac"
+  | "dhcp.reserve.check.windows_same"
   | "dhcp.reserve.field.address"
   | "dhcp.reserve.field.address_help"
   | "dhcp.reserve.field.client_id"
@@ -5075,6 +5080,7 @@ export type MessageKey =
   | "hosts.filter.label"
   | "hosts.filter.locked"
   | "hosts.filter.placeholder"
+  | "hosts.filter.windows_key"
   | "hosts.form.create"
   | "hosts.form.create_title"
   | "hosts.form.created"
@@ -9274,7 +9280,7 @@ export interface MessageArgs {
   "discovery.report.at": { at: string | number };
   "discovery.rule.address_mismatch": { host: string | number; intended: string | number; ip: string | number };
   "discovery.rule.address_unrecorded": { host: string | number; ip: string | number };
-  "discovery.rule.conflict_address_taken": { host: string | number; intended_mac: string | number; ip: string | number; macs: string | number };
+  "discovery.rule.conflict_address_taken": { host: string | number; intended_mac: string; ip: string | number; macs: string | number };
   "discovery.rule.conflict_networks": { count: number; mac: string | number; networks: string | number };
   "discovery.rule.conflict_shared_address": { count: number; ip: string | number; macs: string | number };
   "discovery.rule.discovered_address": { ips: string; mac: string; name: string | number; sources: number };
@@ -12844,6 +12850,7 @@ export const messageKeys: readonly MessageKey[] = [
   "dhcp.reservations.identity_mac",
   "dhcp.reservations.identity_none",
   "dhcp.reservations.identity_none6",
+  "dhcp.reservations.identity_windows",
   "dhcp.reservations.lease_ends",
   "dhcp.reservations.lease_failed",
   "dhcp.reservations.lease_none",
@@ -12854,12 +12861,16 @@ export const messageKeys: readonly MessageKey[] = [
   "dhcp.reservations.state_scope_disabled",
   "dhcp.reservations.state_served",
   "dhcp.reservations.title",
+  "dhcp.reservations.windows_after_cutover",
+  "dhcp.reservations.windows_hint",
+  "dhcp.reservations.windows_replace",
   "dhcp.reserve.check.client_id",
   "dhcp.reserve.check.host_name",
   "dhcp.reserve.check.identity",
   "dhcp.reserve.check.interface_name",
   "dhcp.reserve.check.ip",
   "dhcp.reserve.check.mac",
+  "dhcp.reserve.check.windows_same",
   "dhcp.reserve.field.address",
   "dhcp.reserve.field.address_help",
   "dhcp.reserve.field.client_id",
@@ -15511,6 +15522,7 @@ export const messageKeys: readonly MessageKey[] = [
   "hosts.filter.label",
   "hosts.filter.locked",
   "hosts.filter.placeholder",
+  "hosts.filter.windows_key",
   "hosts.form.create",
   "hosts.form.create_title",
   "hosts.form.created",

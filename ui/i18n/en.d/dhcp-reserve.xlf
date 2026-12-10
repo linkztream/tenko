@@ -262,6 +262,10 @@
         <notes><note category="description">Preview: the lease on the address is held by another client than the one reserved.</note></notes>
         <segment><source>The lease on {ip} is held by {mac}, another client; it keeps the address until its lease ends.</source></segment>
       </unit>
+      <unit id="dhcp.reserve.check.windows_same">
+        <notes><note category="description">Warning: the typed client identifier is the interface's Windows key itself.</note></notes>
+        <segment><source>This is the Windows key itself. A client sends it after a type octet, so a reservation by this value does not match the client. Use the lease's client identifier.</source></segment>
+      </unit>
     </group>
   </file>
 </xliff>

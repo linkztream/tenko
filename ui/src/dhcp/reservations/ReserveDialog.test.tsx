@@ -210,6 +210,27 @@ describe("from the address page", () => {
   });
 });
 
+describe("from a reservation keyed by a Windows key", () => {
+  it("prefills the lease's own identifier, never the key, and warns when the key is typed again", async () => {
+    // The host of 192.0.2.41 as an import left it: the key on the interface, no MAC address.
+    const data = ipamState().data;
+    const id = data.address.get(ADDRESS_IDS["192.0.2.41"] as string)?.interface as string;
+    data.interface.set(id, { ...data.interface.get(id)!, mac: null, client_id: null, windows_key: "00005e005329" });
+    grantMockLease({ mac: "00:00:5e:00:53:29", addr: "192.0.2.41" });
+    openAddress("192.0.2.41");
+    const page = await addressPage("192.0.2.41");
+    const block = await within(page).findByTestId("host-reservations");
+    fireEvent.click(await within(block).findByTestId("host-reservation-windows-replace", {}, { timeout: READ_TIMEOUT }));
+    const d = await dialog();
+    await waitFor(() => expect(field(d, "reserve-iface").value).toBe(id));
+    expect(field(d, "reserve-client-id").value).toBe("01:00:00:5e:00:53:29");
+    expect(field(d, "reserve-mac").value).toBe("00:00:5e:00:53:29");
+    expect(within(d).queryByTestId("reserve-windows-same")).toBeNull();
+    fireEvent.input(field(d, "reserve-client-id"), { target: { value: "00:00:5e:00:53:29" } });
+    expect((await within(d).findByTestId("reserve-windows-same")).textContent).toContain("This is the Windows key itself.");
+  });
+});
+
 describe("from the address list", () => {
   it("opens the dialog from the row menu", async () => {
     renderRoute(AddressesView, { url: "/ipam/addresses", path: "/ipam/addresses" });

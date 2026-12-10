@@ -103,6 +103,7 @@ export interface Filters {
   role: string | null;
   mode: AssignmentMode | null;
   locked: boolean | null;
+  windows_key: boolean | null;
   lifecycle: Lifecycle;
   tag: string[];
   q: string;
@@ -160,6 +161,7 @@ export function parseFilters(url: URL, spec: ParseSpec): Filters {
     role: has("role") ? query.oneOf("role", roles) : null,
     mode: has("mode") ? query.oneOf<AssignmentMode>("mode", ASSIGNMENT_MODES) : null,
     locked: has("locked") ? query.bool("locked") : null,
+    windows_key: has("windows_key") ? query.bool("windows_key") : null,
     lifecycle: has("lifecycle") ? (query.oneOf<Lifecycle>("lifecycle", ["active", "decommissioned", "all"]) ?? "active") : "all",
     tag: has("tag") ? query.all("tag") : [],
     q: has("q") ? (query.one("q") ?? "").trim().toLowerCase() : "",
@@ -292,10 +294,11 @@ export const ADDRESSES: ListSpec<"address"> = {
 
 export const HOSTS: ListSpec<"host"> = {
   kind: "host",
-  parse: { params: ["tenant", "site", "mode", "locked", "lifecycle", ...COMMON], sorts: ["name", "mode"] },
+  parse: { params: ["tenant", "site", "mode", "locked", "windows_key", "lifecycle", ...COMMON], sorts: ["name", "mode"] },
   sorts: { name: (h) => h.name, mode: (h) => h.mode },
-  matches: (h, f) =>
+  matches: (h, f, data) =>
     (f.tenant === null || h.tenant === f.tenant) &&
+    (f.windows_key === null || [...data.interface.values()].some((i) => i.host === h.id && !i.meta.deleted && !!i.windows_key) === f.windows_key) &&
     (f.site === null || h.site === f.site) &&
     (f.mode === null || h.mode === f.mode) &&
     (f.locked === null || (h.lock ?? false) === f.locked) &&

@@ -11,6 +11,7 @@ import {
   statusPrefill,
   type ReserveContext,
   type ReserveDraft,
+  windowsSame,
 } from "./reserve";
 
 const ctx = (extra: Partial<ReserveContext> = {}): ReserveContext => ({
@@ -136,5 +137,15 @@ describe("the sentences", () => {
   it("warn when another client holds the lease on the address", () => {
     expect(keys(draft(), ctx({ leaseMac: "02:00:5e:10:00:77" }))).toContain("dhcp.reserve.will.lease_other");
     expect(keys(draft(), ctx({ leaseMac: "02:00:5e:10:00:01", serving: false }))).toEqual(expect.arrayContaining(["dhcp.reserve.will.not_serving"]));
+  });
+});
+
+describe("the Windows key typed again", () => {
+  const windows = ctx({ interfaces: [{ id: "i1", name: "eth0", mac: null, client_id: null, windows_key: "0100005e100001" }] });
+  it("is the bare key as the client identifier of the interface that holds it", () => {
+    expect(windowsSame(draft({ mac: "", clientId: "01:00:00:5E:10:00:01" }), windows)).toBe(true);
+    expect(windowsSame(draft({ mac: "", clientId: "ff:01:00:00:5e:10:00:01" }), windows)).toBe(false);
+    expect(windowsSame(draft({ mac: "", clientId: "" }), windows)).toBe(false);
+    expect(windowsSame(draft({ clientId: "01:00:00:5e:10:00:01" }), ctx())).toBe(false);
   });
 });

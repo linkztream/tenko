@@ -1,28 +1,37 @@
 // The DHCP reservations of a host of mode `reserved`, on the host page (docs/dhcp.md, section
 // 12.1): one row per live address of the host on a live interface, with what the reservation is
-// keyed by (DHCPv4: the interface's client identifier, else its MAC address; DHCPv6, WP9.4: its
-// DUID, else its MAC address), the scope the address falls in, whether the reservation is served (the scope is enabled and the dhcp role of this
-// server answers) and the lease on the address with its end, and a warning when another client
-// holds it. The block loads lazily with the dhcp words; it follows the `dhcp` topic, and it hides
-// itself for a principal who may not read DHCP and where the DHCP routes are not there.
+// keyed by (DHCPv4: the interface's client identifier, else its MAC address, else the key a Windows
+// DHCP server stored for an imported reservation; DHCPv6, WP9.4: its DUID, else its MAC address),
+// the scope the address falls in, whether the reservation is served (the scope is enabled and the
+// dhcp role of this server answers) and the lease on the address with its end, and a warning when
+// another client holds it. A Windows key with the active lease of its client offers to reserve by
+// the lease's own identifier instead, except while a mirror covers the scope: a takeover compares
+// the reservation with the Windows server's until the cut-over. The block loads lazily with the
+// dhcp words; it follows the `dhcp` topic, and it hides itself for a principal who may not read
+// DHCP and where the DHCP routes are not there.
 import { A } from "@solidjs/router";
-import { createEffect, createMemo, For, on, Show } from "solid-js";
+import { createEffect, createMemo, createSignal, For, lazy, on, Show } from "solid-js";
 import { api } from "../../api/client";
 import { createLiveQuery } from "../../api/live";
 import { ApiError } from "../../api/problem";
-import type { Address, Host, Interface } from "../../api/types";
+import type { Address, AddressRow, Host, Interface } from "../../api/types";
 import { paths } from "../../app/paths";
 import { Addr, Mac } from "../../components/Addr";
 import { ErrorNotice } from "../../components/Notice";
 import { formatRelative, t } from "../../i18n";
+import { listMirrors } from "../../migrate/api";
 import { mayWriteDhcp } from "../access";
 import { listScopes, type Scope } from "../api";
 import { thisNodeDhcp } from "../leases/api";
 import { colons, familyName, historyHref, holderOf, type Lease } from "../leases/model";
 import { unavailable } from "../Parts";
 import { dhcpPaths } from "../paths";
+import { mayReserveIn } from "./gate";
 import { hasLeaseToRead, heldByReserved, hexDigits, reservationRows, type Identity, type ReservationRow } from "./model";
 import "./reservations.css";
+
+// Lazy: the dialog shows this block after its save.
+const ReserveDialog = lazy(() => import("./ReserveDialog"));
 
 /** The lease on an address as the lookup found it: the lease, none, or a read that failed. */
 type LeaseResult = { kind: "lease"; lease: Lease } | { kind: "none" } | { kind: "failed" };
@@ -33,6 +42,8 @@ interface Loaded {
   serving: boolean;
   /** By `<vrf>/<address>`. */
   leases: Map<string, LeaseResult>;
+  /** The networks of the mirrors' latest snapshots, read only for a Windows key; undefined when they could not be read. */
+  mirrored: Set<string> | undefined;
 }
 
 const keyOf = (address: Pick<Address, "ip" | "vrf">) => `${address.vrf}/${address.ip}`;
@@ -74,6 +85,22 @@ function heldByOther(row: ReservationRow, result: LeaseResult | undefined): Leas
   return heldByReserved(row.identity, row.iface, result.lease) ? undefined : result.lease;
 }
 
+/** The active lease of the client a Windows-keyed reservation is for: its own identifier can replace the key. */
+function leaseToReplace(row: ReservationRow, result: LeaseResult | undefined): Lease | undefined {
+  if (row.identity?.kind !== "windows" || result?.kind !== "lease" || result.lease.state !== "active" || !result.lease.client) return undefined;
+  return heldByReserved(row.identity, row.iface, result.lease) ? result.lease : undefined;
+}
+
+/** The networks the mirrors cover; undefined when the principal may not read them or the read failed. */
+async function mirroredNetworks(signal: AbortSignal): Promise<Set<string> | undefined> {
+  try {
+    return new Set((await listMirrors(signal)).flatMap((m) => (m.scopes ?? []).map((s) => s.cidr)));
+  } catch (err) {
+    if (err instanceof DOMException && err.name === "AbortError") throw err;
+    return undefined;
+  }
+}
+
 /** Who holds the lease that is not the reservation's client: the DUID when the reservation is keyed by one, else the MAC address (or the DUID of a client without one). */
 function otherClient(row: ReservationRow, lease: Lease): string {
   return row.identity?.kind === "duid" && lease.duid ? colons(lease.duid) : holderOf(lease);
@@ -89,6 +116,8 @@ function identityWord(kind: Identity["kind"]): string {
       return t("dhcp.reservations.identity_client_id");
     case "duid":
       return t("dhcp.reservations.identity_duid");
+    case "windows":
+      return t("dhcp.reservations.identity_windows");
     default:
       return t("dhcp.reservations.identity_mac");
   }
@@ -216,14 +245,15 @@ export default function HostReservations(props: { host: Host; interfaces: readon
       const results = await Promise.all(wanted.map((r) => readLease(r.address, signal)));
       const leases = new Map<string, LeaseResult>();
       wanted.forEach((r, i) => leases.set(keyOf(r.address), results[i] ?? { kind: "failed" }));
-      return { value: { scopes: scopes.items, serving, leases }, revision: scopes.revision };
+      const mirrored = rows.some((r) => r.identity?.kind === "windows") ? await mirroredNetworks(signal) : new Set<string>();
+      return { value: { scopes: scopes.items, serving, leases, mirrored }, revision: scopes.revision };
     },
   });
 
   // What the rows are made of changes with the host's interfaces and addresses: the leases are read again.
   const signature = createMemo(() =>
     JSON.stringify([
-      props.interfaces.map((i) => [i.id, i.mac, i.client_id, i.duid, i.meta.deleted ? 1 : 0]),
+      props.interfaces.map((i) => [i.id, i.mac, i.client_id, i.duid, i.windows_key, i.meta.deleted ? 1 : 0]),
       props.addresses.map((a) => [a.id, a.ip, a.vrf, a.interface, a.status, a.meta.deleted ? 1 : 0]),
     ]),
   );
@@ -238,6 +268,10 @@ export default function HostReservations(props: { host: Host; interfaces: readon
     const d = data();
     return d ? reservationRows(props.interfaces, props.addresses, d.scopes, d.serving) : undefined;
   });
+  const scopeIndex = createMemo(() => new Map((data()?.scopes ?? []).map((s) => [s.prefix, s] as const)));
+  // Unknown mirrors count as covering: the replace waits for the cut-over rather than break a takeover.
+  const covered = (row: ReservationRow) => !row.scope || (data()?.mirrored?.has(row.scope.cidr) ?? true);
+  const [replacing, setReplacing] = createSignal<{ address: AddressRow; lease: Lease }>();
 
   return (
     <Show when={!hidden() && (data() !== undefined || live.value.error !== undefined)}>
@@ -290,6 +324,36 @@ export default function HostReservations(props: { host: Host; interfaces: readon
                               </td>
                               <td>
                                 <IdentityCell row={row} />
+                                <Show when={row.identity?.kind === "windows"}>
+                                  <div class="muted" data-testid="host-reservation-windows-hint">
+                                    {t("dhcp.reservations.windows_hint")}
+                                  </div>
+                                </Show>
+                                <Show when={mayReserveIn(row.address.prefix, scopeIndex()) && leaseToReplace(row, result())}>
+                                  {(lease) => (
+                                    <Show
+                                      when={!covered(row)}
+                                      fallback={
+                                        <div class="muted" data-testid="host-reservation-windows-after-cutover">
+                                          {t("dhcp.reservations.windows_after_cutover")}
+                                        </div>
+                                      }
+                                    >
+                                      <div>
+                                        <button
+                                          type="button"
+                                          class="btn sm"
+                                          data-testid="host-reservation-windows-replace"
+                                          onClick={() =>
+                                            setReplacing({ address: { ...row.address, host: { id: props.host.id, name: props.host.name, mode: props.host.mode, lock: props.host.lock ?? false } }, lease: lease() })
+                                          }
+                                        >
+                                          {t("dhcp.reservations.windows_replace")}
+                                        </button>
+                                      </div>
+                                    </Show>
+                                  )}
+                                </Show>
                               </td>
                               <td>
                                 <ScopeCell row={row} />
@@ -318,6 +382,7 @@ export default function HostReservations(props: { host: Host; interfaces: readon
             </>
           )}
         </Show>
+        <Show when={replacing()}>{(source) => <ReserveDialog source={source()} onClose={() => setReplacing(undefined)} />}</Show>
       </section>
     </Show>
   );

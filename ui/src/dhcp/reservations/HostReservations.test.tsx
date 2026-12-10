@@ -3,7 +3,8 @@
 // identity, a disabled scope, a server where the dhcp role does not run, the block hiding itself
 // where DHCP is off or not readable, and a lease that arrives while the page is open. DHCPv6 (WP9.4):
 // a reservation keyed by the interface's DUID, one keyed by its MAC address, an address without
-// either, and a lease held by another DUID or another MAC address.
+// either, and a lease held by another DUID or another MAC address. A Windows key: the hint, and the
+// replace by the lease's identifier offered, kept until the cut-over under a mirror, or absent.
 import { screen, waitFor, within } from "@solidjs/testing-library";
 import { http, HttpResponse } from "msw";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -13,6 +14,7 @@ import { DHCP_IDS } from "../../api/mock/dhcp-model";
 import { IPAM_IDS } from "../../api/mock/ipam/api";
 import { server } from "../../api/mock/node";
 import { dhcpState } from "../../api/mock/routes-dhcp";
+import { seedMirror } from "../../api/mock/routes-migrate";
 import { docMac, grantMockLease } from "../../api/mock/routes-dhcp-leases";
 import type { Address, Host, Interface } from "../../api/types";
 import { axeViolations } from "../../app/testing/axe";
@@ -380,6 +382,67 @@ describe("where DHCP is not there", () => {
     await settled("192.0.2.41");
     expect(rowOf("192.0.2.41").dataset.lease).toBe("unknown");
     expect(screen.getByTestId("host-reservation-lease-failed").textContent).toBe("The lease could not be read.");
+  });
+});
+
+describe("a reservation keyed by a Windows key", () => {
+  // An imported reservation: the interface holds the key and neither a MAC address nor a client identifier.
+  const windows = () => eth0({ mac: null, windows_key: "00005e005329" });
+  const served = () => addr("192.0.2.41", { prefix: DHCP_IDS.lan });
+  const replace = (row: HTMLElement) => within(row).queryByTestId("host-reservation-windows-replace");
+
+  it("shows the key in hex with what it matches, and offers the lease's identifier for its client's lease", async () => {
+    // The mock lease's client identifier is 01 and the MAC address: without its first octet it is the key.
+    grantMockLease({ mac: MAC, addr: "192.0.2.41" });
+    const view = show([windows()], [served()]);
+    await loaded();
+    await settled("192.0.2.41");
+    const row = rowOf("192.0.2.41");
+    expect(within(row).getByTestId("host-reservation-identity").dataset.kind).toBe("windows");
+    expect(within(row).getByTestId("host-reservation-identity").textContent).toBe(`Windows key ${MAC}`);
+    expect(within(row).getByTestId("host-reservation-windows-hint").textContent).toContain("without its first octet");
+    expect(row.dataset.mismatch).toBeUndefined();
+    expect(replace(row)?.textContent).toBe("Use the lease's identifier");
+    expect(within(row).queryByTestId("host-reservation-windows-after-cutover")).toBeNull();
+    expect(await axeViolations(view.container)).toEqual([]);
+  });
+
+  it("keeps the replace for after the cut-over while a mirror covers the scope", async () => {
+    seedMirror({ item: { id: "0190d1c2-0000-7000-8000-00000a000001", name: "dhcp-1", kind: "windows-dhcp", losses_open: 0, stale: false, scopes: [{ cidr: "192.0.2.0/24", active: true }] } as never });
+    grantMockLease({ mac: MAC, addr: "192.0.2.41" });
+    show([windows()], [served()]);
+    await loaded();
+    await settled("192.0.2.41");
+    const row = rowOf("192.0.2.41");
+    expect(replace(row)).toBeNull();
+    expect(within(row).getByTestId("host-reservation-windows-after-cutover").textContent).toContain("after the cut-over");
+  });
+
+  it("keeps the replace for after the cut-over when the mirrors cannot be read", async () => {
+    server.use(http.get("/api/v1/migrate/mirrors", () => problem(403, "auth.forbidden")));
+    grantMockLease({ mac: MAC, addr: "192.0.2.41" });
+    show([windows()], [served()]);
+    await loaded();
+    await settled("192.0.2.41");
+    expect(replace(rowOf("192.0.2.41"))).toBeNull();
+    expect(within(rowOf("192.0.2.41")).getByTestId("host-reservation-windows-after-cutover")).toBeTruthy();
+  });
+
+  it("offers nothing without a lease", async () => {
+    show([windows()], [served()]);
+    await loaded();
+    await settled("192.0.2.41");
+    expect(replace(rowOf("192.0.2.41"))).toBeNull();
+    expect(within(rowOf("192.0.2.41")).queryByTestId("host-reservation-windows-after-cutover")).toBeNull();
+  });
+
+  it("warns about another client's lease and offers nothing for it", async () => {
+    grantMockLease({ mac: OTHER_MAC, addr: "192.0.2.41" });
+    show([windows()], [served()]);
+    await loaded();
+    await settled("192.0.2.41");
+    expect(rowOf("192.0.2.41").dataset.mismatch).toBe("true");
+    expect(replace(rowOf("192.0.2.41"))).toBeNull();
   });
 });
 

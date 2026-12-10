@@ -1,7 +1,8 @@
 // Pure helpers of the reservations block on the page of a host of mode `reserved` (docs/dhcp.md,
 // section 12.1): a reservation is not an object of its own, it is derived from a live interface
 // and each of its live addresses of status active or planned inside a served scope. A DHCPv4
-// reservation is keyed by the interface's client identifier, else its MAC address; a DHCPv6 one by
+// reservation is keyed by the interface's client identifier, else its MAC address, else the key a
+// Windows DHCP server stored for an imported reservation (`windows_key`); a DHCPv6 one by
 // its DUID, else its MAC address (the server matches that against the client's link-layer address,
 // WP9.4). These helpers say, for each such address, what identity the reservation is keyed by,
 // which scope the address falls in, whether it is served, and whether the lease on it is held by
@@ -11,9 +12,9 @@ import { containsIp, parseCidr, parseIp } from "../../ipam/ip";
 import type { ClientKey, Lease } from "../leases/model";
 import type { Scope } from "../types";
 
-/** What a reservation is keyed by: the client identifier or the DUID when the interface has one, else the MAC address. */
+/** What a reservation is keyed by: the client identifier or the DUID when the interface has one, else the MAC address, else (DHCPv4) the Windows key. */
 export interface Identity {
-  kind: "client_id" | "duid" | "mac";
+  kind: "client_id" | "duid" | "mac" | "windows";
   /** As the interface holds it. */
   value: string;
 }
@@ -25,10 +26,11 @@ export function hexDigits(text: string): string {
   return text.replace(/[^0-9a-f]/gi, "").toLowerCase();
 }
 
-/** The identity of an interface for a DHCPv4 reservation, or undefined when it has neither a client identifier nor a MAC address. */
-export function identityOf(iface: Pick<Interface, "client_id" | "mac">): Identity | undefined {
+/** The identity of an interface for a DHCPv4 reservation, or undefined when it has neither a client identifier, a MAC address nor a Windows key. */
+export function identityOf(iface: Pick<Interface, "client_id" | "mac" | "windows_key">): Identity | undefined {
   if (iface.client_id && hexDigits(iface.client_id) !== "") return { kind: "client_id", value: iface.client_id };
   if (iface.mac && hexDigits(iface.mac) !== "") return { kind: "mac", value: iface.mac };
+  if (iface.windows_key && hexDigits(iface.windows_key) !== "") return { kind: "windows", value: iface.windows_key };
   return undefined;
 }
 
@@ -118,10 +120,15 @@ export function hasLeaseToRead(state: ReservationState): boolean {
  * client identifier is compared with the lease's client identifier when it has one; otherwise the
  * MAC address is compared with the lease's hardware address. When there is nothing to compare (or
  * the lease has no client key), the client counts as the same: the view warns only about a
- * difference it can see.
+ * difference it can see. A Windows key is what the server matches it with: the lease's client
+ * identifier without its first octet (the type), else its hardware address.
  */
 export function sameClient(identity: Identity, iface: Pick<Interface, "mac" | "client_id">, client: ClientKey | null | undefined): boolean {
   if (!client) return true;
+  if (identity.kind === "windows") {
+    const key = client.client_id ? hexDigits(client.client_id).slice(2) : hexDigits(client.chaddr);
+    return key === hexDigits(identity.value);
+  }
   if (identity.kind === "client_id" && client.client_id) return hexDigits(client.client_id) === hexDigits(identity.value);
   const mac = identity.kind === "mac" ? identity.value : iface.mac;
   if (mac && hexDigits(mac) !== "") return hexDigits(client.chaddr) === hexDigits(mac);
