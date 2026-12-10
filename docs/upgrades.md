@@ -711,7 +711,7 @@ format with the current binary and finds its objects. A fixture is the directory
 |---|---|
 | `store/` | The closed store written by a binary whose format is N, with its marker |
 | `fixture-kek.hex` | The key-encryption key of the fixture, made for it and protecting nothing else |
-| `expected.json` | The format, the version that wrote it, and the objects the test must find (prefixes, addresses, hosts, VLANs; from format 8 on the DNS zones, each with whether it is served; from format 10 on the zone scopes that receive IPAM names, with their mapping) |
+| `expected.json` | The format, the version that wrote it, and the objects the test must find (prefixes, addresses, hosts, VLANs; from format 8 on the DNS zones, each with whether it is served; from format 10 on the zone scopes that receive IPAM names, with their mapping; from format 11 on the interfaces that keep Windows' key of a mirrored reservation, with the key) |
 
 For every fixture the test copies it to a fresh node, runs `tenko upgrade check --json` (the
 verdict is `current` for the current format and `migration_needed` for an earlier one),
@@ -731,6 +731,12 @@ served is a unit test of `tenko-core`. From format 10 on the generator also crea
 zone through the API and maps its scope `inside` to every IPAM name, and the test finds the
 mapping. The upgrade to format 10 changes no view: a stored view whose weighed scopes receive
 different IPAM names stays as it was, and a later write that keeps its weighing passes.
+From format 11 on, after the node stops, the generator also creates a reserved host in the
+closed store through the IPAM service, as a mirror of a Windows DHCP server writes it: its
+interface keeps Windows' key of the reservation (`windows_key`) and has no MAC address or
+client identifier. The test finds the key after the start. A request cannot set the key
+(`ipam.interface.windows_key_internal`), and the planner sets it only in a data directory of
+format 11, so a format 10 member of a cluster in a rolling upgrade never meets one.
 
 A fixture holds key material, and it holds it on purpose. `fixture-kek.hex` is the
 key-encryption key of the fixture, in plain text. The store holds the vault rows that a

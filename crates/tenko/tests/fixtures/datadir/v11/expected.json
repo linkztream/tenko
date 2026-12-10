@@ -1,0 +1,61 @@
+{
+  "admin": "admin",
+  "format": 11,
+  "objects": {
+    "addresses": [
+      "192.0.2.1"
+    ],
+    "hosts": [
+      "imported01",
+      "printer01"
+    ],
+    "marked": [
+      [
+        "imported01",
+        "eth0",
+        "00005e005301"
+      ]
+    ],
+    "prefixes": [
+      "192.0.2.0/24",
+      "198.51.100.0/24",
+      "2001:db8:42::/48"
+    ],
+    "published": [
+      [
+        "mapped.example.test",
+        "inside",
+        {
+          "kind": "all"
+        }
+      ]
+    ],
+    "vlans": [
+      42
+    ],
+    "zones": [
+      [
+        "100.51.198.in-addr.arpa",
+        true
+      ],
+      [
+        "2.0.192.in-addr.arpa",
+        true
+      ],
+      [
+        "2.4.0.0.8.b.d.0.1.0.0.2.ip6.arpa",
+        true
+      ],
+      [
+        "corp.example.test",
+        false
+      ],
+      [
+        "mapped.example.test",
+        true
+      ]
+    ]
+  },
+  "password": "plover quartz mitten ember",
+  "written_by": "0.0.12-rc.9"
+}

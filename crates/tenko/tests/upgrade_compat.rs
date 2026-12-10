@@ -116,6 +116,24 @@ fn objects(api: &Api) -> Value {
     if !published.is_empty() {
         objects["published"] = json!(published);
     }
+    // From format 11 on: the interfaces that keep Windows' key, with the key.
+    let mut marked = Vec::new();
+    for host in api.list_all("/hosts") {
+        let path = format!("/hosts/{}/interfaces", host["id"].as_str().expect("an id"));
+        for interface in api.list_all(&path) {
+            if !interface["windows_key"].is_null() {
+                marked.push(json!([
+                    host["name"],
+                    interface["name"],
+                    interface["windows_key"]
+                ]));
+            }
+        }
+    }
+    if !marked.is_empty() {
+        marked.sort_by_key(ToString::to_string);
+        objects["marked"] = json!(marked);
+    }
     objects
 }
 
@@ -132,6 +150,79 @@ workers = 1
         ))
 }
 
+/// The configuration that opens the closed store `store_dir` of a stopped node.
+fn closed_store(store_dir: &Path) -> tenko_store::raft::RaftStoreConfig {
+    let node = fs::read_to_string(store_dir.join(tenko_store::raft::NODE_ID_FILE))
+        .expect("the node id")
+        .trim()
+        .parse()
+        .expect("a node id");
+    let mut config = tenko_store::raft::RaftStoreConfig::new(store_dir);
+    config.node_id = tenko_core::NodeId(node);
+    config.fsync_probe_samples = 0;
+    config
+}
+
+/// The reserved host of the fixture from format 11 on, whose interface keeps Windows' key.
+const MARKED_HOST: &str = "imported01";
+/// Its key, hexadecimal: a client identifier of RFC 7042 documentation octets without its
+/// type octet.
+const MARKED_KEY: &str = "00005e005301";
+
+/// Writes [`MARKED_HOST`] into the closed store `store_dir` as a mirror does: through the
+/// IPAM service, which a request cannot reach with a Windows key.
+fn marked_interface(store_dir: &Path) {
+    use std::collections::{BTreeMap, BTreeSet};
+    let host = tenko_ipam::command::HostInput {
+        id: None,
+        tenant: None,
+        name: MARKED_HOST.parse().expect("a host name"),
+        mode: Some(tenko_core::ipam::AssignmentMode::Reserved),
+        lock: None,
+        site: None,
+        interfaces: vec![tenko_ipam::command::InterfaceInput {
+            id: None,
+            host: None,
+            name: "eth0".to_owned(),
+            mac: None,
+            duid: None,
+            client_id: None,
+            windows_key: Some(tenko_core::serde_util::HexBytes(
+                tenko_core::serde_util::from_hex(MARKED_KEY).expect("hex"),
+            )),
+            tags: BTreeSet::new(),
+            custom: BTreeMap::new(),
+            description: None,
+        }],
+        tags: BTreeSet::new(),
+        custom: BTreeMap::new(),
+        description: None,
+    };
+    tokio::runtime::Runtime::new()
+        .expect("a runtime")
+        .block_on(async {
+            let store = std::sync::Arc::new(
+                tenko_store::raft::RaftStore::open(closed_store(store_dir))
+                    .await
+                    .expect("open the store"),
+            );
+            let ipam = tenko_ipam::IpamService::with_direct_jobs(
+                store.clone() as std::sync::Arc<dyn tenko_store::Store>
+            )
+            .expect("the IPAM service");
+            let cx = tenko_core::RequestCtx::system(tenko_core::SystemComponent::Connector);
+            ipam.execute(
+                &[tenko_ipam::IpamCommand::CreateHost(host)],
+                &cx,
+                &tenko_ipam::PlanOptions::default(),
+            )
+            .await
+            .expect("the marked host");
+            drop(ipam);
+            store.shutdown().await.expect("close the store");
+        });
+}
+
 /// The zone of the fixture from format 8 on: the plan's domain zone, unserved.
 const UNSERVED_ZONE: &str = "corp.example.test";
 
@@ -143,14 +234,7 @@ fn unserved_zone(store_dir: &Path) {
         UpdatePolicy, ZoneKind,
     };
     let name = |text: &str| DnsName::new(text).expect("a name");
-    let node = fs::read_to_string(store_dir.join(tenko_store::raft::NODE_ID_FILE))
-        .expect("the node id")
-        .trim()
-        .parse()
-        .expect("a node id");
-    let mut config = tenko_store::raft::RaftStoreConfig::new(store_dir);
-    config.node_id = tenko_core::NodeId(node);
-    config.fsync_probe_samples = 0;
+    let config = closed_store(store_dir);
     let run = tenko_core::Principal::User {
         id: tenko_core::UserId::generate(),
         session: tenko_core::SessionId::generate(),
@@ -207,14 +291,7 @@ fn unserved_zone(store_dir: &Path) {
 /// The names in the IPAM name index of the closed store `store_dir`, sorted.
 fn indexed_names(store_dir: &Path) -> Vec<String> {
     use tenko_store::ReadViewExt as _;
-    let node = fs::read_to_string(store_dir.join(tenko_store::raft::NODE_ID_FILE))
-        .expect("the node id")
-        .trim()
-        .parse()
-        .expect("a node id");
-    let mut config = tenko_store::raft::RaftStoreConfig::new(store_dir);
-    config.node_id = tenko_core::NodeId(node);
-    config.fsync_probe_samples = 0;
+    let config = closed_store(store_dir);
     tokio::runtime::Runtime::new()
         .expect("a runtime")
         .block_on(async {
@@ -349,6 +426,13 @@ fn regenerate(format: u64) {
         .expect("the zones");
     zones.push(json!([UNSERVED_ZONE, false]));
     zones.sort_by_key(|zone| zone[0].as_str().map(str::to_owned));
+    marked_interface(&node.data_dir().join("store"));
+    let hosts = expected["objects"]["hosts"]
+        .as_array_mut()
+        .expect("the hosts");
+    hosts.push(json!(MARKED_HOST));
+    hosts.sort_by_key(ToString::to_string);
+    expected["objects"]["marked"] = json!([[MARKED_HOST, "eth0", MARKED_KEY]]);
     let _ = fs::remove_dir_all(&target);
     copy_dir(&node.data_dir().join("store"), &target.join("store"));
     // The fixture stays in the repository for good: only the pages in use.
