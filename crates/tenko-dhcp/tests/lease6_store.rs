@@ -1047,3 +1047,61 @@ async fn changes6_at_or_before_the_rows_client_time_keep_every_history_row() {
     stop.cancel();
     task.await.expect("the committer");
 }
+
+/// After a step back of the clock, a renewal keeps a client time after the old one, the
+/// expiry round (at a time before it) and another client's grant follow it: the history of
+/// the address has every event, in key order as written.
+#[tokio::test]
+async fn an_expiry_after_a_step_back_keeps_the_history_of_an_address6_in_order() {
+    let store = mem_store();
+    let (lease_store, leases, stop, task) = start6(Arc::clone(&store), CommitSettings::default());
+    let (vrf, scope, now) = (VrfId::generate(), PrefixId::generate(), Timestamp::now());
+    let at = addr(40);
+    let changes = [
+        grant(1, vrf, scope, at, now, from_now(3_600)),
+        grant(1, vrf, scope, at, ago(7_200), ago(3_600)),
+    ];
+    for (ticket, change) in (1..).zip(&changes) {
+        lease_store.submit6(change, Ticket(ticket)).expect("queued");
+        let done = completions(&lease_store, 1, Duration::from_secs(10)).await;
+        assert!(done[0].outcome.is_ok(), "{:?}", done[0]);
+    }
+    let service = Expiry6Service::new(Arc::clone(&store), NODE, ExpirySettings::default())
+        .with_table(leases.clone());
+    assert_eq!(
+        service.round(0, ago(1_800)).await.expect("a round").expired,
+        1
+    );
+    lease_store
+        .submit6(
+            &grant(2, vrf, scope, at, ago(1_800), from_now(3_600)),
+            Ticket(3),
+        )
+        .expect("queued");
+    let done = completions(&lease_store, 1, Duration::from_secs(10)).await;
+    assert!(done[0].outcome.is_ok(), "{:?}", done[0]);
+    stop.cancel();
+    task.await.expect("the committer");
+
+    let history: Vec<_> = history_rows(store.as_ref())
+        .await
+        .into_iter()
+        .filter(|(event, _)| event.addr == at)
+        .collect();
+    assert_eq!(
+        history
+            .iter()
+            .map(|(event, _)| event.kind)
+            .collect::<Vec<_>>(),
+        [
+            LeaseEventKind::Granted,
+            LeaseEventKind::Granted,
+            LeaseEventKind::Expired,
+            LeaseEventKind::Granted
+        ]
+    );
+    assert!(
+        history.windows(2).all(|pair| pair[0].1 < pair[1].1),
+        "{history:?}"
+    );
+}

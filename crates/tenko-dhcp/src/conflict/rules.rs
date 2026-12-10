@@ -7,7 +7,7 @@
 //! - the reply is no OFFER, or the request no DISCOVER;
 //! - the table holds a row for the address whose client is this one, in any state: the
 //!   client's own binding, its expired or released address, a reservation it already uses;
-//! - the client's latest row in the scope or a sibling of its shared network is the
+//! - the client's lease (its index entry) in the scope or a sibling of its shared network is the
 //!   address (its previous address);
 //! - the probe cache holds the address as clean.
 //!

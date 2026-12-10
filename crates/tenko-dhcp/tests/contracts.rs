@@ -330,36 +330,30 @@ proptest! {
             let mut pending_change = change(vrf, scope, addr, spec.client, spec.state, spec.cltt, spec.cltt + 60);
             prop_assert!(store.accepting());
             prop_assert_eq!(store.submit(&pending_change, Ticket(index as u64)), Ok(()));
-            // A row never moves back in client time at its address, and an active one is
-            // the client's latest in the scope (by client time, then address): one
-            // nanosecond after the row it would not pass. It ends the client's other row
-            // there when that one is active.
+            // The change's event comes after its address's last one (an expired row's is one
+            // nanosecond after its client time, or its end), and an active change ends the
+            // client's other active rows in the scope, at its own time or their told end.
             let after = |cltt: Timestamp| cltt.checked_add(Duration::from_nanos(1)).expect("a time");
-            // An expired row's last event is at its end.
-            let at_address = |cltt: Timestamp, held: Option<&PendingChange>| match held {
-                Some(held) => {
-                    let last = if held.state == BindingState::Expired { held.cltt.max(held.ends) } else { held.cltt };
-                    if last >= cltt { after(last) } else { cltt }
-                }
-                None => cltt,
-            };
-            let previous = model.get(&addr).cloned();
-            pending_change.cltt = at_address(pending_change.cltt, previous.as_ref());
-            let latest = model
-                .iter_mut()
-                .filter(|(_, held)| held.scope == scope && held.client() == pending_change.client())
-                .max_by_key(|(held_addr, held)| (held.cltt, **held_addr))
-                .filter(|(held_addr, _)| **held_addr != addr);
-            if let Some((held_addr, held)) = latest
-                && spec.state == BindingState::Active
-            {
-                if pending_change.cltt <= held.cltt {
-                    pending_change.cltt = at_address(after(held.cltt), previous.as_ref());
-                }
-                if held.state == BindingState::Active {
-                    held.state = BindingState::Expired;
-                    held.ends = pending_change.cltt.min(held.ends).max(after(held.cltt));
-                    ended.push(*held_addr);
+            let wall = pending_change.cltt;
+            if let Some(previous) = model.get(&addr) {
+                let last = if previous.state == BindingState::Expired {
+                    after(previous.cltt).max(previous.ends)
+                } else {
+                    previous.cltt
+                };
+                pending_change.cltt = pending_change.cltt.max(after(last));
+            }
+            if spec.state == BindingState::Active {
+                for (held_addr, held) in &mut model {
+                    if *held_addr != addr
+                        && held.scope == scope
+                        && held.client() == pending_change.client()
+                        && held.state == BindingState::Active
+                    {
+                        held.state = BindingState::Expired;
+                        held.ends = wall.min(held.ends);
+                        ended.push(*held_addr);
+                    }
                 }
             }
             model.insert(addr, pending_change.clone());

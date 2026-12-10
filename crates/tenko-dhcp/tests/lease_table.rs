@@ -84,7 +84,7 @@ proptest! {
                     // The moves the index predicts before the row is applied are the moves
                     // the table makes, for the rows the reference keeps.
                     let kept = reference.get(vrf, row.addr).is_none_or(|held| held.cltt <= row.cltt);
-                    let predicted = index.index_after(&row);
+                    let predicted = index.index_after(&row, &[]);
                     let before = index.client_index();
                     reference.apply(row.clone());
                     index.apply(row);

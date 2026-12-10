@@ -12,7 +12,7 @@
 //! | Batch | Table | Key | Value |
 //! |---|---|---|---|
 //! | synchronous | `dhcp.leases` | VRF, address | the row after the change |
-//! | synchronous | `dhcp.leases.by_client` | scope, client identity | the client's latest row; the previous holder's entry moved or removed |
+//! | synchronous | `dhcp.leases.by_client` | scope, client identity | the client's lease (its active row, then its latest); the previous holder's entry moved or removed |
 //! | derived | `dhcp.history` | time, VRF, address | the lean event ([`HistoryRow`]): the event, the state and its end, the scope, the client identity, the node and the lease row's revision |
 //!
 //! No IPAM observation fact is written (ADR 0031): the lease table is the observation
@@ -21,8 +21,6 @@
 //!
 //! The principal is `system:dhcp`; the role's lease commits are not audited one by one (the
 //! history is their record, `docs/dhcp-contracts.md` section 7).
-
-use std::borrow::Cow;
 
 use tenko_core::{
     NodeId, Principal, Revision, SystemComponent, Timestamp,
@@ -199,72 +197,77 @@ pub fn build(
     })
 }
 
-/// The row after `change` in place of `previous`, the row held at its address. A row never
-/// moves back in client time, so that the table's rule (the later `cltt` wins) and the
-/// store agree even if the clock stepped back, and never stays at its last event, so that
-/// its history row (keyed by `cltt`) never takes an older event's key: an expired row's
-/// last event is at its end (`expiry::expired`), later than its client time. Its end stays
-/// the one the client was told.
+/// The row after `change` in place of `previous`, the row held at its address. Its event
+/// is keyed after the address's last one ([`last_event`]), so the table's rule (the later
+/// `cltt` wins) and the store agree even if the clock stepped back, and its history row
+/// never takes an older event's key. Its end stays the one the client was told.
 pub(crate) fn lease_of(change: &PendingChange, node: NodeId, previous: Option<&Lease>) -> Lease {
     let mut lease = change.to_lease(node, previous);
     if let Some(previous) = previous {
-        let last = match previous.state {
-            BindingState::Expired => previous.cltt.max(previous.ends),
-            _ => previous.cltt,
-        };
-        if last >= lease.cltt {
-            lease.cltt = just_after(last);
-            lease.granted = lease.granted.map(|granted| granted.min(lease.cltt));
-        }
+        lease.cltt = after(
+            lease.cltt,
+            last_event(previous.state, previous.cltt, previous.ends),
+        );
+        lease.granted = lease.granted.map(|granted| granted.min(lease.cltt));
     }
     lease
 }
 
-/// `change` as committed after `held`, the row the client index points at for its client
-/// in its scope: an active change is the client's latest row there, so one stamped at or
-/// before `held`'s client time at another address (the clock stepped back) takes a client
-/// time one nanosecond after it. Every client index (the batch's, a rebuild's, a
-/// follower's) then points at the active row, and [`end_other`] ends `held` before it.
-pub fn after_held<'c>(change: &'c PendingChange, held: Option<&Lease>) -> Cow<'c, PendingChange> {
-    match held {
-        Some(held)
-            if change.state == BindingState::Active
+/// The rows a change ends: one bound row per client in a scope, as the takeover's adoption
+/// keeps it (`crate::adopt`). `rows` are the client's rows in the change's scope; when the
+/// change leaves its client active, each of them that is active at another address ends as
+/// the expiry service ends a row ([`ending`], wall clock: the change's own time), with its
+/// expired event. The caller writes them in the batch of the change, so a follower applies
+/// them from the batch alone.
+pub fn end_other<'r>(
+    change: &PendingChange,
+    rows: impl IntoIterator<Item = &'r Lease>,
+    node: NodeId,
+) -> Vec<(Lease, LeaseEvent)> {
+    if change.state != BindingState::Active {
+        return Vec::new();
+    }
+    let mut identity = [0u8; tenko_core::dhcp::lease::MAX_IDENTITY];
+    let len = change.identity(&mut identity);
+    rows.into_iter()
+        .filter(|held| {
+            held.state == BindingState::Active
                 && (held.vrf, held.addr) != (change.vrf, change.addr)
-                && change.cltt <= held.cltt =>
-        {
-            Cow::Owned(PendingChange {
-                cltt: just_after(held.cltt),
-                ..change.clone()
-            })
-        }
-        _ => Cow::Borrowed(change),
+                && held.scope == change.scope
+                && held.client.identity() == identity[..len]
+        })
+        .map(|held| {
+            let (end, at) = ending(held.cltt, held.ends, change.cltt);
+            let row = super::expiry::expired(held, node, end);
+            let event = LeaseEvent::of(&row, LeaseEventKind::Expired, at);
+            (row, event)
+        })
+        .collect()
+}
+
+/// The time of the last event of a row in `state` with client time `cltt` and end `ends`:
+/// its client time, or for an expired row the time [`ending`] wrote its event at (an
+/// overestimate for a row an older version expired, which is safe).
+pub(crate) fn last_event(state: BindingState, cltt: Timestamp, ends: Timestamp) -> Timestamp {
+    if state == BindingState::Expired {
+        just_after(cltt).max(ends)
+    } else {
+        cltt
     }
 }
 
-/// The client's other row that a change ends: one bound row per client in a scope, as the
-/// takeover's adoption keeps it (`crate::adopt`). `held` is the row the client index points
-/// at for the client of `lease`, the row after the change ([`after_held`]), in its scope.
-/// When `lease` is active and `held` is an active row of the same scope and client identity
-/// at another address, `held` ends as the expiry service ends a row: expired, its client
-/// time kept, so the index stays at `lease`. It ends at the change's client time, or at its
-/// own end when that has passed (the sweep had not reached it), so its end is never later
-/// than the client was told, and never at its own client time, so its expired history row
-/// never takes the key of its last event. Returns the ended row and that event; the caller
-/// writes both in the batch of `lease`, so a follower applies them from the batch alone.
-pub fn end_other(lease: &Lease, held: Option<&Lease>, node: NodeId) -> Option<(Lease, LeaseEvent)> {
-    let held = held?;
-    let other = lease.state == BindingState::Active
-        && held.state == BindingState::Active
-        && (held.vrf, held.addr) != (lease.vrf, lease.addr)
-        && held.scope == lease.scope
-        && held.client.identity() == lease.client.identity();
-    if !other {
-        return None;
-    }
-    let at = lease.cltt.min(held.ends).max(just_after(held.cltt));
-    let row = super::expiry::expired(held, node, at);
-    let event = LeaseEvent::of(&row, LeaseEventKind::Expired, at);
-    Some((row, event))
+/// The key of an event at `at` on an address whose last event was at `last`: `at`, or one
+/// nanosecond after `last` when `at` is not later (the clock stepped back).
+pub(crate) fn after(at: Timestamp, last: Timestamp) -> Timestamp {
+    at.max(just_after(last))
+}
+
+/// The end and the expired event time of a bound row of client time `cltt` and told end
+/// `ends`, ended at `wall`: it ends when it was ended, never later than the client was told,
+/// and its event comes after the row's last one.
+pub(crate) fn ending(cltt: Timestamp, ends: Timestamp, wall: Timestamp) -> (Timestamp, Timestamp) {
+    let end = wall.min(ends);
+    (end, after(end, cltt))
 }
 
 /// One nanosecond after `time`: the client time of a change that replaces a row of client

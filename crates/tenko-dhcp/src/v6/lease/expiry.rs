@@ -211,11 +211,14 @@ impl Expiry6Service {
                 if !is_due(&lease, now) {
                     continue;
                 }
-                let row = expired6(&lease, self.node, now);
-                let event = Lease6Event::of(&row, LeaseEventKind::Expired, now);
+                // The row ends at `now`, not its told end: the deletion of ended rows waits a
+                // round period from the end so that the DDNS worker records the names.
+                let (end, at) = crate::lease::batch::ending(lease.cltt, now, now);
+                let row = expired6(&lease, self.node, end);
+                let event = Lease6Event::of(&row, LeaseEventKind::Expired, at);
                 batch.expect_typed(&tables::LEASES6, key, Some(revision));
                 batch.put_typed(&tables::LEASES6, key, &row)?;
-                batch.put_typed(&tables::HISTORY6, &(now, key.0, key.1), &event)?;
+                batch.put_typed(&tables::HISTORY6, &(at, key.0, key.1), &event)?;
                 rows.push(row);
             }
             if rows.is_empty() {

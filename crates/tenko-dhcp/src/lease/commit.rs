@@ -9,8 +9,9 @@
 //!    role's table holds for the address into the synchronous batch, the lease row and the
 //!    client index rows it moves, and the history event, the derived row (ADR 0030; no
 //!    observation fact since ADR 0031); a change that leaves its client active at an
-//!    address ends the client's other active row in the scope in the same batch, with that
-//!    row's expired history row ([`batch::end_other`]);
+//!    address ends the client's other active rows in the scope in the same batch, each with
+//!    its expired history row and an expectation of the revision the table holds for it
+//!    ([`batch::end_other`]);
 //! 2. proposes the batches concurrently, up to [`CommitSettings::max_in_flight`], so the
 //!    store's coalescer folds the waiting ones into one Raft entry and one fsync. Changes
 //!    that touch the same address or the same client (as new or as previous holder) are
@@ -50,7 +51,7 @@ use std::{
 use futures::{StreamExt, future::BoxFuture, stream::FuturesUnordered};
 use tenko_core::{
     NodeId, Revision, Timestamp,
-    dhcp::{Lease, lease::MAX_IDENTITY, tables},
+    dhcp::{BindingState, Lease, lease::MAX_IDENTITY, tables},
 };
 use tenko_store::{Store, StoreError};
 use tokio::sync::Notify;
@@ -513,40 +514,53 @@ impl Running {
     }
 
     /// Builds the batch of `change` from the table at `now`, with the client's other active
-    /// row in the scope ended in it ([`batch::end_other`]), so the old address does not stay
-    /// leased to the client until its end; returns the batch and the ended row.
+    /// rows in the scope ended in it ([`batch::end_other`]), so an old address does not stay
+    /// leased to the client until its end; returns the batch and the ended rows.
     fn build(
         &self,
         change: &PendingChange,
         now: Timestamp,
-    ) -> Result<(batch::LeaseBatch, Option<Lease>), BuildError> {
+    ) -> Result<(batch::LeaseBatch, Vec<Lease>), BuildError> {
         let node = self.shared.node;
         let table = self.shared.leases.read();
         let previous = table.lease(change.vrf, change.addr);
+        let key = (change.vrf, change.addr);
         let mut identity = [0u8; MAX_IDENTITY];
         let len = change.identity(&mut identity);
-        // Only a row elsewhere is decoded: a renewal finds its own.
-        let held = table
-            .by_client(change.scope, &identity[..len])
-            .filter(|own| (own.vrf, own.addr) != (change.vrf, change.addr))
-            .and_then(|own| table.lease(own.vrf, own.addr));
-        let change = batch::after_held(change, held.as_ref());
+        // Only a change that leaves its client active ends its other rows; a renewal has none.
+        let others = if change.state == BindingState::Active {
+            table.active_rows(change.scope, &identity[..len], key)
+        } else {
+            Vec::new()
+        };
+        let ended = batch::end_other(change, &others, node);
+        let ended_keys: Vec<_> = ended.iter().map(|(row, _)| (row.vrf, row.addr)).collect();
         let mut built = batch::build(
-            &change,
+            change,
             node,
             previous.as_ref(),
-            |lease| table.index_after(lease),
+            |lease| table.index_after(lease, &ended_keys),
             now,
         )?;
-        let ended = batch::end_other(&built.lease, held.as_ref(), node);
-        if let Some((row, event)) = &ended {
+        for (row, event) in &ended {
+            let at = (row.vrf, row.addr);
+            // The row as the table holds it, or the sweep (or another commit) that changed it
+            // since fails this batch: a row is never ended twice. An adopted row written
+            // outside the store has no revision to expect.
+            if let Some(revision) = table.row_revision(row.vrf, row.addr)
+                && revision != Revision::ZERO
+            {
+                built
+                    .batch
+                    .expect_typed(&tables::LEASES, &at, Some(revision));
+            }
             built
                 .batch
-                .put_typed(&tables::LEASES, &(row.vrf, row.addr), row)
+                .put_typed(&tables::LEASES, &at, row)
                 .and_then(|staged| batch::put_history(staged, event, None))
                 .map_err(|error| BuildError::Encode(error.to_string()))?;
         }
-        Ok((built, ended.map(|(row, _)| row)))
+        Ok((built, ended.into_iter().map(|(row, _)| row).collect()))
     }
 
     /// Builds the batch of a change and returns the future that commits it, or completes
@@ -598,7 +612,7 @@ impl Running {
                     {
                         let mut table = shared.leases.write();
                         table.apply_at(built.lease, committed.revision);
-                        if let Some(row) = ended {
+                        for row in ended {
                             table.apply_at(row, committed.revision);
                         }
                     }

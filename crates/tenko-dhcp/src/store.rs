@@ -144,12 +144,11 @@ impl MemLeaseStore {
     }
 
     /// Commits every queued change in order, one revision each, and returns how many it
-    /// took. The rows follow the rules of the production batch: the lease row (never back
-    /// in client time at its address, and an active one later than the client's other rows
-    /// in the scope), its history row at its client time, the client
-    /// index (moved when a client changes address, removed when another client takes the
-    /// address), and the client's other active row in the scope ended with
-    /// its expired history row.
+    /// took. The rows follow the rules of the production batch: the lease row (its event
+    /// after the address's last one), its history row at its client time, the client index
+    /// (moved when a client changes address, removed when another client takes the
+    /// address), and the client's other active rows in the scope ended with their expired
+    /// history rows.
     pub fn commit(&self) -> usize {
         let mut inner = self.lock();
         let mut count = 0;
@@ -168,24 +167,19 @@ impl MemLeaseStore {
             let len = change.identity(&mut identity);
             let identity = identity[..len].to_vec();
             let scope = change.scope;
-            let held = inner
-                .by_client
-                .get(&(scope, identity.clone()))
-                .filter(|own| (own.vrf, own.addr) != key)
-                .and_then(|own| inner.rows.get(&(own.vrf, own.addr)))
-                .cloned();
-            let change = batch::after_held(&change, held.as_ref());
+            let ended = batch::end_other(&change, inner.rows.values(), self.node);
             let lease = batch::lease_of(&change, self.node, previous.as_ref());
             let mut event = change.to_event(self.node);
             event.at = lease.cltt;
             inner.history.push(event);
-            if let Some((row, event)) = batch::end_other(&lease, held.as_ref(), self.node) {
+            for (row, event) in ended {
                 inner.rows.insert((row.vrf, row.addr), row);
                 inner.history.push(event);
             }
             inner.rows.insert(key, lease);
-            // The index points at each client's latest row in a scope: the changed client's,
-            // and the previous holder's, which may hold another row or none.
+            // The index points at each client's lease in a scope (its active row, then its
+            // latest): the changed client's, and the previous holder's, which may hold another
+            // row or none.
             if let Some(previous) = &previous {
                 inner.reindex(previous.scope, previous.client.identity());
             }

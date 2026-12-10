@@ -299,7 +299,7 @@ fn the_history_names_the_sender_and_the_row_keeps_its_identity() {
         &change,
         NodeId(1),
         Some(&previous),
-        |lease| tables.index.index_after(lease),
+        |lease| tables.index.index_after(lease, &[]),
         at(600),
     )
     .expect("built");

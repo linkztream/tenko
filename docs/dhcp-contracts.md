@@ -283,7 +283,7 @@ Where the code settles what the plan left to it (recorded in ADR 0019 and ADR 00
 - **The depth of a condition.** A policy's condition is AND or OR over terms and a class is OR over matches: a tree of depth two, which is what the Windows export holds and what Kea's `test` expressions express (P3-Q12).
 - **Exclusions under their scope.** `dhcp.exclusions` is keyed by scope and id, and the routes are `/dhcp/scopes/{prefix}/exclusions`.
 - **The commit hand-off.** `LeaseStore::submit` takes a fixed-capacity `PendingChange` and returns at once; completions come back by ticket. That is how the DORA path stays allocation-free up to the hand-off while the batch (rows, index, history) is built on the committer's side.
-- **The client index.** `dhcp.leases.by_client` holds a client's latest row in a scope (by `cltt`, then address), so the index is the same whatever order rows arrive in.
+- **The client index.** `dhcp.leases.by_client` holds a client's lease in a scope: its active row, then the latest `cltt`, then the highest address. The rank reads only the rows, never the clock, so the index is the same whatever order rows arrive in and on every node.
 - **Server-wide configuration.** Settings, shared networks, server-level options and policies and the export authorize on the `dhcp_scope` singleton, which scoped grants never reach.
 - **The Slice 9 values now.** `OptionKind` holds the IPv6 kinds and `Lease6` exists, so Slice 9 adds tables (additive) and no new enum values (no second format bump in the phase). WP9.2 broke this once, for the range role `dhcp_pd_pool` (format 5, below).
 - **The `UpdatePolicy` field `dhcp`** of ADR 0020 point 6 is WP8.3's: it changes the DNS zone row and its DTO, which WP7.0 leaves alone.

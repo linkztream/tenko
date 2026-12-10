@@ -103,8 +103,14 @@ async fn moved_client_is_known(back: u64) {
     // store, and a follower fed the batch's rows after the old row.
     let found = rows(store.as_ref()).await;
     let moved = &found.leases[&(world.vrf, new.addr)];
-    assert!(moved.cltt > old.cltt, "later than the old row");
-    assert_eq!(moved.ends, new.ends, "the end the client was told");
+    assert_eq!(
+        (moved.cltt, moved.ends),
+        (new.cltt, new.ends),
+        "its own times"
+    );
+    let ended = &found.leases[&(world.vrf, old.addr)];
+    assert_eq!(ended.state, BindingState::Expired);
+    assert!(ended.ends <= old.ends, "not later than the client was told");
     let identity = moved.client.identity();
     let target = Some(LeaseRef {
         vrf: world.vrf,

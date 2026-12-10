@@ -195,7 +195,8 @@ impl MemLeaseTable {
     }
 }
 
-/// The key of the client's row in a scope with the latest `cltt`, then the highest address.
+/// The key of the client's lease in a scope: its active row, then the latest `cltt`, then the
+/// highest address.
 pub(crate) fn latest_row(
     rows: &BTreeMap<(VrfId, Ipv4Addr), Lease>,
     scope: PrefixId,
@@ -203,7 +204,7 @@ pub(crate) fn latest_row(
 ) -> Option<(VrfId, Ipv4Addr)> {
     rows.iter()
         .filter(|(_, lease)| lease.scope == scope && lease.client.identity() == identity)
-        .max_by_key(|(key, lease)| (lease.cltt, key.1))
+        .max_by_key(|(key, lease)| (lease.state == BindingState::Active, lease.cltt, key.1))
         .map(|(key, _)| *key)
 }
 

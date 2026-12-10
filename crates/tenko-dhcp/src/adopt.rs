@@ -530,7 +530,7 @@ pub fn stage(
             &change,
             input.node,
             previous,
-            |l| scope.index.index_after(l),
+            |l| scope.index.index_after(l, &[]),
             now,
         );
         let mut built = match built {
@@ -686,7 +686,7 @@ pub fn restore(
         batch.expect_version(LEASES.name().clone(), key.clone(), Some(stored.revision));
         if let Some(bytes) = &image.before {
             let before = LEASES.decode(&bytes.0).map_err(StoreError::from)?;
-            batch::stage_index(&mut batch, scope.index.index_after(&before))?;
+            batch::stage_index(&mut batch, scope.index.index_after(&before, &[]))?;
             // The stored bytes, not a new encoding: byte-equal also for a row an older
             // release wrote.
             batch.put(LEASES.name().clone(), key.clone(), bytes.0.clone());

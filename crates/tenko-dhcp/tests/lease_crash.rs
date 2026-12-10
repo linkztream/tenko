@@ -1457,8 +1457,14 @@ async fn forge(
     } else {
         LeaseIndex::new()
     };
-    let built = batch::build(&change, NODE, None, |lease| index.index_after(lease), now)
-        .expect("the batch builds");
+    let built = batch::build(
+        &change,
+        NODE,
+        None,
+        |lease| index.index_after(lease, &[]),
+        now,
+    )
+    .expect("the batch builds");
     let committed = raft.propose(built.batch).await.expect("forged");
     raft.shutdown().await.expect("shuts down");
     drop(raft);

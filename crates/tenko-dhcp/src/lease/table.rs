@@ -5,7 +5,7 @@
 //! compact rows ([`super::row`]: the fields the DORA path reads inline, the client and the
 //! rest in one boxed byte string), and a client index by a keyed hash of the scope and the
 //! client identity whose entries list the addresses of that client's rows, so that moving
-//! the index to a client's latest row never scans the table. Two clients whose hashes
+//! the index to a client's lease (its active row, then its latest) never scans the table. Two clients whose hashes
 //! collide share an entry and each lookup keeps only the rows of the client asked for, so
 //! a collision costs a comparison, never a wrong answer. It follows the rules of the
 //! reference [`MemLeaseTable`](super::MemLeaseTable) (`tests/lease_table.rs` checks the
@@ -207,7 +207,7 @@ impl LeaseIndex {
             if out.contains_key(&entry) {
                 continue;
             }
-            if let Some((vrf, addr)) = self.best(row.scope, &identity[..len], None, None) {
+            if let Some((vrf, addr)) = self.best(row.scope, &identity[..len], None, &[], None) {
                 out.insert(entry, LeaseRef { vrf, addr });
             }
         }
@@ -374,21 +374,24 @@ impl LeaseIndex {
         }
     }
 
-    /// The client's row with the latest `cltt`, then the highest address, among its rows
-    /// in `scope` other than `skip`, and `extra` (a key and the `cltt` of a row about to be
-    /// written there). Does not allocate.
+    /// The client's lease in `scope`: its active row, then the latest `cltt`, then the highest
+    /// address, among its rows other than `skip`, with the rows at `ended` read as ended,
+    /// and `extra` (a key, whether its row is active, and the `cltt` of a row about to be
+    /// written there). The rank reads only the rows, never the clock, so every node builds
+    /// the same index. Does not allocate.
     fn best(
         &self,
         scope: PrefixId,
         identity: &[u8],
         skip: Option<Key>,
-        extra: Option<(Key, Timestamp)>,
+        ended: &[Key],
+        extra: Option<(Key, bool, Timestamp)>,
     ) -> Option<Key> {
-        let mut best: Option<(Timestamp, Ipv4Addr, Key)> = None;
-        let mut consider = |key: Key, cltt: Timestamp| {
-            let rank = (cltt, key.1);
-            if best.is_none_or(|(best_cltt, best_addr, _)| rank > (best_cltt, best_addr)) {
-                best = Some((cltt, key.1, key));
+        let mut best: Option<((bool, Timestamp, Ipv4Addr), Key)> = None;
+        let mut consider = |key: Key, active: bool, cltt: Timestamp| {
+            let rank = (active, cltt, key.1);
+            if best.is_none_or(|(held, _)| rank > held) {
+                best = Some((rank, key));
             }
         };
         let keys = self
@@ -403,25 +406,50 @@ impl LeaseIndex {
                 && row.scope == scope
                 && row.client().is(identity)
             {
-                consider(*key, row.cltt);
+                let active = row.state == BindingState::Active && !ended.contains(key);
+                consider(*key, active, row.cltt);
             }
         }
-        if let Some((key, cltt)) = extra {
-            consider(key, cltt);
+        if let Some((key, active, cltt)) = extra {
+            consider(key, active, cltt);
         }
-        best.map(|(_, _, key)| key)
+        best.map(|(_, key)| key)
+    }
+
+    /// The client's active rows in `scope`, other than the one at `skip`.
+    pub fn active_rows(
+        &self,
+        scope: PrefixId,
+        identity: &[u8],
+        skip: (VrfId, Ipv4Addr),
+    ) -> Vec<Lease> {
+        self.clients
+            .get(&self.client_hash(scope, identity))
+            .map_or(&[][..], Keys::as_slice)
+            .iter()
+            .filter(|key| **key != skip)
+            .filter_map(|key| {
+                let row = self.rows.get(key)?;
+                (row.scope == scope
+                    && row.state == BindingState::Active
+                    && row.client().is(identity))
+                .then(|| row.to_lease(key.0, key.1))
+            })
+            .collect()
     }
 
     /// The entries of the client index that applying `lease` in place of the row held at
     /// its address would change: the new client's entry when it moves, and the previous
-    /// holder's when another client held the address. The batch of a lease change writes
-    /// exactly these (`dhcp.leases.by_client`).
-    pub fn index_after(&self, lease: &Lease) -> Vec<IndexUpdate> {
+    /// holder's when another client held the address, with the rows at `ended` ending in
+    /// the same batch. The batch of a lease change writes exactly these
+    /// (`dhcp.leases.by_client`).
+    pub fn index_after(&self, lease: &Lease, ended: &[(VrfId, Ipv4Addr)]) -> Vec<IndexUpdate> {
         let key = (lease.vrf, lease.addr);
         let mut out = Vec::new();
         let identity = lease.client.identity();
-        let current = self.best(lease.scope, &identity, None, None);
-        let best = self.best(lease.scope, &identity, Some(key), Some((key, lease.cltt)));
+        let current = self.best(lease.scope, &identity, None, &[], None);
+        let extra = (key, lease.state == BindingState::Active, lease.cltt);
+        let best = self.best(lease.scope, &identity, Some(key), ended, Some(extra));
         if best != current {
             out.push(IndexUpdate {
                 scope: lease.scope,
@@ -434,8 +462,8 @@ impl LeaseIndex {
             let held_len = previous.client().identity(&mut held);
             let held_identity = &held[..held_len];
             if previous.scope != lease.scope || held_identity != identity.as_slice() {
-                let current = self.best(previous.scope, held_identity, None, None);
-                let best = self.best(previous.scope, held_identity, Some(key), None);
+                let current = self.best(previous.scope, held_identity, None, &[], None);
+                let best = self.best(previous.scope, held_identity, Some(key), &[], None);
                 if best != current {
                     out.push(IndexUpdate {
                         scope: previous.scope,
@@ -455,7 +483,7 @@ impl LeaseTable for LeaseIndex {
     }
 
     fn by_client(&self, scope: PrefixId, identity: &[u8]) -> Option<LeaseView<'_>> {
-        let (vrf, addr) = self.best(scope, identity, None, None)?;
+        let (vrf, addr) = self.best(scope, identity, None, &[], None)?;
         self.get(vrf, addr)
     }
 

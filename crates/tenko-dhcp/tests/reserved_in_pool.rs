@@ -268,16 +268,12 @@ impl Server {
     }
 
     /// The lease path's commit: the batch is built against the table's row and, as the
-    /// committer does, ends the client's other active row in the scope; both are applied.
+    /// committer does, ends the client's other active rows in the scope; all are applied.
     fn commit(&mut self, change: &PendingChange, now: Timestamp) -> Result<(), BuildError> {
         let previous = self.leases.lease(change.vrf, change.addr);
-        let held = self
-            .leases
-            .by_client(change.scope, &change.client().identity())
-            .and_then(|own| self.leases.lease(own.vrf, own.addr));
-        let change = batch::after_held(change, held.as_ref());
-        let built = batch::build(&change, NodeId(1), previous.as_ref(), |_| Vec::new(), now)?;
-        if let Some((row, event)) = batch::end_other(&built.lease, held.as_ref(), NodeId(1)) {
+        let ended = batch::end_other(change, self.leases.rows().values(), NodeId(1));
+        let built = batch::build(change, NodeId(1), previous.as_ref(), |_| Vec::new(), now)?;
+        for (row, event) in ended {
             self.leases.apply(row);
             self.ended.push(event);
         }

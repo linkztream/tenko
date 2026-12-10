@@ -299,7 +299,7 @@ impl Tables {
             change,
             NodeId(1),
             previous.as_ref(),
-            |lease| self.index.index_after(lease),
+            |lease| self.index.index_after(lease, &[]),
             at(600),
         )?;
         assert_eq!(built.history.client, change.client(), "the sender");

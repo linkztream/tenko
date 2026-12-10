@@ -1552,7 +1552,7 @@ async fn names_come_on_ack_and_go_on_release_and_expiry() {
 }
 
 /// A client given another address: the committer writes its new row and ends its old one
-/// in one batch (`batch::end_other`). The name's A record moves to the new address and the
+/// in one batch (as `batch::end_other` writes them). The name's A record moves to the new address and the
 /// DHCID stays, the old address loses its PTR and the new one gets it, whichever address
 /// the worker takes first.
 #[tokio::test]
@@ -1572,9 +1572,7 @@ async fn a_client_moved_to_another_address_moves_its_a_record_and_ptr() {
             .expect("row")
             .expect("lease");
         let moved = lab.lease(to, 1, Some(("laptop", ClientFqdn::FLAG_S)), None);
-        let (ended, _) =
-            tenko_dhcp::lease::batch::end_other(&moved, Some(&held), NodeId(1)).expect("ended");
-        assert_eq!(ended.state, BindingState::Expired);
+        let ended = tenko_dhcp::lease::expiry::expired(&held, NodeId(1), moved.cltt);
         lab.commit_all([moved, ended]).await;
         wait_until_async("the moved names", async || {
             lab.a(owner).await == vec![a_of(to)]

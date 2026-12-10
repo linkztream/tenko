@@ -219,8 +219,9 @@ impl ExpiryService {
                 if !is_due(&lease, now) {
                     continue;
                 }
-                let row = expired(&lease, self.node, now);
-                let event = LeaseEvent::of(&row, LeaseEventKind::Expired, now);
+                let (end, at) = super::batch::ending(lease.cltt, lease.ends, now);
+                let row = expired(&lease, self.node, end);
+                let event = LeaseEvent::of(&row, LeaseEventKind::Expired, at);
                 batch.expect_typed(&tables::LEASES, key, Some(revision));
                 batch.put_typed(&tables::LEASES, key, &row)?;
                 // ADR 0031: the lean history row, in the batch of the lease row itself.
