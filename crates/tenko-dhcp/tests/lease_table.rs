@@ -13,13 +13,14 @@ use lease_support::{NODE, addr, at, change, identity_of};
 use proptest::prelude::*;
 use tenko_core::{
     PrefixId, Revision, VrfId,
-    dhcp::{BindingState, Lease, LeaseEventKind},
+    dhcp::{BindingState, Lease, LeaseEventKind, LeaseRef},
 };
 use tenko_dhcp::{
     feed::{Change, Delta, DhcpData, FeedError, FeedEvent, MemFeed},
     lease::{
         LeaseFollower, LeaseIndex, LeaseTable, MemLeaseTable, SharedLeases, follow::index_from_data,
     },
+    store::{LeaseStore, MemLeaseStore, Ticket},
 };
 
 #[derive(Debug, Clone)]
@@ -111,6 +112,52 @@ proptest! {
                 for scope in scopes {
                     let identity = identity_of(client);
                     prop_assert_eq!(index.by_client(scope, &identity), reference.by_client(scope, &identity));
+                }
+            }
+        }
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(256))]
+
+    /// Grants at any client time, also the same as or earlier than a client's other row (a
+    /// clock step back): each client keeps at most one active row in the scope, and the
+    /// reference store's client index and a table built from its rows point at it.
+    #[test]
+    fn a_client_keeps_one_active_row_and_every_index_points_at_it(
+        grants in prop::collection::vec((0u8..4, 0u32..3, 0u64..4), 1..24),
+    ) {
+        let vrf = VrfId::generate();
+        let scope = PrefixId::generate();
+        let store = MemLeaseStore::with_capacity(NODE, 1);
+        for (ticket, (last, client, cltt)) in (0..).zip(grants) {
+            let grant = change(
+                LeaseEventKind::Granted, vrf, scope, addr(10 + last), client,
+                BindingState::Active, at(cltt), at(cltt + 600),
+            );
+            store.submit(&grant, Ticket(ticket)).expect("queued");
+            store.commit();
+            let rows = store.leases();
+            let mut table = LeaseIndex::new();
+            for row in rows.values() {
+                table.apply(row.clone());
+            }
+            let index = store.client_index();
+            for client in 0..3 {
+                let identity = identity_of(client);
+                let active: Vec<_> = rows
+                    .values()
+                    .filter(|row| row.client.identity() == identity && row.state == BindingState::Active)
+                    .map(|row| LeaseRef { vrf: row.vrf, addr: row.addr })
+                    .collect();
+                prop_assert!(active.len() <= 1, "{:?}", active);
+                if let Some(target) = active.first() {
+                    prop_assert_eq!(index.get(&(scope, identity.clone())), Some(target));
+                    prop_assert_eq!(
+                        table.by_client(scope, &identity).map(|row| LeaseRef { vrf: row.vrf, addr: row.addr }),
+                        Some(*target)
+                    );
                 }
             }
         }

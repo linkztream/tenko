@@ -388,9 +388,22 @@ impl World {
         now: Timestamp,
         scratch: &mut Scratch,
     ) -> Answer {
+        self.run_over(&self.leases, bytes, source, now, scratch)
+    }
+
+    /// Runs the engine on `bytes` at `now`, arriving from `source`, over the lease table
+    /// `leases` in place of the world's.
+    pub fn run_over(
+        &self,
+        leases: &dyn LeaseTable,
+        bytes: &[u8],
+        source: SocketAddrV4,
+        now: Timestamp,
+        scratch: &mut Scratch,
+    ) -> Answer {
         let ctx = Context {
             image: &self.image,
-            leases: &self.leases,
+            leases,
             offers: &self.offers,
             ownership: &SingleNode,
             allocator: &HashedAllocator,

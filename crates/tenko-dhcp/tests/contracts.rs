@@ -327,23 +327,36 @@ proptest! {
             // An address belongs to one scope, as it does to one prefix.
             let scope = scopes[usize::from(spec.addr % 2)];
             let addr = Ipv4Addr::new(192, 0, 2, 10 + spec.addr);
-            let pending_change = change(vrf, scope, addr, spec.client, spec.state, spec.cltt, spec.cltt + 60);
+            let mut pending_change = change(vrf, scope, addr, spec.client, spec.state, spec.cltt, spec.cltt + 60);
             prop_assert!(store.accepting());
             prop_assert_eq!(store.submit(&pending_change, Ticket(index as u64)), Ok(()));
-            // One bound row per client in a scope: an active change ends the client's
-            // latest row there (by client time, then address) when it is active elsewhere.
+            // A row never moves back in client time at its address, and an active one is
+            // the client's latest in the scope (by client time, then address): one
+            // nanosecond after the row it would not pass. It ends the client's other row
+            // there when that one is active.
+            let after = |cltt: Timestamp| cltt.checked_add(Duration::from_nanos(1)).expect("a time");
+            let at_address = |cltt: Timestamp, held: Option<&PendingChange>| match held {
+                Some(held) if held.cltt >= cltt => after(held.cltt),
+                _ => cltt,
+            };
+            pending_change.cltt = at_address(pending_change.cltt, model.get(&addr));
             let latest = model
                 .iter_mut()
                 .filter(|(_, held)| held.scope == scope && held.client() == pending_change.client())
-                .max_by_key(|(held_addr, held)| (held.cltt, **held_addr));
+                .max_by_key(|(held_addr, held)| (held.cltt, **held_addr))
+                .filter(|(held_addr, _)| **held_addr != addr);
             if let Some((held_addr, held)) = latest
                 && spec.state == BindingState::Active
-                && held.state == BindingState::Active
-                && *held_addr != addr
             {
-                held.state = BindingState::Expired;
-                ended.push(*held_addr);
+                if pending_change.cltt <= held.cltt {
+                    pending_change.cltt = after(held.cltt);
+                }
+                if held.state == BindingState::Active {
+                    held.state = BindingState::Expired;
+                    ended.push(*held_addr);
+                }
             }
+            pending_change.cltt = at_address(pending_change.cltt, model.get(&addr));
             model.insert(addr, pending_change.clone());
             pending.push(pending_change);
             if store.queued() == batch {

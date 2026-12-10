@@ -24,10 +24,10 @@ use std::{
 
 use tenko_core::{
     NodeId, PrefixId, Revision, VrfId,
-    dhcp::{Lease, LeaseEvent, LeaseRef, lease::MAX_IDENTITY},
+    dhcp::{BindingState, Lease, LeaseEvent, LeaseRef, lease::MAX_IDENTITY},
 };
 
-use crate::lease::PendingChange;
+use crate::lease::{PendingChange, batch};
 
 /// The caller's handle on a submitted change: the worker keeps its pending reply under it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -144,9 +144,11 @@ impl MemLeaseStore {
     }
 
     /// Commits every queued change in order, one revision each, and returns how many it
-    /// took. The rows follow the rules of the production batch: the lease row, the client
+    /// took. The rows follow the rules of the production batch: the lease row (never back
+    /// in client time at its address, and an active one later than the client's other rows
+    /// in the scope), its history row at its client time, the client
     /// index (moved when a client changes address, removed when another client takes the
-    /// address), a history row, and the client's other active row in the scope ended with
+    /// address), and the client's other active row in the scope ended with
     /// its expired history row.
     pub fn commit(&self) -> usize {
         let mut inner = self.lock();
@@ -162,17 +164,32 @@ impl MemLeaseStore {
             }
             let key = (change.vrf, change.addr);
             let previous = inner.rows.get(&key).cloned();
-            let lease = change.to_lease(self.node, previous.as_ref());
+            let lease_of =
+                |change: &PendingChange| batch::lease_of(change, self.node, previous.as_ref());
+            let mut lease = lease_of(&change);
             let mut identity = [0u8; MAX_IDENTITY];
             let len = change.identity(&mut identity);
             let identity = identity[..len].to_vec();
             let scope = lease.scope;
-            inner.history.push(change.to_event(self.node));
             let held = inner
                 .by_client
-                .get(&(scope, lease.client.identity()))
-                .and_then(|own| inner.rows.get(&(own.vrf, own.addr)));
-            if let Some((row, event)) = crate::lease::batch::end_other(&lease, held, self.node) {
+                .get(&(scope, identity.clone()))
+                .filter(|own| (own.vrf, own.addr) != key)
+                .and_then(|own| inner.rows.get(&(own.vrf, own.addr)))
+                .cloned();
+            if let Some(held) = &held
+                && lease.state == BindingState::Active
+                && lease.cltt <= held.cltt
+            {
+                lease = lease_of(&PendingChange {
+                    cltt: batch::just_after(held.cltt),
+                    ..change.clone()
+                });
+            }
+            let mut event = change.to_event(self.node);
+            event.at = lease.cltt;
+            inner.history.push(event);
+            if let Some((row, event)) = batch::end_other(&lease, held.as_ref(), self.node) {
                 inner.rows.insert((row.vrf, row.addr), row);
                 inner.history.push(event);
             }

@@ -181,17 +181,7 @@ pub fn build(
     if held_by_other(change, previous, now) {
         return Err(BuildError::HeldByOther);
     }
-    let mut lease = change.to_lease(node, previous);
-    // A row never moves back in client time, so that the table's rule (the later `cltt`
-    // wins) and the store agree even if the clock stepped back, and never stays at it, so
-    // that its history row (keyed by `cltt`) never takes the older event's key; its end
-    // stays the one the client was told.
-    if let Some(previous) = previous
-        && previous.cltt >= lease.cltt
-    {
-        lease.cltt = just_after(previous.cltt);
-        lease.granted = lease.granted.map(|granted| granted.min(lease.cltt));
-    }
+    let lease = lease_of(change, node, previous);
     let encode = |error: StoreError| BuildError::Encode(error.to_string());
     let mut batch = WriteBatch::new(Principal::system(SystemComponent::Dhcp), now);
     batch
@@ -205,6 +195,22 @@ pub fn build(
         history,
         lease,
     })
+}
+
+/// The row after `change` in place of `previous`, the row held at its address. A row never
+/// moves back in client time, so that the table's rule (the later `cltt` wins) and the
+/// store agree even if the clock stepped back, and never stays at it, so that its history
+/// row (keyed by `cltt`) never takes the older event's key; its end stays the one the
+/// client was told.
+pub(crate) fn lease_of(change: &PendingChange, node: NodeId, previous: Option<&Lease>) -> Lease {
+    let mut lease = change.to_lease(node, previous);
+    if let Some(previous) = previous
+        && previous.cltt >= lease.cltt
+    {
+        lease.cltt = just_after(previous.cltt);
+        lease.granted = lease.granted.map(|granted| granted.min(lease.cltt));
+    }
+    lease
 }
 
 /// The client's other row that a change ends: one bound row per client in a scope, as the

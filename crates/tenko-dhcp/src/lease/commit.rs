@@ -50,7 +50,7 @@ use std::{
 use futures::{StreamExt, future::BoxFuture, stream::FuturesUnordered};
 use tenko_core::{
     NodeId, Revision, Timestamp,
-    dhcp::{Lease, lease::MAX_IDENTITY, tables},
+    dhcp::{BindingState, Lease, lease::MAX_IDENTITY, tables},
 };
 use tenko_store::{Store, StoreError};
 use tokio::sync::Notify;
@@ -523,18 +523,35 @@ impl Running {
         let node = self.shared.node;
         let table = self.shared.leases.read();
         let previous = table.lease(change.vrf, change.addr);
-        let mut built = batch::build(
-            change,
-            node,
-            previous.as_ref(),
-            |lease| table.index_after(lease),
-            now,
-        )?;
+        let mut identity = [0u8; MAX_IDENTITY];
+        let len = change.identity(&mut identity);
         // Only a row elsewhere is decoded: a renewal finds its own.
         let held = table
-            .by_client(built.lease.scope, &built.lease.client.identity())
-            .filter(|own| (own.vrf, own.addr) != (built.lease.vrf, built.lease.addr))
+            .by_client(change.scope, &identity[..len])
+            .filter(|own| (own.vrf, own.addr) != (change.vrf, change.addr))
             .and_then(|own| table.lease(own.vrf, own.addr));
+        let batch_of = |change: &PendingChange| {
+            batch::build(
+                change,
+                node,
+                previous.as_ref(),
+                |lease| table.index_after(lease),
+                now,
+            )
+        };
+        let mut built = batch_of(change)?;
+        // A client's active row is its latest in the scope, also after a clock step back, so
+        // that every client index (this batch's, a rebuild's, a follower's) points at it
+        // and its other row ends before it; built once more in that rare case.
+        if let Some(held) = &held
+            && built.lease.state == BindingState::Active
+            && built.lease.cltt <= held.cltt
+        {
+            built = batch_of(&PendingChange {
+                cltt: batch::just_after(held.cltt),
+                ..change.clone()
+            })?;
+        }
         let ended = batch::end_other(&built.lease, held.as_ref(), node);
         if let Some((row, event)) = &ended {
             built
