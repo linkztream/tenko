@@ -220,42 +220,108 @@ fn option_61_of_the_key_beats_the_mac_reservation_of_the_chaddr() {
 
 /// The upgrade case: a client with option 61 `ff` and S held the MAC reservation's address
 /// P before the key's reservation R won over it. Its INIT-REBOOT or rebinding at P gets one
-/// NAK (P is no longer its reservation, and the scope is authoritative); its DISCOVER then
-/// gets R and its REQUEST of R is acknowledged. The row at P stays until it ends: no other
-/// client wants P except the MAC's own forms, whose reservation it is.
+/// NAK in an authoritative scope and no answer in one that is not (a takeover's scope), where
+/// it keeps P unrenewed until that lease ends; its DISCOVER then gets R and its REQUEST of R
+/// is acknowledged. The row at P stays until it ends: no other client wants P except the
+/// MAC's own forms, whose reservation it is.
 #[test]
-fn a_client_holding_the_mac_reservation_moves_to_the_key_one_after_one_nak() {
+fn a_client_holding_the_mac_reservation_moves_to_the_key_one() {
     let m = mac(0x20);
     let p = ip("192.0.2.20");
     let key = [0x02, 0x50, 0x4c, 0x00, 0x09, 0x41, 0x42];
     let keyed: Form = (m, Some([&[0xff][..], &key].concat()));
-    let mut tables = reserved(&key, true);
-    put(&mut tables, &keyed, p);
-    let nak = |action: Action| {
-        matches!(
-            action,
-            Action::Reply {
-                kind: MessageType::Nak,
-                ..
+    for authoritative in [true, false] {
+        let mut tables = reserved(&key, authoritative);
+        put(&mut tables, &keyed, p);
+        let refused = |action: Action| {
+            if authoritative {
+                matches!(
+                    action,
+                    Action::Reply {
+                        kind: MessageType::Nak,
+                        ..
+                    }
+                )
+            } else {
+                action == Action::Ignore(IgnoreReason::NotAuthoritative)
             }
-        )
-    };
-    let mut rebind = ask(&keyed, MessageType::Request);
-    rebind.broadcast = true;
-    rebind.ciaddr = Some(p);
-    for asking in [reboot(&keyed, p), rebind] {
-        let (action, _) = tables.run(&asking);
-        assert!(nak(action), "{action:?}");
+        };
+        let mut rebind = ask(&keyed, MessageType::Request);
+        rebind.broadcast = true;
+        rebind.ciaddr = Some(p);
+        for asking in [reboot(&keyed, p), rebind] {
+            let (action, _) = tables.run(&asking);
+            assert!(refused(action), "{authoritative} {action:?}");
+        }
+        assert_eq!(tables.offer(&discover(&keyed)), Some(RESERVED));
+        let (action, change) = tables.run(&select(&keyed, RESERVED));
+        assert!(is_ack(action), "{authoritative} {action:?}");
+        tables.commit(&change).expect("committed");
+        let (action, _) = tables.run(&reboot(&keyed, RESERVED));
+        assert!(is_ack(action), "{authoritative} {action:?}");
+        assert_eq!(tables.held(p).client.identity(), identity_of(&keyed));
+        // The machine without option 61 still gets P, the row there being its MAC's.
+        assert_eq!(tables.offer(&discover(&(m, None))), Some(p));
     }
-    assert_eq!(tables.offer(&discover(&keyed)), Some(RESERVED));
-    let (action, change) = tables.run(&select(&keyed, RESERVED));
+}
+
+/// Option 61 of type `00` or `ff` whose six-octet body is another machine's MAC address Y,
+/// with a reservation by Windows' key Y: the client takes that reservation ahead of the
+/// reservation of its own MAC address, as Windows matched it.
+#[test]
+fn option_61_carrying_another_mac_takes_that_key_before_its_own_mac() {
+    let m = mac(0x20);
+    let y = mac(0x21);
+    let tables = reserved(&y, true);
+    for kind in [0x00, 0xff] {
+        let form: Form = (m, Some([&[kind][..], &y].concat()));
+        assert_eq!(
+            tables.offer(&discover(&form)),
+            Some(RESERVED),
+            "{kind:#04x}"
+        );
+    }
+    assert_eq!(tables.offer(&discover(&(m, None))), Some(ip("192.0.2.20")));
+}
+
+/// The documented limit: a machine with a reservation by MAC M in one scope and one by
+/// Windows' key M in a sibling scope of its shared network (IPAM refuses the pair within one
+/// scope) gets two addresses: its network boot without option 61 gets the MAC's, its
+/// operating system with option 61 `01` and M the key's. The operator keeps one of the two.
+#[test]
+fn a_mac_and_a_key_reservation_in_sibling_scopes_split_a_network_boot() {
+    let m = mac(0x20);
+    let by_key = ip("198.51.100.40");
+    let mut tables = Tables::new();
+    let held = reservation(&tables.world, by_key, marked(&m));
+    let shared = Some(tenko_core::dhcp::SharedNetworkId::generate());
+    tables
+        .world
+        .reserve(|scope| scope.shared_network = shared, [held]);
+    let firmware: Form = (m, None);
+    let system: Form = (m, Some([&[1][..], &m].concat()));
+    assert_eq!(tables.offer(&discover(&firmware)), Some(ip("192.0.2.20")));
+    assert_eq!(tables.offer(&discover(&system)), Some(by_key));
+}
+
+/// The residual of a reservation by Windows' key S: a host that sends S under another type
+/// octet and `chaddr` is its client too, and takes R from the client of S that holds a bound
+/// lease there.
+#[test]
+fn another_form_of_the_key_takes_the_reserved_address_from_a_bound_lease() {
+    let key = [0x02, 0x50, 0x4c, 0x00, 0x09, 0x41, 0x42];
+    let holder: Form = (mac(0x30), Some([&[1][..], &key].concat()));
+    let claimant: Form = (mac(0x31), Some([&[0xff][..], &key].concat()));
+    let mut tables = reserved(&key, true);
+    put(&mut tables, &holder, RESERVED);
+    assert_eq!(tables.offer(&discover(&claimant)), Some(RESERVED));
+    let (action, change) = tables.run(&select(&claimant, RESERVED));
     assert!(is_ack(action), "{action:?}");
-    tables.commit(&change).expect("committed");
-    let (action, _) = tables.run(&reboot(&keyed, RESERVED));
-    assert!(is_ack(action), "{action:?}");
-    assert_eq!(tables.held(p).client.identity(), identity_of(&keyed));
-    // The machine without option 61 still gets P, the row there being its MAC's.
-    assert_eq!(tables.offer(&discover(&(m, None))), Some(p));
+    tables.commit(&change).expect("the commit replaces the row");
+    assert_eq!(
+        tables.held(RESERVED).client.identity(),
+        identity_of(&claimant)
+    );
 }
 
 /// i2: the client's row at its reservation under another type octet (i1, `00` and S) is
