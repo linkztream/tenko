@@ -2419,8 +2419,9 @@ export type MessageKey =
   | "dhcp.reservations.state_scope_disabled"
   | "dhcp.reservations.state_served"
   | "dhcp.reservations.title"
-  | "dhcp.reservations.windows_after_cutover"
   | "dhcp.reservations.windows_hint"
+  | "dhcp.reservations.windows_mirrored"
+  | "dhcp.reservations.windows_mirrors_unreadable"
   | "dhcp.reservations.windows_replace"
   | "dhcp.reserve.check.client_id"
   | "dhcp.reserve.check.host_name"
@@ -2484,6 +2485,7 @@ export type MessageKey =
   | "dhcp.reserve.will.nothing"
   | "dhcp.reserve.will.scope_disabled"
   | "dhcp.reserve.will.scope_served"
+  | "dhcp.reserve.will.windows_key_replaced"
   | "dhcp.scope.create"
   | "dhcp.scope.create_title"
   | "dhcp.scope.created"
@@ -9167,6 +9169,7 @@ export interface MessageArgs {
   "dhcp.reserve.will.not_serving": { cidr: string | number };
   "dhcp.reserve.will.scope_disabled": { cidr: string | number };
   "dhcp.reserve.will.scope_served": { cidr: string | number };
+  "dhcp.reserve.will.windows_key_replaced": { name: string | number };
   "dhcp.scope.created": { network: string | number };
   "dhcp.scope.delete_body": { network: string | number };
   "dhcp.scope.delete_title": { network: string | number };
@@ -12861,8 +12864,9 @@ export const messageKeys: readonly MessageKey[] = [
   "dhcp.reservations.state_scope_disabled",
   "dhcp.reservations.state_served",
   "dhcp.reservations.title",
-  "dhcp.reservations.windows_after_cutover",
   "dhcp.reservations.windows_hint",
+  "dhcp.reservations.windows_mirrored",
+  "dhcp.reservations.windows_mirrors_unreadable",
   "dhcp.reservations.windows_replace",
   "dhcp.reserve.check.client_id",
   "dhcp.reserve.check.host_name",
@@ -12926,6 +12930,7 @@ export const messageKeys: readonly MessageKey[] = [
   "dhcp.reserve.will.nothing",
   "dhcp.reserve.will.scope_disabled",
   "dhcp.reserve.will.scope_served",
+  "dhcp.reserve.will.windows_key_replaced",
   "dhcp.scope.create",
   "dhcp.scope.create_title",
   "dhcp.scope.created",

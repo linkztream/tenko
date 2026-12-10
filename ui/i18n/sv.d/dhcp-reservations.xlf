@@ -80,15 +80,19 @@
       </unit>
       <unit id="dhcp.reservations.windows_hint">
         <notes><note category="description">Hint under a Windows key on the host page: which clients it matches.</note></notes>
-        <segment><source>Imported from a Windows DHCP server. It matches a client whose client identifier, without its first octet, is this value. Without a client identifier, it matches a client whose MAC address is this value.</source><target>Importerad från en Windows DHCP-server. Den matchar en klient vars klientidentifierare utan första oktetten är detta värde. Utan klientidentifierare matchar den en klient vars MAC-adress är detta värde.</target></segment>
+        <segment><source>Imported from a Windows DHCP server. It matches a client whose client identifier, without its first octet, is this value. Without a client identifier, it matches a client whose MAC address is this value.</source><target>Importerad från en Windows-DHCP-server. Den matchar en klient vars klientidentifierare utan första oktetten är detta värde. Utan klientidentifierare matchar den en klient vars MAC-adress är detta värde.</target></segment>
       </unit>
       <unit id="dhcp.reservations.windows_replace">
         <notes><note category="description">Button: open the reserve dialog with the identifier of the active lease, which replaces the Windows key.</note></notes>
         <segment><source>Use the lease's identifier</source><target>Använd lånets identifierare</target></segment>
       </unit>
-      <unit id="dhcp.reservations.windows_after_cutover">
-        <notes><note category="description">Why the button that replaces a Windows key is not offered: a mirror of a Windows DHCP server covers the scope, or the mirrors cannot be read.</note></notes>
-        <segment><source>Replace the key with the lease's identifier after the cut-over. Until then, a takeover can compare this reservation with the Windows server's.</source><target>Byt nyckeln mot lånets identifierare efter övergången. Till dess kan ett övertagande jämföra den här reservationen med Windows-serverns.</target></segment>
+      <unit id="dhcp.reservations.windows_mirrored">
+        <notes><note category="description">Why the button that replaces a Windows key is not offered: a mirror of a Windows DHCP server covers the scope.</note></notes>
+        <segment><source>A mirror of a Windows DHCP server covers this scope. Replace the key once the mirror is deleted (the takeover's last step).</source><target>En spegel av en Windows-DHCP-server täcker omfånget. Byt nyckeln när spegeln är borttagen (övertagandets sista steg).</target></segment>
+      </unit>
+      <unit id="dhcp.reservations.windows_mirrors_unreadable">
+        <notes><note category="description">Why the button that replaces a Windows key is not offered: the mirrors could not be read.</note></notes>
+        <segment><source>You may not read the mirrors, so it cannot be checked whether a takeover still compares this reservation.</source><target>Du får inte läsa speglarna, så det går inte att kontrollera om ett övertagande fortfarande jämför den här reservationen.</target></segment>
       </unit>
       <unit id="hosts.filter.windows_key">
         <notes><note category="description">Filter chip on the hosts list: only hosts with an interface that carries a Windows key.</note></notes>

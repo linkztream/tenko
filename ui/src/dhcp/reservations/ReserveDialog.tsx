@@ -31,7 +31,7 @@ import type { Lease } from "../leases/model";
 import { clientIdOf, macOf } from "../leases/model";
 import { describedBy, Field } from "../Parts";
 import { dhcpPaths } from "../paths";
-import HostReservations, { roleServes } from "./HostReservations";
+import HostReservations, { optional, roleServes } from "./HostReservations";
 import {
   DEFAULT_INTERFACE,
   draftProblems,
@@ -80,16 +80,6 @@ function localized(args: Readonly<Record<string, string>> | undefined): Record<s
   if (out.status) out.status = tDynamic(`dhcp.reserve.status.${out.status}`) ?? out.status;
   if (out.mode) out.mode = tDynamic(`dhcp.reserve.mode.${out.mode}`) ?? out.mode;
   return out;
-}
-
-/** A read the dialog can do without: its failure leaves the prefill empty. */
-async function optional<T>(read: Promise<T>): Promise<T | undefined> {
-  try {
-    return await read;
-  } catch (err) {
-    if (err instanceof DOMException && err.name === "AbortError") throw err;
-    return undefined;
-  }
 }
 
 /** The IPAM address with this value in the VRF, with its host. */
@@ -293,10 +283,6 @@ function ReserveForm(props: { data: Loaded; fromLease: boolean; onClose: () => v
     const c = ctx();
     return c ? preview(draft(), c) : [];
   });
-  const keyRetyped = () => {
-    const c = ctx();
-    return !!c && windowsSame(draft(), c);
-  };
   const blocked = () => !ctx() || outside() || (draft().host !== "new" && interfaces.loading);
 
   const save = async (event: Event) => {
@@ -448,7 +434,7 @@ function ReserveForm(props: { data: Loaded; fromLease: boolean; onClose: () => v
           onInput={(e) => set("clientId", e.currentTarget.value)}
         />
       </Field>
-      <Show when={keyRetyped()}>
+      <Show when={ctx() && windowsSame(draft(), ctx()!)}>
         <Notice kind="warn" role="status" testid="reserve-windows-same">
           {t("dhcp.reserve.check.windows_same")}
         </Notice>

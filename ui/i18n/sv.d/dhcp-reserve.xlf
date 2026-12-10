@@ -266,6 +266,10 @@
         <notes><note category="description">Warning: the typed client identifier is the interface's Windows key itself.</note></notes>
         <segment><source>This is the Windows key itself. A client sends it after a type octet, so a reservation by this value does not match the client. Use the lease's client identifier.</source><target>Det här är själva Windows-nyckeln. En klient skickar den efter en typoktett, så en reservation med detta värde matchar inte klienten. Använd lånets klientidentifierare.</target></segment>
       </unit>
+      <unit id="dhcp.reserve.will.windows_key_replaced">
+        <notes><note category="description">Preview: the interface's Windows key is removed, because it gets a MAC address or a client identifier.</note></notes>
+        <segment><source>Interface {name} no longer keeps its Windows key.</source><target>Gränssnittet {name} behåller inte längre sin Windows-nyckel.</target></segment>
+      </unit>
     </group>
   </file>
 </xliff>

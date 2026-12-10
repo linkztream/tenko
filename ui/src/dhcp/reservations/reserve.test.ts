@@ -148,4 +148,12 @@ describe("the Windows key typed again", () => {
     expect(windowsSame(draft({ mac: "", clientId: "" }), windows)).toBe(false);
     expect(windowsSame(draft({ clientId: "01:00:00:5e:10:00:01" }), ctx())).toBe(false);
   });
+
+  it("says in the preview that the key goes, and sends no key and no cleared client identifier", () => {
+    const d = draft({ mac: "02:00:5e:10:00:01", clientId: "01:02:00:5e:10:00:01" });
+    expect(keys(d, windows)).toContain("dhcp.reserve.will.windows_key_replaced");
+    expect(keys(d, ctx())).not.toContain("dhcp.reserve.will.windows_key_replaced");
+    expect(reserveRequest(d, windows).body).toEqual({ host: "h1", interface: "i1", mac: "02:00:5e:10:00:01", client_id: "0102005e100001", status: "active" });
+    expect(reserveRequest(draft({ clientId: "" }), windows).body).not.toHaveProperty("client_id");
+  });
 });

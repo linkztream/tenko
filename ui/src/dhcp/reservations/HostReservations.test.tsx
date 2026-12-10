@@ -4,8 +4,9 @@
 // where DHCP is off or not readable, and a lease that arrives while the page is open. DHCPv6 (WP9.4):
 // a reservation keyed by the interface's DUID, one keyed by its MAC address, an address without
 // either, and a lease held by another DUID or another MAC address. A Windows key: the hint, and the
-// replace by the lease's identifier offered, kept until the cut-over under a mirror, or absent.
-import { screen, waitFor, within } from "@solidjs/testing-library";
+// replace by the lease's identifier offered, held while a mirror covers the scope or the mirrors
+// cannot be read, or absent where the principal may not reserve or the lease is not the client's.
+import { cleanup, screen, waitFor, within } from "@solidjs/testing-library";
 import { http, HttpResponse } from "msw";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { events, type ApiEvent } from "../../api/events";
@@ -17,6 +18,7 @@ import { dhcpState } from "../../api/mock/routes-dhcp";
 import { seedMirror } from "../../api/mock/routes-migrate";
 import { docMac, grantMockLease } from "../../api/mock/routes-dhcp-leases";
 import type { Address, Host, Interface } from "../../api/types";
+import type { MirrorItem } from "../../migrate/api";
 import { axeViolations } from "../../app/testing/axe";
 import { renderRoute } from "../../app/testing/render";
 import { signInAlex } from "../../auth/account/testkit";
@@ -390,59 +392,104 @@ describe("a reservation keyed by a Windows key", () => {
   const windows = () => eth0({ mac: null, windows_key: "00005e005329" });
   const served = () => addr("192.0.2.41", { prefix: DHCP_IDS.lan });
   const replace = (row: HTMLElement) => within(row).queryByTestId("host-reservation-windows-replace");
+  const wait = (row: HTMLElement) => within(row).queryByTestId("host-reservation-windows-wait");
+  const STAMP = { at: "2026-11-01T08:00:00Z", by: { kind: "system", component: "api" } } as unknown as MirrorItem["created"];
+  const mirror: MirrorItem = {
+    id: "0190d1c2-0000-7000-8000-00000000a001",
+    name: "dc1",
+    kind: "windows-dhcp",
+    token: "0190d1c2-0000-7000-8000-00000000a002",
+    account: "0190d1c2-0000-7000-8000-00000000a003",
+    created: STAMP,
+    updated: STAMP,
+    stale: false,
+    losses_open: 0,
+    scopes: [{ cidr: "192.0.2.0/24", active: true }],
+  };
+  /** Counts the requests for the mirrors from here on. */
+  const mirrorReads = () => {
+    let count = 0;
+    server.events.on("request:start", ({ request }) => {
+      if (new URL(request.url).pathname === "/api/v1/migrate/mirrors") count += 1;
+    });
+    return () => count;
+  };
+  const shown = async (interfaces = [windows()], addresses = [served()]) => {
+    cleanup();
+    const view = show(interfaces, addresses);
+    await loaded();
+    await settled(addresses[0]!.ip);
+    return { view, row: rowOf(addresses[0]!.ip) };
+  };
+
+  afterEach(() => server.events.removeAllListeners());
 
   it("shows the key in hex with what it matches, and offers the lease's identifier for its client's lease", async () => {
     // The mock lease's client identifier is 01 and the MAC address: without its first octet it is the key.
     grantMockLease({ mac: MAC, addr: "192.0.2.41" });
-    const view = show([windows()], [served()]);
-    await loaded();
-    await settled("192.0.2.41");
-    const row = rowOf("192.0.2.41");
+    const reads = mirrorReads();
+    const { view, row } = await shown();
+    expect(reads()).toBeGreaterThan(0);
     expect(within(row).getByTestId("host-reservation-identity").dataset.kind).toBe("windows");
     expect(within(row).getByTestId("host-reservation-identity").textContent).toBe(`Windows key ${MAC}`);
     expect(within(row).getByTestId("host-reservation-windows-hint").textContent).toContain("without its first octet");
     expect(row.dataset.mismatch).toBeUndefined();
     expect(replace(row)?.textContent).toBe("Use the lease's identifier");
-    expect(within(row).queryByTestId("host-reservation-windows-after-cutover")).toBeNull();
+    expect(wait(row)).toBeNull();
     expect(await axeViolations(view.container)).toEqual([]);
   });
 
-  it("keeps the replace for after the cut-over while a mirror covers the scope", async () => {
-    seedMirror({ item: { id: "0190d1c2-0000-7000-8000-00000a000001", name: "dhcp-1", kind: "windows-dhcp", losses_open: 0, stale: false, scopes: [{ cidr: "192.0.2.0/24", active: true }] } as never });
+  it("waits for the mirror's deletion while a mirror covers the scope", async () => {
+    seedMirror({ item: mirror });
     grantMockLease({ mac: MAC, addr: "192.0.2.41" });
-    show([windows()], [served()]);
-    await loaded();
-    await settled("192.0.2.41");
-    const row = rowOf("192.0.2.41");
+    const { row } = await shown();
     expect(replace(row)).toBeNull();
-    expect(within(row).getByTestId("host-reservation-windows-after-cutover").textContent).toContain("after the cut-over");
+    expect(wait(row)?.dataset.key).toBe("dhcp.reservations.windows_mirrored");
+    expect(wait(row)?.textContent).toBe("A mirror of a Windows DHCP server covers this scope. Replace the key once the mirror is deleted (the takeover's last step).");
   });
 
-  it("keeps the replace for after the cut-over when the mirrors cannot be read", async () => {
+  it("says it cannot check when the mirrors cannot be read, and offers nothing", async () => {
     server.use(http.get("/api/v1/migrate/mirrors", () => problem(403, "auth.forbidden")));
     grantMockLease({ mac: MAC, addr: "192.0.2.41" });
-    show([windows()], [served()]);
-    await loaded();
-    await settled("192.0.2.41");
-    expect(replace(rowOf("192.0.2.41"))).toBeNull();
-    expect(within(rowOf("192.0.2.41")).getByTestId("host-reservation-windows-after-cutover")).toBeTruthy();
+    const { row } = await shown();
+    expect(replace(row)).toBeNull();
+    expect(wait(row)?.dataset.key).toBe("dhcp.reservations.windows_mirrors_unreadable");
+    expect(wait(row)?.textContent).toBe("You may not read the mirrors, so it cannot be checked whether a takeover still compares this reservation.");
   });
 
-  it("offers nothing without a lease", async () => {
-    show([windows()], [served()]);
-    await loaded();
-    await settled("192.0.2.41");
-    expect(replace(rowOf("192.0.2.41"))).toBeNull();
-    expect(within(rowOf("192.0.2.41")).queryByTestId("host-reservation-windows-after-cutover")).toBeNull();
+  it("offers nothing without a lease, for an expired lease, or for another client's lease", async () => {
+    let { row } = await shown();
+    expect(replace(row)).toBeNull();
+    expect(wait(row)).toBeNull();
+    grantMockLease({ mac: MAC, addr: "192.0.2.42" }).state = "expired";
+    ({ row } = await shown([windows()], [addr("192.0.2.42", { prefix: DHCP_IDS.lan })]));
+    expect(row.dataset.lease).toBe("expired");
+    expect(replace(row)).toBeNull();
+    grantMockLease({ mac: OTHER_MAC, addr: "192.0.2.43" });
+    ({ row } = await shown([windows()], [addr("192.0.2.43", { prefix: DHCP_IDS.lan })]));
+    expect(row.dataset.mismatch).toBe("true");
+    expect(replace(row)).toBeNull();
   });
 
-  it("warns about another client's lease and offers nothing for it", async () => {
-    grantMockLease({ mac: OTHER_MAC, addr: "192.0.2.41" });
-    show([windows()], [served()]);
-    await loaded();
-    await settled("192.0.2.41");
-    expect(rowOf("192.0.2.41").dataset.mismatch).toBe("true");
-    expect(replace(rowOf("192.0.2.41"))).toBeNull();
+  it("offers nothing where the principal may not reserve, and then does not read the mirrors", async () => {
+    grantMockLease({ mac: MAC, addr: "192.0.2.41" });
+    // An address whose IPAM prefix has no scope: the views do not offer to reserve it.
+    let { row } = await shown([windows()], [addr("192.0.2.41", { prefix: "p" })]);
+    expect(replace(row)).toBeNull();
+    expect(wait(row)).toBeNull();
+    await signInWithRoles(["viewer"]);
+    grantMockLease({ mac: MAC, addr: "192.0.2.41" });
+    const reads = mirrorReads();
+    ({ row } = await shown());
+    expect(replace(row)).toBeNull();
+    expect(wait(row)).toBeNull();
+    expect(reads()).toBe(0);
+  });
+
+  it("does not read the mirrors for a host without a Windows key", async () => {
+    const reads = mirrorReads();
+    await shown([eth0()], [served()]);
+    expect(reads()).toBe(0);
   });
 });
 

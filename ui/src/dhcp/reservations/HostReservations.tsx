@@ -91,14 +91,19 @@ function leaseToReplace(row: ReservationRow, result: LeaseResult | undefined): L
   return heldByReserved(row.identity, row.iface, result.lease) ? result.lease : undefined;
 }
 
-/** The networks the mirrors cover; undefined when the principal may not read them or the read failed. */
-async function mirroredNetworks(signal: AbortSignal): Promise<Set<string> | undefined> {
+/** A read the view can do without: undefined when it fails (an abort still throws). */
+export async function optional<T>(read: Promise<T>): Promise<T | undefined> {
   try {
-    return new Set((await listMirrors(signal)).flatMap((m) => (m.scopes ?? []).map((s) => s.cidr)));
+    return await read;
   } catch (err) {
     if (err instanceof DOMException && err.name === "AbortError") throw err;
     return undefined;
   }
+}
+
+/** The networks the mirrors cover. */
+async function mirroredNetworks(signal: AbortSignal): Promise<Set<string>> {
+  return new Set((await listMirrors(signal)).flatMap((m) => (m.scopes ?? []).map((s) => s.cidr)));
 }
 
 /** Who holds the lease that is not the reservation's client: the DUID when the reservation is keyed by one, else the MAC address (or the DUID of a client without one). */
@@ -245,7 +250,8 @@ export default function HostReservations(props: { host: Host; interfaces: readon
       const results = await Promise.all(wanted.map((r) => readLease(r.address, signal)));
       const leases = new Map<string, LeaseResult>();
       wanted.forEach((r, i) => leases.set(keyOf(r.address), results[i] ?? { kind: "failed" }));
-      const mirrored = rows.some((r) => r.identity?.kind === "windows") ? await mirroredNetworks(signal) : new Set<string>();
+      // Only a principal who may reserve is offered the replace, so only such a one reads the mirrors.
+      const mirrored = mayWriteDhcp() && rows.some((r) => r.identity?.kind === "windows") ? await optional(mirroredNetworks(signal)) : new Set<string>();
       return { value: { scopes: scopes.items, serving, leases, mirrored }, revision: scopes.revision };
     },
   });
@@ -269,8 +275,14 @@ export default function HostReservations(props: { host: Host; interfaces: readon
     return d ? reservationRows(props.interfaces, props.addresses, d.scopes, d.serving) : undefined;
   });
   const scopeIndex = createMemo(() => new Map((data()?.scopes ?? []).map((s) => [s.prefix, s] as const)));
-  // Unknown mirrors count as covering: the replace waits for the cut-over rather than break a takeover.
-  const covered = (row: ReservationRow) => !row.scope || (data()?.mirrored?.has(row.scope.cidr) ?? true);
+  const replaceable = (row: ReservationRow, result: LeaseResult | undefined) => (mayReserveIn(row.address.prefix, scopeIndex()) ? leaseToReplace(row, result) : undefined);
+  // Why the replace is not offered: a mirror covers the scope (a takeover compares the reservation
+  // until the mirror is deleted), or the mirrors could not be read, so that cannot be checked.
+  const mirrorNote = (row: ReservationRow) => {
+    const mirrored = data()?.mirrored;
+    if (!mirrored) return "dhcp.reservations.windows_mirrors_unreadable" as const;
+    return row.scope && mirrored.has(row.scope.cidr) ? ("dhcp.reservations.windows_mirrored" as const) : undefined;
+  };
   const [replacing, setReplacing] = createSignal<{ address: AddressRow; lease: Lease }>();
 
   return (
@@ -329,29 +341,26 @@ export default function HostReservations(props: { host: Host; interfaces: readon
                                     {t("dhcp.reservations.windows_hint")}
                                   </div>
                                 </Show>
-                                <Show when={mayReserveIn(row.address.prefix, scopeIndex()) && leaseToReplace(row, result())}>
-                                  {(lease) => (
-                                    <Show
-                                      when={!covered(row)}
-                                      fallback={
-                                        <div class="muted" data-testid="host-reservation-windows-after-cutover">
-                                          {t("dhcp.reservations.windows_after_cutover")}
-                                        </div>
-                                      }
+                                <Show when={replaceable(row, result()) && !mirrorNote(row)}>
+                                  <div>
+                                    <button
+                                      type="button"
+                                      class="btn sm"
+                                      data-testid="host-reservation-windows-replace"
+                                      onClick={() => {
+                                        const lease = replaceable(row, result());
+                                        if (lease) setReplacing({ address: { ...row.address, host: { id: props.host.id, name: props.host.name, mode: props.host.mode, lock: props.host.lock ?? false } }, lease });
+                                      }}
                                     >
-                                      <div>
-                                        <button
-                                          type="button"
-                                          class="btn sm"
-                                          data-testid="host-reservation-windows-replace"
-                                          onClick={() =>
-                                            setReplacing({ address: { ...row.address, host: { id: props.host.id, name: props.host.name, mode: props.host.mode, lock: props.host.lock ?? false } }, lease: lease() })
-                                          }
-                                        >
-                                          {t("dhcp.reservations.windows_replace")}
-                                        </button>
-                                      </div>
-                                    </Show>
+                                      {t("dhcp.reservations.windows_replace")}
+                                    </button>
+                                  </div>
+                                </Show>
+                                <Show when={replaceable(row, result()) && mirrorNote(row)}>
+                                  {(note) => (
+                                    <div class="muted" data-testid="host-reservation-windows-wait" data-key={note()}>
+                                      {t(note())}
+                                    </div>
                                   )}
                                 </Show>
                               </td>

@@ -86,9 +86,13 @@
         <notes><note category="description">Button: open the reserve dialog with the identifier of the active lease, which replaces the Windows key.</note></notes>
         <segment><source>Use the lease's identifier</source></segment>
       </unit>
-      <unit id="dhcp.reservations.windows_after_cutover">
-        <notes><note category="description">Why the button that replaces a Windows key is not offered: a mirror of a Windows DHCP server covers the scope, or the mirrors cannot be read.</note></notes>
-        <segment><source>Replace the key with the lease's identifier after the cut-over. Until then, a takeover can compare this reservation with the Windows server's.</source></segment>
+      <unit id="dhcp.reservations.windows_mirrored">
+        <notes><note category="description">Why the button that replaces a Windows key is not offered: a mirror of a Windows DHCP server covers the scope.</note></notes>
+        <segment><source>A mirror of a Windows DHCP server covers this scope. Replace the key once the mirror is deleted (the takeover's last step).</source></segment>
+      </unit>
+      <unit id="dhcp.reservations.windows_mirrors_unreadable">
+        <notes><note category="description">Why the button that replaces a Windows key is not offered: the mirrors could not be read.</note></notes>
+        <segment><source>You may not read the mirrors, so it cannot be checked whether a takeover still compares this reservation.</source></segment>
       </unit>
       <unit id="hosts.filter.windows_key">
         <notes><note category="description">Filter chip on the hosts list: only hosts with an interface that carries a Windows key.</note></notes>

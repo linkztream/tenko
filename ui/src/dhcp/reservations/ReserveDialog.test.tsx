@@ -226,6 +226,7 @@ describe("from a reservation keyed by a Windows key", () => {
     expect(field(d, "reserve-client-id").value).toBe("01:00:00:5e:00:53:29");
     expect(field(d, "reserve-mac").value).toBe("00:00:5e:00:53:29");
     expect(within(d).queryByTestId("reserve-windows-same")).toBeNull();
+    expect(sentence(d, "dhcp.reserve.will.windows_key_replaced")).toBe(`Interface ${field(d, "reserve-iface").selectedOptions[0]?.textContent} no longer keeps its Windows key.`);
     fireEvent.input(field(d, "reserve-client-id"), { target: { value: "00:00:5e:00:53:29" } });
     expect((await within(d).findByTestId("reserve-windows-same")).textContent).toContain("This is the Windows key itself.");
   });
