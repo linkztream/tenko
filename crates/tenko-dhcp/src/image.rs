@@ -286,16 +286,18 @@ impl ConfigImage {
     }
 
     // WP8.4: the reservation of a client by its identity or its hardware address, and the
-    // compiled matcher. WP14.2: then by Windows' key.
-    /// The reservation of a client in a scope: by its client identity first (option 61
-    /// when it sent one), then by its hardware identity (`0`, `htype`, `chaddr`), then by
-    /// Windows' key ([`ReservationImage::windows_key`]). So a reservation keyed by MAC holds
-    /// for a client whose `chaddr` it names whether or not that client sends option 61
-    /// (Windows sends one of type 1); a reservation keyed by a client identifier holds only
-    /// for that identifier and wins over a MAC-keyed one; and a reservation imported from
-    /// Windows holds for a client whose option 61 without its type octet, or with no option
-    /// 61 whose `chaddr`, is its key, whatever the type octet or hardware type, when neither
-    /// of the others does. `hardware` equals `identity` for a client without option 61.
+    // compiled matcher. WP14.2: and by Windows' key.
+    /// The reservation of a client in a scope, the one home of the lookup order: by its
+    /// client identity first (option 61 when it sent one), then by Windows' key
+    /// ([`ReservationImage::windows_key`]), then by its hardware identity (`0`, `htype`,
+    /// `chaddr`). So a reservation keyed by a client identifier holds only for that
+    /// identifier and wins over every other; a reservation imported from Windows holds for a
+    /// client whose option 61 without its type octet is its key, whatever the type octet, and
+    /// wins over a MAC-keyed one, since that is a match by identifier as on Windows; and a
+    /// reservation keyed by MAC holds for a client whose `chaddr` it names whether or not that
+    /// client sends option 61 (Windows sends one of type 1). A client without option 61 has
+    /// the hardware identity as its identity (`hardware` equals `identity`), so its MAC-keyed
+    /// reservation comes first and Windows' key, its `chaddr`, after it.
     pub fn reservation_of(
         &self,
         scope: PrefixId,
@@ -303,14 +305,15 @@ impl ConfigImage {
         hardware: &[u8],
     ) -> Option<&ReservationImage> {
         self.reservation(scope, identity)
-            .or_else(|| (hardware != identity).then(|| self.reservation(scope, hardware))?)
             .or_else(|| self.by_windows_key(std::iter::once(scope), identity))
+            .or_else(|| (hardware != identity).then(|| self.reservation(scope, hardware))?)
     }
 
     /// The reservation of a client in `scope` and its shared network's siblings, in the
     /// order of [`ConfigImage::reservation_of`], each step over every sibling first: so a
-    /// reservation by client identity in a sibling wins over one by hardware identity in
-    /// `scope`, and one by hardware identity anywhere over one by Windows' key.
+    /// reservation by client identity in a sibling wins over one by Windows' key in `scope`,
+    /// and, for a client with option 61, one by Windows' key anywhere over one by hardware
+    /// identity.
     pub fn client_reservation<'a>(
         &'a self,
         scope: &'a ScopeImage,
@@ -322,10 +325,10 @@ impl ConfigImage {
                 .find_map(|sibling| self.reservation(sibling.prefix, key))
         };
         find(identity)
-            .or_else(|| (hardware != identity).then(|| find(hardware))?)
             .or_else(|| {
                 self.by_windows_key(self.siblings(scope).map(|sibling| sibling.prefix), identity)
             })
+            .or_else(|| (hardware != identity).then(|| find(hardware))?)
     }
 
     /// The first reservation of `scopes` keyed by Windows' key of `identity`: the key is
@@ -630,13 +633,14 @@ mod tests {
         );
     }
 
-    // WP14.2: the lookup by Windows' key, its own step after the other two.
+    // WP14.2: the lookup by Windows' key, its own step between identity and hardware.
     /// A reservation by Windows' key S holds for option 61 of any type octet with S and for
     /// a client without option 61 whose `chaddr` is S, in its scope and from a sibling; a
-    /// reservation by identity in a sibling, or by MAC anywhere, wins over it; of two
-    /// reservations of one key in a scope the first stays.
+    /// reservation by identity in a sibling wins over it; it wins over one by MAC anywhere
+    /// for a client with option 61, and loses to it for one without; of two reservations of
+    /// one key in a scope the first stays.
     #[test]
-    fn a_reservation_by_windows_key_is_found_after_identity_and_hardware() {
+    fn a_reservation_by_windows_key_is_found_after_identity_and_before_hardware() {
         const S: [u8; 6] = [0x02, 0x50, 0x4c, 0x00, 0x01, 0x14];
         let tagged = |kind: u8, key: &[u8]| [&[kind][..], key].concat();
         let marked = tagged(WINDOWS_KEY_TAG, &S);
@@ -692,7 +696,8 @@ mod tests {
                     .is_none()
             );
         }
-        // An identity's reservation in sibling B wins over the key's in A; then the MAC's.
+        // An identity's reservation in sibling B wins over the key's in A; with option 61 the
+        // key's wins over the MAC's in B, without it the MAC's wins.
         let pc = tagged(1, &tagged(1, &S));
         let (image, _) = built(vec![
             reservation(a, "192.0.2.40", marked.clone()),
@@ -711,7 +716,7 @@ mod tests {
         let other = tagged(1, &tagged(0xff, &S));
         assert_eq!(
             addr(image.client_reservation(first, &other, &bare)),
-            Some("192.0.2.151".to_owned())
+            Some("192.0.2.40".to_owned())
         );
         assert_eq!(
             addr(image.reservation_of(a, &other, &bare)),

@@ -293,8 +293,10 @@ pub fn identity(client: &IrClientId, at_name: Option<(&DnsName, &[u8])>) -> (Cli
 /// rather than skipped: a skipped lease's names keep the origin's DHCID, which refuses DDNS
 /// at the client's next address, so the name would stay on the old one. The push has
 /// no `chaddr` for a lease with option 61: when a MAC reservation of the client's `chaddr`
-/// holds another address, the engine serves that one, the renewal at the adopted address
-/// gets no answer (the scope is not authoritative), and the old row stays until its end.
+/// holds another address and the reservation here is a legacy row rather than one by
+/// Windows' key (which the engine serves first), the engine serves the MAC's, the renewal
+/// at the adopted address gets no answer (the scope is not authoritative), and the old row
+/// stays until its end.
 fn reserved_for(reserved: &ReservationImage, client: &ClientKey) -> bool {
     windows_key(&client.identity()).is_some_and(|key| {
         reserved_key(&reserved.identity) == Some(key)

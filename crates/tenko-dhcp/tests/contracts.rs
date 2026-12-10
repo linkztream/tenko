@@ -1155,7 +1155,7 @@ fn world(specs: &[ScopeSpec], reservations: &[(u8, usize, u8, bool)]) -> World {
 }
 
 /// The client a pick is for: its identity, its hardware identity and its reservation (by
-/// identity in the scope or a sibling, else by hardware identity, else by Windows' key).
+/// identity in the scope or a sibling, else by Windows' key, else by hardware identity).
 struct Asker<'a> {
     identity: &'a [u8],
     hardware: &'a [u8],
@@ -1172,7 +1172,7 @@ impl<'a> Asker<'a> {
         hardware: &[u8],
     ) -> Option<&'a ReservationImage> {
         let marked = windows_key(identity).map(|key| [&[WINDOWS_KEY_TAG][..], key].concat());
-        [Some(identity.to_vec()), Some(hardware.to_vec()), marked]
+        [Some(identity.to_vec()), marked, Some(hardware.to_vec())]
             .into_iter()
             .flatten()
             .find_map(|key| {

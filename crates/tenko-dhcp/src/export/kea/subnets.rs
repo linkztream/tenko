@@ -319,14 +319,14 @@ fn reservations(cx: &mut Cx<'_>, scope: &ScopeImage) -> Vec<Value> {
             );
             let place = at("reservation", reservation.addr);
             // Kea refuses two hosts of one hw-address in a subnet, and Tenko serves a MAC
-            // reservation of the key before this one.
+            // reservation of the key before this one to a client without option 61.
             let by_mac = cx.built.image.reservations().iter().any(|other| {
                 other.scope == scope.prefix
                     && matches!(other.identity.as_slice(), [0, _, mac @ ..] if mac == key)
             });
             if key.len() != 6 || by_mac {
                 let why = if by_mac {
-                    "the MAC address of another reservation of the subnet, which Kea refuses twice and Tenko serves first"
+                    "the MAC address of another reservation of the subnet, which Kea refuses twice and Tenko serves first to a client without option 61"
                 } else {
                     "which Kea cannot match"
                 };

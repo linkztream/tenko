@@ -1,6 +1,7 @@
 //! A reservation imported from Windows keeps Windows' key S (WP14.2) and holds for every
 //! client whose key is S: option 61 without its type octet, else the `chaddr`, whatever the
-//! type octet or hardware type. An exact reservation, then one by MAC, wins over it; its
+//! type octet or hardware type. An exact reservation wins over it, and it wins over one by
+//! MAC for a client with option 61 (a client without option 61 gets the MAC's first); its
 //! address is the client's in every form at the offer and at the commit, and never another
 //! key's. Through the engine's entry point and the committer's batch, on the production
 //! table and the reference one, with the lab's measured clients (`windows_world`).
@@ -173,17 +174,17 @@ fn a_chaddr_equal_to_s_does_not_match_when_option_61_is_another() {
 }
 
 /// For a client that sends option 61 `01` and its MAC M: a reservation by that identifier
-/// wins, then one by MAC M, then one by Windows' key M. A client without option 61 gets the
+/// wins, then one by Windows' key M, then one by MAC M. A client without option 61 gets the
 /// reservation by MAC M.
 #[test]
-fn an_exact_then_a_mac_reservation_beat_a_windows_one() {
+fn an_exact_then_a_windows_reservation_beat_a_mac_one_with_option_61() {
     let m = mac(0x20);
     let exact = Ipv4Addr::new(192, 0, 2, 41);
     let windows_pc: Form = (m, Some([&[1][..], &m].concat()));
     let bare: Form = (m, None);
     // The world reserves 192.0.2.20 for MAC :20.
     let mut tables = reserved(&m, true);
-    assert_eq!(tables.offer(&discover(&windows_pc)), Some(ip("192.0.2.20")));
+    assert_eq!(tables.offer(&discover(&windows_pc)), Some(RESERVED));
     assert_eq!(tables.offer(&discover(&bare)), Some(ip("192.0.2.20")));
     let by_id = reservation(&tables.world, exact, identity_of(&windows_pc));
     tables.world.reserve(|_| {}, [by_id]);
@@ -196,6 +197,65 @@ fn an_exact_then_a_mac_reservation_beat_a_windows_one() {
         Some(vec![1, 0x02, 0x50, 0x4c, 0x00, 0x09, 0x20]),
     );
     assert_eq!(only.offer(&discover(&pc)), Some(RESERVED));
+}
+
+/// Windows' key S of another value than the `chaddr` M: with option 61 `ff` and S from M the
+/// reservation by key is offered and acknowledged; the same machine without option 61 gets
+/// the reservation by MAC M.
+#[test]
+fn option_61_of_the_key_beats_the_mac_reservation_of_the_chaddr() {
+    let m = mac(0x20);
+    let key = [0x02, 0x50, 0x4c, 0x00, 0x09, 0x41, 0x42];
+    let keyed: Form = (m, Some([&[0xff][..], &key].concat()));
+    let bare: Form = (m, None);
+    let mut tables = reserved(&key, true);
+    for (form, want) in [(keyed, RESERVED), (bare, ip("192.0.2.20"))] {
+        assert_eq!(tables.offer(&discover(&form)), Some(want), "{form:?}");
+        let (action, change) = tables.run(&select(&form, want));
+        assert!(is_ack(action), "{form:?} {action:?}");
+        tables.commit(&change).expect("committed");
+        assert_eq!(tables.held(want).client.identity(), identity_of(&form));
+    }
+}
+
+/// The upgrade case: a client with option 61 `ff` and S held the MAC reservation's address
+/// P before the key's reservation R won over it. Its INIT-REBOOT or rebinding at P gets one
+/// NAK (P is no longer its reservation, and the scope is authoritative); its DISCOVER then
+/// gets R and its REQUEST of R is acknowledged. The row at P stays until it ends: no other
+/// client wants P except the MAC's own forms, whose reservation it is.
+#[test]
+fn a_client_holding_the_mac_reservation_moves_to_the_key_one_after_one_nak() {
+    let m = mac(0x20);
+    let p = ip("192.0.2.20");
+    let key = [0x02, 0x50, 0x4c, 0x00, 0x09, 0x41, 0x42];
+    let keyed: Form = (m, Some([&[0xff][..], &key].concat()));
+    let mut tables = reserved(&key, true);
+    put(&mut tables, &keyed, p);
+    let nak = |action: Action| {
+        matches!(
+            action,
+            Action::Reply {
+                kind: MessageType::Nak,
+                ..
+            }
+        )
+    };
+    let mut rebind = ask(&keyed, MessageType::Request);
+    rebind.broadcast = true;
+    rebind.ciaddr = Some(p);
+    for asking in [reboot(&keyed, p), rebind] {
+        let (action, _) = tables.run(&asking);
+        assert!(nak(action), "{action:?}");
+    }
+    assert_eq!(tables.offer(&discover(&keyed)), Some(RESERVED));
+    let (action, change) = tables.run(&select(&keyed, RESERVED));
+    assert!(is_ack(action), "{action:?}");
+    tables.commit(&change).expect("committed");
+    let (action, _) = tables.run(&reboot(&keyed, RESERVED));
+    assert!(is_ack(action), "{action:?}");
+    assert_eq!(tables.held(p).client.identity(), identity_of(&keyed));
+    // The machine without option 61 still gets P, the row there being its MAC's.
+    assert_eq!(tables.offer(&discover(&(m, None))), Some(p));
 }
 
 /// i2: the client's row at its reservation under another type octet (i1, `00` and S) is
@@ -345,9 +405,9 @@ fn the_offer_of_a_windows_reservation_holds_for_every_form() {
 }
 
 /// An adopted row at a reservation by Windows' key M, while a person's reservation by MAC M
-/// holds another address: in the takeover's scope, which is not authoritative, a renewal
-/// at the adopted address gets no answer, a DISCOVER gets the MAC reservation's address, and
-/// the adopted row stays.
+/// holds another address: in the takeover's scope, which is not authoritative, the client
+/// with option 61 `01` and M is the reservation by key's, as on Windows: its renewal at the
+/// adopted address is acknowledged, a DISCOVER gets that address, and the adopted row stays.
 #[test]
 fn an_adopted_row_and_the_reservation_agree_on_the_address() {
     let m = mac(0x20);
@@ -365,11 +425,9 @@ fn an_adopted_row_and_the_reservation_agree_on_the_address() {
     let mut rebind = ask(&form, MessageType::Request);
     rebind.broadcast = true;
     rebind.ciaddr = Some(RESERVED);
-    assert_eq!(
-        tables.run(&rebind).0,
-        Action::Ignore(IgnoreReason::NotAuthoritative)
-    );
-    assert_eq!(tables.offer(&discover(&form)), Some(ip("192.0.2.20")));
+    let (action, _) = tables.run(&rebind);
+    assert!(is_ack(action), "{action:?}");
+    assert_eq!(tables.offer(&discover(&form)), Some(RESERVED));
     assert!(
         tables.held(RESERVED).adopted.is_some(),
         "the adopted row stays"
