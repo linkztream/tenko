@@ -1389,7 +1389,7 @@ async fn case_5_names_the_other_address_and_says_would_for_a_static_host() {
     let found = rows(tenko, None, vec![reserved(IP, Some(mac(1)), None, None)]).await;
     assert_eq!(
         reason_at(&found, IP),
-        "interface \"eth0\" of host \"nas01\" would reserve address 192.0.2.20 of this scope for this client; delete or unbind address 192.0.2.20, or remove the identity from the interface (5)"
+        "interface \"eth0\" of host \"nas01\" would reserve address 192.0.2.20 of this scope for this client; delete or unbind address 192.0.2.20 (5)"
     );
 }
 

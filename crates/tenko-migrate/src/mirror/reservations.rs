@@ -275,13 +275,12 @@ fn delete_r(ip: IpAddr, bound: bool) -> String {
     )
 }
 
-/// The row of a conflict cell: K and its host, what K holds, why Tenko cannot serve R as
-/// Windows did, and the one ordinary edit that settles it. `bound` is B with its host.
 /// The most addresses a case 5 row names.
 const NAMED: usize = 20;
 
 /// The reason of case 5: `k` of `host` reserves (or, once reserved, would reserve) `others`
-/// in the scope, and the edits that settle it.
+/// in the scope, and the edit that settles it in every cell: the identity stays, since
+/// removing it from a K that holds R only turns the row into another decision.
 fn twice_text(k: &Interface, host: &Host, others: &[IpAddr]) -> String {
     let verb = if host.mode == AssignmentMode::Reserved {
         "reserves"
@@ -299,12 +298,14 @@ fn twice_text(k: &Interface, host: &Host, others: &[IpAddr]) -> String {
     }
     let list = list.join(", ");
     format!(
-        "interface {} of host {} {verb} {noun} {list} of this scope for this client; delete or unbind {noun} {list}, or remove the identity from the interface (5)",
+        "interface {} of host {} {verb} {noun} {list} of this scope for this client; delete or unbind {noun} {list} (5)",
         quoted(&k.name),
         quoted(host.name.as_str()),
     )
 }
 
+/// The row of a conflict cell: K and its host, what K holds, why Tenko cannot serve R as
+/// Windows did, and the one ordinary edit that settles it. `bound` is B with its host.
 fn conflict(
     edit: Edit,
     (k, host): (&Interface, &Host),

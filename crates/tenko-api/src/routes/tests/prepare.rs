@@ -3450,70 +3450,34 @@ async fn the_other_kept_rows_are_served_in_the_forms_they_promise() {
     }
 }
 
-/// Case 5 followed as written: a person's static host holds the client's MAC address and
-/// another address of the scope, and Windows reserves an address IPAM does not hold. The row
-/// names that other address; removing the identity from the interface lets the next diff
-/// create the reservation, the prepare writes it, and step 1 passes. The person's other
-/// address keeps its data (the scope's new prefix adopts it, which changes its prefix and
-/// stamp only).
-#[tokio::test]
-async fn case_5_followed_by_removing_the_identity_lets_the_prepare_create_the_reservation() {
-    use tenko_core::migrate::{codes, plan::TakeoverPlan, tables::RUNS};
+/// The person's data of the address at `ip`: what adoption by the scope's new prefix leaves
+/// alone (it changes the prefix and the stamp only).
+async fn persons_data(run: &Run, ip: &str) -> Option<impl PartialEq + Debug> {
+    let view = run.view().await;
+    let rows = view.scan_typed(&ADDRESSES, KeyRange::all(), usize::MAX, false);
+    (rows.expect("read").into_iter())
+        .find(|(_, address, _)| address.ip == self::ip(ip))
+        .map(|(_, a, _)| {
+            let meta = (a.meta.description, a.meta.tags, a.meta.custom);
+            (
+                a.id,
+                a.interface,
+                a.status,
+                a.dns_name,
+                a.meta.deleted,
+                meta,
+            )
+        })
+}
+
+/// The code with which the real step 1 refuses the scope; with no window bound, a scope that
+/// passes every check of the diff stops at `migrate.run.binding`.
+async fn step_1_code(run: &Run) -> String {
+    use tenko_core::migrate::{plan::TakeoverPlan, tables::RUNS};
     use tenko_migrate::{
         mirror::MirrorService,
         takeover::check::{CheckInput, check},
     };
-
-    let run = run().await;
-    run.person_prefix("192.0.2.0/23", PrefixRole::Supernet)
-        .await;
-    let (_, eth0) = run
-        .person_host("nas01", Some("00:00:5e:00:53:01"), Some("192.0.2.20"))
-        .await;
-    run.reserve(2, json!([reservation("192.0.2.10", 1, None)]))
-        .await;
-    let reason = "interface \"eth0\" of host \"nas01\" would reserve address 192.0.2.20 of this scope for this client; delete or unbind address 192.0.2.20, or remove the identity from the interface (5)";
-    assert_eq!(
-        run.rows_at(CIDR).await,
-        [(
-            "192.0.2.10".to_owned(),
-            "decide".to_owned(),
-            reason.to_owned()
-        )]
-    );
-    let other = || async {
-        let view = run.view().await;
-        let rows = view.scan_typed(&ADDRESSES, KeyRange::all(), usize::MAX, false);
-        (rows.expect("read").into_iter())
-            .find(|(_, address, _)| address.ip == ip("192.0.2.20"))
-            .map(|(_, a, _)| {
-                let meta = (
-                    a.meta.description,
-                    a.meta.tags,
-                    a.meta.custom,
-                    a.meta.deleted,
-                );
-                (a.id, a.interface, a.status, a.dns_name, meta)
-            })
-    };
-    let before = other().await.expect("the other address");
-
-    let patch = json!({ "id": eth0, "patch": { "mac": null } });
-    run.person_ipam(json!([{ "op": "update_interface", "args": patch }]))
-        .await;
-    assert_eq!(
-        run.reservation_rows().await,
-        [("192.0.2.10".to_owned(), "create".to_owned())]
-    );
-    prefix_of(&run.prepare().await);
-    assert_eq!(run.reservation_rows().await, []);
-    assert_eq!(
-        other().await,
-        Some(before),
-        "the other address keeps its data"
-    );
-
-    // Step 1 passes every check of the diff and stops at the window's binding.
     let store: Arc<dyn tenko_store::Store> = run.env.store.clone();
     let service = MirrorService::new(store, Arc::clone(&run.env.service));
     let view = run.view().await;
@@ -3532,7 +3496,113 @@ async fn case_5_followed_by_removing_the_identity_lets_the_prepare_create_the_re
         node: tenko_core::NodeId(1),
     };
     let refused = check(view.as_ref(), &input).expect_err("no window is bound");
-    assert_eq!(refused.code, codes::RUN_BINDING);
+    refused.code.into_owned()
+}
+
+/// The id of the live address at `ip`.
+async fn address_id(run: &Run, ip: &str) -> AddressId {
+    let view = run.view().await;
+    let rows = view.scan_typed(&ADDRESSES, KeyRange::all(), usize::MAX, false);
+    (rows.expect("read").into_iter())
+        .find(|(_, a, _)| a.ip == self::ip(ip) && !a.meta.is_deleted())
+        .map(|(_, a, _)| a.id)
+        .expect("an address")
+}
+
+/// A person unbinds the address `id` from its interface.
+async fn unbind(run: &Run, id: AddressId) {
+    let patch = json!({ "id": id, "patch": { "interface": null } });
+    run.person_ipam(json!([{ "op": "update_address", "args": patch }]))
+        .await;
+}
+
+/// Case 5 in cell 3: a person's static host holds the client's MAC address and another
+/// address of the scope, and Windows reserves an address IPAM does not hold. The row names
+/// that address; unbinding it leaves the cell's own row, which names creating the address.
+#[tokio::test]
+async fn case_5_followed_by_unbinding_the_other_address_leaves_the_cells_own_row() {
+    let run = run().await;
+    run.person_prefix("192.0.2.0/23", PrefixRole::Supernet)
+        .await;
+    run.person_host("nas01", Some("00:00:5e:00:53:01"), Some("192.0.2.20"))
+        .await;
+    run.reserve(2, json!([reservation("192.0.2.10", 1, None)]))
+        .await;
+    let reason = "interface \"eth0\" of host \"nas01\" would reserve address 192.0.2.20 of this scope for this client; delete or unbind address 192.0.2.20 (5)";
+    let rows = run.rows_at(CIDR).await;
+    assert_eq!(
+        rows,
+        [(
+            "192.0.2.10".to_owned(),
+            "decide".to_owned(),
+            reason.to_owned()
+        )]
+    );
+
+    let x = address_id(&run, "192.0.2.20").await;
+    unbind(&run, x).await;
+    let rows = run.rows_at(CIDR).await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].1, "decide", "{rows:?}");
+    assert!(
+        rows[0]
+            .2
+            .contains("; create address 192.0.2.10 on that interface "),
+        "{rows:?}"
+    );
+}
+
+/// Case 5 in a bound cell (10): a person's reserved host holds the client's MAC address with
+/// R and another address X of the scope. Unbinding X leaves a kept row: the diff is empty,
+/// the prepare writes no reservation, the person's objects keep their data and step 1 passes.
+#[tokio::test]
+async fn case_5_in_a_kept_cell_followed_by_unbinding_the_other_address_keeps_the_row() {
+    let run = run().await;
+    run.person_prefix("192.0.2.0/23", PrefixRole::Supernet)
+        .await;
+    let (host, eth0) = (HostId::generate(), InterfaceId::generate());
+    let interface = json!({ "id": eth0, "name": "eth0", "mac": "00:00:5e:00:53:01" });
+    let args =
+        json!({ "id": host, "name": "nas01", "mode": "reserved", "interfaces": [interface] });
+    let mut commands = vec![json!({ "op": "create_host", "args": args })];
+    for ip in ["192.0.2.10", "192.0.2.20"] {
+        let args = json!({ "ip": ip, "interface": eth0 });
+        commands.push(json!({ "op": "create_address", "args": args }));
+    }
+    run.person_ipam(Value::Array(commands)).await;
+    run.reserve(2, json!([reservation("192.0.2.10", 1, None)]))
+        .await;
+    let reason = "interface \"eth0\" of host \"nas01\" reserves address 192.0.2.20 of this scope for this client; delete or unbind address 192.0.2.20 (5)";
+    let rows = run.rows_at(CIDR).await;
+    assert_eq!(
+        rows,
+        [(
+            "192.0.2.10".to_owned(),
+            "decide".to_owned(),
+            reason.to_owned()
+        )]
+    );
+
+    let x = address_id(&run, "192.0.2.20").await;
+    unbind(&run, x).await;
+    assert_eq!(run.reservation_rows().await, []);
+    let before = (
+        shape(&run.host("nas01").await.expect("the host")),
+        persons_data(&run, "192.0.2.10").await,
+        persons_data(&run, "192.0.2.20").await,
+    );
+    prefix_of(&run.prepare().await);
+    let after = (
+        shape(&run.host("nas01").await.expect("the host")),
+        persons_data(&run, "192.0.2.10").await,
+        persons_data(&run, "192.0.2.20").await,
+    );
+    assert_eq!(after, before, "the person's objects keep their data");
+    assert_eq!(run.reservation_rows().await, []);
+    assert_eq!(
+        step_1_code(&run).await,
+        tenko_core::migrate::codes::RUN_BINDING
+    );
 }
 
 mod cells;
