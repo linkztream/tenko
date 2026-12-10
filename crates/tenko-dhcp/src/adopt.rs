@@ -289,7 +289,9 @@ pub fn identity(client: &IrClientId, at_name: Option<(&DnsName, &[u8])>) -> (Cli
     }
 }
 
-/// Whether `reserved` is `client`'s: its key ([`reserved_key`]) is the lease's. The push has
+/// Whether `reserved` is `client`'s: its key ([`reserved_key`]) is the lease's. Admitted
+/// rather than skipped: a skipped lease's names keep the origin's DHCID, which refuses DDNS
+/// at the client's next address, so the name would stay on the old one. The push has
 /// no `chaddr` for a lease with option 61: when a MAC reservation of the client's `chaddr`
 /// holds another address, the engine serves that one, the renewal at the adopted address
 /// gets no answer (the scope is not authoritative), and the old row stays until its end.

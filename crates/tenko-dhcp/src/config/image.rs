@@ -21,8 +21,11 @@
 //!   scope of the image: a reservation of the address for the interface's client identity
 //!   ([`tenko_ipam::reserve::identity`]: the client identifier when it has one, else the MAC
 //!   address, else Windows' key), with the interface's option set. An interface with none
-//!   gives no reservation and the warning `no_identity` (IPAM-18). The first reservation of an identity or an address in a scope
-//!   wins; the check reports the collision (IPAM-23).
+//!   gives no reservation and the warning `no_identity` (IPAM-18). Of two reservations of
+//!   one identity or one address in a scope the first is kept; rows of one client under
+//!   different identities (a reservation by Windows' key and a MAC row of its key) are both
+//!   kept, and the lookup's order picks one per request. The check reports the collision
+//!   (IPAM-23).
 //! - **The rest.** Every filter and class by id; the enabled policies of the server and of
 //!   the scopes in the image, sorted by the builder; the clients of move jobs
 //!   (`dhcp.moving`, ADR 0027), as [`crate::moving`] serves them; apart from the scopes,

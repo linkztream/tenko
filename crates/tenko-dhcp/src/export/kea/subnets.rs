@@ -325,10 +325,15 @@ fn reservations(cx: &mut Cx<'_>, scope: &ScopeImage) -> Vec<Value> {
                     && matches!(other.identity.as_slice(), [0, _, mac @ ..] if mac == key)
             });
             if key.len() != 6 || by_mac {
+                let why = if by_mac {
+                    "the MAC address of another reservation of the subnet, which Kea refuses twice and Tenko serves first"
+                } else {
+                    "which Kea cannot match"
+                };
                 cx.report.push(
                     place,
                     codes::RESERVATION_WINDOWS_KEY,
-                    format!("{what}, which Kea cannot match: the reservation is left out"),
+                    format!("{what}, {why}: the reservation is left out"),
                 );
                 continue;
             }
