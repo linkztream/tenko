@@ -173,6 +173,8 @@ const SYNONYMS: ReadonlyMap<string, FixedTarget> = new Map<string, FixedTarget>(
   ["duid", "duid"],
   ["clientid", "client_id"],
   ["klientid", "client_id"],
+  // The export's `windows_key` column: not mapped by the shape of its values (a MAC address).
+  ["windowskey", "ignore"],
   ["interface", "interface"],
   ["iface", "interface"],
   ["natverkskort", "interface"],

@@ -2,7 +2,8 @@
 // server's `GET /exports/addresses.csv` (crates/tenko-ipam/src/export): UTF-8 with a byte
 // order mark, comma separated, CRLF line ends, tags joined with "; ", cells that a
 // spreadsheet would read as a formula protected with a leading quote. The whole-VRF export
-// is the server's; this one covers a selection from a grid.
+// is the server's; this one covers a selection from a grid and lacks the server's last two
+// columns, `client_id` and `windows_key`, which the grid's interface summary does not carry.
 import type { AddressRow } from "../../api/types";
 
 export const ADDRESS_COLUMNS = [

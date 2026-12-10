@@ -1024,7 +1024,7 @@ describe("GET /exports/{kind}.csv", () => {
     for (const [kind, header] of [
       ["prefixes", "prefix,vrf,role,status,vlan,vlan_name,site,alarm_warn,alarm_crit,alloc,description,tags,custom.rack"],
       ["hosts", "host,tenant,mode,lock,site,description,interfaces,tags,custom.asset_tag,custom.rack,custom.warranty_until"],
-      ["addresses", "address,vrf,status,dns_name,host,interface,mac,duid,description,tags"],
+      ["addresses", "address,vrf,status,dns_name,host,interface,mac,duid,description,tags,client_id,windows_key"],
     ] as const) {
       const { res, text } = await download(kind);
       expect(res.status, kind).toBe(200);
@@ -1038,7 +1038,7 @@ describe("GET /exports/{kind}.csv", () => {
 
   it("writes the cells as the server's export does and leaves soft-deleted objects out", async () => {
     const addresses = (await download("addresses")).rows;
-    expect(addresses).toContainEqual(["192.0.2.1", "default", "active", "gw.example.test", "gw", "eth0", "00:00:5e:00:53:01", "", "", ""]);
+    expect(addresses).toContainEqual(["192.0.2.1", "default", "active", "gw.example.test", "gw", "eth0", "00:00:5e:00:53:01", "", "", "", "", ""]);
     expect(addresses.map((r) => r[0])).not.toContain("192.0.2.35");
     // The VRF isolated has its own 192.0.2.10; rows are ordered by VRF, then address.
     expect(addresses.filter((r) => r[0] === "192.0.2.10").map((r) => r[1])).toEqual(["default", "isolated"]);

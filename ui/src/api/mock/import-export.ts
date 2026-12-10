@@ -30,6 +30,11 @@ function valueText(value: CustomValue | undefined): string {
   return value === undefined ? "" : String(value.value);
 }
 
+/** Octets as lowercase hexadecimal pairs joined with ":", like a MAC address or DUID cell. */
+function hexCell(hex: string | null | undefined): string {
+  return hex?.match(/../g)?.join(":") ?? "";
+}
+
 function compareText(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;
 }
@@ -47,7 +52,9 @@ export function exportCsv(kind: ExportKind): string {
     .filter((def) => def.applies_to.includes(applies))
     .map((def) => def.key)
     .sort();
-  const header = [...COLUMNS[kind], ...customKeys.map((key) => `custom.${key}`)];
+  // Last, so that every earlier column keeps its position; `windows_key` is export only.
+  const trailing = kind === "addresses" ? ["client_id", "windows_key"] : [];
+  const header = [...COLUMNS[kind], ...customKeys.map((key) => `custom.${key}`), ...trailing];
   const custom = (meta: Meta): string[] => customKeys.map((key) => valueText((meta.custom as Record<string, CustomValue>)[key]));
   const tags = (meta: Meta): string => (meta.tags ?? []).join(ITEM_SEPARATOR);
 
@@ -120,6 +127,8 @@ export function exportCsv(kind: ExportKind): string {
         address.meta.description ?? "",
         tags(address.meta),
         ...custom(address.meta),
+        hexCell(iface?.client_id),
+        hexCell(iface?.windows_key),
       ]);
     }
   }

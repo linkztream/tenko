@@ -65,7 +65,7 @@ import {
 } from "./import-model";
 import { parseAddress, parseCidrLoose, parseDuid, parseMac, parseMask, parseRange } from "./import-shape";
 import * as tf from "./import-transform";
-import { LOSS, defaultInterface } from "./import-vocab";
+import { LOSS, defaultInterface, normalizeHeader } from "./import-vocab";
 
 /** Most addresses one range cell is split into. */
 const MAX_RANGE = 1024n;
@@ -369,6 +369,17 @@ class Builder {
       const header = map.headerRow === null ? null : cellValue(sheetCell(sheet, map.headerRow - 1, column));
       const letter = columnLetter(column);
       const location: Loc = { sheet: name, row: head.row + 1, column: letter };
+      if (header !== null && normalizeHeader(header) === "windowskey") {
+        // Only a mirror sets Windows' key; an export's value must not vanish silently.
+        for (const { row, value } of values) {
+          this.push(
+            { sheet: name, row: row + 1, column: letter },
+            LOSS.valueInvalid,
+            `\`${value}\` in \`windows_key\` is Windows' key of a mirrored reservation, which only a mirror sets; the value is left out`,
+          );
+        }
+        continue;
+      }
       if (credential) {
         this.push(
           location,
