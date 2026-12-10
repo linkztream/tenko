@@ -523,6 +523,16 @@ mod tests {
         let (ipam, prefix) = ipam(16 * 1024 * 1024, 64).await;
         let (snapshot, mut ir) = scope(1);
         ir.reservations = vec![largest(0xab)];
+        // A description of `"` and `\`, which a JSON text would escape: measured, it weighs
+        // as much as one of plain characters.
+        let (quoting, at) = self::ipam(16 * 1024 * 1024, 64).await;
+        let mut quoted = ir.clone();
+        quoted.reservations[0].description = Some("\"\\".repeat(2048));
+        fits(
+            &quoting,
+            &writes_of(&quoting, at, &(snapshot.clone(), quoted)).await,
+        )
+        .await;
         let created = writes_of(&ipam, prefix, &(snapshot, ir)).await;
         fits(&ipam, &created).await;
         apply(&person(), &ipam, created).await.expect("created");
