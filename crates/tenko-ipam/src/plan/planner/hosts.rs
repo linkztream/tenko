@@ -10,6 +10,7 @@ use std::{collections::BTreeSet, net::IpAddr};
 use tenko_core::{
     HostId, InterfaceId, ObjectRef, Revision,
     codec::encode_key,
+    dhcp::lease::MAX_CLIENT_ID,
     ipam::{Address, AssignmentMode, Host, Interface, Site, Tenant},
 };
 use tenko_store::{KeyRange, format};
@@ -374,8 +375,20 @@ impl Planner<'_> {
                 "Windows' key stands only on an interface without a MAC address or client identifier",
             ));
         }
-        let stored = self.ws.get_typed(&format::TABLE, &(), true)?;
-        if set && stored.is_none_or(|(stored, _)| stored.version < WINDOWS_KEY_FORMAT) {
+        // Option 61 data without its type octet: one to MAX_CLIENT_ID - 1 octets.
+        let len = interface.windows_key.as_ref().map_or(0, |key| key.0.len());
+        if !(1..MAX_CLIENT_ID).contains(&len) {
+            return Err(IpamError::invalid(
+                "windows_key",
+                format!("Windows' key holds 1 to {} octets", MAX_CLIENT_ID - 1),
+            ));
+        }
+        if set
+            && self
+                .ws
+                .get_typed(&format::TABLE, &(), true)?
+                .is_none_or(|(stored, _)| stored.version < WINDOWS_KEY_FORMAT)
+        {
             return Err(IpamError::invalid(
                 "windows_key",
                 "the data format is below 11 until every controller runs this version",

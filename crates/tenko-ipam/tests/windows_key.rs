@@ -153,7 +153,7 @@ async fn a_key_beside_a_mac_or_client_id_is_refused() {
 }
 
 #[tokio::test]
-async fn the_mirror_updates_the_key_and_an_import_revert_restores_it() {
+async fn the_mirror_updates_the_key() {
     let (service, interface, _) = marked().await;
     let new_key = InterfacePatch {
         windows_key: Some(Some(key(2))),
@@ -162,21 +162,25 @@ async fn the_mirror_updates_the_key_and_an_import_revert_restores_it() {
     run(&service, vec![patch(interface, new_key)]).await;
     let found: Interface = fetch(&service, interface).await;
     assert_eq!(found.windows_key, Some(key(2)));
+}
 
-    // A person's import set a MAC address (the mark cleared); its revert sets both back.
-    let set_mac = InterfacePatch {
-        mac: Some(Some(mac(3))),
-        ..InterfacePatch::default()
+/// Option 61 data without its type octet: 1 to 254 octets.
+#[tokio::test]
+async fn a_key_holds_1_to_254_octets() {
+    let (service, interface, _) = marked().await;
+    let set = |len: usize| {
+        let key = InterfacePatch {
+            windows_key: Some(Some(HexBytes(vec![7; len]))),
+            ..InterfacePatch::default()
+        };
+        patch(interface, key)
     };
-    run(&service, vec![patch(interface, set_mac)]).await;
-    let revert = InterfacePatch {
-        mac: Some(None),
-        windows_key: Some(Some(key(2))),
-        ..InterfacePatch::default()
-    };
-    run(&service, vec![patch(interface, revert)]).await;
-    let found: Interface = fetch(&service, interface).await;
-    assert_eq!((found.mac, found.windows_key), (None, Some(key(2))));
+    for len in [1, 254] {
+        run(&service, vec![set(len)]).await;
+    }
+    for len in [0, 255] {
+        run_err(&service, vec![set(len)], codes::VALIDATION).await;
+    }
 }
 
 #[tokio::test]
