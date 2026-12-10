@@ -280,6 +280,8 @@ One lease commit writes 2 rows and about 670 bytes, and the derived batch is one
 
 Batches are proposed concurrently, up to 512 at a time, so that the store's coalescer folds what waits into one Raft entry and one fsync. Two changes that touch the same address, or the same client as new or as previous holder, are proposed one after another, each built from the table after the one before has applied, so the rows and the index never depend on the order in which commits finish.
 
+A row never moves back in client time, and a change never keeps it: a change stamped at or before the client time of the row it replaces (the clock stepped back, or two workers stamped changes of one address that commit in the other order) takes a client time one nanosecond after that row's. So the table's rule (the later client time wins) and the store agree, and its history row, keyed by that time, never replaces the older event. The end stays the one the client was told. DHCPv6 rows follow the same rule.
+
 ### 8.2 When the ACK leaves
 
 The ACK waits for the synchronous batch only: the lease row and the client index. The history row of the change is queued for the writer before the ticket completes, and written after it.

@@ -181,12 +181,13 @@ pub fn build(
     }
     let mut lease = change.to_lease(node, previous);
     // A row never moves back in client time, so that the table's rule (the later `cltt`
-    // wins) and the store agree even if the clock stepped back; its end stays the one the
-    // client was told.
+    // wins) and the store agree even if the clock stepped back, and never stays at it, so
+    // that its history row (keyed by `cltt`) never takes the older event's key; its end
+    // stays the one the client was told.
     if let Some(previous) = previous
-        && previous.cltt > lease.cltt
+        && previous.cltt >= lease.cltt
     {
-        lease.cltt = previous.cltt;
+        lease.cltt = just_after(previous.cltt);
         lease.granted = lease.granted.map(|granted| granted.min(lease.cltt));
     }
     let encode = |error: StoreError| BuildError::Encode(error.to_string());
@@ -202,6 +203,14 @@ pub fn build(
         history,
         lease,
     })
+}
+
+/// One nanosecond after `time`: the client time of a change that replaces a row of client
+/// time `time` and was not stamped later. At the end of the time range, which no clock
+/// reaches, it stays `time`: the history row then replaces the older one, as before.
+pub(crate) fn just_after(time: Timestamp) -> Timestamp {
+    time.checked_add(std::time::Duration::from_nanos(1))
+        .unwrap_or(time)
 }
 
 /// Stages the client index entries `updates` into `batch`: a put of each target, a delete
@@ -350,10 +359,46 @@ mod tests {
         // The clock stepped back a minute: the renewal's client time lies before the row's.
         let renewal = change(scope, 1, now, at(now, 3_600));
         let built = build(&renewal, NodeId(1), Some(&first), |_| Vec::new(), now).expect("built");
-        assert_eq!(built.lease.cltt, at(now, 60), "never back in client time");
+        assert_eq!(
+            built.lease.cltt,
+            nanos_after(at(now, 60), 1),
+            "never back in client time"
+        );
         assert_eq!(
             (built.lease.ends, built.history.ends),
             (at(now, 3_600), at(now, 3_600))
         );
+    }
+
+    fn nanos_after(time: Timestamp, nanos: i128) -> Timestamp {
+        Timestamp::from_unix_nanos(time.unix_nanos() + nanos).expect("a time")
+    }
+
+    /// A change stamped at or before the client time of the row it replaces (a backward
+    /// step, or two workers whose changes of one address commit in reverse order) gets a
+    /// client time one nanosecond after that row's, so its history row has a key of its own
+    /// and never overwrites the older event; its end stays the one the client was told.
+    #[test]
+    fn a_change_at_or_before_the_rows_client_time_gets_a_history_key_of_its_own() {
+        let (scope, now) = (PrefixId::generate(), Timestamp::now());
+        let first = change(scope, 1, now, at(now, 3_600)).to_lease(NodeId(1), None);
+        let key = |event: &LeaseEvent| (event.at, event.vrf, event.addr);
+        let first_key = (first.cltt, first.vrf, first.addr);
+        for cltt in [now, at(now, -1)] {
+            let renewal = change(scope, 1, cltt, at(now, 7_200));
+            let built =
+                build(&renewal, NodeId(1), Some(&first), |_| Vec::new(), now).expect("built");
+            assert_eq!(
+                built.lease.cltt,
+                nanos_after(now, 1),
+                "exactly one nanosecond on"
+            );
+            assert_eq!(built.history.at, built.lease.cltt);
+            assert_ne!(key(&built.history), first_key);
+            assert_eq!(
+                (built.lease.ends, built.history.ends),
+                (at(now, 7_200), at(now, 7_200))
+            );
+        }
     }
 }

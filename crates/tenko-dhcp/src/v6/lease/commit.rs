@@ -85,11 +85,12 @@ pub fn build<'t>(
     for binding in change.bindings() {
         let held = previous(binding);
         let mut lease = change.to_lease(binding, node, held);
-        // A row never moves back in client time (the table's rule and the store agree).
+        // A row never moves back in client time (the table's rule and the store agree), and
+        // never stays at it, so its history row never takes the older event's key.
         if let Some(held) = held
-            && held.cltt > lease.cltt
+            && held.cltt >= lease.cltt
         {
-            lease.cltt = held.cltt;
+            lease.cltt = crate::lease::batch::just_after(held.cltt);
             lease.granted = lease.granted.map(|granted| granted.min(lease.cltt));
         }
         let key = (lease.vrf, lease.addr6());

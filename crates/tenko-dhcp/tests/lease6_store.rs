@@ -994,6 +994,56 @@ fn after_a_backward_step_the_stored_end6_is_the_end_the_client_was_told() {
     let renewal = grant(1, vrf, scope, addr(31), now, at(3_600));
     let (_, _, rows) = build(&renewal, NODE, |_| first.first(), now).expect("built");
     let row = &rows[0];
-    assert_eq!(row.cltt, at(60), "never back in client time");
+    let after = Timestamp::from_unix_nanos(at(60).unix_nanos() + 1).expect("a time");
+    assert_eq!(row.cltt, after, "never back in client time");
     assert_eq!((row.ends, row.preferred_ends), (at(3_600), at(3_600)));
+}
+
+/// [`after_a_backward_step_the_stored_end6_is_the_end_the_client_was_told`] through the
+/// committer: renewals stamped at and before the row's client time each keep their own
+/// history row in the store, one nanosecond after the row they replaced.
+#[tokio::test]
+async fn changes6_at_or_before_the_rows_client_time_keep_every_history_row() {
+    let store = mem_store();
+    let (lease_store, leases, stop, task) = start6(Arc::clone(&store), CommitSettings::default());
+    let (vrf, scope, now) = (VrfId::generate(), PrefixId::generate(), Timestamp::now());
+    let steps = [
+        (LeaseEventKind::Granted, now, from_now(3_600)),
+        (LeaseEventKind::Renewed, now, from_now(7_200)),
+        (LeaseEventKind::Renewed, ago(1), from_now(10_800)),
+    ];
+    for (ticket, (kind, cltt, ends)) in (1..).zip(steps) {
+        let bindings = [binding(
+            kind,
+            vrf,
+            scope,
+            1,
+            addr(32),
+            BindingState::Active,
+            ends,
+        )];
+        lease_store
+            .submit6(&change_of(1, cltt, &bindings), Ticket(ticket))
+            .expect("queued");
+        let done = completions(&lease_store, 1, Duration::from_secs(10)).await;
+        assert!(done[0].outcome.is_ok(), "{:?}", done[0]);
+    }
+    let nanos = |n: i128| Timestamp::from_unix_nanos(now.unix_nanos() + n).expect("a time");
+    let history: Vec<_> = history_rows(store.as_ref())
+        .await
+        .into_iter()
+        .map(|(event, _)| (event.at, event.kind, event.ends))
+        .collect();
+    assert_eq!(
+        history,
+        steps
+            .iter()
+            .zip(0..)
+            .map(|((kind, _, ends), step)| (nanos(step), *kind, *ends))
+            .collect::<Vec<_>>()
+    );
+    let cltt = leases.read().get(vrf, addr(32)).expect("the row").cltt;
+    assert_eq!(cltt, nanos(2));
+    stop.cancel();
+    task.await.expect("the committer");
 }

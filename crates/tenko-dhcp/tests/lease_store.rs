@@ -600,3 +600,60 @@ async fn after_a_release_another_form_is_another_client_and_carries_nothing_over
     assert_eq!(row.client.identity(), identity_of(2));
     assert_eq!((row.hostname, row.fqdn, row.adopted), (None, None, None));
 }
+
+/// Two changes of one address stamped at one instant, and one stamped before the row's
+/// client time (a backward step): each keeps its own history row in the store, one
+/// nanosecond after the row it replaced, with the end the client was told.
+#[tokio::test]
+async fn changes_at_or_before_the_rows_client_time_keep_every_history_row() {
+    let store = mem_store();
+    let (leases_store, leases, stop, task) = start(Arc::clone(&store), CommitSettings::default());
+    let (vrf, scope) = (VrfId::generate(), PrefixId::generate());
+    let now = Timestamp::now();
+    let before = Timestamp::from_unix_nanos(now.unix_nanos() - 1_000_000_000).expect("a time");
+    let steps = [
+        (LeaseEventKind::Granted, now, from_now(3_600)),
+        (LeaseEventKind::Renewed, now, from_now(7_200)),
+        (LeaseEventKind::Renewed, before, from_now(10_800)),
+    ];
+    for (ticket, (kind, cltt, ends)) in (1..).zip(steps) {
+        let pending = change(
+            kind,
+            vrf,
+            scope,
+            addr(40),
+            1,
+            BindingState::Active,
+            cltt,
+            ends,
+        );
+        leases_store
+            .submit(&pending, Ticket(ticket))
+            .expect("queued");
+        let done = completions(&leases_store, 1, Duration::from_secs(10)).await;
+        assert!(done[0].outcome.is_ok(), "{:?}", done[0]);
+    }
+    leases_store.derived().flush().await;
+    let nanos = |n: i128| Timestamp::from_unix_nanos(now.unix_nanos() + n).expect("a time");
+    let found = rows(store.as_ref()).await;
+    let history: Vec<_> = found
+        .history
+        .iter()
+        .map(|event| (event.at, event.kind, event.ends))
+        .collect();
+    assert_eq!(
+        history,
+        steps
+            .iter()
+            .zip(0..)
+            .map(|((kind, _, ends), step)| (nanos(step), *kind, *ends))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(found.leases[&(vrf, addr(40))].cltt, nanos(2));
+    assert_eq!(
+        leases.read().lease(vrf, addr(40)).expect("the row").cltt,
+        nanos(2)
+    );
+    stop.cancel();
+    task.await.expect("the committer");
+}
