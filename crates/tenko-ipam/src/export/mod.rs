@@ -8,7 +8,7 @@
 //! |---|---|
 //! | `prefixes.csv` | `prefix`, `vrf`, `role`, `status`, `vlan`, `vlan_name`, `site`, `alarm_warn`, `alarm_crit`, `alloc`, `description`, `tags`, `custom.<key>`... |
 //! | `hosts.csv` | `host`, `tenant`, `mode`, `lock`, `site`, `description`, `interfaces`, `tags`, `custom.<key>`... |
-//! | `addresses.csv` | `address`, `vrf`, `status`, `dns_name`, `host`, `interface`, `mac`, `duid`, `description`, `tags`, `custom.<key>`... |
+//! | `addresses.csv` | `address`, `vrf`, `status`, `dns_name`, `host`, `interface`, `mac`, `duid`, `description`, `tags`, `custom.<key>`..., `client_id`, `windows_key` |
 //!
 //! The files are UTF-8 with a byte order mark (so Excel opens them as UTF-8), comma
 //! separated, CRLF line ends. Credentials are never exported: the vault is not read.
@@ -27,9 +27,15 @@
 //!   `alarm_warn` and `alarm_crit` empty.
 //! - `interfaces` of a host lists its live interfaces sorted by name, joined with `; `:
 //!   `name`, `name=mac`, `name=mac=duid` or, without a MAC address, `name==duid`.
-//! - An interface's DHCPv4 client identifier and Windows' key (`Interface::windows_key`)
-//!   are not exported. A reserved host keyed by either alone is imported again without an
-//!   identifier, and the import warns `ipam.host.reservation_identifier` (IPAM-18).
+//! - `client_id` and `windows_key` of an address hold its interface's DHCPv4 client
+//!   identifier (type octet included) and Windows' key (`Interface::windows_key`) as
+//!   lowercase hexadecimal octets joined with `:`. They come last, after the custom
+//!   fields, so every earlier column keeps its position. `windows_key` is export only: no
+//!   import target, because only a mirror sets the key; the import refuses a value in it
+//!   per row (`import.value.invalid`). A reserved host keyed by Windows' key alone is
+//!   imported again without an identifier, and the import warns
+//!   `ipam.host.reservation_identifier` (IPAM-18). The interface cell of `hosts.csv`
+//!   holds neither.
 //! - A `custom.<key>` column exists for every custom field whose definition applies to
 //!   the entity of the file, sorted by key, after the fixed columns. Text, URLs and
 //!   select options are written as they are, integers in decimal, booleans as `true` or
@@ -55,6 +61,7 @@ use tenko_core::{
         Address, AllocPolicy, AssignmentMode, FieldKey, Host, Interface, Meta, Prefix, PrefixRole,
         Site, Status, Tag, Tenant, Vlan, Vrf,
     },
+    serde_util::HexBytes,
 };
 use tenko_store::{KeyRange, ReadView, ReadViewExt};
 
@@ -62,7 +69,7 @@ use crate::{
     IpamError, IpamResult,
     custom::value_to_text,
     error::codes,
-    import::vocab::Target,
+    import::vocab::{Target, WINDOWS_KEY_COLUMN},
     query,
     tables::{ADDRESS_IPS, CUSTOM_FIELDS, HOST_INTERFACES, HOST_NAMES, PREFIX_CIDRS},
 };
@@ -248,12 +255,16 @@ impl CsvExport {
             .collect();
         custom.sort();
         custom.dedup();
-        let header = kind
+        let mut header: Vec<String> = kind
             .fixed_columns()
             .into_iter()
             .chain(custom.iter().cloned().map(Target::Custom))
             .map(|target| target.name())
             .collect();
+        if kind == ExportKind::Addresses {
+            // Last, so that every earlier column keeps its position.
+            header.extend([Target::ClientId.name(), WINDOWS_KEY_COLUMN.to_owned()]);
+        }
         Ok(Self {
             view,
             kind,
@@ -424,7 +435,7 @@ impl CsvExport {
         if address.meta.is_deleted() {
             return Ok(None);
         }
-        let (host, interface, mac, duid) = match address.interface {
+        let (host, interface, mac, duid, client_id, windows_key) = match address.interface {
             Some(id) => {
                 let interface = lookups.interface(id)?;
                 (
@@ -436,6 +447,8 @@ impl CsvExport {
                         .as_ref()
                         .map(ToString::to_string)
                         .unwrap_or_default(),
+                    hex_cell(interface.client_id.as_ref()),
+                    hex_cell(interface.windows_key.as_ref()),
                 )
             }
             None => Default::default(),
@@ -457,6 +470,7 @@ impl CsvExport {
             tags_cell(&address.meta),
         ];
         self.push_custom(&mut row, &address.meta);
+        row.extend([client_id, windows_key]);
         Ok(Some(row))
     }
 
@@ -511,6 +525,20 @@ fn escape_cell(cell: String) -> String {
     escaped.push('\'');
     escaped.push_str(&cell);
     escaped
+}
+
+/// Octets as lowercase hexadecimal pairs joined with `:`, like a MAC address or DUID cell,
+/// so a spreadsheet cannot read them as a number.
+// copy-lint: allow hex the codec home has no colon-separated form for a spreadsheet cell
+fn hex_cell(bytes: Option<&HexBytes>) -> String {
+    bytes.map_or_else(String::new, |bytes| {
+        bytes
+            .0
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<Vec<_>>()
+            .join(":")
+    })
 }
 
 fn description_cell(meta: &Meta) -> String {
@@ -705,7 +733,7 @@ mod tests {
     const HOST_HEADER: &str = "host,tenant,mode,lock,site,description,interfaces,tags,\
          custom.critical,custom.rack_unit,custom.tier";
     const ADDRESS_HEADER: &str = "address,vrf,status,dns_name,host,interface,mac,duid,\
-         description,tags,custom.critical,custom.owner";
+         description,tags,custom.critical,custom.owner,client_id,windows_key";
 
     const DUID_NTP_ETH0: &str = "00:01:00:01:2b:6d:8e:4a:00:00:5e:00:53:02";
     const DUID_NTP_ETH1: &str = "00:03:00:01:00:00:5e:00:53:03";
@@ -869,7 +897,7 @@ mod tests {
             ("critical", CustomValue::Boolean(true)),
             ("tier", CustomValue::Select("gold".to_owned())),
         ]);
-        let ntp = host(
+        let mut ntp = host(
             "ntp01",
             AssignmentMode::Reserved,
             vec![
@@ -877,6 +905,9 @@ mod tests {
                 interface("eth1", None, Some(DUID_NTP_ETH1)),
             ],
         );
+        // A client identifier of an odd length with a zero type octet; Windows' key needs
+        // a format 11 store (tests/windows_key.rs).
+        ntp.interfaces[0].client_id = Some(HexBytes(vec![0, 0x0a, 0x0b, 0x0c, 0x0d]));
         let old = host(
             "old01",
             AssignmentMode::Static,
@@ -1075,10 +1106,10 @@ mod tests {
 
     // ----- tests -------------------------------------------------------------------------
 
-    /// Pins today's shape: the interface cell (and the `mac` and `duid` columns of an
-    /// address) hold neither identifier, so a later change is deliberate.
+    /// Pins the shape of `hosts.csv`: its interface cell holds neither identifier (only
+    /// `addresses.csv` has their columns), so a later change is deliberate.
     #[test]
-    fn ipam_export_leaves_client_id_and_windows_key_out() {
+    fn the_interfaces_cell_leaves_client_id_and_windows_key_out() {
         let interface = Interface {
             id: InterfaceId::generate(),
             host: HostId::generate(),
@@ -1174,7 +1205,8 @@ mod tests {
                         "host,tenant,mode,lock,site,description,interfaces,tags\r\n"
                     }
                     ExportKind::Addresses => {
-                        "address,vrf,status,dns_name,host,interface,mac,duid,description,tags\r\n"
+                        "address,vrf,status,dns_name,host,interface,mac,duid,description,tags,\
+                         client_id,windows_key\r\n"
                     }
                 }
                 .as_bytes(),
@@ -1249,13 +1281,13 @@ mod tests {
                 header(ADDRESS_HEADER),
                 row(
                     "192.0.2.10|default|active|nas01.example.test|nas01|eth0|00:00:5e:00:53:01||\
-                     Primary|mgmt|true|ops"
+                     Primary|mgmt|true|ops||"
                 ),
-                row("192.0.2.11|default|active||nas01|eth1||||||"),
-                row("192.0.2.20|default|reserved|||||||||"),
+                row("192.0.2.11|default|active||nas01|eth1||||||||"),
+                row("192.0.2.20|default|reserved|||||||||||"),
                 row(&format!(
                     "2001:db8::10|default|active|ntp01.example.test|ntp01|eth0|00:00:5e:00:53:02\
-                     |{DUID_NTP_ETH0}||||"
+                     |{DUID_NTP_ETH0}|||||00:0a:0b:0c:0d|"
                 )),
             ]
         );
@@ -1332,6 +1364,10 @@ mod tests {
         for kind in ExportKind::ALL {
             let file = export(&fixture.service, kind).await;
             for column in &parse(&file)[0] {
+                // Export only: a non-empty cell is refused by the import.
+                if column == "windows_key" {
+                    continue;
+                }
                 let target: Target = column.parse().expect("an import target");
                 assert_eq!(&target.name(), column);
             }

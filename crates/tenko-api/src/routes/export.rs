@@ -103,7 +103,8 @@ async fn export_prefixes_csv(
 }
 
 /// Exports the live addresses, in the order of VRF and address, with their status, DNS name,
-/// host, interface, MAC address, DUID, tags and custom fields.
+/// host, interface, MAC address, DUID, tags, custom fields and, last, the interface's client
+/// identifier and Windows' key (export only: the import refuses a value in `windows_key`).
 #[utoipa::path(
     get,
     path = "/exports/addresses.csv",
@@ -271,8 +272,7 @@ mod tests {
 
     const PREFIX_HEADER: &str =
         "prefix,vrf,role,status,vlan,vlan_name,site,alarm_warn,alarm_crit,alloc,description,tags";
-    const ADDRESS_HEADER: &str =
-        "address,vrf,status,dns_name,host,interface,mac,duid,description,tags";
+    const ADDRESS_HEADER: &str = "address,vrf,status,dns_name,host,interface,mac,duid,description,tags,client_id,windows_key";
     const HOST_HEADER: &str = "host,tenant,mode,lock,site,description,interfaces,tags";
 
     /// File name, header line and a row of the fixture workbook for each export.
@@ -285,7 +285,7 @@ mod tests {
         (
             "addresses.csv",
             ADDRESS_HEADER,
-            "192.0.2.1,default,active,,gateway,nic1,,,,",
+            "192.0.2.1,default,active,,gateway,nic1,,,,,,",
         ),
         (
             "hosts.csv",

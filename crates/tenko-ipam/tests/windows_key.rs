@@ -17,6 +17,7 @@ use tenko_core::{
 use tenko_ipam::{
     IpamCommand, IpamResult, IpamService, PlanOptions, codes,
     command::{InterfacePatch, UpdateInterface},
+    export::{ExportKind, export_csv},
     net::Family,
     reserve::{self, ReserveInput, ReserveTarget, WINDOWS_KEY_FORMAT},
 };
@@ -453,5 +454,30 @@ async fn a_windows_rows_own_lease_raises_no_leased_warning() {
             .iter()
             .any(|code| code == dhcp_codes::RESERVATION_LEASED),
         "{warnings:?}"
+    );
+}
+
+/// `addresses.csv` carries Windows' key in its last column, octets in hexadecimal; the
+/// client identifier column before it stays empty.
+#[tokio::test]
+async fn the_export_carries_the_key_in_the_last_column() {
+    let (service, interface, _) = marked().await;
+    let mut bound = address(None, "192.0.2.10");
+    bound.interface = Some(interface);
+    run(
+        &service,
+        vec![
+            IpamCommand::CreatePrefix(prefix(None, "192.0.2.0/24")),
+            IpamCommand::CreateAddress(bound),
+        ],
+    )
+    .await;
+    let file = export_csv(snapshot(&service).await, ExportKind::Addresses).expect("export");
+    let text = String::from_utf8(file).expect("UTF-8");
+    let lines: Vec<&str> = text.split("\r\n").collect();
+    assert!(lines[0].ends_with(",tags,client_id,windows_key"), "{text}");
+    assert!(
+        lines[1].ends_with(",imported01,eth0,,,,,,00:00:5e:00:53:01:01"),
+        "{text}"
     );
 }

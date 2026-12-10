@@ -7,7 +7,8 @@ use std::{path::PathBuf, sync::Arc, time::Duration};
 
 use tenko_core::{
     Action, AuthStrength, Authorizer, Denied, DenyReason, ImportId, JobId, ObjectKind, ObjectRef,
-    Principal, RequestCtx, ScopeFilter, SessionId, UserId, testing::wait_until_async,
+    Principal, RequestCtx, ScopeFilter, SessionId, UserId, serde_util::HexBytes,
+    testing::wait_until_async,
 };
 use tenko_ipam::{
     IpamConfig, IpamService,
@@ -20,7 +21,7 @@ use tenko_ipam::{
         reconcile::ItemAction,
     },
     jobs::register_steps,
-    tables::{ADDRESS_IPS, HOST_NAMES, HOSTS, PREFIX_CIDRS},
+    tables::{ADDRESS_IPS, HOST_NAMES, HOSTS, INTERFACES, PREFIX_CIDRS},
 };
 use tenko_jobs::{EngineConfig, JobEngine, JobState, RunnerHandle, StepError, testing::Scripted};
 use tenko_store::{KeyRange, MemStore, ReadConsistency, ReadView, ReadViewExt, Store};
@@ -546,6 +547,44 @@ async fn the_csv_export_round_trips_with_zero_changes() {
     let (_, preview) = import(&second, &cx, exported).await;
     assert_eq!(preview.summary.lines, ["no changes"]);
     assert_eq!(preview.summary.plan.as_ref().map(|p| p.mutations), Some(0));
+}
+
+/// A client identifier (zero type octet, odd length) leaves in `addresses.csv` and comes
+/// back on the interface of a fresh instance byte for byte.
+#[tokio::test]
+async fn a_client_identifier_round_trips_through_the_export() {
+    let first = fresh();
+    let cx = person();
+    let source = "address,host,interface,client_id\n192.0.2.5,printer,eth0,00:0a:0b:0c:0d\n";
+    let (id, _) = import(&first, &cx, vec![csv("plan.csv", source)]).await;
+    assert_eq!(apply(&first, &cx, id).await.state, JobState::Succeeded);
+    let exported = export_all(&first.store).await;
+    let addresses = String::from_utf8(exported[1].bytes.clone()).expect("UTF-8");
+    assert!(
+        addresses.contains("\r\n192.0.2.5,default,active,,printer,eth0,,,,,00:0a:0b:0c:0d,\r\n"),
+        "{addresses}"
+    );
+
+    let second = fresh();
+    let (id, preview) = import(&second, &cx, exported.clone()).await;
+    assert!(
+        preview.loss.iter().all(|s| s.entries.is_empty()),
+        "{:?}",
+        preview.loss
+    );
+    assert_eq!(apply(&second, &cx, id).await.state, JobState::Succeeded);
+    let view = view(&second.store).await;
+    let client_ids: Vec<_> = view
+        .scan_typed(&INTERFACES, KeyRange::all(), usize::MAX, false)
+        .expect("interfaces")
+        .into_iter()
+        .map(|(_, interface, _)| interface.client_id)
+        .collect();
+    assert_eq!(
+        client_ids,
+        [Some(HexBytes(vec![0, 0x0a, 0x0b, 0x0c, 0x0d]))]
+    );
+    assert_eq!(export_all(&second.store).await, exported);
 }
 
 #[tokio::test]

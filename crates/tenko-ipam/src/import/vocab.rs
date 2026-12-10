@@ -208,6 +208,10 @@ impl fmt::Display for Target {
     }
 }
 
+/// The export's column of Windows' key (`Interface::windows_key`). It is no target: only a
+/// mirror sets the key, so the import refuses a value in it.
+pub const WINDOWS_KEY_COLUMN: &str = "windows_key";
+
 /// An unknown target name.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("`{0}` is not an import target")]
@@ -357,6 +361,8 @@ const SYNONYMS: &[(&str, Target)] = &[
     ("duid", Target::Duid),
     ("clientid", Target::ClientId),
     ("klientid", Target::ClientId),
+    // `WINDOWS_KEY_COLUMN`: not mapped by the shape of its values (a MAC address).
+    ("windowskey", Target::Ignore),
     ("interface", Target::Interface),
     ("iface", Target::Interface),
     ("nätverkskort", Target::Interface),

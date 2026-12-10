@@ -61,7 +61,7 @@ use super::{
     },
     read::{Cell, CellKind, Sheet, SourceFile},
     shape, transform,
-    vocab::{self, Target},
+    vocab::{self, Target, WINDOWS_KEY_COLUMN},
 };
 
 /// Most addresses one range cell is split into.
@@ -712,11 +712,27 @@ impl<'m> Builder<'m> {
                 .and_then(|h| usize::try_from(h).ok()?.checked_sub(1))
                 .and_then(|h| sheet.cell(h, column).value());
             let letter = column_letter(column);
-            let location = SourceLocation {
+            let at = |row: usize| SourceLocation {
                 sheet: Some(name.to_owned()),
                 row: Some(u32::try_from(row + 1).unwrap_or(u32::MAX)),
                 column: Some(letter.clone()),
             };
+            let location = at(row);
+            if header.is_some_and(|h| {
+                vocab::normalize_header(h) == vocab::normalize_header(WINDOWS_KEY_COLUMN)
+            }) {
+                // Only a mirror sets Windows' key; an export's value must not vanish silently.
+                for &(row, value) in &values {
+                    self.push(
+                        at(row),
+                        codes::VALUE_INVALID,
+                        format!(
+                            "`{value}` in `{WINDOWS_KEY_COLUMN}` is Windows' key of a mirrored reservation, which only a mirror sets; the value is left out"
+                        ),
+                    );
+                }
+                continue;
+            }
             if credential {
                 self.push(
                     location,
@@ -2295,6 +2311,51 @@ mod tests {
         assert!(left_out[0].1.contains("00:00:5e:00:53:01"), "{left_out:?}");
         assert!(left_out[0].1.contains("has several"), "{left_out:?}");
         assert!(left_out[1].1.contains("has none"), "{left_out:?}");
+    }
+
+    /// Windows' key is set only by a mirror: a value in the export's `windows_key` column
+    /// is refused with its row and column, never dropped silently; an empty cell is fine.
+    #[test]
+    fn a_windows_key_value_is_refused_per_row() {
+        let translation = translate_csv(&[(
+            "addresses.csv",
+            "address,host,interface,client_id,windows_key\n\
+             192.0.2.5,printer,eth0,00:0a:0b:0c:0d,00:00:5e:00:53:05\n\
+             192.0.2.6,phone,eth0,,\n\
+             192.0.2.7,camera,eth0,,00:00:5e:00:53:07\n",
+        )]);
+        let refused: Vec<_> = translation
+            .loss
+            .entries
+            .iter()
+            .filter(|entry| entry.code == codes::VALUE_INVALID)
+            .map(|entry| {
+                (
+                    entry.location.row,
+                    entry.location.column.clone(),
+                    entry.detail.clone(),
+                )
+            })
+            .collect();
+        assert_eq!(refused.len(), 2, "{refused:?}");
+        assert_eq!(refused[0].0, Some(2));
+        assert_eq!(refused[1].0, Some(4));
+        for (_, column, detail) in &refused {
+            assert_eq!(column.as_deref(), Some("E"));
+            assert!(detail.contains("windows_key"), "{detail}");
+        }
+        assert!(refused[0].2.contains("00:00:5e:00:53:05"));
+        assert_eq!(entries(&translation, codes::COLUMN_UNMAPPED), Vec::new());
+        // The rows themselves are imported, with the client identifier.
+        assert!(has_address(&translation, "192.0.2.7"));
+        let printer = translation
+            .model
+            .hosts
+            .iter()
+            .find(|h| h.name.as_str() == "printer")
+            .and_then(|h| h.interface("eth0"))
+            .and_then(|i| i.client_id.clone());
+        assert_eq!(printer.as_deref(), Some("000a0b0c0d"));
     }
 
     /// Networks, addresses inside them and addresses that need a proposal: a file ten
