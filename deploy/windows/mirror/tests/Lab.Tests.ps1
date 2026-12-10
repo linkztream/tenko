@@ -53,6 +53,11 @@ Describe 'The snapshot of the lab server' {
         @($snapshot.dhcp.leases | ForEach-Object { "$($_.ip) $($_.state)" }) | Should -Be @('192.0.2.110 active', '192.0.2.111 declined')
     }
 
+    It 'carries the bindings as not read, since the recordings hold none of them' {
+        $snapshot.dhcp.Contains('bindings') | Should -BeFalse
+        $raw.binding_failure | Should -Be 'Get-DhcpServerv4Binding: ObjectNotFound'
+    }
+
     It 'writes every loss code the server knows' {
         foreach ($code in $codes) { $code | Should -Match '^migrate\.loss\.[a-z_]+$' }
     }

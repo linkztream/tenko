@@ -149,6 +149,7 @@ is never read):
 
 | Cmdlet | Carried as |
 |---|---|
+| `Get-DhcpServerv4Binding` | `bindings[]`, read first, before the scopes and the leases: every IPv4 interface, bound or not, as `{address, bound}`; an empty list when the server has none. A read that fails (the service stopped, an older module, no access) or a row Tenko cannot carry (a state that is not a boolean, an address that is not IPv4, an address twice) leaves `bindings` out, never a partial list; the run goes on and its log line says `bindings not read: Get-DhcpServerv4Binding: <error category>`; the controller then holds the server's bindings as not read |
 | `Get-DhcpServerv4Scope` | `dhcp.scopes[]`: the network from `ScopeId` and `SubnetMask`, the name, the description, `active` from `State`, the lease time, the pool from `StartRange` and `EndRange`, `delay_ms` |
 | `Get-DhcpServerv4ExclusionRange -ScopeId` | `exclusions[]` of the scope |
 | `Get-DhcpServerv4Reservation -ScopeId` | `reservations[]`: the address, the client (a MAC address when `ClientId` is six octets, else the identifier octets), the name when it is a host name, the description, `bootp` |
@@ -235,7 +236,8 @@ is pushed every minute and costs the controller nothing); a refusal adds `code` 
 an IR that does not validate with the path of the first error, 429 faster than one push
 per 10 s), and a failed connection adds `error`. The task's last result in Task Scheduler
 is 0 for a push, 5 for a refusal, 6 for a failed connection or a controller error, 1 for a
-failure before the push (the account, the configuration, the reads). The mirror card turns
+failure before the push (the account, the configuration, the reads; bindings that were not
+read add a line of their own and do not stop the run). The mirror card turns
 stale after three missed minutes.
 
 ## Uninstalling
@@ -256,7 +258,9 @@ DHCP server: the cmdlets are replaced by mocks that answer with the recorded out
 of the fictitious domain `corp.example.test` of plan section 3.4, and under
 `tests/fixtures/lab-dc1/` in the shapes a Windows Server 2025 lab server returned (one
 object where many are possible, no file where the cmdlet returns no object), with
-documentation addresses only. The suites hold the mapping to the `expected-snapshot.json`
+documentation addresses only. The lab set was recorded before the exporter read the
+bindings: a set without `Get-DhcpServerv4Binding.json` makes that read fail, so its
+expected snapshot carries no `bindings` (not read) rather than an empty list (read, none). The suites hold the mapping to the `expected-snapshot.json`
 of each set, push against a local HTTP listener for every answer of the route, and check
 the account guard and the certificate pin with certificates made in memory. The server's
 tests (`crates/tenko-migrate/tests/mirror_service.rs`) decode, store and diff the same two

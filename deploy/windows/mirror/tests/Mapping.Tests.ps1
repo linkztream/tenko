@@ -35,7 +35,7 @@ Describe 'The snapshot of corp.example.test' {
         $snapshot.source.adapter | Should -Be 'Tenko-DhcpMirror.ps1'
         $snapshot.source.adapter_version | Should -Match '^\d+\.\d+\.\d+$'
         @($snapshot.Keys) | Should -Be @('format', 'sequence', 'taken_at', 'source', 'dhcp', 'losses')
-        @($snapshot.dhcp.Keys) | Should -Be @('server_options', 'option_defs', 'classes', 'scopes', 'superscopes', 'policies', 'filters', 'failover', 'leases')
+        @($snapshot.dhcp.Keys) | Should -Be @('server_options', 'option_defs', 'classes', 'scopes', 'superscopes', 'policies', 'filters', 'failover', 'leases', 'bindings')
     }
 
     It 'has one scope with thirty reservations and sixty leases' {
@@ -115,10 +115,57 @@ Describe 'The snapshot of corp.example.test' {
         $cmdlets | Should -Not -Contain 'Get-DhcpServerDnsCredential'
         foreach ($cmdlet in $cmdlets) { $cmdlet | Should -Match '^Get-DhcpServerv4' }
         $cmdlets | Should -Be @(
-            'Get-DhcpServerv4Class', 'Get-DhcpServerv4DnsSetting', 'Get-DhcpServerv4ExclusionRange', 'Get-DhcpServerv4Failover',
+            'Get-DhcpServerv4Binding', 'Get-DhcpServerv4Class', 'Get-DhcpServerv4DnsSetting', 'Get-DhcpServerv4ExclusionRange', 'Get-DhcpServerv4Failover',
             'Get-DhcpServerv4Filter', 'Get-DhcpServerv4FilterList', 'Get-DhcpServerv4Lease', 'Get-DhcpServerv4OptionDefinition', 'Get-DhcpServerv4OptionValue',
             'Get-DhcpServerv4Policy', 'Get-DhcpServerv4Reservation', 'Get-DhcpServerv4Scope', 'Get-DhcpServerv4Superscope'
         )
+    }
+}
+
+Describe 'The interface bindings' {
+    BeforeAll {
+        function Get-CorpSnapshot { ConvertTo-MirrorSnapshot -Raw (Read-DhcpServer) -Sequence 42 -TakenAt '2026-11-06T09:30:00Z' -ServerName 'dc1.corp.example.test' }
+    }
+
+    It 'carries every binding, bound and unbound, as read' {
+        $bindings = (Get-CorpSnapshot).dhcp.bindings
+        @($bindings | ForEach-Object { "$($_.address) $($_.bound)" }) | Should -Be @('192.0.2.1 True', '198.51.100.1 False')
+    }
+
+    It 'reads them before the scopes and the leases' {
+        $script:calls = [System.Collections.ArrayList]::new()
+        Mock Get-DhcpServerv4Binding { [void]$script:calls.Add('binding'); Read-Fixture 'Get-DhcpServerv4Binding' }
+        Mock Get-DhcpServerv4Scope { [void]$script:calls.Add('scope'); Read-Fixture 'Get-DhcpServerv4Scope' }
+        Mock Get-DhcpServerv4Lease { [void]$script:calls.Add('lease'); Read-Fixture "Get-DhcpServerv4Lease-ScopeId-$ScopeId" }
+        $null = Read-DhcpServer
+        @($script:calls) | Should -Be @('binding', 'scope', 'lease')
+    }
+
+    It 'sends a server without bindings as an empty list, read and none' {
+        Mock Get-DhcpServerv4Binding { }
+        $snapshot = Get-CorpSnapshot
+        $snapshot.dhcp.Contains('bindings') | Should -BeTrue
+        ConvertTo-CanonicalJson $snapshot | Should -Match '"bindings":\[\]'
+    }
+
+    It 'leaves them out as not read, logs <Name> by cmdlet and category, and changes nothing else' -ForEach @(
+        @{ Name = 'a stopped service'; Category = 'ResourceUnavailable'; Rows = { Write-Error -Category ResourceUnavailable -Message 'The DHCP Server service is not running on 192.0.2.1' } }
+        @{ Name = 'a denied access'; Category = 'PermissionDenied'; Rows = { Write-Error -Category PermissionDenied -Message 'Access is denied' } }
+        @{ Name = 'a missing cmdlet'; Category = 'ObjectNotFound'; Rows = { throw [System.Management.Automation.CommandNotFoundException]::new('Get-DhcpServerv4Binding') } }
+        @{ Name = 'an address twice'; Category = 'InvalidData'; Rows = { [pscustomobject]@{ IPAddress = '192.0.2.1'; BindingState = $true }; [pscustomobject]@{ IPAddress = '192.0.2.1'; BindingState = $false } } }
+        @{ Name = 'a state that is not a boolean'; Category = 'InvalidData'; Rows = { [pscustomobject]@{ IPAddress = '192.0.2.1'; BindingState = 'True' } } }
+        @{ Name = 'an address that is not IPv4'; Category = 'InvalidData'; Rows = { [pscustomobject]@{ IPAddress = '2001:db8::1'; BindingState = $true } } }
+    ) {
+        $whole = Get-CorpSnapshot
+        $whole.dhcp.Remove('bindings')
+        Mock Get-DhcpServerv4Binding $Rows
+        Mock Write-MirrorLog { }
+        $snapshot = Get-CorpSnapshot
+        $snapshot.dhcp.Contains('bindings') | Should -BeFalse
+        ConvertTo-CanonicalJson $snapshot | Should -Be (ConvertTo-CanonicalJson $whole)
+        $output = Invoke-MirrorRun -Once -ServerName 'dc1.corp.example.test' -StateDir (Join-Path $TestDrive 'state') -ConfigPath (Join-Path $TestDrive 'none.json') 3>$null
+        ($output -join "`n") | Should -Not -Match '"bindings"'
+        Should -Invoke Write-MirrorLog -Times 1 -Exactly -ParameterFilter { $Line -eq "bindings not read: Get-DhcpServerv4Binding: $Category" }
     }
 }
 

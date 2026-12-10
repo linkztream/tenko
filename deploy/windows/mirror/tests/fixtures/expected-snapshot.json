@@ -1615,6 +1615,16 @@
           "column": "192.0.2.171"
         }
       }
+    ],
+    "bindings": [
+      {
+        "address": "192.0.2.1",
+        "bound": true
+      },
+      {
+        "address": "198.51.100.1",
+        "bound": false
+      }
     ]
   },
   "losses": {

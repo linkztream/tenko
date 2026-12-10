@@ -429,10 +429,40 @@ $script:ReadProperties = @{
     Failover     = 'Name', 'PartnerServer', 'Mode', 'ScopeId'
 }
 
+function Read-InterfaceBinding {
+    # The interface bindings, which a takeover's evidence reads before the scopes and the
+    # leases. They are optional in the IR: a read that fails (the service stopped, an older
+    # module, no access) or a row that would mislead (a state that is not a boolean, an
+    # address that is not IPv4, an address twice, which the controller refuses with the whole
+    # push) leaves them out as not read, never an empty or partial list, and the run goes on.
+    # Returns @{ bindings = <list or $null>; failure = '<cmdlet: category>' or '' }.
+    $result = @{ bindings = $null; failure = '' }
+    try {
+        $seen = [System.Collections.Generic.HashSet[string]]::new()
+        $result.bindings = @(Get-DhcpServerv4Binding | ForEach-Object {
+                $parsed = $null
+                $bound = Get-Prop $_ 'BindingState'
+                if (-not [System.Net.IPAddress]::TryParse([string](ConvertTo-IpText (Get-Prop $_ 'IPAddress')), [ref]$parsed) -or
+                    $parsed.AddressFamily -ne [System.Net.Sockets.AddressFamily]::InterNetwork -or
+                    $bound -isnot [bool] -or -not $seen.Add($parsed.ToString())) {
+                    Write-Error -Category InvalidData -Message 'a binding row Tenko cannot carry' -ErrorAction Stop
+                }
+                [ordered]@{ address = $parsed.ToString(); bound = $bound }
+            })
+    } catch {
+        $result.bindings = $null
+        $result.failure = "Get-DhcpServerv4Binding: $($_.CategoryInfo.Category)"
+    }
+    return $result
+}
+
 function Read-DhcpServer {
     Import-DhcpServerModule
     $p = $script:ReadProperties
+    $binding = Read-InterfaceBinding
     $raw = [ordered]@{
+        bindings       = $binding.bindings
+        binding_failure = $binding.failure
         scopes         = @(Get-DhcpServerv4Scope | Select-Object -Property $p.Scope)
         server_options = @(Get-DhcpServerv4OptionValue -All | Select-Object -Property $p.OptionValue)
         option_defs    = @(Get-DhcpServerv4OptionDefinition -All | Select-Object -Property $p.OptionDef)
@@ -913,6 +943,7 @@ function ConvertTo-MirrorSnapshot {
     $dhcp.filters = $filters
     $dhcp.failover = @()
     $dhcp.leases = $leases
+    if ($null -ne $Raw.bindings) { $dhcp.bindings = $Raw.bindings }
     foreach ($superscope in $Raw.superscopes) { Add-SuperscopeLoss -Superscope $superscope -Losses $losses }
     foreach ($failover in $Raw.failover) { Add-FailoverLoss -Failover $failover -Losses $losses }
 
@@ -1447,6 +1478,7 @@ function Invoke-MirrorRun {
         Write-MirrorLog $logDir "read failed: $($_.Exception.Message)"
         throw "reading the DHCP server failed: $($_.Exception.Message)"
     }
+    if ($raw.binding_failure) { Write-MirrorLog $logDir "bindings not read: $($raw.binding_failure)" }
     $state = Read-MirrorState -Dir $StateDir
     $sequence = Get-NextSequence -LastSequence $state.last_sequence -Now $started
     $takenAt = $started.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", [System.Globalization.CultureInfo]::InvariantCulture)
