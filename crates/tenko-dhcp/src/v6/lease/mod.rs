@@ -99,9 +99,11 @@ struct Held {
 /// The rows of each client identity of a scope.
 type ClientIndex = HashMap<Vec<u8>, Vec<(VrfId, Ipv6Addr)>>;
 
-/// The production DHCPv6 lease table: the rules of the DHCPv4 [`crate::lease::LeaseIndex`]
+/// The production DHCPv6 lease table: the row rule of the DHCPv4 [`crate::lease::LeaseIndex`]
 /// (a row replaces the held one unless the held one is newer, by revision when both are
-/// known, else by `cltt`; the client index points at the client's latest row in a scope).
+/// known, else by `cltt`). Its client index points at the client's latest row in a scope,
+/// not first at an active one as DHCPv4's does: DHCPv6 keeps no one-row rule per client
+/// (`docs/dhcp.md` section 8.1).
 #[derive(Debug, Clone, Default)]
 pub struct Lease6Index {
     rows: HashMap<(VrfId, Ipv6Addr), Held>,

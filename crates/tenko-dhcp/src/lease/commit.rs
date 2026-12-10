@@ -53,7 +53,7 @@ use tenko_core::{
     NodeId, Revision, Timestamp,
     dhcp::{BindingState, Lease, lease::MAX_IDENTITY, tables},
 };
-use tenko_store::{Store, StoreError};
+use tenko_store::{ReadConsistency, ReadViewExt, Store, StoreError, WriteBatch};
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
@@ -360,6 +360,31 @@ fn is_refusal(error: &StoreError) -> bool {
     )
 }
 
+/// Expects each row a change ends at the revision that wrote it, read from the store: the
+/// table's revision of a row is its image's or its delta's after a start or a follow, not
+/// that one. A row the store holds otherwise than the table did changed since (the sweep or
+/// another commit ended it): the expectation of [`Revision::ZERO`], which no written row
+/// has, fails the batch in the store, so a row is never ended twice.
+async fn expect_held(
+    store: &dyn Store,
+    batch: &mut WriteBatch,
+    held: &[Lease],
+) -> Result<(), StoreError> {
+    if held.is_empty() {
+        return Ok(());
+    }
+    let view = store.read(ReadConsistency::Local).await?;
+    for lease in held {
+        let key = (lease.vrf, lease.addr);
+        let revision = match view.get_typed(&tables::LEASES, &key)? {
+            Some((stored, revision)) if stored == *lease => revision,
+            _ => Revision::ZERO,
+        };
+        batch.expect_typed(&tables::LEASES, &key, Some(revision));
+    }
+    Ok(())
+}
+
 type InFlight = FuturesUnordered<BoxFuture<'static, [u64; 3]>>;
 
 impl Committer {
@@ -515,12 +540,13 @@ impl Running {
 
     /// Builds the batch of `change` from the table at `now`, with the client's other active
     /// rows in the scope ended in it ([`batch::end_other`]), so an old address does not stay
-    /// leased to the client until its end; returns the batch and the ended rows.
+    /// leased to the client until its end; returns the batch, the ended rows and the rows
+    /// they end as the table held them.
     fn build(
         &self,
         change: &PendingChange,
         now: Timestamp,
-    ) -> Result<(batch::LeaseBatch, Vec<Lease>), BuildError> {
+    ) -> Result<(batch::LeaseBatch, Vec<Lease>, Vec<Lease>), BuildError> {
         let node = self.shared.node;
         let table = self.shared.leases.read();
         let previous = table.lease(change.vrf, change.addr);
@@ -543,31 +569,24 @@ impl Running {
             now,
         )?;
         for (row, event) in &ended {
-            let at = (row.vrf, row.addr);
-            // The row as the table holds it, or the sweep (or another commit) that changed it
-            // since fails this batch: a row is never ended twice. An adopted row written
-            // outside the store has no revision to expect.
-            if let Some(revision) = table.row_revision(row.vrf, row.addr)
-                && revision != Revision::ZERO
-            {
-                built
-                    .batch
-                    .expect_typed(&tables::LEASES, &at, Some(revision));
-            }
             built
                 .batch
-                .put_typed(&tables::LEASES, &at, row)
+                .put_typed(&tables::LEASES, &(row.vrf, row.addr), row)
                 .and_then(|staged| batch::put_history(staged, event, None))
                 .map_err(|error| BuildError::Encode(error.to_string()))?;
         }
-        Ok((built, ended.into_iter().map(|(row, _)| row).collect()))
+        Ok((
+            built,
+            ended.into_iter().map(|(row, _)| row).collect(),
+            others,
+        ))
     }
 
     /// Builds the batch of a change and returns the future that commits it, or completes
     /// the ticket at once when the change cannot be built.
     fn start(&self, queued: &Queued, keys: [u64; 3]) -> Option<BoxFuture<'static, [u64; 3]>> {
         let built = self.build(&queued.change, Timestamp::now());
-        let (built, ended) = match built {
+        let (built, ended, held) = match built {
             Ok(built) => built,
             Err(error) => {
                 if error == BuildError::HeldByOther {
@@ -588,7 +607,11 @@ impl Running {
         let (ticket, at) = (queued.ticket, queued.at);
         Some(Box::pin(async move {
             let proposed_at = built.batch.proposed_at;
-            let mut propose = pin!(store.propose(built.batch));
+            let mut batch = built.batch;
+            let mut propose = pin!(async {
+                expect_held(store.as_ref(), &mut batch, &held).await?;
+                store.propose(batch).await
+            });
             let mut late = false;
             let result = tokio::select! {
                 result = &mut propose => result,

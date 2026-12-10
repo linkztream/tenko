@@ -51,7 +51,7 @@ use std::{
 
 use tenko_core::{
     NodeId, Revision, Timestamp, VrfId,
-    dhcp::{BindingState, Lease, LeaseEvent, LeaseEventKind, tables},
+    dhcp::{BindingState, Lease, tables},
 };
 use tenko_store::{ReadConsistency, ReadViewExt as _, Store, StoreError, WriteBatch};
 use tokio::task::JoinHandle;
@@ -366,13 +366,7 @@ impl LocalNode {
                 ),
             ));
         }
-        let row = Lease {
-            state: BindingState::Released,
-            ends: now,
-            node: self.node,
-            ..lease.clone()
-        };
-        let event = LeaseEvent::of(&row, LeaseEventKind::Reclaimed, now);
+        let (row, event) = crate::lease::batch::reclaim(&lease, self.node, now);
         let mut batch = WriteBatch::new(
             tenko_core::Principal::system(tenko_core::SystemComponent::Dhcp),
             now,

@@ -15,8 +15,9 @@
 //!   when both revisions are known ([`LeaseIndex::apply_at`]), else with a later client
 //!   transaction time (`cltt`). So the role's own commit and the feed's copy of it give one
 //!   row whatever order they arrive in, and an older copy never overwrites a newer row;
-//! - the client index points at the client's row with the latest `cltt` in a scope, then
-//!   the highest address, as `dhcp.leases.by_client` does.
+//! - the client index points at the client's lease in a scope: its active row, then the
+//!   latest `cltt`, then the highest address ([`LeaseIndex::index_after`]), as
+//!   `dhcp.leases.by_client` does.
 //!
 //! A row costs about 148 octets in the map (with its key and its share of the spare
 //! buckets) and 43 in the client index, plus its byte string: about 214 octets a lease all
@@ -438,6 +439,14 @@ impl LeaseIndex {
             .collect()
     }
 
+    /// Whether the row at `at` is active. The stored entry of a client whose index names
+    /// no active row may be stale (the sweep and an operator's release end a row without
+    /// writing the index), so a change writes it even when the table's choice stays.
+    fn is_active(&self, at: Option<(VrfId, Ipv4Addr)>) -> bool {
+        at.and_then(|at| self.rows.get(&at))
+            .is_some_and(|row| row.state == BindingState::Active)
+    }
+
     /// The entries of the client index that applying `lease` in place of the row held at
     /// its address would change: the new client's entry when it moves, and the previous
     /// holder's when another client held the address, with the rows at `ended` ending in
@@ -450,7 +459,7 @@ impl LeaseIndex {
         let current = self.best(lease.scope, &identity, None, &[], None);
         let extra = (key, lease.state == BindingState::Active, lease.cltt);
         let best = self.best(lease.scope, &identity, Some(key), ended, Some(extra));
-        if best != current {
+        if best != current || !self.is_active(current) {
             out.push(IndexUpdate {
                 scope: lease.scope,
                 identity: identity.clone(),
@@ -464,7 +473,7 @@ impl LeaseIndex {
             if previous.scope != lease.scope || held_identity != identity.as_slice() {
                 let current = self.best(previous.scope, held_identity, None, &[], None);
                 let best = self.best(previous.scope, held_identity, Some(key), &[], None);
-                if best != current {
+                if best != current || !self.is_active(current) {
                     out.push(IndexUpdate {
                         scope: previous.scope,
                         identity: held_identity.to_vec(),

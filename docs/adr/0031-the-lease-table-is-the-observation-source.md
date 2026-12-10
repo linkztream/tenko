@@ -15,7 +15,7 @@ What a lease change writes, and what each row holds:
 | Row | Table | Holds |
 |---|---|---|
 | the lease | `dhcp.leases` | about 560 octets: scope, client transaction time, end, state, revision, node, the client, the names, the option 81 flags, the DDNS policy and outcome, the fingerprint, the partner times, the relay |
-| the client index entry | `dhcp.leases.by_client` | the client's latest row in the scope |
+| the client index entry | `dhcp.leases.by_client` | the client's lease in the scope (its active row, then the latest client transaction time) |
 | the history row | `dhcp.history` | the event and a copy of the client's identity and host name |
 | an address fact | `ipam.obs.facts` and its index rows `ipam.obs.by_mac`, `ipam.obs.by_ip` | about 386 octets: source, source key, subject, subject key, payload, observation id, five timestamps, sightings, revision |
 | a name fact | `ipam.obs.facts`, `ipam.obs.by_ip`, `ipam.obs.by_name` | the same shape |

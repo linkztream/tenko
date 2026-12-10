@@ -330,13 +330,13 @@ proptest! {
             let mut pending_change = change(vrf, scope, addr, spec.client, spec.state, spec.cltt, spec.cltt + 60);
             prop_assert!(store.accepting());
             prop_assert_eq!(store.submit(&pending_change, Ticket(index as u64)), Ok(()));
-            // The change's event comes after its address's last one (an expired row's is one
+            // The change's event comes after its address's last one (an expired or released row's is one
             // nanosecond after its client time, or its end), and an active change ends the
             // client's other active rows in the scope, at its own time or their told end.
             let after = |cltt: Timestamp| cltt.checked_add(Duration::from_nanos(1)).expect("a time");
             let wall = pending_change.cltt;
             if let Some(previous) = model.get(&addr) {
-                let last = if previous.state == BindingState::Expired {
+                let last = if matches!(previous.state, BindingState::Expired | BindingState::Released) {
                     after(previous.cltt).max(previous.ends)
                 } else {
                     previous.cltt

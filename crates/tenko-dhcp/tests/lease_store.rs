@@ -28,16 +28,19 @@ use tenko_core::{
     serde_util::HexBytes,
 };
 use tenko_dhcp::{
+    feed::{Change, Delta},
     lease::{
-        CommitSettings, ExpiryService, ExpirySettings, LeaseIndex, LeaseTable, MemLeaseTable,
-        PendingChange, SharedLeases, StoreLeases, WhileRefused, batch::held_by_other, metrics,
-        rebuild_from_view,
+        CommitSettings, ExpiryService, ExpirySettings, LeaseFollower, LeaseIndex, LeaseTable,
+        MemLeaseTable, PendingChange, SharedLeases, StoreLeases, WhileRefused,
+        batch::{self, held_by_other},
+        follow::index_from_data,
+        metrics, rebuild_from_view,
     },
     store::{CommitError, LeaseStore, MemLeaseStore, SubmitError, Ticket},
 };
 use tenko_store::{
-    ChangeStream, Committed, DerivedIndex, Leadership, ReadConsistency, ReadView, Store,
-    StoreError, StoreStatus, WatchFilter, WriteBatch,
+    ChangeStream, Committed, DerivedIndex, Leadership, ReadConsistency, ReadView, ReadViewExt,
+    Store, StoreError, StoreStatus, WatchFilter, WriteBatch,
 };
 
 fn runtime() -> tokio::runtime::Runtime {
@@ -185,7 +188,7 @@ async fn a_burst_keeps_rows_index_and_table_equal() {
     let table = leases.read();
     assert_eq!(table.sorted_rows(), found.leases);
     assert_eq!(table.client_index(), found.index);
-    // The stored index is the one the rows imply (each client's latest row in a scope).
+    // The stored index is the one the rows imply (each client's lease in a scope).
     let reference = MemLeaseTable::from_rows(found.leases.values().cloned());
     for ((scope, identity), target) in &found.index {
         let lease = reference
@@ -995,12 +998,15 @@ async fn a_move_after_the_old_leases_end_keeps_that_end() {
 }
 
 /// One step of the property below: a change by a client at an address, an expiry round at
-/// the wall clock plus `offset` seconds, or a step of the wall clock.
+/// the wall clock plus `offset` seconds, a step of the wall clock, an operator's release of
+/// an address, or a restart that rebuilds the committer's table from an image.
 #[derive(Debug, Clone, Copy)]
 enum Step {
     Change { client: u32, last: u8, kind: u8 },
     Sweep { offset: i64 },
     Clock { secs: i64 },
+    Reclaim { last: u8 },
+    Restart { loaded: Loaded },
 }
 
 fn step() -> impl Strategy<Value = Step> {
@@ -1009,7 +1015,67 @@ fn step() -> impl Strategy<Value = Step> {
         2 => (-1_200i64..1_200).prop_map(|offset| Step::Sweep { offset }),
         // Standing still, small steps, and steps back by more than the lease time.
         2 => prop::sample::select(vec![0i64, 30, 700, -30, -700, -4_000]).prop_map(|secs| Step::Clock { secs }),
+        1 => (0u8..3).prop_map(|last| Step::Reclaim { last }),
+        1 => prop::sample::select(vec![Loaded::Image, Loaded::Delta]).prop_map(|loaded| Step::Restart { loaded }),
     ]
+}
+
+/// An operator's release of the row at `at` as the role writes it, when the row is bound
+/// at `now`; the committer's table takes the row as the role's table does.
+async fn reclaim(store: &dyn Store, leases: &SharedLeases, at: (VrfId, Ipv4Addr), now: Timestamp) {
+    let view = store.read(ReadConsistency::Local).await.expect("a view");
+    let Some((held, revision)) = view.get_typed(&tables::LEASES, &at).expect("a row") else {
+        return;
+    };
+    if !held.is_bound(now) {
+        return;
+    }
+    let (row, event) = batch::reclaim(&held, NODE, now);
+    let mut write = WriteBatch::new(Principal::system(SystemComponent::Dhcp), now);
+    write.expect_typed(&tables::LEASES, &at, Some(revision));
+    write
+        .put_typed(&tables::LEASES, &at, &row)
+        .expect("encodes");
+    batch::put_history(&mut write, &event, None).expect("encodes");
+    let committed = store.propose(write).await.expect("released");
+    leases.apply_at(row, committed.revision);
+}
+
+/// How a committer's table came to hold the stored rows: a start (or an image reset)
+/// builds it from an image, every row at the image's revision; a promoted follower took
+/// them from one delta, every row at the delta's end. Neither is the revision that wrote
+/// the row.
+#[derive(Debug, Clone, Copy)]
+enum Loaded {
+    Image,
+    Delta,
+}
+
+/// Replaces the table of `leases` with the stored rows as `loaded` brings them.
+async fn reload(store: &dyn Store, leases: &SharedLeases, loaded: Loaded) {
+    let view = store.read(ReadConsistency::Local).await.expect("a view");
+    let image = tenko_dhcp::config::load::data(view.as_ref(), true).expect("an image");
+    match loaded {
+        Loaded::Image => *leases.write() = index_from_data(&image),
+        // A store with nothing written has no delta to follow.
+        Loaded::Delta if image.revision == Revision::ZERO => *leases.write() = LeaseIndex::new(),
+        Loaded::Delta => {
+            *leases.write() = LeaseIndex::new();
+            let changes = image
+                .leases
+                .iter()
+                .map(|(key, lease)| Change::Lease(*key, Some(lease.clone())))
+                .collect();
+            LeaseFollower::new(leases.clone())
+                .apply(&Delta {
+                    from: Revision::ZERO,
+                    to: image.revision,
+                    changes,
+                })
+                .expect("the delta follows");
+        }
+    }
+    leases.changed();
 }
 
 fn shifted(time: Timestamp, secs: i64) -> Timestamp {
@@ -1026,16 +1092,18 @@ fn shifted(time: Timestamp, secs: i64) -> Timestamp {
 const LEASE: u64 = 600;
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(24))]
+    #![proptest_config(ProptestConfig::with_cases(256))]
 
-    /// Every writer (grant, renewal, a move, release, decline, the expiry sweep at any time,
-    /// another client taking an ended address) under a wall clock that stands still, steps
-    /// forward and steps back, through the production committer and store. After each step:
-    /// (i) each address has one history row per write of its row, (ii) its history keys are
-    /// in the order of the writes, (iii) a client holds at most one active row in the scope
-    /// and the table's index, the stored index and a rebuild from the rows name it, (iv) a
-    /// bound row's end is the end last told at its address and an ended row's end is not
-    /// later.
+    /// Every writer (grant, renewal, a move, release, decline, an operator's release, the
+    /// expiry sweep at any time, another client taking an ended address) under a wall clock
+    /// that stands still, steps forward and steps back, and restarts that rebuild the
+    /// committer's table from an image, through the production committer and store. After
+    /// each step: (i) each address has one history row per write of its row, (ii) its
+    /// history keys are in the order of the writes, (iii) a client holds at most one active
+    /// row in the scope, the table's index and a rebuild from the rows name the same row
+    /// (whether the client has an active row or not), and the stored index names the active
+    /// one, (iv) a bound row's end is the end
+    /// last told at its address and an ended row's end is not later.
     #[test]
     fn every_writer_keeps_history_order_one_active_row_and_the_told_end(
         steps in prop::collection::vec(step(), 1..18),
@@ -1074,6 +1142,10 @@ proptest! {
                         sweeper.round(0, shifted(wall, offset)).await.expect("a round");
                     }
                     Step::Clock { secs } => wall = shifted(wall, secs),
+                    Step::Reclaim { last } => {
+                        reclaim(store.as_ref(), &leases, (vrf, addr(20 + last)), wall).await;
+                    }
+                    Step::Restart { loaded } => reload(store.as_ref(), &leases, loaded).await,
                 }
                 leases_store.derived().flush().await;
                 let found = rows(store.as_ref()).await;
@@ -1110,11 +1182,14 @@ proptest! {
                         .map(|row| row.addr)
                         .collect();
                     prop_assert!(active.len() <= 1, "{:?} after {:?}", active, step);
+                    let name = |lease: Option<tenko_dhcp::lease::LeaseView<'_>>| lease.map(|row| row.addr);
+                    let named = name(rebuilt.by_client(scope, &identity));
+                    prop_assert_eq!(name(table.by_client(scope, &identity)), named, "table after {:?}", step);
+                    // The stored index is written by the client's changes only: once the
+                    // sweep ended the client's last active row it keeps naming that row.
                     if let Some(at) = active.first() {
-                        let name = |lease: Option<tenko_dhcp::lease::LeaseView<'_>>| lease.map(|row| row.addr);
-                        prop_assert_eq!(name(table.by_client(scope, &identity)), Some(*at));
-                        prop_assert_eq!(name(rebuilt.by_client(scope, &identity)), Some(*at));
-                        prop_assert_eq!(found.index.get(&(scope, identity.clone())).map(|target| target.addr), Some(*at));
+                        prop_assert_eq!(named, Some(*at));
+                        prop_assert_eq!(found.index.get(&(scope, identity.clone())).map(|target| target.addr), named, "stored index after {:?}", step);
                     }
                 }
                 drop(table);
@@ -1192,8 +1267,8 @@ async fn a_move_after_a_step_back_ends_the_old_row_by_its_told_end() {
 }
 
 /// The sweep ends the client's old row while the committer's table still holds it active
-/// (the feed has not brought the sweep yet): the move that would end it too is refused by
-/// the row's revision, and once the table holds the sweep's row the retry commits and ends
+/// (the feed has not brought the sweep yet): the move that would end it too is refused, as
+/// the store holds the row otherwise than the table, and once the table holds the sweep's row the retry commits and ends
 /// nothing. The old address has one expired event.
 #[tokio::test]
 async fn a_move_racing_the_sweep_ends_the_old_row_once() {
@@ -1214,7 +1289,7 @@ async fn a_move_racing_the_sweep_ends_the_old_row_once() {
     let done = completions(&leases_store, 1, Duration::from_secs(10)).await;
     assert!(
         matches!(&done[0].outcome, Err(CommitError::Refused(text)) if text.contains("precondition")),
-        "refused by the row's revision: {:?}",
+        "refused by the row's precondition: {:?}",
         done[0]
     );
 
@@ -1293,4 +1368,64 @@ async fn a_future_stamped_ended_row_leaves_a_grant_elsewhere_at_its_own_time() {
     let found = rows(store.as_ref()).await;
     assert_eq!(found.leases[&(vrf, addr(88))].cltt, now);
     assert_eq!(found.index[&(scope, identity_of(1))].addr, addr(88));
+}
+
+/// After a start and after a follower's promotion the table holds each row at a later
+/// revision than the one that wrote it. A client's move and the heal of a client's two
+/// active rows (data written before the rule) still commit, as the revision they expect
+/// comes from the store; the sweep, which reads its rows from the store, ends a due row.
+#[tokio::test]
+async fn a_move_and_a_heal_commit_after_a_restart_and_a_promotion() {
+    for loaded in [Loaded::Image, Loaded::Delta] {
+        let store = mem_store();
+        let (leases_store, leases, stop, task) =
+            start(Arc::clone(&store), CommitSettings::default());
+        let (vrf, scope, base) = (VrfId::generate(), PrefixId::generate(), Timestamp::now());
+        commit_each(&leases_store, &[grant_at(vrf, scope, 1, 90, base, 0)]).await;
+        for (last, secs) in [(91, 1), (92, 2)] {
+            let row = grant_at(vrf, scope, 2, last, base, secs).to_lease(NODE, None);
+            let mut write = WriteBatch::new(Principal::system(SystemComponent::Dhcp), base);
+            write
+                .put_typed(&tables::LEASES, &(vrf, row.addr), &row)
+                .expect("encodes");
+            store.propose(write).await.expect("written");
+        }
+        // A row due at `base`, written last: the image's revision is later than the others.
+        let due = grant_at(vrf, scope, 3, 93, shifted(base, -7_200), 0);
+        commit_each(&leases_store, &[due]).await;
+        reload(store.as_ref(), &leases, loaded).await;
+
+        commit_each(
+            &leases_store,
+            &[
+                grant_at(vrf, scope, 1, 94, base, 10),
+                grant_at(vrf, scope, 2, 95, base, 10),
+            ],
+        )
+        .await;
+        let round = ExpiryService::new(Arc::clone(&store), NODE, ExpirySettings::default())
+            .with_table(leases.clone())
+            .round(0, base)
+            .await
+            .expect("a round");
+        assert_eq!(round.expired, 1, "{loaded:?}");
+        leases_store.derived().flush().await;
+        stop.cancel();
+        task.await.expect("the committer");
+
+        let found = rows(store.as_ref()).await;
+        assert_eq!(
+            active_rows(&found.leases, scope, &identity_of(1)),
+            [addr(94)]
+        );
+        assert_eq!(
+            active_rows(&found.leases, scope, &identity_of(2)),
+            [addr(95)]
+        );
+        assert_eq!(found.leases[&(vrf, addr(93))].state, BindingState::Expired);
+        for at in [90, 91, 92] {
+            assert_eq!(found.leases[&(vrf, addr(at))].state, BindingState::Expired);
+            assert!(in_write_order(&found, addr(at)), "{loaded:?} {at}");
+        }
+    }
 }

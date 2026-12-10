@@ -272,14 +272,19 @@ impl LocalNode {
                 ),
             ));
         }
+        // As the DHCPv4 release ([`crate::lease::batch::reclaim`]): after the last event.
+        let at = crate::lease::batch::after(
+            now,
+            crate::lease::batch::last_event(lease.state, lease.cltt, lease.ends),
+        );
         let row = Lease6 {
             state: BindingState::Released,
-            ends: now,
-            preferred_ends: now,
+            ends: at,
+            preferred_ends: at,
             node: self.node,
             ..lease.clone()
         };
-        let event = Lease6Event::of(&row, LeaseEventKind::Reclaimed, now);
+        let event = Lease6Event::of(&row, LeaseEventKind::Reclaimed, at);
         let mut batch = WriteBatch::new(
             tenko_core::Principal::system(tenko_core::SystemComponent::Dhcp),
             now,
@@ -290,7 +295,7 @@ impl LocalNode {
             .put_typed(&tables::LEASES6, &key, &row)
             .map_err(failed)?;
         batch
-            .put_typed(&tables::HISTORY6, &(now, vrf, args.addr), &event)
+            .put_typed(&tables::HISTORY6, &(at, vrf, args.addr), &event)
             .map_err(failed)?;
         match self.store.propose(batch).await {
             Ok(committed) => {

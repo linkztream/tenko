@@ -178,8 +178,8 @@ impl MemLeaseTable {
         &self.rows
     }
 
-    /// Points the client's index entry of a scope at its row with the latest `cltt` (then
-    /// the highest address), or removes it when the client holds no row there, so that the
+    /// Points the client's index entry of a scope at its lease there ([`latest_row`]: its
+    /// active row, then the latest `cltt`, then the highest address), or removes it when the client holds no row there, so that the
     /// index does not depend on the order rows arrive in.
     fn reindex(&mut self, scope: PrefixId, identity: &[u8]) {
         let best = latest_row(&self.rows, scope, identity);

@@ -245,11 +245,27 @@ pub fn end_other<'r>(
         .collect()
 }
 
+/// An operator's release of the bound row `held` at `now` (`dhcp.lease.release`): the row
+/// ends at its event, keyed after the row's last one, so a clock stepped back keeps the
+/// address's history in order; its client time stays.
+pub fn reclaim(held: &Lease, node: NodeId, now: Timestamp) -> (Lease, LeaseEvent) {
+    let at = after(now, last_event(held.state, held.cltt, held.ends));
+    let row = Lease {
+        state: BindingState::Released,
+        ends: at,
+        node,
+        ..held.clone()
+    };
+    let event = LeaseEvent::of(&row, LeaseEventKind::Reclaimed, at);
+    (row, event)
+}
+
 /// The time of the last event of a row in `state` with client time `cltt` and end `ends`:
-/// its client time, or for an expired row the time [`ending`] wrote its event at (an
-/// overestimate for a row an older version expired, which is safe).
+/// its client time, or for an expired or released row the time [`ending`] or [`reclaim`]
+/// wrote its event at (an overestimate for a row an older version wrote, which is safe; a
+/// client's release ends at its own time, which this never passes).
 pub(crate) fn last_event(state: BindingState, cltt: Timestamp, ends: Timestamp) -> Timestamp {
-    if state == BindingState::Expired {
+    if matches!(state, BindingState::Expired | BindingState::Released) {
         just_after(cltt).max(ends)
     } else {
         cltt

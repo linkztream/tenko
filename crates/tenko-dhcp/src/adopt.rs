@@ -526,11 +526,19 @@ pub fn stage(
         };
         let mut change = change(scope.scope(), input.scope, lease, client, now);
         let ddns = client.and_then(|c| ddns(&mut change, scope.scope(), c, names, ipam, now));
+        // The client's other bound rows end in the same unit, so the index skips them.
+        let others = client
+            .and_then(|c| bound.remove(&c.identity()))
+            .unwrap_or_default();
+        let ended: Vec<_> = others
+            .iter()
+            .map(|other| (scope.rows[other].0.vrf, *other))
+            .collect();
         let built = batch::build(
             &change,
             input.node,
             previous,
-            |l| scope.index.index_after(l, &[]),
+            |l| scope.index.index_after(l, &ended),
             now,
         );
         let mut built = match built {
@@ -569,10 +577,9 @@ pub fn stage(
         seal(&mut built.batch, &built.lease, stored, &mut images)?;
         scope.index.apply(built.lease.clone());
         let mut unit = built.batch;
-        // Ended as the expiry service ends a row: its `cltt` kept, so the adopted row is
-        // the client's latest and the index entry above already points at it.
-        let others = client.and_then(|c| bound.remove(&c.identity()));
-        for other in others.unwrap_or_default() {
+        // Ended as the expiry service ends a row, its `cltt` kept: the index entry above,
+        // built with these rows ended, already names the adopted row.
+        for other in others {
             let (row, stored) = &scope.rows[&other];
             let ended = expired(row, input.node, now);
             seal(&mut unit, &ended, Some(stored), &mut images)?;
