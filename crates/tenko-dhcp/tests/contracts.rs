@@ -14,7 +14,9 @@ use tenko_core::{
     HostId, InterfaceId, NodeId, PrefixId, RangeId, Revision, Timestamp, VrfId,
     dhcp::{
         BindingState, DdnsPolicy, DhcpSettings, Fingerprint, Lease, LeaseEventKind, LeaseTimes,
-        Scope, SharedNetworkId, lease::MAX_IDENTITY, write_identity,
+        Scope, SharedNetworkId,
+        lease::{MAX_IDENTITY, WINDOWS_KEY_TAG, reserved_key, windows_key},
+        write_identity,
     },
     ipam::Stamp,
     principal::{Principal, SystemComponent},
@@ -61,6 +63,17 @@ fn client_id(k: u8) -> Option<Vec<u8>> {
 
 fn identity_of(k: u8) -> Vec<u8> {
     identity_in(k, client_id(k).as_deref())
+}
+
+// WP14.2: a reservation imported from Windows, keyed by Windows' key S.
+/// The identity of a reservation of client `k`: by Windows' key, its MAC address, when
+/// `marked`, else its identity.
+fn reserved_identity(k: u8, marked: bool) -> Vec<u8> {
+    if marked {
+        [&[WINDOWS_KEY_TAG][..], &mac(k)].concat()
+    } else {
+        identity_of(k)
+    }
 }
 
 /// Option 61 of client `k` in its other identity form: an even client sends one of type 1
@@ -935,7 +948,7 @@ proptest! {
 
     #[test]
     fn the_first_reservation_of_a_client_or_an_address_wins(
-        reservations in prop::collection::vec((0u8..4, 0usize..2, 1u8..6), 0..12),
+        reservations in prop::collection::vec((0u8..4, 0usize..2, 1u8..6, any::<bool>()), 0..12),
     ) {
         let vrf = VrfId::generate();
         let prefixes = [PrefixId::generate(), PrefixId::generate()];
@@ -952,13 +965,13 @@ proptest! {
         }
         let nets: Vec<Ipv4Net> = NETS.iter().map(|n| n.parse().expect("a network")).collect();
         let mut kept: Vec<ReservationImage> = Vec::new();
-        for (client, scope, last) in reservations {
+        for (client, scope, last, marked) in reservations {
             let candidate = ReservationImage {
                 scope: prefixes[scope],
                 addr: host_addr(nets[scope], last),
                 host: HostId::generate(),
                 interface: InterfaceId::generate(),
-                identity: identity_of(client),
+                identity: reserved_identity(client, marked),
                 options: Vec::new(),
             };
             let clash = kept.iter().any(|held| {
@@ -1059,7 +1072,7 @@ struct World {
     excluded: BTreeMap<PrefixId, Vec<(Ipv4Addr, Ipv4Addr)>>,
 }
 
-fn world(specs: &[ScopeSpec], reservations: &[(u8, usize, u8)]) -> World {
+fn world(specs: &[ScopeSpec], reservations: &[(u8, usize, u8, bool)]) -> World {
     let vrf = VrfId::generate();
     let shared = SharedNetworkId::generate();
     let mut builder = ImageBuilder::new(Revision(1));
@@ -1089,7 +1102,7 @@ fn world(specs: &[ScopeSpec], reservations: &[(u8, usize, u8)]) -> World {
         prefixes.push(prefix);
         networks.push(network);
     }
-    for (client, scope, last) in reservations {
+    for (client, scope, last, marked) in reservations {
         let index = scope % specs.len();
         // A clash with an earlier reservation is dropped by the builder.
         let _ = builder.reservation(ReservationImage {
@@ -1097,7 +1110,7 @@ fn world(specs: &[ScopeSpec], reservations: &[(u8, usize, u8)]) -> World {
             addr: host_addr(networks[index], *last),
             host: HostId::generate(),
             interface: InterfaceId::generate(),
-            identity: identity_of(*client),
+            identity: reserved_identity(*client, *marked),
             options: Vec::new(),
         });
     }
@@ -1109,21 +1122,41 @@ fn world(specs: &[ScopeSpec], reservations: &[(u8, usize, u8)]) -> World {
 }
 
 /// The client a pick is for: its identity, its hardware identity and its reservation (by
-/// identity in the scope or a sibling, else by hardware identity).
+/// identity in the scope or a sibling, else by hardware identity, else by Windows' key).
 struct Asker<'a> {
     identity: &'a [u8],
     hardware: &'a [u8],
     own: Option<&'a ReservationImage>,
 }
 
-impl Asker<'_> {
-    /// The hardware identity when the client's reservation is keyed by its MAC address: then
-    /// a row or offer of that hardware address at the reserved address is the client's, in
-    /// any identity form (RFC 4361 section 6.3).
-    fn mac(&self) -> Option<&[u8]> {
-        self.own
-            .filter(|own| own.identity == self.hardware)
-            .map(|_| self.hardware)
+impl<'a> Asker<'a> {
+    /// The client's reservation in `siblings`, by the three keys in turn, each over every
+    /// sibling.
+    fn own(
+        image: &'a ConfigImage,
+        siblings: &[&ScopeImage],
+        identity: &[u8],
+        hardware: &[u8],
+    ) -> Option<&'a ReservationImage> {
+        let marked = windows_key(identity).map(|key| [&[WINDOWS_KEY_TAG][..], key].concat());
+        [Some(identity.to_vec()), Some(hardware.to_vec()), marked]
+            .into_iter()
+            .flatten()
+            .find_map(|key| {
+                siblings
+                    .iter()
+                    .find_map(|s| image.reservation(s.prefix, &key))
+            })
+    }
+
+    /// The client's reservation when it is keyed by its MAC address or by Windows' key: then
+    /// a row of that hardware address, or of that key, at the reserved address is the
+    /// client's in any identity form (RFC 4361 section 6.3), and the offer is held under the
+    /// reservation's identity.
+    fn held(&self) -> Option<&ReservationImage> {
+        self.own.filter(|own| {
+            own.identity == self.hardware || own.identity.first() == Some(&WINDOWS_KEY_TAG)
+        })
     }
 }
 
@@ -1156,22 +1189,31 @@ fn free_for(
 }
 
 /// Whether another client's blocking lease, or an offer held for another client, holds `addr`;
-/// with `mac` (a reservation by MAC at its address) a row of that hardware address is the
-/// client's, and the offer is held under it.
+/// with `reserved` (a reservation by MAC or by Windows' key at its address) a row of that
+/// hardware address, or of that key, is the client's, and the offer is held under the
+/// reservation's identity.
 fn held_by_other(
     world: &World,
     table: &MemLeaseTable,
     hold: Option<&(Ipv4Addr, Vec<u8>)>,
     addr: Ipv4Addr,
     identity: &[u8],
-    mac: Option<&[u8]>,
+    reserved: Option<&ReservationImage>,
     now: Timestamp,
 ) -> bool {
     table.get(world.vrf, addr).is_some_and(|l| {
         let mut row = [0u8; MAX_IDENTITY];
         let len = write_identity(l.client.htype(), l.client.chaddr(), None, &mut row);
-        l.blocks(now) && !l.client.is(identity) && mac != Some(&row[..len])
-    }) || hold.is_some_and(|(held, owner)| *held == addr && owner != mac.unwrap_or(identity))
+        let mut full = [0u8; MAX_IDENTITY];
+        let full_len = l.client.identity(&mut full);
+        let own = reserved.is_some_and(|own| match own.identity.split_first() {
+            Some((&WINDOWS_KEY_TAG, key)) => reserved_key(&full[..full_len]) == Some(key),
+            _ => own.identity == row[..len],
+        });
+        l.blocks(now) && !l.client.is(identity) && !own
+    }) || hold.is_some_and(|(offered, owner)| {
+        *offered == addr && *owner != reserved.map_or(identity, |own| own.identity.as_slice())
+    })
 }
 
 /// The plan's order: reservation (while no other client holds its address, IPAM-23),
@@ -1193,7 +1235,7 @@ fn expected_choice(
             hold,
             reservation.addr,
             identity,
-            asker.mac(),
+            asker.held(),
             now,
         )
     {
@@ -1234,7 +1276,7 @@ fn expected_choice(
 )]
 fn run_allocation(
     specs: &[ScopeSpec],
-    reservations: &[(u8, usize, u8)],
+    reservations: &[(u8, usize, u8, bool)],
     foreign: &[(usize, u8, u8, u64)],
     steps: &[Step],
     hold: Option<(u8, u8)>,
@@ -1313,11 +1355,7 @@ fn run_allocation(
         let asker = Asker {
             identity: &identity,
             hardware: &hardware,
-            own: [&identity, &hardware].iter().find_map(|key| {
-                siblings
-                    .iter()
-                    .find_map(|s| image.reservation(s.prefix, key))
-            }),
+            own: Asker::own(image, &siblings, &identity, &hardware),
         };
         let expected = expected_choice(
             &world,
@@ -1340,7 +1378,7 @@ fn run_allocation(
                 hold.as_ref(),
                 reservation.addr,
                 &identity,
-                asker.mac(),
+                asker.held(),
                 now
             ));
         }
@@ -1408,7 +1446,7 @@ proptest! {
     #[test]
     fn picks_obey_the_rules_of_the_plan(
         specs in prop::collection::vec(scope_spec(), 1..=3),
-        reservations in prop::collection::vec((0u8..5, 0usize..3, 1u8..=254), 0..5),
+        reservations in prop::collection::vec((0u8..5, 0usize..3, 1u8..=254, any::<bool>()), 0..5),
         foreign in prop::collection::vec((0usize..3, 1u8..=254, 0u8..3, 0u64..700), 0..8),
         steps in prop::collection::vec(step(), 1..25),
         hold in prop::option::of((0u8..8, 0u8..6)),
