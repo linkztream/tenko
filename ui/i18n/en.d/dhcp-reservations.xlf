@@ -92,7 +92,7 @@
       </unit>
       <unit id="dhcp.reservations.windows_mirrors_unreadable">
         <notes><note category="description">Why the button that replaces a Windows key is not offered: the mirrors could not be read.</note></notes>
-        <segment><source>You may not read the mirrors, so it cannot be checked whether a takeover still compares this reservation.</source></segment>
+        <segment><source>The mirrors could not be read, so it cannot be checked whether a takeover still compares this reservation.</source></segment>
       </unit>
       <unit id="hosts.filter.windows_key">
         <notes><note category="description">Filter chip on the hosts list: only hosts with an interface that carries a Windows key.</note></notes>

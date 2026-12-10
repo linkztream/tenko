@@ -8,6 +8,7 @@
 // cannot be read, or absent where the principal may not reserve or the lease is not the client's.
 import { cleanup, screen, waitFor, within } from "@solidjs/testing-library";
 import { http, HttpResponse } from "msw";
+import { createSignal } from "solid-js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { events, type ApiEvent } from "../../api/events";
 import { db } from "../../api/mock/db";
@@ -448,14 +449,19 @@ describe("a reservation keyed by a Windows key", () => {
     expect(wait(row)?.textContent).toBe("A mirror of a Windows DHCP server covers this scope. Replace the key once the mirror is deleted (the takeover's last step).");
   });
 
-  it("says it cannot check when the mirrors cannot be read, and offers nothing", async () => {
-    server.use(http.get("/api/v1/migrate/mirrors", () => problem(403, "auth.forbidden")));
-    grantMockLease({ mac: MAC, addr: "192.0.2.41" });
-    const { row } = await shown();
-    expect(replace(row)).toBeNull();
-    expect(wait(row)?.dataset.key).toBe("dhcp.reservations.windows_mirrors_unreadable");
-    expect(wait(row)?.textContent).toBe("You may not read the mirrors, so it cannot be checked whether a takeover still compares this reservation.");
-  });
+  for (const [status, code] of [
+    [403, "auth.forbidden"],
+    [500, "sys.internal"],
+  ] as const) {
+    it(`says it cannot check when the mirrors answer ${status}, and offers nothing`, async () => {
+      server.use(http.get("/api/v1/migrate/mirrors", () => problem(status, code)));
+      grantMockLease({ mac: MAC, addr: "192.0.2.41" });
+      const { row } = await shown();
+      expect(replace(row)).toBeNull();
+      expect(wait(row)?.dataset.key).toBe("dhcp.reservations.windows_mirrors_unreadable");
+      expect(wait(row)?.textContent).toBe("The mirrors could not be read, so it cannot be checked whether a takeover still compares this reservation.");
+    });
+  }
 
   it("offers nothing without a lease, for an expired lease, or for another client's lease", async () => {
     let { row } = await shown();
@@ -490,6 +496,25 @@ describe("a reservation keyed by a Windows key", () => {
     const reads = mirrorReads();
     await shown([eth0()], [served()]);
     expect(reads()).toBe(0);
+  });
+
+  it("offers nothing for a key that appears until the mirrors are read", async () => {
+    let release = () => {};
+    const held = new Promise<void>((resolve) => (release = resolve));
+    server.use(http.get("/api/v1/migrate/mirrors", async () => (await held, HttpResponse.json({ items: [], next_cursor: null, revision: 1 }))));
+    grantMockLease({ mac: MAC, addr: "192.0.2.41" });
+    const [interfaces, setInterfaces] = createSignal([eth0({ mac: MAC })]);
+    cleanup();
+    renderRoute(() => <HostReservations host={host} interfaces={interfaces()} addresses={[served()]} />, { url: "/ipam/hosts/thermostat-1", path: "/ipam/hosts/:fqdn" });
+    await loaded();
+    await settled("192.0.2.41");
+    // The interface turns into an imported one while the page is open: its mirrors are not read yet.
+    setInterfaces([windows()]);
+    await waitFor(() => expect(within(rowOf("192.0.2.41")).getByTestId("host-reservation-identity").dataset.kind).toBe("windows"));
+    expect(replace(rowOf("192.0.2.41"))).toBeNull();
+    expect(wait(rowOf("192.0.2.41"))).toBeNull();
+    release();
+    await waitFor(() => expect(replace(rowOf("192.0.2.41"))).not.toBeNull());
   });
 });
 

@@ -224,7 +224,7 @@ export function preview(draft: ReserveDraft, ctx: ReserveContext): Sentence[] {
     changes += 1;
   }
   // The server removes the key when the interface gets a MAC address or a client identifier.
-  if (iface?.windows_key) {
+  if (iface?.windows_key && (mac || clientId)) {
     out.push({ key: "dhcp.reserve.will.windows_key_replaced", args: { name: ifaceName } });
     changes += 1;
   }

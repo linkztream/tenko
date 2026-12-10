@@ -43,7 +43,7 @@ interface Loaded {
   /** By `<vrf>/<address>`. */
   leases: Map<string, LeaseResult>;
   /** The networks of the mirrors' latest snapshots, read only for a Windows key; undefined when they could not be read. */
-  mirrored: Set<string> | undefined;
+  mirrored: Set<string> | undefined | null;
 }
 
 const keyOf = (address: Pick<Address, "ip" | "vrf">) => `${address.vrf}/${address.ip}`;
@@ -251,7 +251,7 @@ export default function HostReservations(props: { host: Host; interfaces: readon
       const leases = new Map<string, LeaseResult>();
       wanted.forEach((r, i) => leases.set(keyOf(r.address), results[i] ?? { kind: "failed" }));
       // Only a principal who may reserve is offered the replace, so only such a one reads the mirrors.
-      const mirrored = mayWriteDhcp() && rows.some((r) => r.identity?.kind === "windows") ? await optional(mirroredNetworks(signal)) : new Set<string>();
+      const mirrored = mayWriteDhcp() && rows.some((r) => r.identity?.kind === "windows") ? await optional(mirroredNetworks(signal)) : null;
       return { value: { scopes: scopes.items, serving, leases, mirrored }, revision: scopes.revision };
     },
   });
@@ -275,7 +275,9 @@ export default function HostReservations(props: { host: Host; interfaces: readon
     return d ? reservationRows(props.interfaces, props.addresses, d.scopes, d.serving) : undefined;
   });
   const scopeIndex = createMemo(() => new Map((data()?.scopes ?? []).map((s) => [s.prefix, s] as const)));
-  const replaceable = (row: ReservationRow, result: LeaseResult | undefined) => (mayReserveIn(row.address.prefix, scopeIndex()) ? leaseToReplace(row, result) : undefined);
+  // Mirrors not read (`null`: no Windows row or no right to reserve when the data was read) offer nothing yet.
+  const replaceable = (row: ReservationRow, result: LeaseResult | undefined) =>
+    data()?.mirrored !== null && mayReserveIn(row.address.prefix, scopeIndex()) ? leaseToReplace(row, result) : undefined;
   // Why the replace is not offered: a mirror covers the scope (a takeover compares the reservation
   // until the mirror is deleted), or the mirrors could not be read, so that cannot be checked.
   const mirrorNote = (row: ReservationRow) => {
