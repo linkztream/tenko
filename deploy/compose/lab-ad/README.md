@@ -69,10 +69,10 @@ The two rounds share the services of `compose.yml`; `account` runs the controlle
 | `gss.add.tcp` | `nsupdate -g -v` adds `ws-tcp.lab.example.test` over TCP |
 | `gss.delete` | A signed update deletes it: NXDOMAIN at once |
 | `gss.unsigned` | An unsigned update is REFUSED |
-| `gss.badkey` | An update signed on a context the node never held: NOTAUTH with BADKEY |
+| `gss.badkey` | An update signed on a context the node never held: REFUSED with BADKEY |
 | `gss.badtime` | An update signed 600 s in the past: NOTAUTH with BADTIME, the answer signed |
 | `gss.replay` | A signed update sent twice is applied once; the second is NOTAUTH with BADSIG |
-| `gss.expired` | An update on a context past its lifetime (`[dns.gss] context_max_secs = 60` in the round): NOTAUTH with BADKEY |
+| `gss.expired` | An update on a context past its lifetime (`[dns.gss] context_max_secs = 60` in the round): REFUSED with BADKEY |
 | `gss.second` | `bob` is REFUSED on the name `alice` created and owns |
 | `gss.ntlm` | A TKEY offer of NTLM alone is refused with BADKEY |
 

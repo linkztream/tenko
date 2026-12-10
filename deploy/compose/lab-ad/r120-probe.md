@@ -109,7 +109,7 @@ and the answers to these questions as far as the captures show them:
 | Does Windows send TKEY over TCP only, and the updates over UDP or TCP? | The capture's transports |
 | Which SPNEGO mechanism list does it send, and does the negotiation take one TKEY leg? | The TKEY query's key data, `tenko_dns_tkey_total{outcome="continue"}` |
 | Does it accept the signed TKEY answer, and sign the update on the same context? | An update follows the TKEY answer without a new TKEY |
-| What does it do after BADKEY on a dropped context (step 7)? | A new TKEY after the NOTAUTH |
+| What does it do after BADKEY on a dropped context (step 7)? | A new TKEY after the REFUSED |
 | Does it reuse a context for several updates, and for how long? | Several updates under one key name |
 | Is any update refused, and why? | `dns.update.refuse` and its reason |
 

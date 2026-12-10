@@ -828,17 +828,54 @@ async fn dns_28_the_policy_checks_the_principal() {
     assert_eq!(wire::parse_header(&answer).expect("header").rcode, 5);
 }
 
-/// DNS-28, E43: an update on an unknown or expired context is NOTAUTH with BADKEY, a skewed
-/// signature NOTAUTH with BADTIME, and a replayed signed update NOTAUTH with BADSIG.
+/// The RCODE, TSIG error and MAC length of `path`'s answer to `message`; over UDP the answer
+/// is never longer than the update.
+async fn refusal(path: &UpdatePath, message: &[u8], conn: &Conn) -> (u8, u16, usize) {
+    let answer = path.answer(message, conn).await.expect("an answer");
+    if matches!(conn.transport, QueryTransport::Udp) {
+        assert!(answer.len() <= message.len(), "no amplification over UDP");
+    }
+    let view = tsig::find(&answer).expect("tsig").expect("a TSIG record");
+    (
+        wire::parse_header(&answer).expect("header").rcode,
+        view.error,
+        view.mac.len(),
+    )
+}
+
+/// The `tenko_dns_updates_total` count of one outcome with GSS-TSIG; the row layout is
+/// `count` in `update/mod.rs` (outcome * 3 + auth). The exact deltas a test asserts hold
+/// because nextest runs each test in its own process.
+fn gss_count(outcome: &str) -> u64 {
+    use tenko_dns::update::{OUTCOMES, UPDATE_COUNTER};
+    let row = OUTCOMES
+        .iter()
+        .position(|o| *o == outcome)
+        .expect("outcome");
+    UPDATE_COUNTER.get(u16::try_from(row * 3 + 2).expect("row"))
+}
+
+/// DNS-28, E43, F201: an update on a GSS-TSIG context the node does not hold (unknown,
+/// expired, or a node without GSS) is REFUSED with BADKEY and an empty MAC over TCP and UDP,
+/// the recorded deviation of the RFC 3645 row of `docs/CONFORMANCE.md`, counted `refused`.
+/// The rest keeps RFC 8945: an unknown static key is NOTAUTH with BADKEY; on a live context
+/// a skew is NOTAUTH with BADTIME, signed, and a wrong MAC or a replay NOTAUTH with BADSIG.
 #[tokio::test]
-#[allow(
-    clippy::too_many_lines,
-    reason = "the four refusals of E43 in one place"
-)]
-async fn dns_28_e43_unknown_expired_skewed_and_replayed() {
+async fn dns_28_e43_a_context_not_held_is_refused_the_rest_stays_notauth() {
     let lab = lab().await;
     let msg = Msg::default().add_a("pc05.corp.example.test", 50);
-    // Unknown: the client's side of a context the node never held.
+    let signed = |key: MacKey, time: u64| {
+        let mut message = msg.bytes();
+        assert!(Signer::request(key).sign(&mut message, time, 0, &[], MAX_MESSAGE_LEN));
+        message
+    };
+    let tcp = conn("192.0.2.50");
+    let udp = Conn {
+        transport: QueryTransport::Udp,
+        ..conn("192.0.2.50")
+    };
+    let (refused, notauth) = (gss_count("refused"), gss_count("notauth"));
+    // Unknown: the client's side of a context the node never held (or lost at a restart).
     let (_, stranger) = pair(
         b"\x07unknown\x04corp\x07example\x04test\x00",
         "pc05$@CORP.EXAMPLE.TEST",
@@ -847,26 +884,9 @@ async fn dns_28_e43_unknown_expired_skewed_and_replayed() {
         "192.0.2.50".parse().expect("address"),
         now(),
     );
-    let mut message = msg.bytes();
-    assert!(Signer::request(MacKey::Gss(stranger)).sign(
-        &mut message,
-        now(),
-        0,
-        &[],
-        MAX_MESSAGE_LEN
-    ));
-    let answer = lab
-        .path
-        .answer(&message, &conn("192.0.2.50"))
-        .await
-        .expect("answer");
-    assert_eq!(
-        read(&answer),
-        Got {
-            rcode: 9,
-            tsig_error: Some(17)
-        }
-    );
+    let message = signed(MacKey::Gss(stranger), now());
+    assert_eq!(refusal(&lab.path, &message, &tcp).await, (5, 17, 0));
+    assert_eq!(refusal(&lab.path, &message, &udp).await, (5, 17, 0));
     // Expired: a context whose hour has passed.
     let (acceptor, client) = pair(
         b"\x07expired\x04corp\x07example\x04test\x00",
@@ -877,75 +897,46 @@ async fn dns_28_e43_unknown_expired_skewed_and_replayed() {
         now() - 7_200,
     );
     lab.tkey.adopt(acceptor);
-    let mut message = msg.bytes();
-    assert!(Signer::request(MacKey::Gss(client)).sign(
-        &mut message,
-        now(),
-        0,
-        &[],
-        MAX_MESSAGE_LEN
-    ));
-    let answer = lab
-        .path
-        .answer(&message, &conn("192.0.2.50"))
-        .await
-        .expect("answer");
-    assert_eq!(
-        read(&answer),
-        Got {
-            rcode: 9,
-            tsig_error: Some(17)
-        }
+    let message = signed(MacKey::Gss(client), now());
+    assert_eq!(refusal(&lab.path, &message, &tcp).await, (5, 17, 0));
+    // A node without GSS: no context table at all.
+    let without_gss = UpdatePath::with_settings(
+        lab.catalog.clone(),
+        Arc::new(Directory::default()),
+        Arc::clone(&lab.zones),
+        Arc::new(ProfileCell::new(UpdateProfile::Standard)),
+        Arc::new(Audit::default()) as Arc<dyn TransferAudit>,
+        lab.stop.child_token(),
+        UpdateSettings::default(),
     );
-    // Skewed: signed 400 s ago.
+    assert_eq!(refusal(&without_gss, &message, &udp).await, (5, 17, 0));
+    // An unknown static key: NOTAUTH with BADKEY, as RFC 8945 section 5.2.1 says.
+    let static_key = Arc::new(TsigKey::new(
+        &name("stranger.corp.example.test"),
+        TsigAlgorithm::HmacSha256,
+        b"0123456789abcdef0123456789abcdef",
+    ));
+    let message = signed(MacKey::Hmac(static_key), now());
+    assert_eq!(refusal(&lab.path, &message, &udp).await, (9, 17, 0));
+    // Skewed: signed 400 s ago on a live context; the answer is signed.
     let pc05 = lab.who("pc05$@CORP.EXAMPLE.TEST", None, Vec::new(), "192.0.2.50");
-    let mut message = msg.bytes();
-    assert!(Signer::request(MacKey::Gss(Arc::clone(&pc05.client))).sign(
-        &mut message,
-        now() - 400,
-        0,
-        &[],
-        MAX_MESSAGE_LEN
-    ));
-    let answer = lab
-        .path
-        .answer(&message, &conn("192.0.2.50"))
-        .await
-        .expect("answer");
-    assert_eq!(
-        read(&answer),
-        Got {
-            rcode: 9,
-            tsig_error: Some(18)
-        }
-    );
+    let message = signed(MacKey::Gss(Arc::clone(&pc05.client)), now() - 400);
+    let (rcode, error, mac) = refusal(&lab.path, &message, &udp).await;
+    assert_eq!((rcode, error), (9, 18));
+    assert_ne!(mac, 0);
+    // A wrong MAC on a live context: the last MAC octet (before the original id, the error
+    // and the empty other data) flipped.
+    let mut message = signed(MacKey::Gss(Arc::clone(&pc05.client)), now());
+    let last_mac = message.len() - 7;
+    message[last_mac] ^= 1;
+    assert_eq!(refusal(&lab.path, &message, &udp).await, (9, 16, 0));
     // Replayed: the same signed update twice.
-    let mut message = msg.bytes();
-    assert!(Signer::request(MacKey::Gss(Arc::clone(&pc05.client))).sign(
-        &mut message,
-        now(),
-        0,
-        &[],
-        MAX_MESSAGE_LEN
-    ));
-    let first = lab
-        .path
-        .answer(&message, &conn("192.0.2.50"))
-        .await
-        .expect("answer");
+    let message = signed(MacKey::Gss(Arc::clone(&pc05.client)), now());
+    let first = lab.path.answer(&message, &tcp).await.expect("answer");
     assert_eq!(read(&first).rcode, 0);
-    let again = lab
-        .path
-        .answer(&message, &conn("192.0.2.50"))
-        .await
-        .expect("answer");
-    assert_eq!(
-        read(&again),
-        Got {
-            rcode: 9,
-            tsig_error: Some(16)
-        }
-    );
+    assert_eq!(refusal(&lab.path, &message, &tcp).await, (9, 16, 0));
+    assert_eq!(gss_count("refused") - refused, 4);
+    assert_eq!(gss_count("notauth") - notauth, 3);
 }
 
 /// DNS-28, E43 in process: a TKEY negotiation through the update path establishes a
