@@ -33,6 +33,7 @@ function Get-DhcpServerv4FilterList { [CmdletBinding()] param() }
 function Get-DhcpServerv4Filter { [CmdletBinding()] param() }
 function Get-DhcpServerv4Superscope { [CmdletBinding()] param() }
 function Get-DhcpServerv4Failover { [CmdletBinding()] param() }
+function Get-DhcpServerv4Binding { [CmdletBinding()] param() }
 
 function Install-DhcpServerMock {
     param([string]$Set = 'fixtures')
@@ -60,4 +61,12 @@ function Install-DhcpServerMock {
     Mock Get-DhcpServerv4Filter { Read-Fixture 'Get-DhcpServerv4Filter' }
     Mock Get-DhcpServerv4Superscope { Read-Fixture 'Get-DhcpServerv4Superscope' }
     Mock Get-DhcpServerv4Failover { Read-Fixture 'Get-DhcpServerv4Failover' }
+    # A set without a recording of the bindings (lab-dc1 was recorded before the exporter
+    # read them) says nothing of them: the read fails, so the snapshot carries them as not
+    # read, never as a server without bindings.
+    Mock Get-DhcpServerv4Binding {
+        $rows = Read-Fixture 'Get-DhcpServerv4Binding'
+        if ($null -eq $rows) { Write-Error -Category ObjectNotFound -Message 'no recording of the bindings' }
+        $rows
+    }
 }

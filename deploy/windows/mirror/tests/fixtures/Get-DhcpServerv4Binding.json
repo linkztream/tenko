@@ -1,0 +1,14 @@
+[
+  {
+    "InterfaceAlias": "Ethernet",
+    "IPAddress": { "Address": 16908480, "AddressFamily": 2, "IPAddressToString": "192.0.2.1" },
+    "SubnetMask": { "Address": 16777215, "AddressFamily": 2, "IPAddressToString": "255.255.255.0" },
+    "BindingState": true
+  },
+  {
+    "InterfaceAlias": "Ethernet 2",
+    "IPAddress": { "Address": 23344070, "AddressFamily": 2, "IPAddressToString": "198.51.100.1" },
+    "SubnetMask": { "Address": 16777215, "AddressFamily": 2, "IPAddressToString": "255.255.255.0" },
+    "BindingState": false
+  }
+]

@@ -4,6 +4,10 @@ All notable changes to Tenko DDI are recorded here, one section per release, in 
 
 ## [Unreleased]
 
+### Added
+
+- The Windows DHCP mirror exporter sends the server's DHCPv4 interface bindings (`dhcp.bindings`: each interface's address and whether the server answers on it), read with `Get-DhcpServerv4Binding` before the scopes and the leases. A read that fails, or a row it cannot carry, leaves the field out as not read and is logged with the cmdlet and the error category; the rest of the push is unchanged.
+
 ### Changed
 
 - The data format is 11. In it an IPAM interface can keep Windows' key of a reservation that a mirror of a Windows DHCP server imports (`windows_key`: the client identifier without its type octet, else the hardware address), on an interface without a MAC address or client identifier. The interface schema of the API shows the field. A request cannot set or clear it: the host and interface routes, the bulk routes and the queue refuse such a body with 400 `ipam.interface.windows_key_internal`. A person's new MAC address or client identifier on the interface replaces the key. The CSV export writes neither the client identifier nor the key, so a reserved host keyed by either alone is imported again without an identifier and the import warns `ipam.host.reservation_identifier`.
