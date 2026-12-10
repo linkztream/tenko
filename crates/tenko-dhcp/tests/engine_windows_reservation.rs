@@ -242,6 +242,31 @@ fn a_windows_reservation_never_replaces_another_clients_row() {
     );
 }
 
+/// A RELEASE or a DECLINE of the reserved address in another form of the key, or by another
+/// `chaddr`, is not the row's client: nothing is committed, so the client's row stays.
+#[test]
+fn a_release_or_decline_by_another_form_leaves_the_clients_row() {
+    let mut tables = reserved(&I2.key(), true);
+    put(&mut tables, &I2.typed(0), RESERVED);
+    for form in [I2.measured(), I2.typed(0xff), STRANGER] {
+        let mut release = ask(&form, MessageType::Release);
+        (release.ciaddr, release.giaddr) = (Some(RESERVED), None);
+        let mut decline = ask(&form, MessageType::Decline);
+        (decline.requested, decline.server_id) = (Some(RESERVED), Some(SERVER));
+        for message in [release, decline] {
+            let (action, _) = tables.run(&message);
+            assert!(
+                !matches!(action, Action::Commit | Action::CommitThenReply { .. }),
+                "{form:?} {:?}: {action:?}",
+                message.kind
+            );
+        }
+    }
+    let row = tables.held(RESERVED);
+    assert_eq!(row.client.identity(), identity_of(&I2.typed(0)));
+    assert_eq!(row.state, BindingState::Active);
+}
+
 /// Replacing the client's own row under another form takes one offer token, as replacing a
 /// MAC reservation's row does: with one offer a second (a bucket of ten), the forms take the
 /// address from each other ten times and the eleventh replace is limited.

@@ -246,7 +246,11 @@ fn windows_key_section() {
     let mut select = ask(MessageType::Request, 0x41, 1, &KEY);
     select.requested = Some(reserved);
     select.server_id = Some(engine_world::SERVER);
+    // A client without option 61 whose `chaddr` is the key.
+    let mut bare = Ask::new(MessageType::Discover, 0x44);
+    (bare.chaddr, bare.with_id, bare.id) = (Some(KEY), false, None);
     let requests = [
+        bare.bytes(),
         ask(MessageType::Discover, 0x41, 1, &KEY).bytes(),
         ask(MessageType::Discover, 0x42, 0xff, &KEY).bytes(),
         select.bytes(),
@@ -259,14 +263,16 @@ fn windows_key_section() {
         .bytes(),
     ];
     let mut scratch = Scratch::new();
-    let answer = world.run(&requests[0], at(60), &mut scratch);
-    let Action::Reply { len, .. } = answer.action else {
-        panic!("an offer: {answer:?}");
-    };
-    let offered = Message::parse(&scratch.reply[..len])
-        .expect("parsed")
-        .yiaddr();
-    assert_eq!(offered, reserved, "the client gets its reservation");
+    for bytes in &requests[..3] {
+        let answer = world.run(bytes, at(60), &mut scratch);
+        let Action::Reply { len, .. } = answer.action else {
+            panic!("an offer: {answer:?}");
+        };
+        let offered = Message::parse(&scratch.reply[..len])
+            .expect("parsed")
+            .yiaddr();
+        assert_eq!(offered, reserved, "the client gets its reservation");
+    }
     let mut answered = 0;
     let (allocations, reallocations, bytes) = measure(50, || {
         for bytes in &requests {
