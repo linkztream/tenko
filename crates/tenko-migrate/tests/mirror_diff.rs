@@ -444,12 +444,12 @@ async fn every_row_says_what_the_prepare_would_do() {
         None,
         Some((&prefix, "192.0.2.14")),
     );
-    // .35: its client identifier on a host of another network.
+    // .35: a client identifier of a type octet and its key, on a host of another network.
     tenko.host(
         "tv",
         AssignmentMode::Reserved,
         None,
-        Some("ff00000001000100012e5a1c4000005e005323"),
+        Some("ffff00000001000100012e5a1c4000005e005323"),
         Some((&elsewhere, "198.51.100.35")),
     );
     // .40: a reservation the mirror does not have.
@@ -674,7 +674,7 @@ async fn a_diff_finds_a_client_id_holder_past_the_first_page() {
         "tv",
         AssignmentMode::Reserved,
         None,
-        Some("ff00000001000100012e5a1c4000005e005323"),
+        Some("ffff00000001000100012e5a1c4000005e005323"),
         None,
     );
     let store = tenko.store().await;
@@ -920,8 +920,8 @@ fn collision(case: &str) -> (Tenko, Option<MirrorId>, Vec<IrReservation>) {
         }
         "10 two holders" => {
             t.host("pc1", Static, None, Some("ff0102"), None);
-            t.host("pc2", Static, None, Some("ff0102"), None);
-            vec![reserved(IP, None, Some("ff0102"), None)]
+            t.host("pc2", Static, None, Some("000102"), None);
+            vec![reserved(IP, None, Some("0102"), None)]
         }
         "11 a locked host" => {
             let eth0 = t.host("nas01", Static, Some(mac(1)), None, None);
@@ -1079,7 +1079,7 @@ async fn an_unbound_address_of_a_person_is_a_link_row() {
     assert_eq!(
         row.mirror.as_deref(),
         Some(
-            "host printer01: mode reserved; \"eth0\" mac 00:00:5e:00:53:01, client-id none; 192.0.2.10 active"
+            "host printer01: mode reserved; \"eth0\" mac none, client-id none, windows-key 00005e005301; 192.0.2.10 active"
         )
     );
 }
@@ -1094,7 +1094,7 @@ async fn two_holders_of_one_identity_are_a_decide_row() {
 }
 
 /// An interface with the row's MAC address and a client identifier of its own is keyed by
-/// that identifier, so Tenko would serve another key than Windows.
+/// that identifier, whose key is another, so Tenko would serve another key than Windows.
 #[tokio::test]
 async fn an_interface_with_the_mac_but_another_key_is_a_decide_row() {
     let (mut tenko, _, _) = scoped();
@@ -1102,17 +1102,18 @@ async fn an_interface_with_the_mac_but_another_key_is_a_decide_row() {
         "nas01",
         AssignmentMode::Static,
         Some(mac(1)),
-        Some("0100005e005301"),
+        Some("0100005e005399"),
         None,
     );
     let rows = rows(tenko, None, vec![reserved(IP, Some(mac(1)), None, None)]).await;
     assert_eq!(at(&rows, IP).as_deref(), Some("decide (13)"));
 }
 
-/// M5: a row keyed by the client identifier `01` and the MAC address, against an interface
-/// with that MAC address only, which Tenko keys by the MAC address.
+/// M4: Windows' key of seven octets that starts with `01` is that key, not a type octet and a
+/// MAC address: an interface keyed by the MAC address inside it is another client, and the
+/// row is a new host.
 #[tokio::test]
-async fn a_client_id_01_mac_against_an_interface_with_the_mac_only_is_a_decide_row() {
+async fn a_seven_octet_key_starting_with_01_is_one_key() {
     let (mut tenko, _, _) = scoped();
     tenko.host("nas01", AssignmentMode::Reserved, Some(mac(1)), None, None);
     let rows = rows(
@@ -1121,7 +1122,12 @@ async fn a_client_id_01_mac_against_an_interface_with_the_mac_only_is_a_decide_r
         vec![reserved(IP, None, Some("0100005e005301"), None)],
     )
     .await;
-    assert_eq!(at(&rows, IP).as_deref(), Some("decide (13)"));
+    assert_eq!(at(&rows, IP).as_deref(), Some("create"));
+    let row = rows.iter().find(|row| row.item == IP).expect("a row");
+    assert_eq!(
+        row.mirror.as_deref(),
+        Some("host dhcp-192-0-2-10: windows-key 0100005e005301")
+    );
 }
 
 /// The push refuses an address twice in a scope, not an identity twice: both rows of the
@@ -1249,7 +1255,7 @@ async fn a_link_row_names_every_value_before_and_after_and_escapes_a_hidden_inte
     assert_eq!(
         row.mirror.as_deref(),
         Some(
-            "host nas01: mode reserved; \"eth\\u{202e}1\" mac 00:00:5e:00:53:01, client-id none; 192.0.2.10 active; description \"rack 2\""
+            "host nas01: mode reserved; \"eth\\u{202e}1\" mac none, client-id none, windows-key 00005e005301; 192.0.2.10 active; description \"rack 2\""
         )
     );
 }
@@ -1305,37 +1311,27 @@ async fn two_run_mirrors_with_different_reservations_in_one_scope_answer_with_pa
     );
 }
 
-/// M1: a MAC row finds a person's interface that holds the client identifier `01` and that
-/// MAC address, which Tenko keys otherwise.
+/// M1: a row of Windows' key S finds a person's interface whose client identifier is a type
+/// octet and S: one client, as on Windows, so an attach and no second host.
 #[tokio::test]
-async fn a_mac_row_finds_the_client_id_01_mac_of_a_persons_interface() {
-    let (mut tenko, _, _) = scoped();
-    tenko.host(
-        "nas01",
-        AssignmentMode::Static,
-        None,
-        Some("0100005e005301"),
-        None,
-    );
-    let found = rows(tenko, None, vec![reserved(IP, Some(mac(1)), None, None)]).await;
-    assert_eq!(at(&found, IP).as_deref(), Some("decide (13)"));
+async fn a_key_finds_a_persons_client_id_of_any_type_octet() {
+    for id in ["0100005e005301", "0000005e005301", "ff00005e005301"] {
+        let (mut tenko, _, _) = scoped();
+        tenko.host("nas01", AssignmentMode::Static, None, Some(id), None);
+        let found = rows(tenko, None, vec![reserved(IP, Some(mac(1)), None, None)]).await;
+        assert_eq!(at(&found, IP).as_deref(), Some("attach"), "{id}");
+    }
 }
 
-/// M1 and M7: across two scopes and two mirrors of the run, a MAC row and a client
-/// identifier `01` and that MAC address are one client; the attach in the other mirror's
-/// scope refuses both rows.
+/// M1 and M7: across two scopes and two mirrors of the run, one key is one client; the
+/// attach in the other mirror's scope refuses both rows.
 #[tokio::test]
-async fn one_client_by_mac_and_by_client_id_01_mac_in_two_mirrors_is_refused() {
+async fn one_key_in_two_mirrors_is_refused() {
     let (mut tenko, _, other) = scoped();
     let mine = tenko.run(&[SCOPE, OTHER]);
     tenko.mirror(Some(envelope_of(&[(
         OTHER,
-        vec![reserved(
-            "198.51.100.10",
-            None,
-            Some("0100005e005301"),
-            None,
-        )],
+        vec![reserved("198.51.100.10", Some(mac(1)), None, None)],
     )])));
     tenko.by = stamp();
     tenko.host(
@@ -1354,8 +1350,8 @@ async fn one_client_by_mac_and_by_client_id_01_mac_in_two_mirrors_is_refused() {
     assert_eq!(at(&found, IP).as_deref(), Some("decide (14)"));
 }
 
-/// M2: an attach never replaces a MAC address a person set: a row with the interface's
-/// client identifier and another MAC address is the operator's.
+/// M2: a row with the interface's client identifier and another MAC address is the
+/// operator's: a row with both fields is refused whatever IPAM holds.
 #[tokio::test]
 async fn an_attach_never_replaces_a_persons_mac_address() {
     let (mut tenko, prefix, _) = scoped();
@@ -1440,7 +1436,7 @@ async fn free_text_in_an_attach_row_is_quoted_and_escaped() {
     assert_eq!(
         row.mirror.as_deref(),
         Some(
-            "host nas01: mode reserved; \"a; mac 00:00:5e:00:53:09 \\\\u{202e}\\u{202e}\" mac 00:00:5e:00:53:01, client-id none; 192.0.2.10 active; description \"not carried: rack 2\""
+            "host nas01: mode reserved; \"a; mac 00:00:5e:00:53:09 \\\\u{202e}\\u{202e}\" mac none, client-id none, windows-key 00005e005301; 192.0.2.10 active; description \"not carried: rack 2\""
         )
     );
 }
@@ -1585,15 +1581,15 @@ async fn a_taken_name_falls_back_to_the_address() {
     };
     assert_eq!(
         mirror(IP).as_deref(),
-        Some("host dhcp-192-0-2-10: mac 00:00:5e:00:53:01")
+        Some("host dhcp-192-0-2-10: windows-key 00005e005301")
     );
     assert_eq!(
         mirror("192.0.2.11").as_deref(),
-        Some("host printer01: mac 00:00:5e:00:53:02")
+        Some("host printer01: windows-key 00005e005302")
     );
     assert_eq!(
         mirror("192.0.2.12").as_deref(),
-        Some("host dhcp-192-0-2-12: mac 00:00:5e:00:53:03")
+        Some("host dhcp-192-0-2-12: windows-key 00005e005303")
     );
 }
 
@@ -1631,36 +1627,32 @@ async fn a_row_naming_two_mac_addresses_is_refused() {
     assert_eq!(at(&found, IP).as_deref(), Some("decide (13)"));
 }
 
-/// A's sibling in case 14: a row with a client identifier and a MAC address in one scope and
-/// a row of that MAC address in another are grouped by the MAC address too.
+/// M7: a stored snapshot is not checked again when it is read, so the diff refuses a row with
+/// both fields itself, and its row shows no key.
 #[tokio::test]
-async fn a_rows_mac_address_groups_it_with_the_same_mac_in_another_scope() {
-    let (mut tenko, _, other) = scoped();
-    let mirror = tenko.run(&[SCOPE, OTHER]);
-    tenko.by = stamp();
-    tenko.host(
-        "nas01",
-        AssignmentMode::Static,
-        None,
-        None,
-        Some((&other, "198.51.100.10")),
-    );
-    let scopes = vec![
-        (
-            SCOPE,
-            vec![reserved(IP, Some(mac(1)), Some("ff0102"), None)],
-        ),
-        (
-            OTHER,
-            vec![reserved("198.51.100.10", Some(mac(1)), None, None)],
-        ),
-    ];
-    let found = rows_by_scope(tenko, Some(mirror), scopes).await;
-    assert_eq!(at(&found[0], IP).as_deref(), Some("decide (14)"));
-    assert_eq!(
-        at(&found[1], "198.51.100.10").as_deref(),
-        Some("decide (14)")
-    );
+async fn a_row_with_two_keys_is_refused() {
+    let (tenko, _, _) = scoped();
+    let both = vec![reserved(IP, Some(mac(1)), Some("ff0102"), None)];
+    let found = rows(tenko, None, both).await;
+    assert_eq!(at(&found, IP).as_deref(), Some("decide (13)"));
+    let row = found.iter().find(|row| row.item == IP).expect("a row");
+    assert_eq!(row.mirror.as_deref(), Some(""));
+}
+
+/// M7: an empty key and one of 255 octets in a stored snapshot are refused; 254 octets is a
+/// key.
+#[tokio::test]
+async fn a_key_over_the_bound_in_a_stored_snapshot_is_refused() {
+    let long = |octets: usize| "ab".repeat(octets);
+    for (key, expected) in [
+        (String::new(), "decide (13)"),
+        (long(255), "decide (13)"),
+        (long(254), "create"),
+    ] {
+        let (tenko, _, _) = scoped();
+        let found = rows(tenko, None, vec![reserved(IP, None, Some(&key), None)]).await;
+        assert_eq!(at(&found, IP).as_deref(), Some(expected), "{}", key.len());
+    }
 }
 
 /// D: a case 11 refusal names the host that failed the check, here the holder, not the host

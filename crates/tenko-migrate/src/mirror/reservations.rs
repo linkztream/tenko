@@ -2,9 +2,11 @@
 //! the collision table): each one classified against IPAM by its address in the default VRF
 //! and by its client identity, as a row of the diff.
 //!
-//! - An interface holds the identity when its own key equals the row's: the client
-//!   identifier when there is one, else the MAC address; `01` and a MAC address is that MAC
-//!   address wherever two keys are compared.
+//! - A row is keyed by Windows' key S ([`key`]), and an interface holds it when the key of
+//!   its reservation identity is S ([`key_of`]): a person's MAC address S, a client
+//!   identifier of any type octet and S, or the run's row marked with S. The run writes every
+//!   reservation as a marked row (`Interface::windows_key`, no MAC address or client
+//!   identifier), which the `dhcp` role serves to every form of request that carries S.
 //! - Free text from the mirror or from IPAM enters a row only through [`quoted`].
 //! - Only this scope's reservations are classified in full. The run's other reservations
 //!   (every plan scope in every mirror the run created) are read as their address and
@@ -27,10 +29,11 @@ use tenko_core::{
     codec::encode_key,
     dhcp::{
         OptionOwner,
+        lease::{MAX_CLIENT_ID, reserved_key},
         tables::{OPTION_SETS, SCOPES},
     },
     ipam::{Address, AssignmentMode, Host, Interface, Meta, Status},
-    ir::dhcp::{IrClientId, IrReservation, IrScope},
+    ir::dhcp::{IrReservation, IrScope},
     migrate::{
         Snapshot,
         tables::{MIRRORS, RUN_PLANS, RUNS, SNAPSHOTS},
@@ -43,9 +46,10 @@ use tenko_dhcp::feed::DhcpData;
 use tenko_ipam::{
     Entity,
     import::reconcile::HOST_CREDENTIALS,
+    net::Family,
     plan::clean_description,
     reconcile::names::NAME_CHOICES,
-    reserve::DEFAULT_INTERFACE,
+    reserve::{self, DEFAULT_INTERFACE},
     tables::{
         ADDRESS_IPS, ADDRESSES, HOST_INTERFACES, HOST_NAMES, HOSTS, INTERFACE_ADDRESSES,
         INTERFACE_MACS, INTERFACES, TENANT_NAMES, VRF_NAMES,
@@ -65,64 +69,33 @@ const PAGE: usize = 1_024;
 const OUTSIDE: &str =
     "the host is locked, unmanaged, decommissioned or outside the default tenant or VRF (11)";
 
-/// A client identity as Tenko keys a reservation.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-enum Key {
-    Id(HexBytes),
-    Mac(MacAddr),
+/// Windows' key S of a reservation: the exporter's one field, six octets in `mac`, others in
+/// `client_id`. None for a row with both fields or neither, or a key outside 1 to 254 octets:
+/// a stored snapshot is not checked again when it is read, so the diff refuses such a row.
+pub(super) fn key(reservation: &IrReservation) -> Option<Vec<u8>> {
+    let key = match (&reservation.client.mac, &reservation.client.client_id) {
+        (Some(mac), None) => mac.octets().to_vec(),
+        (None, Some(id)) => id.0.clone(),
+        _ => return None,
+    };
+    (1..MAX_CLIENT_ID).contains(&key.len()).then_some(key)
 }
 
-fn key(mac: Option<MacAddr>, client_id: Option<&HexBytes>) -> Option<Key> {
-    client_id.cloned().map(Key::Id).or(mac.map(Key::Mac))
+/// Windows' key of the interface's reservation identity: the one encoder
+/// ([`reserve::identity`]) and the one decoder ([`reserved_key`]).
+fn key_of(interface: &Interface) -> Option<Vec<u8>> {
+    reserved_key(&reserve::identity(interface, Family::V4)?).map(<[u8]>::to_vec)
 }
 
-fn key_of(interface: &Interface) -> Option<Key> {
-    key(interface.mac, interface.client_id.as_ref())
+/// Whether the interface has any client identity (IPAM-18).
+fn keyed(interface: &Interface) -> bool {
+    reserve::identity(interface, Family::V4).is_some()
 }
 
-/// The clients a row or an interface names, for case 14: its key (`01` and a MAC address as
-/// that MAC address), and its MAC address beside a client identifier. A known deviation, in
-/// the safe direction: a row with both fields is grouped, and refused in cases 3, 8, 9 and 13,
-/// more widely than the design note's cases require; the exporter sends one field only.
-fn clients(key: Option<&Key>, mac: Option<MacAddr>) -> BTreeSet<Key> {
-    key.cloned()
-        .map(client)
-        .into_iter()
-        .chain(mac.map(Key::Mac))
-        .collect()
-}
-
-/// One client however it is keyed: `01` and a MAC address is that MAC address.
-fn client(key: Key) -> Key {
-    match key {
-        Key::Id(id) => mac_in(Some(&id)).map_or(Key::Id(id), Key::Mac),
-        mac @ Key::Mac(_) => mac,
-    }
-}
-
-/// The client identifier `01` and six octets names a MAC address.
-fn mac_in(client_id: Option<&HexBytes>) -> Option<MacAddr> {
-    match client_id.map(|id| id.0.as_slice()) {
-        Some([1, octets @ ..]) => Some(MacAddr::new(<[u8; 6]>::try_from(octets).ok()?)),
-        _ => None,
-    }
-}
-
-/// The client identifier `01` and the MAC address.
-fn id_of(mac: MacAddr) -> HexBytes {
-    HexBytes([&[1][..], &mac.octets()[..]].concat())
-}
-
-/// The reservation's identity as the diff shows it.
+/// The reservation's key as the diff shows it: the address and this hex key are all a row
+/// says of the client.
 pub(super) fn identity(reservation: &IrReservation) -> String {
-    match key(
-        reservation.client.mac,
-        reservation.client.client_id.as_ref(),
-    ) {
-        Some(Key::Id(id)) => format!("client-id {}", to_hex(&id.0)),
-        Some(Key::Mac(mac)) => format!("mac {mac}"),
-        None => String::new(),
-    }
+    key(reservation).map_or_else(String::new, |key| format!("windows-key {}", to_hex(&key)))
 }
 
 /// Free text as a row shows it: quoted, with every quote, backslash, control and format
@@ -206,8 +179,9 @@ struct Context {
     networks: Vec<Ipv4Net>,
     tenant: Option<TenantId>,
     vrf: Option<VrfId>,
-    /// The live interfaces holding each client identifier of the run's reservations.
-    ids: HashMap<HexBytes, Vec<Interface>>,
+    /// The live interfaces with a client identifier or Windows' key that hold each key of the
+    /// run's reservations ([`key_of`]).
+    ids: HashMap<Vec<u8>, Vec<Interface>>,
     /// The contents of each host read so far.
     contents: RefCell<HashMap<HostId, Rc<Facts>>>,
     /// Whether each prefix read so far has a DHCP scope.
@@ -251,29 +225,47 @@ fn word(value: impl Serialize) -> String {
         .unwrap_or_default()
 }
 
+/// An interface as a row shows it: its name, MAC address, client identifier and, when it
+/// has one, Windows' key.
+type Shown<'a> = (
+    &'a str,
+    Option<MacAddr>,
+    Option<&'a HexBytes>,
+    Option<&'a HexBytes>,
+);
+
 /// A host, one interface and one address as a row shows them.
-fn shown(
-    host: &str,
-    mode: AssignmentMode,
-    interface: (&str, Option<MacAddr>, Option<&HexBytes>),
-    address: &str,
-) -> String {
+fn shown(host: &str, mode: AssignmentMode, interface: Shown<'_>, address: &str) -> String {
     let mac = interface
         .1
         .map_or_else(|| "none".to_owned(), |mac| mac.to_string());
     let id = interface
         .2
         .map_or_else(|| "none".to_owned(), |id| to_hex(&id.0));
+    let windows = (interface.3).map_or_else(String::new, |key| {
+        format!(", windows-key {}", to_hex(&key.0))
+    });
     let name = quoted(interface.0);
     format!(
-        "host {host}: mode {}; {name} mac {mac}, client-id {id}; {address}",
+        "host {host}: mode {}; {name} mac {mac}, client-id {id}{windows}; {address}",
         word(mode)
     )
 }
 
-/// What an attach writes, as its row shows it: the host (its name and description) in mode
-/// `reserved`, its interface (none: a new `eth0`) with the mirror's identity, the address
-/// active unless it is planned, and the Windows description where the host has none.
+/// An interface as [`shown`] takes it.
+fn shown_of(interface: &Interface) -> Shown<'_> {
+    let (mac, id, key) = (
+        interface.mac,
+        interface.client_id.as_ref(),
+        interface.windows_key.as_ref(),
+    );
+    (interface.name.as_str(), mac, id, key)
+}
+
+/// What an attach asks for, as its row shows it: the host (its name and description) in mode
+/// `reserved`, its interface (none: a new `eth0`) with its own identity when it holds the
+/// client, else with Windows' key, the address active unless it is planned, and the Windows
+/// description where the host has none.
 fn after(
     reservation: &IrReservation,
     host: (&str, Option<&String>),
@@ -287,11 +279,12 @@ fn after(
         }
         _ => String::new(),
     };
-    let (name, mac, id) = interface.map_or((DEFAULT_INTERFACE, None, None), |i| {
-        (i.name.as_str(), i.mac, i.client_id.as_ref())
-    });
-    let client = &reservation.client;
-    let interface = (name, client.mac.or(mac), client.client_id.as_ref().or(id));
+    let windows = key(reservation).map(HexBytes);
+    let interface = match interface {
+        Some(i) if keyed(i) => shown_of(i),
+        Some(i) => (i.name.as_str(), None, None, windows.as_ref()),
+        None => (DEFAULT_INTERFACE, None, None, windows.as_ref()),
+    };
     let planned = address.is_some_and(|a| a.status == Status::Planned);
     let status = if planned {
         Status::Planned
@@ -426,12 +419,13 @@ impl Context {
             && meta.updated.by.delegation() == self.run
     }
 
-    /// Reads the interfaces that hold one of the client identifiers `wanted`: IPAM has no
-    /// index of them, so every interface is read, a page at a time.
+    /// Reads the interfaces with a client identifier or Windows' key that hold one of the keys
+    /// `wanted`: IPAM has no index of either, so every interface is read, a page at a time. An
+    /// interface with a MAC address alone is found by IPAM's MAC index ([`Context::classify`]).
     fn client_ids(
         &mut self,
         view: &dyn ReadView,
-        wanted: &BTreeSet<HexBytes>,
+        wanted: &BTreeSet<Vec<u8>>,
     ) -> Result<(), MirrorError> {
         let mut range = KeyRange::all();
         while !wanted.is_empty() {
@@ -442,10 +436,17 @@ impl Context {
             range = KeyRange::all().after(INTERFACES.key(last));
             let full = page.len() == PAGE;
             for (_, interface, _) in page {
-                if let Some(id) = interface.client_id.clone().filter(|id| wanted.contains(id))
-                    && !interface.meta.is_deleted()
+                if interface.meta.is_deleted()
+                    || (interface.client_id.is_none() && interface.windows_key.is_none())
                 {
-                    self.ids.entry(id).or_default().push(interface);
+                    continue;
+                }
+                // [`key_of`], with the key copied only for an interface that holds one.
+                let Some(identity) = reserve::identity(&interface, Family::V4) else {
+                    continue;
+                };
+                if let Some(key) = reserved_key(&identity).filter(|key| wanted.contains(*key)) {
+                    self.ids.entry(key.to_vec()).or_default().push(interface);
                 }
             }
             if !full {
@@ -593,7 +594,7 @@ impl Context {
             let mut hits = Vec::new();
             'interfaces: for (interface, addresses) in &facts.contents {
                 let gaining = Some(interface.id) == gains;
-                if !(gaining || new_mode && key_of(interface).is_some()) {
+                if !(gaining || new_mode && keyed(interface)) {
                     continue;
                 }
                 for address in addresses.iter().filter(|a| reserves(a.status)) {
@@ -633,46 +634,33 @@ impl Context {
         (mirrored, reserved): (&BTreeSet<(IpNet, IpAddr)>, &BTreeSet<IpAddr>),
         scope: IpNet,
         reservation: &IrReservation,
-        wanted: Option<&Key>,
+        wanted: Option<&[u8]>,
     ) -> Result<(Class, Option<InterfaceId>), MirrorError> {
         let refuse = |why| Ok((Class::Refuse(why, None), None));
-        let (ip, IrClientId { mac, client_id }) = (reservation.ip, &reservation.client);
-        let (IpAddr::V4(_), Some(wanted)) = (ip, wanted) else {
+        let ip = reservation.ip;
+        if ip.is_ipv6() {
             return refuse("an IPv6 reservation; the mirror serves DHCPv4 (15)");
-        };
-        // The exporter sends one field only: a row whose `01` client identifier names another
-        // MAC address than its own is forged, and either client could be a person's device.
-        if mac
-            .zip(mac_in(client_id.as_ref()))
-            .is_some_and(|(mac, inside)| mac != inside)
-        {
-            return refuse(
-                "the row names two MAC addresses, one inside its client identifier (13)",
-            );
         }
-        // The facts, each read once: every live interface with the MAC address or the client
-        // identifier in either field (a MAC address also as `01` and that address), the live
-        // address at the IP and its interface.
+        // The exporter sends one field of 1 to 254 octets.
+        let Some(wanted) = wanted else {
+            return refuse(
+                "the row's key is empty, longer than 254 octets, or in both fields (13)",
+            );
+        };
+        // The facts, each read once: every live interface with the key as its MAC address or
+        // as the key of its identity, the live address at the IP and its interface.
         let mut found = BTreeMap::new();
-        let mac = mac.or_else(|| mac_in(client_id.as_ref()));
-        if let Some(mac) = mac {
-            let range = KeyRange::prefix(encode_key(&(mac,)));
+        if let Ok(octets) = <[u8; 6]>::try_from(wanted) {
+            let range = KeyRange::prefix(encode_key(&(MacAddr::new(octets),)));
             for ((_, id), (), _) in view.scan_typed(&INTERFACE_MACS, range, usize::MAX, false)? {
                 found.extend(live(view.get_typed(&INTERFACES, &id)?).map(|i| (id, i)));
             }
         }
-        for id in client_id.iter().cloned().chain(mac.map(id_of)) {
-            found.extend(
-                self.ids
-                    .get(&id)
-                    .into_iter()
-                    .flatten()
-                    .map(|i| (i.id, i.clone())),
-            );
-        }
+        let holders = self.ids.get(wanted).into_iter().flatten();
+        found.extend(holders.map(|i| (i.id, i.clone())));
         if found
             .values()
-            .any(|interface| key_of(interface).as_ref() != Some(wanted))
+            .any(|interface| key_of(interface).as_deref() != Some(wanted))
         {
             return refuse(
                 "an interface has the client's MAC address or identifier under another key, so Tenko would serve another key than Windows (13)",
@@ -712,23 +700,12 @@ impl Context {
         let own = |h: &Host, i: &Interface, a: Option<&Address>| {
             self.own(&h.meta) && self.own(&i.meta) && a.is_none_or(|a| self.own(&a.meta))
         };
-        if let Some((interface, host)) = &holder {
-            // A host a person keeps in another VRF: an attach would add an address of the
-            // default VRF to it.
-            if self.contents(view, host.id)?.elsewhere {
-                return refuse_on(OUTSIDE, host);
-            }
-            // F159: an attach never replaces a MAC address a person set.
-            let replaced = interface
-                .mac
-                .zip(reservation.client.mac)
-                .is_some_and(|(ours, theirs)| ours != theirs);
-            if replaced && !own(host, interface, None) {
-                return refuse_on(
-                    "the interface holds the client identifier with another MAC address, which an attach would replace (13)",
-                    host,
-                );
-            }
+        // A host a person keeps in another VRF: an attach would add an address of the default
+        // VRF to it.
+        if let Some((_, host)) = &holder
+            && self.contents(view, host.id)?.elsewhere
+        {
+            return refuse_on(OUTSIDE, host);
         }
         Ok(match (address, bound, holder) {
             (None, _, None) => (Class::Create, None),
@@ -762,7 +739,7 @@ impl Context {
             (Some(_), Some(_), Some(_)) => {
                 return refuse_at("the address and the client's identity are on two hosts (8)");
             }
-            (Some(address), Some((bound, owner)), None) if key_of(&bound).is_none() => {
+            (Some(address), Some((bound, owner)), None) if !keyed(&bound) => {
                 self.attach(
                     view,
                     scope,
@@ -772,7 +749,8 @@ impl Context {
                 )? // (6)
             }
             (Some(address), Some((bound, owner)), None) => {
-                // The run's own interface with this one address follows the new identity.
+                // The run's own interface with this one address follows the new identity; so
+                // does its row of an earlier build keyed by `client_id` S, whose key is not S.
                 let facts = self.contents(view, owner.id)?;
                 let alone = (facts.contents.iter()).all(|(i, a)| i.id != bound.id || a.len() == 1);
                 if !own(&owner, &bound, Some(&address)) || !alone {
@@ -838,12 +816,7 @@ impl Context {
             Some(a) if a.interface.is_none() => format!("{ip} {}, on no interface", word(a.status)),
             Some(a) => format!("{ip} {}", word(a.status)),
         };
-        let ours = (
-            interface.name.as_str(),
-            interface.mac,
-            interface.client_id.as_ref(),
-        );
-        let before = shown(host.name.as_str(), host.mode, ours, &before);
+        let before = shown(host.name.as_str(), host.mode, shown_of(interface), &before);
         let after = after(
             reservation,
             (host.name.as_str(), host.meta.description.as_ref()),
@@ -952,9 +925,10 @@ impl Context {
                 let name = rename.clone().unwrap_or_else(|| host.name.clone());
                 taken.extend(rename.clone());
                 let renamed = rename.is_some() || description != host.meta.description;
-                let client = &reservation.client;
-                let identity_moves = client.mac.is_some_and(|mac| interface.mac != Some(mac))
-                    || client.client_id != interface.client_id;
+                // A marked row holds no MAC address or client identifier (IPAM's planner), so
+                // an earlier build's row of `mac` S is converted here.
+                let identity_moves = interface.windows_key.as_ref().map(|key| key.0.as_slice())
+                    != key(reservation).as_deref();
                 let shown = format!("host {name}: {}", identity(reservation));
                 if !(changed || renamed || identity_moves) {
                     return Ok((None, None, false));
@@ -1090,7 +1064,7 @@ fn classes(
     view: &dyn ReadView,
     ir: &IrScope,
     others: &BTreeMap<(IpNet, IpAddr), IrReservation>,
-    keys: &[Option<Key>],
+    keys: &[Option<Vec<u8>>],
     mirrored: (&BTreeSet<(IpNet, IpAddr)>, &BTreeSet<IpAddr>),
 ) -> Result<
     (
@@ -1100,13 +1074,13 @@ fn classes(
     MirrorError,
 > {
     let (mut groups, mut hosts) = (
-        BTreeMap::<Key, Vec<_>>::new(),
+        BTreeMap::<Vec<u8>, Vec<_>>::new(),
         BTreeMap::<HostId, Vec<_>>::new(),
     );
-    let mut note = |at, reservation: &IrReservation, key: &Option<Key>, class: &Class| {
+    let mut note = |at, key: &Option<Vec<u8>>, class: &Class| {
         let attach = matches!(class, Class::Attach(..) | Class::AttachNew(_));
-        for group in clients(key.as_ref(), reservation.client.mac) {
-            groups.entry(group).or_default().push((at, attach));
+        if let Some(key) = key {
+            groups.entry(key.clone()).or_default().push((at, attach));
         }
         if let Class::Attach(host, ..) = class {
             hosts.entry(*host).or_default().push(at);
@@ -1116,9 +1090,9 @@ fn classes(
     let mut near_keys = BTreeSet::new();
     for (i, reservation) in ir.reservations.iter().enumerate() {
         let (class, interface) =
-            cx.classify(view, mirrored, ir.cidr, reservation, keys[i].as_ref())?;
-        note((ir.cidr, reservation.ip), reservation, &keys[i], &class);
-        near_keys.extend(clients(keys[i].as_ref(), reservation.client.mac));
+            cx.classify(view, mirrored, ir.cidr, reservation, keys[i].as_deref())?;
+        note((ir.cidr, reservation.ip), &keys[i], &class);
+        near_keys.extend(keys[i].clone());
         classes.push((i, class, interface));
     }
     // Each attached host once, however many rows attach it.
@@ -1131,15 +1105,14 @@ fn classes(
     let mut near_ips = BTreeSet::new();
     for host in attached {
         for (interface, addresses) in &cx.contents(view, host)?.contents {
-            near_keys.extend(clients(key_of(interface).as_ref(), interface.mac));
+            near_keys.extend(key_of(interface));
             near_ips.extend(addresses.iter().map(|a| a.ip));
         }
     }
     for ((&(scope, ip), reservation), key) in others.iter().zip(&keys[ir.reservations.len()..]) {
-        let near = clients(key.as_ref(), reservation.client.mac);
-        if near.iter().any(|key| near_keys.contains(key)) || near_ips.contains(&ip) {
-            let (class, _) = cx.classify(view, mirrored, scope, reservation, key.as_ref())?;
-            note((scope, ip), reservation, key, &class);
+        if key.as_ref().is_some_and(|key| near_keys.contains(key)) || near_ips.contains(&ip) {
+            let (class, _) = cx.classify(view, mirrored, scope, reservation, key.as_deref())?;
+            note((scope, ip), key, &class);
         }
     }
     let mut ambiguous: BTreeSet<_> = hosts
@@ -1180,19 +1153,10 @@ pub(super) fn planned(
             .map(|r| (ir.cidr, r))
             .chain(others.iter().map(|((scope, _), r)| (*scope, r)))
     };
-    let keys: Vec<_> = all()
-        .map(|(_, r)| key(r.client.mac, r.client.client_id.as_ref()))
-        .collect();
-    // Every client identifier a row names, and `01` and each MAC address: the interfaces are
-    // read once per diff for them, since IPAM has no index of client identifiers; linear in
-    // the interfaces, and a person's device stored as `01` and its MAC address needs it.
-    let wanted = all()
-        .flat_map(|(_, r)| {
-            let mac = r.client.mac.or_else(|| mac_in(r.client.client_id.as_ref()));
-            r.client.client_id.clone().into_iter().chain(mac.map(id_of))
-        })
-        .collect();
-    cx.client_ids(view, &wanted)?;
+    let keys: Vec<_> = all().map(|(_, r)| key(r)).collect();
+    // The interfaces are read once per diff for every key, since IPAM has no index of client
+    // identifiers or Windows' keys; linear in the interfaces.
+    cx.client_ids(view, &keys.iter().flatten().cloned().collect())?;
     let mirrored: BTreeSet<_> = all().map(|(scope, r)| (scope, r.ip)).collect();
     // Addresses without their VRF, as `mirrored` holds them: one IP in two VRFs on one host
     // counts as reserved in both (a corner the earlier check shared).

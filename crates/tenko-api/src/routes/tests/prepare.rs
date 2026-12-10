@@ -33,12 +33,16 @@ use tenko_dhcp::config::{
 };
 use tenko_ipam::{
     IpamCommand, PlanOptions,
+    reserve::WINDOWS_KEY_FORMAT,
     tables::{
         ADDRESSES, HOST_INTERFACES, HOST_NAMES, HOSTS, INTERFACE_ADDRESSES, INTERFACES, PREFIXES,
         RANGES, TENANT_NAMES,
     },
 };
-use tenko_store::{KeyRange, ReadConsistency, ReadView, ReadViewExt as _, WriteBatch};
+use tenko_store::{
+    KeyRange, ReadConsistency, ReadView, ReadViewExt as _, WriteBatch,
+    format::{self, StoredFormat},
+};
 
 use super::*;
 
@@ -112,9 +116,27 @@ async fn run() -> Run {
     run_for(&tenko_auth::testing::approval::plan()).await
 }
 
+/// Stores the data format record at `version`, as an installation holds it.
+async fn set_format(env: &TestEnv, version: u32) {
+    let view = env
+        .store
+        .read(ReadConsistency::Local)
+        .await
+        .expect("a view");
+    let expected = format::read_stored(view.as_ref()).expect("read");
+    let mut batch = WriteBatch::new(Principal::system(SystemComponent::Api), Timestamp::now());
+    let record = StoredFormat {
+        version,
+        written_by: String::new(),
+    };
+    format::stage_stored(&mut batch, expected.map(|(_, at)| at), &record).expect("stage");
+    env.store.propose(batch).await.expect("the format record");
+}
+
 /// As [`run`], for `plan`.
 async fn run_for(plan: &Value) -> Run {
     let (env, admin, app) = served().await;
+    set_format(&env, WINDOWS_KEY_FORMAT).await;
     let admin_cx = env
         .ctx_for(&Credentials::Session(admin.clone()))
         .await
@@ -721,10 +743,16 @@ impl Run {
     }
 }
 
-/// An interface as a test compares it: its name, its MAC address, its addresses with status.
+/// An interface as a test compares it: its name, its identifier (its MAC address, else its
+/// client identifier, else Windows' key), its addresses with status.
 type Shaped = (String, Option<String>, Vec<String>);
 
-/// The host, its one interface's MAC address and its addresses with their status.
+/// Windows' key `00:00:5e:00:53:<last>` as [`shape`] shows it.
+fn marked(last: u8) -> String {
+    format!("windows-key 00005e0053{last:02x}")
+}
+
+/// The host, its one interface's identifier and its addresses with their status.
 fn shape((host, interfaces): &Held) -> (String, Vec<Shaped>) {
     let interfaces = (interfaces.iter())
         .map(|(interface, addresses)| {
@@ -732,11 +760,16 @@ fn shape((host, interfaces): &Held) -> (String, Vec<Shaped>) {
                 .iter()
                 .map(|a| format!("{} {:?}", a.ip, a.status))
                 .collect();
-            (
-                interface.name.clone(),
-                interface.mac.map(|mac| mac.to_string()),
-                addresses,
-            )
+            let hex = tenko_core::serde_util::to_hex;
+            let id = (interface.mac.map(|mac| mac.to_string()))
+                .or_else(|| {
+                    (interface.client_id.as_ref()).map(|id| format!("client-id {}", hex(&id.0)))
+                })
+                .or_else(|| {
+                    (interface.windows_key.as_ref())
+                        .map(|key| format!("windows-key {}", hex(&key.0)))
+                });
+            (interface.name.clone(), id, addresses)
         })
         .collect();
     (format!("{} {:?}", host.name, host.mode), interfaces)
@@ -804,7 +837,7 @@ async fn the_prepare_creates_a_reserved_host_per_new_reservation_and_the_image_s
         "printer01 Reserved".to_owned(),
         vec![(
             "eth0".to_owned(),
-            Some("00:00:5e:00:53:01".to_owned()),
+            Some(marked(1)),
             vec!["192.0.2.10 Active".to_owned()],
         )],
     );
@@ -976,7 +1009,7 @@ async fn an_own_deletion_keeps_the_other_scopes_address_and_a_persons_interface(
         shape(&kept).1,
         [(
             "eth0".to_owned(),
-            Some("00:00:5e:00:53:01".to_owned()),
+            Some(marked(1)),
             vec!["198.51.100.10 Active".to_owned()]
         )]
     );
@@ -1064,7 +1097,7 @@ async fn own_rows_follow_a_changed_name_description_and_mac() {
         shape(&after).1,
         [(
             "eth0".to_owned(),
-            Some("00:00:5e:00:53:09".to_owned()),
+            Some(marked(9)),
             vec!["192.0.2.10 Active".to_owned()]
         )]
     );
@@ -1773,7 +1806,7 @@ async fn a_run_host_kept_by_a_persons_interface_survives_and_the_recreated_reser
         shape(&fallback).1,
         [(
             "eth0".to_owned(),
-            Some("00:00:5e:00:53:01".to_owned()),
+            Some(marked(1)),
             vec!["192.0.2.10 Active".to_owned()]
         )]
     );
@@ -1844,7 +1877,7 @@ async fn a_reservation_windows_moves_follows_on_the_run_host() {
         shape(&after).1,
         [(
             "eth0".to_owned(),
-            Some("00:00:5e:00:53:01".to_owned()),
+            Some(marked(1)),
             vec!["192.0.2.10 Active".to_owned()]
         )]
     );
@@ -2847,4 +2880,299 @@ async fn one_scope_frozen_does_not_freeze_another() {
     assert!(run.host("a").await.is_some(), "the first scope waits");
     assert_waits(&run, CIDR, &[("192.0.2.10", "remove")]).await;
     assert!(run.host("c").await.is_some(), "the second scope is written");
+}
+
+// WP14.2: every imported reservation keeps Windows' key S on a row of its own.
+
+/// A reservation of the snapshot's scope by Windows' key `key` of other than six octets.
+fn keyed(ip: &str, key: &str, name: Option<&str>) -> Value {
+    json!({ "ip": ip, "client": { "client_id": key }, "name": name })
+}
+
+/// Windows' key of nine octets.
+const NINE: &str = "00005e005301020304";
+
+impl Run {
+    /// A reserved host `name` whose `eth0` carries `eth0`'s identifier, at `ip`, written as
+    /// `cx`; the host's and the interface's ids.
+    async fn reserved_host(
+        &self,
+        cx: &RequestCtx,
+        name: &str,
+        mut eth0: Value,
+        ip: &str,
+    ) -> (HostId, InterfaceId) {
+        let (host, interface) = (HostId::generate(), InterfaceId::generate());
+        (eth0["id"], eth0["name"]) = (json!(interface), json!("eth0"));
+        let args = json!({ "id": host, "name": name, "mode": "reserved", "interfaces": [eth0] });
+        let address = json!({ "ip": ip, "interface": interface });
+        let commands = json!([
+            { "op": "create_host", "args": args },
+            { "op": "create_address", "args": address }
+        ]);
+        let commands: Vec<IpamCommand> = serde_json::from_value(commands).expect("commands");
+        self.ipam(cx, &commands).await;
+        (host, interface)
+    }
+
+    /// The one interface of the host `name`, with its id.
+    async fn eth0(&self, name: &str) -> Interface {
+        let (_, mut interfaces) = self.host(name).await.expect("a host");
+        assert_eq!(interfaces.len(), 1, "{name}");
+        interfaces.remove(0).0
+    }
+}
+
+/// D1, M1, M2: a reservation of six octets and one of nine each become a reserved host whose
+/// one interface holds Windows' key alone, the run's own, and the diff keeps them.
+#[tokio::test]
+async fn every_imported_reservation_is_marked() {
+    let run = run().await;
+    let both = json!([
+        reservation("192.0.2.10", 1, Some("a")),
+        keyed("192.0.2.11", NINE, Some("b"))
+    ]);
+    run.reserve(2, both).await;
+    prefix_of(&run.prepare().await);
+    for (name, key) in [("a", "00005e005301"), ("b", NINE)] {
+        let eth0 = run.eth0(name).await;
+        assert_eq!((eth0.mac, &eth0.client_id), (None, &None), "{name}");
+        let held = eth0
+            .windows_key
+            .map(|key| tenko_core::serde_util::to_hex(&key.0));
+        assert_eq!(held.as_deref(), Some(key), "{name}");
+        assert_eq!(eth0.meta.created.by.delegation(), Some(run.id));
+    }
+    assert_eq!(run.reservation_rows().await, Vec::<(String, String)>::new());
+}
+
+/// D1: the prepared rows serve their client in every form Windows did: option 61 of type
+/// 00, 01 or ff and S, whatever the `chaddr`, and no option 61 with `chaddr` S.
+#[tokio::test]
+async fn a_prepared_windows_reservation_is_served_in_every_form() {
+    let run = run().await;
+    let both = json!([
+        reservation("192.0.2.10", 1, Some("a")),
+        keyed("192.0.2.11", NINE, Some("b"))
+    ]);
+    run.reserve(2, both).await;
+    let prefix = prefix_of(&run.prepare().await);
+    run.person_changes(prefix, switched(true)).await;
+    let view = run.view().await;
+    let image =
+        tenko_dhcp::config::image::build(&load::data(view.as_ref(), false).expect("rows")).image;
+    let scope = image.scope(prefix).expect("served");
+    let other = [0, 1, 0, 0, 0x5e, 0, 0x53, 0x77];
+    let nine = tenko_core::serde_util::from_hex(NINE).expect("hex");
+    for (at, key) in [("192.0.2.10", &nine[..6]), ("192.0.2.11", &nine[..])] {
+        let reserved = image.reserved_at(prefix, at.parse().expect("an address"));
+        let host = reserved.expect("reserved").host;
+        for kind in [0x00, 0x01, 0xff] {
+            let identity = [&[1, kind][..], key].concat();
+            let found = image.client_reservation(scope, &identity, &other);
+            assert_eq!(found.map(|r| r.host), Some(host), "{at} type {kind:02x}");
+        }
+        let bare = [&[0, 1][..], key].concat();
+        let found = image.client_reservation(scope, &bare, &bare);
+        assert_eq!(found.map(|r| r.host), Some(host), "{at} without option 61");
+    }
+}
+
+/// M1: a person's reserved row whose client identifier is a type octet and S is that
+/// client's reservation: kept as it is, and no second host.
+#[tokio::test]
+async fn a_persons_t_plus_s_row_is_kept_not_duplicated() {
+    let run = run().await;
+    prefix_of(&run.prepare().await);
+    let person = run.person().await;
+    let theirs = json!({ "client_id": format!("ff{NINE}") });
+    run.reserved_host(&person, "tv", theirs, "192.0.2.11").await;
+    let before = run.host("tv").await.expect("a host");
+    run.reserve(2, json!([keyed("192.0.2.11", NINE, Some("tv2"))]))
+        .await;
+    prefix_of(&run.prepare().await);
+    let after = run.host("tv").await.expect("a host");
+    assert_eq!(
+        (shape(&after), after.1[0].0.meta.revision),
+        (shape(&before), before.1[0].0.meta.revision)
+    );
+    assert!(run.host("tv2").await.is_none() && run.host("dhcp-192-0-2-11").await.is_none());
+    assert_eq!(run.reservation_rows().await, Vec::<(String, String)>::new());
+}
+
+/// M1: a person's reserved row of the MAC address S is kept as it is, and no second host.
+#[tokio::test]
+async fn a_persons_mac_row_of_s_is_kept_not_duplicated() {
+    let run = run().await;
+    prefix_of(&run.prepare().await);
+    let person = run.person().await;
+    let theirs = json!({ "mac": "00:00:5e:00:53:01" });
+    run.reserved_host(&person, "nas01", theirs, "192.0.2.10")
+        .await;
+    let before = run.host("nas01").await.expect("a host");
+    run.reserve(2, json!([reservation("192.0.2.10", 1, Some("nas02"))]))
+        .await;
+    prefix_of(&run.prepare().await);
+    let after = run.host("nas01").await.expect("a host");
+    assert_eq!(
+        (shape(&after), after.1[0].0.meta.revision),
+        (shape(&before), before.1[0].0.meta.revision)
+    );
+    assert!(run.host("nas02").await.is_none() && run.host("dhcp-192-0-2-10").await.is_none());
+    assert_eq!(run.reservation_rows().await, Vec::<(String, String)>::new());
+}
+
+/// M5, M6: the rows of the two earlier pre-releases (the run's own: `mac` S, and `client_id` S
+/// without a type octet) are converted in place at the next prepare, same host and same
+/// interface, and the prepare after that writes nothing.
+#[tokio::test]
+async fn an_older_mirrors_row_is_converted_in_place() {
+    let run = run().await;
+    prefix_of(&run.prepare().await);
+    let own = run.own().await;
+    let old = json!({ "mac": "00:00:5e:00:53:01" });
+    let a = run.reserved_host(&own, "a", old, "192.0.2.10").await;
+    let old = json!({ "client_id": NINE });
+    let b = run.reserved_host(&own, "b", old, "192.0.2.11").await;
+    let both = json!([
+        reservation("192.0.2.10", 1, Some("a")),
+        keyed("192.0.2.11", NINE, Some("b"))
+    ]);
+    run.reserve(2, both).await;
+    run.sit_again().await;
+    prefix_of(&run.prepare().await);
+    for (name, (host, interface), key, ip) in [
+        ("a", a, "00005e005301", "192.0.2.10"),
+        ("b", b, NINE, "192.0.2.11"),
+    ] {
+        let held = run.host(name).await.expect("a host");
+        assert_eq!((held.0.id, held.1[0].0.id), (host, interface), "{name}");
+        let expected = vec![(
+            "eth0".to_owned(),
+            Some(format!("windows-key {key}")),
+            vec![format!("{ip} Active")],
+        )];
+        assert_eq!(shape(&held).1, expected, "{name}");
+    }
+    assert_eq!(run.reservation_rows().await, Vec::<(String, String)>::new());
+    let before = run.revision();
+    prefix_of(&run.prepare().await);
+    assert_eq!(run.revision(), before, "the converted rows are kept");
+}
+
+/// M5: an older row a person changed is never converted: `mac` S stays as the person left it,
+/// and `client_id` S, which no client presents, is the operator's decision.
+#[tokio::test]
+async fn a_persons_edit_of_an_older_row_is_never_converted() {
+    let run = run().await;
+    prefix_of(&run.prepare().await);
+    let own = run.own().await;
+    let old = json!({ "mac": "00:00:5e:00:53:01" });
+    let (_, mac_row) = run.reserved_host(&own, "a", old, "192.0.2.10").await;
+    let old = json!({ "client_id": NINE });
+    let (_, id_row) = run.reserved_host(&own, "b", old, "192.0.2.11").await;
+    for id in [mac_row, id_row] {
+        let patch = json!({ "id": id, "patch": { "description": "checked" } });
+        run.person_ipam(json!([{ "op": "update_interface", "args": patch }]))
+            .await;
+    }
+    let before = run.host("a").await.expect("a host");
+    run.reserve(2, json!([reservation("192.0.2.10", 1, Some("a"))]))
+        .await;
+    run.sit_again().await;
+    prefix_of(&run.prepare().await);
+    let after = run.host("a").await.expect("a host");
+    assert_eq!(shape(&after), shape(&before));
+    assert_eq!(after.1[0].0.meta.revision, before.1[0].0.meta.revision);
+
+    run.reserve(3, json!([keyed("192.0.2.11", NINE, Some("b"))]))
+        .await;
+    let revision = run.revision();
+    let reply = run.prepare().await;
+    reply.assert_problem(409, "migrate.takeover.diff");
+    assert_eq!(reply.body["params"]["item"], "192.0.2.11", "{}", reply.text);
+    assert_eq!(run.revision(), revision, "nothing is written");
+}
+
+/// M6: Windows' new key S at the same address updates the run's own row in place.
+#[tokio::test]
+async fn a_windows_change_of_s_updates_the_runs_row() {
+    let run = run().await;
+    run.reserve(2, json!([reservation("192.0.2.10", 1, Some("a"))]))
+        .await;
+    prefix_of(&run.prepare().await);
+    let before = run.eth0("a").await;
+    run.reserve(3, json!([reservation("192.0.2.10", 2, Some("a"))]))
+        .await;
+    run.sit_again().await;
+    prefix_of(&run.prepare().await);
+    let held = run.host("a").await.expect("a host");
+    assert_eq!(held.1[0].0.id, before.id, "the same interface");
+    assert_eq!(shape(&held).1[0].1, Some(marked(2)));
+    assert_eq!(run.reservation_rows().await, Vec::<(String, String)>::new());
+}
+
+/// M6: a second prepare of an unchanged snapshot writes nothing: the marked rows of six and
+/// of nine octets are kept, never shown as rows again.
+#[tokio::test]
+async fn a_rerun_writes_nothing() {
+    let run = run().await;
+    let both = json!([
+        reservation("192.0.2.10", 1, Some("a")),
+        keyed("192.0.2.11", NINE, Some("b"))
+    ]);
+    run.reserve(2, both).await;
+    prefix_of(&run.prepare().await);
+    assert_eq!(
+        shape(&run.host("b").await.expect("a host")).1[0].1,
+        Some(format!("windows-key {NINE}"))
+    );
+    let before = run.revision();
+    prefix_of(&run.prepare().await);
+    assert_eq!(run.revision(), before);
+    assert_eq!(run.reservation_rows().await, Vec::<(String, String)>::new());
+}
+
+/// M6: a reservation removed in Windows deletes the run's own untouched row only: a run row a
+/// person changed and a person's own row stay, as rows to remove.
+#[tokio::test]
+async fn a_removed_reservation_deletes_only_the_runs_row() {
+    let run = run().await;
+    let both = json!([
+        reservation("192.0.2.10", 1, Some("a")),
+        reservation("192.0.2.11", 2, Some("b"))
+    ]);
+    run.reserve(2, both).await;
+    prefix_of(&run.prepare().await);
+    let changed = run.eth0("b").await.id;
+    let patch = json!({ "id": changed, "patch": { "description": "checked" } });
+    run.person_ipam(json!([{ "op": "update_interface", "args": patch }]))
+        .await;
+    let person = run.person().await;
+    let theirs = json!({ "mac": "00:00:5e:00:53:03" });
+    run.reserved_host(&person, "c", theirs, "192.0.2.12").await;
+    run.reserve(3, json!([])).await;
+    run.sit_again().await;
+    prefix_of(&run.prepare().await);
+    assert!(run.host("a").await.is_none(), "the run's own row goes");
+    assert!(run.host("b").await.is_some() && run.host("c").await.is_some());
+    let rows = [("192.0.2.11", "remove"), ("192.0.2.12", "remove")];
+    let rows: Vec<_> = (rows.iter())
+        .map(|(a, b)| ((*a).to_owned(), (*b).to_owned()))
+        .collect();
+    assert_eq!(run.reservation_rows().await, rows);
+}
+
+/// M8: below data format 11 IPAM refuses Windows' key, so the prepare of a scope with
+/// reservations is refused before it writes anything.
+#[tokio::test]
+async fn a_prepare_below_format_11_writes_nothing() {
+    let run = run().await;
+    set_format(&run.env, WINDOWS_KEY_FORMAT - 1).await;
+    run.reserve(2, json!([reservation("192.0.2.10", 1, Some("a"))]))
+        .await;
+    let before = run.revision();
+    let reply = run.prepare().await;
+    reply.assert_problem(400, "ipam.validation");
+    assert_eq!(run.revision(), before, "nothing is written");
 }

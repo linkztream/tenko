@@ -35,11 +35,12 @@ use tenko_core::{
 };
 use tenko_dhcp::config::{ConfigError, ConfigService, load, scopes::NewScope};
 use tenko_ipam::{
-    IpamCommand, IpamService, PlanOptions,
+    IpamCommand, IpamError, IpamService, PlanOptions,
     command::{PrefixInput, RangeInput},
+    reserve::WINDOWS_KEY_FORMAT,
     tables::{HOSTS, INTERFACES, PREFIXES},
 };
-use tenko_store::{ReadView, ReadViewExt};
+use tenko_store::{ReadView, ReadViewExt, format};
 
 use super::{
     DiffAction, DiffKind, MirrorError, MirrorService, ScopePrepared, diff::prefix_of, reservations,
@@ -273,6 +274,17 @@ impl MirrorService {
         };
         let server_ddns = snapshot.envelope.dhcp.server_ddns.clone();
         crate::takeover::check::ready(&diff)?;
+        // Every reservation the run writes holds Windows' key, which IPAM's planner refuses
+        // below its data format: refused here, before the first write of the prepare.
+        if !ir.reservations.is_empty()
+            && format::read_stored(view.as_ref())?
+                .is_none_or(|(stored, _)| stored.version < WINDOWS_KEY_FORMAT)
+        {
+            let why = format!(
+                "the data format is below {WINDOWS_KEY_FORMAT} until every controller runs this version: prepare the scope after the upgrade"
+            );
+            return Err(IpamError::invalid("windows_key", why).into());
+        }
         let [pool] = ir.ranges.as_slice() else {
             return Err(refused(codes::TAKEOVER_DIFF, &"ranges"));
         };

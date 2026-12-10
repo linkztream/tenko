@@ -1377,7 +1377,7 @@ async fn the_diff_of_the_fixture_pair_shows_exactly_the_fixtures_differences() {
             (
                 "reservation 192.0.2.39".to_owned(),
                 Some(format!(
-                    "client-id {}, BOOTP terminal",
+                    "windows-key {}, BOOTP terminal",
                     tenko_core::serde_util::to_hex(
                         &fixture(1).dhcp.scopes[0].reservations[29]
                             .client

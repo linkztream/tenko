@@ -3,14 +3,18 @@
 //! ([`tenko_ipam::reserve::commands`]), pinned to the revisions read, and the commands are
 //! cut into chunks, each one IPAM plan and one store batch.
 //!
-//! - A new host gets the reservation's name, identity and description; a person's host never
+//! - A new host gets the reservation's name, Windows' key (alone on its interface) and
+//!   description; the run's own interface follows the key; a person's host never
 //!   gets a description from the mirror (an attach is never written here).
 //! - Deletions go first, so a reservation the mirror moved to another address of the run's
 //!   own interface is written after its old address is gone.
 //! - A chunk is all or nothing. A failed chunk keeps the earlier ones, and a rerun's rows
 //!   see them, so the rerun writes the rest.
 
-use tenko_core::{RequestCtx, ipam::Status, ir::dhcp::IrReservation};
+use tenko_core::{
+    RequestCtx, dhcp::lease::MAX_CLIENT_ID, ipam::Status, ir::dhcp::IrReservation,
+    serde_util::HexBytes,
+};
 use tenko_ipam::{
     IpamCommand, IpamService, PlanOptions,
     command::{HostPatch, UpdateHost},
@@ -19,11 +23,23 @@ use tenko_ipam::{
 };
 use tenko_store::ReadView;
 
-use super::{MirrorError, reservations::Change};
+use super::{
+    MirrorError,
+    reservations::{self, Change},
+};
 
 /// The estimated bytes one command adds to a batch with its history and audit rows, besides
 /// a description: the importer's estimate of an address (`import::reconcile`).
 const COMMAND_BYTES: usize = 3_584;
+
+/// The bytes one octet of Windows' key or one character of a host name adds to a batch: it
+/// stands in the command, the history and the audit record. Measured on the real store: about
+/// 6 for either, rounded up.
+const OCTET_BYTES: usize = 7;
+
+/// The most one key adds: the history of an update or a delete carries a key this write does
+/// not read.
+const KEY_MOST: usize = (MAX_CLIENT_ID - 1) * OCTET_BYTES;
 
 /// The commands of one change, the reservation check they need, and their estimated bytes.
 pub(super) struct Write {
@@ -38,18 +54,21 @@ pub(super) struct Write {
 ///
 /// An IPAM error building the commands.
 pub(super) fn write(view: &dyn ReadView, change: Change) -> Result<Write, MirrorError> {
+    // Windows' key alone: the row is served to every form of request that carries it.
     let input = |reservation: &IrReservation| ReserveInput {
         ip: Some(reservation.ip),
-        mac: reservation.client.mac,
-        client_id: Some(reservation.client.client_id.clone()),
+        client_id: Some(None),
+        windows_key: reservations::key(reservation).map(HexBytes),
         ..ReserveInput::default()
     };
     // A description appears in the command, the history and the audit record: measured on
     // the real store, 4,096 characters add about 16 KiB to one reservation's batch.
     let weigh = |description: &Option<String>| 4 * description.as_ref().map_or(0, String::len);
+    let keyed = |r: &IrReservation| OCTET_BYTES * reservations::key(r).map_or(0, |key| key.len());
+    let named = |name: &tenko_core::net::HostName| OCTET_BYTES * name.as_str().len();
     let (commands, check, described) = match change {
         Change::Create(name, reservation) => {
-            let described = weigh(&reservation.description);
+            let described = weigh(&reservation.description) + keyed(&reservation) + named(&name);
             let input = ReserveInput {
                 new_host: Some(name),
                 status: Some(Status::Active),
@@ -67,13 +86,25 @@ pub(super) fn write(view: &dyn ReadView, change: Change) -> Result<Write, Mirror
             rename,
             reservation,
         } => {
-            let described = weigh(&reservation.description);
+            // The history holds the key and the name before as well as after.
+            let renamed = rename
+                .as_ref()
+                .map_or(0, |name| named(name) + named(&host.name));
+            let described =
+                weigh(&reservation.description) + keyed(&reservation) + KEY_MOST + renamed;
             let input = ReserveInput {
                 host: Some(host.id),
                 interface: Some(interface),
                 ..input(&reservation)
             };
-            let made = reserve::commands(view, ReserveTarget::ByValue, &input)?;
+            let mut made = reserve::commands(view, ReserveTarget::ByValue, &input)?;
+            // An earlier build's row of `mac` S loses it in the patch that sets the key: the
+            // planner checks the interface after the patch.
+            for command in &mut made.commands {
+                if let IpamCommand::UpdateInterface(update) = command {
+                    update.patch.mac = Some(None);
+                }
+            }
             let description = reservation.description;
             // The history and the audit record hold the text before as well as after; counted
             // always, which only over-estimates.
@@ -98,9 +129,12 @@ pub(super) fn write(view: &dyn ReadView, change: Change) -> Result<Write, Mirror
             )
         }
         Change::Delete(objects) => {
-            let weight = objects
-                .iter()
-                .map(|(_, meta)| weigh(&meta.description))
+            // A deleted interface's key stands in its history and audit record.
+            let weight = (objects.iter())
+                .map(|(object, meta)| {
+                    let interface = object.kind == tenko_core::ObjectKind::Interface;
+                    weigh(&meta.description) + if interface { KEY_MOST } else { 0 }
+                })
                 .sum();
             let delete = |(object, meta): (tenko_core::ObjectRef, tenko_core::ipam::Meta)| {
                 IpamCommand::Delete {
@@ -166,8 +200,14 @@ mod tests {
         serde_util::HexBytes,
     };
     use tenko_dhcp::config::load;
-    use tenko_ipam::{DirectJobs, IpamCommand, IpamConfig, IpamService, PlanOptions, tables};
-    use tenko_store::{CoalescerConfig, MemStore, MemStoreConfig, ReadViewExt, Store, WriteBatch};
+    use tenko_ipam::{
+        DirectJobs, IpamCommand, IpamConfig, IpamService, PlanOptions, reserve::WINDOWS_KEY_FORMAT,
+        tables,
+    };
+    use tenko_store::{
+        CoalescerConfig, MemStore, MemStoreConfig, ReadViewExt, Store, WriteBatch,
+        format::{self, StoredFormat},
+    };
 
     use super::{Write, apply, write};
     use crate::mirror::{body, reservations};
@@ -226,6 +266,11 @@ mod tests {
         };
         let mut batch = WriteBatch::new(Principal::system(SystemComponent::Api), Timestamp::now());
         batch.put_typed(&SCOPES, &prefix, &scope).expect("a scope");
+        let format = StoredFormat {
+            version: WINDOWS_KEY_FORMAT,
+            written_by: String::new(),
+        };
+        format::stage_stored(&mut batch, None, &format).expect("the data format");
         store.propose(batch).await.expect("committed");
         (ipam, prefix)
     }
@@ -412,5 +457,121 @@ mod tests {
         let view = ipam.view(None).await.expect("a view");
         let left = load::addresses_of(view.as_ref(), &stored).expect("the addresses");
         assert_eq!(left.len(), 1, "the second host keeps its address");
+    }
+
+    /// The largest reservation the push and IPAM let through: a key of 254 octets of
+    /// `fill`, a host name of 253 characters and a description at IPAM's maximum.
+    fn largest(fill: u8) -> IrReservation {
+        let (_, ir) = scope(1);
+        let name = [
+            "a".repeat(63),
+            "b".repeat(63),
+            "c".repeat(63),
+            "d".repeat(61),
+        ]
+        .join(".");
+        IrReservation {
+            client: IrClientId {
+                mac: None,
+                client_id: Some(HexBytes(vec![fill; 254])),
+            },
+            name: Some(HostName::new(&name).expect("a name of 253 characters")),
+            description: Some("x".repeat(4096)),
+            ..ir.reservations[0].clone()
+        }
+    }
+
+    /// Each write's batch, as IPAM's planner makes it, fits the write's estimate.
+    async fn fits(ipam: &IpamService, writes: &[Write]) {
+        let view = ipam.view(None).await.expect("a view");
+        for write in writes {
+            let options = PlanOptions {
+                reservation: write.check.into_iter().collect(),
+                ..PlanOptions::default()
+            };
+            let plan =
+                (ipam.plan(view.as_ref(), &person(), &options, &write.commands)).expect("a plan");
+            let size = plan.to_batch().payload_size();
+            assert!(
+                size <= write.bytes,
+                "{size} bytes over the estimate of {}",
+                write.bytes
+            );
+        }
+    }
+
+    /// The one row of `table`, with its revision.
+    fn only<K: tenko_core::codec::KeyCodec, T>(
+        view: &dyn tenko_store::ReadView,
+        table: &tenko_core::table::TableDef<K, T>,
+    ) -> T
+    where
+        T: tenko_ipam::Entity + serde::Serialize + serde::de::DeserializeOwned,
+    {
+        let rows = view.scan_typed(table, tenko_store::KeyRange::all(), usize::MAX, false);
+        let mut rows = rows.expect("read");
+        assert_eq!(rows.len(), 1);
+        let (_, mut row, revision) = rows.remove(0);
+        row.meta_mut().revision = revision;
+        row
+    }
+
+    /// The write estimate holds for the largest reservation on every path: a create, a
+    /// changed key, the conversion of an earlier build's row, and a delete.
+    #[tokio::test]
+    async fn the_estimate_holds_for_the_largest_reservation() {
+        let (ipam, prefix) = ipam(16 * 1024 * 1024, 64).await;
+        let (snapshot, mut ir) = scope(1);
+        ir.reservations = vec![largest(0xab)];
+        let created = writes_of(&ipam, prefix, &(snapshot, ir)).await;
+        fits(&ipam, &created).await;
+        apply(&person(), &ipam, created).await.expect("created");
+
+        let view = ipam.view(None).await.expect("a view");
+        let host = only(view.as_ref(), &tables::HOSTS);
+        let interface: tenko_core::ipam::Interface = only(view.as_ref(), &tables::INTERFACES);
+        let own = |host, reservation| reservations::Change::Own {
+            host: Box::new(host),
+            interface: interface.id,
+            rename: None,
+            reservation: Box::new(reservation),
+        };
+        let changed = write(view.as_ref(), own(host.clone(), largest(0xcd))).expect("commands");
+        fits(&ipam, &[changed]).await;
+
+        let address: tenko_core::ipam::Address = only(view.as_ref(), &tables::ADDRESSES);
+        let objects = vec![
+            (address.id.into(), address.meta.clone()),
+            (interface.id.into(), interface.meta.clone()),
+            (host.id.into(), host.meta.clone()),
+        ];
+        let delete = reservations::Change::Delete(objects);
+        fits(&ipam, &[write(view.as_ref(), delete).expect("commands")]).await;
+
+        // An earlier build's row of the MAC address S, converted to a key of 254 octets.
+        let (older, _) = self::ipam(16 * 1024 * 1024, 64).await;
+        let old: Vec<IpamCommand> = serde_json::from_value(json!([
+            { "op": "create_host", "args": { "name": "old", "mode": "reserved",
+                "interfaces": [{ "name": "eth0", "mac": "00:00:5e:00:53:01" }] } }
+        ]))
+        .expect("commands");
+        (older
+            .execute(&old, &person(), &PlanOptions::default())
+            .await)
+            .expect("the old row");
+        let view = older.view(None).await.expect("a view");
+        let host = only(view.as_ref(), &tables::HOSTS);
+        let interface: tenko_core::ipam::Interface = only(view.as_ref(), &tables::INTERFACES);
+        let converted = reservations::Change::Own {
+            host: Box::new(host),
+            interface: interface.id,
+            rename: None,
+            reservation: Box::new(largest(0xab)),
+        };
+        fits(
+            &older,
+            &[write(view.as_ref(), converted).expect("commands")],
+        )
+        .await;
     }
 }
