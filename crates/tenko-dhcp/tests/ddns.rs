@@ -1551,6 +1551,54 @@ async fn names_come_on_ack_and_go_on_release_and_expiry() {
     .await;
 }
 
+/// A client given another address: the committer writes its new row and ends its old one
+/// in one batch (`batch::end_other`). The name's A record moves to the new address and the
+/// DHCID stays, the old address loses its PTR and the new one gets it, whichever address
+/// the worker takes first.
+#[tokio::test]
+async fn a_client_moved_to_another_address_moves_its_a_record_and_ptr() {
+    for (from, to) in [(50, 51), (51, 50)] {
+        let lab = lab(DdnsProfile::HOME, UpdatePolicy::default()).await;
+        let owner = "laptop.lan.example.test";
+        let held = lab.lease(from, 1, Some(("laptop", ClientFqdn::FLAG_S)), None);
+        lab.commit(held).await;
+        wait_until_async("the first names", async || {
+            lab.a(owner).await == vec![a_of(from)] && lab.ptr(from).await.is_some()
+        })
+        .await;
+        let view = lab.store.read(ReadConsistency::Local).await.expect("view");
+        let (held, _) = view
+            .get_typed(&LEASES, &(lab.vrf, ip(from)))
+            .expect("row")
+            .expect("lease");
+        let moved = lab.lease(to, 1, Some(("laptop", ClientFqdn::FLAG_S)), None);
+        let (ended, _) =
+            tenko_dhcp::lease::batch::end_other(&moved, Some(&held), NodeId(1)).expect("ended");
+        assert_eq!(ended.state, BindingState::Expired);
+        lab.commit_all([moved, ended]).await;
+        wait_until_async("the moved names", async || {
+            lab.a(owner).await == vec![a_of(to)]
+                && lab.ptr(from).await.is_none()
+                && lab.ptr(to).await
+                    == Some(RecordData::Ptr {
+                        target: name(owner),
+                    })
+        })
+        .await;
+        let dhcid = lab
+            .rrset(lab.forward, owner, DHCID)
+            .await
+            .expect("the DHCID");
+        assert_eq!(
+            dhcid.rdata[0].as_bytes(),
+            dhcid::dhcid(&client(1), &name(owner)).as_slice()
+        );
+        settled(&lab, "probe").await;
+        assert_eq!(lab.a(owner).await, vec![a_of(to)], "{from} to {to}");
+        assert!(lab.ptr(from).await.is_none());
+    }
+}
+
 /// WP14.2: a takeover's adopted row keeps the identity its DHCID was written for when its
 /// client renews or releases under any form of its Windows key S, as the committer writes
 /// the row: the names stay under Windows' DHCID bytes, nothing is refused or written again,

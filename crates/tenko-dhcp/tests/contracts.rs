@@ -322,6 +322,7 @@ proptest! {
         let mut pending = Vec::new();
         let mut done: Vec<Completion> = Vec::new();
         let mut model: BTreeMap<Ipv4Addr, PendingChange> = BTreeMap::new();
+        let mut ended = Vec::new();
         for (index, spec) in changes.iter().enumerate() {
             // An address belongs to one scope, as it does to one prefix.
             let scope = scopes[usize::from(spec.addr % 2)];
@@ -329,6 +330,20 @@ proptest! {
             let pending_change = change(vrf, scope, addr, spec.client, spec.state, spec.cltt, spec.cltt + 60);
             prop_assert!(store.accepting());
             prop_assert_eq!(store.submit(&pending_change, Ticket(index as u64)), Ok(()));
+            // One bound row per client in a scope: an active change ends the client's
+            // latest row there (by client time, then address) when it is active elsewhere.
+            let latest = model
+                .iter_mut()
+                .filter(|(_, held)| held.scope == scope && held.client() == pending_change.client())
+                .max_by_key(|(held_addr, held)| (held.cltt, **held_addr));
+            if let Some((held_addr, held)) = latest
+                && spec.state == BindingState::Active
+                && held.state == BindingState::Active
+                && *held_addr != addr
+            {
+                held.state = BindingState::Expired;
+                ended.push(*held_addr);
+            }
             model.insert(addr, pending_change.clone());
             pending.push(pending_change);
             if store.queued() == batch {
@@ -352,7 +367,8 @@ proptest! {
         store.completions(&mut more);
         prop_assert!(more.is_empty());
 
-        // One row per address, with the last change's client and state.
+        // One row per address, with the last change's client and state, or expired by the
+        // client's active change at another address.
         let rows = store.leases();
         prop_assert_eq!(rows.len(), model.len());
         for (addr, last) in &model {
@@ -371,12 +387,17 @@ proptest! {
             prop_assert_eq!(lease.client.identity(), identity);
         }
 
-        // One history row per commit, in commit order.
+        // One history row per commit, in commit order, and an expired row for each row a
+        // commit ended, after its commit's.
         let history = store.history();
-        prop_assert_eq!(history.len(), changes.len());
-        for (event, change) in history.iter().zip(&pending) {
-            prop_assert_eq!(event, &change.to_event(node));
+        let (expired, events): (Vec<_>, Vec<_>) = history
+            .iter()
+            .partition(|event| event.kind == LeaseEventKind::Expired);
+        prop_assert_eq!(events.len(), changes.len());
+        for (event, change) in events.iter().zip(&pending) {
+            prop_assert_eq!(*event, &change.to_event(node));
         }
+        prop_assert_eq!(expired.iter().map(|event| event.addr).collect::<Vec<_>>(), ended);
 
         // The committed rows feed a lease table that equals them.
         let table = MemLeaseTable::from_rows(rows.values().cloned());

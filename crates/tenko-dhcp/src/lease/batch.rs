@@ -24,7 +24,9 @@
 
 use tenko_core::{
     NodeId, Principal, Revision, SystemComponent, Timestamp,
-    dhcp::{HistoryRow, Lease, LeaseEvent, LeaseEventKind, lease::reserved_key, tables},
+    dhcp::{
+        BindingState, HistoryRow, Lease, LeaseEvent, LeaseEventKind, lease::reserved_key, tables,
+    },
 };
 use tenko_store::{StoreError, WriteBatch};
 
@@ -203,6 +205,35 @@ pub fn build(
         history,
         lease,
     })
+}
+
+/// The client's other row that a change ends: one bound row per client in a scope, as the
+/// takeover's adoption keeps it (`crate::adopt`). `held` is the row the client index points
+/// at for the client of `lease`, the row after the change, in its scope. When `lease` is
+/// active and `held` is an active row of the same scope and client identity at another
+/// address, `held` ends as the expiry service ends a row: expired, its client time kept, so
+/// the index stays at `lease` whenever `lease` is the later. It ends at the change's client
+/// time, or one nanosecond after its own when that is not later, so its expired history row
+/// never takes the key of its last event. Returns the ended row and that event; the caller
+/// writes both in the batch of `lease`, so a follower applies them from the batch alone.
+pub fn end_other(lease: &Lease, held: Option<&Lease>, node: NodeId) -> Option<(Lease, LeaseEvent)> {
+    let held = held?;
+    let other = lease.state == BindingState::Active
+        && held.state == BindingState::Active
+        && (held.vrf, held.addr) != (lease.vrf, lease.addr)
+        && held.scope == lease.scope
+        && held.client.identity() == lease.client.identity();
+    if !other {
+        return None;
+    }
+    let at = if lease.cltt > held.cltt {
+        lease.cltt
+    } else {
+        just_after(held.cltt)
+    };
+    let row = super::expiry::expired(held, node, at);
+    let event = LeaseEvent::of(&row, LeaseEventKind::Expired, at);
+    Some((row, event))
 }
 
 /// One nanosecond after `time`: the client time of a change that replaces a row of client

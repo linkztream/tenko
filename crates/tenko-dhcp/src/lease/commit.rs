@@ -8,7 +8,9 @@
 //! 1. takes the queued changes in order and builds each ([`batch::build`]) from the row the
 //!    role's table holds for the address into the synchronous batch, the lease row and the
 //!    client index rows it moves, and the history event, the derived row (ADR 0030; no
-//!    observation fact since ADR 0031);
+//!    observation fact since ADR 0031); a change that leaves its client active at an
+//!    address ends the client's other active row in the scope in the same batch, with that
+//!    row's expired history row ([`batch::end_other`]);
 //! 2. proposes the batches concurrently, up to [`CommitSettings::max_in_flight`], so the
 //!    store's coalescer folds the waiting ones into one Raft entry and one fsync. Changes
 //!    that touch the same address or the same client (as new or as previous holder) are
@@ -16,8 +18,9 @@
 //!    applied, so the rows and the index never depend on the order commits finish in;
 //! 3. when a batch commits (durable on this node: the store answers after its log entry is
 //!    on disk and applied), applies the row to the role's table at the commit's revision
-//!    and only then reports the ticket committed with that revision: the ACK the worker
-//!    sends for it is released by the durable commit and the table holds what it promised.
+//!    (and the row it ended) and only then reports the ticket committed with that revision:
+//!    the ACK the worker sends for it is released by the durable commit and the table holds
+//!    what it promised.
 //!    The derived batch goes to the asynchronous writer ([`super::derived`]), which writes
 //!    it within the next 250 ms in a batch of its own; a refused commit drops it;
 //! 4. reports a ticket failed when its commit is refused, or when it has not committed
@@ -45,7 +48,10 @@ use std::{
 };
 
 use futures::{StreamExt, future::BoxFuture, stream::FuturesUnordered};
-use tenko_core::{NodeId, Revision, Timestamp, dhcp::lease::MAX_IDENTITY};
+use tenko_core::{
+    NodeId, Revision, Timestamp,
+    dhcp::{Lease, lease::MAX_IDENTITY, tables},
+};
 use tenko_store::{Store, StoreError};
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
@@ -506,22 +512,45 @@ impl Running {
         }
     }
 
+    /// Builds the batch of `change` from the table at `now`, with the client's other active
+    /// row in the scope ended in it ([`batch::end_other`]), so the old address does not stay
+    /// leased to the client until its end; returns the batch and the ended row.
+    fn build(
+        &self,
+        change: &PendingChange,
+        now: Timestamp,
+    ) -> Result<(batch::LeaseBatch, Option<Lease>), BuildError> {
+        let node = self.shared.node;
+        let table = self.shared.leases.read();
+        let previous = table.lease(change.vrf, change.addr);
+        let mut built = batch::build(
+            change,
+            node,
+            previous.as_ref(),
+            |lease| table.index_after(lease),
+            now,
+        )?;
+        // Only a row elsewhere is decoded: a renewal finds its own.
+        let held = table
+            .by_client(built.lease.scope, &built.lease.client.identity())
+            .filter(|own| (own.vrf, own.addr) != (built.lease.vrf, built.lease.addr))
+            .and_then(|own| table.lease(own.vrf, own.addr));
+        let ended = batch::end_other(&built.lease, held.as_ref(), node);
+        if let Some((row, event)) = &ended {
+            built
+                .batch
+                .put_typed(&tables::LEASES, &(row.vrf, row.addr), row)
+                .and_then(|staged| batch::put_history(staged, event, None))
+                .map_err(|error| BuildError::Encode(error.to_string()))?;
+        }
+        Ok((built, ended.map(|(row, _)| row)))
+    }
+
     /// Builds the batch of a change and returns the future that commits it, or completes
     /// the ticket at once when the change cannot be built.
     fn start(&self, queued: &Queued, keys: [u64; 3]) -> Option<BoxFuture<'static, [u64; 3]>> {
-        let now = Timestamp::now();
-        let built = {
-            let table = self.shared.leases.read();
-            let previous = table.lease(queued.change.vrf, queued.change.addr);
-            batch::build(
-                &queued.change,
-                self.shared.node,
-                previous.as_ref(),
-                |lease| table.index_after(lease),
-                now,
-            )
-        };
-        let built = match built {
+        let built = self.build(&queued.change, Timestamp::now());
+        let (built, ended) = match built {
             Ok(built) => built,
             Err(error) => {
                 if error == BuildError::HeldByOther {
@@ -563,7 +592,14 @@ impl Running {
                 Ok(committed) => {
                     let derived =
                         batch::history_batch(&built.history, Some(committed.revision), proposed_at);
-                    shared.leases.apply_at(built.lease, committed.revision);
+                    {
+                        let mut table = shared.leases.write();
+                        table.apply_at(built.lease, committed.revision);
+                        if let Some(row) = ended {
+                            table.apply_at(row, committed.revision);
+                        }
+                    }
+                    shared.leases.changed();
                     shared.gate.committed();
                     shared.counters.committed.fetch_add(1, Ordering::Relaxed);
                     metrics::COMMIT_DURATION

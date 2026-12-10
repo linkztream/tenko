@@ -9,7 +9,8 @@
 mod lease_support;
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
+    net::Ipv4Addr,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -18,7 +19,7 @@ use std::{
 };
 
 use lease_support::{
-    NODE, addr, change, completions, from_now, identity_of, mem_store, rows, start,
+    NODE, addr, change, completions, from_now, identity_of, mac, mem_store, rows, start,
 };
 use proptest::prelude::*;
 use tenko_core::{
@@ -194,7 +195,13 @@ async fn a_burst_keeps_rows_index_and_table_equal() {
                 .contains_key(&(lease.scope, lease.client.identity()))
         );
     }
-    assert_eq!(found.history.len(), committed);
+    // One history row per commit, and an expired one per row a commit ended.
+    let ended = found
+        .history
+        .iter()
+        .filter(|event| event.kind == LeaseEventKind::Expired)
+        .count();
+    assert_eq!(found.history.len() - ended, committed);
     assert_eq!(leases_store.stats().committed, committed as u64);
 }
 
@@ -656,4 +663,204 @@ async fn changes_at_or_before_the_rows_client_time_keep_every_history_row() {
     );
     stop.cancel();
     task.await.expect("the committer");
+}
+
+/// A grant of client `k` at `addr`, `secs` after `base`, for an hour.
+fn grant_at(
+    vrf: VrfId,
+    scope: PrefixId,
+    k: u32,
+    last: u8,
+    base: Timestamp,
+    secs: u64,
+) -> PendingChange {
+    let cltt = base.checked_add(Duration::from_secs(secs)).expect("a time");
+    let ends = cltt
+        .checked_add(Duration::from_secs(3_600))
+        .expect("a time");
+    change(
+        LeaseEventKind::Granted,
+        vrf,
+        scope,
+        addr(last),
+        k,
+        BindingState::Active,
+        cltt,
+        ends,
+    )
+}
+
+/// The active rows of the client of `identity` in `scope`, by address.
+fn active_rows(
+    rows: &BTreeMap<(VrfId, Ipv4Addr), Lease>,
+    scope: PrefixId,
+    identity: &[u8],
+) -> Vec<Ipv4Addr> {
+    rows.values()
+        .filter(|lease| {
+            lease.scope == scope
+                && lease.client.identity() == identity
+                && lease.state == BindingState::Active
+        })
+        .map(|lease| lease.addr)
+        .collect()
+}
+
+/// One bound row per client in a scope: a client given another address (its renewal was
+/// refused with a NAK, or its last commit timed out) has its old row ended in the same
+/// commit as the new grant, as the expiry service ends a row (its client time kept, so the
+/// index points at the new row), with an expired history row of its own. Another identity form of the same MAC
+/// address, and a change that leaves the client without an active row, end nothing.
+#[tokio::test]
+async fn a_client_given_another_address_keeps_one_bound_row() {
+    let store = mem_store();
+    let (leases_store, leases, stop, task) = start(Arc::clone(&store), CommitSettings::default());
+    let (vrf, scope, base) = (VrfId::generate(), PrefixId::generate(), Timestamp::now());
+    // Client 1 at .60, then at .61; client 2's two forms (no option 61, then option 61 of
+    // type 1 with its MAC address) at .62 and .63; client 4 active at .64, then a release
+    // at .65.
+    let os_form = |mut pending: PendingChange| {
+        pending.client_id =
+            Some(tenko_dhcp::lease::InlineBytes::new(&[[1].as_slice(), &mac(2)].concat()).0);
+        pending
+    };
+    let mut released = grant_at(vrf, scope, 4, 65, base, 5);
+    released.kind = LeaseEventKind::Released;
+    released.state = BindingState::Released;
+    let changes = [
+        grant_at(vrf, scope, 1, 60, base, 0),
+        grant_at(vrf, scope, 1, 61, base, 1),
+        grant_at(vrf, scope, 2, 62, base, 2),
+        os_form(grant_at(vrf, scope, 2, 63, base, 3)),
+        grant_at(vrf, scope, 4, 64, base, 4),
+        released,
+    ];
+    for (ticket, pending) in (1..).zip(&changes) {
+        leases_store
+            .submit(pending, Ticket(ticket))
+            .expect("queued");
+        let done = completions(&leases_store, 1, Duration::from_secs(10)).await;
+        assert!(done[0].outcome.is_ok(), "{:?}", done[0]);
+    }
+    leases_store.derived().flush().await;
+    stop.cancel();
+    task.await.expect("the committer");
+    let found = rows(store.as_ref()).await;
+
+    let old = &found.leases[&(vrf, addr(60))];
+    let moved_at = changes[1].cltt;
+    assert_eq!(old.state, BindingState::Expired);
+    assert_eq!(
+        (old.cltt, old.ends),
+        (changes[0].cltt, moved_at),
+        "its client time kept"
+    );
+    assert_eq!(
+        found.revisions[&(vrf, addr(60))],
+        found.revisions[&(vrf, addr(61))],
+        "ended in the commit of the new grant"
+    );
+    assert_eq!(
+        active_rows(&found.leases, scope, &identity_of(1)),
+        vec![addr(61)]
+    );
+    let index = |identity: Vec<u8>| found.index.get(&(scope, identity)).map(|entry| entry.addr);
+    assert_eq!(index(identity_of(1)), Some(addr(61)));
+    let expired: Vec<_> = found
+        .history
+        .iter()
+        .filter(|event| event.kind == LeaseEventKind::Expired)
+        .map(|event| {
+            (
+                event.addr,
+                event.at,
+                event.ends,
+                event.client.identity(),
+                event.revision,
+            )
+        })
+        .collect();
+    assert_eq!(
+        expired,
+        vec![(
+            addr(60),
+            moved_at,
+            moved_at,
+            identity_of(1),
+            Some(found.revisions[&(vrf, addr(61))])
+        )],
+        "one expired event, at the new grant's client time"
+    );
+
+    // Another identity form of client 2's MAC address is another client: both rows stay.
+    let forms = [
+        &found.leases[&(vrf, addr(62))],
+        &found.leases[&(vrf, addr(63))],
+    ];
+    assert!(
+        forms
+            .iter()
+            .all(|lease| lease.state == BindingState::Active)
+    );
+    assert_ne!(forms[0].client.identity(), forms[1].client.identity());
+    // A release ends nothing else.
+    assert_eq!(found.leases[&(vrf, addr(64))].state, BindingState::Active);
+
+    // The table holds the same rows, its index points at the new row, and the MAC address
+    // counts one active binding.
+    let table = leases.read();
+    assert_eq!(table.sorted_rows(), found.leases);
+    assert_eq!(table.client_index(), found.index);
+    let own = table
+        .by_client(scope, &identity_of(1))
+        .expect("the client's row");
+    assert_eq!((own.addr, own.state), (addr(61), BindingState::Active));
+    assert_eq!(table.mac_bindings(scope, mac(1)), 1);
+    assert_eq!(
+        table.mac_bindings(scope, mac(2)),
+        2,
+        "two forms, two clients"
+    );
+}
+
+/// A grant whose commit outlasts the wait is reported failed without an ACK and still lands;
+/// the client's next grant at another address, built after it landed, ends it.
+#[tokio::test]
+async fn a_late_commit_and_the_retry_at_another_address_leave_one_bound_row() {
+    let store = Arc::new(TestStore {
+        inner: mem_store(),
+        delay: Duration::from_millis(300),
+        refuse: AtomicBool::new(false),
+    });
+    let settings = CommitSettings {
+        // test-lint: allow deadline a commit slower than this wait is the case under test
+        commit_wait: Duration::from_millis(50),
+        ..CommitSettings::default()
+    };
+    let (leases_store, leases, stop, task) = start(store.clone(), settings);
+    let (vrf, scope, base) = (VrfId::generate(), PrefixId::generate(), Timestamp::now());
+    let first = grant_at(vrf, scope, 5, 70, base, 0);
+    let retry = grant_at(vrf, scope, 5, 71, base, 1);
+    leases_store.submit(&first, Ticket(1)).expect("queued");
+    leases_store.submit(&retry, Ticket(2)).expect("queued");
+    let done = completions(&leases_store, 2, Duration::from_secs(30)).await;
+    assert!(
+        done.iter().all(|completion| completion.outcome.is_err()),
+        "{done:?}"
+    );
+    assert!(leases.wait_for(Revision(2), Duration::from_secs(30)).await);
+    stop.cancel();
+    task.await.expect("the committer");
+    let found = rows(store.as_ref()).await;
+    assert_eq!(found.leases[&(vrf, addr(70))].state, BindingState::Expired);
+    assert_eq!(
+        active_rows(&found.leases, scope, &identity_of(5)),
+        vec![addr(71)]
+    );
+    let table = leases.read();
+    assert_eq!(table.sorted_rows(), found.leases);
+    assert_eq!(
+        table.by_client(scope, &identity_of(5)).map(|own| own.addr),
+        Some(addr(71))
+    );
 }

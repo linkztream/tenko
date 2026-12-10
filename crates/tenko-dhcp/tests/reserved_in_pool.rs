@@ -22,7 +22,9 @@ use engine_world::{Ask, SERVER, at, ip, mac, source_of};
 use tenko_core::{
     AddressId, HostId, InterfaceId, NodeId, PrefixId, Principal, RequestCtx, SessionId, Timestamp,
     UserId, VrfId,
-    dhcp::{BindingState, LeaseEventKind, LeaseTimes, lease::MAX_IDENTITY, write_identity},
+    dhcp::{
+        BindingState, LeaseEvent, LeaseEventKind, LeaseTimes, lease::MAX_IDENTITY, write_identity,
+    },
     ipam::{AssignmentMode, RangeRole},
     serde_util::HexBytes,
 };
@@ -217,6 +219,8 @@ impl Rows {
 struct Server {
     image: ConfigImage,
     leases: MemLeaseTable,
+    /// The history events of the rows the commits ended.
+    ended: Vec<LeaseEvent>,
     offers: OfferTable,
     settings: EngineSettings,
     guard: Guard,
@@ -227,6 +231,7 @@ impl Server {
         Self {
             image,
             leases: MemLeaseTable::default(),
+            ended: Vec::new(),
             offers: OfferTable::with_capacity(64),
             settings: EngineSettings::default(),
             guard: Guard::new(DhcpProfile::Lab),
@@ -262,10 +267,19 @@ impl Server {
         )
     }
 
-    /// The lease path's commit: the batch is built against the table's row, and applied.
+    /// The lease path's commit: the batch is built against the table's row and, as the
+    /// committer does, ends the client's other active row in the scope; both are applied.
     fn commit(&mut self, change: &PendingChange, now: Timestamp) -> Result<(), BuildError> {
         let previous = self.leases.lease(change.vrf, change.addr);
         let built = batch::build(change, NodeId(1), previous.as_ref(), |_| Vec::new(), now)?;
+        let held = self
+            .leases
+            .by_client(built.lease.scope, &built.lease.client.identity())
+            .and_then(|own| self.leases.lease(own.vrf, own.addr));
+        if let Some((row, event)) = batch::end_other(&built.lease, held.as_ref(), NodeId(1)) {
+            self.leases.apply(row);
+            self.ended.push(event);
+        }
         self.leases.apply(built.lease);
         Ok(())
     }
@@ -436,6 +450,32 @@ async fn a_reserved_address_inside_a_pool_goes_to_its_client_only() {
         dora(&mut server, 0x21, None, after, &mut scratch),
         Some(held)
     );
+    // The NAK wrote nothing; the grant of .102 ends the pool lease in the same commit, so
+    // :21 holds one bound row, its MAC address counts one binding, and the pool address has
+    // an expired history row at the grant's time.
+    let vrf = server.vrf();
+    let pool = server.leases.lease(vrf, current).expect("the pool row");
+    assert_eq!(
+        (pool.state, pool.ends, pool.cltt),
+        (BindingState::Expired, after, at(1_800))
+    );
+    let identity = server.holder(held);
+    let scope = pool.scope;
+    let bound: Vec<Ipv4Addr> = server
+        .leases
+        .rows()
+        .values()
+        .filter(|lease| lease.client.identity() == identity && lease.is_bound(after))
+        .map(|lease| lease.addr)
+        .collect();
+    assert_eq!(bound, vec![held]);
+    assert_eq!(server.leases.mac_bindings(scope, mac(0x21)), 1);
+    let ended: Vec<_> = server
+        .ended
+        .iter()
+        .map(|event| (event.kind, event.addr, event.at))
+        .collect();
+    assert_eq!(ended, vec![(LeaseEventKind::Expired, current, after)]);
     assert_eq!(
         dora(&mut fresh, 0x21, None, after, &mut scratch),
         Some(held)

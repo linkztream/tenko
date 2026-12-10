@@ -656,7 +656,9 @@ struct Commit {
 }
 
 /// Every lease commit of the journal, by revision. A lease change is one change set (one
-/// batch, `batch::build`): the lease row and the index entries it moves.
+/// batch, `batch::build`): the lease row and the index entries it moves, and the client's
+/// other active row in the scope that it ends, written with its expired history row in the
+/// same set; the commit's address is the row without one.
 fn lease_commits(view: &dyn ReadView) -> BTreeMap<u64, Commit> {
     let clients: HashMap<_, _> = (0..CLIENTS)
         .map(identity)
@@ -678,11 +680,19 @@ fn lease_commits(view: &dyn ReadView) -> BTreeMap<u64, Commit> {
         .expect("the journal")
         .into_iter()
         .filter_map(|(revision, set, _)| {
+            let ended: Vec<Ipv4Addr> = set
+                .changes
+                .iter()
+                .filter(|change| change.table == *tables::HISTORY.name())
+                .filter_map(|change| tables::HISTORY.decode_key(&change.key).ok())
+                .map(|(_, _, addr)| addr)
+                .collect();
             let addr = set
                 .changes
                 .iter()
-                .find(|change| change.table == *tables::LEASES.name())
-                .map(|change| addrs[&change.key])?;
+                .filter(|change| change.table == *tables::LEASES.name())
+                .map(|change| addrs[&change.key])
+                .find(|addr| !ended.contains(addr))?;
             let moved = set
                 .changes
                 .iter()
@@ -808,9 +818,11 @@ impl Verified {
 /// Blind: a graceful shutdown or an unsafe disk cache (the lab must exclude both); a clock
 /// step inside a run; an edited log; a holder with a newer row elsewhere (a clock step);
 /// whether an unproven release was a release; the end of a cut is its last lease commit, a
-/// little before the power-off. Two bound rows of one client are counted, not failed: a
-/// commit past the wait still lands. A run whose writer dropped history rows (a full queue,
-/// by design) fails first: claims 2 and 3 do not hold at that load.
+/// little before the power-off. Two bound rows of one client are counted, not failed: the
+/// committer ends a client's other active row in the commit of its new one, but a commit
+/// that lands after the store's own timeout reaches the table only through the feed or a
+/// restart, after a newer row was built without it. A run whose writer dropped history rows
+/// (a full queue, by design) fails first: claims 2 and 3 do not hold at that load.
 #[allow(clippy::too_many_lines, reason = "the checks, read top to bottom")]
 async fn verify(dir: &Path, runs: &[Logged]) -> Verified {
     assert!(!runs.is_empty(), "the log holds no run");
@@ -1745,8 +1757,11 @@ async fn an_unacknowledged_overwrite_of_an_acknowledged_row_fails() {
     assert!(message.contains("was given to"), "{message}");
 }
 
-/// A client told a second address while its hold on the first is open fails; a second
-/// bound row from a commit without an ACK is only counted.
+/// A client told a second address while its hold on the first is open fails, also when the
+/// commit that told it ended the first row. Without the ACK the committer leaves no second
+/// bound row: it ends the first row in the commit of the second. A second bound row written
+/// past it (a commit that landed after the store's own timeout, built before the first row
+/// reached the table) is only counted.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_client_told_two_addresses_fails() {
     for told in [true, false] {
@@ -1763,9 +1778,17 @@ async fn a_client_told_two_addresses_fails() {
             let message = refused(data, runs).await;
             assert!(message.contains("while its hold on"), "{message}");
         } else {
-            assert_eq!(verify(&data, &runs).await.doubled, 1);
+            assert_eq!(verify(&data, &runs).await.doubled, 0);
         }
     }
+    let dir = tempfile::tempdir().expect("a directory");
+    let data = dir.path().join("data");
+    let mut node = TestNode::open(&data).await;
+    grant(&mut node, 1, X).await;
+    let mut run = node.cut(|_| false).await;
+    forge(&data, 1, Y, LeaseEventKind::Granted, Timestamp::now()).await;
+    run.last = Timestamp::now().unix_nanos();
+    assert_eq!(verify(&data, &[run]).await.doubled, 1);
 }
 
 /// Claims 1 and 2 on a wrong ACK: the row lost, the row older than the ACK, the row of

@@ -146,7 +146,8 @@ impl MemLeaseStore {
     /// Commits every queued change in order, one revision each, and returns how many it
     /// took. The rows follow the rules of the production batch: the lease row, the client
     /// index (moved when a client changes address, removed when another client takes the
-    /// address) and a history row.
+    /// address), a history row, and the client's other active row in the scope ended with
+    /// its expired history row.
     pub fn commit(&self) -> usize {
         let mut inner = self.lock();
         let mut count = 0;
@@ -167,6 +168,14 @@ impl MemLeaseStore {
             let identity = identity[..len].to_vec();
             let scope = lease.scope;
             inner.history.push(change.to_event(self.node));
+            let held = inner
+                .by_client
+                .get(&(scope, lease.client.identity()))
+                .and_then(|own| inner.rows.get(&(own.vrf, own.addr)));
+            if let Some((row, event)) = crate::lease::batch::end_other(&lease, held, self.node) {
+                inner.rows.insert((row.vrf, row.addr), row);
+                inner.history.push(event);
+            }
             inner.rows.insert(key, lease);
             // The index points at each client's latest row in a scope: the changed client's,
             // and the previous holder's, which may hold another row or none.
