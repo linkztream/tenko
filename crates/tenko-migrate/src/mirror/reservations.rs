@@ -144,8 +144,9 @@ enum Class {
     /// The second `bool`: the reservation owns the host's name and description
     /// ([`Context::owns`]); another scope's reservation on the same run host carries neither.
     Own(Box<(Host, Interface)>, bool, bool),
-    /// A person's host and interface, Tenko's values and after.
-    Attach(HostId, String, String),
+    /// A person's host and interface, Tenko's values and after, and the reason when the
+    /// person, not the prepare, makes the change ([`rekey`]).
+    Attach(HostId, String, String, Option<String>),
     /// A person's address on no interface: a new host and `eth0` take it.
     AttachNew(Box<Address>),
     /// The reason, and the host at the address when there is one.
@@ -245,6 +246,25 @@ fn shown(
         "host {host}: mode {}; {name} mac {mac}, client-id {id}{windows}; {address}",
         word(mode)
     )
+}
+
+/// The row that asks a person to key their reserved interface by the MAC address `mac`,
+/// Windows' key of six octets, in place of its client identifier. The prepare writes nothing
+/// for it, and step 1 waits for the person's change.
+fn rekey(host: &Host, interface: &Interface, address: &Address, mac: MacAddr) -> Class {
+    let at = format!("{} {}", address.ip, word(address.status));
+    let by_mac = Interface {
+        mac: Some(mac),
+        client_id: None,
+        ..interface.clone()
+    };
+    let show = |values| shown(host.name.as_str(), host.mode, values, None, &at);
+    let before = show((interface.name.as_str(), Some(interface)));
+    let after = show((interface.name.as_str(), Some(&by_mac)));
+    let why = format!(
+        "Windows also serves this client without a client identifier; replace the client identifier of the interface with MAC address {mac}"
+    );
+    Class::Attach(host.id, before, after, Some(why))
 }
 
 /// What an attach asks for, as its row shows it: the host (its name and description) in mode
@@ -722,7 +742,14 @@ impl Context {
                         Some(interface.id),
                     )
                 } else if owner.mode == AssignmentMode::Reserved && reserves(address.status) {
-                    (Class::Keep, Some(interface.id))
+                    // A person's row by client identifier is served only to requests that
+                    // carry it; Windows served a key of six octets to a request without
+                    // option 61 from that hardware address too.
+                    let mac = <[u8; 6]>::try_from(wanted).ok().map(MacAddr::new);
+                    match mac.filter(|_| bound.client_id.is_some()) {
+                        Some(mac) => (rekey(&owner, &bound, &address, mac), Some(interface.id)),
+                        None => (Class::Keep, Some(interface.id)),
+                    }
                 } else {
                     self.attach(
                         view,
@@ -825,7 +852,10 @@ impl Context {
             Some(interface),
             address,
         );
-        Ok((Class::Attach(host.id, before, after), Some(interface.id)))
+        Ok((
+            Class::Attach(host.id, before, after, None),
+            Some(interface.id),
+        ))
     }
 
     /// The name of a new host: the mirror's when free, else the fallback when free (case 16
@@ -878,8 +908,12 @@ impl Context {
         let row = match class {
             Class::Keep => None,
             Class::Refuse(why, tenko) => Some(decide(why, tenko)),
-            Class::Attach(_, tenko, mirror) => {
-                Some(row(DiffAction::Attach).values(Some(mirror), Some(tenko)))
+            Class::Attach(_, tenko, mirror, why) => {
+                let row = row(DiffAction::Attach).values(Some(mirror), Some(tenko));
+                Some(match why {
+                    Some(why) => row.because(&why),
+                    None => row,
+                })
             }
             Class::AttachNew(address) => Some(match self.name(view, reservation, taken)? {
                 None => decide(untaken, None),

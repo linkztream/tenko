@@ -1802,3 +1802,66 @@ async fn an_older_row_of_01_and_a_mac_keeps_its_own_key() {
         Some("host nas01: windows-key 0100005e005301")
     );
 }
+
+/// A person's reserved row of a six-octet key by client identifier waits for the person,
+/// with the change it asks for; by MAC address, or by a client identifier of a longer key,
+/// it is kept with no row.
+#[tokio::test]
+async fn a_persons_client_id_row_of_a_six_octet_key_asks_for_the_mac_address() {
+    for kind in ["00", "01", "ff"] {
+        let (mut tenko, prefix, _) = scoped();
+        let id = format!("{kind}00005e005301");
+        tenko.host(
+            "nas01",
+            AssignmentMode::Reserved,
+            None,
+            Some(&id),
+            Some((&prefix, IP)),
+        );
+        let found = rows(tenko, None, vec![reserved(IP, Some(mac(1)), None, None)]).await;
+        let row = found.iter().find(|row| row.item == IP).expect("a row");
+        assert_eq!(at(&found, IP).as_deref(), Some("attach"), "{kind}");
+        assert_eq!(
+            row.reason.as_deref(),
+            Some(
+                "Windows also serves this client without a client identifier; replace the client identifier of the interface with MAC address 00:00:5e:00:53:01"
+            )
+        );
+        assert_eq!(
+            row.mirror.as_deref(),
+            Some(
+                "host nas01: mode reserved; \"eth0\" mac 00:00:5e:00:53:01, client-id none; 192.0.2.10 active"
+            )
+        );
+    }
+    let (mut tenko, prefix, _) = scoped();
+    tenko.host(
+        "nas01",
+        AssignmentMode::Reserved,
+        Some(mac(1)),
+        None,
+        Some((&prefix, IP)),
+    );
+    let found = rows(tenko, None, vec![reserved(IP, Some(mac(1)), None, None)]).await;
+    assert_eq!(at(&found, IP), None, "a MAC row of the key is kept");
+    let (mut tenko, prefix, _) = scoped();
+    let longer = Some("ff00005e00530102");
+    tenko.host(
+        "nas01",
+        AssignmentMode::Reserved,
+        None,
+        longer,
+        Some((&prefix, IP)),
+    );
+    let found = rows(
+        tenko,
+        None,
+        vec![reserved(IP, None, Some("00005e00530102"), None)],
+    )
+    .await;
+    assert_eq!(
+        at(&found, IP),
+        None,
+        "a key of seven octets is never a chaddr"
+    );
+}

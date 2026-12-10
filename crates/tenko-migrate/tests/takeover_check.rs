@@ -39,6 +39,7 @@ use tenko_core::{
         tables::MIRRORS,
     },
     net::HostName,
+    serde_util::HexBytes,
 };
 use tenko_ipam::tables::{
     ADDRESS_IPS, ADDRESSES, HOST_INTERFACES, HOST_NAMES, HOSTS, INTERFACE_ADDRESSES,
@@ -885,8 +886,15 @@ async fn the_jobs_check_reads_the_run_and_its_plan() {
 
 impl Lab {
     /// A host of `mode` stamped by `by`, its `eth0` of the MAC address `00:00:5e:00:53:<k>`
-    /// (an earlier build's row of a run), at `192.0.2.<last>` in the scope's prefix.
-    async fn host_at(&self, by: Principal, mode: AssignmentMode, k: u8, last: u8) {
+    /// (an earlier build's row of a run), or with `typed` of the client identifier of that
+    /// type octet and that MAC address, at `192.0.2.<last>` in the scope's prefix.
+    async fn host_at(
+        &self,
+        by: Principal,
+        mode: AssignmentMode,
+        (k, typed): (u8, Option<u8>),
+        last: u8,
+    ) -> InterfaceId {
         let view = self.view().await;
         let default = "default".to_owned();
         let (tenant, _) = (view.get_typed(&TENANT_NAMES, &default).expect("read")).expect("tenant");
@@ -907,9 +915,9 @@ impl Lab {
             id: InterfaceId::generate(),
             host: host.id,
             name: "eth0".to_owned(),
-            mac: Some(mac),
+            mac: typed.is_none().then_some(mac),
             duid: None,
-            client_id: None,
+            client_id: typed.map(|t| HexBytes([&[t][..], &mac.octets()[..]].concat())),
             windows_key: None,
             meta: meta(),
         };
@@ -932,9 +940,11 @@ impl Lab {
             batch
                 .put_typed(&HOST_INTERFACES, &(h, i), &())
                 .expect("index");
-            batch
-                .put_typed(&INTERFACE_MACS, &(mac, i), &())
-                .expect("index");
+            if typed.is_none() {
+                batch
+                    .put_typed(&INTERFACE_MACS, &(mac, i), &())
+                    .expect("index");
+            }
             batch.put_typed(&ADDRESSES, &a, &address).expect("address");
             let at = (address.vrf, address.ip);
             batch.put_typed(&ADDRESS_IPS, &at, &a).expect("index");
@@ -943,6 +953,7 @@ impl Lab {
                 .expect("index");
         })
         .await;
+        interface.id
     }
 
     /// The diff's (item, action) of the reservation and option rows.
@@ -999,8 +1010,13 @@ async fn takeover_refuses_an_unwritten_reservation_row() {
     assert_eq!(refused_at(lab.check().await), diff("192.0.2.10,192.0.2.11"));
 
     let lab = Lab::new().await;
-    lab.host_at(lab.admin.principal.clone(), AssignmentMode::Static, 1, 10)
-        .await;
+    lab.host_at(
+        lab.admin.principal.clone(),
+        AssignmentMode::Static,
+        (1, None),
+        10,
+    )
+    .await;
     lab.push(2, reserving(&[(10, 1)])).await;
     assert_eq!(
         lab.rows().await,
@@ -1019,7 +1035,7 @@ async fn takeover_refuses_an_unwritten_reservation_row() {
             .expect("mirror");
     })
     .await;
-    lab.host_at(lab.principal(), AssignmentMode::Reserved, 1, 10)
+    lab.host_at(lab.principal(), AssignmentMode::Reserved, (1, None), 10)
         .await;
     lab.push(2, reserving(&[(10, 1)])).await;
     assert_eq!(
@@ -1032,7 +1048,7 @@ async fn takeover_refuses_an_unwritten_reservation_row() {
     lab.host_at(
         lab.admin.principal.clone(),
         AssignmentMode::Reserved,
-        0x40,
+        (0x40, None),
         40,
     )
     .await;
@@ -1077,4 +1093,34 @@ async fn an_unwritten_reservation_refusal_is_bounded_and_says_what_to_do() {
             first.join(",")
         )
     );
+}
+
+/// A person's reserved row of a six-octet key by client identifier blocks step 1 until the
+/// person keys the interface by that MAC address; then the row is kept and step 1 passes.
+#[tokio::test]
+async fn a_persons_client_id_row_of_a_mac_key_blocks_step_1_until_keyed_by_mac() {
+    let lab = Lab::new().await;
+    let person = lab.admin.principal.clone();
+    let eth0 = (lab.host_at(person, AssignmentMode::Reserved, (1, Some(1)), 10)).await;
+    lab.push(2, reserving(&[(10, 1)])).await;
+    let (code, params) = refused(lab.check().await);
+    assert_eq!(
+        (code.as_str(), params["item"].as_str()),
+        (codes::TAKEOVER_DIFF, "192.0.2.10")
+    );
+    let view = lab.view().await;
+    let (mut interface, _) = (view.get_typed(&INTERFACES, &eth0).expect("read")).expect("eth0");
+    let mac = MacAddr::new([0, 0, 0x5e, 0, 0x53, 1]);
+    (interface.mac, interface.client_id) = (Some(mac), None);
+    lab.write(|batch| {
+        batch
+            .put_typed(&INTERFACES, &eth0, &interface)
+            .expect("eth0");
+        batch
+            .put_typed(&INTERFACE_MACS, &(mac, eth0), &())
+            .expect("index");
+    })
+    .await;
+    assert_eq!(lab.rows().await, Vec::<(String, DiffAction)>::new());
+    lab.check().await.expect("ready");
 }

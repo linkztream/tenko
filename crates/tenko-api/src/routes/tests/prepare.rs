@@ -3176,3 +3176,92 @@ async fn a_prepare_below_format_11_writes_nothing() {
     reply.assert_problem(400, "ipam.validation");
     assert_eq!(run.revision(), before, "nothing is written");
 }
+
+/// The reserved host the DHCP image gives a request with `identity` and the hardware
+/// identity `hardware` in the scope `prefix` (switched on).
+async fn served_to(
+    run: &Run,
+    prefix: PrefixId,
+    identity: &[u8],
+    hardware: &[u8],
+) -> Option<HostId> {
+    let view = run.view().await;
+    let data = load::data(view.as_ref(), false).expect("rows");
+    let image = tenko_dhcp::config::image::build(&data).image;
+    let scope = image.scope(prefix).expect("served");
+    image
+        .client_reservation(scope, identity, hardware)
+        .map(|r| r.host)
+}
+
+/// Windows' key of six octets, `00:00:5e:00:53:01`.
+const SIX: [u8; 6] = [0, 0, 0x5e, 0, 0x53, 1];
+
+/// Why the next test exists: a person's reserved row keyed by a client identifier is served
+/// only to requests that carry it, never to a request without option 61 whose `chaddr` is
+/// Windows' key, which Windows served.
+#[tokio::test]
+async fn a_persons_client_id_row_misses_a_request_without_option_61() {
+    let run = run().await;
+    let prefix = prefix_of(&run.prepare().await);
+    let person = run.person().await;
+    let theirs = json!({ "client_id": "0100005e005301" });
+    let (host, _) = run
+        .reserved_host(&person, "nas01", theirs, "192.0.2.10")
+        .await;
+    run.person_changes(prefix, switched(true)).await;
+    let bare = [&[0, 1][..], &SIX].concat();
+    let typed = [&[1, 1][..], &SIX].concat();
+    assert_eq!(served_to(&run, prefix, &typed, &bare).await, Some(host));
+    assert_eq!(served_to(&run, prefix, &bare, &bare).await, None);
+}
+
+/// A person's reserved row whose client identifier is a type octet and a key of six octets
+/// gives a row that waits for the person: the prepare writes nothing for it, and once the
+/// person keys the interface by that MAC address the row is kept, and the DHCP image serves
+/// it to a request without option 61 and to one of type 01 or 00 with that `chaddr`.
+#[tokio::test]
+async fn a_persons_client_id_row_of_a_six_octet_key_waits_for_the_person() {
+    let why = "Windows also serves this client without a client identifier; replace the client identifier of the interface with MAC address 00:00:5e:00:53:01";
+    for kind in ["00", "01", "ff"] {
+        let run = run().await;
+        let prefix = prefix_of(&run.prepare().await);
+        let person = run.person().await;
+        let theirs = json!({ "client_id": format!("{kind}00005e005301") });
+        let (host, eth0) = run
+            .reserved_host(&person, "nas01", theirs, "192.0.2.10")
+            .await;
+        run.reserve(2, json!([reservation("192.0.2.10", 1, Some("nas02"))]))
+            .await;
+        let (before, revision) = (run.host("nas01").await.expect("a host"), run.revision());
+        prefix_of(&run.prepare().await);
+        let rows = vec![("192.0.2.10".to_owned(), "attach".to_owned(), why.to_owned())];
+        assert_eq!(run.rows_at(CIDR).await, rows, "{kind}");
+        assert_eq!(run.revision(), revision, "{kind}: nothing is written");
+        assert_eq!(
+            shape(&run.host("nas01").await.expect("a host")),
+            shape(&before)
+        );
+
+        let patch = json!({ "client_id": null, "mac": "00:00:5e:00:53:01" });
+        let edit = json!({ "op": "update_interface", "args": { "id": eth0, "patch": patch } });
+        run.person_ipam(json!([edit])).await;
+        prefix_of(&run.prepare().await);
+        assert_eq!(
+            run.reservation_rows().await,
+            Vec::<(String, String)>::new(),
+            "{kind}"
+        );
+        assert!(run.host("nas02").await.is_none() && run.host("dhcp-192-0-2-10").await.is_none());
+        run.person_changes(prefix, switched(true)).await;
+        let bare = [&[0, 1][..], &SIX].concat();
+        for identity in [
+            bare.clone(),
+            [&[1, 1][..], &SIX].concat(),
+            [&[1, 0][..], &SIX].concat(),
+        ] {
+            let found = served_to(&run, prefix, &identity, &bare).await;
+            assert_eq!(found, Some(host), "{kind}: {identity:02x?}");
+        }
+    }
+}
