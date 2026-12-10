@@ -6,12 +6,16 @@ mod common;
 
 use common::{address, fetch, host, prefix, run, run_err, service, snapshot};
 use tenko_core::{
-    HostId, InterfaceId, MacAddr,
-    ipam::{AssignmentMode, Interface},
+    HostId, InterfaceId, MacAddr, PrefixId, Principal, SystemComponent, Timestamp,
+    dhcp::{
+        DdnsPolicy, Lease, Scope, codes as dhcp_codes,
+        tables::{LEASES, SCOPES},
+    },
+    ipam::{AssignmentMode, Interface, Prefix, Stamp},
     serde_util::HexBytes,
 };
 use tenko_ipam::{
-    IpamCommand, IpamService, PlanOptions, codes,
+    IpamCommand, IpamResult, IpamService, PlanOptions, codes,
     command::{InterfacePatch, UpdateInterface},
     net::Family,
     reserve::{self, ReserveInput, ReserveTarget, WINDOWS_KEY_FORMAT},
@@ -258,5 +262,174 @@ async fn a_changed_s_updates_the_row() {
     assert!(
         refused.to_string().contains("unknown field `windows_key`"),
         "{refused}"
+    );
+}
+
+/// Fixture g's key: no option 61, so Windows keeps the `chaddr`.
+const S: [u8; 6] = [0x02, 0x50, 0x4c, 0x00, 0x01, 0x14];
+
+/// 192.0.2.0/24 with its DHCP scope, in a format 11 store.
+async fn scoped() -> (std::sync::Arc<IpamService>, MemStore, PrefixId) {
+    let (service, store) = service();
+    set_format(&store, WINDOWS_KEY_FORMAT).await;
+    let net = prefix(None, "192.0.2.0/24");
+    let id = net.id.expect("id");
+    run(&service, vec![IpamCommand::CreatePrefix(net)]).await;
+    let now = Timestamp::now();
+    let stamp = Stamp::new(now, Principal::system(SystemComponent::Dhcp));
+    let scope = Scope {
+        v6: None,
+        prefix: id,
+        enabled: true,
+        lease: None,
+        authoritative: None,
+        server_id: None,
+        ddns: DdnsPolicy::default(),
+        shared_network: None,
+        restricted: false,
+        classes: Vec::new(),
+        description: None,
+        created: stamp.clone(),
+        updated: stamp,
+    };
+    let mut batch = WriteBatch::new(Principal::system(SystemComponent::Dhcp), now);
+    batch.put_typed(&SCOPES, &id, &scope).expect("scope");
+    store.propose(batch).await.expect("commit");
+    (service, store, id)
+}
+
+/// Reserves `ip` for a new host `name` with the identity of `input`: the plan's warning
+/// codes, once it is applied.
+async fn reserve_new(
+    service: &IpamService,
+    ip: &str,
+    name: &str,
+    input: ReserveInput,
+) -> IpamResult<Vec<String>> {
+    let input = ReserveInput {
+        ip: Some(ip.parse().expect("ip")),
+        new_host: Some(name.parse().expect("name")),
+        ..input
+    };
+    let view = snapshot(service).await;
+    let reservation = reserve::commands(view.as_ref(), ReserveTarget::ByValue, &input)?;
+    let options = PlanOptions {
+        reservation: vec![reservation.check],
+        ..PlanOptions::default()
+    };
+    let cx = common::person();
+    let plan = service
+        .preview(&reservation.commands, &cx, &options, None)
+        .await?;
+    service
+        .execute(&reservation.commands, &cx, &options)
+        .await?;
+    Ok(plan.warnings.into_iter().map(|w| w.code).collect())
+}
+
+fn by_key(key: &[u8]) -> ReserveInput {
+    ReserveInput {
+        windows_key: Some(HexBytes(key.to_vec())),
+        ..ReserveInput::default()
+    }
+}
+
+fn by_client_id(id: &[u8]) -> ReserveInput {
+    ReserveInput {
+        client_id: Some(Some(HexBytes(id.to_vec()))),
+        ..ReserveInput::default()
+    }
+}
+
+fn by_mac(octets: [u8; 6]) -> ReserveInput {
+    ReserveInput {
+        mac: Some(MacAddr::new(octets)),
+        ..ReserveInput::default()
+    }
+}
+
+#[tokio::test]
+async fn a_windows_row_and_another_hosts_row_of_the_same_s_collide() {
+    let conflict = |result: IpamResult<Vec<String>>| {
+        let error = result.expect_err("a conflict");
+        assert!(error.is(dhcp_codes::RESERVATION_CONFLICT), "{error:?}");
+    };
+    // The imported row first: a person's MAC row of S, `01`+S or `ff`+S on another host.
+    let (service, ..) = scoped().await;
+    reserve_new(&service, "192.0.2.10", "imported01", by_key(&S))
+        .await
+        .expect("the imported row");
+    conflict(reserve_new(&service, "192.0.2.11", "p1", by_mac(S)).await);
+    for t in [0x01, 0xff] {
+        let id = [&[t][..], &S].concat();
+        conflict(reserve_new(&service, "192.0.2.11", "p1", by_client_id(&id)).await);
+    }
+    // The person's row first.
+    let (service, ..) = scoped().await;
+    reserve_new(&service, "192.0.2.11", "p1", by_mac(S))
+        .await
+        .expect("the MAC row");
+    conflict(reserve_new(&service, "192.0.2.10", "imported01", by_key(&S)).await);
+}
+
+#[tokio::test]
+async fn two_exact_rows_differing_in_t_do_not() {
+    let (service, ..) = scoped().await;
+    let x = [0x0a, 0x1b, 0x2c, 0x3d, 0x4e, 0x5f];
+    reserve_new(&service, "192.0.2.10", "a", by_mac(x))
+        .await
+        .expect("a MAC row of X");
+    for (ip, name, t) in [("192.0.2.11", "b", 0x01), ("192.0.2.12", "c", 0x00)] {
+        let id = [&[t][..], &x].concat();
+        reserve_new(&service, ip, name, by_client_id(&id))
+            .await
+            .expect("another client");
+    }
+}
+
+#[tokio::test]
+async fn a_windows_rows_own_lease_raises_no_leased_warning() {
+    let (service, store, scope) = scoped().await;
+    let vrf = fetch::<Prefix>(&service, scope).await.vrf;
+    let lease_at = |addr: &str, chaddr: &str, client_id: &str| {
+        let now = Timestamp::now();
+        let ends = now
+            .checked_add(std::time::Duration::from_secs(86_400))
+            .expect("a time");
+        let lease: Lease = serde_json::from_value(serde_json::json!({
+            "addr": addr, "vrf": vrf, "scope": scope, "state": "active", "cltt": now,
+            "ends": ends, "node": 1,
+            "client": { "htype": 1, "chaddr": chaddr, "client_id": client_id }
+        }))
+        .expect("a lease");
+        let mut batch = WriteBatch::new(Principal::system(SystemComponent::Dhcp), now);
+        batch
+            .put_typed(&LEASES, &(lease.vrf, lease.addr), &lease)
+            .expect("lease");
+        batch
+    };
+    // The client in another type octet and with another `chaddr` is the reservation's own.
+    let own = lease_at("192.0.2.10", "00005e005301", "ff02504c000114");
+    store.propose(own).await.expect("commit");
+    let warnings = reserve_new(&service, "192.0.2.10", "imported01", by_key(&S))
+        .await
+        .expect("reserved");
+    assert!(
+        !warnings
+            .iter()
+            .any(|code| code == dhcp_codes::RESERVATION_LEASED),
+        "{warnings:?}"
+    );
+    // A client whose key only begins with the reservation's is another one.
+    let foreign = lease_at("192.0.2.12", "00005e005302", "0102504c00011401");
+    store.propose(foreign).await.expect("commit");
+    let warnings = reserve_new(&service, "192.0.2.12", "imported02", by_key(&S[..5]))
+        .await
+        .expect("reserved");
+    assert!(
+        warnings
+            .iter()
+            .any(|code| code == dhcp_codes::RESERVATION_LEASED),
+        "{warnings:?}"
     );
 }

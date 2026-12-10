@@ -13,6 +13,7 @@ use tenko_core::{
     AddressId, HostId, PrefixId,
     dhcp::{
         BindingState, ClientKey, codes as dhcp_codes,
+        lease::{WINDOWS_KEY_TAG, reserved_key},
         tables::{LEASES, SCOPES},
     },
     ipam::{Address, AssignmentMode, Host, Interface, Prefix, Status},
@@ -31,8 +32,8 @@ use crate::{
 /// The client identities of each prefix a plan checked, from [`Planner::clients_of`].
 pub(in crate::plan) type Clients = HashMap<PrefixId, Holders>;
 
-/// The reserved hosts presenting each client identity in one prefix, with the address.
-type Holders = HashMap<Vec<u8>, Vec<(Host, AddressId)>>;
+/// The reserved hosts of one prefix by [`client_group`], with the address and the identity.
+type Holders = HashMap<Vec<u8>, Vec<(Host, AddressId, Vec<u8>)>>;
 
 impl Planner<'_> {
     /// Fails unless the address is a reservation the `dhcp` role derives on its own: a live
@@ -94,9 +95,16 @@ impl Planner<'_> {
         if let std::collections::hash_map::Entry::Vacant(slot) = clients.entry(prefix.id) {
             slot.insert(self.clients_of(&prefix)?);
         }
-        let other = (clients[&prefix.id].get(&key).into_iter().flatten())
-            .find(|(other, at)| other.id != host.id && *at != address.id);
-        if let Some((other, _)) = other {
+        // IPAM-23: the same identity, or a reservation by Windows' key S and a row whose key
+        // is S (all of one group).
+        let windows = |identity: &[u8]| identity.first() == Some(&WINDOWS_KEY_TAG);
+        let group = clients[&prefix.id].get(&client_group(&key, family));
+        let other = group.into_iter().flatten().find(|(other, at, identity)| {
+            other.id != host.id
+                && *at != address.id
+                && (*identity == key || windows(&key) || windows(identity))
+        });
+        if let Some((other, ..)) = other {
             return Err(IpamError::new(
                 dhcp_codes::RESERVATION_CONFLICT,
                 409,
@@ -165,21 +173,32 @@ impl Planner<'_> {
                 continue;
             }
             if let Some(key) = identity(&interface, family) {
-                out.entry(key).or_default().push((owner, address.id));
+                (out.entry(client_group(&key, family)).or_default()).push((owner, address.id, key));
             }
         }
         Ok(out)
     }
 }
 
+/// The group of a reserved identity among which IPAM-23 compares: for IPv4 the tag of
+/// Windows' key and the identity's [`reserved_key`], so every row a reservation by that key
+/// matches is in it; else the identity itself.
+fn client_group(identity: &[u8], family: Family) -> Vec<u8> {
+    match (family, reserved_key(identity)) {
+        (Family::V4, Some(key)) => [&[WINDOWS_KEY_TAG][..], key].concat(),
+        _ => identity.to_vec(),
+    }
+}
+
 /// Whether the lease's client is the interface's as the engine keys the reservation: by its
-/// client identifier when the interface has one, else by its MAC address.
+/// client identifier when the interface has one, else by its MAC address, else by Windows'
+/// key equal to the client's.
 fn holds(interface: &Interface, client: &ClientKey) -> bool {
-    match &interface.client_id {
-        Some(id) => client.client_id.as_ref() == Some(id),
-        None => interface
-            .mac
-            .is_some_and(|mac| client.mac() == Some(mac.octets())),
+    match (&interface.client_id, interface.mac, &interface.windows_key) {
+        (Some(id), ..) => client.client_id.as_ref() == Some(id),
+        (None, Some(mac), _) => client.mac() == Some(mac.octets()),
+        (None, None, Some(key)) => reserved_key(&client.identity()) == Some(key.0.as_slice()),
+        (None, None, None) => false,
     }
 }
 
