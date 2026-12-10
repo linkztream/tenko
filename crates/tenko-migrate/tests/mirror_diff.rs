@@ -1952,7 +1952,7 @@ async fn an_attach_row_asks_for_a_value_a_person_can_set() {
     let row = found.iter().find(|row| row.item == IP).expect("a row");
     assert_eq!(at(&found, IP).as_deref(), Some("attach"));
     let gone = format!(
-        "192.0.2.10: delete the address, and the prepare writes the reservation with windows-key {nine}"
+        "host nas01: mode reserved; \"eth0\" client-id <type octet>{nine}, with the type octet the client sends (its lease shows it); 192.0.2.10 active; or delete the address, its DNS name and description with it, and the prepare writes the reservation with windows-key {nine}"
     );
     assert_eq!(row.mirror.as_deref(), Some(gone.as_str()));
 }
@@ -1990,9 +1990,15 @@ async fn the_remaining_cells_give_their_rows() {
         .expect("interface");
     let found = rows(tenko, Some(mirror), wanted()).await;
     assert_eq!(at(&found, IP).as_deref(), Some("decide (7)"), "interface");
+    let row = found.iter().find(|row| row.item == IP).expect("a row");
+    let raw = row.reason.as_deref().unwrap_or_default();
+    assert!(
+        raw.contains("delete the interface with all its addresses"),
+        "{raw}"
+    );
 
-    // A raw holder at an address of another scope whose host a person changed: attach (4);
-    // at another address of this scope it is (5).
+    // A raw holder at an address of another scope whose host a person changed: the raw
+    // decision, never an attach to S raw; at another address of this scope it is (5).
     let (mut tenko, _, other) = scoped();
     let mirror = tenko.run(&[SCOPE]);
     let eth0 = tenko.host(
@@ -2004,7 +2010,9 @@ async fn the_remaining_cells_give_their_rows() {
     );
     tenko.edit_host(eth0, |host| host.meta.updated = stamp());
     let found = rows(tenko, Some(mirror), wanted()).await;
-    assert_eq!(at(&found, IP).as_deref(), Some("attach"), "elsewhere");
+    assert_eq!(at(&found, IP).as_deref(), Some("decide (7)"), "elsewhere");
+    let row = found.iter().find(|row| row.item == IP).expect("a row");
+    assert_eq!(row.reason.as_deref(), Some(raw));
 
     // A person's row of both the MAC address S and a client identifier of a type octet and S.
     let (mut tenko, prefix, _) = scoped();
@@ -2029,4 +2037,24 @@ async fn the_remaining_cells_give_their_rows() {
     );
     let found = rows(tenko, None, wanted()).await;
     assert_eq!(at(&found, IP).as_deref(), Some("attach"), "static");
+}
+
+/// An attach (4) to a person's interface keyed by a type octet and a six-octet S asks for the
+/// MAC address S in place of the client identifier, which a request without option 61 misses.
+#[tokio::test]
+async fn an_attach_of_a_six_octet_key_shows_the_mac_address() {
+    let (mut tenko, _, other) = scoped();
+    let elsewhere = Some((&other, "198.51.100.11"));
+    tenko.host(
+        "nas01",
+        AssignmentMode::Reserved,
+        None,
+        Some("0100005e005301"),
+        elsewhere,
+    );
+    let found = rows(tenko, None, vec![reserved(IP, Some(mac(1)), None, None)]).await;
+    let row = found.iter().find(|row| row.item == IP).expect("a row");
+    assert_eq!(at(&found, IP).as_deref(), Some("attach"));
+    let shown = "host nas01: mode reserved; \"eth0\" mac 00:00:5e:00:53:01, client-id none; 192.0.2.10 active";
+    assert_eq!(row.mirror.as_deref(), Some(shown));
 }

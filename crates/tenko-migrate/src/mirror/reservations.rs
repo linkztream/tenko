@@ -269,6 +269,10 @@ fn rekey(host: &Host, interface: &Interface, address: &Address, mac: MacAddr) ->
     Class::Attach(host.id, before, after, Some(why))
 }
 
+/// The decision on the run's row of an earlier build that holds S raw as its client
+/// identifier, which a person changed since: kept, no client would reach it.
+const RAW: &str = "the interface's client identifier is S itself, which no client presents, and a person changed the row since the run wrote it: delete the interface with all its addresses, their DNS names with them, also those outside this scope, and the prepare writes the reservation again (7)";
+
 /// What an attach asks for, as its row shows it: the host (its name and description) in mode
 /// `reserved`, its interface (none: a new `eth0`) with its own identity when it holds the
 /// client, else with Windows' key, the address active unless it is planned, and the Windows
@@ -292,18 +296,6 @@ fn after(
     let mac = <[u8; 6]>::try_from(windows.as_slice())
         .ok()
         .map(MacAddr::new);
-    let interface = match interface {
-        Some(i) if keyed(i) => (i.name.as_str(), Some(i)),
-        _ if mac.is_none() => {
-            let key = to_hex(&windows);
-            let ip = reservation.ip;
-            return format!(
-                "{ip}: delete the address, and the prepare writes the reservation with windows-key {key}"
-            );
-        }
-        Some(i) => (i.name.as_str(), None),
-        None => (DEFAULT_INTERFACE, None),
-    };
     let planned = address.is_some_and(|a| a.status == Status::Planned);
     let status = if planned {
         Status::Planned
@@ -311,6 +303,23 @@ fn after(
         Status::Active
     };
     let address = format!("{} {}", reservation.ip, word(status));
+    // A client identifier of a six-octet S misses a request without option 61 (Windows
+    // served it), so such an interface is shown with the MAC address S in its place.
+    let interface = match interface {
+        Some(i) if keyed(i) && (mac.is_none() || i.client_id.is_none()) => {
+            (i.name.as_str(), Some(i))
+        }
+        _ if mac.is_none() => {
+            let name = quoted(interface.map_or(DEFAULT_INTERFACE, |i| i.name.as_str()));
+            let key = to_hex(&windows);
+            return format!(
+                "host {}: mode reserved; {name} client-id <type octet>{key}, with the type octet the client sends (its lease shows it); {address}{described}; or delete the address, its DNS name and description with it, and the prepare writes the reservation with windows-key {key}",
+                host.0
+            );
+        }
+        Some(i) => (i.name.as_str(), None),
+        None => (DEFAULT_INTERFACE, None),
+    };
     shown(host.0, AssignmentMode::Reserved, interface, mac, &address) + &described
 }
 
@@ -753,9 +762,7 @@ impl Context {
                 } else if key_of(&bound).as_deref() != Some(wanted) {
                     // The run's row of an earlier build, holding S raw, that a person changed
                     // since: kept, no client would reach it.
-                    return refuse_at(
-                        "the interface's client identifier is S itself, which no client presents, and a person changed the row since the run wrote it: delete the interface with its addresses, and the prepare writes the reservation again (7)",
-                    );
+                    return refuse_at(RAW);
                 } else if owner.mode == AssignmentMode::Reserved && reserves(address.status) {
                     // A person's row by client identifier is served only to requests that
                     // carry it; Windows served a key of six octets to a request without
@@ -797,9 +804,15 @@ impl Context {
                 let facts = self.contents(view, owner.id)?;
                 let alone = (facts.contents.iter()).all(|(i, a)| i.id != bound.id || a.len() == 1);
                 if !own(&owner, &bound, Some(&address)) || !alone {
-                    return refuse_at(
-                        "the address is held by an interface with another identity (7)",
-                    );
+                    // The run's raw row whose interface a person changed is no longer read as
+                    // holding S, so it arrives here.
+                    let raw = (bound.mac.is_none() && bound.windows_key.is_none())
+                        && bound.client_id.as_ref().is_some_and(|id| id.0 == wanted);
+                    return refuse_at(if raw {
+                        RAW
+                    } else {
+                        "the address is held by an interface with another identity (7)"
+                    });
                 }
                 let (id, creator) = (
                     bound.id,
@@ -825,6 +838,9 @@ impl Context {
                         Class::Own(Box::new((host, interface)), true, creator),
                         Some(id),
                     )
+                } else if self.held(&interface) != key_of(&interface) {
+                    // An attach would bind the address to S raw, which no client presents.
+                    return refuse(RAW);
                 } else {
                     self.attach(
                         view,
