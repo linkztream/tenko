@@ -1756,7 +1756,7 @@
             }
           },
           "400": {
-            "description": "Invalid operation (`ipam.validation`, `ipam.bulk.wrong_collection`)",
+            "description": "Invalid operation (`ipam.validation`, `ipam.bulk.wrong_collection`, `ipam.interface.windows_key_internal`)",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -19839,7 +19839,7 @@
             }
           },
           "400": {
-            "description": "Invalid body or parameter (`ipam.validation`, `sys.invalid_request`, `sys.invalid_query`)",
+            "description": "Invalid body or parameter (`ipam.validation`, `ipam.interface.windows_key_internal`, `sys.invalid_request`, `sys.invalid_query`)",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -19962,7 +19962,7 @@
             }
           },
           "400": {
-            "description": "Invalid operation (`ipam.validation`, `ipam.bulk.wrong_collection`)",
+            "description": "Invalid operation (`ipam.validation`, `ipam.bulk.wrong_collection`, `ipam.interface.windows_key_internal`)",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -21053,7 +21053,7 @@
             }
           },
           "400": {
-            "description": "Invalid body or parameter, or the `host` of the body is another host (`ipam.validation`, `sys.invalid_request`, `sys.invalid_query`)",
+            "description": "Invalid body or parameter, or the `host` of the body is another host (`ipam.validation`, `ipam.interface.windows_key_internal`, `sys.invalid_request`, `sys.invalid_query`)",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -23547,7 +23547,7 @@
             }
           },
           "400": {
-            "description": "Invalid operation (`ipam.validation`, `ipam.bulk.wrong_collection`)",
+            "description": "Invalid operation (`ipam.validation`, `ipam.bulk.wrong_collection`, `ipam.interface.windows_key_internal`)",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -23879,7 +23879,7 @@
             }
           },
           "400": {
-            "description": "Invalid body or parameter, or `If-Match` is malformed (`ipam.validation`, `sys.invalid_request`, `sys.invalid_query`)",
+            "description": "Invalid body or parameter, or `If-Match` is malformed (`ipam.validation`, `ipam.interface.windows_key_internal`, `sys.invalid_request`, `sys.invalid_query`)",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -30091,7 +30091,7 @@
             }
           },
           "400": {
-            "description": "Invalid operation (`ipam.validation`, `ipam.bulk.wrong_collection`)",
+            "description": "Invalid operation (`ipam.validation`, `ipam.bulk.wrong_collection`, `ipam.interface.windows_key_internal`)",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -33190,7 +33190,7 @@
             }
           },
           "400": {
-            "description": "Invalid operation (`ipam.validation`, `ipam.bulk.wrong_collection`)",
+            "description": "Invalid operation (`ipam.validation`, `ipam.bulk.wrong_collection`, `ipam.interface.windows_key_internal`)",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -36817,7 +36817,7 @@
             }
           },
           "400": {
-            "description": "Invalid operation (`ipam.validation`, `ipam.bulk.wrong_collection`)",
+            "description": "Invalid operation (`ipam.validation`, `ipam.bulk.wrong_collection`, `ipam.interface.windows_key_internal`)",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -39186,7 +39186,7 @@
             }
           },
           "400": {
-            "description": "Invalid operation (`ipam.validation`, `ipam.bulk.wrong_collection`)",
+            "description": "Invalid operation (`ipam.validation`, `ipam.bulk.wrong_collection`, `ipam.interface.windows_key_internal`)",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -42025,7 +42025,7 @@
             }
           },
           "400": {
-            "description": "Invalid operation (`ipam.validation`, `ipam.bulk.wrong_collection`)",
+            "description": "Invalid operation (`ipam.validation`, `ipam.bulk.wrong_collection`, `ipam.interface.windows_key_internal`)",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -43153,7 +43153,7 @@
             }
           },
           "400": {
-            "description": "Invalid operation (`ipam.validation`, `ipam.bulk.wrong_collection`)",
+            "description": "Invalid operation (`ipam.validation`, `ipam.bulk.wrong_collection`, `ipam.interface.windows_key_internal`)",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -57576,6 +57576,17 @@
           "name": {
             "type": "string",
             "description": "Name, such as `eth0`."
+          },
+          "windows_key": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/HexBytes",
+                "description": "Windows' key of a reservation that a mirror of a Windows DHCP server imported: the\nclient identifier without its type octet, else the hardware address. Only on an\ninterface without `mac` and `client_id`; set only by a mirror, cleared when a person\nsets either."
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         }
       },
@@ -57674,6 +57685,13 @@
             },
             "description": "Tags (IPAM-08).",
             "uniqueItems": true
+          },
+          "windows_key": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Windows' key of an imported reservation, as on the interface: set only by a mirror;\na request that sets or clears it is refused (`ipam.interface.windows_key_internal`)."
           }
         },
         "additionalProperties": false
@@ -57740,6 +57758,13 @@
             },
             "description": "Replaces the tags.",
             "uniqueItems": true
+          },
+          "windows_key": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Windows' key of an imported reservation, as on the interface: set only by a mirror;\na request that sets or clears it is refused (`ipam.interface.windows_key_internal`)."
           }
         },
         "additionalProperties": false
@@ -72441,6 +72466,17 @@
                 "name": {
                   "type": "string",
                   "description": "Name, such as `eth0`."
+                },
+                "windows_key": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/HexBytes",
+                      "description": "Windows' key of a reservation that a mirror of a Windows DHCP server imported: the\nclient identifier without its type octet, else the hardware address. Only on an\ninterface without `mac` and `client_id`; set only by a mirror, cleared when a person\nsets either."
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
                 }
               }
             },
@@ -93094,6 +93130,17 @@
               "name": {
                 "type": "string",
                 "description": "Name, such as `eth0`."
+              },
+              "windows_key": {
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/HexBytes",
+                    "description": "Windows' key of a reservation that a mirror of a Windows DHCP server imported: the\nclient identifier without its type octet, else the hardware address. Only on an\ninterface without `mac` and `client_id`; set only by a mirror, cleared when a person\nsets either."
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               }
             }
           },

@@ -12244,6 +12244,7 @@ export interface components {
             meta: components["schemas"]["Meta"];
             /** @description Name, such as `eth0`. */
             name: string;
+            windows_key?: components["schemas"]["HexBytes"] | null;
         };
         /** Format: uuid */
         InterfaceId: string;
@@ -12264,6 +12265,11 @@ export interface components {
             name: string;
             /** @description Tags (IPAM-08). */
             tags?: components["schemas"]["Tag"][];
+            /**
+             * @description Windows' key of an imported reservation, as on the interface: set only by a mirror;
+             *     a request that sets or clears it is refused (`ipam.interface.windows_key_internal`).
+             */
+            windows_key?: string | null;
         };
         /** @description Changes to an interface. The host cannot change. */
         InterfacePatch: {
@@ -12283,6 +12289,11 @@ export interface components {
             name?: string | null;
             /** @description Replaces the tags. */
             tags?: components["schemas"]["Tag"][] | null;
+            /**
+             * @description Windows' key of an imported reservation, as on the interface: set only by a mirror;
+             *     a request that sets or clears it is refused (`ipam.interface.windows_key_internal`).
+             */
+            windows_key?: string | null;
         };
         /** @description What an address row shows of an interface. */
         InterfaceSummary: {
@@ -18161,6 +18172,7 @@ export interface components {
                 meta: components["schemas"]["Meta"];
                 /** @description Name, such as `eth0`. */
                 name: string;
+                windows_key?: components["schemas"]["HexBytes"] | null;
             }[];
             /** @description Cursor of the next page; `null` on the last page. */
             next_cursor?: string | null;
@@ -26671,6 +26683,7 @@ export interface components {
                 meta: components["schemas"]["Meta"];
                 /** @description Name, such as `eth0`. */
                 name: string;
+                windows_key?: components["schemas"]["HexBytes"] | null;
             };
             job_id?: components["schemas"]["JobId"] | null;
             plan?: components["schemas"]["PlanView"] | null;
@@ -28533,7 +28546,7 @@ export interface operations {
                     "application/json": components["schemas"]["BulkResponse"];
                 };
             };
-            /** @description Invalid operation (`ipam.validation`, `ipam.bulk.wrong_collection`) */
+            /** @description Invalid operation (`ipam.validation`, `ipam.bulk.wrong_collection`, `ipam.interface.windows_key_internal`) */
             400: {
                 headers: {
                     [name: string]: unknown;
@@ -42242,7 +42255,7 @@ export interface operations {
                     "application/json": components["schemas"]["WriteResponse_Host"];
                 };
             };
-            /** @description Invalid body or parameter (`ipam.validation`, `sys.invalid_request`, `sys.invalid_query`) */
+            /** @description Invalid body or parameter (`ipam.validation`, `ipam.interface.windows_key_internal`, `sys.invalid_request`, `sys.invalid_query`) */
             400: {
                 headers: {
                     [name: string]: unknown;
@@ -42331,7 +42344,7 @@ export interface operations {
                     "application/json": components["schemas"]["BulkResponse"];
                 };
             };
-            /** @description Invalid operation (`ipam.validation`, `ipam.bulk.wrong_collection`) */
+            /** @description Invalid operation (`ipam.validation`, `ipam.bulk.wrong_collection`, `ipam.interface.windows_key_internal`) */
             400: {
                 headers: {
                     [name: string]: unknown;
@@ -43091,7 +43104,7 @@ export interface operations {
                     "application/json": components["schemas"]["WriteResponse_Interface"];
                 };
             };
-            /** @description Invalid body or parameter, or the `host` of the body is another host (`ipam.validation`, `sys.invalid_request`, `sys.invalid_query`) */
+            /** @description Invalid body or parameter, or the `host` of the body is another host (`ipam.validation`, `ipam.interface.windows_key_internal`, `sys.invalid_request`, `sys.invalid_query`) */
             400: {
                 headers: {
                     [name: string]: unknown;
@@ -45008,7 +45021,7 @@ export interface operations {
                     "application/json": components["schemas"]["BulkResponse"];
                 };
             };
-            /** @description Invalid operation (`ipam.validation`, `ipam.bulk.wrong_collection`) */
+            /** @description Invalid operation (`ipam.validation`, `ipam.bulk.wrong_collection`, `ipam.interface.windows_key_internal`) */
             400: {
                 headers: {
                     [name: string]: unknown;
@@ -45249,7 +45262,7 @@ export interface operations {
                     "application/json": components["schemas"]["WriteResponse_Interface"];
                 };
             };
-            /** @description Invalid body or parameter, or `If-Match` is malformed (`ipam.validation`, `sys.invalid_request`, `sys.invalid_query`) */
+            /** @description Invalid body or parameter, or `If-Match` is malformed (`ipam.validation`, `ipam.interface.windows_key_internal`, `sys.invalid_request`, `sys.invalid_query`) */
             400: {
                 headers: {
                     [name: string]: unknown;
@@ -49719,7 +49732,7 @@ export interface operations {
                     "application/json": components["schemas"]["BulkResponse"];
                 };
             };
-            /** @description Invalid operation (`ipam.validation`, `ipam.bulk.wrong_collection`) */
+            /** @description Invalid operation (`ipam.validation`, `ipam.bulk.wrong_collection`, `ipam.interface.windows_key_internal`) */
             400: {
                 headers: {
                     [name: string]: unknown;
@@ -51966,7 +51979,7 @@ export interface operations {
                     "application/json": components["schemas"]["BulkResponse"];
                 };
             };
-            /** @description Invalid operation (`ipam.validation`, `ipam.bulk.wrong_collection`) */
+            /** @description Invalid operation (`ipam.validation`, `ipam.bulk.wrong_collection`, `ipam.interface.windows_key_internal`) */
             400: {
                 headers: {
                     [name: string]: unknown;
@@ -54662,7 +54675,7 @@ export interface operations {
                     "application/json": components["schemas"]["BulkResponse"];
                 };
             };
-            /** @description Invalid operation (`ipam.validation`, `ipam.bulk.wrong_collection`) */
+            /** @description Invalid operation (`ipam.validation`, `ipam.bulk.wrong_collection`, `ipam.interface.windows_key_internal`) */
             400: {
                 headers: {
                     [name: string]: unknown;
@@ -56501,7 +56514,7 @@ export interface operations {
                     "application/json": components["schemas"]["BulkResponse"];
                 };
             };
-            /** @description Invalid operation (`ipam.validation`, `ipam.bulk.wrong_collection`) */
+            /** @description Invalid operation (`ipam.validation`, `ipam.bulk.wrong_collection`, `ipam.interface.windows_key_internal`) */
             400: {
                 headers: {
                     [name: string]: unknown;
@@ -58598,7 +58611,7 @@ export interface operations {
                     "application/json": components["schemas"]["BulkResponse"];
                 };
             };
-            /** @description Invalid operation (`ipam.validation`, `ipam.bulk.wrong_collection`) */
+            /** @description Invalid operation (`ipam.validation`, `ipam.bulk.wrong_collection`, `ipam.interface.windows_key_internal`) */
             400: {
                 headers: {
                     [name: string]: unknown;
@@ -59380,7 +59393,7 @@ export interface operations {
                     "application/json": components["schemas"]["BulkResponse"];
                 };
             };
-            /** @description Invalid operation (`ipam.validation`, `ipam.bulk.wrong_collection`) */
+            /** @description Invalid operation (`ipam.validation`, `ipam.bulk.wrong_collection`, `ipam.interface.windows_key_internal`) */
             400: {
                 headers: {
                     [name: string]: unknown;
