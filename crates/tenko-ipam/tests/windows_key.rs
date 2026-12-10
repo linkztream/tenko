@@ -250,5 +250,9 @@ async fn a_changed_s_updates_the_row() {
     assert_eq!(found.windows_key, Some(key(4)));
     // A request body never carries the key.
     let body = serde_json::json!({ "ip": "192.0.2.20", "windows_key": "00" });
-    assert!(serde_json::from_value::<ReserveInput>(body).is_err());
+    let refused = serde_json::from_value::<ReserveInput>(body).expect_err("an unknown field");
+    assert!(
+        refused.to_string().contains("unknown field `windows_key`"),
+        "{refused}"
+    );
 }
