@@ -3472,3 +3472,130 @@ async fn every_row_the_image_would_miss_blocks_step_1() {
     ];
     assert_eq!(run.reservation_rows().await, rows);
 }
+
+/// A reservation is served only by the scope that is its address's prefix, and the diff
+/// keeps any address the scope contains: IPAM refuses a prefix inside the scope's network, so
+/// every address of the scope stays the scope's and every kept row is served.
+#[tokio::test]
+async fn no_prefix_nests_inside_a_prepared_scope() {
+    let run = run().await;
+    let both = json!([
+        reservation("192.0.2.130", 5, Some("e")),
+        reservation("192.0.2.131", 6, Some("m"))
+    ]);
+    let person = run.person().await;
+    let theirs = json!({ "mac": "00:00:5e:00:53:05" });
+    let prefix = prefix_of(&run.prepare().await);
+    let (e, _) = run.reserved_host(&person, "e", theirs, "192.0.2.130").await;
+    run.reserve(2, both).await;
+    run.sit_again().await;
+    prefix_of(&run.prepare().await);
+    let ipam = IpamService::with_direct_jobs(run.env.store.clone()).expect("IPAM");
+    for role in ["network", "supernet"] {
+        let args = json!({ "id": PrefixId::generate(), "cidr": "192.0.2.128/25", "role": role });
+        let commands = json!([{ "op": "create_prefix", "args": args }]);
+        let commands: Vec<IpamCommand> = serde_json::from_value(commands).expect("commands");
+        let refused = ipam
+            .execute(&commands, &person, &PlanOptions::default())
+            .await;
+        let code = format!("{:?}", refused.expect_err("nested"));
+        assert!(code.contains("ipam.prefix.overlap"), "{role}: {code}");
+    }
+    assert_eq!(run.reservation_rows().await, Vec::<(String, String)>::new());
+    run.person_changes(prefix, switched(true)).await;
+    let m = run.host("m").await.expect("a host").0.id;
+    for (host, last) in [(e, 5), (m, 6)] {
+        let (identity, hardware) = request(None, &[0, 0, 0x5e, 0, 0x53, last]);
+        assert_eq!(
+            served_to(&run, prefix, &identity, &hardware).await,
+            Some(host)
+        );
+    }
+}
+
+/// The structural check, continued: an earlier build's row the prepare converted, a person's
+/// row at a planned address, and a person's rows of the type octets 00 and 01 and a key of
+/// nine octets are kept with no row and served in the forms they promise.
+#[tokio::test]
+async fn the_other_kept_rows_are_served_in_the_forms_they_promise() {
+    let nine = |n: u8| [vec![0, 0, 0x5e, 0, 0x53, n], vec![2, 3, 4]].concat();
+    let hex = |s: &[u8]| tenko_core::serde_util::to_hex(s);
+    let run = run().await;
+    let prefix = prefix_of(&run.prepare().await);
+    let own = run.own().await;
+    let person = run.person().await;
+    let rows = [
+        (
+            &own,
+            "c",
+            json!({ "mac": "00:00:5e:00:53:03" }),
+            "192.0.2.12",
+        ),
+        (
+            &person,
+            "z",
+            json!({ "client_id": format!("00{}", hex(&nine(5))) }),
+            "192.0.2.14",
+        ),
+        (
+            &person,
+            "o",
+            json!({ "client_id": format!("01{}", hex(&nine(6))) }),
+            "192.0.2.15",
+        ),
+    ];
+    for (cx, name, eth0, ip) in rows {
+        run.reserved_host(cx, name, eth0, ip).await;
+    }
+    // Created planned: IPAM refuses a change from active to planned.
+    let eth0 = json!({ "id": InterfaceId::generate(), "name": "eth0", "mac": "00:00:5e:00:53:04" });
+    let host =
+        json!({ "id": HostId::generate(), "name": "p", "mode": "reserved", "interfaces": [eth0] });
+    let address = json!({ "ip": "192.0.2.13", "interface": eth0["id"], "status": "planned" });
+    run.person_ipam(json!([
+        { "op": "create_host", "args": host },
+        { "op": "create_address", "args": address }
+    ]))
+    .await;
+    run.reserve(
+        2,
+        json!([
+            reservation("192.0.2.12", 3, Some("c")),
+            reservation("192.0.2.13", 4, Some("p")),
+            keyed("192.0.2.14", &hex(&nine(5)), Some("z")),
+            keyed("192.0.2.15", &hex(&nine(6)), Some("o"))
+        ]),
+    )
+    .await;
+    run.sit_again().await;
+    prefix_of(&run.prepare().await);
+    let revision = run.revision();
+    prefix_of(&run.prepare().await);
+    assert_eq!(run.reservation_rows().await, Vec::<(String, String)>::new());
+    assert_eq!(
+        run.revision(),
+        revision,
+        "the converted row kept, nothing written"
+    );
+    run.person_changes(prefix, switched(true)).await;
+    let other = [0, 0, 0x5e, 0, 0x53, 0x77];
+    let table = [
+        ("c", promised("marked", &[0, 0, 0x5e, 0, 0x53, 3])),
+        ("p", promised("mac", &[0, 0, 0x5e, 0, 0x53, 4])),
+        (
+            "z",
+            vec![request(Some(&[&[0][..], &nine(5)].concat()), &other)],
+        ),
+        (
+            "o",
+            vec![request(Some(&[&[1][..], &nine(6)].concat()), &other)],
+        ),
+    ];
+    for (name, forms) in table {
+        let host = run.host(name).await.expect("a host").0.id;
+        for (identity, hardware) in forms {
+            let found = served_to(&run, prefix, &identity, &hardware).await;
+            assert_eq!(found, Some(host), "{name}: {identity:02x?}");
+        }
+    }
+}
