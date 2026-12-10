@@ -736,7 +736,7 @@ closed store through the IPAM service, as a mirror of a Windows DHCP server writ
 interface keeps Windows' key of the reservation (`windows_key`) and has no MAC address or
 client identifier. The test finds the key after the start. A request cannot set the key
 (`ipam.interface.windows_key_internal`), and the planner sets it only in a data directory of
-format 11, so a format 10 member of a cluster in a rolling upgrade never meets one.
+format 11, so a format 10 member of a cluster in a rolling upgrade never meets one, and a release before format 11 refuses the data directory as a newer format (section 3.3) before it reads one.
 
 A fixture holds key material, and it holds it on purpose. `fixture-kek.hex` is the
 key-encryption key of the fixture, in plain text. The store holds the vault rows that a
