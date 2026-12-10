@@ -3450,4 +3450,89 @@ async fn the_other_kept_rows_are_served_in_the_forms_they_promise() {
     }
 }
 
+/// Case 5 followed as written: a person's static host holds the client's MAC address and
+/// another address of the scope, and Windows reserves an address IPAM does not hold. The row
+/// names that other address; removing the identity from the interface lets the next diff
+/// create the reservation, the prepare writes it, and step 1 passes. The person's other
+/// address keeps its data (the scope's new prefix adopts it, which changes its prefix and
+/// stamp only).
+#[tokio::test]
+async fn case_5_followed_by_removing_the_identity_lets_the_prepare_create_the_reservation() {
+    use tenko_core::migrate::{codes, plan::TakeoverPlan, tables::RUNS};
+    use tenko_migrate::{
+        mirror::MirrorService,
+        takeover::check::{CheckInput, check},
+    };
+
+    let run = run().await;
+    run.person_prefix("192.0.2.0/23", PrefixRole::Supernet)
+        .await;
+    let (_, eth0) = run
+        .person_host("nas01", Some("00:00:5e:00:53:01"), Some("192.0.2.20"))
+        .await;
+    run.reserve(2, json!([reservation("192.0.2.10", 1, None)]))
+        .await;
+    let reason = "interface \"eth0\" of host \"nas01\" would reserve address 192.0.2.20 of this scope for this client; delete or unbind address 192.0.2.20, or remove the identity from the interface (5)";
+    assert_eq!(
+        run.rows_at(CIDR).await,
+        [(
+            "192.0.2.10".to_owned(),
+            "decide".to_owned(),
+            reason.to_owned()
+        )]
+    );
+    let other = || async {
+        let view = run.view().await;
+        let rows = view.scan_typed(&ADDRESSES, KeyRange::all(), usize::MAX, false);
+        (rows.expect("read").into_iter())
+            .find(|(_, address, _)| address.ip == ip("192.0.2.20"))
+            .map(|(_, a, _)| {
+                let meta = (
+                    a.meta.description,
+                    a.meta.tags,
+                    a.meta.custom,
+                    a.meta.deleted,
+                );
+                (a.id, a.interface, a.status, a.dns_name, meta)
+            })
+    };
+    let before = other().await.expect("the other address");
+
+    let patch = json!({ "id": eth0, "patch": { "mac": null } });
+    run.person_ipam(json!([{ "op": "update_interface", "args": patch }]))
+        .await;
+    assert_eq!(
+        run.reservation_rows().await,
+        [("192.0.2.10".to_owned(), "create".to_owned())]
+    );
+    prefix_of(&run.prepare().await);
+    assert_eq!(run.reservation_rows().await, []);
+    assert_eq!(
+        other().await,
+        Some(before),
+        "the other address keeps its data"
+    );
+
+    // Step 1 passes every check of the diff and stops at the window's binding.
+    let store: Arc<dyn tenko_store::Store> = run.env.store.clone();
+    let service = MirrorService::new(store, Arc::clone(&run.env.service));
+    let view = run.view().await;
+    let (record, _) = (view.get_typed(&RUNS, &run.id).expect("read")).expect("the run");
+    let plan: TakeoverPlan =
+        serde_json::from_value(tenko_auth::testing::approval::plan()).expect("the plan");
+    let relay_seen = |_: ipnet::IpNet, _: ipnet::IpNet| None;
+    let input = CheckInput {
+        service: &service,
+        run: &record,
+        plan: &plan,
+        mirror: run.mirror.parse().expect("an id"),
+        scope: "192.0.2.0/24".parse().expect("a network"),
+        relay_seen: &relay_seen,
+        decline_hold_secs: 3_600,
+        node: tenko_core::NodeId(1),
+    };
+    let refused = check(view.as_ref(), &input).expect_err("no window is bound");
+    assert_eq!(refused.code, codes::RUN_BINDING);
+}
+
 mod cells;

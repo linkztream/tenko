@@ -227,8 +227,8 @@ const TWICE: [u8; 9] = [2, 3, 6, 7, 9, 10, 11, 12, 16];
 /// The decision table (its cells numbered as in the design): one arm per cell, no guard and no
 /// catch-all, so a changed answer changes a cell. A combination [`Context::classify`] never
 /// produces falls into the arm whose pattern holds it (the table test lists them). A `_` stands
-/// for a fact the cell does not read; a new variant of `By` or `Form` fails the table test's
-/// exhaustive matches until the test enumerates it, so it cannot join those arms unseen.
+/// for a fact the cell does not read. A new variant of `By` or `Form` fails to compile in the
+/// table test's one match without `_`; the test's loops must then be extended by hand.
 const fn cell(facts: Facts) -> (u8, Verdict) {
     use At::{Bound, Nothing, Unbound};
     use By::{Person, Run, RunAll};
@@ -277,6 +277,34 @@ fn delete_r(ip: IpAddr, bound: bool) -> String {
 
 /// The row of a conflict cell: K and its host, what K holds, why Tenko cannot serve R as
 /// Windows did, and the one ordinary edit that settles it. `bound` is B with its host.
+/// The most addresses a case 5 row names.
+const NAMED: usize = 20;
+
+/// The reason of case 5: `k` of `host` reserves (or, once reserved, would reserve) `others`
+/// in the scope, and the edits that settle it.
+fn twice_text(k: &Interface, host: &Host, others: &[IpAddr]) -> String {
+    let verb = if host.mode == AssignmentMode::Reserved {
+        "reserves"
+    } else {
+        "would reserve"
+    };
+    let noun = if others.len() == 1 {
+        "address"
+    } else {
+        "addresses"
+    };
+    let mut list: Vec<String> = others.iter().take(NAMED).map(ToString::to_string).collect();
+    if others.len() > NAMED {
+        list.push(format!("and {} more", others.len() - NAMED));
+    }
+    let list = list.join(", ");
+    format!(
+        "interface {} of host {} {verb} {noun} {list} of this scope for this client; delete or unbind {noun} {list}, or remove the identity from the interface (5)",
+        quoted(&k.name),
+        quoted(host.name.as_str()),
+    )
+}
+
 fn conflict(
     edit: Edit,
     (k, host): (&Interface, &Host),
@@ -647,24 +675,27 @@ impl Context {
         Ok(oldest.is_none_or(|(_, oldest)| oldest == ip))
     }
 
-    /// Whether `interface` of `host` reserves an address of `scope` other than `ip` that stays
-    /// (guard 5): one that does not go in this plan ([`Context::goes`]).
+    /// The addresses of `scope` other than `ip` that `interface` of `host` reserves, or would
+    /// once reserved, and that stay (guard 5): ones that do not go in this plan
+    /// ([`Context::goes`]). Only the default VRF's: the image serves an address from the scope
+    /// of its prefix, and the scope's prefix is in the default VRF.
     fn twice(
         &self,
         view: &dyn ReadView,
         (host, interface): (&Host, InterfaceId),
         (scope, ip): (IpNet, IpAddr),
         mirrored: &BTreeSet<(IpNet, IpAddr)>,
-    ) -> Result<bool, MirrorError> {
+    ) -> Result<Vec<IpAddr>, MirrorError> {
+        let others = |stays: &[IpAddr]| stays.iter().copied().filter(|a| *a != ip).collect();
         let facts = self.contents(view, host.id)?;
         if let Some(stays) = facts.twice.borrow().get(&(interface, scope)) {
-            return Ok(stays.iter().any(|stays| *stays != ip));
+            return Ok(others(stays));
         }
         let mut stays = Vec::new();
         for (held, addresses) in facts.contents.iter().filter(|(i, _)| i.id == interface) {
             for a in addresses
                 .iter()
-                .filter(|a| reserves(a.status) && scope.contains(&a.ip))
+                .filter(|a| reserves(a.status) && Some(a.vrf) == self.vrf && scope.contains(&a.ip))
             {
                 // Judged as if the host were reserved (cell 11's edit makes it so); only `goes`
                 // reads the mode, and only the run's reserved host's address goes.
@@ -674,7 +705,8 @@ impl Context {
                 }
             }
         }
-        let twice = stays.iter().any(|stays| *stays != ip);
+        stays.sort_unstable();
+        let twice = others(&stays);
         facts.twice.borrow_mut().insert((interface, scope), stays);
         Ok(twice)
     }
@@ -809,11 +841,12 @@ impl Context {
 
         if let Some((k, host, _)) = &holder
             && TWICE.contains(&cell)
-            && self.twice(view, (host, k.id), (scope, ip), mirrored)?
         {
-            return refuse(
-                "the host already reserves another address of this scope for this client (5)",
-            );
+            let others = self.twice(view, (host, k.id), (scope, ip), mirrored)?;
+            if !others.is_empty() {
+                let why = twice_text(k, host, &others);
+                return Ok((Class::Refuse(why, Some(host.name.clone())), None));
+            }
         }
         let k = holder.map(|(k, host, _)| (k, host));
         Ok(match verdict {

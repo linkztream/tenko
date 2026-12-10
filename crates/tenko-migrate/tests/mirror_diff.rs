@@ -1373,6 +1373,45 @@ async fn the_rows_own_address_never_hides_another_scoped_address_of_the_host() {
     assert_eq!(at(&found, IP).as_deref(), Some("decide (5)"));
 }
 
+/// Case 5 for a static host (cell 3, R not in IPAM): the host does not reserve its other
+/// address yet, so the row says it would, names the interface, the host and that address,
+/// and gives the edit.
+#[tokio::test]
+async fn case_5_names_the_other_address_and_says_would_for_a_static_host() {
+    let (mut tenko, prefix, _) = scoped();
+    tenko.host(
+        "nas01",
+        AssignmentMode::Static,
+        Some(mac(1)),
+        None,
+        Some((&prefix, "192.0.2.20")),
+    );
+    let found = rows(tenko, None, vec![reserved(IP, Some(mac(1)), None, None)]).await;
+    assert_eq!(
+        reason_at(&found, IP),
+        "interface \"eth0\" of host \"nas01\" would reserve address 192.0.2.20 of this scope for this client; delete or unbind address 192.0.2.20, or remove the identity from the interface (5)"
+    );
+}
+
+/// Guard 5 counts only the default VRF's addresses: the image serves an address from the
+/// scope of its prefix, so an address of the same network in another VRF is no second
+/// reservation, and the person's reserved row is kept.
+#[tokio::test]
+async fn an_address_of_the_scope_in_another_vrf_is_no_case_5() {
+    let (mut tenko, prefix, _) = scoped();
+    let lab = tenko.prefix(VrfId::generate(), SCOPE);
+    let eth0 = tenko.host(
+        "nas01",
+        AssignmentMode::Reserved,
+        Some(mac(1)),
+        None,
+        Some((&prefix, IP)),
+    );
+    tenko.address(&lab, "192.0.2.30", Some(eth0));
+    let found = rows(tenko, None, vec![reserved(IP, Some(mac(1)), None, None)]).await;
+    assert_eq!(at(&found, IP), None);
+}
+
 /// The reason of the row at `ip`.
 fn reason_at(rows: &[DiffRow], ip: &str) -> String {
     let row = rows.iter().find(|row| row.item == ip).expect("a row");

@@ -5,14 +5,14 @@ mod common;
 
 use std::sync::Arc;
 
-use common::{address, person, prefix, run, supernet, vrf};
+use common::{address, fetch, person, prefix, run, supernet, vrf};
 use tenko_core::{
     RequestCtx, SystemComponent,
     cluster::LEADER_EPOCH,
     dns::{
         DnsName, Origin, RecordData, Rtype, ScopeName, SerialPolicy, SoaDefaults, ZoneId, ZoneKind,
     },
-    ipam::{DnsReverse, Status},
+    ipam::{AssignmentMode, DnsReverse, Host, Interface, Status},
     net::Fqdn,
 };
 use tenko_dns::zone::{
@@ -619,6 +619,37 @@ async fn deleting_an_address_removes_the_records_ipam_made_and_keeps_a_hand_writ
         )]
     );
     assert_eq!(lab.rrsets("2.0.192.in-addr.arpa").await, []);
+}
+
+/// The twin for a bound address: deleting it removes the records IPAM made, and its host
+/// and interface stay.
+#[tokio::test]
+async fn deleting_a_bound_address_keeps_its_host_and_interface() {
+    let lab = lab().await;
+    lab.zone("example.test").await;
+    lab.network("192.0.2.0/24").await;
+    let (host, interface) = common::host("nas01", AssignmentMode::Static, None);
+    let host_id = host.id.expect("id");
+    let mut input = address(None, "192.0.2.10");
+    input.interface = Some(interface);
+    input.dns_name = Some(fqdn("nas01.example.test"));
+    let gone = input.id.expect("id");
+    let commands = vec![
+        IpamCommand::CreateHost(host),
+        IpamCommand::CreateAddress(input),
+    ];
+    run(&lab.ipam, commands).await;
+    assert_eq!(actuate(&lab).await, Vec::<String>::new());
+    assert_eq!(lab.rrsets("example.test").await.len(), 1);
+
+    run(&lab.ipam, vec![delete(gone.into())]).await;
+    assert_eq!(actuate(&lab).await, Vec::<String>::new());
+    assert_eq!(lab.rrsets("example.test").await, []);
+    assert_eq!(lab.rrsets("2.0.192.in-addr.arpa").await, []);
+    let host: Host = fetch(&lab.ipam, host_id).await;
+    let eth0: Interface = fetch(&lab.ipam, interface).await;
+    assert!(!host.meta.is_deleted(), "the host stays");
+    assert!(!eth0.meta.is_deleted(), "the interface stays");
 }
 
 /// An unserved secondary (a takeover run's copy) answers nothing, so the parent still
