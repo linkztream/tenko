@@ -1865,3 +1865,57 @@ async fn a_persons_client_id_row_of_a_six_octet_key_asks_for_the_mac_address() {
         "a key of seven octets is never a chaddr"
     );
 }
+
+/// M5: the run's row of an earlier build holds S raw as its client identifier, which no client
+/// presents; once a person changed its host or its address it is not converted, and never
+/// kept either: a decision (7). A person's own row of a type octet and S stays kept.
+#[tokio::test]
+async fn an_older_raw_row_a_person_changed_is_a_decision() {
+    let s = "00005e00530102ab";
+    let wanted = || vec![reserved(IP, None, Some(s), Some("nas01"))];
+    let (mut tenko, prefix, _) = scoped();
+    let mirror = tenko.run(&[SCOPE]);
+    let eth0 = tenko.host(
+        "nas01",
+        AssignmentMode::Reserved,
+        None,
+        Some(s),
+        Some((&prefix, IP)),
+    );
+    tenko.edit_host(eth0, |host| host.meta.updated = stamp());
+    let found = rows(tenko, Some(mirror), wanted()).await;
+    assert_eq!(
+        at(&found, IP).as_deref(),
+        Some("decide (7)"),
+        "the host renamed"
+    );
+
+    let (mut tenko, prefix, _) = scoped();
+    let mirror = tenko.run(&[SCOPE]);
+    let eth0 = tenko.host("nas01", AssignmentMode::Reserved, None, Some(s), None);
+    let run = std::mem::replace(&mut tenko.by, stamp());
+    tenko.address(&prefix, IP, Some(eth0));
+    tenko.by = run;
+    let found = rows(tenko, Some(mirror), wanted()).await;
+    assert_eq!(
+        at(&found, IP).as_deref(),
+        Some("decide (7)"),
+        "the address a person's"
+    );
+
+    let (mut tenko, prefix, _) = scoped();
+    let theirs = format!("ff{s}");
+    tenko.host(
+        "nas01",
+        AssignmentMode::Reserved,
+        None,
+        Some(&theirs),
+        Some((&prefix, IP)),
+    );
+    let found = rows(tenko, None, wanted()).await;
+    assert_eq!(
+        at(&found, IP),
+        None,
+        "a person's row of a type octet and S is kept"
+    );
+}

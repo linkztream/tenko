@@ -1079,6 +1079,19 @@ async fn takeover_refuses_an_unwritten_reservation_row() {
 #[tokio::test]
 async fn an_unwritten_reservation_refusal_is_bounded_and_says_what_to_do() {
     let lab = Lab::new().await;
+    lab.push(2, reserving(&[(10, 1), (9, 2)])).await;
+    let error = lab.check().await.expect_err("refused");
+    assert_eq!(error.params["item"], "192.0.2.9,192.0.2.10", "by address");
+
+    let lab = Lab::new().await;
+    let twenty: Vec<(u8, u8)> = (10..30).map(|last| (last, last)).collect();
+    lab.push(2, reserving(&twenty)).await;
+    let error = lab.check().await.expect_err("refused");
+    assert_eq!(error.params["count"], "20");
+    let all: Vec<String> = (10..30).map(|last| format!("192.0.2.{last}")).collect();
+    assert_eq!(error.params["item"], all.join(","));
+
+    let lab = Lab::new().await;
     let reserved: Vec<(u8, u8)> = (10..=31).map(|last| (last, last)).collect();
     lab.push(2, reserving(&reserved)).await;
     let error = lab.check().await.expect_err("refused");
@@ -1089,7 +1102,7 @@ async fn an_unwritten_reservation_refusal_is_bounded_and_says_what_to_do() {
     assert_eq!(
         error.detail,
         format!(
-            "22 reservations of the scope are not written by the prepare or wait for a person ({}): prepare the scope again, or settle the attach rows of its diff",
+            "22 reservations of the scope are not written by the prepare or wait for a person ({}): prepare the scope again (where a row waits for a later sitting, approve a new sitting first), or settle the attach rows of its diff",
             first.join(",")
         )
     );
@@ -1123,4 +1136,41 @@ async fn a_persons_client_id_row_of_a_mac_key_blocks_step_1_until_keyed_by_mac()
     .await;
     assert_eq!(lab.rows().await, Vec::<(String, DiffAction)>::new());
     lab.check().await.expect("ready");
+}
+
+/// Step 1 refuses the run's row of an earlier build of `client_id` S that a person changed
+/// (here its host): it is neither converted nor kept, since no client presents S itself.
+#[tokio::test]
+async fn step_1_refuses_an_older_raw_row_a_person_changed() {
+    let lab = Lab::new().await;
+    let view = lab.view().await;
+    let (mut mirror, _) = (view.get_typed(&MIRRORS, &lab.mirror).expect("read")).expect("row");
+    mirror.created = Stamp::new(lab.env.now(), lab.principal());
+    let eth0 = (lab.host_at(lab.principal(), AssignmentMode::Reserved, (1, Some(1)), 10)).await;
+    let view = lab.view().await;
+    let (interface, _) = (view.get_typed(&INTERFACES, &eth0).expect("read")).expect("eth0");
+    let (mut host, _) = (view.get_typed(&HOSTS, &interface.host).expect("read")).expect("host");
+    host.meta.updated = Stamp::new(lab.env.now(), lab.admin.principal.clone());
+    lab.write(|batch| {
+        batch
+            .put_typed(&MIRRORS, &mirror.id, &mirror)
+            .expect("mirror");
+        batch.put_typed(&HOSTS, &host.id, &host).expect("host");
+    })
+    .await;
+    lab.push(2, |snapshot| {
+        reserving(&[(10, 1)])(snapshot);
+        let client = &mut snapshot.dhcp.scopes[0].reservations[0].client;
+        (client.mac, client.client_id) = (
+            None,
+            Some(HexBytes(interface.client_id.clone().expect("raw").0)),
+        );
+    })
+    .await;
+    assert_eq!(
+        lab.rows().await,
+        [("192.0.2.10".to_owned(), DiffAction::Decide)]
+    );
+    let (code, _) = refused(lab.check().await);
+    assert_eq!(code, codes::TAKEOVER_DIFF);
 }

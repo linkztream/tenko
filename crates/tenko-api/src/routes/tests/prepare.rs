@@ -3265,3 +3265,26 @@ async fn a_persons_client_id_row_of_a_six_octet_key_waits_for_the_person() {
         }
     }
 }
+
+/// M5: the run's row of an earlier build of `client_id` S whose host a person renamed is a
+/// decision: the prepare refuses and writes nothing, as step 1 does, since the row would
+/// serve no client after the cut-over.
+#[tokio::test]
+async fn an_older_raw_row_whose_host_a_person_renamed_is_refused() {
+    let run = run().await;
+    prefix_of(&run.prepare().await);
+    let own = run.own().await;
+    let old = json!({ "client_id": NINE });
+    let (host, _) = run.reserved_host(&own, "b", old, "192.0.2.11").await;
+    let rename = json!({ "id": host, "patch": { "name": "b2" } });
+    run.person_ipam(json!([{ "op": "update_host", "args": rename }]))
+        .await;
+    run.reserve(2, json!([keyed("192.0.2.11", NINE, Some("b"))]))
+        .await;
+    run.sit_again().await;
+    let revision = run.revision();
+    let reply = run.prepare().await;
+    reply.assert_problem(409, "migrate.takeover.diff");
+    assert_eq!(reply.body["params"]["item"], "192.0.2.11", "{}", reply.text);
+    assert_eq!(run.revision(), revision, "nothing is written");
+}

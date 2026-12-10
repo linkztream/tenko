@@ -583,5 +583,23 @@ mod tests {
             &[write(view.as_ref(), converted).expect("commands")],
         )
         .await;
+
+        // An earlier build's row of the raw client identifier S, converted to the key.
+        let (raw, _) = self::ipam(16 * 1024 * 1024, 64).await;
+        let old: Vec<IpamCommand> = serde_json::from_value(json!([
+            { "op": "create_host", "args": { "name": "old", "mode": "reserved",
+                "interfaces": [{ "name": "eth0", "client_id": "ab".repeat(254) }] } }
+        ]))
+        .expect("commands");
+        (raw.execute(&old, &person(), &PlanOptions::default()).await).expect("the old row");
+        let view = raw.view(None).await.expect("a view");
+        let interface: tenko_core::ipam::Interface = only(view.as_ref(), &tables::INTERFACES);
+        let converted = reservations::Change::Own {
+            host: Box::new(only(view.as_ref(), &tables::HOSTS)),
+            interface: interface.id,
+            rename: None,
+            reservation: Box::new(largest(0xab)),
+        };
+        fits(&raw, &[write(view.as_ref(), converted).expect("commands")]).await;
     }
 }

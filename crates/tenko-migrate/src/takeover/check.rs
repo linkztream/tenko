@@ -236,7 +236,7 @@ fn checked(view: &dyn ReadView, input: &CheckInput<'_>) -> Result<Checked, Mirro
     // A reservation the prepare has not written would go unserved once Windows is silenced.
     // A removal is the run's stale row of a reservation Windows dropped: it does not block,
     // and Tenko serves it until the scope is prepared again.
-    let unwritten: Vec<&str> = (diff.rows.iter())
+    let mut unwritten: Vec<&str> = (diff.rows.iter())
         .filter(|row| row.kind == DiffKind::Reservation)
         .filter(|row| {
             matches!(
@@ -246,6 +246,7 @@ fn checked(view: &dyn ReadView, input: &CheckInput<'_>) -> Result<Checked, Mirro
         })
         .map(|row| row.item.as_str())
         .collect();
+    unwritten.sort_by_key(|item| item.parse::<std::net::IpAddr>().ok());
     if !unwritten.is_empty() {
         let (count, items) = (
             unwritten.len(),

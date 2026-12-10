@@ -741,6 +741,12 @@ impl Context {
                         Class::Own(Box::new((owner, bound)), false, creator),
                         Some(interface.id),
                     )
+                } else if key_of(&bound).as_deref() != Some(wanted) {
+                    // The run's row of an earlier build, holding S raw, that a person changed
+                    // since: kept, no client would reach it.
+                    return refuse_at(
+                        "the interface's client identifier is S itself, which no client presents, and a person changed the row since the run wrote it: delete the host, and the prepare writes the reservation again (7)",
+                    );
                 } else if owner.mode == AssignmentMode::Reserved && reserves(address.status) {
                     // A person's row by client identifier is served only to requests that
                     // carry it; Windows served a key of six octets to a request without
