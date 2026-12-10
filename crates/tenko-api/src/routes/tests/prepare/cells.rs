@@ -92,10 +92,16 @@ fn eth0(form: Form, s: &[u8]) -> Value {
     }
 }
 
-/// The text of the one action: delete address R.
-fn delete_r() -> String {
+/// The text of the one action: delete address R. Only a `bound` address has a host and an
+/// interface that stay.
+fn delete_r(bound: bool) -> String {
+    let stay = if bound {
+        " the host and interface stay;"
+    } else {
+        ""
+    };
     format!(
-        "delete address {R}: its DNS name (and the records IPAM made from it), description, tags and custom fields go; the host and interface stay; the prepare then writes the reservation"
+        "delete address {R}: its DNS name (and the records IPAM made from it), description, tags and custom fields go;{stay} the prepare then writes the reservation"
     )
 }
 
@@ -361,11 +367,15 @@ async fn marked_at_r(run: &Run, s: &[u8], label: &str) {
     assert_eq!(eth0.meta.created.by.delegation(), Some(run.id), "{label}");
 }
 
-/// The one action followed as written: the person deletes address R through IPAM, which
-/// changes that address and nothing else; the next row at R is one of `next`, the prepare
-/// writes a marked row, and step 1 passes.
-async fn follow_delete_r(run: &Run, s: &[u8], next: &[&str], label: &str) {
-    assert_eq!(blocks(run, label).await, delete_r(), "{label}: the text");
+/// The one action followed as written (R `bound` to an interface or not): the person deletes
+/// address R through IPAM, which changes that address and nothing else; the next row at R is
+/// one of `next`, the prepare writes a marked row, and step 1 passes.
+async fn follow_delete_r(run: &Run, s: &[u8], bound: bool, next: &[&str], label: &str) {
+    assert_eq!(
+        blocks(run, label).await,
+        delete_r(bound),
+        "{label}: the text"
+    );
     let address = run.address_at(R).await.expect("an address at R");
     let before = objects(run).await;
     let object = json!({ "kind": "address", "id": address.id });
@@ -585,7 +595,7 @@ async fn cell_4_deleting_a_persons_unbound_address_lets_the_prepare_write() {
         let (run, _) = prepared().await;
         run.persons_address(None).await;
         run.reserve(2, json!([windows(R, &s(len))])).await;
-        follow_delete_r(&run, &s(len), &["create"], "4").await;
+        follow_delete_r(&run, &s(len), false, &["create"], "4").await;
     }
 }
 
@@ -599,7 +609,7 @@ async fn cell_5_deleting_a_persons_unbound_address_lets_the_runs_row_follow() {
         run.persons_address(None).await;
         run.reserve(3, json!([windows(R, &s(len))])).await;
         run.sit_again().await;
-        follow_delete_r(&run, &s(len), &["update", "create"], "5").await;
+        follow_delete_r(&run, &s(len), false, &["update", "create"], "5").await;
     }
 }
 
@@ -618,7 +628,7 @@ async fn cell_8_deleting_a_persons_address_on_the_runs_raw_row_lets_it_convert()
             .await;
         run.reserve(2, json!([windows(R, &s(len))])).await;
         run.sit_again().await;
-        follow_delete_r(&run, &s(len), &["update"], "8 W").await;
+        follow_delete_r(&run, &s(len), true, &["update"], "8 W").await;
     }
 }
 
@@ -655,7 +665,7 @@ async fn cell_14_deleting_r_on_an_interface_of_another_key_lets_the_prepare_writ
             run.reserve(2, json!([windows(R, &s(len))])).await;
             run.sit_again().await;
             let label = format!("14 {variant}");
-            follow_delete_r(&run, &s(len), &["create"], &label).await;
+            follow_delete_r(&run, &s(len), true, &["create"], &label).await;
         }
     }
 }
@@ -674,7 +684,7 @@ async fn cell_15_deleting_r_on_anothers_interface_lets_the_runs_row_follow() {
             run.reserve(3, json!([windows(R, &s(len))])).await;
             run.sit_again().await;
             let label = format!("15 {mode}");
-            follow_delete_r(&run, &s(len), &["update", "create"], &label).await;
+            follow_delete_r(&run, &s(len), true, &["update", "create"], &label).await;
         }
     }
 }
@@ -716,7 +726,7 @@ async fn a_raw_shaped_row_not_wholly_the_runs_is_a_persons_row() {
             run.sit_again().await;
             let before = objects(&run).await;
             let label = format!("{who}, |S| = {len}");
-            assert_eq!(blocks(&run, &label).await, delete_r(), "{label}");
+            assert_eq!(blocks(&run, &label).await, delete_r(true), "{label}");
             assert_eq!(objects(&run).await, before, "{label}: as it was");
         }
     }
