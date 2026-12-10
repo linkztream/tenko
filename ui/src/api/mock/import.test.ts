@@ -1086,6 +1086,12 @@ describe("GET /exports/{kind}.csv", () => {
     expect(p.summary.counts.map((c) => c.kind).sort()).toEqual(["address", "host", "interface", "prefix", "vlan"]);
   });
 
+  it("refuses a value in the export-only windows_key column with its row and column", async () => {
+    const text = "address,host,interface,windows_key\n192.0.2.200,printer,eth0,00:00:5e:00:53:05\n192.0.2.201,phone,eth0,\n";
+    const p = (await preview((await uploaded("addresses.csv", text)).id)).body;
+    expect(lossOf(p, "addresses", "import.value.invalid")).toMatchObject([{ row: 2, column: "D" }]);
+  });
+
   it("round trips addresses.csv alone, with the ids of the seed untouched", async () => {
     const { text } = await download("addresses");
     const view = await uploaded("addresses.csv", text);

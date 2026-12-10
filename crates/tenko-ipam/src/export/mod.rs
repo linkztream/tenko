@@ -527,8 +527,8 @@ fn escape_cell(cell: String) -> String {
     escaped
 }
 
-/// Octets as lowercase hexadecimal pairs joined with `:`, like a MAC address or DUID cell,
-/// so a spreadsheet cannot read them as a number.
+/// Octets as lowercase hexadecimal pairs joined with `:`: the form of the MAC address and
+/// DUID cells of the same file, which the import's client identifier parser reads.
 // copy-lint: allow hex the codec home has no colon-separated form for a spreadsheet cell
 fn hex_cell(bytes: Option<&HexBytes>) -> String {
     bytes.map_or_else(String::new, |bytes| {
