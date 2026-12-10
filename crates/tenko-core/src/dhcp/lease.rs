@@ -72,7 +72,9 @@ impl ClientKey {
 }
 
 /// Writes a client identity into `out` and returns its length; see [`ClientKey::identity`].
-/// A client identifier or `chaddr` longer than its maximum is cut to it.
+/// A client identifier or `chaddr` longer than its maximum is cut to it. The tags are `0`
+/// and `1`; a reservation by Windows' key ([`windows_key`]) is keyed by `2` and that key,
+/// which no client identity holds.
 pub fn write_identity(
     htype: u8,
     chaddr: &[u8],

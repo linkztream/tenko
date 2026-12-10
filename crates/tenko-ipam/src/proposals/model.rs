@@ -541,6 +541,7 @@ mod tests {
                     mac: Some("00:00:5e:00:53:01".parse().expect("mac")),
                     duid: None,
                     client_id: None,
+                    windows_key: None,
                     tags: std::collections::BTreeSet::new(),
                     custom: BTreeMap::new(),
                     description: None,

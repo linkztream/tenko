@@ -151,6 +151,7 @@ impl Lab {
             mac: Some(mac),
             duid: None,
             client_id: None,
+            windows_key: None,
             meta: Meta::new(stamp()),
         };
         let prefix = self.data.prefixes[&at.0].clone();

@@ -1,0 +1,254 @@
+//! WP14.2: an imported reservation keeps Windows' key on its interface
+//! (`Interface::windows_key`): the one identity, the clearing rule, the bounds of the
+//! planner and the carrier of a reservation.
+
+mod common;
+
+use common::{address, fetch, host, prefix, run, run_err, service, snapshot};
+use tenko_core::{
+    HostId, InterfaceId, MacAddr,
+    ipam::{AssignmentMode, Interface},
+    serde_util::HexBytes,
+};
+use tenko_ipam::{
+    IpamCommand, IpamService, PlanOptions, codes,
+    command::{InterfacePatch, UpdateInterface},
+    net::Family,
+    reserve::{self, ReserveInput, ReserveTarget, WINDOWS_KEY_FORMAT},
+};
+use tenko_store::{
+    MemStore, ReadConsistency, Store, WriteBatch,
+    format::{self, StoredFormat},
+};
+
+/// Windows' key of a lab fixture: a client identifier without its type octet.
+fn key(last: u8) -> HexBytes {
+    HexBytes(vec![0x00, 0x00, 0x5e, 0x00, 0x53, last, 0x01])
+}
+
+/// Stores the data format record at `version`, as a migration's bump does.
+async fn set_format(store: &MemStore, version: u32) {
+    let view = store.read(ReadConsistency::Local).await.expect("view");
+    let expected = format::read_stored(view.as_ref())
+        .expect("format")
+        .map(|(_, revision)| revision);
+    let mut batch = WriteBatch::for_request(&common::person());
+    let record = StoredFormat {
+        version,
+        written_by: String::new(),
+    };
+    format::stage_stored(&mut batch, expected, &record).expect("stage");
+    store.propose(batch).await.expect("the format record");
+}
+
+/// A reserved host whose interface holds Windows' key `key(1)`, in a format 11 store.
+async fn marked() -> (std::sync::Arc<IpamService>, InterfaceId, HostId) {
+    let (service, store) = service();
+    set_format(&store, WINDOWS_KEY_FORMAT).await;
+    let (mut input, interface) = host("imported01", AssignmentMode::Reserved, None);
+    input.interfaces[0].windows_key = Some(key(1));
+    let host = input.id.expect("id");
+    run(&service, vec![IpamCommand::CreateHost(input)]).await;
+    (service, interface, host)
+}
+
+fn patch(interface: InterfaceId, patch: InterfacePatch) -> IpamCommand {
+    IpamCommand::UpdateInterface(UpdateInterface {
+        id: interface,
+        expected: None,
+        patch,
+    })
+}
+
+fn mac(last: u8) -> MacAddr {
+    MacAddr::new([0, 0, 0x5e, 0, 0x53, last])
+}
+
+#[tokio::test]
+async fn the_identity_of_a_marked_interface_is_tag_2_and_the_key() {
+    let (service, interface, _) = marked().await;
+    let found: Interface = fetch(&service, interface).await;
+    let expected = [&[2u8][..], &key(1).0].concat();
+    assert_eq!(reserve::identity(&found, Family::V4), Some(expected));
+    assert_eq!(reserve::identity(&found, Family::V6), None);
+}
+
+#[tokio::test]
+async fn changing_mac_or_client_id_clears_the_mark() {
+    let (service, interface, _) = marked().await;
+    let set_mac = InterfacePatch {
+        mac: Some(Some(mac(9))),
+        ..InterfacePatch::default()
+    };
+    run(&service, vec![patch(interface, set_mac)]).await;
+    let found: Interface = fetch(&service, interface).await;
+    assert_eq!((found.mac, found.windows_key), (Some(mac(9)), None));
+
+    let (service, interface, _) = marked().await;
+    let set_id = InterfacePatch {
+        client_id: Some(Some(HexBytes(vec![1, 2, 3]))),
+        ..InterfacePatch::default()
+    };
+    run(&service, vec![patch(interface, set_id)]).await;
+    let found: Interface = fetch(&service, interface).await;
+    assert_eq!(found.windows_key, None);
+    assert!(found.client_id.is_some());
+}
+
+#[tokio::test]
+async fn an_echoed_patch_keeps_the_mark() {
+    let (service, interface, _) = marked().await;
+    let echo = InterfacePatch {
+        name: Some("eth0".to_owned()),
+        mac: Some(None),
+        duid: Some(None),
+        client_id: Some(None),
+        description: Some(Some("echoed".to_owned())),
+        ..InterfacePatch::default()
+    };
+    run(&service, vec![patch(interface, echo)]).await;
+    let found: Interface = fetch(&service, interface).await;
+    assert_eq!(found.windows_key, Some(key(1)));
+}
+
+#[tokio::test]
+async fn a_key_beside_a_mac_or_client_id_is_refused() {
+    let (service, interface, _) = marked().await;
+    // A command that sets both, on a new interface and on a stored one.
+    let (mut both, _) = host(
+        "both01",
+        AssignmentMode::Reserved,
+        Some("00:00:5e:00:53:07"),
+    );
+    both.interfaces[0].windows_key = Some(key(7));
+    run_err(
+        &service,
+        vec![IpamCommand::CreateHost(both)],
+        codes::VALIDATION,
+    )
+    .await;
+    let set_both = InterfacePatch {
+        mac: Some(Some(mac(8))),
+        windows_key: Some(Some(key(8))),
+        ..InterfacePatch::default()
+    };
+    run_err(
+        &service,
+        vec![patch(interface, set_both)],
+        codes::VALIDATION,
+    )
+    .await;
+    // The key on a stored interface that has a MAC address.
+    let (person, other) = host(
+        "person01",
+        AssignmentMode::Reserved,
+        Some("00:00:5e:00:53:09"),
+    );
+    run(&service, vec![IpamCommand::CreateHost(person)]).await;
+    let key_only = InterfacePatch {
+        windows_key: Some(Some(key(9))),
+        ..InterfacePatch::default()
+    };
+    run_err(&service, vec![patch(other, key_only)], codes::VALIDATION).await;
+}
+
+#[tokio::test]
+async fn the_mirror_updates_the_key_and_an_import_revert_restores_it() {
+    let (service, interface, _) = marked().await;
+    let new_key = InterfacePatch {
+        windows_key: Some(Some(key(2))),
+        ..InterfacePatch::default()
+    };
+    run(&service, vec![patch(interface, new_key)]).await;
+    let found: Interface = fetch(&service, interface).await;
+    assert_eq!(found.windows_key, Some(key(2)));
+
+    // A person's import set a MAC address (the mark cleared); its revert sets both back.
+    let set_mac = InterfacePatch {
+        mac: Some(Some(mac(3))),
+        ..InterfacePatch::default()
+    };
+    run(&service, vec![patch(interface, set_mac)]).await;
+    let revert = InterfacePatch {
+        mac: Some(None),
+        windows_key: Some(Some(key(2))),
+        ..InterfacePatch::default()
+    };
+    run(&service, vec![patch(interface, revert)]).await;
+    let found: Interface = fetch(&service, interface).await;
+    assert_eq!((found.mac, found.windows_key), (None, Some(key(2))));
+}
+
+#[tokio::test]
+async fn a_key_is_set_only_from_format_11_on() {
+    let (service, store) = service();
+    let (mut input, _) = host("imported01", AssignmentMode::Reserved, None);
+    input.interfaces[0].windows_key = Some(key(1));
+    let below = vec![IpamCommand::CreateHost(input)];
+    run_err(&service, below.clone(), codes::VALIDATION).await;
+    set_format(&store, WINDOWS_KEY_FORMAT - 1).await;
+    run_err(&service, below.clone(), codes::VALIDATION).await;
+    set_format(&store, WINDOWS_KEY_FORMAT).await;
+    run(&service, below).await;
+}
+
+#[tokio::test]
+async fn a_marked_reserved_host_needs_no_other_identifier() {
+    let (service, interface, _) = marked().await;
+    let net = prefix(None, "192.0.2.0/24");
+    let mut at = address(None, "192.0.2.20");
+    at.interface = Some(interface);
+    let plan = service
+        .preview(
+            &[
+                IpamCommand::CreatePrefix(net),
+                IpamCommand::CreateAddress(at),
+            ],
+            &common::person(),
+            &PlanOptions::default(),
+            None,
+        )
+        .await
+        .expect("plan");
+    assert!(
+        plan.warnings
+            .iter()
+            .all(|warning| warning.code != codes::WARN_RESERVATION_IDENTIFIER),
+        "{:?}",
+        plan.warnings
+    );
+}
+
+#[tokio::test]
+async fn a_changed_s_updates_the_row() {
+    let (service, interface, host) = marked().await;
+    let mut at = address(None, "192.0.2.20");
+    at.interface = Some(interface);
+    run(
+        &service,
+        vec![
+            IpamCommand::CreatePrefix(prefix(None, "192.0.2.0/24")),
+            IpamCommand::CreateAddress(at),
+        ],
+    )
+    .await;
+    let input = |windows_key| ReserveInput {
+        ip: Some("192.0.2.20".parse().expect("ip")),
+        host: Some(host),
+        interface: Some(interface),
+        windows_key: Some(windows_key),
+        ..ReserveInput::default()
+    };
+    let view = snapshot(&service).await;
+    let same =
+        reserve::commands(view.as_ref(), ReserveTarget::ByValue, &input(key(1))).expect("commands");
+    assert!(same.commands.is_empty(), "{:?}", same.commands);
+    let changed =
+        reserve::commands(view.as_ref(), ReserveTarget::ByValue, &input(key(4))).expect("commands");
+    run(&service, changed.commands).await;
+    let found: Interface = fetch(&service, interface).await;
+    assert_eq!(found.windows_key, Some(key(4)));
+    // A request body never carries the key.
+    let body = serde_json::json!({ "ip": "192.0.2.20", "windows_key": "00" });
+    assert!(serde_json::from_value::<ReserveInput>(body).is_err());
+}

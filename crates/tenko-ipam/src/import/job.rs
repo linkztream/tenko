@@ -718,6 +718,7 @@ fn revert_update(before: &IpamObject, after: &IpamObject) -> Option<IpamCommand>
                     mac: changed(&b.mac, &a.mac),
                     duid: changed(&b.duid, &a.duid),
                     client_id: changed(&b.client_id, &a.client_id),
+                    windows_key: changed(&b.windows_key, &a.windows_key),
                     tags,
                     custom,
                     description,
@@ -857,7 +858,7 @@ pub fn host_credential(view: &dyn ReadView, host: HostId) -> IpamResult<Option<H
 
 #[cfg(test)]
 mod tests {
-    use super::cut_chunks;
+    use super::{IpamCommand, IpamObject, cut_chunks, revert_update};
 
     /// The pairs cut as the work items did: by half of the batch bytes (at least 64 KiB), by
     /// the command limit, never an empty chunk unless there is nothing, and an item larger
@@ -874,5 +875,35 @@ mod tests {
             [0..1, 1..2]
         );
         assert_eq!(cut_chunks([], 128 * kib, 6), vec![(0..0)]);
+    }
+
+    /// WP14.2: reverting a person's import that set a MAC address on a marked interface
+    /// gives the key back with the MAC address cleared.
+    #[test]
+    fn a_revert_restores_the_mark() {
+        let at = "2026-12-10T12:00:00Z".parse().expect("time");
+        let by = tenko_core::Principal::system(tenko_core::SystemComponent::Import);
+        let before = tenko_core::ipam::Interface {
+            id: tenko_core::InterfaceId::generate(),
+            host: tenko_core::HostId::generate(),
+            name: "eth0".to_owned(),
+            mac: None,
+            duid: None,
+            client_id: None,
+            windows_key: Some(tenko_core::serde_util::HexBytes(vec![0, 0x5e, 0, 0x53, 1])),
+            meta: tenko_core::ipam::Meta::new(tenko_core::ipam::Stamp::new(at, by)),
+        };
+        let mut after = before.clone();
+        after.mac = Some(tenko_core::MacAddr::new([0, 0, 0x5e, 0, 0x53, 1]));
+        after.windows_key = None;
+        let revert = revert_update(
+            &IpamObject::Interface(before.clone()),
+            &IpamObject::Interface(after),
+        );
+        let Some(IpamCommand::UpdateInterface(update)) = revert else {
+            panic!("an interface update: {revert:?}");
+        };
+        assert_eq!(update.patch.mac, Some(None));
+        assert_eq!(update.patch.windows_key, Some(before.windows_key));
     }
 }

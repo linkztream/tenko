@@ -348,6 +348,7 @@ fn lab_intent() -> (Intent, tenko_core::HostId, PrefixId) {
         mac: Some(mac(0x10)),
         duid: None,
         client_id: None,
+        windows_key: None,
         meta: Meta::new(stamp.clone()),
     };
     let address = Address {

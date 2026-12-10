@@ -177,6 +177,7 @@ impl Rows {
                     mac: Some(mac_text(k)),
                     duid: None,
                     client_id: client_id.map(HexBytes),
+                    windows_key: None,
                     tags: BTreeSet::new(),
                     custom: BTreeMap::new(),
                     description: None,

@@ -203,6 +203,7 @@ impl Tenko {
             duid: None,
             client_id: client_id
                 .map(|hex| HexBytes(tenko_core::serde_util::from_hex(hex).expect("hex"))),
+            windows_key: None,
             meta: Meta::new(self.by.clone()),
         };
         self.hosts.insert(interface.id, host.clone());
@@ -272,6 +273,7 @@ impl Tenko {
             mac,
             duid: None,
             client_id: None,
+            windows_key: None,
             meta: Meta::new(self.by.clone()),
         };
         self.batch

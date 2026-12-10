@@ -218,6 +218,7 @@ impl Lab {
             mac,
             duid: duid.map(|octets| Duid::new(octets).expect("a DUID")),
             client_id: None,
+            windows_key: None,
             meta: Meta::new(stamp()),
         };
         let address = Address {

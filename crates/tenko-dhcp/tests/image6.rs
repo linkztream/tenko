@@ -205,6 +205,7 @@ impl Rows {
             mac,
             duid: duid.map(|octets| Duid::new(octets).expect("a DUID")),
             client_id: None,
+            windows_key: None,
             meta: meta(),
         };
         let ids = (host.id, interface.id);

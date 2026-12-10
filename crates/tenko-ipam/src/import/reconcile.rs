@@ -910,6 +910,7 @@ impl<'a> Reconciler<'a> {
             mac: interface.mac,
             duid: interface.duid.clone(),
             client_id: interface.client_id.as_deref().and_then(hex_bytes),
+            windows_key: None,
             tags: BTreeSet::new(),
             custom: BTreeMap::new(),
             description: None,

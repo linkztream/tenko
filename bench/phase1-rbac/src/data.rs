@@ -151,6 +151,7 @@ pub async fn load(
                     mac: None,
                     duid: None,
                     client_id: None,
+                    windows_key: None,
                     tags: BTreeSet::new(),
                     custom: BTreeMap::new(),
                     description: None,

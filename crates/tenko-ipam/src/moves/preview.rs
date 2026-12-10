@@ -352,15 +352,15 @@ fn target_lease(
 }
 
 /// The automatic DHCP step of a candidate: a Tenko scope on the target and an interface
-/// the role can reserve for (a MAC address or a client identifier, IPAM-18).
+/// the role can reserve for (a client identity, IPAM-18).
 fn dhcp_plan(scope: Option<&Scope>, candidate: &Candidate) -> Option<super::dhcp::DhcpStepPlan> {
     let scope = scope?;
     let interface = candidate.interface.as_ref()?;
-    (interface.mac.is_some() || interface.client_id.is_some()).then_some(
-        super::dhcp::DhcpStepPlan {
+    crate::reserve::identity(interface, crate::net::Family::V4)
+        .is_some()
+        .then_some(super::dhcp::DhcpStepPlan {
             scope: scope.prefix,
-        },
-    )
+        })
 }
 
 /// What the DHCP timing of every item is computed from.

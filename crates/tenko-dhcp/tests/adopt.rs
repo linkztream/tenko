@@ -108,6 +108,7 @@ fn nic(
         mac,
         duid: None,
         client_id,
+        windows_key: None,
         tags: BTreeSet::new(),
         custom: BTreeMap::new(),
         description: None,

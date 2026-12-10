@@ -413,6 +413,11 @@ meta_input_fields! {
         /// DHCPv4 client identifier.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub client_id: Option<HexBytes>,
+        /// Windows' key of an imported reservation ([`tenko_core::ipam::Interface::windows_key`]); set only by
+        /// a mirror, refused in a request (`ipam.interface.windows_key_internal`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[schema(value_type = Option<String>)]
+        pub windows_key: Option<HexBytes>,
     }
 }
 
@@ -434,6 +439,11 @@ meta_patch_fields! {
         #[serde(default, deserialize_with = "nullable", skip_serializing_if = "Option::is_none")]
         #[schema(value_type = Option<String>, nullable)]
         pub client_id: Option<Option<HexBytes>>,
+        /// Windows' key of an imported reservation ([`tenko_core::ipam::Interface::windows_key`]); set only by
+        /// a mirror, refused in a request (`ipam.interface.windows_key_internal`).
+        #[serde(default, deserialize_with = "nullable", skip_serializing_if = "Option::is_none")]
+        #[schema(value_type = Option<String>, nullable)]
+        pub windows_key: Option<Option<HexBytes>>,
     }
 }
 
@@ -841,6 +851,19 @@ impl IpamCommand {
         }
     }
 
+    /// Whether the command sets or clears an interface's Windows key, which only a mirror
+    /// may do (WP14.2).
+    pub fn sets_windows_key(&self) -> bool {
+        match self {
+            IpamCommand::CreateHost(host) => {
+                host.interfaces.iter().any(|i| i.windows_key.is_some())
+            }
+            IpamCommand::CreateInterface(input) => input.windows_key.is_some(),
+            IpamCommand::UpdateInterface(update) => update.patch.windows_key.is_some(),
+            _ => false,
+        }
+    }
+
     /// The prefixes an allocation command allocates from (the service serializes local
     /// allocators per prefix).
     pub fn allocation_prefix(&self) -> Option<PrefixId> {
@@ -922,5 +945,44 @@ mod tests {
         let back: Vec<IpamCommand> = from_cbor(&to_cbor(&commands).expect("cbor")).expect("cbor");
         assert_eq!(back, commands);
         assert_eq!(commands[2].kind(), ObjectKind::Address);
+    }
+
+    /// WP14.2: the mark is an ordinary field of the commands, so a queued change, an audit
+    /// draft and a revert carry it; a clear counts as setting it.
+    #[test]
+    fn the_mark_survives_queue_audit_and_revert() {
+        let key = HexBytes(vec![0, 0x5e, 0, 0x53, 1]);
+        let update = |windows_key| {
+            IpamCommand::UpdateInterface(UpdateInterface {
+                id: InterfaceId::generate(),
+                expected: None,
+                patch: InterfacePatch {
+                    windows_key,
+                    ..InterfacePatch::default()
+                },
+            })
+        };
+        let create = IpamCommand::CreateInterface(InterfaceInput {
+            id: None,
+            host: Some(HostId::generate()),
+            name: "eth0".to_owned(),
+            mac: None,
+            duid: None,
+            client_id: None,
+            windows_key: Some(key.clone()),
+            tags: BTreeSet::new(),
+            custom: BTreeMap::new(),
+            description: None,
+        });
+        let commands = vec![create, update(Some(Some(key))), update(Some(None))];
+        let json = serde_json::to_value(&commands).expect("json");
+        assert_eq!(json[1]["args"]["patch"]["windows_key"], "005e005301");
+        assert!(json[2]["args"]["patch"]["windows_key"].is_null());
+        let back: Vec<IpamCommand> = serde_json::from_value(json).expect("json");
+        assert_eq!(back, commands);
+        let back: Vec<IpamCommand> = from_cbor(&to_cbor(&commands).expect("cbor")).expect("cbor");
+        assert_eq!(back, commands);
+        assert!(commands.iter().all(IpamCommand::sets_windows_key));
+        assert!(!update(None).sets_windows_key());
     }
 }

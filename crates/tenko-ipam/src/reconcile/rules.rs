@@ -485,6 +485,7 @@ fn discovered_one(
             mac,
             duid: None,
             client_id: None,
+            windows_key: None,
             tags: std::collections::BTreeSet::new(),
             custom: BTreeMap::new(),
             description: None,

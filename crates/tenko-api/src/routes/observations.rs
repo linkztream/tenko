@@ -490,6 +490,7 @@ mod tests {
                         mac: Some(WEB_MAC.parse().expect("mac")),
                         duid: None,
                         client_id: None,
+                        windows_key: None,
                         tags: BTreeSet::new(),
                         custom: BTreeMap::new(),
                         description: None,

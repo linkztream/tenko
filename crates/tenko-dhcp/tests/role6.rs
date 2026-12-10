@@ -308,6 +308,7 @@ async fn reserved_host(
         mac: None,
         duid: Some(Duid::new(duid.to_vec()).expect("a DUID")),
         client_id: None,
+        windows_key: None,
         meta: meta(),
     };
     let address = Address {

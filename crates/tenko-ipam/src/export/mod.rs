@@ -801,6 +801,7 @@ mod tests {
             mac: mac.map(|mac| mac.parse().expect("mac")),
             duid: duid.map(|duid| duid.parse().expect("duid")),
             client_id: None,
+            windows_key: None,
             tags: BTreeSet::new(),
             custom: BTreeMap::new(),
             description: None,

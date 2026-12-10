@@ -97,6 +97,7 @@ pub(crate) fn interface(host: HostId, mac: Option<u8>, client_id: Option<&[u8]>)
         mac: mac.map(|last| MacAddr::new([0x00, 0x00, 0x5e, 0x00, 0x53, last])),
         duid: None,
         client_id: client_id.map(|id| HexBytes(id.to_vec())),
+        windows_key: None,
         meta: meta(false),
     }
 }

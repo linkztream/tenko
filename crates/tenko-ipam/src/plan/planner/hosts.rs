@@ -12,7 +12,7 @@ use tenko_core::{
     codec::encode_key,
     ipam::{Address, AssignmentMode, Host, Interface, Site, Tenant},
 };
-use tenko_store::KeyRange;
+use tenko_store::{KeyRange, format};
 
 use super::{
     Planner, clean_name,
@@ -22,7 +22,9 @@ use crate::{
     command::{HostInput, InterfaceInput, UpdateHost, UpdateInterface},
     error::{IpamError, IpamResult, codes},
     history::ChangeAction,
+    net::Family,
     object::{Entity, IpamObject},
+    reserve::{WINDOWS_KEY_FORMAT, identity},
     tables::{HOST_INTERFACES, HOST_NAMES, INTERFACE_ADDRESSES, INTERFACE_MACS, refs_counter},
 };
 
@@ -360,6 +362,28 @@ impl Planner<'_> {
         Ok(())
     }
 
+    /// WP14.2: Windows' key stands alone on its interface, and a key is set only in a data
+    /// directory of [`WINDOWS_KEY_FORMAT`] (an older member would drop it unseen).
+    fn check_windows_key(&mut self, interface: &Interface, set: bool) -> IpamResult<()> {
+        if interface.windows_key.is_none() {
+            return Ok(());
+        }
+        if interface.mac.is_some() || interface.client_id.is_some() {
+            return Err(IpamError::invalid(
+                "windows_key",
+                "Windows' key stands only on an interface without a MAC address or client identifier",
+            ));
+        }
+        let stored = self.ws.get_typed(&format::TABLE, &(), true)?;
+        if set && stored.is_none_or(|(stored, _)| stored.version < WINDOWS_KEY_FORMAT) {
+            return Err(IpamError::invalid(
+                "windows_key",
+                "the data format is below 11 until every controller runs this version",
+            ));
+        }
+        Ok(())
+    }
+
     pub(super) fn create_interface(
         &mut self,
         input: &InterfaceInput,
@@ -390,8 +414,10 @@ impl Planner<'_> {
             mac: input.mac,
             duid: input.duid.clone(),
             client_id: input.client_id.clone(),
+            windows_key: input.windows_key.clone(),
             meta,
         };
+        self.check_windows_key(&interface, input.windows_key.is_some())?;
         self.write(&interface)?;
         self.ws.put_typed(&HOST_INTERFACES, &(host_id, id), &())?;
         if let Some(mac) = interface.mac {
@@ -440,6 +466,16 @@ impl Planner<'_> {
         if let Some(client_id) = &patch.client_id {
             after.client_id.clone_from(client_id);
         }
+        // WP14.2: a person's new MAC address or client identifier replaces Windows' key; a
+        // patch that sets the key itself (a mirror, an import revert) keeps it.
+        match &patch.windows_key {
+            Some(key) => after.windows_key.clone_from(key),
+            None if after.mac != before.mac || after.client_id != before.client_id => {
+                after.windows_key = None;
+            }
+            None => {}
+        }
+        self.check_windows_key(&after, matches!(patch.windows_key, Some(Some(_))))?;
         self.patch_meta(
             Interface::KIND,
             &mut after.meta,
@@ -537,7 +573,7 @@ impl Planner<'_> {
                 if interface.meta.is_deleted() {
                     continue;
                 }
-                has_mac |= interface.mac.is_some() || interface.client_id.is_some();
+                has_mac |= identity(&interface, Family::V4).is_some();
                 has_duid |= interface.duid.is_some();
                 let addresses = self.ws.scan_keys(
                     &INTERFACE_ADDRESSES,

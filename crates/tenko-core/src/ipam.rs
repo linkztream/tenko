@@ -347,6 +347,12 @@ pub struct Interface {
     /// DHCPv4 client identifier (option 61).
     #[serde(default)]
     pub client_id: Option<HexBytes>,
+    /// Windows' key of a reservation a mirror imported (WP14.2): option 61 without its type
+    /// octet, else the hardware address ([`crate::dhcp::lease::windows_key`]). Only on an
+    /// interface without `mac` and `client_id`; set only by a mirror, cleared when a person
+    /// sets either.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub windows_key: Option<HexBytes>,
     /// Metadata.
     pub meta: Meta,
 }
@@ -734,6 +740,21 @@ mod tests {
             dns_reverse: None,
             meta: Meta::new(stamp()),
         }
+    }
+
+    /// An interface as a format 10 binary wrote it (no `windows_key`).
+    const FORMAT_10_INTERFACE: &str = "a7626964500193a3c45d6e7f809a1b2c3d4e5f607164686f7374500193a3c45d6e7f809a1b2c3d4e5f6072646e616d656465746830636d61634600005e00532a6464756964f669636c69656e745f6964470100005e00532a646d657461a7687265766973696f6e006763726561746564a262617474323032362d31302d30395431323a30303a30305a626279a3646b696e646673797374656d69636f6d706f6e656e74646970616d6c6f6e5f626568616c665f6f66f66775706461746564a262617474323032362d31302d30395431323a30303a30305a626279a3646b696e646673797374656d69636f6d706f6e656e74646970616d6c6f6e5f626568616c665f6f66f66764656c65746564f664746167738066637573746f6da06b6465736372697074696f6ef6";
+
+    #[test]
+    fn an_old_interface_reads_unmarked_and_reencodes_byte_for_byte() {
+        let old = crate::serde_util::from_hex(FORMAT_10_INTERFACE).expect("hex");
+        let mut interface: Interface = from_cbor(&old).expect("cbor");
+        assert_eq!(interface.name, "eth0");
+        assert_eq!(interface.windows_key, None);
+        assert_eq!(to_cbor(&interface).expect("cbor"), old);
+        interface.windows_key = Some(HexBytes(vec![0, 0x5e, 0, 0x53, 0x2a]));
+        let back: Interface = from_cbor(&to_cbor(&interface).expect("cbor")).expect("cbor");
+        assert_eq!(back, interface);
     }
 
     #[test]

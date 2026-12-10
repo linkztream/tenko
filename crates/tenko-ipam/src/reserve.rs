@@ -54,6 +54,11 @@ use crate::{
 /// The name of a new interface when the request names none.
 pub const DEFAULT_INTERFACE: &str = "eth0";
 
+/// The data format from which an interface may hold Windows' key
+/// ([`Interface::windows_key`]): an older binary would read it as an interface without an
+/// identifier and drop the key at its next write.
+pub const WINDOWS_KEY_FORMAT: u32 = 11;
+
 /// What a reservation request asks for.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
@@ -99,6 +104,10 @@ pub struct ReserveInput {
     )]
     #[schema(value_type = Option<String>, nullable)]
     pub client_id: Option<Option<HexBytes>>,
+    /// Windows' key of an imported reservation ([`Interface::windows_key`]): set by a mirror
+    /// only, never read from a request; absent keeps the interface's.
+    #[serde(skip)]
+    pub windows_key: Option<HexBytes>,
     /// The status of the address afterwards, `active` or `planned`; absent keeps an active
     /// or planned address as it is and makes any other one active.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -144,15 +153,17 @@ pub fn reserve_counter(prefix: PrefixId) -> CounterKey {
 
 /// The client identity a reservation of an address of `family` is keyed by, as the `dhcp`
 /// role's configuration image derives it: for IPv4 the client identifier when the
-/// interface has one, else the MAC address as an Ethernet `chaddr`; for IPv6 the DUID, else
-/// the MAC address. None without either (IPAM-18).
+/// interface has one, else the MAC address as an Ethernet `chaddr`, else `2` and Windows' key
+/// ([`Interface::windows_key`]); for IPv6 the DUID, else the MAC address. None without any
+/// (IPAM-18). The one home of an interface's identity and of whether it has one.
 pub fn identity(interface: &Interface, family: Family) -> Option<Vec<u8>> {
     match family {
         Family::V4 => {
             let mac = interface.mac.map(MacAddr::octets);
             let client_id = interface.client_id.as_ref().map(|id| id.0.as_slice());
             if client_id.is_none() && mac.is_none() {
-                return None;
+                let key = interface.windows_key.as_ref()?;
+                return Some([&[2u8][..], &key.0].concat());
             }
             let mut out = [0u8; MAX_IDENTITY];
             let chaddr = mac.as_ref().map_or(&[][..], |octets| octets.as_slice());
@@ -452,6 +463,7 @@ fn host_commands(
         mac: input.mac,
         duid: None,
         client_id: input.client_id.clone().flatten(),
+        windows_key: input.windows_key.clone(),
         tags: BTreeSet::new(),
         custom: BTreeMap::new(),
         description: None,
@@ -487,21 +499,25 @@ fn host_commands(
     commands
 }
 
-/// The change of an existing interface: the MAC address and the client identifier the
-/// request sets; none when they are as asked.
+/// The change of an existing interface: the MAC address, the client identifier and the
+/// Windows key the request sets; none when they are as asked.
 fn interface_update(input: &ReserveInput, interface: &Interface) -> Option<IpamCommand> {
     let mac = input.mac.filter(|mac| interface.mac != Some(*mac));
     let client_id = input
         .client_id
         .clone()
         .filter(|id| *id != interface.client_id);
-    (mac.is_some() || client_id.is_some()).then(|| {
+    let windows_key = (input.windows_key.as_ref())
+        .filter(|key| interface.windows_key.as_ref() != Some(*key))
+        .map(|key| Some(key.clone()));
+    (mac.is_some() || client_id.is_some() || windows_key.is_some()).then(|| {
         IpamCommand::UpdateInterface(UpdateInterface {
             id: interface.id,
             expected: Some(interface.meta.revision),
             patch: InterfacePatch {
                 mac: mac.map(Some),
                 client_id,
+                windows_key,
                 ..InterfacePatch::default()
             },
         })

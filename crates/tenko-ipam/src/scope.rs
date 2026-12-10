@@ -2481,6 +2481,7 @@ mod tests {
             mac: Some(format!("00:00:5e:00:53:{last:02x}").parse().expect("mac")),
             duid: None,
             client_id: None,
+            windows_key: None,
             tags: BTreeSet::new(),
             custom: BTreeMap::new(),
             description: None,
