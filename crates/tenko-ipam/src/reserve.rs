@@ -31,7 +31,11 @@ use serde::{Deserialize, Serialize};
 use tenko_core::{
     AddressId, CounterKey, HostId, InterfaceId, MacAddr, PrefixId, VrfId,
     codec::encode_key,
-    dhcp::{codes as dhcp_codes, lease::MAX_IDENTITY, write_identity},
+    dhcp::{
+        codes as dhcp_codes,
+        lease::{MAX_IDENTITY, WINDOWS_KEY_TAG},
+        write_identity,
+    },
     ipam::{Address, AssignmentMode, Host, Interface, Status},
     net::HostName,
     serde_util::HexBytes,
@@ -166,7 +170,7 @@ pub fn identity(interface: &Interface, family: Family) -> Option<Vec<u8>> {
             let client_id = interface.client_id.as_ref().map(|id| id.0.as_slice());
             if client_id.is_none() && mac.is_none() {
                 let key = interface.windows_key.as_ref()?;
-                return Some([&[2u8][..], &key.0].concat());
+                return Some([&[WINDOWS_KEY_TAG][..], &key.0].concat());
             }
             let mut out = [0u8; MAX_IDENTITY];
             let chaddr = mac.as_ref().map_or(&[][..], |octets| octets.as_slice());

@@ -1140,3 +1140,19 @@ fn windows_key_strips_the_tag_and_type_octet() {
     assert_eq!(windows_key(&[2, 1, 2]), None, "no identity tag");
     assert_eq!(windows_key(&[]), None);
 }
+
+#[test]
+fn reserved_key_reads_every_form_of_a_reserved_identity() {
+    use lease::{WINDOWS_KEY_TAG, reserved_key};
+    let mac = [0, 0, 0x5e, 0, 0x53, 1];
+    assert_eq!(reserved_key(&[&[0, 1][..], &mac].concat()), Some(&mac[..]));
+    assert_eq!(reserved_key(&[&[1, 1][..], &mac].concat()), Some(&mac[..]));
+    let iaid_duid = [0, 0, 0, 7, 0, 3, 0, 1, 2];
+    let ff = [&[1, 0xff][..], &iaid_duid].concat();
+    assert_eq!(reserved_key(&ff), Some(&iaid_duid[..]));
+    assert_eq!(reserved_key(&[1, 0xff]), None, "a type octet alone");
+    assert_eq!(reserved_key(&[1]), None);
+    let marked = [&[WINDOWS_KEY_TAG][..], &mac].concat();
+    assert_eq!(reserved_key(&marked), Some(&mac[..]));
+    assert_eq!(reserved_key(&[WINDOWS_KEY_TAG]), None, "an empty key");
+}

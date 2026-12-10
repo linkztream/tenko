@@ -110,6 +110,19 @@ pub fn windows_key(identity: &[u8]) -> Option<&[u8]> {
     }
 }
 
+/// The tag of a reservation's identity keyed by Windows' key: this octet, then the key. No
+/// client identity ([`write_identity`]) holds it.
+pub const WINDOWS_KEY_TAG: u8 = 2;
+
+/// Windows' key of a reserved DHCPv4 identity: the key after [`WINDOWS_KEY_TAG`], else
+/// [`windows_key`] of a client identity. Meaningless on a DHCPv6 identity.
+pub fn reserved_key(identity: &[u8]) -> Option<&[u8]> {
+    match identity {
+        [WINDOWS_KEY_TAG, key @ ..] if !key.is_empty() => Some(key),
+        _ => windows_key(identity),
+    }
+}
+
 /// The state of a binding (the failover draft's binding states).
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, ToSchema,
