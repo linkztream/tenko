@@ -3634,3 +3634,5 @@ async fn the_rewritten_row_of_a_kept_host_name_takes_the_addresss_name() {
         .expect("the rewritten row");
     assert_eq!(shape(&marked).1[0].1, Some(format!("windows-key {NINE}")));
 }
+
+mod cells;
