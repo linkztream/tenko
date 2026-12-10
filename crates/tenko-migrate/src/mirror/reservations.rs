@@ -39,7 +39,7 @@ use tenko_core::{
         tables::{MIRRORS, RUN_PLANS, RUNS, SNAPSHOTS},
     },
     net::HostName,
-    serde_util::{HexBytes, to_hex},
+    serde_util::to_hex,
     text::first_hidden,
 };
 use tenko_dhcp::feed::DhcpData;
@@ -180,7 +180,7 @@ struct Context {
     tenant: Option<TenantId>,
     vrf: Option<VrfId>,
     /// The live interfaces with a client identifier or Windows' key that hold each key of the
-    /// run's reservations ([`key_of`]).
+    /// run's reservations ([`Context::held`]).
     ids: HashMap<Vec<u8>, Vec<Interface>>,
     /// The contents of each host read so far.
     contents: RefCell<HashMap<HostId, Rc<Facts>>>,
@@ -225,41 +225,26 @@ fn word(value: impl Serialize) -> String {
         .unwrap_or_default()
 }
 
-/// An interface as a row shows it: its name, MAC address, client identifier and, when it
-/// has one, Windows' key.
-type Shown<'a> = (
-    &'a str,
-    Option<MacAddr>,
-    Option<&'a HexBytes>,
-    Option<&'a HexBytes>,
-);
-
-/// A host, one interface and one address as a row shows them.
-fn shown(host: &str, mode: AssignmentMode, interface: Shown<'_>, address: &str) -> String {
-    let mac = interface
-        .1
-        .map_or_else(|| "none".to_owned(), |mac| mac.to_string());
-    let id = interface
-        .2
+/// A host, one interface and one address as a row shows them: the interface's name, and its
+/// MAC address, client identifier and Windows' key when `values` gives them; `key` is the key
+/// shown where `values` has none.
+fn shown(
+    host: &str,
+    mode: AssignmentMode,
+    (name, values): (&str, Option<&Interface>),
+    key: Option<&[u8]>,
+    address: &str,
+) -> String {
+    let mac = (values.and_then(|i| i.mac)).map_or_else(|| "none".to_owned(), |m| m.to_string());
+    let id = (values.and_then(|i| i.client_id.as_ref()))
         .map_or_else(|| "none".to_owned(), |id| to_hex(&id.0));
-    let windows = (interface.3).map_or_else(String::new, |key| {
-        format!(", windows-key {}", to_hex(&key.0))
-    });
-    let name = quoted(interface.0);
+    let key = (values.and_then(|i| i.windows_key.as_ref())).map_or(key, |k| Some(k.0.as_slice()));
+    let windows = key.map_or_else(String::new, |key| format!(", windows-key {}", to_hex(key)));
+    let name = quoted(name);
     format!(
         "host {host}: mode {}; {name} mac {mac}, client-id {id}{windows}; {address}",
         word(mode)
     )
-}
-
-/// An interface as [`shown`] takes it.
-fn shown_of(interface: &Interface) -> Shown<'_> {
-    let (mac, id, key) = (
-        interface.mac,
-        interface.client_id.as_ref(),
-        interface.windows_key.as_ref(),
-    );
-    (interface.name.as_str(), mac, id, key)
 }
 
 /// What an attach asks for, as its row shows it: the host (its name and description) in mode
@@ -279,11 +264,10 @@ fn after(
         }
         _ => String::new(),
     };
-    let windows = key(reservation).map(HexBytes);
+    let windows = key(reservation);
     let interface = match interface {
-        Some(i) if keyed(i) => shown_of(i),
-        Some(i) => (i.name.as_str(), None, None, windows.as_ref()),
-        None => (DEFAULT_INTERFACE, None, None, windows.as_ref()),
+        Some(i) => (i.name.as_str(), keyed(i).then_some(i)),
+        None => (DEFAULT_INTERFACE, None),
     };
     let planned = address.is_some_and(|a| a.status == Status::Planned);
     let status = if planned {
@@ -292,7 +276,13 @@ fn after(
         Status::Active
     };
     let address = format!("{} {}", reservation.ip, word(status));
-    shown(host.0, AssignmentMode::Reserved, interface, &address) + &described
+    shown(
+        host.0,
+        AssignmentMode::Reserved,
+        interface,
+        windows.as_deref(),
+        &address,
+    ) + &described
 }
 
 /// The reservation's description as IPAM stores it ([`clean_description`]: trimmed, none
@@ -441,12 +431,8 @@ impl Context {
                 {
                     continue;
                 }
-                // [`key_of`], with the key copied only for an interface that holds one.
-                let Some(identity) = reserve::identity(&interface, Family::V4) else {
-                    continue;
-                };
-                if let Some(key) = reserved_key(&identity).filter(|key| wanted.contains(*key)) {
-                    self.ids.entry(key.to_vec()).or_default().push(interface);
+                if let Some(key) = self.held(&interface).filter(|key| wanted.contains(key)) {
+                    self.ids.entry(key).or_default().push(interface);
                 }
             }
             if !full {
@@ -454,6 +440,22 @@ impl Context {
             }
         }
         Ok(())
+    }
+
+    /// The key `interface` holds: [`key_of`], except on the run's row of an earlier build,
+    /// which keeps S raw as its client identifier (no MAC address, no key), so the row is S's
+    /// holder in every scope and is converted with all its addresses.
+    fn held(&self, interface: &Interface) -> Option<Vec<u8>> {
+        match interface {
+            Interface {
+                mac: None,
+                windows_key: None,
+                client_id: Some(id),
+                meta,
+                ..
+            } if self.own(meta) => Some(id.0.clone()),
+            _ => key_of(interface),
+        }
     }
 
     /// A live interface with its live host.
@@ -660,7 +662,7 @@ impl Context {
         found.extend(holders.map(|i| (i.id, i.clone())));
         if found
             .values()
-            .any(|interface| key_of(interface).as_deref() != Some(wanted))
+            .any(|interface| self.held(interface).as_deref() != Some(wanted))
         {
             return refuse(
                 "an interface has the client's MAC address or identifier under another key, so Tenko would serve another key than Windows (13)",
@@ -749,8 +751,7 @@ impl Context {
                 )? // (6)
             }
             (Some(address), Some((bound, owner)), None) => {
-                // The run's own interface with this one address follows the new identity; so
-                // does its row of an earlier build keyed by `client_id` S, whose key is not S.
+                // The run's own interface with this one address follows the new identity.
                 let facts = self.contents(view, owner.id)?;
                 let alone = (facts.contents.iter()).all(|(i, a)| i.id != bound.id || a.len() == 1);
                 if !own(&owner, &bound, Some(&address)) || !alone {
@@ -816,7 +817,8 @@ impl Context {
             Some(a) if a.interface.is_none() => format!("{ip} {}, on no interface", word(a.status)),
             Some(a) => format!("{ip} {}", word(a.status)),
         };
-        let before = shown(host.name.as_str(), host.mode, shown_of(interface), &before);
+        let values = (interface.name.as_str(), Some(interface));
+        let before = shown(host.name.as_str(), host.mode, values, None, &before);
         let after = after(
             reservation,
             (host.name.as_str(), host.meta.description.as_ref()),

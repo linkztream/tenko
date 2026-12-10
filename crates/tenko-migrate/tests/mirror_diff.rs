@@ -1729,3 +1729,76 @@ async fn a_client_id_that_is_not_01_mac_is_another_client_than_the_mac() {
     .await;
     assert_eq!(at(&found, IP).as_deref(), Some("create"));
 }
+
+/// The mirror value of the row at `ip`.
+fn mirror_at(rows: &[DiffRow], ip: &str) -> Option<String> {
+    rows.iter().find(|row| row.item == ip)?.mirror.clone()
+}
+
+/// M5: an earlier build's row of the run keeps S raw as its client identifier; when it holds
+/// the reservations of S in two scopes, both are converted on the same interface, never
+/// refused as a row of another identity (7).
+#[tokio::test]
+async fn an_older_row_of_one_key_in_two_scopes_is_converted_with_both_addresses() {
+    let (mut tenko, prefix, other) = scoped();
+    let mirror = tenko.run(&[SCOPE, OTHER]);
+    let s = "00005e00530102ab";
+    let eth0 = tenko.host(
+        "nas01",
+        AssignmentMode::Reserved,
+        None,
+        Some(s),
+        Some((&prefix, IP)),
+    );
+    tenko.address(&other, "198.51.100.10", Some(eth0));
+    let scopes = vec![
+        (SCOPE, vec![reserved(IP, None, Some(s), Some("nas01"))]),
+        (
+            OTHER,
+            vec![reserved("198.51.100.10", None, Some(s), Some("nas01"))],
+        ),
+    ];
+    let found = rows_by_scope(tenko, Some(mirror), scopes).await;
+    let shown = format!("host nas01: windows-key {s}");
+    assert_eq!(at(&found[0], IP).as_deref(), Some("update"));
+    assert_eq!(mirror_at(&found[0], IP), Some(shown.clone()));
+    assert_eq!(at(&found[1], "198.51.100.10").as_deref(), Some("update"));
+    assert_eq!(mirror_at(&found[1], "198.51.100.10"), Some(shown));
+}
+
+/// M5: an earlier build's row of the 7-octet S `01` and a MAC address is that key's own row,
+/// never the holder of the 6-octet reservation of the MAC address in another scope: the
+/// 7-octet reservation converts it to its own key, and the MAC reservation, whose address the
+/// row also holds, is the operator's decision (7). No row is re-keyed to the MAC address.
+#[tokio::test]
+async fn an_older_row_of_01_and_a_mac_keeps_its_own_key() {
+    let (mut tenko, prefix, other) = scoped();
+    let mirror = tenko.run(&[SCOPE, OTHER]);
+    let eth0 = tenko.host(
+        "nas01",
+        AssignmentMode::Reserved,
+        None,
+        Some("0100005e005301"),
+        Some((&prefix, IP)),
+    );
+    tenko.address(&other, "198.51.100.10", Some(eth0));
+    let scopes = vec![
+        (SCOPE, vec![reserved(IP, Some(mac(1)), None, Some("nas01"))]),
+        (
+            OTHER,
+            vec![reserved(
+                "198.51.100.10",
+                None,
+                Some("0100005e005301"),
+                Some("nas01"),
+            )],
+        ),
+    ];
+    let found = rows_by_scope(tenko, Some(mirror), scopes).await;
+    assert_eq!(at(&found[0], IP).as_deref(), Some("decide (7)"));
+    assert_eq!(at(&found[1], "198.51.100.10").as_deref(), Some("update"));
+    assert_eq!(
+        mirror_at(&found[1], "198.51.100.10").as_deref(),
+        Some("host nas01: windows-key 0100005e005301")
+    );
+}
