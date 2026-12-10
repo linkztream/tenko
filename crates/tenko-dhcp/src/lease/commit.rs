@@ -53,7 +53,9 @@ use tenko_core::{
     NodeId, Revision, Timestamp,
     dhcp::{BindingState, Lease, lease::MAX_IDENTITY, tables},
 };
-use tenko_store::{ReadConsistency, ReadViewExt, Store, StoreError, WriteBatch};
+use tenko_store::{
+    FailedPrecondition, ReadConsistency, ReadViewExt, Store, StoreError, WriteBatch,
+};
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
@@ -360,29 +362,43 @@ fn is_refusal(error: &StoreError) -> bool {
     )
 }
 
-/// Expects each row a change ends at the revision that wrote it, read from the store: the
-/// table's revision of a row is its image's or its delta's after a start or a follow, not
-/// that one. A row the store holds otherwise than the table did changed since (the sweep or
-/// another commit ended it): the expectation of [`Revision::ZERO`], which no written row
-/// has, fails the batch in the store, so a row is never ended twice.
+/// A row a change ends as the table held it, and the revision the table held it at.
+type Held = (Lease, Option<Revision>);
+
+/// Expects each row a change ends, held by the table at a revision, at the revision that
+/// wrote it, read from the store: the table's revision of a row is its image's or its
+/// delta's after a start or a follow, not that one. A row the store holds otherwise than the
+/// table did changed since (the sweep or another commit ended it): the change fails as a
+/// failed precondition, without a proposal, so a row is never ended twice.
 async fn expect_held(
     store: &dyn Store,
     batch: &mut WriteBatch,
-    held: &[Lease],
+    held: &[Held],
 ) -> Result<(), StoreError> {
     if held.is_empty() {
         return Ok(());
     }
     let view = store.read(ReadConsistency::Local).await?;
-    for lease in held {
+    let mut failed = Vec::new();
+    for (lease, expected) in held {
         let key = (lease.vrf, lease.addr);
-        let revision = match view.get_typed(&tables::LEASES, &key)? {
-            Some((stored, revision)) if stored == *lease => revision,
-            _ => Revision::ZERO,
-        };
-        batch.expect_typed(&tables::LEASES, &key, Some(revision));
+        match view.get_typed(&tables::LEASES, &key)? {
+            Some((stored, revision)) if stored == *lease => {
+                batch.expect_typed(&tables::LEASES, &key, Some(revision));
+            }
+            stored => failed.push(FailedPrecondition::Version {
+                table: tables::LEASES.name().clone(),
+                key: tables::LEASES.key(&key),
+                expected: *expected,
+                actual: stored.map(|(_, revision)| revision),
+            }),
+        }
     }
-    Ok(())
+    if failed.is_empty() {
+        Ok(())
+    } else {
+        Err(StoreError::PreconditionFailed(failed))
+    }
 }
 
 type InFlight = FuturesUnordered<BoxFuture<'static, [u64; 3]>>;
@@ -541,12 +557,12 @@ impl Running {
     /// Builds the batch of `change` from the table at `now`, with the client's other active
     /// rows in the scope ended in it ([`batch::end_other`]), so an old address does not stay
     /// leased to the client until its end; returns the batch, the ended rows and the rows
-    /// they end as the table held them.
+    /// they end as the table held them, with the revision it held them at.
     fn build(
         &self,
         change: &PendingChange,
         now: Timestamp,
-    ) -> Result<(batch::LeaseBatch, Vec<Lease>, Vec<Lease>), BuildError> {
+    ) -> Result<(batch::LeaseBatch, Vec<Lease>, Vec<Held>), BuildError> {
         let node = self.shared.node;
         let table = self.shared.leases.read();
         let previous = table.lease(change.vrf, change.addr);
@@ -575,11 +591,14 @@ impl Running {
                 .and_then(|staged| batch::put_history(staged, event, None))
                 .map_err(|error| BuildError::Encode(error.to_string()))?;
         }
-        Ok((
-            built,
-            ended.into_iter().map(|(row, _)| row).collect(),
-            others,
-        ))
+        let held = others
+            .into_iter()
+            .map(|row| {
+                let revision = table.row_revision(row.vrf, row.addr);
+                (row, revision)
+            })
+            .collect();
+        Ok((built, ended.into_iter().map(|(row, _)| row).collect(), held))
     }
 
     /// Builds the batch of a change and returns the future that commits it, or completes

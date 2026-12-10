@@ -288,6 +288,50 @@ async fn a_dhcpv6_commit_and_its_flush_write_no_fact_rows() {
     role.stop().await;
 }
 
+/// An operator's release of a DHCPv6 lease stamped ahead of the clock (it stepped back
+/// since) ends the row at its event, keyed one nanosecond after the lease's client time,
+/// so the release comes after the grant in the history.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_dhcpv6_release_after_a_step_back_keys_after_the_grant() {
+    let store = mem_store();
+    let role = role_on(&store).await;
+    let node = role.node();
+    let (vrf, scope) = (VrfId::generate(), PrefixId::generate());
+    let cltt = later(Timestamp::now(), 60);
+    let grant = v6_change(LeaseEventKind::Granted, vrf, scope, cltt, from_now(3_600));
+    commit6(&node, &store, &grant, 0).await;
+
+    let released = node
+        .execute(
+            commands::LEASE6_RELEASE,
+            &to_cbor(&commands::Release6Args {
+                vrf: Some(vrf),
+                addr: v6_address(),
+                reason: None,
+            })
+            .expect("arguments"),
+        )
+        .await;
+    assert_eq!(released.outcome, Outcome::Done, "{}", released.detail);
+
+    let view = store.read(ReadConsistency::Local).await.expect("a view");
+    let (row, _) = view
+        .get_typed(&tables::LEASES6, &(vrf, v6_address()))
+        .expect("read")
+        .expect("the row");
+    let keys: Vec<_> = view
+        .scan_typed(&tables::HISTORY6, KeyRange::all(), usize::MAX, false)
+        .expect("the history")
+        .into_iter()
+        .map(|((at, _, _), _, _)| at)
+        .collect();
+    let after = cltt.checked_add(Duration::from_nanos(1)).expect("a time");
+    assert_eq!(row.state, BindingState::Released);
+    assert_eq!(row.ends, after);
+    assert_eq!(keys, [cltt, after]);
+    role.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_lease_view_presents_the_committed_lease_as_its_address_and_name_facts() {
     let store = mem_store();

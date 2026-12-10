@@ -1130,9 +1130,16 @@ proptest! {
                         };
                         let ends = shifted(wall, i64::try_from(secs).expect("small"));
                         let pending = change(kind, vrf, scope, addr(20 + last), client, state, wall, ends);
+                        let view = store.read(ReadConsistency::Local).await.expect("a view");
+                        let previous = view.get_typed(&tables::LEASES, &(vrf, pending.addr)).expect("a row").map(|(row, _)| row);
+                        drop(view);
+                        // The table is current in this sequence: another client's binding
+                        // or abandoned address is the only refusal.
+                        let held = held_by_other(&pending, previous.as_ref(), Timestamp::now());
                         leases_store.submit(&pending, Ticket(ticket)).expect("queued");
                         let done = completions(&leases_store, 1, Duration::from_secs(10)).await;
                         prop_assert_eq!(done.len(), 1);
+                        prop_assert_eq!(done[0].outcome.is_ok(), !held, "{:?} over {:?}", done[0], previous);
                         // The end told to the client, or a declined address's hold.
                         if done[0].outcome.is_ok() && state != BindingState::Released {
                             told.insert(pending.addr, ends);
