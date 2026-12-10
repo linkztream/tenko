@@ -797,52 +797,91 @@ mod tests {
         );
     }
 
+    /// Every field of a lease, each set away from its default, comes back from the row in
+    /// every state: the committer compares a stored row with the table's whole
+    /// (`commit::expect_held`), so a field lost here would refuse every move. The literals
+    /// carry no `..`, so a field added to one of these types fails to compile here.
     #[test]
     fn every_field_survives() {
-        let mut lease = lease();
         let now = Timestamp::now();
-        lease.client.client_id = Some(HexBytes(vec![1, 0, 0, 0x5e, 0, 0x53, 1]));
-        lease.tstp = Some(now);
-        lease.tsfp = Some(Timestamp::UNIX_EPOCH);
-        lease.atsfp = Timestamp::from_unix_nanos(-1_000).ok();
-        lease.share = Some(PoolShare::Secondary);
-        lease.hostname = Some("printer".to_owned());
-        lease.fqdn = Some("printer.example.com".to_owned());
-        lease.fqdn_flags = Some(0b0101);
-        lease.ddns_policy = Some(DdnsPolicy::default());
-        lease.ddns = DdnsState {
-            forward: DnsName::new("printer.example.com.").ok(),
-            reverse: DnsName::new("10.2.0.192.in-addr.arpa").ok(),
-            dhcid: Some(HexBytes(vec![0, 1, 2, 3])),
-            last_error: Some("the zone refused".to_owned()),
-            updated: Some(now),
+        let earlier = |secs: i128| {
+            Timestamp::from_unix_nanos(now.unix_nanos() - secs * 1_000_000_000).expect("a time")
         };
-        lease.fingerprint = Some(Fingerprint {
-            parameters: HexBytes(vec![1, 3, 6, 15, 31, 33, 43, 44, 46, 47, 119, 121, 249]),
-            vendor_class: Some("MSFT 5.0".to_owned()),
-            user_class: true,
-            client_fqdn: true,
-            architecture: Some(7),
-        });
-        lease.relay = Some(RelayInfo {
-            giaddr: Ipv4Addr::new(192, 0, 2, 1),
-            circuit_id: Some(HexBytes(vec![1, 2])),
-            remote_id: Some(HexBytes(vec![3, 4, 5])),
-            link_selection: Some(Ipv4Addr::new(198, 51, 100, 1)),
-            server_id_override: Some(Ipv4Addr::new(203, 0, 113, 1)),
-            raw: HexBytes(vec![1, 2, 1, 2, 2, 3, 3, 4, 5]),
-        });
-        lease.observed_at = Some(now);
-        // ADR 0031: the grant time of the binding.
-        lease.granted = Timestamp::from_unix_nanos(now.unix_nanos() - 3_600_000_000_000).ok();
-        // WP14.0: the adoption mark of a takeover.
-        lease.adopted = Some(Adopted {
-            mirror: MirrorId::generate(),
-            sequence: 1 << 40,
-            guessed: true,
-        });
-        let (back, _) = round_trip(&lease);
-        assert_eq!(back, lease);
+        let label = "a".repeat(63);
+        let fqdn = format!("{label}.{label}.{label}.{}.example", "b".repeat(53));
+        for state in [
+            BindingState::Free,
+            BindingState::Active,
+            BindingState::Expired,
+            BindingState::Released,
+            BindingState::Abandoned,
+            BindingState::Reset,
+            BindingState::Backup,
+        ] {
+            let lease = Lease {
+                addr: Ipv4Addr::new(198, 51, 100, 254),
+                vrf: VrfId::generate(),
+                scope: PrefixId::generate(),
+                client: ClientKey {
+                    htype: 6,
+                    chaddr: HexBytes(vec![0x5e; 16]),
+                    client_id: Some(HexBytes(vec![0xff; MAX_IDENTITY - 2])),
+                },
+                state,
+                cltt: now,
+                ends: earlier(-3_600),
+                tstp: Some(earlier(-7_200)),
+                tsfp: Some(Timestamp::UNIX_EPOCH),
+                atsfp: Timestamp::from_unix_nanos(-1_000).ok(),
+                node: NodeId(u64::MAX),
+                share: Some(PoolShare::Secondary),
+                hostname: Some("h".repeat(255)),
+                fqdn: Some(fqdn.clone()),
+                fqdn_flags: Some(0b1111),
+                ddns_policy: Some(DdnsPolicy {
+                    enabled: true,
+                    forward_zone: Some(tenko_core::dns::ZoneId::generate()),
+                    reverse: false,
+                    ttl: Some(u32::MAX),
+                    conflict: tenko_core::dhcp::DdnsConflict::Replace,
+                    client_may_update_a: true,
+                    legacy_clients: false,
+                    refuse_foreign: true,
+                }),
+                ddns: DdnsState {
+                    forward: DnsName::new(&format!("{fqdn}.")).ok(),
+                    reverse: DnsName::new("254.100.51.198.in-addr.arpa").ok(),
+                    dhcid: Some(HexBytes(vec![0, 1, 2, 3])),
+                    last_error: Some("the zone refused".repeat(16)),
+                    updated: Some(earlier(10)),
+                },
+                fingerprint: Some(Fingerprint {
+                    parameters: HexBytes((1..=255).collect()),
+                    vendor_class: Some("v".repeat(255)),
+                    user_class: true,
+                    client_fqdn: true,
+                    architecture: Some(u16::MAX),
+                }),
+                relay: Some(RelayInfo {
+                    giaddr: Ipv4Addr::new(192, 0, 2, 1),
+                    circuit_id: Some(HexBytes(vec![1; 255])),
+                    remote_id: Some(HexBytes(vec![2; 255])),
+                    link_selection: Some(Ipv4Addr::new(198, 51, 100, 1)),
+                    server_id_override: Some(Ipv4Addr::new(203, 0, 113, 1)),
+                    raw: HexBytes(vec![3; 255]),
+                }),
+                observed_at: Some(earlier(20)),
+                granted: Some(earlier(3_600)),
+                adopted: Some(Adopted {
+                    mirror: MirrorId::generate(),
+                    sequence: u64::MAX,
+                    guessed: true,
+                }),
+            };
+            assert!(lease.ddns.forward.is_some(), "a valid name");
+            let (back, _) = round_trip(&lease);
+            assert_eq!(back, lease, "{state:?}");
+        }
     }
 
     // WP14.0: a row with and without the adoption mark decodes in both directions, and the
