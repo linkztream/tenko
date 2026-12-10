@@ -13,7 +13,7 @@ use tenko_core::{
     AddressId, HostId, PrefixId,
     dhcp::{
         BindingState, ClientKey, codes as dhcp_codes,
-        lease::{WINDOWS_KEY_TAG, reserved_key},
+        lease::{WINDOWS_KEY_TAG, reserved_key, windows_key},
         tables::{LEASES, SCOPES},
     },
     ipam::{Address, AssignmentMode, Host, Interface, Prefix, Status},
@@ -197,7 +197,7 @@ fn holds(interface: &Interface, client: &ClientKey) -> bool {
     match (&interface.client_id, interface.mac, &interface.windows_key) {
         (Some(id), ..) => client.client_id.as_ref() == Some(id),
         (None, Some(mac), _) => client.mac() == Some(mac.octets()),
-        (None, None, Some(key)) => reserved_key(&client.identity()) == Some(key.0.as_slice()),
+        (None, None, Some(key)) => windows_key(&client.identity()) == Some(key.0.as_slice()),
         (None, None, None) => false,
     }
 }

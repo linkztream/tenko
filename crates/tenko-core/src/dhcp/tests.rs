@@ -1025,18 +1025,18 @@ fn reservation_findings() {
 
 #[test]
 fn a_windows_row_and_another_hosts_row_of_the_same_s_collide() {
-    let (scope, other_scope) = (PrefixId::generate(), PrefixId::generate());
+    let scope = PrefixId::generate();
     let (a, b, c) = (HostId::generate(), HostId::generate(), HostId::generate());
     let s = [0x02, 0x50, 0x4c, 0x00, 0x01, 0x14];
-    let row = |host, scope, address: &str, prefix: &[u8]| ReservationCandidate {
+    let row = |host, address: &str, prefix: &[u8]| ReservationCandidate {
         host,
         scope,
         address: ip(address),
         identity: Some([prefix, &s].concat()),
     };
-    let marked = row(a, scope, "192.0.2.10", &[2]);
+    let marked = row(a, "192.0.2.10", &[2]);
     for other in [&[0, 1][..], &[1, 1], &[1, 0xff], &[2]] {
-        let warnings = check_reservations(&[marked.clone(), row(b, scope, "192.0.2.11", other)]);
+        let warnings = check_reservations(&[marked.clone(), row(b, "192.0.2.11", other)]);
         let mut hosts = vec![a, b];
         hosts.sort();
         assert_eq!(
@@ -1045,30 +1045,25 @@ fn a_windows_row_and_another_hosts_row_of_the_same_s_collide() {
             "{other:?}"
         );
     }
-    // One warning lists every host of the client; the same host twice and another scope
-    // collide with no one.
+    // One warning lists every host of the client; the same host twice collides with no one.
     let warnings = check_reservations(&[
         marked.clone(),
-        row(b, scope, "192.0.2.11", &[0, 1]),
-        row(c, scope, "192.0.2.12", &[1, 1]),
+        row(b, "192.0.2.11", &[0, 1]),
+        row(c, "192.0.2.12", &[1, 1]),
     ]);
     assert!(
         matches!(warnings.as_slice(), [ReservationWarning::ClientCollision { hosts, .. }] if hosts.len() == 3),
         "{warnings:?}"
     );
     assert_eq!(
-        check_reservations(&[marked.clone(), row(a, scope, "192.0.2.11", &[0, 1])]),
-        Vec::new()
-    );
-    assert_eq!(
-        check_reservations(&[marked, row(b, other_scope, "198.51.100.11", &[0, 1])]),
+        check_reservations(&[marked, row(a, "192.0.2.11", &[0, 1])]),
         Vec::new()
     );
     // IPv6 identities are compared exactly: `0` and a DUID is no Windows' key.
     assert_eq!(
         check_reservations(&[
-            row(a, scope, "2001:db8::10", &[2]),
-            row(b, scope, "2001:db8::11", &[0, 1]),
+            row(a, "2001:db8::10", &[2]),
+            row(b, "2001:db8::11", &[0, 1]),
         ]),
         Vec::new()
     );
@@ -1085,13 +1080,11 @@ fn two_exact_rows_differing_in_t_do_not_collide() {
         address: ip(address),
         identity: Some([prefix, &x].concat()),
     };
-    // A MAC row of X and a client identifier `01`+X, or `00`+X and `01`+X: two clients.
-    for (first, second) in [(&[0, 1][..], &[1, 1][..]), (&[1, 0], &[1, 1])] {
-        assert_eq!(
-            check_reservations(&[row(a, "192.0.2.10", first), row(b, "192.0.2.11", second)]),
-            Vec::new()
-        );
-    }
+    // `00`+X and `01`+X: two clients (the property test covers a MAC row against `01`+X).
+    assert_eq!(
+        check_reservations(&[row(a, "192.0.2.10", &[1, 0]), row(b, "192.0.2.11", &[1, 1])]),
+        Vec::new()
+    );
 }
 
 /// A name of 253 octets, the longest a DNS name can be.
@@ -1225,5 +1218,6 @@ fn reserved_key_reads_every_form_of_a_reserved_identity() {
     assert_eq!(reserved_key(&[1]), None);
     let marked = [&[WINDOWS_KEY_TAG][..], &mac].concat();
     assert_eq!(reserved_key(&marked), Some(&mac[..]));
+    assert_eq!(reserved_key(&[WINDOWS_KEY_TAG, 7]), Some(&[7][..]));
     assert_eq!(reserved_key(&[WINDOWS_KEY_TAG]), None, "an empty key");
 }

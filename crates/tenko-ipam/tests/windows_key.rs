@@ -298,17 +298,17 @@ async fn scoped() -> (std::sync::Arc<IpamService>, MemStore, PrefixId) {
     (service, store, id)
 }
 
-/// Reserves `ip` for a new host `name` with the identity of `input`: the plan's warning
-/// codes, once it is applied.
+/// Reserves `ip` with the identity of `input`, for a new host `name` unless `input` names a
+/// host: the plan's warning codes and the host, once it is applied.
 async fn reserve_new(
     service: &IpamService,
     ip: &str,
     name: &str,
     input: ReserveInput,
-) -> IpamResult<Vec<String>> {
+) -> IpamResult<(Vec<String>, HostId)> {
     let input = ReserveInput {
         ip: Some(ip.parse().expect("ip")),
-        new_host: Some(name.parse().expect("name")),
+        new_host: input.host.is_none().then(|| name.parse().expect("name")),
         ..input
     };
     let view = snapshot(service).await;
@@ -324,7 +324,8 @@ async fn reserve_new(
     service
         .execute(&reservation.commands, &cx, &options)
         .await?;
-    Ok(plan.warnings.into_iter().map(|w| w.code).collect())
+    let codes = plan.warnings.into_iter().map(|w| w.code).collect();
+    Ok((codes, reservation.host))
 }
 
 fn by_key(key: &[u8]) -> ReserveInput {
@@ -350,26 +351,47 @@ fn by_mac(octets: [u8; 6]) -> ReserveInput {
 
 #[tokio::test]
 async fn a_windows_row_and_another_hosts_row_of_the_same_s_collide() {
-    let conflict = |result: IpamResult<Vec<String>>| {
+    // The refusal names the holder and the refused new host.
+    let conflict = |result: IpamResult<(Vec<String>, HostId)>, holder: HostId| {
         let error = result.expect_err("a conflict");
         assert!(error.is(dhcp_codes::RESERVATION_CONFLICT), "{error:?}");
+        let hosts = &error.coded().params["hosts"];
+        assert_eq!(hosts.split(',').count(), 2, "{hosts}");
+        assert!(hosts.contains(&holder.to_string()), "{hosts}");
     };
     // The imported row first: a person's MAC row of S, `01`+S or `ff`+S on another host.
     let (service, ..) = scoped().await;
-    reserve_new(&service, "192.0.2.10", "imported01", by_key(&S))
+    let (_, imported) = reserve_new(&service, "192.0.2.10", "imported01", by_key(&S))
         .await
         .expect("the imported row");
-    conflict(reserve_new(&service, "192.0.2.11", "p1", by_mac(S)).await);
+    let p1 = |input| reserve_new(&service, "192.0.2.11", "p1", input);
+    conflict(p1(by_mac(S)).await, imported);
     for t in [0x01, 0xff] {
-        let id = [&[t][..], &S].concat();
-        conflict(reserve_new(&service, "192.0.2.11", "p1", by_client_id(&id)).await);
+        conflict(p1(by_client_id(&[&[t][..], &S].concat())).await, imported);
     }
     // The person's row first.
     let (service, ..) = scoped().await;
-    reserve_new(&service, "192.0.2.11", "p1", by_mac(S))
+    let (_, p1) = reserve_new(&service, "192.0.2.11", "p1", by_mac(S))
         .await
         .expect("the MAC row");
-    conflict(reserve_new(&service, "192.0.2.10", "imported01", by_key(&S)).await);
+    let imported = reserve_new(&service, "192.0.2.10", "imported01", by_key(&S)).await;
+    conflict(imported, p1);
+}
+
+#[tokio::test]
+async fn a_windows_row_and_a_row_of_the_same_s_on_its_own_host_are_accepted() {
+    let (service, ..) = scoped().await;
+    let (_, host) = reserve_new(&service, "192.0.2.10", "imported01", by_key(&S))
+        .await
+        .expect("the imported row");
+    let second = ReserveInput {
+        host: Some(host),
+        new_interface: Some("eth1".to_owned()),
+        ..by_mac(S)
+    };
+    reserve_new(&service, "192.0.2.11", "imported01", second)
+        .await
+        .expect("the host's own second row");
 }
 
 #[tokio::test]
@@ -411,7 +433,7 @@ async fn a_windows_rows_own_lease_raises_no_leased_warning() {
     // The client in another type octet and with another `chaddr` is the reservation's own.
     let own = lease_at("192.0.2.10", "00005e005301", "ff02504c000114");
     store.propose(own).await.expect("commit");
-    let warnings = reserve_new(&service, "192.0.2.10", "imported01", by_key(&S))
+    let (warnings, _) = reserve_new(&service, "192.0.2.10", "imported01", by_key(&S))
         .await
         .expect("reserved");
     assert!(
@@ -423,7 +445,7 @@ async fn a_windows_rows_own_lease_raises_no_leased_warning() {
     // A client whose key only begins with the reservation's is another one.
     let foreign = lease_at("192.0.2.12", "00005e005302", "0102504c00011401");
     store.propose(foreign).await.expect("commit");
-    let warnings = reserve_new(&service, "192.0.2.12", "imported02", by_key(&S[..5]))
+    let (warnings, _) = reserve_new(&service, "192.0.2.12", "imported02", by_key(&S[..5]))
         .await
         .expect("reserved");
     assert!(
