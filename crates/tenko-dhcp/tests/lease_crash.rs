@@ -81,6 +81,12 @@ const CLOCK_EVERY: Duration = Duration::from_millis(100);
 /// gap is a lost tail of the log or a run missing from it.
 const LOG_TAIL: Duration = Duration::from_secs(2);
 
+/// How far past the writer's flush interval an unproven release of the kill test may lie
+/// before the end of its cut: the flush itself and the scheduler. Two 20-kill runs on
+/// 2026-12-10 measured 282 and 270 ms against the 250 ms interval (32 ms over); 150 ms is
+/// about five times that.
+const UNPROVEN_MARGIN: Duration = Duration::from_millis(150);
+
 fn scope_id() -> PrefixId {
     "0190b7b2-0000-7000-8000-00000000d4c2"
         .parse()
@@ -713,10 +719,11 @@ struct Verified {
     /// Claim 1: the ACKs checked.
     acks: usize,
     /// Claim 2: the hand-overs to another client, each residual one with its cause, and the
-    /// releases before a hand-over whose history row a cut lost (unproven releases).
+    /// releases before a hand-over whose history row a cut lost (unproven releases) with the
+    /// largest age before the end of their cut.
     hand_overs: usize,
     residual: Vec<String>,
-    unproven: usize,
+    unproven: (usize, Duration),
     /// Claim 3: the excused ACKs and the largest age before the end of their cut.
     excused: (usize, Duration),
     /// Claim 4: the rows, and the clients with two bound rows (one from a commit without an
@@ -736,8 +743,8 @@ impl Verified {
     fn line(&self, name: &str) -> String {
         format!(
             "{name} OK check={CHECK} cuts={} node={} acks={} residual=[{}]; {} hand-overs to \
-             another client, {} after a release whose history row a cut lost (unproven); {} \
-             history rows excused (the oldest {} ms before the end of its cut); {} rows equal \
+             another client, {} after a release whose history row a cut lost (unproven, the \
+             oldest {} ms before the end of its cut); {} history rows excused (the oldest {} ms before the end of its cut); {} rows equal \
              the rebuilt table and the index; {} clients with a second bound row from a commit \
              without an ACK; journal {}..{}; largest clock gap per run {:?} ms",
             self.cuts,
@@ -745,7 +752,8 @@ impl Verified {
             self.acks,
             self.residual.join("; "),
             self.hand_overs,
-            self.unproven,
+            self.unproven.0,
+            self.unproven.1.as_millis(),
             self.excused.0,
             self.excused.1.as_millis(),
             self.rows,
@@ -780,12 +788,18 @@ impl Verified {
 ///    or release on its row moves none, a hand-over moves the taker's. None fails. That
 ///    commit must be the holder's release: its history row (ADR 0031: it names the lease
 ///    row's revision and the kind; the catch-up rebuilds the newest row of an address) says
-///    so, and a row of another kind fails. A missing row passes as unproven only when its
-///    cut lost it within the commit's wait and the promised delay (claim 3's excuse), and
-///    fails otherwise. With the holder's `REL` logged the hand-over passes; without, it is
-///    residual when that commit lies above the highest ACK of its run (a release whose line
-///    the cut lost), and fails otherwise. A client told a new address while its hold on another is open fails, unless its own
-///    commit there came between (a cut lost its acknowledged row, or the clock stepped
+///    so, and a row of another kind fails. A missing row is an unproven release: the cut
+///    took the writer's unflushed queue (ADR 0030 accepts that loss) and the next grant
+///    superseded the release, so the catch-up, which rebuilds only an address's newest row,
+///    cannot bring it back. It passes only within the commit's wait and the promised delay
+///    before the end of its cut (claim 3's excuse) and fails otherwise; its largest age is
+///    reported. In a kill run of 0.3 to 1.5 s a hand-over inside the writer's unflushed
+///    window is common (some 15 to 20 percent of them); a lab run of about 55 s under the
+///    same load has that window only at its end, so a cut should show far fewer. With the
+///    holder's `REL` logged the hand-over passes; without, it is residual when that commit
+///    lies above the highest ACK of its run (a release whose line the cut lost), and fails
+///    otherwise. A client told a new address while its hold on another is open fails,
+///    unless its own commit there came between (a cut lost its acknowledged row, or the clock stepped
 ///    back).
 /// 3. Every ACK has its history row after the start's catch-up (ADR 0030), or a later
 ///    change of its address superseded it and its cut came no later than the commit's wait
@@ -1068,7 +1082,8 @@ async fn verify(dir: &Path, runs: &[Logged]) -> Verified {
                          the grant to {taker} at revision {revision} is missing beyond the \
                          commit's wait and the promised delay: it may not be a release"
                     );
-                    verified.unproven += 1;
+                    verified.unproven.0 += 1;
+                    verified.unproven.1 = verified.unproven.1.max(age(release));
                     ", unproven"
                 };
                 if !released.contains(&since) {
@@ -1201,14 +1216,26 @@ async fn the_node_loses_no_acknowledged_lease() {
         report.push('\n');
     }
     assert!(last.acks > 0, "the load produced ACKs");
+    // An unproven release is one the kill took from the writer's unflushed queue: no older
+    // than one flush interval plus the flush itself before the end of its cut.
+    let bound = derived::DerivedSettings::default().interval + UNPROVEN_MARGIN;
+    assert!(
+        last.unproven.1 < bound,
+        "an unproven release lies {} ms before the end of its cut, beyond the writer's flush \
+         interval and the margin ({} ms): more was lost than the unflushed queue",
+        last.unproven.1.as_millis(),
+        bound.as_millis()
+    );
     let summary = format!(
         "CRASH OK: {kills} kills, check={CHECK}, {} ACKs checked, hold {hold} ms, {} residual \
-         hand-overs, {} hand-overs to another client, {} after an unproven release, {} \
-         clients with a second bound row from a commit without an ACK, journal {}..{}, {} s",
+         hand-overs, {} hand-overs to another client, {} after an unproven release (the \
+         oldest {} ms before the end of its cut), {} clients with a second bound row from a \
+         commit without an ACK, journal {}..{}, {} s",
         last.acks,
         last.residual.len(),
         last.hand_overs,
-        last.unproven,
+        last.unproven.0,
+        last.unproven.1.as_millis(),
         last.doubled,
         last.journal.0,
         last.journal.1,
@@ -1546,7 +1573,7 @@ async fn legitimate_hand_overs_pass() {
         let counts = (
             verified.hand_overs,
             verified.residual.len(),
-            verified.unproven,
+            verified.unproven.0,
         );
         assert_eq!(counts, (1, 0, 0), "{}", verified.line("CRASH"));
     }
@@ -1590,7 +1617,7 @@ async fn a_release_lost_in_the_tail_is_residual_and_elsewhere_fails() {
         runs.push(node.cut(|_| false).await);
         if tail {
             let verified = verify(&data, &runs).await;
-            let counts = (verified.residual.len(), verified.unproven);
+            let counts = (verified.residual.len(), verified.unproven.0);
             assert_eq!(counts, (1, usize::from(lose)), "{}", verified.line("CRASH"));
         } else {
             let message = refused(data, runs).await;
