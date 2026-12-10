@@ -355,7 +355,7 @@ async fn node(dir: PathBuf, seed: u64) {
         let dropped = lease_store.derived().stats().dropped;
         if dropped != reported {
             reported = dropped;
-            writeln!(out, "DROPPED {dropped}").expect("stdout");
+            writeln!(out, "DROPPED {dropped} END").expect("stdout");
         }
         while waiting
             .front()
@@ -424,7 +424,7 @@ enum Event {
 /// One run of the log, from its `READY` line to its `CUT` marker: the node's hold of its
 /// lines, its clock, the highest lease revision before the run (`head`) and its node id; its
 /// ACK and REL lines in log order; the clock of its last clock line and the largest gap
-/// between two of them; and the history rows its writer dropped (informative).
+/// between two of them; and the history rows its writer dropped.
 #[derive(Debug, Clone, Default)]
 struct Logged {
     hold: u64,
@@ -468,8 +468,8 @@ impl Logged {
             };
             self.gap = self.gap.max(clock - self.last);
             self.last = clock;
-        } else if let Some(dropped) = line.strip_prefix("DROPPED ") {
-            let Ok(dropped) = dropped.parse() else {
+        } else if line.starts_with("DROPPED ") {
+            let Some(dropped) = whole(line, "DROPPED ").and_then(|count| count.parse().ok()) else {
                 return false;
             };
             self.dropped = dropped;
@@ -619,24 +619,6 @@ fn read_history(view: &dyn ReadView) -> Vec<(HistoryKey, LeaseEvent, Revision)> 
         .collect()
 }
 
-/// What the check of the ACKs looks up in the history: the address, the client, the end
-/// and the kind of every event.
-fn history_events(
-    history: &[(HistoryKey, LeaseEvent, Revision)],
-) -> HashSet<(Ipv4Addr, String, i128, String)> {
-    history
-        .iter()
-        .map(|(_, event, _)| {
-            (
-                event.addr,
-                hex(&event.client.identity()),
-                event.ends.unix_nanos(),
-                format!("{:?}", event.kind),
-            )
-        })
-        .collect()
-}
-
 /// The highest lease revision of `view`, the journal's oldest and newest revision, and the
 /// proposer's time of its newest change set.
 fn reach(view: &dyn ReadView) -> (u64, (u64, u64), i128) {
@@ -728,42 +710,48 @@ fn promised_delay() -> Duration {
 struct Verified {
     cuts: usize,
     node: String,
+    /// Claim 1: the ACKs checked.
     acks: usize,
-    rows: usize,
-    /// Claim 3: the excused ACKs and the largest age before the end of their cut.
-    excused: (usize, Duration),
-    /// Claim 2: the hand-overs to another client, and each residual one with its cause.
+    /// Claim 2: the hand-overs to another client, each residual one with its cause, and the
+    /// releases before a hand-over whose history row a cut lost (unproven releases).
     hand_overs: usize,
     residual: Vec<String>,
-    /// Clients with two bound rows (one from a commit without an ACK): counted only.
+    unproven: usize,
+    /// Claim 3: the excused ACKs and the largest age before the end of their cut.
+    excused: (usize, Duration),
+    /// Claim 4: the rows, and the clients with two bound rows (one from a commit without an
+    /// ACK): counted only.
+    rows: usize,
     doubled: usize,
     journal: (u64, u64),
     /// The largest gap between two clock lines of each run, in milliseconds.
     gaps: Vec<u128>,
-    dropped: u64,
 }
 
+/// The version of the check, in its result lines: a result of an older check does not count.
+const CHECK: u32 = 2;
+
 impl Verified {
-    /// The result line; the campaign counts `POWER-OFF OK cuts=<n>`.
+    /// The result line; the campaign counts `POWER-OFF OK check=2 cuts=<n>`.
     fn line(&self, name: &str) -> String {
         format!(
-            "{name} OK cuts={} node={} acks={} residual=[{}]; {} hand-overs to another client; \
-             {} history rows excused (the oldest {} ms before the end of its cut); {} rows \
-             equal the rebuilt table and the index; {} clients with a second bound row from a \
-             commit without an ACK; journal {}..{}; writer dropped {} rows; largest clock gap \
-             per run {:?} ms",
+            "{name} OK check={CHECK} cuts={} node={} acks={} residual=[{}]; {} hand-overs to \
+             another client, {} after a release whose history row a cut lost (unproven); {} \
+             history rows excused (the oldest {} ms before the end of its cut); {} rows equal \
+             the rebuilt table and the index; {} clients with a second bound row from a commit \
+             without an ACK; journal {}..{}; largest clock gap per run {:?} ms",
             self.cuts,
             self.node,
             self.acks,
             self.residual.join("; "),
             self.hand_overs,
+            self.unproven,
             self.excused.0,
             self.excused.1.as_millis(),
             self.rows,
             self.doubled,
             self.journal.0,
             self.journal.1,
-            self.dropped,
             self.gaps
         )
     }
@@ -789,10 +777,14 @@ impl Verified {
 ///    end. A hand-over (an acknowledged grant to another client, or a journal commit without an
 ///    ACK that moves another client's index entry) needs a commit on the address between
 ///    the holder's last ACK and the hand-over that moves no index entry: a holder's renewal
-///    or release on its row moves none, a hand-over moves the taker's. None fails. With the
-///    holder's `REL` logged it passes; without, it is residual when that commit lies above
-///    the highest ACK of its run (a release whose line the cut lost), and fails otherwise.
-///    A client told a new address while its hold on another is open fails, unless its own
+///    or release on its row moves none, a hand-over moves the taker's. None fails. That
+///    commit must be the holder's release: its history row (ADR 0031: it names the lease
+///    row's revision and the kind; the catch-up rebuilds the newest row of an address) says
+///    so, and a row of another kind fails. A missing row passes as unproven only when its
+///    cut lost it within the commit's wait and the promised delay (claim 3's excuse), and
+///    fails otherwise. With the holder's `REL` logged the hand-over passes; without, it is
+///    residual when that commit lies above the highest ACK of its run (a release whose line
+///    the cut lost), and fails otherwise. A client told a new address while its hold on another is open fails, unless its own
 ///    commit there came between (a cut lost its acknowledged row, or the clock stepped
 ///    back).
 /// 3. Every ACK has its history row after the start's catch-up (ADR 0030), or a later
@@ -803,13 +795,21 @@ impl Verified {
 ///
 /// Blind: a graceful shutdown or an unsafe disk cache (the lab must exclude both); a clock
 /// step inside a run; an edited log; a holder with a newer row elsewhere (a clock step);
-/// whether the holder's own commit was its release or a renewal (the journal records a
-/// put of the row for both; the guard of `batch::build` is what refuses a grant after a
-/// renewal); the end of a cut is its last lease commit, a little before the power-off. Two
-/// bound rows of one client are counted, not failed: a commit past the wait still lands.
+/// whether an unproven release was a release; the end of a cut is its last lease commit, a
+/// little before the power-off. Two bound rows of one client are counted, not failed: a
+/// commit past the wait still lands. A run whose writer dropped history rows (a full queue,
+/// by design) fails first: claims 2 and 3 do not hold at that load.
 #[allow(clippy::too_many_lines, reason = "the checks, read top to bottom")]
 async fn verify(dir: &Path, runs: &[Logged]) -> Verified {
     assert!(!runs.is_empty(), "the log holds no run");
+    for (index, run) in runs.iter().enumerate() {
+        assert!(
+            run.dropped == 0,
+            "the writer dropped {} rows in run {}: the history claim does not hold at this load",
+            run.dropped,
+            index + 1
+        );
+    }
     let node = std::fs::read_to_string(dir.join(NODE_ID_FILE))
         .unwrap_or_default()
         .trim()
@@ -833,9 +833,15 @@ async fn verify(dir: &Path, runs: &[Logged]) -> Verified {
         cuts: runs.len(),
         node: node.clone(),
         journal,
-        dropped: runs.last().map_or(0, |run| run.dropped),
         ..Verified::default()
     };
+    // The history rows by the revision of the lease row they record (ADR 0031).
+    let history = read_history(view.as_ref());
+    let recorded: HashMap<u64, &LeaseEvent> = history
+        .iter()
+        .filter_map(|(_, event, _)| Some((event.revision?.0, event)))
+        .collect();
+    let allowed = CommitSettings::default().commit_wait + promised_delay();
 
     // The campaign: the head chain, the node, the clocks and the tail of each run's log.
     let heads: Vec<u64> = runs
@@ -892,6 +898,11 @@ async fn verify(dir: &Path, runs: &[Logged]) -> Verified {
             .zip(&heads)
             .position(|(run, &cut)| run.head < revision && revision <= cut)
             .expect("every lease commit belongs to a run")
+    };
+    // How long before the end of its cut a commit was proposed.
+    let age = |revision: u64| {
+        let ended = at(heads[run_of(revision)]);
+        Duration::from_nanos(u64::try_from(ended - at(revision)).unwrap_or(0))
     };
 
     let mut rows = BTreeMap::new();
@@ -985,14 +996,6 @@ async fn verify(dir: &Path, runs: &[Logged]) -> Verified {
                         ack.revision
                     );
                 }
-                if let Some(&(holder, _)) = last.get(&ack.addr)
-                    && holder != client
-                    && holds
-                        .get(holder)
-                        .is_some_and(|(held, ..)| *held == ack.addr)
-                {
-                    holds.remove(holder);
-                }
                 holds.insert(client, (ack.addr, ack.revision, ack.ends));
                 last.insert(ack.addr, (client, ack.revision));
             }
@@ -1050,6 +1053,24 @@ async fn verify(dir: &Path, runs: &[Logged]) -> Verified {
                          (its ACK at revision {since}), with no commit of {held} between"
                     );
                 };
+                let proof = if let Some(event) = recorded.get(&release) {
+                    assert_eq!(
+                        (hex(&event.client.identity()), event.kind),
+                        (held.to_owned(), LeaseEventKind::Released),
+                        "{addr}: {held}'s commit at revision {release} before the grant to \
+                         {taker} at revision {revision} is not its release"
+                    );
+                    ""
+                } else {
+                    assert!(
+                        age(release) <= allowed,
+                        "{addr}: the history row of {held}'s commit at revision {release} before \
+                         the grant to {taker} at revision {revision} is missing beyond the \
+                         commit's wait and the promised delay: it may not be a release"
+                    );
+                    verified.unproven += 1;
+                    ", unproven"
+                };
                 if !released.contains(&since) {
                     let run = run_of(release);
                     assert!(
@@ -1061,7 +1082,7 @@ async fn verify(dir: &Path, runs: &[Logged]) -> Verified {
                     );
                     verified.residual.push(format!(
                         "{addr} {held}->{taker} (a release at revision {release} in the lost \
-                         tail of run {})",
+                         tail of run {}{proof})",
                         run + 1
                     ));
                 }
@@ -1074,37 +1095,30 @@ async fn verify(dir: &Path, runs: &[Logged]) -> Verified {
     // and the cut lost it within the commit's wait and the promised delay (ADR 0030). A
     // rebuilt row records the state of the lease row; a renewal's rebuilt row reads as a
     // grant.
-    let history = read_history(view.as_ref());
-    let events = history_events(&history);
-    let allowed = CommitSettings::default().commit_wait + promised_delay();
-    for (run, &cut) in runs.iter().zip(&heads) {
-        for ack in run.acks() {
-            let kinds = if ack.kind == "Renewed" {
-                vec![ack.kind.clone(), "Granted".to_owned()]
-            } else {
-                vec![ack.kind.clone()]
-            };
-            if kinds
-                .into_iter()
-                .any(|kind| events.contains(&(ack.addr, ack.identity.clone(), ack.ends, kind)))
-            {
-                continue;
-            }
-            assert!(
-                revisions[&(vrf, ack.addr)] > ack.revision,
-                "the history row of {ack:?} is missing"
-            );
-            let age = Duration::from_nanos(u64::try_from(at(cut) - at(ack.revision)).unwrap_or(0));
-            assert!(
-                age <= allowed,
-                "{ack:?} lost its history row {} ms before the end of its cut, beyond the \
-                 commit's wait and the promised delay ({} ms)",
-                age.as_millis(),
-                allowed.as_millis()
-            );
-            verified.excused.0 += 1;
-            verified.excused.1 = verified.excused.1.max(age);
+    for ack in &acks {
+        let found = recorded.get(&ack.revision).is_some_and(|event| {
+            let kind = format!("{:?}", event.kind);
+            (hex(&event.client.identity()), event.ends.unix_nanos())
+                == (ack.identity.clone(), ack.ends)
+                && (kind == ack.kind || ack.kind == "Renewed" && kind == "Granted")
+        });
+        if found {
+            continue;
         }
+        assert!(
+            revisions[&(vrf, ack.addr)] > ack.revision,
+            "the history row of {ack:?} is missing"
+        );
+        let age = age(ack.revision);
+        assert!(
+            age <= allowed,
+            "{ack:?} lost its history row {} ms before the end of its cut, beyond the commit's \
+             wait and the promised delay ({} ms)",
+            age.as_millis(),
+            allowed.as_millis()
+        );
+        verified.excused.0 += 1;
+        verified.excused.1 = verified.excused.1.max(age);
     }
 
     // 4. The rebuilt table equals the rows and the index.
@@ -1188,12 +1202,13 @@ async fn the_node_loses_no_acknowledged_lease() {
     }
     assert!(last.acks > 0, "the load produced ACKs");
     let summary = format!(
-        "CRASH OK: {kills} kills, {} ACKs checked, hold {hold} ms, {} residual hand-overs, {} \
-         hand-overs to another client, {} clients with a second bound row from a commit \
-         without an ACK, journal {}..{}, {} s",
+        "CRASH OK: {kills} kills, check={CHECK}, {} ACKs checked, hold {hold} ms, {} residual \
+         hand-overs, {} hand-overs to another client, {} after an unproven release, {} \
+         clients with a second bound row from a commit without an ACK, journal {}..{}, {} s",
         last.acks,
         last.residual.len(),
         last.hand_overs,
+        last.unproven,
         last.doubled,
         last.journal.0,
         last.journal.1,
@@ -1505,25 +1520,36 @@ async fn a_history_loss_beyond_the_promised_delay_fails() {
     assert!(message.contains("beyond the commit's wait"), "{message}");
 }
 
-/// The load's hand-overs pass: a release (acknowledged and logged) then another client's
-/// grant, and another client's grant after the first binding ended.
+/// The load's hand-overs pass: a release (acknowledged and logged, only logged, only
+/// acknowledged) then another client's grant, and another client's grant after the first
+/// binding ended.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn legitimate_hand_overs_pass() {
-    let dir = tempfile::tempdir().expect("a directory");
-    let data = dir.path().join("data");
-    let mut node = TestNode::open(&data).await;
-    grant(&mut node, 1, X).await;
-    release(&mut node, 1, X, true).await;
-    grant(&mut node, 2, X).await;
-    let past = Timestamp::now()
-        .checked_sub(Duration::from_secs(10))
-        .expect("a time");
-    node.commit(3, Y, LeaseEventKind::Granted, past, plus(past, 5_000))
-        .await;
-    grant(&mut node, 4, Y).await;
-    let runs = vec![node.cut(|_| false).await];
-    let verified = verify(&data, &runs).await;
-    assert_eq!((verified.hand_overs, verified.residual.len()), (1, 0));
+    for (logged, acknowledged) in [(true, true), (true, false), (false, true)] {
+        let dir = tempfile::tempdir().expect("a directory");
+        let data = dir.path().join("data");
+        let mut node = TestNode::open(&data).await;
+        grant(&mut node, 1, X).await;
+        release(&mut node, 1, X, logged).await;
+        if !acknowledged {
+            node.run.events.pop();
+        }
+        grant(&mut node, 2, X).await;
+        let past = Timestamp::now()
+            .checked_sub(Duration::from_secs(10))
+            .expect("a time");
+        node.commit(3, Y, LeaseEventKind::Granted, past, plus(past, 5_000))
+            .await;
+        grant(&mut node, 4, Y).await;
+        let runs = vec![node.cut(|_| false).await];
+        let verified = verify(&data, &runs).await;
+        let counts = (
+            verified.hand_overs,
+            verified.residual.len(),
+            verified.unproven,
+        );
+        assert_eq!(counts, (1, 0, 0), "{}", verified.line("CRASH"));
+    }
 }
 
 /// A release whose `REL` line was logged but whose commit never landed, then another
@@ -1544,31 +1570,60 @@ async fn a_logged_release_without_its_commit_fails() {
 }
 
 /// A release whose lines the cut lost (no ACK, no `REL`) is residual when it lies above the
-/// highest ACK of its run, and fails when an ACK of the run came after it.
+/// highest ACK of its run, unproven as well when the cut lost its history row, and fails
+/// when an ACK of the run came after it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_release_lost_in_the_tail_is_residual_and_elsewhere_fails() {
-    for tail in [true, false] {
+    for (tail, lose) in [(true, false), (true, true), (false, false)] {
         let dir = tempfile::tempdir().expect("a directory");
         let data = dir.path().join("data");
         let mut node = TestNode::open(&data).await;
         grant(&mut node, 1, X).await;
-        release(&mut node, 1, X, false).await;
+        let released = release(&mut node, 1, X, false).await.revision;
         node.run.events.pop();
         if !tail {
             grant(&mut node, 3, Y).await;
         }
-        let mut runs = vec![node.cut(|_| false).await];
+        let mut runs = vec![node.cut(|revision| lose && revision == released).await];
         let mut node = TestNode::open(&data).await;
         grant(&mut node, 2, X).await;
         runs.push(node.cut(|_| false).await);
         if tail {
             let verified = verify(&data, &runs).await;
-            assert_eq!(verified.residual.len(), 1, "{}", verified.line("CRASH"));
+            let counts = (verified.residual.len(), verified.unproven);
+            assert_eq!(counts, (1, usize::from(lose)), "{}", verified.line("CRASH"));
         } else {
             let message = refused(data, runs).await;
             assert!(message.contains("below the highest ACK"), "{message}");
         }
     }
+}
+
+/// A renewal whose ACK the cut lost, then another client's grant (here written past the
+/// guard): the holder's commit before the hand-over moves no index entry, but its history
+/// row says it was no release.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_renewal_before_a_hand_over_fails() {
+    let dir = tempfile::tempdir().expect("a directory");
+    let data = dir.path().join("data");
+    let mut node = TestNode::open(&data).await;
+    grant(&mut node, 1, X).await;
+    let now = Timestamp::now();
+    node.commit(
+        1,
+        X,
+        LeaseEventKind::Renewed,
+        now,
+        plus(now, LEASE_SECS * 1_000),
+    )
+    .await;
+    node.run.events.pop();
+    let mut run = node.cut(|_| false).await;
+    let taken = forge(&data, 2, X, LeaseEventKind::Granted, Timestamp::now()).await;
+    run.events.push(Event::Ack(taken));
+    run.last = Timestamp::now().unix_nanos();
+    let message = refused(data, vec![run]).await;
+    assert!(message.contains("is not its release"), "{message}");
 }
 
 /// An acknowledged binding overwritten by a commit without an ACK of another client (here
@@ -1640,7 +1695,8 @@ async fn a_wrong_ack_fails() {
 
 /// The campaign's chain: a first run that did not start empty, a run of another node, an
 /// ACK above its cut (the cut lost it), a log that ends long before its cut, a journal
-/// trimmed past the start.
+/// trimmed past the start, a writer that dropped history rows, a clock that stepped back
+/// across a reboot, an ACK at or below its run's start.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_broken_campaign_fails() {
     for (case, expected) in [
@@ -1649,12 +1705,27 @@ async fn a_broken_campaign_fails() {
         (2, "lies outside the run's revisions"),
         (3, "before its cut"),
         (4, "does not reach back"),
+        (5, "the writer dropped 3 rows in run 1"),
+        (6, "stepped back"),
+        (7, "lies outside the run's revisions"),
     ] {
         let dir = tempfile::tempdir().expect("a directory");
         let data = dir.path().join("data");
         let mut node = TestNode::open(&data).await;
         let mut ack = grant(&mut node, 1, X).await;
         let mut run = node.cut(|_| false).await;
+        // Cases 6 and 7 add a second run from the first one's head: its clock from before
+        // that head's commit, or the first run's ACK again (at the second run's head).
+        let second = Logged {
+            head: ack.revision,
+            clock: if case == 6 { run.clock } else { run.last },
+            events: if case == 7 {
+                run.events.clone()
+            } else {
+                Vec::new()
+            },
+            ..run.clone()
+        };
         match case {
             0 => run.head = 1,
             1 => run.node = "7".to_owned(),
@@ -1663,6 +1734,8 @@ async fn a_broken_campaign_fails() {
                 run.events.push(Event::Ack(ack));
             }
             3 => run.last -= 10_000_000_000,
+            5 => run.dropped = 3,
+            6 | 7 => {}
             _ => {
                 // The shipped limits on a small journal: one more change set trims the rest.
                 let mut config = store_config(&data);
@@ -1675,7 +1748,11 @@ async fn a_broken_campaign_fails() {
                 raft.shutdown().await.expect("shuts down");
             }
         }
-        let message = refused(data, vec![run]).await;
+        let mut runs = vec![run];
+        if case >= 6 {
+            runs.push(second);
+        }
+        let message = refused(data, runs).await;
         assert!(message.contains(expected), "{message}");
     }
 }
@@ -1722,9 +1799,10 @@ fn the_log_is_read_strictly() {
 }
 
 /// A history row written before ADR 0031 (a whole `LeaseEvent` as a CBOR map, put as raw
-/// octets) decodes next to a lean one and is counted by the reading the crash check uses.
+/// octets) decodes next to a lean one; only the lean one names the lease revision the crash
+/// check matches by (a campaign starts empty, so it writes no row of the old shape).
 #[tokio::test]
-async fn a_history_row_of_the_old_shape_is_read_and_counted() {
+async fn a_history_row_of_the_old_shape_is_read() {
     let store = lease_support::mem_store();
     let (vrf, scope) = (vrf_id(), scope_id());
     let event = |second: u64, last: u8, kind, hostname: Option<&str>| LeaseEvent {
@@ -1778,13 +1856,4 @@ async fn a_history_row_of_the_old_shape_is_read_and_counted() {
     assert_eq!(read_lean.hostname, None);
     assert_eq!(read_lean.names, None);
     assert_eq!(read_lean.revision, Some(Revision(5)));
-    let events = history_events(&history);
-    for expected in [&old, &lean] {
-        assert!(events.contains(&(
-            expected.addr,
-            hex(&expected.client.identity()),
-            expected.ends.unix_nanos(),
-            format!("{:?}", expected.kind),
-        )));
-    }
 }

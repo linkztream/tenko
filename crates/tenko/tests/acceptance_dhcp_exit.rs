@@ -196,9 +196,12 @@ fn e24_dhcp_07_twenty_kills_lose_no_acknowledged_lease() {
         "E24 (DHCP-07), M32: {} carries `{line}`, not `Verdict: PASS`",
         path.display()
     );
+    // The summary line of the current check: a result of an older check does not count.
     assert!(
-        text.contains("20 kills"),
-        "E24 (DHCP-07), M32: {} does not record the twenty kills",
+        text.lines()
+            .any(|line| line.starts_with("CRASH OK: 20 kills, check=2, ")
+                && line.contains(" residual hand-overs")),
+        "E24 (DHCP-07), M32: {} does not record twenty kills checked by the current check",
         path.display()
     );
 }
@@ -224,12 +227,12 @@ fn e24_ops_02_five_power_offs_of_the_lab_vm_lose_no_acknowledged_lease() {
 }
 
 /// The cuts of the campaign: the largest `cuts=` of a line that starts with `POWER-OFF OK
-/// cuts=` (the result line of `verify_after_power_off`, which checks every cut of the log
-/// from the start); a line of prose never starts so.
+/// check=2 cuts=` (the result line of the current `verify_after_power_off`, which checks
+/// every cut of the log from the start); a line of prose or of an older check never starts so.
 fn power_off_cuts(text: &str) -> u64 {
     text.lines()
         .filter_map(|line| {
-            let rest = line.strip_prefix("POWER-OFF OK cuts=")?;
+            let rest = line.strip_prefix("POWER-OFF OK check=2 cuts=")?;
             rest.split(' ').next()?.parse().ok()
         })
         .max()
@@ -238,11 +241,12 @@ fn power_off_cuts(text: &str) -> u64 {
 
 #[test]
 fn only_the_result_line_counts_power_offs() {
-    let procedure = "It prints `POWER-OFF OK cuts=<n> node=<id>`. POWER-OFF OK cuts=9\n\
-                     POWER-OFF OK run 5: residual 0\n";
+    let procedure = "It prints `POWER-OFF OK check=2 cuts=<n>`. POWER-OFF OK check=2 cuts=9\n\
+                     POWER-OFF OK run 5: residual 0\n\
+                     POWER-OFF OK cuts=9 node=1 acks=9 residual=[]\n";
     assert_eq!(power_off_cuts(procedure), 0);
-    let lines = "POWER-OFF OK cuts=4 node=1 acks=9 residual=[]\n\
-                 POWER-OFF OK cuts=5 node=1 acks=12 residual=[]\n";
+    let lines = "POWER-OFF OK check=2 cuts=4 node=1 acks=9 residual=[]\n\
+                 POWER-OFF OK check=2 cuts=5 node=1 acks=12 residual=[]\n";
     assert_eq!(power_off_cuts(lines), 5);
 }
 
