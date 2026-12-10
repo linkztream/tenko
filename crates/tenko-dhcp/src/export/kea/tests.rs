@@ -886,13 +886,15 @@ fn an_empty_configuration_is_still_a_configuration() {
 
 // WP14.2: Kea matches an identifier exactly and has none for "any type octet".
 /// A reservation by Windows' key of six octets goes to Kea as a `hw-address` with a partial
-/// finding; one of another length is left out with a loss finding.
+/// finding; one of another length is left out with a loss finding, and so is a MAC
+/// reservation of a six-octet key of the subnet, which Tenko serves after the key's.
 #[test]
 fn kea_export_lists_a_windows_reservation_as_a_loss() {
     let mut lab = Lab::new();
     let lan = lab.lan;
-    // A six-octet key is a hw-address; a seven-octet one, and one that is the MAC address of
-    // another reservation of the subnet (Kea refuses two hosts of one hw-address), are lost.
+    // A six-octet key is a hw-address, also one that is the MAC address of another
+    // reservation of the subnet (Kea refuses two hosts of one hw-address, so that MAC
+    // reservation is lost); a seven-octet key is lost.
     lab.host(
         "laptop",
         AssignmentMode::Reserved,
@@ -929,24 +931,16 @@ fn kea_export_lists_a_windows_reservation_as_a_loss() {
     let marked: Vec<&Value> = reservations
         .iter()
         .filter(|entry| {
-            ["192.0.2.84", "192.0.2.85", "192.0.2.86"]
+            ["192.0.2.84", "192.0.2.85", "192.0.2.86", "192.0.2.87"]
                 .contains(&entry["ip-address"].as_str().unwrap_or_default())
         })
         .collect();
     assert_eq!(
         marked,
         [
-            &json!({"hw-address": "0a:1b:2c:3d:4e:5f", "ip-address": "192.0.2.84", "hostname": "six"})
+            &json!({"hw-address": "0a:1b:2c:3d:4e:5f", "ip-address": "192.0.2.84", "hostname": "six"}),
+            &json!({"hw-address": "00:00:5e:00:53:42", "ip-address": "192.0.2.86", "hostname": "shadowed"}),
         ]
-    );
-    let laptop = json!("00:00:5e:00:53:42");
-    assert_eq!(
-        reservations
-            .iter()
-            .filter(|entry| entry["hw-address"] == laptop)
-            .count(),
-        1,
-        "{reservations:?}"
     );
     let count = |code: &str| {
         out.report
@@ -955,7 +949,7 @@ fn kea_export_lists_a_windows_reservation_as_a_loss() {
             .filter(|entry| entry.code == code)
             .count()
     };
-    assert_eq!(count("export.kea.reservation.windows_key_partial"), 1);
+    assert_eq!(count("export.kea.reservation.windows_key_partial"), 2);
     assert_eq!(count("export.kea.reservation.windows_key"), 2);
     assert_eq!(count(codes::RESERVATION_NO_IDENTITY), 0);
 }

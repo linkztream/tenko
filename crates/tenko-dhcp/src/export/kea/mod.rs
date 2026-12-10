@@ -150,7 +150,8 @@ pub mod codes {
     pub const RESERVATION_NO_IDENTITY: &str = "export.kea.reservation.no_identity";
     /// A reservation by Windows' key of six octets: Kea's `hw-address` holds it for one form.
     pub const RESERVATION_WINDOWS_KEY_PARTIAL: &str = "export.kea.reservation.windows_key_partial";
-    /// A reservation by Windows' key of another length: Kea has no identifier for it.
+    /// A reservation left out for Windows' key: a key of another length, which Kea has no
+    /// identifier for, or a MAC reservation of a six-octet key of the subnet.
     pub const RESERVATION_WINDOWS_KEY: &str = "export.kea.reservation.windows_key";
     /// The scopes of a shared network differ in the authoritative flag.
     pub const SHARED_AUTHORITATIVE: &str = "export.kea.shared_network.authoritative";

@@ -318,22 +318,11 @@ fn reservations(cx: &mut Cx<'_>, scope: &ScopeImage) -> Vec<Value> {
                 colon_hex(key)
             );
             let place = at("reservation", reservation.addr);
-            // Kea refuses two hosts of one hw-address in a subnet, and Tenko serves a MAC
-            // reservation of the key before this one to a client without option 61.
-            let by_mac = cx.built.image.reservations().iter().any(|other| {
-                other.scope == scope.prefix
-                    && matches!(other.identity.as_slice(), [0, _, mac @ ..] if mac == key)
-            });
-            if key.len() != 6 || by_mac {
-                let why = if by_mac {
-                    "the MAC address of another reservation of the subnet, which Kea refuses twice and Tenko serves first to a client without option 61"
-                } else {
-                    "which Kea cannot match"
-                };
+            if key.len() != 6 {
                 cx.report.push(
                     place,
                     codes::RESERVATION_WINDOWS_KEY,
-                    format!("{what}, {why}: the reservation is left out"),
+                    format!("{what}, which Kea cannot match: the reservation is left out"),
                 );
                 continue;
             }
@@ -351,7 +340,25 @@ fn reservations(cx: &mut Cx<'_>, scope: &ScopeImage) -> Vec<Value> {
                     entry.insert("client-id".into(), json!(colon_hex(client_id)));
                 }
                 Some((0, rest)) if rest.len() > 1 => {
-                    entry.insert("hw-address".into(), json!(colon_hex(&rest[1..])));
+                    let mac = &rest[1..];
+                    // Kea refuses two hosts of one hw-address in a subnet, and Tenko serves a
+                    // reservation by Windows' key of this MAC address before this one.
+                    let by_key = cx.built.image.reservations().iter().any(|other| {
+                        other.scope == scope.prefix && other.windows_key() == Some(mac)
+                    });
+                    if by_key {
+                        cx.report.push(
+                            at("reservation", reservation.addr),
+                            codes::RESERVATION_WINDOWS_KEY,
+                            format!(
+                                "the reservation of {} is keyed by the MAC address {}, Windows' key of another reservation of the subnet, which Kea refuses twice and Tenko serves first: the reservation is left out",
+                                reservation.addr,
+                                colon_hex(mac)
+                            ),
+                        );
+                        continue;
+                    }
+                    entry.insert("hw-address".into(), json!(colon_hex(mac)));
                 }
                 _ => continue,
             }
