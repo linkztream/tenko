@@ -38,6 +38,8 @@ Contents:
 
 ### 1.2 Exit criteria
 
+The state of each criterion, with its evidence on `main`, is in [windows-takeover-status.md](windows-takeover-status.md).
+
 | # | Check | Requirements | Package |
 |---|---|---|---|
 | E72 | The exporter: on PowerShell 5.1 (a hosted Windows runner) and 7 (Linux and Windows runners), the Pester suite over recorded cmdlet output with documentation addresses produces the fixture IR byte for byte, puts every policy, superscope, failover relationship, scope delay and filter entry Tenko cannot match in the loss report with its source location, carries the enabled filter lists (amended 2026-11-21), refuses to start as a member of a privileged group, and `-Once` prints the IR and the loss report without pushing; PSScriptAnalyzer reports nothing above its rule file; the install script registers the task under the given account and stores the token with DPAPI for that account only | MIG-01, MIG-08 | WP14.1 |
