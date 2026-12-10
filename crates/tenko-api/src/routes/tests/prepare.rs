@@ -4,7 +4,7 @@
 //! approval; everything a push names is checked as a stranger's input, and a sitting never
 //! removes or rebuilds what it prepared itself. Its reservations touch only the run's own
 //! objects: new reserved hosts, the run's hosts following the mirror, and their deletion
-//! without cascade; an attach to a person's host stays a row.
+//! without cascade; a row that would change a person's object stays a decision.
 
 use std::{fmt::Debug, net::IpAddr, sync::Arc};
 

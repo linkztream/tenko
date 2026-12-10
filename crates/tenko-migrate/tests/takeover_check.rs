@@ -1075,7 +1075,7 @@ async fn takeover_refuses_an_unwritten_reservation_row() {
     lab.check().await.expect("ready");
 }
 
-/// The refusal of unwritten reservations says to prepare again or settle the attach rows
+/// The refusal of unwritten reservations says to prepare again
 /// (never to change Windows), and names the count and at most the first 20 addresses.
 #[tokio::test]
 async fn an_unwritten_reservation_refusal_is_bounded_and_says_what_to_do() {
@@ -1103,7 +1103,7 @@ async fn an_unwritten_reservation_refusal_is_bounded_and_says_what_to_do() {
     assert_eq!(
         error.detail,
         format!(
-            "22 reservations of the scope are not written by the prepare or wait for a person ({}): prepare the scope again (where a row waits for a later sitting, approve a new sitting first), or settle the attach rows of its diff",
+            "22 reservations of the scope are not written by the prepare ({}): prepare the scope again (where a row waits for a later sitting, approve a new sitting first)",
             first.join(",")
         )
     );

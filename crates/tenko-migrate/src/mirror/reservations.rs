@@ -186,10 +186,8 @@ enum Form {
     ClientId,
     /// An earlier build's row of the run: `client_id` S itself.
     Raw,
-    /// An identity of another key.
+    /// An identity of another key, or none.
     Other,
-    /// No identity.
-    Bare,
 }
 
 /// The facts a row's cell is read from: A, K, who, K's form (else B's), whether B's host and
@@ -222,14 +220,15 @@ enum Verdict {
     Conflict(Edit),
 }
 
-/// The cells guard 5 runs for: the run's interface that converts (2, 7) and a person's that
-/// the conflict's edit binds R to (3, 6). Cell 5's deletion leads to 2, which checks.
-const TWICE: [u8; 4] = [2, 3, 6, 7];
+/// The cells guard 5 runs for: every cell whose K reserves R now, or would after the cell's
+/// conversion or its edit. The deletions of 5, 8 and 15 lead to cell 2, which checks.
+const TWICE: [u8; 9] = [2, 3, 6, 7, 9, 10, 11, 12, 16];
 
 /// The decision table (its cells numbered as in the design): one arm per cell, no guard and no
 /// catch-all, so a changed answer changes a cell. A combination [`Context::classify`] never
-/// produces falls into the arm whose pattern holds it (the table test lists them).
-#[deny(clippy::wildcard_enum_match_arm)]
+/// produces falls into the arm whose pattern holds it (the table test lists them). A `_` stands
+/// for a fact the cell does not read; a new variant of `By` or `Form` fails the table test's
+/// exhaustive matches until the test enumerates it, so it cannot join those arms unseen.
 const fn cell(facts: Facts) -> (u8, Verdict) {
     use At::{Bound, Nothing, Unbound};
     use By::{Person, Run, RunAll};
@@ -251,7 +250,7 @@ const fn cell(facts: Facts) -> (u8, Verdict) {
             (11, Verdict::Conflict(Edit::Reserve))
         }
         // Owner decision: a person's client-identifier row is blocked.
-        (Bound, OnB, Run | Person, Form::ClientId | Form::Other | Form::Bare, _, _) => {
+        (Bound, OnB, Run | Person, Form::ClientId | Form::Other, _, _) => {
             (12, Verdict::Conflict(Edit::Rekey))
         }
         (Bound, Nowhere, RunAll, _, _, true) => (13, Verdict::Convert),
@@ -294,7 +293,7 @@ fn conflict(
     let (why, edit) = match edit {
         Edit::Create => (
             format!("it holds no address {ip}, so Tenko would not reserve that address for the client"),
-            format!("create address {ip} on that interface where a prefix contains it, else remove that identity from the interface"),
+            format!("create address {ip} on that interface where a prefix contains it, else remove that identity from the interface, which also changes its other reservations"),
         ),
         Edit::Bind => (
             match bound {
@@ -504,6 +503,10 @@ impl Context {
             && attached(view, host.id, interface.id)?.is_none())
     }
 
+    /// Whether the run made and last changed the object of `meta`. Known residual: a prefix
+    /// that adopts an address stamps it with the run's move, so a person's earlier edit of a
+    /// run address reads as the run's, and the prepare may then update it or delete it with
+    /// its DNS name.
     fn own(&self, meta: &Meta) -> bool {
         self.run.is_some()
             && meta.created.by.delegation() == self.run
@@ -564,7 +567,7 @@ impl Context {
             (Some(_), _, _) => Form::ClientId,
             (None, Some(_), _) => Form::Mac,
             (None, None, Some(_)) => Form::Marked,
-            (None, None, None) => Form::Bare,
+            (None, None, None) => Form::Other,
         };
         (form, key_of(interface))
     }
@@ -663,10 +666,10 @@ impl Context {
                 .iter()
                 .filter(|a| reserves(a.status) && scope.contains(&a.ip))
             {
+                // Judged as if the host were reserved (cell 11's edit makes it so); only `goes`
+                // reads the mode, and only the run's reserved host's address goes.
                 let removed = !mirrored.contains(&(scope, a.ip));
-                if host.mode == AssignmentMode::Reserved
-                    && !self.goes(view, removed, (a, held, host))?
-                {
+                if !self.goes(view, removed, (a, held, host))? {
                     stays.push(a.ip);
                 }
             }
@@ -781,16 +784,10 @@ impl Context {
         // The cell turns on K, else on B, whose form against S is another key or none.
         let turns = match (&holder, &bound) {
             (Some((i, h, form)), _) => Some((i, h, *form)),
-            (None, Some((i, h))) => {
-                let form = match self.form(i, Some(&h.meta)).0 {
-                    Form::Bare => Form::Bare,
-                    _ => Form::Other,
-                };
-                Some((i, h, form))
-            }
+            (None, Some((i, h))) => Some((i, h, Form::Other)),
             (None, None) => None,
         };
-        let (by, form) = turns.map_or((By::Person, Form::Bare), |(i, h, form)| {
+        let (by, form) = turns.map_or((By::Person, Form::Other), |(i, h, form)| {
             let address = address.as_ref().is_some_and(|a| self.own(&a.meta));
             let by = match (self.own(&h.meta) && self.own(&i.meta), address) {
                 (false, _) => By::Person,
@@ -1130,7 +1127,7 @@ pub(super) fn planned(
         )?;
         let class = if keys[i].as_ref().is_some_and(|key| twice.contains(key)) {
             Class::Refuse(
-                "the client's identity or its host is in more than one reservation of the run, so the outcome would depend on which scope runs first (14)".to_owned(),
+                "the client's key is in more than one reservation of one scope of the run, so the outcome would depend on which is written first (14)".to_owned(),
                 None,
             )
         } else {
@@ -1308,7 +1305,7 @@ mod tests {
     const HOLDS: &[Form] = &[Form::Marked, Form::Mac, Form::ClientId, Form::Raw];
     const PERSONS: &[Form] = &[Form::Marked, Form::Mac, Form::ClientId];
     /// B's form when no interface holds S.
-    const ELSE: &[Form] = &[Form::Other, Form::Bare];
+    const ELSE: &[Form] = &[Form::Other];
     const RUN: &[By] = &[By::Run, By::RunAll];
 
     /// The table, as the design writes it (owner decisions: cells 4, 10 and 12).
@@ -1318,7 +1315,7 @@ mod tests {
             &[At::Nothing],
             &[Holder::Nowhere],
             &[By::Person],
-            &[Form::Bare],
+            &[Form::Other],
             NO,
             NO,
         ),
@@ -1345,7 +1342,7 @@ mod tests {
             &[At::Unbound],
             &[Holder::Nowhere],
             &[By::Person],
-            &[Form::Bare],
+            &[Form::Other],
             NO,
             NO,
         ),
@@ -1460,22 +1457,16 @@ mod tests {
             (!bound && k == Holder::OnB, "K is B only when B exists"),
             (!bound && (res || alone), "res and alone read B"),
             (
-                !bound && !held && (by, form) != (By::Person, Form::Bare),
+                !bound && !held && (by, form) != (By::Person, Form::Other),
                 "no interface to read",
             ),
-            (
-                held && matches!(form, Form::Other | Form::Bare),
-                "K holds S",
-            ),
+            (held && form == Form::Other, "K holds S"),
             (
                 held && form == Form::Raw && by == By::Person,
                 "a raw row is the run's by stamps",
             ),
             (at == At::Nothing && by == By::RunAll, "no address to own"),
-            (
-                bound && !held && !matches!(form, Form::Other | Form::Bare),
-                "B holding S is K",
-            ),
+            (bound && !held && form != Form::Other, "B holding S is K"),
             (held && alone, "alone is read only without K"),
         ]
         .into_iter()
@@ -1486,6 +1477,13 @@ mod tests {
     /// held by exactly one row of the design's table, and [`cell`] gives that row's cell.
     #[test]
     fn every_combination_of_the_facts_maps_to_one_cell_of_the_table() {
+        // No `_`: a new variant fails to compile here until the loops below enumerate it.
+        let _ = |by: By, form: Form| match (by, form) {
+            (
+                By::Person | By::Run | By::RunAll,
+                Form::Marked | Form::Mac | Form::ClientId | Form::Raw | Form::Other,
+            ) => (),
+        };
         let (mut reachable, mut never) = (0, BTreeMap::<&str, usize>::new());
         for at in [At::Nothing, At::Unbound, At::Bound] {
             for k in [Holder::Nowhere, Holder::OnB, Holder::Apart] {
@@ -1496,7 +1494,6 @@ mod tests {
                         Form::ClientId,
                         Form::Raw,
                         Form::Other,
-                        Form::Bare,
                     ] {
                         for res in [false, true] {
                             for alone in [false, true] {
@@ -1529,9 +1526,9 @@ mod tests {
                 }
             }
         }
-        // 648 combinations: the reachable ones, and the others by their first reason.
-        assert_eq!(reachable + never.values().sum::<usize>(), 648);
-        assert_eq!(reachable, 88, "{never:?}");
+        // 540 combinations: the reachable ones, and the others by their first reason.
+        assert_eq!(reachable + never.values().sum::<usize>(), 540);
+        assert_eq!(reachable, 76, "{never:?}");
         // The cells name their verdicts as the design does.
         for (n, a, h, b, f, r, l) in TABLE {
             let (_, verdict) = cell((a[0], h[0], b[0], f[0], r[0], l[0]));
@@ -1649,7 +1646,7 @@ mod tests {
             };
             assert_eq!(cx.form(&interface, None).0, Form::ClientId);
             interface.client_id = None;
-            assert_eq!(cx.form(&interface, None), (Form::Bare, None));
+            assert_eq!(cx.form(&interface, None), (Form::Other, None));
         }
     }
 

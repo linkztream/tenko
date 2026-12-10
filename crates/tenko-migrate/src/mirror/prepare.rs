@@ -3,8 +3,9 @@
 //! its one pool range, then in one DHCP batch the scope, disabled and not authoritative, with
 //! the snapshot's lease time and DDNS flags and its distinct exclusions. Then the reservations
 //! that touch only the run's own objects ([`writes`]): a new reserved host per new
-//! reservation, and the run's hosts follow the mirror; an attach to a person's host is not
-//! written. Nothing is served and no lease is touched; options and filters are not written.
+//! reservation, and the run's hosts follow the mirror; a person's host, interface or address
+//! is never written. Nothing is served and no lease is touched; options and filters are not
+//! written.
 //!
 //! The snapshot is a push, so everything taken from it is checked first: the scope is in the
 //! run's plan (the route's check), no loss of the scope is open and no row needs a decision,
@@ -396,7 +397,7 @@ impl MirrorService {
 
     /// Writes the reservations of the run's scope at `prefix`: classified ([`reservations`])
     /// against IPAM as it is after the scope write, refused while a row needs a decision, and
-    /// the run's own changes written in chunks ([`writes`]). An attach row is not written.
+    /// the run's own changes written in chunks ([`writes`]).
     async fn reserve(
         &self,
         cx: &RequestCtx,

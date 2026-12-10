@@ -591,6 +591,36 @@ async fn manual(lab: &Lab, zone: ZoneId, owner: &str, rtype: Rtype, data: Record
         .expect("manual record");
 }
 
+/// A takeover's decision row says to delete a person's address: its DNS name and the
+/// records IPAM made from it go, and a record written by hand at the same name stays.
+#[tokio::test]
+async fn deleting_an_address_removes_the_records_ipam_made_and_keeps_a_hand_written_one() {
+    let lab = lab().await;
+    let zone = lab.zone("example.test").await;
+    lab.network("192.0.2.0/24").await;
+    let gone = lab.named("192.0.2.10", "nas01.example.test").await;
+    let note = RecordData::Txt {
+        strings: vec![tenko_core::dns::TextBytes(b"rack 4".to_vec())],
+    };
+    manual(&lab, zone, "nas01.example.test", Rtype::TXT, note.clone()).await;
+    assert_eq!(actuate(&lab).await, Vec::<String>::new());
+    assert_eq!(lab.rrsets("example.test").await.len(), 2);
+    assert_eq!(lab.rrsets("2.0.192.in-addr.arpa").await.len(), 1);
+
+    run(&lab.ipam, vec![delete(gone.into())]).await;
+    assert_eq!(actuate(&lab).await, Vec::<String>::new());
+    assert_eq!(
+        lab.rrsets("example.test").await,
+        [(
+            "nas01.example.test".to_owned(),
+            Rtype::TXT,
+            Origin::Manual,
+            vec![note]
+        )]
+    );
+    assert_eq!(lab.rrsets("2.0.192.in-addr.arpa").await, []);
+}
+
 /// An unserved secondary (a takeover run's copy) answers nothing, so the parent still
 /// answers its names and IPAM writes them there.
 #[tokio::test]

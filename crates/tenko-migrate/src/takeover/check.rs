@@ -8,7 +8,7 @@
 //! |---|---|
 //! | an IPv6 scope | `migrate.takeover.diff` (`family`) |
 //! | open loss entries, a row to decide | `migrate.takeover.losses`, `migrate.takeover.diff` |
-//! | a reservation row to create, update or attach (the prepare has not written it) | `migrate.takeover.diff` (the count and the first 20 addresses) |
+//! | a reservation row to create or update (the prepare has not written it) | `migrate.takeover.diff` (the count and the first 20 addresses) |
 //! | Tenko's scope missing, switched on, or authoritative | `dhcp.scope.not_found`, `migrate.takeover.scope_enabled`, `migrate.takeover.diff` (`authoritative`) |
 //! | a scope wider than [`MIN_PREFIX`] | `migrate.takeover.diff` (`prefix`) |
 //! | a mirror of the scope not in the window, or a push with another configuration than the window bound | `migrate.run.binding` (`missing`, `hash`) |

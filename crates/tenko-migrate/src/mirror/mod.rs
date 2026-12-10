@@ -220,10 +220,8 @@ pub enum DiffAction {
     /// Remove it from Tenko's scope; for a reservation, the prepare deletes only what the run
     /// created and nobody else changed, and never with a cascade.
     Remove,
-    /// Attach to the IPAM host that already holds the reservation's MAC address, client
-    /// identifier or address: a host, interface or address a person made, never changed by
-    /// the run so far. `tenko` names every value before, `mirror` every value after. The
-    /// prepare does not write it yet, so the row stands and the takeover waits for it.
+    /// Attach to a person's IPAM host. Nothing produces it any more (a reservation that would
+    /// change a person's object is a decision); it stays in the API for compatibility.
     Attach,
     /// Nothing: the two agree.
     Keep,
@@ -485,7 +483,7 @@ impl fmt::Display for MirrorError {
             ),
             Self::Unwritten { count, items } => write!(
                 f,
-                "{count} reservations of the scope are not written by the prepare or wait for a person ({items}): prepare the scope again (where a row waits for a later sitting, approve a new sitting first), or settle the attach rows of its diff"
+                "{count} reservations of the scope are not written by the prepare ({items}): prepare the scope again (where a row waits for a later sitting, approve a new sitting first)"
             ),
             Self::Losses { scope, count } => write!(
                 f,

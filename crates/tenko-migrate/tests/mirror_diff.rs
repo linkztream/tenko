@@ -911,6 +911,22 @@ fn collision(case: &str) -> (Tenko, Option<MirrorId>, Vec<IrReservation>) {
             );
             one
         }
+        "5 a reserved host holds the address and another of the scope" => {
+            let eth0 = t.host("nas01", Reserved, Some(mac(1)), None, Some((&p, IP)));
+            t.address(&p, "192.0.2.20", Some(eth0));
+            one
+        }
+        "5 the identity reserves another address of the scope, the address on another host" => {
+            t.host(
+                "nas01",
+                Reserved,
+                Some(mac(1)),
+                None,
+                Some((&p, "192.0.2.20")),
+            );
+            t.host("nas02", Static, None, None, Some((&p, IP)));
+            one
+        }
         "6 the address on an interface without identity" => {
             t.host("nas01", Static, None, None, Some((&p, IP)));
             one
@@ -999,6 +1015,16 @@ async fn each_collision_case_gives_its_row() {
         ),
         (
             "5 the identity reserves another address of the scope, the address unbound",
+            IP,
+            Some("decide (5)"),
+        ),
+        (
+            "5 a reserved host holds the address and another of the scope",
+            IP,
+            Some("decide (5)"),
+        ),
+        (
+            "5 the identity reserves another address of the scope, the address on another host",
             IP,
             Some("decide (5)"),
         ),
@@ -1316,7 +1342,7 @@ async fn one_key_in_two_mirrors_is_refused() {
 /// M2: a row with the interface's client identifier and another MAC address is the
 /// operator's: a row with both fields is refused whatever IPAM holds.
 #[tokio::test]
-async fn an_attach_never_replaces_a_persons_mac_address() {
+async fn a_row_never_replaces_a_persons_mac_address() {
     let (mut tenko, prefix, _) = scoped();
     tenko.host(
         "nas01",
@@ -1328,6 +1354,70 @@ async fn an_attach_never_replaces_a_persons_mac_address() {
     let hostile = vec![reserved(IP, Some(mac(9)), Some("ff0102"), None)];
     let found = rows(tenko, None, hostile).await;
     assert_eq!(at(&found, IP).as_deref(), Some("decide (13)"));
+}
+
+/// Guard 5 judges a static host as if its mode were reserved, the mode cell 11's edit sets:
+/// the host's other address of the scope would then be a second reservation of the client.
+#[tokio::test]
+async fn the_rows_own_address_never_hides_another_scoped_address_of_the_host() {
+    let (mut tenko, prefix, _) = scoped();
+    let eth0 = tenko.host(
+        "nas01",
+        AssignmentMode::Static,
+        Some(mac(1)),
+        None,
+        Some((&prefix, IP)),
+    );
+    tenko.address(&prefix, "192.0.2.11", Some(eth0));
+    let found = rows(tenko, None, vec![reserved(IP, Some(mac(1)), None, None)]).await;
+    assert_eq!(at(&found, IP).as_deref(), Some("decide (5)"));
+}
+
+/// The reason of the row at `ip`.
+fn reason_at(rows: &[DiffRow], ip: &str) -> String {
+    let row = rows.iter().find(|row| row.item == ip).expect("a row");
+    row.reason.clone().unwrap_or_default()
+}
+
+/// Cell 3: a person's interface holds S and no address is at R; the edit names both ways,
+/// and that removing the identity changes the interface's other reservations.
+#[tokio::test]
+async fn a_persons_holder_without_the_address_is_told_to_create_it_or_remove_the_identity() {
+    let (mut tenko, _, other) = scoped();
+    tenko.host(
+        "nas01",
+        AssignmentMode::Reserved,
+        Some(mac(1)),
+        None,
+        Some((&other, "198.51.100.20")),
+    );
+    let found = rows(tenko, None, vec![reserved(IP, Some(mac(1)), None, None)]).await;
+    let reason = reason_at(&found, IP);
+    assert!(
+        reason.contains(
+            "; create address 192.0.2.10 on that interface where a prefix contains it, else remove that identity from the interface, which also changes its other reservations; "
+        ),
+        "{reason}"
+    );
+}
+
+/// Cell 14 with a bare B: address R on a person's interface with no identity, and no
+/// interface holds S. The row says to delete R; the host and interface stay.
+#[tokio::test]
+async fn an_address_on_a_persons_bare_interface_is_to_be_deleted() {
+    let (mut tenko, prefix, _) = scoped();
+    tenko.host(
+        "nas01",
+        AssignmentMode::Static,
+        None,
+        None,
+        Some((&prefix, IP)),
+    );
+    let found = rows(tenko, None, vec![reserved(IP, Some(mac(1)), None, None)]).await;
+    assert_eq!(
+        reason_at(&found, IP),
+        "delete address 192.0.2.10: its DNS name (and the records IPAM made from it), description, tags and custom fields go; the host and interface stay; the prepare then writes the reservation"
+    );
 }
 
 /// M5: free text enters a row quoted and escaped, so it cannot pass for the row's own words.

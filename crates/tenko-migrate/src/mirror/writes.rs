@@ -5,7 +5,7 @@
 //!
 //! - A new host gets the reservation's name, Windows' key (alone on its interface) and
 //!   description; the run's own interface follows the key; a person's host never
-//!   gets a description from the mirror (an attach is never written here).
+//!   gets a description from the mirror (a person's object is never written here).
 //! - Deletions go first, so a reservation the mirror moved to another address of the run's
 //!   own interface is written after its old address is gone.
 //! - A chunk is all or nothing. A failed chunk keeps the earlier ones, and a rerun's rows
