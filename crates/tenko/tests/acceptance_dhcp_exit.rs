@@ -6,8 +6,8 @@
 //!   with every lease committed to the store before its ACK. The metrics half (M33, the
 //!   same runs with the metrics on and off) is ignored while neither server can turn the
 //!   DHCP metrics off.
-//! - E24: the newest crash result file (M32) passes the twenty kills; the five power-offs
-//!   of the lab VM are ignored until the owner has run them.
+//! - E24: the newest crash result file (M32) passes the twenty kills, and the newest
+//!   power-off result file the five power-offs of the lab VM, both by the current check.
 //! - E31: the DHCPv4 and DHCPv6 fuzz targets are in the fuzz crate with their sources, and
 //!   the weekly fuzz smoke of the CI workflow runs every target `cargo fuzz list` prints.
 //! - E32: the newest exit result file (`-e32-` in its name) holds the M30, M33 and M34 rows;
@@ -207,9 +207,8 @@ fn e24_dhcp_07_twenty_kills_lose_no_acknowledged_lease() {
 }
 
 /// E24 and OPS-02: five power-offs of the lab VM under load, checked with
-/// `verify_after_power_off` (M32, the owner's step).
+/// `verify_after_power_off` (M32).
 #[test]
-#[ignore = "the five power-offs of the lab VM are the owner's step (phase-3-exit.md section 6)"]
 fn e24_ops_02_five_power_offs_of_the_lab_vm_lose_no_acknowledged_lease() {
     let path = newest_result("-m32-power-off");
     let (text, line) = verdict(&path, "E24 (OPS-02), M32");

@@ -979,7 +979,6 @@
     {"rule":"deadline","file":"crates/tenko/tests/acceptance_dhcp_ddns.rs","scope":"new","text":"set_read_timeout Duration::from_millis(300)"},
     {"rule":"deadline","file":"crates/tenko/tests/acceptance_dhcp_ddns.rs","scope":"udp","text":"set_read_timeout Duration::from_secs(3)"},
     {"rule":"ignore","file":"crates/tenko/tests/acceptance_dhcp_exit.rs","scope":"e22_ops_21_the_perfdhcp_figures_with_and_without_metrics_pass","text":"#[ignore]"},
-    {"rule":"ignore","file":"crates/tenko/tests/acceptance_dhcp_exit.rs","scope":"e24_ops_02_five_power_offs_of_the_lab_vm_lose_no_acknowledged_lease","text":"#[ignore]"},
     {"rule":"ignore","file":"crates/tenko/tests/acceptance_dhcp_exit.rs","scope":"e32_ops_15_the_idle_rss_with_every_role_on_the_musl_binary_is_below_100_mb","text":"#[ignore]"},
     {"rule":"ignore","file":"crates/tenko/tests/acceptance_dhcp_exit.rs","scope":"e32_ops_21_the_metrics_cost_on_the_dora_path_is_below_2_percent","text":"#[ignore]"},
     {"rule":"deadline","file":"crates/tenko/tests/acceptance_dns.rs","scope":"a_fetched_block_list_blocks_its_names_with_the_extended_error","text":"wait_stdout_line Duration::from_secs(5)"},
