@@ -319,7 +319,7 @@ Inputs: the node VM and a second host for the log (the load VM); the Proxmox hos
 Commands: `bench/phase3-dhcp/scripts/power-off-campaign.sh` and the steps of `bench/phase3-dhcp/results/2026-10-22-m32-crash.md`, section "The power-off runs on the lab VM" (the hard stop, the disk cache).
 
 What the lead checks after: a `POWER-OFF OK check=2 cuts=5` line in the checks file and no failure; the lead puts it in a new `-m32-power-off` results file (the ignored test `e24_ops_02_five_power_offs_of_the_lab_vm_lose_no_acknowledged_lease` of `acceptance_dhcp_exit.rs` reads that file and then runs). The test's node is the lease path's library entry points (deviation 168); the installed service is not used.
-Pass: no acknowledged lease lost or regressed, no address on two clients, in five power-offs.
+Pass: no acknowledged lease lost or regressed, no address on two clients, in five power-offs. The result line counts unproven releases: a release whose history row the cut took from the writer's unflushed queue (the loss ADR 0030 accepts) after the next grant had superseded it, so the restart cannot rebuild it. The 20 kills show some 15 to 20 percent of their hand-overs so, because each kill run lasts only 0.3 to 1.5 seconds; a run of 5 to 60 seconds has that window only at its end, so a cut should show far fewer, each within the writer's flush interval of the cut.
 
 ### 6.4 E8 and E25: the five-device lab with the DHCP step automatic
 
