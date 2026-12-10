@@ -1190,6 +1190,7 @@ Every item Kea does not express as Tenko does is one entry; `location.sheet` nam
 | `export.kea.option.vendor_space` | Values of a vendor space (option 43 sub-options per vendor class) |
 | `export.kea.option.subnet_mask` | Option 1 (Kea derives it) |
 | `export.kea.reservation.dropped`, `export.kea.reservation.no_identity` | A reservation the image drops (IPAM-23) or cannot make (IPAM-18) |
+| `export.kea.reservation.windows_key`, `.windows_key_partial` | A reservation by Windows' key (WP14.2). The role looks a client's reservation up by its client identifier, then by its MAC address, then by Windows' key (option 61 without its type octet, else the `chaddr`), each step over every scope of the shared network first, so a reservation of the client's identifier or MAC address anywhere wins over one by its key. Kea has no identifier for "any type octet": a key of six octets becomes a `hw-address`, which only a client of that hardware address gets (`windows_key_partial`), and any other key is left out (`windows_key`) |
 | `export.kea.shared_network.authoritative` | Scopes of a shared network that differ in `authoritative` |
 | `export.kea.interfaces.unknown`, `.address`, `.proxy` | No listeners known (the role does not run in the process), a relay listener bound to an address (Kea binds interfaces: write `<interface>/<address>`), a proxy DHCP listener |
 | `export.kea.conflict_detection` | Conflict detection before an offer (Kea's core has none; its ping_check hook does) |

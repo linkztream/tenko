@@ -31,8 +31,10 @@ use tenko_core::{
     ipam::{Address, AssignmentMode, PrefixRole, RangeRole, Status},
 };
 
+use tenko_ipam::net::Family::V4;
+
 use super::{
-    image::{Built, build, interface_identity},
+    image::{Built, build},
     testkit::{address, host, interface, meta, prefix, range, stamp},
 };
 use crate::{
@@ -272,11 +274,18 @@ fn reference_identity(interface: &tenko_core::ipam::Interface) -> Option<Vec<u8>
         out.extend(client_id.0.iter().take(255));
         return Some(out);
     }
-    interface.mac.map(|mac| {
-        let mut out = vec![0, 1];
-        out.extend(mac.octets());
-        out
-    })
+    let key = interface
+        .windows_key
+        .as_ref()
+        .map(|key| [&[tenko_core::dhcp::lease::WINDOWS_KEY_TAG][..], &key.0].concat());
+    interface
+        .mac
+        .map(|mac| {
+            let mut out = vec![0, 1];
+            out.extend(mac.octets());
+            out
+        })
+        .or(key)
 }
 
 /// A disabled scope of a live network with the domain option of the most specific level
@@ -1279,14 +1288,38 @@ fn a_reserved_host_without_identity_is_warned_and_reserves_nothing() {
         vec![tenko_core::dhcp::ReservationWarning::NoIdentity { host: host_id }]
     );
     assert_eq!(built.image.reservations().len(), 1);
-    let identity = interface_identity(&with_mac).expect("an identity");
+    let identity = tenko_ipam::reserve::identity(&with_mac, V4).expect("an identity");
     let reservation = built
         .image
         .reservation(id, &identity)
         .expect("the reservation");
     assert_eq!(reservation.addr, Ipv4Addr::new(192, 0, 2, 21));
     assert_eq!(identity, vec![0, 1, 0x00, 0x00, 0x5e, 0x00, 0x53, 9]);
-    assert!(interface_identity(&bare).is_none());
+    assert!(tenko_ipam::reserve::identity(&bare, V4).is_none());
+    assert_same(&data);
+}
+
+/// WP14.2: an interface that holds only Windows' key reserves its address under that key, the
+/// identity `tenko_ipam::reserve::identity` gives, and has no `no_identity` warning.
+#[test]
+fn a_marked_interface_is_served_under_its_key() {
+    let (mut data, id) = one_scope();
+    let row = data.prefixes[&id].clone();
+    let laptop = host("laptop", AssignmentMode::Reserved);
+    let mut marked = interface(laptop.id, None, None);
+    marked.windows_key = Some(tenko_core::serde_util::HexBytes(vec![0x0a, 0x1b, 0x2c]));
+    let at = address(&row, "192.0.2.22", Some(marked.id));
+    data.hosts.insert(laptop.id, laptop);
+    data.interfaces.insert(marked.id, marked);
+    data.addresses.insert(at.id, at);
+    let built = build(&data);
+    assert_eq!(built.warnings, []);
+    let identity = [tenko_core::dhcp::lease::WINDOWS_KEY_TAG, 0x0a, 0x1b, 0x2c];
+    let reservation = built
+        .image
+        .reservation(id, &identity)
+        .expect("the reservation");
+    assert_eq!(reservation.addr, Ipv4Addr::new(192, 0, 2, 22));
     assert_same(&data);
 }
 

@@ -191,10 +191,13 @@ impl ConfigService {
         scope.enabled = true;
         let shared_network = scope.shared_network;
         let built = build(&data);
-        let reservation = client
-            .identities()
-            .iter()
-            .find_map(|identity| built.image.reservation(prefix, identity))
+        // The client identifier's identity, else the hardware address's; the hardware
+        // address's last (`identities`), so the engine's lookup order holds.
+        let identities = client.identities();
+        let reservation = identities
+            .first()
+            .zip(identities.last())
+            .and_then(|(identity, hardware)| built.image.reservation_of(prefix, identity, hardware))
             .map(|reservation| reservation.interface);
         let found = matcher.matches(&built.image, prefix, client);
         let set = |owner: OptionOwner| {

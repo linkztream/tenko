@@ -24,7 +24,7 @@
 
 use tenko_core::{
     NodeId, Principal, Revision, SystemComponent, Timestamp,
-    dhcp::{HistoryRow, Lease, LeaseEvent, LeaseEventKind, tables},
+    dhcp::{HistoryRow, Lease, LeaseEvent, LeaseEventKind, lease::reserved_key, tables},
 };
 use tenko_store::{StoreError, WriteBatch};
 
@@ -149,7 +149,15 @@ pub fn held_by_other(change: &PendingChange, previous: Option<&Lease>, now: Time
     }
     let mut identity = [0u8; tenko_core::dhcp::lease::MAX_IDENTITY];
     let len = change.identity(&mut identity);
-    previous.client.identity() != identity[..len]
+    let held = previous.client.identity();
+    // WP14.2: a reservation by Windows' key replaces its own key's row in another form; the
+    // flag alone never replaces another key's.
+    if change.reserved_by_key
+        && reserved_key(&identity[..len]).is_some_and(|key| reserved_key(&held) == Some(key))
+    {
+        return false;
+    }
+    held != identity[..len]
 }
 
 /// Builds the batch of one lease change. `previous` is the row the table holds for the
@@ -284,6 +292,43 @@ mod tests {
         let mut other = change(scope, 2, now, at(now, 3_600));
         other.reserved_by_mac = true;
         assert!(held_by_other(&other, Some(&row), now), "another chaddr");
+    }
+
+    // WP14.2: a reservation by Windows' key.
+    /// A reservation by Windows' key S replaces its own key's row under another type octet
+    /// or with no option 61 only with the flag, and never a row of another key.
+    #[test]
+    fn only_a_flagged_change_replaces_a_row_of_its_own_windows_key() {
+        let (scope, now) = (PrefixId::generate(), Timestamp::now());
+        let with_id = |client: u8, id: &[u8]| {
+            let mut change = change(scope, client, now, at(now, 3_600));
+            change.client_id = Some(crate::lease::InlineBytes::new(id).0);
+            change
+        };
+        let key = [0x0a, 0x1b, 0x2c, 0x3d, 0x4e, 0x5f];
+        let row = with_id(1, &[&[0][..], &key].concat()).to_lease(NodeId(1), None);
+        let mut own = with_id(2, &[&[1][..], &key].concat());
+        assert!(held_by_other(&own, Some(&row), now), "no flag");
+        own.reserved_by_key = true;
+        assert!(!held_by_other(&own, Some(&row), now));
+        // A row without option 61 whose `chaddr` is the key is the key's too.
+        let bare = PendingChange::new(
+            LeaseEventKind::Granted,
+            row.vrf,
+            scope,
+            row.addr,
+            1,
+            &key,
+            None,
+            BindingState::Active,
+            now,
+            at(now, 3_600),
+        )
+        .to_lease(NodeId(1), None);
+        assert!(!held_by_other(&own, Some(&bare), now));
+        let mut other = with_id(1, &[1, 0x0a, 0x1b, 0x2c, 0x3d, 0x4e, 0x99]);
+        other.reserved_by_key = true;
+        assert!(held_by_other(&other, Some(&row), now), "another key");
     }
 
     /// A new client at the address carries the DDNS outcome recorded for the last one, so

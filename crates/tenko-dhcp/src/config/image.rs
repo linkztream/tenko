@@ -19,9 +19,9 @@
 //! - **Reservations.** For every live host of mode `reserved` (by id), its live interfaces
 //!   (by id) and their live IPv4 addresses of status `active` or `planned` (by id) inside a
 //!   scope of the image: a reservation of the address for the interface's client identity
-//!   (the client identifier when it has one, else the MAC address), with the interface's
-//!   option set. An interface with neither gives no reservation and the warning
-//!   `no_identity` (IPAM-18). The first reservation of an identity or an address in a scope
+//!   ([`tenko_ipam::reserve::identity`]: the client identifier when it has one, else the MAC
+//!   address, else Windows' key), with the interface's option set. An interface with none
+//!   gives no reservation and the warning `no_identity` (IPAM-18). The first reservation of an identity or an address in a scope
 //!   wins; the check reports the collision (IPAM-23).
 //! - **The rest.** Every filter and class by id; the enabled policies of the server and of
 //!   the scopes in the image, sorted by the builder; the clients of move jobs
@@ -48,7 +48,7 @@ use tenko_core::{
     HostId, InterfaceId, PrefixId,
     dhcp::{
         LeaseTimes, OptionOwner, OptionValue, ReservationCandidate, ReservationWarning, Scope,
-        check_reservations, merge, write_identity,
+        check_reservations, merge,
     },
     ipam::{Address, AssignmentMode, Interface, PrefixRole, Range, RangeRole, Status},
 };
@@ -72,20 +72,6 @@ pub struct Built {
     pub warnings6: Vec<ReservationWarning>,
     /// DHCPv6 reservations left out because an earlier one holds the key or the address.
     pub dropped6: Vec<crate::v6::image::Reservation6Image>,
-}
-
-/// The client identity of an interface: the client identifier when it has one, else its
-/// MAC address as an Ethernet `chaddr`; none without either (IPAM-18).
-pub fn interface_identity(interface: &Interface) -> Option<Vec<u8>> {
-    let mac = interface.mac.map(tenko_core::net::MacAddr::octets);
-    let client_id = interface.client_id.as_ref().map(|id| id.0.as_slice());
-    if client_id.is_none() && mac.is_none() {
-        return None;
-    }
-    let mut out = [0u8; tenko_core::dhcp::lease::MAX_IDENTITY];
-    let chaddr = mac.as_ref().map_or(&[][..], |octets| octets.as_slice());
-    let len = write_identity(1, chaddr, client_id, &mut out);
-    Some(out[..len].to_vec())
 }
 
 fn v4(address: IpAddr) -> Option<Ipv4Addr> {
@@ -493,7 +479,7 @@ pub fn build(data: &DhcpData) -> Built {
             .get(&host.id)
             .map_or(&[][..], Vec::as_slice)
         {
-            let identity = interface_identity(interface);
+            let identity = tenko_ipam::reserve::identity(interface, tenko_ipam::net::Family::V4);
             for address in index
                 .by_interface
                 .get(&interface.id)

@@ -27,6 +27,7 @@ use tenko_core::{
     dhcp::{
         Class, ClassId, DdnsPolicy, Filter, FilterVerdict, LeaseTimes, OptionValue, Policy,
         SharedNetworkId, filter_verdict,
+        lease::{MAX_IDENTITY, WINDOWS_KEY_TAG, reserved_key, windows_key},
     },
 };
 
@@ -156,6 +157,15 @@ impl ReservationImage {
     pub fn by_mac(&self, hardware: &[u8]) -> bool {
         self.identity == hardware && hardware.iter().skip(2).any(|&octet| octet != 0)
     }
+
+    // WP14.2: a reservation imported from Windows keeps Windows' key S.
+    /// Windows' key S when the reservation is keyed by it (`tenko_ipam::reserve::identity`):
+    /// then it holds every client whose key is S, its leases and offers included.
+    pub fn windows_key(&self) -> Option<&[u8]> {
+        (self.identity.first() == Some(&WINDOWS_KEY_TAG))
+            .then(|| reserved_key(&self.identity))
+            .flatten()
+    }
 }
 
 /// Why a scope was selected for a request (logged at debug level, risk R60).
@@ -181,6 +191,8 @@ pub struct ConfigImage {
     by_identity: BTreeMap<PrefixId, BTreeMap<Vec<u8>, usize>>,
     /// Address to the reservation's index (one VRF per scope, so the scope qualifies it).
     by_addr: BTreeMap<(PrefixId, Ipv4Addr), usize>,
+    /// Whether a reservation is keyed by Windows' key: else the lookups skip that probe.
+    has_windows: bool,
     filters: Vec<Filter>,
     classes: Vec<Class>,
     policies: Vec<Policy>,
@@ -274,47 +286,65 @@ impl ConfigImage {
     }
 
     // WP8.4: the reservation of a client by its identity or its hardware address, and the
-    // compiled matcher.
+    // compiled matcher. WP14.2: then by Windows' key.
     /// The reservation of a client in a scope: by its client identity first (option 61
-    /// when it sent one), then by its hardware identity (`0`, `htype`, `chaddr`), so that
-    /// a reservation keyed by MAC holds for a client whose `chaddr` it names whether or not
-    /// that client sends option 61 (Windows sends one of type 1), and a reservation keyed
-    /// by a client identifier holds only for that identifier and wins over a MAC-keyed one.
-    /// `hardware` equals `identity` for a client without option 61.
+    /// when it sent one), then by its hardware identity (`0`, `htype`, `chaddr`), then by
+    /// Windows' key ([`ReservationImage::windows_key`]). So a reservation keyed by MAC holds
+    /// for a client whose `chaddr` it names whether or not that client sends option 61
+    /// (Windows sends one of type 1); a reservation keyed by a client identifier holds only
+    /// for that identifier and wins over a MAC-keyed one; and a reservation imported from
+    /// Windows holds for a client whose option 61 without its type octet, or with no option
+    /// 61 whose `chaddr`, is its key, whatever the type octet or hardware type, when neither
+    /// of the others does. `hardware` equals `identity` for a client without option 61.
     pub fn reservation_of(
         &self,
         scope: PrefixId,
         identity: &[u8],
         hardware: &[u8],
     ) -> Option<&ReservationImage> {
-        self.reservation(scope, identity).or_else(|| {
-            if hardware == identity {
-                None
-            } else {
-                self.reservation(scope, hardware)
-            }
-        })
+        self.reservation(scope, identity)
+            .or_else(|| (hardware != identity).then(|| self.reservation(scope, hardware))?)
+            .or_else(|| self.by_windows_key(std::iter::once(scope), identity))
     }
 
-    /// The reservation of a client in `scope` and its shared network's siblings: one by
-    /// client identity in any of them first, then one by hardware identity, in the order
-    /// of [`ConfigImage::reservation_of`].
+    /// The reservation of a client in `scope` and its shared network's siblings, in the
+    /// order of [`ConfigImage::reservation_of`], each step over every sibling first: so a
+    /// reservation by client identity in a sibling wins over one by hardware identity in
+    /// `scope`, and one by hardware identity anywhere over one by Windows' key.
     pub fn client_reservation<'a>(
         &'a self,
         scope: &'a ScopeImage,
         identity: &[u8],
         hardware: &[u8],
     ) -> Option<&'a ReservationImage> {
-        self.siblings(scope)
-            .find_map(|sibling| self.reservation(sibling.prefix, identity))
+        let find = |key: &[u8]| {
+            self.siblings(scope)
+                .find_map(|sibling| self.reservation(sibling.prefix, key))
+        };
+        find(identity)
+            .or_else(|| (hardware != identity).then(|| find(hardware))?)
             .or_else(|| {
-                if hardware == identity {
-                    None
-                } else {
-                    self.siblings(scope)
-                        .find_map(|sibling| self.reservation(sibling.prefix, hardware))
-                }
+                self.by_windows_key(self.siblings(scope).map(|sibling| sibling.prefix), identity)
             })
+    }
+
+    /// The first reservation of `scopes` keyed by Windows' key of `identity`: the key is
+    /// copied behind its tag into a buffer on the stack, so the lookup does not allocate.
+    fn by_windows_key(
+        &self,
+        mut scopes: impl Iterator<Item = PrefixId>,
+        identity: &[u8],
+    ) -> Option<&ReservationImage> {
+        if !self.has_windows {
+            return None;
+        }
+        // A client identity holds at most `MAX_IDENTITY` octets and its key two fewer, so
+        // the tagged key fits; a longer one is no client's.
+        let key = windows_key(identity).filter(|key| key.len() < MAX_IDENTITY)?;
+        let mut probe = [0u8; MAX_IDENTITY];
+        probe[0] = WINDOWS_KEY_TAG;
+        probe[1..=key.len()].copy_from_slice(key);
+        scopes.find_map(|scope| self.reservation(scope, &probe[..=key.len()]))
     }
 
     /// The compiled classes and policies.
@@ -413,6 +443,7 @@ impl ImageBuilder {
             return Some(reservation);
         }
         let index = self.image.reservations.len();
+        self.image.has_windows |= reservation.windows_key().is_some();
         identities.insert(reservation.identity.clone(), index);
         self.image
             .by_addr
@@ -596,6 +627,105 @@ mod tests {
         assert_eq!(
             addr(image.client_reservation(first, &other_id, &hardware)),
             Some("192.0.2.20".to_owned())
+        );
+    }
+
+    // WP14.2: the lookup by Windows' key, its own step after the other two.
+    /// A reservation by Windows' key S holds for option 61 of any type octet with S and for
+    /// a client without option 61 whose `chaddr` is S, in its scope and from a sibling; a
+    /// reservation by identity in a sibling, or by MAC anywhere, wins over it; of two
+    /// reservations of one key in a scope the first stays.
+    #[test]
+    fn a_reservation_by_windows_key_is_found_after_identity_and_hardware() {
+        const S: [u8; 6] = [0x02, 0x50, 0x4c, 0x00, 0x01, 0x14];
+        let tagged = |kind: u8, key: &[u8]| [&[kind][..], key].concat();
+        let marked = tagged(WINDOWS_KEY_TAG, &S);
+        let bare = [&[0, 1][..], &S].concat();
+        let shared = Some(SharedNetworkId::generate());
+        let (a, b) = (PrefixId::generate(), PrefixId::generate());
+        let built = |held: Vec<ReservationImage>| {
+            let mut builder = ImageBuilder::new(Revision(1));
+            builder.scope(scope(a, "192.0.2.0/25", shared)).scope(scope(
+                b,
+                "192.0.2.128/25",
+                shared,
+            ));
+            let dropped: Vec<_> = held
+                .into_iter()
+                .filter_map(|r| builder.reservation(r))
+                .collect();
+            (builder.build(), dropped)
+        };
+        let addr = |found: Option<&ReservationImage>| found.map(|held| held.addr.to_string());
+        for home in [a, b] {
+            let (image, _) = built(vec![reservation(
+                home,
+                if home == a {
+                    "192.0.2.40"
+                } else {
+                    "192.0.2.140"
+                },
+                marked.clone(),
+            )]);
+            let first = image.scope(a).expect("scope A");
+            for identity in [
+                tagged(1, &tagged(0, &S)),
+                tagged(1, &tagged(0xff, &S)),
+                bare.clone(),
+            ] {
+                let hardware = if identity == bare {
+                    bare.clone()
+                } else {
+                    [&[0, 1][..], &[9; 6]].concat()
+                };
+                assert!(
+                    image
+                        .client_reservation(first, &identity, &hardware)
+                        .is_some(),
+                    "{identity:?}"
+                );
+                assert!(image.reservation_of(home, &identity, &hardware).is_some());
+            }
+            assert!(
+                image
+                    .client_reservation(first, &tagged(1, &tagged(1, &[9; 6])), &bare)
+                    .is_none()
+            );
+        }
+        // An identity's reservation in sibling B wins over the key's in A; then the MAC's.
+        let pc = tagged(1, &tagged(1, &S));
+        let (image, _) = built(vec![
+            reservation(a, "192.0.2.40", marked.clone()),
+            reservation(b, "192.0.2.150", pc.clone()),
+            reservation(b, "192.0.2.151", bare.clone()),
+        ]);
+        let first = image.scope(a).expect("scope A");
+        assert_eq!(
+            addr(image.client_reservation(first, &pc, &bare)),
+            Some("192.0.2.150".to_owned())
+        );
+        assert_eq!(
+            addr(image.client_reservation(first, &bare, &bare)),
+            Some("192.0.2.151".to_owned())
+        );
+        let other = tagged(1, &tagged(0xff, &S));
+        assert_eq!(
+            addr(image.client_reservation(first, &other, &bare)),
+            Some("192.0.2.151".to_owned())
+        );
+        assert_eq!(
+            addr(image.reservation_of(a, &other, &bare)),
+            Some("192.0.2.40".to_owned())
+        );
+        // The second reservation of one key in a scope is dropped.
+        let (image, dropped) = built(vec![
+            reservation(a, "192.0.2.40", marked.clone()),
+            reservation(a, "192.0.2.41", marked.clone()),
+        ]);
+        assert_eq!(dropped.len(), 1);
+        assert_eq!(
+            addr(image.reservation_of(a, &bare, &bare)),
+            Some("192.0.2.40".to_owned())
         );
     }
 

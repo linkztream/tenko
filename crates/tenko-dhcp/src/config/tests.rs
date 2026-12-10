@@ -20,7 +20,7 @@ use tenko_core::{
     serde_util::HexBytes,
 };
 use tenko_ipam::{IpamCommand, IpamService, PlanOptions, command::PrefixInput};
-use tenko_store::{ReadViewExt, Store, WriteBatch};
+use tenko_store::{ReadConsistency, ReadViewExt, Store, WriteBatch};
 
 use super::{
     ConfigService,
@@ -758,6 +758,62 @@ async fn a_reserved_client_gets_its_host_options_over_the_scope_and_server() {
     assert_eq!(stranger.reservation, None);
     assert_eq!(stranger.options[0].owner, OptionOwner::Scope(world.prefix));
     assert_eq!(stranger.options[0].value.data.0, vec![192, 0, 2, 54]);
+}
+
+// WP14.2: the effective view finds a reservation by Windows' key as the engine does.
+/// A reservation by Windows' key S is the client's for option 61 of any type octet with S,
+/// and for a client known by its MAC address S alone; option 61 of another key with MAC S
+/// is another client.
+#[tokio::test]
+async fn effective_options_find_a_marked_reservation() {
+    const KEY: [u8; 6] = [0x0a, 0x1b, 0x2c, 0x3d, 0x4e, 0x5f];
+    let world = world().await;
+    world
+        .service
+        .create_scope(&cx(), new_scope(world.prefix))
+        .await
+        .expect("scope");
+    let view = world
+        .store
+        .read(ReadConsistency::Local)
+        .await
+        .expect("view");
+    let mut marked: tenko_core::ipam::Interface = view
+        .get_typed(&tenko_ipam::tables::INTERFACES, &world.reserved_interface)
+        .expect("read")
+        .expect("the interface")
+        .0;
+    marked.mac = None;
+    marked.windows_key = Some(HexBytes(KEY.to_vec()));
+    Ipam {
+        prefixes: Vec::new(),
+        ranges: Vec::new(),
+        hosts: Vec::new(),
+        interfaces: vec![marked],
+        addresses: Vec::new(),
+    }
+    .write(&world.store)
+    .await;
+    let view = world.service.view(None).await.expect("view");
+    let found = |mac: Option<[u8; 6]>, client_id: Option<Vec<u8>>| {
+        ConfigService::effective_options(
+            view.as_ref(),
+            world.prefix,
+            &ClientFacts {
+                mac,
+                client_id,
+                ..ClientFacts::default()
+            },
+            &NoMatcher,
+        )
+        .expect("effective")
+        .reservation
+    };
+    let own = Some(world.reserved_interface);
+    assert_eq!(found(None, Some([&[0xff][..], &KEY].concat())), own);
+    assert_eq!(found(Some([2; 6]), Some([&[1][..], &KEY].concat())), own);
+    assert_eq!(found(Some(KEY), None), own);
+    assert_eq!(found(Some(KEY), Some(vec![1, 9, 9, 9])), None);
 }
 
 // WP8.4: the effective view through the compiled matcher of the image.

@@ -40,7 +40,7 @@ use tenko_core::{
     dhcp::{
         Adopted, BindingState, ClientKey, DdnsPolicy, DdnsState, Lease, LeaseEventKind, LeaseRef,
         codes,
-        lease::{MAX_CHADDR, windows_key},
+        lease::{MAX_CHADDR, reserved_key, windows_key},
         tables::LEASES,
     },
     dns::{DnsName, ZoneId},
@@ -289,12 +289,23 @@ pub fn identity(client: &IrClientId, at_name: Option<(&DnsName, &[u8])>) -> (Cli
     }
 }
 
-/// Whether `reserved` is `client`'s: the same Windows key, the one key of an adopted row. A
-/// reservation the import took from Windows holds a key that is not a MAC address as option
-/// 61 data, S itself.
+/// Whether `reserved` is `client`'s: the reservation's holder key ([`reserved_key`]: Windows'
+/// key of a MAC address, a client identifier or a key Windows stored) is the lease's, the one
+/// key of an adopted row. Admitted rather than skipped: no client of key S is ever kept from
+/// an adopted row of S (the allocator counts it as that client's), so the rule keeps out only
+/// a holder of another key; and a skipped lease's names stay with the origin `transfer`,
+/// whose DHCID refuses the client's names at its later address, while an adopted row's
+/// names carry Tenko's DHCID and follow the client. The push has no `chaddr` for a lease
+/// with option 61, so this cannot see the engine's lookup by hardware address: when a
+/// MAC reservation of the client's `chaddr` holds another address, the engine serves that
+/// one; the takeover's scope is not authoritative, so a renewal at the adopted address gets
+/// no answer until the row ends, the client then gets the other address and its names
+/// move, and the old row and its PTR stay until their end.
 fn reserved_for(reserved: &ReservationImage, client: &ClientKey) -> bool {
     windows_key(&client.identity()).is_some_and(|key| {
-        windows_key(&reserved.identity) == Some(key)
+        reserved_key(&reserved.identity) == Some(key)
+            // Rows mirrored before the mirror stored Windows' key keep it as option 61 data;
+            // this goes when the mirror switches to the stored key.
             || reserved.identity.strip_prefix(&[1]) == Some(key)
     })
 }

@@ -310,14 +310,40 @@ fn reservations(cx: &mut Cx<'_>, scope: &ScopeImage) -> Vec<Value> {
         .collect::<Vec<_>>()
     {
         let mut entry = Map::new();
-        match reservation.identity.split_first() {
-            Some((1, client_id)) => {
-                entry.insert("client-id".into(), json!(colon_hex(client_id)));
+        // WP14.2: Kea matches an identifier exactly and cannot match "any type octet".
+        if let Some(key) = reservation.windows_key() {
+            let what = format!(
+                "the reservation of {} is keyed by Windows' key {}",
+                reservation.addr,
+                colon_hex(key)
+            );
+            let place = at("reservation", reservation.addr);
+            if key.len() != 6 {
+                cx.report.push(
+                    place,
+                    codes::RESERVATION_WINDOWS_KEY,
+                    format!("{what}, which Kea cannot match: the reservation is left out"),
+                );
+                continue;
             }
-            Some((0, rest)) if rest.len() > 1 => {
-                entry.insert("hw-address".into(), json!(colon_hex(&rest[1..])));
+            cx.report.push(
+                place,
+                codes::RESERVATION_WINDOWS_KEY_PARTIAL,
+                format!(
+                    "{what}: Kea gets it as a hw-address and gives it only to a client whose hardware address is the key, not to one that sends the key in option 61"
+                ),
+            );
+            entry.insert("hw-address".into(), json!(colon_hex(key)));
+        } else {
+            match reservation.identity.split_first() {
+                Some((1, client_id)) => {
+                    entry.insert("client-id".into(), json!(colon_hex(client_id)));
+                }
+                Some((0, rest)) if rest.len() > 1 => {
+                    entry.insert("hw-address".into(), json!(colon_hex(&rest[1..])));
+                }
+                _ => continue,
             }
-            _ => continue,
         }
         entry.insert("ip-address".into(), json!(reservation.addr.to_string()));
         if let Some(host) = cx.data.hosts.get(&reservation.host) {

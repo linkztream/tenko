@@ -883,3 +883,51 @@ fn an_empty_configuration_is_still_a_configuration() {
     );
     assert!(out.dhcp_ddns.is_none());
 }
+
+// WP14.2: Kea matches an identifier exactly and has none for "any type octet".
+/// A reservation by Windows' key of six octets goes to Kea as a `hw-address` with a partial
+/// finding; one of another length is left out with a loss finding.
+#[test]
+fn kea_export_lists_a_windows_reservation_as_a_loss() {
+    let mut lab = Lab::new();
+    let lan = lab.lan;
+    for (name, at, key) in [
+        (
+            "six",
+            "192.0.2.84",
+            vec![0x0a, 0x1b, 0x2c, 0x3d, 0x4e, 0x5f],
+        ),
+        (
+            "seven",
+            "192.0.2.85",
+            vec![0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x10],
+        ),
+    ] {
+        lab.host(name, AssignmentMode::Reserved, mac(0x99), (lan, at));
+        let interface = lab
+            .data
+            .interfaces
+            .values_mut()
+            .find(|interface| interface.mac == Some(mac(0x99)))
+            .expect("the interface");
+        interface.mac = None;
+        interface.windows_key = Some(HexBytes(key));
+    }
+    let out = run(&lab);
+    let subnets = all_subnets(&out.dhcp4["Dhcp4"]);
+    let lan = subnet(&subnets, "192.0.2.64/26");
+    let reservations = lan["reservations"].as_array().expect("reservations");
+    assert!(reservations.contains(&json!({
+        "hw-address": "0a:1b:2c:3d:4e:5f", "ip-address": "192.0.2.84", "hostname": "six"
+    })));
+    assert!(
+        !reservations
+            .iter()
+            .any(|entry| entry["ip-address"] == json!("192.0.2.85")),
+        "{reservations:?}"
+    );
+    let codes = codes_of(&out.report);
+    assert!(codes.contains("export.kea.reservation.windows_key_partial"));
+    assert!(codes.contains("export.kea.reservation.windows_key"));
+    assert!(!codes.contains(codes::RESERVATION_NO_IDENTITY));
+}

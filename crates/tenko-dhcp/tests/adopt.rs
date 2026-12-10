@@ -866,6 +866,73 @@ async fn a_reservation_and_a_conflict_are_skipped_apart() {
     );
 }
 
+// WP14.2: a reservation imported from Windows keeps Windows' key.
+/// A lease at a reservation by Windows' key S is adopted when its key is S, in any form the
+/// push gives, and skipped `reserved_other` for another key.
+#[tokio::test]
+async fn a_lease_at_a_windows_reservation_is_adopted_for_its_key() {
+    const KEY: [u8; 7] = [0x0a, 0x1b, 0x2c, 0x3d, 0x4e, 0x5f, 0x60];
+    let lab = Lab::new().await;
+    // A key is stored from data format 11 on, as a migration's bump records it.
+    let mut batch = tenko_store::WriteBatch::for_request(&person());
+    let record = tenko_store::format::StoredFormat {
+        version: tenko_ipam::reserve::WINDOWS_KEY_FORMAT,
+        written_by: String::new(),
+    };
+    tenko_store::format::stage_stored(&mut batch, None, &record).expect("stage");
+    lab.store.propose(batch).await.expect("the format record");
+    let marked = InterfaceId::generate();
+    let commands = vec![
+        IpamCommand::CreateHost(HostInput {
+            id: Some(HostId::generate()),
+            tenant: None,
+            name: "laptop".parse().expect("name"),
+            mode: Some(AssignmentMode::Reserved),
+            lock: None,
+            site: None,
+            interfaces: vec![InterfaceInput {
+                windows_key: Some(HexBytes(KEY.to_vec())),
+                ..nic(marked, "eth0", None, None)
+            }],
+            tags: BTreeSet::new(),
+            custom: BTreeMap::new(),
+            description: None,
+        }),
+        address(ip(96), Some(marked), None),
+    ];
+    IpamService::with_direct_jobs(Arc::clone(&lab.store))
+        .expect("ipam")
+        .execute(&commands, &person(), &PlanOptions::default())
+        .await
+        .expect("the marked reservation");
+    let mut other = lab.lease(96, 8, 0, 600);
+    other.client = pushed(&SEVEN);
+    let adoption = lab
+        .adopt(
+            &[lab.push(lab.mirror, 7, lab.now, 0, vec![other])],
+            &none(),
+            &BTreeSet::new(),
+        )
+        .await;
+    assert_eq!(
+        codes(&adoption),
+        [("192.0.2.96".to_owned(), skip::RESERVED_OTHER.to_owned())]
+    );
+    let mut own = lab.lease(96, 8, 0, 600);
+    own.client = pushed(&KEY);
+    let adoption = lab
+        .adopt(
+            &[lab.push(lab.mirror, 8, lab.now, 0, vec![own])],
+            &none(),
+            &BTreeSet::new(),
+        )
+        .await;
+    assert_eq!(
+        (adoption.skipped, adoption.counts.leases_adopted),
+        (vec![], 1)
+    );
+}
+
 /// A duplicate address within one push follows the union rule: the same client keeps the
 /// later end in one row, two clients give one hold row and `conflict`.
 #[tokio::test]

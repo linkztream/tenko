@@ -18,7 +18,10 @@ use std::net::Ipv4Addr;
 
 use tenko_core::{
     PrefixId, Timestamp,
-    dhcp::{LeaseTimes, lease::windows_key},
+    dhcp::{
+        LeaseTimes,
+        lease::{MAX_IDENTITY, reserved_key, windows_key},
+    },
 };
 
 use crate::{
@@ -185,22 +188,24 @@ impl<'a> Request<'a> {
     /// holds its address, as the DHCPv6 allocator takes it; until then the client is served
     /// from the pools like a dynamic one (IPAM-23). For a reservation by MAC, a row or offer
     /// of the same hardware address is the client's whatever its option 61 (RFC 4361 section
-    /// 6.3); at every other address the identity alone decides (RFC 2131 section 4.2).
+    /// 6.3); for one by Windows' key, a row or offer of that key in any form; at every other
+    /// address the identity alone decides (RFC 2131 section 4.2).
     pub fn free_reservation(&self) -> Option<&'a ReservationImage> {
         let reservation = self.reservation()?;
         let home = self
             .image
             .siblings(self.scope)
             .find(|s| s.prefix == reservation.scope)?;
-        let mac = reservation.by_mac(self.hardware).then_some(self.hardware);
-        (!self.taken(home, reservation.addr, mac)).then_some(reservation)
+        let held = (reservation.by_mac(self.hardware) || reservation.windows_key().is_some())
+            .then_some(reservation);
+        (!self.taken(home, reservation.addr, held)).then_some(reservation)
     }
 
     /// Whether another client's blocking lease (or an abandoned row) or unexpired offer holds
-    /// `addr` of `scope`. With `mac` (the reserved address of a reservation by MAC) a row of
-    /// that hardware address is the client's whatever its option 61, and the offer is held
-    /// under it.
-    fn taken(&self, scope: &ScopeImage, addr: Ipv4Addr, mac: Option<&[u8]>) -> bool {
+    /// `addr` of `scope`. With `held` (the client's reservation by MAC or by Windows' key, at
+    /// its address) a row of that hardware address, or of that key, is the client's whatever
+    /// its identity form, and the offer is held under the reservation's identity.
+    fn taken(&self, scope: &ScopeImage, addr: Ipv4Addr, held: Option<&ReservationImage>) -> bool {
         let row = self.leases.get(scope.vrf, addr);
         let blocks = |lease: &LeaseView<'_>| lease.blocks(reuse_now(self.now, lease.cltt));
         // WP14.2: the client's own row is never taken by an offer: another form of an adopted
@@ -211,14 +216,13 @@ impl<'a> Request<'a> {
         {
             return false;
         }
-        row.is_some_and(|lease| {
-            blocks(&lease)
-                && !mac.is_some_and(|mac| {
-                    mac[1] == lease.client.htype() && mac[2..] == *lease.client.chaddr()
-                })
-        }) || self
-            .offers
-            .held_for_other(scope.prefix, addr, mac.unwrap_or(self.identity), self.now)
+        row.is_some_and(|lease| blocks(&lease) && !held.is_some_and(|own| holds(own, &lease)))
+            || self.offers.held_for_other(
+                scope.prefix,
+                addr,
+                held.map_or(self.identity, |own| own.identity.as_slice()),
+                self.now,
+            )
     }
 
     // WP14.2: a takeover's adopted rows ([`tenko_core::dhcp::lease::windows_key`]).
@@ -261,14 +265,26 @@ impl<'a> Request<'a> {
                 .is_some_and(|row| (row.vrf, row.addr) == (lease.vrf, lease.addr))
     }
 
-    /// Whether `reservation` is the client's own.
+    /// Whether `reservation` is the client's own: its identity, or the reservation
+    /// [`Request::reservation`] picks (by hardware identity or Windows' key).
     fn is_own(&self, reservation: &ReservationImage) -> bool {
         reservation.identity == self.identity
-            || (reservation.identity == self.hardware
-                && self
-                    .reservation()
-                    .is_some_and(|own| std::ptr::eq(own, reservation)))
+            || self
+                .reservation()
+                .is_some_and(|own| std::ptr::eq(own, reservation))
     }
+}
+
+/// Whether `lease` is held by the client of `reservation`, a reservation by MAC (the same
+/// hardware address) or by Windows' key (the same key), whatever its identity form.
+fn holds(reservation: &ReservationImage, lease: &LeaseView<'_>) -> bool {
+    if let Some(key) = reservation.windows_key() {
+        let mut identity = [0u8; MAX_IDENTITY];
+        let len = lease.client.identity(&mut identity);
+        return reserved_key(&identity[..len]) == Some(key);
+    }
+    matches!(reservation.identity.as_slice(), [_, htype, chaddr @ ..]
+        if *htype == lease.client.htype() && chaddr == lease.client.chaddr())
 }
 
 fn is_client(lease: &LeaseView<'_>, identity: &[u8]) -> bool {

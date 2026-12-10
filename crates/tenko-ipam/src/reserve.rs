@@ -159,10 +159,8 @@ pub fn reserve_counter(prefix: PrefixId) -> CounterKey {
 /// client identifier when the interface has one, else the MAC address as an Ethernet
 /// `chaddr`, else `2` and Windows' key ([`Interface::windows_key`]); for IPv6 the DUID, else
 /// the MAC address. None without any (IPAM-18). The one home of an interface's identity and
-/// of whether it has one. The `dhcp` role's configuration image
-/// (`tenko-dhcp/src/config/image.rs`) still derives tags 0 and 1 itself and follows in the
-/// package that adds matching by Windows' key: until then a marked row is not served, and
-/// nothing writes a mark before that package.
+/// of whether it has one; the `dhcp` role's configuration image takes its reservations' keys
+/// from it.
 pub fn identity(interface: &Interface, family: Family) -> Option<Vec<u8>> {
     match family {
         Family::V4 => {

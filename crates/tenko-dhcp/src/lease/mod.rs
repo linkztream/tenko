@@ -409,6 +409,11 @@ pub struct PendingChange {
     /// the commit may replace a row of the same hardware type and address under another
     /// identity form, and never a row of another hardware address.
     pub reserved_by_mac: bool,
+    // WP14.2: a reservation imported from Windows.
+    /// A reservation by Windows' key takes its address
+    /// ([`crate::image::ReservationImage::windows_key`]): the commit may replace a row whose
+    /// key is the change's in another identity form, and never a row of another key.
+    pub reserved_by_key: bool,
 }
 
 impl PendingChange {
@@ -449,6 +454,7 @@ impl PendingChange {
             relay: None,
             fingerprint: None,
             reserved_by_mac: false,
+            reserved_by_key: false,
         }
     }
 

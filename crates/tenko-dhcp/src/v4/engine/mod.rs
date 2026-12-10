@@ -96,7 +96,7 @@ use super::{BOOTREQUEST, Message, MessageBuilder, MessageType, RelayAgentInfo};
 use crate::class::{Decision, Facts};
 use crate::{
     allocator::{Allocator, Choice, Choice::Reservation, PoolOwnership, Request, grant_time},
-    image::{ConfigImage, PoolImage, ScopeImage},
+    image::{ConfigImage, PoolImage, ReservationImage, ScopeImage},
     lease::{InlineBytes, LeaseTable, LeaseView, PendingChange, PendingFingerprint, PendingRelay},
 };
 
@@ -340,9 +340,11 @@ struct Inbound<'m, 'i> {
     source: Ipv4Addr,
     /// Whether the client has a reservation in the scope or its shared network.
     reserved: bool,
-    /// Whether that reservation is keyed by its MAC address
-    /// ([`crate::image::ReservationImage::by_mac`]).
-    by_mac: bool,
+    /// That reservation when it is keyed by the client's MAC address
+    /// ([`crate::image::ReservationImage::by_mac`]) or by Windows' key (WP14.2,
+    /// [`crate::image::ReservationImage::windows_key`]): it holds every identity form of the
+    /// client, and its offer is held under its identity.
+    held: Option<&'i ReservationImage>,
     /// Whether its `ciaddr` selected a scope of another network than the listener's: a
     /// renewal routed to the server, which acts only on a lease the client holds.
     remote: bool,
@@ -425,9 +427,8 @@ pub fn handle(ctx: &Context<'_>, received: &Received<'_>, scratch: &mut Scratch)
     let relay = relay.filter(|_| trusted);
     // ADR 0027: the activity of a client a move job is moving (two relaxed stores).
     note_moving(ctx, &message, scope);
-    // WP8.4: a reservation by client identity or by hardware address.
+    // WP8.4, WP14.2: a reservation by client identity, hardware address or Windows' key.
     let reservation = ctx.image.client_reservation(scope, identity, hardware);
-    let by_mac = reservation.is_some_and(|reservation| reservation.by_mac(hardware));
     // WP8.4: the policies of the scope, and its class allow list (a scope that names
     // classes serves only their clients; a sibling of its shared network may admit the
     // client instead). A reserved client is always served; a restricted scope serves only
@@ -461,7 +462,7 @@ pub fn handle(ctx: &Context<'_>, received: &Received<'_>, scratch: &mut Scratch)
         server_id,
         source: *received.source.ip(),
         reserved: reservation.is_some(),
-        by_mac,
+        held: reservation.filter(|own| own.by_mac(hardware) || own.windows_key().is_some()),
         remote,
     };
     let action = match kind {
@@ -756,12 +757,11 @@ fn ask<'a>(
 }
 
 /// The identity an offer of `choice` is held under: a reservation by MAC holds its offer for
-/// every identity form of the hardware address.
+/// every identity form of the hardware address, one by Windows' key for every form of the key.
 fn offer_key<'i>(client: &Inbound<'_, 'i>, choice: Choice) -> &'i [u8] {
-    if client.by_mac && matches!(choice, Reservation(_)) {
-        client.hardware
-    } else {
-        client.identity
+    match (choice, client.held) {
+        (Reservation(_), Some(held)) => &held.identity,
+        _ => client.identity,
     }
 }
 
@@ -1066,7 +1066,10 @@ fn request(
         later(ctx.now, granted),
     );
     describe(client, &mut scratch.change);
-    scratch.change.reserved_by_mac = client.by_mac && takeover;
+    if let Some(held) = client.held.filter(|_| takeover) {
+        scratch.change.reserved_by_mac = held.windows_key().is_none();
+        scratch.change.reserved_by_key = !scratch.change.reserved_by_mac;
+    }
     // Slice 8 follow-ups: the DDNS settings the reply's option 81 uses go to the row, so
     // that the DDNS worker writes the names by the same decision.
     scratch.change.ddns_policy = client.decision.ddns().cloned();
