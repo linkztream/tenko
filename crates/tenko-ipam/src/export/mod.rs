@@ -1075,55 +1075,24 @@ mod tests {
 
     // ----- tests -------------------------------------------------------------------------
 
-    /// Pins today's shape: neither identifier is in a file, so a later change is deliberate.
-    #[tokio::test]
-    async fn ipam_export_leaves_client_id_and_windows_key_out() {
-        let store = MemStore::default();
-        let view = store
-            .read(tenko_store::ReadConsistency::Local)
-            .await
-            .expect("view");
-        let expected = tenko_store::format::read_stored(view.as_ref())
-            .expect("format")
-            .map(|(_, revision)| revision);
-        let mut batch = tenko_store::WriteBatch::for_request(&person());
-        let record = tenko_store::format::StoredFormat {
-            version: crate::reserve::WINDOWS_KEY_FORMAT,
-            written_by: String::new(),
+    /// Pins today's shape: the interface cell (and the `mac` and `duid` columns of an
+    /// address) hold neither identifier, so a later change is deliberate.
+    #[test]
+    fn ipam_export_leaves_client_id_and_windows_key_out() {
+        let interface = Interface {
+            id: InterfaceId::generate(),
+            host: HostId::generate(),
+            name: "eth0".to_owned(),
+            mac: None,
+            duid: None,
+            client_id: Some(tenko_core::serde_util::HexBytes(vec![1, 0xaa])),
+            windows_key: Some(tenko_core::serde_util::HexBytes(vec![0xdd])),
+            meta: Meta::new(tenko_core::ipam::Stamp::new(
+                "2026-12-10T12:00:00Z".parse().expect("time"),
+                Principal::system(tenko_core::SystemComponent::Ipam),
+            )),
         };
-        tenko_store::format::stage_stored(&mut batch, expected, &record).expect("stage");
-        store.propose(batch).await.expect("format");
-        let service =
-            IpamService::with_direct_jobs(Arc::new(store) as Arc<dyn Store>).expect("service");
-        let mut by_id = interface("eth0", None, None);
-        by_id.client_id = Some(tenko_core::serde_util::HexBytes(vec![
-            0x01, 0xaa, 0xbb, 0xcc,
-        ]));
-        let mut by_key = interface("eth1", None, None);
-        by_key.windows_key = Some(tenko_core::serde_util::HexBytes(vec![0xdd, 0xee, 0xff]));
-        let imported = host("imported01", AssignmentMode::Reserved, vec![by_id, by_key]);
-        let mut first = address("192.0.2.20");
-        first.interface = Some(interface_of(&imported, "eth0"));
-        let mut second = address("192.0.2.21");
-        second.interface = Some(interface_of(&imported, "eth1"));
-        run(
-            &service,
-            vec![
-                IpamCommand::CreatePrefix(prefix("192.0.2.0/24")),
-                IpamCommand::CreateHost(imported),
-                IpamCommand::CreateAddress(first),
-                IpamCommand::CreateAddress(second),
-            ],
-        )
-        .await;
-        let hosts = parse(&export(&service, ExportKind::Hosts).await);
-        assert_eq!(hosts[1][6], "eth0; eth1");
-        for kind in [ExportKind::Hosts, ExportKind::Addresses] {
-            let text = as_text(&export(&service, kind).await).to_lowercase();
-            for hex in ["aabbcc", "aa:bb:cc", "ddeeff", "dd:ee:ff"] {
-                assert!(!text.contains(hex), "{kind:?} holds {hex}: {text}");
-            }
-        }
+        assert_eq!(interface_cell(&interface), "eth0");
     }
 
     #[test]

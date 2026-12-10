@@ -156,7 +156,10 @@ pub const FORMATS: &[FormatInfo] = &[
     FormatInfo {
         version: 11,
         since: "0.0.12",
-        summary: "the format in which an IPAM interface keeps Windows' key of a mirrored                   reservation (ipam.interfaces, windows_key), raised so that a format 10 binary,                   which would drop the key at its next write of the interface, refuses the data                   directory; the migration changes no row",
+        summary: "the format in which an IPAM interface keeps Windows' key of a mirrored \
+                  reservation (ipam.interfaces, windows_key), raised so that a format 10 binary, \
+                  which would drop the key at its next write of the interface, refuses the data \
+                  directory; the migration changes no row",
     },
 ];
 
