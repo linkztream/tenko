@@ -227,20 +227,22 @@ fn word(value: impl Serialize) -> String {
 }
 
 /// A host, one interface and one address as a row shows them: the interface's name, and its
-/// MAC address, client identifier and Windows' key when `values` gives them; `key` is the key
-/// shown where `values` has none.
+/// MAC address, client identifier and Windows' key when `values` gives them, else `mac`.
 fn shown(
     host: &str,
     mode: AssignmentMode,
     (name, values): (&str, Option<&Interface>),
-    key: Option<&[u8]>,
+    mac: Option<MacAddr>,
     address: &str,
 ) -> String {
-    let mac = (values.and_then(|i| i.mac)).map_or_else(|| "none".to_owned(), |m| m.to_string());
+    let mac = values.map_or(mac, |i| i.mac);
+    let mac = mac.map_or_else(|| "none".to_owned(), |m| m.to_string());
     let id = (values.and_then(|i| i.client_id.as_ref()))
         .map_or_else(|| "none".to_owned(), |id| to_hex(&id.0));
-    let key = (values.and_then(|i| i.windows_key.as_ref())).map_or(key, |k| Some(k.0.as_slice()));
-    let windows = key.map_or_else(String::new, |key| format!(", windows-key {}", to_hex(key)));
+    let key = values.and_then(|i| i.windows_key.as_ref());
+    let windows = key.map_or_else(String::new, |key| {
+        format!(", windows-key {}", to_hex(&key.0))
+    });
     let name = quoted(name);
     format!(
         "host {host}: mode {}; {name} mac {mac}, client-id {id}{windows}; {address}",
@@ -284,9 +286,22 @@ fn after(
         }
         _ => String::new(),
     };
-    let windows = key(reservation);
+    // A person cannot set Windows' key: the row asks for the MAC address S where S has six
+    // octets, else for the address to go, so that the prepare writes its own marked row.
+    let windows = key(reservation).unwrap_or_default();
+    let mac = <[u8; 6]>::try_from(windows.as_slice())
+        .ok()
+        .map(MacAddr::new);
     let interface = match interface {
-        Some(i) => (i.name.as_str(), keyed(i).then_some(i)),
+        Some(i) if keyed(i) => (i.name.as_str(), Some(i)),
+        _ if mac.is_none() => {
+            let key = to_hex(&windows);
+            let ip = reservation.ip;
+            return format!(
+                "{ip}: delete the address, and the prepare writes the reservation with windows-key {key}"
+            );
+        }
+        Some(i) => (i.name.as_str(), None),
         None => (DEFAULT_INTERFACE, None),
     };
     let planned = address.is_some_and(|a| a.status == Status::Planned);
@@ -296,13 +311,7 @@ fn after(
         Status::Active
     };
     let address = format!("{} {}", reservation.ip, word(status));
-    shown(
-        host.0,
-        AssignmentMode::Reserved,
-        interface,
-        windows.as_deref(),
-        &address,
-    ) + &described
+    shown(host.0, AssignmentMode::Reserved, interface, mac, &address) + &described
 }
 
 /// The reservation's description as IPAM stores it ([`clean_description`]: trimmed, none
@@ -745,7 +754,7 @@ impl Context {
                     // The run's row of an earlier build, holding S raw, that a person changed
                     // since: kept, no client would reach it.
                     return refuse_at(
-                        "the interface's client identifier is S itself, which no client presents, and a person changed the row since the run wrote it: delete the host, and the prepare writes the reservation again (7)",
+                        "the interface's client identifier is S itself, which no client presents, and a person changed the row since the run wrote it: delete the interface with its addresses, and the prepare writes the reservation again (7)",
                     );
                 } else if owner.mode == AssignmentMode::Reserved && reserves(address.status) {
                     // A person's row by client identifier is served only to requests that

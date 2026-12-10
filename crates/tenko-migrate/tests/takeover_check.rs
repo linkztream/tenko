@@ -1174,3 +1174,40 @@ async fn step_1_refuses_an_older_raw_row_a_person_changed() {
     let (code, _) = refused(lab.check().await);
     assert_eq!(code, codes::TAKEOVER_DIFF);
 }
+
+/// Case 6 followed through: a person's reserved interface at the address with no identity is
+/// an attach row asking for the MAC address S; once set, the row is kept and step 1 passes.
+#[tokio::test]
+async fn an_attach_row_followed_as_shown_lets_step_1_pass() {
+    let lab = Lab::new().await;
+    let person = lab.admin.principal.clone();
+    let eth0 = (lab.host_at(person, AssignmentMode::Reserved, (1, None), 10)).await;
+    let view = lab.view().await;
+    let (mut interface, _) = (view.get_typed(&INTERFACES, &eth0).expect("read")).expect("eth0");
+    let mac = interface.mac.take().expect("a MAC address");
+    lab.write(|batch| {
+        batch
+            .put_typed(&INTERFACES, &eth0, &interface)
+            .expect("eth0");
+        batch.delete_typed(&INTERFACE_MACS, &(mac, eth0));
+    })
+    .await;
+    lab.push(2, reserving(&[(10, 1)])).await;
+    assert_eq!(
+        lab.rows().await,
+        [("192.0.2.10".to_owned(), DiffAction::Attach)]
+    );
+    refused(lab.check().await);
+    interface.mac = Some(mac);
+    lab.write(|batch| {
+        batch
+            .put_typed(&INTERFACES, &eth0, &interface)
+            .expect("eth0");
+        batch
+            .put_typed(&INTERFACE_MACS, &(mac, eth0), &())
+            .expect("index");
+    })
+    .await;
+    assert_eq!(lab.rows().await, Vec::<(String, DiffAction)>::new());
+    lab.check().await.expect("ready");
+}
