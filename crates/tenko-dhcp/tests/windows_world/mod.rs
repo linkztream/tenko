@@ -291,20 +291,28 @@ impl Tables {
         index
     }
 
-    /// Commits `change` as the committer does: the batch against the row held, then the
-    /// row into both tables.
+    /// Commits `change` as the committer does: the batch against the row held, with the
+    /// client's other active rows in the scope ended, then the rows into both tables.
     pub fn commit(&mut self, change: &PendingChange) -> Result<Lease, batch::BuildError> {
         let previous = self.index.lease(change.vrf, change.addr);
+        let ended = batch::end_other(change, self.world.leases.rows().values(), NodeId(1));
+        let ended_keys: Vec<_> = ended.iter().map(|(row, _)| (row.vrf, row.addr)).collect();
         let built = batch::build(
             change,
             NodeId(1),
             previous.as_ref(),
-            |lease| self.index.index_after(lease, &[]),
+            |lease| self.index.index_after(lease, &ended_keys),
             at(600),
         )?;
         assert_eq!(built.history.client, change.client(), "the sender");
-        self.index.apply_at(built.lease.clone(), Revision(3));
-        self.world.leases.apply(built.lease.clone());
+        for row in ended
+            .into_iter()
+            .map(|(row, _)| row)
+            .chain([built.lease.clone()])
+        {
+            self.index.apply_at(row.clone(), Revision(3));
+            self.world.leases.apply(row);
+        }
         Ok(built.lease)
     }
 

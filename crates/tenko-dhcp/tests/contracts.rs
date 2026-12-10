@@ -1155,7 +1155,7 @@ fn world(specs: &[ScopeSpec], reservations: &[(u8, usize, u8, bool)]) -> World {
 }
 
 /// The client a pick is for: its identity, its hardware identity and its reservation (by
-/// identity in the scope or a sibling, else by Windows' key, else by hardware identity).
+/// option 61 in the scope or a sibling, else by Windows' key, else by hardware identity).
 struct Asker<'a> {
     identity: &'a [u8],
     hardware: &'a [u8],
@@ -1164,15 +1164,16 @@ struct Asker<'a> {
 
 impl<'a> Asker<'a> {
     /// The client's reservation in `siblings`, by the three keys in turn, each over every
-    /// sibling.
+    /// sibling; a client without option 61 has no exact key, so its Windows' key comes first.
     fn own(
         image: &'a ConfigImage,
         siblings: &[&ScopeImage],
         identity: &[u8],
         hardware: &[u8],
     ) -> Option<&'a ReservationImage> {
+        let exact = (identity != hardware).then(|| identity.to_vec());
         let marked = windows_key(identity).map(|key| [&[WINDOWS_KEY_TAG][..], key].concat());
-        [Some(identity.to_vec()), marked, Some(hardware.to_vec())]
+        [exact, marked, Some(hardware.to_vec())]
             .into_iter()
             .flatten()
             .find_map(|key| {

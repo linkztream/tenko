@@ -296,24 +296,26 @@ impl ConfigImage {
     /// wins over a MAC-keyed one, since that is a match by identifier as on Windows; and a
     /// reservation keyed by MAC holds for a client whose `chaddr` it names whether or not that
     /// client sends option 61 (Windows sends one of type 1). A client without option 61 has
-    /// the hardware identity as its identity (`hardware` equals `identity`), so its MAC-keyed
-    /// reservation comes first and Windows' key, its `chaddr`, after it.
+    /// the hardware identity as its identity (`hardware` equals `identity`), so it has no
+    /// exact step: Windows' key, its `chaddr`, comes before its MAC-keyed reservation, and the
+    /// machine gets one address with and without option 61, as on Windows.
     pub fn reservation_of(
         &self,
         scope: PrefixId,
         identity: &[u8],
         hardware: &[u8],
     ) -> Option<&ReservationImage> {
-        self.reservation(scope, identity)
+        (hardware != identity)
+            .then(|| self.reservation(scope, identity))
+            .flatten()
             .or_else(|| self.by_windows_key(std::iter::once(scope), identity))
-            .or_else(|| (hardware != identity).then(|| self.reservation(scope, hardware))?)
+            .or_else(|| self.reservation(scope, hardware))
     }
 
     /// The reservation of a client in `scope` and its shared network's siblings, in the
     /// order of [`ConfigImage::reservation_of`], each step over every sibling first: so a
     /// reservation by client identity in a sibling wins over one by Windows' key in `scope`,
-    /// and, for a client with option 61, one by Windows' key anywhere over one by hardware
-    /// identity.
+    /// and one by Windows' key anywhere over one by hardware identity.
     pub fn client_reservation<'a>(
         &'a self,
         scope: &'a ScopeImage,
@@ -324,11 +326,13 @@ impl ConfigImage {
             self.siblings(scope)
                 .find_map(|sibling| self.reservation(sibling.prefix, key))
         };
-        find(identity)
+        (hardware != identity)
+            .then(|| find(identity))
+            .flatten()
             .or_else(|| {
                 self.by_windows_key(self.siblings(scope).map(|sibling| sibling.prefix), identity)
             })
-            .or_else(|| (hardware != identity).then(|| find(hardware))?)
+            .or_else(|| find(hardware))
     }
 
     /// The first reservation of `scopes` keyed by Windows' key of `identity`: the key is
@@ -636,9 +640,8 @@ mod tests {
     // WP14.2: the lookup by Windows' key, its own step between identity and hardware.
     /// A reservation by Windows' key S holds for option 61 of any type octet with S and for
     /// a client without option 61 whose `chaddr` is S, in its scope and from a sibling; a
-    /// reservation by identity in a sibling wins over it; it wins over one by MAC anywhere
-    /// for a client with option 61, and loses to it for one without; of two reservations of
-    /// one key in a scope the first stays.
+    /// reservation by identity in a sibling wins over it; it wins over one by MAC anywhere,
+    /// with and without option 61; of two reservations of one key in a scope the first stays.
     #[test]
     fn a_reservation_by_windows_key_is_found_after_identity_and_before_hardware() {
         const S: [u8; 6] = [0x02, 0x50, 0x4c, 0x00, 0x01, 0x14];
@@ -696,8 +699,8 @@ mod tests {
                     .is_none()
             );
         }
-        // An identity's reservation in sibling B wins over the key's in A; with option 61 the
-        // key's wins over the MAC's in B, without it the MAC's wins.
+        // An identity's reservation in sibling B wins over the key's in A; the key's wins over
+        // the MAC's in B, with and without option 61.
         let pc = tagged(1, &tagged(1, &S));
         let (image, _) = built(vec![
             reservation(a, "192.0.2.40", marked.clone()),
@@ -711,7 +714,7 @@ mod tests {
         );
         assert_eq!(
             addr(image.client_reservation(first, &bare, &bare)),
-            Some("192.0.2.151".to_owned())
+            Some("192.0.2.40".to_owned())
         );
         let other = tagged(1, &tagged(0xff, &S));
         assert_eq!(
