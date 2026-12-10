@@ -266,12 +266,17 @@ impl<'a> Request<'a> {
     }
 
     /// Whether `reservation` is the client's own: its identity, or the reservation
-    /// [`Request::reservation`] picks (by hardware identity or Windows' key).
+    /// [`Request::reservation`] picks (by hardware identity or Windows' key). The key tests
+    /// come first so that a pool walk past other clients' reservations does no lookup.
     fn is_own(&self, reservation: &ReservationImage) -> bool {
         reservation.identity == self.identity
-            || self
-                .reservation()
-                .is_some_and(|own| std::ptr::eq(own, reservation))
+            || ((reservation.identity == self.hardware
+                || reservation
+                    .windows_key()
+                    .is_some_and(|key| windows_key(self.identity) == Some(key)))
+                && self
+                    .reservation()
+                    .is_some_and(|own| std::ptr::eq(own, reservation)))
     }
 }
 

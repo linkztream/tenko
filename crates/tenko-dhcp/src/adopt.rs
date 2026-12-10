@@ -289,18 +289,10 @@ pub fn identity(client: &IrClientId, at_name: Option<(&DnsName, &[u8])>) -> (Cli
     }
 }
 
-/// Whether `reserved` is `client`'s: the reservation's holder key ([`reserved_key`]: Windows'
-/// key of a MAC address, a client identifier or a key Windows stored) is the lease's, the one
-/// key of an adopted row. Admitted rather than skipped: no client of key S is ever kept from
-/// an adopted row of S (the allocator counts it as that client's), so the rule keeps out only
-/// a holder of another key; and a skipped lease's names stay with the origin `transfer`,
-/// whose DHCID refuses the client's names at its later address, while an adopted row's
-/// names carry Tenko's DHCID and follow the client. The push has no `chaddr` for a lease
-/// with option 61, so this cannot see the engine's lookup by hardware address: when a
-/// MAC reservation of the client's `chaddr` holds another address, the engine serves that
-/// one; the takeover's scope is not authoritative, so a renewal at the adopted address gets
-/// no answer until the row ends, the client then gets the other address and its names
-/// move, and the old row and its PTR stay until their end.
+/// Whether `reserved` is `client`'s: its key ([`reserved_key`]) is the lease's. The push has
+/// no `chaddr` for a lease with option 61: when a MAC reservation of the client's `chaddr`
+/// holds another address, the engine serves that one, the renewal at the adopted address
+/// gets no answer (the scope is not authoritative), and the old row stays until its end.
 fn reserved_for(reserved: &ReservationImage, client: &ClientKey) -> bool {
     windows_key(&client.identity()).is_some_and(|key| {
         reserved_key(&reserved.identity) == Some(key)

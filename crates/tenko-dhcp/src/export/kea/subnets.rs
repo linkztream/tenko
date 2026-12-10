@@ -318,7 +318,13 @@ fn reservations(cx: &mut Cx<'_>, scope: &ScopeImage) -> Vec<Value> {
                 colon_hex(key)
             );
             let place = at("reservation", reservation.addr);
-            if key.len() != 6 {
+            // Kea refuses two hosts of one hw-address in a subnet, and Tenko serves a MAC
+            // reservation of the key before this one.
+            let by_mac = cx.built.image.reservations().iter().any(|other| {
+                other.scope == scope.prefix
+                    && matches!(other.identity.as_slice(), [0, _, mac @ ..] if mac == key)
+            });
+            if key.len() != 6 || by_mac {
                 cx.report.push(
                     place,
                     codes::RESERVATION_WINDOWS_KEY,

@@ -891,6 +891,14 @@ fn an_empty_configuration_is_still_a_configuration() {
 fn kea_export_lists_a_windows_reservation_as_a_loss() {
     let mut lab = Lab::new();
     let lan = lab.lan;
+    // A six-octet key is a hw-address; a seven-octet one, and one that is the MAC address of
+    // another reservation of the subnet (Kea refuses two hosts of one hw-address), are lost.
+    lab.host(
+        "laptop",
+        AssignmentMode::Reserved,
+        mac(0x42),
+        (lan, "192.0.2.87"),
+    );
     for (name, at, key) in [
         (
             "six",
@@ -902,6 +910,7 @@ fn kea_export_lists_a_windows_reservation_as_a_loss() {
             "192.0.2.85",
             vec![0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x10],
         ),
+        ("shadowed", "192.0.2.86", mac(0x42).octets().to_vec()),
     ] {
         lab.host(name, AssignmentMode::Reserved, mac(0x99), (lan, at));
         let interface = lab
@@ -917,17 +926,36 @@ fn kea_export_lists_a_windows_reservation_as_a_loss() {
     let subnets = all_subnets(&out.dhcp4["Dhcp4"]);
     let lan = subnet(&subnets, "192.0.2.64/26");
     let reservations = lan["reservations"].as_array().expect("reservations");
-    assert!(reservations.contains(&json!({
-        "hw-address": "0a:1b:2c:3d:4e:5f", "ip-address": "192.0.2.84", "hostname": "six"
-    })));
-    assert!(
-        !reservations
+    let marked: Vec<&Value> = reservations
+        .iter()
+        .filter(|entry| {
+            ["192.0.2.84", "192.0.2.85", "192.0.2.86"]
+                .contains(&entry["ip-address"].as_str().unwrap_or_default())
+        })
+        .collect();
+    assert_eq!(
+        marked,
+        [
+            &json!({"hw-address": "0a:1b:2c:3d:4e:5f", "ip-address": "192.0.2.84", "hostname": "six"})
+        ]
+    );
+    let laptop = json!("00:00:5e:00:53:42");
+    assert_eq!(
+        reservations
             .iter()
-            .any(|entry| entry["ip-address"] == json!("192.0.2.85")),
+            .filter(|entry| entry["hw-address"] == laptop)
+            .count(),
+        1,
         "{reservations:?}"
     );
-    let codes = codes_of(&out.report);
-    assert!(codes.contains("export.kea.reservation.windows_key_partial"));
-    assert!(codes.contains("export.kea.reservation.windows_key"));
-    assert!(!codes.contains(codes::RESERVATION_NO_IDENTITY));
+    let count = |code: &str| {
+        out.report
+            .entries
+            .iter()
+            .filter(|entry| entry.code == code)
+            .count()
+    };
+    assert_eq!(count("export.kea.reservation.windows_key_partial"), 1);
+    assert_eq!(count("export.kea.reservation.windows_key"), 2);
+    assert_eq!(count(codes::RESERVATION_NO_IDENTITY), 0);
 }
