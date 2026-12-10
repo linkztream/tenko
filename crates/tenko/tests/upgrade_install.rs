@@ -29,7 +29,7 @@ use std::{
 use serde_json::{Value, json};
 use serve_support::{Node, Proc, api::Api, run, wait_for_setup_token};
 use sha2::{Digest as _, Sha256};
-use tenko_api::dto::release::current_platform;
+use tenko_api::dto::release::{MAX_ASSET_BYTES, current_platform};
 use tenko_core::testing::wait_until;
 
 /// The version of this build, which the node runs before the install.
@@ -284,8 +284,35 @@ fn exits_for_restart(server: &mut Proc) {
     );
 }
 
+/// This build as the release file. A Linux debug binary carries its DWARF and symbol table
+/// in the file (326 of its 540 MB in December 2026), past the product's
+/// cap on a download; a stripped copy runs the same. Windows keeps both in the PDB.
 fn release_file() -> Arc<Vec<u8>> {
-    Arc::new(std::fs::read(env!("CARGO_BIN_EXE_tenko")).expect("the binary"))
+    let built = env!("CARGO_BIN_EXE_tenko");
+    let file = if cfg!(target_os = "linux") {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let stripped = dir.path().join("tenko");
+        let status = Command::new("strip")
+            .arg("-o")
+            .arg(&stripped)
+            .arg(built)
+            .status()
+            .expect("run `strip` (binutils)");
+        assert!(status.success(), "strip {built}: {status}");
+        std::fs::read(&stripped).expect("the stripped binary")
+    } else {
+        std::fs::read(built).expect("the binary")
+    };
+    // Fail here, with the numbers, while there is still room; at the cap itself the
+    // install fails later as an HTTP 502 `update.manifest.invalid`.
+    let limit = MAX_ASSET_BYTES / 4 * 3;
+    assert!(
+        file.len() as u64 <= limit,
+        "the test asset is {} bytes of the {MAX_ASSET_BYTES}-byte cap (warning line {limit}): \
+         make the test asset smaller, never the cap larger",
+        file.len()
+    );
+    Arc::new(file)
 }
 
 // With the feature `release-signatures` (on in `--all-features` runs) no release installs
