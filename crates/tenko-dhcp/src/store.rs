@@ -24,7 +24,7 @@ use std::{
 
 use tenko_core::{
     NodeId, PrefixId, Revision, VrfId,
-    dhcp::{BindingState, Lease, LeaseEvent, LeaseRef, lease::MAX_IDENTITY},
+    dhcp::{Lease, LeaseEvent, LeaseRef, lease::MAX_IDENTITY},
 };
 
 use crate::lease::{PendingChange, batch};
@@ -164,28 +164,18 @@ impl MemLeaseStore {
             }
             let key = (change.vrf, change.addr);
             let previous = inner.rows.get(&key).cloned();
-            let lease_of =
-                |change: &PendingChange| batch::lease_of(change, self.node, previous.as_ref());
-            let mut lease = lease_of(&change);
             let mut identity = [0u8; MAX_IDENTITY];
             let len = change.identity(&mut identity);
             let identity = identity[..len].to_vec();
-            let scope = lease.scope;
+            let scope = change.scope;
             let held = inner
                 .by_client
                 .get(&(scope, identity.clone()))
                 .filter(|own| (own.vrf, own.addr) != key)
                 .and_then(|own| inner.rows.get(&(own.vrf, own.addr)))
                 .cloned();
-            if let Some(held) = &held
-                && lease.state == BindingState::Active
-                && lease.cltt <= held.cltt
-            {
-                lease = lease_of(&PendingChange {
-                    cltt: batch::just_after(held.cltt),
-                    ..change.clone()
-                });
-            }
+            let change = batch::after_held(&change, held.as_ref());
+            let lease = batch::lease_of(&change, self.node, previous.as_ref());
             let mut event = change.to_event(self.node);
             event.at = lease.cltt;
             inner.history.push(event);

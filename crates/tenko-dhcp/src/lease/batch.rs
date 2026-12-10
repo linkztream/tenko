@@ -22,6 +22,8 @@
 //! The principal is `system:dhcp`; the role's lease commits are not audited one by one (the
 //! history is their record, `docs/dhcp-contracts.md` section 7).
 
+use std::borrow::Cow;
+
 use tenko_core::{
     NodeId, Principal, Revision, SystemComponent, Timestamp,
     dhcp::{
@@ -199,27 +201,54 @@ pub fn build(
 
 /// The row after `change` in place of `previous`, the row held at its address. A row never
 /// moves back in client time, so that the table's rule (the later `cltt` wins) and the
-/// store agree even if the clock stepped back, and never stays at it, so that its history
-/// row (keyed by `cltt`) never takes the older event's key; its end stays the one the
-/// client was told.
+/// store agree even if the clock stepped back, and never stays at its last event, so that
+/// its history row (keyed by `cltt`) never takes an older event's key: an expired row's
+/// last event is at its end (`expiry::expired`), later than its client time. Its end stays
+/// the one the client was told.
 pub(crate) fn lease_of(change: &PendingChange, node: NodeId, previous: Option<&Lease>) -> Lease {
     let mut lease = change.to_lease(node, previous);
-    if let Some(previous) = previous
-        && previous.cltt >= lease.cltt
-    {
-        lease.cltt = just_after(previous.cltt);
-        lease.granted = lease.granted.map(|granted| granted.min(lease.cltt));
+    if let Some(previous) = previous {
+        let last = match previous.state {
+            BindingState::Expired => previous.cltt.max(previous.ends),
+            _ => previous.cltt,
+        };
+        if last >= lease.cltt {
+            lease.cltt = just_after(last);
+            lease.granted = lease.granted.map(|granted| granted.min(lease.cltt));
+        }
     }
     lease
 }
 
+/// `change` as committed after `held`, the row the client index points at for its client
+/// in its scope: an active change is the client's latest row there, so one stamped at or
+/// before `held`'s client time at another address (the clock stepped back) takes a client
+/// time one nanosecond after it. Every client index (the batch's, a rebuild's, a
+/// follower's) then points at the active row, and [`end_other`] ends `held` before it.
+pub fn after_held<'c>(change: &'c PendingChange, held: Option<&Lease>) -> Cow<'c, PendingChange> {
+    match held {
+        Some(held)
+            if change.state == BindingState::Active
+                && (held.vrf, held.addr) != (change.vrf, change.addr)
+                && change.cltt <= held.cltt =>
+        {
+            Cow::Owned(PendingChange {
+                cltt: just_after(held.cltt),
+                ..change.clone()
+            })
+        }
+        _ => Cow::Borrowed(change),
+    }
+}
+
 /// The client's other row that a change ends: one bound row per client in a scope, as the
 /// takeover's adoption keeps it (`crate::adopt`). `held` is the row the client index points
-/// at for the client of `lease`, the row after the change, in its scope. When `lease` is
-/// active and `held` is an active row of the same scope and client identity at another
-/// address, `held` ends as the expiry service ends a row: expired, its client time kept, so
-/// the index stays at `lease` whenever `lease` is the later. It ends at the change's client
-/// time, or one nanosecond after its own when that is not later, so its expired history row
+/// at for the client of `lease`, the row after the change ([`after_held`]), in its scope.
+/// When `lease` is active and `held` is an active row of the same scope and client identity
+/// at another address, `held` ends as the expiry service ends a row: expired, its client
+/// time kept, so the index stays at `lease`. It ends at the change's client time, or at its
+/// own end when that has passed (the sweep had not reached it), so its end is never later
+/// than the client was told, and never at its own client time, so its expired history row
 /// never takes the key of its last event. Returns the ended row and that event; the caller
 /// writes both in the batch of `lease`, so a follower applies them from the batch alone.
 pub fn end_other(lease: &Lease, held: Option<&Lease>, node: NodeId) -> Option<(Lease, LeaseEvent)> {
@@ -232,11 +261,7 @@ pub fn end_other(lease: &Lease, held: Option<&Lease>, node: NodeId) -> Option<(L
     if !other {
         return None;
     }
-    let at = if lease.cltt > held.cltt {
-        lease.cltt
-    } else {
-        just_after(held.cltt)
-    };
+    let at = lease.cltt.min(held.ends).max(just_after(held.cltt));
     let row = super::expiry::expired(held, node, at);
     let event = LeaseEvent::of(&row, LeaseEventKind::Expired, at);
     Some((row, event))

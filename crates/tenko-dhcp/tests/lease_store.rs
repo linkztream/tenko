@@ -29,8 +29,8 @@ use tenko_core::{
 };
 use tenko_dhcp::{
     lease::{
-        CommitSettings, LeaseIndex, LeaseTable, MemLeaseTable, PendingChange, SharedLeases,
-        StoreLeases, WhileRefused, batch::held_by_other, metrics,
+        CommitSettings, ExpiryService, ExpirySettings, LeaseIndex, LeaseTable, MemLeaseTable,
+        PendingChange, SharedLeases, StoreLeases, WhileRefused, batch::held_by_other, metrics,
     },
     store::{CommitError, LeaseStore, MemLeaseStore, SubmitError, Ticket},
 };
@@ -52,21 +52,24 @@ struct Spec {
     addr: u8,
     client: u32,
     step: u8,
+    secs: u64,
 }
 
 fn spec() -> impl Strategy<Value = Spec> {
-    (0u8..4, 0u32..4, 0u8..4).prop_map(|(addr, client, step)| Spec { addr, client, step })
+    (0u8..4, 0u32..4, 0u8..4, 0u64..4).prop_map(|(addr, client, step, secs)| Spec {
+        addr,
+        client,
+        step,
+        secs,
+    })
 }
 
-/// The change of a spec at second `i` after `base`.
-fn change_of(
-    spec: Spec,
-    i: u64,
-    base: Timestamp,
-    vrf: VrfId,
-    scopes: [PrefixId; 2],
-) -> PendingChange {
-    let cltt = base.checked_add(Duration::from_secs(i)).expect("a time");
+/// The change of a spec at its second after `base`: equal and earlier client times than a
+/// row's last change reach the committer, as after a clock step back.
+fn change_of(spec: Spec, base: Timestamp, vrf: VrfId, scopes: [PrefixId; 2]) -> PendingChange {
+    let cltt = base
+        .checked_add(Duration::from_secs(spec.secs))
+        .expect("a time");
     let (kind, state, ends) = match spec.step {
         0 => (LeaseEventKind::Granted, BindingState::Active, 3_600),
         1 => (LeaseEventKind::Renewed, BindingState::Active, 7_200),
@@ -102,7 +105,7 @@ proptest! {
             let scopes = [PrefixId::generate(), PrefixId::generate()];
             let base = Timestamp::now();
             for (i, spec) in specs.iter().enumerate() {
-                let pending = change_of(*spec, i as u64, base, vrf, scopes);
+                let pending = change_of(*spec, base, vrf, scopes);
                 let held = reference.leases().get(&(vrf, pending.addr)).cloned();
                 let expect_ok = !held_by_other(&pending, held.as_ref(), Timestamp::now());
                 prop_assert_eq!(leases_store.submit(&pending, Ticket(i as u64)), Ok(()));
@@ -155,8 +158,9 @@ async fn a_burst_keeps_rows_index_and_table_equal() {
             addr: u8::try_from(i * 7 % 16).expect("small"),
             client: u32::try_from(i * 5 % 24).expect("small"),
             step: u8::try_from(i % 3).expect("small"),
+            secs: i,
         };
-        let pending = change_of(spec, i, base, vrf, scopes);
+        let pending = change_of(spec, base, vrf, scopes);
         leases_store
             .submit(&pending, Ticket(i))
             .expect("the queue has room");
@@ -862,5 +866,125 @@ async fn a_late_commit_and_the_retry_at_another_address_leave_one_bound_row() {
     assert_eq!(
         table.by_client(scope, &identity_of(5)).map(|own| own.addr),
         Some(addr(71))
+    );
+}
+
+/// Commits `changes` one by one through `store` and waits for each.
+async fn commit_each(store: &StoreLeases, changes: &[PendingChange]) {
+    for (ticket, pending) in (1..).zip(changes) {
+        store.submit(pending, Ticket(ticket)).expect("queued");
+        let done = completions(store, 1, Duration::from_secs(10)).await;
+        assert!(done[0].outcome.is_ok(), "{:?}", done[0]);
+    }
+}
+
+/// The history of `at` in the store, in key order: (time, kind, client identity).
+fn history_at(
+    found: &lease_support::Rows,
+    at: Ipv4Addr,
+) -> Vec<(Timestamp, LeaseEventKind, Vec<u8>)> {
+    found
+        .history
+        .iter()
+        .filter(|event| event.addr == at)
+        .map(|event| (event.at, event.kind, event.client.identity()))
+        .collect()
+}
+
+/// A row ended by a client's move (its expired event at the new row's client time, one
+/// nanosecond after its own) and then taken by another client stamped before it (the clock
+/// still behind): the new holder's history row comes after the expired one and replaces
+/// nothing in the real store.
+#[tokio::test]
+async fn a_row_ended_by_a_move_keeps_its_expired_event_when_another_client_takes_it() {
+    let store = mem_store();
+    let (leases_store, _leases, stop, task) = start(Arc::clone(&store), CommitSettings::default());
+    let (vrf, scope, base) = (VrfId::generate(), PrefixId::generate(), Timestamp::now());
+    let changes = [
+        grant_at(vrf, scope, 1, 70, base, 10),
+        grant_at(vrf, scope, 1, 71, base, 0),
+        grant_at(vrf, scope, 2, 70, base, 5),
+    ];
+    commit_each(&leases_store, &changes).await;
+    leases_store.derived().flush().await;
+    stop.cancel();
+    task.await.expect("the committer");
+
+    let found = rows(store.as_ref()).await;
+    let c = changes[0].cltt;
+    let after = |n: u64| c.checked_add(Duration::from_nanos(n)).expect("a time");
+    assert_eq!(
+        history_at(&found, addr(70)),
+        [
+            (c, LeaseEventKind::Granted, identity_of(1)),
+            (after(1), LeaseEventKind::Expired, identity_of(1)),
+            (after(2), LeaseEventKind::Granted, identity_of(2)),
+        ]
+    );
+    assert_eq!(found.leases[&(vrf, addr(71))].cltt, after(1));
+}
+
+/// The same for a row the expiry sweep ended: its expired event is at the sweep's time,
+/// later than its client time, and a client stamped at that time takes the next key.
+#[tokio::test]
+async fn a_row_the_sweep_ended_keeps_its_expired_event_when_another_client_takes_it() {
+    let store = mem_store();
+    let (leases_store, leases, stop, task) = start(Arc::clone(&store), CommitSettings::default());
+    let (vrf, scope) = (VrfId::generate(), PrefixId::generate());
+    let granted_at = Timestamp::now()
+        .checked_sub(Duration::from_secs(7_200))
+        .expect("a time");
+    commit_each(&leases_store, &[grant_at(vrf, scope, 1, 72, granted_at, 0)]).await;
+    let swept = Timestamp::now();
+    let service = ExpiryService::new(Arc::clone(&store), NODE, ExpirySettings::default())
+        .with_table(leases.clone());
+    let round = service.round(0, swept).await.expect("a round");
+    assert_eq!(round.expired, 1);
+    commit_each(&leases_store, &[grant_at(vrf, scope, 2, 72, swept, 0)]).await;
+    leases_store.derived().flush().await;
+    stop.cancel();
+    task.await.expect("the committer");
+
+    let found = rows(store.as_ref()).await;
+    assert_eq!(
+        history_at(&found, addr(72)),
+        [
+            (granted_at, LeaseEventKind::Granted, identity_of(1)),
+            (swept, LeaseEventKind::Expired, identity_of(1)),
+            (
+                swept.checked_add(Duration::from_nanos(1)).expect("a time"),
+                LeaseEventKind::Granted,
+                identity_of(2)
+            ),
+        ]
+    );
+}
+
+/// A client moved after its old lease's end, before the sweep reached it: the old row ends
+/// at the end the client was told, not later, and its expired event at that end.
+#[tokio::test]
+async fn a_move_after_the_old_leases_end_keeps_that_end() {
+    let store = mem_store();
+    let (leases_store, _leases, stop, task) = start(Arc::clone(&store), CommitSettings::default());
+    let (vrf, scope, base) = (VrfId::generate(), PrefixId::generate(), Timestamp::now());
+    // The old lease ends an hour after `base`; the move comes two hours after it.
+    let changes = [
+        grant_at(vrf, scope, 1, 73, base, 0),
+        grant_at(vrf, scope, 1, 74, base, 7_200),
+    ];
+    commit_each(&leases_store, &changes).await;
+    leases_store.derived().flush().await;
+    stop.cancel();
+    task.await.expect("the committer");
+
+    let found = rows(store.as_ref()).await;
+    let old = &found.leases[&(vrf, addr(73))];
+    assert_eq!(
+        (old.state, old.ends),
+        (BindingState::Expired, changes[0].ends)
+    );
+    assert_eq!(
+        history_at(&found, addr(73))[1],
+        (changes[0].ends, LeaseEventKind::Expired, identity_of(1))
     );
 }

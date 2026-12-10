@@ -335,11 +335,16 @@ proptest! {
             // nanosecond after the row it would not pass. It ends the client's other row
             // there when that one is active.
             let after = |cltt: Timestamp| cltt.checked_add(Duration::from_nanos(1)).expect("a time");
+            // An expired row's last event is at its end.
             let at_address = |cltt: Timestamp, held: Option<&PendingChange>| match held {
-                Some(held) if held.cltt >= cltt => after(held.cltt),
-                _ => cltt,
+                Some(held) => {
+                    let last = if held.state == BindingState::Expired { held.cltt.max(held.ends) } else { held.cltt };
+                    if last >= cltt { after(last) } else { cltt }
+                }
+                None => cltt,
             };
-            pending_change.cltt = at_address(pending_change.cltt, model.get(&addr));
+            let previous = model.get(&addr).cloned();
+            pending_change.cltt = at_address(pending_change.cltt, previous.as_ref());
             let latest = model
                 .iter_mut()
                 .filter(|(_, held)| held.scope == scope && held.client() == pending_change.client())
@@ -349,14 +354,14 @@ proptest! {
                 && spec.state == BindingState::Active
             {
                 if pending_change.cltt <= held.cltt {
-                    pending_change.cltt = after(held.cltt);
+                    pending_change.cltt = at_address(after(held.cltt), previous.as_ref());
                 }
                 if held.state == BindingState::Active {
                     held.state = BindingState::Expired;
+                    held.ends = pending_change.cltt.min(held.ends).max(after(held.cltt));
                     ended.push(*held_addr);
                 }
             }
-            pending_change.cltt = at_address(pending_change.cltt, model.get(&addr));
             model.insert(addr, pending_change.clone());
             pending.push(pending_change);
             if store.queued() == batch {

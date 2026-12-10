@@ -271,11 +271,12 @@ impl Server {
     /// committer does, ends the client's other active row in the scope; both are applied.
     fn commit(&mut self, change: &PendingChange, now: Timestamp) -> Result<(), BuildError> {
         let previous = self.leases.lease(change.vrf, change.addr);
-        let built = batch::build(change, NodeId(1), previous.as_ref(), |_| Vec::new(), now)?;
         let held = self
             .leases
-            .by_client(built.lease.scope, &built.lease.client.identity())
+            .by_client(change.scope, &change.client().identity())
             .and_then(|own| self.leases.lease(own.vrf, own.addr));
+        let change = batch::after_held(change, held.as_ref());
+        let built = batch::build(&change, NodeId(1), previous.as_ref(), |_| Vec::new(), now)?;
         if let Some((row, event)) = batch::end_other(&built.lease, held.as_ref(), NodeId(1)) {
             self.leases.apply(row);
             self.ended.push(event);

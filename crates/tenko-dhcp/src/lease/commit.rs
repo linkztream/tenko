@@ -50,7 +50,7 @@ use std::{
 use futures::{StreamExt, future::BoxFuture, stream::FuturesUnordered};
 use tenko_core::{
     NodeId, Revision, Timestamp,
-    dhcp::{BindingState, Lease, lease::MAX_IDENTITY, tables},
+    dhcp::{Lease, lease::MAX_IDENTITY, tables},
 };
 use tenko_store::{Store, StoreError};
 use tokio::sync::Notify;
@@ -530,28 +530,14 @@ impl Running {
             .by_client(change.scope, &identity[..len])
             .filter(|own| (own.vrf, own.addr) != (change.vrf, change.addr))
             .and_then(|own| table.lease(own.vrf, own.addr));
-        let batch_of = |change: &PendingChange| {
-            batch::build(
-                change,
-                node,
-                previous.as_ref(),
-                |lease| table.index_after(lease),
-                now,
-            )
-        };
-        let mut built = batch_of(change)?;
-        // A client's active row is its latest in the scope, also after a clock step back, so
-        // that every client index (this batch's, a rebuild's, a follower's) points at it
-        // and its other row ends before it; built once more in that rare case.
-        if let Some(held) = &held
-            && built.lease.state == BindingState::Active
-            && built.lease.cltt <= held.cltt
-        {
-            built = batch_of(&PendingChange {
-                cltt: batch::just_after(held.cltt),
-                ..change.clone()
-            })?;
-        }
+        let change = batch::after_held(change, held.as_ref());
+        let mut built = batch::build(
+            &change,
+            node,
+            previous.as_ref(),
+            |lease| table.index_after(lease),
+            now,
+        )?;
         let ended = batch::end_other(&built.lease, held.as_ref(), node);
         if let Some((row, event)) = &ended {
             built
