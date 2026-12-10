@@ -315,7 +315,7 @@ Pass: the E23 rows of the runbook for that network: its clients get their addres
 
 With the load from the workstation (decision of 2026-10-26) the second host for the log is the workstation's WSL, and the commands are step 5 of section 6.1. The two-VM form follows.
 
-Inputs: the node VM and a second host for the log (the load VM); the Proxmox host's shell for `qm`; the node VM's disk honoring flushes (no `cache=unsafe`; with write-back caching the host needs a battery-backed cache, or the run measures the host's cache).
+Inputs: the node VM and a second host for the log (the load VM); on the node VM a parent of the campaign directory that the ssh user can write (the script makes the directory, and waits itself for the VM's clock to synchronize before each run); the Proxmox host's shell for `qm`; the node VM's disk honoring flushes (no `cache=unsafe`; with write-back caching the host needs a battery-backed cache, or the run measures the host's cache).
 Commands: `bench/phase3-dhcp/scripts/power-off-campaign.sh` and the steps of `bench/phase3-dhcp/results/2026-10-22-m32-crash.md`, section "The power-off runs on the lab VM" (the hard stop, the disk cache).
 
 What the lead checks after: a `POWER-OFF OK check=2 cuts=5` line in the checks file and no failure; the lead puts it in a new `-m32-power-off` results file (the ignored test `e24_ops_02_five_power_offs_of_the_lab_vm_lose_no_acknowledged_lease` of `acceptance_dhcp_exit.rs` reads that file and then runs). The test's node is the lease path's library entry points (deviation 168); the installed service is not used.
