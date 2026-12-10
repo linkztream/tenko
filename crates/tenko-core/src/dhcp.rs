@@ -30,7 +30,11 @@
 //! | [`events`] | the event kinds of the SSE topic `dhcp` |
 //! | [`DhcpScope`] | the scopes `dhcp.read` and `dhcp.write` |
 
-use std::{collections::BTreeMap, fmt, net::IpAddr};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt,
+    net::IpAddr,
+};
 
 use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
@@ -1389,8 +1393,9 @@ pub struct ReservationCandidate {
     pub scope: PrefixId,
     /// The address.
     pub address: IpAddr,
-    /// The client identity (`ClientKey::identity`); none when the interface has no MAC
-    /// address and no client identifier.
+    /// The client identity (`ClientKey::identity`), or [`lease::WINDOWS_KEY_TAG`] and
+    /// Windows' key; none when the interface has no MAC address, client identifier or
+    /// Windows' key.
     pub identity: Option<Vec<u8>>,
 }
 
@@ -1424,12 +1429,23 @@ pub enum ReservationWarning {
 
 /// Checks derived reservations: hosts without identity, addresses reserved twice, a client
 /// identity reserved twice in one scope. Pure, for the image build of WP7.4 and the IPAM
-/// views.
+/// views. Identities are compared exactly, except that an IPv4 reservation by Windows' key
+/// S ([`lease::WINDOWS_KEY_TAG`]) is one client with every row of its scope whose
+/// [`lease::reserved_key`] is S: one warning lists all of their hosts.
 pub fn check_reservations(candidates: &[ReservationCandidate]) -> Vec<ReservationWarning> {
     let mut warnings = Vec::new();
     let mut by_address: BTreeMap<IpAddr, Vec<HostId>> = BTreeMap::new();
     let mut by_client: BTreeMap<(PrefixId, Vec<u8>), Vec<HostId>> = BTreeMap::new();
     let mut no_identity: Vec<HostId> = Vec::new();
+    let marked: BTreeSet<(PrefixId, &[u8])> = (candidates.iter())
+        .filter(|candidate| candidate.address.is_ipv4())
+        .filter_map(|candidate| match candidate.identity.as_deref()? {
+            identity @ [lease::WINDOWS_KEY_TAG, ..] => {
+                Some((candidate.scope, lease::reserved_key(identity)?))
+            }
+            _ => None,
+        })
+        .collect();
     for candidate in candidates {
         let hosts = by_address.entry(candidate.address).or_default();
         if !hosts.contains(&candidate.host) {
@@ -1437,9 +1453,16 @@ pub fn check_reservations(candidates: &[ReservationCandidate]) -> Vec<Reservatio
         }
         match &candidate.identity {
             Some(identity) => {
-                let hosts = by_client
-                    .entry((candidate.scope, identity.clone()))
-                    .or_default();
+                let client = match lease::reserved_key(identity) {
+                    Some(key)
+                        if candidate.address.is_ipv4()
+                            && marked.contains(&(candidate.scope, key)) =>
+                    {
+                        [&[lease::WINDOWS_KEY_TAG][..], key].concat()
+                    }
+                    _ => identity.clone(),
+                };
+                let hosts = by_client.entry((candidate.scope, client)).or_default();
                 if !hosts.contains(&candidate.host) {
                     hosts.push(candidate.host);
                 }

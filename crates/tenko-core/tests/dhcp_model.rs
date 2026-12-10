@@ -755,12 +755,13 @@ proptest! {
 // ---------------------------------------------------------------------------------------
 // The reservation check
 
-type Candidate = (u8, Option<u8>, u8);
+type Candidate = (u8, Option<(u8, u8)>, u8);
 
 fn candidates() -> impl Strategy<Value = Vec<ReservationCandidate>> {
     // (scope, identity, address), over small alphabets so that collisions are common; every
-    // candidate is a host of its own.
-    prop::collection::vec((0u8..2, maybe(0u8..4), 1u8..5), 0..=6).prop_map(
+    // candidate is a host of its own. An identity is a MAC row (`0`, `1`, key), a client
+    // identifier (`1`, type `1`, key) or a reservation by Windows' key (`2`, key).
+    prop::collection::vec((0u8..2, maybe((0u8..3, 0u8..4)), 1u8..5), 0..=6).prop_map(
         |rows: Vec<Candidate>| {
             rows.into_iter()
                 .enumerate()
@@ -768,11 +769,24 @@ fn candidates() -> impl Strategy<Value = Vec<ReservationCandidate>> {
                     host: HostId::from_uuid(Uuid::from_u128(index as u128 + 1)),
                     scope: PrefixId::from_uuid(Uuid::from_u128(u128::from(scope) + 1000)),
                     address: IpAddr::V4(Ipv4Addr::new(192, 0, 2, address)),
-                    identity: identity.map(|octet| vec![0, 1, octet]),
+                    identity: identity.map(|(tag, key)| match tag {
+                        2 => vec![2, key],
+                        tag => vec![tag, 1, key],
+                    }),
                 })
                 .collect()
         },
     )
+}
+
+/// Whether two candidates are one client (IPAM-23): equal identities, or a reservation by
+/// Windows' key and a row whose key (the last octet here) is the same.
+fn one_client(a: &ReservationCandidate, b: &ReservationCandidate) -> bool {
+    a.scope == b.scope
+        && match (&a.identity, &b.identity) {
+            (Some(x), Some(y)) => x == y || ((x[0] == 2 || y[0] == 2) && x.last() == y.last()),
+            _ => false,
+        }
 }
 
 proptest! {
@@ -783,13 +797,22 @@ proptest! {
         let warnings = check_reservations(&candidates);
         let identified = candidates.iter().all(|c| c.identity.is_some());
         let addresses: BTreeSet<_> = candidates.iter().map(|c| c.address).collect();
-        let clients: BTreeSet<_> = candidates
-            .iter()
-            .filter_map(|c| c.identity.clone().map(|identity| (c.scope, identity)))
-            .collect();
-        let clean = identified
-            && addresses.len() == candidates.len()
-            && clients.len() == candidates.len();
+        // The groups of one client: the components of `one_client`, by repeated relabeling.
+        let mut group: Vec<usize> = (0..candidates.len()).collect();
+        for _ in 0..candidates.len() {
+            for (i, a) in candidates.iter().enumerate() {
+                for (j, b) in candidates.iter().enumerate() {
+                    if one_client(a, b) {
+                        let low = group[i].min(group[j]);
+                        (group[i], group[j]) = (low, low);
+                    }
+                }
+            }
+        }
+        let shared_clients = (0..candidates.len())
+            .filter(|label| group.iter().filter(|g| *g == label).count() > 1)
+            .count();
+        let clean = identified && addresses.len() == candidates.len() && shared_clients == 0;
         prop_assert_eq!(warnings.is_empty(), clean, "{:?}", warnings);
 
         // Each kind of warning counts what the model counts.
@@ -806,16 +829,6 @@ proptest! {
             count(|w| matches!(w, ReservationWarning::AddressCollision { .. })),
             shared_addresses
         );
-        let shared_clients = clients
-            .iter()
-            .filter(|(scope, identity)| {
-                candidates
-                    .iter()
-                    .filter(|c| &c.scope == scope && c.identity.as_ref() == Some(identity))
-                    .count()
-                    > 1
-            })
-            .count();
         prop_assert_eq!(
             count(|w| matches!(w, ReservationWarning::ClientCollision { .. })),
             shared_clients

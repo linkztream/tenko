@@ -1023,6 +1023,77 @@ fn reservation_findings() {
     );
 }
 
+#[test]
+fn a_windows_row_and_another_hosts_row_of_the_same_s_collide() {
+    let (scope, other_scope) = (PrefixId::generate(), PrefixId::generate());
+    let (a, b, c) = (HostId::generate(), HostId::generate(), HostId::generate());
+    let s = [0x02, 0x50, 0x4c, 0x00, 0x01, 0x14];
+    let row = |host, scope, address: &str, prefix: &[u8]| ReservationCandidate {
+        host,
+        scope,
+        address: ip(address),
+        identity: Some([prefix, &s].concat()),
+    };
+    let marked = row(a, scope, "192.0.2.10", &[2]);
+    for other in [&[0, 1][..], &[1, 1], &[1, 0xff], &[2]] {
+        let warnings = check_reservations(&[marked.clone(), row(b, scope, "192.0.2.11", other)]);
+        let mut hosts = vec![a, b];
+        hosts.sort();
+        assert_eq!(
+            warnings,
+            vec![ReservationWarning::ClientCollision { scope, hosts }],
+            "{other:?}"
+        );
+    }
+    // One warning lists every host of the client; the same host twice and another scope
+    // collide with no one.
+    let warnings = check_reservations(&[
+        marked.clone(),
+        row(b, scope, "192.0.2.11", &[0, 1]),
+        row(c, scope, "192.0.2.12", &[1, 1]),
+    ]);
+    assert!(
+        matches!(warnings.as_slice(), [ReservationWarning::ClientCollision { hosts, .. }] if hosts.len() == 3),
+        "{warnings:?}"
+    );
+    assert_eq!(
+        check_reservations(&[marked.clone(), row(a, scope, "192.0.2.11", &[0, 1])]),
+        Vec::new()
+    );
+    assert_eq!(
+        check_reservations(&[marked, row(b, other_scope, "198.51.100.11", &[0, 1])]),
+        Vec::new()
+    );
+    // IPv6 identities are compared exactly: `0` and a DUID is no Windows' key.
+    assert_eq!(
+        check_reservations(&[
+            row(a, scope, "2001:db8::10", &[2]),
+            row(b, scope, "2001:db8::11", &[0, 1]),
+        ]),
+        Vec::new()
+    );
+}
+
+#[test]
+fn two_exact_rows_differing_in_t_do_not_collide() {
+    let scope = PrefixId::generate();
+    let (a, b) = (HostId::generate(), HostId::generate());
+    let x = [0x0a, 0x1b, 0x2c, 0x3d, 0x4e, 0x5f];
+    let row = |host, address: &str, prefix: &[u8]| ReservationCandidate {
+        host,
+        scope,
+        address: ip(address),
+        identity: Some([prefix, &x].concat()),
+    };
+    // A MAC row of X and a client identifier `01`+X, or `00`+X and `01`+X: two clients.
+    for (first, second) in [(&[0, 1][..], &[1, 1][..]), (&[1, 0], &[1, 1])] {
+        assert_eq!(
+            check_reservations(&[row(a, "192.0.2.10", first), row(b, "192.0.2.11", second)]),
+            Vec::new()
+        );
+    }
+}
+
 /// A name of 253 octets, the longest a DNS name can be.
 fn longest_name(first: char) -> crate::dns::DnsName {
     let label = |c: char, n| std::iter::repeat_n(c, n).collect::<String>();
