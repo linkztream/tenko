@@ -103,7 +103,7 @@ export function ruleName(rule: string): string {
 
 /** Message arguments from the string parameters of a proposal; absent optional ones say `none`. */
 function ruleArgs(params: Readonly<Record<string, string>>): Record<string, string | number> {
-  const out: Record<string, string | number> = { mac: "none", ips: "none", host: "none", other_names: "none" };
+  const out: Record<string, string | number> = { mac: "none", ips: "none", host: "none", other_names: "none", intended_mac: "none" };
   for (const [key, value] of Object.entries(params)) {
     if (value === "") continue;
     if (key === "last_seen") {

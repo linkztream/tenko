@@ -8340,7 +8340,7 @@
         <segment><source>{mac} is seen in {count, plural, one {# network} other {# networks}}: {networks}</source><target>{mac} syns i {count, plural, one {# nät} other {# nät}}: {networks}</target></segment>
       </unit>
       <unit id="discovery.rule.conflict_address_taken">
-        <segment><source>{ip} is intended for {host} ({intended_mac}) but used by {macs}</source><target>{ip} är avsedd för {host} ({intended_mac}) men används av {macs}</target></segment>
+        <segment><source>{ip} is intended for {host}{intended_mac, select, none {} other { ({intended_mac})}} but used by {macs}</source><target>{ip} är avsedd för {host}{intended_mac, select, none {} other { ({intended_mac})}} men används av {macs}</target></segment>
       </unit>
       <unit id="discovery.rule.outside_prefixes">
         <segment><source>{count, plural, one {# address} other {# addresses}} seen outside every known network; create the network {cidr}</source><target>{count, plural, one {# adress} other {# adresser}} sedda utanför alla kända nät; skapa nätet {cidr}</target></segment>

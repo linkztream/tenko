@@ -278,6 +278,14 @@ describe("the text of a rule", () => {
         text("ipam.reconcile.conflict_address_taken", { ip: "192.0.2.30", host: "printer-1", intended_mac: "00:00:5e:00:53:1e", macs: "00:00:5e:00:53:b0" }),
       ).toBe("192.0.2.30 is intended for printer-1 (00:00:5e:00:53:1e) but used by 00:00:5e:00:53:b0");
     });
+
+    it("leaves out the parentheses when the intended device has no MAC address", () => {
+      for (const intended of [{ intended_mac: "" }, {}] as Record<string, string>[]) {
+        expect(text("ipam.reconcile.conflict_address_taken", { ip: "192.0.2.30", host: "printer-1", ...intended, macs: "00:00:5e:00:53:b0" })).toBe(
+          "192.0.2.30 is intended for printer-1 but used by 00:00:5e:00:53:b0",
+        );
+      }
+    });
   });
 
   describe("the VLANs of controller networks", () => {
