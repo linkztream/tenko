@@ -152,7 +152,7 @@ async fn list_hosts(
     responses(
         (status = 201, description = "The new host, with `ETag`; the plan warnings say, for example, that a reserved host has no MAC address (`ipam.host.reservation_identifier`)", body = WriteResponse<Host>),
         (status = 200, description = "The plan of a dry run, or the first result again for a repeated `Idempotency-Key` (`replayed` is true)", body = WriteResponse<Host>),
-        (status = 400, description = "Invalid body or parameter (`ipam.validation`, `sys.invalid_request`, `sys.invalid_query`)", body = ProblemDetails, content_type = "application/problem+json"),
+        (status = 400, description = "Invalid body or parameter (`ipam.validation`, `ipam.interface.windows_key_internal`, `sys.invalid_request`, `sys.invalid_query`)", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 403, description = "Not allowed (`auth.forbidden`)", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 409, description = "The name is taken in the tenant (or an interface name twice), the identifier is in use, or the tenant or site is missing (`ipam.name_taken`, `ipam.id_taken`, `ipam.reference_missing`)", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 422, description = "The `Idempotency-Key` was used for a different request (`ipam.idempotency_mismatch`)", body = ProblemDetails, content_type = "application/problem+json"),
@@ -344,7 +344,7 @@ async fn list_host_interfaces(
     responses(
         (status = 201, description = "The new interface, with `ETag`; a MAC address that another interface carries is a warning (`ipam.interface.duplicate_mac`)", body = WriteResponse<Interface>),
         (status = 200, description = "The plan of a dry run, or the first result again for a repeated `Idempotency-Key` (`replayed` is true)", body = WriteResponse<Interface>),
-        (status = 400, description = "Invalid body or parameter, or the `host` of the body is another host (`ipam.validation`, `sys.invalid_request`, `sys.invalid_query`)", body = ProblemDetails, content_type = "application/problem+json"),
+        (status = 400, description = "Invalid body or parameter, or the `host` of the body is another host (`ipam.validation`, `ipam.interface.windows_key_internal`, `sys.invalid_request`, `sys.invalid_query`)", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 403, description = "Not allowed (`auth.forbidden`)", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 409, description = "The host does not exist or is deleted, the name is taken on the host, or the identifier is in use (`ipam.reference_missing`, `ipam.name_taken`, `ipam.id_taken`)", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 422, description = "The `Idempotency-Key` was used for a different request (`ipam.idempotency_mismatch`)", body = ProblemDetails, content_type = "application/problem+json"),
@@ -415,7 +415,7 @@ async fn get_interface(
     request_body = InterfacePatch,
     responses(
         (status = 200, description = "The changed interface, with `ETag`, or the plan of a dry run", body = WriteResponse<Interface>),
-        (status = 400, description = "Invalid body or parameter, or `If-Match` is malformed (`ipam.validation`, `sys.invalid_request`, `sys.invalid_query`)", body = ProblemDetails, content_type = "application/problem+json"),
+        (status = 400, description = "Invalid body or parameter, or `If-Match` is malformed (`ipam.validation`, `ipam.interface.windows_key_internal`, `sys.invalid_request`, `sys.invalid_query`)", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 403, description = "Not allowed (`auth.forbidden`)", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 404, description = "No such interface (`ipam.not_found`)", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 409, description = "The name is taken on the host, or the interface is deleted (`ipam.name_taken`, `ipam.object_deleted`)", body = ProblemDetails, content_type = "application/problem+json"),
@@ -771,6 +771,41 @@ mod tests {
         }
         assert_eq!(api.get("/hosts").await.items().len(), 2);
         let interfaces = api.get(&format!("{host_path}/interfaces")).await;
+        assert_eq!(interfaces.ids(), [interface]);
+    }
+
+    /// WP14.2: only a mirror writes an interface's Windows key; a request that sets or clears
+    /// it is refused and nothing is written (the bulk route and the queue: their own tests).
+    #[tokio::test]
+    async fn a_person_cannot_set_the_mark() {
+        let api = Api::new();
+        let host = make_host(&api, 1).await;
+        let interface = make_interface(&api, &host, "eth0").await;
+        let key = "00005e005301";
+        let marked = |name: &str| json!({ "name": name, "windows_key": key });
+        let posts = [
+            (
+                "/hosts".to_owned(),
+                json!({ "name": label("host", 2), "interfaces": [marked("eth0")] }),
+            ),
+            (format!("/hosts/{host}/interfaces"), marked("eth1")),
+        ];
+        for (path, body) in posts {
+            api.post(&path, &body)
+                .await
+                .assert_problem(400, "ipam.interface.windows_key_internal");
+        }
+        for value in [json!(key), Value::Null] {
+            api.patch(
+                &format!("/interfaces/{interface}"),
+                None,
+                &json!({ "windows_key": value }),
+            )
+            .await
+            .assert_problem(400, "ipam.interface.windows_key_internal");
+        }
+        assert_eq!(api.get("/hosts").await.items().len(), 1);
+        let interfaces = api.get(&format!("/hosts/{host}/interfaces")).await;
         assert_eq!(interfaces.ids(), [interface]);
     }
 

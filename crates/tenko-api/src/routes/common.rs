@@ -56,8 +56,8 @@ use tenko_core::{
     },
 };
 use tenko_ipam::{
-    Applied, Entity, HistoryEntry, IpamCommand, IpamPlan, IpamService, PlanOptions, PlanView,
-    PlanWarning, codes,
+    Applied, Entity, HistoryEntry, IpamCommand, IpamError, IpamPlan, IpamService, PlanOptions,
+    PlanView, PlanWarning, codes,
     command::{CustomFieldInput, CustomFieldPatch, UpdateCustomField},
     query::{
         self, AddressRow, Deleted, HostExpander, HostLifecycle, ListQuery, Listable, SearchHit,
@@ -191,6 +191,7 @@ impl IpamHandle {
         commands: &[IpamCommand],
         options: &PlanOptions,
     ) -> Result<IpamPlan, ApiError> {
+        refuse_windows_key(commands)?;
         match (&self.authorizer, &self.scope) {
             (Some(authorizer), Some(index)) => index
                 .preview_checked(&self.service, authorizer.as_ref(), commands, cx, options)
@@ -321,6 +322,7 @@ impl IpamHandle {
         commands: &[IpamCommand],
         options: &PlanOptions,
     ) -> Result<Applied, ApiError> {
+        refuse_windows_key(commands)?;
         match (&self.authorizer, &self.scope) {
             (Some(authorizer), Some(index)) => index
                 .execute_checked(&self.service, authorizer.as_ref(), commands, cx, options)
@@ -334,6 +336,22 @@ impl IpamHandle {
             _ => Ok(self.service.execute(commands, cx, options).await?),
         }
     }
+}
+
+/// WP14.2: an interface's Windows key is written only by a mirror, which calls the service
+/// directly; every request's commands pass here (`preview`, `execute`).
+fn refuse_windows_key(commands: &[IpamCommand]) -> Result<(), ApiError> {
+    if commands.iter().any(IpamCommand::sets_windows_key) {
+        return Err(IpamError::new(
+            codes::WINDOWS_KEY_INTERNAL,
+            400,
+            "the Windows key of an interface is set only by a mirror of a Windows DHCP server",
+        )
+        .titled("The Windows key cannot be set")
+        .field("windows_key", codes::WINDOWS_KEY_INTERNAL)
+        .into());
+    }
+    Ok(())
 }
 
 /// The problem of a refused scoped write.
@@ -1334,7 +1352,7 @@ macro_rules! collection_routes {
             request_body = BulkRequest,
             responses(
                 (status = 200, description = "The committed change, or the plan of a dry run", body = BulkResponse),
-                (status = 400, description = "Invalid operation (`ipam.validation`, `ipam.bulk.wrong_collection`)", body = ProblemDetails, content_type = "application/problem+json"),
+                (status = 400, description = "Invalid operation (`ipam.validation`, `ipam.bulk.wrong_collection`, `ipam.interface.windows_key_internal`)", body = ProblemDetails, content_type = "application/problem+json"),
                 (status = 409, description = "A conflict (`ipam.*`)", body = ProblemDetails, content_type = "application/problem+json"),
                 (status = 413, description = "Too many operations (`ipam.bulk.too_large`)", body = ProblemDetails, content_type = "application/problem+json"),
                 (status = 503, description = "IPAM not configured (`ipam.unavailable`)", body = ProblemDetails, content_type = "application/problem+json")
@@ -2610,6 +2628,19 @@ mod tests {
                 "{collection}"
             );
         }
+    }
+
+    /// WP14.2: a bulk operation may not set an interface's Windows key.
+    #[tokio::test]
+    async fn a_bulk_cannot_set_the_mark() {
+        let api = Api::new();
+        let host = api
+            .make(op("create_host", json!({ "name": "host-1" })))
+            .await;
+        let args = json!({ "host": host.id, "name": "eth0", "windows_key": "00005e005301" });
+        api.post("/hosts/bulk", &bulk(&[op("create_interface", args)]))
+            .await
+            .assert_problem(400, "ipam.interface.windows_key_internal");
     }
 
     #[tokio::test]

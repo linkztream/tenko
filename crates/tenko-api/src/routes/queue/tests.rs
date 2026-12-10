@@ -521,6 +521,22 @@ async fn only_the_author_withdraws_a_queued_change() {
         .assert_problem(404, "queue.not_found");
 }
 
+/// WP14.2: a queued request may not set an interface's Windows key either.
+#[tokio::test]
+async fn the_queue_refuses_a_windows_key() {
+    let env = Env::new();
+    env.isolate(7);
+    let request = json!({
+        "method": "PATCH",
+        "path": format!("/interfaces/{}", tenko_core::InterfaceId::generate()),
+        "body": { "windows_key": "00005e005301" }
+    });
+    env.alice("POST", "/queue", Some(&request))
+        .await
+        .assert_problem(400, "ipam.interface.windows_key_internal");
+    assert!(env.alice("GET", "/queue", None).await.items().is_empty());
+}
+
 #[tokio::test]
 async fn the_queue_refuses_what_it_cannot_take_and_what_it_cannot_reach() {
     let env = Env::new();

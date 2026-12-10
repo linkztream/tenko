@@ -101,6 +101,8 @@ pub mod codes {
     pub const BULK_TOO_LARGE: &str = "ipam.bulk.too_large";
     /// A bulk operation targets another collection (400). Params: `index`, `expected`.
     pub const BULK_WRONG_COLLECTION: &str = "ipam.bulk.wrong_collection";
+    /// A request sets an interface's Windows key, which only a mirror writes (400, WP14.2).
+    pub const WINDOWS_KEY_INTERNAL: &str = "ipam.interface.windows_key_internal";
     /// A list cursor is malformed (400).
     pub const INVALID_CURSOR: &str = "ipam.invalid_cursor";
     /// A list filter or sort key is malformed or unknown (400). Params: `name`.
