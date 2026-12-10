@@ -221,7 +221,7 @@ fn option_61_of_the_key_beats_the_mac_reservation_of_the_chaddr() {
 /// P before the key's reservation R won over it. Its INIT-REBOOT or rebinding at P gets one
 /// NAK in an authoritative scope and no answer in one that is not (a takeover's scope), where
 /// it keeps P unrenewed until that lease ends; its DISCOVER then gets R and its REQUEST of R
-/// is acknowledged, and the commit ends its row at P.
+/// is acknowledged, and the commit ends its row at P, in the same scope.
 #[test]
 fn a_client_holding_the_mac_reservation_moves_to_the_key_one() {
     let m = mac(0x20);
@@ -230,33 +230,68 @@ fn a_client_holding_the_mac_reservation_moves_to_the_key_one() {
     let keyed: Form = (m, Some([&[0xff][..], &key].concat()));
     for authoritative in [true, false] {
         let mut tables = reserved(&key, authoritative);
-        moves_to_the_key_reservation(&mut tables, &keyed, p, authoritative);
+        let old = moves_to(&mut tables, &keyed, p, RESERVED, authoritative);
+        assert_eq!(old.state, BindingState::Expired, "{authoritative}");
         // The machine without option 61 still gets P: its key is its `chaddr`, not S.
         assert_eq!(tables.offer(&discover(&(m, None))), Some(p));
     }
 }
 
-/// The upgrade case without option 61: a client of MAC M that held its MAC reservation's
-/// address P, where a reservation by Windows' key M at R now comes first, moves to R as
-/// above, and the commit of R ends its row at P.
+/// The upgrade case without option 61 in one scope: a client of MAC M that held its MAC
+/// reservation's address P, where a reservation by Windows' key M at R now comes first,
+/// moves to R as above, and the commit of R ends its row at P. IPAM refuses this pair in
+/// one scope for new rows; the case covers rows older than that rule.
 #[test]
 fn a_client_without_option_61_holding_its_mac_reservation_moves_to_its_key_one() {
     let m = mac(0x20);
     for authoritative in [true, false] {
         let mut tables = reserved(&m, authoritative);
-        moves_to_the_key_reservation(&mut tables, &(m, None), ip("192.0.2.20"), authoritative);
+        let old = moves_to(
+            &mut tables,
+            &(m, None),
+            ip("192.0.2.20"),
+            RESERVED,
+            authoritative,
+        );
+        assert_eq!(old.state, BindingState::Expired, "{authoritative}");
+    }
+}
+
+/// The documented limit (`docs/dhcp.md` section 8.1): the usual upgrade case without option
+/// 61 has the MAC reservation's address P and the key's R in sibling scopes of a shared
+/// network. The client moves to R as above, but the commit ends rows in R's scope only, so
+/// its row at P stays active until its end.
+#[test]
+fn a_moved_client_keeps_its_row_in_a_sibling_scope_until_its_end() {
+    let m = mac(0x20);
+    let (p, r) = (ip("192.0.2.20"), ip("198.51.100.40"));
+    for authoritative in [true, false] {
+        let mut tables = Tables::new();
+        let held = reservation(&tables.world, r, marked(&m));
+        let shared = Some(tenko_core::dhcp::SharedNetworkId::generate());
+        tables.world.reserve(
+            |scope| {
+                scope.shared_network = shared;
+                scope.authoritative = authoritative;
+            },
+            [held],
+        );
+        let old = moves_to(&mut tables, &(m, None), p, r, authoritative);
+        assert_eq!(old.state, BindingState::Active, "{authoritative}");
+        assert_eq!(old.ends, engine_world::at(3_600), "{authoritative}");
     }
 }
 
 /// `form`, holding a row at `p`, is refused there once (a NAK in an authoritative scope, no
-/// answer in one that is not) at INIT-REBOOT and at a rebinding, is offered [`RESERVED`] and
-/// acknowledged, and the commit ends its active row at `p`.
-fn moves_to_the_key_reservation(
+/// answer in one that is not) at INIT-REBOOT and at a rebinding, is offered `r` and
+/// acknowledged; returns the row at `p` after the commit of `r`.
+fn moves_to(
     tables: &mut Tables,
     form: &Form,
     p: Ipv4Addr,
+    r: Ipv4Addr,
     authoritative: bool,
-) {
+) -> tenko_core::dhcp::Lease {
     put(tables, form, p);
     let refused = |action: Action| {
         if authoritative {
@@ -278,15 +313,15 @@ fn moves_to_the_key_reservation(
         let (action, _) = tables.run(&asking);
         assert!(refused(action), "{authoritative} {action:?}");
     }
-    assert_eq!(tables.offer(&discover(form)), Some(RESERVED));
-    let (action, change) = tables.run(&select(form, RESERVED));
+    assert_eq!(tables.offer(&discover(form)), Some(r));
+    let (action, change) = tables.run(&select(form, r));
     assert!(is_ack(action), "{authoritative} {action:?}");
     tables.commit(&change).expect("committed");
-    let (action, _) = tables.run(&reboot(form, RESERVED));
+    let (action, _) = tables.run(&reboot(form, r));
     assert!(is_ack(action), "{authoritative} {action:?}");
     let old = tables.held(p);
     assert_eq!(old.client.identity(), identity_of(form));
-    assert_eq!(old.state, BindingState::Expired, "{authoritative}");
+    old
 }
 
 /// Option 61 of type `00` or `ff` whose six-octet body is another machine's MAC address Y,
