@@ -8,7 +8,7 @@
 //! Raft store on a data directory, the table rebuilt from it, the reference allocator over
 //! one scope of 192.0.2.0/24 with the offer hold, the production lease store with its
 //! committer, and a load of 200 clients that request, renew and release (the shape of a
-//! perfdhcp run, at a few thousand changes per second). The child writes one line per ACK
+//! perfdhcp run). The child writes one line per ACK
 //! to its standard output only after the ticket completed, which is after the durable
 //! commit (a line the parent has read is an ACK a client received), a `REL` line per
 //! release it handed off, and its clock every `CLOCK_EVERY`. The parent kills the child at a
@@ -80,12 +80,6 @@ const CLOCK_EVERY: Duration = Duration::from_millis(100);
 /// the last clock line of its run: far above `CLOCK_EVERY`, below any reboot, so a larger
 /// gap is a lost tail of the log or a run missing from it.
 const LOG_TAIL: Duration = Duration::from_secs(2);
-
-/// How far past the writer's flush interval an unproven release of the kill test may lie
-/// before the end of its cut: the flush itself and the scheduler. Two 20-kill runs on
-/// 2026-12-10 measured 282 and 270 ms against the 250 ms interval (32 ms over); 150 ms is
-/// about five times that.
-const UNPROVEN_MARGIN: Duration = Duration::from_millis(150);
 
 fn scope_id() -> PrefixId {
     "0190b7b2-0000-7000-8000-00000000d4c2"
@@ -739,7 +733,7 @@ struct Verified {
 const CHECK: u32 = 2;
 
 impl Verified {
-    /// The result line; the campaign counts `POWER-OFF OK check=2 cuts=<n>`.
+    /// The result line; the campaign counts `POWER-OFF OK check=<CHECK> cuts=<n>`.
     fn line(&self, name: &str) -> String {
         format!(
             "{name} OK check={CHECK} cuts={} node={} acks={} residual=[{}]; {} hand-overs to \
@@ -792,19 +786,23 @@ impl Verified {
 ///    took the writer's unflushed queue (ADR 0030 accepts that loss) and the next grant
 ///    superseded the release, so the catch-up, which rebuilds only an address's newest row,
 ///    cannot bring it back. It passes only within the commit's wait and the promised delay
-///    before the end of its cut (claim 3's excuse) and fails otherwise; its largest age is
-///    reported. In a kill run of 0.3 to 1.5 s a hand-over inside the writer's unflushed
+///    before the end of its cut (claim 3's excuse) and fails otherwise. Its largest age is
+///    reported and should stay near the writer's flush interval; one near the bound is a
+///    writer or store stall to explain before the run counts (the kill test asserts it
+///    within the promised delay). In a kill run of 0.3 to 1.5 s a hand-over inside the writer's unflushed
 ///    window is common (some 15 to 20 percent of them); a lab run of about 55 s under the
 ///    same load has that window only at its end, so a cut should show far fewer. With the
 ///    holder's `REL` logged the hand-over passes; without, it is residual when that commit
 ///    lies above the highest ACK of its run (a release whose line the cut lost), and fails
 ///    otherwise. A client told a new address while its hold on another is open fails,
-///    unless its own commit there came between (a cut lost its acknowledged row, or the clock stepped
-///    back).
+///    unless its own commit there came between (a cut lost its acknowledged row, or the
+///    clock stepped back).
 /// 3. Every ACK has its history row after the start's catch-up (ADR 0030), or a later
 ///    change of its address superseded it and its cut came no later than the commit's wait
 ///    plus the writer's promised delay after its proposal (journal times are proposal
-///    times; a commit lands up to the wait after its proposal).
+///    times; an acknowledged commit landed within the wait after its proposal, a commit
+///    without an ACK may land later: a store stall longer than the window can fail a late
+///    release before a hand-over, which fails safe).
 /// 4. The table rebuilt from the store equals the rows and the client index.
 ///
 /// Blind: a graceful shutdown or an unsafe disk cache (the lab must exclude both); a clock
@@ -1216,13 +1214,14 @@ async fn the_node_loses_no_acknowledged_lease() {
         report.push('\n');
     }
     assert!(last.acks > 0, "the load produced ACKs");
-    // An unproven release is one the kill took from the writer's unflushed queue: no older
-    // than one flush interval plus the flush itself before the end of its cut.
-    let bound = derived::DerivedSettings::default().interval + UNPROVEN_MARGIN;
+    // An unproven release is one the kill took from the writer's unflushed queue: within
+    // the writer's promise (ADR 0030) before the end of its cut. The printed largest age
+    // should stay near the flush interval; one near the bound is a stall to explain.
+    let bound = promised_delay();
     assert!(
         last.unproven.1 < bound,
-        "an unproven release lies {} ms before the end of its cut, beyond the writer's flush \
-         interval and the margin ({} ms): more was lost than the unflushed queue",
+        "an unproven release lies {} ms before the end of its cut, beyond the writer's \
+         promised delay ({} ms): more was lost than the unflushed queue",
         last.unproven.1.as_millis(),
         bound.as_millis()
     );
@@ -1422,8 +1421,9 @@ impl TestNode {
 }
 
 /// Writes the lease row of `client`'s change at `addr` as built at `now`, past the guard
-/// (as if no row were there; an empty index, so only the client's own entry moves) and
-/// without its history row, as a defective node would; returns its ACK.
+/// (as if no row were there) and without its history row, as a defective node would;
+/// returns its ACK. A grant sees an empty index, so only the client's own entry moves; a
+/// release sees the store's, so the holder's release moves none, as the node's does.
 async fn forge(
     data: &Path,
     client: u32,
@@ -1431,16 +1431,22 @@ async fn forge(
     kind: LeaseEventKind,
     now: Timestamp,
 ) -> Ack {
-    let ends = if kind == LeaseEventKind::Released {
+    let release = kind == LeaseEventKind::Released;
+    let ends = if release {
         now
     } else {
         plus(now, LEASE_SECS * 1_000)
     };
     let change = change(client, addr, kind, now, ends);
-    let empty = LeaseIndex::new();
-    let built = batch::build(&change, NODE, None, |lease| empty.index_after(lease), now)
-        .expect("the batch builds");
     let raft = RaftStore::open(store_config(data)).await.expect("opens");
+    let index = if release {
+        let view = raft.read(ReadConsistency::Local).await.expect("a view");
+        rebuild_from_view(view.as_ref()).expect("the table rebuilds")
+    } else {
+        LeaseIndex::new()
+    };
+    let built = batch::build(&change, NODE, None, |lease| index.index_after(lease), now)
+        .expect("the batch builds");
     let committed = raft.propose(built.batch).await.expect("forged");
     raft.shutdown().await.expect("shuts down");
     drop(raft);
@@ -1651,6 +1657,77 @@ async fn a_renewal_before_a_hand_over_fails() {
     run.last = Timestamp::now().unix_nanos();
     let message = refused(data, vec![run]).await;
     assert!(message.contains("is not its release"), "{message}");
+}
+
+/// A logged release without its history row, proposed ten seconds before the end of its
+/// cut, then another client's grant: the writer's unflushed queue cannot explain the
+/// loss, so the release is not proven and the check fails.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_old_release_without_its_history_row_fails() {
+    let dir = tempfile::tempdir().expect("a directory");
+    let data = dir.path().join("data");
+    let mut node = TestNode::open(&data).await;
+    grant(&mut node, 1, X).await;
+    node.rel(1, X);
+    let run = node.cut(|_| false).await;
+    let old = Timestamp::now()
+        .checked_sub(Duration::from_secs(10))
+        .expect("a time");
+    forge(&data, 1, X, LeaseEventKind::Released, old).await;
+    let mut node = TestNode::open(&data).await;
+    node.run = run;
+    grant(&mut node, 2, X).await;
+    let runs = vec![node.cut(|_| false).await];
+    let message = refused(data, runs).await;
+    assert!(message.contains("may not be a release"), "{message}");
+}
+
+/// An acknowledged row that went to another client by a commit that moves no index entry
+/// (the row written alone, as no lease change writes it) fails claim 1.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_row_taken_without_an_index_move_fails() {
+    let dir = tempfile::tempdir().expect("a directory");
+    let data = dir.path().join("data");
+    let mut node = TestNode::open(&data).await;
+    grant(&mut node, 1, X).await;
+    let mut run = node.cut(|_| false).await;
+    let now = Timestamp::now();
+    let taken = change(2, X, LeaseEventKind::Granted, now, plus(now, 5_000));
+    let built = batch::build(&taken, NODE, None, |_| Vec::new(), now).expect("built");
+    let raft = RaftStore::open(store_config(&data)).await.expect("opens");
+    raft.propose(built.batch).await.expect("written");
+    raft.shutdown().await.expect("shuts down");
+    drop(raft);
+    run.last = Timestamp::now().unix_nanos();
+    let message = refused(data, vec![run]).await;
+    assert!(message.contains("with no commit that moves"), "{message}");
+}
+
+/// An ACK whose revision is a change set without a lease row (here one that deletes no
+/// history row) fails: the journal lacks its lease commit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_ack_without_its_lease_commit_fails() {
+    let dir = tempfile::tempdir().expect("a directory");
+    let data = dir.path().join("data");
+    let mut node = TestNode::open(&data).await;
+    grant(&mut node, 1, X).await;
+    let mut runs = vec![node.cut(|_| false).await];
+    let raft = RaftStore::open(store_config(&data)).await.expect("opens");
+    let mut other = WriteBatch::new(Principal::system(SystemComponent::Dhcp), Timestamp::now());
+    other.delete(tables::HISTORY.name().clone(), vec![0]);
+    let revision = raft.propose(other).await.expect("written").revision.0;
+    raft.shutdown().await.expect("shuts down");
+    drop(raft);
+    let mut node = TestNode::open(&data).await;
+    let mut wrong = grant(&mut node, 2, Y).await;
+    wrong.revision = revision;
+    node.run.events.push(Event::Ack(wrong));
+    runs.push(node.cut(|_| false).await);
+    let message = refused(data, runs).await;
+    assert!(
+        message.contains("the journal lacks the commit"),
+        "{message}"
+    );
 }
 
 /// An acknowledged binding overwritten by a commit without an ACK of another client (here
