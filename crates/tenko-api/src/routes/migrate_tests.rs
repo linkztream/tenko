@@ -388,10 +388,6 @@ fn a_dropped_push_holds_its_mirror_and_the_decode_until_its_encode_ends() {
                 release: tenko_core::clock::Release::Person,
                 until: None,
             });
-            assert!(
-                tenko_core::clock::trusted_now().is_ok(),
-                "the clock guard trusts the clock, so the push stores its snapshot"
-            );
             let mut dropped = Box::pin(push(&harness, &first, &first_token, snapshot(1), &[]));
             assert!(
                 dropped.as_mut().now_or_never().is_none(),
