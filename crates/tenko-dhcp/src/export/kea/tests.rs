@@ -950,6 +950,16 @@ fn kea_export_lists_a_windows_reservation_as_a_loss() {
             .count()
     };
     assert_eq!(count("export.kea.reservation.windows_key_partial"), 2);
+    // The MAC reservation's finding names the request Kea then answers otherwise than Tenko.
+    assert!(
+        out.report
+            .entries
+            .iter()
+            .any(|entry| entry.detail.contains("192.0.2.87")
+                && entry.detail.contains("option 61 carries another key")),
+        "{:?}",
+        out.report.entries
+    );
     assert_eq!(count("export.kea.reservation.windows_key"), 2);
     assert_eq!(count(codes::RESERVATION_NO_IDENTITY), 0);
 }

@@ -342,7 +342,8 @@ fn reservations(cx: &mut Cx<'_>, scope: &ScopeImage) -> Vec<Value> {
                 Some((0, rest)) if rest.len() > 1 => {
                     let mac = &rest[1..];
                     // Kea refuses two hosts of one hw-address in a subnet, and Tenko serves a
-                    // reservation by Windows' key of this MAC address before this one.
+                    // reservation by Windows' key of this MAC address before this one. An IPAM
+                    // MAC address has six octets, so the key's is exported as a hw-address.
                     let by_key = cx.built.image.reservations().iter().any(|other| {
                         other.scope == scope.prefix && other.windows_key() == Some(mac)
                     });
@@ -351,7 +352,7 @@ fn reservations(cx: &mut Cx<'_>, scope: &ScopeImage) -> Vec<Value> {
                             at("reservation", reservation.addr),
                             codes::RESERVATION_WINDOWS_KEY,
                             format!(
-                                "the reservation of {} is keyed by the MAC address {}, Windows' key of another reservation of the subnet, which Kea refuses twice and Tenko serves first: the reservation is left out",
+                                "the reservation of {} is keyed by the MAC address {}, Windows' key of another reservation of the subnet, which Kea refuses twice and Tenko serves first: the reservation is left out, so a client of that hardware address whose option 61 carries another key gets the address of the key's reservation from Kea, where Tenko gives it this one",
                                 reservation.addr,
                                 colon_hex(mac)
                             ),
