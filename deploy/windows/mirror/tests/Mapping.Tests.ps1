@@ -141,6 +141,13 @@ Describe 'The interface bindings' {
         @($script:calls) | Should -Be @('binding', 'scope', 'lease')
     }
 
+    It 'maps a table without the key, as the takeover script builds one, as not read' {
+        $raw = Read-DhcpServer
+        $raw.Remove('bindings')
+        $snapshot = ConvertTo-MirrorSnapshot -Raw $raw -Sequence 42 -TakenAt '2026-11-06T09:30:00Z' -ServerName 'dc1.corp.example.test'
+        $snapshot.dhcp.Contains('bindings') | Should -BeFalse
+    }
+
     It 'sends a server without bindings as an empty list, read and none' {
         Mock Get-DhcpServerv4Binding { }
         $snapshot = Get-CorpSnapshot
