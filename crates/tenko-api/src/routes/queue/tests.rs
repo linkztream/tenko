@@ -534,7 +534,10 @@ async fn the_queue_refuses_a_windows_key() {
     env.alice("POST", "/queue", Some(&request))
         .await
         .assert_problem(400, "ipam.interface.windows_key_internal");
-    assert!(env.alice("GET", "/queue", None).await.items().is_empty());
+    assert_eq!(
+        env.alice("GET", "/queue", None).await.items(),
+        &[] as &[Value]
+    );
 }
 
 #[tokio::test]
