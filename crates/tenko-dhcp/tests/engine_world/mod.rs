@@ -322,6 +322,35 @@ impl World {
         world
     }
 
+    // WP14.2: reservations by Windows' key, and a scope that is not authoritative.
+    /// Rebuilds the image with `extra` reservations after the world's own, every scope
+    /// passed through `edit` first; the classes, policies, limits and relays stay, the deny
+    /// filter and the moving clients go.
+    pub fn reserve(
+        &mut self,
+        mut edit: impl FnMut(&mut ScopeImage),
+        extra: impl IntoIterator<Item = ReservationImage>,
+    ) {
+        let mut builder = ImageBuilder::new(self.image.revision());
+        for scope in self.image.scopes() {
+            let mut scope = scope.clone();
+            edit(&mut scope);
+            builder.scope(scope);
+        }
+        for reservation in self.image.reservations().iter().cloned().chain(extra) {
+            assert!(
+                builder.reservation(reservation).is_none(),
+                "a reservation kept"
+            );
+        }
+        builder
+            .classes(self.image.classes().to_vec())
+            .policies(self.image.policies().to_vec())
+            .limits(self.image.limits().clone())
+            .relays(self.image.relay_trust().clone());
+        self.image = builder.build();
+    }
+
     /// The scope whose network holds `addr`.
     pub fn scope_of(&self, addr: Ipv4Addr) -> &ScopeImage {
         self.image.select(addr).expect("a scope")

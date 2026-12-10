@@ -211,6 +211,75 @@ fn the_codec_and_the_dora_path_do_not_allocate() {
     class_section();
     // ADR 0027: the short lease and the activity of a client a move job moves.
     moving_section();
+    // WP14.2: reservations by Windows' key.
+    windows_key_section();
+}
+
+// WP14.2: with a reservation by Windows' key in the image (so the lookup by that key runs
+// on every request the other lookups miss), the reservation's client in two forms and a
+// client that matches no reservation do not allocate; the client gets its reservation.
+fn windows_key_section() {
+    use engine_world::{Ask, World, at, ip};
+    use tenko_core::{HostId, InterfaceId, dhcp::lease::WINDOWS_KEY_TAG};
+    use tenko_dhcp::{
+        image::ReservationImage,
+        v4::engine::{Action, Scratch},
+    };
+
+    const KEY: [u8; 6] = [0x0a, 0x1b, 0x2c, 0x3d, 0x4e, 0x5f];
+    let reserved = ip("192.0.2.40");
+    let mut world = World::new();
+    let held = ReservationImage {
+        scope: world.scope_of(reserved).prefix,
+        addr: reserved,
+        host: HostId::generate(),
+        interface: InterfaceId::generate(),
+        identity: [&[WINDOWS_KEY_TAG][..], &KEY].concat(),
+        options: Vec::new(),
+    };
+    world.reserve(|_| {}, [held]);
+    let ask = |kind: MessageType, client: u8, kind_octet: u8, key: &[u8]| {
+        let mut ask = Ask::new(kind, client);
+        ask.id = Some([&[kind_octet][..], key].concat());
+        ask
+    };
+    let mut select = ask(MessageType::Request, 0x41, 1, &KEY);
+    select.requested = Some(reserved);
+    select.server_id = Some(engine_world::SERVER);
+    let requests = [
+        ask(MessageType::Discover, 0x41, 1, &KEY).bytes(),
+        ask(MessageType::Discover, 0x42, 0xff, &KEY).bytes(),
+        select.bytes(),
+        ask(
+            MessageType::Discover,
+            0x43,
+            1,
+            &[0x0a, 0x1b, 0x2c, 0x3d, 0x4e, 0x99],
+        )
+        .bytes(),
+    ];
+    let mut scratch = Scratch::new();
+    let answer = world.run(&requests[0], at(60), &mut scratch);
+    let Action::Reply { len, .. } = answer.action else {
+        panic!("an offer: {answer:?}");
+    };
+    let offered = Message::parse(&scratch.reply[..len])
+        .expect("parsed")
+        .yiaddr();
+    assert_eq!(offered, reserved, "the client gets its reservation");
+    let mut answered = 0;
+    let (allocations, reallocations, bytes) = measure(50, || {
+        for bytes in &requests {
+            let answer = world.run(black_box(bytes), at(60), &mut scratch);
+            answered += usize::from(!matches!(answer.action, Action::Drop(_)));
+        }
+    });
+    assert!(answered > 0, "the engine answers");
+    assert_eq!(
+        (allocations, reallocations, bytes),
+        (0, 0, 0),
+        "the lookup by Windows' key"
+    );
 }
 
 // ADR 0027: with clients of move jobs in the image, the renewal that gets the short lease,
