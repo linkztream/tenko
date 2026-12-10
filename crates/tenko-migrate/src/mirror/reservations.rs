@@ -7,11 +7,14 @@
 //!   identifier of any type octet and S, or the run's row marked with S. The run writes every
 //!   reservation as a marked row (`Interface::windows_key`, no MAC address or client
 //!   identifier), which the `dhcp` role serves to every form of request that carries S.
+//! - A row is classified by one table ([`cell`]) over the facts [`Context::classify`] reads:
+//!   the address R, the interface K that holds S, who made them by their stamps, K's form
+//!   ([`Context::form`]). A cell keeps the row, writes the run's own objects, or blocks the
+//!   scope with the one edit a person makes; Tenko never changes a person's object.
 //! - Free text from the mirror or from IPAM enters a row only through [`quoted`].
-//! - Only this scope's reservations are classified in full. The run's other reservations
-//!   (every plan scope in every mirror the run created) are read as their address and
-//!   identity only, and classified only when they can change one of this scope's rows (case
-//!   14): when they share an identity with this scope, or lie on a host this scope attaches.
+//! - Only this scope's reservations are classified. The run's other reservations (every plan
+//!   scope in every mirror the run created) are read as their address and identity only:
+//!   for the removals, and for case 14, one identity twice in one scope.
 
 use std::{
     cell::RefCell,
@@ -21,16 +24,15 @@ use std::{
 };
 
 use ipnet::{IpNet, Ipv4Net};
-use serde::Serialize;
 use tenko_core::{
-    AddressId, DelegationId, HostId, InterfaceId, MacAddr, PrefixId, Principal, Revision,
-    SessionId, SystemComponent, TenantId, VrfId,
+    AddressId, DelegationId, HostId, InterfaceId, MacAddr, Principal, Revision, SessionId,
+    SystemComponent, TenantId, VrfId,
     auth::Delegated,
     codec::encode_key,
     dhcp::{
         OptionOwner,
         lease::{MAX_CLIENT_ID, reserved_key},
-        tables::{OPTION_SETS, SCOPES},
+        tables::OPTION_SETS,
     },
     ipam::{Address, AssignmentMode, Host, Interface, Meta, Status},
     ir::dhcp::{IrReservation, IrScope},
@@ -49,7 +51,7 @@ use tenko_ipam::{
     net::Family,
     plan::clean_description,
     reconcile::names::NAME_CHOICES,
-    reserve::{self, DEFAULT_INTERFACE},
+    reserve,
     tables::{
         ADDRESS_IPS, ADDRESSES, HOST_INTERFACES, HOST_NAMES, HOSTS, INTERFACE_ADDRESSES,
         INTERFACE_MACS, INTERFACES, TENANT_NAMES, VRF_NAMES,
@@ -87,11 +89,6 @@ fn key_of(interface: &Interface) -> Option<Vec<u8>> {
     reserved_key(&reserve::identity(interface, Family::V4)?).map(<[u8]>::to_vec)
 }
 
-/// Whether the interface has any client identity (IPAM-18).
-fn keyed(interface: &Interface) -> bool {
-    reserve::identity(interface, Family::V4).is_some()
-}
-
 /// The reservation's key as the diff shows it: the address and this hex key are all a row
 /// says of the client.
 pub(super) fn identity(reservation: &IrReservation) -> String {
@@ -112,7 +109,7 @@ pub(super) struct Planned {
     /// The interface whose option set the reservation's options compare with.
     pub interface: Option<InterfaceId>,
     /// What the prepare writes for it ([`super::writes`]): only objects the run created and
-    /// nobody else changed, never an attach.
+    /// nobody else changed, never a person's.
     pub change: Option<Change>,
 }
 
@@ -144,13 +141,194 @@ enum Class {
     /// The second `bool`: the reservation owns the host's name and description
     /// ([`Context::owns`]); another scope's reservation on the same run host carries neither.
     Own(Box<(Host, Interface)>, bool, bool),
-    /// A person's host and interface, Tenko's values and after, and the reason when the
-    /// person, not the prepare, makes the change ([`rekey`]).
-    Attach(HostId, String, String, Option<String>),
-    /// A person's address on no interface: a new host and `eth0` take it.
-    AttachNew(Box<Address>),
-    /// The reason, and the host at the address when there is one.
-    Refuse(&'static str, Option<HostName>),
+    /// A decision of a person: the reason, and the host the row names.
+    Refuse(String, Option<HostName>),
+}
+
+/// A: the live address at R.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum At {
+    Nothing,
+    /// On no live interface.
+    Unbound,
+    /// On the live interface B.
+    Bound,
+}
+
+/// K: the one live interface whose key is S, against B.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Holder {
+    Nowhere,
+    /// K is B.
+    OnB,
+    /// K exists and is not B (there may be no B).
+    Apart,
+}
+
+/// Who made the interface the cell turns on (K, else B) with its host, by stamps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum By {
+    Person,
+    /// The run made and last changed the host and the interface ([`Context::own`]).
+    Run,
+    /// The run's host and interface, and the address at R the run's too.
+    RunAll,
+}
+
+/// The form of an interface's identity ([`Context::form`]), against S.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Form {
+    /// Windows' key alone.
+    Marked,
+    /// A MAC address and no client identifier.
+    Mac,
+    /// A client identifier: a type octet and the key.
+    ClientId,
+    /// An earlier build's row of the run: `client_id` S itself.
+    Raw,
+    /// An identity of another key.
+    Other,
+    /// No identity.
+    Bare,
+}
+
+/// The facts a row's cell is read from: A, K, who, K's form (else B's), whether B's host and
+/// address reserve R, whether R is alone on B.
+type Facts = (At, Holder, By, Form, bool, bool);
+
+/// The one edit a conflict row names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Edit {
+    /// Create address R on K (cell 3).
+    Create,
+    /// Bind address R to K (cells 6 and 16).
+    Bind,
+    /// Reserve K's host and address (cell 11).
+    Reserve,
+    /// Key K by the MAC address S, else clear its client identifier and delete R (cell 12).
+    Rekey,
+}
+
+/// What a cell does with its row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Verdict {
+    Create,
+    /// The run's own host and interface follow the mirror.
+    Convert,
+    Keep,
+    /// A person deletes address R, and the prepare writes the reservation.
+    DeleteR,
+    /// A person's interface holds S: the edit that settles it.
+    Conflict(Edit),
+}
+
+/// The cells guard 5 runs for: the run's interface that converts (2, 7) and a person's that
+/// the conflict's edit binds R to (3, 6). Cell 5's deletion leads to 2, which checks.
+const TWICE: [u8; 4] = [2, 3, 6, 7];
+
+/// The decision table (its cells numbered as in the design): one arm per cell, no guard and no
+/// catch-all, so a changed answer changes a cell. A combination [`Context::classify`] never
+/// produces falls into the arm whose pattern holds it (the table test lists them).
+#[deny(clippy::wildcard_enum_match_arm)]
+const fn cell(facts: Facts) -> (u8, Verdict) {
+    use At::{Bound, Nothing, Unbound};
+    use By::{Person, Run, RunAll};
+    use Holder::{Apart, Nowhere, OnB};
+    match facts {
+        (Nothing, Nowhere, _, _, _, _) => (1, Verdict::Create),
+        (Nothing, OnB | Apart, Run | RunAll, _, _, _) => (2, Verdict::Convert),
+        (Nothing, OnB | Apart, Person, _, _, _) => (3, Verdict::Conflict(Edit::Create)),
+        // Owner decision: a person's address on no interface goes, its data with it.
+        (Unbound, Nowhere, _, _, _, _) => (4, Verdict::DeleteR),
+        (Unbound, OnB | Apart, Run | RunAll, _, _, _) => (5, Verdict::DeleteR),
+        (Unbound, OnB | Apart, Person, _, _, _) => (6, Verdict::Conflict(Edit::Bind)),
+        (Bound, OnB, RunAll, _, _, _) => (7, Verdict::Convert),
+        (Bound, OnB, Run | Person, Form::Raw, _, _) => (8, Verdict::DeleteR),
+        (Bound, OnB, Run | Person, Form::Marked, true, _) => (9, Verdict::Keep),
+        // Owner decision: a person's MAC row is kept, with the forms it misses.
+        (Bound, OnB, Run | Person, Form::Mac, true, _) => (10, Verdict::Keep),
+        (Bound, OnB, Run | Person, Form::Marked | Form::Mac, false, _) => {
+            (11, Verdict::Conflict(Edit::Reserve))
+        }
+        // Owner decision: a person's client-identifier row is blocked.
+        (Bound, OnB, Run | Person, Form::ClientId | Form::Other | Form::Bare, _, _) => {
+            (12, Verdict::Conflict(Edit::Rekey))
+        }
+        (Bound, Nowhere, RunAll, _, _, true) => (13, Verdict::Convert),
+        (Bound, Nowhere, RunAll, _, _, false) | (Bound, Nowhere, Run | Person, _, _, _) => {
+            (14, Verdict::DeleteR)
+        }
+        (Bound, Apart, Run | RunAll, _, _, _) => (15, Verdict::DeleteR),
+        (Bound, Apart, Person, _, _, _) => (16, Verdict::Conflict(Edit::Bind)),
+    }
+}
+
+/// The one action of cells 4, 5, 8, 14 and 15. An address on no interface has no host or
+/// interface to stay.
+fn delete_r(ip: IpAddr, bound: bool) -> String {
+    let stay = if bound {
+        "; the host and interface stay"
+    } else {
+        ""
+    };
+    format!(
+        "delete address {ip}: its DNS name (and the records IPAM made from it), description, tags and custom fields go{stay}; the prepare then writes the reservation"
+    )
+}
+
+/// The row of a conflict cell: K and its host, what K holds, why Tenko cannot serve R as
+/// Windows did, and the one ordinary edit that settles it. `bound` is B with its host.
+fn conflict(
+    edit: Edit,
+    (k, host): (&Interface, &Host),
+    (address, bound): (Option<&Address>, Option<&(Interface, Host)>),
+    ip: IpAddr,
+    wanted: &[u8],
+) -> String {
+    let held = match (&k.client_id, k.mac, &k.windows_key) {
+        (Some(id), _, _) => format!("client identifier {}", to_hex(&id.0)),
+        (None, Some(mac), _) => format!("MAC address {mac}"),
+        (None, None, Some(key)) => format!("Windows' key {}", to_hex(&key.0)),
+        (None, None, None) => "no identity".to_owned(),
+    };
+    let (why, edit) = match edit {
+        Edit::Create => (
+            format!("it holds no address {ip}, so Tenko would not reserve that address for the client"),
+            format!("create address {ip} on that interface where a prefix contains it, else remove that identity from the interface"),
+        ),
+        Edit::Bind => (
+            match bound {
+                Some((b, h)) => format!("address {ip} is on interface {} of host {}", quoted(&b.name), quoted(h.name.as_str())),
+                None => format!("address {ip} is on no interface"),
+            },
+            format!("bind address {ip} to that interface"),
+        ),
+        Edit::Reserve => {
+            let mut edits = Vec::new();
+            if host.mode != AssignmentMode::Reserved {
+                edits.push("set the host's mode to reserved, which also reserves its other addresses that lie in scopes".to_owned());
+            }
+            if address.is_some_and(|a| !reserves(a.status)) {
+                edits.push(format!("set address {ip} active"));
+            }
+            (
+                "Tenko reserves only an active or planned address of a host of mode reserved".to_owned(),
+                edits.join(", and "),
+            )
+        }
+        Edit::Rekey => (
+            "Tenko serves a client identifier only to a request that carries it, type octet included, and Windows served the client with any type octet and without option 61".to_owned(),
+            match <[u8; 6]>::try_from(wanted) {
+                Ok(octets) => format!("set the interface's MAC address to {} and clear its client identifier, which also changes its other reservations", MacAddr::new(octets)),
+                Err(_) => format!("clear the interface's client identifier, which also changes its other reservations, then delete address {ip}"),
+            },
+        ),
+    };
+    format!(
+        "interface {} of host {} holds the client's key as its {held}; {why}; {edit}; do not create a prefix or scope for this network",
+        quoted(&k.name),
+        quoted(host.name.as_str())
+    )
 }
 
 /// A live host's interfaces with their live addresses.
@@ -158,21 +336,14 @@ type Contents = Vec<(Interface, Vec<Address>)>;
 
 /// A host's contents and what the rows ask of them, worked out once per diff, so a row costs
 /// the same however many addresses the host holds.
-struct Facts {
+struct HostFacts {
     contents: Contents,
     /// The host has addresses, and all of them lie outside the default VRF (case 11).
     elsewhere: bool,
-    /// Per interface and scope: whether the interface reserves another address of the scope
-    /// that stays (case 5).
-    twice: RefCell<HashMap<(InterfaceId, IpNet), bool>>,
-    /// Per interface that gains the identity (none: no interface gains it) and scope: the
-    /// first two addresses `spreads` refuses for, with the reason. A row's own address
-    /// removes at most one of them.
-    spreads: RefCell<SpreadHits>,
+    /// Per interface and scope: the addresses of the scope the interface reserves that stay
+    /// (guard 5).
+    twice: RefCell<HashMap<(InterfaceId, IpNet), Vec<IpAddr>>>,
 }
-
-/// See [`Facts::spreads`].
-type SpreadHits = HashMap<(Option<InterfaceId>, IpNet), Vec<(AddressId, &'static str)>>;
 
 /// The run the diff classifies for, and what it reads once for every reservation.
 struct Context {
@@ -181,12 +352,10 @@ struct Context {
     tenant: Option<TenantId>,
     vrf: Option<VrfId>,
     /// The live interfaces with a client identifier or Windows' key that hold each key of the
-    /// run's reservations ([`Context::held`]).
+    /// run's reservations ([`Context::form`]).
     ids: HashMap<Vec<u8>, Vec<Interface>>,
     /// The contents of each host read so far.
-    contents: RefCell<HashMap<HostId, Rc<Facts>>>,
-    /// Whether each prefix read so far has a DHCP scope.
-    scoped: RefCell<HashMap<PrefixId, bool>>,
+    contents: RefCell<HashMap<HostId, Rc<HostFacts>>>,
     /// The run's latest recorded sitting and its session, for the gate of [`planned`]; none
     /// without a run or without a recorded sitting (then the gate holds every write: fail
     /// closed).
@@ -216,111 +385,6 @@ fn live<T: Entity>(found: Option<(T, Revision)>) -> Option<T> {
 
 fn reserves(status: Status) -> bool {
     matches!(status, Status::Active | Status::Planned)
-}
-
-/// An enum's text as the API writes it.
-fn word(value: impl Serialize) -> String {
-    let value = serde_json::to_value(value).ok();
-    value
-        .and_then(|v| v.as_str().map(str::to_owned))
-        .unwrap_or_default()
-}
-
-/// A host, one interface and one address as a row shows them: the interface's name, and its
-/// MAC address, client identifier and Windows' key when `values` gives them, else `mac`.
-fn shown(
-    host: &str,
-    mode: AssignmentMode,
-    (name, values): (&str, Option<&Interface>),
-    mac: Option<MacAddr>,
-    address: &str,
-) -> String {
-    let mac = values.map_or(mac, |i| i.mac);
-    let mac = mac.map_or_else(|| "none".to_owned(), |m| m.to_string());
-    let id = (values.and_then(|i| i.client_id.as_ref()))
-        .map_or_else(|| "none".to_owned(), |id| to_hex(&id.0));
-    let key = values.and_then(|i| i.windows_key.as_ref());
-    let windows = key.map_or_else(String::new, |key| {
-        format!(", windows-key {}", to_hex(&key.0))
-    });
-    let name = quoted(name);
-    format!(
-        "host {host}: mode {}; {name} mac {mac}, client-id {id}{windows}; {address}",
-        word(mode)
-    )
-}
-
-/// The row that asks a person to key their reserved interface by the MAC address `mac`,
-/// Windows' key of six octets, in place of its client identifier. The prepare writes nothing
-/// for it, and step 1 waits for the person's change.
-fn rekey(host: &Host, interface: &Interface, address: &Address, mac: MacAddr) -> Class {
-    let at = format!("{} {}", address.ip, word(address.status));
-    let by_mac = Interface {
-        mac: Some(mac),
-        client_id: None,
-        ..interface.clone()
-    };
-    let show = |values| shown(host.name.as_str(), host.mode, values, None, &at);
-    let before = show((interface.name.as_str(), Some(interface)));
-    let after = show((interface.name.as_str(), Some(&by_mac)));
-    let why = format!(
-        "Windows also serves this client without a client identifier; replace the client identifier of the interface with MAC address {mac}"
-    );
-    Class::Attach(host.id, before, after, Some(why))
-}
-
-/// The decision on the run's row of an earlier build that holds S raw as its client
-/// identifier, which a person changed since: kept, no client would reach it.
-const RAW: &str = "the interface's client identifier is S itself, which no client presents, and a person changed the row since the run wrote it: delete the interface with all its addresses, their DNS names with them, also those outside this scope, and the prepare writes the reservation again (7)";
-
-/// What an attach asks for, as its row shows it: the host (its name and description) in mode
-/// `reserved`, its interface (none: a new `eth0`) with its own identity when it holds the
-/// client, else with Windows' key, the address active unless it is planned, and the Windows
-/// description where the host has none.
-fn after(
-    reservation: &IrReservation,
-    host: (&str, Option<&String>),
-    interface: Option<&Interface>,
-    address: Option<&Address>,
-) -> String {
-    let described = match (&described(reservation).ok().flatten(), host.1) {
-        (Some(text), None) => format!("; description {}", quoted(text)),
-        (Some(text), Some(ours)) if ours != text => {
-            format!("; description not carried: {}", quoted(text))
-        }
-        _ => String::new(),
-    };
-    // A person cannot set Windows' key: the row asks for the MAC address S where S has six
-    // octets, else for the address to go, so that the prepare writes its own marked row.
-    let windows = key(reservation).unwrap_or_default();
-    let mac = <[u8; 6]>::try_from(windows.as_slice())
-        .ok()
-        .map(MacAddr::new);
-    let planned = address.is_some_and(|a| a.status == Status::Planned);
-    let status = if planned {
-        Status::Planned
-    } else {
-        Status::Active
-    };
-    let address = format!("{} {}", reservation.ip, word(status));
-    // A client identifier of a six-octet S misses a request without option 61 (Windows
-    // served it), so such an interface is shown with the MAC address S in its place.
-    let interface = match interface {
-        Some(i) if keyed(i) && (mac.is_none() || i.client_id.is_none()) => {
-            (i.name.as_str(), Some(i))
-        }
-        _ if mac.is_none() => {
-            let name = quoted(interface.map_or(DEFAULT_INTERFACE, |i| i.name.as_str()));
-            let key = to_hex(&windows);
-            return format!(
-                "host {}: mode reserved; {name} client-id <type octet>{key}, with the type octet the client sends (its lease shows it); {address}{described}; or delete the address, its DNS name and description with it, and the prepare writes the reservation with windows-key {key}",
-                host.0
-            );
-        }
-        Some(i) => (i.name.as_str(), None),
-        None => (DEFAULT_INTERFACE, None),
-    };
-    shown(host.0, AssignmentMode::Reserved, interface, mac, &address) + &described
 }
 
 /// The reservation's description as IPAM stores it ([`clean_description`]: trimmed, none
@@ -401,7 +465,6 @@ impl Context {
             vrf,
             ids: HashMap::new(),
             contents: RefCell::default(),
-            scoped: RefCell::default(),
             sitting,
         })
     }
@@ -469,7 +532,15 @@ impl Context {
                 {
                     continue;
                 }
-                if let Some(key) = self.held(&interface).filter(|key| wanted.contains(key)) {
+                // The host is read only for an interface that may hold a wanted key.
+                let raw = interface.client_id.as_ref().map(|id| id.0.clone());
+                if !(key_of(&interface).into_iter().chain(raw)).any(|key| wanted.contains(&key)) {
+                    continue;
+                }
+                let host = live(view.get_typed(&HOSTS, &interface.host)?);
+                if let (_, Some(key)) = self.form(&interface, host.as_ref().map(|host| &host.meta))
+                    && wanted.contains(&key)
+                {
                     self.ids.entry(key).or_default().push(interface);
                 }
             }
@@ -480,20 +551,22 @@ impl Context {
         Ok(())
     }
 
-    /// The key `interface` holds: [`key_of`], except on the run's row of an earlier build,
-    /// which keeps S raw as its client identifier (no MAC address, no key), so the row is S's
-    /// holder in every scope and is converted with all its addresses.
-    fn held(&self, interface: &Interface) -> Option<Vec<u8>> {
-        match interface {
-            Interface {
-                mac: None,
-                windows_key: None,
-                client_id: Some(id),
-                meta,
-                ..
-            } if self.own(meta) => Some(id.0.clone()),
-            _ => key_of(interface),
-        }
+    /// The form of `interface`'s identity and the key it holds, the one home of the raw fact:
+    /// an earlier build's row keeps S itself as its client identifier (no MAC address, no
+    /// key), read so only when the interface and its live host (`host`, its stamps) are the run's ([`own`],
+    /// by stamps, never by shape); every other interface holds [`key_of`].
+    ///
+    /// [`own`]: Context::own
+    fn form(&self, interface: &Interface, host: Option<&Meta>) -> (Form, Option<Vec<u8>>) {
+        let run = host.is_some_and(|host| self.own(host)) && self.own(&interface.meta);
+        let form = match (&interface.client_id, interface.mac, &interface.windows_key) {
+            (Some(id), None, None) if run => return (Form::Raw, Some(id.0.clone())),
+            (Some(_), _, _) => Form::ClientId,
+            (None, Some(_), _) => Form::Mac,
+            (None, None, Some(_)) => Form::Marked,
+            (None, None, None) => Form::Bare,
+        };
+        (form, key_of(interface))
     }
 
     /// A live interface with its live host.
@@ -505,7 +578,7 @@ impl Context {
     }
 
     /// A host's live interfaces with their live addresses, read once per diff.
-    fn contents(&self, view: &dyn ReadView, host: HostId) -> Result<Rc<Facts>, MirrorError> {
+    fn contents(&self, view: &dyn ReadView, host: HostId) -> Result<Rc<HostFacts>, MirrorError> {
         if let Some(found) = self.contents.borrow().get(&host) {
             return Ok(Rc::clone(found));
         }
@@ -528,11 +601,10 @@ impl Context {
             .flat_map(|(_, addresses)| addresses)
             .peekable();
         let elsewhere = addresses.peek().is_some() && addresses.all(|a| Some(a.vrf) != self.vrf);
-        let facts = Rc::new(Facts {
+        let facts = Rc::new(HostFacts {
             contents,
             elsewhere,
             twice: RefCell::default(),
-            spreads: RefCell::default(),
         });
         self.contents.borrow_mut().insert(host, Rc::clone(&facts));
         Ok(facts)
@@ -547,9 +619,7 @@ impl Context {
     /// kept and carries no text) owns nothing. A new address is created after all of them, so
     /// it owns the text only when no other address stays (a move). Stable across sittings and
     /// rebuilds: a deleted address hands the text to the next oldest; on a host one client's
-    /// reservations in two scopes share, the other scope's Windows text is never written. Open:
-    /// a host made by an attach to a person's address (part 2b); once 2b writes such hosts,
-    /// the candidates must still be exactly the addresses whose rows can carry text.
+    /// reservations in two scopes share, the other scope's Windows text is never written.
     fn owns(
         &self,
         view: &dyn ReadView,
@@ -574,20 +644,20 @@ impl Context {
         Ok(oldest.is_none_or(|(_, oldest)| oldest == ip))
     }
 
-    /// Whether `interface` of `host` already reserves another address of `scope` that stays
-    /// (case 5): one that does not go in this plan ([`Context::goes`]).
+    /// Whether `interface` of `host` reserves an address of `scope` other than `ip` that stays
+    /// (guard 5): one that does not go in this plan ([`Context::goes`]).
     fn twice(
         &self,
         view: &dyn ReadView,
         (host, interface): (&Host, InterfaceId),
-        scope: IpNet,
+        (scope, ip): (IpNet, IpAddr),
         mirrored: &BTreeSet<(IpNet, IpAddr)>,
     ) -> Result<bool, MirrorError> {
         let facts = self.contents(view, host.id)?;
-        if let Some(found) = facts.twice.borrow().get(&(interface, scope)) {
-            return Ok(*found);
+        if let Some(stays) = facts.twice.borrow().get(&(interface, scope)) {
+            return Ok(stays.iter().any(|stays| *stays != ip));
         }
-        let mut found = false;
+        let mut stays = Vec::new();
         for (held, addresses) in facts.contents.iter().filter(|(i, _)| i.id == interface) {
             for a in addresses
                 .iter()
@@ -597,76 +667,22 @@ impl Context {
                 if host.mode == AssignmentMode::Reserved
                     && !self.goes(view, removed, (a, held, host))?
                 {
-                    found = true;
+                    stays.push(a.ip);
                 }
             }
         }
-        facts.twice.borrow_mut().insert((interface, scope), found);
-        Ok(found)
+        let twice = stays.iter().any(|stays| *stays != ip);
+        facts.twice.borrow_mut().insert((interface, scope), stays);
+        Ok(twice)
     }
 
-    /// Whether the prefix has a DHCP scope, read once per diff: a host's addresses are read
-    /// for every row that attaches it.
-    fn scoped(&self, view: &dyn ReadView, prefix: PrefixId) -> Result<bool, MirrorError> {
-        if let Some(found) = self.scoped.borrow().get(&prefix) {
-            return Ok(*found);
-        }
-        let found = view.get_typed(&SCOPES, &prefix)?.is_some();
-        self.scoped.borrow_mut().insert(prefix, found);
-        Ok(found)
-    }
-
-    /// The reason to refuse an attach that would also make another address of the host a
-    /// reservation: of `gains`, the interface that takes the identity, another address in
-    /// `scope` (5) or in another scope or network of the plan (12); of the host's interfaces
-    /// with an identity, when `reserved` is new to the host (12).
-    fn spreads(
-        &self,
-        view: &dyn ReadView,
-        host: &Host,
-        gains: Option<InterfaceId>,
-        except: Option<AddressId>,
-        scope: IpNet,
-    ) -> Result<Option<&'static str>, MirrorError> {
-        let facts = self.contents(view, host.id)?;
-        if !facts.spreads.borrow().contains_key(&(gains, scope)) {
-            let new_mode = host.mode != AssignmentMode::Reserved;
-            let mut hits = Vec::new();
-            'interfaces: for (interface, addresses) in &facts.contents {
-                let gaining = Some(interface.id) == gains;
-                if !(gaining || new_mode && keyed(interface)) {
-                    continue;
-                }
-                for address in addresses.iter().filter(|a| reserves(a.status)) {
-                    let planned = matches!(address.ip, IpAddr::V4(ip) if self.networks.iter().any(|net| net.contains(&ip)));
-                    let why = if gaining && scope.contains(&address.ip) {
-                        "the interface already holds another address of this scope, which would become a second reservation of the client (5)"
-                    } else if planned || self.scoped(view, address.prefix)? {
-                        "reserved applies to the whole host, and another of its addresses lies in a scope (12)"
-                    } else {
-                        continue;
-                    };
-                    hits.push((address.id, why));
-                    if hits.len() == 2 {
-                        break 'interfaces;
-                    }
-                }
-            }
-            facts.spreads.borrow_mut().insert((gains, scope), hits);
-        }
-        let hits = facts.spreads.borrow();
-        let hit =
-            (hits.get(&(gains, scope)).into_iter().flatten()).find(|(id, _)| Some(*id) != except);
-        Ok(hit.map(|(_, why)| *why))
-    }
-
-    /// The class of one reservation of `scope` (the cases of the design note's table, its
-    /// number in brackets), with the interface its options compare with; `wanted` is its
-    /// key, `mirrored` every reservation of the run by scope and address, `reserved` their
-    /// addresses.
+    /// The class of one reservation of `scope`, with the interface its options compare with:
+    /// the guards that read no cell, then the cell of the facts ([`cell`]), then guard 5;
+    /// `wanted` is its key, `mirrored` every reservation of the run by scope and address,
+    /// `reserved` their addresses.
     #[allow(
         clippy::too_many_lines,
-        reason = "one match over the facts, the cases of the table in its order"
+        reason = "the guards and the facts of the table, read top to bottom"
     )]
     fn classify(
         &self,
@@ -676,7 +692,7 @@ impl Context {
         reservation: &IrReservation,
         wanted: Option<&[u8]>,
     ) -> Result<(Class, Option<InterfaceId>), MirrorError> {
-        let refuse = |why| Ok((Class::Refuse(why, None), None));
+        let refuse = |why: &str| Ok((Class::Refuse(why.to_owned(), None), None));
         let ip = reservation.ip;
         if ip.is_ipv6() {
             return refuse("an IPv6 reservation; the mirror serves DHCPv4 (15)");
@@ -687,8 +703,7 @@ impl Context {
                 "the row's key is empty, longer than 254 octets, or in both fields (13)",
             );
         };
-        // The facts, each read once: every live interface with the key as its MAC address or
-        // as the key of its identity, the live address at the IP and its interface.
+        // Every live interface with the key as its MAC address or as the key it holds.
         let mut found = BTreeMap::new();
         if let Ok(octets) = <[u8; 6]>::try_from(wanted) {
             let range = KeyRange::prefix(encode_key(&(MacAddr::new(octets),)));
@@ -698,18 +713,24 @@ impl Context {
         }
         let holders = self.ids.get(wanted).into_iter().flatten();
         found.extend(holders.map(|i| (i.id, i.clone())));
-        if found
-            .values()
-            .any(|interface| self.held(interface).as_deref() != Some(wanted))
-        {
-            return refuse(
-                "an interface has the client's MAC address or identifier under another key, so Tenko would serve another key than Windows (13)",
-            );
+        let mut holders = Vec::new();
+        for interface in found.into_values() {
+            let host = live(view.get_typed(&HOSTS, &interface.host)?);
+            let (form, key) = self.form(&interface, host.as_ref().map(|host| &host.meta));
+            if key.as_deref() != Some(wanted) {
+                return refuse(
+                    "an interface has the client's MAC address or identifier under another key, so Tenko would serve another key than Windows (13)",
+                );
+            }
+            holders.push((interface, host, form));
         }
-        let holder = match found.into_values().collect::<Vec<_>>().as_slice() {
-            [] => None,
-            [one] => Self::with_host(view, one.clone())?,
-            _ => return refuse("more than one interface holds the client's identity (10)"),
+        let mut holders = holders.into_iter();
+        let holder = match (holders.next(), holders.next()) {
+            (None, _) => None,
+            (Some((interface, host, form)), None) => host.map(|host| (interface, host, form)),
+            (Some(_), Some(_)) => {
+                return refuse("more than one interface holds the client's identity (10)");
+            }
         };
         let at = self.vrf.map(|vrf| view.get_typed(&ADDRESS_IPS, &(vrf, ip)));
         let address = match at.transpose()?.flatten() {
@@ -725,168 +746,107 @@ impl Context {
             None => None,
         };
         let at_ip = bound.as_ref().map(|(_, host)| host.name.clone());
-        let refuse_at = |why| Ok((Class::Refuse(why, at_ip.clone()), None));
-        // A refusal that names the host which failed the check.
-        let refuse_on = |why, host: &Host| Ok((Class::Refuse(why, Some(host.name.clone())), None));
-        let failed = (holder.iter().chain(&bound)).find(|(_, h)| {
-            h.lock
-                || h.mode == AssignmentMode::Unmanaged
-                || h.decommissioned.is_some()
-                || Some(h.tenant) != self.tenant
-        });
-        if let Some((_, host)) = failed {
-            return refuse_on(OUTSIDE, host);
-        }
-        let own = |h: &Host, i: &Interface, a: Option<&Address>| {
-            self.own(&h.meta) && self.own(&i.meta) && a.is_none_or(|a| self.own(&a.meta))
+        let failed = (holder.iter().map(|(_, h, _)| h))
+            .chain(bound.iter().map(|(_, h)| h))
+            .find(|h| {
+                h.lock
+                    || h.mode == AssignmentMode::Unmanaged
+                    || h.decommissioned.is_some()
+                    || Some(h.tenant) != self.tenant
+            });
+        // A host a person keeps in another VRF: binding R to it would add an address of the
+        // default VRF.
+        let elsewhere = match &holder {
+            Some((_, host, _)) if self.contents(view, host.id)?.elsewhere => Some(host),
+            _ => None,
         };
-        // A host a person keeps in another VRF: an attach would add an address of the default
-        // VRF to it.
-        if let Some((_, host)) = &holder
-            && self.contents(view, host.id)?.elsewhere
-        {
-            return refuse_on(OUTSIDE, host);
+        if let Some(host) = failed.or(elsewhere) {
+            return Ok((
+                Class::Refuse(OUTSIDE.to_owned(), Some(host.name.clone())),
+                None,
+            ));
         }
-        Ok(match (address, bound, holder) {
-            (None, _, None) => (Class::Create, None),
-            (Some(address), None, None) => (Class::AttachNew(Box::new(address)), None), // (2)
-            (Some(address), Some((bound, owner)), Some((interface, _)))
-                if bound.id == interface.id =>
-            {
-                if own(&owner, &bound, Some(&address)) {
-                    let creator = self.owns(view, &owner, (scope, mirrored, reserved), ip)?;
-                    (
-                        Class::Own(Box::new((owner, bound)), false, creator),
-                        Some(interface.id),
-                    )
-                } else if key_of(&bound).as_deref() != Some(wanted) {
-                    // The run's row of an earlier build, holding S raw, that a person changed
-                    // since: kept, no client would reach it.
-                    return refuse_at(RAW);
-                } else if owner.mode == AssignmentMode::Reserved && reserves(address.status) {
-                    // A person's row by client identifier is served only to requests that
-                    // carry it; Windows served a key of six octets to a request without
-                    // option 61 from that hardware address too.
-                    let mac = <[u8; 6]>::try_from(wanted).ok().map(MacAddr::new);
-                    match mac.filter(|_| bound.client_id.is_some()) {
-                        Some(mac) => (rekey(&owner, &bound, &address, mac), Some(interface.id)),
-                        None => (Class::Keep, Some(interface.id)),
-                    }
-                } else {
-                    self.attach(
-                        view,
-                        scope,
-                        reservation,
-                        (&owner, &bound, false),
-                        Some(&address),
-                    )? // (3)
-                }
+
+        // The facts of the table.
+        let at = match (&address, &bound) {
+            (None, _) => At::Nothing,
+            (Some(_), None) => At::Unbound,
+            (Some(_), Some(_)) => At::Bound,
+        };
+        let k = match (&holder, &bound) {
+            (None, _) => Holder::Nowhere,
+            (Some((k, ..)), Some((b, _))) if k.id == b.id => Holder::OnB,
+            (Some(_), _) => Holder::Apart,
+        };
+        // The cell turns on K, else on B, whose form against S is another key or none.
+        let turns = match (&holder, &bound) {
+            (Some((i, h, form)), _) => Some((i, h, *form)),
+            (None, Some((i, h))) => {
+                let form = match self.form(i, Some(&h.meta)).0 {
+                    Form::Bare => Form::Bare,
+                    _ => Form::Other,
+                };
+                Some((i, h, form))
             }
-            (Some(_), Some((_, owner)), Some((_, host))) if owner.id == host.id => {
-                return refuse_at(
-                    "the address and the client's identity are on two interfaces of one host (9)",
+            (None, None) => None,
+        };
+        let (by, form) = turns.map_or((By::Person, Form::Bare), |(i, h, form)| {
+            let address = address.as_ref().is_some_and(|a| self.own(&a.meta));
+            let by = match (self.own(&h.meta) && self.own(&i.meta), address) {
+                (false, _) => By::Person,
+                (true, false) => By::Run,
+                (true, true) => By::RunAll,
+            };
+            (by, form)
+        });
+        let res = bound
+            .as_ref()
+            .is_some_and(|(_, h)| h.mode == AssignmentMode::Reserved)
+            && address.as_ref().is_some_and(|a| reserves(a.status));
+        let alone = match (&bound, k) {
+            (Some((b, owner)), Holder::Nowhere) => (self.contents(view, owner.id)?.contents.iter())
+                .all(|(i, a)| i.id != b.id || a.len() == 1),
+            _ => false,
+        };
+        let (cell, verdict) = cell((at, k, by, form, res, alone));
+
+        if let Some((k, host, _)) = &holder
+            && TWICE.contains(&cell)
+            && self.twice(view, (host, k.id), (scope, ip), mirrored)?
+        {
+            return refuse(
+                "the host already reserves another address of this scope for this client (5)",
+            );
+        }
+        let k = holder.map(|(k, host, _)| (k, host));
+        Ok(match verdict {
+            Verdict::Create => (Class::Create, None),
+            Verdict::Keep => (Class::Keep, k.map(|(k, _)| k.id)),
+            Verdict::DeleteR => (Class::Refuse(delete_r(ip, at == At::Bound), at_ip), None),
+            Verdict::Conflict(edit) => {
+                let (k, host) = k.expect("a conflict cell has K");
+                let why = conflict(
+                    edit,
+                    (&k, &host),
+                    (address.as_ref(), bound.as_ref()),
+                    ip,
+                    wanted,
                 );
+                (Class::Refuse(why, Some(host.name.clone())), Some(k.id))
             }
-            (Some(_), Some(_), Some(_)) => {
-                return refuse_at("the address and the client's identity are on two hosts (8)");
-            }
-            (Some(address), Some((bound, owner)), None) if !keyed(&bound) => {
-                self.attach(
-                    view,
-                    scope,
-                    reservation,
-                    (&owner, &bound, true),
-                    Some(&address),
-                )? // (6)
-            }
-            (Some(address), Some((bound, owner)), None) => {
-                // The run's own interface with this one address follows the new identity.
-                let facts = self.contents(view, owner.id)?;
-                let alone = (facts.contents.iter()).all(|(i, a)| i.id != bound.id || a.len() == 1);
-                if !own(&owner, &bound, Some(&address)) || !alone {
-                    // The run's raw row whose interface a person changed is no longer read as
-                    // holding S, so it arrives here.
-                    let raw = (bound.mac.is_none() && bound.windows_key.is_none())
-                        && bound.client_id.as_ref().is_some_and(|id| id.0 == wanted);
-                    return refuse_at(if raw {
-                        RAW
-                    } else {
-                        "the address is held by an interface with another identity (7)"
-                    });
-                }
-                let (id, creator) = (
-                    bound.id,
-                    self.owns(view, &owner, (scope, mirrored, reserved), ip)?,
-                );
+            Verdict::Convert => {
+                // K follows in cells 2 and 7, B in cell 13; the address or identity changes
+                // unless K already holds R.
+                let changed = cell != 7;
+                let (interface, host) = k.or(bound).expect("a converted cell has K or B");
+                let creator = self.owns(view, &host, (scope, mirrored, reserved), ip)?;
+                let id = interface.id;
                 (
-                    Class::Own(Box::new((owner, bound)), true, creator),
+                    Class::Own(Box::new((host, interface)), changed, creator),
                     Some(id),
                 )
             }
-            (address, _, Some((interface, host))) => {
-                // (5): another reservation of this client in the scope that stays, unless it
-                // is the run's own one the mirror dropped.
-                if self.twice(view, (&host, interface.id), scope, mirrored)? {
-                    return refuse(
-                        "the host already reserves another address of this scope for this client (5)",
-                    );
-                }
-                if address.is_none() && own(&host, &interface, None) {
-                    let id = interface.id;
-                    let creator = self.owns(view, &host, (scope, mirrored, reserved), ip)?;
-                    (
-                        Class::Own(Box::new((host, interface)), true, creator),
-                        Some(id),
-                    )
-                } else if self.held(&interface) != key_of(&interface) {
-                    // An attach would bind the address to S raw, which no client presents.
-                    return refuse(RAW);
-                } else {
-                    self.attach(
-                        view,
-                        scope,
-                        reservation,
-                        (&host, &interface, false),
-                        address.as_ref(),
-                    )? // (4)
-                }
-            }
         })
-    }
-
-    /// An attach to a person's host and interface (cases 3, 4 and 6; `gains` when the
-    /// interface takes the identity), refused when it would make another address a
-    /// reservation too (5, 12).
-    fn attach(
-        &self,
-        view: &dyn ReadView,
-        scope: IpNet,
-        reservation: &IrReservation,
-        (host, interface, gains): (&Host, &Interface, bool),
-        address: Option<&Address>,
-    ) -> Result<(Class, Option<InterfaceId>), MirrorError> {
-        let gains = gains.then_some(interface.id);
-        if let Some(why) = self.spreads(view, host, gains, address.map(|a| a.id), scope)? {
-            return Ok((Class::Refuse(why, Some(host.name.clone())), None));
-        }
-        let ip = reservation.ip;
-        let before = match address {
-            None => format!("{ip} not in IPAM"),
-            Some(a) if a.interface.is_none() => format!("{ip} {}, on no interface", word(a.status)),
-            Some(a) => format!("{ip} {}", word(a.status)),
-        };
-        let values = (interface.name.as_str(), Some(interface));
-        let before = shown(host.name.as_str(), host.mode, values, None, &before);
-        let after = after(
-            reservation,
-            (host.name.as_str(), host.meta.description.as_ref()),
-            Some(interface),
-            address,
-        );
-        Ok((
-            Class::Attach(host.id, before, after, None),
-            Some(interface.id),
-        ))
     }
 
     /// The name of a new host: the mirror's when free, else the fallback when free (case 16
@@ -923,7 +883,7 @@ impl Context {
     ) -> Result<(Option<DiffRow>, Option<Change>, bool), MirrorError> {
         let mine = Some(identity(reservation));
         let row = |action| row(DiffKind::Reservation, item, action);
-        let decide = |why, tenko: Option<HostName>| {
+        let decide = |why: &str, tenko: Option<HostName>| {
             row(DiffAction::Decide)
                 .values(mine.clone(), tenko.map(|h| format!("host {h}")))
                 .because(why)
@@ -938,23 +898,7 @@ impl Context {
         };
         let row = match class {
             Class::Keep => None,
-            Class::Refuse(why, tenko) => Some(decide(why, tenko)),
-            Class::Attach(_, tenko, mirror, why) => {
-                let row = row(DiffAction::Attach).values(Some(mirror), Some(tenko));
-                Some(match why {
-                    Some(why) => row.because(&why),
-                    None => row,
-                })
-            }
-            Class::AttachNew(address) => Some(match self.name(view, reservation, taken)? {
-                None => decide(untaken, None),
-                Some(name) => {
-                    let ip = reservation.ip;
-                    let before = format!("{ip} {}, on no interface", word(address.status));
-                    let after = after(reservation, (name.as_str(), None), None, Some(&address));
-                    row(DiffAction::Attach).values(Some(after), Some(before))
-                }
-            }),
+            Class::Refuse(why, tenko) => Some(decide(&why, tenko)),
             Class::Create => {
                 let description = match described(reservation) {
                     Ok(description) => description,
@@ -1117,86 +1061,26 @@ fn others(
     Ok(out)
 }
 
-/// This scope's classes in full, then each other reservation of the run that shares a
-/// client with it or lies on a host it attaches; and the reservations case 14 refuses: a
-/// client in an attach and another reservation of the run or twice in one scope, a person's
-/// host two reservations attach. `keys` holds the key of each of `ir`'s reservations, then of
-/// each of `others`.
-#[allow(
-    clippy::type_complexity,
-    reason = "the two results of one pass, used once"
-)]
-fn classes(
-    cx: &Context,
-    view: &dyn ReadView,
-    ir: &IrScope,
-    others: &BTreeMap<(IpNet, IpAddr), IrReservation>,
+/// Case 14: the keys of this scope (the first `ours` of `keys`) that one scope of the run
+/// holds twice (`scopes`, one per key), so the outcome would depend on which reservation is
+/// written first.
+fn repeated(
+    ours: usize,
     keys: &[Option<Vec<u8>>],
-    mirrored: (&BTreeSet<(IpNet, IpAddr)>, &BTreeSet<IpAddr>),
-) -> Result<
-    (
-        Vec<(usize, Class, Option<InterfaceId>)>,
-        BTreeSet<(IpNet, IpAddr)>,
-    ),
-    MirrorError,
-> {
-    let (mut groups, mut hosts) = (
-        BTreeMap::<Vec<u8>, Vec<_>>::new(),
-        BTreeMap::<HostId, Vec<_>>::new(),
-    );
-    let mut note = |at, key: &Option<Vec<u8>>, class: &Class| {
-        let attach = matches!(class, Class::Attach(..) | Class::AttachNew(_));
-        if let Some(key) = key {
-            groups.entry(key.clone()).or_default().push((at, attach));
-        }
-        if let Class::Attach(host, ..) = class {
-            hosts.entry(*host).or_default().push(at);
-        }
-    };
-    let mut classes = Vec::new();
-    let mut near_keys = BTreeSet::new();
-    for (i, reservation) in ir.reservations.iter().enumerate() {
-        let (class, interface) =
-            cx.classify(view, mirrored, ir.cidr, reservation, keys[i].as_deref())?;
-        note((ir.cidr, reservation.ip), &keys[i], &class);
-        near_keys.extend(keys[i].clone());
-        classes.push((i, class, interface));
-    }
-    // Each attached host once, however many rows attach it.
-    let attached: BTreeSet<HostId> = (classes.iter())
-        .filter_map(|(_, class, _)| match class {
-            Class::Attach(host, ..) => Some(*host),
-            _ => None,
-        })
+    scopes: impl Iterator<Item = IpNet>,
+) -> BTreeSet<Vec<u8>> {
+    let mut found: BTreeMap<&[u8], Vec<IpNet>> = (keys[..ours].iter().flatten())
+        .map(|key| (key.as_slice(), Vec::new()))
         .collect();
-    let mut near_ips = BTreeSet::new();
-    for host in attached {
-        for (interface, addresses) in &cx.contents(view, host)?.contents {
-            near_keys.extend(key_of(interface));
-            near_ips.extend(addresses.iter().map(|a| a.ip));
+    for (scope, key) in scopes.zip(keys) {
+        if let Some(found) = key.as_deref().and_then(|key| found.get_mut(key)) {
+            found.push(scope);
         }
     }
-    for ((&(scope, ip), reservation), key) in others.iter().zip(&keys[ir.reservations.len()..]) {
-        if key.as_ref().is_some_and(|key| near_keys.contains(key)) || near_ips.contains(&ip) {
-            let (class, _) = cx.classify(view, mirrored, scope, reservation, key.as_deref())?;
-            note((scope, ip), key, &class);
-        }
-    }
-    let mut ambiguous: BTreeSet<_> = hosts
-        .into_values()
-        .filter(|found| found.len() > 1)
-        .flatten()
-        .collect();
-    for found in groups.into_values() {
-        let scopes: BTreeSet<_> = found.iter().map(|((scope, _), _)| scope).collect();
-        if found.len() > 1
-            && (scopes.len() < found.len() || found.iter().any(|(_, attach)| *attach))
-        {
-            ambiguous.extend(found.into_iter().map(|(at, _)| at));
-        }
-    }
-
-    Ok((classes, ambiguous))
+    (found.into_iter())
+        .filter(|(_, scopes)| scopes.iter().collect::<BTreeSet<_>>().len() < scopes.len())
+        .map(|(key, _)| key.to_vec())
+        .collect()
 }
 
 /// The reservations of `ir`, a scope of `snapshot`, against IPAM in `view`, and Tenko's
@@ -1229,16 +1113,24 @@ pub(super) fn planned(
     // counts as reserved in both (a corner the earlier check shared).
     let reserved: BTreeSet<_> = mirrored.iter().map(|&(_, ip)| ip).collect();
 
-    let (mut classes, ambiguous) = classes(&cx, view, ir, &others, &keys, (&mirrored, &reserved))?;
-    classes.sort_by_key(|(i, _, _)| ir.reservations[*i].ip);
+    let twice = repeated(ir.reservations.len(), &keys, all().map(|(scope, _)| scope));
+    let mut order: Vec<usize> = (0..ir.reservations.len()).collect();
+    order.sort_by_key(|i| ir.reservations[*i].ip);
     let (mut taken, mut out) = (BTreeSet::new(), Vec::new());
     // A run without a recorded sitting writes no reservation (fail closed).
     let mut diverged = cx.run.is_some() && cx.sitting.is_none();
-    for (i, class, interface) in classes {
+    for i in order {
         let reservation = &ir.reservations[i];
-        let class = if ambiguous.contains(&(ir.cidr, reservation.ip)) {
+        let (class, interface) = cx.classify(
+            view,
+            (&mirrored, &reserved),
+            ir.cidr,
+            reservation,
+            keys[i].as_deref(),
+        )?;
+        let class = if keys[i].as_ref().is_some_and(|key| twice.contains(key)) {
             Class::Refuse(
-                "the client's identity or its host is in more than one reservation of the run, so the outcome would depend on which scope runs first (14)",
+                "the client's identity or its host is in more than one reservation of the run, so the outcome would depend on which scope runs first (14)".to_owned(),
                 None,
             )
         } else {
@@ -1387,9 +1279,379 @@ pub(super) fn removal(
 
 #[cfg(test)]
 mod tests {
-    use tenko_core::text::is_hidden;
+    use std::collections::{BTreeMap, HashMap};
 
-    use super::quoted;
+    use tenko_core::{
+        DelegationId, HostId, InterfaceId, Principal, SessionId, UserId,
+        ipam::{Interface, Meta, Stamp},
+        serde_util::HexBytes,
+        text::is_hidden,
+    };
+
+    use super::{At, By, Context, Facts, Form, Holder, Verdict, cell, quoted};
+
+    /// One row of the design's table: its cell and the values of each fact it holds. A
+    /// combination no row holds is one [`Context::classify`] never produces ([`unreachable`]).
+    type Row = (
+        u8,
+        &'static [At],
+        &'static [Holder],
+        &'static [By],
+        &'static [Form],
+        &'static [bool],
+        &'static [bool],
+    );
+
+    const ANY: &[bool] = &[false, true];
+    const NO: &[bool] = &[false];
+    /// The forms of an interface that holds S, and of a person's (raw is the run's only).
+    const HOLDS: &[Form] = &[Form::Marked, Form::Mac, Form::ClientId, Form::Raw];
+    const PERSONS: &[Form] = &[Form::Marked, Form::Mac, Form::ClientId];
+    /// B's form when no interface holds S.
+    const ELSE: &[Form] = &[Form::Other, Form::Bare];
+    const RUN: &[By] = &[By::Run, By::RunAll];
+
+    /// The table, as the design writes it (owner decisions: cells 4, 10 and 12).
+    const TABLE: &[Row] = &[
+        (
+            1,
+            &[At::Nothing],
+            &[Holder::Nowhere],
+            &[By::Person],
+            &[Form::Bare],
+            NO,
+            NO,
+        ),
+        (
+            2,
+            &[At::Nothing],
+            &[Holder::Apart],
+            &[By::Run],
+            HOLDS,
+            NO,
+            NO,
+        ),
+        (
+            3,
+            &[At::Nothing],
+            &[Holder::Apart],
+            &[By::Person],
+            PERSONS,
+            NO,
+            NO,
+        ),
+        (
+            4,
+            &[At::Unbound],
+            &[Holder::Nowhere],
+            &[By::Person],
+            &[Form::Bare],
+            NO,
+            NO,
+        ),
+        (5, &[At::Unbound], &[Holder::Apart], RUN, HOLDS, NO, NO),
+        (
+            6,
+            &[At::Unbound],
+            &[Holder::Apart],
+            &[By::Person],
+            PERSONS,
+            NO,
+            NO,
+        ),
+        (
+            7,
+            &[At::Bound],
+            &[Holder::OnB],
+            &[By::RunAll],
+            HOLDS,
+            ANY,
+            NO,
+        ),
+        (
+            8,
+            &[At::Bound],
+            &[Holder::OnB],
+            &[By::Run],
+            &[Form::Raw],
+            ANY,
+            NO,
+        ),
+        (
+            9,
+            &[At::Bound],
+            &[Holder::OnB],
+            &[By::Run, By::Person],
+            &[Form::Marked],
+            &[true],
+            NO,
+        ),
+        (
+            10,
+            &[At::Bound],
+            &[Holder::OnB],
+            &[By::Run, By::Person],
+            &[Form::Mac],
+            &[true],
+            NO,
+        ),
+        (
+            11,
+            &[At::Bound],
+            &[Holder::OnB],
+            &[By::Run, By::Person],
+            &[Form::Marked, Form::Mac],
+            NO,
+            NO,
+        ),
+        (
+            12,
+            &[At::Bound],
+            &[Holder::OnB],
+            &[By::Run, By::Person],
+            &[Form::ClientId],
+            ANY,
+            NO,
+        ),
+        (
+            13,
+            &[At::Bound],
+            &[Holder::Nowhere],
+            &[By::RunAll],
+            ELSE,
+            ANY,
+            &[true],
+        ),
+        (
+            14,
+            &[At::Bound],
+            &[Holder::Nowhere],
+            &[By::RunAll],
+            ELSE,
+            ANY,
+            NO,
+        ),
+        (
+            14,
+            &[At::Bound],
+            &[Holder::Nowhere],
+            &[By::Run, By::Person],
+            ELSE,
+            ANY,
+            ANY,
+        ),
+        (15, &[At::Bound], &[Holder::Apart], RUN, HOLDS, ANY, NO),
+        (
+            16,
+            &[At::Bound],
+            &[Holder::Apart],
+            &[By::Person],
+            PERSONS,
+            ANY,
+            NO,
+        ),
+    ];
+
+    /// Why `classify` never produces `facts`, or none when it can.
+    fn unreachable((at, k, by, form, res, alone): Facts) -> Option<&'static str> {
+        let bound = at == At::Bound;
+        let held = k != Holder::Nowhere;
+        [
+            (!bound && k == Holder::OnB, "K is B only when B exists"),
+            (!bound && (res || alone), "res and alone read B"),
+            (
+                !bound && !held && (by, form) != (By::Person, Form::Bare),
+                "no interface to read",
+            ),
+            (
+                held && matches!(form, Form::Other | Form::Bare),
+                "K holds S",
+            ),
+            (
+                held && form == Form::Raw && by == By::Person,
+                "a raw row is the run's by stamps",
+            ),
+            (at == At::Nothing && by == By::RunAll, "no address to own"),
+            (
+                bound && !held && !matches!(form, Form::Other | Form::Bare),
+                "B holding S is K",
+            ),
+            (held && alone, "alone is read only without K"),
+        ]
+        .into_iter()
+        .find_map(|(holds, why)| holds.then_some(why))
+    }
+
+    /// The table test: every combination of the facts is either one no `classify` gives, or
+    /// held by exactly one row of the design's table, and [`cell`] gives that row's cell.
+    #[test]
+    fn every_combination_of_the_facts_maps_to_one_cell_of_the_table() {
+        let (mut reachable, mut never) = (0, BTreeMap::<&str, usize>::new());
+        for at in [At::Nothing, At::Unbound, At::Bound] {
+            for k in [Holder::Nowhere, Holder::OnB, Holder::Apart] {
+                for by in [By::Person, By::Run, By::RunAll] {
+                    for form in [
+                        Form::Marked,
+                        Form::Mac,
+                        Form::ClientId,
+                        Form::Raw,
+                        Form::Other,
+                        Form::Bare,
+                    ] {
+                        for res in [false, true] {
+                            for alone in [false, true] {
+                                let facts = (at, k, by, form, res, alone);
+                                let rows: Vec<u8> = (TABLE.iter())
+                                    .filter(|(_, a, h, b, f, r, l)| {
+                                        a.contains(&at)
+                                            && h.contains(&k)
+                                            && b.contains(&by)
+                                            && f.contains(&form)
+                                            && r.contains(&res)
+                                            && l.contains(&alone)
+                                    })
+                                    .map(|row| row.0)
+                                    .collect();
+                                if let Some(why) = unreachable(facts) {
+                                    assert!(
+                                        rows.is_empty(),
+                                        "{facts:?} is never produced ({why}): {rows:?}"
+                                    );
+                                    *never.entry(why).or_default() += 1;
+                                } else {
+                                    assert_eq!(rows.len(), 1, "{facts:?}: rows {rows:?}");
+                                    assert_eq!(cell(facts).0, rows[0], "{facts:?}");
+                                    reachable += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // 648 combinations: the reachable ones, and the others by their first reason.
+        assert_eq!(reachable + never.values().sum::<usize>(), 648);
+        assert_eq!(reachable, 88, "{never:?}");
+        // The cells name their verdicts as the design does.
+        for (n, a, h, b, f, r, l) in TABLE {
+            let (_, verdict) = cell((a[0], h[0], b[0], f[0], r[0], l[0]));
+            let named = match n {
+                1 => verdict == Verdict::Create,
+                2 | 7 | 13 => verdict == Verdict::Convert,
+                9 | 10 => verdict == Verdict::Keep,
+                4 | 5 | 8 | 14 | 15 => verdict == Verdict::DeleteR,
+                _ => matches!(verdict, Verdict::Conflict(_)),
+            };
+            assert!(named, "{n}: {verdict:?}");
+            // What `classify` takes for granted: a conflict or a kept row has K, a converted
+            // row K or B.
+            let has_k = !h.contains(&Holder::Nowhere);
+            match verdict {
+                Verdict::Conflict(_) | Verdict::Keep => assert!(has_k, "{n}"),
+                Verdict::Convert => assert!(has_k || a == &[At::Bound], "{n}"),
+                Verdict::Create | Verdict::DeleteR => {}
+            }
+        }
+    }
+
+    /// A stamp of `who`: this run, another run, or a person.
+    fn by(who: &str, run: DelegationId) -> Stamp {
+        let delegation = match who {
+            "run" => Some(run),
+            "other run" => Some(DelegationId::generate()),
+            _ => None,
+        };
+        let principal = Principal::User {
+            id: UserId::generate(),
+            session: SessionId::generate(),
+            strength: tenko_core::AuthStrength::Passkey,
+            delegation,
+        };
+        Stamp::new("2026-11-01T08:00:00Z".parse().expect("time"), principal)
+    }
+
+    /// The form test (stamps × shape): a client identifier alone is the run's earlier raw row
+    /// only when the run made and last changed both the interface and its host; a person's
+    /// row shaped like a raw row is a person's client identifier, of another key. No shape
+    /// makes a row the run's, and the other shapes read the same whoever made them.
+    #[test]
+    fn only_stamps_make_a_raw_shaped_row_the_runs() {
+        let run = DelegationId::generate();
+        let cx = Context {
+            run: Some(run),
+            networks: Vec::new(),
+            tenant: None,
+            vrf: None,
+            ids: HashMap::new(),
+            contents: std::cell::RefCell::default(),
+            sitting: None,
+        };
+        let s = vec![0, 0, 0x5e, 0, 0x53, 1, 2, 3, 4];
+        let whos = ["run", "other run", "person"];
+        for (shape, expected) in [
+            ("raw", (Form::ClientId, s[1..].to_vec())),
+            ("marked", (Form::Marked, s.clone())),
+            ("c", (Form::ClientId, s.clone())),
+            ("mac", (Form::Mac, s[..6].to_vec())),
+        ] {
+            // The interface and its host each made and last changed by one of `whos`.
+            for n in 0..81 {
+                let stamps = [whos[n % 3], whos[n / 3 % 3], whos[n / 9 % 3], whos[n / 27]];
+                let [made, changed, host_made, host_changed] = stamps;
+                let mut meta = Meta::new(by(made, run));
+                meta.updated = by(changed, run);
+                let mut host = Meta::new(by(host_made, run));
+                host.updated = by(host_changed, run);
+                let mut interface = Interface {
+                    id: InterfaceId::generate(),
+                    host: HostId::generate(),
+                    name: "eth0".to_owned(),
+                    mac: None,
+                    duid: None,
+                    client_id: None,
+                    windows_key: None,
+                    meta,
+                };
+                match shape {
+                    "raw" => interface.client_id = Some(HexBytes(s.clone())),
+                    "marked" => interface.windows_key = Some(HexBytes(s.clone())),
+                    "c" => interface.client_id = Some(HexBytes([&[0xff][..], &s].concat())),
+                    _ => {
+                        interface.mac =
+                            Some(tenko_core::MacAddr::new(s[..6].try_into().expect("six")));
+                    }
+                }
+                let runs = stamps == ["run"; 4];
+                let expected = match shape {
+                    // The run's row of a client identifier alone is read raw, whatever it
+                    // holds: a type octet and S is then another key than S.
+                    "raw" if runs => (Form::Raw, s.clone()),
+                    "c" if runs => (Form::Raw, [&[0xff][..], &s].concat()),
+                    _ => expected.clone(),
+                };
+                let found = cx.form(&interface, Some(&host));
+                assert_eq!(
+                    (found.0, found.1),
+                    (expected.0, Some(expected.1)),
+                    "{shape} {stamps:?}"
+                );
+            }
+            // Without a live host the row is never the run's.
+            let mut interface = Interface {
+                id: InterfaceId::generate(),
+                host: HostId::generate(),
+                name: "eth0".to_owned(),
+                mac: None,
+                duid: None,
+                client_id: Some(HexBytes(s.clone())),
+                windows_key: None,
+                meta: Meta::new(by("run", run)),
+            };
+            assert_eq!(cx.form(&interface, None).0, Form::ClientId);
+            interface.client_id = None;
+            assert_eq!(cx.form(&interface, None), (Form::Bare, None));
+        }
+    }
 
     /// C: every character the project calls hidden (`tenko_core::text::is_hidden`) leaves
     /// `quoted` escaped, never as itself, and so do the quote and the backslash.

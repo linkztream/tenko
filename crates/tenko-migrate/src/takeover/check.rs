@@ -241,6 +241,7 @@ fn checked(view: &dyn ReadView, input: &CheckInput<'_>) -> Result<Checked, Mirro
         .filter(|row| {
             matches!(
                 row.action,
+                // No reservation row is an attach (it stays in the API); kept so one would block.
                 DiffAction::Create | DiffAction::Update | DiffAction::Attach
             )
         })

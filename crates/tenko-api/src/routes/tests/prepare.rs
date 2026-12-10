@@ -775,10 +775,9 @@ fn shape((host, interfaces): &Held) -> (String, Vec<Shaped>) {
     (format!("{} {:?}", host.name, host.mode), interfaces)
 }
 
-/// C1: before the run's prefix exists, a person's address at a reservation's IP is seen: a
-/// person's address on an interface with another MAC address is the operator's decision,
-/// and a person's address on no interface is an attach, which this preparation never
-/// writes; neither is rebound.
+/// C1: before the run's prefix exists, a person's address at a reservation's IP is seen: on
+/// an interface with another MAC address and on no interface it is the operator's decision,
+/// which stops the prepare; neither is rebound.
 #[tokio::test]
 async fn a_first_prepare_never_rebinds_a_persons_address() {
     let run = run().await;
@@ -801,14 +800,13 @@ async fn a_first_prepare_never_rebinds_a_persons_address() {
     run.person_ipam(json!([loose])).await;
     run.reserve(2, json!([reservation("192.0.2.10", 1, Some("printer01"))]))
         .await;
-    prefix_of(&run.prepare().await);
-    assert!(
-        run.host("printer01").await.is_none(),
-        "an attach is not written"
-    );
+    run.prepare()
+        .await
+        .assert_problem(409, "migrate.takeover.diff");
+    assert!(run.host("printer01").await.is_none(), "nothing is written");
     assert_eq!(
         run.reservation_rows().await,
-        [("192.0.2.10".to_owned(), "attach".to_owned())]
+        [("192.0.2.10".to_owned(), "decide".to_owned())]
     );
     let view = run.view().await;
     let addresses = view
@@ -1104,23 +1102,25 @@ async fn own_rows_follow_a_changed_name_description_and_mac() {
     assert_eq!(run.reservation_rows().await, Vec::<(String, String)>::new());
 }
 
-/// An attach to a person's host is a row only: the prepare changes nothing of the person's
-/// host, interface or address.
+/// A person's host at the reservation's address is a decision only: the prepare refuses and
+/// changes nothing of the person's host, interface or address.
 #[tokio::test]
-async fn a_link_row_is_never_written_by_2a() {
+async fn a_persons_host_at_the_address_is_never_written() {
     let run = run().await;
     prefix_of(&run.prepare().await);
     run.person_host("nas01", None, Some("192.0.2.10")).await;
     let before = run.host("nas01").await.expect("a host");
     run.reserve(2, json!([reservation("192.0.2.10", 1, Some("nas01"))]))
         .await;
-    prefix_of(&run.prepare().await);
+    run.prepare()
+        .await
+        .assert_problem(409, "migrate.takeover.diff");
     let after = run.host("nas01").await.expect("a host");
     assert_eq!(shape(&after), shape(&before));
     assert_eq!(after.0.meta.revision, before.0.meta.revision);
     assert_eq!(
         run.reservation_rows().await,
-        [("192.0.2.10".to_owned(), "attach".to_owned())]
+        [("192.0.2.10".to_owned(), "decide".to_owned())]
     );
 }
 
@@ -2978,28 +2978,6 @@ async fn a_prepared_windows_reservation_is_served_in_every_form() {
     }
 }
 
-/// M1: a person's reserved row whose client identifier is a type octet and S is that
-/// client's reservation: kept as it is, and no second host.
-#[tokio::test]
-async fn a_persons_t_plus_s_row_is_kept_not_duplicated() {
-    let run = run().await;
-    prefix_of(&run.prepare().await);
-    let person = run.person().await;
-    let theirs = json!({ "client_id": format!("ff{NINE}") });
-    run.reserved_host(&person, "tv", theirs, "192.0.2.11").await;
-    let before = run.host("tv").await.expect("a host");
-    run.reserve(2, json!([keyed("192.0.2.11", NINE, Some("tv2"))]))
-        .await;
-    prefix_of(&run.prepare().await);
-    let after = run.host("tv").await.expect("a host");
-    assert_eq!(
-        (shape(&after), after.1[0].0.meta.revision),
-        (shape(&before), before.1[0].0.meta.revision)
-    );
-    assert!(run.host("tv2").await.is_none() && run.host("dhcp-192-0-2-11").await.is_none());
-    assert_eq!(run.reservation_rows().await, Vec::<(String, String)>::new());
-}
-
 /// M1: a person's reserved row of the MAC address S is kept as it is, and no second host.
 #[tokio::test]
 async fn a_persons_mac_row_of_s_is_kept_not_duplicated() {
@@ -3216,56 +3194,6 @@ async fn a_persons_client_id_row_misses_a_request_without_option_61() {
     assert_eq!(served_to(&run, prefix, &bare, &bare).await, None);
 }
 
-/// A person's reserved row whose client identifier is a type octet and a key of six octets
-/// gives a row that waits for the person: the prepare writes nothing for it, and once the
-/// person keys the interface by that MAC address the row is kept, and the DHCP image serves
-/// it to a request without option 61 and to one of type 01 or 00 with that `chaddr`.
-#[tokio::test]
-async fn a_persons_client_id_row_of_a_six_octet_key_waits_for_the_person() {
-    let why = "Windows also serves this client without a client identifier; replace the client identifier of the interface with MAC address 00:00:5e:00:53:01";
-    for kind in ["00", "01", "ff"] {
-        let run = run().await;
-        let prefix = prefix_of(&run.prepare().await);
-        let person = run.person().await;
-        let theirs = json!({ "client_id": format!("{kind}00005e005301") });
-        let (host, eth0) = run
-            .reserved_host(&person, "nas01", theirs, "192.0.2.10")
-            .await;
-        run.reserve(2, json!([reservation("192.0.2.10", 1, Some("nas02"))]))
-            .await;
-        let (before, revision) = (run.host("nas01").await.expect("a host"), run.revision());
-        prefix_of(&run.prepare().await);
-        let rows = vec![("192.0.2.10".to_owned(), "attach".to_owned(), why.to_owned())];
-        assert_eq!(run.rows_at(CIDR).await, rows, "{kind}");
-        assert_eq!(run.revision(), revision, "{kind}: nothing is written");
-        assert_eq!(
-            shape(&run.host("nas01").await.expect("a host")),
-            shape(&before)
-        );
-
-        let patch = json!({ "client_id": null, "mac": "00:00:5e:00:53:01" });
-        let edit = json!({ "op": "update_interface", "args": { "id": eth0, "patch": patch } });
-        run.person_ipam(json!([edit])).await;
-        prefix_of(&run.prepare().await);
-        assert_eq!(
-            run.reservation_rows().await,
-            Vec::<(String, String)>::new(),
-            "{kind}"
-        );
-        assert!(run.host("nas02").await.is_none() && run.host("dhcp-192-0-2-10").await.is_none());
-        run.person_changes(prefix, switched(true)).await;
-        let bare = [&[0, 1][..], &SIX].concat();
-        for identity in [
-            bare.clone(),
-            [&[1, 1][..], &SIX].concat(),
-            [&[1, 0][..], &SIX].concat(),
-        ] {
-            let found = served_to(&run, prefix, &identity, &bare).await;
-            assert_eq!(found, Some(host), "{kind}: {identity:02x?}");
-        }
-    }
-}
-
 /// M5: the run's row of an earlier build of `client_id` S whose host a person renamed is a
 /// decision: the prepare refuses and writes nothing, as step 1 does, since the row would
 /// serve no client after the cut-over.
@@ -3289,40 +3217,6 @@ async fn an_older_raw_row_whose_host_a_person_renamed_is_refused() {
     assert_eq!(run.revision(), revision, "nothing is written");
 }
 
-/// (7) followed through: an earlier build's row of the raw `client_id` S whose host a person
-/// changed is a decision; once the person deletes its interface with its addresses, the
-/// diff shows one create row, the prepare writes the marked row, and the person's host keeps
-/// its name and description.
-#[tokio::test]
-async fn deleting_the_interface_of_a_changed_raw_row_lets_the_prepare_write_it() {
-    let run = run().await;
-    prefix_of(&run.prepare().await);
-    let own = run.own().await;
-    let old = json!({ "client_id": NINE });
-    let (host, eth0) = run.reserved_host(&own, "b", old, "192.0.2.11").await;
-    let edit = json!({ "id": host, "patch": { "name": "b2", "description": "kept" } });
-    run.person_ipam(json!([{ "op": "update_host", "args": edit }]))
-        .await;
-    run.reserve(2, json!([keyed("192.0.2.11", NINE, Some("b"))]))
-        .await;
-    run.sit_again().await;
-    let rows = run.rows_at(CIDR).await;
-    assert_eq!((rows.len(), rows[0].1.as_str()), (1, "decide"), "{rows:?}");
-    assert!(rows[0].2.contains("delete the interface"), "{rows:?}");
-
-    let object = json!({ "kind": "interface", "id": eth0 });
-    let delete = json!({ "op": "delete", "args": { "object": object, "cascade": true } });
-    run.person_ipam(json!([delete])).await;
-    let create = vec![("192.0.2.11".to_owned(), "create".to_owned())];
-    assert_eq!(run.reservation_rows().await, create);
-    prefix_of(&run.prepare().await);
-    assert_eq!(run.reservation_rows().await, Vec::<(String, String)>::new());
-    let kept = run.host("b2").await.expect("the person's host stays");
-    assert_eq!(kept.0.meta.description.as_deref(), Some("kept"));
-    let marked = run.host("b").await.expect("the marked row");
-    assert_eq!(shape(&marked).1[0].1, Some(format!("windows-key {NINE}")));
-}
-
 /// A request's identity with option 61 `option`, and its hardware identity of `chaddr`.
 fn request(option: Option<&[u8]>, chaddr: &[u8]) -> (Vec<u8>, Vec<u8>) {
     let hardware = [&[0, 1][..], chaddr].concat();
@@ -3332,8 +3226,7 @@ fn request(option: Option<&[u8]>, chaddr: &[u8]) -> (Vec<u8>, Vec<u8>) {
 
 /// The requests a row of key `s` must be served: a marked row's (option 61 of the type octets
 /// 00, 01 and ff and S from another hardware address, and with a key of six octets no option
-/// 61 and `chaddr` S), a `mac` row's (no option 61, or 01+S or 00+S, with `chaddr` S), or a
-/// `client_id` row's of the type octet `kind` (exactly that identifier).
+/// 61 and `chaddr` S), or a `mac` row's (no option 61, or 01+S or 00+S, with `chaddr` S).
 fn promised(kind: &str, s: &[u8]) -> Vec<(Vec<u8>, Vec<u8>)> {
     let other = [0, 0, 0x5e, 0, 0x53, 0x77];
     let typed = |t: u8| [&[t][..], s].concat();
@@ -3346,7 +3239,7 @@ fn promised(kind: &str, s: &[u8]) -> Vec<(Vec<u8>, Vec<u8>)> {
             request(Some(&typed(1)), s),
             request(Some(&typed(0)), s),
         ],
-        _ => vec![request(Some(&typed(0xff)), &other)],
+        _ => unreachable!("no such kind"),
     }
 }
 
@@ -3398,12 +3291,6 @@ async fn every_row_the_diff_keeps_is_served_in_the_forms_it_promises() {
             json!({ "mac": "00:00:5e:00:53:05" }),
             "192.0.2.14",
         ),
-        (
-            &person,
-            "f",
-            json!({ "client_id": format!("ff{}", hex(&nine(6))) }),
-            "192.0.2.15",
-        ),
     ];
     for (cx, name, eth0, ip) in rows {
         run.reserved_host(cx, name, eth0, ip).await;
@@ -3413,7 +3300,6 @@ async fn every_row_the_diff_keeps_is_served_in_the_forms_it_promises() {
         reservation("192.0.2.12", 3, Some("c")),
         keyed("192.0.2.13", &hex(&nine(4)), Some("d")),
         reservation("192.0.2.14", 5, Some("e")),
-        keyed("192.0.2.15", &hex(&nine(6)), Some("f")),
     ]);
     run.reserve(3, json!(all)).await;
     run.sit_again().await;
@@ -3430,7 +3316,6 @@ async fn every_row_the_diff_keeps_is_served_in_the_forms_it_promises() {
         ("c", promised("mac", &six(3))),
         ("d", promised("marked", &nine(4))),
         ("e", promised("mac", &six(5))),
-        ("f", promised("ff", &nine(6))),
     ];
     for (name, forms) in table {
         let host = run.host(name).await.expect("a host").0.id;
@@ -3446,8 +3331,8 @@ async fn every_row_the_diff_keeps_is_served_in_the_forms_it_promises() {
 }
 
 /// The reverse: every arrangement the image would not serve in the form Windows served gives
-/// a row that blocks step 1: a person's `client_id` of a type octet and a six-octet key
-/// (attach), and the run's raw `client_id` S row a person changed (decision).
+/// a row that blocks step 1: a person's `client_id` of a type octet and a six-octet key, and
+/// the run's raw `client_id` S row a person changed, both decisions.
 #[tokio::test]
 async fn every_row_the_image_would_miss_blocks_step_1() {
     let run = run().await;
@@ -3467,7 +3352,7 @@ async fn every_row_the_image_would_miss_blocks_step_1() {
     ]);
     run.reserve(2, both).await;
     let rows = [
-        ("192.0.2.10".to_owned(), "attach".to_owned()),
+        ("192.0.2.10".to_owned(), "decide".to_owned()),
         ("192.0.2.11".to_owned(), "decide".to_owned()),
     ];
     assert_eq!(run.reservation_rows().await, rows);
@@ -3513,40 +3398,16 @@ async fn no_prefix_nests_inside_a_prepared_scope() {
     }
 }
 
-/// The structural check, continued: an earlier build's row the prepare converted, a person's
-/// row at a planned address, and a person's rows of the type octets 00 and 01 and a key of
-/// nine octets are kept with no row and served in the forms they promise.
+/// The structural check, continued: an earlier build's row the prepare converted and a
+/// person's row at a planned address are kept with no row and served in the forms they
+/// promise.
 #[tokio::test]
 async fn the_other_kept_rows_are_served_in_the_forms_they_promise() {
-    let nine = |n: u8| [vec![0, 0, 0x5e, 0, 0x53, n], vec![2, 3, 4]].concat();
-    let hex = |s: &[u8]| tenko_core::serde_util::to_hex(s);
     let run = run().await;
     let prefix = prefix_of(&run.prepare().await);
     let own = run.own().await;
-    let person = run.person().await;
-    let rows = [
-        (
-            &own,
-            "c",
-            json!({ "mac": "00:00:5e:00:53:03" }),
-            "192.0.2.12",
-        ),
-        (
-            &person,
-            "z",
-            json!({ "client_id": format!("00{}", hex(&nine(5))) }),
-            "192.0.2.14",
-        ),
-        (
-            &person,
-            "o",
-            json!({ "client_id": format!("01{}", hex(&nine(6))) }),
-            "192.0.2.15",
-        ),
-    ];
-    for (cx, name, eth0, ip) in rows {
-        run.reserved_host(cx, name, eth0, ip).await;
-    }
+    let old = json!({ "mac": "00:00:5e:00:53:03" });
+    run.reserved_host(&own, "c", old, "192.0.2.12").await;
     // Created planned: IPAM refuses a change from active to planned.
     let eth0 = json!({ "id": InterfaceId::generate(), "name": "eth0", "mac": "00:00:5e:00:53:04" });
     let host =
@@ -3561,9 +3422,7 @@ async fn the_other_kept_rows_are_served_in_the_forms_they_promise() {
         2,
         json!([
             reservation("192.0.2.12", 3, Some("c")),
-            reservation("192.0.2.13", 4, Some("p")),
-            keyed("192.0.2.14", &hex(&nine(5)), Some("z")),
-            keyed("192.0.2.15", &hex(&nine(6)), Some("o"))
+            reservation("192.0.2.13", 4, Some("p"))
         ]),
     )
     .await;
@@ -3578,18 +3437,9 @@ async fn the_other_kept_rows_are_served_in_the_forms_they_promise() {
         "the converted row kept, nothing written"
     );
     run.person_changes(prefix, switched(true)).await;
-    let other = [0, 0, 0x5e, 0, 0x53, 0x77];
     let table = [
         ("c", promised("marked", &[0, 0, 0x5e, 0, 0x53, 3])),
         ("p", promised("mac", &[0, 0, 0x5e, 0, 0x53, 4])),
-        (
-            "z",
-            vec![request(Some(&[&[0][..], &nine(5)].concat()), &other)],
-        ),
-        (
-            "o",
-            vec![request(Some(&[&[1][..], &nine(6)].concat()), &other)],
-        ),
     ];
     for (name, forms) in table {
         let host = run.host(name).await.expect("a host").0.id;
@@ -3598,41 +3448,6 @@ async fn the_other_kept_rows_are_served_in_the_forms_they_promise() {
             assert_eq!(found, Some(host), "{name}: {identity:02x?}");
         }
     }
-}
-
-/// (7) followed through when the person kept the host's name: the host stays with its name,
-/// so the rewritten row takes the address's name.
-#[tokio::test]
-async fn the_rewritten_row_of_a_kept_host_name_takes_the_addresss_name() {
-    let run = run().await;
-    prefix_of(&run.prepare().await);
-    let own = run.own().await;
-    let old = json!({ "client_id": NINE });
-    let (host, eth0) = run.reserved_host(&own, "b", old, "192.0.2.11").await;
-    let edit = json!({ "id": host, "patch": { "description": "kept" } });
-    run.person_ipam(json!([{ "op": "update_host", "args": edit }]))
-        .await;
-    run.reserve(2, json!([keyed("192.0.2.11", NINE, Some("b"))]))
-        .await;
-    run.sit_again().await;
-    let rows = run.rows_at(CIDR).await;
-    assert!(
-        rows[0]
-            .2
-            .contains("delete the interface with all its addresses"),
-        "{rows:?}"
-    );
-    let object = json!({ "kind": "interface", "id": eth0 });
-    let delete = json!({ "op": "delete", "args": { "object": object, "cascade": true } });
-    run.person_ipam(json!([delete])).await;
-    prefix_of(&run.prepare().await);
-    assert_eq!(run.reservation_rows().await, Vec::<(String, String)>::new());
-    assert_eq!(run.host("b").await.expect("the person's host").0.id, host);
-    let marked = run
-        .host("dhcp-192-0-2-11")
-        .await
-        .expect("the rewritten row");
-    assert_eq!(shape(&marked).1[0].1, Some(format!("windows-key {NINE}")));
 }
 
 mod cells;

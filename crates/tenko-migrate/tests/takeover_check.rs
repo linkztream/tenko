@@ -989,9 +989,10 @@ fn reserving(reserved: &[(u8, u8)]) -> impl FnOnce(&mut MirrorSnapshot) {
     |snapshot| snapshot.dhcp.scopes[0].reservations = reservations
 }
 
-/// D2: step 1 refuses while a reservation row is to create, update or attach (the prepare
-/// has not written it, and Windows' silence would leave the client without its address),
-/// naming the addresses; a reservation to remove and an option to create do not block.
+/// D2: step 1 refuses while a reservation row is to create or update (the prepare has not
+/// written it, and Windows' silence would leave the client without its address) or is a
+/// decision, naming the addresses; a reservation to remove and an option to create do not
+/// block.
 #[tokio::test]
 async fn takeover_refuses_an_unwritten_reservation_row() {
     let refused_at = |result| {
@@ -1020,7 +1021,7 @@ async fn takeover_refuses_an_unwritten_reservation_row() {
     lab.push(2, reserving(&[(10, 1)])).await;
     assert_eq!(
         lab.rows().await,
-        [("192.0.2.10".to_owned(), DiffAction::Attach)]
+        [("192.0.2.10".to_owned(), DiffAction::Decide)]
     );
     assert_eq!(refused_at(lab.check().await), diff("192.0.2.10"));
 
@@ -1173,81 +1174,4 @@ async fn step_1_refuses_an_older_raw_row_a_person_changed() {
     );
     let (code, _) = refused(lab.check().await);
     assert_eq!(code, codes::TAKEOVER_DIFF);
-}
-
-/// Case 6 followed through: a person's reserved interface at the address with no identity is
-/// an attach row asking for the MAC address S; once set, the row is kept and step 1 passes.
-#[tokio::test]
-async fn an_attach_row_followed_as_shown_lets_step_1_pass() {
-    let lab = Lab::new().await;
-    let person = lab.admin.principal.clone();
-    let eth0 = (lab.host_at(person, AssignmentMode::Reserved, (1, None), 10)).await;
-    let view = lab.view().await;
-    let (mut interface, _) = (view.get_typed(&INTERFACES, &eth0).expect("read")).expect("eth0");
-    let mac = interface.mac.take().expect("a MAC address");
-    lab.write(|batch| {
-        batch
-            .put_typed(&INTERFACES, &eth0, &interface)
-            .expect("eth0");
-        batch.delete_typed(&INTERFACE_MACS, &(mac, eth0));
-    })
-    .await;
-    lab.push(2, reserving(&[(10, 1)])).await;
-    assert_eq!(
-        lab.rows().await,
-        [("192.0.2.10".to_owned(), DiffAction::Attach)]
-    );
-    refused(lab.check().await);
-    interface.mac = Some(mac);
-    lab.write(|batch| {
-        batch
-            .put_typed(&INTERFACES, &eth0, &interface)
-            .expect("eth0");
-        batch
-            .put_typed(&INTERFACE_MACS, &(mac, eth0), &())
-            .expect("index");
-    })
-    .await;
-    assert_eq!(lab.rows().await, Vec::<(String, DiffAction)>::new());
-    lab.check().await.expect("ready");
-}
-
-/// The client-identifier path of an attach row of a nine-octet key: a person's reserved
-/// interface at the address with no identity takes the identifier the client sends (a type
-/// octet and S); the row is then kept and step 1 passes.
-#[tokio::test]
-async fn an_attach_row_of_a_long_key_followed_by_client_id_lets_step_1_pass() {
-    let lab = Lab::new().await;
-    let person = lab.admin.principal.clone();
-    let eth0 = (lab.host_at(person, AssignmentMode::Reserved, (1, None), 10)).await;
-    let view = lab.view().await;
-    let (mut interface, _) = (view.get_typed(&INTERFACES, &eth0).expect("read")).expect("eth0");
-    let mac = interface.mac.take().expect("a MAC address");
-    lab.write(|batch| {
-        batch
-            .put_typed(&INTERFACES, &eth0, &interface)
-            .expect("eth0");
-        batch.delete_typed(&INTERFACE_MACS, &(mac, eth0));
-    })
-    .await;
-    let key = vec![0, 0, 0x5e, 0, 0x53, 1, 2, 3, 4];
-    lab.push(2, |snapshot| {
-        reserving(&[(10, 1)])(snapshot);
-        let client = &mut snapshot.dhcp.scopes[0].reservations[0].client;
-        (client.mac, client.client_id) = (None, Some(HexBytes(key.clone())));
-    })
-    .await;
-    assert_eq!(
-        lab.rows().await,
-        [("192.0.2.10".to_owned(), DiffAction::Attach)]
-    );
-    interface.client_id = Some(HexBytes([&[0xff][..], &key].concat()));
-    lab.write(|batch| {
-        batch
-            .put_typed(&INTERFACES, &eth0, &interface)
-            .expect("eth0");
-    })
-    .await;
-    assert_eq!(lab.rows().await, Vec::<(String, DiffAction)>::new());
-    lab.check().await.expect("ready");
 }
