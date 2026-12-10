@@ -413,8 +413,8 @@ meta_input_fields! {
         /// DHCPv4 client identifier.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub client_id: Option<HexBytes>,
-        /// Windows' key of an imported reservation ([`tenko_core::ipam::Interface::windows_key`]); set only by
-        /// a mirror, refused in a request (`ipam.interface.windows_key_internal`).
+        /// Windows' key of an imported reservation, as on the interface: set only by a mirror;
+        /// a request that sets or clears it is refused (`ipam.interface.windows_key_internal`).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[schema(value_type = Option<String>)]
         pub windows_key: Option<HexBytes>,
@@ -439,8 +439,8 @@ meta_patch_fields! {
         #[serde(default, deserialize_with = "nullable", skip_serializing_if = "Option::is_none")]
         #[schema(value_type = Option<String>, nullable)]
         pub client_id: Option<Option<HexBytes>>,
-        /// Windows' key of an imported reservation ([`tenko_core::ipam::Interface::windows_key`]); set only by
-        /// a mirror, refused in a request (`ipam.interface.windows_key_internal`).
+        /// Windows' key of an imported reservation, as on the interface: set only by a mirror;
+        /// a request that sets or clears it is refused (`ipam.interface.windows_key_internal`).
         #[serde(default, deserialize_with = "nullable", skip_serializing_if = "Option::is_none")]
         #[schema(value_type = Option<String>, nullable)]
         pub windows_key: Option<Option<HexBytes>>,

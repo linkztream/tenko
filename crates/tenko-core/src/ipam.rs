@@ -347,8 +347,8 @@ pub struct Interface {
     /// DHCPv4 client identifier (option 61).
     #[serde(default)]
     pub client_id: Option<HexBytes>,
-    /// Windows' key of a reservation a mirror imported (WP14.2): option 61 without its type
-    /// octet, else the hardware address ([`crate::dhcp::lease::windows_key`]). Only on an
+    /// Windows' key of a reservation that a mirror of a Windows DHCP server imported: the
+    /// client identifier without its type octet, else the hardware address. Only on an
     /// interface without `mac` and `client_id`; set only by a mirror, cleared when a person
     /// sets either.
     #[serde(default, skip_serializing_if = "Option::is_none")]
