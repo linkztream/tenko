@@ -3599,3 +3599,38 @@ async fn the_other_kept_rows_are_served_in_the_forms_they_promise() {
         }
     }
 }
+
+/// (7) followed through when the person kept the host's name: the host stays with its name,
+/// so the rewritten row takes the address's name.
+#[tokio::test]
+async fn the_rewritten_row_of_a_kept_host_name_takes_the_addresss_name() {
+    let run = run().await;
+    prefix_of(&run.prepare().await);
+    let own = run.own().await;
+    let old = json!({ "client_id": NINE });
+    let (host, eth0) = run.reserved_host(&own, "b", old, "192.0.2.11").await;
+    let edit = json!({ "id": host, "patch": { "description": "kept" } });
+    run.person_ipam(json!([{ "op": "update_host", "args": edit }]))
+        .await;
+    run.reserve(2, json!([keyed("192.0.2.11", NINE, Some("b"))]))
+        .await;
+    run.sit_again().await;
+    let rows = run.rows_at(CIDR).await;
+    assert!(
+        rows[0]
+            .2
+            .contains("delete the interface with all its addresses"),
+        "{rows:?}"
+    );
+    let object = json!({ "kind": "interface", "id": eth0 });
+    let delete = json!({ "op": "delete", "args": { "object": object, "cascade": true } });
+    run.person_ipam(json!([delete])).await;
+    prefix_of(&run.prepare().await);
+    assert_eq!(run.reservation_rows().await, Vec::<(String, String)>::new());
+    assert_eq!(run.host("b").await.expect("the person's host").0.id, host);
+    let marked = run
+        .host("dhcp-192-0-2-11")
+        .await
+        .expect("the rewritten row");
+    assert_eq!(shape(&marked).1[0].1, Some(format!("windows-key {NINE}")));
+}
