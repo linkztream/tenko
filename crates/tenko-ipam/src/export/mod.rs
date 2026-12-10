@@ -27,6 +27,9 @@
 //!   `alarm_warn` and `alarm_crit` empty.
 //! - `interfaces` of a host lists its live interfaces sorted by name, joined with `; `:
 //!   `name`, `name=mac`, `name=mac=duid` or, without a MAC address, `name==duid`.
+//! - An interface's DHCPv4 client identifier and Windows' key (`Interface::windows_key`)
+//!   are not exported. A reserved host keyed by either alone is imported again without an
+//!   identifier, and the import warns `ipam.host.reservation_identifier` (IPAM-18).
 //! - A `custom.<key>` column exists for every custom field whose definition applies to
 //!   the entity of the file, sorted by key, after the fixed columns. Text, URLs and
 //!   select options are written as they are, integers in decimal, booleans as `true` or
@@ -1071,6 +1074,57 @@ mod tests {
     }
 
     // ----- tests -------------------------------------------------------------------------
+
+    /// Pins today's shape: neither identifier is in a file, so a later change is deliberate.
+    #[tokio::test]
+    async fn ipam_export_leaves_client_id_and_windows_key_out() {
+        let store = MemStore::default();
+        let view = store
+            .read(tenko_store::ReadConsistency::Local)
+            .await
+            .expect("view");
+        let expected = tenko_store::format::read_stored(view.as_ref())
+            .expect("format")
+            .map(|(_, revision)| revision);
+        let mut batch = tenko_store::WriteBatch::for_request(&person());
+        let record = tenko_store::format::StoredFormat {
+            version: crate::reserve::WINDOWS_KEY_FORMAT,
+            written_by: String::new(),
+        };
+        tenko_store::format::stage_stored(&mut batch, expected, &record).expect("stage");
+        store.propose(batch).await.expect("format");
+        let service =
+            IpamService::with_direct_jobs(Arc::new(store) as Arc<dyn Store>).expect("service");
+        let mut by_id = interface("eth0", None, None);
+        by_id.client_id = Some(tenko_core::serde_util::HexBytes(vec![
+            0x01, 0xaa, 0xbb, 0xcc,
+        ]));
+        let mut by_key = interface("eth1", None, None);
+        by_key.windows_key = Some(tenko_core::serde_util::HexBytes(vec![0xdd, 0xee, 0xff]));
+        let imported = host("imported01", AssignmentMode::Reserved, vec![by_id, by_key]);
+        let mut first = address("192.0.2.20");
+        first.interface = Some(interface_of(&imported, "eth0"));
+        let mut second = address("192.0.2.21");
+        second.interface = Some(interface_of(&imported, "eth1"));
+        run(
+            &service,
+            vec![
+                IpamCommand::CreatePrefix(prefix("192.0.2.0/24")),
+                IpamCommand::CreateHost(imported),
+                IpamCommand::CreateAddress(first),
+                IpamCommand::CreateAddress(second),
+            ],
+        )
+        .await;
+        let hosts = parse(&export(&service, ExportKind::Hosts).await);
+        assert_eq!(hosts[1][6], "eth0; eth1");
+        for kind in [ExportKind::Hosts, ExportKind::Addresses] {
+            let text = as_text(&export(&service, kind).await).to_lowercase();
+            for hex in ["aabbcc", "aa:bb:cc", "ddeeff", "dd:ee:ff"] {
+                assert!(!text.contains(hex), "{kind:?} holds {hex}: {text}");
+            }
+        }
+    }
 
     #[test]
     fn files_are_named_and_listed() {
