@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # E24 / M32 of docs/plans/phase-3-plan.md: the power-off campaign on the lab VM, the one
 # home of its procedure. It writes to the checks file the commit and the sha256 of the test
-# binary on the VM. Per run it refuses a VM clock that is not synchronized; starts the test
+# binary on the VM. Per run it waits for the VM's clock to synchronize; starts the test
 # node (`child_node` of crates/tenko-dhcp/tests/lease_crash.rs) on the VM over ssh with its
 # output appended to one log here, off the VM; waits until the operator has hard-stopped
 # the VM (the ssh session ends) and started it again; stops unless the VM's boot id changed
@@ -30,7 +30,9 @@ done
 [[ "$COMMIT" =~ ^[0-9a-f]{40}$ ]] || refuse "the commit must be 40 hex digits: $COMMIT"
 [[ "$RUNS" =~ ^[1-9][0-9]*$ ]] || refuse "the runs must be a positive integer: $RUNS"
 [[ "$LOG" != *:* ]] || refuse "the log path must have no colon (scp reads it as a host): $LOG"
-[ ! -e "$LOG" ] && [ ! -e "$CHECKS" ] || refuse "$LOG or $CHECKS exists: a campaign starts with a new log"
+if [ -e "$LOG" ] || [ -e "$CHECKS" ]; then
+  refuse "$LOG or $CHECKS exists: a campaign starts with a new log"
+fi
 : > "$LOG"; : > "$CHECKS"
 fail() { printf '%s\n' "$*" | tee -a "$CHECKS" >&2; exit 1; }
 
@@ -39,9 +41,18 @@ SSH=(ssh -o ServerAliveInterval=2 -o ServerAliveCountMax=2 -o ConnectTimeout=5)
 sum="$("${SSH[@]}" "$NODE" "sha256sum -- '$BIN'")" || fail "the binary cannot be read on the VM"
 printf 'commit %s binary %s\n' "$COMMIT" "${sum%% *}" >> "$CHECKS"
 boot_id() { "${SSH[@]}" "$NODE" cat /proc/sys/kernel/random/boot_id; }
+synced() { [ "$("${SSH[@]}" "$NODE" timedatectl show -p NTPSynchronized --value)" = yes ]; }
+# The lab VM's clock synchronized about 40 s after boot; the limit leaves room for a slower one.
+CLOCK_WAIT=180
 
 for n in $(seq 1 "$RUNS"); do
-  [ "$("${SSH[@]}" "$NODE" timedatectl show -p NTPSynchronized --value)" = yes ] || fail "run $n: the VM's clock is not synchronized"
+  waited=0
+  until synced; do
+    [ "$waited" -lt "$CLOCK_WAIT" ] || fail "run $n: the VM's clock is not synchronized after $CLOCK_WAIT s"
+    sleep 5
+    waited=$((waited + 5))
+  done
+  echo "run $n: the VM's clock synchronized after a wait of $waited s" >> "$CHECKS"
   before="$(boot_id)" || fail "run $n: the VM's boot id cannot be read"
   echo "run $n: the load runs; hard-stop the VM at the hypervisor when told, then start it"
   "${SSH[@]}" "$NODE" "TENKO_LEASE_CRASH_CHILD='$DIR/data' '$BIN' child_node --exact --ignored --nocapture --test-threads 1" >> "$LOG" || true
