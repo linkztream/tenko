@@ -377,6 +377,21 @@ fn a_dropped_push_holds_its_mirror_and_the_decode_until_its_encode_ends() {
             let (harness, admin) = harness().await;
             let (first, first_token) = mirror(&harness, &admin, "dc1").await;
             let (second, second_token) = mirror(&harness, &admin, "dc2").await;
+            // A clock the process's guard holds stores no snapshot, so the push would have no
+            // encode to wait at: a wall clock that stepped on the runner must not decide the
+            // test. Holding issuing alone pins destruction to trusted on this thread; nothing
+            // after the mirrors' tokens were made issues anything.
+            let _trusted = tenko_core::clock::testing::hold_issuing(tenko_core::clock::Held {
+                reason: tenko_core::clock::Reason::Jump,
+                jump_ms: 0,
+                since: tenko_core::Timestamp::UNIX_EPOCH,
+                release: tenko_core::clock::Release::Person,
+                until: None,
+            });
+            assert!(
+                tenko_core::clock::trusted_now().is_ok(),
+                "the clock guard trusts the clock, so the push stores its snapshot"
+            );
             let mut dropped = Box::pin(push(&harness, &first, &first_token, snapshot(1), &[]));
             assert!(
                 dropped.as_mut().now_or_never().is_none(),
