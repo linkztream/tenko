@@ -1057,3 +1057,24 @@ async fn takeover_refuses_an_unwritten_reservation_row() {
     );
     lab.check().await.expect("ready");
 }
+
+/// The refusal of unwritten reservations says to prepare again or settle the attach rows
+/// (never to change Windows), and names the count and at most the first 20 addresses.
+#[tokio::test]
+async fn an_unwritten_reservation_refusal_is_bounded_and_says_what_to_do() {
+    let lab = Lab::new().await;
+    let reserved: Vec<(u8, u8)> = (10..=31).map(|last| (last, last)).collect();
+    lab.push(2, reserving(&reserved)).await;
+    let error = lab.check().await.expect_err("refused");
+    let first: Vec<String> = (10..30).map(|last| format!("192.0.2.{last}")).collect();
+    assert_eq!(error.code, codes::TAKEOVER_DIFF);
+    assert_eq!(error.params["count"], "22");
+    assert_eq!(error.params["item"], first.join(","));
+    assert_eq!(
+        error.detail,
+        format!(
+            "22 reservations of the scope are not written by the prepare or wait for a person ({}): prepare the scope again, or settle the attach rows of its diff",
+            first.join(",")
+        )
+    );
+}

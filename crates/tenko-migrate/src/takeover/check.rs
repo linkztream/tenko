@@ -8,7 +8,7 @@
 //! |---|---|
 //! | an IPv6 scope | `migrate.takeover.diff` (`family`) |
 //! | open loss entries, a row to decide | `migrate.takeover.losses`, `migrate.takeover.diff` |
-//! | a reservation row to create, update or attach (the prepare has not written it) | `migrate.takeover.diff` (the addresses) |
+//! | a reservation row to create, update or attach (the prepare has not written it) | `migrate.takeover.diff` (the count and the first 20 addresses) |
 //! | Tenko's scope missing, switched on, or authoritative | `dhcp.scope.not_found`, `migrate.takeover.scope_enabled`, `migrate.takeover.diff` (`authoritative`) |
 //! | a scope wider than [`MIN_PREFIX`] | `migrate.takeover.diff` (`prefix`) |
 //! | a mirror of the scope not in the window, or a push with another configuration than the window bound | `migrate.run.binding` (`missing`, `hash`) |
@@ -54,6 +54,9 @@ pub const RELAY_SEEN_SECS: u64 = 600;
 /// time (65,534 for a /16), and a /16 is the widest block one octet-boundary reverse zone
 /// below its /8 holds.
 pub const MIN_PREFIX: u8 = 16;
+
+/// The most addresses a refusal of unwritten reservations names; it gives the count too.
+const SHOWN: usize = 20;
 
 /// What step 1 found for one scope: the rows the job writes, at the revisions it read them,
 /// and the inputs the adoption needs besides the push. The job engine stores it as the step's
@@ -230,8 +233,9 @@ fn checked(view: &dyn ReadView, input: &CheckInput<'_>) -> Result<Checked, Mirro
     // The diff in this view, so its verdict and the revisions below are of one state.
     let (diff, _) = input.service.diff_in(view, input.mirror, input.scope)?;
     ready(&diff)?;
-    // A reservation the prepare has not written would go unserved once Windows is silenced;
-    // a removal leaves a person's row, never a client without its address.
+    // A reservation the prepare has not written would go unserved once Windows is silenced.
+    // A removal is the run's stale row of a reservation Windows dropped: it does not block,
+    // and Tenko serves it until the scope is prepared again.
     let unwritten: Vec<&str> = (diff.rows.iter())
         .filter(|row| row.kind == DiffKind::Reservation)
         .filter(|row| {
@@ -243,7 +247,11 @@ fn checked(view: &dyn ReadView, input: &CheckInput<'_>) -> Result<Checked, Mirro
         .map(|row| row.item.as_str())
         .collect();
     if !unwritten.is_empty() {
-        return Err(diff_item(&unwritten.join(",")));
+        let (count, items) = (
+            unwritten.len(),
+            unwritten[..unwritten.len().min(SHOWN)].join(","),
+        );
+        return Err(MirrorError::Unwritten { count, items });
     }
     let not_found = || {
         ConfigError::new(SCOPE_NOT_FOUND, 404, format!("{cidr} has no DHCP scope"))

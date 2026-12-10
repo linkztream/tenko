@@ -388,6 +388,14 @@ pub enum MirrorError {
         /// What the refusal names.
         item: String,
     },
+    /// Reservations the prepare has not written or that wait for a person (409
+    /// `migrate.takeover.diff`): how many, and the first addresses, comma-separated.
+    Unwritten {
+        /// How many.
+        count: usize,
+        /// The first addresses.
+        items: String,
+    },
     /// The scope has open loss entries (409 `migrate.takeover.losses`).
     Losses {
         /// The scope.
@@ -475,6 +483,10 @@ impl fmt::Display for MirrorError {
                 f,
                 "the mirrored scope holds {item}, which Tenko does not prepare as it stands: change it on the Windows server, then run the script again"
             ),
+            Self::Unwritten { count, items } => write!(
+                f,
+                "{count} reservations of the scope are not written by the prepare or wait for a person ({items}): prepare the scope again, or settle the attach rows of its diff"
+            ),
             Self::Losses { scope, count } => write!(
                 f,
                 "the scope {scope} has {count} open losses: acknowledge them on the Losses tab of the mirrored source in Tenko, then run the script again"
@@ -514,6 +526,7 @@ impl Coded for MirrorError {
             Self::Source { .. } => codes::MIRROR_SOURCE,
             Self::Partner { .. } => codes::MIRROR_PARTNER,
             Self::Takeover { code, .. } | Self::Touched { code, .. } => code,
+            Self::Unwritten { .. } => codes::TAKEOVER_DIFF,
             Self::Losses { .. } => codes::TAKEOVER_LOSSES,
             Self::Auth(error) => error.code(),
             Self::Dhcp(error) => error.code(),
@@ -532,6 +545,7 @@ impl Coded for MirrorError {
             | Self::Source { .. }
             | Self::Partner { .. }
             | Self::Takeover { .. }
+            | Self::Unwritten { .. }
             | Self::Losses { .. }
             | Self::Touched { .. } => 409,
             Self::BodyTimeout => 408,
@@ -588,6 +602,9 @@ impl Coded for MirrorError {
                 ("reason", (*reason).to_owned()),
             ]),
             Self::Takeover { item, .. } => BTreeMap::from([("item", item.clone())]),
+            Self::Unwritten { count, items } => {
+                BTreeMap::from([("item", items.clone()), ("count", count.to_string())])
+            }
             Self::Touched { item, .. } => BTreeMap::from([("item", (*item).to_owned())]),
             Self::Losses { scope, count } => {
                 BTreeMap::from([("scope", scope.to_string()), ("count", count.to_string())])
