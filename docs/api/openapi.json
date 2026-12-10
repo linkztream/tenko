@@ -19700,6 +19700,15 @@
             }
           },
           {
+            "name": "windows_key",
+            "in": "query",
+            "description": "Only hosts with (`true`) or without (`false`) a live interface that carries a Windows key: a reservation imported from a Windows DHCP server.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
             "name": "tag",
             "in": "query",
             "description": "Only hosts that carry every one of these tags. Repeat the parameter or separate the tags with commas.",

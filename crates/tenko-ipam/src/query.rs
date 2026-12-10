@@ -121,6 +121,8 @@ pub struct ListQuery {
     pub locked: Option<bool>,
     /// Host lifecycle state; every host when absent.
     pub lifecycle: Option<HostLifecycle>,
+    /// Hosts with (`true`) or without (`false`) a live interface that carries a Windows key.
+    pub windows_key: Option<bool>,
 }
 
 /// A page of a list.
@@ -139,6 +141,8 @@ pub struct Page<T> {
 pub struct Resolved {
     /// Interfaces of the `host` filter.
     pub host_interfaces: Option<BTreeSet<InterfaceId>>,
+    /// Hosts with a live interface that carries a Windows key, for the `windows_key` filter.
+    pub windows_hosts: Option<BTreeSet<HostId>>,
 }
 
 /// A model type that can be listed.
@@ -326,12 +330,16 @@ impl Listable for Host {
             _ => self.name.as_str().to_owned().encode_key(out),
         }
     }
-    fn matches(&self, query: &ListQuery, _resolved: &Resolved) -> bool {
+    fn matches(&self, query: &ListQuery, resolved: &Resolved) -> bool {
         query.tenant.is_none_or(|t| t == self.tenant)
             && query.site.is_none_or(|s| self.site == Some(s))
             && query.mode.is_none_or(|m| m == self.mode)
             && query.locked.is_none_or(|l| l == self.lock)
             && query.lifecycle.is_none_or(|l| l.admits(self))
+            && resolved
+                .windows_hosts
+                .as_ref()
+                .is_none_or(|set| query.windows_key == Some(set.contains(&self.id)))
     }
     fn text(&self) -> String {
         format!("{} {}", self.name, meta_text(&self.meta))
@@ -516,6 +524,18 @@ pub fn list_where<T: Listable>(
                 .into_iter()
                 .map(|((_, interface), (), _)| interface)
                 .collect(),
+            ),
+            _ => None,
+        },
+        windows_hosts: match query.windows_key {
+            Some(_) if T::KIND == ObjectKind::Host => Some(
+                view.scan_typed(Interface::table(), KeyRange::all(), usize::MAX, false)?
+                    .into_iter()
+                    .filter(|(_, interface, _)| {
+                        !interface.meta.is_deleted() && interface.windows_key.is_some()
+                    })
+                    .map(|(_, interface, _)| interface.host)
+                    .collect(),
             ),
             _ => None,
         },

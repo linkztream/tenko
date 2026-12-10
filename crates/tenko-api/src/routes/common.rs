@@ -623,6 +623,8 @@ pub(crate) enum Filter {
     Locked,
     /// `lifecycle=active|decommissioned|all` (hosts); `active` when absent.
     Lifecycle,
+    /// `windows_key=true|false` (hosts): with or without an interface that carries a Windows key.
+    WindowsKey,
 }
 
 impl Filter {
@@ -645,6 +647,7 @@ impl Filter {
             Filter::Mode => "mode",
             Filter::Locked => "locked",
             Filter::Lifecycle => "lifecycle",
+            Filter::WindowsKey => "windows_key",
         }
     }
 }
@@ -722,6 +725,7 @@ pub(crate) fn list_args<T: Listable>(
                 query.mode = enum_param::<AssignmentMode>(filters, name, "an assignment mode")?;
             }
             Filter::Locked => query.locked = filters.boolean(name)?,
+            Filter::WindowsKey => query.windows_key = filters.boolean(name)?,
             Filter::Lifecycle => {
                 query.lifecycle = Some(
                     enum_param::<HostLifecycle>(filters, name, "active, decommissioned or all")?

@@ -42169,6 +42169,8 @@ export interface operations {
                 locked?: boolean;
                 /** @description Hosts by lifecycle state: `active` (the default: hosts that are not decommissioned), `decommissioned` (the cleanup view) or `all`. */
                 lifecycle?: string;
+                /** @description Only hosts with (`true`) or without (`false`) a live interface that carries a Windows key: a reservation imported from a Windows DHCP server. */
+                windows_key?: boolean;
                 /** @description Only hosts that carry every one of these tags. Repeat the parameter or separate the tags with commas. */
                 tag?: string;
                 /** @description Case-insensitive text search over the name, the description and the tags. */

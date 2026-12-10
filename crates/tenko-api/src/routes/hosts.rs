@@ -34,6 +34,7 @@
 //!
 //! The list takes the filters `tenant`, `site`, `mode`, `locked` (`true` or `false`),
 //! `lifecycle` (`active` by default, `decommissioned` or `all`; see [`super::host_lifecycle`]),
+//! `windows_key` (`true` or `false`: a live interface that carries a Windows key, or none),
 //! `tag`, `q` (text over the name, the description and the tags), `sort` (`name` by default,
 //! `mode`, `created`, `updated`) and `deleted`.
 //!
@@ -104,6 +105,7 @@ pub(crate) fn routes() -> OpenApiRouter<AppState> {
         ("mode" = Option<String>, Query, description = "Only hosts with this assignment mode: `static`, `reserved`, `dynamic` or `unmanaged`."),
         ("locked" = Option<bool>, Query, description = "Only hosts that are locked (`true`) or not locked (`false`) against automation."),
         ("lifecycle" = Option<String>, Query, description = "Hosts by lifecycle state: `active` (the default: hosts that are not decommissioned), `decommissioned` (the cleanup view) or `all`."),
+        ("windows_key" = Option<bool>, Query, description = "Only hosts with (`true`) or without (`false`) a live interface that carries a Windows key: a reservation imported from a Windows DHCP server."),
         ("tag" = Option<String>, Query, description = "Only hosts that carry every one of these tags. Repeat the parameter or separate the tags with commas."),
         ("q" = Option<String>, Query, description = "Case-insensitive text search over the name, the description and the tags."),
         ("sort" = Option<String>, Query, description = "Sort order: comma-separated fields, `-` in front for descending, for example `-updated,name`. Fields: `name` (the default), `mode`, `created`, `updated`."),
@@ -130,6 +132,7 @@ async fn list_hosts(
             Filter::Mode,
             Filter::Locked,
             Filter::Lifecycle,
+            Filter::WindowsKey,
             Filter::Tag,
             Filter::Q,
             Filter::Sort,
@@ -877,6 +880,56 @@ mod tests {
         ] {
             api.get(path).await.assert_problem(400, "sys.invalid_query");
         }
+    }
+
+    #[tokio::test]
+    async fn hosts_filter_by_a_windows_key() {
+        let api = Api::new();
+        let plain = make_host(&api, 1).await;
+        // A key is stored from data format 11 on, as a migration's bump records it.
+        let cx = tenko_core::RequestCtx::system(tenko_core::SystemComponent::Api);
+        let mut batch = tenko_store::WriteBatch::for_request(&cx);
+        let format = tenko_store::format::StoredFormat {
+            version: tenko_ipam::reserve::WINDOWS_KEY_FORMAT,
+            written_by: String::new(),
+        };
+        tenko_store::format::stage_stored(&mut batch, None, &format).expect("format");
+        api.store().propose(batch).await.expect("the format record");
+        // Only a mirror sets the key, so the marked host is written past the HTTP refusal.
+        let marked = |n: usize| {
+            serde_json::from_value(json!({ "op": "create_host", "args": {
+                "name": label("host", n),
+                "interfaces": [{ "name": "eth0", "windows_key": "0100005e005301" }, { "name": "eth1" }],
+            }}))
+            .expect("command")
+        };
+        let windows = api.run(vec![marked(2)]).await[0].id.to_string();
+        // A deleted interface's key does not count.
+        let gone = api.run(vec![marked(3)]).await[0].id.to_string();
+        let gone_eth0 = api
+            .get(&format!("/hosts/{gone}/interfaces?q=eth0"))
+            .await
+            .ids()[0]
+            .clone();
+        api.delete(&format!("/interfaces/{gone_eth0}"), None)
+            .await
+            .assert_write(200);
+        let expected = [
+            ("windows_key=true", vec![windows.clone()]),
+            ("windows_key=false", vec![plain.clone(), gone.clone()]),
+            ("", vec![plain, windows.clone(), gone]),
+            ("windows_key=true&mode=static", vec![windows]),
+        ];
+        for (query, ids) in expected {
+            assert_eq!(
+                ids_at(&api, &format!("/hosts?{query}")).await,
+                ids,
+                "{query}"
+            );
+        }
+        api.get("/hosts?windows_key=perhaps")
+            .await
+            .assert_problem(400, "sys.invalid_query");
     }
 
     #[tokio::test]
