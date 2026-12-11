@@ -858,3 +858,38 @@ async fn the_deadlines_of_a_set_commit_with_the_writes_in_one_batch() {
     assert_eq!(t.revision(), refused, "nothing written");
     assert_eq!(deadlines(&t, &[a]).await, [Some(at)]);
 }
+
+/// The deadlines of a set are refused for a job with a cancel requested, as the set commit
+/// refuses it, and nothing is written: the cancel committed before the call, or landing
+/// between the call's read and its write (seen on the retry after the job's revision moved).
+#[tokio::test]
+async fn the_deadlines_of_a_set_are_refused_for_a_canceled_job() {
+    for landing in [false, true] {
+        let (t, store) = racing(EngineConfig::default());
+        let a = silent(&t).await;
+        let b = silent(&t).await;
+        if landing {
+            let (engine, cx) = (t.engine.clone(), t.ctx());
+            store.arm(async move { engine.cancel(b, &cx).await.expect("cancel") });
+        } else {
+            t.engine.cancel(b, &t.ctx()).await.expect("cancel");
+        }
+        let at = t
+            .clock
+            .now()
+            .checked_add(Duration::from_secs(600))
+            .expect("time");
+        let before = if landing { None } else { Some(t.revision()) };
+        let error = t
+            .engine
+            .set_manual_deadlines(&[(a, 0), (b, 0)], at, &t.ctx(), row_write(&t, b"row", None))
+            .await
+            .expect_err("canceled");
+        assert_eq!(code(&error), "jobs.canceled", "landing {landing}");
+        if let Some(before) = before {
+            assert_eq!(t.revision(), before, "nothing written");
+        }
+        assert_eq!(row(&t, b"row").await, None, "landing {landing}");
+        assert_eq!(deadlines(&t, &[a, b]).await, [None; 2], "landing {landing}");
+    }
+}
