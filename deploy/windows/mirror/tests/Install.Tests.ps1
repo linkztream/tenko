@@ -268,6 +268,34 @@ Describe 'Two DHCP servers read from one host' {
     }
 }
 
+Describe 'A remove without -ComputerName' {
+    BeforeAll {
+        Mock Get-ScheduledTask {}
+    }
+
+    It 'removes the unnamed install''s own files and leaves the directories of the servers read over RPC' {
+        $data = Join-Path $TestDrive 'mirror'
+        $other = Join-Path (Join-Path $data 'dhcp1.corp.example.test') 'state'
+        [void](New-Item -ItemType Directory -Path $other -Force)
+        [void](New-Item -ItemType Directory -Path (Join-Path $data 'state') -Force)
+        Set-Content -LiteralPath (Join-Path $data 'config.json') -Value '{}'
+        Set-Content -LiteralPath (Join-Path (Join-Path $data 'state') 'token.dpapi') -Value 'local'
+        Set-Content -LiteralPath (Join-Path $other 'token.dpapi') -Value 'dhcp1'
+        Remove-Mirror -InstallDir (Join-Path $TestDrive 'install') -DataDir $data -TaskName 'Tenko DHCP mirror' -TaskPath '\Tenko\' -Confirm:$false 6>$null
+        Test-Path -LiteralPath (Join-Path $data 'config.json') | Should -BeFalse
+        Test-Path -LiteralPath (Join-Path $data 'state') | Should -BeFalse
+        Get-Content -LiteralPath (Join-Path $other 'token.dpapi') -Raw | Should -Match 'dhcp1'
+    }
+
+    It 'removes the data directory itself once nothing else is in it' {
+        $data = Join-Path $TestDrive 'alone'
+        [void](New-Item -ItemType Directory -Path (Join-Path $data 'state') -Force)
+        Set-Content -LiteralPath (Join-Path $data 'config.json') -Value '{}'
+        Remove-Mirror -InstallDir (Join-Path $TestDrive 'install') -DataDir $data -TaskName 'Tenko DHCP mirror' -TaskPath '\Tenko\' -Confirm:$false 6>$null
+        Test-Path -LiteralPath $data | Should -BeFalse
+    }
+}
+
 Describe 'The takeover script''s contract with this installer' -Skip:($env:OS -ne 'Windows_NT') {
     # The takeover script runs on Windows only; its guard reads this installer's parameter block.
     BeforeAll {

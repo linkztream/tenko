@@ -383,10 +383,13 @@ function Remove-Mirror {
     } else {
         Write-Note "the task $TaskPath$TaskName was not registered"
     }
-    if (Test-Path -LiteralPath $DataDir) {
-        Remove-Item -LiteralPath $DataDir -Recurse -Force
-        Write-Note "removed $DataDir (the configuration, the token, the state and the log)"
+    # Only what the install wrote: the unnamed install's directory also holds the directories
+    # of the servers read over RPC, each with its own token.
+    foreach ($item in (Join-Path $DataDir 'config.json'), (Join-Path $DataDir 'state')) {
+        if (Test-Path -LiteralPath $item) { Remove-Item -LiteralPath $item -Recurse -Force }
     }
+    if ((Test-Path -LiteralPath $DataDir) -and -not (Get-ChildItem -LiteralPath $DataDir -Force)) { Remove-Item -LiteralPath $DataDir -Force }
+    Write-Note "removed the configuration, the token, the state and the log from $DataDir"
     # The exporter stays while the task of another DHCP server runs it.
     $exporter = [regex]::Escape((Join-Path $InstallDir $script:ExporterName))
     $others = @(Get-ScheduledTask -TaskPath $TaskPath -ErrorAction SilentlyContinue | Where-Object { @($_.Actions | ForEach-Object { $_.Arguments }) -match $exporter })

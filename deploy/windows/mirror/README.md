@@ -260,9 +260,9 @@ stale after three missed minutes.
 .\Install-TenkoDhcpMirror.ps1 -Remove
 ```
 
-unregisters the task and deletes `%ProgramFiles%\Tenko\mirror\` and
-`%ProgramData%\Tenko\mirror\` (the configuration, the stored token, the state and the
-log). For a task of a member server add `-ComputerName <name>` (or the same `-TaskName` and
+unregisters the task and deletes `%ProgramFiles%\Tenko\mirror\` and, in
+`%ProgramData%\Tenko\mirror\`, the configuration, the stored token, the state and the log;
+the directories of servers read over RPC stay there. For a task of a member server add `-ComputerName <name>` (or the same `-TaskName` and
 `-DataDir` as the install): that server's task and data directory go, and the exporter in
 `%ProgramFiles%\Tenko\mirror\` stays while the task of another server runs it. Deleting the
 mirror in Tenko deletes its service account and token.
