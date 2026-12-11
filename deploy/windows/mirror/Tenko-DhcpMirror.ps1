@@ -1508,7 +1508,9 @@ function Invoke-MirrorRun {
     if (-not $Once) {
         if (-not (Test-Path -LiteralPath $StateDir)) { throw "the state directory $StateDir does not exist; run Install-TenkoDhcpMirror.ps1" }
         # The hand-over run ends here: the install script waits for its result.
-        if (Save-PendingToken -Pending $pending -Dir $StateDir) {
+        # A seal that fails is logged here (the install's message points to this log); exit 7.
+        try { $stored = Save-PendingToken -Pending $pending -Dir $StateDir } catch { Write-MirrorLog $logDir "token not stored: $($_.Exception.Message)"; throw }
+        if ($stored) {
             Write-MirrorLog $logDir 'token stored with DPAPI for this account'
             $script:ExitCode = 0
             return

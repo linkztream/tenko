@@ -265,33 +265,27 @@ function Get-MissingLevel {
 function Initialize-TrustedDirectory {
     # One missing level, made with its owner and access list in the same call, then read back.
     # One level at a time: the .NET call gives its list to every missing parent too, and on a
-    # folder that exists it returns without applying the list and without an error. A list
-    # without D: is inherited, and then held to Test-TrustedPath.
-    # -AlsoOwner exists only for the non-elevated test of this function; the product passes none.
-    param([string]$Path, [string]$Sddl, [string]$AlsoOwner = '')
+    # folder that exists it returns without applying the list and without an error.
+    param([string]$Path, [string]$Sddl)
     if ($null -ne (Get-PathSecurity $Path)) { throw "$Path appeared while the install ran: find out who made it, remove it and run again" }
     $security = [System.Security.AccessControl.DirectorySecurity]::new()
     $security.SetSecurityDescriptorSddlForm($Sddl)
     if ($PSVersionTable.PSEdition -eq 'Desktop') { [void][System.IO.Directory]::CreateDirectory($Path, $security) }
     else { [void][System.IO.FileSystemAclExtensions]::CreateDirectory($security, $Path) }
-    if (-not (Test-SameSecurity (Get-Acl -LiteralPath $Path) $Sddl) -or (-not $Sddl.Contains('D:') -and -not (Test-TrustedPath (Get-PathSecurity $Path) $AlsoOwner))) {
+    if (-not (Test-SameSecurity (Get-Acl -LiteralPath $Path) $Sddl)) {
         throw "$Path was not made with the owner and access list it needs: remove it and run again"
     }
 }
 
 function Test-SameSecurity {
     # Owner, protection and the explicit rules of a read-back against the list asked for, by
-    # meaning: Windows adds flags that grant nothing (a protected list reads back D:PAI). A
-    # list without D: asks for an inherited list: not protected, no explicit rule (parsed, it
-    # would be a NULL DACL, which .NET shows as one explicit rule for Everyone).
+    # meaning: Windows adds flags that grant nothing (a protected list reads back D:PAI).
     param([System.Security.AccessControl.FileSystemSecurity]$Actual, [string]$Sddl)
     $expected = ($Actual.GetType())::new()
     $expected.SetSecurityDescriptorSddlForm($Sddl)
     $sid = [System.Security.Principal.SecurityIdentifier]
     $rules = { param($security) @($security.GetAccessRules($true, $false, $sid) | ForEach-Object { "$($_.IdentityReference) $([int]$_.FileSystemRights) $($_.AccessControlType) $($_.InheritanceFlags) $($_.PropagationFlags)" } | Sort-Object) -join ';' }
-    $inherited = -not $Sddl.Contains('D:')
-    return ($Actual.GetOwner($sid) -eq $expected.GetOwner($sid) -and $Actual.AreAccessRulesProtected -eq ($expected.AreAccessRulesProtected -and -not $inherited) -and
-        (& $rules $Actual) -eq $(if ($inherited) { '' } else { & $rules $expected }))
+    return ($Actual.GetOwner($sid) -eq $expected.GetOwner($sid) -and $Actual.AreAccessRulesProtected -eq $expected.AreAccessRulesProtected -and (& $rules $Actual) -eq (& $rules $expected))
 }
 
 function Protect-ExporterFile {
@@ -439,14 +433,14 @@ function Install-Mirror {
         if (-not $recorded) { throw "$DataDir is from an earlier or unfinished install; $(Get-ByHandRemedy $DataDir)" }
         if ($recorded -ne "$sid") { throw "$DataDir was installed for another account; run this script with -Remove first, then install for $($accountInfo.name)" }
     }
-    foreach ($level in $installMissing) { Initialize-TrustedDirectory -Path $level -Sddl 'O:BA' }
+    foreach ($level in $installMissing) { Initialize-TrustedDirectory -Path $level -Sddl $script:AdminsOnly }
     # The exporter first: when its list fails, no data directory is left to refuse next time.
     $target = Join-Path $InstallDir $script:ExporterName
     Copy-Item -LiteralPath $source -Destination $target -Force
     Protect-ExporterFile $target
     Write-Note "installed $target (sha256 $(Get-FileDigest $target))"
     foreach ($level in $dataMissing | Where-Object { $installMissing -notcontains $_ }) {
-        Initialize-TrustedDirectory -Path $level -Sddl $(if ($level -eq $DataDir) { "$script:AdminsOnly(A;OICI;0x1200a9;;;$sid)" } else { 'O:BA' })
+        Initialize-TrustedDirectory -Path $level -Sddl $(if ($level -eq $DataDir) { "$script:AdminsOnly(A;OICI;0x1200a9;;;$sid)" } else { $script:AdminsOnly })
     }
     # The account's folder is made only with a new data directory: an existing one is never
     # looked at, since the account may have made it anything.
@@ -491,7 +485,7 @@ function Install-Mirror {
         if ($result -eq $script:BatchLogonRefused) {
             throw "the task cannot start (0x80070569): $($accountInfo.name) may not log on as a batch job on this host, since a Group Policy defines 'Log on as a batch job' (SeBatchLogonRight) without it. Add the account, or a group it is in, to that right for this host (Computer Configuration, Windows Settings, Security Settings, Local Policies, User Rights Assignment), run gpupdate /force, then run the install again$(if ($null -ne $Token) { ' with the token; the plain token file was deleted' })"
         }
-        $failed = 'the first run did not store the token; the plain file was deleted. Check that the account is not a member of a privileged group, can log on as a batch job and can read the DHCP server, then run again with -PromptToken'
+        $failed = 'the first run did not store the token; the plain file was deleted. Check that the account is in no privileged group, may log on as a batch job, and has a profile and key DPAPI can use; the exporter''s log in the state folder says why. Then run again with -PromptToken'
         if ($null -eq $result) {
             Write-Warning "the task's first run has not ended within $script:WaitSeconds s; read the task's history and the log in the state folder of $DataDir"
             if ($null -ne $Token) { throw $failed }
@@ -523,23 +517,28 @@ function Remove-Mirror {
     }
     if ($null -ne $existing) {
         Stop-ScheduledTask -TaskName $TaskName -TaskPath $TaskPath -ErrorAction SilentlyContinue
-        # The account deletes its own files: one last run of the task, told to forget.
-        if ($dataMissing.Count -eq 0) {
-            $forget = Join-Path $DataDir 'forget'
-            try {
+        # The account deletes its own files: one last run of the task, told to forget. Written
+        # first, so that every run that starts from here on is a forget run.
+        $forget = Join-Path $DataDir 'forget'
+        try {
+            if ($dataMissing.Count -eq 0) {
                 [System.IO.File]::WriteAllText($forget, '')
                 $since = Get-RunStart
+                $deadline = [datetime]::UtcNow.AddSeconds($script:WaitSeconds)
+                while ((Get-ScheduledTask -TaskName $TaskName -TaskPath $TaskPath).State -eq 'Running') {
+                    if ([datetime]::UtcNow -ge $deadline) { throw "the task $TaskPath$TaskName still runs $script:WaitSeconds s after it was stopped: end it in Task Scheduler (or end its account's powershell process), then run -Remove again" }
+                    Start-Sleep -Seconds 1
+                }
                 Start-ScheduledTask -TaskName $TaskName -TaskPath $TaskPath
                 $result = Wait-TaskResult -TaskName $TaskName -TaskPath $TaskPath -Since $since
                 $text = $(if ($null -eq $result) { "no result within $script:WaitSeconds s" } else { 'task result 0x{0:X}' -f $result })
                 if ($result -eq 0) { Write-Note "the task's last run, told to forget, ended ($text)" }
                 else { Write-Warning "the task's last run, told to forget, did not end with 0 ($text)" }
-            } finally {
-                [System.IO.File]::Delete($forget)
             }
+            Unregister-ScheduledTask -TaskName $TaskName -TaskPath $TaskPath -Confirm:$false
+        } finally {
+            if ($dataMissing.Count -eq 0) { [System.IO.File]::Delete($forget) }
         }
-        Stop-ScheduledTask -TaskName $TaskName -TaskPath $TaskPath -ErrorAction SilentlyContinue
-        Unregister-ScheduledTask -TaskName $TaskName -TaskPath $TaskPath -Confirm:$false
         Write-Note "unregistered the task $TaskPath$TaskName"
     } else {
         Write-Note "the task $TaskPath$TaskName was not registered"

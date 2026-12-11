@@ -210,7 +210,7 @@ Describe 'Two DHCP servers read from one host' {
             else { @($tasks.Values) }
         }
         Mock Register-ScheduledTask {
-            $tasks[$TaskName] = [pscustomobject]@{ TaskName = $TaskName; TaskPath = $TaskPath; Actions = @([pscustomobject]@{ Arguments = $Action.Argument }) }
+            $tasks[$TaskName] = [pscustomobject]@{ TaskName = $TaskName; TaskPath = $TaskPath; State = 'Ready'; Actions = @([pscustomobject]@{ Arguments = $Action.Argument }) }
             $tasks[$TaskName]
         }
         Mock Unregister-ScheduledTask { $tasks.Remove($TaskName) }
@@ -322,7 +322,7 @@ Describe 'A remove without -ComputerName' {
         Set-Content -LiteralPath (Join-Path $data 'config.json') -Value $config
         Set-Content -LiteralPath (Join-Path (Join-Path $data 'state') 'token.dpapi') -Value 'local'
         Set-Content -LiteralPath (Join-Path $other 'token.dpapi') -Value 'dhcp1'
-        Mock Get-ScheduledTask { if ($TaskName) { [pscustomobject]@{ TaskName = $TaskName } } }
+        Mock Get-ScheduledTask { if ($TaskName) { [pscustomobject]@{ TaskName = $TaskName; State = 'Ready' } } }
         Mock Start-ScheduledTask {}
         Mock Unregister-ScheduledTask {}
         Mock Wait-TaskResult {
