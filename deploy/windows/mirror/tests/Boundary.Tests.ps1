@@ -107,6 +107,10 @@
 #    | Get-MissingLevel with Get-PathSecurity ('passes the system''s own folders...', 'refuses
 #    | a level that a user made', 'refuses a level that is a link'). Only elevated: a level of
 #    | the product's own lists (owner Administrators) and a whole install or remove.
+# 36 | an owner-only list (no D:) read back / compared / same when the owner matches, the list
+#    | is not protected and no rule is explicit; not the same otherwise; a full list read back
+#    | as D:PAI is the same | 'An owner-only list read back' (five cases) and 'makes an
+#    | intermediate level that inherits...' (through -AlsoOwner) | Windows, not elevated
 # 32 | the exporter's list fails at install / install twice / no data directory after the
 #    | first; the second not refused | 'leaves no data directory when...' | everywhere (faked)
 # 33 | result 7 at install; the README / install, parsed / a privileged group named beside batch
@@ -828,8 +832,68 @@ Describe 'The installer''s file-system functions on real files, not elevated' -S
     }
 
     AfterEach {
-        foreach ($path in @($script:Made)) { if ($path) { Remove-TestTree $path } }
+        foreach ($path in @($script:Made)) {
+            if (-not $path -or -not (Test-Present $path)) { continue }
+            # A list that leaves this user out: as the owner it may grant itself access again.
+            if (-not (Test-Link $path)) { $null = icacls.exe $path /grant "*$($me):(OI)(CI)F" /T /C /Q }
+            Remove-TestTree $path
+        }
         $script:Made = @()
+    }
+
+    Context 'An owner-only list read back' {
+        BeforeEach {
+            # A parent this user owns and may write; the child inherits from it.
+            $parent = New-SecuredDirectory -Path (New-RootPath) -Sddl "O:$($me)D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;$me)"
+            $script:Made = @($parent)
+            $child = New-SecuredDirectory -Path (Join-Path $parent 'level') -Sddl "O:$me"
+        }
+
+        It 'is the same when the owner is the one asked for, the list not protected and no rule explicit' {
+            Test-SameSecurity (Get-Acl -LiteralPath $child) "O:$me" | Should -BeTrue -Because 'the inherited rules are the path check''s to judge'
+        }
+
+        It 'is not the same with an explicit rule' {
+            $acl = Get-Acl -LiteralPath $child
+            $acl.AddAccessRule([System.Security.AccessControl.FileSystemAccessRule]::new([System.Security.Principal.SecurityIdentifier]::new('S-1-5-32-545'), 'ReadAndExecute', 'Allow'))
+            Set-Acl -LiteralPath $child -AclObject $acl
+            Test-SameSecurity (Get-Acl -LiteralPath $child) "O:$me" | Should -BeFalse
+        }
+
+        It 'is not the same with the list protected' {
+            $acl = Get-Acl -LiteralPath $child
+            $acl.SetAccessRuleProtection($true, $true)
+            Set-Acl -LiteralPath $child -AclObject $acl
+            Test-SameSecurity (Get-Acl -LiteralPath $child) "O:$me" | Should -BeFalse
+        }
+
+        It 'is not the same when another owner was asked for' {
+            Test-SameSecurity (Get-Acl -LiteralPath $child) 'O:BA' | Should -BeFalse
+        }
+
+        It 'is the same for a full protected list that reads back as D:PAI' {
+            $sddl = "O:$($me)D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;$me)"
+            $acl = Get-Acl -LiteralPath $child
+            $acl.SetSecurityDescriptorSddlForm($sddl, 'Owner, Access')
+            Set-Acl -LiteralPath $child -AclObject $acl
+            (Get-Acl -LiteralPath $child).Sddl | Should -Match 'D:PAI' -Because 'this is the read-back the comparison must accept'
+            Test-SameSecurity (Get-Acl -LiteralPath $child) $sddl | Should -BeTrue
+        }
+    }
+
+    It 'makes an intermediate level that inherits its list, with the real Initialize-TrustedDirectory' {
+        # The seam: -AlsoOwner, passed to the path check, so that this user may stand in for
+        # Administrators as the owner (the product passes none).
+        (Get-Command Initialize-TrustedDirectory).Parameters.ContainsKey('AlsoOwner') | Should -BeTrue -Because 'Initialize-TrustedDirectory takes -AlsoOwner'
+        # A parent only SYSTEM and Administrators write, as below Program Files; owned by this user.
+        $parent = New-SecuredDirectory -Path (New-RootPath) -Sddl "O:$($me)D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"
+        $script:Made = @($parent)
+        $level = Join-Path $parent 'Tenko'
+        { Initialize-TrustedDirectory -Path $level -Sddl "O:$me" -AlsoOwner $me } | Should -Not -Throw
+        $shape = Get-AclShape (Get-Acl -LiteralPath $level).Sddl
+        $shape.Owner | Should -Be $me
+        $shape.Protected | Should -BeFalse
+        @($shape.Entries | Where-Object { ([int]($_ -split ';')[1] -band [int][System.Security.AccessControl.AceFlags]::Inherited) -eq 0 }) | Should -BeNullOrEmpty -Because 'every rule is inherited'
     }
 
     It 'sets an exporter''s list with the real Set-Acl and accepts its own read-back' {
