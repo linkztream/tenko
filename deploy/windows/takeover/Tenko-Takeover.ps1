@@ -1551,7 +1551,9 @@ $script:TkRemote = @{
         if ((Get-FileHash -LiteralPath $installer -Algorithm SHA256).Hash -ne $Digest) { throw "$installer is not the installer that was copied" }
         $arguments = @{ Url = $Url; MirrorId = $Mirror; Fingerprint = $Fingerprint; Account = $Account; Token = $Token; TaskName = $TaskName; DataDir = $DataDir; ComputerName = $Server; SkipDryRun = $true }
         if ($null -ne $Credential) { $arguments.Credential = $Credential }
+        # The installer ends with an exit code; a token.dpapi of an earlier sitting would hide a failure.
         & $installer @arguments
+        if ($LASTEXITCODE -ne 0) { throw "the installer failed on this host (exit $LASTEXITCODE); its message is above" }
         @{ Pending = (Test-Path -LiteralPath (Join-Path $DataDir 'state\token.pending')); Stored = (Test-Path -LiteralPath (Join-Path $DataDir 'state\token.dpapi')) }
     }
     RemoveExporter        = {

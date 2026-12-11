@@ -418,13 +418,23 @@ Describe 'The payloads' {
 }
 
 Describe 'The installer the release carries' {
-    It 'is accepted when it takes every parameter the scripted install passes, and refused by name otherwise' {
-        # The repository's installer gains -ComputerName and -SkipDryRun in a change of its own;
-        # until then phase 2 refuses it before any change, naming what it lacks.
+    It 'is accepted when it is the repository''s installer, and refused by name when it lacks a parameter the scripted install passes' {
         $installer = Join-Path (Join-Path (Join-Path (Join-Path $PSScriptRoot '..') '..') 'mirror') 'Install-TenkoDhcpMirror.ps1'
-        $text = [System.IO.File]::ReadAllText($installer)
-        if ($text -match '\$ComputerName\b' -and $text -match '\$SkipDryRun\b') { { Assert-TkInstallerContract -Path $installer } | Should -Not -Throw }
-        else { { Assert-TkInstallerContract -Path $installer } | Should -Throw '*has no -ComputerName, -SkipDryRun*nothing was changed*' }
+        { Assert-TkInstallerContract -Path $installer } | Should -Not -Throw
+        $older = Join-Path (Join-Path $PSScriptRoot 'fixtures') 'Install-TenkoDhcpMirror.without-switches.ps1'
+        { Assert-TkInstallerContract -Path $older } | Should -Throw '*has no -ComputerName, -SkipDryRun*nothing was changed*'
+    }
+
+    It 'stops the scripted install when the installer fails, also where a token of an earlier sitting is still stored' {
+        $dir = Join-Path $TestDrive 'failing'
+        $data = Join-Path $dir 'data'
+        [void](New-Item -ItemType Directory -Path (Join-Path $data 'state') -Force)
+        Set-Content -LiteralPath (Join-Path (Join-Path $data 'state') 'token.dpapi') -Value 'an earlier sitting''s token'
+        Set-Content -LiteralPath (Join-Path $dir 'Install-TenkoDhcpMirror.ps1') -Value "[Console]::Error.WriteLine('Install-TenkoDhcpMirror: the task was not registered'); exit 1"
+        $digest = (Get-FileHash -LiteralPath (Join-Path $dir 'Install-TenkoDhcpMirror.ps1') -Algorithm SHA256).Hash
+        $token = ConvertTo-SecureString -String 'tnk_new' -AsPlainText -Force
+        { & $script:TkRemote.InstallExporter $dir 'https://tenko1.corp.example.test:8443' 'm1' 'AB' 'CORP\gmsa-mirror$' $null $token 'Tenko DHCP mirror dc1' $data 'dc1.corp.example.test' $digest 2>$null } |
+            Should -Throw '*installer*exit 1*'
     }
 
     It 'is held to the keys the remote block passes' {
