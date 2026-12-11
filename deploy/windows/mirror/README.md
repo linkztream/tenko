@@ -95,6 +95,20 @@ the `DhcpServer` module and nothing else, and download nothing.
    task anew. Use `-PowerShell 'C:\Program Files\PowerShell\7\pwsh.exe'` to run the task
    under PowerShell 7 instead of Windows PowerShell.
 
+   **From a member server.** With `-ComputerName <DHCP server's FQDN>` the install runs on a
+   member server with the DHCP Server Tools (`RSAT-DHCP`) instead, and the task reads that
+   DHCP server over RPC, which a member of `DHCP Users` may do. The name must be fully
+   qualified; an address is refused. Each server gets a task and a data directory of its
+   own, `\Tenko\Tenko DHCP mirror <name>` and `%ProgramData%\Tenko\mirror\<name>\`, so that
+   one host carries the tasks of several servers, each with its own mirror, token and
+   sequences; `-TaskName` and `-DataDir` override them. The server's name goes to the
+   exporter in `config.json` (`computer`), and the task's arguments name only the script and
+   the configuration file. The account needs the right to log on as a batch job on the
+   member server only, which registering the task grants. The takeover script installs this
+   way through a remote session with `-SkipDryRun`: the dry run is left out, because inside
+   that session the read of another server would be a second hop, and the task's own first
+   run is the first read.
+
 ## The token
 
 The token is shown once on the mirror card. It can write this one mirror and nothing
@@ -223,8 +237,8 @@ to see exactly what the task will push:
 .\Tenko-DhcpMirror.ps1 -Once | Out-File snapshot.json -Encoding utf8
 ```
 
-A task run writes one line to `%ProgramData%\Tenko\mirror\state\mirror-<date>.log` and
-keeps seven days:
+A task run writes one line to `%ProgramData%\Tenko\mirror\state\mirror-<date>.log` (the
+`state` directory beside the task's `config.json`) and keeps seven days:
 
 ```text
 2026-11-06T09:30:00Z seq=1794130200 scopes=1 reservations=30 leases=60 losses=13 hash=3f1a9c0b7e2d4a61 answer=200 changed=true duration_ms=812
@@ -248,7 +262,10 @@ stale after three missed minutes.
 
 unregisters the task and deletes `%ProgramFiles%\Tenko\mirror\` and
 `%ProgramData%\Tenko\mirror\` (the configuration, the stored token, the state and the
-log). Deleting the mirror in Tenko deletes its service account and token.
+log). For a task of a member server add `-ComputerName <name>` (or the same `-TaskName` and
+`-DataDir` as the install): that server's task and data directory go, and the exporter in
+`%ProgramFiles%\Tenko\mirror\` stays while the task of another server runs it. Deleting the
+mirror in Tenko deletes its service account and token.
 
 ## Running the tests
 

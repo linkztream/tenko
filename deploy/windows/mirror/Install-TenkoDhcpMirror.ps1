@@ -17,7 +17,10 @@
   batch job when the task is registered.
 
   Run in an elevated PowerShell on the DHCP server, from the directory the two scripts
-  were copied to after their digests were compared with SHA256SUMS of the release.
+  were copied to after their digests were compared with SHA256SUMS of the release. With
+  -ComputerName it runs on a member server instead and the task reads that DHCP server over
+  RPC; each server gets a task and a data directory of its own, so that one host carries the
+  tasks of several servers without sharing a state or a token file.
 
 .PARAMETER Url
   The controller, https://<host>:<port>; the API path is fixed.
@@ -45,8 +48,19 @@
   The interpreter the task runs: powershell.exe (Windows PowerShell 5.1, the default) or
   the path of pwsh.exe.
 
+.PARAMETER ComputerName
+  The DHCP server the task reads over RPC, as a fully qualified name; omitted, the server
+  the script runs on. It names the default task, "Tenko DHCP mirror <name>", and the default
+  data directory, %ProgramData%\Tenko\mirror\<name>, and goes to the exporter through its
+  configuration file.
+
+.PARAMETER SkipDryRun
+  Do not read the DHCP server before the task is registered: the task's own first run is the
+  first read. For an install through a remote session, where the read would be a second hop.
+
 .PARAMETER Remove
-  Unregister the task and delete everything the install created.
+  Unregister the task and delete everything the install created. The exporter's directory
+  stays while another task still runs it.
 
 .EXAMPLE
   .\Install-TenkoDhcpMirror.ps1 -Url https://tenko1.corp.example.test:8443 -MirrorId 01J... `
@@ -65,10 +79,12 @@ param(
     [Parameter(ParameterSetName = 'Install')][securestring]$Token,
     [Parameter(ParameterSetName = 'Install')][switch]$PromptToken,
     [Parameter(ParameterSetName = 'Install')][string]$PowerShell = 'powershell.exe',
+    [Parameter(ParameterSetName = 'Install')][switch]$SkipDryRun,
     [Parameter(ParameterSetName = 'Remove', Mandatory)][switch]$Remove,
+    [string]$ComputerName,
     [string]$InstallDir,
     [string]$DataDir,
-    [string]$TaskName = 'Tenko DHCP mirror',
+    [string]$TaskName,
     [string]$TaskPath = '\Tenko\'
 )
 
@@ -139,6 +155,16 @@ function Test-AccountName {
     return [ordered]@{ name = $Account; gmsa = $gmsa }
 }
 
+function Test-ComputerName {
+    # A fully qualified name, checked as the takeover script checks one: the last label holds
+    # a letter, so that no address passes for a name. Lowercase, as the exporter reports it.
+    param([string]$ComputerName)
+    if ($ComputerName -notmatch '^(?=.{1,253}$)([A-Za-z0-9-]{1,63}\.)+(?=[A-Za-z0-9-]*[A-Za-z])[A-Za-z0-9-]{1,63}$') {
+        throw "-ComputerName $ComputerName is not a fully qualified host name"
+    }
+    return $ComputerName.ToLowerInvariant()
+}
+
 function Resolve-AccountSid {
     param([string]$Account)
     $nt = [System.Security.Principal.NTAccount]::new($Account)
@@ -150,12 +176,23 @@ function Resolve-AccountSid {
 # ---------------------------------------------------------------------------------------
 
 function Get-DefaultInstallDir { return (Join-Path (Join-Path $env:ProgramFiles 'Tenko') 'mirror') }
-function Get-DefaultDataDir { return (Join-Path (Join-Path $env:ProgramData 'Tenko') 'mirror') }
+function Get-DefaultDataDir {
+    param([string]$ComputerName)
+    $dir = Join-Path (Join-Path $env:ProgramData 'Tenko') 'mirror'
+    if ($ComputerName) { $dir = Join-Path $dir $ComputerName }
+    return $dir
+}
+
+function Get-DefaultTaskName {
+    param([string]$ComputerName)
+    return ('Tenko DHCP mirror ' + $ComputerName).TrimEnd()
+}
 
 function Get-MirrorConfigText {
-    param([string]$Url, [string]$MirrorId, [string]$Fingerprint)
-    # Three strings, no escaping needed: the values were checked to be plain.
-    return "{`"url`":`"$Url`",`"mirror`":`"$MirrorId`",`"fingerprint`":`"$Fingerprint`"}"
+    param([string]$Url, [string]$MirrorId, [string]$Fingerprint, [string]$ComputerName)
+    # Plain strings, no escaping needed: the values were checked to be plain.
+    $computer = $(if ($ComputerName) { ",`"computer`":`"$ComputerName`"" } else { '' })
+    return "{`"url`":`"$Url`",`"mirror`":`"$MirrorId`",`"fingerprint`":`"$Fingerprint`"$computer}"
 }
 
 function Protect-MirrorDirectory {
@@ -179,34 +216,46 @@ function Protect-MirrorDirectory {
 
 function Write-PendingToken {
     # The exporter's first run under the account stores it with DPAPI and deletes this.
+    # Character by character from the secure string into bytes that are zeroed after the
+    # write: the plain token never becomes a string left in memory or a cmdlet's argument.
     param([string]$StateDir, [securestring]$Token)
+    $bytes = [byte[]]::new($Token.Length)
+    $blank = 0
     $pointer = [System.IntPtr]::Zero
     try {
-        $pointer = [System.Runtime.InteropServices.Marshal]::SecureStringToBSTR($Token)
-        $plain = [System.Runtime.InteropServices.Marshal]::PtrToStringBSTR($pointer)
+        $pointer = [System.Runtime.InteropServices.Marshal]::SecureStringToGlobalAllocUnicode($Token)
+        for ($i = 0; $i -lt $bytes.Length; $i++) {
+            $char = [System.Runtime.InteropServices.Marshal]::ReadInt16($pointer, 2 * $i) -band 0xFFFF
+            if ($char -gt 0x7E) { throw 'the token holds a character outside ASCII; paste it as shown on the mirror card' }
+            if ($char -le 0x20) { $blank++ }
+            $bytes[$i] = [byte]$char
+        }
+        if ($blank -eq $bytes.Length) { throw 'the token is empty' }
+        if ($blank -gt 0) { throw 'the token contains whitespace; paste it as shown on the mirror card' }
+        $path = Join-Path $StateDir 'token.pending'
+        [System.IO.File]::WriteAllBytes($path, $bytes)
+        return $path
     } finally {
-        if ($pointer -ne [System.IntPtr]::Zero) { [System.Runtime.InteropServices.Marshal]::ZeroFreeBSTR($pointer) }
+        [System.Array]::Clear($bytes, 0, $bytes.Length)
+        if ($pointer -ne [System.IntPtr]::Zero) { [System.Runtime.InteropServices.Marshal]::ZeroFreeGlobalAllocUnicode($pointer) }
     }
-    if ([string]::IsNullOrWhiteSpace($plain)) { throw 'the token is empty' }
-    if ($plain -match '\s') { throw 'the token contains whitespace; paste it as shown on the mirror card' }
-    $path = Join-Path $StateDir 'token.pending'
-    Set-Content -LiteralPath $path -Value $plain -Encoding ASCII -NoNewline
-    $plain = $null
-    return $path
 }
 
 function Get-TaskArgumentText {
-    param([string]$ScriptPath)
-    return "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$ScriptPath`""
+    # Paths only: the server to read is in the configuration file, never on a command line.
+    param([string]$ScriptPath, [string]$ConfigPath)
+    $text = "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$ScriptPath`""
+    if ($ConfigPath) { $text += " -ConfigPath `"$ConfigPath`"" }
+    return $text
 }
 
 function Register-MirrorTask {
     # Every minute, under the account, no highest privileges, one instance at a time.
     param(
-        [string]$TaskName, [string]$TaskPath, [string]$PowerShell, [string]$ScriptPath,
+        [string]$TaskName, [string]$TaskPath, [string]$PowerShell, [string]$ScriptPath, [string]$ConfigPath,
         [hashtable]$AccountInfo, [pscredential]$Credential
     )
-    $action = New-ScheduledTaskAction -Execute $PowerShell -Argument (Get-TaskArgumentText $ScriptPath)
+    $action = New-ScheduledTaskAction -Execute $PowerShell -Argument (Get-TaskArgumentText -ScriptPath $ScriptPath -ConfigPath $ConfigPath)
     $start = (Get-Date).AddMinutes(1)
     $start = $start.AddSeconds(-$start.Second)
     $trigger = New-ScheduledTaskTrigger -Once -At $start -RepetitionInterval $script:Interval
@@ -256,11 +305,12 @@ function Install-Mirror {
     param(
         [string]$Url, [string]$MirrorId, [string]$Fingerprint, [string]$Account, [pscredential]$Credential,
         [securestring]$Token, [string]$PowerShell, [string]$InstallDir, [string]$DataDir, [string]$TaskName,
-        [string]$TaskPath, [string]$SourceDir
+        [string]$TaskPath, [string]$SourceDir, [string]$ComputerName, [switch]$SkipDryRun
     )
     $url = Test-ControllerUrl $Url
     $mirror = Test-MirrorId $MirrorId
     $fingerprint = ConvertTo-FingerprintText $Fingerprint
+    $computer = $(if ($ComputerName) { Test-ComputerName $ComputerName } else { '' })
     $accountInfo = Test-AccountName -Account $Account -Credential $Credential
     $sid = Resolve-AccountSid $accountInfo.name
     $source = Join-Path $SourceDir $script:ExporterName
@@ -279,7 +329,7 @@ function Install-Mirror {
     Protect-MirrorDirectory -Path $DataDir -AccountSid $sid
     Protect-MirrorDirectory -Path $stateDir -AccountSid $sid -Modify
     $configPath = Join-Path $DataDir 'config.json'
-    Set-Content -LiteralPath $configPath -Value (Get-MirrorConfigText -Url $url -MirrorId $mirror -Fingerprint $fingerprint) -Encoding ASCII
+    Set-Content -LiteralPath $configPath -Value (Get-MirrorConfigText -Url $url -MirrorId $mirror -Fingerprint $fingerprint -ComputerName $computer) -Encoding ASCII
     Write-Note "wrote $configPath"
 
     $tokenPending = $false
@@ -292,16 +342,20 @@ function Install-Mirror {
     }
 
     # The dry run, as the installer: the counts and the losses the first push will carry.
-    Write-Note 'reading the DHCP server once (nothing is pushed):'
-    $json = & $PowerShell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $target -Once -Url $url -MirrorId $mirror -Fingerprint $fingerprint 3>$null
-    if ($LASTEXITCODE -ne 0) { throw "the dry run failed (exit $LASTEXITCODE); nothing was registered" }
-    $snapshot = ($json -join "`n") | ConvertFrom-Json
-    $reservations = 0
-    foreach ($scope in $snapshot.dhcp.scopes) { $reservations += @($scope.reservations).Count }
-    Write-Note "  scopes $(@($snapshot.dhcp.scopes).Count), reservations $reservations, leases $(@($snapshot.dhcp.leases).Count), loss entries $(@($snapshot.losses.entries).Count)"
-    foreach ($entry in $snapshot.losses.entries) { Write-Note "  loss $($entry.code): $($entry.detail)" }
+    # Skipped in a remote session, where reading another server would be a second hop: the
+    # task's first run is then the first read.
+    if (-not $SkipDryRun) {
+        Write-Note 'reading the DHCP server once (nothing is pushed):'
+        $json = & $PowerShell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $target -Once -ConfigPath $configPath 3>$null
+        if ($LASTEXITCODE -ne 0) { throw "the dry run failed (exit $LASTEXITCODE); nothing was registered" }
+        $snapshot = ($json -join "`n") | ConvertFrom-Json
+        $reservations = 0
+        foreach ($scope in $snapshot.dhcp.scopes) { $reservations += @($scope.reservations).Count }
+        Write-Note "  scopes $(@($snapshot.dhcp.scopes).Count), reservations $reservations, leases $(@($snapshot.dhcp.leases).Count), loss entries $(@($snapshot.losses.entries).Count)"
+        foreach ($entry in $snapshot.losses.entries) { Write-Note "  loss $($entry.code): $($entry.detail)" }
+    }
 
-    $task = Register-MirrorTask -TaskName $TaskName -TaskPath $TaskPath -PowerShell $PowerShell -ScriptPath $target -AccountInfo $accountInfo -Credential $Credential
+    $task = Register-MirrorTask -TaskName $TaskName -TaskPath $TaskPath -PowerShell $PowerShell -ScriptPath $target -ConfigPath $configPath -AccountInfo $accountInfo -Credential $Credential
     Write-Note "registered the task $TaskPath$TaskName under $($accountInfo.name), every minute"
     Start-ScheduledTask -TaskName $TaskName -TaskPath $TaskPath
     $line = Wait-FirstRun -StateDir $stateDir -TokenPending:$tokenPending
@@ -329,11 +383,18 @@ function Remove-Mirror {
     } else {
         Write-Note "the task $TaskPath$TaskName was not registered"
     }
-    foreach ($dir in $DataDir, $InstallDir) {
-        if (Test-Path -LiteralPath $dir) {
-            Remove-Item -LiteralPath $dir -Recurse -Force
-            Write-Note "removed $dir (the token, the state, the log and the script)"
-        }
+    if (Test-Path -LiteralPath $DataDir) {
+        Remove-Item -LiteralPath $DataDir -Recurse -Force
+        Write-Note "removed $DataDir (the configuration, the token, the state and the log)"
+    }
+    # The exporter stays while the task of another DHCP server runs it.
+    $exporter = [regex]::Escape((Join-Path $InstallDir $script:ExporterName))
+    $others = @(Get-ScheduledTask -TaskPath $TaskPath -ErrorAction SilentlyContinue | Where-Object { @($_.Actions | ForEach-Object { $_.Arguments }) -match $exporter })
+    if ($others.Count -gt 0) {
+        Write-Note "kept $InstallDir, which the task $($others[0].TaskName) runs"
+    } elseif (Test-Path -LiteralPath $InstallDir) {
+        Remove-Item -LiteralPath $InstallDir -Recurse -Force
+        Write-Note "removed $InstallDir (the script)"
     }
 }
 
@@ -343,8 +404,10 @@ if ($MyInvocation.InvocationName -eq '.') { return }
 try {
     if (-not (Test-WindowsHost)) { throw 'this script runs on the Windows DHCP server' }
     if (-not (Test-Elevated)) { throw 'run this script in an elevated PowerShell (Run as administrator)' }
+    if ($ComputerName) { $ComputerName = Test-ComputerName $ComputerName }
     if ([string]::IsNullOrWhiteSpace($InstallDir)) { $InstallDir = Get-DefaultInstallDir }
-    if ([string]::IsNullOrWhiteSpace($DataDir)) { $DataDir = Get-DefaultDataDir }
+    if ([string]::IsNullOrWhiteSpace($DataDir)) { $DataDir = Get-DefaultDataDir -ComputerName $ComputerName }
+    if ([string]::IsNullOrWhiteSpace($TaskName)) { $TaskName = Get-DefaultTaskName -ComputerName $ComputerName }
     if ($Remove) {
         Remove-Mirror -InstallDir $InstallDir -DataDir $DataDir -TaskName $TaskName -TaskPath $TaskPath
         exit 0
@@ -355,7 +418,8 @@ try {
     if ($PromptToken) { $Token = Read-Host -Prompt 'The mirror token (shown once on the mirror card)' -AsSecureString }
     if ($PSCmdlet.ShouldProcess("$TaskPath$TaskName under $Account", 'install the mirror task')) {
         [void](Install-Mirror -Url $Url -MirrorId $MirrorId -Fingerprint $Fingerprint -Account $Account -Credential $Credential -Token $Token `
-                -PowerShell $PowerShell -InstallDir $InstallDir -DataDir $DataDir -TaskName $TaskName -TaskPath $TaskPath -SourceDir $PSScriptRoot)
+                -PowerShell $PowerShell -InstallDir $InstallDir -DataDir $DataDir -TaskName $TaskName -TaskPath $TaskPath -SourceDir $PSScriptRoot `
+                -ComputerName $ComputerName -SkipDryRun:$SkipDryRun)
     }
     exit 0
 } catch {
