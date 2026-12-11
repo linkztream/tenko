@@ -163,8 +163,11 @@ there stores it with DPAPI for that account (`ConvertFrom-SecureString` without 
 `token.dpapi` in `state\`. The install waits at most 90 s for the task's first run to end,
 reads its result from Task Scheduler, and deletes the plain file in any case. The run that
 stores the token ends there with 0, without a read or a push: 0 means stored. 7 means the
-run stopped before it stored it; 7, any other result, or none within 90 s fail the install,
-naming the result.
+run stopped before it stored it, for example because the account is a member of a
+privileged group. 7, any other result, or none within 90 s fail the install, naming the
+result and the causes to check: a privileged group, the right to log on as a batch job, the
+read of the DHCP server. A token the controller refuses shows on the mirror
+card and as the task's last result 5.
 
 Other accounts on the server cannot decrypt `token.dpapi`; an administrator can, since an
 administrator can run code as the account. The account itself reads its token, and may
