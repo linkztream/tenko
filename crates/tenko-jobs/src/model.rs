@@ -194,6 +194,14 @@ pub struct Job {
     pub finished: Option<Timestamp>,
 }
 
+impl Job {
+    /// When the job times out: its first step's start plus the job timeout. A job holds no
+    /// worker while queued, so the time it waits for one does not count.
+    pub fn deadline(&self) -> Option<Timestamp> {
+        self.steps.first()?.started?.checked_add(self.spec.timeout)
+    }
+}
+
 /// Persisted state of one step.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct StepRecord {

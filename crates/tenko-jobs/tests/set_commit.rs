@@ -794,3 +794,67 @@ async fn submit_with_commits_the_job_and_the_writes_or_neither() {
         JobError::Store(StoreError::PreconditionFailed(_))
     ));
 }
+
+/// Each waiting manual step's deadline, by job.
+async fn deadlines(t: &TestEngine, ids: &[JobId]) -> Vec<Option<tenko_core::Timestamp>> {
+    let mut out = Vec::new();
+    for id in ids {
+        let job = t.engine.job(*id).await.expect("job");
+        out.push(match job.steps[0].state {
+            tenko_jobs::StepState::WaitingForManual { deadline, .. } => deadline,
+            _ => None,
+        });
+    }
+    out
+}
+
+#[tokio::test]
+async fn the_deadlines_of_a_set_commit_with_the_writes_in_one_batch() {
+    let t = TestEngine::new();
+    let a = waiting(&t, final_manual(None), &t.ctx()).await;
+    let b = waiting(&t, final_manual(None), &t.ctx()).await;
+    let at = t
+        .clock
+        .now()
+        .checked_add(Duration::from_secs(600))
+        .expect("time");
+    let before = t.revision();
+    t.engine
+        .set_manual_deadlines(&[(a, 0), (b, 0)], at, &t.ctx(), row_write(&t, b"row", None))
+        .await
+        .expect("set");
+    assert_eq!(t.revision(), Revision(before.0 + 1), "one batch");
+    assert_eq!(row(&t, b"row").await, Some(t.revision()));
+    assert_eq!(deadlines(&t, &[a, b]).await, [Some(at); 2]);
+
+    // Set already: nothing is written.
+    let after = t.revision();
+    t.engine
+        .set_manual_deadlines(&[(a, 0), (b, 0)], at, &t.ctx(), StagedWrite::default())
+        .await
+        .expect("again");
+    assert_eq!(t.revision(), after);
+
+    // A job not waiting for a person refuses the set, and nothing is written.
+    let c = waiting(&t, final_manual(None), &t.ctx()).await;
+    t.engine.cancel(c, &t.ctx()).await.expect("cancel");
+    t.engine.drive_once(c).await.expect("rolled back");
+    let refused = t.revision();
+    let later = at.checked_add(Duration::from_secs(1)).expect("time");
+    let error = t
+        .engine
+        .set_manual_deadlines(
+            &[(a, 0), (c, 0)],
+            later,
+            &t.ctx(),
+            row_write(&t, b"no", None),
+        )
+        .await
+        .expect_err("refused");
+    assert!(
+        matches!(error, JobError::InvalidTransition { .. }),
+        "{error:?}"
+    );
+    assert_eq!(t.revision(), refused, "nothing written");
+    assert_eq!(deadlines(&t, &[a]).await, [Some(at)]);
+}

@@ -523,8 +523,7 @@ impl<'a> Machine<'a> {
 
     /// When the job times out: the first step's start plus the job timeout.
     pub fn job_deadline(&self) -> Option<Timestamp> {
-        let started = self.job.steps.first()?.started?;
-        started.checked_add(self.job.spec.timeout)
+        self.job.deadline()
     }
 
     /// Whether a deadline may pass in this cycle: the clock guard's answer.
