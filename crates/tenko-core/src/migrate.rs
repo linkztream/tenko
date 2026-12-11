@@ -1015,7 +1015,8 @@ pub mod audit {
     /// A person started a run's window, binding its mirrors' configurations.
     pub const RUN_WINDOW: AuditAction = AuditAction::from_static("migrate.run.window");
     /// The takeover script's notice about the source's servers, with the notice's `state` in
-    /// the context.
+    /// the context; also the silence step's refusals of the evidence (`bound`, `granted`),
+    /// with their `reason` in the context.
     pub const TAKEOVER_NOTICE: AuditAction = AuditAction::from_static("migrate.takeover.notice");
     /// A rollback restored one chunk of a takeover job's before-images, with the items it
     /// left as found (`left`) in the context.

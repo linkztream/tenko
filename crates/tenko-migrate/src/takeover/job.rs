@@ -314,8 +314,8 @@ pub struct Adopted {
     pub counts: TakeoverCounts,
     /// The sequence of each window mirror's push it adopted from.
     pub sequences: BTreeMap<MirrorId, u64>,
-    /// The items step 3 skipped (a lease's address, a name, a PTR owner): at most three
-    /// per address of the scope.
+    /// The items step 3 skipped (a lease's address, a name, a PTR owner): bounded by the
+    /// leases of the window mirrors' snapshots ([`tenko_core::ir::mirror::MAX_LEASES`] each).
     pub skipped: BTreeSet<String>,
 }
 

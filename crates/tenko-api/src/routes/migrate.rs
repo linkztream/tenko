@@ -1280,7 +1280,7 @@ pub struct WindowStart {
     tag = "migrate",
     operation_id = "start_run_window",
     summary = "Start a takeover run's window",
-    description = "Scope: `migrate.write`, an interactive session that signed in within five minutes. A person starts the window of a takeover run (ADR 0038): for each DHCP server of the plan the run's mirror and the configuration hash the person was shown, which must be the stored one and the newest push this controller took since its start, with no open loss entry; the two mirrors of a two-server plan paired with each other; and every zone of the plan created by the run. From then on the run's delegated session creates no mirror and no zone; the script's phase 4 checks the bound configurations before any change. A later call replaces the window until the window holds the takeover's jobs; the run's close ends it. Audited as `migrate.run.window`.",
+    description = "Scope: `migrate.write`, an interactive session that signed in within five minutes. A person starts the window of a takeover run (ADR 0038): for each DHCP server of the plan the run's mirror and the configuration hash the person was shown, which must be the stored one and the newest push this controller took since its start, with no open loss entry; the two mirrors of a two-server plan paired with each other; and every zone of the plan created by the run. From then on the run's delegated session creates no mirror and no zone; the script's phase 4 checks the bound configurations before any change. A later call replaces the window, with no takeover job in it, once every takeover job of the window rolled back or was canceled; the run's close ends it. Audited as `migrate.run.window`.",
     params(("id" = String, Path, description = "Run identifier (UUID)")),
     request_body(content = WindowStart, content_type = "application/json"),
     security(("session" = [])),
@@ -1290,7 +1290,7 @@ pub struct WindowStart {
         (status = 401, description = "No valid session", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 403, description = "The principal lacks the scope `migrate.write`, a token was used, the sign-in is older than five minutes (`auth.step_up_required`), or a takeover script's delegated session (`auth.delegation.refused`, `params.reason` `unlisted`)", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 404, description = "No such open run (`migrate.run.not_found`)", body = ProblemDetails, content_type = "application/problem+json"),
-        (status = 409, description = "The run is not ready, `detail` says what to do (`migrate.run.binding`, `params.reason`: `missing` a server without its run mirror or without an entry for it; `hash` a hash that is not the stored one, or not that of the newest push this controller took since its start and within the mirror's stale time; `losses` open loss entries; `pair` mirrors not paired with each other; each with `params.server`; `extra` an entry that names no run mirror of the plan, or a second entry for one, with the plan's number of DHCP servers in `params.servers`; `zones` a plan zone the run did not create, `params.zone`); the window holds the takeover's jobs (`migrate.run.busy`, `params.jobs`); or the run changed meanwhile (`auth.conflict`)", body = ProblemDetails, content_type = "application/problem+json"),
+        (status = 409, description = "The run is not ready, `detail` says what to do (`migrate.run.binding`, `params.reason`: `missing` a server without its run mirror or without an entry for it; `hash` a hash that is not the stored one, or not that of the newest push this controller took since its start and within the mirror's stale time; `losses` open loss entries; `pair` mirrors not paired with each other; each with `params.server`; `extra` an entry that names no run mirror of the plan, or a second entry for one, with the plan's number of DHCP servers in `params.servers`; `zones` a plan zone the run did not create, `params.zone`); a takeover job of the window that is not final, committed, failed or gone keeps the window (`migrate.run.busy`, `params.jobs` names the window's jobs not rolled back or canceled); or the run changed meanwhile (`auth.conflict`)", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 501, description = "No authentication or mirror service (`sys.not_implemented`)", body = ProblemDetails, content_type = "application/problem+json")
     )
 )]
@@ -1314,7 +1314,26 @@ async fn start_run_window(
     let service = service(mirrors, route.0, route.1)?;
     // What this controller holds of each run mirror: its row, the newest push's hash, the losses.
     let mut pushed = std::collections::BTreeMap::new();
-    for entry in auth.run(id).await?.0.mirrors {
+    let (record, _) = auth.run(id).await?;
+    // The window's jobs that leave Windows as it was: rolled back or canceled. Any other
+    // (open, committed, failed or without a record) keeps the window.
+    let view = app.store.read(ReadConsistency::Local).await?;
+    let window = record
+        .window
+        .as_ref()
+        .map_or(&[][..], |window| &window.jobs);
+    let mut released = Vec::new();
+    for job in window {
+        let state = (view.get_typed(&tenko_jobs::tables::JOBS, job)?).map(|(job, _)| job.state);
+        if matches!(
+            state,
+            Some(tenko_jobs::JobState::RolledBack | tenko_jobs::JobState::Canceled)
+        ) {
+            released.push(*job);
+        }
+    }
+    drop(view);
+    for entry in record.mirrors {
         let item = match service.get(entry.mirror).await {
             Err(MirrorError::NotFound(_)) => continue,
             found => found?,
@@ -1322,7 +1341,8 @@ async fn start_run_window(
         let hash = (service.newest(entry.mirror, item.mirror.token)).map(|n| n.hash.clone());
         pushed.insert(entry.mirror, (item.mirror, hash, item.losses_open));
     }
-    auth.bind_window(&cx, id, &body.mirrors, &pushed).await?;
+    auth.bind_window(&cx, id, (&body.mirrors, &released), &pushed)
+        .await?;
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 

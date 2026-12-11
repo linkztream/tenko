@@ -328,7 +328,7 @@ fn budget(
 /// of `restore` listed off in `b`, with the bound
 /// configuration `hash`, within [`CLOCK_SECS`] of Tenko's clock, and every active lease of
 /// `b` held by `a` at its address for the same client, ending no later. Else the reason and,
-/// for `granted`, the address.
+/// for `granted` and an interface `b` leaves out, the address.
 fn evidence(
     held: Option<(Arc<NewestLeases>, Option<Arc<NewestLeases>>)>,
     since: Timestamp,
@@ -352,8 +352,8 @@ fn evidence(
     // An interface B leaves out is not proven off.
     let listed = bindings(&b).unwrap_or_default();
     let off = |address| listed.iter().any(|it| it.address == address && !it.bound);
-    if !restore.iter().all(|binding| off(binding.address)) {
-        return Err(("bound", None));
+    if let Some(missing) = restore.iter().find(|binding| !off(binding.address)) {
+        return Err(("bound", Some(missing.address)));
     }
     if a.hash != hash || b.hash != hash {
         return Err(("hash", None));

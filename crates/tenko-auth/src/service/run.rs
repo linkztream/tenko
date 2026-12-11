@@ -267,7 +267,8 @@ impl AuthService {
     /// # Errors
     ///
     /// [`AuthError::NoObject`] (`migrate.run.not_found`), [`AuthError::RunBusy`] while the
-    /// window holds the takeover's jobs, [`AuthError::RunBinding`] in this order: `missing` (a server without its run mirror, without an entry for it in
+    /// window holds a takeover job the caller did not find rolled back or canceled
+    /// (`released`), [`AuthError::RunBinding`] in this order: `missing` (a server without its run mirror, without an entry for it in
     /// `mirrors`, or whose mirror the caller did not find), `hash`
     /// (the bound hash is not the stored one or not the newest push's, which is none when this
     /// controller took no push of it), `losses`, `extra` (an entry that names no run mirror of
@@ -278,20 +279,22 @@ impl AuthService {
         &self,
         ctx: &RequestCtx,
         id: DelegationId,
-        mirrors: &[WindowEntry],
+        (mirrors, released): (&[WindowEntry], &[tenko_core::JobId]),
         pushed: &BTreeMap<MirrorId, (tenko_core::migrate::Mirror, Option<Vec<u8>>, u32)>,
     ) -> Result<(), AuthError> {
         let view = self.view().await?;
         let (mut run, revision) = view.get_typed(&RUNS, &id)?.ok_or(NO_RUN)?;
         let (plan, _) = view.get_typed(&RUN_PLANS, &id)?.ok_or(NO_RUN)?;
-        // A window whose takeover started keeps its jobs: a new binding would orphan them.
-        let started = run.window.as_ref().map(|window| &window.jobs);
-        if let Some(jobs) = started.filter(|jobs| !jobs.is_empty()) {
-            let jobs = jobs.iter().map(ToString::to_string).collect::<Vec<_>>();
+        // A window keeps its takeover jobs until each one is `released` by the caller.
+        let held = (run.window.iter().flat_map(|window| &window.jobs))
+            .filter(|job| !released.contains(job))
+            .map(ToString::to_string)
+            .collect::<Vec<_>>();
+        if !held.is_empty() {
             return Err(AuthError::RunBusy {
                 mirrors: String::new(),
                 zones: String::new(),
-                jobs: jobs.join(","),
+                jobs: held.join(","),
             });
         }
         let refuse = |reason, key, name: &str| AuthError::RunBinding(reason, key, name.to_owned());
