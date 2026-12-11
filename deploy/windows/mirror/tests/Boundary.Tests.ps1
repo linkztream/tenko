@@ -114,8 +114,11 @@
 #    | alone; no -AlsoOwner, no branch for a list without D: | 'gives every level it makes a
 #    | full protected list...' | everywhere; 'makes an intermediate level with exactly the
 #    | protected list asked for...' | Windows, not elevated; Tenko and mirror in 'gives each
-#    | level the owner and access list...' | Windows, elevated. Users' traverse through those
-#    | levels to the exporter: elevated only ('gives the exporter read and execute...').
+#    | level the owner and access list...' | Windows, elevated; the intermediate levels' list
+#    | as asked for: 'gives the intermediate levels the administrators-only list' (faked) |
+#    | everywhere. Only the exporter FILE's list (Users read and execute) is asserted
+#    | ('gives the exporter read and execute...', elevated); the task's runs are faked, so
+#    | that the task account reaches the file through these levels is not tested (row 41).
 # 38 | the token not stored / install; a failed seal / E runs / the message names a privileged
 #    | group, batch logon, the profile or key and the log in state, never the DHCP read; E logs
 #    | the failure in state, exit 7, no token in the log | 'names the hand-over run''s
@@ -126,10 +129,14 @@
 #    | 'unregisters the task while forget...', 'waits after the stop...', 'fails naming the
 #    | task when it does not stop...' | everywhere (checks faked)
 # 40 | the takeover's walk | ..\..\takeover\tests\Boundary.Tests.ps1, row 20
+# 41 | the first run as the task account through administrators-only levels / not a test: proven
+#    | by a real install in the lab (bypass traverse checking). No cheap test: it needs a run
+#    | under a second, unprivileged account.
 # 32 | the exporter's list fails at install / install twice / no data directory after the
 #    | first; the second not refused | 'leaves no data directory when...' | everywhere (faked)
 # 33 | result 7 at install; the README / install, parsed / a privileged group named beside batch
-#    | logon and the DHCP read | 'names a privileged task account...' (both) | everywhere
+#    | logon (its DHCP-read part replaced by row 38) | 'names a privileged task account...',
+#    | 'names the hand-over run''s causes...' | everywhere
 # 34 | a healthy install / its output / one line naming the mirror card and the last result 5 |
 #    | 'tells after a healthy install...'; an empty data directory / install / refused as
 #    | "empty", not "earlier or unfinished", nothing written | 'refuses an empty data
@@ -520,6 +527,8 @@ Describe 'The installer''s source' {
         $paragraph -join "`n" | Should -Match '(?i)privileged group'
         $paragraph -join "`n" | Should -Match '(?i)batch'
         $paragraph -join "`n" | Should -Match '(?i)profile|key'
+        $paragraph -join "`n" | Should -Match '(?i)\blog\b.*\bstate\b|\bstate\b.*\blog\b' -Because 'the README points to the log in state'
+        $paragraph -join "`n" | Should -Not -Match '(?i)DHCP' -Because 'the hand-over run never reads the DHCP server'
     }
 
     It 'gives every level it makes a full protected list, never an owner alone' {
@@ -628,7 +637,7 @@ Describe 'The installer with its file-system checks faked' {
             else { @($script:Tasks.Values) }
         }
         Mock Register-ScheduledTask {
-            $script:Tasks[$TaskName] = [pscustomobject]@{ TaskName = $TaskName; TaskPath = $TaskPath; Actions = @([pscustomobject]@{ Arguments = $Action.Argument }) }
+            $script:Tasks[$TaskName] = [pscustomobject]@{ TaskName = $TaskName; TaskPath = $TaskPath; State = 'Ready'; Actions = @([pscustomobject]@{ Arguments = $Action.Argument }) }
             $script:Tasks[$TaskName]
         }
         Mock Unregister-ScheduledTask {
@@ -698,7 +707,7 @@ Describe 'The installer with its file-system checks faked' {
             # lasts, one read at a time, each read noted.
             $task | Add-Member -MemberType ScriptProperty -Name State -Value {
                 $state = $(if ($script:RunningPolls -gt 0) { $script:RunningPolls--; 'Running' } else { 'Ready' })
-                $script:Events.Add("poll $state")
+                $script:Events.Add("poll $state forget=" + (Test-Path -LiteralPath (Join-Path $script:Faked.DataDir 'forget')))
                 $state
             }
             $script:Tasks[$taskName] = $task
@@ -753,12 +762,16 @@ Describe 'The installer with its file-system checks faked' {
             Test-Path -LiteralPath (Join-Path $layout.DataDir 'forget') | Should -BeFalse
         }
 
-        It 'unregisters the task while forget is still there, so that every run that can start is a forget run' {
+        It 'stops the task, writes forget, waits until it no longer runs, starts it and unregisters it while forget is still there' {
             $layout = New-FakedLayout
             Add-FakedTask
+            $script:RunningPolls = 1
             $result = Invoke-FakedRemove -Layout $layout
             $result.Error | Should -BeNullOrEmpty
-            @($script:Events | Where-Object { $_ -match '^(stop|since|start|unregister)' }) | Select-Object -First 4 | Should -Be @('stop', 'since forget=True', 'start forget=True', 'unregister forget=True')
+            # Every run that can start once forget is written, by the trigger or the remove, is a
+            # forget run; the start time is taken just before the start.
+            @($script:Events | Where-Object { $_ -match '^(stop|poll|since|start|unregister)' }) | Select-Object -First 6 |
+                Should -Be @('stop', 'poll Running forget=True', 'poll Ready forget=True', 'since forget=True', 'start forget=True', 'unregister forget=True')
             Test-Path -LiteralPath (Join-Path $layout.DataDir 'forget') | Should -BeFalse
         }
 
@@ -773,8 +786,8 @@ Describe 'The installer with its file-system checks faked' {
             $start = [array]::IndexOf($events, 'start forget=True')
             $stop | Should -BeGreaterOrEqual 0
             $start | Should -BeGreaterThan $stop
-            @($events[$stop..$start] | Where-Object { $_ -eq 'poll Running' }).Count | Should -Be 2 -Because 'both reads of a running task came between the stop and the start'
-            $events[$start - 1] | Should -Be 'poll Ready' -Because 'the start follows a read of a task that no longer runs'
+            @($events[$stop..$start] | Where-Object { $_ -like 'poll Running *' }).Count | Should -Be 2 -Because 'both reads of a running task came between the stop and the start'
+            @($events[$stop..$start] | Where-Object { $_ -like 'poll *' })[-1] | Should -BeLike 'poll Ready *' -Because 'the start follows a read of a task that no longer runs'
         }
 
         It 'fails naming the task when it does not stop, without starting a forget run' {
@@ -785,6 +798,8 @@ Describe 'The installer with its file-system checks faked' {
             $result.Error | Should -Not -BeNullOrEmpty
             $result.Error.Exception.Message | Should -BeLike "*$taskName*"
             Should -Invoke Start-ScheduledTask -Times 0 -Exactly
+            Should -Invoke Unregister-ScheduledTask -Times 0 -Exactly
+            Test-Path -LiteralPath (Join-Path $layout.DataDir 'forget') | Should -BeFalse
         }
     }
 
@@ -903,6 +918,32 @@ Describe 'The installer with its file-system checks faked' {
             $second.Error | Should -BeNullOrEmpty
         }
 
+        It 'gives the intermediate levels the administrators-only list, and the data directory and state theirs' {
+            $root = Join-Path $TestDrive ([guid]::NewGuid().ToString('N'))
+            [void](New-Item -ItemType Directory -Path $root)
+            $installDir = Join-Path (Join-Path $root 'Tenko') 'mirror'
+            $dataDir = Join-Path $installDir 'local'
+            $layout = @{ InstallDir = $installDir; DataDir = $dataDir; State = (Join-Path $dataDir 'state'); Config = (Join-Path $dataDir 'config.json') }
+            $script:Faked = $layout
+            # Every missing level from the top, as the path check returns them.
+            Mock Get-MissingLevel {
+                $levels = @()
+                $level = $Path
+                while ($level -and -not (Test-Path -LiteralPath $level)) { $levels = @($level) + $levels; $level = Split-Path -Parent $level }
+                $levels
+            }
+            $script:Levels = [ordered]@{}
+            Mock Initialize-TrustedDirectory { $script:Levels[$Path] = $Sddl; [void](New-Item -ItemType Directory -Path $Path) }
+            $result = Invoke-FakedInstall -Layout $layout
+            $result.Error | Should -BeNullOrEmpty
+            $adminsOnly = 'O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)'
+            @($script:Levels.Keys) | Should -Be @((Join-Path $root 'Tenko'), $installDir, $dataDir, $layout.State)
+            $script:Levels[(Join-Path $root 'Tenko')] | Should -Be $adminsOnly
+            $script:Levels[$installDir] | Should -Be $adminsOnly
+            $script:Levels[$dataDir] | Should -Be "$adminsOnly(A;OICI;0x1200a9;;;$accountSid)"
+            $script:Levels[$layout.State] | Should -Be "$adminsOnly(A;;0x1200af;;;$accountSid)(A;OICIIO;0x1301bf;;;$accountSid)"
+        }
+
         It 'names a privileged task account among the causes when the first run did not store the token' {
             $script:TaskResult = 7
             $result = Invoke-FakedInstall -Layout (New-FakedLayout)
@@ -951,6 +992,27 @@ Describe 'The installer''s file-system functions on real files, not elevated' -S
         Set-Acl -LiteralPath $level -AclObject $acl
         (Get-Acl -LiteralPath $level).Sddl | Should -Match 'D:PAI' -Because 'this is the read-back the comparison must accept'
         Test-SameSecurity (Get-Acl -LiteralPath $level) $sddl | Should -BeTrue
+    }
+
+    It 'reads a full protected list back as not the same when <Case>' -ForEach @(
+        @{ Case = 'another owner was asked for'; Asked = 'O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;{0})'; Same = $false }
+        @{ Case = 'an unprotected list was asked for'; Asked = 'O:{0}D:(A;OICI;FA;;;SY)(A;OICI;FA;;;{0})'; Same = $false }
+        @{ Case = 'one more rule was asked for'; Asked = 'O:{0}D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;{0})(A;OICI;0x1200a9;;;BU)'; Same = $false }
+        @{ Case = 'one rule fewer was asked for'; Asked = 'O:{0}D:P(A;OICI;FA;;;{0})'; Same = $false }
+        @{ Case = 'exactly the list it has was asked for (the control)'; Asked = 'O:{0}D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;{0})'; Same = $true }
+    ) {
+        $parent = New-SecuredDirectory -Path (New-RootPath) -Sddl "O:$($me)D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;FA;;;$me)"
+        $script:Made = @($parent)
+        $level = New-SecuredDirectory -Path (Join-Path $parent 'level') -Sddl "O:$($me)D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;$me)"
+        Test-SameSecurity (Get-Acl -LiteralPath $level) ($Asked -f $me) | Should -Be ([bool]$Same)
+    }
+
+    It 'compares a real task''s State with a string as the remove does' {
+        $task = Get-ScheduledTask -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($null -eq $task) { Set-ItResult -Skipped -Because 'this machine shows this user no scheduled task'; return }
+        ($task.State -eq [string]$task.State) | Should -BeTrue -Because 'the CIM enum compares equal to its own name'
+        ($task.State -eq 'NoSuchState') | Should -BeFalse
+        ($task.State -ne 'Running') | Should -Be ([string]$task.State -ne 'Running')
     }
 
     It 'makes an intermediate level with exactly the protected list asked for, with the real Initialize-TrustedDirectory' {
@@ -1043,7 +1105,7 @@ Describe 'The installer on a real file system (elevated)' -Skip:(-not $elevated)
             else { @($script:Tasks.Values) }
         }
         Mock Register-ScheduledTask {
-            $script:Tasks[$TaskName] = [pscustomobject]@{ TaskName = $TaskName; TaskPath = $TaskPath; Actions = @([pscustomobject]@{ Execute = $Action.Execute; Arguments = $Action.Argument }) }
+            $script:Tasks[$TaskName] = [pscustomobject]@{ TaskName = $TaskName; TaskPath = $TaskPath; State = 'Ready'; Actions = @([pscustomobject]@{ Execute = $Action.Execute; Arguments = $Action.Argument }) }
             if ($script:OnRegister) { & $script:OnRegister }
             $script:Tasks[$TaskName]
         }
@@ -1497,8 +1559,9 @@ Describe 'The exporter''s dry run and state' {
 
     It 'logs a failed seal into its log in state and ends with 7, without the token in the log' {
         $data = New-DataDir 'seal-failed'
-        Set-Content -LiteralPath (Join-Path $data 'token.pending') -Value 'tnk-boundary-token' -Encoding ASCII
-        Mock Save-PendingToken { throw 'the key of this account could not be used' }
+        Set-Content -LiteralPath (Join-Path $data 'token.pending') -Value 'tnk-seal-7f3a9c' -Encoding ASCII
+        # The real seal fails where it writes: token.dpapi is a folder.
+        [void](New-Item -ItemType Directory -Path (Join-Path (Join-Path $data 'state') 'token.dpapi'))
         Mock Read-DhcpServer { throw 'must not read' }
         $script:ExitCode = 1
         try { Invoke-MirrorRun -ConfigPath (Join-Path $data 'config.json') -ServerName 'dc1.corp.example.test' 3>$null } catch { Write-Verbose "the run failed: $($_.Exception.Message)" }
@@ -1506,8 +1569,8 @@ Describe 'The exporter''s dry run and state' {
         $logs = @(Get-ChildItem -LiteralPath (Join-Path $data 'state') -Filter 'mirror-*.log')
         $logs | Should -Not -BeNullOrEmpty -Because 'the account writes its log in state'
         $text = ($logs | ForEach-Object { [System.IO.File]::ReadAllText($_.FullName) }) -join "`n"
-        $text | Should -Match 'the key of this account could not be used'
-        $text | Should -Not -Match 'tnk-boundary-token'
+        $text | Should -Match '(?i)token not stored|not stored|failed' -Because 'the log names the failed seal'
+        $text | Should -Not -Match 'tnk-seal-7f3a9c'
     }
 
     It 'refuses a privileged account before it forgets, takes a token or logs into state' {
