@@ -1459,7 +1459,7 @@ Describe 'The refusals' {
     }
 
     It 'an installer without the parameters of the scripted install is refused before any change' {
-        Install-FakeWorld -RepositoryInstaller
+        Install-FakeWorld -Installer (Join-Path (Join-Path $PSScriptRoot 'fixtures') 'Install-TenkoDhcpMirror.without-switches.ps1')
         Invoke-FakeRun -Answers $script:FirstSitting | Should -Be 1
         $script:lastError | Should -Match 'has no -ComputerName, -SkipDryRun'
         (Get-WindowsChange) | Should -BeNullOrEmpty
