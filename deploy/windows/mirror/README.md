@@ -89,24 +89,34 @@ the `DhcpServer` module and nothing else, and download nothing.
 
    For a user account add `-Credential (Get-Credential CORP\svc-tenko-mirror)`. The
    install copies the exporter to `%ProgramFiles%\Tenko\mirror\` (administrators write,
-   the task's account reads), writes `%ProgramData%\Tenko\mirror\config.json` with the URL,
-   the mirror id and the fingerprint, creates the state directory
-   `%ProgramData%\Tenko\mirror\state\` with an access list of SYSTEM, Administrators and the
-   account only, runs one dry run under your own identity and prints the counts and the
-   loss entries the first push will carry, registers the task `\Tenko\Tenko DHCP mirror`
-   (every minute, "run whether the user is logged on or not", no highest privileges, a new
-   instance is not started while one runs, five minutes at most), starts it once and
-   prints the first log line.
+   the task's account reads), creates the data directory `%ProgramFiles%\Tenko\mirror\local\`
+   (SYSTEM and Administrators write, the account reads) with `config.json` (the URL, the
+   mirror id, the fingerprint and the account's SID) and, inside it, the state directory
+   `state\`, the only place the account writes, runs one dry run under your own identity
+   and prints the counts and the loss entries the first push will carry, registers the task
+   `\Tenko\Tenko DHCP mirror` (every minute, "run whether the user is logged on or not", no
+   highest privileges, a new instance is not started while one runs, five minutes at most),
+   starts it once and prints the task's result.
+
+   The install works only where administrators alone can change a folder. Every level of
+   both directories, from below the drive's root, must be owned by SYSTEM, Administrators
+   or TrustedInstaller, be written by them alone, and be no link; the install refuses any
+   other level, names it and changes nothing, so a folder made beforehand by another account
+   (or below `%ProgramData%`, where every user may create folders) has to be removed first.
+   Once `state\` is made, nothing the install does as administrator goes into it again: on a
+   new install it is made together with the data directory, and a later install never looks
+   at it.
 
    Run the install again to change the URL, the fingerprint or the token; it registers the
-   task anew. Use `-PowerShell 'C:\Program Files\PowerShell\7\pwsh.exe'` to run the task
+   task anew. Another account than the one of the first install is refused: run `-Remove`
+   first. Use `-PowerShell 'C:\Program Files\PowerShell\7\pwsh.exe'` to run the task
    under PowerShell 7 instead of Windows PowerShell.
 
    **From a member server.** With `-ComputerName <DHCP server's FQDN>` the install runs on a
    member server with the DHCP Server Tools (`RSAT-DHCP`) instead, and the task reads that
    DHCP server over RPC, which a member of `DHCP Users` may do. The name must be fully
    qualified; an address is refused. Each server gets a task and a data directory of its
-   own, `\Tenko\Tenko DHCP mirror <name>` and `%ProgramData%\Tenko\mirror\<name>\`, so that
+   own, `\Tenko\Tenko DHCP mirror <name>` and `%ProgramFiles%\Tenko\mirror\<name>\`, so that
    one host carries the tasks of several servers, each with its own mirror, token and
    sequences; `-TaskName` and `-DataDir` override them. The server's name goes to the
    exporter in `config.json` (`computer`), and the task's arguments name only the script and
@@ -115,6 +125,19 @@ the `DhcpServer` module and nothing else, and download nothing.
    way through a remote session with `-SkipDryRun`: the dry run is left out, because inside
    that session the read of another server would be a second hop, and the task's own first
    run is the first read.
+
+### Upgrading from an earlier install
+
+An install from before this layout kept its configuration, token, state and log in
+`%ProgramData%\Tenko\mirror\`. The install now leaves that tree alone and names it: it is
+dead data. Install as above with a token (`-PromptToken`): the task of the same name is
+registered anew against the new data directory, and the earlier stored token is not
+carried over. Replace the token on the mirror card first (the old one stops at once).
+
+Delete the earlier tree only once the old task is gone and its account runs no process,
+with `cmd /c rmdir /s /q "%ProgramData%\Tenko\mirror"`, which removes a link in it without
+following it. Never use `Remove-Item -Recurse` in Windows PowerShell 5.1 there: it follows
+a junction and deletes what it points to.
 
 ## The token
 
@@ -126,12 +149,20 @@ instead of `tnk_`; the new token of a replacement has the source addresses given
 replacement, not the old token's. If the server's address changes, replace the token with
 the new address and run the install again.
 
-The install never stores the token itself: it leaves it as `token.pending` in the state
-directory, readable by the account and administrators only, and the exporter's first run
-under the account stores it with DPAPI for that account (`ConvertFrom-SecureString`
-without a key) as `token.dpapi` and deletes the plain file. No other account on the
-server can decrypt it, administrators included. If the first run does not store it within
-90 s, the install deletes the plain file and says so.
+The install never stores the token itself: it hands it over as `token.pending` in the data
+directory, readable by SYSTEM, Administrators and the account only, which the account
+cannot change or delete. Each run of the exporter under the account while that file is
+there stores it with DPAPI for that account (`ConvertFrom-SecureString` without a key) as
+`token.dpapi` in `state\`. The install waits at most 90 s for the task's first run to end,
+reads its result from Task Scheduler, and deletes the plain file in any case. A result of
+0, 1, 5 or 6 means the token is stored; 7 means the run stopped before it stored it, and
+the install then fails and says so.
+
+Other accounts on the server cannot decrypt `token.dpapi`; an administrator can, since an
+administrator can run code as the account. The account itself reads its token, and may
+keep a copy: a token is protected from the other accounts on the server, not from its
+own. Where one account runs the tasks of several servers (as the takeover script does),
+each of them can read the others' tokens.
 
 To replace the token, run the install again with `-PromptToken` (the other parameters as
 before). The token never appears in the log, in the task's arguments or in the
@@ -244,8 +275,9 @@ to see exactly what the task will push:
 .\Tenko-DhcpMirror.ps1 -Once | Out-File snapshot.json -Encoding utf8
 ```
 
-A task run writes one line to `%ProgramData%\Tenko\mirror\state\mirror-<date>.log` (the
-`state` directory beside the task's `config.json`) and keeps seven days:
+A task run writes one line to `%ProgramFiles%\Tenko\mirror\local\state\mirror-<date>.log`
+(the `state` directory beside the task's `config.json`) and keeps seven days. The dry run
+reads nothing in `state\`, since it runs as administrator:
 
 ```text
 2026-11-06T09:30:00Z seq=1794130200 scopes=1 reservations=30 leases=60 losses=13 hash=3f1a9c0b7e2d4a61 answer=200 changed=true duration_ms=812
@@ -258,8 +290,8 @@ an IR that does not validate with the path of the first error, 429 faster than o
 per 10 s), and a failed connection adds `error`. The task's last result in Task Scheduler
 is 0 for a push, 5 for a refusal, 6 for a failed connection or a controller error, 1 for a
 failure before the push (the account, the configuration, the reads; bindings that were not
-read add a line of their own and do not stop the run). The mirror card turns
-stale after three missed minutes.
+read add a line of their own and do not stop the run), 7 for a stop before a token handed
+over was stored. The mirror card turns stale after three missed minutes.
 
 ## Uninstalling
 
@@ -267,12 +299,14 @@ stale after three missed minutes.
 .\Install-TenkoDhcpMirror.ps1 -Remove
 ```
 
-unregisters the task and deletes, by name, what the install and the exporter wrote:
-`config.json` in `%ProgramData%\Tenko\mirror\`, the stored token, `state.json` and the logs
-in its `state\` directory, and the exporter in `%ProgramFiles%\Tenko\mirror\`. A directory
-goes only when it is then empty, so the directories of servers read over RPC stay. When
-`state\` holds anything else, the remove leaves it in place and fails with exit code 1,
-naming the directory: inspect it and remove it by hand. For a task of a member server add
+writes `forget` in the data directory and starts the task once more: that run, under the
+account, deletes the stored token, `state.json` and the logs in `state\`, stores nothing
+and pushes nothing. The remove then unregisters the task, deletes `config.json`,
+`token.pending` and `forget`, removes `state\` only when it is empty (a link there is
+removed, never followed), the data directory when it is then empty, and the exporter in
+`%ProgramFiles%\Tenko\mirror\`. When `state\` still holds anything (the account could not
+run, or something else is in it), the remove leaves it in place and fails with exit code
+1, naming the directory: inspect it and remove it by hand. For a task of a member server add
 `-ComputerName <name>` (or the same `-TaskName` and `-DataDir` as the install): that
 server's task and data directory go, and the exporter stays while the task of another
 server runs it. Deleting the mirror in Tenko deletes its service account and token.
