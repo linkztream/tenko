@@ -37,12 +37,12 @@ function Get-FakeRaw {
 
 function Use-FakePayload {
     # The release data as the release run fills it: the repository's exporter, and the
-    # installer of the contract, or the repository's installer where a test asks for it.
-    param([switch]$RepositoryInstaller)
+    # installer of the contract, or another installer where a test names one.
+    param([string]$Installer = $script:ContractInstaller)
     $mirror = Join-Path (Join-Path (Join-Path $PSScriptRoot '..') '..') 'mirror'
     $files = @{
         'Tenko-DhcpMirror.ps1'        = (Join-Path $mirror 'Tenko-DhcpMirror.ps1')
-        'Install-TenkoDhcpMirror.ps1' = $(if ($RepositoryInstaller) { Join-Path $mirror 'Install-TenkoDhcpMirror.ps1' } else { $script:ContractInstaller })
+        'Install-TenkoDhcpMirror.ps1' = $Installer
     }
     foreach ($name in $files.Keys) {
         $bytes = [System.IO.File]::ReadAllBytes($files[$name])
@@ -780,14 +780,14 @@ function Invoke-FakeTenko {
 
 function Install-FakeWorld {
     # Mocks every seam; call inside a BeforeEach or an It.
-    param([switch]$RepositoryInstaller)
+    param([string]$Installer = $script:ContractInstaller)
     $script:world = Get-FakeWorld
     $script:world.restoredFromBackup = @()
     $script:lastError = ''
     $script:TkDataRoot = Join-Path $TestDrive ([guid]::NewGuid().ToString())
     [void](New-Item -ItemType Directory -Path $script:TkDataRoot)
-    Use-FakePayload -RepositoryInstaller:$RepositoryInstaller
-    $script:FakeInstallerPath = $(if ($RepositoryInstaller) { Join-Path (Join-Path (Join-Path (Join-Path $PSScriptRoot '..') '..') 'mirror') 'Install-TenkoDhcpMirror.ps1' } else { $script:ContractInstaller })
+    Use-FakePayload -Installer $Installer
+    $script:FakeInstallerPath = $Installer
     $script:TkTokens = @{}
     $script:TkMirrorPassword = $null
     $script:TkWindowWatch = $null
