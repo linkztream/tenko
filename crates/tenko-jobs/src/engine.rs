@@ -889,6 +889,39 @@ impl JobEngine {
         writes: StagedWrite,
     ) -> Result<SetOutcome, JobError> {
         check_note(note.as_ref())?;
+        let done = |loaded: &[Loaded]| {
+            loaded.iter().zip(items).all(|(item, &(_, step))| {
+                item.job.state == JobState::Succeeded
+                    && usize::from(step) + 1 == item.job.steps.len()
+                    && item.job.steps[usize::from(step)].state == StepState::Done
+                    && RESERVED.contains(&item.job.steps[usize::from(step)].kind)
+            })
+        };
+        let each = |machine: &mut Machine<'_>, step| {
+            complete_final(machine, step, note.clone()).map(|()| true)
+        };
+        Ok(
+            match self.commit_set(items, cx, writes, done, each).await? {
+                Ok(jobs) => SetOutcome::Committed(jobs),
+                Err(loaded) => {
+                    SetOutcome::AlreadyDone(loaded.into_iter().map(|item| item.job).collect())
+                }
+            },
+        )
+    }
+
+    /// Loads every listed job, applies `each` to it, and commits the jobs it changed
+    /// (`true`) with `writes` in one batch, each against the revision read: a job that
+    /// changes first makes the set decide again. The loaded jobs when `early` holds on them,
+    /// and nothing is written; nothing either when no job changed and `writes` is empty.
+    async fn commit_set(
+        &self,
+        items: &[(JobId, u16)],
+        cx: &RequestCtx,
+        writes: StagedWrite,
+        early: impl Fn(&[Loaded]) -> bool,
+        each: impl Fn(&mut Machine<'_>, u16) -> Result<bool, JobError>,
+    ) -> Result<Result<Vec<Job>, Vec<Loaded>>, JobError> {
         let distinct: std::collections::BTreeSet<_> = items.iter().map(|(id, _)| id).collect();
         if items.is_empty() || distinct.len() != items.len() {
             return Err(invalid(
@@ -907,15 +940,8 @@ impl JobEngine {
                 loaded.push(persist::load(view.as_ref(), id)?.ok_or(JobError::NotFound(id))?);
             }
             drop(view);
-            let done = |(item, &(_, step)): (&Loaded, &(JobId, u16))| {
-                item.job.state == JobState::Succeeded
-                    && usize::from(step) + 1 == item.job.steps.len()
-                    && item.job.steps[usize::from(step)].state == StepState::Done
-                    && RESERVED.contains(&item.job.steps[usize::from(step)].kind)
-            };
-            if loaded.iter().zip(items).all(done) {
-                let jobs = loaded.into_iter().map(|item| item.job).collect();
-                return Ok(SetOutcome::AlreadyDone(jobs));
+            if early(&loaded) {
+                return Ok(Err(loaded));
             }
             let mut batch = tenko_store::WriteBatch::new(author.principal.clone(), author.now);
             batch.request = author.request;
@@ -930,10 +956,14 @@ impl JobEngine {
                     &handlers,
                     &no_tasks,
                 );
-                complete_final(&mut machine, step, note.clone())?;
-                let rows = std::mem::take(&mut machine.rows);
-                persist::batch_into(&mut batch, Some(item), &machine.job, rows, &author)?;
-                jobs.push(machine.job);
+                if each(&mut machine, step)? {
+                    let rows = std::mem::take(&mut machine.rows);
+                    persist::batch_into(&mut batch, Some(item), &machine.job, rows, &author)?;
+                    jobs.push(machine.job);
+                }
+            }
+            if jobs.is_empty() && writes.is_empty() {
+                return Ok(Ok(jobs));
             }
             writes.clone().add_to(&mut batch);
             match self.inner.store.propose(batch).await {
@@ -943,7 +973,7 @@ impl JobEngine {
                         self.inner.track_waiter(job);
                         self.inner.wake(job.id, None);
                     }
-                    return Ok(SetOutcome::Committed(jobs));
+                    return Ok(Ok(jobs));
                 }
                 Err(error) if items.iter().any(|&(id, _)| job_changed(&error, id)) => {}
                 Err(error) => return Err(error.into()),
@@ -1014,7 +1044,8 @@ impl JobEngine {
     ///
     /// Returns `jobs.set.invalid` (400) for an empty list or a job listed twice,
     /// [`JobError::NotFound`], `jobs.step.not_found` (404), [`JobError::InvalidTransition`]
-    /// when a listed step is not waiting for a person, or a store error (a failed
+    /// when a listed step is not waiting for a person, `jobs.canceled` (409) when a cancel
+    /// was requested, or a store error (a failed
     /// precondition of `writes` included).
     pub async fn set_manual_deadlines(
         &self,
@@ -1023,76 +1054,36 @@ impl JobEngine {
         cx: &RequestCtx,
         writes: StagedWrite,
     ) -> Result<(), JobError> {
-        let distinct: std::collections::BTreeSet<_> = items.iter().map(|(id, _)| id).collect();
-        if items.is_empty() || distinct.len() != items.len() {
-            return Err(invalid(
-                "jobs.set.invalid",
-                400,
-                "a set lists at least one job, each once",
-            ));
-        }
-        let author = self.author(cx);
-        let handlers = |kind: &StepKind| self.inner.handler_info(kind);
-        let no_tasks = BTreeMap::new();
-        for _ in 0..=self.inner.config.write_retries {
-            let view = self.inner.view(None).await?;
-            let mut batch = tenko_store::WriteBatch::new(author.principal.clone(), author.now);
-            batch.request = author.request;
-            let mut changed = Vec::new();
-            for &(id, step) in items {
-                let item = persist::load(view.as_ref(), id)?.ok_or(JobError::NotFound(id))?;
-                let mut machine = Machine::new(
-                    item.job.clone(),
-                    author.now,
-                    item.job.runner,
-                    author.principal.clone(),
-                    author.request,
-                    &handlers,
-                    &no_tasks,
-                );
-                let state = machine.job.steps.get(usize::from(step));
-                let state = state.ok_or_else(|| step_not_found(id, step))?.state.clone();
-                let StepState::WaitingForManual {
-                    deadline: current, ..
-                } = state
-                else {
-                    return Err(JobError::InvalidTransition {
-                        from: machine.job.state,
-                        action: "set_manual_deadline",
-                    });
-                };
-                if current == Some(deadline) {
-                    continue;
-                }
-                if !machine.apply(&ResultOp::Deadline { step, deadline }) {
-                    return Err(JobError::InvalidTransition {
-                        from: machine.job.state,
-                        action: "set_manual_deadline",
-                    });
-                }
-                let rows = std::mem::take(&mut machine.rows);
-                persist::batch_into(&mut batch, Some(&item), &machine.job, rows, &author)?;
-                changed.push(machine.job);
+        let each = |machine: &mut Machine<'_>, step| {
+            let id = machine.job.id;
+            let record = machine.job.steps.get(usize::from(step));
+            let record = record.ok_or_else(|| step_not_found(id, step))?;
+            let StepState::WaitingForManual {
+                deadline: current, ..
+            } = record.state
+            else {
+                return Err(JobError::InvalidTransition {
+                    from: machine.job.state,
+                    action: "set_manual_deadline",
+                });
+            };
+            if machine.job.cancel_requested.is_some() {
+                return Err(refused(crate::machine::canceled(), id, step));
             }
-            drop(view);
-            if changed.is_empty() && writes.is_empty() {
-                return Ok(());
+            if current == Some(deadline) {
+                return Ok(false);
             }
-            writes.clone().add_to(&mut batch);
-            match self.inner.store.propose(batch).await {
-                Ok(committed) => {
-                    for job in &mut changed {
-                        job.revision = committed.revision;
-                        self.inner.track_waiter(job);
-                        self.inner.wake(job.id, None);
-                    }
-                    return Ok(());
-                }
-                Err(error) if items.iter().any(|&(id, _)| job_changed(&error, id)) => {}
-                Err(error) => return Err(error.into()),
+            if !machine.apply(&ResultOp::Deadline { step, deadline }) {
+                return Err(JobError::InvalidTransition {
+                    from: machine.job.state,
+                    action: "set_manual_deadline",
+                });
             }
-        }
-        Err(JobError::Store(StoreError::Timeout))
+            Ok(true)
+        };
+        self.commit_set(items, cx, writes, |_| false, each)
+            .await
+            .map(|_| ())
     }
 
     /// Wakes the steps an observation satisfies (`AddressSeen`, `LeaseInPrefix`): the step
