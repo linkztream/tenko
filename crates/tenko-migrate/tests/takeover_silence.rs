@@ -2332,6 +2332,79 @@ async fn an_interface_missing_from_b_is_not_proven_off() {
     }
 }
 
+/// The `bound` refusal for an interface B leaves out names it (`address`), so the person sees
+/// which interface is not proven off.
+#[tokio::test]
+async fn the_interface_missing_from_b_is_named() {
+    let lab = Lab::new(Setup::default()).await;
+    lab.notice().await.expect("noticed");
+    let other = IrBinding {
+        address: IpAddr::from([192, 0, 2, 99]),
+        bound: false,
+    };
+    for _ in 0..2 {
+        lab.later(1);
+        lab.push(0, Some(vec![other])).await;
+    }
+    let (code, _, params) = refusal(lab.silence().await);
+    assert_eq!(
+        (code, params.get("reason"), params.get("address")),
+        (
+            codes::TAKEOVER_NO_FINAL_PUSH.to_owned(),
+            Some(&"bound".to_owned()),
+            Some(&binding(0, true).address.to_string())
+        ),
+        "{params:?}"
+    );
+    lab.assert_pending().await;
+}
+
+/// The items step 3 skipped are kept in its output, which the commit writes with the job's
+/// record. A guard: a window's worst case, every address of both mirrors' bounds
+/// (2 x `MAX_LEASES`) with its lease, a 253-octet name and its PTR owner skipped, encodes
+/// within three quarters of one batch, leaving a quarter for the commit's other writes (the
+/// scopes' rows, records and audits).
+#[test]
+fn the_skipped_items_of_the_largest_window_fit_one_batch() {
+    let items = 2 * tenko_core::ir::mirror::MAX_LEASES;
+    let label = |i: usize| format!("h{i:060}");
+    let skipped = (0..items)
+        .flat_map(|i| {
+            let [_, _, c, d] = u32::try_from(i).expect("small").to_be_bytes();
+            // 61 + 1 + 61 + 1 + 61 + 1 + 59 + 1 + 7 = 253 octets.
+            let name = format!(
+                "{}.{}.{}.{}.example",
+                label(i),
+                label(i),
+                label(i),
+                &label(i)[..59]
+            );
+            assert_eq!(name.len(), 253);
+            [
+                format!("198.18.{c}.{d}"),
+                name,
+                format!("{d}.{c}.18.198.in-addr.arpa"),
+            ]
+        })
+        .collect();
+    let output = job::Adopted {
+        skipped,
+        ..job::Adopted::default()
+    };
+    let encoded = to_cbor(&output).expect("cbor");
+    let batch = tenko_store::CoalescerConfig::default().max_batch_bytes;
+    println!(
+        "{} skipped items: {} octets of {batch}",
+        3 * items,
+        encoded.len()
+    );
+    assert!(
+        encoded.len() <= batch / 4 * 3,
+        "{} octets of {batch}",
+        encoded.len()
+    );
+}
+
 /// Review finding 7: the largest window with full scopes, 256 x 254 leases; the silence
 /// call is timed and must stay under 60 s on the machine that runs it. A measurement: not
 /// in the normal suite; whoever changes the silence step runs it by name in a release build
