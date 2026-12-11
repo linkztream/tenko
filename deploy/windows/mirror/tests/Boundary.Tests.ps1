@@ -319,6 +319,111 @@ Describe 'The installer''s source' {
         $ast = [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $installerPath).Path, [ref]$tokens, [ref]$errors)
         $text = $ast.Extent.Text
         $strings = @($ast.FindAll({ param($node) $node -is [System.Management.Automation.Language.StringConstantExpressionAst] -or $node -is [System.Management.Automation.Language.ExpandableStringExpressionAst] }, $true))
+
+        function Find-StateUse {
+            # Every use of state in a parsed script that is not a create or remove call, and how
+            # many uses there were.
+            param([System.Management.Automation.Language.Ast]$Ast)
+            $text = $Ast.Extent.Text
+            # Functions of the installer that create a directory (with CreateDirectory) or remove
+            # one without recursion: the create and remove calls, wrapped.
+            $helpers = @($Ast.FindAll({ param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true) | Where-Object {
+                    $_.Body.Find({ param($node) $node -is [System.Management.Automation.Language.InvokeMemberExpressionAst] -and $node.Member.Extent.Text -eq 'CreateDirectory' }, $true)
+                } | ForEach-Object { $_.Name })
+            $tainted = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+            # A variable is known by its name within its function; a script variable by its name.
+            $nameOf = {
+                param($variable)
+                $path = $variable.VariablePath.UserPath
+                if ($path -match '^(script|global):(.+)$') { return "script:$($Matches[2])" }
+                $scope = $variable.Parent
+                while ($null -ne $scope -and $scope -isnot [System.Management.Automation.Language.FunctionDefinitionAst]) { $scope = $scope.Parent }
+                return "$(if ($scope) { $scope.Extent.StartOffset } else { 0 }):$($path -replace '^(local|private):', '')"
+            }
+            $isState = {
+                param($node)
+                # A task's State read straight from Get-ScheduledTask is not the folder; the same
+                # member on anything else (a variable that may hold paths) still counts as the name.
+                if ($node -is [System.Management.Automation.Language.StringConstantExpressionAst] -and $node.Parent -is [System.Management.Automation.Language.MemberExpressionAst] -and $node.Parent.Member -eq $node) {
+                    $target = $node.Parent.Expression
+                    $commands = $(if ($target -is [System.Management.Automation.Language.ParenExpressionAst] -and $target.Pipeline -is [System.Management.Automation.Language.PipelineAst]) { @($target.Pipeline.PipelineElements) } else { @() })
+                    if ($commands.Count -eq 1 -and $commands[0] -is [System.Management.Automation.Language.CommandAst] -and $commands[0].GetCommandName() -eq 'Get-ScheduledTask') { return $false }
+                }
+                # The bare name, also as an anchored pattern ('^state$'), or a path ending in it.
+                if ($node -is [System.Management.Automation.Language.StringConstantExpressionAst]) { return ($node.Value -match '(?i)^\^?state\$?$' -or $node.Value -match '(?i)[\\/]state$') }
+                if ($node -is [System.Management.Automation.Language.ExpandableStringExpressionAst]) { return ($node.Value -match '(?i)^\S*[\\/]state$') }
+                if ($node -is [System.Management.Automation.Language.VariableExpressionAst]) { return $tainted.Contains((& $nameOf $node)) }
+                return $false
+            }
+            # Variables that hold state (or a list holding it), to a fixed point.
+            do {
+                $before = $tainted.Count
+                foreach ($assignment in $Ast.FindAll({ param($node) $node -is [System.Management.Automation.Language.AssignmentStatementAst] }, $true)) {
+                    if ($assignment.Left -is [System.Management.Automation.Language.VariableExpressionAst] -and $assignment.Right.Find({ param($node) & $isState $node }, $true)) { [void]$tainted.Add((& $nameOf $assignment.Left)) }
+                }
+                foreach ($loop in $Ast.FindAll({ param($node) $node -is [System.Management.Automation.Language.ForEachStatementAst] }, $true)) {
+                    if ($loop.Condition.Find({ param($node) & $isState $node }, $true)) { [void]$tainted.Add((& $nameOf $loop.Variable)) }
+                }
+            } while ($tainted.Count -ne $before)
+            # The one allowed look at state's existence: a name listing of the data directory
+            # (Get-ChildItem -Name into a variable) compared with the bare name. It reads the data
+            # directory only, never state; every other use of the name is held to the rule below.
+            $listings = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+            foreach ($assignment in $Ast.FindAll({ param($node) $node -is [System.Management.Automation.Language.AssignmentStatementAst] }, $true)) {
+                $listing = $assignment.Right.Find({ param($node) $node -is [System.Management.Automation.Language.CommandAst] -and $node.GetCommandName() -eq 'Get-ChildItem' -and @($node.CommandElements | Where-Object { $_ -is [System.Management.Automation.Language.CommandParameterAst] -and $_.ParameterName -eq 'Name' }).Count -eq 1 }, $true)
+                if ($listing -and $assignment.Left -is [System.Management.Automation.Language.VariableExpressionAst]) { [void]$listings.Add((& $nameOf $assignment.Left)) }
+            }
+            $compares = 'Icontains', 'Inotcontains', 'Ccontains', 'Cnotcontains', 'Imatch', 'Inotmatch', 'Cmatch', 'Cnotmatch', 'Ieq', 'Ceq', 'Ine', 'Cne'
+
+            $uses = @($Ast.FindAll({ param($node) & $isState $node }, $true) | Where-Object {
+                    -not ($_.Parent -is [System.Management.Automation.Language.AssignmentStatementAst] -and $_.Parent.Left -eq $_) -and
+                    -not ($_.Parent -is [System.Management.Automation.Language.ForEachStatementAst] -and $_.Parent.Variable -eq $_) -and
+                    -not ($_.Parent -is [System.Management.Automation.Language.ParameterAst])
+                })
+            $found = [System.Collections.Generic.List[string]]::new()
+            foreach ($use in $uses) {
+                $where = "$($use.Extent.Text) (line $($use.Extent.StartLineNumber))"
+                if ($use -is [System.Management.Automation.Language.VariableExpressionAst] -and $use.Parent -is [System.Management.Automation.Language.ExpandableStringExpressionAst]) {
+                    # A message names it; a path below it was refused by the test above.
+                    $next = $(if ($use.Extent.EndOffset -lt $text.Length) { $text[$use.Extent.EndOffset] } else { '' })
+                    if ($next -eq '\' -or $next -eq '/') { $found.Add("a path below state: $where") }
+                    continue
+                }
+                $child = $use
+                $node = $use.Parent
+                $verdict = $null
+                while ($null -eq $verdict) {
+                    if ($null -eq $node) { $verdict = "state is used outside a create or remove call: $where"; break }
+                    if ($node -is [System.Management.Automation.Language.AssignmentStatementAst] -or ($node -is [System.Management.Automation.Language.ForEachStatementAst] -and $node.Condition -eq $child)) { $verdict = 'ok'; break }
+                    if ($node -is [System.Management.Automation.Language.BinaryExpressionAst] -and $use -is [System.Management.Automation.Language.StringConstantExpressionAst] -and $node.Right -eq $use -and
+                        $compares -contains [string]$node.Operator -and $node.Left -is [System.Management.Automation.Language.VariableExpressionAst] -and $listings.Contains((& $nameOf $node.Left))) { $verdict = 'ok'; break }
+                    if ($node -is [System.Management.Automation.Language.CommandAst]) {
+                        $name = $node.GetCommandName()
+                        if ($name -eq 'Join-Path') {
+                            $index = $node.CommandElements.IndexOf($child)
+                            $named = $(if ($index -gt 0 -and $node.CommandElements[$index - 1] -is [System.Management.Automation.Language.CommandParameterAst]) { $node.CommandElements[$index - 1].ParameterName } else { '' })
+                            $positional = @($node.CommandElements | Select-Object -Skip 1 | Select-Object -First ([math]::Max($index - 1, 0)) | Where-Object { $_ -isnot [System.Management.Automation.Language.CommandParameterAst] }).Count
+                            if ($named -eq 'Path' -or ($named -eq '' -and $positional -eq 0)) { $verdict = "a path below state: $where"; break }
+                            $child = $node; $node = $node.Parent; continue
+                        }
+                        if ($helpers -contains $name) { $verdict = 'ok'; break }
+                        $verdict = "state is passed to $name`: $where"; break
+                    }
+                    if ($node -is [System.Management.Automation.Language.InvokeMemberExpressionAst]) {
+                        $member = $node.Member.Extent.Text
+                        $type = $node.Expression.Extent.Text -replace '\s', ''
+                        if ($member -eq 'CreateDirectory') { $verdict = 'ok'; break }
+                        if ($member -eq 'Delete' -and $type -match '^\[(System\.)?IO\.Directory\]$' -and @($node.Arguments).Count -eq 1) { $verdict = 'ok'; break }
+                        if ($member -eq 'Combine' -and $type -match '^\[(System\.)?IO\.Path\]$' -and $node.Arguments[-1] -eq $child) { $child = $node; $node = $node.Parent; continue }
+                        $verdict = "state is passed to $type::$member`: $where"; break
+                    }
+                    $child = $node
+                    $node = $node.Parent
+                }
+                if ($verdict -ne 'ok') { $found.Add($verdict) }
+            }
+            return [pscustomobject]@{ Uses = $uses.Count; Found = @($found) }
+        }
     }
 
     It 'names no path below state and no file the account writes there' {
@@ -330,98 +435,16 @@ Describe 'The installer''s source' {
     }
 
     It 'passes state only to the calls that create it and remove it, never to a call that reads, lists or changes it' {
-        # Functions of the installer that create a directory (with CreateDirectory) or remove
-        # one without recursion: the create and remove calls, wrapped.
-        $helpers = @($ast.FindAll({ param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true) | Where-Object {
-                $_.Body.Find({ param($node) $node -is [System.Management.Automation.Language.InvokeMemberExpressionAst] -and $node.Member.Extent.Text -eq 'CreateDirectory' }, $true)
-            } | ForEach-Object { $_.Name })
-        $tainted = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
-        # A variable is known by its name within its function; a script variable by its name.
-        $nameOf = {
-            param($variable)
-            $path = $variable.VariablePath.UserPath
-            if ($path -match '^(script|global):(.+)$') { return "script:$($Matches[2])" }
-            $scope = $variable.Parent
-            while ($null -ne $scope -and $scope -isnot [System.Management.Automation.Language.FunctionDefinitionAst]) { $scope = $scope.Parent }
-            return "$(if ($scope) { $scope.Extent.StartOffset } else { 0 }):$($path -replace '^(local|private):', '')"
-        }
-        $isState = {
-            param($node)
-            # The bare name, also as an anchored pattern ('^state$'), or a path ending in it.
-            if ($node -is [System.Management.Automation.Language.StringConstantExpressionAst]) { return ($node.Value -match '(?i)^\^?state\$?$' -or $node.Value -match '(?i)[\\/]state$') }
-            if ($node -is [System.Management.Automation.Language.ExpandableStringExpressionAst]) { return ($node.Value -match '(?i)^\S*[\\/]state$') }
-            if ($node -is [System.Management.Automation.Language.VariableExpressionAst]) { return $tainted.Contains((& $nameOf $node)) }
-            return $false
-        }
-        # Variables that hold state (or a list holding it), to a fixed point.
-        do {
-            $before = $tainted.Count
-            foreach ($assignment in $ast.FindAll({ param($node) $node -is [System.Management.Automation.Language.AssignmentStatementAst] }, $true)) {
-                if ($assignment.Left -is [System.Management.Automation.Language.VariableExpressionAst] -and $assignment.Right.Find({ param($node) & $isState $node }, $true)) { [void]$tainted.Add((& $nameOf $assignment.Left)) }
-            }
-            foreach ($loop in $ast.FindAll({ param($node) $node -is [System.Management.Automation.Language.ForEachStatementAst] }, $true)) {
-                if ($loop.Condition.Find({ param($node) & $isState $node }, $true)) { [void]$tainted.Add((& $nameOf $loop.Variable)) }
-            }
-        } while ($tainted.Count -ne $before)
-        # The one allowed look at state's existence: a name listing of the data directory
-        # (Get-ChildItem -Name into a variable) compared with the bare name. It reads the data
-        # directory only, never state; every other use of the name is held to the rule below.
-        $listings = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
-        foreach ($assignment in $ast.FindAll({ param($node) $node -is [System.Management.Automation.Language.AssignmentStatementAst] }, $true)) {
-            $listing = $assignment.Right.Find({ param($node) $node -is [System.Management.Automation.Language.CommandAst] -and $node.GetCommandName() -eq 'Get-ChildItem' -and @($node.CommandElements | Where-Object { $_ -is [System.Management.Automation.Language.CommandParameterAst] -and $_.ParameterName -eq 'Name' }).Count -eq 1 }, $true)
-            if ($listing -and $assignment.Left -is [System.Management.Automation.Language.VariableExpressionAst]) { [void]$listings.Add((& $nameOf $assignment.Left)) }
-        }
-        $compares = 'Icontains', 'Inotcontains', 'Ccontains', 'Cnotcontains', 'Imatch', 'Inotmatch', 'Cmatch', 'Cnotmatch', 'Ieq', 'Ceq', 'Ine', 'Cne'
+        $result = Find-StateUse $ast
+        $result.Uses | Should -BeGreaterThan 0 -Because 'the installer creates and removes state'
+        $result.Found | Should -BeNullOrEmpty
+    }
 
-        $uses = @($ast.FindAll({ param($node) & $isState $node }, $true) | Where-Object {
-                -not ($_.Parent -is [System.Management.Automation.Language.AssignmentStatementAst] -and $_.Parent.Left -eq $_) -and
-                -not ($_.Parent -is [System.Management.Automation.Language.ForEachStatementAst] -and $_.Parent.Variable -eq $_) -and
-                -not ($_.Parent -is [System.Management.Automation.Language.ParameterAst])
-            })
-        $uses.Count | Should -BeGreaterThan 0 -Because 'the installer creates and removes state'
-        $found = [System.Collections.Generic.List[string]]::new()
-        foreach ($use in $uses) {
-            $where = "$($use.Extent.Text) (line $($use.Extent.StartLineNumber))"
-            if ($use -is [System.Management.Automation.Language.VariableExpressionAst] -and $use.Parent -is [System.Management.Automation.Language.ExpandableStringExpressionAst]) {
-                # A message names it; a path below it was refused by the test above.
-                $next = $(if ($use.Extent.EndOffset -lt $text.Length) { $text[$use.Extent.EndOffset] } else { '' })
-                if ($next -eq '\' -or $next -eq '/') { $found.Add("a path below state: $where") }
-                continue
-            }
-            $child = $use
-            $node = $use.Parent
-            $verdict = $null
-            while ($null -eq $verdict) {
-                if ($null -eq $node) { $verdict = "state is used outside a create or remove call: $where"; break }
-                if ($node -is [System.Management.Automation.Language.AssignmentStatementAst] -or ($node -is [System.Management.Automation.Language.ForEachStatementAst] -and $node.Condition -eq $child)) { $verdict = 'ok'; break }
-                if ($node -is [System.Management.Automation.Language.BinaryExpressionAst] -and $use -is [System.Management.Automation.Language.StringConstantExpressionAst] -and $node.Right -eq $use -and
-                    $compares -contains [string]$node.Operator -and $node.Left -is [System.Management.Automation.Language.VariableExpressionAst] -and $listings.Contains((& $nameOf $node.Left))) { $verdict = 'ok'; break }
-                if ($node -is [System.Management.Automation.Language.CommandAst]) {
-                    $name = $node.GetCommandName()
-                    if ($name -eq 'Join-Path') {
-                        $index = $node.CommandElements.IndexOf($child)
-                        $named = $(if ($index -gt 0 -and $node.CommandElements[$index - 1] -is [System.Management.Automation.Language.CommandParameterAst]) { $node.CommandElements[$index - 1].ParameterName } else { '' })
-                        $positional = @($node.CommandElements | Select-Object -Skip 1 | Select-Object -First ([math]::Max($index - 1, 0)) | Where-Object { $_ -isnot [System.Management.Automation.Language.CommandParameterAst] }).Count
-                        if ($named -eq 'Path' -or ($named -eq '' -and $positional -eq 0)) { $verdict = "a path below state: $where"; break }
-                        $child = $node; $node = $node.Parent; continue
-                    }
-                    if ($helpers -contains $name) { $verdict = 'ok'; break }
-                    $verdict = "state is passed to $name`: $where"; break
-                }
-                if ($node -is [System.Management.Automation.Language.InvokeMemberExpressionAst]) {
-                    $member = $node.Member.Extent.Text
-                    $type = $node.Expression.Extent.Text -replace '\s', ''
-                    if ($member -eq 'CreateDirectory') { $verdict = 'ok'; break }
-                    if ($member -eq 'Delete' -and $type -match '^\[(System\.)?IO\.Directory\]$' -and @($node.Arguments).Count -eq 1) { $verdict = 'ok'; break }
-                    if ($member -eq 'Combine' -and $type -match '^\[(System\.)?IO\.Path\]$' -and $node.Arguments[-1] -eq $child) { $child = $node; $node = $node.Parent; continue }
-                    $verdict = "state is passed to $type::$member`: $where"; break
-                }
-                $child = $node
-                $node = $node.Parent
-            }
-            if ($verdict -ne 'ok') { $found.Add($verdict) }
-        }
-        @($found) | Should -BeNullOrEmpty
+    It 'still finds State on an object that may hold a path, and lets a task''s State from Get-ScheduledTask pass' {
+        $flagged = [System.Management.Automation.Language.Parser]::ParseInput('function Test-One { param($Layout) Get-ChildItem -LiteralPath $Layout.State }', [ref]$null, [ref]$null)
+        (Find-StateUse $flagged).Found | Should -Not -BeNullOrEmpty -Because 'a State member passed to a file cmdlet is a use of state'
+        $passed = [System.Management.Automation.Language.Parser]::ParseInput('function Test-Two { param($Name) while ((Get-ScheduledTask -TaskName $Name).State -eq ''Running'') { Start-Sleep -Seconds 1 } }', [ref]$null, [ref]$null)
+        (Find-StateUse $passed).Found | Should -BeNullOrEmpty
     }
 
     It 'creates directories only with an access list, one CreateDirectory call with its security, never another way' {
