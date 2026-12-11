@@ -4,7 +4,7 @@
 
 .DESCRIPTION
   Reads the DHCPv4 configuration and the active leases of the Windows DHCP server it runs
-  on with the DhcpServer module, maps them onto Tenko's migration IR (the MirrorSnapshot
+  on, or of the one -ComputerName names over RPC, with the DhcpServer module, maps them onto Tenko's migration IR (the MirrorSnapshot
   envelope of docs/plans/windows-takeover-plan.md section 3.1) with a loss report of what
   Tenko does not take over, and pushes the snapshot with PUT to
   https://<controller>/api/v1/migrate/mirrors/<id>/snapshot. The token can write one mirror
@@ -29,7 +29,7 @@
 
 .PARAMETER StateDir
   Where the stored token, the sequence state and the log live.
-  Default: %ProgramData%\Tenko\mirror\state.
+  Default: the directory state beside the configuration file.
 
 .PARAMETER Url
   The controller, for example https://tenko1.corp.example.test:8443. Overrides the file.
@@ -41,8 +41,12 @@
   The SHA-256 fingerprint of Tenko's certificate authority, from the mirror card, as
   64 hexadecimal digits with or without colons. Overrides the file.
 
+.PARAMETER ComputerName
+  The DHCP server to read over RPC, as a fully qualified name. Overrides the file's
+  computer; neither given, the server this script runs on.
+
 .PARAMETER ServerName
-  The name reported as the source server. Default: this computer's name.
+  The name reported as the source server. Default: -ComputerName, else this computer's name.
 
 .PARAMETER AllowPlainHttp
   Test only: allow http:// to a loopback address, with no certificate check. Any other
@@ -62,6 +66,7 @@ param(
     [string]$Url,
     [string]$MirrorId,
     [string]$Fingerprint,
+    [string]$ComputerName,
     [string]$ServerName,
     [switch]$AllowPlainHttp
 )
@@ -457,6 +462,12 @@ function Read-InterfaceBinding {
 }
 
 function Read-DhcpServer {
+    # With a name, every read of this scope and below goes to that server over RPC.
+    param([string]$ComputerName)
+    if ($ComputerName) {
+        $PSDefaultParameterValues = $PSDefaultParameterValues.Clone()
+        $PSDefaultParameterValues['*-DhcpServer*:ComputerName'] = $ComputerName
+    }
     Import-DhcpServerModule
     $p = $script:ReadProperties
     $binding = Read-InterfaceBinding
@@ -1319,10 +1330,6 @@ function Invoke-MirrorPush {
 # The state directory: the token (DPAPI, this account only), the sequence state, the log.
 # ---------------------------------------------------------------------------------------
 
-function Get-DefaultStateDir {
-    return (Join-Path (Join-Path $env:ProgramData 'Tenko') (Join-Path 'mirror' 'state'))
-}
-
 function Get-DefaultConfigPath {
     return (Join-Path (Join-Path $env:ProgramData 'Tenko') (Join-Path 'mirror' 'config.json'))
 }
@@ -1335,6 +1342,7 @@ function Read-MirrorConfig {
         url = [string](Get-Prop $json 'url')
         mirror = [string](Get-Prop $json 'mirror')
         fingerprint = [string](Get-Prop $json 'fingerprint')
+        computer = [string](Get-Prop $json 'computer')
     }
 }
 
@@ -1410,6 +1418,16 @@ function Write-MirrorLog {
         Remove-Item -Force -ErrorAction SilentlyContinue
 }
 
+function Test-ComputerName {
+    # A fully qualified name, checked as the install and the takeover script check one: the
+    # last label holds a letter, so that no address passes for a name.
+    param([string]$ComputerName)
+    if ($ComputerName -notmatch '^(?=.{1,253}$)([A-Za-z0-9-]{1,63}\.)+(?=[A-Za-z0-9-]*[A-Za-z])[A-Za-z0-9-]{1,63}$') {
+        throw "the DHCP server to read, $ComputerName, is not a fully qualified host name"
+    }
+    return $ComputerName.ToLowerInvariant()
+}
+
 function Get-LocalServerName {
     $name = [System.Net.Dns]::GetHostName()
     if ($env:USERDNSDOMAIN -and -not $name.Contains('.')) { $name = "$name.$($env:USERDNSDOMAIN)" }
@@ -1428,13 +1446,15 @@ function Invoke-MirrorRun {
         [string]$Url,
         [string]$MirrorId,
         [string]$Fingerprint,
+        [string]$ComputerName,
         [string]$ServerName,
         [switch]$AllowPlainHttp
     )
     $started = [datetime]::UtcNow
     $script:ExitCode = 1
-    if (Test-Blank $StateDir) { $StateDir = Get-DefaultStateDir }
     if (Test-Blank $ConfigPath) { $ConfigPath = Get-DefaultConfigPath }
+    # Beside its configuration: each server read from one host keeps its own token and sequences.
+    if (Test-Blank $StateDir) { $StateDir = Join-Path (Split-Path -Parent $ConfigPath) 'state' }
     $logDir = $(if ($Once) { '' } else { $StateDir })
 
     # 1. The account. A privileged account never pushes; -Once reads only and warns.
@@ -1454,17 +1474,19 @@ function Invoke-MirrorRun {
     }
 
     # 2. The configuration.
-    $config = [ordered]@{ url = $Url; mirror = $MirrorId; fingerprint = $Fingerprint }
+    $config = [ordered]@{ url = $Url; mirror = $MirrorId; fingerprint = $Fingerprint; computer = $ComputerName }
     if (-not $Once -or (Test-Blank $Url)) {
         if (Test-Path -LiteralPath $ConfigPath) {
             $file = Read-MirrorConfig $ConfigPath
-            foreach ($key in 'url', 'mirror', 'fingerprint') {
+            foreach ($key in 'url', 'mirror', 'fingerprint', 'computer') {
                 if (Test-Blank $config[$key]) { $config[$key] = $file[$key] }
             }
         } elseif (-not $Once) {
             throw "the configuration file $ConfigPath does not exist; run Install-TenkoDhcpMirror.ps1"
         }
     }
+
+    $computer = $(if (Test-Blank $config.computer) { '' } else { Test-ComputerName $config.computer })
 
     # 3. A token left by the install script is stored under this account.
     if (-not $Once) {
@@ -1473,9 +1495,9 @@ function Invoke-MirrorRun {
     }
 
     # 4. The reads and the mapping.
-    if (Test-Blank $ServerName) { $ServerName = Get-LocalServerName }
+    if (Test-Blank $ServerName) { $ServerName = $(if ($computer) { $computer } else { Get-LocalServerName }) }
     try {
-        $raw = Read-DhcpServer
+        $raw = Read-DhcpServer -ComputerName $computer
     } catch {
         Write-MirrorLog $logDir "read failed: $($_.Exception.Message)"
         throw "reading the DHCP server failed: $($_.Exception.Message)"
@@ -1551,7 +1573,7 @@ if ($MyInvocation.InvocationName -eq '.') { return }
 $script:ExitCode = 1
 try {
     Invoke-MirrorRun -Once:$Once -ConfigPath $ConfigPath -StateDir $StateDir -Url $Url -MirrorId $MirrorId `
-        -Fingerprint $Fingerprint -ServerName $ServerName -AllowPlainHttp:$AllowPlainHttp
+        -Fingerprint $Fingerprint -ComputerName $ComputerName -ServerName $ServerName -AllowPlainHttp:$AllowPlainHttp
     exit $script:ExitCode
 } catch {
     [Console]::Error.WriteLine("Tenko-DhcpMirror: $($_.Exception.Message)")

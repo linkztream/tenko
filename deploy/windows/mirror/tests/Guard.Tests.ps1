@@ -174,3 +174,57 @@ Describe 'The certificate pin' {
         $callback.Invoke($null, $leaf, $chain, $none) | Should -BeTrue
     }
 }
+
+Describe 'A DHCP server read over RPC (-ComputerName)' {
+    BeforeAll {
+        $cmdlets = @('Get-DhcpServerv4Binding', 'Get-DhcpServerv4Scope', 'Get-DhcpServerv4OptionValue', 'Get-DhcpServerv4OptionDefinition',
+            'Get-DhcpServerv4Class', 'Get-DhcpServerv4Policy', 'Get-DhcpServerv4FilterList', 'Get-DhcpServerv4Filter', 'Get-DhcpServerv4Superscope',
+            'Get-DhcpServerv4Failover', 'Get-DhcpServerv4ExclusionRange', 'Get-DhcpServerv4Reservation', 'Get-DhcpServerv4DnsSetting', 'Get-DhcpServerv4Lease')
+    }
+
+    It 'names the server in every read, and in none when it reads the server it runs on' {
+        $server = 'dhcp1.corp.example.test'
+        $null = Read-DhcpServer -ComputerName $server
+        foreach ($cmdlet in $cmdlets) {
+            Should -Invoke $cmdlet -ParameterFilter { $ComputerName -eq 'dhcp1.corp.example.test' } -Scope It
+            Should -Invoke $cmdlet -ParameterFilter { $ComputerName -ne 'dhcp1.corp.example.test' } -Times 0 -Exactly -Scope It
+        }
+        $null = Read-DhcpServer
+        Should -Invoke Get-DhcpServerv4Scope -ParameterFilter { -not $ComputerName } -Times 1 -Exactly -Scope It
+    }
+
+    It 'takes the server from the configuration file and reports it as the source' {
+        $config = Join-Path $TestDrive 'rpc.json'
+        Set-Content -LiteralPath $config -Value '{"url":"https://tenko1.corp.example.test:8443","mirror":"m1","fingerprint":"AB","computer":"dhcp2.corp.example.test"}'
+        $json = @(Invoke-MirrorRun -Once -ConfigPath $config 3>$null) -join "`n"
+        ($json | ConvertFrom-Json).source.server | Should -Be 'dhcp2.corp.example.test'
+        Should -Invoke Get-DhcpServerv4Scope -ParameterFilter { $ComputerName -eq 'dhcp2.corp.example.test' } -Times 1 -Exactly -Scope It
+    }
+
+    It 'refuses a name that is not a fully qualified host name before it reads anything' {
+        Mock Read-DhcpServer { throw 'must not read' }
+        foreach ($bad in 'dhcp1', '192.0.2.10', 'dhcp1.corp.example.test;calc') {
+            { Invoke-MirrorRun -Once -ConfigPath (Join-Path $TestDrive 'none.json') -ComputerName $bad 3>$null } | Should -Throw '*not a fully qualified host name*'
+        }
+        Should -Invoke Read-DhcpServer -Times 0 -Scope It
+    }
+
+    It 'still refuses to push as a privileged account' {
+        Mock Test-WindowsHost { $true }
+        Mock Get-IdentityGroup { @($me, (Get-GroupRecord -Sid 'S-1-5-21-1-2-3-519' -Name 'CORP\Enterprise Admins')) }
+        Mock Read-DhcpServer { throw 'must not read' }
+        $server = 'dhcp1.corp.example.test'
+        [void](New-Item -ItemType Directory -Path (Join-Path $TestDrive 'state') -Force)
+        { Invoke-MirrorRun -ConfigPath (Join-Path $TestDrive 'none.json') -StateDir (Join-Path $TestDrive 'state') -ComputerName $server } | Should -Throw '*CORP\Enterprise Admins*'
+        Should -Invoke Read-DhcpServer -Times 0 -Scope It
+    }
+
+    It 'keeps the token and the sequences beside the configuration it was given' {
+        Mock Test-WindowsHost { $false }
+        $dir = Join-Path $TestDrive 'dhcp3.corp.example.test'
+        [void](New-Item -ItemType Directory -Path $dir -Force)
+        $config = Join-Path $dir 'config.json'
+        Set-Content -LiteralPath $config -Value '{"url":"https://tenko1.corp.example.test:8443","mirror":"m3","fingerprint":"AB","computer":"dhcp3.corp.example.test"}'
+        { Invoke-MirrorRun -ConfigPath $config 3>$null } | Should -Throw "*the state directory $(Join-Path $dir 'state') does not exist*"
+    }
+}

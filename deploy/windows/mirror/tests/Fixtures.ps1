@@ -19,21 +19,22 @@ function Read-Fixture {
     return @($json)
 }
 
-# The stubs carry the parameters the exporter passes, so that Mock can bind them.
-function Get-DhcpServerv4Scope { [CmdletBinding()] param([string]$ScopeId) }
-function Get-DhcpServerv4ExclusionRange { [CmdletBinding()] param([string]$ScopeId) }
-function Get-DhcpServerv4Reservation { [CmdletBinding()] param([string]$ScopeId) }
-function Get-DhcpServerv4OptionValue { [CmdletBinding()] param([string]$ScopeId, [string]$ReservedIP, [switch]$All) }
-function Get-DhcpServerv4OptionDefinition { [CmdletBinding()] param([switch]$All) }
-function Get-DhcpServerv4Class { [CmdletBinding()] param() }
-function Get-DhcpServerv4DnsSetting { [CmdletBinding()] param([string]$ScopeId) }
-function Get-DhcpServerv4Lease { [CmdletBinding()] param([string]$ScopeId, [switch]$AllLeases) }
-function Get-DhcpServerv4Policy { [CmdletBinding()] param([string]$ScopeId) }
-function Get-DhcpServerv4FilterList { [CmdletBinding()] param() }
-function Get-DhcpServerv4Filter { [CmdletBinding()] param() }
-function Get-DhcpServerv4Superscope { [CmdletBinding()] param() }
-function Get-DhcpServerv4Failover { [CmdletBinding()] param() }
-function Get-DhcpServerv4Binding { [CmdletBinding()] param() }
+# The stubs carry the parameters the exporter passes, so that Mock can bind them;
+# -ComputerName reaches them through the default parameter values of a read over RPC.
+function Get-DhcpServerv4Scope { [CmdletBinding()] param([string]$ScopeId, [string]$ComputerName) }
+function Get-DhcpServerv4ExclusionRange { [CmdletBinding()] param([string]$ScopeId, [string]$ComputerName) }
+function Get-DhcpServerv4Reservation { [CmdletBinding()] param([string]$ScopeId, [string]$ComputerName) }
+function Get-DhcpServerv4OptionValue { [CmdletBinding()] param([string]$ScopeId, [string]$ReservedIP, [switch]$All, [string]$ComputerName) }
+function Get-DhcpServerv4OptionDefinition { [CmdletBinding()] param([switch]$All, [string]$ComputerName) }
+function Get-DhcpServerv4Class { [CmdletBinding()] param([string]$ComputerName) }
+function Get-DhcpServerv4DnsSetting { [CmdletBinding()] param([string]$ScopeId, [string]$ComputerName) }
+function Get-DhcpServerv4Lease { [CmdletBinding()] param([string]$ScopeId, [switch]$AllLeases, [string]$ComputerName) }
+function Get-DhcpServerv4Policy { [CmdletBinding()] param([string]$ScopeId, [string]$ComputerName) }
+function Get-DhcpServerv4FilterList { [CmdletBinding()] param([string]$ComputerName) }
+function Get-DhcpServerv4Filter { [CmdletBinding()] param([string]$ComputerName) }
+function Get-DhcpServerv4Superscope { [CmdletBinding()] param([string]$ComputerName) }
+function Get-DhcpServerv4Failover { [CmdletBinding()] param([string]$ComputerName) }
+function Get-DhcpServerv4Binding { [CmdletBinding()] param([string]$ComputerName) }
 
 function Install-DhcpServerMock {
     param([string]$Set = 'fixtures')
