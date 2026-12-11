@@ -96,8 +96,7 @@ Describe 'The account check' {
         $stateDir = Join-Path $TestDrive 'state'
         [void](New-Item -ItemType Directory -Path $stateDir -Force)
         { Invoke-MirrorRun -StateDir $stateDir -ConfigPath (Join-Path $TestDrive 'none.json') } | Should -Throw '*CORP\Domain Admins*'
-        $log = Get-ChildItem -LiteralPath $stateDir -Filter 'mirror-*.log' | Select-Object -First 1
-        Get-Content -LiteralPath $log.FullName | Select-Object -Last 1 | Should -Match 'refused: this account is a member of CORP\\Domain Admins'
+        @(Get-ChildItem -LiteralPath $stateDir -Force) | Should -BeNullOrEmpty -Because 'the refusal comes before anything in state'
         Should -Invoke Read-DhcpServer -Times 0
     }
 

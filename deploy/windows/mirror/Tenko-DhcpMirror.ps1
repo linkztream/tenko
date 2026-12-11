@@ -1350,11 +1350,8 @@ function Read-MirrorConfig {
 function Save-PendingToken {
     # The install script hands the token over as token.pending in the data directory, which
     # this account reads and cannot change; every run while it is there stores it with DPAPI
-    # (user scope, no key) in the state directory, and the install script deletes it. A
-    # plain file an earlier install left in the state directory is deleted here.
+    # (user scope, no key) in the state directory, and the install script deletes it.
     param([string]$Pending, [string]$Dir)
-    $legacy = Join-Path $Dir 'token.pending'
-    if (Test-Path -LiteralPath $legacy) { Remove-Item -LiteralPath $legacy -Force }
     if (-not (Test-Path -LiteralPath $Pending)) { return $false }
     $plain = (Get-Content -LiteralPath $Pending -Raw -Encoding UTF8).Trim()
     if ($plain.Length -eq 0) { throw 'token.pending is empty' }
@@ -1374,7 +1371,7 @@ function Clear-MirrorState {
     # directory (no link, nothing else), since nothing elevated works in it.
     param([string]$Dir)
     Get-ChildItem -LiteralPath $Dir -Force |
-        Where-Object { -not ($_.Attributes -band ([System.IO.FileAttributes]::Directory -bor [System.IO.FileAttributes]::ReparsePoint)) -and $_.Name -match '^(token\.dpapi|token\.pending|state\.json|mirror-\d{8}\.log)$' } |
+        Where-Object { -not ($_.Attributes -band ([System.IO.FileAttributes]::Directory -bor [System.IO.FileAttributes]::ReparsePoint)) -and $_.Name -match '^(token\.dpapi|state\.json|mirror-\d{8}\.log)$' } |
         Remove-Item -Force
 }
 
@@ -1469,31 +1466,27 @@ function Invoke-MirrorRun {
     if (Test-Blank $StateDir) { $StateDir = Join-Path (Split-Path -Parent $ConfigPath) 'state' }
     $logDir = $(if ($Once) { '' } else { $StateDir })
     $pending = Join-Path (Split-Path -Parent $ConfigPath) 'token.pending'
-    if (-not $Once) {
-        # The install script's -Remove asks for this account's files to go.
-        if (Test-Path -LiteralPath (Join-Path (Split-Path -Parent $ConfigPath) 'forget')) {
-            if (Test-Path -LiteralPath $StateDir) { Clear-MirrorState -Dir $StateDir }
-            $script:ExitCode = 0
-            return
-        }
-        # Until a token handed over is stored, a stop tells the install script so.
-        if (Test-Path -LiteralPath $pending) { $script:ExitCode = 7 }
-    }
+    # Until a token handed over is stored, a stop tells the install script so.
+    if (-not $Once -and (Test-Path -LiteralPath $pending)) { $script:ExitCode = 7 }
 
-    # 1. The account. A privileged account never pushes; -Once reads only and warns.
+    # 1. The account, before anything in the state directory: a privileged account never
+    # pushes and writes nothing there; -Once reads only and warns.
     if (Test-WindowsHost) {
         $privileged = Get-PrivilegedMembership -Groups (Get-IdentityGroup)
         if ($privileged.Count -gt 0) {
             $message = "this account is a member of $($privileged -join ', '); the mirror runs as a member of DHCP Users and of no privileged group"
-            if ($Once) {
-                Write-Warning $message
-            } else {
-                Write-MirrorLog $logDir "refused: $message"
-                throw $message
-            }
+            if (-not $Once) { throw $message }
+            Write-Warning $message
         }
     } elseif (-not $Once) {
         Write-Warning 'not Windows: the account check is skipped'
+    }
+
+    # The install script's -Remove asks for this account's files to go.
+    if (-not $Once -and (Test-Path -LiteralPath (Join-Path (Split-Path -Parent $ConfigPath) 'forget'))) {
+        if (Test-Path -LiteralPath $StateDir) { Clear-MirrorState -Dir $StateDir }
+        $script:ExitCode = 0
+        return
     }
 
     # 2. The configuration.
@@ -1514,7 +1507,12 @@ function Invoke-MirrorRun {
     # 3. A token left by the install script is stored under this account.
     if (-not $Once) {
         if (-not (Test-Path -LiteralPath $StateDir)) { throw "the state directory $StateDir does not exist; run Install-TenkoDhcpMirror.ps1" }
-        if (Save-PendingToken -Pending $pending -Dir $StateDir) { Write-MirrorLog $logDir 'token stored with DPAPI for this account' }
+        # The hand-over run ends here: the install script waits for its result.
+        if (Save-PendingToken -Pending $pending -Dir $StateDir) {
+            Write-MirrorLog $logDir 'token stored with DPAPI for this account'
+            $script:ExitCode = 0
+            return
+        }
         $script:ExitCode = 1
     }
 
@@ -1593,7 +1591,7 @@ function Invoke-MirrorRun {
 # Dot-sourced by the tests: define the functions and stop here.
 if ($MyInvocation.InvocationName -eq '.') { return }
 
-# Exit codes: 0 pushed, printed or forgotten; 1 a failure before the push (configuration, the
+# Exit codes: 0 pushed, printed, forgotten or a token stored (that run ends there); 1 a failure before the push (configuration, the
 # account, the reads); 5 the controller refused the push (4xx); 6 the push did not complete
 # (transport, TLS, 5xx); 7 a token handed over and not stored (a stop before that step).
 $script:ExitCode = 1
