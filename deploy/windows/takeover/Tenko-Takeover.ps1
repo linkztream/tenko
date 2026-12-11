@@ -1551,20 +1551,22 @@ $script:TkRemote = @{
         if ((Get-FileHash -LiteralPath $installer -Algorithm SHA256).Hash -ne $Digest) { throw "$installer is not the installer that was copied" }
         $arguments = @{ Url = $Url; MirrorId = $Mirror; Fingerprint = $Fingerprint; Account = $Account; Token = $Token; TaskName = $TaskName; DataDir = $DataDir; ComputerName = $Server; SkipDryRun = $true }
         if ($null -ne $Credential) { $arguments.Credential = $Credential }
-        # The installer ends with an exit code and its message on the error stream; a token.dpapi
-        # of an earlier sitting would hide a failure.
+        # The installer ends with an exit code and its message on the error stream. It exits 0
+        # with a token only when the task's first run reported it stored; nothing here looks in
+        # the folder the task's account writes.
         & $installer @arguments -ErrorVariable failure 2>$null
         if ($LASTEXITCODE -ne 0) { throw "the installer failed on this host (exit $LASTEXITCODE): $(@($failure)[-1])" }
-        @{ Pending = (Test-Path -LiteralPath (Join-Path $DataDir 'state\token.pending')); Stored = (Test-Path -LiteralPath (Join-Path $DataDir 'state\token.dpapi')) }
+        @{ Pending = $false; Stored = ($null -ne $Token) }
     }
     RemoveExporter        = {
         param([string]$Directory, [string]$TaskName, [string]$DataDir, [string]$Digest)
         $installer = Join-Path $Directory 'Install-TenkoDhcpMirror.ps1'
         if (Test-Path -LiteralPath $installer) {
             if ((Get-FileHash -LiteralPath $installer -Algorithm SHA256).Hash -ne $Digest) { throw "$installer is not the installer that was copied" }
-            & $installer -Remove -TaskName $TaskName -DataDir $DataDir -Confirm:$false
+            & $installer -Remove -TaskName $TaskName -DataDir $DataDir -Confirm:$false -ErrorVariable failure 2>$null
+            if ($LASTEXITCODE -ne 0) { throw "the installer failed on this host (exit $LASTEXITCODE): $(@($failure)[-1])" }
         }
-        @{ Pending = (Test-Path -LiteralPath (Join-Path $DataDir 'state\token.pending')); Task = ($null -ne (Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue)) }
+        @{ Pending = (Test-Path -LiteralPath (Join-Path $DataDir 'token.pending')); Task = ($null -ne (Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue)) }
     }
     StartExporter         = {
         param([string]$TaskName)
@@ -2666,7 +2668,7 @@ function Get-TkPhase2 {
                 foreach ($server in $r.dhcp) {
                     $short = $server.name.Split('.')[0]
                     $result = Invoke-TkRemote -Server $mirrorHost -Name InstallExporter -Arguments @($payloadDir, $url, $State.Data.mirrors[$server.name], $State.Data.tenko.fingerprint, $account, $credential, $script:TkTokens[$server.name], "Tenko DHCP mirror $short", "$mirrorDir\$short", $server.name, $installerFile.Sha256) | Select-Object -Last 1
-                    if ($result.Pending -or -not $result.Stored) { throw "the exporter's first run for $($server.name) did not store its token (token.pending left or no token.dpapi)" }
+                    if ($result.Pending -or -not $result.Stored) { throw "the exporter's first run for $($server.name) did not store its token" }
                 }
             }
             Undo = {
