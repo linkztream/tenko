@@ -267,26 +267,31 @@ function Initialize-TrustedDirectory {
     # One level at a time: the .NET call gives its list to every missing parent too, and on a
     # folder that exists it returns without applying the list and without an error. A list
     # without D: is inherited, and then held to Test-TrustedPath.
-    param([string]$Path, [string]$Sddl)
+    # -AlsoOwner exists only for the non-elevated test of this function; the product passes none.
+    param([string]$Path, [string]$Sddl, [string]$AlsoOwner = '')
     if ($null -ne (Get-PathSecurity $Path)) { throw "$Path appeared while the install ran: find out who made it, remove it and run again" }
     $security = [System.Security.AccessControl.DirectorySecurity]::new()
     $security.SetSecurityDescriptorSddlForm($Sddl)
     if ($PSVersionTable.PSEdition -eq 'Desktop') { [void][System.IO.Directory]::CreateDirectory($Path, $security) }
     else { [void][System.IO.FileSystemAclExtensions]::CreateDirectory($security, $Path) }
-    if (-not (Test-SameSecurity (Get-Acl -LiteralPath $Path) $Sddl) -or (-not $Sddl.Contains('D:') -and -not (Test-TrustedPath (Get-PathSecurity $Path)))) {
+    if (-not (Test-SameSecurity (Get-Acl -LiteralPath $Path) $Sddl) -or (-not $Sddl.Contains('D:') -and -not (Test-TrustedPath (Get-PathSecurity $Path) $AlsoOwner))) {
         throw "$Path was not made with the owner and access list it needs: remove it and run again"
     }
 }
 
 function Test-SameSecurity {
     # Owner, protection and the explicit rules of a read-back against the list asked for, by
-    # meaning: Windows adds flags that grant nothing (a protected list reads back D:PAI).
+    # meaning: Windows adds flags that grant nothing (a protected list reads back D:PAI). A
+    # list without D: asks for an inherited list: not protected, no explicit rule (parsed, it
+    # would be a NULL DACL, which .NET shows as one explicit rule for Everyone).
     param([System.Security.AccessControl.FileSystemSecurity]$Actual, [string]$Sddl)
     $expected = ($Actual.GetType())::new()
     $expected.SetSecurityDescriptorSddlForm($Sddl)
     $sid = [System.Security.Principal.SecurityIdentifier]
-    $rules = { param($security) @($security.GetAccessRules($true, $false, $sid) | ForEach-Object { "$($_.IdentityReference) $([int]$_.FileSystemRights) $($_.AccessControlType) $($_.InheritanceFlags) $($_.PropagationFlags)" }) -join ';' }
-    return ($Actual.GetOwner($sid) -eq $expected.GetOwner($sid) -and $Actual.AreAccessRulesProtected -eq $expected.AreAccessRulesProtected -and (& $rules $Actual) -eq (& $rules $expected))
+    $rules = { param($security) @($security.GetAccessRules($true, $false, $sid) | ForEach-Object { "$($_.IdentityReference) $([int]$_.FileSystemRights) $($_.AccessControlType) $($_.InheritanceFlags) $($_.PropagationFlags)" } | Sort-Object) -join ';' }
+    $inherited = -not $Sddl.Contains('D:')
+    return ($Actual.GetOwner($sid) -eq $expected.GetOwner($sid) -and $Actual.AreAccessRulesProtected -eq ($expected.AreAccessRulesProtected -and -not $inherited) -and
+        (& $rules $Actual) -eq $(if ($inherited) { '' } else { & $rules $expected }))
 }
 
 function Protect-ExporterFile {
