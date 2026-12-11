@@ -150,7 +150,7 @@ Describe 'The task' {
         $calls = @{}
         Mock Register-ScheduledTask {
             $calls.register = @{ TaskName = $TaskName; TaskPath = $TaskPath; Action = $Action; Trigger = $Trigger; Settings = $Settings; Principal = $Principal; User = $User; Password = $Password; RunLevel = $RunLevel }
-            [pscustomobject]@{ TaskName = $TaskName }
+            [pscustomobject]@{ TaskName = $TaskName; State = 'Ready' }
         }
         Mock Unregister-ScheduledTask { $calls.unregister = @{ TaskName = $TaskName; TaskPath = $TaskPath } }
     }
@@ -176,7 +176,7 @@ Describe 'The task' {
     }
 
     It 'is registered under a group managed service account through a principal without a password, replacing an existing task' {
-        Mock Get-ScheduledTask { [pscustomobject]@{ TaskName = $TaskName } }
+        Mock Get-ScheduledTask { [pscustomobject]@{ TaskName = $TaskName; State = 'Ready' } }
         $calls.Clear()
         [void](Register-MirrorTask -TaskName 'Tenko DHCP mirror' -TaskPath '\Tenko\' -PowerShell 'pwsh.exe' -ScriptPath 'C:\x\Tenko-DhcpMirror.ps1' `
                 -AccountInfo @{ name = 'CORP\gmsa-mirror$'; gmsa = $true })

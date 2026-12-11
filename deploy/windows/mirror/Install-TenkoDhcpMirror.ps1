@@ -523,12 +523,12 @@ function Remove-Mirror {
         try {
             if ($dataMissing.Count -eq 0) {
                 [System.IO.File]::WriteAllText($forget, '')
-                $since = Get-RunStart
                 $deadline = [datetime]::UtcNow.AddSeconds($script:WaitSeconds)
                 while ((Get-ScheduledTask -TaskName $TaskName -TaskPath $TaskPath).State -eq 'Running') {
                     if ([datetime]::UtcNow -ge $deadline) { throw "the task $TaskPath$TaskName still runs $script:WaitSeconds s after it was stopped: end it in Task Scheduler (or end its account's powershell process), then run -Remove again" }
                     Start-Sleep -Seconds 1
                 }
+                $since = Get-RunStart
                 Start-ScheduledTask -TaskName $TaskName -TaskPath $TaskPath
                 $result = Wait-TaskResult -TaskName $TaskName -TaskPath $TaskPath -Since $since
                 $text = $(if ($null -eq $result) { "no result within $script:WaitSeconds s" } else { 'task result 0x{0:X}' -f $result })
