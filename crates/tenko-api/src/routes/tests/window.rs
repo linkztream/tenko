@@ -423,6 +423,35 @@ async fn after_the_window_a_run_creates_no_mirror_and_no_zone() {
     assert_refused(&reply, "condition");
 }
 
+/// A window that holds the takeover's jobs is not bound again: the re-bind is refused as the
+/// run's busy state (409 `migrate.run.busy`) and the run row, its jobs among it, is unchanged.
+#[tokio::test]
+async fn a_window_holding_jobs_is_not_bound_again() {
+    let run = ready(false, 2).await;
+    let shown = run.shown().await;
+    run.bind(Cookie(&run.admin), &shown)
+        .await
+        .assert_status(204);
+    let view = run.view().await;
+    let (mut row, _) = (view.get_typed(&RUNS, &run.run).expect("read")).expect("the run");
+    let jobs = vec![tenko_core::JobId::generate()];
+    row.window
+        .as_mut()
+        .expect("the window")
+        .jobs
+        .clone_from(&jobs);
+    let mut batch = WriteBatch::new(Principal::system(SystemComponent::Auth), Timestamp::now());
+    batch.put_typed(&RUNS, &run.run, &row).expect("encode");
+    run.env.store.propose(batch).await.expect("commit");
+    let before = run.revision().await;
+    let reply = run.bind(Cookie(&run.admin), &shown).await;
+    reply.assert_problem(409, tenko_core::migrate::codes::RUN_BUSY);
+    assert_eq!(run.revision().await, before, "nothing written");
+    let view = run.view().await;
+    let (row, _) = (view.get_typed(&RUNS, &run.run).expect("read")).expect("the run");
+    assert_eq!(row.window.expect("the window").jobs, jobs);
+}
+
 /// Moves the sign-in of the session `secret` to `at`.
 async fn signed_in_at(env: &TestEnv, secret: &str, at: Timestamp) {
     use tenko_auth::model::SESSIONS;
