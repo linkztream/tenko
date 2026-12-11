@@ -44,7 +44,14 @@ the `DhcpServer` module and nothing else, and download nothing.
   refuses to push when its account is a member of `Domain Admins`, `Enterprise Admins`,
   `Administrators`, `DHCP Administrators` or `DnsAdmins`, or is SYSTEM, so a convenient
   misconfiguration fails loudly instead of running the task with rights it does not need.
-  Registering the task grants the account the right to log on as a batch job.
+  The account needs the right **Log on as a batch job** (`SeBatchLogonRight`) on the host
+  that runs the task, a group managed service account as much as a user. Registering the
+  task grants it, unless a Group Policy defines that right for the host: the policy then
+  replaces the grant (on a member server it holds Administrators, Backup Operators and
+  Performance Log Users by default), and the task cannot start (0x80070569). Add the
+  account, or a group it is in, to that right in the policy (User Rights Assignment), run
+  `gpupdate /force`, then install. The install checks the task's first start and stops with
+  this remedy when the right is missing.
 
 ## Installing
 
@@ -260,12 +267,15 @@ stale after three missed minutes.
 .\Install-TenkoDhcpMirror.ps1 -Remove
 ```
 
-unregisters the task and deletes `%ProgramFiles%\Tenko\mirror\` and, in
-`%ProgramData%\Tenko\mirror\`, the configuration, the stored token, the state and the log;
-the directories of servers read over RPC stay there. For a task of a member server add `-ComputerName <name>` (or the same `-TaskName` and
-`-DataDir` as the install): that server's task and data directory go, and the exporter in
-`%ProgramFiles%\Tenko\mirror\` stays while the task of another server runs it. Deleting the
-mirror in Tenko deletes its service account and token.
+unregisters the task and deletes, by name, what the install and the exporter wrote:
+`config.json` in `%ProgramData%\Tenko\mirror\`, the stored token, `state.json` and the logs
+in its `state\` directory, and the exporter in `%ProgramFiles%\Tenko\mirror\`. A directory
+goes only when it is then empty, so the directories of servers read over RPC stay. When
+`state\` holds anything else, the remove leaves it in place and fails with exit code 1,
+naming the directory: inspect it and remove it by hand. For a task of a member server add
+`-ComputerName <name>` (or the same `-TaskName` and `-DataDir` as the install): that
+server's task and data directory go, and the exporter stays while the task of another
+server runs it. Deleting the mirror in Tenko deletes its service account and token.
 
 ## Running the tests
 

@@ -23,6 +23,7 @@ BeforeAll {
     function Register-ScheduledTask { param($TaskName, $TaskPath, $Action, $Trigger, $Settings, $Principal, $User, $Password, $RunLevel) }
     function Start-ScheduledTask { param($TaskName, $TaskPath) }
     function Stop-ScheduledTask { [CmdletBinding()] param($TaskName, $TaskPath) }
+    function Get-ScheduledTaskInfo { param($TaskName, $TaskPath) }
 }
 
 Describe 'The inputs' {
@@ -193,6 +194,7 @@ Describe 'Two DHCP servers read from one host' {
         $sourceDir = Join-Path $PSScriptRoot '..'
         Mock Resolve-AccountSid { [System.Security.Principal.SecurityIdentifier]::new('S-1-5-21-1-2-3-1200') }
         Mock Protect-MirrorDirectory {}
+        Mock Get-ScheduledTaskInfo { [pscustomobject]@{ LastTaskResult = [uint32]0 } }
         Mock Get-ScheduledTask {
             if ($TaskName) { if ($tasks.ContainsKey($TaskName)) { $tasks[$TaskName] } }
             else { @($tasks.Values) }
@@ -266,11 +268,33 @@ Describe 'Two DHCP servers read from one host' {
         $tasks.Count | Should -Be 0
         Test-Path -LiteralPath $installDir | Should -BeFalse
     }
+
+    It 'stops with the remedy when the account may not log on as a batch job, and deletes the plain token' {
+        Mock Get-ScheduledTaskInfo { [pscustomobject]@{ LastTaskResult = [uint32]2147943785 } }
+        Mock Wait-FirstRun { $null }
+        { Install-Server -Server 'dhcp3.corp.example.test' -Token 'tnk_three' -SkipDryRun 3>$null } | Should -Throw '*0x80070569*Log on as a batch job*SeBatchLogonRight*gpupdate*'
+        Test-Path -LiteralPath (Join-Path (Join-Path (Join-Path $TestDrive 'dhcp3.corp.example.test') 'state') 'token.pending') | Should -BeFalse
+    }
 }
 
 Describe 'A remove without -ComputerName' {
     BeforeAll {
         Mock Get-ScheduledTask {}
+    }
+
+    It 'deletes only the files the exporter writes, and fails naming the state directory when it holds anything else' -Skip:($env:OS -ne 'Windows_NT') {
+        $data = Join-Path $TestDrive 'planted'
+        $state = Join-Path $data 'state'
+        [void](New-Item -ItemType Directory -Path $state -Force)
+        foreach ($name in 'token.dpapi', 'token.pending', 'state.json', 'mirror-20261211.log') { Set-Content -LiteralPath (Join-Path $state $name) -Value 'x' }
+        $target = Join-Path $TestDrive 'elsewhere'
+        [void](New-Item -ItemType Directory -Path $target -Force)
+        Set-Content -LiteralPath (Join-Path $target 'keep.txt') -Value 'keep'
+        [void](New-Item -ItemType Junction -Path (Join-Path $state 'link') -Target $target)
+        { Remove-Mirror -InstallDir (Join-Path $TestDrive 'install') -DataDir $data -TaskName 'Tenko DHCP mirror' -TaskPath '\Tenko\' -Confirm:$false 6>$null } |
+            Should -Throw "*$state*inspect*"
+        Test-Path -LiteralPath (Join-Path $target 'keep.txt') | Should -BeTrue
+        @(Get-ChildItem -LiteralPath $state -Force | ForEach-Object { $_.Name }) | Should -Be @('link')
     }
 
     It 'removes the unnamed install''s own files and leaves the directories of the servers read over RPC' {
@@ -293,6 +317,50 @@ Describe 'A remove without -ComputerName' {
         Set-Content -LiteralPath (Join-Path $data 'config.json') -Value '{}'
         Remove-Mirror -InstallDir (Join-Path $TestDrive 'install') -DataDir $data -TaskName 'Tenko DHCP mirror' -TaskPath '\Tenko\' -Confirm:$false 6>$null
         Test-Path -LiteralPath $data | Should -BeFalse
+    }
+}
+
+Describe 'What the install takes as its own' {
+    It 'refuses a data directory it did not make that another account owns, or that is a link' -Skip:($env:OS -ne 'Windows_NT') {
+        $dir = Join-Path $TestDrive 'foreign'
+        [void](New-Item -ItemType Directory -Path $dir -Force)
+        { Assert-InstallDirectory $dir } | Should -Not -Throw
+        Assert-InstallDirectory (Join-Path $TestDrive 'not-there')
+        Mock Get-Acl { $acl = [System.Security.AccessControl.DirectorySecurity]::new(); $acl.SetOwner([System.Security.Principal.SecurityIdentifier]::new('S-1-5-21-1-2-3-1200')); $acl }
+        { Assert-InstallDirectory $dir } | Should -Throw "*$dir*S-1-5-21-1-2-3-1200*"
+        $link = Join-Path $TestDrive 'link'
+        [void](New-Item -ItemType Junction -Path $link -Target $dir)
+        Mock Get-Acl { $acl = [System.Security.AccessControl.DirectorySecurity]::new(); $acl.SetOwner([System.Security.Principal.SecurityIdentifier]::new('S-1-5-32-544')); $acl }
+        { Assert-InstallDirectory $link } | Should -Throw "*$link*link*"
+    }
+
+    It 'makes Administrators the owner of the directories it protects' -Skip:($env:OS -ne 'Windows_NT') {
+        $dir = Join-Path $TestDrive 'owned'
+        [void](New-Item -ItemType Directory -Path $dir -Force)
+        $set = @{}
+        Mock Set-Acl { $set.owner = $AclObject.GetOwner([System.Security.Principal.SecurityIdentifier]).Value }
+        Protect-MirrorDirectory -Path $dir -AccountSid ([System.Security.Principal.SecurityIdentifier]::new('S-1-5-21-1-2-3-1200'))
+        $set.owner | Should -Be 'S-1-5-32-544'
+    }
+
+    It 'reports a failure on the error stream and with exit code 1, so that a caller in another session sees it' {
+        $failure = $null
+        $badName = 'not a host name'
+        & (Join-Path (Join-Path $PSScriptRoot '..') 'Install-TenkoDhcpMirror.ps1') -Remove -ComputerName $badName -ErrorVariable failure 2>$null
+        $LASTEXITCODE | Should -Be 1
+        # The error variable also holds the errors the script caught; its report comes last.
+        "$(@($failure)[-1])" | Should -BeLike 'Install-TenkoDhcpMirror: *'
+    }
+
+    It 'checks a host name with the same expression as the exporter and the takeover script' {
+        $root = Join-Path (Join-Path $PSScriptRoot '..') '..'
+        $found = foreach ($file in (Join-Path $root 'mirror\Install-TenkoDhcpMirror.ps1'), (Join-Path $root 'mirror\Tenko-DhcpMirror.ps1'), (Join-Path $root 'takeover\Tenko-Takeover.ps1')) {
+            # The expression whose last label must hold a letter, so that no address passes.
+            $all = @([regex]::Matches([System.IO.File]::ReadAllText($file), "'\^\(\?=\.\{1,253\}\$\)[^']*\(\?=\[A-Za-z0-9-\]\*\[A-Za-z\]\)[^']*'") | ForEach-Object { $_.Value })
+            $all.Count | Should -Be 1 -Because "$file checks a host name with it in one place"
+            $all[0]
+        }
+        @($found | Select-Object -Unique).Count | Should -Be 1
     }
 }
 
