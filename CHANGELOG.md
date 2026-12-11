@@ -6,6 +6,7 @@ All notable changes to Tenko DDI are recorded here, one section per release, in 
 
 ### Added
 
+- The Windows DHCP mirror can run on a member server: `Install-TenkoDhcpMirror.ps1 -ComputerName <FQDN>` registers a task that reads that DHCP server over RPC, with a task and a data directory of its own per server (`\Tenko\Tenko DHCP mirror <name>`, `%ProgramData%\Tenko\mirror\<name>\`), so that one host carries several servers' mirrors without sharing a token or a sequence; `-Remove` keeps the exporter while another server's task runs it. `-SkipDryRun` leaves out the install's dry run, for an install through a remote session. The exporter takes `-ComputerName` or the configuration's `computer`, reports that server as the source, and keeps its state beside the configuration file it is given. The install now writes the token to `token.pending` from the secure string's characters, and refuses a token with a character outside ASCII.
 - The Windows DHCP mirror exporter sends the server's DHCPv4 interface bindings (`dhcp.bindings`: each interface's address and whether the server answers on it), read with `Get-DhcpServerv4Binding` before the scopes and the leases. A read that fails, or a row it cannot carry, leaves the field out as not read and is logged with the cmdlet and the error category; the rest of the push is unchanged.
 
 ### Changed

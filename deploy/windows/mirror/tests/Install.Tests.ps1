@@ -21,6 +21,8 @@ BeforeAll {
     function Get-ScheduledTask { [CmdletBinding()] param($TaskName, $TaskPath) }
     function Unregister-ScheduledTask { [CmdletBinding(SupportsShouldProcess)] param($TaskName, $TaskPath) if ($PSCmdlet.ShouldProcess($TaskName)) { $null = $TaskPath } }
     function Register-ScheduledTask { param($TaskName, $TaskPath, $Action, $Trigger, $Settings, $Principal, $User, $Password, $RunLevel) }
+    function Start-ScheduledTask { param($TaskName, $TaskPath) }
+    function Stop-ScheduledTask { [CmdletBinding()] param($TaskName, $TaskPath) }
 }
 
 Describe 'The inputs' {
@@ -54,6 +56,21 @@ Describe 'The inputs' {
         { Test-AccountName -Account 'svc-tenko-mirror' } | Should -Throw '*DOMAIN\name*'
         { Test-AccountName -Account 'CORP\other' -Credential $credential } | Should -Throw '*not for*'
     }
+
+    It 'takes the DHCP server to read as a fully qualified name only, lowercase' {
+        Test-ComputerName 'DHCP1.corp.example.test' | Should -Be 'dhcp1.corp.example.test'
+        foreach ($bad in 'dhcp1', '192.0.2.10', 'dhcp1.corp.example.test;calc', 'dhcp1 .corp.example.test', '"dhcp1".corp.example.test', 'dhcp1.corp.example.test"', '') {
+            { Test-ComputerName $bad } | Should -Throw '*not a fully qualified host name*'
+        }
+    }
+
+    It 'names one task and one data directory per DHCP server' {
+        $server = 'dhcp1.corp.example.test'
+        Get-DefaultTaskName | Should -Be 'Tenko DHCP mirror'
+        Get-DefaultTaskName -ComputerName $server | Should -Be 'Tenko DHCP mirror dhcp1.corp.example.test'
+        Get-DefaultDataDir | Should -Be (Join-Path (Join-Path $env:ProgramData 'Tenko') 'mirror')
+        Get-DefaultDataDir -ComputerName $server | Should -Be (Join-Path (Join-Path (Join-Path $env:ProgramData 'Tenko') 'mirror') 'dhcp1.corp.example.test')
+    }
 }
 
 Describe 'What the install writes' {
@@ -63,6 +80,10 @@ Describe 'What the install writes' {
         $config.url | Should -Be 'https://tenko1.corp.example.test:8443'
         $config.mirror | Should -Be '01JC3V9Q7E'
         $config.fingerprint | Should -Be (('AB:' * 31) + 'AB')
+        $config.PSObject.Properties.Name | Should -Not -Contain 'computer'
+        $server = 'dhcp1.corp.example.test'
+        $text = Get-MirrorConfigText -Url 'https://tenko1.corp.example.test:8443' -MirrorId '01JC3V9Q7E' -Fingerprint (('AB:' * 31) + 'AB') -ComputerName $server
+        ($text | ConvertFrom-Json).computer | Should -Be 'dhcp1.corp.example.test'
     }
 
     It 'leaves the token as token.pending for the first run' {
@@ -73,6 +94,17 @@ Describe 'What the install writes' {
         Get-Content -LiteralPath $path -Raw | Should -Be 'tnk-mirror-token'
         { Write-PendingToken -StateDir $dir -Token (ConvertTo-SecureString -String 'two words' -AsPlainText -Force) } | Should -Throw '*whitespace*'
         { Write-PendingToken -StateDir $dir -Token (ConvertTo-SecureString -String ' ' -AsPlainText -Force) } | Should -Throw '*empty*'
+        { Write-PendingToken -StateDir $dir -Token (ConvertTo-SecureString -String ('tnk-' + [char]0xE9) -AsPlainText -Force) } | Should -Throw '*ASCII*'
+    }
+
+    It 'writes the token from the secure string''s characters, never through a cmdlet parameter' {
+        Mock Set-Content { throw 'the token went through Set-Content' }
+        Mock Add-Content { throw 'the token went through Add-Content' }
+        Mock Out-File { throw 'the token went through Out-File' }
+        $dir = Join-Path $TestDrive 'bytes'
+        [void](New-Item -ItemType Directory -Path $dir -Force)
+        $path = Write-PendingToken -StateDir $dir -Token (ConvertTo-SecureString -String 'tnkc_AbC-123' -AsPlainText -Force)
+        [System.IO.File]::ReadAllBytes($path) | Should -Be ([System.Text.Encoding]::ASCII.GetBytes('tnkc_AbC-123'))
     }
 
     It 'stores the token with DPAPI for the account on the first run and deletes the plain file' -Skip:($env:OS -ne 'Windows_NT') {
@@ -96,6 +128,12 @@ Describe 'What the install writes' {
         $arguments | Should -Match '-NonInteractive'
         $arguments | Should -Match '-File "C:\\Program Files\\Tenko\\mirror\\Tenko-DhcpMirror\.ps1"'
         $arguments | Should -Not -Match '-Once'
+    }
+
+    It 'points the task at its own configuration, which names the server; the name is never on the command line' {
+        $arguments = Get-TaskArgumentText -ScriptPath 'C:\Program Files\Tenko\mirror\Tenko-DhcpMirror.ps1' -ConfigPath 'C:\ProgramData\Tenko\mirror\dhcp1.corp.example.test\config.json'
+        $arguments | Should -Match '-File "C:\\Program Files\\Tenko\\mirror\\Tenko-DhcpMirror\.ps1" -ConfigPath "C:\\ProgramData\\Tenko\\mirror\\dhcp1\.corp\.example\.test\\config\.json"$'
+        $arguments | Should -Not -Match '-ComputerName'
     }
 }
 
@@ -142,5 +180,113 @@ Describe 'The task' {
         $registered.User | Should -BeNullOrEmpty
         $registered.Password | Should -BeNullOrEmpty
         $registered.Action.Execute | Should -Be 'pwsh.exe'
+    }
+}
+
+Describe 'Two DHCP servers read from one host' {
+    # The whole install with the ScheduledTasks stubs, the account and the access lists left
+    # out, and the task's first run played by moving token.pending to token.dpapi.
+    BeforeAll {
+        $tasks = @{}
+        $dryRuns = [System.Collections.Generic.List[string]]::new()
+        $installDir = Join-Path $TestDrive 'install'
+        $sourceDir = Join-Path $PSScriptRoot '..'
+        Mock Resolve-AccountSid { [System.Security.Principal.SecurityIdentifier]::new('S-1-5-21-1-2-3-1200') }
+        Mock Protect-MirrorDirectory {}
+        Mock Get-ScheduledTask {
+            if ($TaskName) { if ($tasks.ContainsKey($TaskName)) { $tasks[$TaskName] } }
+            else { @($tasks.Values) }
+        }
+        Mock Register-ScheduledTask {
+            $tasks[$TaskName] = [pscustomobject]@{ TaskName = $TaskName; TaskPath = $TaskPath; Actions = @([pscustomobject]@{ Arguments = $Action.Argument }) }
+            $tasks[$TaskName]
+        }
+        Mock Unregister-ScheduledTask { $tasks.Remove($TaskName) }
+        Mock Wait-FirstRun {
+            $pending = Join-Path $StateDir 'token.pending'
+            if (Test-Path -LiteralPath $pending) { Move-Item -LiteralPath $pending -Destination (Join-Path $StateDir 'token.dpapi') -Force }
+            'seq=1 answer=200'
+        }
+        # The dry run, called as the interpreter would be.
+        function Invoke-FakeExporter { $dryRuns.Add(($args -join ' ')); $global:LASTEXITCODE = 0; '{"dhcp":{"scopes":[],"leases":[]},"losses":{"entries":[]}}' }
+        function Install-Server {
+            param([string]$Server, [string]$Token, [switch]$SkipDryRun)
+            $install = @{
+                Url = 'https://tenko1.corp.example.test:8443'; MirrorId = "m-$($Server.Split('.')[0])"; Fingerprint = ('ab' * 32)
+                Account = 'CORP\gmsa-mirror$'; PowerShell = 'Invoke-FakeExporter'; InstallDir = $installDir
+                DataDir = Join-Path $TestDrive $Server; TaskName = (Get-DefaultTaskName -ComputerName $Server); TaskPath = '\Tenko\'
+                SourceDir = $sourceDir; ComputerName = $Server; SkipDryRun = $SkipDryRun
+            }
+            if ($Token) { $install.Token = ConvertTo-SecureString -String $Token -AsPlainText -Force }
+            Install-Mirror @install 6>$null
+        }
+    }
+
+    It 'gives each server a task and a data directory of its own, the server named in its configuration only' {
+        [void](Install-Server -Server 'dhcp1.corp.example.test' -Token 'tnk_one' -SkipDryRun)
+        [void](Install-Server -Server 'dhcp2.corp.example.test' -Token 'tnk_two' -SkipDryRun)
+        @($tasks.Keys | Sort-Object) | Should -Be @('Tenko DHCP mirror dhcp1.corp.example.test', 'Tenko DHCP mirror dhcp2.corp.example.test')
+        foreach ($server in 'dhcp1.corp.example.test', 'dhcp2.corp.example.test') {
+            $config = Join-Path (Join-Path $TestDrive $server) 'config.json'
+            (Get-Content -LiteralPath $config -Raw | ConvertFrom-Json).computer | Should -Be $server
+            $task = $tasks["Tenko DHCP mirror $server"]
+            $task.Actions[0].Arguments | Should -BeLike "*-ConfigPath `"$config`""
+            $task.Actions[0].Arguments | Should -Not -Match '-ComputerName'
+        }
+        Get-Content -LiteralPath (Join-Path (Join-Path (Join-Path $TestDrive 'dhcp1.corp.example.test') 'state') 'token.dpapi') -Raw | Should -Be 'tnk_one'
+        Get-Content -LiteralPath (Join-Path (Join-Path (Join-Path $TestDrive 'dhcp2.corp.example.test') 'state') 'token.dpapi') -Raw | Should -Be 'tnk_two'
+    }
+
+    It 'skips exactly the dry run with -SkipDryRun, and otherwise reads through the server''s own configuration' {
+        $dryRuns.Clear()
+        [void](Install-Server -Server 'dhcp1.corp.example.test' -SkipDryRun)
+        $dryRuns.Count | Should -Be 0
+        Should -Invoke Register-ScheduledTask -ParameterFilter { $TaskName -eq 'Tenko DHCP mirror dhcp1.corp.example.test' }
+        [void](Install-Server -Server 'dhcp1.corp.example.test')
+        $dryRuns.Count | Should -Be 1
+        $dryRuns[0] | Should -BeLike "*-Once -ConfigPath $(Join-Path (Join-Path $TestDrive 'dhcp1.corp.example.test') 'config.json')"
+    }
+
+    It 'installs again in place: the same task, the other server''s token and state untouched' {
+        $other = Join-Path (Join-Path (Join-Path $TestDrive 'dhcp2.corp.example.test') 'state') 'token.dpapi'
+        $before = (Get-Item -LiteralPath $other).LastWriteTimeUtc
+        [void](Install-Server -Server 'dhcp1.corp.example.test' -Token 'tnk_one_new' -SkipDryRun)
+        $tasks.Count | Should -Be 2
+        Get-Content -LiteralPath (Join-Path (Join-Path (Join-Path $TestDrive 'dhcp1.corp.example.test') 'state') 'token.dpapi') -Raw | Should -Be 'tnk_one_new'
+        Get-Content -LiteralPath $other -Raw | Should -Be 'tnk_two'
+        (Get-Item -LiteralPath $other).LastWriteTimeUtc | Should -Be $before
+    }
+
+    It 'removes one server''s task and directory and keeps the exporter while the other task runs it' {
+        Remove-Mirror -InstallDir $installDir -DataDir (Join-Path $TestDrive 'dhcp1.corp.example.test') -TaskName 'Tenko DHCP mirror dhcp1.corp.example.test' -TaskPath '\Tenko\' -Confirm:$false 6>$null
+        @($tasks.Keys) | Should -Be @('Tenko DHCP mirror dhcp2.corp.example.test')
+        Test-Path -LiteralPath (Join-Path $TestDrive 'dhcp1.corp.example.test') | Should -BeFalse
+        Test-Path -LiteralPath (Join-Path $installDir 'Tenko-DhcpMirror.ps1') | Should -BeTrue
+        Remove-Mirror -InstallDir $installDir -DataDir (Join-Path $TestDrive 'dhcp2.corp.example.test') -TaskName 'Tenko DHCP mirror dhcp2.corp.example.test' -TaskPath '\Tenko\' -Confirm:$false 6>$null
+        $tasks.Count | Should -Be 0
+        Test-Path -LiteralPath $installDir | Should -BeFalse
+    }
+}
+
+Describe 'The takeover script''s contract with this installer' -Skip:($env:OS -ne 'Windows_NT') {
+    # The takeover script runs on Windows only; its guard reads this installer's parameter block.
+    BeforeAll {
+        $installer = Join-Path (Join-Path $PSScriptRoot '..') 'Install-TenkoDhcpMirror.ps1'
+        . (Join-Path (Join-Path (Join-Path (Join-Path $PSScriptRoot '..') '..') 'takeover') 'Tenko-Takeover.ps1')
+    }
+
+    It 'passes the guard of phase 2, and every parameter the scripted install and removal pass is one of the installer''s' {
+        { Assert-TkInstallerContract -Path $installer } | Should -Not -Throw
+        $have = @((Get-Command -Name $installer).Parameters.Keys)
+        # The splatted table is the one with the URL; the other is the block's answer.
+        $install = @($script:TkRemote.InstallExporter.Ast.FindAll({ param($node) $node -is [System.Management.Automation.Language.HashtableAst] }, $true) |
+                Where-Object { @($_.KeyValuePairs | ForEach-Object { $_.Item1.Extent.Text }) -contains 'Url' } |
+                ForEach-Object { $_.KeyValuePairs | ForEach-Object { $_.Item1.Extent.Text } })
+        $remove = @($script:TkRemote.RemoveExporter.Ast.FindAll({ param($node) $node -is [System.Management.Automation.Language.CommandAst] -and $node.CommandElements[0].Extent.Text -eq '$installer' }, $true) |
+                ForEach-Object { $_.CommandElements } | Where-Object { $_ -is [System.Management.Automation.Language.CommandParameterAst] } | ForEach-Object { $_.ParameterName })
+        $passed = $install + 'Credential' + $remove
+        $passed | Should -Contain 'ComputerName'
+        $passed | Should -Contain 'Remove'
+        foreach ($name in $passed) { $have | Should -Contain $name }
     }
 }
