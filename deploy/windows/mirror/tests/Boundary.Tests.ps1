@@ -100,6 +100,23 @@
 #    | account before...', 'logs no refusal into state' | everywhere
 # 30 | the exporter / parsed / no delete of a token.pending in state | 'touches no token.pending
 #    | in state' | everywhere; the takeover's part in ..\..\takeover\tests\Boundary.Tests.ps1
+# 31 | the exporter's list / the real Set-Acl and read-back on a temp file, the current user as
+#    | owner through -Sddl (default: the product's list) / no refusal, the list as given |
+#    | 'sets an exporter''s list with the real Set-Acl...' | Windows, not elevated. Also real,
+#    | not elevated: Initialize-TrustedDirectory ('makes a level with its list...'), and
+#    | Get-MissingLevel with Get-PathSecurity ('passes the system''s own folders...', 'refuses
+#    | a level that a user made', 'refuses a level that is a link'). Only elevated: a level of
+#    | the product's own lists (owner Administrators) and a whole install or remove.
+# 32 | the exporter's list fails at install / install twice / no data directory after the
+#    | first; the second not refused | 'leaves no data directory when...' | everywhere (faked)
+# 33 | result 7 at install; the README / install, parsed / a privileged group named beside batch
+#    | logon and the DHCP read | 'names a privileged task account...' (both) | everywhere
+# 34 | a healthy install / its output / one line naming the mirror card and the last result 5 |
+#    | 'tells after a healthy install...'; an empty data directory / install / refused as
+#    | "empty", not "earlier or unfinished", nothing written | 'refuses an empty data
+#    | directory...' | everywhere (faked)
+# 35 | the "no state" check / parsed / only a name listing of the data directory compared with
+#    | the bare name | 'passes state only to...' | everywhere
 #
 # Exit codes: the script turns every throw of Install-Mirror and Remove-Mirror into exit 1
 # (tested in Install.Tests.ps1), so "exit 1" is asserted here as a throw. The tests call
@@ -311,7 +328,8 @@ Describe 'The installer''s source' {
         }
         $isState = {
             param($node)
-            if ($node -is [System.Management.Automation.Language.StringConstantExpressionAst]) { return ($node.Value -ieq 'state' -or $node.Value -match '(?i)[\\/]state$') }
+            # The bare name, also as an anchored pattern ('^state$'), or a path ending in it.
+            if ($node -is [System.Management.Automation.Language.StringConstantExpressionAst]) { return ($node.Value -match '(?i)^\^?state\$?$' -or $node.Value -match '(?i)[\\/]state$') }
             if ($node -is [System.Management.Automation.Language.ExpandableStringExpressionAst]) { return ($node.Value -match '(?i)^\S*[\\/]state$') }
             if ($node -is [System.Management.Automation.Language.VariableExpressionAst]) { return $tainted.Contains((& $nameOf $node)) }
             return $false
@@ -326,6 +344,15 @@ Describe 'The installer''s source' {
                 if ($loop.Condition.Find({ param($node) & $isState $node }, $true)) { [void]$tainted.Add((& $nameOf $loop.Variable)) }
             }
         } while ($tainted.Count -ne $before)
+        # The one allowed look at state's existence: a name listing of the data directory
+        # (Get-ChildItem -Name into a variable) compared with the bare name. It reads the data
+        # directory only, never state; every other use of the name is held to the rule below.
+        $listings = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+        foreach ($assignment in $ast.FindAll({ param($node) $node -is [System.Management.Automation.Language.AssignmentStatementAst] }, $true)) {
+            $listing = $assignment.Right.Find({ param($node) $node -is [System.Management.Automation.Language.CommandAst] -and $node.GetCommandName() -eq 'Get-ChildItem' -and @($node.CommandElements | Where-Object { $_ -is [System.Management.Automation.Language.CommandParameterAst] -and $_.ParameterName -eq 'Name' }).Count -eq 1 }, $true)
+            if ($listing -and $assignment.Left -is [System.Management.Automation.Language.VariableExpressionAst]) { [void]$listings.Add((& $nameOf $assignment.Left)) }
+        }
+        $compares = 'Icontains', 'Inotcontains', 'Ccontains', 'Cnotcontains', 'Imatch', 'Inotmatch', 'Cmatch', 'Cnotmatch', 'Ieq', 'Ceq', 'Ine', 'Cne'
 
         $uses = @($ast.FindAll({ param($node) & $isState $node }, $true) | Where-Object {
                 -not ($_.Parent -is [System.Management.Automation.Language.AssignmentStatementAst] -and $_.Parent.Left -eq $_) -and
@@ -348,6 +375,8 @@ Describe 'The installer''s source' {
             while ($null -eq $verdict) {
                 if ($null -eq $node) { $verdict = "state is used outside a create or remove call: $where"; break }
                 if ($node -is [System.Management.Automation.Language.AssignmentStatementAst] -or ($node -is [System.Management.Automation.Language.ForEachStatementAst] -and $node.Condition -eq $child)) { $verdict = 'ok'; break }
+                if ($node -is [System.Management.Automation.Language.BinaryExpressionAst] -and $use -is [System.Management.Automation.Language.StringConstantExpressionAst] -and $node.Right -eq $use -and
+                    $compares -contains [string]$node.Operator -and $node.Left -is [System.Management.Automation.Language.VariableExpressionAst] -and $listings.Contains((& $nameOf $node.Left))) { $verdict = 'ok'; break }
                 if ($node -is [System.Management.Automation.Language.CommandAst]) {
                     $name = $node.GetCommandName()
                     if ($name -eq 'Join-Path') {
@@ -430,6 +459,23 @@ Describe 'The installer''s source' {
                     ($node -is [System.Management.Automation.Language.VariableExpressionAst] -and $node.VariablePath.UserPath -match '(?i)^env:(ProgramData|ALLUSERSPROFILE)$')
                 }, $true) | ForEach-Object { "$($_.Extent.Text) (line $($_.Extent.StartLineNumber))" })
         $found | Should -BeNullOrEmpty
+    }
+
+    It 'names a privileged task account beside batch logon and the DHCP read where the token was not stored' {
+        $failed = @($strings | Where-Object { $_.Value -match '(?i)did not store the token' })
+        $failed | Should -Not -BeNullOrEmpty
+        foreach ($string in $failed) {
+            $string.Value | Should -Match '(?i)privileged group' -Because "line $($string.Extent.StartLineNumber) names the cause"
+            $string.Value | Should -Match '(?i)batch'
+            $string.Value | Should -Match '(?i)DHCP'
+        }
+        # The README's paragraph that says what 7 means at install.
+        $readme = [System.IO.File]::ReadAllText((Join-Path $mirrorDir 'README.md')) -replace "`r", ''
+        $paragraph = @($readme -split "`n`n" | Where-Object { $_ -match '7 means' })
+        $paragraph | Should -Not -BeNullOrEmpty
+        $paragraph -join "`n" | Should -Match '(?i)privileged group'
+        $paragraph -join "`n" | Should -Match '(?i)batch'
+        $paragraph -join "`n" | Should -Match '(?i)DHCP'
     }
 }
 
@@ -559,11 +605,12 @@ Describe 'The installer with its file-system checks faked' {
             $installDir = Join-Path (Join-Path $TestDrive ([guid]::NewGuid().ToString('N'))) 'mirror'
             $dataDir = Join-Path $installDir 'local'
             [void](New-Item -ItemType Directory -Path $dataDir -Force)
-            if ($Shape -ne 'no-state') { [void](New-Item -ItemType Directory -Path (Join-Path $dataDir 'state')) }
+            if ($Shape -notin 'no-state', 'empty') { [void](New-Item -ItemType Directory -Path (Join-Path $dataDir 'state')) }
             $config = Join-Path $dataDir 'config.json'
             switch ($Shape) {
                 'no-account' { Set-Content -LiteralPath $config -Value '{"url":"https://tenko1.corp.example.test:8443","mirror":"m1","fingerprint":"AB"}' -Encoding ASCII }
                 'no-config' {}
+                'empty' {}
                 default { Set-Content -LiteralPath $config -Value $currentConfig -Encoding ASCII }
             }
             $script:Faked = @{ InstallDir = $installDir; DataDir = $dataDir; State = (Join-Path $dataDir 'state'); Config = $config }
@@ -719,6 +766,123 @@ Describe 'The installer with its file-system checks faked' {
             $result.Error | Should -Not -BeNullOrEmpty
             Test-Path -LiteralPath $layout.Config | Should -BeTrue -Because 'config.json is deleted last'
         }
+
+        # Read as a refusal: accepting it would adopt a list the installer did not set.
+        It 'refuses an empty data directory an administrator made, in its own words, before it writes anything' {
+            $layout = New-FakedLayout -Shape 'empty'
+            $before = Get-PlainSnapshot $layout.InstallDir
+            $result = Invoke-FakedInstall -Layout $layout
+            $result.Error | Should -Not -BeNullOrEmpty
+            $result.Error.Exception.Message | Should -BeLike "*$($layout.DataDir)*"
+            $result.Error.Exception.Message | Should -Match '(?i)\bempty\b'
+            $result.Error.Exception.Message | Should -Not -Match '(?i)earlier or unfinished'
+            Get-PlainSnapshot $layout.InstallDir | Should -Be $before
+            Should -Invoke Register-ScheduledTask -Times 0 -Exactly
+        }
+    }
+
+    Context 'The order and the operator''s view' {
+        It 'leaves no data directory when the exporter''s list fails, so that the next install is not refused' {
+            $installDir = Join-Path (Join-Path $TestDrive ([guid]::NewGuid().ToString('N'))) 'mirror'
+            [void](New-Item -ItemType Directory -Path $installDir -Force)
+            $dataDir = Join-Path $installDir 'local'
+            $layout = @{ InstallDir = $installDir; DataDir = $dataDir; State = (Join-Path $dataDir 'state'); Config = (Join-Path $dataDir 'config.json') }
+            $script:Faked = $layout
+            # A fresh data directory: its missing levels are made as plain folders here.
+            Mock Get-MissingLevel { if (-not (Test-Path -LiteralPath $Path)) { $Path } }
+            Mock Initialize-TrustedDirectory { [void](New-Item -ItemType Directory -Path $Path) }
+            Mock Protect-ExporterFile { if ($script:ProtectFails) { throw 'the list did not take' } }
+            $script:ProtectFails = $true
+            $first = Invoke-FakedInstall -Layout $layout
+            $first.Error | Should -Not -BeNullOrEmpty
+            Test-Path -LiteralPath $dataDir | Should -BeFalse -Because 'the exporter is copied and protected before the data directory is made'
+            $script:ProtectFails = $false
+            $second = Invoke-FakedInstall -Layout $layout
+            $second.Error | Should -BeNullOrEmpty
+        }
+
+        It 'names a privileged task account among the causes when the first run did not store the token' {
+            $script:TaskResult = 7
+            $result = Invoke-FakedInstall -Layout (New-FakedLayout)
+            $result.Error | Should -Not -BeNullOrEmpty
+            $result.Error.Exception.Message | Should -Match '(?i)privileged group'
+            $result.Error.Exception.Message | Should -Match '(?i)batch'
+            $result.Error.Exception.Message | Should -Match '(?i)DHCP'
+        }
+
+        It 'tells after a healthy install where a refused token shows: the mirror card and the task''s last result' {
+            $result = Invoke-FakedInstall -Layout (New-FakedLayout)
+            $result.Error | Should -BeNullOrEmpty
+            @($result.Records | Where-Object { $_ -match '(?i)mirror card' -and $_ -match '(?i)last result' -and $_ -match '\b5\b' }) | Should -Not -BeNullOrEmpty
+        }
+    }
+}
+
+Describe 'The installer''s file-system functions on real files, not elevated' -Skip:(-not $windows) {
+    BeforeAll {
+        . $installerPath
+        $me = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+        $script:Made = @()
+        # Below the system drive's root, where any user may make a folder: no elevation needed.
+        function New-RootPath { return (Join-Path ($env:SystemDrive + '\') ('tenko-boundary-' + [guid]::NewGuid().ToString('N'))) }
+    }
+
+    AfterEach {
+        foreach ($path in @($script:Made)) { if ($path) { Remove-TestTree $path } }
+        $script:Made = @()
+    }
+
+    It 'sets an exporter''s list with the real Set-Acl and accepts its own read-back' {
+        # The seam: the list as a parameter, the product's list by default; here the current
+        # user is the owner, which needs no elevation.
+        $parameter = (Get-Command Protect-ExporterFile).ScriptBlock.Ast.Body.ParamBlock.Parameters | Where-Object { $_.Name.VariablePath.UserPath -eq 'Sddl' }
+        $parameter | Should -Not -BeNullOrEmpty -Because 'Protect-ExporterFile takes -Sddl'
+        $parameter.DefaultValue.Extent.Text | Should -Be '$script:ExporterSddl'
+        $file = Join-Path $TestDrive 'Tenko-DhcpMirror.ps1'
+        [System.IO.File]::WriteAllText($file, '# exporter')
+        $sddl = "O:$($me)D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;0x1200a9;;;BU)(A;;FA;;;$me)"
+        { Protect-ExporterFile -Path $file -Sddl $sddl } | Should -Not -Throw
+        $shape = Get-AclShape (Get-Acl -LiteralPath $file).Sddl
+        $expected = Get-AclShape $sddl
+        $shape.Owner | Should -Be $expected.Owner
+        $shape.Protected | Should -BeTrue
+        $shape.Entries | Should -Be $expected.Entries
+    }
+
+    It 'makes a level with its list and refuses one that is already there' {
+        $path = New-RootPath
+        $script:Made = @($path)
+        $sddl = "O:$($me)D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;$me)"
+        { Initialize-TrustedDirectory -Path $path -Sddl $sddl } | Should -Not -Throw
+        $shape = Get-AclShape (Get-Acl -LiteralPath $path).Sddl
+        $shape.Owner | Should -Be $me
+        $shape.Protected | Should -BeTrue
+        $shape.Entries | Should -Be (Get-AclShape $sddl).Entries
+        { Initialize-TrustedDirectory -Path $path -Sddl $sddl } | Should -Throw '*appeared while the install ran*'
+    }
+
+    It 'passes the system''s own folders and returns the levels still to make' {
+        $guid = 'tenko-boundary-' + [guid]::NewGuid().ToString('N')
+        $path = Join-Path (Join-Path (Join-Path $env:SystemRoot 'System32') $guid) 'mirror'
+        @(Get-MissingLevel $path) | Should -Be @((Split-Path -Parent $path), $path)
+        Test-Path -LiteralPath (Split-Path -Parent $path) | Should -BeFalse
+    }
+
+    It 'refuses a level that a user made' {
+        $path = New-RootPath
+        $script:Made = @($path)
+        [void](New-Item -ItemType Directory -Path $path)
+        { Get-MissingLevel (Join-Path $path 'mirror') } | Should -Throw "*$path is not owned and written by*"
+    }
+
+    It 'refuses a level that is a link' {
+        $path = New-RootPath
+        $target = Join-Path $TestDrive 'target'
+        [void](New-Item -ItemType Directory -Path $target)
+        $script:Made = @($path)
+        New-Junction -Path $path -Target $target
+        { Get-MissingLevel (Join-Path $path 'mirror') } | Should -Throw "*$path is a link*"
+        Test-Path -LiteralPath (Join-Path $target 'mirror') | Should -BeFalse
     }
 }
 
