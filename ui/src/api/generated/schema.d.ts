@@ -4188,7 +4188,7 @@ export interface paths {
         put?: never;
         /**
          * Start a takeover run's window
-         * @description Scope: `migrate.write`, an interactive session that signed in within five minutes. A person starts the window of a takeover run (ADR 0038): for each DHCP server of the plan the run's mirror and the configuration hash the person was shown, which must be the stored one and the newest push this controller took since its start, with no open loss entry; the two mirrors of a two-server plan paired with each other; and every zone of the plan created by the run. From then on the run's delegated session creates no mirror and no zone; the script's phase 4 checks the bound configurations before any change. A later call replaces the window; the run's close ends it. Audited as `migrate.run.window`.
+         * @description Scope: `migrate.write`, an interactive session that signed in within five minutes. A person starts the window of a takeover run (ADR 0038): for each DHCP server of the plan the run's mirror and the configuration hash the person was shown, which must be the stored one and the newest push this controller took since its start, with no open loss entry; the two mirrors of a two-server plan paired with each other; and every zone of the plan created by the run. From then on the run's delegated session creates no mirror and no zone; the script's phase 4 checks the bound configurations before any change. A later call replaces the window, with no takeover job in it, once every takeover job of the window rolled back or was canceled; the run's close ends it. Audited as `migrate.run.window`.
          */
         post: operations["start_run_window"];
         delete?: never;
@@ -22355,6 +22355,8 @@ export interface components {
          *     person bound when they started it. Only a person replaces it; the run's close ends it.
          */
         RunWindow: {
+            /** @description The window's takeover jobs, one per scope of the plan, as the start wrote them. */
+            jobs?: string[];
             /** @description One entry per DHCP server of the plan: the run's mirror of it. */
             mirrors: components["schemas"]["WindowMirror"][];
             /**
@@ -47175,7 +47177,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
-            /** @description The run is not ready, `detail` says what to do (`migrate.run.binding`, `params.reason`: `missing` a server without its run mirror or without an entry for it; `hash` a hash that is not the stored one, or not that of the newest push this controller took since its start and within the mirror's stale time; `losses` open loss entries; `pair` mirrors not paired with each other; each with `params.server`; `extra` an entry that names no run mirror of the plan, or a second entry for one, with the plan's number of DHCP servers in `params.servers`; `zones` a plan zone the run did not create, `params.zone`); or the run changed meanwhile (`auth.conflict`) */
+            /** @description The run is not ready, `detail` says what to do (`migrate.run.binding`, `params.reason`: `missing` a server without its run mirror or without an entry for it; `hash` a hash that is not the stored one, or not that of the newest push this controller took since its start and within the mirror's stale time; `losses` open loss entries; `pair` mirrors not paired with each other; each with `params.server`; `extra` an entry that names no run mirror of the plan, or a second entry for one, with the plan's number of DHCP servers in `params.servers`; `zones` a plan zone the run did not create, `params.zone`); a takeover job of the window that is not final, committed, failed or gone keeps the window (`migrate.run.busy`, `params.jobs` names the window's jobs not rolled back or canceled); or the run changed meanwhile (`auth.conflict`) */
             409: {
                 headers: {
                     [name: string]: unknown;
