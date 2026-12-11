@@ -1956,8 +1956,9 @@ async fn an_absent_lease_must_end_within_sixty_seconds() {
     }
 }
 
-/// Rows 46-47: a skip in the delta that step 3 did not make (by the lease's address) is
-/// refused with the list and the jobs wait; the same skip made by step 3 is not new.
+/// Rows 46-47: a skip in the delta that step 3 did not make (here at an address step 3 did
+/// not see) is refused with the list and the jobs wait; the same skip made by step 3 is not
+/// new.
 #[tokio::test]
 async fn a_new_skip_in_the_delta_is_refused() {
     for known in [false, true] {
@@ -2057,6 +2058,320 @@ async fn a_push_during_the_delta_is_refused_as_moved() {
     lab.assert_pending().await;
 }
 
+impl Lab {
+    /// A DHCID of client `client` at `owner` in `zone`, and an A of `address` there when
+    /// given, as Windows left them.
+    async fn dhcid_at(&self, zone: ZoneId, owner: &str, client: u8, address: Option<Ipv4Addr>) {
+        let owner = name(owner);
+        let key = ClientKey {
+            htype: 1,
+            chaddr: HexBytes(mac(client).to_vec()),
+            client_id: None,
+        };
+        let mut data = vec![(
+            DHCID,
+            RecordData::Unknown {
+                rtype: DHCID,
+                data: HexBytes(dhcid(&key, &owner)),
+            },
+        )];
+        if let Some(address) = address {
+            data.push((Rtype::A, RecordData::A { address }));
+        }
+        let stamp = Stamp::new(self.clock.now(), Principal::system(SystemComponent::Dns));
+        self.write(|batch| {
+            for (rtype, data) in data {
+                let set = RrSet {
+                    zone,
+                    scope: ScopeName::DEFAULT,
+                    name: owner.clone(),
+                    rtype,
+                    ttl: 1_200,
+                    rdata: vec![Rdata::from_data(&data)],
+                    origin: Origin::Transfer,
+                    key: None,
+                    principal: None,
+                    updated: stamp.clone(),
+                };
+                batch.put_typed(&RRSETS, &set.key(), &set).expect("rrset");
+            }
+        })
+        .await;
+    }
+
+    /// What the chunks of the adoption audited as skipped (`item=code`), for a message.
+    async fn adopt_skips(&self) -> Vec<String> {
+        let view = self.view().await;
+        (view.scan_typed(&AUDIT, KeyRange::all(), usize::MAX, false))
+            .expect("audit")
+            .into_iter()
+            .filter(|(_, record, _)| record.draft.action.as_str() == "migrate.takeover.adopt")
+            .filter_map(|(_, record, _)| record.draft.details.context.get("skipped").cloned())
+            .collect()
+    }
+}
+
+/// How Windows gives the address step 3 adopted (whose name step 3 skipped) to another
+/// client before the notice, in [`a_new_skipped_item_at_a_known_address_is_refused`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Reuse {
+    /// Nothing changes: the delta skips the same name again.
+    Same,
+    /// Client 3 takes the address, which IPAM now reserves for client 9: its lease skips.
+    Lease,
+    /// Client 3 takes it named `pc3`, a name holding client 4's DHCID: its name skips.
+    Name,
+    /// Client 3 takes it named `pc3` (its own name); the address's PTR names `pc3` beside
+    /// client 9's DHCID: its PTR skips.
+    Ptr,
+}
+
+/// Review finding 1 (contract line 4, "a new skip in the delta"): a skip is new by its
+/// ITEM, not by its address. Step 3 skipped only the forward name `pc1` at 198.18.0.120;
+/// another client's lease, name or PTR skipped at that address is new and refused with the
+/// item listed; the same name skipped again is not.
+#[tokio::test]
+async fn a_new_skipped_item_at_a_known_address_is_refused() {
+    let host = 120;
+    for reuse in [Reuse::Same, Reuse::Lease, Reuse::Name, Reuse::Ptr] {
+        let mut lab = Lab::prepare(Setup {
+            leases: named_lease,
+            ..Setup::default()
+        })
+        .await;
+        // `pc1` carries client 2's DHCID: step 3 adopts client 1's lease and skips the name.
+        lab.windows(host, 2, "pc1").await;
+        lab.start(Odd::None).await;
+        let t0 = lab.clock.now();
+        let ends = secs(t0, 3_600);
+        let ptr = format!("{host}.0.{REVERSE}");
+        let pc3 = format!("pc3.{DOMAIN}");
+        let item = match reuse {
+            Reuse::Same => None,
+            Reuse::Lease => {
+                lab.host_at(0, host, 9).await;
+                lab.leases = vec![lease(0, host, 3, None, ends)];
+                Some(addr(0, host).to_string())
+            }
+            Reuse::Name => {
+                lab.dhcid_at(lab.forward, &pc3, 4, Some(addr(0, host)))
+                    .await;
+                lab.leases = vec![lease(0, host, 3, Some("pc3"), ends)];
+                Some(pc3.clone())
+            }
+            Reuse::Ptr => {
+                lab.dhcid_at(lab.forward, &pc3, 3, Some(addr(0, host)))
+                    .await;
+                // Windows' PTR of the address names `pc3`, with client 9's DHCID beside it.
+                let set = RrSet {
+                    zone: lab.reverse,
+                    scope: ScopeName::DEFAULT,
+                    name: name(&ptr),
+                    rtype: Rtype::PTR,
+                    ttl: 1_200,
+                    rdata: vec![Rdata::from_data(&RecordData::Ptr { target: name(&pc3) })],
+                    origin: Origin::Transfer,
+                    key: None,
+                    principal: None,
+                    updated: Stamp::new(lab.clock.now(), Principal::system(SystemComponent::Dns)),
+                };
+                lab.write(|batch| {
+                    batch.put_typed(&RRSETS, &set.key(), &set).expect("rrset");
+                })
+                .await;
+                lab.dhcid_at(lab.reverse, &ptr, 9, None).await;
+                lab.leases = vec![lease(0, host, 3, Some("pc3"), ends)];
+                Some(ptr.clone())
+            }
+        };
+        lab.serving().await;
+        lab.notice().await.expect("noticed");
+        lab.quiet().await;
+        lab.quiet().await;
+        let result = lab.silence().await;
+        let Some(item) = item else {
+            result.expect("the same item skipped again is not new");
+            lab.assert_committed().await;
+            continue;
+        };
+        let skips = lab.adopt_skips().await;
+        let (code, status, params) = match result {
+            Ok(()) => panic!("{reuse:?}: committed; the adoption skipped {skips:?}"),
+            Err(error) => (error.code.to_string(), error.status, error.params),
+        };
+        assert_eq!(
+            (code.as_str(), status),
+            (codes::TAKEOVER_SKIPS, 409),
+            "{reuse:?}"
+        );
+        let listed = params.values().any(|value| value.contains(item.as_str()));
+        assert!(listed, "{reuse:?}: {item} in {params:?}");
+        lab.assert_pending().await;
+    }
+}
+
+/// A lease of client 1 at `host` that Windows grants after step 3, named `pc1` when `named`
+/// (a name carrying client 2's DHCID, which the delta skips); with the data before the jobs.
+async fn granted_after_step_3(host: u8, named: bool) -> (Lab, Vec<(String, Vec<u8>, Vec<u8>)>) {
+    let mut lab = Lab::prepare(Setup::default()).await;
+    if named {
+        lab.windows(host, 2, "pc1").await;
+    }
+    let before = lab.data().await;
+    lab.start(Odd::None).await;
+    let t0 = lab.clock.now();
+    lab.leases
+        .push(lease(0, host, 1, Some("pc1"), secs(t0, 3_600)));
+    lab.serving().await;
+    (lab, before)
+}
+
+/// Review finding 3 (contract line 6, "lease rows and RRsets as before"): a refusal after
+/// the delta's chunks landed (`skips`, `moved`) leaves them to the rollback, which restores
+/// the data from before the job at the deadline, also across a restart between the refusal
+/// and the deadline.
+#[tokio::test]
+async fn the_rollback_restores_what_the_delta_wrote() {
+    for (refusal_code, restart) in [
+        ("skips", false),
+        ("skips", true),
+        ("moved", false),
+        ("moved", true),
+    ] {
+        let (mut lab, before) = granted_after_step_3(140, refusal_code == "skips").await;
+        let notice = lab.notice().await.expect("noticed");
+        lab.quiet().await;
+        lab.quiet().await;
+        let images = lab.scan(&[TAKEOVER_IMAGES.name().clone()]).await.len();
+        if refusal_code == "moved" {
+            let decoded = lab.snapshot(0, Some(vec![binding(0, false)]), lab.clock.now(), |_| {});
+            let (id, pusher) = lab.mirrors[0].clone();
+            let service = Arc::clone(&lab.service);
+            lab.probe.before_next(Box::pin(async move {
+                service
+                    .push(&pusher, id, decoded, ())
+                    .await
+                    .expect("accepted");
+            }));
+            assert_eq!(reason(lab.silence().await), no_final_push("moved"));
+        } else {
+            let (code, ..) = refusal(lab.silence().await);
+            assert_eq!(code, codes::TAKEOVER_SKIPS);
+        }
+        let landed = lab.scan(&[TAKEOVER_IMAGES.name().clone()]).await.len();
+        assert!(landed > images, "{refusal_code}: the delta's chunks landed");
+        if restart {
+            lab.restart();
+        }
+        lab.clock.set(secs(notice.deadline, 1));
+        lab.drive().await;
+        lab.assert_rolled_back(JobState::RolledBack).await;
+        assert_eq!(
+            lab.data().await,
+            before,
+            "{refusal_code}, restart {restart}"
+        );
+    }
+}
+
+/// Review finding 2 (contract line 1): a cancel that commits between the notice's read of
+/// the jobs and its write refuses the notice on its retry, and nothing of the notice is
+/// written.
+#[tokio::test]
+async fn a_cancel_during_the_notice_refuses_it() {
+    let lab = Lab::new(Setup {
+        scopes: 2,
+        ..Setup::default()
+    })
+    .await;
+    // The notice's engine writes through the probe, which lets the cancel in first.
+    let engine = JobEngine::with_clock(
+        Arc::clone(&lab.probe) as Arc<dyn Store>,
+        EngineConfig::default(),
+        Arc::new(lab.clock.clone()),
+    );
+    let silence = Silence::new(engine, Arc::clone(&lab.service), lab.writer.clone());
+    let (canceler, cx, id) = (lab.engine.clone(), lab.cx(), lab.jobs[1]);
+    lab.probe.before_next(Box::pin(async move {
+        canceler.cancel(id, &cx).await.expect("cancel");
+    }));
+    let (code, status, _) = refusal(silence.notice(&lab.cx(), lab.run).await);
+    assert_eq!((code.as_str(), status), (STATE, 409));
+    assert!(lab.row_states().await.iter().all(Option::is_none));
+    assert_eq!(lab.deadlines().await, [None; 2]);
+}
+
+/// Review finding 6 (contract line 4, "all bindings off"): an interface `restore` holds as
+/// bound that B does not list is not proven off: `bound`. Listing it off passes.
+#[tokio::test]
+async fn an_interface_missing_from_b_is_not_proven_off() {
+    let other = IrBinding {
+        address: IpAddr::from([192, 0, 2, 99]),
+        bound: false,
+    };
+    for listed in [false, true] {
+        let lab = Lab::new(Setup::default()).await;
+        lab.notice().await.expect("noticed");
+        let quiet = if listed {
+            vec![binding(0, false), other]
+        } else {
+            vec![other]
+        };
+        for _ in 0..2 {
+            lab.later(1);
+            lab.push(0, Some(quiet.clone())).await;
+        }
+        let result = lab.silence().await;
+        if listed {
+            result.expect("every restored interface off");
+            lab.assert_committed().await;
+        } else {
+            assert_eq!(reason(result), no_final_push("bound"));
+            lab.assert_pending().await;
+        }
+    }
+}
+
+/// Review finding 7: the largest window with full scopes, 256 x 254 leases; the silence
+/// call is timed and must stay under 60 s on the machine that runs it. A measurement: not
+/// in the normal suite; whoever changes the silence step runs it by name in a release build
+/// (`cargo test --release -p tenko-migrate --test takeover_silence
+/// the_largest_window_silences_within_its_budget -- --ignored --nocapture`).
+#[tokio::test]
+#[ignore = "a measurement of the largest window; runner: crates/tenko-migrate/tests/takeover_silence.rs"]
+async fn the_largest_window_silences_within_its_budget() {
+    let lab = Lab::new(Setup {
+        scopes: 256,
+        config: |ir| {
+            for scope in &mut ir.scopes {
+                let IpNet::V4(net) = scope.cidr else { continue };
+                let [a, b, c, _] = net.network().octets();
+                scope.ranges = vec![IrRange {
+                    first: Ipv4Addr::new(a, b, c, 1).into(),
+                    last: Ipv4Addr::new(a, b, c, 254).into(),
+                }];
+            }
+        },
+        leases: |t0| {
+            (0..256)
+                .flat_map(|k| (1..=254).map(move |host| (k, host)))
+                .map(|(k, host)| lease(k, host, host, None, secs(t0, 3_600)))
+                .collect()
+        },
+        ..Setup::default()
+    })
+    .await;
+    lab.notice().await.expect("noticed");
+    lab.quiet().await;
+    lab.quiet().await;
+    let started = std::time::Instant::now();
+    lab.silence().await.expect("committed");
+    let took = started.elapsed();
+    println!("silence of 256 x 254 leases took {took:?}");
+    lab.assert_committed().await;
+    assert!(took < Duration::from_secs(60), "{took:?}");
+}
+
 // ---------------------------------------------------------------------------------------
 // Line 5: the commit.
 
@@ -2113,7 +2428,12 @@ async fn a_commit_failing_in_the_middle_leaves_everything_pending() {
         );
     })
     .await;
-    let _ = refusal(lab.silence().await);
+    // The commit's precondition on the scope row fails: `migrate.takeover.state`,
+    // `reason=changed` (contract line 5 names no code; this is the call's state refusal).
+    assert_eq!(
+        reason(lab.silence().await),
+        (STATE.to_owned(), Some("changed".to_owned()))
+    );
     lab.assert_pending().await;
 }
 
