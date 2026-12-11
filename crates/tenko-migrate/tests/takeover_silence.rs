@@ -15,7 +15,7 @@
 //! | 5 | 1 | clock held | notice | 503 `sys.clock.held`; nothing written |
 //! | 6 | 1 | newest push read 61 s off Tenko's clock | notice | 409 `migrate.takeover.clock`; nothing written |
 //! | 7 | 1 | an active window scope the plan leaves out | notice | UNTESTABLE here: plan and bound snapshot are the ones step 1 passed |
-//! | 8 | 1 | a reservation row removed after step 1 (R3) | notice | NOT COVERED: needs IPAM host rows; the rule is step 1's own function |
+//! | 8 | 1 | 3 scopes; after step 1 a person's host for another client takes the address scope 1 reserves (R3) | notice | 409 `migrate.takeover.diff` naming the address; nothing written; every job waits |
 //! | 9 | 2 | 3 scopes, newest push with a bound interface | notice | one row per scope, `Silencing`, `silencing_at` = now, `restore` = newest bindings; answer equal |
 //! | 10 | 2 | a pair | notice | `restore` holds each mirror's own list |
 //! | 11 | 2 | newest push without bindings | notice | 409 `migrate.takeover.no_final_push` `reason=unread`; nothing written |
@@ -96,9 +96,9 @@ use ipnet::{IpNet, Ipv4Net};
 use serde::{Deserialize, Serialize};
 use tenko_auth::{settings::Profile, testing::TestEnv};
 use tenko_core::{
-    AuthStrength, CodedError, DelegationId, JobId, MacAddr, MirrorId, NodeId, PrefixId, Principal,
-    RequestCtx, Revision, SessionId, SystemComponent, TableName, TenantId, Timestamp, UserId,
-    VrfId,
+    AddressId, AuthStrength, CodedError, DelegationId, HostId, InterfaceId, JobId, MacAddr,
+    MirrorId, NodeId, PrefixId, Principal, RequestCtx, Revision, SessionId, SystemComponent,
+    TableName, TenantId, Timestamp, UserId, VrfId,
     codec::{from_cbor, to_cbor},
     dhcp::{
         ClientKey, DdnsPolicy, Join, Scope,
@@ -110,12 +110,15 @@ use tenko_core::{
         SoaDefaults, ZoneId, ZoneKind,
         tables::{NAME_OWNERS, RRSETS},
     },
-    ipam::{AllocPolicy, Meta, Prefix, PrefixRole, Stamp, Status},
+    ipam::{
+        Address, AllocPolicy, AssignmentMode, Host, Interface, Meta, Prefix, PrefixRole, Stamp,
+        Status,
+    },
     ir::{
         MirrorSnapshot, SourceLocation,
         dhcp::{
             DhcpIr, IrBinding, IrClientId, IrFailover, IrFailoverMode, IrLease, IrLeaseState,
-            IrPolicy, IrRange,
+            IrPolicy, IrRange, IrReservation,
         },
     },
     migrate::{
@@ -124,11 +127,15 @@ use tenko_core::{
         run::{RunMirror, RunWindow, Sitting, WindowMirror},
         tables::{RUN_PLANS, RUNS, TAKEOVER_IMAGES, TAKEOVERS},
     },
+    net::HostName,
     serde_util::HexBytes,
 };
 use tenko_dhcp::ddns::{dhcid::dhcid, plan::DHCID};
 use tenko_dns::zone::{NewZone, ZoneConfig, ZoneService};
-use tenko_ipam::tables::{PREFIX_CIDRS, PREFIXES, TENANT_NAMES, VRF_NAMES};
+use tenko_ipam::tables::{
+    ADDRESS_IPS, ADDRESSES, HOST_INTERFACES, HOST_NAMES, HOSTS, INTERFACE_ADDRESSES,
+    INTERFACE_MACS, INTERFACES, PREFIX_CIDRS, PREFIXES, TENANT_NAMES, VRF_NAMES,
+};
 use tenko_jobs::{
     Clock as _, EngineConfig, Job, JobEngine, JobState, MockClock, StepState, tables::JOBS, testing,
 };
@@ -1237,6 +1244,134 @@ async fn the_notice_refuses_a_newest_push_read_off_tenkos_clock() {
     let (code, status, _) = refusal(lab.notice().await);
     assert_eq!((code.as_str(), status), (codes::TAKEOVER_CLOCK, 409));
     assert_eq!(lab.revision().await, before);
+}
+
+/// A reservation of `198.18.1.10` for client 1 in scope 1, which every push carries.
+fn reserved(ir: &mut DhcpIr) {
+    ir.scopes[1].reservations = vec![IrReservation {
+        ip: addr(1, 10).into(),
+        client: IrClientId {
+            mac: Some(MacAddr::new(mac(1))),
+            client_id: None,
+        },
+        name: None,
+        source_name: None,
+        description: None,
+        bootp: false,
+        options: Vec::new(),
+        origin: SourceLocation::default(),
+    }];
+}
+
+impl Lab {
+    /// A person's reserved host with `eth0` of client `client`'s MAC address at `ip` of
+    /// scope `k`, as IPAM stores one; with the address's id.
+    async fn host_at(&self, k: u16, host: u8, client: u8) -> AddressId {
+        let view = self.view().await;
+        let default = "default".to_owned();
+        let (tenant, _) = (view.get_typed(&TENANT_NAMES, &default).expect("read")).expect("tenant");
+        let prefix = self.prefixes[usize::from(k)];
+        let (row, _) = (view.get_typed(&PREFIXES, &prefix).expect("read")).expect("prefix");
+        let meta = || Meta::new(Stamp::new(self.clock.now(), self.admin.principal.clone()));
+        let owner = Host {
+            id: HostId::generate(),
+            tenant,
+            name: HostName::new(&format!("h{client}")).expect("a name"),
+            mode: AssignmentMode::Reserved,
+            lock: false,
+            site: None,
+            decommissioned: None,
+            meta: meta(),
+        };
+        let mac = MacAddr::new(mac(client));
+        let interface = Interface {
+            id: InterfaceId::generate(),
+            host: owner.id,
+            name: "eth0".to_owned(),
+            mac: Some(mac),
+            duid: None,
+            client_id: None,
+            windows_key: None,
+            meta: meta(),
+        };
+        let address = Address {
+            id: AddressId::generate(),
+            vrf: row.vrf,
+            ip: addr(k, host).into(),
+            prefix,
+            status: Status::Active,
+            interface: Some(interface.id),
+            dns_name: None,
+            meta: meta(),
+        };
+        self.write(|batch| {
+            let (h, i, a) = (owner.id, interface.id, address.id);
+            batch.put_typed(&HOSTS, &h, &owner).expect("host");
+            let name = (tenant, owner.name.clone());
+            batch.put_typed(&HOST_NAMES, &name, &h).expect("index");
+            batch.put_typed(&INTERFACES, &i, &interface).expect("eth0");
+            batch
+                .put_typed(&HOST_INTERFACES, &(h, i), &())
+                .expect("index");
+            batch
+                .put_typed(&INTERFACE_MACS, &(mac, i), &())
+                .expect("index");
+            batch.put_typed(&ADDRESSES, &a, &address).expect("address");
+            batch
+                .put_typed(&ADDRESS_IPS, &(address.vrf, address.ip), &a)
+                .expect("index");
+            batch
+                .put_typed(&INTERFACE_ADDRESSES, &(i, a), &())
+                .expect("index");
+        })
+        .await;
+        address.id
+    }
+
+    /// The address row `id` and its interface's index entry deleted, as IPAM deletes one.
+    async fn delete_address(&self, id: AddressId) {
+        let view = self.view().await;
+        let (address, _) = (view.get_typed(&ADDRESSES, &id).expect("read")).expect("address");
+        self.write(|batch| {
+            batch.delete_typed(&ADDRESSES, &id);
+            batch.delete_typed(&ADDRESS_IPS, &(address.vrf, address.ip));
+            if let Some(interface) = address.interface {
+                batch.delete_typed(&INTERFACE_ADDRESSES, &(interface, id));
+            }
+        })
+        .await;
+    }
+}
+
+/// Row 8: the notice runs the reservation rule of step 1 again per scope. Step 1 passed
+/// with the person's row of the reservation; after it, a person gives the address to a host
+/// of another client, so the reservation is a row to decide again: the notice is refused as
+/// step 1 refuses it, nothing is written and every job still waits.
+#[tokio::test]
+async fn the_notice_reruns_the_reservation_rule() {
+    let mut lab = Lab::prepare(Setup {
+        scopes: 3,
+        config: reserved,
+        ..Setup::default()
+    })
+    .await;
+    let written = lab.host_at(1, 10, 1).await;
+    lab.start(Odd::None).await;
+    lab.delete_address(written).await;
+    lab.host_at(1, 10, 9).await;
+    let before = lab.revision().await;
+    let (code, status, params) = refusal(lab.notice().await);
+    assert_eq!((code.as_str(), status), (codes::TAKEOVER_DIFF, 409));
+    assert_eq!(params.get("item"), Some(&addr(1, 10).to_string()));
+    assert_eq!(lab.revision().await, before, "nothing written");
+    assert!(lab.row_states().await.iter().all(Option::is_none));
+    assert!(
+        lab.job_states()
+            .await
+            .iter()
+            .all(|state| *state == JobState::Waiting)
+    );
+    assert_eq!(lab.deadlines().await, [None; 3]);
 }
 
 // ---------------------------------------------------------------------------------------
