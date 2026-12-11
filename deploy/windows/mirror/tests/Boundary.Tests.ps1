@@ -261,7 +261,7 @@ BeforeAll {
         $mask = 0
         foreach ($ace in $descriptor.DiscretionaryAcl) {
             if ($ace.AceQualifier -ne [System.Security.AccessControl.AceQualifier]::AccessAllowed) { continue }
-            if (($ace.AceFlags -band [System.Security.AccessControl.AceFlags]::InheritOnly) -ne 0) { continue }
+            if (([int]$ace.AceFlags -band [int][System.Security.AccessControl.AceFlags]::InheritOnly) -ne 0) { continue }
             if ($Sids -contains $ace.SecurityIdentifier.Value) { $mask = $mask -bor $ace.AccessMask }
         }
         return $mask
@@ -1298,7 +1298,7 @@ Describe 'The installer on a real file system (elevated)' -Skip:(-not $elevated)
             [System.IO.File]::WriteAllText((Join-Path $layout.State 'token.dpapi'), 'sealed')
             [System.IO.File]::WriteAllText((Join-Path $layout.DataDir 'token.pending'), 'left over')
             # The account is disabled: the run ends at once with an error and deletes nothing.
-            $script:TaskInfo = { [pscustomobject]@{ LastRunTime = (Get-Date).AddMinutes(10); LastTaskResult = [uint32]0x80070533 } }
+            $script:TaskInfo = { [pscustomobject]@{ LastRunTime = (Get-Date).AddMinutes(10); LastTaskResult = [uint32]2147943731 } }
             $result = Invoke-Remove -Layout $layout
             $result.Error | Should -Not -BeNullOrEmpty
             $result.Error.Exception.Message | Should -BeLike "*$($layout.State)*"
