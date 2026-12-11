@@ -302,9 +302,9 @@ function Invoke-FakeRemote {
             if ($w.tasks -notcontains $a[7]) { [void]$w.tasks.Add($a[7]) }
             $w.exported[$a[9]] = $a[2]
             $w.batchRight = $true
-            @{ Pending = $false; Stored = $true }
+            @{ Stored = $true }
         }
-        'RemoveExporter' { $w.tasks.Remove($a[1]); @{ Pending = $false; Task = $false } }
+        'RemoveExporter' { $w.tasks.Remove($a[1]); @{ Task = $false } }
         'RemoveBatchRight' { $w.batchRight = $false; $true }
         'StartExporter' { }
         'SetZoneLists' {

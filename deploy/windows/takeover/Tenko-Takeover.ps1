@@ -1556,7 +1556,7 @@ $script:TkRemote = @{
         # the folder the task's account writes.
         & $installer @arguments -ErrorVariable failure 2>$null
         if ($LASTEXITCODE -ne 0) { throw "the installer failed on this host (exit $LASTEXITCODE): $(@($failure)[-1])" }
-        @{ Pending = $false; Stored = ($null -ne $Token) }
+        @{ Stored = ($null -ne $Token) }
     }
     RemoveExporter        = {
         param([string]$Directory, [string]$TaskName, [string]$DataDir, [string]$Digest)
@@ -1566,7 +1566,7 @@ $script:TkRemote = @{
             & $installer -Remove -TaskName $TaskName -DataDir $DataDir -Confirm:$false -ErrorVariable failure 2>$null
             if ($LASTEXITCODE -ne 0) { throw "the installer failed on this host (exit $LASTEXITCODE): $(@($failure)[-1])" }
         }
-        @{ Pending = (Test-Path -LiteralPath (Join-Path $DataDir 'token.pending')); Task = ($null -ne (Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue)) }
+        @{ Task = ($null -ne (Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue)) }
     }
     StartExporter         = {
         param([string]$TaskName)
@@ -2668,7 +2668,7 @@ function Get-TkPhase2 {
                 foreach ($server in $r.dhcp) {
                     $short = $server.name.Split('.')[0]
                     $result = Invoke-TkRemote -Server $mirrorHost -Name InstallExporter -Arguments @($payloadDir, $url, $State.Data.mirrors[$server.name], $State.Data.tenko.fingerprint, $account, $credential, $script:TkTokens[$server.name], "Tenko DHCP mirror $short", "$mirrorDir\$short", $server.name, $installerFile.Sha256) | Select-Object -Last 1
-                    if ($result.Pending -or -not $result.Stored) { throw "the exporter's first run for $($server.name) did not store its token" }
+                    if (-not $result.Stored) { throw "the exporter's first run for $($server.name) did not store its token" }
                 }
             }
             Undo = {
@@ -2677,7 +2677,7 @@ function Get-TkPhase2 {
                 foreach ($server in $r.dhcp) {
                     $short = $server.name.Split('.')[0]
                     $result = Invoke-TkRemote -Server $mirrorHost -Name RemoveExporter -Arguments @($payloadDir, "Tenko DHCP mirror $short", "$mirrorDir\$short", $installerFile.Sha256) | Select-Object -Last 1
-                    if ($result.Pending -or $result.Task) { throw "the exporter of $($server.name) is not fully removed from $mirrorHost" }
+                    if ($result.Task) { throw "the exporter of $($server.name) is not fully removed from $mirrorHost" }
                 }
                 $sid = [string](Get-TkField $State.Data.values 'mirror_account_sid')
                 if ($sid) {
