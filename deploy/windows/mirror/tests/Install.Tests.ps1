@@ -67,14 +67,14 @@ Describe 'The inputs' {
 
     It 'names one task and one data directory per DHCP server' {
         $server = 'dhcp1.corp.example.test'
-        # %ProgramData% exists on Windows only, where the install runs.
-        $saved = $env:ProgramData
-        if (-not $env:ProgramData) { $env:ProgramData = $TestDrive }
+        # %ProgramFiles% exists on Windows only, where the install runs.
+        $saved = $env:ProgramFiles
+        if (-not $env:ProgramFiles) { $env:ProgramFiles = $TestDrive }
         Get-DefaultTaskName | Should -Be 'Tenko DHCP mirror'
         Get-DefaultTaskName -ComputerName $server | Should -Be 'Tenko DHCP mirror dhcp1.corp.example.test'
-        Get-DefaultDataDir | Should -Be (Join-Path (Join-Path $env:ProgramData 'Tenko') 'mirror')
-        Get-DefaultDataDir -ComputerName $server | Should -Be (Join-Path (Join-Path (Join-Path $env:ProgramData 'Tenko') 'mirror') 'dhcp1.corp.example.test')
-        $env:ProgramData = $saved
+        Get-DefaultDataDir | Should -Be (Join-Path (Join-Path (Join-Path $env:ProgramFiles 'Tenko') 'mirror') 'local')
+        Get-DefaultDataDir -ComputerName $server | Should -Be (Join-Path (Join-Path (Join-Path $env:ProgramFiles 'Tenko') 'mirror') 'dhcp1.corp.example.test')
+        $env:ProgramFiles = $saved
     }
 }
 
@@ -92,14 +92,14 @@ Describe 'What the install writes' {
     }
 
     It 'leaves the token as token.pending for the first run' {
-        $dir = Join-Path $TestDrive 'state'
+        $dir = Join-Path $TestDrive 'data'
         [void](New-Item -ItemType Directory -Path $dir -Force)
-        $path = Write-PendingToken -StateDir $dir -Token (ConvertTo-SecureString -String 'tnk-mirror-token' -AsPlainText -Force)
+        $path = Write-PendingToken -Dir $dir -Token (ConvertTo-SecureString -String 'tnk-mirror-token' -AsPlainText -Force)
         $path | Should -Be (Join-Path $dir 'token.pending')
         Get-Content -LiteralPath $path -Raw | Should -Be 'tnk-mirror-token'
-        { Write-PendingToken -StateDir $dir -Token (ConvertTo-SecureString -String 'two words' -AsPlainText -Force) } | Should -Throw '*whitespace*'
-        { Write-PendingToken -StateDir $dir -Token (ConvertTo-SecureString -String ' ' -AsPlainText -Force) } | Should -Throw '*empty*'
-        { Write-PendingToken -StateDir $dir -Token (ConvertTo-SecureString -String ('tnk-' + [char]0xE9) -AsPlainText -Force) } | Should -Throw '*ASCII*'
+        { Write-PendingToken -Dir $dir -Token (ConvertTo-SecureString -String 'two words' -AsPlainText -Force) } | Should -Throw '*whitespace*'
+        { Write-PendingToken -Dir $dir -Token (ConvertTo-SecureString -String ' ' -AsPlainText -Force) } | Should -Throw '*empty*'
+        { Write-PendingToken -Dir $dir -Token (ConvertTo-SecureString -String ('tnk-' + [char]0xE9) -AsPlainText -Force) } | Should -Throw '*ASCII*'
     }
 
     It 'writes the token from the secure string''s characters, never through a cmdlet parameter' {
@@ -108,23 +108,26 @@ Describe 'What the install writes' {
         Mock Out-File { throw 'the token went through Out-File' }
         $dir = Join-Path $TestDrive 'bytes'
         [void](New-Item -ItemType Directory -Path $dir -Force)
-        $path = Write-PendingToken -StateDir $dir -Token (ConvertTo-SecureString -String 'tnkc_AbC-123' -AsPlainText -Force)
+        $path = Write-PendingToken -Dir $dir -Token (ConvertTo-SecureString -String 'tnkc_AbC-123' -AsPlainText -Force)
         [System.IO.File]::ReadAllBytes($path) | Should -Be ([System.Text.Encoding]::ASCII.GetBytes('tnkc_AbC-123'))
     }
 
-    It 'stores the token with DPAPI for the account on the first run and deletes the plain file' -Skip:($env:OS -ne 'Windows_NT') {
+    It 'stores the token with DPAPI for the account on the first run and leaves the plain file to the install' -Skip:($env:OS -ne 'Windows_NT') {
         . (Join-Path -Path (Join-Path -Path $PSScriptRoot -ChildPath '..') -ChildPath 'Tenko-DhcpMirror.ps1')
-        $dir = Join-Path $TestDrive 'dpapi'
+        $data = Join-Path $TestDrive 'dpapi'
+        $dir = Join-Path $data 'state'
         [void](New-Item -ItemType Directory -Path $dir -Force)
+        $pending = Join-Path $data 'token.pending'
         Write-MirrorState -Dir $dir -LastSequence ([uint64]::MaxValue)
-        [void](Write-PendingToken -StateDir $dir -Token (ConvertTo-SecureString -String 'tnk-mirror-token' -AsPlainText -Force))
-        Save-PendingToken -Dir $dir | Should -BeTrue
-        Test-Path -LiteralPath (Join-Path $dir 'token.pending') | Should -BeFalse
+        [void](Write-PendingToken -Dir $data -Token (ConvertTo-SecureString -String 'tnk-mirror-token' -AsPlainText -Force))
+        Save-PendingToken -Pending $pending -Dir $dir | Should -BeTrue
+        Test-Path -LiteralPath $pending | Should -BeTrue -Because 'the account cannot delete it; the install does'
         (Read-MirrorState -Dir $dir).last_sequence | Should -Be 0 -Because 'a new token starts a new series'
         $stored = Get-Content -LiteralPath (Join-Path $dir 'token.dpapi') -Raw
         $stored | Should -Not -Match 'tnk-mirror-token'
         ConvertFrom-SecureToken (Read-MirrorToken -Dir $dir) | Should -Be 'tnk-mirror-token'
-        Save-PendingToken -Dir $dir | Should -BeFalse
+        [System.IO.File]::Delete($pending)
+        Save-PendingToken -Pending $pending -Dir $dir | Should -BeFalse
     }
 
     It 'runs the exporter without a profile, non-interactively, from the installed path' {
@@ -136,8 +139,8 @@ Describe 'What the install writes' {
     }
 
     It 'points the task at its own configuration, which names the server; the name is never on the command line' {
-        $arguments = Get-TaskArgumentText -ScriptPath 'C:\Program Files\Tenko\mirror\Tenko-DhcpMirror.ps1' -ConfigPath 'C:\ProgramData\Tenko\mirror\dhcp1.corp.example.test\config.json'
-        $arguments | Should -Match '-File "C:\\Program Files\\Tenko\\mirror\\Tenko-DhcpMirror\.ps1" -ConfigPath "C:\\ProgramData\\Tenko\\mirror\\dhcp1\.corp\.example\.test\\config\.json"$'
+        $arguments = Get-TaskArgumentText -ScriptPath 'C:\Program Files\Tenko\mirror\Tenko-DhcpMirror.ps1' -ConfigPath 'C:\Program Files\Tenko\mirror\dhcp1.corp.example.test\config.json'
+        $arguments | Should -Match '-File "C:\\Program Files\\Tenko\\mirror\\Tenko-DhcpMirror\.ps1" -ConfigPath "C:\\Program Files\\Tenko\\mirror\\dhcp1\.corp\.example\.test\\config\.json"$'
         $arguments | Should -Not -Match '-ComputerName'
     }
 }
@@ -190,17 +193,17 @@ Describe 'The task' {
 
 Describe 'Two DHCP servers read from one host' {
     # The whole install with the ScheduledTasks stubs, the account, the owners and the access
-    # lists left out (Windows only; each has its own test), and the task's first run played
-    # by moving token.pending to token.dpapi.
+    # lists left out (Windows only; each has its own test in Boundary.Tests.ps1), and the
+    # task's runs played by copying token.pending to state\token.dpapi, or by emptying state
+    # when the install asks it to forget.
     BeforeAll {
         $tasks = @{}
         $dryRuns = [System.Collections.Generic.List[string]]::new()
         $installDir = Join-Path $TestDrive 'install'
         $sourceDir = Join-Path $PSScriptRoot '..'
         Mock Resolve-AccountSid { $null }
-        Mock Protect-MirrorDirectory {}
-        Mock Assert-InstallDirectory {}
-        Mock Get-ScheduledTaskInfo { [pscustomobject]@{ LastTaskResult = [uint32]0 } }
+        Mock Get-MissingLevel { if (-not (Test-Path -LiteralPath $Path)) { $Path } }
+        Mock Initialize-TrustedDirectory { [void](New-Item -ItemType Directory -Path $Path) }
         Mock Get-ScheduledTask {
             if ($TaskName) { if ($tasks.ContainsKey($TaskName)) { $tasks[$TaskName] } }
             else { @($tasks.Values) }
@@ -210,10 +213,12 @@ Describe 'Two DHCP servers read from one host' {
             $tasks[$TaskName]
         }
         Mock Unregister-ScheduledTask { $tasks.Remove($TaskName) }
-        Mock Wait-FirstRun {
-            $pending = Join-Path $StateDir 'token.pending'
-            if (Test-Path -LiteralPath $pending) { Move-Item -LiteralPath $pending -Destination (Join-Path $StateDir 'token.dpapi') -Force }
-            'seq=1 answer=200'
+        Mock Wait-TaskResult {
+            $data = Join-Path $TestDrive $TaskName.Substring('Tenko DHCP mirror '.Length)
+            $state = Join-Path $data 'state'
+            if (Test-Path -LiteralPath (Join-Path $data 'forget')) { Get-ChildItem -LiteralPath $state | Remove-Item }
+            elseif (Test-Path -LiteralPath (Join-Path $data 'token.pending')) { Copy-Item -LiteralPath (Join-Path $data 'token.pending') -Destination (Join-Path $state 'token.dpapi') -Force }
+            [uint32]0
         }
         # The dry run, called as the interpreter would be.
         function Invoke-FakeExporter { $dryRuns.Add(($args -join ' ')); $global:LASTEXITCODE = 0; '{"dhcp":{"scopes":[],"leases":[]},"losses":{"entries":[]}}' }
@@ -276,19 +281,21 @@ Describe 'Two DHCP servers read from one host' {
     }
 
     It 'stops with the remedy when the account may not log on as a batch job, and deletes the plain token' {
-        Mock Get-ScheduledTaskInfo { [pscustomobject]@{ LastTaskResult = [uint32]2147943785 } }
-        Mock Wait-FirstRun { $null }
+        Mock Wait-TaskResult { [uint32]2147943785 }
         { Install-Server -Server 'dhcp3.corp.example.test' -Token 'tnk_three' -SkipDryRun 3>$null } | Should -Throw '*0x80070569*Log on as a batch job*SeBatchLogonRight*gpupdate*'
-        Test-Path -LiteralPath (Join-Path (Join-Path (Join-Path $TestDrive 'dhcp3.corp.example.test') 'state') 'token.pending') | Should -BeFalse
+        Test-Path -LiteralPath (Join-Path (Join-Path $TestDrive 'dhcp3.corp.example.test') 'token.pending') | Should -BeFalse
     }
 }
 
 Describe 'A remove without -ComputerName' {
+    # The levels' owners and access lists are left out here (each has its own test in
+    # Boundary.Tests.ps1); the task's forget run is played by emptying state.
     BeforeAll {
         Mock Get-ScheduledTask {}
+        Mock Get-MissingLevel { if (-not (Test-Path -LiteralPath $Path)) { $Path } }
     }
 
-    It 'deletes only the files the exporter writes, and fails naming the state directory when it holds anything else' -Skip:($env:OS -ne 'Windows_NT') {
+    It 'deletes nothing in state itself, and fails naming the state directory when it holds anything' -Skip:($env:OS -ne 'Windows_NT') {
         $data = Join-Path $TestDrive 'planted'
         $state = Join-Path $data 'state'
         [void](New-Item -ItemType Directory -Path $state -Force)
@@ -300,20 +307,29 @@ Describe 'A remove without -ComputerName' {
         { Remove-Mirror -InstallDir (Join-Path $TestDrive 'install') -DataDir $data -TaskName 'Tenko DHCP mirror' -TaskPath '\Tenko\' -Confirm:$false 6>$null } |
             Should -Throw "*$state*inspect*"
         Test-Path -LiteralPath (Join-Path $target 'keep.txt') | Should -BeTrue
-        @(Get-ChildItem -LiteralPath $state -Force | ForEach-Object { $_.Name }) | Should -Be @('link')
+        @(Get-ChildItem -LiteralPath $state -Force | ForEach-Object { $_.Name } | Sort-Object) | Should -Be @('link', 'mirror-20261211.log', 'state.json', 'token.dpapi', 'token.pending')
     }
 
-    It 'removes the unnamed install''s own files and leaves the directories of the servers read over RPC' {
-        $data = Join-Path $TestDrive 'mirror'
-        $other = Join-Path (Join-Path $data 'dhcp1.corp.example.test') 'state'
+    It 'removes the unnamed install''s own files after the forget run and leaves the directories of the servers read over RPC' {
+        $mirror = Join-Path $TestDrive 'mirror'
+        $data = Join-Path $mirror 'local'
+        $other = Join-Path (Join-Path $mirror 'dhcp1.corp.example.test') 'state'
         [void](New-Item -ItemType Directory -Path $other -Force)
         [void](New-Item -ItemType Directory -Path (Join-Path $data 'state') -Force)
         Set-Content -LiteralPath (Join-Path $data 'config.json') -Value '{}'
         Set-Content -LiteralPath (Join-Path (Join-Path $data 'state') 'token.dpapi') -Value 'local'
         Set-Content -LiteralPath (Join-Path $other 'token.dpapi') -Value 'dhcp1'
+        Mock Get-ScheduledTask { if ($TaskName) { [pscustomobject]@{ TaskName = $TaskName } } }
+        Mock Start-ScheduledTask {}
+        Mock Unregister-ScheduledTask {}
+        Mock Wait-TaskResult {
+            if (Test-Path -LiteralPath (Join-Path $data 'forget')) { Get-ChildItem -LiteralPath (Join-Path $data 'state') | Remove-Item }
+            [uint32]0
+        }
         Remove-Mirror -InstallDir (Join-Path $TestDrive 'install') -DataDir $data -TaskName 'Tenko DHCP mirror' -TaskPath '\Tenko\' -Confirm:$false 6>$null
+        Should -Invoke Start-ScheduledTask -Times 1 -Exactly
         Test-Path -LiteralPath (Join-Path $data 'config.json') | Should -BeFalse
-        Test-Path -LiteralPath (Join-Path $data 'state') | Should -BeFalse
+        Test-Path -LiteralPath $data | Should -BeFalse
         Get-Content -LiteralPath (Join-Path $other 'token.dpapi') -Raw | Should -Match 'dhcp1'
     }
 
@@ -327,26 +343,58 @@ Describe 'A remove without -ComputerName' {
 }
 
 Describe 'What the install takes as its own' {
-    It 'refuses a data directory it did not make that another account owns, or that is a link' -Skip:($env:OS -ne 'Windows_NT') {
+    It 'refuses a directory that another account owns, or that is a link, at any level' -Skip:($env:OS -ne 'Windows_NT') {
+        # The levels above the test folder belong to this user, so the owners are played by
+        # Get-Acl: Administrators first, then another account.
         $dir = Join-Path $TestDrive 'foreign'
         [void](New-Item -ItemType Directory -Path $dir -Force)
-        { Assert-InstallDirectory $dir } | Should -Not -Throw
-        Assert-InstallDirectory (Join-Path $TestDrive 'not-there')
-        Mock Get-Acl { $acl = [System.Security.AccessControl.DirectorySecurity]::new(); $acl.SetOwner([System.Security.Principal.SecurityIdentifier]::new('S-1-5-21-1-2-3-1200')); $acl }
-        { Assert-InstallDirectory $dir } | Should -Throw "*$dir*S-1-5-21-1-2-3-1200*"
+        Mock Get-Acl { $acl = [System.Security.AccessControl.DirectorySecurity]::new(); $acl.SetOwner([System.Security.Principal.SecurityIdentifier]::new('S-1-5-32-544')); $acl }
+        @(Get-MissingLevel $dir) | Should -BeNullOrEmpty
+        @(Get-MissingLevel (Join-Path (Join-Path $TestDrive 'not-there') 'below')) | Should -Be @((Join-Path $TestDrive 'not-there'), (Join-Path (Join-Path $TestDrive 'not-there') 'below'))
         $link = Join-Path $TestDrive 'link'
         [void](New-Item -ItemType Junction -Path $link -Target $dir)
-        Mock Get-Acl { $acl = [System.Security.AccessControl.DirectorySecurity]::new(); $acl.SetOwner([System.Security.Principal.SecurityIdentifier]::new('S-1-5-32-544')); $acl }
-        { Assert-InstallDirectory $link } | Should -Throw "*$link*link*"
+        { Get-MissingLevel (Join-Path $link 'below') } | Should -Throw "*$link is a link*"
+        Mock Get-Acl -ParameterFilter { $LiteralPath -eq $dir } { $acl = [System.Security.AccessControl.DirectorySecurity]::new(); $acl.SetOwner([System.Security.Principal.SecurityIdentifier]::new('S-1-5-21-1-2-3-1200')); $acl }
+        { Get-MissingLevel $dir } | Should -Throw "*$dir*S-1-5-21-1-2-3-1200*"
     }
 
-    It 'makes Administrators the owner of the directories it protects' -Skip:($env:OS -ne 'Windows_NT') {
-        $dir = Join-Path $TestDrive 'owned'
+    It 'counts a right that writes as a writer, and a right that only reads as none' -Skip:($env:OS -ne 'Windows_NT') {
+        $dir = Join-Path $TestDrive 'read'
         [void](New-Item -ItemType Directory -Path $dir -Force)
-        $set = @{}
-        Mock Set-Acl { $set.owner = $AclObject.GetOwner([System.Security.Principal.SecurityIdentifier]).Value }
-        Protect-MirrorDirectory -Path $dir -AccountSid ([System.Security.Principal.SecurityIdentifier]::new('S-1-5-21-1-2-3-1200'))
-        $set.owner | Should -Be 'S-1-5-32-544'
+        $script:Rights = 'ReadAndExecute'
+        Mock Get-Acl {
+            $acl = [System.Security.AccessControl.DirectorySecurity]::new()
+            $acl.SetOwner([System.Security.Principal.SecurityIdentifier]::new('S-1-5-32-544'))
+            $acl.AddAccessRule([System.Security.AccessControl.FileSystemAccessRule]::new([System.Security.Principal.SecurityIdentifier]::new('S-1-5-32-545'), $script:Rights, 'ContainerInherit, ObjectInherit', 'None', 'Allow'))
+            $acl
+        }
+        (Get-PathSecurity $dir).Writers | Should -BeNullOrEmpty -Because 'Program Files lets Users read'
+        foreach ($rights in 'CreateDirectories', 'CreateFiles', 'DeleteSubdirectoriesAndFiles', 'Delete', 'ChangePermissions', 'TakeOwnership', 'WriteAttributes') {
+            $script:Rights = $rights
+            (Get-PathSecurity $dir).Writers | Should -Be @('S-1-5-32-545') -Because "$rights changes the folder"
+        }
+    }
+
+    It 'makes a level with the owner and access list it is given, and never one that exists' -Skip:($env:OS -ne 'Windows_NT') {
+        # The installer gives Administrators as the owner, which only an elevated process may
+        # set (Boundary.Tests.ps1); here this user stands for them.
+        $me = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+        $dir = Join-Path $TestDrive 'owned'
+        Initialize-TrustedDirectory -Path $dir -Sddl "O:$($me)D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;$me)(A;OICI;0x1200a9;;;S-1-5-21-1-2-3-1200)"
+        $acl = Get-Acl -LiteralPath $dir
+        $acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value | Should -Be $me
+        $acl.AreAccessRulesProtected | Should -BeTrue
+        @($acl.Access | Where-Object { $_.IdentityReference.Value -like '*S-1-5-21-1-2-3-1200' }).Count | Should -Be 1
+        { Initialize-TrustedDirectory -Path $dir -Sddl "O:$($me)D:P(A;OICI;FA;;;SY)" } | Should -Throw "*$dir*"
+    }
+
+    It 'keeps its rule for a trusted level the same as the takeover script''s' {
+        $root = Join-Path (Join-Path $PSScriptRoot '..') '..'
+        $bodies = foreach ($pair in @(@('mirror', 'Install-TenkoDhcpMirror.ps1', 'Test-TrustedPath'), @('takeover', 'Tenko-Takeover.ps1', 'Test-TkTrustedPath'))) {
+            $ast = [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path (Join-Path (Join-Path $root $pair[0]) $pair[1])).Path, [ref]$null, [ref]$null)
+            $ast.Find({ param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $pair[2] }, $true).Body.Extent.Text -replace '\r', ''
+        }
+        $bodies[0] | Should -Be $bodies[1]
     }
 
     It 'reports a failure on the error stream and with exit code 1, so that a caller in another session sees it' {

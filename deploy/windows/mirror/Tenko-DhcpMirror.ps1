@@ -24,8 +24,9 @@
   warning instead of a refusal, because nothing leaves the server.
 
 .PARAMETER ConfigPath
-  The configuration file the install script writes: url, mirror and fingerprint.
-  Default: %ProgramData%\Tenko\mirror\config.json.
+  The configuration file the install script writes: url, mirror and fingerprint. Beside
+  it, the install script hands a token over (token.pending) and asks for the state to be
+  deleted (forget). Default: %ProgramFiles%\Tenko\mirror\local\config.json.
 
 .PARAMETER StateDir
   Where the stored token, the sequence state and the log live.
@@ -1331,7 +1332,7 @@ function Invoke-MirrorPush {
 # ---------------------------------------------------------------------------------------
 
 function Get-DefaultConfigPath {
-    return (Join-Path (Join-Path $env:ProgramData 'Tenko') (Join-Path 'mirror' 'config.json'))
+    return (Join-Path (Join-Path (Join-Path (Join-Path $env:ProgramFiles 'Tenko') 'mirror') 'local') 'config.json')
 }
 
 function Read-MirrorConfig {
@@ -1347,23 +1348,34 @@ function Read-MirrorConfig {
 }
 
 function Save-PendingToken {
-    # The install script leaves the token as token.pending with an access list for this
-    # account; the first run under the account stores it with DPAPI (user scope, no key)
-    # and deletes the plain file.
-    param([string]$Dir)
-    $pending = Join-Path $Dir 'token.pending'
-    if (-not (Test-Path -LiteralPath $pending)) { return $false }
-    $plain = (Get-Content -LiteralPath $pending -Raw -Encoding UTF8).Trim()
+    # The install script hands the token over as token.pending in the data directory, which
+    # this account reads and cannot change; every run while it is there stores it with DPAPI
+    # (user scope, no key) in the state directory, and the install script deletes it. A
+    # plain file an earlier install left in the state directory is deleted here.
+    param([string]$Pending, [string]$Dir)
+    $legacy = Join-Path $Dir 'token.pending'
+    if (Test-Path -LiteralPath $legacy) { Remove-Item -LiteralPath $legacy -Force }
+    if (-not (Test-Path -LiteralPath $Pending)) { return $false }
+    $plain = (Get-Content -LiteralPath $Pending -Raw -Encoding UTF8).Trim()
     if ($plain.Length -eq 0) { throw 'token.pending is empty' }
     $secure = ConvertTo-SecureString -String $plain -AsPlainText -Force
     $plain = $null
     $protected = ConvertFrom-SecureString -SecureString $secure
     Set-Content -LiteralPath (Join-Path $Dir 'token.dpapi') -Value $protected -Encoding ASCII
-    Remove-Item -LiteralPath $pending -Force
     # A new token starts a new series of sequences; the controller cleared its side when it
-    # issued the token.
+    # issued the token. Again on each run while the file is there: the next sequence is the
+    # run's Unix time, above the last one anyway.
     Write-MirrorState -Dir $Dir -LastSequence 0
     return $true
+}
+
+function Clear-MirrorState {
+    # The install script's -Remove: this account deletes the files it wrote in the state
+    # directory (no link, nothing else), since nothing elevated works in it.
+    param([string]$Dir)
+    Get-ChildItem -LiteralPath $Dir -Force |
+        Where-Object { -not ($_.Attributes -band ([System.IO.FileAttributes]::Directory -bor [System.IO.FileAttributes]::ReparsePoint)) -and $_.Name -match '^(token\.dpapi|token\.pending|state\.json|mirror-\d{8}\.log)$' } |
+        Remove-Item -Force
 }
 
 function Read-MirrorToken {
@@ -1456,6 +1468,17 @@ function Invoke-MirrorRun {
     # Beside its configuration: each server read from one host keeps its own token and sequences.
     if (Test-Blank $StateDir) { $StateDir = Join-Path (Split-Path -Parent $ConfigPath) 'state' }
     $logDir = $(if ($Once) { '' } else { $StateDir })
+    $pending = Join-Path (Split-Path -Parent $ConfigPath) 'token.pending'
+    if (-not $Once) {
+        # The install script's -Remove asks for this account's files to go.
+        if (Test-Path -LiteralPath (Join-Path (Split-Path -Parent $ConfigPath) 'forget')) {
+            if (Test-Path -LiteralPath $StateDir) { Clear-MirrorState -Dir $StateDir }
+            $script:ExitCode = 0
+            return
+        }
+        # Until a token handed over is stored, a stop tells the install script so.
+        if (Test-Path -LiteralPath $pending) { $script:ExitCode = 7 }
+    }
 
     # 1. The account. A privileged account never pushes; -Once reads only and warns.
     if (Test-WindowsHost) {
@@ -1491,7 +1514,8 @@ function Invoke-MirrorRun {
     # 3. A token left by the install script is stored under this account.
     if (-not $Once) {
         if (-not (Test-Path -LiteralPath $StateDir)) { throw "the state directory $StateDir does not exist; run Install-TenkoDhcpMirror.ps1" }
-        if (Save-PendingToken -Dir $StateDir) { Write-MirrorLog $logDir 'token stored with DPAPI for this account' }
+        if (Save-PendingToken -Pending $pending -Dir $StateDir) { Write-MirrorLog $logDir 'token stored with DPAPI for this account' }
+        $script:ExitCode = 1
     }
 
     # 4. The reads and the mapping.
@@ -1503,8 +1527,10 @@ function Invoke-MirrorRun {
         throw "reading the DHCP server failed: $($_.Exception.Message)"
     }
     if ($raw.binding_failure) { Write-MirrorLog $logDir "bindings not read: $($raw.binding_failure)" }
-    $state = Read-MirrorState -Dir $StateDir
-    $sequence = Get-NextSequence -LastSequence $state.last_sequence -Now $started
+    # The dry run runs elevated: it reads nothing in the state directory, which this
+    # account writes.
+    $last = $(if ($Once) { [uint64]0 } else { (Read-MirrorState -Dir $StateDir).last_sequence })
+    $sequence = Get-NextSequence -LastSequence $last -Now $started
     $takenAt = $started.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", [System.Globalization.CultureInfo]::InvariantCulture)
     $snapshot = ConvertTo-MirrorSnapshot -Raw $raw -Sequence $sequence -TakenAt $takenAt -ServerName $ServerName
     $json = ConvertTo-CanonicalJson $snapshot
@@ -1567,9 +1593,9 @@ function Invoke-MirrorRun {
 # Dot-sourced by the tests: define the functions and stop here.
 if ($MyInvocation.InvocationName -eq '.') { return }
 
-# Exit codes: 0 pushed or printed; 1 a failure before the push (configuration, the account,
-# the reads); 5 the controller refused the push (4xx); 6 the push did not complete (transport,
-# TLS, 5xx).
+# Exit codes: 0 pushed, printed or forgotten; 1 a failure before the push (configuration, the
+# account, the reads); 5 the controller refused the push (4xx); 6 the push did not complete
+# (transport, TLS, 5xx); 7 a token handed over and not stored (a stop before that step).
 $script:ExitCode = 1
 try {
     Invoke-MirrorRun -Once:$Once -ConfigPath $ConfigPath -StateDir $StateDir -Url $Url -MirrorId $MirrorId `

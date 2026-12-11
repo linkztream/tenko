@@ -4,12 +4,18 @@
 
 .DESCRIPTION
   Copies Tenko-DhcpMirror.ps1 to a directory only administrators can write, writes the
-  configuration (controller URL, mirror id, certificate authority fingerprint), leaves the
-  token for the exporter's account to store with DPAPI on its first run, and registers the
-  task "Tenko DHCP mirror": every minute, under the given account, "run whether the user
-  is logged on or not", no highest privileges, a new instance not started while one runs.
-  Running it again changes the configuration and the token in place and registers the task
-  anew. -Remove unregisters the task and deletes the stored token, the state and the log.
+  configuration (controller URL, mirror id, certificate authority fingerprint, the account's
+  SID) in a data directory below it, hands the token to the exporter's account to store with
+  DPAPI on its first run, and registers the task "Tenko DHCP mirror": every minute, under
+  the given account, "run whether the user is logged on or not", no highest privileges, a
+  new instance not started while one runs. Running it again changes the configuration and
+  the token in place and registers the task anew. -Remove has the task delete its own files,
+  then unregisters it and deletes what the install wrote.
+
+  The account writes only in the folder state of the data directory; nothing this elevated
+  script does goes into that folder once it is made. Every level of the two directories
+  must be owned and written by SYSTEM, Administrators and TrustedInstaller alone and be no
+  link; any other level is refused, never adopted or repaired.
 
   The account is a member of DHCP Users and of no privileged group (plan section 2.1,
   point 4): a group managed service account (CORP\gmsa-mirror$, no password) or a user
@@ -51,16 +57,18 @@
 .PARAMETER ComputerName
   The DHCP server the task reads over RPC, as a fully qualified name; omitted, the server
   the script runs on. It names the default task, "Tenko DHCP mirror <name>", and the default
-  data directory, %ProgramData%\Tenko\mirror\<name>, and goes to the exporter through its
-  configuration file.
+  data directory, %ProgramFiles%\Tenko\mirror\<name> (without it, ...\mirror\local), and
+  goes to the exporter through its configuration file.
 
 .PARAMETER SkipDryRun
   Do not read the DHCP server before the task is registered: the task's own first run is the
   first read. For an install through a remote session, where the read would be a second hop.
 
 .PARAMETER Remove
-  Unregister the task and delete everything the install created. The exporter's directory
-  stays while another task still runs it.
+  Run the task once more, told to delete its own files, then unregister it and delete
+  everything the install created. A state folder that still holds anything is left in
+  place and named, with exit code 1. The exporter's directory stays while another task
+  still runs it.
 
 .EXAMPLE
   .\Install-TenkoDhcpMirror.ps1 -Url https://tenko1.corp.example.test:8443 -MirrorId 01J... `
@@ -98,6 +106,12 @@ $script:WaitSeconds = 90
 # The task's last result when its account may not log on as a batch job (0x80070569,
 # ERROR_LOGON_TYPE_NOT_GRANTED).
 $script:BatchLogonRefused = [uint32]2147943785
+# The task's last result while a run is still going (SCHED_S_TASK_RUNNING).
+$script:TaskRunning = [uint32]0x41301
+# The exporter's results after which a token handed over is stored (7: stopped before).
+$script:TokenStoredResults = @(0, 1, 5, 6)
+# The start of the data directory's and state's access lists; the account's entries follow.
+$script:AdminsOnly = 'O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)'
 
 # ---------------------------------------------------------------------------------------
 # Checks
@@ -180,10 +194,9 @@ function Resolve-AccountSid {
 
 function Get-DefaultInstallDir { return (Join-Path (Join-Path $env:ProgramFiles 'Tenko') 'mirror') }
 function Get-DefaultDataDir {
+    # Below the exporter's directory, where only administrators create folders.
     param([string]$ComputerName)
-    $dir = Join-Path (Join-Path $env:ProgramData 'Tenko') 'mirror'
-    if ($ComputerName) { $dir = Join-Path $dir $ComputerName }
-    return $dir
+    return (Join-Path (Get-DefaultInstallDir) $(if ($ComputerName) { $ComputerName } else { 'local' }))
 }
 
 function Get-DefaultTaskName {
@@ -192,50 +205,85 @@ function Get-DefaultTaskName {
 }
 
 function Get-MirrorConfigText {
-    param([string]$Url, [string]$MirrorId, [string]$Fingerprint, [string]$ComputerName)
-    # Plain strings, no escaping needed: the values were checked to be plain.
+    param([string]$Url, [string]$MirrorId, [string]$Fingerprint, [string]$ComputerName, [string]$Account)
+    # Plain strings, no escaping needed: the values were checked to be plain. The account's
+    # SID is the one the access lists name, so that a re-install for another account is refused.
     $computer = $(if ($ComputerName) { ",`"computer`":`"$ComputerName`"" } else { '' })
-    return "{`"url`":`"$Url`",`"mirror`":`"$MirrorId`",`"fingerprint`":`"$Fingerprint`"$computer}"
+    return "{`"url`":`"$Url`",`"mirror`":`"$MirrorId`",`"fingerprint`":`"$Fingerprint`",`"account`":`"$Account`"$computer}"
 }
 
-function Assert-InstallDirectory {
-    # A directory that exists before the install is used only when Administrators, SYSTEM or
-    # this elevated user (the "object creator" owner policy) own it and it is no link: one
-    # another account made could hold what that account planted.
+function Get-PathSecurity {
+    # A path's owner, the SIDs that may write, delete or change it, and whether it is a
+    # reparse point, read without following a link; $null when nothing is there.
     param([string]$Path)
-    if (-not (Test-Path -LiteralPath $Path)) { return }
-    if ((Get-Item -LiteralPath $Path -Force).Attributes -band [System.IO.FileAttributes]::ReparsePoint) { throw "$Path is a link: remove it and run the install again" }
-    $owner = (Get-Acl -LiteralPath $Path).GetOwner([System.Security.Principal.SecurityIdentifier]).Value
-    if (@('S-1-5-32-544', 'S-1-5-18', [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value) -notcontains $owner) {
-        throw "$Path already exists and is owned by $owner, not by Administrators: remove it and run the install again"
+    try { $attributes = [System.IO.File]::GetAttributes($Path) } catch [System.IO.FileNotFoundException], [System.IO.DirectoryNotFoundException] { return $null }
+    if (($attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { return @{ Owner = ''; Writers = @(); Reparse = $true } }
+    # The writing bits alone (a mask that names Modify or FullControl holds the reading bits
+    # too, and would count every reader): add a file or a folder, write extended attributes or
+    # attributes, delete a child, delete, change the list or the owner, generic all and write.
+    $write = 0x2 -bor 0x4 -bor 0x10 -bor 0x40 -bor 0x100 -bor 0x10000 -bor 0x40000 -bor 0x80000 -bor 0x10000000 -bor 0x40000000
+    $acl = Get-Acl -LiteralPath $Path
+    $writers = @($acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier]) |
+            Where-Object { $_.AccessControlType -eq 'Allow' -and ([int]$_.FileSystemRights -band $write) -ne 0 } | ForEach-Object { $_.IdentityReference.Value } | Select-Object -Unique)
+    return @{ Owner = $acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value; Writers = $writers; Reparse = $false }
+}
+
+# A copy of the takeover script's rule (Test-TkTrustedPath); a test keeps the two the same.
+function Test-TrustedPath {
+    # Owned by SYSTEM, Administrators or TrustedInstaller (or the given owner), written by
+    # them alone (CREATOR OWNER only for what they create), and no reparse point.
+    param([hashtable]$Security, [string]$AlsoOwner = '')
+    $trusted = @('S-1-5-18', 'S-1-5-32-544', 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464')
+    if ($Security.Reparse -or (@($trusted) + @($AlsoOwner | Where-Object { $_ })) -notcontains $Security.Owner) { return $false }
+    return @($Security.Writers | Where-Object { $trusted -notcontains $_ -and $_ -ne 'S-1-3-0' }).Count -eq 0
+}
+
+function Get-MissingLevel {
+    # Every level of a full local path below its drive's root, from the top: one that exists
+    # must pass Test-TrustedPath and is refused otherwise, never adopted or repaired. Then no
+    # account but an administrator can swap a level between this check and its use. Returns
+    # the levels still to make.
+    param([string]$Path)
+    if ($Path -notmatch '^[A-Za-z]:(\\[^\\/:*?"<>|]+)+$' -or $Path -match '\\\.{1,2}(\\|$)') {
+        throw "$Path is not a full path on a local drive (UNC and \\?\ paths are refused): give a path such as C:\Program Files\Tenko\mirror"
+    }
+    $missing = [System.Collections.Generic.List[string]]::new()
+    $level = $Path.Substring(0, 2)
+    foreach ($name in $Path.Substring(3).Split('\')) {
+        $level += '\' + $name
+        $security = $(if ($missing.Count -eq 0) { Get-PathSecurity $level })
+        if ($null -eq $security) { $missing.Add($level); continue }
+        if ($security.Reparse) { throw "$level is a link: remove it and run again" }
+        if (-not (Test-TrustedPath $security)) {
+            throw "$level is not owned and written by SYSTEM, Administrators and TrustedInstaller alone (owner $($security.Owner), writers $($security.Writers -join ', ')): use the default path below %ProgramFiles%, or remove the folder if another account made it, then run again"
+        }
+    }
+    return $missing.ToArray()
+}
+
+function Initialize-TrustedDirectory {
+    # One missing level, made with its owner and access list in the same call, then read back.
+    # One level at a time: the .NET call gives its list to every missing parent too, and on a
+    # folder that exists it returns without applying the list and without an error. A list
+    # without D: is inherited, and then held to Test-TrustedPath.
+    param([string]$Path, [string]$Sddl)
+    if ($null -ne (Get-PathSecurity $Path)) { throw "$Path appeared while the install ran: find out who made it, remove it and run again" }
+    $security = [System.Security.AccessControl.DirectorySecurity]::new()
+    $security.SetSecurityDescriptorSddlForm($Sddl)
+    if ($PSVersionTable.PSEdition -eq 'Desktop') { [void][System.IO.Directory]::CreateDirectory($Path, $security) }
+    else { [void][System.IO.FileSystemAclExtensions]::CreateDirectory($security, $Path) }
+    $sections = $(if ($Sddl.Contains('D:')) { 'Owner, Access' } else { 'Owner' })
+    $same = (Get-Acl -LiteralPath $Path).GetSecurityDescriptorSddlForm($sections) -eq $security.GetSecurityDescriptorSddlForm($sections)
+    if (-not $same -or ($sections -eq 'Owner' -and -not (Test-TrustedPath (Get-PathSecurity $Path)))) {
+        throw "$Path was not made with the owner and access list it needs: remove it and run again"
     }
 }
 
-function Protect-MirrorDirectory {
-    # Only SYSTEM, Administrators and the account: read on the configuration, modify on
-    # the state (the token, the sequence, the log). Inheritance from ProgramData is cut.
-    param([string]$Path, [System.Security.Principal.SecurityIdentifier]$AccountSid, [switch]$Modify)
-    $admins = [System.Security.Principal.SecurityIdentifier]::new('S-1-5-32-544')
-    $acl = Get-Acl -LiteralPath $Path
-    $acl.SetOwner($admins)
-    $acl.SetAccessRuleProtection($true, $false)
-    foreach ($rule in @($acl.Access)) { [void]$acl.RemoveAccessRule($rule) }
-    $inherit = [System.Security.AccessControl.InheritanceFlags]'ContainerInherit, ObjectInherit'
-    $propagate = [System.Security.AccessControl.PropagationFlags]::None
-    $allow = [System.Security.AccessControl.AccessControlType]::Allow
-    $system = [System.Security.Principal.SecurityIdentifier]::new('S-1-5-18')
-    $acl.AddAccessRule([System.Security.AccessControl.FileSystemAccessRule]::new($system, 'FullControl', $inherit, $propagate, $allow))
-    $acl.AddAccessRule([System.Security.AccessControl.FileSystemAccessRule]::new($admins, 'FullControl', $inherit, $propagate, $allow))
-    $rights = $(if ($Modify) { 'Modify' } else { 'ReadAndExecute' })
-    $acl.AddAccessRule([System.Security.AccessControl.FileSystemAccessRule]::new($AccountSid, $rights, $inherit, $propagate, $allow))
-    Set-Acl -LiteralPath $Path -AclObject $acl
-}
-
 function Write-PendingToken {
-    # The exporter's first run under the account stores it with DPAPI and deletes this.
+    # The exporter's runs under the account store it with DPAPI; the install deletes it.
     # Character by character from the secure string into bytes that are zeroed after the
     # write: the plain token never becomes a string left in memory or a cmdlet's argument.
-    param([string]$StateDir, [securestring]$Token)
+    param([string]$Dir, [securestring]$Token)
     $bytes = [byte[]]::new($Token.Length)
     $blank = 0
     $pointer = [System.IntPtr]::Zero
@@ -249,7 +297,7 @@ function Write-PendingToken {
         }
         if ($blank -eq $bytes.Length) { throw 'the token is empty' }
         if ($blank -gt 0) { throw 'the token contains whitespace; paste it as shown on the mirror card' }
-        $path = Join-Path $StateDir 'token.pending'
+        $path = Join-Path $Dir 'token.pending'
         [System.IO.File]::WriteAllBytes($path, $bytes)
         return $path
     } finally {
@@ -293,19 +341,22 @@ function Register-MirrorTask {
     }
 }
 
-function Wait-FirstRun {
-    # Waits for the first run to store the token and write its log line.
-    param([string]$StateDir, [switch]$TokenPending)
+function Get-RunStart {
+    # Now, to the whole second the scheduler keeps a run's start in.
+    $now = Get-Date
+    return $now.AddTicks(-($now.Ticks % [timespan]::TicksPerSecond))
+}
+
+function Wait-TaskResult {
+    # The result of the task's run that started at or after $Since and has ended, or $null
+    # when none has within the wait. Read from the scheduler, never from the account's files.
+    param([string]$TaskName, [string]$TaskPath, [datetime]$Since)
     $deadline = [datetime]::UtcNow.AddSeconds($script:WaitSeconds)
-    $pending = Join-Path $StateDir 'token.pending'
-    while ([datetime]::UtcNow -lt $deadline) {
-        $stored = -not (Test-Path -LiteralPath $pending)
-        $log = Get-ChildItem -LiteralPath $StateDir -Filter 'mirror-*.log' -ErrorAction SilentlyContinue | Sort-Object LastWriteTimeUtc | Select-Object -Last 1
-        if ((-not $TokenPending -or $stored) -and $null -ne $log) {
-            return (Get-Content -LiteralPath $log.FullName | Select-Object -Last 1)
-        }
-        Start-Sleep -Seconds 3
-    }
+    do {
+        $info = Get-ScheduledTaskInfo -TaskName $TaskName -TaskPath $TaskPath
+        if ($null -ne $info -and $info.LastRunTime -ge $Since -and [uint32]$info.LastTaskResult -ne $script:TaskRunning) { return [uint32]$info.LastTaskResult }
+        Start-Sleep -Seconds 1
+    } while ([datetime]::UtcNow -lt $deadline)
     return $null
 }
 
@@ -324,6 +375,7 @@ function Install-Mirror {
         [securestring]$Token, [string]$PowerShell, [string]$InstallDir, [string]$DataDir, [string]$TaskName,
         [string]$TaskPath, [string]$SourceDir, [string]$ComputerName, [switch]$SkipDryRun
     )
+    $since = Get-RunStart
     $url = Test-ControllerUrl $Url
     $mirror = Test-MirrorId $MirrorId
     $fingerprint = ConvertTo-FingerprintText $Fingerprint
@@ -333,31 +385,37 @@ function Install-Mirror {
     $source = Join-Path $SourceDir $script:ExporterName
     if (-not (Test-Path -LiteralPath $source)) { throw "$script:ExporterName is not beside this script; copy both from the release" }
 
-    # The exporter, where only administrators write (ADR 0023, I1 in reverse: the task's
-    # account never runs a file it can write).
-    $stateDir = Join-Path $DataDir 'state'
-    foreach ($dir in $InstallDir, $DataDir, $stateDir) {
-        Assert-InstallDirectory $dir
-        if (-not (Test-Path -LiteralPath $dir)) { [void](New-Item -ItemType Directory -Path $dir) }
+    # Every level is checked before anything is written. The exporter goes where only
+    # administrators write (ADR 0023, I1 in reverse: the task's account never runs a file it
+    # can write); so does the data directory, which the account only reads.
+    $installMissing = @(Get-MissingLevel $InstallDir)
+    $dataMissing = @(Get-MissingLevel $DataDir)
+    $configPath = Join-Path $DataDir 'config.json'
+    if ($dataMissing.Count -eq 0 -and (Test-Path -LiteralPath $configPath)) {
+        $recorded = (Get-Content -LiteralPath $configPath -Raw | ConvertFrom-Json).PSObject.Properties['account']
+        if ($null -eq $recorded -or $recorded.Value -ne "$sid") { throw "$DataDir was installed for another account; run this script with -Remove first, then install for $($accountInfo.name)" }
     }
+    # The earlier layout's tree is dead data: named, never entered.
+    if ($env:ProgramData) {
+        $legacy = Join-Path (Join-Path $env:ProgramData 'Tenko') 'mirror'
+        $parent = Get-PathSecurity (Split-Path -Parent $legacy)
+        if ($null -ne $parent -and -not $parent.Reparse -and $null -ne (Get-PathSecurity $legacy)) {
+            Write-Note "$legacy holds an earlier install's data, which nothing uses now: delete it once its old task is gone, as the README says"
+        }
+    }
+    foreach ($level in $installMissing) { Initialize-TrustedDirectory -Path $level -Sddl 'O:BA' }
+    foreach ($level in $dataMissing | Where-Object { $installMissing -notcontains $_ }) {
+        Initialize-TrustedDirectory -Path $level -Sddl $(if ($level -eq $DataDir) { "$script:AdminsOnly(A;OICI;0x1200a9;;;$sid)" } else { 'O:BA' })
+    }
+    # The account's folder is made only with a new data directory: an existing one is never
+    # looked at, since the account may have made it anything.
+    if ($dataMissing -contains $DataDir) { Initialize-TrustedDirectory -Path (Join-Path $DataDir 'state') -Sddl "$script:AdminsOnly(A;;0x1200af;;;$sid)(A;OICIIO;0x1301bf;;;$sid)" }
+
     $target = Join-Path $InstallDir $script:ExporterName
     Copy-Item -LiteralPath $source -Destination $target -Force
     Write-Note "installed $target (sha256 $(Get-FileDigest $target))"
-
-    Protect-MirrorDirectory -Path $DataDir -AccountSid $sid
-    Protect-MirrorDirectory -Path $stateDir -AccountSid $sid -Modify
-    $configPath = Join-Path $DataDir 'config.json'
-    Set-Content -LiteralPath $configPath -Value (Get-MirrorConfigText -Url $url -MirrorId $mirror -Fingerprint $fingerprint -ComputerName $computer) -Encoding ASCII
+    Set-Content -LiteralPath $configPath -Value (Get-MirrorConfigText -Url $url -MirrorId $mirror -Fingerprint $fingerprint -ComputerName $computer -Account "$sid") -Encoding ASCII
     Write-Note "wrote $configPath"
-
-    $tokenPending = $false
-    if ($null -ne $Token) {
-        [void](Write-PendingToken -StateDir $stateDir -Token $Token)
-        $tokenPending = $true
-        Write-Note "the token waits in $stateDir for the first run, which stores it with DPAPI for $($accountInfo.name)"
-    } elseif (-not (Test-Path -LiteralPath (Join-Path $stateDir 'token.dpapi'))) {
-        Write-Warning 'no token is stored and none was given; the task will fail until one is (run again with -PromptToken)'
-    }
 
     # The dry run, as the installer: the counts and the losses the first push will carry.
     # Skipped in a remote session, where reading another server would be a second hop: the
@@ -373,26 +431,38 @@ function Install-Mirror {
         foreach ($entry in $snapshot.losses.entries) { Write-Note "  loss $($entry.code): $($entry.detail)" }
     }
 
-    $task = Register-MirrorTask -TaskName $TaskName -TaskPath $TaskPath -PowerShell $PowerShell -ScriptPath $target -ConfigPath $configPath -AccountInfo $accountInfo -Credential $Credential
-    Write-Note "registered the task $TaskPath$TaskName under $($accountInfo.name), every minute"
-    Start-ScheduledTask -TaskName $TaskName -TaskPath $TaskPath
-    $line = Wait-FirstRun -StateDir $stateDir -TokenPending:$tokenPending
-    # Task Scheduler grants the right at the registration, but a Group Policy that defines
-    # the right replaces that grant at its next refresh, and the task then never starts.
-    $info = Get-ScheduledTaskInfo -TaskName $TaskName -TaskPath $TaskPath
-    if ($null -ne $info -and [uint32]$info.LastTaskResult -eq $script:BatchLogonRefused) {
-        $pending = Join-Path $stateDir 'token.pending'
+    # The token waits in the data directory, which the account reads and cannot change; the
+    # task's runs store it with DPAPI for the account, and the install deletes it in any case.
+    $pending = Join-Path $DataDir 'token.pending'
+    try {
+        if ($null -ne $Token) {
+            [void](Write-PendingToken -Dir $DataDir -Token $Token)
+            Write-Note "the token waits in $pending for the task's first run, which stores it with DPAPI for $($accountInfo.name)"
+        } elseif ($dataMissing -contains $DataDir) {
+            Write-Warning 'no token was given; the task will fail until one is (run again with -PromptToken)'
+        }
+        $task = Register-MirrorTask -TaskName $TaskName -TaskPath $TaskPath -PowerShell $PowerShell -ScriptPath $target -ConfigPath $configPath -AccountInfo $accountInfo -Credential $Credential
+        Write-Note "registered the task $TaskPath$TaskName under $($accountInfo.name), every minute"
+        Start-ScheduledTask -TaskName $TaskName -TaskPath $TaskPath
+        $result = Wait-TaskResult -TaskName $TaskName -TaskPath $TaskPath -Since $since
+        # Task Scheduler grants the right at the registration, but a Group Policy that defines
+        # the right replaces that grant at its next refresh, and the task then never starts.
+        if ($result -eq $script:BatchLogonRefused) {
+            throw "the task cannot start (0x80070569): $($accountInfo.name) may not log on as a batch job on this host, since a Group Policy defines 'Log on as a batch job' (SeBatchLogonRight) without it. Add the account, or a group it is in, to that right for this host (Computer Configuration, Windows Settings, Security Settings, Local Policies, User Rights Assignment), run gpupdate /force, then run the install again$(if ($null -ne $Token) { ' with the token; the plain token file was deleted' })"
+        }
+        $failed = 'the first run did not store the token; the plain file was deleted. Check that the account can log on as a batch job and read the DHCP server, then run again with -PromptToken'
+        if ($null -eq $result) {
+            Write-Warning "the task's first run has not ended within $script:WaitSeconds s; read the task's history and the log in the state folder of $DataDir"
+            if ($null -ne $Token) { throw $failed }
+        } elseif ($null -eq $Token) {
+            Write-Note ('first run: task result 0x{0:X}' -f $result)
+        } elseif ($script:TokenStoredResults -contains $result) {
+            Write-Note ('first run: the token is stored (task result 0x{0:X})' -f $result)
+        } else {
+            throw ('{0} (task result 0x{1:X})' -f $failed, $result)
+        }
+    } finally {
         if (Test-Path -LiteralPath $pending) { [System.IO.File]::Delete($pending) }
-        throw "the task cannot start (0x80070569): $($accountInfo.name) may not log on as a batch job on this host, since a Group Policy defines 'Log on as a batch job' (SeBatchLogonRight) without it. Add the account, or a group it is in, to that right for this host (Computer Configuration, Windows Settings, Security Settings, Local Policies, User Rights Assignment), run gpupdate /force, then run the install again$(if ($tokenPending) { ' with the token; the plain token file was deleted' })"
-    }
-    if ($null -eq $line) {
-        Write-Warning "the first run has not finished within $script:WaitSeconds s; read the log in $stateDir and the task's history"
-    } else {
-        Write-Note "first run: $line"
-    }
-    if (Test-Path -LiteralPath (Join-Path $stateDir 'token.pending')) {
-        [System.IO.File]::Delete((Join-Path $stateDir 'token.pending'))
-        throw 'the first run did not store the token; the plain file was deleted. Check that the account can log on as a batch job and read the DHCP server, then run again with -PromptToken'
     }
     return $task
 }
@@ -400,35 +470,47 @@ function Install-Mirror {
 function Remove-Mirror {
     [CmdletBinding(SupportsShouldProcess)]
     param([string]$InstallDir, [string]$DataDir, [string]$TaskName, [string]$TaskPath)
-    if (-not $PSCmdlet.ShouldProcess("$TaskPath$TaskName, $InstallDir and $DataDir", 'remove the mirror task, its token, state and log')) { return }
+    if (-not $PSCmdlet.ShouldProcess("$TaskPath$TaskName, $InstallDir and $DataDir", 'remove the mirror task, its configuration and its data directory')) { return }
+    $since = Get-RunStart
+    $installMissing = @(Get-MissingLevel $InstallDir)
+    $dataMissing = @(Get-MissingLevel $DataDir)
     $existing = Get-ScheduledTask -TaskName $TaskName -TaskPath $TaskPath -ErrorAction SilentlyContinue
     if ($null -ne $existing) {
+        # The account deletes its own files: one last run of the task, told to forget.
+        if ($dataMissing.Count -eq 0) {
+            [System.IO.File]::WriteAllText((Join-Path $DataDir 'forget'), '')
+            Start-ScheduledTask -TaskName $TaskName -TaskPath $TaskPath
+            $result = Wait-TaskResult -TaskName $TaskName -TaskPath $TaskPath -Since $since
+            if ($result -ne 0) { Write-Warning "the task's last run, told to forget, did not end with 0 within $script:WaitSeconds s (result $result)" }
+        }
         Stop-ScheduledTask -TaskName $TaskName -TaskPath $TaskPath -ErrorAction SilentlyContinue
         Unregister-ScheduledTask -TaskName $TaskName -TaskPath $TaskPath -Confirm:$false
         Write-Note "unregistered the task $TaskPath$TaskName"
     } else {
         Write-Note "the task $TaskPath$TaskName was not registered"
     }
-    # Only what the install and the exporter wrote, by name, and never through a link: the
-    # task's account can write in state, and the unnamed install's directory also holds the
-    # directories of the servers read over RPC. A directory is deleted only when empty.
-    $state = Join-Path $DataDir 'state'
-    if (Test-Path -LiteralPath $state) {
-        Get-ChildItem -LiteralPath $state -Force |
-            Where-Object { -not ($_.Attributes -band ([System.IO.FileAttributes]::Directory -bor [System.IO.FileAttributes]::ReparsePoint)) -and $_.Name -match '^(token\.dpapi|token\.pending|state\.json|mirror-\d{8}\.log)$' } |
-            ForEach-Object { [System.IO.File]::Delete($_.FullName) }
-        try { [System.IO.Directory]::Delete($state) } catch { throw "$state holds something the mirror did not write, so it was left in place: inspect it and remove it by hand" }
+    if ($dataMissing.Count -eq 0) {
+        foreach ($name in 'config.json', 'token.pending', 'forget') {
+            $file = Join-Path $DataDir $name
+            if (Test-Path -LiteralPath $file) { [System.IO.File]::Delete($file) }
+        }
+        # Not recursive: on a link this removes the link, and a folder that still holds
+        # anything stays.
+        $state = Join-Path $DataDir 'state'
+        try { [System.IO.Directory]::Delete($state) } catch [System.IO.DirectoryNotFoundException] {
+            Write-Verbose "no state folder in $DataDir"
+        } catch {
+            throw "$state still holds files the task's account did not delete, so it was left in place: inspect it, remove it by hand, then run -Remove again"
+        }
+        if (-not (Get-ChildItem -LiteralPath $DataDir -Force)) { [System.IO.Directory]::Delete($DataDir) }
+        Write-Note "removed the configuration and the data directory $DataDir"
     }
-    $config = Join-Path $DataDir 'config.json'
-    if (Test-Path -LiteralPath $config) { [System.IO.File]::Delete($config) }
-    if ((Test-Path -LiteralPath $DataDir) -and -not (Get-ChildItem -LiteralPath $DataDir -Force)) { [System.IO.Directory]::Delete($DataDir) }
-    Write-Note "removed the configuration, the token, the state and the log from $DataDir"
     # The exporter stays while the task of another DHCP server runs it.
     $exporter = [regex]::Escape((Join-Path $InstallDir $script:ExporterName))
     $others = @(Get-ScheduledTask -TaskPath $TaskPath -ErrorAction SilentlyContinue | Where-Object { @($_.Actions | ForEach-Object { $_.Arguments }) -match $exporter })
     if ($others.Count -gt 0) {
         Write-Note "kept $InstallDir, which the task $($others[0].TaskName) runs"
-    } elseif (Test-Path -LiteralPath $InstallDir) {
+    } elseif ($installMissing.Count -eq 0) {
         $installed = Join-Path $InstallDir $script:ExporterName
         if (Test-Path -LiteralPath $installed) { [System.IO.File]::Delete($installed) }
         if (-not (Get-ChildItem -LiteralPath $InstallDir -Force)) { [System.IO.Directory]::Delete($InstallDir) }
@@ -447,8 +529,8 @@ try {
     if ([string]::IsNullOrWhiteSpace($DataDir)) { $DataDir = Get-DefaultDataDir -ComputerName $ComputerName }
     if ([string]::IsNullOrWhiteSpace($TaskName)) { $TaskName = Get-DefaultTaskName -ComputerName $ComputerName }
     # Full paths once, so that the cmdlets and the .NET calls name the same directories.
-    $InstallDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($InstallDir)
-    $DataDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($DataDir)
+    $InstallDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($InstallDir).TrimEnd('\')
+    $DataDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($DataDir).TrimEnd('\')
     if ($Remove) {
         Remove-Mirror -InstallDir $InstallDir -DataDir $DataDir -TaskName $TaskName -TaskPath $TaskPath
         exit 0

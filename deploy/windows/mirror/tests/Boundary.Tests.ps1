@@ -22,7 +22,7 @@
 #  3 | missing levels / install / one CreateDirectory(path, security) per missing level, never on
 #    | an existing one; a read-back mismatch refused | 'creates directories only with an access
 #    | list' (static: every CreateDirectory call has the list, no other way to make a directory)
-#    | everywhere. The behaviour per level and the read-back refusal: UNTESTABLE as written; the
+#    | everywhere. The behavior per level and the read-back refusal: UNTESTABLE as written; the
 #    | call cannot be mocked (a .NET static method, and DirectorySecurity does not exist on
 #    | Linux) and the contract names no function to fake. An existing level is covered by row 6.
 #  4 | fresh host / install / owners and lists as the layout; no token.pending afterwards |
