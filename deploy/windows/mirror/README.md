@@ -166,7 +166,7 @@ stores the token ends there with 0, without a read or a push: 0 means stored. 7 
 run stopped before it stored it, for example because the account is a member of a
 privileged group. 7, any other result, or none within 90 s fail the install, naming the
 result and the causes to check: a privileged group, the right to log on as a batch job, the
-read of the DHCP server. A token the controller refuses shows on the mirror
+account's profile or key that DPAPI needs. The exporter's log in `state\` says why. A token the controller refuses shows on the mirror
 card and as the task's last result 5.
 
 Other accounts on the server cannot decrypt `token.dpapi`; an administrator can, since an
@@ -310,10 +310,11 @@ over was stored. The mirror card turns stale after three missed minutes.
 .\Install-TenkoDhcpMirror.ps1 -Remove
 ```
 
-stops the task, writes `forget` in the data directory and starts the task once more: that
-run, under the account, deletes the stored token, `state.json` and the logs in `state\`,
-stores nothing and pushes nothing. The remove prints that run's result (or that it gave
-none within 90 s), deletes `forget` in any case, unregisters the task, deletes
+stops the task, writes `forget` in the data directory, waits until the task no longer runs
+(90 s at most; otherwise it fails naming the task and starts nothing), and starts it once
+more: that run, under the account, deletes the stored token, `state.json` and the logs in
+`state\`, stores nothing and pushes nothing. The remove prints that run's result (or that
+it gave none within 90 s), unregisters the task, deletes `forget` in any case, deletes
 `token.pending`, `forget` and last `config.json`, removes `state\` only when it is empty (a link there is
 removed, never followed), the data directory when it is then empty, and the exporter in
 `%ProgramFiles%\Tenko\mirror\`. When `state\` still holds anything (the account could not
