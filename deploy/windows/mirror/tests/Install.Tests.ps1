@@ -67,10 +67,14 @@ Describe 'The inputs' {
 
     It 'names one task and one data directory per DHCP server' {
         $server = 'dhcp1.corp.example.test'
+        # %ProgramData% exists on Windows only, where the install runs.
+        $saved = $env:ProgramData
+        if (-not $env:ProgramData) { $env:ProgramData = $TestDrive }
         Get-DefaultTaskName | Should -Be 'Tenko DHCP mirror'
         Get-DefaultTaskName -ComputerName $server | Should -Be 'Tenko DHCP mirror dhcp1.corp.example.test'
         Get-DefaultDataDir | Should -Be (Join-Path (Join-Path $env:ProgramData 'Tenko') 'mirror')
         Get-DefaultDataDir -ComputerName $server | Should -Be (Join-Path (Join-Path (Join-Path $env:ProgramData 'Tenko') 'mirror') 'dhcp1.corp.example.test')
+        $env:ProgramData = $saved
     }
 }
 
@@ -185,15 +189,17 @@ Describe 'The task' {
 }
 
 Describe 'Two DHCP servers read from one host' {
-    # The whole install with the ScheduledTasks stubs, the account and the access lists left
-    # out, and the task's first run played by moving token.pending to token.dpapi.
+    # The whole install with the ScheduledTasks stubs, the account, the owners and the access
+    # lists left out (Windows only; each has its own test), and the task's first run played
+    # by moving token.pending to token.dpapi.
     BeforeAll {
         $tasks = @{}
         $dryRuns = [System.Collections.Generic.List[string]]::new()
         $installDir = Join-Path $TestDrive 'install'
         $sourceDir = Join-Path $PSScriptRoot '..'
-        Mock Resolve-AccountSid { [System.Security.Principal.SecurityIdentifier]::new('S-1-5-21-1-2-3-1200') }
+        Mock Resolve-AccountSid { $null }
         Mock Protect-MirrorDirectory {}
+        Mock Assert-InstallDirectory {}
         Mock Get-ScheduledTaskInfo { [pscustomobject]@{ LastTaskResult = [uint32]0 } }
         Mock Get-ScheduledTask {
             if ($TaskName) { if ($tasks.ContainsKey($TaskName)) { $tasks[$TaskName] } }
@@ -354,7 +360,7 @@ Describe 'What the install takes as its own' {
 
     It 'checks a host name with the same expression as the exporter and the takeover script' {
         $root = Join-Path (Join-Path $PSScriptRoot '..') '..'
-        $found = foreach ($file in (Join-Path $root 'mirror\Install-TenkoDhcpMirror.ps1'), (Join-Path $root 'mirror\Tenko-DhcpMirror.ps1'), (Join-Path $root 'takeover\Tenko-Takeover.ps1')) {
+        $found = foreach ($file in (Join-Path (Join-Path $root 'mirror') 'Install-TenkoDhcpMirror.ps1'), (Join-Path (Join-Path $root 'mirror') 'Tenko-DhcpMirror.ps1'), (Join-Path (Join-Path $root 'takeover') 'Tenko-Takeover.ps1')) {
             # The expression whose last label must hold a letter, so that no address passes.
             $all = @([regex]::Matches([System.IO.File]::ReadAllText($file), "'\^\(\?=\.\{1,253\}\$\)[^']*\(\?=\[A-Za-z0-9-\]\*\[A-Za-z\]\)[^']*'") | ForEach-Object { $_.Value })
             $all.Count | Should -Be 1 -Because "$file checks a host name with it in one place"
