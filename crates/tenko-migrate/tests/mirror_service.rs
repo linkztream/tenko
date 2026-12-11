@@ -964,11 +964,6 @@ async fn put_takeover(lab: &Lab, mirror: MirrorId, partner: Option<MirrorId>) {
         sequence: 2,
         state: TakeoverState::Done,
         counts: tenko_core::migrate::TakeoverCounts::default(),
-        adopted_leases: Vec::new(),
-        adopted_names: Vec::new(),
-        frozen_names: Vec::new(),
-        skipped: Vec::new(),
-        before: Vec::new(),
         partner: partner.map(|partner| tenko_core::migrate::TakeoverPartner {
             mirror: partner,
             sequence: 1,
@@ -979,10 +974,9 @@ async fn put_takeover(lab: &Lab, mirror: MirrorId, partner: Option<MirrorId>) {
         by: UserId::generate(),
         run: None,
         silencing_at: None,
-        source_back_at: None,
+        restore: std::collections::BTreeMap::new(),
         committed_at: None,
         final_seq: std::collections::BTreeMap::default(),
-        stopped_at: None,
     };
     batch
         .put_typed(&tables::TAKEOVERS, &takeover.id, &takeover)

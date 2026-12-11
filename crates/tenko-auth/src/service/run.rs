@@ -326,6 +326,7 @@ impl AuthService {
             started_by: account.name,
             started_at: ctx.now,
             mirrors: window,
+            jobs: Vec::new(),
         });
         let mut batch = WriteBatch::for_request(ctx);
         batch.expect_typed(&RUNS, &id, Some(revision));

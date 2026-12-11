@@ -446,6 +446,7 @@ mod tests {
             started_by: "admin".to_owned(),
             started_at: at(2_000),
             mirrors: Vec::new(),
+            jobs: Vec::new(),
         });
         assert!(!create.condition.holds(&session, Some(&run), at(1_000)));
         for entry in after {

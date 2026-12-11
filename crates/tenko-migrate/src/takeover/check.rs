@@ -40,7 +40,9 @@ use tenko_dhcp::config::ConfigError;
 use tenko_dns::placement::{Zones, ptr_place};
 use tenko_store::{KeyRange, ReadView, ReadViewExt};
 
-use crate::mirror::{DiffAction, DiffKind, MirrorError, MirrorService, ScopeDiff};
+use crate::mirror::{
+    DiffAction, DiffKind, MirrorError, MirrorService, ScopeDiff, service::NewestLeases,
+};
 
 /// How far a push's reading time (the source's clock) may be from its reception (Tenko's
 /// clock). The read and the upload count against it too; the lab measures them (V7).
@@ -56,7 +58,7 @@ pub const RELAY_SEEN_SECS: u64 = 600;
 pub const MIN_PREFIX: u8 = 16;
 
 /// The most addresses a refusal of unwritten reservations names; it gives the count too.
-const SHOWN: usize = 20;
+pub(crate) const SHOWN: usize = 20;
 
 /// What step 1 found for one scope: the rows the job writes, at the revisions it read them,
 /// and the inputs the adoption needs besides the push. The job engine stores it as the step's
@@ -232,29 +234,7 @@ fn checked(view: &dyn ReadView, input: &CheckInput<'_>) -> Result<Checked, Mirro
     };
     // The diff in this view, so its verdict and the revisions below are of one state.
     let (diff, _) = input.service.diff_in(view, input.mirror, input.scope)?;
-    ready(&diff)?;
-    // A reservation the prepare has not written would go unserved once Windows is silenced.
-    // A removal is the run's stale row of a reservation Windows dropped: it does not block,
-    // and Tenko serves it until the scope is prepared again.
-    let mut unwritten: Vec<&str> = (diff.rows.iter())
-        .filter(|row| row.kind == DiffKind::Reservation)
-        .filter(|row| {
-            matches!(
-                row.action,
-                // No reservation row is an attach (it stays in the API); kept so one would block.
-                DiffAction::Create | DiffAction::Update | DiffAction::Attach
-            )
-        })
-        .map(|row| row.item.as_str())
-        .collect();
-    unwritten.sort_by_key(|item| item.parse::<std::net::IpAddr>().ok());
-    if !unwritten.is_empty() {
-        let (count, items) = (
-            unwritten.len(),
-            unwritten[..unwritten.len().min(SHOWN)].join(","),
-        );
-        return Err(MirrorError::Unwritten { count, items });
-    }
+    reservations(&diff)?;
     let not_found = || {
         ConfigError::new(SCOPE_NOT_FOUND, 404, format!("{cidr} has no DHCP scope"))
             .param("prefix", cidr.to_string())
@@ -268,85 +248,12 @@ fn checked(view: &dyn ReadView, input: &CheckInput<'_>) -> Result<Checked, Mirro
     if let Some(item) = scope_item(scope.authoritative, cidr) {
         return Err(diff_item(item));
     }
-
-    // The window: its mirrors bound, a push of each held here, every active scope planned.
-    let window = run
-        .window
-        .as_ref()
-        .map_or(&[][..], |window| &window.mirrors[..]);
     let mirrors: Vec<MirrorId> = std::iter::once(diff.mirror).chain(diff.partner).collect();
-    let binding = |reason: &str, mirror: MirrorId| {
-        let server = (run.mirrors.iter().find(|run| run.mirror == mirror))
-            .map_or_else(|| mirror.to_string(), |run| run.server.to_string());
-        let detail = format!("the window does not bind {server} to this configuration ({reason})");
-        let params = [("reason", reason.to_owned()), ("server", server)];
-        refuse(codes::RUN_BINDING, detail, &params)
-    };
-    if let Some(mirror) = mirrors
-        .iter()
-        .find(|mirror| window.iter().all(|bound| bound.mirror != **mirror))
-    {
-        return Err(binding("missing", *mirror));
-    }
-    let mut active = BTreeSet::new();
-    for bound in window {
-        let (row, _) = (view.get_typed(&tables::MIRRORS, &bound.mirror)?)
-            .ok_or(MirrorError::NotFound(bound.mirror))?;
-        let (stored, _) = (view.get_typed(&tables::SNAPSHOTS, &bound.mirror)?)
-            .ok_or(MirrorError::NoSnapshot(bound.mirror))?;
-        let newest = input
-            .service
-            .newest(bound.mirror, row.token)
-            .ok_or_else(|| {
-                let detail = format!(
-                    "no push of the mirror {} reached this node lately",
-                    row.name
-                );
-                let age = (row.last_push).map_or_else(
-                    || "none".to_owned(),
-                    |at| now.saturating_since(at).as_secs().to_string(),
-                );
-                let params = [("id", bound.mirror.to_string()), ("age", age)];
-                refuse(codes::TAKEOVER_NOT_FRESH, detail, &params)
-            })?;
-        if stored.hash != bound.hash || newest.hash != bound.hash.0 {
-            return Err(binding("hash", bound.mirror));
-        }
-        let scopes = stored.envelope.dhcp.scopes.iter();
-        active.extend(scopes.filter(|scope| scope.active).map(|scope| scope.cidr));
-        if !mirrors.contains(&bound.mirror) {
-            continue;
-        }
-        let skew = (newest.received.saturating_since(newest.taken_at))
-            .max(newest.taken_at.saturating_since(newest.received));
-        if skew.as_secs() > CLOCK_SECS {
-            let detail = format!(
-                "the server of the mirror {} read its push at {}, and Tenko received it at {}: more than {CLOCK_SECS} s apart; set both clocks right",
-                row.name, newest.taken_at, newest.received
-            );
-            let params = [
-                ("mirror", bound.mirror.to_string()),
-                ("taken_at", newest.taken_at.to_string()),
-                ("received", newest.received.to_string()),
-            ];
-            return Err(refuse(codes::TAKEOVER_CLOCK, detail, &params));
-        }
-    }
-    let left: Vec<String> = (active.iter())
-        .filter(|net| !matches!(net, IpNet::V4(v4) if plan.scopes.contains(v4)))
-        .map(ToString::to_string)
-        .collect();
-    if !left.is_empty() {
-        let detail = format!(
-            "the window's servers also serve {}, which the plan does not take over; silencing them would leave those clients without a server",
-            left.join(", ")
-        );
-        let params = [("scopes", left.join(","))];
-        return Err(refuse(codes::TAKEOVER_SCOPE_LEFT, detail, &params));
-    }
+    window(view, input.service, (run, plan), &mirrors)?;
 
     // The zones: the run's domain zone; every zone a PTR of the scope goes to.
     let zones = view.scan_typed(&ZONES, KeyRange::all(), usize::MAX, false)?;
+
     let revisions: BTreeMap<ZoneId, Revision> = zones
         .iter()
         .map(|(id, _, revision)| (*id, *revision))
@@ -413,6 +320,125 @@ fn checked(view: &dyn ReadView, input: &CheckInput<'_>) -> Result<Checked, Mirro
         decline_hold_secs: input.decline_hold_secs,
         node: input.node,
     })
+}
+
+/// Whether `push` was read more than [`CLOCK_SECS`] off Tenko's clock at its reception.
+pub(crate) fn skewed(push: &NewestLeases) -> bool {
+    let skew = (push.received.saturating_since(push.taken_at))
+        .max(push.taken_at.saturating_since(push.received));
+    skew.as_secs() > CLOCK_SECS
+}
+
+/// The prepare's rule for a scope's diff ([`ready`]), and no reservation row the prepare has
+/// not written: one would go unserved once the source is silenced. A removal is the run's
+/// stale row of a reservation the source dropped: it does not block, and Tenko serves it
+/// until the scope is prepared again. The notice runs it again per scope.
+pub(crate) fn reservations(diff: &ScopeDiff) -> Result<(), MirrorError> {
+    ready(diff)?;
+    let mut unwritten: Vec<&str> = (diff.rows.iter())
+        .filter(|row| row.kind == DiffKind::Reservation)
+        .filter(|row| {
+            matches!(
+                row.action,
+                // No reservation row is an attach (it stays in the API); kept so one would block.
+                DiffAction::Create | DiffAction::Update | DiffAction::Attach
+            )
+        })
+        .map(|row| row.item.as_str())
+        .collect();
+    unwritten.sort_by_key(|item| item.parse::<std::net::IpAddr>().ok());
+    if !unwritten.is_empty() {
+        let (count, items) = (
+            unwritten.len(),
+            unwritten[..unwritten.len().min(SHOWN)].join(","),
+        );
+        return Err(MirrorError::Unwritten { count, items });
+    }
+    Ok(())
+}
+
+/// The window's rules for a scope of `mirrors` (its mirror and partner): each bound by the
+/// window, a push of every window mirror held here with the bound configuration, those of
+/// `mirrors` read within [`CLOCK_SECS`] of Tenko's clock, and every scope the window's
+/// servers hold active in the plan. The notice runs it again over every window mirror.
+pub(crate) fn window(
+    view: &dyn ReadView,
+    service: &MirrorService,
+    (run, plan): (&RunRecord, &TakeoverPlan),
+    mirrors: &[MirrorId],
+) -> Result<(), MirrorError> {
+    let now = service.now();
+    // The window: its mirrors bound, a push of each held here, every active scope planned.
+    let window = run
+        .window
+        .as_ref()
+        .map_or(&[][..], |window| &window.mirrors[..]);
+    let binding = |reason: &str, mirror: MirrorId| {
+        let server = (run.mirrors.iter().find(|run| run.mirror == mirror))
+            .map_or_else(|| mirror.to_string(), |run| run.server.to_string());
+        let detail = format!("the window does not bind {server} to this configuration ({reason})");
+        let params = [("reason", reason.to_owned()), ("server", server)];
+        refuse(codes::RUN_BINDING, detail, &params)
+    };
+    if let Some(mirror) = mirrors
+        .iter()
+        .find(|mirror| window.iter().all(|bound| bound.mirror != **mirror))
+    {
+        return Err(binding("missing", *mirror));
+    }
+    let mut active = BTreeSet::new();
+    for bound in window {
+        let (row, _) = (view.get_typed(&tables::MIRRORS, &bound.mirror)?)
+            .ok_or(MirrorError::NotFound(bound.mirror))?;
+        let (stored, _) = (view.get_typed(&tables::SNAPSHOTS, &bound.mirror)?)
+            .ok_or(MirrorError::NoSnapshot(bound.mirror))?;
+        let newest = service.newest(bound.mirror, row.token).ok_or_else(|| {
+            let detail = format!(
+                "no push of the mirror {} reached this node lately",
+                row.name
+            );
+            let age = (row.last_push).map_or_else(
+                || "none".to_owned(),
+                |at| now.saturating_since(at).as_secs().to_string(),
+            );
+            let params = [("id", bound.mirror.to_string()), ("age", age)];
+            refuse(codes::TAKEOVER_NOT_FRESH, detail, &params)
+        })?;
+        if stored.hash != bound.hash || newest.hash != bound.hash.0 {
+            return Err(binding("hash", bound.mirror));
+        }
+        let scopes = stored.envelope.dhcp.scopes.iter();
+        active.extend(scopes.filter(|scope| scope.active).map(|scope| scope.cidr));
+        if !mirrors.contains(&bound.mirror) {
+            continue;
+        }
+        if skewed(&newest) {
+            let detail = format!(
+                "the server of the mirror {} read its push at {}, and Tenko received it at {}: more than {CLOCK_SECS} s apart; set both clocks right",
+                row.name, newest.taken_at, newest.received
+            );
+            let params = [
+                ("mirror", bound.mirror.to_string()),
+                ("taken_at", newest.taken_at.to_string()),
+                ("received", newest.received.to_string()),
+            ];
+            return Err(refuse(codes::TAKEOVER_CLOCK, detail, &params));
+        }
+    }
+    let left: Vec<String> = (active.iter())
+        .filter(|net| !matches!(net, IpNet::V4(v4) if plan.scopes.contains(v4)))
+        .map(ToString::to_string)
+        .collect();
+    if !left.is_empty() {
+        let detail = format!(
+            "the window's servers also serve {}, which the plan does not take over; silencing them would leave those clients without a server",
+            left.join(", ")
+        );
+        let params = [("scopes", left.join(","))];
+        return Err(refuse(codes::TAKEOVER_SCOPE_LEFT, detail, &params));
+    }
+
+    Ok(())
 }
 
 /// Refuses a relayed scope whose relays sent nothing lately: relayed when a trusted relay

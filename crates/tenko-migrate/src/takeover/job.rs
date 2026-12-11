@@ -5,8 +5,8 @@
 //! |---|---|---|---|
 //! | 1 | [`CHECK`] | the check ([`CheckFn`]), returns [`Checked`] | restores every image of the job and marks its takeover record `rolled_back` |
 //! | 2 | [`PUSH`] | waits for a push of each window mirror after the start, with the bound configuration | none |
-//! | 3 | [`ADOPT`] | waits as step 2 for the pushes with the bound configuration, then [`images::adopt_pass`] from them | none: step 1's restores |
-//! | 4 | [`TAKEOVER_SILENCE`] | waits; only the silence route completes it | none |
+//! | 3 | [`ADOPT`] | waits as step 2 for the pushes with the bound configuration, then [`images::adopt_pass`] from them; returns [`Adopted`] | none: step 1's restores |
+//! | 4 | [`TAKEOVER_SILENCE`] | waits; only the silence call ([`super::silence`]) completes it | none |
 //!
 //! The restore is step 1's compensation, not step 3's: the engine compensates a finished
 //! step on every rollback, but not a step that failed with its own error, and step 3 writes
@@ -15,7 +15,9 @@
 //! after the restore read the images; a chunk refused so after a cancel ends the step as
 //! canceled.
 
-use std::{collections::BTreeMap, future::Future, pin::Pin, sync::Arc, time::Duration};
+use std::{
+    collections::BTreeMap, future::Future, net::Ipv4Addr, pin::Pin, sync::Arc, time::Duration,
+};
 
 use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
@@ -25,7 +27,7 @@ use tenko_core::{
     codec::{from_cbor, to_cbor},
     dns::{DnsName, tables::ZONES},
     migrate::{
-        Snapshot, WAIT_SECS, codes,
+        Snapshot, TakeoverCounts, WAIT_SECS, codes,
         tables::{MIRRORS, RUN_PLANS, RUNS, SNAPSHOTS},
     },
     serde_util::HexBytes,
@@ -271,6 +273,20 @@ pub fn final_pushes(
     let Some(held) = bound(view, newest, run, mirrors)? else {
         return Ok(None);
     };
+    snapshots(view, mirrors, held).map(Some)
+}
+
+/// `held`, the pushes of `mirrors` in their order, each in its mirror's stored snapshot,
+/// whose leases are never read.
+///
+/// # Errors
+///
+/// A snapshot that is gone; the store's error.
+pub fn snapshots(
+    view: &dyn ReadView,
+    mirrors: &[MirrorId],
+    held: Vec<Arc<NewestLeases>>,
+) -> Result<Vec<Snapshot>, StepError> {
     let mut pushes = Vec::with_capacity(held.len());
     for (mirror, newest) in mirrors.iter().zip(held) {
         let (mut push, _) = view
@@ -283,7 +299,55 @@ pub fn final_pushes(
         push.envelope.dhcp.leases.clone_from(&newest.leases);
         pushes.push(push);
     }
-    Ok(Some(pushes))
+    Ok(pushes)
+}
+
+/// What step 3 adopted, its output: the notice keeps the counts and sequences in the
+/// takeover row; the commit's delta refuses a skip at an address step 3 did not skip.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Adopted {
+    /// The counts of the pass.
+    pub counts: TakeoverCounts,
+    /// The sequence of each window mirror's push it adopted from.
+    pub sequences: BTreeMap<MirrorId, u64>,
+    /// One bit per address of the scope from its network, set where an item of the address
+    /// (the lease or its name) was skipped: at most 8 KiB for the widest scope, a /16.
+    pub skipped: HexBytes,
+}
+
+impl Adopted {
+    /// The output of a pass over `scope` from the pushes of `sequences`.
+    fn new(scope: IpNet, pass: &images::Pass, sequences: BTreeMap<MirrorId, u64>) -> Self {
+        let size = 1usize << (32 - u32::from(scope.prefix_len().min(32)));
+        let mut skipped = vec![0u8; size.div_ceil(8)];
+        for bit in pass.skipped_at.iter().filter_map(|addr| bit(scope, *addr)) {
+            skipped[bit / 8] |= 1 << (bit % 8);
+        }
+        Self {
+            counts: pass.counts,
+            sequences,
+            skipped: HexBytes(skipped),
+        }
+    }
+
+    /// Whether step 3 skipped an item at `addr` of `scope`.
+    pub fn skipped(&self, scope: IpNet, addr: Ipv4Addr) -> bool {
+        bit(scope, addr)
+            .and_then(|bit| {
+                self.skipped
+                    .0
+                    .get(bit / 8)
+                    .map(|byte| byte & (1 << (bit % 8)))
+            })
+            .is_some_and(|set| set != 0)
+    }
+}
+
+/// The offset of `addr` in `scope`; none outside it.
+fn bit(scope: IpNet, addr: Ipv4Addr) -> Option<usize> {
+    let IpNet::V4(net) = scope else { return None };
+    let offset = u32::from(addr).checked_sub(u32::from(net.network()))?;
+    net.contains(&addr).then(|| usize::try_from(offset).ok())?
 }
 
 /// What the takeover job's steps share.
@@ -389,6 +453,9 @@ impl Step {
         let writer = &self.steps.writer;
         let request = cx.request.clone().at(writer.clock.now());
         let deadline = cx.deadline.unwrap_or(request.now);
+        let sequences = (pushes.iter())
+            .map(|push| (push.mirror, push.sequence))
+            .collect();
         let pass = images::adopt_pass(
             writer,
             (&request, Some(cx)),
@@ -398,8 +465,15 @@ impl Step {
             (&fence, deadline),
         )
         .await;
-        let Err(error) = pass else {
-            return Ok(StepOutcome::Done { output: None });
+        let error = match pass {
+            Ok(pass) => {
+                let output = Adopted::new(params.scope, &pass, sequences);
+                let output = to_cbor(&output).map_err(|error| invalid(&error))?;
+                return Ok(StepOutcome::Done {
+                    output: Some(output),
+                });
+            }
+            Err(error) => error,
         };
         // A cancel writes the job record, so the chunk after it fails on the record's
         // version: the step then ends as the engine's cancel, and the job as canceled.

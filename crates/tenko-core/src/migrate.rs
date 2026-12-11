@@ -39,10 +39,10 @@ pub use crate::ir::mirror::{
 };
 use crate::{
     codec::{KeyCodec, KeyError},
-    dns::{DnsName, RrSet, RrSetKey},
+    dns::{RrSet, RrSetKey},
     id::{ApiTokenId, DelegationId, JobId, UserId},
     ipam::Stamp,
-    ir::{MirrorSnapshot, mirror::SourceKindLabel},
+    ir::{MirrorSnapshot, dhcp::IrBinding, mirror::SourceKindLabel},
     object::{ObjectKind, ObjectRef},
     serde_util::HexBytes,
     timestamp::Timestamp,
@@ -407,28 +407,10 @@ pub struct Takeover {
     pub sequence: u64,
     /// Where it stands.
     pub state: TakeoverState,
-    /// The counts.
+    /// The counts: the adoption step's at the notice, the commit's delta pass's at the
+    /// commit (never summed).
     #[serde(default)]
     pub counts: TakeoverCounts,
-    /// The addresses adopted as lease rows.
-    #[serde(default)]
-    #[schema(value_type = Vec<String>)]
-    pub adopted_leases: Vec<std::net::IpAddr>,
-    /// The forward names adopted as `dhcp` records.
-    #[serde(default)]
-    pub adopted_names: Vec<DnsName>,
-    /// The names left frozen, for the `release` action.
-    #[serde(default)]
-    pub frozen_names: Vec<DnsName>,
-    /// What was skipped, with the reasons: the skipped leases and names, and the PTRs left
-    /// beside an adopted name, which no count holds (so the list can be longer than
-    /// `leases_skipped` and `names_skipped` together).
-    #[serde(default)]
-    pub skipped: Vec<SkippedItem>,
-    /// Stays empty: a takeover keeps its before-images in `migrate.takeover_images`
-    /// ([`TakeoverImage`]) and deletes them at the commit.
-    #[serde(default)]
-    pub before: Vec<RrSetImage>,
     /// The partner's push the takeover used beside the mirror's, for a paired mirror
     /// (section 2.15).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -447,18 +429,17 @@ pub struct Takeover {
     /// When the silencing notice was accepted, by Tenko's clock.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub silencing_at: Option<Timestamp>,
-    /// When the script reported the source's servers serving again, by Tenko's clock.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub source_back_at: Option<Timestamp>,
+    /// Per mirror of the scope, the server's interface bindings in its newest push at the
+    /// notice: what switching the source back on restores. Written once, by the notice.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[schema(value_type = Object)]
+    pub restore: BTreeMap<MirrorId, Vec<IrBinding>>,
     /// When the silence call committed the takeover, by Tenko's clock.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub committed_at: Option<Timestamp>,
     /// Per mirror, the sequence of the push the commit used.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub final_seq: BTreeMap<MirrorId, u64>,
-    /// When the script reported the source's servers stopped, by Tenko's clock.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub stopped_at: Option<Timestamp>,
 }
 
 impl TakeoverId {
@@ -723,15 +704,20 @@ pub mod codes {
     /// The silence call does not list every scope the window's mirrors hold active (409).
     /// Params: `scopes`.
     pub const TAKEOVER_SCOPE_LEFT: &str = "migrate.takeover.scope_left";
-    /// A mirror's newest held push is no evidence that its servers are silent: received
-    /// before the silencing notice, without the servers' bindings, with a binding on, or
-    /// with another hash than the window's (409); the jobs keep waiting. Params: `mirror`,
-    /// `reason` (`stale`, `unread`, `bound`, `hash`).
+    /// The pushes are no evidence that the window's servers are silent, or no state to
+    /// restore (409); the jobs keep waiting. Params: `mirror`, `reason`: at the notice
+    /// `unread` (no bindings read) or `quiet` (none on); at the silence call `second` (fewer
+    /// than two pushes since the notice), `unread`, `bound` (a binding on), `hash` (another
+    /// configuration than the window's), `stale` (read more than 60 s off Tenko's clock),
+    /// `granted` (the newer push grants or extends a lease; `address`), `moved` (a push
+    /// landed during the call).
     pub const TAKEOVER_NO_FINAL_PUSH: &str = "migrate.takeover.no_final_push";
     /// A zone the takeover would write is signed (409). Params: `zone`.
     pub const TAKEOVER_SIGNED_ZONE: &str = "migrate.takeover.signed_zone";
-    /// The silence budget is too short: the shortest lease the source can grant, or the jobs'
-    /// remaining deadline (409). Params: `reason`.
+    /// The silence budget is too short or unknown (409). Params: `reason`: `lease` (half the
+    /// shortest lease any server of the window can grant leaves less than 120 s; `scope`,
+    /// `lease_secs`, `budget_secs`), `unknown` (a scope's own lease time is not known;
+    /// `scope`) or `job` (a job's own deadline ends before the budget; `job`).
     pub const TAKEOVER_BUDGET: &str = "migrate.takeover.budget";
     /// A silencing notice was accepted and neither a commit nor the source's return followed
     /// within [`BOTH_SILENT_AFTER_SECS`](super::BOTH_SILENT_AFTER_SECS): the source's servers
@@ -747,9 +733,20 @@ pub mod codes {
     /// A newest push of the scope was read by a clock that differs from Tenko's by more
     /// than the takeover allows (409). Params: `mirror`, `taken_at`, `received`.
     pub const TAKEOVER_CLOCK: &str = "migrate.takeover.clock";
+    /// A job or takeover row of the window is not where the notice or the silence call
+    /// needs it: every job of the run's window waiting at its silence step without a cancel,
+    /// and for the silence call every row `silencing` with its deadline set (409); or the
+    /// commit met a row someone changed (`reason=changed`). Params: `id`, `state`.
+    pub const TAKEOVER_STATE: &str = "migrate.takeover.state";
+    /// A lease the adoption step wrote that the newest pushes no longer hold ends more than
+    /// 60 s after the silence call (409). Params: `count`, `addresses`.
+    pub const TAKEOVER_ABSENT: &str = "migrate.takeover.absent";
+    /// The commit's delta skipped an item the adoption step did not (409); the jobs keep
+    /// waiting. Params: `count`, `items` (`item=code` pairs).
+    pub const TAKEOVER_SKIPS: &str = "migrate.takeover.skips";
 
     /// Every code of the module, for the contracts document and its test.
-    pub const ALL: [&str; 44] = [
+    pub const ALL: [&str; 47] = [
         MIRROR_NOT_FOUND,
         MIRROR_EXISTS,
         MIRROR_INVALID_SETTINGS,
@@ -794,6 +791,9 @@ pub mod codes {
         TAKEOVER_NOT_STOPPED,
         TAKEOVER_RELAY,
         TAKEOVER_CLOCK,
+        TAKEOVER_STATE,
+        TAKEOVER_ABSENT,
+        TAKEOVER_SKIPS,
     ];
 
     /// The reasons a takeover skips an item (plan section 2.8), the `code` of a
@@ -1092,12 +1092,12 @@ pub mod findings {
     /// Under Hardened, an enabled mirror whose token has no source prefix: its pushes are
     /// refused until the token is replaced with prefixes (a warning).
     pub const MIRROR_UNBOUND: &str = super::codes::MIRROR_UNBOUND;
-    /// A takeover whose `silencing_at` is set, whose `committed_at` and `source_back_at` are
-    /// none, and whose `silencing_at` is [`BOTH_SILENT_AFTER_SECS`](super::BOTH_SILENT_AFTER_SECS)
-    /// past: the source's DHCP may be silent while Tenko's scope is off (an error).
+    /// A takeover still `silencing` [`BOTH_SILENT_AFTER_SECS`](super::BOTH_SILENT_AFTER_SECS)
+    /// after its `silencing_at`: the source's DHCP may be silent while Tenko's scope is off
+    /// (an error).
     pub const TAKEOVER_BOTH_SILENT: &str = super::codes::TAKEOVER_BOTH_SILENT;
     /// A takeover whose `committed_at` is [`NOT_STOPPED_AFTER_SECS`](super::NOT_STOPPED_AFTER_SECS)
-    /// past and whose `stopped_at` is none (a warning).
+    /// past while the source's servers are not known to be stopped (a warning).
     pub const TAKEOVER_NOT_STOPPED: &str = super::codes::TAKEOVER_NOT_STOPPED;
 
     /// Every finding.
@@ -1421,14 +1421,12 @@ mod tests {
         let takeover = tables::TAKEOVERS.decode(&bytes).expect("decode");
         assert_eq!(takeover.state, TakeoverState::Done);
         assert_eq!(takeover.counts.leases_adopted, 3);
-        assert_eq!(
-            (takeover.run, takeover.silencing_at, takeover.source_back_at),
-            (None, None, None)
-        );
-        assert_eq!((takeover.committed_at, takeover.stopped_at), (None, None));
-        assert!(takeover.final_seq.is_empty());
-        // Unset, the new fields are not written: the row is byte for byte the old one.
-        assert_eq!(tables::TAKEOVERS.encode(&takeover).expect("cbor"), bytes);
+        assert_eq!((takeover.run, takeover.silencing_at), (None, None));
+        assert_eq!(takeover.committed_at, None);
+        assert!(takeover.final_seq.is_empty() && takeover.restore.is_empty());
+        // The lists no takeover ever filled are left out when the row is written again.
+        let again = tables::TAKEOVERS.encode(&takeover).expect("cbor");
+        assert_eq!(tables::TAKEOVERS.decode(&again).expect("decode"), takeover);
 
         let bytes = fixture(FORMAT_10_RUN);
         let run = tables::RUNS.decode(&bytes).expect("decode");
@@ -1440,15 +1438,22 @@ mod tests {
     fn a_format_10_binary_reads_the_new_fields_but_not_a_silencing_row() {
         let old_bytes = fixture(FORMAT_10_TAKEOVER);
         let as_old = |bytes: &[u8]| crate::codec::from_cbor::<format_10::Takeover>(bytes);
-        let expected = as_old(&old_bytes).expect("the fixture");
+        as_old(&old_bytes).expect("the fixture");
         let mut takeover = tables::TAKEOVERS.decode(&old_bytes).expect("decode");
+        let expected = as_old(&tables::TAKEOVERS.encode(&takeover).expect("cbor"))
+            .expect("the old binary reads the row without the lists it defaults");
         let mirror = takeover.mirror;
         takeover.run = Some(DelegationId::generate());
         takeover.silencing_at = Some(takeover.at);
-        takeover.source_back_at = Some(takeover.at);
+        takeover.restore = BTreeMap::from([(
+            mirror,
+            vec![crate::ir::dhcp::IrBinding {
+                address: std::net::IpAddr::from([192, 0, 2, 1]),
+                bound: true,
+            }],
+        )]);
         takeover.committed_at = Some(takeover.at);
         takeover.final_seq = BTreeMap::from([(mirror, 9)]);
-        takeover.stopped_at = Some(takeover.at);
         let bytes = tables::TAKEOVERS.encode(&takeover).expect("cbor");
         assert_eq!(as_old(&bytes).expect("the old binary reads it"), expected);
         assert_eq!(tables::TAKEOVERS.decode(&bytes).expect("decode"), takeover);

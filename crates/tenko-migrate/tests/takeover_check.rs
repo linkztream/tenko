@@ -334,6 +334,7 @@ impl Lab {
                     mirror: self.mirror,
                     hash,
                 }],
+                jobs: Vec::new(),
             }),
         }
     }

@@ -444,6 +444,7 @@ impl Lab {
                     mirror: self.mirror,
                     hash: stored.hash.clone(),
                 }],
+                jobs: Vec::new(),
             }),
         };
         let mut batch = WriteBatch::for_request(&self.cx());
@@ -468,21 +469,15 @@ impl Lab {
             sequence: 7,
             state: TakeoverState::Silencing,
             counts: TakeoverCounts::default(),
-            adopted_leases: Vec::new(),
-            adopted_names: Vec::new(),
-            frozen_names: Vec::new(),
-            skipped: Vec::new(),
-            before: Vec::new(),
             partner: None,
             job,
             at: self.now,
             by: UserId::generate(),
             run: None,
             silencing_at: Some(self.now),
-            source_back_at: None,
+            restore: BTreeMap::new(),
             committed_at: None,
             final_seq: BTreeMap::new(),
-            stopped_at: None,
         };
         let mut batch = WriteBatch::for_request(&self.cx());
         batch.put_typed(&TAKEOVERS, &id, &record).expect("record");

@@ -108,6 +108,8 @@ pub struct Pass {
     pub counts: TakeoverCounts,
     /// The items skipped, with their codes.
     pub skipped: Vec<tenko_core::migrate::SkippedItem>,
+    /// The lease address of each item of `skipped`, a name's included, in its order.
+    pub skipped_at: Vec<Ipv4Addr>,
 }
 
 /// Runs `work` off the runtime's threads.
@@ -223,8 +225,32 @@ pub async fn adopt_pass(
     job: JobId,
     checked: &Checked,
     pushes: Vec<Snapshot>,
-    (fence, deadline): (&[(JobId, Revision)], Timestamp),
+    fence: (&[(JobId, Revision)], Timestamp),
 ) -> Result<Pass, StepError> {
+    prepare(writer, cx, job, checked, pushes)
+        .await?
+        .apply(step, fence)
+        .await
+}
+
+/// A pass planned and not yet written ([`prepare`]).
+pub struct Prepared {
+    pass: Arc<Shared>,
+    plan: Arc<Plan>,
+}
+
+/// Plans `job`'s pass over `pushes` once ([`adopt_pass`] without its chunks).
+///
+/// # Errors
+///
+/// A planning or store error.
+pub async fn prepare(
+    writer: &Writer,
+    cx: &RequestCtx,
+    job: JobId,
+    checked: &Checked,
+    pushes: Vec<Snapshot>,
+) -> Result<Prepared, StepError> {
     let view = writer.view().await?;
     let pass = Arc::new(Shared {
         own: own(view.as_ref(), job)?,
@@ -244,46 +270,89 @@ pub async fn adopt_pass(
         })
         .await?,
     );
-    let size = writer.chunk.max(1);
-    let leases = (0..plan.leases.len()).step_by(size);
-    let absent: Vec<Ipv4Addr> = plan.absent.iter().copied().collect();
-    let work: Vec<Work> = (leases.map(|at| Work::Adopt(at..(at + size).min(plan.leases.len()))))
+    Ok(Prepared { pass, plan })
+}
+
+impl Prepared {
+    /// The addresses whose row the job wrote, that no push holds any more and whose active
+    /// lease ends after `until`: the delta would end a lease its client still holds.
+    ///
+    /// # Errors
+    ///
+    /// A store error.
+    pub fn absent_after(
+        &self,
+        view: &dyn ReadView,
+        until: Timestamp,
+    ) -> Result<Vec<Ipv4Addr>, StepError> {
+        let mut out = Vec::new();
+        for (key, ..) in images(view, self.pass.job, ImageKind::Lease, usize::MAX)? {
+            let (vrf, addr) = LEASES.decode_key(&key).map_err(StoreError::from)?;
+            let row = view.get_typed(&LEASES, &(vrf, addr))?;
+            let held = row.is_some_and(|(row, _)| {
+                row.state == tenko_core::dhcp::BindingState::Active && row.ends > until
+            });
+            if held && self.plan.absent.contains(&addr) {
+                out.push(addr);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Writes the planned pass in chunks ([`adopt_pass`]).
+    ///
+    /// # Errors
+    ///
+    /// As [`adopt_pass`].
+    pub async fn apply(
+        self,
+        step: Option<&StepContext>,
+        (fence, deadline): (&[(JobId, Revision)], Timestamp),
+    ) -> Result<Pass, StepError> {
+        let Self { pass, plan } = self;
+        let (writer, checked) = (&pass.writer, &pass.checked);
+        let size = writer.chunk.max(1);
+        let leases = (0..plan.leases.len()).step_by(size);
+        let absent: Vec<Ipv4Addr> = plan.absent.iter().copied().collect();
+        let work: Vec<Work> = (leases
+            .map(|at| Work::Adopt(at..(at + size).min(plan.leases.len()))))
         .chain(absent.chunks(size).map(|part| Work::End(part.to_vec())))
         .collect();
-    let mut done = Pass::default();
-    for work in work {
-        let mut attempt = 0;
-        let tally = loop {
-            let result = async {
-                let _held = writer.lock.lock().await;
-                let view = writer.view().await?;
-                let (pass, plan, work) = (Arc::clone(&pass), Arc::clone(&plan), work.clone());
-                let (mut batch, tally) =
-                    off(move || pass.stage(view.as_ref(), &plan, work)).await?;
-                expect(&mut batch, checked, fence);
-                if let Some(step) = step {
-                    tenko_jobs::fence(step, &mut batch);
+        let mut done = Pass::default();
+        for work in work {
+            let mut attempt = 0;
+            let tally = loop {
+                let result = async {
+                    let _held = writer.lock.lock().await;
+                    let view = writer.view().await?;
+                    let (pass, plan, work) = (Arc::clone(&pass), Arc::clone(&plan), work.clone());
+                    let (mut batch, tally) =
+                        off(move || pass.stage(view.as_ref(), &plan, work)).await?;
+                    expect(&mut batch, checked, fence);
+                    if let Some(step) = step {
+                        tenko_jobs::fence(step, &mut batch);
+                    }
+                    writer.store.propose(batch).await?;
+                    Ok::<_, StepError>(tally)
                 }
-                writer.store.propose(batch).await?;
-                Ok::<_, StepError>(tally)
-            }
-            .await;
-            match result {
-                Ok(tally) => break tally,
-                Err(error) => {
-                    let jobs = JOBS;
-                    let fatal = [SCOPES.name(), ZONES.name(), jobs.name()];
-                    attempt = again(writer, error, attempt, &fatal, deadline).await?;
+                .await;
+                match result {
+                    Ok(tally) => break tally,
+                    Err(error) => {
+                        let jobs = JOBS;
+                        let fatal = [SCOPES.name(), ZONES.name(), jobs.name()];
+                        attempt = again(writer, error, attempt, &fatal, deadline).await?;
+                    }
                 }
-            }
-        };
-        add(&mut done, tally);
+            };
+            add(&mut done, tally);
+        }
+        Ok(done)
     }
-    Ok(done)
 }
 
 /// Adds a landed chunk's tally to the pass.
-fn add(pass: &mut Pass, tally: Adoption) {
+fn add(pass: &mut Pass, (tally, at): (Adoption, Vec<Ipv4Addr>)) {
     let (to, from) = (&mut pass.counts, tally.counts);
     to.leases_adopted += from.leases_adopted;
     to.leases_guessed += from.leases_guessed;
@@ -294,6 +363,7 @@ fn add(pass: &mut Pass, tally: Adoption) {
     to.names_frozen += from.names_frozen;
     to.names_skipped += from.names_skipped;
     pass.skipped.extend(tally.skipped);
+    pass.skipped_at.extend(at);
 }
 
 /// `checked`'s rows and `fence`'s job records at their revisions.
@@ -386,8 +456,9 @@ impl Shared {
         view: &dyn ReadView,
         plan: &Plan,
         work: Work,
-    ) -> Result<(WriteBatch, Adoption), StepError> {
+    ) -> Result<(WriteBatch, (Adoption, Vec<Ipv4Addr>)), StepError> {
         let (cx, checked, input) = (&self.cx, &self.checked, self.input());
+        let mut at = Vec::new();
         let mut scope =
             Scope::read(view, checked.scope).map_err(|error| StepError::coded(&error))?;
         let mut tally = Adoption::default();
@@ -409,7 +480,7 @@ impl Shared {
                     self.seal(view, &mut batch, change)?;
                 }
                 batch.audit(self.audited().with_context("ended", ended.join(",")));
-                return Ok((batch, tally));
+                return Ok((batch, (tally, at)));
             }
         };
         let mut admitted: Vec<Admitted> = Vec::new();
@@ -438,13 +509,15 @@ impl Shared {
                 admit,
                 id.as_ref().is_some_and(|(_, guessed)| *guessed),
             );
+            // `at` lists the address of each item of `tally.skipped`.
+            at.resize(tally.skipped.len(), lease.addr);
             if let Admit::Write { ipam } = admit {
                 let named = forward.filter(|_| !ipam && id.is_some());
                 admitted.push((lease.clone(), id, named));
             }
         }
         let mut batch = WriteBatch::for_request(cx);
-        let names = self.names(view, &admitted, &mut batch, &mut tally)?;
+        let names = self.names(view, &admitted, &mut batch, (&mut tally, &mut at))?;
         let entries: Vec<_> = admitted
             .into_iter()
             .map(|(lease, id, _)| {
@@ -466,7 +539,7 @@ impl Shared {
                 .with_context("addresses", addresses.join(","))
                 .with_context("skipped", skipped.join(",")),
         );
-        Ok((batch, tally))
+        Ok((batch, (tally, at)))
     }
 
     fn audited(&self) -> AuditDraft {
@@ -503,7 +576,7 @@ impl Shared {
         view: &dyn ReadView,
         admitted: &[Admitted],
         batch: &mut WriteBatch,
-        tally: &mut Adoption,
+        (tally, at): (&mut Adoption, &mut Vec<Ipv4Addr>),
     ) -> Result<BTreeMap<Ipv4Addr, Names>, StepError> {
         let Some((zone, _, _)) = self.checked.forward.as_ref() else {
             return Ok(BTreeMap::new());
@@ -555,10 +628,12 @@ impl Shared {
             // A PTR left beside its lease's name is listed; the name is counted once.
             if let Some((owner, code)) = skipped_ptr {
                 tally.list(owner.to_string(), code);
+                at.push(lease.addr);
             }
             tally.counts.ptrs_adopted += u32::from(reverse.is_some());
             if let Forward::Skipped(code) = forward {
                 tally.skip(key.name.to_string(), code, true);
+                at.push(lease.addr);
             }
             let at = match (forward, reverse) {
                 (Forward::Adopted, reverse) => {

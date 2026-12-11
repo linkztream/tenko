@@ -1,18 +1,85 @@
-//! The takeover script's notices, the silence call with its evidence and its delta, and the
-//! commit that hands a set of scopes from the source's servers to Tenko. Package T4c of
-//! WP14.2 builds it.
+//! The silencing notice and the silence call of a run's window: the evidence that the
+//! source's servers are silent, the delta and the commit that hands every scope of the window
+//! from the source's servers to Tenko. Both act on every job of the window or refuse and
+//! write nothing (a refused delta leaves its chunks restorable by the rollback). Past the
+//! window's deadline the engine rolls every job back; a cancel needs no trusted clock.
+//!
+//! | Call | Refused | Code |
+//! |---|---|---|
+//! | both | a window job not waiting at its silence step, canceled, of another kind or run | `migrate.takeover.state` |
+//! | notice | the clock guard holds the clock | `sys.clock.held` (503) |
+//! | notice | step 1's window and reservation rules ([`check`]) | their codes |
+//! | notice | a newest push without bindings, or with none on | `migrate.takeover.no_final_push` (`unread`, `quiet`) |
+//! | notice | a budget under [`SILENCE_BUDGET_MIN`], a scope's own lease time unknown, a job's deadline before the budget's end | `migrate.takeover.budget` (`lease`, `unknown`, `job`) |
+//! | silence | no notice, a row not `silencing`, a deadline unset | `migrate.takeover.state` |
+//! | silence | the two newest pushes of a window mirror are no evidence | `migrate.takeover.no_final_push` |
+//! | silence | an absent lease ending after [`ABSENT_GRACE_SECS`]; a new skip in the delta | `migrate.takeover.absent`, `migrate.takeover.skips` |
+//! | silence | a scope, zone or row changed since step 1 or the notice | `migrate.takeover.state` (`changed`) |
 
-use std::{collections::BTreeMap, sync::Arc};
+#![allow(clippy::result_large_err, reason = "the coded error a route answers")]
 
-use tenko_core::{CodedError, DelegationId, MirrorId, RequestCtx, Timestamp, ir::dhcp::IrBinding};
-use tenko_jobs::JobEngine;
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap},
+    net::IpAddr,
+    sync::Arc,
+    time::Duration,
+};
 
-use super::images::Writer;
-use crate::mirror::MirrorService;
+use tenko_core::{
+    Coded as _, CodedError, DelegationId, JobId, MirrorId, ObjectRef, RequestCtx, Revision,
+    Timestamp,
+    audit::{AuditDraft, AuditOutcome},
+    clock::HELD,
+    codec::from_cbor,
+    dhcp::{audit::SCOPE_TAKEOVER, tables::SCOPES},
+    dns::tables::ZONES,
+    ipam::Stamp,
+    ir::dhcp::{IrBinding, IrLeaseState},
+    migrate::{
+        Takeover, TakeoverId, TakeoverPartner, TakeoverState,
+        audit::TAKEOVER_NOTICE,
+        codes, mirror_object,
+        plan::TakeoverPlan,
+        run::RunRecord,
+        tables::{MIRRORS, RUN_PLANS, RUNS, SNAPSHOTS, TAKEOVERS},
+    },
+};
+use tenko_jobs::{
+    Job, JobEngine, JobError, JobKind, JobState, StagedWrite, StepState, tables::JOBS,
+};
+use tenko_store::{ReadConsistency, ReadView, ReadViewExt as _, StoreError, WriteBatch};
+use tokio::sync::Mutex;
+
+use super::{
+    check::{self, CLOCK_SECS, Checked, SHOWN},
+    images::{self, Writer},
+    job::{Adopted, Params, TAKEOVER_JOB, snapshots},
+};
+use crate::mirror::{MirrorService, service::NewestLeases};
+
+/// The longest silence budget: the most time Tenko's scopes stay off after the notice.
+pub const SILENCE_BUDGET_MAX: u64 = 600;
+/// The shortest silence budget the notice accepts. Assumed until lab row L10 measures it.
+pub const SILENCE_BUDGET_MIN: u64 = 120;
+/// The margin for the commit to reach the DHCP role. Assumed until it is measured.
+pub const APPLY_SECS: u64 = 30;
+/// How long after the silence call a lease the newest pushes no longer hold may still run.
+pub const ABSENT_GRACE_SECS: u64 = 60;
+
+/// The index of the job's silence step.
+const SILENCE_STEP: u16 = 3;
 
 /// The notice and the silence call of every run on this node, with what they keep in
 /// memory.
-pub struct Silence {}
+pub struct Silence {
+    engine: JobEngine,
+    service: Arc<MirrorService>,
+    writer: Writer,
+    /// Held for each call, so notices and silence calls of all runs run one at a time: the
+    /// evidence refusals already audited, by run, notice, mirror and reason (at most once
+    /// each; a restart forgets them).
+    audited: Mutex<BTreeSet<(DelegationId, Timestamp, MirrorId, &'static str)>>,
+}
 
 /// What the notice answers: the window's stored values.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -25,40 +92,651 @@ pub struct Notice {
     pub restore: BTreeMap<MirrorId, Vec<IrBinding>>,
 }
 
+/// One job of the window as the store holds it, with its takeover row.
+struct Member {
+    job: Job,
+    revision: Revision,
+    params: Params,
+    row: Option<(Takeover, Revision)>,
+}
+
+impl Member {
+    fn state(&self) -> Option<TakeoverState> {
+        self.row.as_ref().map(|(row, _)| row.state)
+    }
+
+    /// The silence step's state while the job waits there without a cancel.
+    fn waiting(&self) -> Option<&StepState> {
+        let step = self.job.steps.get(usize::from(SILENCE_STEP))?;
+        let waits = self.job.state == JobState::Waiting && self.job.cancel_requested.is_none();
+        (waits && matches!(step.state, StepState::WaitingForManual { .. })).then_some(&step.state)
+    }
+
+    /// The silence step's deadline, once the notice set it.
+    fn deadline(&self) -> Option<Timestamp> {
+        match self.waiting()? {
+            StepState::WaitingForManual { deadline, .. } => *deadline,
+            _ => None,
+        }
+    }
+
+    /// The outputs of step 1 and step 3.
+    fn outputs(&self) -> Result<(Checked, Adopted), CodedError> {
+        let output = |index: usize| {
+            let bytes = self
+                .job
+                .steps
+                .get(index)
+                .and_then(|step| step.output.as_ref());
+            bytes.ok_or_else(|| self.refused("no_output"))
+        };
+        let decode = |error: tenko_core::codec::CodecError| error.to_coded_error();
+        Ok((
+            from_cbor(&output(0)?.0).map_err(decode)?,
+            from_cbor(&output(2)?.0).map_err(decode)?,
+        ))
+    }
+
+    fn refused(&self, state: &str) -> CodedError {
+        refused_state(&self.job.id, state)
+    }
+}
+
+fn refused_state(id: &dyn std::fmt::Display, state: &str) -> CodedError {
+    let detail = format!("{id}: the window is not where this call needs it ({state})");
+    CodedError::new(codes::TAKEOVER_STATE, 409, detail)
+        .with_param("id", id.to_string())
+        .with_param("state", state.to_owned())
+}
+
+fn no_final_push(mirror: MirrorId, reason: &str) -> CodedError {
+    let detail = format!("the pushes of mirror {mirror} are no evidence ({reason})");
+    CodedError::new(codes::TAKEOVER_NO_FINAL_PUSH, 409, detail)
+        .with_param("mirror", mirror.to_string())
+        .with_param("reason", reason.to_owned())
+}
+
+fn budget_refused(reason: &str, params: &[(&str, String)]) -> CodedError {
+    let detail = format!("the silence budget is too short or unknown ({reason})");
+    let error = CodedError::new(codes::TAKEOVER_BUDGET, 409, detail).with_param("reason", reason);
+    (params.iter()).fold(error, |error, (key, value)| {
+        error.with_param(*key, value.clone())
+    })
+}
+
+#[allow(
+    clippy::needless_pass_by_value,
+    reason = "the map_err adapter of store reads"
+)]
+fn store(error: StoreError) -> CodedError {
+    error.to_coded_error()
+}
+
+/// A job error as the call on `run` answers it: a failed precondition of the call's own
+/// writes is a changed row of the window.
+fn job_error(run: DelegationId) -> impl Fn(JobError) -> CodedError {
+    move |error| match error {
+        JobError::Store(StoreError::PreconditionFailed(_)) => {
+            refused_state(&run, "changed").with_param("reason", "changed")
+        }
+        error => error.to_coded_error(),
+    }
+}
+
+/// `count` and the first [`SHOWN`] of `items`, as a refusal lists them.
+fn listed(error: CodedError, key: &str, items: &[String]) -> CodedError {
+    error
+        .with_param("count", items.len().to_string())
+        .with_param(key, items[..items.len().min(SHOWN)].join(","))
+}
+
+/// The run's record, plan and window jobs: every job a takeover of the run, one per plan
+/// scope.
+fn window(
+    view: &dyn ReadView,
+    run: DelegationId,
+) -> Result<(RunRecord, TakeoverPlan, Vec<Member>), CodedError> {
+    let gone = || {
+        CodedError::new(codes::RUN_NOT_FOUND, 404, format!("run {run} is gone"))
+            .with_param("id", run.to_string())
+    };
+    let (record, _) = view
+        .get_typed(&RUNS, &run)
+        .map_err(store)?
+        .ok_or_else(gone)?;
+    let (plan, _) = (view.get_typed(&RUN_PLANS, &run).map_err(store)?).ok_or_else(gone)?;
+    let jobs = record.window.as_ref().map(|window| window.jobs.clone());
+    let mut members = Vec::new();
+    for id in jobs.unwrap_or_default() {
+        let (job, revision) = (view.get_typed(&JOBS, &id).map_err(store)?)
+            .ok_or_else(|| refused_state(&id, "missing"))?;
+        let params = (job.spec.kind == JobKind::from_static(TAKEOVER_JOB))
+            .then(|| job.spec.steps.first())
+            .flatten()
+            .and_then(|step| from_cbor::<Params>(&step.params.0).ok())
+            .filter(|params| params.run == run)
+            .ok_or_else(|| refused_state(&id, "other"))?;
+        let row = (view.get_typed(&TAKEOVERS, &TakeoverId::for_job(id))).map_err(store)?;
+        members.push(Member {
+            job,
+            revision,
+            params,
+            row,
+        });
+    }
+    let scopes: Vec<_> = members.iter().map(|member| member.params.scope).collect();
+    let planned: BTreeSet<_> = plan.scopes.iter().map(|net| (*net).into()).collect();
+    if scopes.len() != planned.len()
+        || scopes.iter().collect::<BTreeSet<_>>() != planned.iter().collect()
+    {
+        return Err(refused_state(&run, "jobs"));
+    }
+    Ok((record, plan, members))
+}
+
+/// The window's bound mirrors with their rows' tokens.
+fn bound_mirrors(
+    view: &dyn ReadView,
+    record: &RunRecord,
+) -> Result<Vec<(MirrorId, Vec<u8>, tenko_core::ApiTokenId)>, CodedError> {
+    let bound = record
+        .window
+        .as_ref()
+        .map_or(&[][..], |window| &window.mirrors);
+    (bound.iter())
+        .map(|bound| {
+            let (row, _) = (view.get_typed(&MIRRORS, &bound.mirror).map_err(store)?)
+                .ok_or_else(|| refused_state(&bound.mirror, "mirror_gone"))?;
+            Ok((bound.mirror, bound.hash.0.clone(), row.token))
+        })
+        .collect()
+}
+
+/// The silence budget in seconds: `min(SILENCE_BUDGET_MAX, L_min/2 - APPLY_SECS -
+/// CLOCK_SECS)`, `L_min` the shortest of each plan scope's own lease time, the lease time of
+/// every enabled policy of the scope or of its server, and the MCLT of each failover relation
+/// listing it, in the stored snapshot of every window mirror holding the scope.
+fn budget(
+    view: &dyn ReadView,
+    plan: &TakeoverPlan,
+    mirrors: &[MirrorId],
+) -> Result<u64, CodedError> {
+    let mut lowest: BTreeMap<ipnet::IpNet, u32> = BTreeMap::new();
+    for mirror in mirrors {
+        let (stored, _) = (view.get_typed(&SNAPSHOTS, mirror).map_err(store)?)
+            .ok_or_else(|| refused_state(mirror, "snapshot_gone"))?;
+        let ir = &stored.envelope.dhcp;
+        for scope in ir.scopes.iter().filter(|scope| match scope.cidr {
+            ipnet::IpNet::V4(net) => plan.scopes.contains(&net),
+            ipnet::IpNet::V6(_) => false,
+        }) {
+            let cidr = scope.cidr;
+            let own = scope
+                .lease_secs
+                .ok_or_else(|| budget_refused("unknown", &[("scope", cidr.to_string())]))?;
+            let policies = (ir.policies.iter())
+                .filter(|policy| policy.enabled && policy.scope.is_none_or(|at| at == cidr))
+                .filter_map(|policy| policy.lease_secs);
+            let mclt = (ir.failover.iter())
+                .filter(|relation| relation.scopes.contains(&cidr))
+                .filter_map(|relation| relation.mclt_secs);
+            let shortest = policies.chain(mclt).fold(own, u32::min);
+            let entry = lowest.entry(cidr).or_insert(shortest);
+            *entry = (*entry).min(shortest);
+        }
+    }
+    let mut budget = SILENCE_BUDGET_MAX;
+    for net in &plan.scopes {
+        let scope = ipnet::IpNet::V4(*net);
+        let lease = *lowest
+            .get(&scope)
+            .ok_or_else(|| budget_refused("unknown", &[("scope", scope.to_string())]))?;
+        let half = (u64::from(lease) / 2).saturating_sub(APPLY_SECS + CLOCK_SECS);
+        if half < SILENCE_BUDGET_MIN {
+            let params = [
+                ("scope", scope.to_string()),
+                ("lease_secs", lease.to_string()),
+                ("budget_secs", half.to_string()),
+            ];
+            return Err(budget_refused("lease", &params));
+        }
+        budget = budget.min(half);
+    }
+    Ok(budget)
+}
+
+/// Whether `a` and `b`, the two newest pushes of a mirror, prove its servers silent since
+/// `since`: both after it, `b` newer, both read with bindings, none on, with the bound
+/// configuration `hash`, within [`CLOCK_SECS`] of Tenko's clock, and every active lease of
+/// `b` held by `a` at its address for the same client, ending no later. Else the reason and,
+/// for `granted`, the address.
+fn evidence(
+    held: Option<(Arc<NewestLeases>, Option<Arc<NewestLeases>>)>,
+    since: Timestamp,
+    hash: &[u8],
+) -> Result<Arc<NewestLeases>, (&'static str, Option<IpAddr>)> {
+    let Some((b, Some(a))) = held else {
+        return Err(("second", None));
+    };
+    if a.received <= since || b.sequence <= a.sequence {
+        return Err(("second", None));
+    }
+    for push in [&a, &b] {
+        match push.bindings.as_deref() {
+            None | Some([]) => return Err(("unread", None)),
+            Some(list) if list.iter().any(|binding| binding.bound) => {
+                return Err(("bound", None));
+            }
+            Some(_) => {}
+        }
+    }
+    if a.hash != hash || b.hash != hash {
+        return Err(("hash", None));
+    }
+    if check::skewed(&a) || check::skewed(&b) {
+        return Err(("stale", None));
+    }
+    let active = |state| {
+        matches!(
+            state,
+            IrLeaseState::Active | IrLeaseState::ActiveReservation
+        )
+    };
+    let before: HashMap<IpAddr, _> = (a.leases.iter()).map(|lease| (lease.ip, lease)).collect();
+    for lease in b.leases.iter().filter(|lease| active(lease.state)) {
+        let held = before.get(&lease.ip).is_some_and(|old| {
+            old.client == lease.client
+                && active(old.state)
+                && match (old.expires, lease.expires) {
+                    (None, _) => true,
+                    (Some(old), Some(new)) => new <= old,
+                    (Some(_), None) => false,
+                }
+        });
+        if !held {
+            return Err(("granted", Some(lease.ip)));
+        }
+    }
+    Ok(b)
+}
+
 impl Silence {
     /// The calls over `engine`, the pushes `service` holds and the chunks `writer` writes.
     pub fn new(engine: JobEngine, service: Arc<MirrorService>, writer: Writer) -> Self {
-        let _ = (engine, service, writer);
-        todo!("T4c")
+        Self {
+            engine,
+            service,
+            writer,
+            audited: Mutex::default(),
+        }
     }
 
-    /// The notice of `run`'s window.
+    async fn view(&self) -> Result<Arc<dyn ReadView>, CodedError> {
+        let read = self.engine.store().read(ReadConsistency::Linearizable);
+        read.await.map_err(store)
+    }
+
+    /// The notice of `run`'s window: one `silencing` row per scope and the window's deadline
+    /// on every job, in one batch. Called again while every row is `silencing`, it answers
+    /// the stored values and sets only a deadline still missing.
     ///
     /// # Errors
     ///
-    /// The refusals of the package's contract.
+    /// The refusals of the module's table.
     #[allow(
-        clippy::unused_async,
-        clippy::result_large_err,
-        reason = "the signature the package builds, answering the coded error a route answers; the body is not written yet"
+        clippy::too_many_lines,
+        reason = "the call's steps, read top to bottom"
     )]
     pub async fn notice(&self, cx: &RequestCtx, run: DelegationId) -> Result<Notice, CodedError> {
-        let _ = (cx, run);
-        todo!("T4c")
+        let _one = self.audited.lock().await;
+        if tenko_core::clock::trusted_now().is_err() {
+            let detail = "the clock is held; send the notice once it is trusted";
+            return Err(CodedError::new(HELD, 503, detail));
+        }
+        let now = self.engine.clock().now();
+        let view = self.view().await?;
+        let (record, plan, members) = window(view.as_ref(), run)?;
+        if let Some(member) = members.iter().find(|member| member.waiting().is_none()) {
+            return Err(member.refused("not_waiting"));
+        }
+        let items: Vec<(JobId, u16)> = (members.iter())
+            .map(|member| (member.job.id, SILENCE_STEP))
+            .collect();
+        let mirrors = bound_mirrors(view.as_ref(), &record)?;
+        let ids: Vec<MirrorId> = mirrors.iter().map(|(id, ..)| *id).collect();
+
+        // The second notice: the stored values.
+        if members
+            .iter()
+            .all(|member| member.state() == Some(TakeoverState::Silencing))
+        {
+            let rows = members.iter().filter_map(|member| member.row.as_ref());
+            let mut restore = BTreeMap::new();
+            let mut silencing_at = None;
+            for (row, _) in rows {
+                restore.extend(row.restore.clone());
+                silencing_at = silencing_at.or(row.silencing_at);
+            }
+            let silencing_at = silencing_at.ok_or_else(|| refused_state(&run, "no_notice"))?;
+            let deadline = match members.iter().find_map(Member::deadline) {
+                Some(deadline) => deadline,
+                // Written in one batch with the rows: only a hand-edited record lacks all.
+                None => after(silencing_at, budget(view.as_ref(), &plan, &ids)?),
+            };
+            let missing: Vec<(JobId, u16)> = (members.iter())
+                .filter(|member| member.deadline().is_none())
+                .map(|member| (member.job.id, SILENCE_STEP))
+                .collect();
+            if !missing.is_empty() {
+                (self.engine)
+                    .set_manual_deadlines(&missing, deadline, cx, StagedWrite::default())
+                    .await
+                    .map_err(job_error(run))?;
+            }
+            return Ok(Notice {
+                silencing_at,
+                deadline,
+                restore,
+            });
+        }
+        if let Some(member) = members.iter().find(|member| member.row.is_some()) {
+            return Err(member.refused("row"));
+        }
+
+        // Step 1's window and reservation rules again, on what the node holds now.
+        let reading = self
+            .service
+            .reading()
+            .await
+            .map_err(|error| error.to_coded_error())?;
+        let work = (
+            Arc::clone(&self.service),
+            Arc::clone(&view),
+            record.clone(),
+            plan.clone(),
+        );
+        let scopes: Vec<_> = (members.iter())
+            .map(|member| (member.params.mirror, member.params.scope))
+            .collect();
+        let ids_all = ids.clone();
+        // Off the runtime's threads: each diff decodes its stored snapshot.
+        let rechecked = tokio::task::spawn_blocking(move || {
+            let _reading = reading;
+            let (service, view, record, plan) = work;
+            for (mirror, scope) in scopes {
+                let (diff, _) = service.diff_in(view.as_ref(), mirror, scope)?;
+                check::reservations(&diff)?;
+            }
+            check::window(view.as_ref(), &service, (&record, &plan), &ids_all)
+        })
+        .await
+        .map_err(|error| CodedError::internal(format!("the check stopped: {error}")))?;
+        rechecked.map_err(|error| error.to_coded_error())?;
+
+        let mut restore = BTreeMap::new();
+        for (mirror, _, token) in &mirrors {
+            let newest = self.service.newest(*mirror, *token);
+            match newest.as_ref().and_then(|push| push.bindings.as_ref()) {
+                None => return Err(no_final_push(*mirror, "unread")),
+                Some(list) if list.is_empty() => return Err(no_final_push(*mirror, "unread")),
+                Some(list) if !list.iter().any(|binding| binding.bound) => {
+                    return Err(no_final_push(*mirror, "quiet"));
+                }
+                Some(list) => restore.insert(*mirror, list.clone()),
+            };
+        }
+        let budget = budget(view.as_ref(), &plan, &ids)?;
+        let deadline = after(now, budget);
+        if let Some(member) = members
+            .iter()
+            .find(|member| member.job.deadline().is_none_or(|end| end < deadline))
+        {
+            return Err(budget_refused("job", &[("job", member.job.id.to_string())]));
+        }
+
+        let mut batch = WriteBatch::for_request(cx);
+        let mut objects = Vec::new();
+        for member in &members {
+            let (checked, adopted) = member.outputs()?;
+            let id = TakeoverId::for_job(member.job.id);
+            let sequence = |mirror: &MirrorId| adopted.sequences.get(mirror).copied().unwrap_or(0);
+            let partner = match checked.mirrors.get(1) {
+                Some(partner) => {
+                    let (row, _) = (view.get_typed(&MIRRORS, partner).map_err(store)?)
+                        .ok_or_else(|| refused_state(partner, "mirror_gone"))?;
+                    Some(TakeoverPartner {
+                        mirror: *partner,
+                        sequence: sequence(partner),
+                        leases_hash: row.leases_hash.unwrap_or_default(),
+                    })
+                }
+                None => None,
+            };
+            let mirror = *checked
+                .mirrors
+                .first()
+                .ok_or_else(|| member.refused("no_mirror"))?;
+            let row = Takeover {
+                id,
+                mirror,
+                scope: member.params.scope,
+                sequence: sequence(&mirror),
+                state: TakeoverState::Silencing,
+                counts: adopted.counts,
+                partner,
+                job: member.job.id,
+                at: now,
+                by: (member.job.created.by.user()).ok_or_else(|| member.refused("no_user"))?,
+                run: Some(run),
+                silencing_at: Some(now),
+                restore: (checked.mirrors.iter())
+                    .filter_map(|mirror| Some((*mirror, restore.get(mirror)?.clone())))
+                    .collect(),
+                committed_at: None,
+                final_seq: BTreeMap::new(),
+            };
+            batch.expect_typed(&TAKEOVERS, &id, None);
+            batch.put_typed(&TAKEOVERS, &id, &row).map_err(store)?;
+            objects.push(ObjectRef::from(checked.scope));
+        }
+        let audit = AuditDraft::success(TAKEOVER_NOTICE, objects)
+            .with_context("state", "silencing".to_owned())
+            .with_context("deadline", deadline.to_string());
+        batch.audit(audit);
+        (self.engine)
+            .set_manual_deadlines(&items, deadline, cx, batch.into())
+            .await
+            .map_err(job_error(run))?;
+        Ok(Notice {
+            silencing_at: now,
+            deadline,
+            restore,
+        })
     }
 
-    /// The silence call of `run`'s window: the evidence, the delta and the commit.
+    /// The silence call of `run`'s window: the evidence, the delta and the commit. Called
+    /// again after the commit, it answers success and writes nothing.
     ///
     /// # Errors
     ///
-    /// The refusals of the package's contract.
+    /// The refusals of the module's table, and the engine's refusals of the commit
+    /// (`jobs.canceled`, `jobs.step.deadline_passed`, `jobs.timeout`, `sys.clock.held`).
     #[allow(
-        clippy::unused_async,
-        clippy::result_large_err,
-        reason = "the signature the package builds, answering the coded error a route answers; the body is not written yet"
+        clippy::too_many_lines,
+        reason = "the call's steps, read top to bottom"
     )]
     pub async fn silence(&self, cx: &RequestCtx, run: DelegationId) -> Result<(), CodedError> {
-        let _ = (cx, run);
-        todo!("T4c")
+        let mut audited = self.audited.lock().await;
+        let view = self.view().await?;
+        let (record, _, members) = window(view.as_ref(), run)?;
+        let committed = |member: &Member| {
+            member.job.state == JobState::Succeeded && member.state() == Some(TakeoverState::Done)
+        };
+        if members.iter().all(committed) {
+            return Ok(());
+        }
+        let mut deadlines = Vec::new();
+        let mut silencing_at = None;
+        for member in &members {
+            let Some(deadline) = member.deadline() else {
+                return Err(member.refused("not_waiting"));
+            };
+            let Some((row, _)) = member
+                .row
+                .as_ref()
+                .filter(|(row, _)| row.state == TakeoverState::Silencing)
+            else {
+                return Err(member.refused("not_silencing"));
+            };
+            deadlines.push(deadline);
+            silencing_at = silencing_at.or(row.silencing_at);
+        }
+        let since = silencing_at.ok_or_else(|| refused_state(&run, "no_notice"))?;
+
+        // The evidence: the two newest pushes of every window mirror.
+        let mut newest = BTreeMap::new();
+        let mut tokens = BTreeMap::new();
+        for (mirror, hash, token) in bound_mirrors(view.as_ref(), &record)? {
+            tokens.insert(mirror, token);
+            match evidence(self.service.newest_two(mirror, token), since, &hash) {
+                Ok(b) => {
+                    newest.insert(mirror, b);
+                }
+                Err((reason, address)) => {
+                    let mut error = no_final_push(mirror, reason);
+                    if let Some(address) = address {
+                        error = error.with_param("address", address.to_string());
+                    }
+                    if matches!(reason, "bound" | "granted")
+                        && audited.insert((run, since, mirror, reason))
+                    {
+                        let mut batch = WriteBatch::for_request(cx);
+                        batch.idempotency = None;
+                        let mut draft =
+                            AuditDraft::success(TAKEOVER_NOTICE, vec![mirror_object(mirror)]);
+                        draft.outcome = AuditOutcome::Failed {
+                            code: codes::TAKEOVER_NO_FINAL_PUSH.into(),
+                        };
+                        batch.audit(draft.with_context("reason", reason.to_owned()));
+                        self.engine.store().propose(batch).await.map_err(store)?;
+                    }
+                    return Err(error);
+                }
+            }
+        }
+
+        // The delta: every job planned from its mirrors' B, absent leases checked before any
+        // chunk, then the chunks fenced by every window job's record.
+        let now = self.engine.clock().now();
+        let request = cx.clone().at(now);
+        let mut planned = Vec::new();
+        for member in &members {
+            let (checked, adopted) = member.outputs()?;
+            let held = (checked.mirrors.iter())
+                .map(|mirror| {
+                    newest
+                        .get(mirror)
+                        .cloned()
+                        .ok_or_else(|| member.refused("mirror"))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let pushes = snapshots(view.as_ref(), &checked.mirrors, held)
+                .map_err(|error| error.to_coded_error())?;
+            let prepared = images::prepare(&self.writer, &request, member.job.id, &checked, pushes)
+                .await
+                .map_err(|error| error.to_coded_error())?;
+            planned.push((prepared, checked, adopted));
+        }
+        let until = after(now, ABSENT_GRACE_SECS);
+        let mut absent = Vec::new();
+        for (prepared, ..) in &planned {
+            let found = prepared
+                .absent_after(view.as_ref(), until)
+                .map_err(|error| error.to_coded_error())?;
+            absent.extend(found.iter().map(ToString::to_string));
+        }
+        if !absent.is_empty() {
+            let detail = "a lease the newest pushes no longer hold runs on: wait for it to end, then call again";
+            let error = CodedError::new(codes::TAKEOVER_ABSENT, 409, detail);
+            return Err(listed(error, "addresses", &absent));
+        }
+        let fence: Vec<(JobId, Revision)> = (members.iter())
+            .map(|member| (member.job.id, member.revision))
+            .collect();
+        let mut commits = Vec::new();
+        let mut skips = Vec::new();
+        for ((member, (prepared, checked, adopted)), deadline) in
+            members.iter().zip(planned).zip(deadlines)
+        {
+            let pass = (prepared.apply(None, (&fence, deadline)).await)
+                .map_err(|error| error.to_coded_error())?;
+            for (item, address) in pass.skipped.iter().zip(&pass.skipped_at) {
+                if !adopted.skipped(member.params.scope, *address) {
+                    skips.push(format!("{}={}", item.item, item.code));
+                }
+            }
+            commits.push((member, checked, pass.counts));
+        }
+        if !skips.is_empty() {
+            let detail = "the delta skipped what the adoption did not: show the list, then cancel the window";
+            let error = CodedError::new(codes::TAKEOVER_SKIPS, 409, detail);
+            return Err(listed(error, "items", &skips));
+        }
+        for (mirror, b) in &newest {
+            if self
+                .service
+                .newest(*mirror, tokens[mirror])
+                .is_none_or(|now| now.sequence != b.sequence)
+            {
+                return Err(no_final_push(*mirror, "moved"));
+            }
+        }
+
+        // The commit: every scope on, every row done, every job succeeded, one batch.
+        let mut batch = WriteBatch::for_request(cx);
+        for (member, checked, counts) in commits {
+            let (mut scope, _) = (view.get_typed(&SCOPES, &checked.scope).map_err(store)?)
+                .ok_or_else(|| member.refused("scope_gone"))?;
+            scope.enabled = true;
+            scope.updated = Stamp::new(now, cx.principal.clone());
+            batch.expect_typed(&SCOPES, &checked.scope, Some(checked.scope_rev));
+            batch
+                .put_typed(&SCOPES, &checked.scope, &scope)
+                .map_err(store)?;
+            let forward = checked
+                .forward
+                .iter()
+                .map(|(zone, _, revision)| (zone, revision));
+            for (zone, revision) in forward.chain(&checked.reverse) {
+                batch.expect_typed(&ZONES, zone, Some(*revision));
+            }
+            let (mut row, revision) = member.row.clone().ok_or_else(|| member.refused("row"))?;
+            row.state = TakeoverState::Done;
+            row.at = now;
+            row.committed_at = Some(now);
+            row.counts = counts;
+            row.final_seq = (checked.mirrors.iter())
+                .filter_map(|mirror| Some((*mirror, newest.get(mirror)?.sequence)))
+                .collect();
+            batch.expect_typed(&TAKEOVERS, &row.id, Some(revision));
+            batch.put_typed(&TAKEOVERS, &row.id, &row).map_err(store)?;
+            batch.audit(AuditDraft::success(
+                SCOPE_TAKEOVER,
+                vec![ObjectRef::from(checked.scope)],
+            ));
+        }
+        let items: Vec<(JobId, u16)> = (members.iter())
+            .map(|member| (member.job.id, SILENCE_STEP))
+            .collect();
+        (self.engine)
+            .complete_final_manual_set(&items, None, cx, batch.into())
+            .await
+            .map_err(job_error(run))?;
+        Ok(())
     }
+}
+
+/// `at` plus `secs`, saturating at `at`.
+fn after(at: Timestamp, secs: u64) -> Timestamp {
+    at.checked_add(Duration::from_secs(secs)).unwrap_or(at)
 }

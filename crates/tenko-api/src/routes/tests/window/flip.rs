@@ -207,6 +207,7 @@ async fn a_run_flips_its_own_zones_only() {
         started_by: "admin".to_owned(),
         started_at: Timestamp::now(),
         mirrors: Vec::new(),
+        jobs: Vec::new(),
     });
     let mut batch = WriteBatch::new(Principal::system(SystemComponent::Auth), Timestamp::now());
     batch

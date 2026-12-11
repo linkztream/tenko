@@ -15,7 +15,7 @@ use utoipa::ToSchema;
 use crate::{
     Timestamp,
     dns::DnsName,
-    id::{ApprovalId, DelegationId, MirrorId, SessionId, UserId},
+    id::{ApprovalId, DelegationId, JobId, MirrorId, SessionId, UserId},
     net::Fqdn,
     serde_util::HexBytes,
 };
@@ -56,6 +56,10 @@ pub struct RunWindow {
     pub started_at: Timestamp,
     /// One entry per DHCP server of the plan: the run's mirror of it.
     pub mirrors: Vec<WindowMirror>,
+    /// The window's takeover jobs, one per scope of the plan, as the start wrote them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schema(value_type = Vec<String>)]
+    pub jobs: Vec<JobId>,
 }
 
 /// A mirror the window bound, with the configuration hash the person was shown.
@@ -193,6 +197,7 @@ mod tests {
                 mirror: MirrorId::generate(),
                 hash: HexBytes(vec![7; 32]),
             }],
+            jobs: vec![JobId::generate()],
         });
         let bytes = tables.encode(&run).expect("cbor");
         assert_eq!(tables.decode(&bytes).expect("decode"), run);

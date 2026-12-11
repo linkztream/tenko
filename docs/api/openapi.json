@@ -82830,6 +82830,13 @@
           "mirrors"
         ],
         "properties": {
+          "jobs": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The window's takeover jobs, one per scope of the plan, as the start wrote them."
+          },
           "mirrors": {
             "type": "array",
             "items": {

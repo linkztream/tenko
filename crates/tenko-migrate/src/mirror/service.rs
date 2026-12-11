@@ -125,6 +125,9 @@ struct Memory {
     sequence: Option<u64>,
     /// The leases of the last accepted push, stored or not, and until when they are held.
     newest: Option<(Arc<NewestLeases>, Timestamp)>,
+    /// The push accepted before `newest` under the same token, held and dropped with it:
+    /// the silence call's evidence is the two newest pushes.
+    previous: Option<Arc<NewestLeases>>,
     /// The last refusal written to the audit log.
     refusal_audited: Option<Timestamp>,
     /// Pushes by outcome, in the order of `metrics::PUSH_OUTCOMES`.
@@ -977,6 +980,7 @@ impl MirrorService {
     fn drop_newest(&self, id: MirrorId) {
         if let Some(memory) = self.memory().get_mut(&id) {
             memory.newest = None;
+            memory.previous = None;
         }
     }
 
@@ -1293,11 +1297,12 @@ impl MirrorService {
             let memory = memory.entry(id).or_default();
             if memory.token != Some(mirror.token) {
                 memory.sequence = None;
+                memory.newest = None;
                 memory.token = Some(mirror.token);
             }
             memory.pushed = Some(now);
             memory.sequence = memory.sequence.max(Some(sequence));
-            memory.newest = newest;
+            memory.previous = std::mem::replace(&mut memory.newest, newest).map(|(held, _)| held);
             memory.outcomes[if changed { CHANGED } else { UNCHANGED }] += 1;
             if stored {
                 memory.summary = Some(Arc::clone(&summary));
@@ -1319,6 +1324,22 @@ impl MirrorService {
             .and_then(|memory| memory.newest.clone())
             .filter(|(_, until)| now < *until)
             .map(|(leases, _)| leases)
+    }
+
+    /// The two newest pushes of `id` this controller accepted under `token`, newest first;
+    /// none as [`newest`](Self::newest) is none.
+    pub fn newest_two(
+        &self,
+        id: MirrorId,
+        token: ApiTokenId,
+    ) -> Option<(Arc<NewestLeases>, Option<Arc<NewestLeases>>)> {
+        let now = self.now();
+        let memory = self.memory();
+        let memory = memory
+            .get(&id)
+            .filter(|memory| memory.token == Some(token))?;
+        let (newest, until) = memory.newest.clone()?;
+        (now < until).then(|| (newest, memory.previous.clone()))
     }
 
     /// Counts a refused push of `id` and writes `migrate.mirror.refuse` with the code and
@@ -1640,6 +1661,7 @@ impl MirrorService {
                 .is_some_and(|(_, until)| *until <= now)
             {
                 memory.newest = None;
+                memory.previous = None;
             }
         }
         let view = self.view().await?;
