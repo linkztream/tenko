@@ -11,7 +11,7 @@
 //! | notice | step 1's window and reservation rules ([`check`]) | their codes |
 //! | notice | a newest push without bindings, or with none on | `migrate.takeover.no_final_push` (`unread`, `quiet`) |
 //! | notice | a budget under [`SILENCE_BUDGET_MIN`], a scope's own lease time unknown, a job's deadline before the budget's end | `migrate.takeover.budget` (`lease`, `unknown`, `job`) |
-//! | silence | no notice, a row not `silencing`, a deadline unset | `migrate.takeover.state` |
+//! | both | an empty window; no notice, a row not `silencing`, a deadline unset | `migrate.takeover.state` |
 //! | silence | the two newest pushes of a window mirror are no evidence | `migrate.takeover.no_final_push` |
 //! | silence | an absent lease ending after [`ABSENT_GRACE_SECS`]; a new skip in the delta | `migrate.takeover.absent`, `migrate.takeover.skips` |
 //! | silence | a scope, zone or row changed since step 1 or the notice | `migrate.takeover.state` (`changed`) |
@@ -173,14 +173,31 @@ fn store(error: StoreError) -> CodedError {
 }
 
 /// A job error as the call on `run` answers it: a failed precondition of the call's own
-/// writes is a changed row of the window.
+/// writes is a changed row of the window, and a cancel that landed first a job not waiting.
 fn job_error(run: DelegationId) -> impl Fn(JobError) -> CodedError {
     move |error| match error {
         JobError::Store(StoreError::PreconditionFailed(_)) => {
             refused_state(&run, "changed").with_param("reason", "changed")
         }
+        error if error.to_coded_error().code == "jobs.canceled" => {
+            refused_state(&run, "not_waiting")
+        }
         error => error.to_coded_error(),
     }
+}
+
+/// The silence step of every member, as the engine's set calls list them.
+fn items(members: &[Member]) -> Vec<(JobId, u16)> {
+    (members.iter())
+        .map(|member| (member.job.id, SILENCE_STEP))
+        .collect()
+}
+
+/// A push's bindings, once read with at least one interface; else `unread`.
+fn bindings(push: &NewestLeases) -> Result<&[IrBinding], &'static str> {
+    (push.bindings.as_deref())
+        .filter(|list| !list.is_empty())
+        .ok_or("unread")
 }
 
 /// `count` and the first [`SHOWN`] of `items`, as a refusal lists them.
@@ -226,7 +243,8 @@ fn window(
     }
     let scopes: Vec<_> = members.iter().map(|member| member.params.scope).collect();
     let planned: BTreeSet<_> = plan.scopes.iter().map(|net| (*net).into()).collect();
-    if scopes.len() != planned.len()
+    if scopes.is_empty()
+        || scopes.len() != planned.len()
         || scopes.iter().collect::<BTreeSet<_>>() != planned.iter().collect()
     {
         return Err(refused_state(&run, "jobs"));
@@ -306,14 +324,15 @@ fn budget(
 }
 
 /// Whether `a` and `b`, the two newest pushes of a mirror, prove its servers silent since
-/// `since`: both after it, `b` newer, both read with bindings, none on, with the bound
+/// `since`: both after it, `b` newer, both read with bindings, none on and every interface
+/// of `restore` listed off in `b`, with the bound
 /// configuration `hash`, within [`CLOCK_SECS`] of Tenko's clock, and every active lease of
 /// `b` held by `a` at its address for the same client, ending no later. Else the reason and,
 /// for `granted`, the address.
 fn evidence(
     held: Option<(Arc<NewestLeases>, Option<Arc<NewestLeases>>)>,
     since: Timestamp,
-    hash: &[u8],
+    (hash, restore): (&[u8], &[IrBinding]),
 ) -> Result<Arc<NewestLeases>, (&'static str, Option<IpAddr>)> {
     let Some((b, Some(a))) = held else {
         return Err(("second", None));
@@ -322,13 +341,19 @@ fn evidence(
         return Err(("second", None));
     }
     for push in [&a, &b] {
-        match push.bindings.as_deref() {
-            None | Some([]) => return Err(("unread", None)),
-            Some(list) if list.iter().any(|binding| binding.bound) => {
-                return Err(("bound", None));
-            }
-            Some(_) => {}
+        if bindings(push)
+            .map_err(|reason| (reason, None))?
+            .iter()
+            .any(|binding| binding.bound)
+        {
+            return Err(("bound", None));
         }
+    }
+    // An interface B leaves out is not proven off.
+    let listed = bindings(&b).unwrap_or_default();
+    let off = |address| listed.iter().any(|it| it.address == address && !it.bound);
+    if !restore.iter().all(|binding| off(binding.address)) {
+        return Err(("bound", None));
     }
     if a.hash != hash || b.hash != hash {
         return Err(("hash", None));
@@ -399,9 +424,6 @@ impl Silence {
         if let Some(member) = members.iter().find(|member| member.waiting().is_none()) {
             return Err(member.refused("not_waiting"));
         }
-        let items: Vec<(JobId, u16)> = (members.iter())
-            .map(|member| (member.job.id, SILENCE_STEP))
-            .collect();
         let mirrors = bound_mirrors(view.as_ref(), &record)?;
         let ids: Vec<MirrorId> = mirrors.iter().map(|(id, ..)| *id).collect();
 
@@ -418,18 +440,17 @@ impl Silence {
                 silencing_at = silencing_at.or(row.silencing_at);
             }
             let silencing_at = silencing_at.ok_or_else(|| refused_state(&run, "no_notice"))?;
-            let deadline = match members.iter().find_map(Member::deadline) {
-                Some(deadline) => deadline,
-                // Written in one batch with the rows: only a hand-edited record lacks all.
-                None => after(silencing_at, budget(view.as_ref(), &plan, &ids)?),
-            };
-            let missing: Vec<(JobId, u16)> = (members.iter())
+            // Written in one batch with the rows: a job without it was changed by hand, and
+            // gets the window's one; with none left the window's deadline is unknown.
+            let deadline = members.iter().find_map(Member::deadline);
+            let deadline = deadline.ok_or_else(|| refused_state(&run, "no_deadline"))?;
+            let missing: Vec<Member> = members
+                .into_iter()
                 .filter(|member| member.deadline().is_none())
-                .map(|member| (member.job.id, SILENCE_STEP))
                 .collect();
             if !missing.is_empty() {
                 (self.engine)
-                    .set_manual_deadlines(&missing, deadline, cx, StagedWrite::default())
+                    .set_manual_deadlines(&items(&missing), deadline, cx, StagedWrite::default())
                     .await
                     .map_err(job_error(run))?;
             }
@@ -476,14 +497,12 @@ impl Silence {
         let mut restore = BTreeMap::new();
         for (mirror, _, token) in &mirrors {
             let newest = self.service.newest(*mirror, *token);
-            match newest.as_ref().and_then(|push| push.bindings.as_ref()) {
-                None => return Err(no_final_push(*mirror, "unread")),
-                Some(list) if list.is_empty() => return Err(no_final_push(*mirror, "unread")),
-                Some(list) if !list.iter().any(|binding| binding.bound) => {
-                    return Err(no_final_push(*mirror, "quiet"));
-                }
-                Some(list) => restore.insert(*mirror, list.clone()),
-            };
+            let list = (newest.as_deref().ok_or("unread").and_then(bindings))
+                .map_err(|reason| no_final_push(*mirror, reason))?;
+            if !list.iter().any(|binding| binding.bound) {
+                return Err(no_final_push(*mirror, "quiet"));
+            }
+            restore.insert(*mirror, list.to_vec());
         }
         let budget = budget(view.as_ref(), &plan, &ids)?;
         let deadline = after(now, budget);
@@ -544,7 +563,7 @@ impl Silence {
             .with_context("deadline", deadline.to_string());
         batch.audit(audit);
         (self.engine)
-            .set_manual_deadlines(&items, deadline, cx, batch.into())
+            .set_manual_deadlines(&items(&members), deadline, cx, batch.into())
             .await
             .map_err(job_error(run))?;
         Ok(Notice {
@@ -560,7 +579,8 @@ impl Silence {
     /// # Errors
     ///
     /// The refusals of the module's table, and the engine's refusals of the commit
-    /// (`jobs.canceled`, `jobs.step.deadline_passed`, `jobs.timeout`, `sys.clock.held`).
+    /// (`jobs.step.deadline_passed`, `jobs.timeout`, `sys.clock.held`); a cancel that landed
+    /// first is `migrate.takeover.state`.
     #[allow(
         clippy::too_many_lines,
         reason = "the call's steps, read top to bottom"
@@ -577,6 +597,7 @@ impl Silence {
         }
         let mut deadlines = Vec::new();
         let mut silencing_at = None;
+        let mut restore = BTreeMap::new();
         for member in &members {
             let Some(deadline) = member.deadline() else {
                 return Err(member.refused("not_waiting"));
@@ -590,6 +611,7 @@ impl Silence {
             };
             deadlines.push(deadline);
             silencing_at = silencing_at.or(row.silencing_at);
+            restore.extend(row.restore.clone());
         }
         let since = silencing_at.ok_or_else(|| refused_state(&run, "no_notice"))?;
 
@@ -598,7 +620,12 @@ impl Silence {
         let mut tokens = BTreeMap::new();
         for (mirror, hash, token) in bound_mirrors(view.as_ref(), &record)? {
             tokens.insert(mirror, token);
-            match evidence(self.service.newest_two(mirror, token), since, &hash) {
+            let restored = restore.get(&mirror).map_or(&[][..], Vec::as_slice);
+            match evidence(
+                self.service.newest_two(mirror, token),
+                since,
+                (&hash, restored),
+            ) {
                 Ok(b) => {
                     newest.insert(mirror, b);
                 }
@@ -670,11 +697,11 @@ impl Silence {
         {
             let pass = (prepared.apply(None, (&fence, deadline)).await)
                 .map_err(|error| error.to_coded_error())?;
-            for (item, address) in pass.skipped.iter().zip(&pass.skipped_at) {
-                if !adopted.skipped(member.params.scope, *address) {
-                    skips.push(format!("{}={}", item.item, item.code));
-                }
-            }
+            let new = pass
+                .skipped
+                .iter()
+                .filter(|item| !adopted.skipped.contains(&item.item));
+            skips.extend(new.map(|item| format!("{}={}", item.item, item.code)));
             commits.push((member, checked, pass.counts));
         }
         if !skips.is_empty() {
@@ -725,11 +752,8 @@ impl Silence {
                 vec![ObjectRef::from(checked.scope)],
             ));
         }
-        let items: Vec<(JobId, u16)> = (members.iter())
-            .map(|member| (member.job.id, SILENCE_STEP))
-            .collect();
         (self.engine)
-            .complete_final_manual_set(&items, None, cx, batch.into())
+            .complete_final_manual_set(&items(&members), None, cx, batch.into())
             .await
             .map_err(job_error(run))?;
         Ok(())

@@ -16,7 +16,11 @@
 //! canceled.
 
 use std::{
-    collections::BTreeMap, future::Future, net::Ipv4Addr, pin::Pin, sync::Arc, time::Duration,
+    collections::{BTreeMap, BTreeSet},
+    future::Future,
+    pin::Pin,
+    sync::Arc,
+    time::Duration,
 };
 
 use ipnet::IpNet;
@@ -303,51 +307,16 @@ pub fn snapshots(
 }
 
 /// What step 3 adopted, its output: the notice keeps the counts and sequences in the
-/// takeover row; the commit's delta refuses a skip at an address step 3 did not skip.
+/// takeover row; the commit's delta refuses a skipped item step 3 did not skip.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Adopted {
     /// The counts of the pass.
     pub counts: TakeoverCounts,
     /// The sequence of each window mirror's push it adopted from.
     pub sequences: BTreeMap<MirrorId, u64>,
-    /// One bit per address of the scope from its network, set where an item of the address
-    /// (the lease or its name) was skipped: at most 8 KiB for the widest scope, a /16.
-    pub skipped: HexBytes,
-}
-
-impl Adopted {
-    /// The output of a pass over `scope` from the pushes of `sequences`.
-    fn new(scope: IpNet, pass: &images::Pass, sequences: BTreeMap<MirrorId, u64>) -> Self {
-        let size = 1usize << (32 - u32::from(scope.prefix_len().min(32)));
-        let mut skipped = vec![0u8; size.div_ceil(8)];
-        for bit in pass.skipped_at.iter().filter_map(|addr| bit(scope, *addr)) {
-            skipped[bit / 8] |= 1 << (bit % 8);
-        }
-        Self {
-            counts: pass.counts,
-            sequences,
-            skipped: HexBytes(skipped),
-        }
-    }
-
-    /// Whether step 3 skipped an item at `addr` of `scope`.
-    pub fn skipped(&self, scope: IpNet, addr: Ipv4Addr) -> bool {
-        bit(scope, addr)
-            .and_then(|bit| {
-                self.skipped
-                    .0
-                    .get(bit / 8)
-                    .map(|byte| byte & (1 << (bit % 8)))
-            })
-            .is_some_and(|set| set != 0)
-    }
-}
-
-/// The offset of `addr` in `scope`; none outside it.
-fn bit(scope: IpNet, addr: Ipv4Addr) -> Option<usize> {
-    let IpNet::V4(net) = scope else { return None };
-    let offset = u32::from(addr).checked_sub(u32::from(net.network()))?;
-    net.contains(&addr).then(|| usize::try_from(offset).ok())?
+    /// The items step 3 skipped (a lease's address, a name, a PTR owner): at most three
+    /// per address of the scope.
+    pub skipped: BTreeSet<String>,
 }
 
 /// What the takeover job's steps share.
@@ -467,7 +436,11 @@ impl Step {
         .await;
         let error = match pass {
             Ok(pass) => {
-                let output = Adopted::new(params.scope, &pass, sequences);
+                let output = Adopted {
+                    counts: pass.counts,
+                    sequences,
+                    skipped: pass.skipped.into_iter().map(|item| item.item).collect(),
+                };
                 let output = to_cbor(&output).map_err(|error| invalid(&error))?;
                 return Ok(StepOutcome::Done {
                     output: Some(output),

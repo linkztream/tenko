@@ -108,8 +108,6 @@ pub struct Pass {
     pub counts: TakeoverCounts,
     /// The items skipped, with their codes.
     pub skipped: Vec<tenko_core::migrate::SkippedItem>,
-    /// The lease address of each item of `skipped`, a name's included, in its order.
-    pub skipped_at: Vec<Ipv4Addr>,
 }
 
 /// Runs `work` off the runtime's threads.
@@ -352,7 +350,7 @@ impl Prepared {
 }
 
 /// Adds a landed chunk's tally to the pass.
-fn add(pass: &mut Pass, (tally, at): (Adoption, Vec<Ipv4Addr>)) {
+fn add(pass: &mut Pass, tally: Adoption) {
     let (to, from) = (&mut pass.counts, tally.counts);
     to.leases_adopted += from.leases_adopted;
     to.leases_guessed += from.leases_guessed;
@@ -363,7 +361,6 @@ fn add(pass: &mut Pass, (tally, at): (Adoption, Vec<Ipv4Addr>)) {
     to.names_frozen += from.names_frozen;
     to.names_skipped += from.names_skipped;
     pass.skipped.extend(tally.skipped);
-    pass.skipped_at.extend(at);
 }
 
 /// `checked`'s rows and `fence`'s job records at their revisions.
@@ -456,9 +453,8 @@ impl Shared {
         view: &dyn ReadView,
         plan: &Plan,
         work: Work,
-    ) -> Result<(WriteBatch, (Adoption, Vec<Ipv4Addr>)), StepError> {
+    ) -> Result<(WriteBatch, Adoption), StepError> {
         let (cx, checked, input) = (&self.cx, &self.checked, self.input());
-        let mut at = Vec::new();
         let mut scope =
             Scope::read(view, checked.scope).map_err(|error| StepError::coded(&error))?;
         let mut tally = Adoption::default();
@@ -480,7 +476,7 @@ impl Shared {
                     self.seal(view, &mut batch, change)?;
                 }
                 batch.audit(self.audited().with_context("ended", ended.join(",")));
-                return Ok((batch, (tally, at)));
+                return Ok((batch, tally));
             }
         };
         let mut admitted: Vec<Admitted> = Vec::new();
@@ -509,15 +505,13 @@ impl Shared {
                 admit,
                 id.as_ref().is_some_and(|(_, guessed)| *guessed),
             );
-            // `at` lists the address of each item of `tally.skipped`.
-            at.resize(tally.skipped.len(), lease.addr);
             if let Admit::Write { ipam } = admit {
                 let named = forward.filter(|_| !ipam && id.is_some());
                 admitted.push((lease.clone(), id, named));
             }
         }
         let mut batch = WriteBatch::for_request(cx);
-        let names = self.names(view, &admitted, &mut batch, (&mut tally, &mut at))?;
+        let names = self.names(view, &admitted, &mut batch, &mut tally)?;
         let entries: Vec<_> = admitted
             .into_iter()
             .map(|(lease, id, _)| {
@@ -539,7 +533,7 @@ impl Shared {
                 .with_context("addresses", addresses.join(","))
                 .with_context("skipped", skipped.join(",")),
         );
-        Ok((batch, (tally, at)))
+        Ok((batch, tally))
     }
 
     fn audited(&self) -> AuditDraft {
@@ -576,7 +570,7 @@ impl Shared {
         view: &dyn ReadView,
         admitted: &[Admitted],
         batch: &mut WriteBatch,
-        (tally, at): (&mut Adoption, &mut Vec<Ipv4Addr>),
+        tally: &mut Adoption,
     ) -> Result<BTreeMap<Ipv4Addr, Names>, StepError> {
         let Some((zone, _, _)) = self.checked.forward.as_ref() else {
             return Ok(BTreeMap::new());
@@ -628,12 +622,10 @@ impl Shared {
             // A PTR left beside its lease's name is listed; the name is counted once.
             if let Some((owner, code)) = skipped_ptr {
                 tally.list(owner.to_string(), code);
-                at.push(lease.addr);
             }
             tally.counts.ptrs_adopted += u32::from(reverse.is_some());
             if let Forward::Skipped(code) = forward {
                 tally.skip(key.name.to_string(), code, true);
-                at.push(lease.addr);
             }
             let at = match (forward, reverse) {
                 (Forward::Adopted, reverse) => {
