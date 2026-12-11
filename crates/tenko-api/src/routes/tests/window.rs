@@ -423,33 +423,135 @@ async fn after_the_window_a_run_creates_no_mirror_and_no_zone() {
     assert_refused(&reply, "condition");
 }
 
+impl Ready {
+    /// Binds the window to the hashes shown, then writes `jobs` into it as the takeover's
+    /// start does; the hashes shown.
+    async fn started(&self, jobs: &[tenko_core::JobId]) -> Value {
+        let shown = self.shown().await;
+        self.bind(Cookie(&self.admin), &shown)
+            .await
+            .assert_status(204);
+        let view = self.view().await;
+        let (mut row, _) = (view.get_typed(&RUNS, &self.run).expect("read")).expect("the run");
+        row.window.as_mut().expect("the window").jobs = jobs.to_vec();
+        let mut batch = WriteBatch::new(Principal::system(SystemComponent::Auth), Timestamp::now());
+        batch.put_typed(&RUNS, &self.run, &row).expect("encode");
+        self.env.store.propose(batch).await.expect("commit");
+        shown
+    }
+
+    /// The jobs of the run's window.
+    async fn window_jobs(&self) -> Vec<tenko_core::JobId> {
+        let view = self.view().await;
+        let (row, _) = (view.get_typed(&RUNS, &self.run).expect("read")).expect("the run");
+        row.window.expect("the window").jobs
+    }
+}
+
 /// A window that holds the takeover's jobs is not bound again: the re-bind is refused as the
 /// run's busy state (409 `migrate.run.busy`) and the run row, its jobs among it, is unchanged.
+/// A listed job with no record counts as open.
 #[tokio::test]
 async fn a_window_holding_jobs_is_not_bound_again() {
     let run = ready(false, 2).await;
-    let shown = run.shown().await;
-    run.bind(Cookie(&run.admin), &shown)
-        .await
-        .assert_status(204);
-    let view = run.view().await;
-    let (mut row, _) = (view.get_typed(&RUNS, &run.run).expect("read")).expect("the run");
     let jobs = vec![tenko_core::JobId::generate()];
-    row.window
-        .as_mut()
-        .expect("the window")
-        .jobs
-        .clone_from(&jobs);
-    let mut batch = WriteBatch::new(Principal::system(SystemComponent::Auth), Timestamp::now());
-    batch.put_typed(&RUNS, &run.run, &row).expect("encode");
-    run.env.store.propose(batch).await.expect("commit");
+    let shown = run.started(&jobs).await;
     let before = run.revision().await;
     let reply = run.bind(Cookie(&run.admin), &shown).await;
     reply.assert_problem(409, tenko_core::migrate::codes::RUN_BUSY);
     assert_eq!(run.revision().await, before, "nothing written");
-    let view = run.view().await;
-    let (row, _) = (view.get_typed(&RUNS, &run.run).expect("read")).expect("the run");
-    assert_eq!(row.window.expect("the window").jobs, jobs);
+    assert_eq!(run.window_jobs().await, jobs);
+}
+
+/// A takeover job of the window, driven to `state` on the engine's own path: `Canceled` by a
+/// cancel before it starts, `RolledBack` past its step's deadline, `Succeeded` by its
+/// person's completion, `Waiting` at its step.
+async fn job_in(
+    engine: &tenko_jobs::JobEngine,
+    clock: &tenko_jobs::MockClock,
+    cx: &tenko_core::RequestCtx,
+    state: tenko_jobs::JobState,
+) -> tenko_core::JobId {
+    use tenko_jobs::{JobState, ManualStep, ManualTask};
+    let task = ManualTask {
+        instruction: tenko_core::MessageKey::from_static("migrate.test.step"),
+        args: std::collections::BTreeMap::new(),
+        undo: None,
+    };
+    let timeout = (state == JobState::RolledBack).then_some(Duration::from_secs(60));
+    let spec = tenko_jobs::JobSpec {
+        kind: tenko_jobs::JobKind::from_static("migrate.takeover"),
+        title: tenko_core::MessageKey::from_static("migrate.test.title"),
+        targets: Vec::new(),
+        steps: vec![ManualStep::spec(&task, timeout).expect("task encodes")],
+        timeout: Duration::from_secs(3_600),
+        group: None,
+        group_limit: None,
+        idempotency: None,
+        node: None,
+    };
+    let id = engine.submit(spec, cx).await.expect("submit");
+    if state == JobState::Canceled {
+        engine.cancel(id, cx).await.expect("cancel");
+    } else {
+        engine.drive_once(id).await.expect("drive");
+    }
+    match state {
+        JobState::RolledBack => clock.advance(Duration::from_secs(61)),
+        JobState::Succeeded => (engine.complete_manual(id, 0, None, cx).await).expect("done"),
+        _ => {}
+    }
+    let mut job = engine.job(id).await.expect("the job");
+    for _ in 0..4 {
+        if job.state == state {
+            break;
+        }
+        job = engine.drive_once(id).await.expect("drive");
+    }
+    assert_eq!(job.state, state);
+    id
+}
+
+/// After a rollback a person starts a new window: every job of the window rolled back or
+/// canceled lets the re-bind replace it (its jobs empty). A job not final, or one that
+/// committed (`Succeeded`: Windows stays off, and the run's read is the script's only sign of
+/// it), keeps the window: 409 `migrate.run.busy`, nothing written.
+#[tokio::test]
+async fn a_window_whose_jobs_all_rolled_back_is_bound_again() {
+    use tenko_jobs::JobState::{Canceled, RolledBack, Succeeded, Waiting};
+    for (states, bound) in [
+        ([RolledBack, Succeeded], false),
+        ([RolledBack, Waiting], false),
+        ([RolledBack, Canceled], true),
+    ] {
+        let run = ready(false, 2).await;
+        let clock = tenko_jobs::MockClock::new(Timestamp::now());
+        let engine = tenko_jobs::JobEngine::with_clock(
+            run.env.store.clone(),
+            tenko_jobs::EngineConfig::default(),
+            Arc::new(clock.clone()),
+        );
+        let person = (run
+            .env
+            .ctx_for(&tenko_core::Credentials::Session(run.admin.clone())))
+        .await
+        .expect("the administrator");
+        let mut jobs = Vec::new();
+        for state in states {
+            jobs.push(job_in(&engine, &clock, &person, state).await);
+        }
+        let shown = run.started(&jobs).await;
+        let before = run.revision().await;
+        let reply = run.bind(Cookie(&run.admin), &shown).await;
+        if bound {
+            reply.assert_status(204);
+            assert_eq!(run.window_jobs().await, [], "{states:?}");
+        } else {
+            reply.assert_problem(409, tenko_core::migrate::codes::RUN_BUSY);
+            assert_eq!(run.revision().await, before, "{states:?}: nothing written");
+            assert_eq!(run.window_jobs().await, jobs, "{states:?}");
+        }
+    }
 }
 
 /// Moves the sign-in of the session `secret` to `at`.
