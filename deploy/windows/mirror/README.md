@@ -99,6 +99,11 @@ the `DhcpServer` module and nothing else, and download nothing.
    starts it once and reports the token stored or not stored (the first push then shows on
    the mirror's card).
 
+   The install creates `Tenko\` and `Tenko\mirror\` for SYSTEM and Administrators only, so
+   other users cannot list them, and the task's account reaches the exporter file by
+   traverse only: it relies on the default right "Bypass traverse checking"; on a host where
+   a policy removed that right from Users, grant it to the account.
+
    The install works only where administrators alone can change a folder. Every level of
    both directories, from below the drive's root, must be owned by SYSTEM, Administrators
    or TrustedInstaller, be written by them alone, and be no link; the install refuses any
