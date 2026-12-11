@@ -5,7 +5,7 @@
 
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { after, describe, test } from "node:test";
@@ -23,6 +23,14 @@ const skipWithoutGit = { skip: gitAvailable ? false : "git is not available" };
 /** @type {string[]} */
 const tempDirs = [];
 after(() => tempDirs.forEach((d) => rmSync(d, { recursive: true, force: true })));
+// A run that was stopped skips `after`; sweep such leftovers. Errors are ignored: another run may hold one.
+for (const d of readdirSync(os.tmpdir())) {
+  if (d.startsWith("tenko-gate-test-")) {
+    try {
+      if (Date.now() - statSync(path.join(os.tmpdir(), d)).mtimeMs > 86_400_000) rmSync(path.join(os.tmpdir(), d), { recursive: true, force: true });
+    } catch {}
+  }
+}
 const tempDir = () => {
   const dir = realpathSync(mkdtempSync(path.join(os.tmpdir(), "tenko-gate-test-")));
   tempDirs.push(dir);
@@ -431,10 +439,11 @@ function gateFixture(/** @type {Record<string, string>} */ extra = {}) {
       ...extra,
     });
     rmSync(log, { force: true });
-    // A run takes 7 to 21 s under the full script suite; one of 168 measured runs, beside two
-    // cargo builds, took 304 s and finished. 600 s leaves that room and still ends a hang.
+    // A run takes 7 to 21 s under the full script suite. A Git Bash fork can stall about 300 s
+    // (log lines `WFSO timed out`, `fork: retry`) and bash retries it; two stalls plus a normal
+    // run must fit, so 1000 s. It still ends a hang.
     const started = Date.now();
-    const r = spawnSync("bash", [script, "test", ...args], { cwd, env, encoding: "utf8", timeout: 600_000 });
+    const r = spawnSync("bash", [script, "test", ...args], { cwd, env, encoding: "utf8", timeout: 1_000_000 });
     const read = (/** @type {string} */ f) => (existsSync(f) ? readFileSync(f, "utf8") : "");
     const seconds = Math.round((Date.now() - started) / 1000);
     const gateLog = read(`${out}/gate-test${args[0] === "--continue-from" ? `-from-${args[1]}` : ""}.log`);
@@ -445,7 +454,8 @@ function gateFixture(/** @type {Record<string, string>} */ extra = {}) {
     gateSeconds.push({ seconds, what: `${args[0]?.startsWith("--") ? args.join(" ") : "full run"} ${JSON.stringify(extra)}; longest step ${slowStep.step} ${slowStep.took} s` });
     if (r.error !== undefined) {
       // A run that hangs fails with what it got to, so that slow and stuck can be told apart.
-      throw new Error(`gate run ${args.join(" ")} ended after ${seconds} s: ${r.error.message}\n--- terminal:\n${tail(r.stdout ?? "")}\n--- stub calls:\n${tail(read(log))}\n--- log:\n${tail(gateLog)}`);
+      const stall = /WFSO timed out|fork: retry/.test(gateLog) ? "Git Bash fork stall (not a gate defect): " : "";
+      throw new Error(`${stall}gate run ${args.join(" ")} ended after ${seconds} s: ${r.error.message}\n--- terminal:\n${tail(r.stdout ?? "")}\n--- stub calls:\n${tail(read(log))}\n--- log:\n${tail(gateLog)}`);
     }
     return { status: r.status, stdout: r.stdout, stderr: r.stderr, result: read(resultFile), calls: read(log), log: tail(gateLog) };
   };
