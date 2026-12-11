@@ -6,7 +6,8 @@
 # Second: the account writes only inside <DataDir>\state, and nothing elevated reads,
 # writes, lists or re-ACLs below it once it exists.
 #
-# Layout: <InstallDir> = <ProgramFiles>\Tenko\mirror (inherited list); <DataDir> = <InstallDir>\<name>
+# Layout: <ProgramFiles>\Tenko and <InstallDir> = <ProgramFiles>\Tenko\mirror with
+# O:BA D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA) (row 37); <DataDir> = <InstallDir>\<name>
 # with O:BA D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200A9;;;A), holding config.json,
 # token.pending and forget; <DataDir>\state with
 # O:BA D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x1200AF;;;A)(A;OICIIO;0x1301BF;;;A), holding
@@ -107,10 +108,24 @@
 #    | Get-MissingLevel with Get-PathSecurity ('passes the system''s own folders...', 'refuses
 #    | a level that a user made', 'refuses a level that is a link'). Only elevated: a level of
 #    | the product's own lists (owner Administrators) and a whole install or remove.
-# 36 | an owner-only list (no D:) read back / compared / same when the owner matches, the list
-#    | is not protected and no rule is explicit; not the same otherwise; a full list read back
-#    | as D:PAI is the same | 'An owner-only list read back' (five cases) and 'makes an
-#    | intermediate level that inherits...' (through -AlsoOwner) | Windows, not elevated
+# 36 | replaced by row 37 (no owner-only list is made); kept: 'reads a full protected list back
+#    | as the same...' | Windows, not elevated
+# 37 | every level the installer makes / parsed; made / a full protected list, never an owner
+#    | alone; no -AlsoOwner, no branch for a list without D: | 'gives every level it makes a
+#    | full protected list...' | everywhere; 'makes an intermediate level with exactly the
+#    | protected list asked for...' | Windows, not elevated; Tenko and mirror in 'gives each
+#    | level the owner and access list...' | Windows, elevated. Users' traverse through those
+#    | levels to the exporter: elevated only ('gives the exporter read and execute...').
+# 38 | the token not stored / install; a failed seal / E runs / the message names a privileged
+#    | group, batch logon, the profile or key and the log in state, never the DHCP read; E logs
+#    | the failure in state, exit 7, no token in the log | 'names the hand-over run''s
+#    | causes...', 'names a privileged task account among the causes...', 'logs a failed
+#    | seal...' | everywhere
+# 39 | -Remove / faked scheduler / stop, wait while the task runs, forget, start, unregister
+#    | before forget is deleted; a task that never stops fails naming it, no start |
+#    | 'unregisters the task while forget...', 'waits after the stop...', 'fails naming the
+#    | task when it does not stop...' | everywhere (checks faked)
+# 40 | the takeover's walk | ..\..\takeover\tests\Boundary.Tests.ps1, row 20
 # 32 | the exporter's list fails at install / install twice / no data directory after the
 #    | first; the second not refused | 'leaves no data directory when...' | everywhere (faked)
 # 33 | result 7 at install; the README / install, parsed / a privileged group named beside batch
@@ -465,13 +480,15 @@ Describe 'The installer''s source' {
         $found | Should -BeNullOrEmpty
     }
 
-    It 'names a privileged task account beside batch logon and the DHCP read where the token was not stored' {
+    It 'names the hand-over run''s causes where the token was not stored, and the log in state, but no DHCP read' {
         $failed = @($strings | Where-Object { $_.Value -match '(?i)did not store the token' })
         $failed | Should -Not -BeNullOrEmpty
         foreach ($string in $failed) {
             $string.Value | Should -Match '(?i)privileged group' -Because "line $($string.Extent.StartLineNumber) names the cause"
             $string.Value | Should -Match '(?i)batch'
-            $string.Value | Should -Match '(?i)DHCP'
+            $string.Value | Should -Match '(?i)profile|key' -Because 'DPAPI needs the account''s profile and key'
+            $string.Value | Should -Match '(?i)\blog\b.*\bstate\b|\bstate\b.*\blog\b' -Because 'the exporter logs a failed seal there'
+            $string.Value | Should -Not -Match '(?i)DHCP' -Because 'the hand-over run never reads the DHCP server'
         }
         # The README's paragraph that says what 7 means at install.
         $readme = [System.IO.File]::ReadAllText((Join-Path $mirrorDir 'README.md')) -replace "`r", ''
@@ -479,7 +496,19 @@ Describe 'The installer''s source' {
         $paragraph | Should -Not -BeNullOrEmpty
         $paragraph -join "`n" | Should -Match '(?i)privileged group'
         $paragraph -join "`n" | Should -Match '(?i)batch'
-        $paragraph -join "`n" | Should -Match '(?i)DHCP'
+        $paragraph -join "`n" | Should -Match '(?i)profile|key'
+    }
+
+    It 'gives every level it makes a full protected list, never an owner alone' {
+        # Every list the installer names starts with its owner and holds a D: section.
+        @($strings | Where-Object { $_.Value -match '^O:' -and $_.Value -notmatch 'D:' } | ForEach-Object { "$($_.Extent.Text) (line $($_.Extent.StartLineNumber))" }) | Should -BeNullOrEmpty
+        $functions = @($ast.FindAll({ param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true))
+        $initialize = $functions | Where-Object { $_.Name -eq 'Initialize-TrustedDirectory' }
+        @($initialize.Body.ParamBlock.Parameters | ForEach-Object { $_.Name.VariablePath.UserPath }) | Should -Not -Contain 'AlsoOwner'
+        foreach ($function in $functions | Where-Object { $_.Name -in 'Initialize-TrustedDirectory', 'Test-SameSecurity' }) {
+            $branch = @($function.Body.FindAll({ param($node) $node -is [System.Management.Automation.Language.StringConstantExpressionAst] -and $node.Value -match '^D:?$' }, $true))
+            $branch | Should -BeNullOrEmpty -Because "$($function.Name) has no branch for a list without D:"
+        }
     }
 }
 
@@ -579,7 +608,10 @@ Describe 'The installer with its file-system checks faked' {
             $script:Tasks[$TaskName] = [pscustomobject]@{ TaskName = $TaskName; TaskPath = $TaskPath; Actions = @([pscustomobject]@{ Arguments = $Action.Argument }) }
             $script:Tasks[$TaskName]
         }
-        Mock Unregister-ScheduledTask { $script:Events.Add('unregister'); [void]$script:Tasks.Remove($TaskName) }
+        Mock Unregister-ScheduledTask {
+            $script:Events.Add('unregister forget=' + ($null -ne $script:Faked -and (Test-Path -LiteralPath (Join-Path $script:Faked.DataDir 'forget'))))
+            [void]$script:Tasks.Remove($TaskName)
+        }
         Mock Start-ScheduledTask { $script:Events.Add('start forget=' + (Test-Path -LiteralPath (Join-Path $script:Faked.DataDir 'forget'))); if ($script:OnTaskStart) { & $script:OnTaskStart } }
         Mock Stop-ScheduledTask { $script:Events.Add('stop') }
         Mock Get-ScheduledTaskInfo { [pscustomobject]@{ LastRunTime = (Get-Date).AddMinutes(10); LastTaskResult = [uint32]$script:TaskResult } }
@@ -638,7 +670,15 @@ Describe 'The installer with its file-system checks faked' {
         }
 
         function Add-FakedTask {
-            $script:Tasks[$taskName] = [pscustomobject]@{ TaskName = $taskName; TaskPath = '\Tenko\'; Actions = @([pscustomobject]@{ Arguments = "-File `"$(Join-Path $script:Faked.InstallDir 'Tenko-DhcpMirror.ps1')`"" }) }
+            $task = [pscustomobject]@{ TaskName = $taskName; TaskPath = '\Tenko\'; Actions = @([pscustomobject]@{ Arguments = "-File `"$(Join-Path $script:Faked.InstallDir 'Tenko-DhcpMirror.ps1')`"" }) }
+            # The task's state as Task Scheduler reports it: Running while $script:RunningPolls
+            # lasts, one read at a time, each read noted.
+            $task | Add-Member -MemberType ScriptProperty -Name State -Value {
+                $state = $(if ($script:RunningPolls -gt 0) { $script:RunningPolls--; 'Running' } else { 'Ready' })
+                $script:Events.Add("poll $state")
+                $state
+            }
+            $script:Tasks[$taskName] = $task
         }
 
         # The remedy for an earlier or unfinished layout, in its order.
@@ -653,6 +693,7 @@ Describe 'The installer with its file-system checks faked' {
         $script:Events = [System.Collections.Generic.List[string]]::new()
         $script:OnTaskStart = $null
         $script:TaskResult = 0
+        $script:RunningPolls = 0
     }
 
     Context 'The forget marker' {
@@ -687,6 +728,40 @@ Describe 'The installer with its file-system checks faked' {
             $result = Invoke-FakedRemove -Layout $layout
             $result.Error | Should -Not -BeNullOrEmpty
             Test-Path -LiteralPath (Join-Path $layout.DataDir 'forget') | Should -BeFalse
+        }
+
+        It 'unregisters the task while forget is still there, so that every run that can start is a forget run' {
+            $layout = New-FakedLayout
+            Add-FakedTask
+            $result = Invoke-FakedRemove -Layout $layout
+            $result.Error | Should -BeNullOrEmpty
+            @($script:Events | Where-Object { $_ -match '^(stop|since|start|unregister)' }) | Select-Object -First 4 | Should -Be @('stop', 'since forget=True', 'start forget=True', 'unregister forget=True')
+            Test-Path -LiteralPath (Join-Path $layout.DataDir 'forget') | Should -BeFalse
+        }
+
+        It 'waits after the stop until the task no longer runs, then starts the forget run' {
+            $layout = New-FakedLayout
+            Add-FakedTask
+            $script:RunningPolls = 2
+            $result = Invoke-FakedRemove -Layout $layout
+            $result.Error | Should -BeNullOrEmpty
+            $events = @($script:Events)
+            $stop = [array]::IndexOf($events, 'stop')
+            $start = [array]::IndexOf($events, 'start forget=True')
+            $stop | Should -BeGreaterOrEqual 0
+            $start | Should -BeGreaterThan $stop
+            @($events[$stop..$start] | Where-Object { $_ -eq 'poll Running' }).Count | Should -Be 2 -Because 'both reads of a running task came between the stop and the start'
+            $events[$start - 1] | Should -Be 'poll Ready' -Because 'the start follows a read of a task that no longer runs'
+        }
+
+        It 'fails naming the task when it does not stop, without starting a forget run' {
+            $layout = New-FakedLayout
+            Add-FakedTask
+            $script:RunningPolls = [int]::MaxValue
+            $result = Invoke-FakedRemove -Layout $layout
+            $result.Error | Should -Not -BeNullOrEmpty
+            $result.Error.Exception.Message | Should -BeLike "*$taskName*"
+            Should -Invoke Start-ScheduledTask -Times 0 -Exactly
         }
     }
 
@@ -811,7 +886,8 @@ Describe 'The installer with its file-system checks faked' {
             $result.Error | Should -Not -BeNullOrEmpty
             $result.Error.Exception.Message | Should -Match '(?i)privileged group'
             $result.Error.Exception.Message | Should -Match '(?i)batch'
-            $result.Error.Exception.Message | Should -Match '(?i)DHCP'
+            $result.Error.Exception.Message | Should -Match '(?i)profile|key'
+            $result.Error.Exception.Message | Should -Not -Match '(?i)DHCP'
         }
 
         It 'tells after a healthy install where a refused token shows: the mirror card and the task''s last result' {
@@ -841,60 +917,31 @@ Describe 'The installer''s file-system functions on real files, not elevated' -S
         $script:Made = @()
     }
 
-    Context 'An owner-only list read back' {
-        BeforeEach {
-            # A parent this user owns and may write; the child inherits from it.
-            $parent = New-SecuredDirectory -Path (New-RootPath) -Sddl "O:$($me)D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;$me)"
-            $script:Made = @($parent)
-            $child = New-SecuredDirectory -Path (Join-Path $parent 'level') -Sddl "O:$me"
-        }
-
-        It 'is the same when the owner is the one asked for, the list not protected and no rule explicit' {
-            Test-SameSecurity (Get-Acl -LiteralPath $child) "O:$me" | Should -BeTrue -Because 'the inherited rules are the path check''s to judge'
-        }
-
-        It 'is not the same with an explicit rule' {
-            $acl = Get-Acl -LiteralPath $child
-            $acl.AddAccessRule([System.Security.AccessControl.FileSystemAccessRule]::new([System.Security.Principal.SecurityIdentifier]::new('S-1-5-32-545'), 'ReadAndExecute', 'Allow'))
-            Set-Acl -LiteralPath $child -AclObject $acl
-            Test-SameSecurity (Get-Acl -LiteralPath $child) "O:$me" | Should -BeFalse
-        }
-
-        It 'is not the same with the list protected' {
-            $acl = Get-Acl -LiteralPath $child
-            $acl.SetAccessRuleProtection($true, $true)
-            Set-Acl -LiteralPath $child -AclObject $acl
-            Test-SameSecurity (Get-Acl -LiteralPath $child) "O:$me" | Should -BeFalse
-        }
-
-        It 'is not the same when another owner was asked for' {
-            Test-SameSecurity (Get-Acl -LiteralPath $child) 'O:BA' | Should -BeFalse
-        }
-
-        It 'is the same for a full protected list that reads back as D:PAI' {
-            $sddl = "O:$($me)D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;$me)"
-            $acl = Get-Acl -LiteralPath $child
-            $acl.SetSecurityDescriptorSddlForm($sddl, 'Owner, Access')
-            Set-Acl -LiteralPath $child -AclObject $acl
-            (Get-Acl -LiteralPath $child).Sddl | Should -Match 'D:PAI' -Because 'this is the read-back the comparison must accept'
-            Test-SameSecurity (Get-Acl -LiteralPath $child) $sddl | Should -BeTrue
-        }
+    It 'reads a full protected list back as the same when Windows shows it as D:PAI' {
+        $parent = New-SecuredDirectory -Path (New-RootPath) -Sddl "O:$($me)D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;$me)"
+        $script:Made = @($parent)
+        # A level that inherits its list first, so that Set-Acl changes the list, not only flags.
+        $level = New-SecuredDirectory -Path (Join-Path $parent 'level') -Sddl "O:$me"
+        $sddl = "O:$($me)D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;$me)"
+        $acl = Get-Acl -LiteralPath $level
+        $acl.SetSecurityDescriptorSddlForm($sddl, 'Owner, Access')
+        Set-Acl -LiteralPath $level -AclObject $acl
+        (Get-Acl -LiteralPath $level).Sddl | Should -Match 'D:PAI' -Because 'this is the read-back the comparison must accept'
+        Test-SameSecurity (Get-Acl -LiteralPath $level) $sddl | Should -BeTrue
     }
 
-    It 'makes an intermediate level that inherits its list, with the real Initialize-TrustedDirectory' {
-        # The seam: -AlsoOwner, passed to the path check, so that this user may stand in for
-        # Administrators as the owner (the product passes none).
-        (Get-Command Initialize-TrustedDirectory).Parameters.ContainsKey('AlsoOwner') | Should -BeTrue -Because 'Initialize-TrustedDirectory takes -AlsoOwner'
-        # A parent whose children inherit SYSTEM and Administrators only, as below Program Files;
-        # owned by this user, who may create in it (an entry its children do not inherit).
+    It 'makes an intermediate level with exactly the protected list asked for, with the real Initialize-TrustedDirectory' {
+        # The administrators-only list with this user in the place of Administrators: the
+        # function takes the list, so no elevation is needed.
         $parent = New-SecuredDirectory -Path (New-RootPath) -Sddl "O:$($me)D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;FA;;;$me)"
         $script:Made = @($parent)
         $level = Join-Path $parent 'Tenko'
-        { Initialize-TrustedDirectory -Path $level -Sddl "O:$me" -AlsoOwner $me } | Should -Not -Throw
+        $sddl = "O:$($me)D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;$me)"
+        { Initialize-TrustedDirectory -Path $level -Sddl $sddl } | Should -Not -Throw
         $shape = Get-AclShape (Get-Acl -LiteralPath $level).Sddl
         $shape.Owner | Should -Be $me
-        $shape.Protected | Should -BeFalse
-        @($shape.Entries | Where-Object { ([int]($_ -split ';')[1] -band [int][System.Security.AccessControl.AceFlags]::Inherited) -eq 0 }) | Should -BeNullOrEmpty -Because 'every rule is inherited'
+        $shape.Protected | Should -BeTrue
+        $shape.Entries | Should -Be (Get-AclShape $sddl).Entries
     }
 
     It 'sets an exporter''s list with the real Set-Acl and accepts its own read-back' {
@@ -1045,11 +1092,12 @@ Describe 'The installer on a real file system (elevated)' -Skip:(-not $elevated)
             $state.Owner | Should -Be 'S-1-5-32-544'
             $state.Protected | Should -BeTrue
             $state.Entries | Should -Be $expected.Entries
+            $expected = Get-AclShape 'O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)'
             foreach ($level in $layout.Tenko, $layout.InstallDir) {
                 $shape = Get-AclShape (Get-Acl -LiteralPath $level).Sddl
-                @('S-1-5-32-544', 'S-1-5-18') | Should -Contain $shape.Owner
-                $shape.Protected | Should -BeFalse -Because "$level inherits the list of Program Files"
-                @($shape.Entries | Where-Object { ([int]$_.Split(';')[1] -band 0x10) -eq 0 }) | Should -BeNullOrEmpty -Because "$level holds no entry of its own"
+                $shape.Owner | Should -Be 'S-1-5-32-544'
+                $shape.Protected | Should -BeTrue -Because "$level gets its own list, not the one of Program Files"
+                $shape.Entries | Should -Be $expected.Entries -Because "$level is for SYSTEM and Administrators only"
             }
             $script:SeenPending.DataDir | Should -BeTrue -Because 'the token waits in the data directory while the task runs'
             $script:SeenPending.State | Should -BeFalse
@@ -1422,6 +1470,21 @@ Describe 'The exporter''s dry run and state' {
         $script:ExitCode | Should -Be 0
         Should -Invoke Read-DhcpServer -Times 0 -Exactly
         Should -Invoke Invoke-MirrorPush -Times 0 -Exactly
+    }
+
+    It 'logs a failed seal into its log in state and ends with 7, without the token in the log' {
+        $data = New-DataDir 'seal-failed'
+        Set-Content -LiteralPath (Join-Path $data 'token.pending') -Value 'tnk-boundary-token' -Encoding ASCII
+        Mock Save-PendingToken { throw 'the key of this account could not be used' }
+        Mock Read-DhcpServer { throw 'must not read' }
+        $script:ExitCode = 1
+        try { Invoke-MirrorRun -ConfigPath (Join-Path $data 'config.json') -ServerName 'dc1.corp.example.test' 3>$null } catch { Write-Verbose "the run failed: $($_.Exception.Message)" }
+        $script:ExitCode | Should -Be 7
+        $logs = @(Get-ChildItem -LiteralPath (Join-Path $data 'state') -Filter 'mirror-*.log')
+        $logs | Should -Not -BeNullOrEmpty -Because 'the account writes its log in state'
+        $text = ($logs | ForEach-Object { [System.IO.File]::ReadAllText($_.FullName) }) -join "`n"
+        $text | Should -Match 'the key of this account could not be used'
+        $text | Should -Not -Match 'tnk-boundary-token'
     }
 
     It 'refuses a privileged account before it forgets, takes a token or logs into state' {
