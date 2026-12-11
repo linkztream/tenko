@@ -61,14 +61,45 @@
 # 15 | config.json names another account's SID / re-install / refused, nothing touched |
 #    | 'refuses a re-install for another account...' | Windows, elevated (as row 13)
 # 16 | DataDir\forget present / E runs / only its own files in state deleted, no token stored,
-#    | no push, exit 0 | 'forgets its own files when told to...' | everywhere
+#    | no push, exit 0 | 'forgets its own files when told to...' | everywhere. A token.pending
+#    | in state is not one of them (row 30).
 # 17 | -Remove, the forget run succeeds / -Remove / task gone, DataDir gone |
 #    | 'removes the task and the data directory after the forget run' | Windows, elevated
 # 18 | -Remove, the account disabled / -Remove / config.json, token.pending and forget gone;
 #    | state left and named; exit 1 | 'leaves state in place and names it...' | Windows, elevated
 # 19-21 | the takeover script | ..\..\takeover\tests\Boundary.Tests.ps1
-# 22 | the earlier layout present / new install with a token / old tree untouched and named;
-#    | the task uses the new DataDir | 'leaves the earlier layout alone...' | Windows, elevated
+# 22 | the earlier layout present / new install with a token / old tree untouched; the task
+#    | uses the new DataDir | 'leaves the earlier layout alone...' | Windows, elevated. "Named"
+#    | no longer holds (row 28).
+# 23 | a leftover forget at install; a remove; a remove whose start throws / forget gone before
+#    | the token is written and the task starts; the remove stops the task, writes forget,
+#    | takes the start time, starts the task; no forget left | 'deletes a leftover forget...',
+#    | 'stops the task, writes forget...', 'leaves no forget...' | everywhere (checks faked)
+# 24 | every copy of the exporter / install / the file gets O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)
+#    | (A;;0x1200a9;;;BU), read back, refused on a mismatch | 'gives the copied exporter its
+#    | own access list...' (parsed: a function that sets and reads back the list runs after
+#    | each copy) and 'sets the exporter''s list after the copy...' (that function faked, the
+#    | copy real) | everywhere; 'gives the exporter read and execute for Users...', 'repairs
+#    | the list of an exporter...' | Windows, elevated. The refusal on a mismatch: parsed only.
+# 25 | a pending token / E runs / sealed, exit 0, no read, no push | 'ends a hand-over run with
+#    | 0...' (sealing faked) | everywhere. The task's result at install / 0 stored; 7, 1, 5, 6
+#    | and others fail naming the code | 'reports the token stored on 0', 'fails naming the
+#    | task result <Code>' | everywhere (checks faked)
+# 26 | a data directory without account in config.json, without config.json or without state /
+#    | install, remove / refused before any write, the remedy in order, never "another
+#    | account"; the remove unregisters and does not start the task | 'refuses to install
+#    | over...', 'unregisters the task and names the remedy...' | everywhere (checks faked).
+#    | config.json last: 'keeps config.json while another file of the installer...' | Windows
+#    | (a file held open is what makes a delete fail)
+# 27 | the remove-by-hand message and the README / parsed / the rmdir remedy, the folder checked
+#    | gone, no Remove-Item -Recurse | 'tells how to remove state by hand...' | everywhere
+# 28 | the installer / parsed / no path under ProgramData | 'names no path under ProgramData' |
+#    | everywhere
+# 29 | a privileged account with forget, a pending token and files in state / E runs / refused,
+#    | nothing in the data directory created, changed or deleted | 'refuses a privileged
+#    | account before...', 'logs no refusal into state' | everywhere
+# 30 | the exporter / parsed / no delete of a token.pending in state | 'touches no token.pending
+#    | in state' | everywhere; the takeover's part in ..\..\takeover\tests\Boundary.Tests.ps1
 #
 # Exit codes: the script turns every throw of Install-Mirror and Remove-Mirror into exit 1
 # (tested in Install.Tests.ps1), so "exit 1" is asserted here as a throw. The tests call
@@ -229,6 +260,20 @@ BeforeAll {
         } catch { $failure = $_ }
         return [pscustomobject]@{ Records = $records; Text = ($records -join "`n"); Error = $failure }
     }
+
+    function Get-PlainSnapshot {
+        # Every entry below a path with no link in it, on any platform: name, kind, and for a
+        # file its size, digest and write time.
+        param([string]$Path)
+        return @(Get-ChildItem -LiteralPath $Path -Recurse -Force | Sort-Object FullName | ForEach-Object {
+                $relative = $_.FullName.Substring($Path.Length)
+                if ($_.PSIsContainer) { "$relative dir" }
+                else { "$relative file $($_.Length) $((Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash) $([System.IO.File]::GetLastWriteTimeUtc($_.FullName).Ticks)" }
+            })
+    }
+
+    # The exporter's own list after each copy: read and execute for Users, nothing else.
+    $exporterSddl = 'O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;0x1200a9;;;BU)'
 }
 
 Describe 'The installer''s source' {
@@ -341,6 +386,65 @@ Describe 'The installer''s source' {
             } | ForEach-Object { "$($_.Extent.Text) (line $($_.Extent.StartLineNumber))" })
         $other | Should -BeNullOrEmpty
     }
+
+    It 'gives the copied exporter its own access list after every copy, and reads it back' {
+        $text.ToLowerInvariant().Contains($exporterSddl.ToLowerInvariant()) | Should -BeTrue -Because 'the installer names the exporter''s list'
+        $functions = @($ast.FindAll({ param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true))
+        $setters = @($functions | Where-Object { $_.Name -notin 'Install-Mirror', 'Remove-Mirror' -and $_.Body.Extent.Text -match '(?i)\bSet-Acl\b|SetAccessControl' })
+        $setters | Should -Not -BeNullOrEmpty -Because 'a function sets the list, so that each copy can call it'
+        foreach ($setter in $setters) {
+            $setter.Body.Extent.Text | Should -Match '(?i)\bGet-Acl\b|GetAccessControl' -Because "$($setter.Name) reads the list back"
+            $setter.Body.Extent.Text | Should -Match '(?i)\bthrow\b' -Because "$($setter.Name) refuses a list that did not take"
+        }
+        $after = '(?i)\b(Set-Acl|SetAccessControl|' + (($setters | ForEach-Object { [regex]::Escape($_.Name) }) -join '|') + ')\b'
+        $copies = @($ast.FindAll({ param($node)
+                    ($node -is [System.Management.Automation.Language.CommandAst] -and $node.GetCommandName() -in 'Copy-Item', 'copy', 'cp') -or
+                    ($node -is [System.Management.Automation.Language.InvokeMemberExpressionAst] -and $node.Member.Extent.Text -in 'Copy', 'CopyTo')
+                }, $true))
+        $copies | Should -Not -BeNullOrEmpty
+        foreach ($copy in $copies) {
+            $function = $copy.Parent
+            while ($function -and $function -isnot [System.Management.Automation.Language.FunctionDefinitionAst]) { $function = $function.Parent }
+            $rest = $function.Extent.Text.Substring($copy.Extent.EndOffset - $function.Extent.StartOffset)
+            $rest | Should -Match $after -Because "the copy on line $($copy.Extent.StartLineNumber) is followed by the list"
+        }
+    }
+
+    It 'tells how to remove state by hand with rmdir and a check that the folder is gone, never Remove-Item -Recurse' {
+        $byHand = @($strings | Where-Object { $_.Value -match '(?i)by hand' })
+        $byHand | Should -Not -BeNullOrEmpty
+        foreach ($string in $byHand) {
+            $string.Value | Should -Match 'cmd /c rmdir /s /q' -Because "line $($string.Extent.StartLineNumber) names the remedy"
+            $string.Value | Should -Match '(?i)\bgone\b' -Because "line $($string.Extent.StartLineNumber) says to check that the folder is gone"
+        }
+        $recursive = @($ast.FindAll({ param($node) $node -is [System.Management.Automation.Language.CommandAst] -and $node.GetCommandName() -in 'Remove-Item', 'rm', 'del', 'rd', 'rmdir' -and $node.Extent.Text -match '(?i)\s-r' }, $true))
+        $recursive | Should -BeNullOrEmpty
+        $readme = [System.IO.File]::ReadAllText((Join-Path $mirrorDir 'README.md'))
+        @($readme -split "`n" | Where-Object { $_ -match 'Remove-Item -Recurse' -and $_ -notmatch '(?i)\bnever\b' }) | Should -BeNullOrEmpty -Because 'the README names it only as a never'
+        $readme | Should -Match '(?s)cmd /c rmdir /s /q.{0,400}\bgone\b' -Because 'the README says to check that the folder is gone'
+    }
+
+    It 'names no path under ProgramData' {
+        $found = @($ast.FindAll({ param($node)
+                    (($node -is [System.Management.Automation.Language.StringConstantExpressionAst] -or $node -is [System.Management.Automation.Language.ExpandableStringExpressionAst]) -and $node.Value -match '(?i)ProgramData') -or
+                    ($node -is [System.Management.Automation.Language.VariableExpressionAst] -and $node.VariablePath.UserPath -match '(?i)^env:(ProgramData|ALLUSERSPROFILE)$')
+                }, $true) | ForEach-Object { "$($_.Extent.Text) (line $($_.Extent.StartLineNumber))" })
+        $found | Should -BeNullOrEmpty
+    }
+}
+
+Describe 'The exporter''s source' {
+    It 'touches no token.pending in state' {
+        $tokens = $null
+        $errors = $null
+        $ast = [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $exporterPath).Path, [ref]$tokens, [ref]$errors)
+        # Every path to a token.pending starts from the configuration's folder, the data directory.
+        $joins = @($ast.FindAll({ param($node) $node -is [System.Management.Automation.Language.CommandAst] -and $node.GetCommandName() -eq 'Join-Path' -and $node.Extent.Text -match 'token\.pending' }, $true))
+        @($joins | Where-Object { $_.Extent.Text -notmatch 'ConfigPath' } | ForEach-Object { "$($_.Extent.Text) (line $($_.Extent.StartLineNumber))" }) | Should -BeNullOrEmpty
+        # A pattern that picks token.pending out of a listing (of state) deletes it there.
+        @($ast.FindAll({ param($node) $node -is [System.Management.Automation.Language.StringConstantExpressionAst] -and $node.Value -match 'token\\\.pending' }, $true) |
+                ForEach-Object { "$($_.Extent.Text) (line $($_.Extent.StartLineNumber))" }) | Should -BeNullOrEmpty
+    }
 }
 
 Describe 'A path the installer refuses before it writes anything' {
@@ -394,6 +498,227 @@ Describe 'A path the installer refuses before it writes anything' {
         $local = Join-Path $TestDrive 'long'
         $base = $(if ($windows) { '\\localhost\' + $local.Substring(0, 1) + '$' + $local.Substring(2) } else { '\\server.example.test\share\long' })
         Assert-Refused -Base $base
+    }
+}
+
+Describe 'The installer with its file-system checks faked' {
+    BeforeAll {
+        . $installerPath
+        $script:WaitSeconds = 2
+        function New-ScheduledTaskAction { param($Execute, $Argument) return [pscustomobject]@{ Execute = $Execute; Argument = $Argument } }
+        function New-ScheduledTaskTrigger { param([switch]$Once, $At, $RepetitionInterval) return [pscustomobject]@{ At = $At } }
+        function New-ScheduledTaskSettingsSet { param($MultipleInstances, $ExecutionTimeLimit, [switch]$StartWhenAvailable, [switch]$AllowStartIfOnBatteries, [switch]$DontStopIfGoingOnBatteries, [switch]$DontStopOnIdleEnd, $Compatibility) return [pscustomobject]@{} }
+        function New-ScheduledTaskPrincipal { param($UserId, $LogonType, $RunLevel) return [pscustomobject]@{ UserId = $UserId } }
+        function Get-ScheduledTask { [CmdletBinding()] param($TaskName, $TaskPath) }
+        function Unregister-ScheduledTask { [CmdletBinding(SupportsShouldProcess)] param($TaskName, $TaskPath) }
+        function Register-ScheduledTask { param($TaskName, $TaskPath, $Action, $Trigger, $Settings, $Principal, $User, $Password, $RunLevel) }
+        function Start-ScheduledTask { param($TaskName, $TaskPath) }
+        function Stop-ScheduledTask { [CmdletBinding()] param($TaskName, $TaskPath) }
+        function Get-ScheduledTaskInfo { param($TaskName, $TaskPath) }
+
+        # The levels exist and pass the path check; the account is the test SID. Everything else
+        # is real files below the test drive.
+        Mock Get-MissingLevel { @() }
+        Mock Initialize-TrustedDirectory { throw "the install made $Path" }
+        Mock Resolve-AccountSid { $accountSid }
+        Mock Get-ScheduledTask {
+            if ($TaskName) { if ($script:Tasks.ContainsKey($TaskName)) { $script:Tasks[$TaskName] } }
+            else { @($script:Tasks.Values) }
+        }
+        Mock Register-ScheduledTask {
+            $script:Tasks[$TaskName] = [pscustomobject]@{ TaskName = $TaskName; TaskPath = $TaskPath; Actions = @([pscustomobject]@{ Arguments = $Action.Argument }) }
+            $script:Tasks[$TaskName]
+        }
+        Mock Unregister-ScheduledTask { $script:Events.Add('unregister'); [void]$script:Tasks.Remove($TaskName) }
+        Mock Start-ScheduledTask { $script:Events.Add('start forget=' + (Test-Path -LiteralPath (Join-Path $script:Faked.DataDir 'forget'))); if ($script:OnTaskStart) { & $script:OnTaskStart } }
+        Mock Stop-ScheduledTask { $script:Events.Add('stop') }
+        Mock Get-ScheduledTaskInfo { [pscustomobject]@{ LastRunTime = (Get-Date).AddMinutes(10); LastTaskResult = [uint32]$script:TaskResult } }
+        Mock Get-RunStart {
+            $script:Events.Add('since forget=' + (Test-Path -LiteralPath (Join-Path $script:Faked.DataDir 'forget')))
+            $now = Get-Date
+            $now.AddTicks(-($now.Ticks % [timespan]::TicksPerSecond))
+        }
+        # The function that sets the exporter's list (found by its Set-Acl or SetAccessControl):
+        # faked, since an owner of Administrators needs elevation; it notes the file it found.
+        $parsed = [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $installerPath).Path, [ref]$null, [ref]$null)
+        $setters = @($parsed.FindAll({ param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true) |
+                Where-Object { $_.Name -notin 'Install-Mirror', 'Remove-Mirror' -and $_.Body.Extent.Text -match '(?i)\bSet-Acl\b|SetAccessControl' } | ForEach-Object { $_.Name })
+        foreach ($setter in $setters) {
+            Mock $setter {
+                $target = Join-Path $script:Faked.InstallDir 'Tenko-DhcpMirror.ps1'
+                $script:Events.Add('list ' + $(if (Test-Path -LiteralPath $target) { (Get-FileHash -LiteralPath $target -Algorithm SHA256).Hash } else { 'none' }))
+            }
+        }
+
+        $taskName = 'Tenko DHCP mirror boundary test'
+        $currentConfig = "{`"url`":`"https://tenko1.corp.example.test:8443`",`"mirror`":`"m1`",`"fingerprint`":`"AB`",`"account`":`"$accountSid`"}"
+
+        function New-FakedLayout {
+            # current: as this installer leaves it; the others: an earlier or unfinished layout.
+            param([string]$Shape = 'current')
+            $installDir = Join-Path (Join-Path $TestDrive ([guid]::NewGuid().ToString('N'))) 'mirror'
+            $dataDir = Join-Path $installDir 'local'
+            [void](New-Item -ItemType Directory -Path $dataDir -Force)
+            if ($Shape -ne 'no-state') { [void](New-Item -ItemType Directory -Path (Join-Path $dataDir 'state')) }
+            $config = Join-Path $dataDir 'config.json'
+            switch ($Shape) {
+                'no-account' { Set-Content -LiteralPath $config -Value '{"url":"https://tenko1.corp.example.test:8443","mirror":"m1","fingerprint":"AB"}' -Encoding ASCII }
+                'no-config' {}
+                default { Set-Content -LiteralPath $config -Value $currentConfig -Encoding ASCII }
+            }
+            $script:Faked = @{ InstallDir = $installDir; DataDir = $dataDir; State = (Join-Path $dataDir 'state'); Config = $config }
+            return $script:Faked
+        }
+
+        function Invoke-FakedInstall {
+            param([hashtable]$Layout, [switch]$NoToken)
+            $install = @{
+                Url = 'https://tenko1.corp.example.test:8443'; MirrorId = 'm1'; Fingerprint = ('ab' * 32); Account = 'CORP\gmsa-mirror$'
+                PowerShell = 'powershell.exe'; InstallDir = $Layout.InstallDir; DataDir = $Layout.DataDir; TaskName = $taskName; TaskPath = '\Tenko\'
+                SourceDir = $mirrorDir; SkipDryRun = $true
+            }
+            if (-not $NoToken) { $install.Token = ConvertTo-SecureString -String 'tnk-boundary-token' -AsPlainText -Force }
+            return (Invoke-Captured { Install-Mirror @install })
+        }
+
+        function Invoke-FakedRemove {
+            param([hashtable]$Layout)
+            return (Invoke-Captured { Remove-Mirror -InstallDir $Layout.InstallDir -DataDir $Layout.DataDir -TaskName $taskName -TaskPath '\Tenko\' -Confirm:$false })
+        }
+
+        function Add-FakedTask {
+            $script:Tasks[$taskName] = [pscustomobject]@{ TaskName = $taskName; TaskPath = '\Tenko\'; Actions = @([pscustomobject]@{ Arguments = "-File `"$(Join-Path $script:Faked.InstallDir 'Tenko-DhcpMirror.ps1')`"" }) }
+        }
+
+        # The remedy for an earlier or unfinished layout, in its order.
+        function Get-RemedyPattern {
+            param([string]$DataDir)
+            return '(?is)unregister.*process.*cmd /c rmdir /s /q "' + [regex]::Escape($DataDir) + '".*\bgone\b.*\bagain\b'
+        }
+    }
+
+    BeforeEach {
+        $script:Tasks = @{}
+        $script:Events = [System.Collections.Generic.List[string]]::new()
+        $script:OnTaskStart = $null
+        $script:TaskResult = 0
+    }
+
+    Context 'The forget marker' {
+        It 'deletes a leftover forget before it hands the token over and starts the task' {
+            $layout = New-FakedLayout
+            [System.IO.File]::WriteAllText((Join-Path $layout.DataDir 'forget'), '')
+            Mock Write-PendingToken {
+                $script:Events.Add('token forget=' + (Test-Path -LiteralPath (Join-Path $Dir 'forget')))
+                $path = Join-Path $Dir 'token.pending'
+                [System.IO.File]::WriteAllText($path, 'tnk-boundary-token')
+                $path
+            }
+            $result = Invoke-FakedInstall -Layout $layout
+            $result.Error | Should -BeNullOrEmpty
+            @($script:Events | Where-Object { $_ -match '^(token|start) ' }) | Should -Be @('token forget=False', 'start forget=False')
+            Test-Path -LiteralPath (Join-Path $layout.DataDir 'forget') | Should -BeFalse
+        }
+
+        It 'stops the task, writes forget, then takes the start time and starts the task' {
+            $layout = New-FakedLayout
+            Add-FakedTask
+            $result = Invoke-FakedRemove -Layout $layout
+            $result.Error | Should -BeNullOrEmpty
+            @($script:Events | Where-Object { $_ -match '^(stop|since|start)' } | Select-Object -First 3) | Should -Be @('stop', 'since forget=True', 'start forget=True')
+            Test-Path -LiteralPath $layout.DataDir | Should -BeFalse
+        }
+
+        It 'leaves no forget when the start of the forget run fails' {
+            $layout = New-FakedLayout
+            Add-FakedTask
+            $script:OnTaskStart = { throw 'the task could not be started' }
+            $result = Invoke-FakedRemove -Layout $layout
+            $result.Error | Should -Not -BeNullOrEmpty
+            Test-Path -LiteralPath (Join-Path $layout.DataDir 'forget') | Should -BeFalse
+        }
+    }
+
+    Context 'The exporter''s access list' {
+        It 'sets the exporter''s list after the copy, also over an exporter already there' {
+            $layout = New-FakedLayout
+            $target = Join-Path $layout.InstallDir 'Tenko-DhcpMirror.ps1'
+            [System.IO.File]::WriteAllText($target, '# an earlier exporter')
+            $result = Invoke-FakedInstall -Layout $layout
+            $result.Error | Should -BeNullOrEmpty
+            $copied = (Get-FileHash -LiteralPath $exporterPath -Algorithm SHA256).Hash
+            (Get-FileHash -LiteralPath $target -Algorithm SHA256).Hash | Should -Be $copied
+            @($script:Events | Where-Object { $_ -like 'list *' }) | Should -Contain "list $copied" -Because 'the list is set on the copied file'
+        }
+    }
+
+    Context 'The first run''s result' {
+        It 'reports the token stored on 0' {
+            $result = Invoke-FakedInstall -Layout (New-FakedLayout)
+            $result.Error | Should -BeNullOrEmpty
+            $result.Text | Should -Match '(?i)stored'
+        }
+
+        # 2147943731 = 0x80070533, the result when the account is disabled.
+        It 'fails naming the task result <Code>' -ForEach @(
+            @{ Code = 7 }, @{ Code = 1 }, @{ Code = 5 }, @{ Code = 6 }, @{ Code = 2147943731 }
+        ) {
+            $script:TaskResult = $Code
+            $layout = New-FakedLayout
+            $result = Invoke-FakedInstall -Layout $layout
+            $result.Error | Should -Not -BeNullOrEmpty -Because "result $Code does not mean stored"
+            $result.Error.Exception.Message | Should -Match ('(?i)(0x0*{0:X}|\b{1})\b' -f [uint32]$Code, [uint32]$Code)
+            Test-Path -LiteralPath (Join-Path $layout.DataDir 'token.pending') | Should -BeFalse
+        }
+    }
+
+    Context 'An earlier or unfinished layout' {
+        It 'refuses to install over a data directory <Case>, before it writes anything' -ForEach @(
+            @{ Case = 'whose config.json names no account'; Shape = 'no-account' }
+            @{ Case = 'without config.json'; Shape = 'no-config' }
+            @{ Case = 'without state'; Shape = 'no-state' }
+        ) {
+            $layout = New-FakedLayout -Shape $Shape
+            $before = Get-PlainSnapshot $layout.InstallDir
+            $result = Invoke-FakedInstall -Layout $layout
+            $result.Error | Should -Not -BeNullOrEmpty
+            $result.Error.Exception.Message | Should -Match (Get-RemedyPattern $layout.DataDir)
+            $result.Error.Exception.Message | Should -Not -Match '(?i)another account'
+            Get-PlainSnapshot $layout.InstallDir | Should -Be $before
+            Should -Invoke Register-ScheduledTask -Times 0 -Exactly
+            Should -Invoke Start-ScheduledTask -Times 0 -Exactly
+        }
+
+        It 'unregisters the task and names the remedy on -Remove of a data directory <Case>, without starting the task' -ForEach @(
+            @{ Case = 'whose config.json names no account'; Shape = 'no-account' }
+            @{ Case = 'without config.json'; Shape = 'no-config' }
+            @{ Case = 'without state'; Shape = 'no-state' }
+        ) {
+            $layout = New-FakedLayout -Shape $Shape
+            Add-FakedTask
+            $before = Get-PlainSnapshot $layout.InstallDir
+            $result = Invoke-FakedRemove -Layout $layout
+            $result.Error | Should -Not -BeNullOrEmpty
+            $result.Error.Exception.Message | Should -Match (Get-RemedyPattern $layout.DataDir)
+            $script:Tasks.ContainsKey($taskName) | Should -BeFalse
+            Should -Invoke Start-ScheduledTask -Times 0 -Exactly
+            Get-PlainSnapshot $layout.InstallDir | Should -Be $before
+        }
+
+        It 'keeps config.json while another file of the installer could not be deleted' -Skip:(-not $windows) {
+            $layout = New-FakedLayout
+            Add-FakedTask
+            $pending = Join-Path $layout.DataDir 'token.pending'
+            [System.IO.File]::WriteAllText($pending, 'left over')
+            $held = Open-Held $pending
+            try {
+                $result = Invoke-FakedRemove -Layout $layout
+            } finally {
+                $held.Dispose()
+            }
+            $result.Error | Should -Not -BeNullOrEmpty
+            Test-Path -LiteralPath $layout.Config | Should -BeTrue -Because 'config.json is deleted last'
+        }
     }
 }
 
@@ -564,6 +889,36 @@ Describe 'The installer on a real file system (elevated)' -Skip:(-not $elevated)
         }
     }
 
+    Context 'The exporter''s access list' {
+        BeforeAll {
+            function Assert-ExporterList {
+                param([string]$Path)
+                $shape = Get-AclShape (Get-Acl -LiteralPath $Path).Sddl
+                $expected = Get-AclShape $exporterSddl
+                $shape.Owner | Should -Be $expected.Owner
+                $shape.Protected | Should -BeTrue
+                $shape.Entries | Should -Be $expected.Entries
+            }
+        }
+
+        It 'gives the exporter read and execute for Users and nothing more, below a parent for administrators only' {
+            $result = Invoke-Install -Layout $layout -Token 'tnk-boundary-token'
+            $result.Error | Should -BeNullOrEmpty
+            Assert-ExporterList (Join-Path $layout.InstallDir 'Tenko-DhcpMirror.ps1')
+        }
+
+        It 'repairs the list of an exporter already there' {
+            (Invoke-Install -Layout $layout).Error | Should -BeNullOrEmpty
+            $file = Join-Path $layout.InstallDir 'Tenko-DhcpMirror.ps1'
+            $acl = Get-Acl -LiteralPath $file
+            $acl.SetSecurityDescriptorSddlForm('O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;BU)')
+            Set-Acl -LiteralPath $file -AclObject $acl
+            $result = Invoke-Install -Layout $layout -Token 'tnk-boundary-token'
+            $result.Error | Should -BeNullOrEmpty
+            Assert-ExporterList $file
+        }
+    }
+
     Context 'A level the installer does not trust' {
         It 'refuses <Level> when it is <Kind>, before it writes anything' -ForEach @(
             @{ Level = 'Tenko'; Kind = 'owned by a user' }
@@ -626,9 +981,10 @@ Describe 'The installer on a real file system (elevated)' -Skip:(-not $elevated)
             New-Junction -Path $layout.State -Target $canary
             $before = Get-TreeSnapshot $canary
             $script:Held.Add((Open-Held (Join-Path $canary 'state.json')))
-            $null = Invoke-Install -Layout $layout -Token 'tnk-boundary-token'
+            $result = Invoke-Install -Layout $layout -Token 'tnk-boundary-token'
             foreach ($stream in $script:Held) { $stream.Dispose() }
             $script:Held.Clear()
+            $result.Error | Should -BeNullOrEmpty -Because 'a re-install never looks into state'
             Get-TreeSnapshot $canary | Should -Be $before
             Test-Link $layout.State | Should -BeTrue -Because 'only -Remove removes the link'
         }
@@ -638,7 +994,8 @@ Describe 'The installer on a real file system (elevated)' -Skip:(-not $elevated)
             $canary = New-Canary $root
             New-Junction -Path (Join-Path $layout.State 'link') -Target $canary
             $before = Get-TreeSnapshot $canary
-            $null = Invoke-Install -Layout $layout -Token 'tnk-boundary-token'
+            $result = Invoke-Install -Layout $layout -Token 'tnk-boundary-token'
+            $result.Error | Should -BeNullOrEmpty
             Get-TreeSnapshot $canary | Should -Be $before
             Test-Link (Join-Path $layout.State 'link') | Should -BeTrue
         }
@@ -654,9 +1011,10 @@ Describe 'The installer on a real file system (elevated)' -Skip:(-not $elevated)
                 New-Junction -Path $script:Layout.State -Target $script:Canary
                 $script:Held.Add((Open-Held (Join-Path $script:Canary 'mirror-20990101.log')))
             }
-            $null = Invoke-Install -Layout $layout -Token 'tnk-boundary-token'
+            $result = Invoke-Install -Layout $layout -Token 'tnk-boundary-token'
             foreach ($stream in $script:Held) { $stream.Dispose() }
             $script:Held.Clear()
+            $result.Error | Should -BeNullOrEmpty -Because 'the outcome comes from the scheduler, not from state'
             Get-TreeSnapshot $canary | Should -Be $before
             Test-Link $layout.State | Should -BeTrue
         }
@@ -668,9 +1026,10 @@ Describe 'The installer on a real file system (elevated)' -Skip:(-not $elevated)
             New-Junction -Path $layout.State -Target $canary
             $before = Get-TreeSnapshot $canary
             $script:Held.Add((Open-Held (Join-Path $canary 'state.json')))
-            $null = Invoke-Remove -Layout $layout
+            $result = Invoke-Remove -Layout $layout
             foreach ($stream in $script:Held) { $stream.Dispose() }
             $script:Held.Clear()
+            $result.Error | Should -BeNullOrEmpty -Because 'removing the link is all -Remove does to state'
             Get-TreeSnapshot $canary | Should -Be $before
             Test-Present $layout.State | Should -BeFalse
         }
@@ -720,7 +1079,7 @@ Describe 'The installer on a real file system (elevated)' -Skip:(-not $elevated)
     }
 
     Context 'An upgrade from the earlier layout' {
-        It 'leaves the earlier layout alone, names it, and points the task at the new data directory' {
+        It 'leaves the earlier layout alone and points the task at the new data directory' {
             $old = Join-Path (Join-Path (Join-Path $root 'pd') 'Tenko') 'mirror'
             [void](New-Item -ItemType Directory -Path (Join-Path $old 'state') -Force)
             [System.IO.File]::WriteAllText((Join-Path $old 'config.json'), '{"url":"https://tenko1.corp.example.test:8443","mirror":"m0","fingerprint":"AB"}')
@@ -739,7 +1098,6 @@ Describe 'The installer on a real file system (elevated)' -Skip:(-not $elevated)
             $result.Error | Should -BeNullOrEmpty
             Get-TreeSnapshot (Join-Path $root 'pd') | Should -Be $oldBefore
             Get-TreeSnapshot $canary | Should -Be $canaryBefore
-            $result.Text | Should -BeLike "*$old*" -Because 'the install names the earlier tree, which is now dead data'
             $script:Tasks[$taskName].Actions[0].Arguments | Should -BeLike "*-ConfigPath `"$(Join-Path $layout.DataDir 'config.json')`"*"
         }
     }
@@ -811,6 +1169,7 @@ Describe 'The exporter''s dry run and state' {
     It 'forgets its own files when told to, keeps everything else, stores no token and pushes nothing' {
         $data = New-DataDir 'forget'
         $state = Join-Path $data 'state'
+        # A token.pending in state is not the exporter's: no layout puts one there (row 30).
         foreach ($name in 'token.dpapi', 'state.json', 'mirror-20261211.log', 'token.pending', 'notes.txt') { Set-Content -LiteralPath (Join-Path $state $name) -Value "x $name" -Encoding ASCII }
         Set-Content -LiteralPath (Join-Path $data 'token.pending') -Value 'tnk-boundary-token' -Encoding ASCII
         Set-Content -LiteralPath (Join-Path $data 'forget') -Value '' -Encoding ASCII
@@ -818,8 +1177,44 @@ Describe 'The exporter''s dry run and state' {
         $script:ExitCode = 1
         { Invoke-MirrorRun -ConfigPath (Join-Path $data 'config.json') -ServerName 'dc1.corp.example.test' 3>$null } | Should -Not -Throw
         $script:ExitCode | Should -Be 0
-        @(Get-ChildItem -LiteralPath $state -Force | ForEach-Object { $_.Name }) | Should -Be @('notes.txt')
+        @(Get-ChildItem -LiteralPath $state -Force | ForEach-Object { $_.Name }) | Should -Be @('notes.txt', 'token.pending')
         Should -Invoke Invoke-MirrorPush -Times 0 -Exactly
+    }
+
+    It 'ends a hand-over run with 0 once it has sealed the token, without a read or a push' {
+        $data = New-DataDir 'handover'
+        Set-Content -LiteralPath (Join-Path $data 'token.pending') -Value 'tnk-boundary-token' -Encoding ASCII
+        # The sealing itself is row 11's test; here it succeeds.
+        Mock Save-PendingToken { $true }
+        Mock Read-DhcpServer { throw 'read the DHCP server' }
+        Mock Invoke-MirrorPush { throw 'pushed' }
+        $script:ExitCode = 1
+        { Invoke-MirrorRun -ConfigPath (Join-Path $data 'config.json') -ServerName 'dc1.corp.example.test' 3>$null } | Should -Not -Throw
+        $script:ExitCode | Should -Be 0
+        Should -Invoke Read-DhcpServer -Times 0 -Exactly
+        Should -Invoke Invoke-MirrorPush -Times 0 -Exactly
+    }
+
+    It 'refuses a privileged account before it forgets, takes a token or logs into state' {
+        $data = New-DataDir 'privileged-forget'
+        foreach ($name in 'token.dpapi', 'state.json', 'mirror-20261211.log') { Set-Content -LiteralPath (Join-Path (Join-Path $data 'state') $name) -Value "x $name" -Encoding ASCII }
+        Set-Content -LiteralPath (Join-Path $data 'token.pending') -Value 'tnk-boundary-token' -Encoding ASCII
+        Set-Content -LiteralPath (Join-Path $data 'forget') -Value '' -Encoding ASCII
+        Mock Test-WindowsHost { $true }
+        Mock Get-IdentityGroup { @([pscustomobject]@{ Sid = 'S-1-5-21-1-2-3-512'; Name = 'CORP\Domain Admins' }) }
+        Mock Read-DhcpServer { throw 'must not read' }
+        $before = Get-PlainSnapshot $data
+        { Invoke-MirrorRun -ConfigPath (Join-Path $data 'config.json') 3>$null } | Should -Throw '*CORP\Domain Admins*'
+        Get-PlainSnapshot $data | Should -Be $before
+    }
+
+    It 'logs no refusal into state' {
+        $data = New-DataDir 'privileged-log'
+        Mock Test-WindowsHost { $true }
+        Mock Get-IdentityGroup { @([pscustomobject]@{ Sid = 'S-1-5-21-1-2-3-512'; Name = 'CORP\Domain Admins' }) }
+        Mock Read-DhcpServer { throw 'must not read' }
+        { Invoke-MirrorRun -ConfigPath (Join-Path $data 'config.json') 3>$null } | Should -Throw '*CORP\Domain Admins*'
+        @(Get-ChildItem -LiteralPath (Join-Path $data 'state') -Force) | Should -BeNullOrEmpty
     }
 
     It 'seals a pending token from the data directory for this account on every run and leaves the plain file to the installer' -Skip:(-not $windows) {
