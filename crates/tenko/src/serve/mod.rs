@@ -1428,14 +1428,23 @@ async fn start(
     // Language packs (WP3.7): the key set of the UI this server serves, and the packs an
     // operator dropped into `<data_dir>/i18n/`, imported as uploads by the system. A file the
     // validation refuses is logged and audited as a failed upload; a file over the size limit
-    // or one that cannot be read is logged. Neither stops the start.
+    // or one that cannot be read is logged. Neither stops the start. The embedded documents
+    // are only parsed here when there is a directory to import: otherwise the routes parse
+    // them on first use (`Languages::embedded`), which keeps their code and pages out of an
+    // idle server.
+    let dir = resolved.data_dir.join("i18n");
     let languages = steps
         .run("languages", async {
             let languages = match &config.server.ui_dir {
                 Some(dir) => tenko_api::i18n::service::Languages::from_ui_dir(dir),
-                None => tenko_api::i18n::service::Languages::embedded(),
+                None => match std::fs::metadata(&dir) {
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        let summary = format!("keys read on first use; no {}", dir.display());
+                        return Ok((None, summary));
+                    }
+                    _ => tenko_api::i18n::service::Languages::embedded(),
+                },
             };
-            let dir = resolved.data_dir.join("i18n");
             let summary = match languages.import_dir(store_dyn.as_ref(), &dir).await {
                 Ok(done) => format!(
                     "{} keys; {} imported, {} skipped, {} refused from {}",
@@ -1450,7 +1459,7 @@ async fn start(
                     format!("{} keys; {} not readable", languages.keys().len(), dir.display())
                 }
             };
-            Ok((languages, summary))
+            Ok((Some(languages), summary))
         })
         .await?;
 
@@ -2004,7 +2013,10 @@ async fn start(
                         .unwrap_or_default(),
                 ));
             server.extensions.insert(Arc::clone(&auth));
-            server.extensions.insert(Arc::clone(&languages));
+            // Without one the i18n routes use `Languages::embedded`.
+            if let Some(languages) = &languages {
+                server.extensions.insert(Arc::clone(languages));
+            }
             if let Some(change_queue) = &change_queue {
                 server.extensions.insert(Arc::clone(change_queue));
             }
