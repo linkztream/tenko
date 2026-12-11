@@ -15,6 +15,9 @@
 #    | come from the installer's result | 'looks at no path in the exporter''s state' (parsed)
 #    | | everywhere. "Stored and pending come from the installer's result": UNTESTABLE as
 #    | written, the contract does not say how the installer hands its result back.
+# 20 | also with state itself a junction to the canary | the same test, second case
+# 30 | the install and remove blocks / parsed / their results carry no Pending, and no caller
+#    | reads one | 'hands back no pending flag' | everywhere
 [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '', Justification = 'test helpers on a test folder')]
 param()
 
@@ -35,6 +38,16 @@ Describe 'The exporter blocks and the installer''s result' {
                     Where-Object { $_.Value -match '(?i)(^|[\\/])state([\\/]|$)' } | ForEach-Object { $_.Extent.Text })
             $found | Should -BeNullOrEmpty -Because "$name runs elevated and the account writes in state"
         }
+    }
+
+    It 'hands back no pending flag' {
+        foreach ($name in 'InstallExporter', 'RemoveExporter') {
+            $keys = @($script:TkRemote[$name].Ast.FindAll({ param($node) $node -is [System.Management.Automation.Language.HashtableAst] }, $true) |
+                    ForEach-Object { $_.KeyValuePairs } | ForEach-Object { $_.Item1.Extent.Text })
+            $keys | Should -Not -Contain 'Pending' -Because "$name has no pending token to report"
+        }
+        $source = [System.IO.File]::ReadAllText((Join-Path -Path (Join-Path -Path $PSScriptRoot -ChildPath '..') -ChildPath 'Tenko-Takeover.ps1'))
+        $source | Should -Not -Match '\$result\.Pending' -Because 'no caller reads a pending flag from the exporter blocks'
     }
 
     It 'stops the scripted removal when the installer fails, with the installer''s message' {
@@ -93,23 +106,35 @@ Describe 'The remote folder block on a real file system (elevated)' -Skip:(-not 
 
     AfterEach { Remove-TestTree $root }
 
-    It 'protects its folders without reaching through a data directory into a link in state' {
+    It 'protects its folders without reaching through a data directory into <Case>' -ForEach @(
+        @{ Case = 'a link in state'; StateIsLink = $false }
+        @{ Case = 'a state that is itself a link'; StateIsLink = $true }
+    ) {
         $account = 'S-1-5-21-1-2-3-1200'
         $mirror = Join-Path (Join-Path $root 'takeover') 'mirror'
         foreach ($level in (Split-Path -Parent $mirror), $mirror) { [void](New-SecuredDirectory -Path $level -Sddl 'O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)') }
         # The data directory and state as the installer makes them.
         $data = New-SecuredDirectory -Path (Join-Path $mirror 'dhcp1') -Sddl "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;$account)"
-        $state = New-SecuredDirectory -Path (Join-Path $data 'state') -Sddl "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x1200af;;;$account)(A;OICIIO;0x1301bf;;;$account)"
-        # The canary keeps a list that lets Users read: the script's list would remove that.
-        $canary = New-SecuredDirectory -Path (Join-Path $root 'canary') -Sddl 'O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)'
+        $state = Join-Path $data 'state'
+        # The canary inherits its list, so that a change that follows a link shows on it: from
+        # its own parent it inherits read for Users, which the script's list would replace.
+        $canaryParent = New-SecuredDirectory -Path (Join-Path $root 'home') -Sddl 'O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)'
+        $canary = New-SecuredDirectory -Path (Join-Path $canaryParent 'canary') -Sddl 'O:BA'
         [System.IO.File]::WriteAllText((Join-Path $canary 'keep.txt'), 'canary')
-        [void](New-Item -ItemType Junction -Path (Join-Path $state 'link') -Target $canary)
+        if ($StateIsLink) {
+            [void](New-Item -ItemType Junction -Path $state -Target $canary)
+        } else {
+            [void](New-SecuredDirectory -Path $state -Sddl "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x1200af;;;$account)(A;OICIIO;0x1301bf;;;$account)")
+            [void](New-Item -ItemType Junction -Path (Join-Path $state 'link') -Target $canary)
+        }
+        (Get-Acl -LiteralPath $canary).Sddl | Should -Match '\(A;OICIID;0x1200a9;;;BU\)' -Because 'the canary inherits read for Users'
         $canaryBefore = Get-Shape $canary
         $dataBefore = (Get-Acl -LiteralPath $data).Sddl
-        $stateBefore = Get-Shape $state
+        $stateBefore = $(if ($StateIsLink) { 'link' } else { Get-Shape $state })
         & $script:TkRemote.ProtectDirectory $root @('takeover', 'mirror')
         Get-Shape $canary | Should -Be $canaryBefore
         (Get-Acl -LiteralPath $data).Sddl | Should -Be $dataBefore -Because 'the protected data directory stops the change'
-        Get-Shape $state | Should -Be $stateBefore
+        $stateAfter = $(if (-not $StateIsLink) { Get-Shape $state } elseif ([string](Get-Item -LiteralPath $state -Force).Attributes -match 'ReparsePoint') { 'link' } else { 'not a link' })
+        $stateAfter | Should -Be $stateBefore
     }
 }
