@@ -885,8 +885,9 @@ Describe 'The installer''s file-system functions on real files, not elevated' -S
         # The seam: -AlsoOwner, passed to the path check, so that this user may stand in for
         # Administrators as the owner (the product passes none).
         (Get-Command Initialize-TrustedDirectory).Parameters.ContainsKey('AlsoOwner') | Should -BeTrue -Because 'Initialize-TrustedDirectory takes -AlsoOwner'
-        # A parent only SYSTEM and Administrators write, as below Program Files; owned by this user.
-        $parent = New-SecuredDirectory -Path (New-RootPath) -Sddl "O:$($me)D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"
+        # A parent whose children inherit SYSTEM and Administrators only, as below Program Files;
+        # owned by this user, who may create in it (an entry its children do not inherit).
+        $parent = New-SecuredDirectory -Path (New-RootPath) -Sddl "O:$($me)D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;FA;;;$me)"
         $script:Made = @($parent)
         $level = Join-Path $parent 'Tenko'
         { Initialize-TrustedDirectory -Path $level -Sddl "O:$me" -AlsoOwner $me } | Should -Not -Throw
