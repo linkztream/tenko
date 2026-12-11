@@ -430,11 +430,13 @@ Describe 'The installer the release carries' {
         $data = Join-Path $dir 'data'
         [void](New-Item -ItemType Directory -Path (Join-Path $data 'state') -Force)
         Set-Content -LiteralPath (Join-Path (Join-Path $data 'state') 'token.dpapi') -Value 'an earlier sitting''s token'
-        Set-Content -LiteralPath (Join-Path $dir 'Install-TenkoDhcpMirror.ps1') -Value "[Console]::Error.WriteLine('Install-TenkoDhcpMirror: the task was not registered'); exit 1"
+        # The contract's parameters, failing as the installer reports a failure: an error record, then exit 1.
+        $contract = [System.IO.File]::ReadAllText((Join-Path (Join-Path $PSScriptRoot 'fixtures') 'Install-TenkoDhcpMirror.contract.ps1'))
+        Set-Content -LiteralPath (Join-Path $dir 'Install-TenkoDhcpMirror.ps1') -Value $contract.Replace("throw 'a contract fixture; it is never run'", "Write-Error -Message 'Install-TenkoDhcpMirror: the task was not registered' -ErrorAction Continue; exit 1")
         $digest = (Get-FileHash -LiteralPath (Join-Path $dir 'Install-TenkoDhcpMirror.ps1') -Algorithm SHA256).Hash
         $token = ConvertTo-SecureString -String 'tnk_new' -AsPlainText -Force
         { & $script:TkRemote.InstallExporter $dir 'https://tenko1.corp.example.test:8443' 'm1' 'AB' 'CORP\gmsa-mirror$' $null $token 'Tenko DHCP mirror dc1' $data 'dc1.corp.example.test' $digest 2>$null } |
-            Should -Throw '*installer*exit 1*'
+            Should -Throw '*installer*exit 1*the task was not registered*'
     }
 
     It 'is held to the keys the remote block passes' {
