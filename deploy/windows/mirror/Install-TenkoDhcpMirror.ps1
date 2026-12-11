@@ -273,21 +273,30 @@ function Initialize-TrustedDirectory {
     $security.SetSecurityDescriptorSddlForm($Sddl)
     if ($PSVersionTable.PSEdition -eq 'Desktop') { [void][System.IO.Directory]::CreateDirectory($Path, $security) }
     else { [void][System.IO.FileSystemAclExtensions]::CreateDirectory($security, $Path) }
-    $sections = $(if ($Sddl.Contains('D:')) { 'Owner, Access' } else { 'Owner' })
-    $same = (Get-Acl -LiteralPath $Path).GetSecurityDescriptorSddlForm($sections) -eq $security.GetSecurityDescriptorSddlForm($sections)
-    if (-not $same -or ($sections -eq 'Owner' -and -not (Test-TrustedPath (Get-PathSecurity $Path)))) {
+    if (-not (Test-SameSecurity (Get-Acl -LiteralPath $Path) $Sddl) -or (-not $Sddl.Contains('D:') -and -not (Test-TrustedPath (Get-PathSecurity $Path)))) {
         throw "$Path was not made with the owner and access list it needs: remove it and run again"
     }
+}
+
+function Test-SameSecurity {
+    # Owner, protection and the explicit rules of a read-back against the list asked for, by
+    # meaning: Windows adds flags that grant nothing (a protected list reads back D:PAI).
+    param([System.Security.AccessControl.FileSystemSecurity]$Actual, [string]$Sddl)
+    $expected = ($Actual.GetType())::new()
+    $expected.SetSecurityDescriptorSddlForm($Sddl)
+    $sid = [System.Security.Principal.SecurityIdentifier]
+    $rules = { param($security) @($security.GetAccessRules($true, $false, $sid) | ForEach-Object { "$($_.IdentityReference) $([int]$_.FileSystemRights) $($_.AccessControlType) $($_.InheritanceFlags) $($_.PropagationFlags)" }) -join ';' }
+    return ($Actual.GetOwner($sid) -eq $expected.GetOwner($sid) -and $Actual.AreAccessRulesProtected -eq $expected.AreAccessRulesProtected -and (& $rules $Actual) -eq (& $rules $expected))
 }
 
 function Protect-ExporterFile {
     # After every copy: a copy over a file keeps that file's list, and the folder may hand
     # down less than every task's account needs.
-    param([string]$Path)
+    param([string]$Path, [string]$Sddl = $script:ExporterSddl)
     $acl = Get-Acl -LiteralPath $Path
-    $acl.SetSecurityDescriptorSddlForm($script:ExporterSddl, 'Owner, Access')
+    $acl.SetSecurityDescriptorSddlForm($Sddl, 'Owner, Access')
     Set-Acl -LiteralPath $Path -AclObject $acl
-    if ((Get-Acl -LiteralPath $Path).GetSecurityDescriptorSddlForm('Owner, Access') -ne $acl.GetSecurityDescriptorSddlForm('Owner, Access')) {
+    if (-not (Test-SameSecurity (Get-Acl -LiteralPath $Path) $Sddl)) {
         throw "$Path did not take its access list: remove it and run again"
     }
 }
@@ -420,11 +429,17 @@ function Install-Mirror {
     $dataMissing = @(Get-MissingLevel $DataDir)
     $configPath = Join-Path $DataDir 'config.json'
     if ($dataMissing.Count -eq 0) {
+        if (-not (Get-ChildItem -LiteralPath $DataDir -Force)) { throw "$DataDir is empty and this script did not make it, so its access list is not the install's: delete the folder and run again" }
         $recorded = Get-RecordedAccount $DataDir
         if (-not $recorded) { throw "$DataDir is from an earlier or unfinished install; $(Get-ByHandRemedy $DataDir)" }
         if ($recorded -ne "$sid") { throw "$DataDir was installed for another account; run this script with -Remove first, then install for $($accountInfo.name)" }
     }
     foreach ($level in $installMissing) { Initialize-TrustedDirectory -Path $level -Sddl 'O:BA' }
+    # The exporter first: when its list fails, no data directory is left to refuse next time.
+    $target = Join-Path $InstallDir $script:ExporterName
+    Copy-Item -LiteralPath $source -Destination $target -Force
+    Protect-ExporterFile $target
+    Write-Note "installed $target (sha256 $(Get-FileDigest $target))"
     foreach ($level in $dataMissing | Where-Object { $installMissing -notcontains $_ }) {
         Initialize-TrustedDirectory -Path $level -Sddl $(if ($level -eq $DataDir) { "$script:AdminsOnly(A;OICI;0x1200a9;;;$sid)" } else { 'O:BA' })
     }
@@ -432,10 +447,6 @@ function Install-Mirror {
     # looked at, since the account may have made it anything.
     if ($dataMissing -contains $DataDir) { Initialize-TrustedDirectory -Path (Join-Path $DataDir 'state') -Sddl "$script:AdminsOnly(A;;0x1200af;;;$sid)(A;OICIIO;0x1301bf;;;$sid)" }
 
-    $target = Join-Path $InstallDir $script:ExporterName
-    Copy-Item -LiteralPath $source -Destination $target -Force
-    Protect-ExporterFile $target
-    Write-Note "installed $target (sha256 $(Get-FileDigest $target))"
     Set-Content -LiteralPath $configPath -Value (Get-MirrorConfigText -Url $url -MirrorId $mirror -Fingerprint $fingerprint -ComputerName $computer -Account "$sid") -Encoding ASCII
     Write-Note "wrote $configPath"
 
@@ -475,7 +486,7 @@ function Install-Mirror {
         if ($result -eq $script:BatchLogonRefused) {
             throw "the task cannot start (0x80070569): $($accountInfo.name) may not log on as a batch job on this host, since a Group Policy defines 'Log on as a batch job' (SeBatchLogonRight) without it. Add the account, or a group it is in, to that right for this host (Computer Configuration, Windows Settings, Security Settings, Local Policies, User Rights Assignment), run gpupdate /force, then run the install again$(if ($null -ne $Token) { ' with the token; the plain token file was deleted' })"
         }
-        $failed = 'the first run did not store the token; the plain file was deleted. Check that the account can log on as a batch job and read the DHCP server, then run again with -PromptToken'
+        $failed = 'the first run did not store the token; the plain file was deleted. Check that the account is not a member of a privileged group, can log on as a batch job and can read the DHCP server, then run again with -PromptToken'
         if ($null -eq $result) {
             Write-Warning "the task's first run has not ended within $script:WaitSeconds s; read the task's history and the log in the state folder of $DataDir"
             if ($null -ne $Token) { throw $failed }
@@ -483,6 +494,7 @@ function Install-Mirror {
             Write-Note ('first run: task result 0x{0:X}' -f $result)
         } elseif ($result -eq 0) {
             Write-Note 'first run: the token is stored'
+            Write-Note "a token the controller refuses shows on the mirror card and as the task's last result 5 in Task Scheduler"
         } else {
             throw ('{0} (task result 0x{1:X})' -f $failed, $result)
         }
