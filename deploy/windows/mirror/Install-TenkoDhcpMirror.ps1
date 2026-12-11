@@ -68,7 +68,8 @@
   Run the task once more, told to delete its own files, then unregister it and delete
   everything the install created. A state folder that still holds anything is left in
   place and named, with exit code 1. The exporter's directory stays while another task
-  still runs it.
+  still runs it. A data directory of an earlier or unfinished install is refused, by the
+  install and by -Remove, with the steps to remove it by hand.
 
 .EXAMPLE
   .\Install-TenkoDhcpMirror.ps1 -Url https://tenko1.corp.example.test:8443 -MirrorId 01J... `
@@ -108,8 +109,8 @@ $script:WaitSeconds = 90
 $script:BatchLogonRefused = [uint32]2147943785
 # The task's last result while a run is still going (SCHED_S_TASK_RUNNING).
 $script:TaskRunning = [uint32]0x41301
-# The exporter's results after which a token handed over is stored (7: stopped before).
-$script:TokenStoredResults = @(0, 1, 5, 6)
+# The exporter's own list: read and execute for Users, so that every task's account runs it.
+$script:ExporterSddl = 'O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;0x1200a9;;;BU)'
 # The start of the data directory's and state's access lists; the account's entries follow.
 $script:AdminsOnly = 'O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)'
 
@@ -255,7 +256,7 @@ function Get-MissingLevel {
         if ($null -eq $security) { $missing.Add($level); continue }
         if ($security.Reparse) { throw "$level is a link: remove it and run again" }
         if (-not (Test-TrustedPath $security)) {
-            throw "$level is not owned and written by SYSTEM, Administrators and TrustedInstaller alone (owner $($security.Owner), writers $($security.Writers -join ', ')): use the default path below %ProgramFiles%, or remove the folder if another account made it, then run again"
+            throw "$level is not owned and written by SYSTEM, Administrators and TrustedInstaller alone (owner $($security.Owner), writers $($security.Writers -join ', ')): use the default path below %ProgramFiles%, or remove the folder if another account made it, or set its owner to Administrators if an administrator made it, then run again"
         }
     }
     return $missing.ToArray()
@@ -277,6 +278,34 @@ function Initialize-TrustedDirectory {
     if (-not $same -or ($sections -eq 'Owner' -and -not (Test-TrustedPath (Get-PathSecurity $Path)))) {
         throw "$Path was not made with the owner and access list it needs: remove it and run again"
     }
+}
+
+function Protect-ExporterFile {
+    # After every copy: a copy over a file keeps that file's list, and the folder may hand
+    # down less than every task's account needs.
+    param([string]$Path)
+    $acl = Get-Acl -LiteralPath $Path
+    $acl.SetSecurityDescriptorSddlForm($script:ExporterSddl, 'Owner, Access')
+    Set-Acl -LiteralPath $Path -AclObject $acl
+    if ((Get-Acl -LiteralPath $Path).GetSecurityDescriptorSddlForm('Owner, Access') -ne $acl.GetSecurityDescriptorSddlForm('Owner, Access')) {
+        throw "$Path did not take its access list: remove it and run again"
+    }
+}
+
+function Get-RecordedAccount {
+    # The account's SID a data directory was made for, or $null for an earlier or unfinished
+    # install (no config.json, no account in it, or no state folder). It lists the data
+    # directory only, never what is below it.
+    param([string]$DataDir)
+    $names = @(Get-ChildItem -LiteralPath $DataDir -Force -Name)
+    if ($names -notcontains 'config.json' -or -not ($names -match '^state$')) { return $null }
+    $account = (Get-Content -LiteralPath (Join-Path $DataDir 'config.json') -Raw | ConvertFrom-Json).PSObject.Properties['account']
+    return $(if ($null -ne $account) { [string]$account.Value })
+}
+
+function Get-ByHandRemedy {
+    param([string]$DataDir)
+    return "remove it by hand: unregister the mirror task, make sure no process of the task's account runs, run cmd /c rmdir /s /q `"$DataDir`", check that the folder is gone, then run this script again"
 }
 
 function Write-PendingToken {
@@ -375,7 +404,6 @@ function Install-Mirror {
         [securestring]$Token, [string]$PowerShell, [string]$InstallDir, [string]$DataDir, [string]$TaskName,
         [string]$TaskPath, [string]$SourceDir, [string]$ComputerName, [switch]$SkipDryRun
     )
-    $since = Get-RunStart
     $url = Test-ControllerUrl $Url
     $mirror = Test-MirrorId $MirrorId
     $fingerprint = ConvertTo-FingerprintText $Fingerprint
@@ -391,17 +419,10 @@ function Install-Mirror {
     $installMissing = @(Get-MissingLevel $InstallDir)
     $dataMissing = @(Get-MissingLevel $DataDir)
     $configPath = Join-Path $DataDir 'config.json'
-    if ($dataMissing.Count -eq 0 -and (Test-Path -LiteralPath $configPath)) {
-        $recorded = (Get-Content -LiteralPath $configPath -Raw | ConvertFrom-Json).PSObject.Properties['account']
-        if ($null -eq $recorded -or $recorded.Value -ne "$sid") { throw "$DataDir was installed for another account; run this script with -Remove first, then install for $($accountInfo.name)" }
-    }
-    # The earlier layout's tree is dead data: named, never entered.
-    if ($env:ProgramData) {
-        $legacy = Join-Path (Join-Path $env:ProgramData 'Tenko') 'mirror'
-        $parent = Get-PathSecurity (Split-Path -Parent $legacy)
-        if ($null -ne $parent -and -not $parent.Reparse -and $null -ne (Get-PathSecurity $legacy)) {
-            Write-Note "$legacy holds an earlier install's data, which nothing uses now: delete it once its old task is gone, as the README says"
-        }
+    if ($dataMissing.Count -eq 0) {
+        $recorded = Get-RecordedAccount $DataDir
+        if (-not $recorded) { throw "$DataDir is from an earlier or unfinished install; $(Get-ByHandRemedy $DataDir)" }
+        if ($recorded -ne "$sid") { throw "$DataDir was installed for another account; run this script with -Remove first, then install for $($accountInfo.name)" }
     }
     foreach ($level in $installMissing) { Initialize-TrustedDirectory -Path $level -Sddl 'O:BA' }
     foreach ($level in $dataMissing | Where-Object { $installMissing -notcontains $_ }) {
@@ -413,6 +434,7 @@ function Install-Mirror {
 
     $target = Join-Path $InstallDir $script:ExporterName
     Copy-Item -LiteralPath $source -Destination $target -Force
+    Protect-ExporterFile $target
     Write-Note "installed $target (sha256 $(Get-FileDigest $target))"
     Set-Content -LiteralPath $configPath -Value (Get-MirrorConfigText -Url $url -MirrorId $mirror -Fingerprint $fingerprint -ComputerName $computer -Account "$sid") -Encoding ASCII
     Write-Note "wrote $configPath"
@@ -435,6 +457,8 @@ function Install-Mirror {
     # task's runs store it with DPAPI for the account, and the install deletes it in any case.
     $pending = Join-Path $DataDir 'token.pending'
     try {
+        # A forget a broken -Remove left would make the first run delete what it stores.
+        [System.IO.File]::Delete((Join-Path $DataDir 'forget'))
         if ($null -ne $Token) {
             [void](Write-PendingToken -Dir $DataDir -Token $Token)
             Write-Note "the token waits in $pending for the task's first run, which stores it with DPAPI for $($accountInfo.name)"
@@ -443,6 +467,7 @@ function Install-Mirror {
         }
         $task = Register-MirrorTask -TaskName $TaskName -TaskPath $TaskPath -PowerShell $PowerShell -ScriptPath $target -ConfigPath $configPath -AccountInfo $accountInfo -Credential $Credential
         Write-Note "registered the task $TaskPath$TaskName under $($accountInfo.name), every minute"
+        $since = Get-RunStart
         Start-ScheduledTask -TaskName $TaskName -TaskPath $TaskPath
         $result = Wait-TaskResult -TaskName $TaskName -TaskPath $TaskPath -Since $since
         # Task Scheduler grants the right at the registration, but a Group Policy that defines
@@ -456,13 +481,13 @@ function Install-Mirror {
             if ($null -ne $Token) { throw $failed }
         } elseif ($null -eq $Token) {
             Write-Note ('first run: task result 0x{0:X}' -f $result)
-        } elseif ($script:TokenStoredResults -contains $result) {
-            Write-Note ('first run: the token is stored (task result 0x{0:X})' -f $result)
+        } elseif ($result -eq 0) {
+            Write-Note 'first run: the token is stored'
         } else {
             throw ('{0} (task result 0x{1:X})' -f $failed, $result)
         }
     } finally {
-        if (Test-Path -LiteralPath $pending) { [System.IO.File]::Delete($pending) }
+        [System.IO.File]::Delete($pending)
     }
     return $task
 }
@@ -471,17 +496,30 @@ function Remove-Mirror {
     [CmdletBinding(SupportsShouldProcess)]
     param([string]$InstallDir, [string]$DataDir, [string]$TaskName, [string]$TaskPath)
     if (-not $PSCmdlet.ShouldProcess("$TaskPath$TaskName, $InstallDir and $DataDir", 'remove the mirror task, its configuration and its data directory')) { return }
-    $since = Get-RunStart
     $installMissing = @(Get-MissingLevel $InstallDir)
     $dataMissing = @(Get-MissingLevel $DataDir)
     $existing = Get-ScheduledTask -TaskName $TaskName -TaskPath $TaskPath -ErrorAction SilentlyContinue
+    if ($dataMissing.Count -eq 0 -and -not (Get-RecordedAccount $DataDir)) {
+        # Not started: a task of an earlier install would delete nothing in this layout.
+        if ($null -ne $existing) { Unregister-ScheduledTask -TaskName $TaskName -TaskPath $TaskPath -Confirm:$false }
+        throw "$DataDir is from an earlier or unfinished install; $(Get-ByHandRemedy $DataDir)"
+    }
     if ($null -ne $existing) {
+        Stop-ScheduledTask -TaskName $TaskName -TaskPath $TaskPath -ErrorAction SilentlyContinue
         # The account deletes its own files: one last run of the task, told to forget.
         if ($dataMissing.Count -eq 0) {
-            [System.IO.File]::WriteAllText((Join-Path $DataDir 'forget'), '')
-            Start-ScheduledTask -TaskName $TaskName -TaskPath $TaskPath
-            $result = Wait-TaskResult -TaskName $TaskName -TaskPath $TaskPath -Since $since
-            if ($result -ne 0) { Write-Warning "the task's last run, told to forget, did not end with 0 within $script:WaitSeconds s (result $result)" }
+            $forget = Join-Path $DataDir 'forget'
+            try {
+                [System.IO.File]::WriteAllText($forget, '')
+                $since = Get-RunStart
+                Start-ScheduledTask -TaskName $TaskName -TaskPath $TaskPath
+                $result = Wait-TaskResult -TaskName $TaskName -TaskPath $TaskPath -Since $since
+                $text = $(if ($null -eq $result) { "no result within $script:WaitSeconds s" } else { 'task result 0x{0:X}' -f $result })
+                if ($result -eq 0) { Write-Note "the task's last run, told to forget, ended ($text)" }
+                else { Write-Warning "the task's last run, told to forget, did not end with 0 ($text)" }
+            } finally {
+                [System.IO.File]::Delete($forget)
+            }
         }
         Stop-ScheduledTask -TaskName $TaskName -TaskPath $TaskPath -ErrorAction SilentlyContinue
         Unregister-ScheduledTask -TaskName $TaskName -TaskPath $TaskPath -Confirm:$false
@@ -490,17 +528,15 @@ function Remove-Mirror {
         Write-Note "the task $TaskPath$TaskName was not registered"
     }
     if ($dataMissing.Count -eq 0) {
-        foreach ($name in 'config.json', 'token.pending', 'forget') {
-            $file = Join-Path $DataDir $name
-            if (Test-Path -LiteralPath $file) { [System.IO.File]::Delete($file) }
-        }
+        # config.json last: while it is there, a failed remove can be run again.
+        foreach ($name in 'token.pending', 'forget', 'config.json') { [System.IO.File]::Delete((Join-Path $DataDir $name)) }
         # Not recursive: on a link this removes the link, and a folder that still holds
         # anything stays.
         $state = Join-Path $DataDir 'state'
         try { [System.IO.Directory]::Delete($state) } catch [System.IO.DirectoryNotFoundException] {
             Write-Verbose "no state folder in $DataDir"
         } catch {
-            throw "$state still holds files the task's account did not delete, so it was left in place: inspect it, remove it by hand, then run -Remove again"
+            throw "$state still holds files the task's account did not delete, so it was left in place: inspect it, then $(Get-ByHandRemedy $DataDir)"
         }
         if (-not (Get-ChildItem -LiteralPath $DataDir -Force)) { [System.IO.Directory]::Delete($DataDir) }
         Write-Note "removed the configuration and the data directory $DataDir"

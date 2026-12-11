@@ -201,7 +201,8 @@ Describe 'Two DHCP servers read from one host' {
         $dryRuns = [System.Collections.Generic.List[string]]::new()
         $installDir = Join-Path $TestDrive 'install'
         $sourceDir = Join-Path $PSScriptRoot '..'
-        Mock Resolve-AccountSid { $null }
+        Mock Resolve-AccountSid { 'S-1-5-21-1-2-3-1200' }
+        Mock Protect-ExporterFile {}
         Mock Get-MissingLevel { if (-not (Test-Path -LiteralPath $Path)) { $Path } }
         Mock Initialize-TrustedDirectory { [void](New-Item -ItemType Directory -Path $Path) }
         Mock Get-ScheduledTask {
@@ -293,6 +294,7 @@ Describe 'A remove without -ComputerName' {
     BeforeAll {
         Mock Get-ScheduledTask {}
         Mock Get-MissingLevel { if (-not (Test-Path -LiteralPath $Path)) { $Path } }
+        $config = '{"account":"S-1-5-21-1-2-3-1200"}'
     }
 
     It 'deletes nothing in state itself, and fails naming the state directory when it holds anything' -Skip:($env:OS -ne 'Windows_NT') {
@@ -303,6 +305,7 @@ Describe 'A remove without -ComputerName' {
         $target = Join-Path $TestDrive 'elsewhere'
         [void](New-Item -ItemType Directory -Path $target -Force)
         Set-Content -LiteralPath (Join-Path $target 'keep.txt') -Value 'keep'
+        Set-Content -LiteralPath (Join-Path $data 'config.json') -Value $config
         [void](New-Item -ItemType Junction -Path (Join-Path $state 'link') -Target $target)
         { Remove-Mirror -InstallDir (Join-Path $TestDrive 'install') -DataDir $data -TaskName 'Tenko DHCP mirror' -TaskPath '\Tenko\' -Confirm:$false 6>$null } |
             Should -Throw "*$state*inspect*"
@@ -316,7 +319,7 @@ Describe 'A remove without -ComputerName' {
         $other = Join-Path (Join-Path $mirror 'dhcp1.corp.example.test') 'state'
         [void](New-Item -ItemType Directory -Path $other -Force)
         [void](New-Item -ItemType Directory -Path (Join-Path $data 'state') -Force)
-        Set-Content -LiteralPath (Join-Path $data 'config.json') -Value '{}'
+        Set-Content -LiteralPath (Join-Path $data 'config.json') -Value $config
         Set-Content -LiteralPath (Join-Path (Join-Path $data 'state') 'token.dpapi') -Value 'local'
         Set-Content -LiteralPath (Join-Path $other 'token.dpapi') -Value 'dhcp1'
         Mock Get-ScheduledTask { if ($TaskName) { [pscustomobject]@{ TaskName = $TaskName } } }
@@ -336,7 +339,7 @@ Describe 'A remove without -ComputerName' {
     It 'removes the data directory itself once nothing else is in it' {
         $data = Join-Path $TestDrive 'alone'
         [void](New-Item -ItemType Directory -Path (Join-Path $data 'state') -Force)
-        Set-Content -LiteralPath (Join-Path $data 'config.json') -Value '{}'
+        Set-Content -LiteralPath (Join-Path $data 'config.json') -Value $config
         Remove-Mirror -InstallDir (Join-Path $TestDrive 'install') -DataDir $data -TaskName 'Tenko DHCP mirror' -TaskPath '\Tenko\' -Confirm:$false 6>$null
         Test-Path -LiteralPath $data | Should -BeFalse
     }
