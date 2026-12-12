@@ -4,6 +4,8 @@ All notable changes to Tenko DDI are recorded here, one section per release, in 
 
 ## [Unreleased]
 
+## [0.0.12-rc.10] - 2026-12-12
+
 ### Added
 
 - The silence step of the Windows DHCP takeover, not yet reachable from a route. The silencing notice of a run's window writes one `silencing` row per scope and one deadline for every job of the window in one batch, after step 1's window and reservation rules pass again; the deadline is the notice's time plus a budget of half the shortest lease time of the scopes (their own, their enabled policies' and their failover relationships' MCLT) less 90 seconds, at most 600 and at least 120 seconds (409 `migrate.takeover.budget` with `lease`, `unknown` or `job`); a second notice answers the stored values. The silence call enables the window's scopes, marks their rows `done` and ends every job in one batch only when the two newest pushes of every bound server arrived after the notice with no interface binding on and no lease granted or extended between them (409 `migrate.takeover.no_final_push`), after the delta adoption of the newest push, which is refused on a lease the push no longer holds that runs on (409 `migrate.takeover.absent`) or on an item the adoption had not skipped (409 `migrate.takeover.skips`). A refusal for a binding on or a lease granted is audited as `migrate.takeover.silence`, at most once per window, server and reason until a restart, with the outcome failed and the `reason`; `migrate.takeover.notice` is the notice alone. At the window's deadline every job of the window is rolled back. A run window lists its takeover jobs (`jobs` in the run's window schema of the API), and the window is bound again, with no job in it, only once every one of them rolled back or was canceled (else 409 `migrate.run.busy` with `params.jobs`); the takeover row keeps the bindings a rollback restores (`restore`) and no longer stores the adoption's item lists. Both fields are optional, so the data format stays 11.
@@ -43,8 +45,6 @@ All notable changes to Tenko DDI are recorded here, one section per release, in 
 ### Added
 
 - The host page shows a DHCP reservation that a mirror of a Windows DHCP server imported by its Windows key, in hexadecimal, with what it matches: a client whose client identifier without its first octet is the key, else one whose MAC address is the key. When the active lease on the address is that client's, the button "Use the lease's identifier" opens the reserve dialog with the lease's client identifier and MAC address, which replace the key; the dialog warns when the key itself is typed as the client identifier. The dialog's preview says that the key goes. While a mirror's latest snapshot covers the scope, the page says to replace the key once the mirror is deleted (the takeover's last step); when the mirrors cannot be read, it says that this cannot be checked. Neither offers the button. The hosts list has the filter `windows_key` (`GET /api/v1/hosts?windows_key=true`) and a chip for it.
-
-## [0.0.12-rc.9] - 2026-12-09
 
 ### Changed
 
