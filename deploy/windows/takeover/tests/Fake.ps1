@@ -63,7 +63,8 @@ function Get-FakeBatchRight {
     # The mirror host's user rights as secedit keeps them: the local holders of the batch
     # logon right, the members a Group Policy names for it ($null while no policy defines it),
     # and other rights. Faults a test may set: an export or a configure that exits non-zero
-    # (failOn 'export', 'merged' or 'configure'); a plain export that shows the local value
+    # (failOn 'export', 'merged' or 'configure', or 'applied' for a configure that applies the
+    # config and then exits 1); a plain export that shows the local value
     # under a policy not applied yet (stale) or the right's name in lower case (lower); a plain
     # export after a configure that lists the holders in reverse order (reorder); a configure
     # that applies nothing (ignore), drops an earlier holder (drop) or also changes another
@@ -104,9 +105,10 @@ function secedit {
     $head = @('[Unicode]', 'Unicode=yes', '[Version]', 'signature="$CHICAGO$"', 'Revision=1', '[Privilege Rights]')
     if ($list[0] -eq '/export') {
         $merged = $list -contains '/mergedpolicy'
-        if ($b.failOn -eq $(if ($merged) { 'merged' } else { 'export' })) { $global:LASTEXITCODE = 1; return }
         $rights = [ordered]@{}
-        if ($merged) {
+        # A failed export still leaves a file with the header alone, which reads as no holder and no policy.
+        if ($b.failOn -eq $(if ($merged) { 'merged' } else { 'export' })) { $global:LASTEXITCODE = 1 }
+        elseif ($merged) {
             # Only what a policy defines, in lower case as Windows writes it (lab, 2026-12-12).
             $rights.seremoteinteractivelogonright = $b.others.SeRemoteInteractiveLogonRight
             if ($null -ne $b.policy) { $rights.sebatchlogonright = @($b.policy) -join ',' }
@@ -145,6 +147,7 @@ function secedit {
     }
     if ($b.tamper) { $b.others.SeServiceLogonRight += ',*S-1-5-21-1111111111-2222222222-3333333333-1999' }
     $b.configured = $true
+    if ($b.failOn -eq 'applied') { $global:LASTEXITCODE = 1 }
 }
 
 function Get-FakeWorld {
@@ -396,7 +399,8 @@ function Invoke-FakeRemote {
         'RemoveExporter' { $w.tasks.Remove($a[1]); @{ Task = $false } }
         'SetBatchRight' {
             # The script's own block against the secedit fake, in a test folder standing for the
-            # work folder it was given.
+            # work folder it was given, with the error preference of a remote session.
+            $ErrorActionPreference = 'Continue'
             [void]$w.batch.runs.Add([pscustomobject]@{ Sid = $a[0]; Work = $a[1]; Present = $a[2] })
             & $script:TkRemote.SetBatchRight $a[0] $w.batch.work $a[2]
         }
