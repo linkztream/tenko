@@ -625,7 +625,7 @@ Describe 'The installer with its file-system checks faked' {
         function New-ScheduledTaskSettingsSet { param($MultipleInstances, $ExecutionTimeLimit, [switch]$StartWhenAvailable, [switch]$AllowStartIfOnBatteries, [switch]$DontStopIfGoingOnBatteries, [switch]$DontStopOnIdleEnd, $Compatibility) return [pscustomobject]@{} }
         function New-ScheduledTaskPrincipal { param($UserId, $LogonType, $RunLevel) return [pscustomobject]@{ UserId = $UserId } }
         function Get-ScheduledTask { [CmdletBinding()] param($TaskName, $TaskPath) }
-        function Unregister-ScheduledTask { [CmdletBinding(SupportsShouldProcess)] param($TaskName, $TaskPath) }
+        function Unregister-ScheduledTask { [CmdletBinding(SupportsShouldProcess)] param($TaskName, $TaskPath) $null = $PSCmdlet.ShouldProcess($TaskName) }
         function Register-ScheduledTask { param($TaskName, $TaskPath, $Action, $Trigger, $Settings, $Principal, $User, $Password, $RunLevel) }
         function Start-ScheduledTask { param($TaskName, $TaskPath) }
         function Stop-ScheduledTask { [CmdletBinding()] param($TaskName, $TaskPath) }
@@ -1097,7 +1097,7 @@ Describe 'The installer on a real file system (elevated)' -Skip:(-not $elevated)
         function New-ScheduledTaskSettingsSet { param($MultipleInstances, $ExecutionTimeLimit, [switch]$StartWhenAvailable, [switch]$AllowStartIfOnBatteries, [switch]$DontStopIfGoingOnBatteries, [switch]$DontStopOnIdleEnd, $Compatibility) return [pscustomobject]@{ MultipleInstances = $MultipleInstances } }
         function New-ScheduledTaskPrincipal { param($UserId, $LogonType, $RunLevel) return [pscustomobject]@{ UserId = $UserId; LogonType = $LogonType; RunLevel = $RunLevel } }
         function Get-ScheduledTask { [CmdletBinding()] param($TaskName, $TaskPath) }
-        function Unregister-ScheduledTask { [CmdletBinding(SupportsShouldProcess)] param($TaskName, $TaskPath) }
+        function Unregister-ScheduledTask { [CmdletBinding(SupportsShouldProcess)] param($TaskName, $TaskPath) $null = $PSCmdlet.ShouldProcess($TaskName) }
         function Register-ScheduledTask { param($TaskName, $TaskPath, $Action, $Trigger, $Settings, $Principal, $User, $Password, $RunLevel) }
         function Start-ScheduledTask { param($TaskName, $TaskPath) }
         function Stop-ScheduledTask { [CmdletBinding()] param($TaskName, $TaskPath) }
