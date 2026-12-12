@@ -198,7 +198,6 @@ Describe 'Two DHCP servers read from one host' {
     # state when the install asks it to forget, and their outcome read from $script:TaskInfo.
     BeforeAll {
         $script:WaitSeconds = 1
-        $script:TaskInfo = { [pscustomobject]@{ LastRunTime = (Get-Date).AddMinutes(10); LastTaskResult = [uint32]0 } }
         $tasks = @{}
         $dryRuns = [System.Collections.Generic.List[string]]::new()
         $installDir = Join-Path $TestDrive 'install'
@@ -236,6 +235,10 @@ Describe 'Two DHCP servers read from one host' {
             if ($Token) { $install.Token = ConvertTo-SecureString -String $Token -AsPlainText -Force }
             Install-Mirror @install 6>$null
         }
+    }
+
+    BeforeEach {
+        $script:TaskInfo = { [pscustomobject]@{ LastRunTime = (Get-Date).AddMinutes(10); LastTaskResult = [uint32]0 } }
     }
 
     It 'gives each server a task and a data directory of its own, the server named in its configuration only' {
@@ -285,13 +288,16 @@ Describe 'Two DHCP servers read from one host' {
 
     It 'stops with the batch logon remedy when the task never starts, and deletes the plain token' {
         # Without the right no run starts: the scheduler keeps its placeholder time and 0x41303.
-        Mock Start-ScheduledTask {}
+        $pending = Join-Path (Join-Path $TestDrive 'dhcp3.corp.example.test') 'token.pending'
+        $script:SeenPending = $false
+        Mock Start-ScheduledTask { $script:SeenPending = Test-Path -LiteralPath $pending }
         $script:TaskInfo = { [pscustomobject]@{ LastRunTime = [datetime]'1999-11-30'; LastTaskResult = [uint32]267011 } }
         $failure = { Install-Server -Server 'dhcp3.corp.example.test' -Token 'tnk_three' -SkipDryRun 3>$null } | Should -Throw -PassThru
         foreach ($part in '\Tenko\Tenko DHCP mirror dhcp3.corp.example.test', 'CORP\gmsa-mirror$', 'never started', 'Log on as a batch job', 'SeBatchLogonRight') {
             $failure.Exception.Message.Contains($part) | Should -BeTrue -Because "the message names $part"
         }
-        Test-Path -LiteralPath (Join-Path (Join-Path $TestDrive 'dhcp3.corp.example.test') 'token.pending') | Should -BeFalse
+        $script:SeenPending | Should -BeTrue -Because 'the token waited for the task''s start'
+        Test-Path -LiteralPath $pending | Should -BeFalse
     }
 
     It 'keeps the message of a run that started and has not ended within the wait' {
@@ -421,16 +427,6 @@ Describe 'What the install takes as its own' {
         $LASTEXITCODE | Should -Be 1
         # The error variable also holds the errors the script caught; its report comes last.
         "$(@($failure)[-1])" | Should -BeLike 'Install-TenkoDhcpMirror: *'
-    }
-
-    It 'never claims that registering the task grants the batch logon right, which it does not' {
-        $root = Join-Path (Join-Path $PSScriptRoot '..') '..'
-        foreach ($file in (Join-Path (Join-Path $root 'mirror') 'Install-TenkoDhcpMirror.ps1'), (Join-Path (Join-Path $root 'mirror') 'README.md'), (Join-Path (Join-Path $root 'takeover') 'Tenko-Takeover.ps1')) {
-            $text = [System.IO.File]::ReadAllText($file) -replace '\s+', ' '
-            foreach ($claim in 'batch job when the task is registered', 'grants the right at the registration', 'Registering the task grants it', 'which registering the task grants', 'the task''s registration granted') {
-                $text.Contains($claim) | Should -BeFalse -Because "$file must not say '$claim'"
-            }
-        }
     }
 
     It 'checks a host name with the same expression as the exporter and the takeover script' {

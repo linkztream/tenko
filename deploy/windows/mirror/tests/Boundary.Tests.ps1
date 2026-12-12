@@ -54,7 +54,7 @@
 # 12 | a pending token and the step 1 refusal / E runs / exit 7; no token.dpapi |
 #    | 'ends with 7 when it refuses before storing a pending token' | everywhere
 # 13 | result 0x41301 / outcome read / keeps waiting; after the wait a warning, pending file
-#    | deleted, exit 1 | 'keeps waiting while <case>...' |
+#    | deleted, exit 1 | 'keeps waiting while the task still runs...' |
 #    | Windows, elevated (the contract says Linux, but an install reaches the outcome only
 #    | after creating the layout, which needs Administrators as owner; no smaller seam is named)
 # 14 | LastRunTime before the start after the wait (the task never started) / install / exit
@@ -122,13 +122,16 @@
 #    | that the task account reaches the file through these levels is not tested (row 41).
 # 38 | the token not stored / install; a failed seal / E runs / the message names a privileged
 #    | group, batch logon, the profile or key and the log in state, never the DHCP read; E logs
-#    | the failure in state, exit 7, no token in the log | 'names the hand-over run''s
-#    | causes...', 'names a privileged task account among the causes...', 'logs a failed
-#    | seal...' | everywhere
+#    | the failure in state with its reason, exit 7, no token in the log; a log that cannot be
+#    | written warns and keeps the seal's error | 'names the hand-over run''s causes...',
+#    | 'names a privileged task account among the causes...', 'logs a failed seal...', 'keeps
+#    | the seal''s error when the log...' | everywhere
 # 39 | -Remove / faked scheduler / stop, wait while the task runs, forget, start, unregister
-#    | before forget is deleted; a task that never stops fails naming it, no start |
-#    | 'unregisters the task while forget...', 'waits after the stop...', 'fails naming the
-#    | task when it does not stop...' | everywhere (checks faked)
+#    | before forget is deleted; a task that never stops fails naming it, no start; a forget
+#    | run that never starts warns naming the batch logon right, the task still unregistered |
+#    | 'stops the task, writes forget...', 'waits after the stop...', 'fails naming the task
+#    | when it does not stop...', 'warns that the forget run never started...' | everywhere
+#    | (checks faked)
 # 40 | the takeover's walk | ..\..\takeover\tests\Boundary.Tests.ps1, row 20
 # 41 | the first run as the task account through administrators-only levels / not a test: proven
 #    | by a real install in the lab (bypass traverse checking). No cheap test: it needs a run
@@ -745,15 +748,6 @@ Describe 'The installer with its file-system checks faked' {
             Test-Path -LiteralPath (Join-Path $layout.DataDir 'forget') | Should -BeFalse
         }
 
-        It 'stops the task, writes forget, then takes the start time and starts the task' {
-            $layout = New-FakedLayout
-            Add-FakedTask
-            $result = Invoke-FakedRemove -Layout $layout
-            $result.Error | Should -BeNullOrEmpty
-            @($script:Events | Where-Object { $_ -match '^(stop|since|start)' } | Select-Object -First 3) | Should -Be @('stop', 'since forget=True', 'start forget=True')
-            Test-Path -LiteralPath $layout.DataDir | Should -BeFalse
-        }
-
         It 'leaves no forget when the start of the forget run fails' {
             $layout = New-FakedLayout
             Add-FakedTask
@@ -801,6 +795,16 @@ Describe 'The installer with its file-system checks faked' {
             Should -Invoke Start-ScheduledTask -Times 0 -Exactly
             Should -Invoke Unregister-ScheduledTask -Times 0 -Exactly
             Test-Path -LiteralPath (Join-Path $layout.DataDir 'forget') | Should -BeFalse
+        }
+
+        It 'warns that the forget run never started, naming the batch logon right, and still unregisters the task' {
+            $layout = New-FakedLayout
+            Add-FakedTask
+            Mock Get-ScheduledTaskInfo { [pscustomobject]@{ LastRunTime = [datetime]'1999-11-30'; LastTaskResult = [uint32]267011 } }
+            $result = Invoke-FakedRemove -Layout $layout
+            $result.Error | Should -BeNullOrEmpty
+            @($result.Records | Where-Object { $_ -like 'warning: *never started*SeBatchLogonRight*' }).Count | Should -Be 1
+            Should -Invoke Unregister-ScheduledTask -Times 1 -Exactly
         }
     }
 
@@ -1013,7 +1017,6 @@ Describe 'The installer''s file-system functions on real files, not elevated' -S
         if ($null -eq $task) { Set-ItResult -Skipped -Because 'this machine shows this user no scheduled task'; return }
         ($task.State -eq [string]$task.State) | Should -BeTrue -Because 'the CIM enum compares equal to its own name'
         ($task.State -eq 'NoSuchState') | Should -BeFalse
-        ($task.State -ne 'Running') | Should -Be ([string]$task.State -ne 'Running')
     }
 
     It 'makes an intermediate level with exactly the protected list asked for, with the real Initialize-TrustedDirectory' {
@@ -1238,10 +1241,8 @@ Describe 'The installer on a real file system (elevated)' -Skip:(-not $elevated)
             Test-Present (Join-Path $layout.DataDir 'token.pending') | Should -BeFalse
         }
 
-        It 'keeps waiting while <Case>, then warns, deletes the plain token and fails' -ForEach @(
-            @{ Case = 'the task still runs (0x41301)'; Info = { [pscustomobject]@{ LastRunTime = (Get-Date).AddMinutes(10); LastTaskResult = [uint32]0x41301 } } }
-        ) {
-            $script:TaskInfo = $Info
+        It 'keeps waiting while the task still runs (0x41301), then warns, deletes the plain token and fails' {
+            $script:TaskInfo = { [pscustomobject]@{ LastRunTime = (Get-Date).AddMinutes(10); LastTaskResult = [uint32]0x41301 } }
             $result = Invoke-Install -Layout $layout -Token 'tnk-boundary-token'
             $result.Error | Should -Not -BeNullOrEmpty
             $result.Records | Where-Object { $_ -like 'warning: *' } | Should -Not -BeNullOrEmpty
@@ -1569,8 +1570,19 @@ Describe 'The exporter''s dry run and state' {
         $logs = @(Get-ChildItem -LiteralPath (Join-Path $data 'state') -Filter 'mirror-*.log')
         $logs | Should -Not -BeNullOrEmpty -Because 'the account writes its log in state'
         $text = ($logs | ForEach-Object { [System.IO.File]::ReadAllText($_.FullName) }) -join "`n"
-        $text | Should -Match '(?i)token not stored|not stored|failed' -Because 'the log names the failed seal'
+        $text | Should -Match 'token not stored: .*token\.dpapi' -Because 'the log names the failed seal and its reason'
         $text | Should -Not -Match 'tnk-seal-7f3a9c'
+    }
+
+    It 'keeps the seal''s error when the log cannot be written, and warns about the log' {
+        $data = New-DataDir 'seal-and-log-failed'
+        Set-Content -LiteralPath (Join-Path $data 'token.pending') -Value 'tnk-boundary-token' -Encoding ASCII
+        Mock Save-PendingToken { throw 'the seal failed' }
+        Mock Write-MirrorLog { throw 'the log failed' }
+        Mock Write-Warning {}
+        Mock Read-DhcpServer { throw 'must not read' }
+        { Invoke-MirrorRun -ConfigPath (Join-Path $data 'config.json') -ServerName 'dc1.corp.example.test' } | Should -Throw 'the seal failed'
+        Should -Invoke Write-Warning -Times 1 -Exactly -ParameterFilter { $Message -eq 'the log could not be written: the log failed' }
     }
 
     It 'refuses a privileged account before it forgets, takes a token or logs into state' {

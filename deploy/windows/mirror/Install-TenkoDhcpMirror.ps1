@@ -528,7 +528,9 @@ function Remove-Mirror {
                 $since = Get-RunStart
                 Start-ScheduledTask -TaskName $TaskName -TaskPath $TaskPath
                 $result = Wait-TaskResult -TaskName $TaskName -TaskPath $TaskPath -Since $since
-                $text = $(if ($null -eq $result) { "no result within $script:WaitSeconds s" } else { 'task result 0x{0:X}' -f $result })
+                $text = $(if ($null -ne $result) { 'task result 0x{0:X}' -f $result }
+                    elseif ((Get-ScheduledTaskInfo -TaskName $TaskName -TaskPath $TaskPath).LastRunTime -lt $since) { "it never started; the usual cause: the account lacks 'Log on as a batch job' (SeBatchLogonRight) on this host" }
+                    else { "no result within $script:WaitSeconds s" })
                 if ($result -eq 0) { Write-Note "the task's last run, told to forget, ended ($text)" }
                 else { Write-Warning "the task's last run, told to forget, did not end with 0 ($text)" }
             }
