@@ -1618,12 +1618,12 @@ $script:TkRemote = @{
                 if (@($want | Where-Object { $after.Holders -notcontains $_ }).Count -gt 0 -or ($after.Holders -contains $holder) -ne $Present -or ($after.Others -join "`n") -cne ($before.Others -join "`n")) { throw "the user rights on this host after the write of 'Log on as a batch job' are not the rights written" }
                 $outcome = $(if ($Present) { 'granted' } else { 'removed' })
             }
-        } catch { $failure = $_.Exception.Message } finally {
+        } catch { $failure = $(if ("$_") { "$_" } else { $_.CategoryInfo.Reason }) } finally {
             $left = @(foreach ($file in $export, $config, $db) { if (Test-Path -LiteralPath $file) { try { Remove-Item -LiteralPath $file -Force -ErrorAction Stop } catch { $file } } })
         }
         # The first error wins: work files left after it are named beside it, never in its place.
         if ($left.Count -gt 0) { $failure = "$(if ($failure) { "$failure " })The work files $($left -join ', ') on this host could not be removed." }
-        if ($failure) { throw $failure }
+        if ($null -ne $failure) { throw $failure }
         @{ Outcome = $outcome }
     }
     SetDnsCredential      = {
