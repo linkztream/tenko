@@ -995,8 +995,8 @@ impl Lab {
             .count()
     }
 
-    /// The records of `action` that failed with `migrate.takeover.no_final_push`.
-    async fn no_final_push_audits(&self, action: &str) -> usize {
+    /// The records of `action` that failed with `migrate.takeover.no_final_push` for `reason`.
+    async fn no_final_push_audits(&self, action: &str, reason: &str) -> usize {
         let view = self.view().await;
         (view.scan_typed(&AUDIT, KeyRange::all(), usize::MAX, false))
             .expect("audit")
@@ -1005,6 +1005,13 @@ impl Lab {
                 record.draft.action.as_str() == action
                     && matches!(&record.draft.outcome,
                         AuditOutcome::Failed { code } if code == codes::TAKEOVER_NO_FINAL_PUSH)
+                    && record
+                        .draft
+                        .details
+                        .context
+                        .get("reason")
+                        .map(String::as_str)
+                        == Some(reason)
             })
             .count()
     }
@@ -1859,7 +1866,8 @@ async fn silence_needs_two_quiet_pushes_that_grant_nothing() {
             "{case}"
         );
         assert_eq!(
-            lab.no_final_push_audits(TAKEOVER_SILENCE.as_str()).await,
+            lab.no_final_push_audits(TAKEOVER_SILENCE.as_str(), why)
+                .await,
             usize::from(audited),
             "{case}: the refusal is audited as the silence step's"
         );

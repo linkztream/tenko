@@ -1018,7 +1018,8 @@ pub mod audit {
     /// the context.
     pub const TAKEOVER_NOTICE: AuditAction = AuditAction::from_static("migrate.takeover.notice");
     /// The silence step refused the evidence (`bound`, `granted`): outcome failed, with the
-    /// `reason` in the context.
+    /// `reason` in the context. The step's successful commit is audited as
+    /// `dhcp.scope.takeover`; this action records only its refusals.
     pub const TAKEOVER_SILENCE: AuditAction = AuditAction::from_static("migrate.takeover.silence");
     /// A rollback restored one chunk of a takeover job's before-images, with the items it
     /// left as found (`left`) in the context.

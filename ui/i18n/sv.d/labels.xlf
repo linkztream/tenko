@@ -1412,7 +1412,7 @@
       </unit>
       <unit id="audit.action.migrate.takeover.silence">
         <notes><note category="description">What the audit action migrate.takeover.silence is called in the audit log, on a record page and on the dashboard.</note></notes>
-        <segment><source>Refuse the silence of the source's DHCP servers</source><target>Avvisa tystnaden för källans DHCP-servrar</target></segment>
+        <segment><source>Refuse the proof that the source's DHCP servers are silent</source><target>Avvisa beviset att källans DHCP-servrar är tysta</target></segment>
       </unit>
       <unit id="audit.action.migrate.takeover.restore">
         <notes><note category="description">What the audit action migrate.takeover.restore is called in the audit log, on a record page and on the dashboard.</note></notes>
