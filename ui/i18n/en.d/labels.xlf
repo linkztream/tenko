@@ -1410,6 +1410,10 @@
         <notes><note category="description">What the audit action migrate.takeover.notice is called in the audit log, on a record page and on the dashboard.</note></notes>
         <segment><source>Report the state of the source's DHCP servers</source></segment>
       </unit>
+      <unit id="audit.action.migrate.takeover.silence">
+        <notes><note category="description">What the audit action migrate.takeover.silence is called in the audit log, on a record page and on the dashboard.</note></notes>
+        <segment><source>Refuse the silence of the source's DHCP servers</source></segment>
+      </unit>
       <unit id="audit.action.migrate.takeover.restore">
         <notes><note category="description">What the audit action migrate.takeover.restore is called in the audit log, on a record page and on the dashboard.</note></notes>
         <segment><source>Restore the state before a takeover</source></segment>

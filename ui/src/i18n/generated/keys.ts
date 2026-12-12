@@ -687,6 +687,7 @@ export type MessageKey =
   | "audit.action.migrate.takeover.adopt"
   | "audit.action.migrate.takeover.notice"
   | "audit.action.migrate.takeover.restore"
+  | "audit.action.migrate.takeover.silence"
   | "audit.action.nodes.roles"
   | "audit.action.scan.config.offer"
   | "audit.action.scan.config.update"
@@ -11132,6 +11133,7 @@ export const messageKeys: readonly MessageKey[] = [
   "audit.action.migrate.takeover.adopt",
   "audit.action.migrate.takeover.notice",
   "audit.action.migrate.takeover.restore",
+  "audit.action.migrate.takeover.silence",
   "audit.action.nodes.roles",
   "audit.action.scan.config.offer",
   "audit.action.scan.config.update",

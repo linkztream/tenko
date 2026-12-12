@@ -1015,9 +1015,11 @@ pub mod audit {
     /// A person started a run's window, binding its mirrors' configurations.
     pub const RUN_WINDOW: AuditAction = AuditAction::from_static("migrate.run.window");
     /// The takeover script's notice about the source's servers, with the notice's `state` in
-    /// the context; also the silence step's refusals of the evidence (`bound`, `granted`),
-    /// with their `reason` in the context.
+    /// the context.
     pub const TAKEOVER_NOTICE: AuditAction = AuditAction::from_static("migrate.takeover.notice");
+    /// The silence step refused the evidence (`bound`, `granted`): outcome failed, with the
+    /// `reason` in the context.
+    pub const TAKEOVER_SILENCE: AuditAction = AuditAction::from_static("migrate.takeover.silence");
     /// A rollback restored one chunk of a takeover job's before-images, with the items it
     /// left as found (`left`) in the context.
     pub const TAKEOVER_RESTORE: AuditAction = AuditAction::from_static("migrate.takeover.restore");
@@ -1030,7 +1032,7 @@ pub mod audit {
     /// actions (`dhcp.scope.prepare`, `dhcp.scope.takeover`, `dhcp.scope.revert`) are in
     /// [`crate::dhcp::audit`] and the zone actions (`dns.zone.flip`, `dns.zone.release`) in
     /// [`crate::dns::audit`], in the namespaces of what they change.
-    pub const ALL: [&AuditAction; 14] = [
+    pub const ALL: [&AuditAction; 15] = [
         &MIRROR_CREATE,
         &MIRROR_UPDATE,
         &MIRROR_DELETE,
@@ -1043,6 +1045,7 @@ pub mod audit {
         &RUN_CLOSE,
         &RUN_WINDOW,
         &TAKEOVER_NOTICE,
+        &TAKEOVER_SILENCE,
         &TAKEOVER_RESTORE,
         &TAKEOVER_ADOPT,
     ];
