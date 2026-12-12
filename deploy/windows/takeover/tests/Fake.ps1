@@ -64,7 +64,8 @@ function Get-FakeBatchRight {
     # logon right, the members a Group Policy names for it ($null while no policy defines it),
     # and other rights. Faults a test may set: an export or a configure that exits non-zero
     # (failOn 'export', 'merged' or 'configure', or 'applied' for a configure that applies the
-    # config and then exits 1); a plain export that shows the local value
+    # config and then exits 1, or 'unreadable' for a merged export that exits 0 and leaves no
+    # file); a plain export that shows the local value
     # under a policy not applied yet (stale) or the right's name in lower case (lower); a plain
     # export after a configure that lists the holders in reverse order (reorder); a configure
     # that applies nothing (ignore), drops an earlier holder (drop) or also changes another
@@ -105,6 +106,7 @@ function secedit {
     $head = @('[Unicode]', 'Unicode=yes', '[Version]', 'signature="$CHICAGO$"', 'Revision=1', '[Privilege Rights]')
     if ($list[0] -eq '/export') {
         $merged = $list -contains '/mergedpolicy'
+        if ($merged -and $b.failOn -eq 'unreadable') { return }
         $rights = [ordered]@{}
         # A failed export still leaves a file with the header alone, which reads as no holder and no policy.
         if ($b.failOn -eq $(if ($merged) { 'merged' } else { 'export' })) { $global:LASTEXITCODE = 1 }

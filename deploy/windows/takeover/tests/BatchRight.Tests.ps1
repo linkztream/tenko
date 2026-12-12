@@ -143,12 +143,22 @@ Describe 'The batch logon right on the mirror host' {
         if ($pattern -ne '/configure *') { Get-FakeConfigure | Should -BeNullOrEmpty }
     }
 
+    It 'throws and writes nothing when the merged-policy export under a policy exits 0 and leaves no file' {
+        # An export that cannot be read must not read as no policy and lead to a write under one.
+        $b.failOn = 'unreadable'
+        $b.policy = @('*S-1-5-32-544')
+        { Invoke-BatchRight } | Should -Throw
+        Get-FakeConfigure | Should -BeNullOrEmpty
+    }
+
     It 'throws when the database file cannot be deleted after the configure, and never configures over a database file that is left' {
         $b.lock = $true
         { Invoke-BatchRight } | Should -Throw
         @(Get-FakeConfigure).Count | Should -Be 1 -Because 'the throw follows the configure'
         # The file stays open: a later write that would reuse it must stop before the configure.
-        try { [void](Invoke-BatchRight -Sid 'S-1-5-21-1111111111-2222222222-3333333333-1106') } catch { $null = $_ }
+        $b.calls.Clear()
+        { Invoke-BatchRight -Sid 'S-1-5-21-1111111111-2222222222-3333333333-1106' } | Should -Throw
+        Get-FakeConfigure | Should -BeNullOrEmpty
     }
 
     It 'keeps the policy stop and its remedy when a work file cannot be removed after it' {
