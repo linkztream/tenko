@@ -204,8 +204,10 @@ the account holds it, every earlier holder still holds it, and every other user 
 unchanged, otherwise the step fails. Where a Group Policy defines the right for that host,
 the script never writes the local value: when the policy names the account and the host
 shows it held, the step passes; otherwise the step stops before any exporter is installed
-and names the host, the account and the right. Then add the account itself to that right
-in the policy, run `gpupdate /force` on the host and run the script again; if a policy was
+and names the host, the account and the right: the account does not hold the right on the
+host yet. Then add the account itself to that right in the policy if it is not there
+(`gpresult /h <file>` on the host shows which policy defines the right), run
+`gpupdate /force` on the host and run the script again; if a policy was
 just changed to stop defining the right, run `gpupdate /force` once more first. `-Reverse`,
 after the exporter is removed, and the finish remove the run account's batch logon right
 where no policy defines it, by the account's SID, also when the account is gone; otherwise
