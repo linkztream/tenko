@@ -1572,29 +1572,55 @@ $script:TkRemote = @{
         param([string]$TaskName)
         Start-ScheduledTask -TaskPath '\Tenko\' -TaskName $TaskName
     }
-    RemoveBatchRight      = {
-        # The right to log on as a batch job that the account holds for the task.
-        # Its work folder is the script's admin-only folder (made by ProtectDirectory first).
-        param([string]$Sid, [string]$Work)
-        $inf = Join-Path $Work 'rights.inf'
-        $null = secedit /export /cfg $inf /areas USER_RIGHTS
-        $lines = @(Get-Content -LiteralPath $inf)
-        $changed = $false
-        $out = foreach ($line in $lines) {
-            if ($line -like 'SeBatchLogonRight*') {
-                $parts = @(($line -split '=', 2)[1].Split(',') | ForEach-Object { $_.Trim() } | Where-Object { $_ -and $_ -ne "*$Sid" })
-                $changed = $true
-                'SeBatchLogonRight = ' + ($parts -join ',')
-            } else { $line }
+    SetBatchRight         = {
+        # 'Log on as a batch job' (SeBatchLogonRight) of one SID on this host, granted or
+        # removed through secedit in the script's admin-only work folder (made by
+        # ProtectDirectory first). Never written while a Group Policy defines the right, each
+        # write proven by a fresh export. Outcome: held, granted, removed, nothing or policy.
+        param([string]$Sid, [string]$Work, [bool]$Present)
+        $export = Join-Path $Work 'rights-export.inf'
+        $config = Join-Path $Work 'rights-config.inf'
+        $db = Join-Path $Work 'rights.sdb'
+        $holder = "*$Sid"
+        function Read-BatchRight {
+            # One export of the user rights: whether it has the right's line, its holders, every other line.
+            param([string[]]$Flags = @())
+            # secedit merges into an existing file, so a line of an earlier export could stay.
+            if (Test-Path -LiteralPath $export) { Remove-Item -LiteralPath $export -Force -ErrorAction Stop }
+            $null = secedit /export @Flags /cfg $export /areas USER_RIGHTS
+            if ($LASTEXITCODE -ne 0) { throw "secedit /export $Flags exited with $LASTEXITCODE on this host" }
+            $lines = @(Get-Content -LiteralPath $export)
+            $line = @($lines | Where-Object { $_ -match '^\s*SeBatchLogonRight\s*=' })
+            @{
+                Defined = $line.Count -gt 0
+                Holders = @($line | ForEach-Object { ($_ -split '=', 2)[1].Split(',') } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+                Others  = @($lines | Where-Object { $_ -notmatch '^\s*SeBatchLogonRight\s*=' })
+            }
         }
-        if ($changed) {
-            Set-Content -LiteralPath $inf -Value $out -Encoding Unicode
-            $null = secedit /configure /db (Join-Path $Work 'rights.sdb') /cfg $inf /areas USER_RIGHTS
+        try {
+            $before = Read-BatchRight
+            $policy = Read-BatchRight @('/mergedpolicy')
+            $held = $before.Holders -contains $holder
+            if ($policy.Defined) {
+                if (-not $Present) { $outcome = 'policy' }
+                elseif ($held -and $policy.Holders -contains $holder) { $outcome = 'held' }
+                else { throw "a Group Policy defines 'Log on as a batch job' (SeBatchLogonRight) on this host, and the account does not hold it there. Add the account itself to that right in the policy, run gpupdate /force on the host, then run the script again. If a policy was just changed to stop defining the right, run gpupdate /force once more first." }
+            } elseif ($held -eq $Present) {
+                $outcome = $(if ($Present) { 'held' } else { 'nothing' })
+            } else {
+                $want = @($before.Holders | Where-Object { $_ -ne $holder }) + @($(if ($Present) { $holder }))
+                Set-Content -LiteralPath $config -Encoding Unicode -Value @('[Unicode]', 'Unicode=yes', '[Version]', 'signature="$CHICAGO$"', 'Revision=1', '[Privilege Rights]', "SeBatchLogonRight = $($want -join ',')")
+                if (Test-Path -LiteralPath $db) { Remove-Item -LiteralPath $db -Force -ErrorAction Stop }
+                $null = secedit /configure /db $db /cfg $config /areas USER_RIGHTS
+                if ($LASTEXITCODE -ne 0) { throw "secedit /configure exited with $LASTEXITCODE on this host" }
+                $after = Read-BatchRight
+                if (@($want | Where-Object { $after.Holders -notcontains $_ }).Count -gt 0 -or ($after.Holders -contains $holder) -ne $Present -or ($after.Others -join "`n") -cne ($before.Others -join "`n")) { throw "the user rights on this host after the write of 'Log on as a batch job' are not the rights written" }
+                $outcome = $(if ($Present) { 'granted' } else { 'removed' })
+            }
+        } finally {
+            foreach ($file in $export, $config, $db) { if (Test-Path -LiteralPath $file) { Remove-Item -LiteralPath $file -Force -ErrorAction Stop } }
         }
-        $null = secedit /export /cfg $inf /areas USER_RIGHTS
-        $still = @(Get-Content -LiteralPath $inf | Where-Object { $_ -like 'SeBatchLogonRight*' -and $_ -like "*$Sid*" }).Count -gt 0
-        Remove-Item -LiteralPath $inf, (Join-Path $Work 'rights.sdb') -Force -ErrorAction SilentlyContinue
-        -not $still
+        @{ Outcome = $outcome }
     }
     SetDnsCredential      = {
         param([pscredential]$Credential, [bool]$Remove)
@@ -2321,7 +2347,8 @@ function Show-TkChangeList {
     foreach ($zone in $Readings.zones) { $lines += "  ${pdc}: backup of $($zone.name) with Export-DnsServerZone (kept)" }
     $lines += "  domain: the exporter's account $($script:TkMirrorAccount) ($(if ($Readings.kds) { 'group managed service account' } else { 'user with a random password' })) in DHCP Users (removed)"
     if (-not $Readings.mirror_host.tools) { $lines += "  $($Readings.mirror_host.name): the DHCP management tools added (removed)" }
-    foreach ($server in $Readings.dhcp) { $lines += "  $($Readings.mirror_host.name): the exporter's task for $($server.name) (removed with its token, state and batch logon right)" }
+    $lines += "  $($Readings.mirror_host.name): 'Log on as a batch job' for the exporter's account; where a Group Policy defines that right, the run stops until the policy gives it to the account (removed where no policy defines it, otherwise a warning)"
+    foreach ($server in $Readings.dhcp) { $lines += "  $($Readings.mirror_host.name): the exporter's task for $($server.name) (removed with its token and state)" }
     foreach ($zone in $Readings.zones) { $lines += "  every controller: Tenko added to the transfer list of $($zone.name), on $pdc to its notify list too (each controller's old lists restored)" }
     if ($Readings.dns_credential -eq 'create') { $lines += "  domain and every DHCP server: the DNS credential user $($script:TkDnsCredentialUser) (removed)" }
     if (@($Readings.zones | Where-Object { $_.update -eq 'Secure' }).Count -gt 0) { $lines += "  domain: Tenko's computer account $NodeName$ in $($Readings.computers), DNS/$NodeName.$($Readings.domain), AES only, no delegation (removed after the zones are set back)" }
@@ -2652,6 +2679,25 @@ function Get-TkPhase2 {
             Do = { if (-not $r.mirror_host.tools) { [void](Invoke-TkRemote -Server $mirrorHost -Name SetFeature -Arguments @('RSAT-DHCP', $true)) } }
             Undo = { if (-not $r.mirror_host.tools) { [void](Invoke-TkRemote -Server $mirrorHost -Name SetFeature -Arguments @('RSAT-DHCP', $false)) } }
         }
+        @{ Name = 'batch-right'
+            # Before every install of the exporter: a task whose account lacks the right never starts.
+            Again = { $installed = Get-TkField $State.Data.steps '2.exporter'; $script:TkTokens.Count -gt 0 -or $null -eq $installed -or $installed.state -ne 'done' }
+            Do = {
+                # The account the exporter installs with, made anew here where it is gone, so that it holds the grant.
+                if (-not $gmsa -and $null -eq $script:TkMirrorPassword) { $script:TkMirrorPassword = Add-TkRunAccount -State $State -Key 'mirror_account_sid' -Name $script:TkMirrorAccount -Gmsa $false -DhcpUsers $true }
+                $work = Protect-TkRemoteDirectory -Server $mirrorHost -Below @('takeover', 'work')
+                $sid = Assert-TkSid ([string](Get-TkField $State.Data.values 'mirror_account_sid'))
+                try { [void](Invoke-TkRemote -Server $mirrorHost -Name SetBatchRight -Arguments @($sid, $work, $true)) }
+                catch { throw "the exporter's account $account on ${mirrorHost}: $($_.Exception.Message)" }
+            }
+            Undo = {
+                $sid = [string](Get-TkField $State.Data.values 'mirror_account_sid')
+                if (-not $sid) { return }
+                $work = Protect-TkRemoteDirectory -Server $mirrorHost -Below @('takeover', 'work')
+                $result = Invoke-TkRemote -Server $mirrorHost -Name SetBatchRight -Arguments @((Assert-TkSid $sid), $work, $false) | Select-Object -Last 1
+                if ($result.Outcome -eq 'policy') { Write-Warning "a Group Policy defines, or has just stopped defining, 'Log on as a batch job' on $mirrorHost, so the script wrote nothing there: if $sid is on 'Log on as a batch job' in local policy after the next policy refresh, remove it there (secpol.msc, Local Policies, User Rights Assignment)" }
+            }
+        }
         @{ Name = 'exporter'
             # Installed again whenever this sitting minted tokens: a stopped reverse deleted the mirrors.
             Again = { $script:TkTokens.Count -gt 0 }
@@ -2678,11 +2724,6 @@ function Get-TkPhase2 {
                     $short = $server.name.Split('.')[0]
                     $result = Invoke-TkRemote -Server $mirrorHost -Name RemoveExporter -Arguments @($payloadDir, "Tenko DHCP mirror $short", "$mirrorDir\$short", $installerFile.Sha256) | Select-Object -Last 1
                     if ($result.Task) { throw "the exporter of $($server.name) is not fully removed from $mirrorHost" }
-                }
-                $sid = [string](Get-TkField $State.Data.values 'mirror_account_sid')
-                if ($sid) {
-                    $work = Protect-TkRemoteDirectory -Server $mirrorHost -Below @('takeover', 'work')
-                    if (-not (Invoke-TkRemote -Server $mirrorHost -Name RemoveBatchRight -Arguments @((Assert-TkSid $sid), $work) | Select-Object -Last 1)) { throw "the batch logon right of the exporter's account is still granted on $mirrorHost" }
                 }
             }
         }
@@ -4370,6 +4411,7 @@ function Get-TkPhase6 {
             }
         }
         ($phase2 | Where-Object { $_.Name -eq 'exporter' } | ForEach-Object { @{ Name = 'exporter'; Do = $_.Undo } })
+        ($phase2 | Where-Object { $_.Name -eq 'batch-right' } | ForEach-Object { @{ Name = 'batch-right'; Do = $_.Undo } })
         ($phase2 | Where-Object { $_.Name -eq 'mirror-account' } | ForEach-Object { @{ Name = 'mirror-account'; Do = $_.Undo } })
         @{ Name = 'dns-credential'; Do = { Clear-TkRunAccount -State $State -Key 'dns_user_sid' } }
         @{ Name = 'zone-objects'
