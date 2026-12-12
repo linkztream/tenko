@@ -1585,7 +1585,7 @@ $script:TkRemote = @{
         function Read-BatchRight {
             # One export of the user rights: whether it has the right's line, its holders, every other line.
             param([string[]]$Flags = @())
-            # secedit merges into an existing file, so a line of an earlier export could stay.
+            # A fresh file each time: a line an earlier export left must never pass for this one.
             if (Test-Path -LiteralPath $export) { Remove-Item -LiteralPath $export -Force -ErrorAction Stop }
             $null = secedit /export @Flags /cfg $export /areas USER_RIGHTS
             if ($LASTEXITCODE -ne 0) { throw "secedit /export $Flags exited with $LASTEXITCODE on this host" }
