@@ -14,6 +14,8 @@ BeforeAll {
     $script:earlier = @('*S-1-5-32-544', '*S-1-5-32-551')
     function Invoke-BatchRight {
         param([bool]$Present = $true, [string]$Sid = $script:sid)
+        # A remote session runs the block with this preference, where a failed command goes on.
+        $ErrorActionPreference = 'Continue'
         return @(& $script:TkRemote.SetBatchRight $Sid $script:world.batch.work $Present)[-1]
     }
     function Get-FakeConfigure { return @($script:world.batch.calls | Where-Object { $_ -like '/configure *' }) }
@@ -131,11 +133,14 @@ Describe 'The batch logon right on the mirror host' {
         @{ step = 'plain export'; failOn = 'export'; pattern = '/export *' }
         @{ step = 'merged-policy export'; failOn = 'merged'; pattern = '/export */mergedpolicy*' }
         @{ step = 'configure'; failOn = 'configure'; pattern = '/configure *' }
+        @{ step = 'configure, after it applied the config,'; failOn = 'applied'; pattern = '/configure *' }
     ) {
         $b.failOn = $failOn
+        # A failed merged-policy export must not read as no policy and lead to a write under one.
+        if ($failOn -eq 'merged') { $b.policy = @('*S-1-5-32-544') }
         { Invoke-BatchRight } | Should -Throw
         @($b.calls | Where-Object { $_ -like $pattern }).Count | Should -BeGreaterThan 0 -Because "the $step ran"
-        if ($failOn -ne 'configure') { Get-FakeConfigure | Should -BeNullOrEmpty }
+        if ($pattern -ne '/configure *') { Get-FakeConfigure | Should -BeNullOrEmpty }
     }
 
     It 'throws when the database file cannot be deleted after the configure, and never configures over a database file that is left' {
