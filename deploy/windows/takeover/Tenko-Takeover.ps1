@@ -1605,7 +1605,7 @@ $script:TkRemote = @{
             if ($policy.Defined) {
                 if (-not $Present) { $outcome = 'policy' }
                 elseif ($held -and $policy.Holders -contains $holder) { $outcome = 'held' }
-                else { throw "a Group Policy defines 'Log on as a batch job' (SeBatchLogonRight) on this host, and the account does not hold it there. Add the account itself to that right in the policy, run gpupdate /force on the host, then run the script again. If a policy was just changed to stop defining the right, run gpupdate /force once more first." }
+                else { throw "a Group Policy defines 'Log on as a batch job' (SeBatchLogonRight) on this host, and the account does not hold the right on this host yet. Add the account itself to that right in the policy if it is not there (the host's Resultant Set of Policy report shows which policy defines the right), run gpupdate /force on the host, then run the script again. If a policy was just changed to stop defining the right, run gpupdate /force once more first." }
             } elseif ($held -eq $Present) {
                 $outcome = $(if ($Present) { 'held' } else { 'nothing' })
             } else {
