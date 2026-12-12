@@ -1573,7 +1573,7 @@ $script:TkRemote = @{
         Start-ScheduledTask -TaskPath '\Tenko\' -TaskName $TaskName
     }
     RemoveBatchRight      = {
-        # The right to log on as a batch job that the task's registration granted the account.
+        # The right to log on as a batch job that the account holds for the task.
         # Its work folder is the script's admin-only folder (made by ProtectDirectory first).
         param([string]$Sid, [string]$Work)
         $inf = Join-Path $Work 'rights.inf'

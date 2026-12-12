@@ -45,13 +45,13 @@ the `DhcpServer` module and nothing else, and download nothing.
   `Administrators`, `DHCP Administrators` or `DnsAdmins`, or is SYSTEM, so a convenient
   misconfiguration fails loudly instead of running the task with rights it does not need.
   The account needs the right **Log on as a batch job** (`SeBatchLogonRight`) on the host
-  that runs the task, a group managed service account as much as a user. Registering the
-  task grants it, unless a Group Policy defines that right for the host: the policy then
-  replaces the grant (on a member server it holds Administrators, Backup Operators and
-  Performance Log Users by default), and the task cannot start (0x80070569). Add the
-  account, or a group it is in, to that right in the policy (User Rights Assignment), run
-  `gpupdate /force`, then install. The install checks the task's first start and stops with
-  this remedy when the right is missing.
+  that runs the task, a group managed service account as much as a user, before the
+  install: registering the task does not give it. Grant it to the account, or to a group it
+  is in, in the local security policy (`secpol.msc`, Local Policies, User Rights Assignment),
+  or, where a Group Policy defines that right for the host, in that policy (then run
+  `gpupdate /force`). Without the right the task never starts, and the install stops,
+  naming the task, the account and this right; event 101 in the task's history or event
+  4625 in the Security log confirms the cause.
 
 ## Installing
 
@@ -127,7 +127,7 @@ the `DhcpServer` module and nothing else, and download nothing.
    sequences; `-TaskName` and `-DataDir` override them. The server's name goes to the
    exporter in `config.json` (`computer`), and the task's arguments name only the script and
    the configuration file. The account needs the right to log on as a batch job on the
-   member server only, which registering the task grants. The takeover script installs this
+   member server only, granted there before the install. The takeover script installs this
    way through a remote session with `-SkipDryRun`: the dry run is left out, because inside
    that session the read of another server would be a second hop, and the task's own first
    run is the first read.
@@ -171,8 +171,11 @@ stores the token ends there with 0, without a read or a push: 0 means stored. 7 
 run stopped before it stored it, for example because the account is a member of a
 privileged group. 7, any other result, or none within 90 s fail the install, naming the
 result and the causes to check: a privileged group, the right to log on as a batch job, the
-account's profile or key that DPAPI needs. The exporter's log in `state\` says why. A token the controller refuses shows on the mirror
-card and as the task's last result 5.
+account's profile or key that DPAPI needs. The exporter's log in `state\` says why. A task
+that never started within the wait fails the install with the remedy for the right to log
+on as a batch job (see Requirements). A token the controller refuses shows on the mirror
+card and as the task's last result 5, which Task Scheduler's history shows as return code
+2147942405 (0x80070005).
 
 Other accounts on the server cannot decrypt `token.dpapi`; an administrator can, since an
 administrator can run code as the account. The account itself reads its token, and may

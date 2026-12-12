@@ -19,8 +19,8 @@
 
   The account is a member of DHCP Users and of no privileged group (plan section 2.1,
   point 4): a group managed service account (CORP\gmsa-mirror$, no password) or a user
-  account with a long random password (-Credential). It gets the right to log on as a
-  batch job when the task is registered.
+  account with a long random password (-Credential). It must hold the right to log on as a
+  batch job on this host before the install; the install stops when the task never starts.
 
   Run in an elevated PowerShell on the DHCP server, from the directory the two scripts
   were copied to after their digests were compared with SHA256SUMS of the release. With
@@ -104,9 +104,6 @@ $script:ExporterName = 'Tenko-DhcpMirror.ps1'
 $script:Interval = New-TimeSpan -Minutes 1
 $script:TimeLimit = New-TimeSpan -Minutes 5
 $script:WaitSeconds = 90
-# The task's last result when its account may not log on as a batch job (0x80070569,
-# ERROR_LOGON_TYPE_NOT_GRANTED).
-$script:BatchLogonRefused = [uint32]2147943785
 # The task's last result while a run is still going (SCHED_S_TASK_RUNNING).
 $script:TaskRunning = [uint32]0x41301
 # The exporter's own list: read and execute for Users, so that every task's account runs it.
@@ -480,10 +477,10 @@ function Install-Mirror {
         $since = Get-RunStart
         Start-ScheduledTask -TaskName $TaskName -TaskPath $TaskPath
         $result = Wait-TaskResult -TaskName $TaskName -TaskPath $TaskPath -Since $since
-        # Task Scheduler grants the right at the registration, but a Group Policy that defines
-        # the right replaces that grant at its next refresh, and the task then never starts.
-        if ($result -eq $script:BatchLogonRefused) {
-            throw "the task cannot start (0x80070569): $($accountInfo.name) may not log on as a batch job on this host, since a Group Policy defines 'Log on as a batch job' (SeBatchLogonRight) without it. Add the account, or a group it is in, to that right for this host (Computer Configuration, Windows Settings, Security Settings, Local Policies, User Rights Assignment), run gpupdate /force, then run the install again$(if ($null -ne $Token) { ' with the token; the plain token file was deleted' })"
+        # A run the account may not log on for never starts, and its refusal is no task result:
+        # the last run time stays before the start, the result at 0x41303 (has not run).
+        if ($null -eq $result -and (Get-ScheduledTaskInfo -TaskName $TaskName -TaskPath $TaskPath).LastRunTime -lt $since) {
+            throw "the task $TaskPath$TaskName never started under $($accountInfo.name). The usual cause: the account lacks 'Log on as a batch job' (SeBatchLogonRight) on this host, directly or through a group. Grant it in local security policy (Local Policies, User Rights Assignment), or in the Group Policy that defines the right for this host, then run the install again$(if ($null -ne $Token) { ' with the token; the plain token file was deleted' }). Event 101 in the task's history or event 4625 in the Security log confirms the cause"
         }
         $failed = 'the first run did not store the token; the plain file was deleted. Check that the account is in no privileged group, may log on as a batch job, and has a profile and key DPAPI can use; the exporter''s log in the state folder says why. Then run again with -PromptToken'
         if ($null -eq $result) {

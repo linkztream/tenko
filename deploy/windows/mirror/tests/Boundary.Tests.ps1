@@ -53,12 +53,13 @@
 #    | only": UNTESTABLE locally, it needs a second account to fail the decryption.
 # 12 | a pending token and the step 1 refusal / E runs / exit 7; no token.dpapi |
 #    | 'ends with 7 when it refuses before storing a pending token' | everywhere
-# 13 | LastRunTime before the start, or result 0x41301 / outcome read / keeps waiting; after
-#    | the wait a warning, pending file deleted, exit 1 | 'keeps waiting while <case>...' |
+# 13 | result 0x41301 / outcome read / keeps waiting; after the wait a warning, pending file
+#    | deleted, exit 1 | 'keeps waiting while <case>...' |
 #    | Windows, elevated (the contract says Linux, but an install reaches the outcome only
 #    | after creating the layout, which needs Administrators as owner; no smaller seam is named)
-# 14 | the account may not log on as a batch job / install / exit 1, pending file deleted, the
-#    | message names the right | 'stops naming the batch logon right...' | Windows, elevated
+# 14 | LastRunTime before the start after the wait (the task never started) / install / exit
+#    | 1, pending file deleted, the message names the right | 'stops naming the batch logon
+#    | right...' | Windows, elevated
 # 15 | config.json names another account's SID / re-install / refused, nothing touched |
 #    | 'refuses a re-install for another account...' | Windows, elevated (as row 13)
 # 16 | DataDir\forget present / E runs / only its own files in state deleted, no token stored,
@@ -1227,18 +1228,17 @@ Describe 'The installer on a real file system (elevated)' -Skip:(-not $elevated)
             ($onFile -band $right.AddFile) | Should -Not -Be 0 -Because 'the account writes its own files'
         }
 
-        It 'stops naming the batch logon right when the account may not log on as a batch job, and deletes the plain token' {
-            $script:TaskInfo = { [pscustomobject]@{ LastRunTime = (Get-Date).AddMinutes(10); LastTaskResult = [uint32]2147943785 } }
+        It 'stops naming the batch logon right when the task never starts, and deletes the plain token' {
+            $script:TaskInfo = { [pscustomobject]@{ LastRunTime = (Get-Date).AddHours(-1); LastTaskResult = [uint32]267011 } }
             $script:OnTaskStart = { $script:SeenPending = Test-Path -LiteralPath (Join-Path $script:Layout.DataDir 'token.pending') }
             $result = Invoke-Install -Layout $layout -Token 'tnk-boundary-token'
             $result.Error | Should -Not -BeNullOrEmpty
-            $result.Error.Exception.Message | Should -Match 'SeBatchLogonRight|Log on as a batch job'
+            $result.Error.Exception.Message | Should -Match 'never started.*SeBatchLogonRight'
             $script:SeenPending | Should -BeTrue -Because 'the token waited in the data directory'
             Test-Present (Join-Path $layout.DataDir 'token.pending') | Should -BeFalse
         }
 
         It 'keeps waiting while <Case>, then warns, deletes the plain token and fails' -ForEach @(
-            @{ Case = 'the last run is older than the install'; Info = { [pscustomobject]@{ LastRunTime = (Get-Date).AddHours(-1); LastTaskResult = [uint32]0 } } }
             @{ Case = 'the task still runs (0x41301)'; Info = { [pscustomobject]@{ LastRunTime = (Get-Date).AddMinutes(10); LastTaskResult = [uint32]0x41301 } } }
         ) {
             $script:TaskInfo = $Info
