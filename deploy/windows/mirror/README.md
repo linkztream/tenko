@@ -128,7 +128,9 @@ the `DhcpServer` module and nothing else, and download nothing.
    exporter in `config.json` (`computer`), and the task's arguments name only the script and
    the configuration file. The account needs the right to log on as a batch job on the
    member server only, granted there before the install. The takeover script installs this
-   way through a remote session with `-SkipDryRun`: the dry run is left out, because inside
+   way through a remote session with `-SkipDryRun`, after it grants the account that right
+   on the member server where no Group Policy defines it (where one does, it stops until the
+   policy gives the right to the account): the dry run is left out, because inside
    that session the read of another server would be a second hop, and the task's own first
    run is the first read.
 
