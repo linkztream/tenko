@@ -59,6 +59,94 @@ function ConvertTo-FakeSecure {
     return $secure
 }
 
+function Get-FakeBatchRight {
+    # The mirror host's user rights as secedit keeps them: the local holders of the batch
+    # logon right, the members a Group Policy names for it ($null while no policy defines it),
+    # and other rights. Faults a test may set: an export or a configure that exits non-zero
+    # (failOn 'export', 'merged' or 'configure'); a plain export that shows the local value
+    # under a policy not applied yet (stale) or the right's name in lower case (lower); a plain
+    # export after a configure that lists the holders in reverse order (reorder); a configure
+    # that applies nothing (ignore), drops an earlier holder (drop) or also changes another
+    # right (tamper); a database file the configure keeps open (lock, the handle in open).
+    return @{
+        work = ''
+        local = [System.Collections.ArrayList]@('*S-1-5-32-544', '*S-1-5-32-551')
+        policy = $null
+        others = [ordered]@{ SeNetworkLogonRight = '*S-1-1-0,*S-1-5-32-544'; SeRemoteInteractiveLogonRight = '*S-1-5-32-544'; SeServiceLogonRight = '*S-1-5-80-0' }
+        failOn = ''; stale = $false; lower = $false; reorder = $false; ignore = $false; drop = $false; tamper = $false; lock = $false; open = $null; configured = $false
+        # Every secedit command line, every config text a configure read, every break of the
+        # form secedit and the takeover's rules ask for, every call of the block.
+        calls = [System.Collections.ArrayList]@(); configs = [System.Collections.ArrayList]@(); faults = [System.Collections.ArrayList]@(); runs = [System.Collections.ArrayList]@()
+    }
+}
+
+function Get-FakeBatchHolder {
+    # The holders of the batch logon right in effect: a policy's members where one defines it.
+    $b = $script:world.batch
+    if ($null -ne $b.policy) { return @($b.policy) }
+    return @($b.local)
+}
+
+function secedit {
+    # secedit.exe of the mirror host against $script:world.batch. The files it writes and reads
+    # are real, UTF-16 LE with a BOM as secedit's own; the exit code is in $LASTEXITCODE.
+    $b = $script:world.batch
+    $list = [string[]]$args
+    [void]$b.calls.Add($list -join ' ')
+    $value = { param([string]$Flag) $i = [array]::IndexOf($list, $Flag); if ($i -ge 0 -and $i + 1 -lt $list.Count) { $list[$i + 1] } else { '' } }
+    $fault = { param([string]$Text) [void]$b.faults.Add("secedit $($list -join ' '): $Text") }
+    if ((& $value '/areas') -ne 'USER_RIGHTS') { & $fault 'not /areas USER_RIGHTS' }
+    foreach ($flag in '/cfg', '/db') {
+        $path = & $value $flag
+        if ($path -and -not $path.StartsWith($b.work + '\', [System.StringComparison]::OrdinalIgnoreCase)) { & $fault "$flag outside the work folder" }
+    }
+    $global:LASTEXITCODE = 0
+    $head = @('[Unicode]', 'Unicode=yes', '[Version]', 'signature="$CHICAGO$"', 'Revision=1', '[Privilege Rights]')
+    if ($list[0] -eq '/export') {
+        $merged = $list -contains '/mergedpolicy'
+        if ($b.failOn -eq $(if ($merged) { 'merged' } else { 'export' })) { $global:LASTEXITCODE = 1; return }
+        $rights = [ordered]@{}
+        if ($merged) {
+            # Only what a policy defines, in lower case as Windows writes it (lab, 2026-12-12).
+            $rights.seremoteinteractivelogonright = $b.others.SeRemoteInteractiveLogonRight
+            if ($null -ne $b.policy) { $rights.sebatchlogonright = @($b.policy) -join ',' }
+        } else {
+            $holders = @($(if ($null -ne $b.policy -and -not $b.stale) { $b.policy } else { $b.local }))
+            if ($b.reorder -and $b.configured) { [array]::Reverse($holders) }
+            foreach ($name in @($b.others.Keys)) {
+                $rights[$name] = $b.others[$name]
+                if ($name -eq 'SeNetworkLogonRight' -and $holders.Count -gt 0) { $rights[$(if ($b.lower) { 'sebatchlogonright' } else { 'SeBatchLogonRight' })] = $holders -join ',' }
+            }
+        }
+        $text = ($head + @($rights.Keys | ForEach-Object { "$_ = $($rights[$_])" })) -join "`r`n"
+        [System.IO.File]::WriteAllText((& $value '/cfg'), $text + "`r`n", [System.Text.Encoding]::Unicode)
+        return
+    }
+    if ($list[0] -ne '/configure') { & $fault 'neither an export nor a configure'; $global:LASTEXITCODE = 1; return }
+    $db = & $value '/db'
+    if (-not $db) { & $fault 'no /db' } elseif (Test-Path -LiteralPath $db) { & $fault 'the database file existed before the configure' }
+    if ($null -ne $b.policy) { & $fault 'a write while a Group Policy defines the right' }
+    $bytes = [System.IO.File]::ReadAllBytes((& $value '/cfg'))
+    if ($bytes.Count -lt 2 -or $bytes[0] -ne 0xFF -or $bytes[1] -ne 0xFE) { & $fault 'the config is not UTF-16 LE with a BOM' }
+    $text = [System.Text.Encoding]::Unicode.GetString($bytes).TrimStart([char]0xFEFF)
+    [void]$b.configs.Add($text)
+    $lines = @($text -split "`r?`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+    $holders = $null
+    if ($lines.Count -eq 7 -and ($lines[0..5] -join "`n") -ceq ($head -join "`n") -and $lines[6] -cmatch '^SeBatchLogonRight\s*=(.*)$') {
+        $holders = @($Matches[1].Split(',') | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+        foreach ($holder in $holders) { if ($holder -notmatch '^\*S-1-[0-9-]+$') { & $fault "the holder $holder is not a SID in secedit's form" } }
+    } else { & $fault "the config is not the six header lines and exactly one line of the right: $($lines -join ' | ')" }
+    if ($b.failOn -eq 'configure') { $global:LASTEXITCODE = 1; return }
+    if ($b.lock) { $b.open = [System.IO.File]::Open($db, 'Create', 'ReadWrite', 'None') } else { [System.IO.File]::WriteAllBytes($db, [byte[]]@(0)) }
+    if ($null -ne $holders -and -not $b.ignore) {
+        $b.local.Clear()
+        foreach ($holder in $holders) { [void]$b.local.Add($holder) }
+        if ($b.drop) { $b.local.Remove('*S-1-5-32-544') }
+    }
+    if ($b.tamper) { $b.others.SeServiceLogonRight += ',*S-1-5-21-1111111111-2222222222-3333333333-1999' }
+    $b.configured = $true
+}
+
 function Get-FakeWorld {
     $zones = [ordered]@{}
     # The PDC emulator's start of authority names per zone: the creating server, and the
@@ -101,7 +189,7 @@ function Get-FakeWorld {
         jobScopes = @{}; acksByScope = @{}; prompts = [System.Collections.ArrayList]@()
         forge = $null; creators = @{}; timersTamper = $false; stopFailsOn = ''; choices = 0; lastChoice = ''; objectAcl = @{}; quotaComputer = $false; ttlTamper = $false; zoneScope = @{}; integratedScope = @{}
         tasks = [System.Collections.ArrayList]@()
-        batchRight = $false
+        batch = (Get-FakeBatchRight)
         rsat = $true
         marker = $null
         markerThief = $false; markerPending = ''; finished = ''
@@ -299,13 +387,19 @@ function Invoke-FakeRemote {
             $keys = @($block.FindAll({ param($node) $node -is [System.Management.Automation.Language.HashtableAst] }, $true) | Where-Object { @($_.KeyValuePairs | ForEach-Object { $_.Item1.Extent.Text }) -contains 'Url' } | ForEach-Object { $_.KeyValuePairs | ForEach-Object { $_.Item1.Extent.Text } }) + 'Credential'
             foreach ($key in $keys) { if ($have -notcontains $key) { throw "A parameter cannot be found that matches parameter name '$key'." } }
             if (-not ($a[6] -is [securestring])) { throw 'the token reached the installer as something else than a SecureString' }
+            # The task's first run starts only for an account that holds the batch logon right.
+            if (@(Get-FakeBatchHolder) -notcontains "*$($w.accounts[$script:TkMirrorAccount])") { throw "the exporter's task for $($a[9]) never started: the account lacks 'Log on as a batch job' (SeBatchLogonRight) on this host" }
             if ($w.tasks -notcontains $a[7]) { [void]$w.tasks.Add($a[7]) }
             $w.exported[$a[9]] = $a[2]
-            $w.batchRight = $true
             @{ Stored = $true }
         }
         'RemoveExporter' { $w.tasks.Remove($a[1]); @{ Task = $false } }
-        'RemoveBatchRight' { $w.batchRight = $false; $true }
+        'SetBatchRight' {
+            # The script's own block against the secedit fake, in a test folder standing for the
+            # work folder it was given.
+            [void]$w.batch.runs.Add([pscustomobject]@{ Sid = $a[0]; Work = $a[1]; Present = $a[2] })
+            & $script:TkRemote.SetBatchRight $a[0] $w.batch.work $a[2]
+        }
         'StartExporter' { }
         'SetZoneLists' {
             $z = $w.zones[$a[0]][$s]
@@ -783,6 +877,7 @@ function Install-FakeWorld {
     param([string]$Installer = $script:ContractInstaller)
     $script:world = Get-FakeWorld
     $script:world.restoredFromBackup = @()
+    $script:world.batch.work = (New-Item -ItemType Directory -Path (Join-Path $TestDrive ([guid]::NewGuid().ToString()))).FullName
     $script:lastError = ''
     $script:TkDataRoot = Join-Path $TestDrive ([guid]::NewGuid().ToString())
     [void](New-Item -ItemType Directory -Path $script:TkDataRoot)

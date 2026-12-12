@@ -18,7 +18,7 @@ BeforeAll {
         $w = $script:world
         $zones = foreach ($zone in $w.zones.Keys) { foreach ($dc in 'dc1', 'dc2') { $z = $w.zones[$zone][$dc]; "$zone|$dc|$($z.Type)|$($z.Ds)|$($z.Update)|$($z.Transfer)|$($z.Notify)|$(@($z.Secondaries) -join ',')|$(@($z.NotifyServers) -join ',')" } }
         return (@($zones) + "services $($w.services.dc1.Status)/$($w.services.dc1.Start) $($w.services.dc2.Status)/$($w.services.dc2.Start)" +
-            "authorized $(@($w.authorized | Sort-Object) -join ',')" + "accounts $(@($w.accounts.Keys) -join ',')" + "gpo $($w.gpo)" + "tasks $(@($w.tasks) -join ',')" + "batch $($w.batchRight)" + "marker $($null -ne $w.marker)") -join "`n"
+            "authorized $(@($w.authorized | Sort-Object) -join ',')" + "accounts $(@($w.accounts.Keys) -join ',')" + "gpo $($w.gpo)" + "tasks $(@($w.tasks) -join ',')" + "batch $(@($w.batch.local) -join ',')" + "marker $($null -ne $w.marker)") -join "`n"
     }
     function Read-State { ConvertFrom-TkJson -Chars ([System.IO.File]::ReadAllText((Join-Path (Get-TkStateDir 'corp.example.test') 'state.json')).ToCharArray()) }
 }
@@ -74,7 +74,7 @@ Describe 'A whole run' {
 
     It 'calls on Windows exactly the blocks the finish is known to call, none that installs, removes, starts or restarts' {
         # A new remote call in the finish fails here until someone has decided that it belongs.
-        @($script:finishCalls | ForEach-Object { $_.Split('|')[1] } | Sort-Object -Unique) | Should -Be @('ProtectDirectory', 'ReadComputers', 'ReadDhcpInDirectory', 'ReadDhcpService', 'ReadDirectoryZones', 'ReadDomain', 'ReadFeature', 'ReadHardening', 'ReadLocalAdmins', 'ReadMarker', 'ReadProgramFiles', 'ReadZones', 'RemoveAccount', 'RemoveBatchRight', 'RemoveExporter', 'WriteMarker')
+        @($script:finishCalls | ForEach-Object { $_.Split('|')[1] } | Sort-Object -Unique) | Should -Be @('ProtectDirectory', 'ReadComputers', 'ReadDhcpInDirectory', 'ReadDhcpService', 'ReadDirectoryZones', 'ReadDomain', 'ReadFeature', 'ReadHardening', 'ReadLocalAdmins', 'ReadMarker', 'ReadProgramFiles', 'ReadZones', 'RemoveAccount', 'RemoveExporter', 'SetBatchRight', 'WriteMarker')
         foreach ($name in @($script:finishCalls | ForEach-Object { $_.Split('|')[1] } | Sort-Object -Unique)) { $script:TkRemote[$name].ToString() | Should -Not -Match '\b(Install|Uninstall|Add|Remove)-WindowsFeature\b|\b(Enable|Disable)-WindowsOptionalFeature\b|\b(Restart|Stop)-Computer\b|\bshutdown\b|\bdism\b|\b(Start|Set|Restart)-Service\b|\bAdd-DhcpServerInDC\b' -Because $name }
     }
 
@@ -222,6 +222,7 @@ Describe 'A failure at a step' {
         @{ step = '2.mirrors'; route = '^POST /migrate/mirrors$' }
         @{ step = '2.backups'; block = 'ExportDhcp' }
         @{ step = '2.mirror-account'; block = 'NewAccount' }
+        @{ step = '2.batch-right'; block = 'SetBatchRight' }
         @{ step = '2.exporter'; block = 'InstallExporter' }
         @{ step = '2.zone-lists'; block = 'SetZoneLists' }
         @{ step = '2.gpo'; block = 'NewGpo' }
@@ -256,6 +257,7 @@ Describe 'A failure at a step' {
     It 'stops at the finish''s <step> with exit 2, refuses -Reverse and resumes there' -ForEach @(
         @{ step = '6.tenko'; route = 'release$'; pre = { $script:world.failSkip = @($script:world.tzones.Keys).Count + 1 } }
         @{ step = '6.exporter'; block = 'RemoveExporter' }
+        @{ step = '6.batch-right'; block = 'SetBatchRight' }
         @{ step = '6.mirror-account'; block = 'RemoveAccount' }
         @{ step = '6.zone-objects'; block = 'RemoveZoneObject'; pre = { $script:world.directory += 'corp.example.test' } }
         @{ step = '6.mirrors'; route = '^DELETE /migrate/mirrors' }
