@@ -1589,7 +1589,7 @@ $script:TkRemote = @{
             if (Test-Path -LiteralPath $export) { Remove-Item -LiteralPath $export -Force -ErrorAction Stop }
             $null = secedit /export @Flags /cfg $export /areas USER_RIGHTS
             if ($LASTEXITCODE -ne 0) { throw "secedit /export $Flags exited with $LASTEXITCODE on this host" }
-            $lines = @(Get-Content -LiteralPath $export)
+            $lines = @(Get-Content -LiteralPath $export -ErrorAction Stop)
             $line = @($lines | Where-Object { $_ -match '^\s*SeBatchLogonRight\s*=' })
             @{
                 Defined = $line.Count -gt 0
@@ -1610,7 +1610,7 @@ $script:TkRemote = @{
                 $outcome = $(if ($Present) { 'held' } else { 'nothing' })
             } else {
                 $want = @($before.Holders | Where-Object { $_ -ne $holder }) + @($(if ($Present) { $holder }))
-                Set-Content -LiteralPath $config -Encoding Unicode -Value @('[Unicode]', 'Unicode=yes', '[Version]', 'signature="$CHICAGO$"', 'Revision=1', '[Privilege Rights]', "SeBatchLogonRight = $($want -join ',')")
+                Set-Content -LiteralPath $config -Encoding Unicode -ErrorAction Stop -Value @('[Unicode]', 'Unicode=yes', '[Version]', 'signature="$CHICAGO$"', 'Revision=1', '[Privilege Rights]', "SeBatchLogonRight = $($want -join ',')")
                 if (Test-Path -LiteralPath $db) { Remove-Item -LiteralPath $db -Force -ErrorAction Stop }
                 $null = secedit /configure /db $db /cfg $config /areas USER_RIGHTS
                 if ($LASTEXITCODE -ne 0) { throw "secedit /configure exited with $LASTEXITCODE on this host" }
