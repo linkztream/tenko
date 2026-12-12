@@ -2711,10 +2711,7 @@ function Get-TkPhase2 {
                 $mirrorDir = Protect-TkRemoteDirectory -Server $mirrorHost -Below @('takeover', 'mirror')
                 Copy-TkToServer -Server $mirrorHost -Files @($exporterFile, $installerFile) -Directory $payloadDir
                 $credential = $null
-                if (-not $gmsa) {
-                    if ($null -eq $script:TkMirrorPassword) { $script:TkMirrorPassword = Add-TkRunAccount -State $State -Key 'mirror_account_sid' -Name $script:TkMirrorAccount -Gmsa $false -DhcpUsers $true }
-                    $credential = [pscredential]::new($account, $script:TkMirrorPassword)
-                }
+                if (-not $gmsa) { $credential = [pscredential]::new($account, $script:TkMirrorPassword) }
                 foreach ($server in $r.dhcp) {
                     $short = $server.name.Split('.')[0]
                     $result = Invoke-TkRemote -Server $mirrorHost -Name InstallExporter -Arguments @($payloadDir, $url, $State.Data.mirrors[$server.name], $State.Data.tenko.fingerprint, $account, $credential, $script:TkTokens[$server.name], "Tenko DHCP mirror $short", "$mirrorDir\$short", $server.name, $installerFile.Sha256) | Select-Object -Last 1
