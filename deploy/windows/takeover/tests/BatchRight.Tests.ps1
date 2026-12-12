@@ -150,6 +150,13 @@ Describe 'The batch logon right on the mirror host' {
         # The file stays open: a later write that would reuse it must stop before the configure.
         try { [void](Invoke-BatchRight -Sid 'S-1-5-21-1111111111-2222222222-3333333333-1106') } catch { $null = $_ }
     }
+
+    It 'keeps the policy stop and its remedy when a work file cannot be removed after it' {
+        $b.policy = @('*S-1-5-32-544')
+        $b.lock = $true
+        $b.open = [System.IO.File]::Open((Join-Path $b.work 'rights.sdb'), 'Create', 'ReadWrite', 'None')
+        { Invoke-BatchRight } | Should -Throw -ExpectedMessage '*gpupdate /force*'
+    }
 }
 
 Describe 'The batch-right step' {
