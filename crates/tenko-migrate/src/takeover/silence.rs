@@ -37,7 +37,7 @@ use tenko_core::{
     ir::dhcp::{IrBinding, IrLeaseState},
     migrate::{
         Takeover, TakeoverId, TakeoverPartner, TakeoverState,
-        audit::TAKEOVER_NOTICE,
+        audit::{TAKEOVER_NOTICE, TAKEOVER_SILENCE},
         codes, mirror_object,
         plan::TakeoverPlan,
         run::RunRecord,
@@ -640,7 +640,7 @@ impl Silence {
                         let mut batch = WriteBatch::for_request(cx);
                         batch.idempotency = None;
                         let mut draft =
-                            AuditDraft::success(TAKEOVER_NOTICE, vec![mirror_object(mirror)]);
+                            AuditDraft::success(TAKEOVER_SILENCE, vec![mirror_object(mirror)]);
                         draft.outcome = AuditOutcome::Failed {
                             code: codes::TAKEOVER_NO_FINAL_PUSH.into(),
                         };

@@ -99,6 +99,7 @@ use tenko_core::{
     AddressId, AuthStrength, CodedError, DelegationId, HostId, InterfaceId, JobId, MacAddr,
     MirrorId, NodeId, PrefixId, Principal, RequestCtx, Revision, SessionId, SystemComponent,
     TableName, TenantId, Timestamp, UserId, VrfId,
+    audit::AuditOutcome,
     codec::{from_cbor, to_cbor},
     dhcp::{
         ClientKey, DdnsPolicy, Join, Scope,
@@ -122,7 +123,9 @@ use tenko_core::{
         },
     },
     migrate::{
-        SkippedItem, TakeoverCounts, TakeoverId, TakeoverPartner, TakeoverState, codes,
+        SkippedItem, TakeoverCounts, TakeoverId, TakeoverPartner, TakeoverState,
+        audit::{TAKEOVER_NOTICE, TAKEOVER_SILENCE},
+        codes,
         plan::TakeoverPlan,
         run::{RunMirror, RunWindow, Sitting, WindowMirror},
         tables::{RUN_PLANS, RUNS, TAKEOVER_IMAGES, TAKEOVERS},
@@ -992,6 +995,20 @@ impl Lab {
             .count()
     }
 
+    /// The records of `action` that failed with `migrate.takeover.no_final_push`.
+    async fn no_final_push_audits(&self, action: &str) -> usize {
+        let view = self.view().await;
+        (view.scan_typed(&AUDIT, KeyRange::all(), usize::MAX, false))
+            .expect("audit")
+            .into_iter()
+            .filter(|(_, record, _)| {
+                record.draft.action.as_str() == action
+                    && matches!(&record.draft.outcome,
+                        AuditOutcome::Failed { code } if code == codes::TAKEOVER_NO_FINAL_PUSH)
+            })
+            .count()
+    }
+
     async fn all_audits(&self) -> usize {
         let view = self.view().await;
         view.scan(AUDIT.name(), KeyRange::all(), usize::MAX, false)
@@ -1820,6 +1837,8 @@ async fn silence_needs_two_quiet_pushes_that_grant_nothing() {
         .await;
         let t0 = lab.clock.now();
         lab.notice().await.expect("noticed");
+        let notices = lab.audits(TAKEOVER_NOTICE.as_str()).await;
+        assert_eq!(notices, 1, "{case}: the notice is audited as a notice");
         pushes(&mut lab, t0).await;
         let (written, audits) = (lab.written().await, lab.all_audits().await);
         let (code, status, params) = refusal(lab.silence().await);
@@ -1837,6 +1856,16 @@ async fn silence_needs_two_quiet_pushes_that_grant_nothing() {
         assert_eq!(
             lab.all_audits().await,
             audits + usize::from(audited),
+            "{case}"
+        );
+        assert_eq!(
+            lab.no_final_push_audits(TAKEOVER_SILENCE.as_str()).await,
+            usize::from(audited),
+            "{case}: the refusal is audited as the silence step's"
+        );
+        assert_eq!(
+            lab.audits(TAKEOVER_NOTICE.as_str()).await,
+            notices,
             "{case}"
         );
         lab.assert_pending().await;
