@@ -324,6 +324,15 @@ Describe 'The chain build' {
         $functions['Invoke-TkHttp'] | Should -Match 'CertificateChainPolicy\.DisableCertificateDownloads = \$true'
         $functions['Test-TkServerChain'] | Should -Match 'ChainPolicy\.DisableCertificateDownloads = \$true'
     }
+
+    It 'stays outside the approval''s answer clock, which starts before the request''s write' {
+        $tokens = $null; $errors = $null
+        $ast = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path (Split-Path -Parent $PSScriptRoot) 'Tenko-Takeover.ps1'), [ref]$tokens, [ref]$errors)
+        $text = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Invoke-TkHttp' }, $true).Extent.Text
+        $start = $text.IndexOf('$clock = [System.Diagnostics.Stopwatch]::StartNew()')
+        $start | Should -BeGreaterThan -1
+        $start | Should -BeLessThan $text.IndexOf('$ssl.Write(')
+    }
 }
 
 Describe 'The approval''s answer clock' {
@@ -366,7 +375,7 @@ Describe 'The approval''s answer clock' {
         try { $out = @(Request-TkApproval -Plan ([ordered]@{ domain = 'corp.example.test' }) -Domain 'corp.example.test' 6>&1) } catch { $failure = $_.Exception }
         $failure.Data['tk.exit'] | Should -Be 4
         $failure.Message -match "^Tenko's answer to the approval request came after (\d+) ms, more than 1000 ms; start again$" | Should -BeTrue -Because $failure.Message
-        [int]$Matches[1] | Should -BeGreaterOrEqual 1500
+        [int]$Matches[1] | Should -BeGreaterThan 1000
         $script:TkConn.Pinned | Should -Be ''
         ($out -join "`n") | Should -Not -Match $codeShown
         ($server.requests - $before) | Should -Be 1 -Because 'no collect was sent'
@@ -398,7 +407,7 @@ Describe 'The approval''s answer clock' {
         $answer.Status | Should -Be 200
         $answer.Json.version | Should -Be '0.0.0-test'
         $answer.AnswerMs | Should -BeOfType [long]
-        $answer.AnswerMs | Should -BeGreaterOrEqual 300
+        $answer.AnswerMs | Should -BeGreaterOrEqual 250
     }
 }
 

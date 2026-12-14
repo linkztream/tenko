@@ -4518,7 +4518,7 @@ function Invoke-Takeover {
     if (Test-Path -LiteralPath $base) { $existing = @(Get-ChildItem -LiteralPath $base -Directory | Where-Object { Test-Path -LiteralPath (Join-Path $_.FullName 'state.json') } | ForEach-Object { $_.Name }) }
     $domain = $(if ($existing.Count -eq 1) { $existing[0] } else { '' })
     $nothing = 'nothing to reverse; nothing was changed'
-    if ($Reverse -and -not $DryRun -and $existing.Count -eq 0) { Exit-TkTakeover 1 $nothing }
+    if ($Reverse -and -not $DryRun -and $existing.Count -eq 0) { Exit-TkTakeover 1 'no run is recorded on this machine; nothing was changed (a run is reversed on the machine that started it)' }
     if (-not $domain) {
         $typed = (Read-TkAnswer "The domain to take over [$joined]").Trim().ToLowerInvariant().TrimEnd('.')
         $domain = $(if ($typed) { $typed } else { $joined })
