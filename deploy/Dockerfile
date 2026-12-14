@@ -120,7 +120,7 @@ RUN npm run build
 
 # Stage: the tenko binary (local development only), static for musl as in
 # .github/workflows/release.yml.
-FROM rust:1-slim-bookworm@sha256:ed2c95ca377d6571b124b05e75e01207973ded639dce7d5542eb7bcd797e32aa AS builder
+FROM rust:1-slim-bookworm@sha256:e7e97f5b70b6b2ddad4aa07a235d2cf56863618ea254483aebf9e93fbac6f3bc AS builder
 # musl-tools provides musl-gcc, which the C code of aws-lc-sys, ring and jemalloc (the
 # allocator of the musl binary) is built with for the musl target; jemalloc's build runs
 # make. Nothing else is needed (no cmake, perl or clang).
