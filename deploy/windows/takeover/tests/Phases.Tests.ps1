@@ -1626,6 +1626,30 @@ Describe 'A stop before the approval' {
         $(if (Test-Path -LiteralPath $script:statePath) { [System.IO.File]::ReadAllText($script:statePath) } else { '' }) | Should -BeExactly $file
     }
 
+    It '-Reverse with a typed domain that has no state file on a machine with the files of two other domains says that no run is recorded on this machine' {
+        # Another machine may hold a run of the typed domain with changes to undo.
+        $script:approvalFail = $script:slow
+        Invoke-FakeRun -Answers $script:FirstSitting | Should -Be 4
+        $script:approvalFail = $null
+        $state = Open-TkState -Domain 'other.example.test'
+        try { Save-TkState $state } finally { Close-TkState $state }
+        $otherPath = Join-Path (Get-TkStateDir 'other.example.test') 'state.json'
+        $typedPath = Join-Path (Get-TkStateDir 'absent.example.test') 'state.json'
+        $file = [Convert]::ToBase64String([System.IO.File]::ReadAllBytes($script:statePath))
+        $other = [Convert]::ToBase64String([System.IO.File]::ReadAllBytes($otherPath))
+        $script:world.prompts.Clear(); $script:world.calls.Clear(); $script:world.tenkoCalls.Clear(); $script:approvals = 0
+        Invoke-FakeRun -Reverse -Answers @('absent.example.test') | Should -Be 1
+        $script:lastError | Should -BeExactly 'no run is recorded on this machine; nothing was changed (a run is reversed on the machine that started it)'
+        @($script:world.prompts).Count | Should -Be 1
+        $script:world.prompts[0] | Should -BeLike 'The domain to take over*'
+        $script:world.calls | Should -BeNullOrEmpty -Because 'no session was opened'
+        $script:world.tenkoCalls | Should -BeNullOrEmpty
+        $script:approvals | Should -Be 0
+        Test-Path -LiteralPath $typedPath | Should -BeFalse
+        [Convert]::ToBase64String([System.IO.File]::ReadAllBytes($script:statePath)) | Should -BeExactly $file
+        [Convert]::ToBase64String([System.IO.File]::ReadAllBytes($otherPath)) | Should -BeExactly $other
+    }
+
     It '-Reverse on a run killed <case> goes on to the approval, as a recorded run does' -ForEach @(
         @{ case = 'inside a phase: its steps recorded, no phase'; keep = '2.*' }
         @{ case = 'after the approval''s save: no step, no phase'; keep = '' }

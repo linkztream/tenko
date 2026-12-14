@@ -4518,7 +4518,8 @@ function Invoke-Takeover {
     if (Test-Path -LiteralPath $base) { $existing = @(Get-ChildItem -LiteralPath $base -Directory | Where-Object { Test-Path -LiteralPath (Join-Path $_.FullName 'state.json') } | ForEach-Object { $_.Name }) }
     $domain = $(if ($existing.Count -eq 1) { $existing[0] } else { '' })
     $nothing = 'nothing to reverse; nothing was changed'
-    if ($Reverse -and -not $DryRun -and $existing.Count -eq 0) { Exit-TkTakeover 1 'no run is recorded on this machine; nothing was changed (a run is reversed on the machine that started it)' }
+    $noRun = 'no run is recorded on this machine; nothing was changed (a run is reversed on the machine that started it)'
+    if ($Reverse -and -not $DryRun -and $existing.Count -eq 0) { Exit-TkTakeover 1 $noRun }
     if (-not $domain) {
         $typed = (Read-TkAnswer "The domain to take over [$joined]").Trim().ToLowerInvariant().TrimEnd('.')
         $domain = $(if ($typed) { $typed } else { $joined })
@@ -4557,7 +4558,8 @@ function Invoke-Takeover {
         $noWayBack = 'the finish (phase 6) has started: there is no scripted way back, going back is manual work (README.md, after the finish); nothing was changed'
         if ($finishing -and $Reverse) { Exit-TkTakeover 1 $noWayBack }
         # A run that recorded nothing has nothing to undo: no question, no session, no approval.
-        if ($Reverse -and -not $data.run -and @($data.phases.Keys).Count -eq 0 -and @($data.steps.Keys).Count -eq 0) { Exit-TkTakeover 1 $nothing }
+        # A domain with no state file here may have a run on another machine.
+        if ($Reverse -and -not $data.run -and @($data.phases.Keys).Count -eq 0 -and @($data.steps.Keys).Count -eq 0) { Exit-TkTakeover 1 $(if ($existing -contains $domain) { $nothing } else { $noRun }) }
         if ($finishing -and -not $phase) { Write-TkNote "The takeover of $domain is finished; nothing is left to run."; return 0 }
         if (-not $Reverse -and $latest) {
             Write-TkNote "A run of $domain against Tenko at $($data.tenko.host):$($data.tenko.port) exists; the next phase is $phase, the latest done or failed ${latest}."
