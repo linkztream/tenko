@@ -146,7 +146,9 @@ the exporter runs on (from the domain's member servers), and for Tenko's address
 name under the domain (`tenko.corp.example.test`), whose first label is the node's name in
 the zones: a name no computer account or service principal name of the domain holds, and
 that resolves to the node only. A resumed run reads the domain and the address from its
-state file. You confirm by typing the domain's name: the change list before the first
+state file. After a stop before the approval (a refused or late approval, a closed console)
+the next start takes the domain from the state file, asks everything else again, and
+confirms the change list again with the same run. You confirm by typing the domain's name: the change list before the first
 change, the DNS window before phase 4 (the script shows who started the window and when,
 according to Tenko), the finish (below), and, in the reverse of phase 4, the records Tenko added
 (below). The DNS window's confirmation carries the DHCP window's warning in its own prompt,
@@ -180,7 +182,7 @@ apart, the DHCP window's Continue is a fourth confirmation.
 |---|---|
 | none | Runs or resumes the next phase; when a run exists, offers to reverse its latest phase instead, until the finish has started |
 | `-DryRun` | Discovers and prints the change list and the warnings; changes nothing on Windows and contacts no Tenko |
-| `-Reverse` | Undoes the latest phase done or failed, both halves; run again to walk one more phase back. A reverse that stops leaves its phase failed, to resume or to reverse again. Refused with exit 1 once the finish has started |
+| `-Reverse` | Undoes the latest phase done or failed, both halves; run again to walk one more phase back. A reverse that stops leaves its phase failed, to resume or to reverse again. Refused with exit 1 once the finish has started. On a run with nothing recorded (no state file, or one written before the first approval) it says "nothing to reverse; nothing was changed", exit 1, and asks nothing; the run's marker stays |
 
 ## The phases
 
@@ -461,6 +463,18 @@ controller's address only when this sitting's own discovery reports it (exit 4 o
 and a later sitting compares the DC locator's answer and the controllers' addresses with the
 discovery's before it opens any session. A later sitting does not read a DHCP server whose
 service this run stopped; it takes what the state file recorded of it.
+
+A run abandoned before its first phase keeps its marker, and every other machine is refused
+until the marker is gone; so is a marker an earlier version of the script left without a
+state file. `-Reverse` does not release it. Release it by hand only when no run is in
+progress: read the marker on the PDC emulator
+(`Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Tenko\Takeover'`); on the machine its `Host`
+value names, check that no copy of the script runs and that
+`%ProgramData%\Tenko\takeover\<domain>\state.json` is missing or records no phase. Where the
+marker has a `Pending` value, or the state a phase, the run has changed something: run the
+script or `-Reverse` on that machine instead. Otherwise remove the run's three values on the
+PDC emulator, and keep a `Finished` value if there is one:
+`Remove-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Tenko\Takeover' -Name Run, Host, Time`.
 
 The delegated session's secret and the passwords the script makes are held as SecureStrings
 and never reach a cmdlet, so that module logging and transcription do not record them; while

@@ -1957,6 +1957,12 @@ function Get-TkStateDir {
     return Join-Path (Join-Path (Join-Path $script:TkDataRoot 'Tenko') 'takeover') $Domain
 }
 
+function Get-TkFreshState {
+    # A first sitting's state: the run's id, nothing read, no phase.
+    param([string]$Domain, [string]$Id)
+    return [ordered]@{ format = 1; id = $Id; version = $script:TkVersion; domain = $Domain; tenko = [ordered]@{}; readings = $null; plan = $null; run = ''; phases = [ordered]@{}; steps = [ordered]@{}; values = [ordered]@{}; mirrors = [ordered]@{}; jobs = [ordered]@{} }
+}
+
 function Open-TkState {
     # Creates or reads the run's state and holds its lock: every level below %ProgramData%
     # owned and written by SYSTEM and Administrators only, else exit 1 before anything is read.
@@ -1971,7 +1977,7 @@ function Open-TkState {
         Exit-TkTakeover 1 "another run of the script holds $dir; let it finish first"
     }
     $path = Join-Path $dir 'state.json'
-    $state = [ordered]@{ format = 1; id = [guid]::NewGuid().ToString(); version = $script:TkVersion; domain = $Domain; tenko = [ordered]@{}; readings = $null; plan = $null; run = ''; phases = [ordered]@{}; steps = [ordered]@{}; values = [ordered]@{}; mirrors = [ordered]@{}; jobs = [ordered]@{} }
+    $state = Get-TkFreshState -Domain $Domain -Id ([guid]::NewGuid().ToString())
     if (Test-Path -LiteralPath $path) {
         $state = ConvertFrom-TkJson -Chars ([System.IO.File]::ReadAllText($path).ToCharArray())
     }
@@ -4511,6 +4517,8 @@ function Invoke-Takeover {
     $base = Join-Path (Join-Path $script:TkDataRoot 'Tenko') 'takeover'
     if (Test-Path -LiteralPath $base) { $existing = @(Get-ChildItem -LiteralPath $base -Directory | Where-Object { Test-Path -LiteralPath (Join-Path $_.FullName 'state.json') } | ForEach-Object { $_.Name }) }
     $domain = $(if ($existing.Count -eq 1) { $existing[0] } else { '' })
+    $nothing = 'nothing to reverse; nothing was changed'
+    if ($Reverse -and -not $DryRun -and $existing.Count -eq 0) { Exit-TkTakeover 1 $nothing }
     if (-not $domain) {
         $typed = (Read-TkAnswer "The domain to take over [$joined]").Trim().ToLowerInvariant().TrimEnd('.')
         $domain = $(if ($typed) { $typed } else { $joined })
@@ -4548,6 +4556,8 @@ function Invoke-Takeover {
         $finishing = @($data.steps.Keys | Where-Object { $_ -like '6.*' }).Count -gt 0
         $noWayBack = 'the finish (phase 6) has started: there is no scripted way back, going back is manual work (README.md, after the finish); nothing was changed'
         if ($finishing -and $Reverse) { Exit-TkTakeover 1 $noWayBack }
+        # A run that recorded nothing has nothing to undo: no question, no session, no approval.
+        if ($Reverse -and -not $data.run -and @($data.phases.Keys).Count -eq 0 -and @($data.steps.Keys).Count -eq 0) { Exit-TkTakeover 1 $nothing }
         if ($finishing -and -not $phase) { Write-TkNote "The takeover of $domain is finished; nothing is left to run."; return 0 }
         if (-not $Reverse -and $latest) {
             Write-TkNote "A run of $domain against Tenko at $($data.tenko.host):$($data.tenko.port) exists; the next phase is $phase, the latest done or failed ${latest}."
@@ -4620,6 +4630,9 @@ function Invoke-Takeover {
         $marker = Invoke-TkRemote -Server $data.readings.pdc -Name ReadMarker -Arguments @($script:TkMarkerKey) | Select-Object -Last 1
         if ($null -ne $marker -and $marker.Run -and $marker.Run -ne $data.id -and [string]$marker.Pending) { Complete-TkMarkedBarrier -Readings $readings -Pending ([string]$marker.Pending) }
         if ($null -ne $marker -and $marker.Run -and $marker.Run -ne $data.id) { Exit-TkTakeover 1 "another run ($($marker.Run) from $($marker.Host) at $($marker.Time)) is recorded on $($data.readings.pdc); it must end first, or be reversed before its finish" }
+        # The id on disk before the marker names it: a stop before the approval's save leaves a
+        # first sitting that passes its own marker.
+        if (-not (Test-Path -LiteralPath $state.Path)) { Save-TkState @{ Path = $state.Path; Data = (Get-TkFreshState -Domain $domain -Id $data.id) } }
         [void](Invoke-TkRemote -Server $data.readings.pdc -Name WriteMarker -Arguments @($script:TkMarkerKey, $data.id, [System.Environment]::MachineName, $false))
         $marker = Invoke-TkRemote -Server $data.readings.pdc -Name ReadMarker -Arguments @($script:TkMarkerKey) | Select-Object -Last 1
         if ($null -eq $marker -or $marker.Run -ne $data.id) { Exit-TkTakeover 1 "another run wrote its marker on $($data.readings.pdc) at the same time; let one of them go on" }
