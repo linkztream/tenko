@@ -336,6 +336,28 @@ Describe 'The record read block' {
     }
 }
 
+Describe 'The domain read block' {
+    # Windows PowerShell 5.1 on a controller returns $null from Get-KdsRootKey in a domain
+    # without a root key, and @($null) counts one.
+    BeforeEach {
+        function Get-ADDomain { [pscustomobject]@{ DNSRoot = 'corp.example.test'; NetBIOSName = 'CORP'; DomainSID = 'S-1-5-21-1-2-3'; PDCEmulator = 'dc1.corp.example.test'; DistinguishedName = 'DC=corp,DC=example,DC=test'; ComputersContainer = 'CN=Computers,DC=corp,DC=example,DC=test' } }
+        function Get-ADForest { [pscustomobject]@{ RootDomain = 'corp.example.test' } }
+        function Get-ADRootDSE { [pscustomobject]@{ configurationNamingContext = 'CN=Configuration,DC=corp,DC=example,DC=test' } }
+        function Get-ADObject { [pscustomobject]@{ 'ms-DS-MachineAccountQuota' = 0 } }
+        function Get-ADDomainController { }
+    }
+
+    It 'reads no root key where the key read returns null' {
+        function Get-KdsRootKey { $null }
+        (& $script:TkRemote.ReadDomain | Where-Object { $_.Kind -eq 'domain' }).Kds | Should -BeFalse
+    }
+
+    It 'reads a root key where the domain holds one' {
+        function Get-KdsRootKey { [pscustomobject]@{ KeyId = [guid]::Empty } }
+        (& $script:TkRemote.ReadDomain | Where-Object { $_.Kind -eq 'domain' }).Kds | Should -BeTrue
+    }
+}
+
 Describe 'The restore block' {
     # Run here against a test folder for the DNS server's own: the export is staged under its
     # own name and checked by its SHA-256 before the zone is touched.

@@ -1286,7 +1286,8 @@ $script:TkRemote = @{
             ForestRoot         = [string]$forest.RootDomain
             Configuration      = [string](Get-ADRootDSE).configurationNamingContext
             Quota              = [string](Get-ADObject -Identity $domain.DistinguishedName -Properties 'ms-DS-MachineAccountQuota').'ms-DS-MachineAccountQuota'
-            Kds                = @(Get-KdsRootKey).Count -gt 0
+            # Without a root key the read returns $null, and @($null) counts one.
+            Kds                = @(Get-KdsRootKey | Where-Object { $_ }).Count -gt 0
         }
         Get-ADDomainController -Filter * | ForEach-Object {
             @{ Kind = 'controller'; Name = ([string]$_.HostName).ToLowerInvariant(); IPv4 = [string]$_.IPv4Address; IPv6 = [string]$_.IPv6Address; Gc = [bool]$_.IsGlobalCatalog }
