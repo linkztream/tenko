@@ -7,6 +7,7 @@ All notable changes to Tenko DDI are recorded here, one section per release, in 
 ### Fixed
 
 - The Windows takeover script grants its exporter's account the right **Log on as a batch job** (`SeBatchLogonRight`) on the member server that runs the exporter, in a step of its own just before the exporter is installed. Before, the exporter's task never started on a host where nothing had granted that right, and the install stopped. The script never writes that right while a Group Policy defines it for the host: it then passes only when the policy names the account and the host shows it held, and otherwise stops before any exporter is installed, naming the host, the account and the remedy (add the account itself to the right in the policy, run `gpupdate /force` on the host, run the script again). `-Reverse` and the finish remove the right from the account's SID where no policy defines it, and otherwise warn, naming the SID.
+- The Windows takeover script no longer takes a domain without a KDS root key for one that has a key. In such a domain it planned a group managed service account for the exporter and would have stopped in phase 2, after the approval, when the account could not be made; it now plans and creates the user account with a random password. A run that an earlier script started in such a domain keeps its recorded reading: run `-Reverse`, then start again.
 
 ## [0.0.12-rc.10] - 2026-12-12
 
