@@ -326,6 +326,82 @@ Describe 'The chain build' {
     }
 }
 
+Describe 'The approval''s answer clock' {
+    # The bound counts from the request's write to the answer read: the key leaves the process
+    # only in the request, so a slow certificate check before it gives an interceptor nothing.
+    BeforeEach {
+        Use-TestConnection
+        $script:TkVersion = '0.0.0-test'
+        $script:TkApprovalAnswerMs = 1000
+        $server.delayMs = 0
+        $server.queue.Clear()
+        $nonce = ConvertTo-TkBase64Url ([byte[]](1..32))
+        $server.queue.Enqueue((Get-TestAnswer -Status 201 -Body "{`"id`":`"0190d1c2-0000-7000-8000-00000000a001`",`"nonce`":`"$nonce`"}"))
+        $server.queue.Enqueue((Get-TestAnswer -Body '{"secret":"tnka_0123456789abcdefABCDEF","delegation":"0190d1c2-0000-7000-8000-00000000d001"}'))
+        $codeShown = '(?m)^    [0-9A-Z]{4}-[0-9A-Z]{4}-[0-9A-Z]{4}-[0-9A-Z]{4}$'
+    }
+    AfterEach {
+        $script:TkApprovalAnswerMs = 5000
+        $server.delayMs = 0
+        $server.queue.Clear()
+        $script:TkConn.Session = $null
+    }
+
+    It 'lets the approval go on and show its code when the certificate check takes longer than the bound and the answer comes at once' {
+        Mock Test-TkServerChain -ParameterFilter { $true } {
+            Start-Sleep -Milliseconds 1500
+            @{ Ok = ($Pinned -eq '' -or $Pinned -eq $caPin); RootSha256 = $caPin; Failure = 'the chain ends in another root than the pinned one'; MachineTrusted = $false }
+        }
+        $out = @(Request-TkApproval -Plan ([ordered]@{ domain = 'corp.example.test' }) -Domain 'corp.example.test' 6>&1)
+        $out[-1] | Should -Be '0190d1c2-0000-7000-8000-00000000d001'
+        ($out -join "`n") | Should -Match $codeShown
+        $script:TkConn.Pinned | Should -Be $caPin
+    }
+
+    It 'stops with exit 4 and the measured time when the answer comes later than the bound after the request; nothing is pinned, no code is shown' {
+        $server.delayMs = 1500
+        $before = $server.requests
+        $failure = $null
+        $out = @()
+        try { $out = @(Request-TkApproval -Plan ([ordered]@{ domain = 'corp.example.test' }) -Domain 'corp.example.test' 6>&1) } catch { $failure = $_.Exception }
+        $failure.Data['tk.exit'] | Should -Be 4
+        $failure.Message -match "^Tenko's answer to the approval request came after (\d+) ms, more than 1000 ms; start again$" | Should -BeTrue -Because $failure.Message
+        [int]$Matches[1] | Should -BeGreaterOrEqual 1500
+        $script:TkConn.Pinned | Should -Be ''
+        ($out -join "`n") | Should -Not -Match $codeShown
+        ($server.requests - $before) | Should -Be 1 -Because 'no collect was sent'
+    }
+
+    It 'stops with exit 4 and shows no code when the answer''s time is <case>' -ForEach @(
+        @{ case = 'missing'; time = @{} }
+        @{ case = 'not a number'; time = @{ AnswerMs = '12' } }
+    ) {
+        $script:TkConn.LastTls = @{ Ok = $true; RootSha256 = $caPin; Failure = ''; MachineTrusted = $false }
+        $nonce = ConvertTo-TkBase64Url ([byte[]](1..32))
+        $script:answered = @{ Status = 201; Json = @{ id = '0190d1c2-0000-7000-8000-00000000a001'; nonce = $nonce }; Text = ''; Code = ''; Detail = '' } + $time
+        Mock Invoke-TkHttp { $script:answered }
+        Mock Read-TkAnswer { 'n' }
+        $failure = $null
+        $out = @()
+        try { $out = @(Request-TkApproval -Plan ([ordered]@{ domain = 'corp.example.test' }) -Domain 'corp.example.test' 6>&1) } catch { $failure = $_.Exception }
+        $failure.Data['tk.exit'] | Should -Be 4
+        ($out -join "`n") | Should -Not -Match $codeShown
+        $script:TkConn.Pinned | Should -Be ''
+    }
+
+    It 'is one more field of every answer, which keeps the fields it had' {
+        $server.queue.Clear()
+        $server.delayMs = 300
+        $server.answer = Get-TestAnswer -Body '{"version":"0.0.0-test"}'
+        $answer = Invoke-TkHttp -Method GET -Path '/api/v1/health' -NoSession
+        @($answer.Keys | Sort-Object) | Should -Be @('AnswerMs', 'Code', 'Detail', 'Json', 'Status', 'Text')
+        $answer.Status | Should -Be 200
+        $answer.Json.version | Should -Be '0.0.0-test'
+        $answer.AnswerMs | Should -BeOfType [long]
+        $answer.AnswerMs | Should -BeGreaterOrEqual 300
+    }
+}
+
 Describe 'A slow answer' {
     # Last, since the server keeps sleeping after the client gave up.
     It 'is read when the call names a longer cap than one request''s' {
