@@ -812,6 +812,8 @@ function Invoke-TkHttp {
         if ($null -ne $Body) { $buffer.Write($Body, 0, $Body.Length) }
         $request = $buffer.ToArray()
         [System.Array]::Clear($buffer.GetBuffer(), 0, [int]$buffer.Length)
+        # The answer's time counts from the request's write, the handshake's outside it.
+        $clock = [System.Diagnostics.Stopwatch]::StartNew()
         $ssl.Write($request, 0, $request.Length)
         [System.Array]::Clear($request, 0, $request.Length)
         $ssl.Flush()
@@ -825,7 +827,10 @@ function Invoke-TkHttp {
             $answer.Write($chunk, 0, $read)
             if ($answer.Length -gt $script:TkHttpMaxBytes + 65536) { throw "Tenko's answer is larger than $($script:TkHttpMaxBytes / 1MB) MiB" }
         }
-        return (ConvertFrom-TkHttpAnswer -Bytes $answer.ToArray() -Pem:$Pem)
+        $answerMs = $clock.ElapsedMilliseconds
+        $result = ConvertFrom-TkHttpAnswer -Bytes $answer.ToArray() -Pem:$Pem
+        $result.AnswerMs = $answerMs
+        return $result
     } catch [System.IO.IOException] {
         # A read that waited out the stream's timeout ends here.
         if ($watch.ElapsedMilliseconds -ge $TimeoutMs) { throw $late }
@@ -980,14 +985,14 @@ function Request-TkApproval {
         $point = Get-TkPublicPoint $key
         $user = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
         $body = ConvertTo-TkApprovalBody -Plan $Plan -Key $point -Machine ([System.Environment]::MachineName) -User $user
-        $watch = [System.Diagnostics.Stopwatch]::StartNew()
         $answer = Invoke-TkHttp -Method POST -Path '/api/v1/auth/approvals' -Body $body -NoSession
-        $elapsed = $watch.ElapsedMilliseconds
+        $elapsed = Get-TkField $answer 'AnswerMs'
         $tls = $script:TkConn.LastTls
         if ($answer.Status -ne 201) {
             $hint = $(if ($answer.Code -eq 'tls.no_internal_ca') { ' (Tenko does not serve its own certificate authority on this port: the approval needs Tenko''s own TLS, not a proxy)' } else { '' })
             Exit-TkTakeover 1 "Tenko refused the approval request: $($answer.Status) $($answer.Code) $($answer.Detail)$hint"
         }
+        if ($elapsed -isnot [long]) { Exit-TkTakeover 4 "the time of Tenko's answer to the approval request was not measured; start again" }
         if ($elapsed -gt $script:TkApprovalAnswerMs) { Exit-TkTakeover 4 "Tenko's answer to the approval request came after $elapsed ms, more than $($script:TkApprovalAnswerMs) ms; start again" }
         $id = [string](Get-TkField $answer.Json 'id')
         $nonceText = [string](Get-TkField $answer.Json 'nonce')
