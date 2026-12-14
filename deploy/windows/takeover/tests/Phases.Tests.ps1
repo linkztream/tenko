@@ -1468,6 +1468,165 @@ Describe 'The refusals' {
     }
 }
 
+Describe 'A stop before the approval' {
+    # The run's id is on disk before the marker names it: a state that holds the id and
+    # nothing read. A sitting that ends before the approval's save starts again as a first
+    # sitting with the same id and passes its own marker.
+    BeforeEach {
+        Install-FakeWorld
+        $script:approvalFail = $null
+        $script:approvals = 0
+        Mock Request-TkApproval { $script:approvals++; if ($null -ne $script:approvalFail) { & $script:approvalFail }; $script:TkConn.Pinned = ('ab' * 32); '0190d1c2-0000-7000-8000-00000000b001' }
+        $script:statePath = Join-Path (Get-TkStateDir 'corp.example.test') 'state.json'
+        # A first sitting's answers but the domain, which the state's folder names.
+        $script:Restart = @($script:FirstSitting | Select-Object -Skip 1)
+        $script:slow = { Exit-TkTakeover 4 "Tenko's answer to the approval request came after 11113 ms, more than 5000 ms; start again" }
+    }
+
+    It 'reads the fresh state saved with its id back as a first sitting: nothing read, no plan, no address, no phase, no step' {
+        $state = Open-TkState -Domain 'corp.example.test'
+        try { $id = $state.Data.id; Save-TkState $state } finally { Close-TkState $state }
+        $state = Open-TkState -Domain 'corp.example.test'
+        try { $data = $state.Data } finally { Close-TkState $state }
+        $data.id | Should -Be $id
+        $null -eq $data.readings | Should -BeTrue
+        $null -eq $data.plan | Should -BeTrue
+        $data.run | Should -Be ''
+        $data.tenko | Should -BeOfType [System.Collections.IDictionary]
+        $data.tenko.Contains('host') | Should -BeFalse
+        Get-TkNextPhase $data.phases | Should -Be '2'
+        Get-TkLatestPhase $data.phases | Should -Be ''
+        @($data.steps.Keys).Count | Should -Be 0
+        @($data.values.Keys).Count | Should -Be 0
+        { Assert-TkStateShape $data } | Should -Not -Throw
+    }
+
+    It 'has the run''s id on disk, and nothing read, when the marker is written' {
+        $script:atMarker = [System.Collections.ArrayList]::new()
+        Mock Invoke-TkRemote -ParameterFilter { $Name -eq 'WriteMarker' -and -not $Arguments[3] } {
+            [void]$script:atMarker.Add(@{ Run = $Arguments[1]; File = $(if (Test-Path -LiteralPath $script:statePath) { [System.IO.File]::ReadAllText($script:statePath) } else { '' }) })
+            Invoke-FakeRemote -Server $Server -Name $Name -Arguments $Arguments
+        }
+        Invoke-FakeRun -Answers $script:FirstSitting | Should -Be 3 -Because $script:lastError
+        $script:atMarker.Count | Should -Be 1
+        $script:atMarker[0].File | Should -Not -BeNullOrEmpty -Because 'the state file exists when the marker is written'
+        $saved = ConvertFrom-TkJson -Chars $script:atMarker[0].File.ToCharArray()
+        $saved.id | Should -Be $script:atMarker[0].Run
+        $null -eq $saved.readings | Should -BeTrue
+        $null -eq $saved.plan | Should -BeTrue
+        @($saved.tenko.Keys).Count | Should -Be 0
+        $saved.run | Should -Be ''
+        @($saved.phases.Keys).Count | Should -Be 0
+        @($saved.steps.Keys).Count | Should -Be 0
+    }
+
+    It 'writes no state file on a machine that stops at another run''s marker' {
+        $script:world.marker = @{ Run = 'another-run'; Host = 'ADM2'; Time = '2026-11-21T09:00:00Z' }
+        Invoke-FakeRun -Answers $script:FirstSitting | Should -Be 1
+        $script:lastError | Should -Match '^another run \(another-run from ADM2 '
+        Test-Path -LiteralPath $script:statePath | Should -BeFalse
+    }
+
+    It 'starts again after the approval <case>: every question but the domain, the same id past its own marker, a new approval' -ForEach @(
+        @{ case = 'exits 4'; fail = { Exit-TkTakeover 4 "Tenko's answer to the approval request came after 11113 ms, more than 5000 ms; start again" }; code = 4 }
+        @{ case = 'exits 1'; fail = { Exit-TkTakeover 1 'Tenko refused the approval request: 429 auth.approval.rate_limited' }; code = 1 }
+        @{ case = 'throws'; fail = { throw 'the connection to Tenko failed: injected' }; code = 2 }
+    ) {
+        $script:approvalFail = $fail
+        Invoke-FakeRun -Answers $script:FirstSitting | Should -Be $code
+        $id = (Read-State).id
+        $script:world.marker.Run | Should -Be $id
+        $script:approvalFail = $null
+        $script:world.prompts.Clear()
+        Invoke-FakeRun -Answers $script:Restart | Should -Be 3 -Because $script:lastError
+        $script:world.answers.Count | Should -Be 0 -Because 'every other question of a first sitting was asked again'
+        @($script:world.prompts | Where-Object { $_ -like 'The domain to take over*' }) | Should -BeNullOrEmpty
+        (Read-State).id | Should -Be $id
+        $script:world.marker.Run | Should -Be $id
+        $script:approvals | Should -Be 2
+    }
+
+    It 'writes the marker with the saved id after a kill between the state''s save and the marker, and passes it after a kill past the marker' {
+        $script:kill = 'before'
+        Mock Invoke-TkRemote -ParameterFilter { $Name -eq 'WriteMarker' -and -not $Arguments[3] } {
+            if ($script:kill -eq 'before') { $script:kill = ''; throw 'injected: the process was killed' }
+            Invoke-FakeRemote -Server $Server -Name $Name -Arguments $Arguments
+            if ($script:kill -eq 'after') { $script:kill = ''; throw 'injected: the process was killed' }
+        }
+        Invoke-FakeRun -Answers $script:FirstSitting | Should -Be 2
+        $id = (Read-State).id
+        $script:world.marker | Should -BeNullOrEmpty
+        $script:kill = 'after'
+        Invoke-FakeRun -Answers $script:Restart | Should -Be 2
+        $script:world.marker.Run | Should -Be $id
+        $script:kill = ''
+        Invoke-FakeRun -Answers $script:Restart | Should -Be 3 -Because $script:lastError
+        (Read-State).id | Should -Be $id
+        $script:world.marker.Run | Should -Be $id
+        $script:approvals | Should -Be 1
+    }
+
+    It 'starts again as a first sitting with the same id and the same plan when the process ends after the approval and before the save' {
+        # Tenko joins a sitting to the open run of its domain only for an equal plan; the fake
+        # Tenko has no approval route, so the plans sent are compared here.
+        $script:sentPlans = [System.Collections.ArrayList]::new()
+        # The save after the approval fails: a folder stands where it writes its new file.
+        $script:blocker = "$($script:statePath).new"
+        Mock Request-TkApproval {
+            $script:approvals++
+            [void]$script:sentPlans.Add([System.Text.Encoding]::UTF8.GetString((ConvertTo-TkJsonByte $Plan)))
+            if ($script:approvals -eq 1) { [void](New-Item -ItemType Directory -Path $script:blocker) }
+            $script:TkConn.Pinned = ('ab' * 32); '0190d1c2-0000-7000-8000-00000000b001'
+        }
+        Invoke-FakeRun -Answers $script:FirstSitting | Should -Be 2
+        Remove-Item -LiteralPath $script:blocker
+        $id = (Read-State).id
+        $null -eq (Read-State).readings | Should -BeTrue -Because 'the full save never happened'
+        (Read-State).run | Should -Be ''
+        Invoke-FakeRun -Answers $script:Restart | Should -Be 3 -Because $script:lastError
+        (Read-State).id | Should -Be $id
+        $script:sentPlans.Count | Should -Be 2
+        $script:sentPlans[1] | Should -BeExactly $script:sentPlans[0]
+    }
+
+    It 'leaves a later sitting''s state as it was when its approval exits 4, and the next start goes on' {
+        Invoke-FakeRun -Answers $script:FirstSitting | Should -Be 3 -Because $script:lastError
+        $before = Read-State
+        $script:approvalFail = $script:slow
+        Invoke-FakeRun -Answers @('c') | Should -Be 4
+        $after = Read-State
+        $after.id | Should -Be $before.id
+        $after.run | Should -Be $before.run
+        $after.phases['5'] | Should -Be 'done'
+        $after.tenko.address | Should -Be $before.tenko.address
+        $null -ne $after.readings | Should -BeTrue
+        $script:approvalFail = $null
+        Invoke-FakeRun -Answers @('c', 'corp.example.test') | Should -Be 0 -Because $script:lastError
+    }
+
+    It '-Reverse with <case> says that nothing is to reverse, and asks, opens and requests nothing' -ForEach @(
+        @{ case = 'a state that holds only the run''s id'; skeleton = $true }
+        @{ case = 'no state file'; skeleton = $false }
+    ) {
+        if ($skeleton) {
+            $script:approvalFail = $script:slow
+            Invoke-FakeRun -Answers $script:FirstSitting | Should -Be 4
+            $script:approvalFail = $null
+        }
+        $marker = $(if ($script:world.marker) { $script:world.marker.Run } else { '' })
+        $file = $(if (Test-Path -LiteralPath $script:statePath) { [System.IO.File]::ReadAllText($script:statePath) } else { '' })
+        $script:world.prompts.Clear(); $script:world.calls.Clear(); $script:world.tenkoCalls.Clear(); $script:approvals = 0
+        Invoke-FakeRun -Reverse -Answers @('corp.example.test') | Should -Be 1
+        $script:lastError | Should -BeExactly 'nothing to reverse; nothing was changed'
+        $script:world.prompts | Should -BeNullOrEmpty
+        $script:world.calls | Should -BeNullOrEmpty -Because 'no session was opened'
+        $script:world.tenkoCalls | Should -BeNullOrEmpty
+        $script:approvals | Should -Be 0
+        $(if ($script:world.marker) { $script:world.marker.Run } else { '' }) | Should -Be $marker
+        $(if (Test-Path -LiteralPath $script:statePath) { [System.IO.File]::ReadAllText($script:statePath) } else { '' }) | Should -BeExactly $file
+    }
+}
+
 Describe 'The DHCP servers of the domain' {
     BeforeEach { Install-FakeWorld }
 
