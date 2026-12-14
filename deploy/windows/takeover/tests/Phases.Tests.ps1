@@ -1605,8 +1605,8 @@ Describe 'A stop before the approval' {
     }
 
     It '-Reverse with <case> says that nothing is to reverse, and asks, opens and requests nothing' -ForEach @(
-        @{ case = 'a state that holds only the run''s id'; skeleton = $true }
-        @{ case = 'no state file'; skeleton = $false }
+        @{ case = 'a state that holds only the run''s id'; skeleton = $true; said = 'nothing to reverse; nothing was changed' }
+        @{ case = 'no state file'; skeleton = $false; said = 'no run is recorded on this machine; nothing was changed (a run is reversed on the machine that started it)' }
     ) {
         if ($skeleton) {
             $script:approvalFail = $script:slow
@@ -1617,13 +1617,34 @@ Describe 'A stop before the approval' {
         $file = $(if (Test-Path -LiteralPath $script:statePath) { [System.IO.File]::ReadAllText($script:statePath) } else { '' })
         $script:world.prompts.Clear(); $script:world.calls.Clear(); $script:world.tenkoCalls.Clear(); $script:approvals = 0
         Invoke-FakeRun -Reverse -Answers @('corp.example.test') | Should -Be 1
-        $script:lastError | Should -BeExactly 'nothing to reverse; nothing was changed'
+        $script:lastError | Should -BeExactly $said
         $script:world.prompts | Should -BeNullOrEmpty
         $script:world.calls | Should -BeNullOrEmpty -Because 'no session was opened'
         $script:world.tenkoCalls | Should -BeNullOrEmpty
         $script:approvals | Should -Be 0
         $(if ($script:world.marker) { $script:world.marker.Run } else { '' }) | Should -Be $marker
         $(if (Test-Path -LiteralPath $script:statePath) { [System.IO.File]::ReadAllText($script:statePath) } else { '' }) | Should -BeExactly $file
+    }
+
+    It '-Reverse on a run killed <case> goes on to the approval, as a recorded run does' -ForEach @(
+        @{ case = 'inside a phase: its steps recorded, no phase'; keep = '2.*' }
+        @{ case = 'after the approval''s save: no step, no phase'; keep = '' }
+    ) {
+        Invoke-FakeRun -Answers $script:FirstSitting | Should -Be 3 -Because $script:lastError
+        $state = Open-TkState -Domain 'corp.example.test'
+        try {
+            $steps = [ordered]@{}
+            if ($keep) { foreach ($key in @($state.Data.steps.Keys | Where-Object { $_ -like $keep })) { $steps[$key] = $state.Data.steps[$key] } }
+            $state.Data.steps = $steps
+            $state.Data.phases = [ordered]@{}
+            Save-TkState $state
+        } finally { Close-TkState $state }
+        (Read-State).run | Should -Not -BeNullOrEmpty
+        @((Read-State).steps.Keys).Count -gt 0 | Should -Be ([bool]$keep)
+        $script:approvals = 0
+        Invoke-FakeRun -Reverse | Should -Be 1
+        $script:lastError | Should -BeExactly 'nothing to reverse' -Because 'the run has no phase to undo once its approval is collected'
+        $script:approvals | Should -Be 1
     }
 }
 
