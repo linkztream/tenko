@@ -9,6 +9,7 @@
 //! | [`images`] | the before-images and their restore in a rollback |
 //! | [`silence`] | the notices, the silence call, its delta and the commit |
 //! | [`revert`] | the revert and the resume |
+//! | [`sweep`] | the deletion of a succeeded job's before-images |
 //!
 //! The lease rows are planned in `tenko_dhcp::adopt`, the records in
 //! `tenko_dns::zone::adopt`.
@@ -18,3 +19,4 @@ pub mod images;
 pub mod job;
 pub mod revert;
 pub mod silence;
+pub mod sweep;
