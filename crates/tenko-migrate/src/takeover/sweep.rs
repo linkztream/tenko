@@ -9,6 +9,12 @@
 //!
 //! The resume key lives in memory only: no cursor is stored, and a new sweeper (a restart)
 //! begins at the table's start.
+//!
+//! An image key whose job id does not decode, or a job record that does not decode, is kept
+//! and passed with a warn line: the key alone, or the job's whole prefix.
+//!
+//! Rule for later packages: no code may read the images of a `Succeeded` job; the sweep
+//! deletes them.
 
 use std::{
     ops::Bound,
@@ -18,14 +24,12 @@ use std::{
 
 use bytes::Bytes;
 use tenko_core::{
-    Principal, Revision, SystemComponent, Timestamp,
-    codec::{encode_key, key::prefix_successor},
+    JobId, Principal, Revision, SystemComponent, Timestamp,
+    codec::{KeyCodec as _, encode_key, key::prefix_successor},
     migrate::tables::TAKEOVER_IMAGES,
 };
 use tenko_jobs::{JobState, tables::JOBS};
-use tenko_store::{
-    KeyRange, ReadConsistency, ReadView, ReadViewExt as _, Store, StoreError, WriteBatch,
-};
+use tenko_store::{KeyRange, ReadConsistency, ReadView, Store, StoreError, WriteBatch};
 
 use super::images::CHUNK_IMAGES;
 
@@ -35,7 +39,7 @@ const BATCHES: usize = 16;
 /// Job prefixes one tick reads at most.
 const PREFIXES: usize = 4_096;
 
-/// The least time between two warn lines of a refused batch.
+/// The least time between two warn lines.
 const WARN_EVERY: Duration = Duration::from_secs(60);
 
 /// What one tick did.
@@ -45,7 +49,8 @@ pub struct Tick {
     pub deleted: usize,
     /// Whether the store refused a batch; the tick wrote nothing after it.
     pub dropped: bool,
-    /// Whether this tick logged the warn line of a refused batch (at most once per 60 s).
+    /// Whether this tick logged a warn line: of a refused batch, a failed read or a row that
+    /// does not decode (at most once per 60 s).
     pub warned: bool,
 }
 
@@ -53,7 +58,7 @@ pub struct Tick {
 /// resume key (none at first: the table's start).
 pub struct Sweeper {
     store: Arc<dyn Store>,
-    /// When the warn line of a refused batch was last logged.
+    /// When the last warn line was logged.
     warned_at: Mutex<Option<Timestamp>>,
     /// Where the next tick starts reading the table.
     resume: Mutex<Bound<Bytes>>,
@@ -91,10 +96,17 @@ impl Sweeper {
             .clone();
         let mut prefixes = 0;
         for _ in 0..BATCHES {
+            let mut bad = None;
             let planned = match self.store.read(ReadConsistency::Linearizable).await {
-                Ok(view) => plan(view.as_ref(), at.clone(), &mut prefixes),
+                Ok(view) => plan(view.as_ref(), at.clone(), &mut prefixes, &mut bad),
                 Err(error) => Err(error),
             };
+            if let Some(error) = bad
+                && self.due(now)
+            {
+                done.warned = true;
+                tracing::warn!(%error, "the sweep of the takeover images keeps and passes a row that does not decode");
+            }
             let Planned {
                 deletes,
                 next,
@@ -102,7 +114,7 @@ impl Sweeper {
             } = match planned {
                 Ok(planned) => planned,
                 Err(error) => {
-                    done.warned = self.warn(now, &error);
+                    done.warned |= self.warn(now, &error);
                     break;
                 }
             };
@@ -120,7 +132,7 @@ impl Sweeper {
             if let Err(error) = self.store.propose(batch).await {
                 at = Bound::Included(first);
                 done.dropped = true;
-                done.warned = self.warn(now, &error);
+                done.warned |= self.warn(now, &error);
                 break;
             }
             done.deleted += deletes.len();
@@ -133,18 +145,28 @@ impl Sweeper {
         done
     }
 
-    /// Logs `error` unless the last line is younger than [`WARN_EVERY`]; whether it logged.
+    /// Logs `error` of a failed read or a refused batch if a warn line is due; whether it
+    /// logged.
     fn warn(&self, now: Timestamp, error: &StoreError) -> bool {
+        let due = self.due(now);
+        if due {
+            tracing::warn!(%error, "the sweep of the takeover images stopped; the next tick tries again");
+        }
+        due
+    }
+
+    /// Whether a warn line is due at `now`: none yet, the last one [`WARN_EVERY`] ago or
+    /// more, or a `now` before it (the clock stepped back). If due, `now` becomes the last.
+    fn due(&self, now: Timestamp) -> bool {
         let mut warned_at = self
             .warned_at
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let due = warned_at
-            .and_then(|last| last.checked_add(WARN_EVERY))
-            .is_none_or(|next| now >= next);
+        let due = warned_at.is_none_or(|last| {
+            now < last || last.checked_add(WARN_EVERY).is_none_or(|next| now >= next)
+        });
         if due {
             *warned_at = Some(now);
-            tracing::warn!(%error, "the sweep of the takeover images stopped; the next tick tries again");
         }
         due
     }
@@ -152,11 +174,14 @@ impl Sweeper {
 
 /// Plans one batch in `view` from `at`: skips the whole prefix of a job whose record is not
 /// `Succeeded` or is missing, and takes up to [`CHUNK_IMAGES`] images of succeeded jobs, each
-/// with the revision read here. Each job prefix read counts on `prefixes`.
+/// with the revision read here. Each job prefix read counts on `prefixes`. A key whose job id
+/// does not decode is passed alone, a job record that does not decode passes the job's
+/// prefix; the last such error goes to `bad`. A store error fails the plan.
 fn plan(
     view: &dyn ReadView,
     mut at: Bound<Bytes>,
     prefixes: &mut usize,
+    bad: &mut Option<StoreError>,
 ) -> Result<Planned, StoreError> {
     let table = TAKEOVER_IMAGES.name();
     let mut deletes = Vec::new();
@@ -181,12 +206,26 @@ fn plan(
             });
         };
         *prefixes += 1;
-        let (job, ..) = TAKEOVER_IMAGES.decode_key(&key)?;
+        // Only the job id: the kind and the row's key do not matter here.
+        let job = match JobId::decode_key(&mut &key[..]) {
+            Ok(job) => job,
+            Err(error) => {
+                *bad = Some(error.into());
+                at = Bound::Excluded(key);
+                continue;
+            }
+        };
         // The first key after every image of the job; none past the table's end.
         let end = prefix_successor(&encode_key(&(job,))).map(Bytes::from);
         let after = end.clone().map_or(Bound::Unbounded, Bound::Included);
-        let succeeded = (view.get_typed(&JOBS, &job)?)
-            .is_some_and(|(record, _)| record.state == JobState::Succeeded);
+        let record = view.get(JOBS.name(), &JOBS.key(&job))?;
+        let succeeded = match record.map(|row| JOBS.decode(&row.value)).transpose() {
+            Ok(record) => record.is_some_and(|record| record.state == JobState::Succeeded),
+            Err(error) => {
+                *bad = Some(error.into());
+                false
+            }
+        };
         if !succeeded {
             if end.is_none() {
                 return Ok(Planned {
