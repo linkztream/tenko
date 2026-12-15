@@ -17,8 +17,10 @@ use tenko_auth::{
     testing::TestEnv,
 };
 use tenko_core::{
-    ApiTokenId, Coded, Credentials, JobId, MirrorId, Principal, RequestCtx, Revision, TakeoverId,
-    Timestamp, UserId,
+    ApiTokenId, Coded, Credentials, JobId, MirrorId, NodeId, PrefixId, Principal, RequestCtx,
+    Revision, TakeoverId, Timestamp, UserId,
+    dhcp::{BindingState, DdnsPolicy, Scope, tables::SCOPES},
+    ipam::Stamp,
     ir::{
         MirrorSnapshot, SourceKindLabel,
         mirror::{
@@ -29,9 +31,14 @@ use tenko_core::{
     metrics::{Registry, encode},
     migrate::{MAX_MIRRORS, Snapshot, Takeover, TakeoverState, losses, tables},
 };
-use tenko_migrate::mirror::{
-    DiffAction, MirrorError, MirrorPatch, MirrorService, body,
-    service::{Decoded, NewMirror, content_hashes, register_metrics},
+use tenko_dhcp::role::DhcpStatus;
+use tenko_migrate::{
+    mirror::{
+        DiffAction, MirrorError, MirrorPatch, MirrorService, RoleStatus, body,
+        findings::cases,
+        service::{Decoded, NewMirror, content_hashes, register_metrics},
+    },
+    takeover::{check::Checked, job},
 };
 use tenko_store::{
     ChangeStream, CoalescerConfig, Committed, DerivedIndex, KeyRange, Leadership, MemStore,
@@ -113,9 +120,54 @@ impl Store for Gate {
     }
 }
 
+/// A mirror service on a node whose DHCP role serves every revision and started long ago, so
+/// that a takeover the tests record is served by Tenko.
 fn service_on(store: Arc<dyn Store>, env: &TestEnv) -> Arc<MirrorService> {
     let clock: Arc<dyn Clock> = env.clock.clone();
-    Arc::new(MirrorService::new(store, Arc::clone(&env.service)).with_clock(clock))
+    let role: RoleStatus = Arc::new(|| Some(serving_role()));
+    Arc::new(
+        MirrorService::new(store, Arc::clone(&env.service))
+            .with_clock(clock)
+            .with_role(role),
+    )
+}
+
+/// The report of a DHCP role that serves every revision, started long ago.
+fn serving_role() -> DhcpStatus {
+    let none = [
+        (BindingState::Free, 0),
+        (BindingState::Active, 0),
+        (BindingState::Expired, 0),
+        (BindingState::Released, 0),
+        (BindingState::Abandoned, 0),
+        (BindingState::Reset, 0),
+        (BindingState::Backup, 0),
+    ];
+    DhcpStatus {
+        node: NodeId(1),
+        serving: true,
+        accepting: true,
+        refusal: None,
+        derived: None,
+        probe: false,
+        probe_expected: false,
+        listeners: Vec::new(),
+        scopes: 1,
+        leases: none,
+        last_commit: None,
+        revision: Revision(u64::MAX),
+        lag: 0,
+        started: Timestamp::UNIX_EPOCH,
+        installs: 0,
+        proxies: Vec::new(),
+        listeners6: Vec::new(),
+        scopes6: 0,
+        leases6: none,
+        ra: tenko_dhcp::ra::RaReport::default(),
+        server_duid: None,
+        relays: tenko_dhcp::relay::RelayReport::default(),
+        limits: tenko_dhcp::limits::LimitReport::default(),
+    }
 }
 
 impl Lab {
@@ -945,18 +997,83 @@ async fn findings_follow_the_freshness_the_token_and_the_takeovers() {
     lab.push(later + 200, inactive(4))
         .await
         .expect("after the silence");
+    let found = lab.service.findings().await.expect("findings");
     assert_eq!(
-        codes(lab.service.findings().await.expect("findings")),
+        codes(found.clone()),
         [
             "migrate.mirror.scope_active",
             "migrate.mirror.token_expiring"
         ]
     );
+    // The fixture reads no bindings: Tenko serves and the server runs, bindings unread.
+    assert_eq!(found[0].case, Some(cases::UNREAD));
 }
 
-/// Records a completed takeover of `mirror` (with its partner) silenced at the lab's now.
+/// Records a completed takeover of `mirror` (with its partner) silenced at the lab's now,
+/// with its job's record (step 1's output naming Tenko's scope) and Tenko's scope enabled.
 async fn put_takeover(lab: &Lab, mirror: MirrorId, partner: Option<MirrorId>) {
     let mut batch = WriteBatch::for_request(&lab.admin);
+    let now = lab.env.now();
+    let stamp = Stamp::new(now, lab.admin.principal.clone());
+    let prefix = PrefixId::generate();
+    let scope = Scope {
+        prefix,
+        enabled: true,
+        lease: None,
+        authoritative: Some(false),
+        server_id: None,
+        ddns: DdnsPolicy::default(),
+        shared_network: None,
+        restricted: false,
+        classes: Vec::new(),
+        description: None,
+        v6: None,
+        created: stamp.clone(),
+        updated: stamp.clone(),
+    };
+    batch.put_typed(&SCOPES, &prefix, &scope).expect("scope");
+    let checked = Checked {
+        scope: prefix,
+        scope_rev: Revision::ZERO,
+        forward: None,
+        reverse: std::collections::BTreeMap::new(),
+        frozen: std::collections::BTreeSet::new(),
+        writers: std::collections::BTreeSet::new(),
+        mirrors: std::iter::once(mirror).chain(partner).collect(),
+        decline_hold_secs: 0,
+        node: NodeId(1),
+    };
+    let job_id = JobId::generate();
+    let mut spec = tenko_jobs::testing::spec(vec![tenko_jobs::testing::step(&job::CHECK)]);
+    spec.kind = tenko_jobs::JobKind::from_static(job::TAKEOVER_JOB);
+    let record = tenko_jobs::Job {
+        id: job_id,
+        spec,
+        state: tenko_jobs::JobState::Succeeded,
+        steps: vec![tenko_jobs::StepRecord {
+            index: 0,
+            kind: job::CHECK,
+            state: tenko_jobs::StepState::Done,
+            attempts: 1,
+            started: Some(now),
+            finished: Some(now),
+            output: Some(tenko_core::serde_util::HexBytes(
+                tenko_core::codec::to_cbor(&checked)
+                    .expect("output")
+                    .to_vec(),
+            )),
+        }],
+        created: stamp,
+        started: Some(now),
+        runner: None,
+        revision: Revision::ZERO,
+        cancel_requested: None,
+        error: None,
+        finished: Some(now),
+    };
+    batch
+        .put_typed(&tenko_jobs::tables::JOBS, &job_id, &record)
+        .expect("job");
     let takeover = Takeover {
         id: TakeoverId::generate(),
         mirror,
@@ -969,8 +1086,8 @@ async fn put_takeover(lab: &Lab, mirror: MirrorId, partner: Option<MirrorId>) {
             sequence: 1,
             leases_hash: tenko_core::serde_util::HexBytes(vec![0; 32]),
         }),
-        job: JobId::generate(),
-        at: lab.env.now(),
+        job: job_id,
+        at: now,
         by: UserId::generate(),
         run: None,
         silencing_at: None,
@@ -1434,6 +1551,7 @@ async fn either_mirror_of_a_pair_raises_a_push_after_the_takeovers_silence() {
     let found = lab.service.findings().await.expect("findings");
     assert_eq!(codes(found.clone()), [("migrate.mirror.scope_active", 1)]);
     assert_eq!(found[0].mirrors[0].0, dc2, "the partner that answers");
+    assert_eq!(found[0].case, Some(cases::UNREAD));
 }
 
 #[tokio::test]

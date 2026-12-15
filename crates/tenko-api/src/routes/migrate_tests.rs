@@ -664,3 +664,231 @@ async fn the_management_operations_answer_with_their_codes() {
         .await
         .assert_problem(404, "migrate.mirror.scope_not_found");
 }
+
+// ---------------------------------------------------------------------------------------
+// The takeover findings in the status (WP14.2, T4f-a, rows O1 and O2)
+
+/// The record of a takeover job that succeeded at `at`, its step 1 naming Tenko's scope
+/// `prefix` and the window mirror `mirror`.
+fn committed_job(
+    job_id: tenko_core::JobId,
+    prefix: tenko_core::PrefixId,
+    mirror: tenko_core::MirrorId,
+    at: tenko_core::Timestamp,
+) -> tenko_jobs::Job {
+    use tenko_core::{
+        MessageKey, NodeId, ObjectRef, RequestCtx, Revision, SystemComponent, ipam::Stamp,
+        serde_util::HexBytes,
+    };
+    use tenko_migrate::takeover::{check::Checked, job};
+
+    let by = RequestCtx::system(SystemComponent::Api);
+    let checked = Checked {
+        scope: prefix,
+        scope_rev: Revision::ZERO,
+        forward: None,
+        reverse: std::collections::BTreeMap::new(),
+        frozen: std::collections::BTreeSet::new(),
+        writers: std::collections::BTreeSet::new(),
+        mirrors: vec![mirror],
+        decline_hold_secs: 0,
+        node: NodeId(1),
+    };
+    tenko_jobs::Job {
+        id: job_id,
+        spec: tenko_jobs::JobSpec {
+            kind: tenko_jobs::JobKind::from_static(job::TAKEOVER_JOB),
+            title: MessageKey::from_static("jobs.test.title"),
+            targets: vec![ObjectRef::from(prefix)],
+            steps: vec![tenko_jobs::StepSpec {
+                kind: job::CHECK,
+                params: HexBytes(vec![0xA0]),
+                timeout: None,
+            }],
+            timeout: Duration::from_secs(3_600),
+            group: None,
+            group_limit: None,
+            idempotency: None,
+            node: None,
+        },
+        state: tenko_jobs::JobState::Succeeded,
+        steps: vec![tenko_jobs::StepRecord {
+            index: 0,
+            kind: job::CHECK,
+            state: tenko_jobs::StepState::Done,
+            attempts: 1,
+            started: Some(at),
+            finished: Some(at),
+            output: Some(HexBytes(
+                tenko_core::codec::to_cbor(&checked)
+                    .expect("output")
+                    .to_vec(),
+            )),
+        }],
+        created: Stamp::new(at, by.principal.clone()),
+        started: Some(at),
+        runner: None,
+        revision: Revision::ZERO,
+        cancel_requested: None,
+        error: None,
+        finished: Some(at),
+    }
+}
+
+/// Records a takeover of `mirror` committed at `at` for `192.0.2.0/24`, as the commit leaves
+/// it, with its job's record (step 1's output naming Tenko's scope), and Tenko's scope
+/// disabled by a person at `disabled`.
+async fn put_committed_takeover(
+    harness: &Harness,
+    mirror: tenko_core::MirrorId,
+    at: tenko_core::Timestamp,
+    disabled: tenko_core::Timestamp,
+) -> tenko_core::TakeoverId {
+    use tenko_core::{
+        PrefixId, RequestCtx, SystemComponent, UserId,
+        dhcp::{DdnsPolicy, Scope, tables::SCOPES},
+        ipam::Stamp,
+        migrate::{Takeover, TakeoverCounts, TakeoverId, TakeoverState, tables::TAKEOVERS},
+    };
+
+    let by = RequestCtx::system(SystemComponent::Api);
+    let prefix = PrefixId::generate();
+    let scope = Scope {
+        prefix,
+        enabled: false,
+        lease: None,
+        authoritative: Some(false),
+        server_id: None,
+        ddns: DdnsPolicy::default(),
+        shared_network: None,
+        restricted: false,
+        classes: Vec::new(),
+        description: None,
+        v6: None,
+        created: Stamp::new(at, by.principal.clone()),
+        updated: Stamp::new(disabled, by.principal.clone()),
+    };
+    let job_id = tenko_core::JobId::generate();
+    let record = committed_job(job_id, prefix, mirror, at);
+    let id = TakeoverId::for_job(job_id);
+    let takeover = Takeover {
+        id,
+        mirror,
+        scope: "192.0.2.0/24".parse().expect("net"),
+        sequence: 1,
+        state: TakeoverState::Done,
+        counts: TakeoverCounts::default(),
+        partner: None,
+        job: job_id,
+        at,
+        by: UserId::generate(),
+        run: None,
+        silencing_at: Some(at),
+        restore: std::collections::BTreeMap::new(),
+        committed_at: Some(at),
+        final_seq: std::collections::BTreeMap::new(),
+    };
+    let mut batch = tenko_store::WriteBatch::for_request(&by);
+    batch.put_typed(&SCOPES, &prefix, &scope).expect("scope");
+    batch
+        .put_typed(&tenko_jobs::tables::JOBS, &job_id, &record)
+        .expect("job");
+    batch.put_typed(&TAKEOVERS, &id, &takeover).expect("row");
+    harness.env.store.propose(batch).await.expect("written");
+    id
+}
+
+/// Row O1: `both_silent` in the status: one warning per (code, case) with the English text
+/// of the case, its mirrors by name and id, its scopes, takeovers and evidence, and its
+/// times in the `Timestamp` form; a param without a value is left out.
+#[tokio::test]
+async fn o1_a_takeover_finding_carries_its_case_scopes_and_evidence() {
+    let (harness, admin) = harness().await;
+    let (id, token) = mirror(&harness, &admin, "dc1").await;
+    let pushed = harness.env.clock.now();
+    push(&harness, &id, &token, snapshot(1), &[])
+        .await
+        .assert_status(200);
+    later(&harness, 10);
+    let committed = harness.env.clock.now();
+    let takeover = put_committed_takeover(
+        &harness,
+        id.parse().expect("a mirror id"),
+        committed,
+        committed,
+    )
+    .await;
+    later(&harness, 120);
+    let raised = harness.env.clock.now();
+    let status = harness
+        .call("GET", "/system/status", Cookie(&admin), None)
+        .await;
+    status.assert_status(200);
+    let warning = status.body["warnings"]
+        .as_array()
+        .expect("warnings")
+        .iter()
+        .find(|warning| warning["code"] == "migrate.takeover.both_silent")
+        .expect("both_silent")
+        .clone();
+    let detail = warning["detail"].as_str().expect("detail");
+    assert!(
+        detail.starts_with(
+            "Tenko does not serve the scope, and it is not proven that Windows answers it"
+        ),
+        "{detail}"
+    );
+    let short = &id[id.len() - 8..];
+    assert_eq!(
+        warning["params"],
+        json!({
+            "case": "scope_off",
+            "severity": "error",
+            "mirrors": format!("dc1 ({short})"),
+            "ids": id,
+            "count": "1",
+            "scopes": "192.0.2.0/24",
+            "takeovers": takeover.to_string(),
+            "evidence": format!("push {pushed} seq 1: bindings not read"),
+            "silent_since": committed.to_string(),
+            "raised_at": raised.to_string(),
+        })
+    );
+}
+
+/// Row O2: the level of `both_silent` follows its `severity` param: `review` is a warning to
+/// review, any other value an error to act on; every other code keeps its level.
+#[test]
+fn o2_the_level_of_both_silent_follows_its_severity() {
+    use crate::{
+        dto::system::{FindingSeverity, StatusWarning},
+        findings::health_level,
+        routes::system::diagnostics::warning_severity,
+    };
+    use tenko_ipam::findings::FindingLevel;
+
+    let warning = |code: &str, severity: &str| StatusWarning {
+        code: code.to_owned(),
+        detail: String::new(),
+        params: std::collections::BTreeMap::from([("severity".to_owned(), severity.to_owned())]),
+    };
+    let both_silent = tenko_core::migrate::findings::TAKEOVER_BOTH_SILENT;
+    for (severity, expected, level) in [
+        ("review", FindingSeverity::Warning, FindingLevel::Review),
+        ("error", FindingSeverity::Error, FindingLevel::Act),
+    ] {
+        let warning = warning(both_silent, severity);
+        assert_eq!(warning_severity(&warning), expected, "{severity}");
+        assert_eq!(
+            health_level(&warning.code, &warning.params),
+            level,
+            "{severity}"
+        );
+    }
+    let active = warning(tenko_core::migrate::findings::MIRROR_SCOPE_ACTIVE, "review");
+    assert_eq!(warning_severity(&active), FindingSeverity::Error);
+    assert_eq!(
+        health_level(&active.code, &active.params),
+        FindingLevel::Act
+    );
+}
