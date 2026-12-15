@@ -1,4 +1,4 @@
-//! The sweep of `migrate.takeover_images` (WP14.2 T4f-b, rows S1 to S7) on an in-memory
+//! The sweep of `migrate.takeover_images` (WP14.2 T4f-b, rows S1 to S11) on an in-memory
 //! store: job records in each state, before-images of every kind, and a store in front of
 //! the sweeper that records each proposed batch, refuses a chosen one, lets another writer
 //! in before one, or holds one until the test lets it go. Row S8, the timer of the server,
@@ -50,6 +50,64 @@ struct Probe {
     before: Mutex<Vec<Hook>>,
     pause: Mutex<Option<Pause>>,
     failed_reads: Mutex<usize>,
+    faults: Arc<Faults>,
+}
+
+/// Failures inside the views the probe hands out: the next `jobs` gets of a job record and
+/// the next `scans` scans fail with a storage error.
+#[derive(Default)]
+struct Faults {
+    jobs: Mutex<usize>,
+    scans: Mutex<usize>,
+}
+
+impl Faults {
+    fn take(count: &Mutex<usize>) -> Result<(), StoreError> {
+        let mut count = count.lock().unwrap_or_else(PoisonError::into_inner);
+        if *count > 0 {
+            *count -= 1;
+            return Err(StoreError::Storage("injected".to_owned()));
+        }
+        Ok(())
+    }
+}
+
+/// A view of the memory store that fails as [`Faults`] say.
+struct Flaky {
+    inner: Arc<dyn ReadView>,
+    faults: Arc<Faults>,
+}
+
+impl ReadView for Flaky {
+    fn revision(&self) -> Revision {
+        self.inner.revision()
+    }
+
+    fn get(
+        &self,
+        table: &TableName,
+        key: &[u8],
+    ) -> Result<Option<tenko_store::Versioned>, StoreError> {
+        if table == JOBS.name() {
+            Faults::take(&self.faults.jobs)?;
+        }
+        self.inner.get(table, key)
+    }
+
+    fn scan(
+        &self,
+        table: &TableName,
+        range: KeyRange,
+        limit: usize,
+        reverse: bool,
+    ) -> Result<Vec<(Bytes, tenko_store::Versioned)>, StoreError> {
+        Faults::take(&self.faults.scans)?;
+        self.inner.scan(table, range, limit, reverse)
+    }
+
+    fn counter(&self, counter: &tenko_store::CounterKey) -> Result<u64, StoreError> {
+        self.inner.counter(counter)
+    }
 }
 
 impl Probe {
@@ -151,7 +209,11 @@ impl Store for Probe {
                 return Err(StoreError::NoQuorum);
             }
         }
-        self.inner.read(consistency).await
+        let inner = self.inner.read(consistency).await?;
+        Ok(Arc::new(Flaky {
+            inner,
+            faults: Arc::clone(&self.faults),
+        }))
     }
 
     fn watch(
@@ -1154,4 +1216,185 @@ async fn s10_a_job_record_that_does_not_decode_keeps_its_images() {
     .await;
     let bad: Vec<Bytes> = lab.stored(job).await.into_keys().collect();
     s10_passes(&lab, bad).await;
+}
+
+/// S10: a key with bad bytes after a valid job id is judged by its job: under a succeeded
+/// job it is deleted with the job's other images in one tick, without a warn line.
+#[tokio::test]
+async fn s10_a_bad_key_of_a_succeeded_job_is_deleted_with_its_images() {
+    let lab = Lab::new();
+    let job = lab.job_with(Some(JobState::Succeeded), 50).await;
+    let bad = s10_bad_keys(&lab, job).await;
+    let tick = lab.tick().await;
+    assert_eq!(
+        (tick.deleted, tick.dropped, tick.warned),
+        (50 + bad.len(), false, false),
+        "S10: the bad keys go with the succeeded job's images, with no warn line"
+    );
+    assert_eq!(lab.left(job).await, 0, "S10: nothing of the job is left");
+}
+
+/// S10: the same keys under a job that is not succeeded are kept with its prefix, without a
+/// warn line.
+#[tokio::test]
+async fn s10_a_bad_key_of_a_running_job_is_kept_with_its_prefix() {
+    let lab = Lab::new();
+    let kept = lab.job_with(Some(JobState::Running), 50).await;
+    s10_bad_keys(&lab, kept).await;
+    let stored = lab.stored(kept).await;
+    let swept = lab.job_with(Some(JobState::Succeeded), 20).await;
+    let tick = lab.tick().await;
+    assert_eq!(
+        (tick.deleted, tick.dropped, tick.warned),
+        (20, false, false),
+        "S10: the running job's prefix is skipped, with no warn line"
+    );
+    assert_eq!(lab.left(swept).await, 0);
+    assert_eq!(lab.stored(kept).await, stored, "S10: the bad keys are kept");
+}
+
+/// Writes two keys under `job` that do not decode after its id: an unknown kind, and a
+/// known kind followed by a bad escape.
+async fn s10_bad_keys(lab: &Lab, job: JobId) -> Vec<Bytes> {
+    let mut unknown = encode_key(&(job,)).to_vec();
+    unknown.extend_from_slice(&[3, 7, 0, 1]);
+    let mut escape = encode_key(&(job,)).to_vec();
+    escape.extend_from_slice(&[0, 9, 0, 5]);
+    let keys = vec![Bytes::from(unknown), Bytes::from(escape)];
+    let value = image_bytes();
+    lab.write(|batch| {
+        for key in &keys {
+            batch.put(TAKEOVER_IMAGES.name().clone(), key.clone(), value.clone());
+        }
+    })
+    .await;
+    keys
+}
+
+/// S10: a read that fails inside the view (`what` arms the fault) ends the tick with
+/// nothing written and the key unchanged: the next tick's first batch takes the next keys
+/// of the job it stopped in, not the job that succeeded behind the key, and not the keys
+/// after that job (as a failed read taken for a bad row would).
+async fn s10_failed_view_read(what: fn(&Faults)) {
+    let lab = Lab::new();
+    let behind = lab.job_with(Some(JobState::Running), 50).await;
+    let job = lab.job_with(Some(JobState::Succeeded), BUDGET + 600).await;
+    let after = lab.job_with(Some(JobState::Succeeded), 30).await;
+    let tick = lab.tick().await;
+    assert_eq!(
+        tick.deleted, BUDGET,
+        "setup: the first tick deletes its budget"
+    );
+    lab.record(behind, JobState::Succeeded).await;
+    let rest: Vec<Bytes> = lab.stored(job).await.into_keys().collect();
+    let written = lab.probe.batches().len();
+    what(&lab.probe.faults);
+    let tick = lab.tick().await;
+    assert_eq!(
+        (tick.deleted, lab.probe.batches().len()),
+        (0, written),
+        "S10: a failed read writes nothing"
+    );
+    assert_eq!(lab.left(job).await, 600);
+    lab.tick().await;
+    let batches = lab.probe.batches();
+    assert!(batches.len() > written, "S10: the next tick wrote a batch");
+    let first = deletes(&batches[written]);
+    assert_eq!(
+        first,
+        rest[..first.len()],
+        "S10: the next tick goes on at the key of the failed tick"
+    );
+    assert_eq!(lab.left(job).await, 0);
+    assert_eq!(lab.left(after).await, 0);
+}
+
+#[tokio::test]
+async fn s10_a_failed_job_record_read_keeps_the_key() {
+    s10_failed_view_read(|faults| {
+        *faults.jobs.lock().unwrap_or_else(PoisonError::into_inner) = 1;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn s10_a_failed_scan_keeps_the_key() {
+    s10_failed_view_read(|faults| {
+        *faults.scans.lock().unwrap_or_else(PoisonError::into_inner) = 1;
+    })
+    .await;
+}
+
+/// S10, S6: passed bad rows count toward the 4 096 prefixes of a tick: 4 096 keys too
+/// short for a job id before a succeeded job keep it for the second tick.
+#[tokio::test]
+async fn s10_passed_bad_rows_count_toward_the_prefix_bound() {
+    let lab = Lab::new();
+    let bad: Vec<Bytes> = (0..u16::try_from(BUDGET).expect("budget"))
+        .map(|i| {
+            let [high, low] = i.to_be_bytes();
+            Bytes::from(vec![0, high, low])
+        })
+        .collect();
+    let value = image_bytes();
+    for part in bad.chunks(1_000) {
+        lab.write(|batch| {
+            for key in part {
+                batch.put(TAKEOVER_IMAGES.name().clone(), key.clone(), value.clone());
+            }
+        })
+        .await;
+    }
+    let job = lab.job_with(Some(JobState::Succeeded), 10).await;
+    assert!(
+        bad.last().expect("a key")[..] < encode_key(&(job,))[..],
+        "setup: the bad keys sort first"
+    );
+    let tick = lab.tick().await;
+    assert_eq!(
+        (tick.deleted, lab.left(job).await),
+        (0, 10),
+        "S10: 4 096 passed bad rows end the first tick"
+    );
+    lab.tick().await;
+    assert_eq!(
+        lab.left(job).await,
+        0,
+        "S10: the second tick sweeps the job"
+    );
+}
+
+/// S10: each warn text has its own 60 s limit. A bad row's warn line at 0 s does not hide
+/// the warn line of a refusal that first comes at 10 s.
+#[tokio::test]
+async fn s10_a_bad_row_warn_does_not_hide_a_refusal_warn() {
+    let lab = Lab::new();
+    let bad = Bytes::from_static(&[0]);
+    let value = image_bytes();
+    lab.write(|batch| {
+        batch.put(TAKEOVER_IMAGES.name().clone(), bad.clone(), value);
+    })
+    .await;
+    let tick = lab.sweeper.tick(lab.at(0)).await;
+    assert_eq!(
+        (tick.dropped, tick.warned),
+        (false, true),
+        "setup: the bad row's warn line at 0 s"
+    );
+    lab.job_with(Some(JobState::Succeeded), 10).await;
+    for proposal in 1..=2 {
+        lab.probe.refuse(proposal, StoreError::NoQuorum);
+    }
+    let tick = lab.sweeper.tick(lab.at(10)).await;
+    assert!(tick.dropped, "S4: the tick at 10 s was refused");
+    assert!(
+        tick.warned,
+        "S10: the refusal's warn line is due although the bad row's was 10 s ago"
+    );
+    let tick = lab.sweeper.tick(lab.at(20)).await;
+    assert_eq!(
+        (tick.dropped, tick.warned),
+        (true, false),
+        "S4: neither warn line is due again at 20 s"
+    );
 }
