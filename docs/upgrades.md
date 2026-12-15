@@ -438,7 +438,7 @@ every data directory for that. Instead, the rule is: **do not downgrade while a 
 window is open.** A release from before the state cannot read a takeover row in the state
 `silencing`, and it cannot move the row on either, because it does not know the takeover
 job. Meanwhile every read of the takeover records fails, and with it every finding of the
-mirrored sources, `migrate.mirror.scope_active` included: the scan of the takeover table
+mirrored sources and of the takeovers, `migrate.mirror.scope_active` included: the scan of the takeover table
 stops at the row it cannot decode, and the system status then leaves out all mirror
 findings. The way out is to upgrade again, or to end the window (commit or roll back) before
 any downgrade. The fields that came with the state are serde defaults and need no format. The fixture tests in `crates/tenko-core/src/migrate.rs` check both halves.
