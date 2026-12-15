@@ -15,6 +15,7 @@
 
 pub mod body;
 pub mod diff;
+pub mod findings;
 pub mod prepare;
 mod reservations;
 pub mod service;
@@ -34,7 +35,7 @@ use tenko_core::{
 use tenko_store::StoreError;
 use utoipa::ToSchema;
 
-pub use service::{Finding, MirrorService};
+pub use service::{Evidence, Finding, MirrorService, PushFact, RoleStatus};
 
 /// A mirrored source with its freshness (plan section 2.4): the row and what the card shows.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]

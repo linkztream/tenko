@@ -44,7 +44,8 @@ use tenko_auth::{
     settings::Profile,
 };
 use tenko_core::{
-    ApiTokenId, CounterKey, MirrorId, Principal, RequestCtx, Revision, Timestamp, UserId,
+    ApiTokenId, CounterKey, MirrorId, Principal, RequestCtx, Revision, TakeoverId, Timestamp,
+    UserId,
     audit::AuditDraft,
     codec::{canonical_sha256, encode_key},
     ipam::Stamp,
@@ -365,9 +366,56 @@ fn bind(mirror: &mut Mirror, server: &str) -> Result<bool, MirrorError> {
 pub struct Finding {
     /// One of `tenko_core::migrate::findings::ALL`.
     pub code: &'static str,
+    /// The case, one of [`super::findings::cases`]; none for `stale`, `token_expiring`,
+    /// `unbound` and `not_stopped`.
+    pub case: Option<&'static str>,
+    /// `review` or `error` for `both_silent` only; none: the code's level.
+    pub severity: Option<&'static str>,
     /// The mirrors, by id and name.
     pub mirrors: Vec<(MirrorId, String)>,
+    /// The scopes of the takeover rows the finding collects.
+    pub scopes: Vec<IpNet>,
+    /// The takeover rows the finding collects.
+    pub takeovers: Vec<TakeoverId>,
+    /// What this controller holds of each named mirror's pushes; empty for the findings of
+    /// the mirrors alone.
+    pub evidence: Vec<Evidence>,
+    /// `both_silent`: the least silence start of its rows.
+    pub silent_since: Option<Timestamp>,
+    /// When the condition arose, where the rows know it.
+    pub raised_at: Option<Timestamp>,
+    /// `both_silent` of an open window: the least deadline of its rows.
+    pub deadline: Option<Timestamp>,
 }
+
+/// What this controller holds of one mirror's pushes for a finding.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Evidence {
+    /// The mirror.
+    pub mirror: MirrorId,
+    /// Its name.
+    pub name: String,
+    /// The latest push this controller accepted; none when it accepted none since `since`.
+    pub push: Option<PushFact>,
+    /// This service's start (process start, or [`MirrorService::with_clock`]): this node's
+    /// memory of the mirror runs from then.
+    pub since: Timestamp,
+}
+
+/// An accepted push as the findings read it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PushFact {
+    /// Its sequence.
+    pub sequence: u64,
+    /// When this controller accepted it.
+    pub received: Timestamp,
+    /// The server's interface bindings as the push read them; none when it did not.
+    pub bindings: Option<Vec<IrBinding>>,
+}
+
+/// The status of this node's DHCP role, read when the findings are made; none while the role
+/// reports nothing.
+pub type RoleStatus = Arc<dyn Fn() -> Option<tenko_dhcp::role::DhcpStatus> + Send + Sync>;
 
 /// The newest leases of a mirror on the controller that took its last push, stored or not
 /// (plan section 2.4): what the prepare and the takeover need of a push, the leases and the
@@ -443,6 +491,12 @@ pub struct MirrorService {
     /// The node's one decode of a stored snapshot ([`MirrorService::reading`]); shared, so
     /// a permit outlives a dropped caller while a blocking decode still runs.
     reading: Arc<tokio::sync::Semaphore>,
+    /// The status of this node's DHCP role; none on a node without the role.
+    #[allow(dead_code, reason = "read by the takeover findings")]
+    role: Option<RoleStatus>,
+    /// When this service started, by its clock: its memory of the pushes runs from then.
+    #[allow(dead_code, reason = "read by the takeover findings")]
+    started: Timestamp,
 }
 
 /// A stored snapshot with the node's one read of a stored snapshot, held until this is
@@ -495,20 +549,31 @@ impl MirrorService {
     /// A service over `store`, minting the mirrors' credentials through `auth`, on the
     /// system clock.
     pub fn new(store: Arc<dyn Store>, auth: Arc<AuthService>) -> Self {
+        let clock: Arc<dyn Clock> = Arc::new(SystemClock);
         Self {
             store,
             auth,
             memory: Mutex::new(HashMap::new()),
-            clock: Arc::new(SystemClock),
+            started: clock.now(),
+            clock,
             decoding: Arc::new(tokio::sync::Semaphore::new(1)),
             reading: Arc::new(tokio::sync::Semaphore::new(1)),
+            role: None,
         }
     }
 
-    /// The service on another clock (the tests' clock).
+    /// The service on another clock (the tests' clock); its start is the clock's now.
     #[must_use]
     pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
+        self.started = clock.now();
         self.clock = clock;
+        self
+    }
+
+    /// The service on a node that runs the DHCP role, whose status `role` reads.
+    #[must_use]
+    pub fn with_role(mut self, role: RoleStatus) -> Self {
+        self.role = Some(role);
         self
     }
 
@@ -1640,7 +1705,18 @@ impl MirrorService {
         }
         Ok(found
             .into_iter()
-            .map(|(code, mirrors)| Finding { code, mirrors })
+            .map(|(code, mirrors)| Finding {
+                code,
+                case: None,
+                severity: None,
+                mirrors,
+                scopes: Vec::new(),
+                takeovers: Vec::new(),
+                evidence: Vec::new(),
+                silent_since: None,
+                raised_at: None,
+                deadline: None,
+            })
             .collect())
     }
 
