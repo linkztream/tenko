@@ -223,25 +223,53 @@ impl Lab {
     async fn job(&self, state: Option<JobState>) -> JobId {
         let id = JobId::generate();
         if let Some(state) = state {
-            let job = Job {
-                id,
-                spec: testing::spec(Vec::new()),
-                state,
-                steps: Vec::new(),
-                created: Stamp::new(self.now, Principal::system(SystemComponent::Jobs)),
-                started: None,
-                runner: None,
-                revision: Revision::default(),
-                cancel_requested: None,
-                error: None,
-                finished: None,
-            };
+            self.record(id, state).await;
+        }
+        id
+    }
+
+    /// Writes `id`'s job record in `state`.
+    async fn record(&self, id: JobId, state: JobState) {
+        let job = Job {
+            id,
+            spec: testing::spec(Vec::new()),
+            state,
+            steps: Vec::new(),
+            created: Stamp::new(self.now, Principal::system(SystemComponent::Jobs)),
+            started: None,
+            runner: None,
+            revision: Revision::default(),
+            cancel_requested: None,
+            error: None,
+            finished: None,
+        };
+        self.write(|batch| {
+            batch.put_typed(&JOBS, &id, &job).expect("job");
+        })
+        .await;
+    }
+
+    /// `count` jobs without a record, one image each, in key order.
+    async fn orphans(&self, count: usize) -> Vec<JobId> {
+        let mut jobs: Vec<JobId> = (0..count).map(|_| JobId::generate()).collect();
+        jobs.sort_by_key(|job| encode_key(&(*job,)));
+        for part in jobs.chunks(1_000) {
             self.write(|batch| {
-                batch.put_typed(&JOBS, &id, &job).expect("job");
+                for job in part {
+                    let key = (*job, ImageKind::Lease, vec![0]);
+                    let image = TakeoverImage {
+                        before: None,
+                        after_hash: TakeoverImage::row_hash(Some(&[4, 5, 6])),
+                        push_seq: 7,
+                    };
+                    batch
+                        .put_typed(&TAKEOVER_IMAGES, &key, &image)
+                        .expect("image");
+                }
             })
             .await;
         }
-        id
+        jobs
     }
 
     /// `count` images of `job`, of every kind in turn.
@@ -543,8 +571,34 @@ async fn s4_refused_second_batch(error: StoreError) {
         900 - landed,
         "S4: the refused batch deleted nothing"
     );
+    // Another writer moves one refused image: only a new view reads its new revision.
+    let refused = deletes(&batches[1]);
+    let moved = refused[refused.len() / 2].clone();
+    let store = lab.store.clone();
+    store
+        .propose(rewrite(&store, TAKEOVER_IMAGES.name(), &moved))
+        .await
+        .expect("rewrite");
+    let revision = lab.stored(job).await[&moved];
     let tick = lab.tick().await;
-    assert!(!tick.dropped);
+    assert!(
+        !tick.dropped,
+        "S4: the next tick reads the moved image anew"
+    );
+    let next = lab.probe.batches();
+    let first = deletes(&next[2]);
+    assert!(
+        refused.iter().all(|key| first.contains(key)),
+        "S4: the next tick's first batch covers the refused batch's keys"
+    );
+    let expected = next[2].preconditions.iter().any(|precondition| {
+        matches!(precondition, Precondition::Version { table, key, expect }
+            if table == TAKEOVER_IMAGES.name() && *key == moved && *expect == Some(revision))
+    });
+    assert!(
+        expected,
+        "S4: the moved image is expected at its new revision"
+    );
     assert_eq!(lab.left(job).await, 0, "S4: the next tick deletes the rest");
 }
 
@@ -730,4 +784,128 @@ async fn s7_a_restart_rescans_and_no_cursor_is_stored() {
     let batches = lab.probe.batches();
     assert!(!batches.is_empty(), "S7: the ticks wrote batches");
     assert_image_deletes_only(&batches);
+}
+
+/// S7: a restart begins at the table's start. A job that succeeded behind the first
+/// sweeper's key is swept by a new sweeper's first tick, before the old one could reach it.
+#[tokio::test]
+async fn s7_a_restart_begins_at_the_table_start() {
+    let lab = Lab::new();
+    let behind = lab.job_with(Some(JobState::Running), 50).await;
+    let ahead = lab
+        .job_with(Some(JobState::Succeeded), 2 * BUDGET + 100)
+        .await;
+    let first = lab.tick().await;
+    assert_eq!(
+        lab.left(behind).await,
+        50,
+        "S7: the running job was skipped"
+    );
+    assert!(
+        first.deleted >= BUDGET,
+        "S7: the first tick deleted {}",
+        first.deleted
+    );
+    lab.record(behind, JobState::Succeeded).await;
+    let restarted = Sweeper::new(Arc::clone(&lab.probe) as Arc<dyn Store>);
+    restarted.tick(lab.now).await;
+    assert_eq!(
+        lab.left(behind).await,
+        0,
+        "S7: the restarted sweeper began at the table's start"
+    );
+    assert!(
+        lab.left(ahead).await > 0,
+        "setup: the old key was not passed"
+    );
+}
+
+/// S7, S9: a job that succeeds behind the resume key is not swept until the scan wraps,
+/// then it is; nothing that is kept is lost.
+#[tokio::test]
+async fn s9_a_job_succeeded_behind_the_key_is_swept_after_the_wrap() {
+    let lab = Lab::new();
+    let kept = lab.job_with(Some(JobState::Waiting), 30).await;
+    let behind = lab.job_with(Some(JobState::Running), 50).await;
+    let orphan = lab.job_with(None, 20).await;
+    let ahead = lab
+        .job_with(Some(JobState::Succeeded), 2 * BUDGET + 100)
+        .await;
+    let keys = [kept, behind, orphan, ahead].map(|job| encode_key(&(job,)));
+    assert!(keys.is_sorted(), "setup: the jobs sort in creation order");
+    let (kept_before, orphan_before) = (lab.stored(kept).await, lab.stored(orphan).await);
+    let tick = lab.tick().await;
+    assert!(
+        tick.deleted >= BUDGET,
+        "S7: tick 1 deleted {}",
+        tick.deleted
+    );
+    lab.record(behind, JobState::Succeeded).await;
+    let tick = lab.tick().await;
+    assert!(
+        tick.deleted >= BUDGET,
+        "S7: tick 2 deleted {}",
+        tick.deleted
+    );
+    assert_eq!(
+        lab.left(behind).await,
+        50,
+        "S7: tick 2 starts at the resume key, past the job behind it"
+    );
+    for _ in 0..2 {
+        lab.tick().await;
+    }
+    assert_eq!(lab.left(ahead).await, 0, "S7: the job ahead is swept");
+    assert_eq!(
+        lab.left(behind).await,
+        0,
+        "S9: the job behind the key is swept after the wrap"
+    );
+    assert_eq!(
+        lab.stored(kept).await,
+        kept_before,
+        "S2: nothing kept is lost"
+    );
+    assert_eq!(
+        lab.stored(orphan).await,
+        orphan_before,
+        "S2: nothing kept is lost"
+    );
+}
+
+/// S9, S6: 4 097 job prefixes that are never deleted (no record) sort before a succeeded
+/// job. A tick reads at most 4 096 prefixes, so the first tick does not reach it; it keeps
+/// its position, and the job's images are gone within ceil(4 097 / 4 096) + 1 = 3 ticks.
+#[tokio::test]
+async fn s9_a_succeeded_job_behind_4097_kept_prefixes_is_swept_within_3_ticks() {
+    let lab = Lab::new();
+    let kept = lab.orphans(BUDGET + 1).await;
+    let swept = lab.job_with(Some(JobState::Succeeded), 10).await;
+    let last = encode_key(&(*kept.last().expect("a job"),));
+    assert!(
+        last < encode_key(&(swept,)),
+        "setup: the kept prefixes sort first"
+    );
+    let first = lab.tick().await;
+    assert_eq!(
+        (first.deleted, lab.left(swept).await),
+        (0, 10),
+        "S6: the first tick stops after 4 096 prefixes"
+    );
+    let mut ticks = 1;
+    while lab.left(swept).await > 0 && ticks < 3 {
+        lab.tick().await;
+        ticks += 1;
+    }
+    assert_eq!(
+        lab.left(swept).await,
+        0,
+        "S9: the succeeded job is swept within 3 ticks"
+    );
+    let view = lab.view().await;
+    let left = view
+        .scan(TAKEOVER_IMAGES.name(), KeyRange::all(), usize::MAX, false)
+        .expect("scan")
+        .len();
+    assert_eq!(left, kept.len(), "S2: every kept image stays");
 }
