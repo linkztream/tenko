@@ -50,7 +50,7 @@ pub struct Tick {
     /// Whether the store refused a batch; the tick wrote nothing after it.
     pub dropped: bool,
     /// Whether this tick logged a warn line: of a refused batch, a failed read or a row that
-    /// does not decode (at most once per 60 s).
+    /// does not decode (each of the two texts at most once per 60 s).
     pub warned: bool,
 }
 
@@ -58,8 +58,10 @@ pub struct Tick {
 /// resume key (none at first: the table's start).
 pub struct Sweeper {
     store: Arc<dyn Store>,
-    /// When the last warn line was logged.
+    /// When the last warn line of a failed read or a refused batch was logged.
     warned_at: Mutex<Option<Timestamp>>,
+    /// When the last warn line of a row that does not decode was logged.
+    bad_warned_at: Mutex<Option<Timestamp>>,
     /// Where the next tick starts reading the table.
     resume: Mutex<Bound<Bytes>>,
 }
@@ -80,6 +82,7 @@ impl Sweeper {
         Self {
             store,
             warned_at: Mutex::new(None),
+            bad_warned_at: Mutex::new(None),
             resume: Mutex::new(Bound::Unbounded),
         }
     }
@@ -102,7 +105,7 @@ impl Sweeper {
                 Err(error) => Err(error),
             };
             if let Some(error) = bad
-                && self.due(now)
+                && due(&self.bad_warned_at, now)
             {
                 done.warned = true;
                 tracing::warn!(%error, "the sweep of the takeover images keeps and passes a row that does not decode");
@@ -148,28 +151,26 @@ impl Sweeper {
     /// Logs `error` of a failed read or a refused batch if a warn line is due; whether it
     /// logged.
     fn warn(&self, now: Timestamp, error: &StoreError) -> bool {
-        let due = self.due(now);
+        let due = due(&self.warned_at, now);
         if due {
             tracing::warn!(%error, "the sweep of the takeover images stopped; the next tick tries again");
         }
         due
     }
+}
 
-    /// Whether a warn line is due at `now`: none yet, the last one [`WARN_EVERY`] ago or
-    /// more, or a `now` before it (the clock stepped back). If due, `now` becomes the last.
-    fn due(&self, now: Timestamp) -> bool {
-        let mut warned_at = self
-            .warned_at
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let due = warned_at.is_none_or(|last| {
-            now < last || last.checked_add(WARN_EVERY).is_none_or(|next| now >= next)
-        });
-        if due {
-            *warned_at = Some(now);
-        }
-        due
+/// Whether a warn line with the last one at `warned_at` is due at `now`: none yet, the last
+/// one [`WARN_EVERY`] ago or more, or a `now` before it (the clock stepped back). If due,
+/// `now` becomes the last. Each warn text has its own `warned_at`.
+fn due(warned_at: &Mutex<Option<Timestamp>>, now: Timestamp) -> bool {
+    let mut warned_at = warned_at.lock().unwrap_or_else(PoisonError::into_inner);
+    let due = warned_at.is_none_or(|last| {
+        now < last || last.checked_add(WARN_EVERY).is_none_or(|next| now >= next)
+    });
+    if due {
+        *warned_at = Some(now);
     }
+    due
 }
 
 /// Plans one batch in `view` from `at`: skips the whole prefix of a job whose record is not
