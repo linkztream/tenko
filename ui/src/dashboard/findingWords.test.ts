@@ -169,6 +169,31 @@ describe("findingEvidence", () => {
     );
   });
 
+  it("words a takeover finding by its code and case, and one without a case by its code", () => {
+    const evidence = "push 2026-10-09T12:00:00Z seq 2: bindings not read";
+    const window = finding({
+      kind: "health",
+      source: "health",
+      code: "migrate.takeover.both_silent",
+      params: { case: "window", silent_since: "2026-10-09T12:00:00Z", deadline: "2026-10-09T12:10:00Z", evidence },
+    });
+    expect(findingEvidence(window).text).toBe(
+      `Tenko does not serve the scope, and it is not proven that Windows answers it, since 2026-10-09T12:00:00Z: the takeover window is open and rolls back at 2026-10-09T12:10:00Z unless it is committed. Pushes: ${evidence}.`,
+    );
+    const gone = finding({ kind: "health", source: "health", code: "migrate.takeover.both_silent", params: { case: "scope_off", silent_since: "2026-10-09T12:00:00Z" } });
+    expect(findingEvidence(gone).text).toBe(
+      "Tenko does not serve the scope, and it is not proven that Windows answers it, since 2026-10-09T12:00:00Z: Tenko's scope is disabled or deleted after the takeover. Pushes: .",
+    );
+    const answer = finding({ kind: "health", source: "health", code: "migrate.mirror.scope_active", params: { case: "two_answer", mirrors: "dhcp1 (0a792b05)", evidence } });
+    expect(findingEvidence(answer).text).toMatch(/^Tenko serves the scope and the Windows servers dhcp1 \(0a792b05\) have an interface of it bound/);
+    const older = finding({ kind: "health", source: "health", code: "migrate.mirror.scope_active", params: { mirrors: "dhcp1 (0a792b05)" } });
+    expect(findingEvidence(older).text).toBe("A Windows server answers or may answer a scope Tenko took over: dhcp1 (0a792b05).");
+    const stopped = finding({ kind: "health", source: "health", code: "migrate.takeover.not_stopped", params: { mirrors: "dhcp1 (0a792b05)", evidence } });
+    expect(findingEvidence(stopped).text).toMatch(/^The Windows servers dhcp1 \(0a792b05\) pushed more than 600 s after the commit/);
+    const newer = finding({ kind: "health", source: "health", code: "migrate.takeover.both_silent", params: { case: "unheard_of" } });
+    expect(findingEvidence(newer).text).toBe("the server's one-line summary");
+  });
+
   it("falls back to the summary for a health code the page has no words for", () => {
     const unknown = finding({ kind: "health", source: "health", code: "sys.unheard.of", params: { detail: "x" } });
     expect(findingEvidence(unknown)).toEqual({ text: "the server's one-line summary", mono: false });

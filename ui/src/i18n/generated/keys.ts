@@ -1655,9 +1655,22 @@ export type MessageKey =
   | "dashboard.finding.health.integration.certificate_expiring"
   | "dashboard.finding.health.integration.tls12_allowed"
   | "dashboard.finding.health.migrate.mirror.scope_active"
+  | "dashboard.finding.health.migrate.mirror.scope_active.two_answer"
+  | "dashboard.finding.health.migrate.mirror.scope_active.unread"
+  | "dashboard.finding.health.migrate.mirror.scope_active.window"
   | "dashboard.finding.health.migrate.mirror.stale"
   | "dashboard.finding.health.migrate.mirror.token_expiring"
   | "dashboard.finding.health.migrate.mirror.unbound"
+  | "dashboard.finding.health.migrate.takeover.both_silent.not_serving"
+  | "dashboard.finding.health.migrate.takeover.both_silent.reverted"
+  | "dashboard.finding.health.migrate.takeover.both_silent.reverting"
+  | "dashboard.finding.health.migrate.takeover.both_silent.rolled_back"
+  | "dashboard.finding.health.migrate.takeover.both_silent.rolling_back"
+  | "dashboard.finding.health.migrate.takeover.both_silent.scope_off"
+  | "dashboard.finding.health.migrate.takeover.both_silent.stuck"
+  | "dashboard.finding.health.migrate.takeover.both_silent.unknown"
+  | "dashboard.finding.health.migrate.takeover.both_silent.window"
+  | "dashboard.finding.health.migrate.takeover.not_stopped"
   | "dashboard.finding.health.sys.clock.held"
   | "dashboard.finding.health.sys.clock.jumped"
   | "dashboard.finding.health.sys.update.installer_repair"
@@ -8987,9 +9000,22 @@ export interface MessageArgs {
   "dashboard.finding.health.dns.recursion.forwarders_unused": { count: string | number; node: string | number };
   "dashboard.finding.health.integration.certificate_expiring": { count: string | number; label: string | number; not_after: string | number };
   "dashboard.finding.health.migrate.mirror.scope_active": { mirrors: string | number };
+  "dashboard.finding.health.migrate.mirror.scope_active.two_answer": { evidence: string | number; mirrors: string | number };
+  "dashboard.finding.health.migrate.mirror.scope_active.unread": { evidence: string | number; mirrors: string | number };
+  "dashboard.finding.health.migrate.mirror.scope_active.window": { evidence: string | number; mirrors: string | number };
   "dashboard.finding.health.migrate.mirror.stale": { mirrors: string | number };
   "dashboard.finding.health.migrate.mirror.token_expiring": { mirrors: string | number };
   "dashboard.finding.health.migrate.mirror.unbound": { mirrors: string | number };
+  "dashboard.finding.health.migrate.takeover.both_silent.not_serving": { evidence: string | number; silent_since: string | number };
+  "dashboard.finding.health.migrate.takeover.both_silent.reverted": { evidence: string | number; silent_since: string | number };
+  "dashboard.finding.health.migrate.takeover.both_silent.reverting": { evidence: string | number; silent_since: string | number };
+  "dashboard.finding.health.migrate.takeover.both_silent.rolled_back": { evidence: string | number; silent_since: string | number };
+  "dashboard.finding.health.migrate.takeover.both_silent.rolling_back": { evidence: string | number; silent_since: string | number };
+  "dashboard.finding.health.migrate.takeover.both_silent.scope_off": { evidence: string | number; silent_since: string | number };
+  "dashboard.finding.health.migrate.takeover.both_silent.stuck": { evidence: string | number; silent_since: string | number };
+  "dashboard.finding.health.migrate.takeover.both_silent.unknown": { evidence: string | number; silent_since: string | number };
+  "dashboard.finding.health.migrate.takeover.both_silent.window": { deadline: string | number; evidence: string | number; silent_since: string | number };
+  "dashboard.finding.health.migrate.takeover.not_stopped": { evidence: string | number; mirrors: string | number };
   "dashboard.finding.health.sys.clock.held": { direction: string; magnitude: string | number; node: string | number; reason: string; stage: string };
   "dashboard.finding.health.sys.clock.jumped": { direction: string; magnitude: string | number; node: string | number; until: string | number };
   "dashboard.finding.health.sys.update.installer_repair": { command: string | number; version: string | number };
@@ -12101,9 +12127,22 @@ export const messageKeys: readonly MessageKey[] = [
   "dashboard.finding.health.integration.certificate_expiring",
   "dashboard.finding.health.integration.tls12_allowed",
   "dashboard.finding.health.migrate.mirror.scope_active",
+  "dashboard.finding.health.migrate.mirror.scope_active.two_answer",
+  "dashboard.finding.health.migrate.mirror.scope_active.unread",
+  "dashboard.finding.health.migrate.mirror.scope_active.window",
   "dashboard.finding.health.migrate.mirror.stale",
   "dashboard.finding.health.migrate.mirror.token_expiring",
   "dashboard.finding.health.migrate.mirror.unbound",
+  "dashboard.finding.health.migrate.takeover.both_silent.not_serving",
+  "dashboard.finding.health.migrate.takeover.both_silent.reverted",
+  "dashboard.finding.health.migrate.takeover.both_silent.reverting",
+  "dashboard.finding.health.migrate.takeover.both_silent.rolled_back",
+  "dashboard.finding.health.migrate.takeover.both_silent.rolling_back",
+  "dashboard.finding.health.migrate.takeover.both_silent.scope_off",
+  "dashboard.finding.health.migrate.takeover.both_silent.stuck",
+  "dashboard.finding.health.migrate.takeover.both_silent.unknown",
+  "dashboard.finding.health.migrate.takeover.both_silent.window",
+  "dashboard.finding.health.migrate.takeover.not_stopped",
   "dashboard.finding.health.sys.clock.held",
   "dashboard.finding.health.sys.clock.jumped",
   "dashboard.finding.health.sys.update.installer_repair",

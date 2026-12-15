@@ -4,6 +4,15 @@ All notable changes to Tenko DDI are recorded here, one section per release, in 
 
 ## [Unreleased]
 
+### Added
+
+- The DHCP takeover findings `migrate.takeover.both_silent` and `migrate.takeover.not_stopped` are raised in the system status and on the start page. `both_silent` says that Tenko does not serve a scope and that it is not proven that Windows answers it: it comes 120 s after Tenko's side of the scope went off (the silencing notice, a rollback, a revert, or after the commit a scope that is disabled or deleted, a DHCP role that does not serve it, or a takeover record that cannot be read) and rests on Tenko's side alone, never on missing pushes. Its `case` names the cause (`window`, `rolling_back`, `stuck`, `rolled_back`, `scope_off`, `not_serving`, `unknown`, `reverting`, `reverted`); it is a warning to review while the window is open before its deadline and an error otherwise. It ends when Tenko serves the scope or when a push of every mirror of the scope shows its interface on the scope's network bound again (during an open window only after a push with every binding off). After a commit, a scope that a person disabled no longer raises it once the run is closed. `not_stopped` (a warning) names a Windows server that pushed more than 600 s after the commit while no revert of the scope runs. The node's DHCP role is judged 120 s after its start at the earliest.
+- The gauge `tenko_migrate_findings{code}`, one series per finding code of the mirrored sources and the takeovers: the number of scopes of a takeover code's findings, of mirrors of a mirror code's. When the findings cannot be read, the gauge keeps its values and the node logs a warning.
+
+### Changed
+
+- `migrate.mirror.scope_active` is raised only on positive evidence after the newest takeover record of a scope: a push that shows the scope's interface bound (case `window` while the window is open and Tenko's scope is off, `two_answer` while Tenko serves) or, while Tenko serves, a push whose bindings were not read (`unread`); before, any push after a completed takeover raised it. It names only the servers that meet the case. The system status gives one warning per finding code and case, with the params `case`, `scopes`, `takeovers`, `evidence` (this node's latest push of each named mirror: its time, sequence and bound and off addresses, or "no push on this node since" the node's start), `severity`, `silent_since`, `raised_at` and `deadline` where they have a value. The pushes behind these findings are held in the node's memory only: a restart forgets them until each mirror pushes again, and two controllers can judge differently.
+
 ### Fixed
 
 - The before-images that a DHCP takeover job keeps of every lease and DNS record it changes (`migrate.takeover_images`) no longer stay for good after the job succeeds. Every 10 s each node with the DHCP module deletes the images of succeeded jobs, at most 4 096 a run; the images of a job in any other state, or of a job without a record, stay. The images of a job whose rollback failed are still never deleted.

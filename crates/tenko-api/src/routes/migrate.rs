@@ -1407,9 +1407,11 @@ async fn remove_run_scope(
 // ---------------------------------------------------------------------------------------
 // Findings
 
-/// The health findings of the mirrored sources for `GET /system/status` (plan section 2.12):
-/// one warning per code, naming its mirrors by name and short id (`mirrors`, since names
-/// are not unique) and by id (`ids`).
+/// The health findings of the mirrored sources and the takeovers for `GET /system/status`
+/// (plan section 2.12): one warning per (code, case), naming its mirrors by name and short id
+/// (`mirrors`, since names are not unique) and by id (`ids`), and for the takeover findings
+/// `case`, `scopes`, `takeovers`, `evidence`, `severity`, `silent_since`, `raised_at` and
+/// `deadline` where they have a value.
 pub(crate) async fn warnings(
     mirrors: Option<Arc<MirrorService>>,
 ) -> Vec<crate::dto::system::StatusWarning> {
@@ -1423,42 +1425,159 @@ pub(crate) async fn warnings(
             return Vec::new();
         }
     };
-    found
-        .into_iter()
-        .map(|finding| {
-            let names = finding
-                .mirrors
-                .iter()
-                .map(|(id, name)| format!("{name} ({})", Mirror::short_id(*id)))
-                .collect::<Vec<_>>()
-                .join(", ");
-            let ids = finding
-                .mirrors
-                .iter()
-                .map(|(id, _)| id.to_string())
-                .collect::<Vec<_>>()
-                .join(",");
-            let detail = match finding.code {
-                findings::MIRROR_STALE => "no push for three intervals from the mirrored sources",
-                findings::MIRROR_SCOPE_ACTIVE => {
-                    "a mirrored source pushed after a takeover silenced it: a server answers beside Tenko"
+    found.iter().map(status_warning).collect()
+}
+
+/// The English text of a finding's (code, case), with `{mirrors}`, `{silent_since}`,
+/// `{deadline}` and `{evidence}` to fill: the UI's `dashboard.finding.health.<code>.<case>`.
+fn finding_text(code: &str, case: Option<&str>) -> &'static str {
+    use tenko_migrate::mirror::findings::cases;
+    match (code, case) {
+        (findings::MIRROR_STALE, _) => {
+            "no push for three intervals from the mirrored sources: {mirrors}"
+        }
+        (findings::MIRROR_UNBOUND, _) => {
+            "the Hardened profile refuses the pushes of mirrors whose token has no source prefix; replace their tokens with prefixes: {mirrors}"
+        }
+        (findings::MIRROR_TOKEN_EXPIRING, _) => {
+            "the token of a mirrored source expires within fourteen days: {mirrors}"
+        }
+        (findings::MIRROR_SCOPE_ACTIVE, Some(cases::WINDOW)) => {
+            "The Windows servers {mirrors} answer this scope again while the takeover window is open; Tenko's scope is off. Pushes: {evidence}."
+        }
+        (findings::MIRROR_SCOPE_ACTIVE, Some(cases::TWO_ANSWER)) => {
+            "Tenko serves the scope and the Windows servers {mirrors} have an interface of it bound: both can answer unless Windows' authorization stops it. Pushes: {evidence}."
+        }
+        (findings::MIRROR_SCOPE_ACTIVE, Some(cases::UNREAD)) => {
+            "Tenko serves the scope and the Windows servers {mirrors} run; their bindings could not be read. Pushes: {evidence}."
+        }
+        (findings::MIRROR_SCOPE_ACTIVE, _) => {
+            "A Windows server answers or may answer a scope Tenko took over: {mirrors}."
+        }
+        (findings::TAKEOVER_NOT_STOPPED, _) => {
+            "The Windows servers {mirrors} pushed more than 600 s after the commit: their DHCP service ran then. Pushes: {evidence}."
+        }
+        (_, Some(cases::UNKNOWN)) => {
+            "Tenko cannot read whether it serves the scope (its record is unreadable), and it is not proven that Windows answers it, since {silent_since}. Pushes: {evidence}."
+        }
+        (_, Some(cases::WINDOW)) => {
+            "Tenko does not serve the scope, and it is not proven that Windows answers it, since {silent_since}: the takeover window is open and rolls back at {deadline} unless it is committed. Pushes: {evidence}."
+        }
+        (_, Some(cases::ROLLING_BACK)) => {
+            "Tenko does not serve the scope, and it is not proven that Windows answers it, since {silent_since}: the takeover window rolls back. Pushes: {evidence}."
+        }
+        (_, Some(cases::STUCK)) => {
+            "Tenko does not serve the scope, and it is not proven that Windows answers it, since {silent_since}: the takeover stays silencing while its job no longer waits. Pushes: {evidence}."
+        }
+        (_, Some(cases::ROLLED_BACK)) => {
+            "Tenko does not serve the scope, and it is not proven that Windows answers it, since {silent_since}: the takeover window rolled back, and no push since shows Windows' interfaces of the scope bound again. Pushes: {evidence}."
+        }
+        (_, Some(cases::SCOPE_OFF)) => {
+            "Tenko does not serve the scope, and it is not proven that Windows answers it, since {silent_since}: Tenko's scope is disabled or deleted after the takeover. Pushes: {evidence}."
+        }
+        (_, Some(cases::NOT_SERVING)) => {
+            "Tenko does not serve the scope, and it is not proven that Windows answers it, since {silent_since}: Tenko's DHCP role does not serve the scope after the takeover. Pushes: {evidence}."
+        }
+        (_, Some(cases::REVERTING)) => {
+            "Tenko does not serve the scope, and it is not proven that Windows answers it, since {silent_since}: a revert of the scope to Windows runs. Pushes: {evidence}."
+        }
+        _ => {
+            "Tenko does not serve the scope, and it is not proven that Windows answers it, since {silent_since}: the scope was reverted to Windows, and no push since shows Windows' interfaces of the scope bound again. Pushes: {evidence}."
+        }
+    }
+}
+
+/// What this controller holds of a mirror's pushes, in English: the latest push with its
+/// bound and its off addresses, or that none came since the node's memory of it starts.
+fn evidence_text(evidence: &tenko_migrate::mirror::Evidence) -> String {
+    let Some(push) = &evidence.push else {
+        return format!("no push on this node since {}", evidence.since);
+    };
+    let head = format!("push {} seq {}", push.received, push.sequence);
+    match push.bindings.as_deref() {
+        None | Some([]) => format!("{head}: bindings not read"),
+        Some(bindings) => {
+            let list = |bound: bool| {
+                let addresses: Vec<String> = bindings
+                    .iter()
+                    .filter(|binding| binding.bound == bound)
+                    .map(|binding| binding.address.to_string())
+                    .collect();
+                if addresses.is_empty() {
+                    "none".to_owned()
+                } else {
+                    addresses.join(", ")
                 }
-                findings::MIRROR_UNBOUND => {
-                    "the Hardened profile refuses the pushes of mirrors whose token has no source prefix; replace their tokens with prefixes"
-                }
-                _ => "the token of a mirrored source expires within fourteen days",
             };
-            crate::dto::system::StatusWarning {
-                code: finding.code.to_owned(),
-                detail: format!("{detail}: {names}"),
-                params: std::collections::BTreeMap::from([
-                    ("mirrors".to_owned(), names),
-                    ("ids".to_owned(), ids),
-                    ("count".to_owned(), finding.mirrors.len().to_string()),
-                ]),
-            }
-        })
-        .collect()
+            format!("{head}: bound {}; off {}", list(true), list(false))
+        }
+    }
+}
+
+/// A finding as a warning of the status: its English text and its params, each left out
+/// when it has no value.
+fn status_warning(finding: &tenko_migrate::mirror::Finding) -> crate::dto::system::StatusWarning {
+    let join = |items: Vec<String>, by: &str| Some(items.join(by)).filter(|text| !text.is_empty());
+    let names = join(
+        finding
+            .mirrors
+            .iter()
+            .map(|(id, name)| format!("{name} ({})", Mirror::short_id(*id)))
+            .collect(),
+        ", ",
+    );
+    let evidence = join(finding.evidence.iter().map(evidence_text).collect(), "; ");
+    let params: std::collections::BTreeMap<String, String> = [
+        ("case", finding.case.map(str::to_owned)),
+        ("severity", finding.severity.map(str::to_owned)),
+        ("mirrors", names.clone()),
+        (
+            "ids",
+            join(
+                finding
+                    .mirrors
+                    .iter()
+                    .map(|(id, _)| id.to_string())
+                    .collect(),
+                ",",
+            ),
+        ),
+        ("count", Some(finding.mirrors.len().to_string())),
+        (
+            "scopes",
+            join(
+                finding.scopes.iter().map(ToString::to_string).collect(),
+                ",",
+            ),
+        ),
+        (
+            "takeovers",
+            join(
+                finding.takeovers.iter().map(ToString::to_string).collect(),
+                ",",
+            ),
+        ),
+        ("evidence", evidence),
+        (
+            "silent_since",
+            finding.silent_since.map(|at| at.to_string()),
+        ),
+        ("raised_at", finding.raised_at.map(|at| at.to_string())),
+        ("deadline", finding.deadline.map(|at| at.to_string())),
+    ]
+    .into_iter()
+    .filter_map(|(name, value)| Some((name.to_owned(), value?)))
+    .collect();
+    let mut detail = finding_text(finding.code, finding.case).to_owned();
+    for name in ["mirrors", "silent_since", "deadline", "evidence"] {
+        let value = params.get(name).map_or("", String::as_str);
+        detail = detail.replace(&format!("{{{name}}}"), value);
+    }
+    crate::dto::system::StatusWarning {
+        code: finding.code.to_owned(),
+        detail,
+        params,
+    }
 }
 
 // ---------------------------------------------------------------------------------------

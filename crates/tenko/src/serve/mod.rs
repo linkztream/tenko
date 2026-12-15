@@ -2071,10 +2071,18 @@ async fn start(
             }
             // WP14.1: the mirrored sources, part of the DHCP module like their routes.
             let mirrors = dhcp_config.is_some().then(|| {
-                Arc::new(tenko_migrate::mirror::MirrorService::new(
+                let service = tenko_migrate::mirror::MirrorService::new(
                     Arc::clone(&store_dyn),
                     Arc::clone(&auth),
-                ))
+                );
+                // WP14.2: the takeover findings judge whether this node's role serves a scope;
+                // the slot is filled once the role runs.
+                Arc::new(if dhcp_on {
+                    let slot = dhcp_slot.clone();
+                    service.with_role(Arc::new(move || slot.status()))
+                } else {
+                    service
+                })
             });
             if let Some(mirrors) = &mirrors {
                 server.extensions.insert(Arc::clone(mirrors));

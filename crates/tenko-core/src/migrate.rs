@@ -66,11 +66,11 @@ pub const STALE_AFTER_INTERVALS: u32 = 3;
 /// A takeover needs a push younger than this, in seconds (section 2.7, step 1).
 pub const FRESH_SECS: u32 = 120;
 
-/// After a takeover's silencing notice, how long Tenko waits for the commit before it raises
-/// [`findings::TAKEOVER_BOTH_SILENT`], in seconds.
+/// How long Tenko's side of a taken-over scope may be off, with no push proving Windows
+/// answers it, before Tenko raises [`findings::TAKEOVER_BOTH_SILENT`], in seconds.
 pub const BOTH_SILENT_AFTER_SECS: u32 = 120;
 
-/// After a takeover's commit, how long Tenko waits for the stop report before it raises
+/// A push received this long after a takeover's commit raises
 /// [`findings::TAKEOVER_NOT_STOPPED`], in seconds.
 pub const NOT_STOPPED_AFTER_SECS: u32 = 600;
 
@@ -624,8 +624,10 @@ pub mod codes {
     /// The mirror is stale: no push for three intervals (409 on an action that needs it;
     /// also the finding). Params: `id`, `age`.
     pub const MIRROR_STALE: &str = "migrate.mirror.stale";
-    /// A source answers again after a takeover silenced it (409; also the finding). Params:
-    /// `id`, `scope`.
+    /// A source answers again after a takeover silenced it (409; also the finding). The
+    /// finding rests on positive evidence after the takeover row's anchor: a push that shows
+    /// an interface of the scope bound, or unread bindings while Tenko serves. Params of the
+    /// 409: `id`, `scope`; of the finding: as `both_silent`'s, without `severity`.
     pub const MIRROR_SCOPE_ACTIVE: &str = "migrate.mirror.scope_active";
     /// The mirror's token expires within fourteen days (the finding). Params: `id`,
     /// `expires_at`.
@@ -719,12 +721,15 @@ pub mod codes {
     /// `lease_secs`, `budget_secs`), `unknown` (a scope's own lease time is not known;
     /// `scope`) or `job` (a job's own deadline ends before the budget; `job`).
     pub const TAKEOVER_BUDGET: &str = "migrate.takeover.budget";
-    /// A silencing notice was accepted and neither a commit nor the source's return followed
-    /// within [`BOTH_SILENT_AFTER_SECS`](super::BOTH_SILENT_AFTER_SECS): the source's servers
-    /// may be silent while Tenko's scope is off (the finding). Params: `id`, `scope`.
+    /// Tenko does not serve a scope it took over or is taking over, and it is not proven that
+    /// Windows answers it, for [`BOTH_SILENT_AFTER_SECS`](super::BOTH_SILENT_AFTER_SECS)
+    /// (the finding). Params: `case`, `severity` (`review` while a window is open before its
+    /// deadline, else `error`), `mirrors`, `ids`, `count`, `scopes`, `takeovers`, `evidence`,
+    /// `silent_since`, `deadline`, `raised_at`.
     pub const TAKEOVER_BOTH_SILENT: &str = "migrate.takeover.both_silent";
-    /// No stop report came within [`NOT_STOPPED_AFTER_SECS`](super::NOT_STOPPED_AFTER_SECS)
-    /// of a takeover's commit (the finding). Params: `id`, `scope`.
+    /// A Windows server pushed more than [`NOT_STOPPED_AFTER_SECS`](super::NOT_STOPPED_AFTER_SECS)
+    /// after a takeover's commit: its DHCP service ran then (the finding). Params: `mirrors`,
+    /// `ids`, `count`, `scopes`, `takeovers`, `evidence`.
     pub const TAKEOVER_NOT_STOPPED: &str = "migrate.takeover.not_stopped";
     /// A relayed scope's relay agents sent Tenko no packet for it lately, so its clients
     /// would not reach Tenko after the takeover: the gateway's relay is not pointed at Tenko
@@ -1076,6 +1081,16 @@ pub mod metrics {
     )
     .labels(&["mirror"]);
 
+    /// The health findings of the module by code, one series per code of
+    /// [`findings::ALL`](super::findings::ALL): the distinct scopes of the takeover codes'
+    /// findings, the distinct mirrors of the mirror codes' (a gauge the freshness service
+    /// writes on a timer).
+    pub const FINDINGS: Desc = Desc::gauge(
+        "tenko_migrate_findings",
+        "Health findings of the mirrored sources and the takeovers: scopes for a takeover code, mirrors for a mirror code",
+    )
+    .labels(&["code"]);
+
     /// The outcomes of [`PUSHES`], in label order; `changed` counts every push whose
     /// configuration differs from the stored one, held or stored.
     pub const PUSH_OUTCOMES: [&str; 3] = ["changed", "unchanged", "refused"];
@@ -1088,21 +1103,25 @@ pub mod findings {
     /// partner is taken over, when the source's servers are silent and a stale mirror is the
     /// expected state (plan section 2.17).
     pub const MIRROR_STALE: &str = super::codes::MIRROR_STALE;
-    /// A push of the mirror or of its partner accepted after a takeover's recorded silence
-    /// ([`Takeover::at`](super::Takeover::at) of a record in the state `Done`): a Windows server
-    /// answers beside Tenko again (an error).
+    /// A Windows server answers or may answer a scope Tenko took over (an error): positive
+    /// evidence after the anchor of the scope's newest takeover row, a push of the row's
+    /// mirror or partner that shows an interface of the scope bound (case `window` while the
+    /// window is open, `two_answer` while Tenko serves) or, while Tenko serves, its bindings
+    /// unread (`unread`).
     pub const MIRROR_SCOPE_ACTIVE: &str = super::codes::MIRROR_SCOPE_ACTIVE;
     /// The mirror's token expires within fourteen days (WT-Q11).
     pub const MIRROR_TOKEN_EXPIRING: &str = super::codes::MIRROR_TOKEN_EXPIRING;
     /// Under Hardened, an enabled mirror whose token has no source prefix: its pushes are
     /// refused until the token is replaced with prefixes (a warning).
     pub const MIRROR_UNBOUND: &str = super::codes::MIRROR_UNBOUND;
-    /// A takeover still `silencing` [`BOTH_SILENT_AFTER_SECS`](super::BOTH_SILENT_AFTER_SECS)
-    /// after its `silencing_at`: the source's DHCP may be silent while Tenko's scope is off
-    /// (an error).
+    /// Tenko does not serve the scope of a takeover row, and it is not proven that Windows
+    /// answers it, [`BOTH_SILENT_AFTER_SECS`](super::BOTH_SILENT_AFTER_SECS) after Tenko's side
+    /// went off: a warning to review while the window is open before its deadline, else an
+    /// error. The case names the cause.
     pub const TAKEOVER_BOTH_SILENT: &str = super::codes::TAKEOVER_BOTH_SILENT;
-    /// A takeover whose `committed_at` is [`NOT_STOPPED_AFTER_SECS`](super::NOT_STOPPED_AFTER_SECS)
-    /// past while the source's servers are not known to be stopped (a warning).
+    /// A push of a Windows server received more than
+    /// [`NOT_STOPPED_AFTER_SECS`](super::NOT_STOPPED_AFTER_SECS) after the takeover's commit
+    /// with no revert open: its DHCP service ran then (a warning).
     pub const TAKEOVER_NOT_STOPPED: &str = super::codes::TAKEOVER_NOT_STOPPED;
 
     /// Every finding.

@@ -45,7 +45,10 @@ use crate::{
         system::{FindingSeverity, StatusWarning},
     },
     host::disk_watch::Severity,
-    routes::system::{DISK_LOW, IPAM_LEASE_CONFLICT, diagnostics::severity_of},
+    routes::system::{
+        DISK_LOW, IPAM_LEASE_CONFLICT,
+        diagnostics::{is_review, severity_of},
+    },
     sse::EventHub,
 };
 
@@ -54,12 +57,20 @@ pub const HEALTH_TTL: Duration = Duration::from_secs(15);
 
 /// The severity of the finding of a health condition: an error of the diagnostics is to act
 /// on, a warning to review, an informational state is information. Low disk space names its
-/// own: `review` is to review, `act` and `error` are to act on.
+/// own: `review` is to review, `act` and `error` are to act on; `both_silent` too: `review`
+/// is to review, any other value is to act on.
 pub fn health_level(code: &str, params: &BTreeMap<String, String>) -> FindingLevel {
     if code == DISK_LOW {
         return match Severity::from_param(params) {
             Some(Severity::Review) => FindingLevel::Review,
             _ => FindingLevel::Act,
+        };
+    }
+    if code == tenko_core::migrate::findings::TAKEOVER_BOTH_SILENT {
+        return if is_review(params) {
+            FindingLevel::Review
+        } else {
+            FindingLevel::Act
         };
     }
     match severity_of(code) {

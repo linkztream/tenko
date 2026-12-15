@@ -98,7 +98,7 @@ const ERRORS: &[&str] = &[
     tenko_connect::host::service::PORT_STUCK,
     // IAM-20: a token family the server revoked waits for an administrator.
     tenko_auth::service::TOKEN_REVOKED,
-    // WP14.1: two DHCP servers would answer one network.
+    // WP14.1: a Windows server answers or may answer a scope Tenko took over.
     tenko_core::migrate::findings::MIRROR_SCOPE_ACTIVE,
     // WP13.3: the self-test findings of the Kerberos account under which secure updates
     // fail (identity plan section 3.10); clock skew above 60 s and a failed rotation stay
@@ -129,14 +129,29 @@ pub fn severity_of(code: &str) -> FindingSeverity {
 }
 
 /// The severity of a warning of the status: low disk space names its own (`severity`
-/// `error` is an error), every other code has the one of its code.
+/// `error` is an error), `both_silent` too (`severity` `review` is a warning, any other
+/// value an error), every other code has the one of its code.
 pub fn warning_severity(warning: &StatusWarning) -> FindingSeverity {
     if warning.code == super::DISK_LOW
         && Severity::from_param(&warning.params) == Some(Severity::Error)
     {
         return FindingSeverity::Error;
     }
+    if warning.code == tenko_core::migrate::findings::TAKEOVER_BOTH_SILENT {
+        return if is_review(&warning.params) {
+            FindingSeverity::Warning
+        } else {
+            FindingSeverity::Error
+        };
+    }
     severity_of(&warning.code)
+}
+
+/// Whether a finding's `severity` param is `review`.
+pub fn is_review(params: &std::collections::BTreeMap<String, String>) -> bool {
+    params
+        .get("severity")
+        .is_some_and(|severity| severity == "review")
 }
 
 /// The last lines of the node's log at warn level or above, as the server's subscriber

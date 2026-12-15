@@ -81,7 +81,11 @@ export function findingEvidence(finding: Finding): { text: string; mono: boolean
     }
     case "health":
       if (DISK_CODES.includes(finding.code)) return { text: diskText(finding), mono: false };
-      return { text: tDynamic(`dashboard.finding.health.${finding.code}`, clockWords(params)) ?? finding.summary, mono: false };
+      // One text per (code, case); a finding with no mirror left carries no evidence.
+      return {
+        text: tDynamic(`dashboard.finding.health.${finding.code}${params.case ? `.${params.case}` : ""}`, { evidence: "", ...clockWords(params) }) ?? finding.summary,
+        mono: false,
+      };
     default:
       return { text: finding.summary, mono: false };
   }

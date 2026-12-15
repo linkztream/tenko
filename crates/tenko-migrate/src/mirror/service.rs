@@ -30,7 +30,7 @@
 //! most [`ATTEMPTS`] times, so that the answer always says what happened to this request.
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     net::IpAddr,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::Duration,
@@ -57,7 +57,7 @@ use tenko_core::{
     migrate::{
         DEFAULT_INTERVAL_SECS, LEASES_WRITE_SECS, LossAck, MAX_MIRRORS, MIN_PUSH_INTERVAL_SECS,
         MIN_SOURCE_PREFIX_V4, MIN_SOURCE_PREFIX_V6, Mirror, Snapshot, TOKEN_EXPIRING_DAYS,
-        TakeoverState, audit, findings, losses, metrics, mirror_object, tables,
+        Takeover, TakeoverState, audit, findings, losses, metrics, mirror_object, tables,
     },
     serde_util::{HexBytes, to_hex},
 };
@@ -103,12 +103,27 @@ pub static PUSHES: GaugeVec = GaugeVec::new(metrics::PUSHES);
 /// `tenko_migrate_mirror_age_seconds{mirror}`, set by the metrics timer.
 pub static AGE: GaugeVec = GaugeVec::new(metrics::AGE);
 
+/// `tenko_migrate_findings{code}`, one series per code of [`findings::ALL`], set by the
+/// metrics timer.
+pub static FINDINGS: GaugeVec = GaugeVec::fixed(
+    metrics::FINDINGS,
+    &[
+        &[findings::ALL[0]],
+        &[findings::ALL[1]],
+        &[findings::ALL[2]],
+        &[findings::ALL[3]],
+        &[findings::ALL[4]],
+        &[findings::ALL[5]],
+    ],
+);
+
 /// Seals the module's metric families and registers them.
 pub fn register_metrics(registry: &Registry) {
     PUSHES.seal_slots(MIRROR_SLOTS * 3);
     AGE.seal_slots(MIRROR_SLOTS);
     registry.register(&PUSHES);
     registry.register(&AGE);
+    registry.register(&FINDINGS);
 }
 
 /// What the freshness of one mirror holds in this controller's memory.
@@ -133,6 +148,11 @@ struct Memory {
     refusal_audited: Option<Timestamp>,
     /// Pushes by outcome, in the order of `metrics::PUSH_OUTCOMES`.
     outcomes: [u64; 3],
+    /// The latest accepted push as the takeover findings read it, under any token; kept
+    /// across a token change and a disable, dropped by the delete.
+    evidence: Option<PushFact>,
+    /// When the latest accepted push with every binding off was received.
+    last_quiet: Option<Timestamp>,
     /// What the stored snapshot holds.
     summary: Option<Arc<Summary>>,
 }
@@ -492,10 +512,8 @@ pub struct MirrorService {
     /// a permit outlives a dropped caller while a blocking decode still runs.
     reading: Arc<tokio::sync::Semaphore>,
     /// The status of this node's DHCP role; none on a node without the role.
-    #[allow(dead_code, reason = "read by the takeover findings")]
     role: Option<RoleStatus>,
     /// When this service started, by its clock: its memory of the pushes runs from then.
-    #[allow(dead_code, reason = "read by the takeover findings")]
     started: Timestamp,
 }
 
@@ -1355,6 +1373,11 @@ impl MirrorService {
             let until = now
                 .checked_add(Duration::from_secs(mirror.stale_after_secs()))
                 .unwrap_or(now);
+            let fact = PushFact {
+                sequence,
+                received: now,
+                bindings: read.clone(),
+            };
             let newest = snapshot
                 .take()
                 .map(|envelope| (Arc::new(NewestLeases::of(envelope, now, hash, read)), until));
@@ -1367,6 +1390,10 @@ impl MirrorService {
             }
             memory.pushed = Some(now);
             memory.sequence = memory.sequence.max(Some(sequence));
+            if super::findings::is_quiet(fact.bindings.as_deref()) {
+                memory.last_quiet = Some(now);
+            }
+            memory.evidence = Some(fact);
             memory.previous = std::mem::replace(&mut memory.newest, newest).map(|(held, _)| held);
             memory.outcomes[if changed { CHANGED } else { UNCHANGED }] += 1;
             if stored {
@@ -1640,9 +1667,12 @@ impl MirrorService {
 
     /// The health findings of the mirrors (plan sections 2.12 and 2.17): stale mirrors (none
     /// once a takeover of the mirror or of its partner silenced their servers), tokens that
-    /// expire within [`TOKEN_EXPIRING_DAYS`] days, a push of either mirror of a pair accepted
-    /// after such a takeover's silence (`Takeover::at` of a `Done` record), and under
-    /// Hardened the enabled mirrors whose token has no source prefix.
+    /// expire within [`TOKEN_EXPIRING_DAYS`] days, under Hardened the enabled mirrors whose
+    /// token has no source prefix, and the takeover findings of [`super::findings`]: per
+    /// scope's newest takeover row, `both_silent` from Tenko's side, `scope_active` only on a
+    /// push after the row's anchor that shows the scope's interface bound or bindings unread,
+    /// `not_stopped` on a push more than 600 s after the commit. One store view, one look at
+    /// this controller's memory and one status of the DHCP role make them.
     ///
     /// # Errors
     ///
@@ -1650,38 +1680,63 @@ impl MirrorService {
     pub async fn findings(&self) -> Result<Vec<Finding>, MirrorError> {
         let now = self.now();
         let view = self.view().await?;
-        // The silence of each completed takeover, by the mirrors it was taken from: a scope
-        // taken over from a pair silenced both of its servers.
-        let silenced: Vec<(MirrorId, Timestamp)> = view
+        let takeovers: Vec<Takeover> = view
             .scan_typed(&tables::TAKEOVERS, KeyRange::all(), usize::MAX, false)?
             .into_iter()
-            .filter(|(_, takeover, _)| takeover.state == TakeoverState::Done)
-            .flat_map(|(_, takeover, _)| {
-                let partner = takeover
-                    .partner
-                    .map(|partner| (partner.mirror, takeover.at));
-                std::iter::once((takeover.mirror, takeover.at)).chain(partner)
+            .map(|(_, takeover, _)| takeover)
+            .collect();
+        // The silence of each completed takeover, by the mirrors it was taken from: a scope
+        // taken over from a pair silenced both of its servers.
+        let silenced: Vec<MirrorId> = takeovers
+            .iter()
+            .filter(|takeover| takeover.state == TakeoverState::Done)
+            .flat_map(|takeover| {
+                std::iter::once(takeover.mirror)
+                    .chain(takeover.partner.as_ref().map(|partner| partner.mirror))
             })
             .collect();
-        let mut found: BTreeMap<&'static str, Vec<(MirrorId, String)>> = BTreeMap::new();
+        let rows = Self::rows(view.as_ref())?;
+        let pushes: HashMap<MirrorId, super::findings::Pushes> = self
+            .memory()
+            .iter()
+            .map(|(id, memory)| {
+                let pushes = super::findings::Pushes {
+                    evidence: memory.evidence.clone(),
+                    last_quiet: memory.last_quiet,
+                };
+                (*id, pushes)
+            })
+            .collect();
+        let inputs = super::findings::Inputs {
+            view: view.as_ref(),
+            mirrors: &rows,
+            pushes: &pushes,
+            // The role's report is read only when a row needs it.
+            role: match self.role.as_ref().filter(|_| !takeovers.is_empty()) {
+                Some(read) => super::findings::Role::Status(read().map(Box::new)),
+                None => super::findings::Role::Absent,
+            },
+            started: self.started,
+            now,
+        };
+        let mut found = super::findings::takeover_findings(&inputs, takeovers)?;
+        let mut alone: BTreeMap<&'static str, Vec<(MirrorId, String)>> = BTreeMap::new();
         let soon = Duration::from_secs(u64::from(TOKEN_EXPIRING_DAYS) * 86_400);
         let hardened = self.hardened();
-        for mirror in Self::rows(view.as_ref())? {
+        for mirror in rows {
             let mirror = self.fresh(mirror);
             // Its own takeovers and its partner's: either mirror of a pair answers for both.
             let silence = silenced
                 .iter()
-                .filter(|(of, _)| *of == mirror.id || Some(*of) == mirror.partner)
-                .map(|(_, at)| *at)
-                .min();
+                .any(|of| *of == mirror.id || Some(*of) == mirror.partner);
             let mut raise = |code| {
-                found
+                alone
                     .entry(code)
                     .or_default()
                     .push((mirror.id, mirror.name.clone()));
             };
             // After a takeover the servers are silent and a stale mirror is expected.
-            if mirror.is_stale(now) && silence.is_none() {
+            if mirror.is_stale(now) && !silence {
                 raise(findings::MIRROR_STALE);
             }
             let token = AuthService::scoped_token(view.as_ref(), mirror.account, mirror.token)?;
@@ -1698,26 +1753,21 @@ impl MirrorService {
             {
                 raise(findings::MIRROR_UNBOUND);
             }
-            // A push accepted after the silence: a server answers again, whatever its scopes say.
-            if silence.is_some_and(|at| mirror.last_push.is_some_and(|push| push > at)) {
-                raise(findings::MIRROR_SCOPE_ACTIVE);
-            }
         }
-        Ok(found
-            .into_iter()
-            .map(|(code, mirrors)| Finding {
-                code,
-                case: None,
-                severity: None,
-                mirrors,
-                scopes: Vec::new(),
-                takeovers: Vec::new(),
-                evidence: Vec::new(),
-                silent_since: None,
-                raised_at: None,
-                deadline: None,
-            })
-            .collect())
+        found.extend(alone.into_iter().map(|(code, mirrors)| Finding {
+            code,
+            case: None,
+            severity: None,
+            mirrors,
+            scopes: Vec::new(),
+            takeovers: Vec::new(),
+            evidence: Vec::new(),
+            silent_since: None,
+            raised_at: None,
+            deadline: None,
+        }));
+        found.sort_by_key(|finding| (finding.code, finding.case));
+        Ok(found)
     }
 
     /// Sets the metric series of every mirror from memory: the pushes by outcome and the
@@ -1728,6 +1778,35 @@ impl MirrorService {
     ///
     /// A store error.
     pub async fn refresh_metrics(&self) -> Result<(), MirrorError> {
+        match self.findings().await {
+            Ok(found) => {
+                for (series, code) in (0_u16..).zip(findings::ALL) {
+                    // The takeover codes count distinct scopes, the mirror codes distinct mirrors.
+                    let of_code = found.iter().filter(|finding| finding.code == code);
+                    let count = if code.starts_with("migrate.takeover.") {
+                        of_code
+                            .flat_map(|finding| finding.scopes.iter().map(ToString::to_string))
+                            .collect::<BTreeSet<_>>()
+                            .len()
+                    } else {
+                        of_code
+                            .flat_map(|finding| {
+                                finding.mirrors.iter().map(|(id, _)| id.to_string())
+                            })
+                            .collect::<BTreeSet<_>>()
+                            .len()
+                    };
+                    #[allow(
+                        clippy::cast_precision_loss,
+                        reason = "a count of at most a few hundred"
+                    )]
+                    FINDINGS.set(series, count as f64);
+                }
+            }
+            Err(error) => {
+                tracing::warn!(%error, "the takeover findings could not be read; their gauge keeps its values");
+            }
+        }
         let now = self.now();
         // The newest leases past their age go with this round.
         for memory in self.memory().values_mut() {

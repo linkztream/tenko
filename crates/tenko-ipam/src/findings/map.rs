@@ -560,6 +560,13 @@ pub const MEASURED_PARAMS: &[&str] = &[
     "bytes",
     "margin",
     "raised_at",
+    // The takeover findings (WP14.2): a scope that joins, a new push or a later time keeps
+    // the finding while its case, mirrors and ids stay.
+    "scopes",
+    "takeovers",
+    "evidence",
+    "deadline",
+    "silent_since",
 ];
 
 impl HealthItem {
