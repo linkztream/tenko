@@ -2079,6 +2079,26 @@ async fn start(
             if let Some(mirrors) = &mirrors {
                 server.extensions.insert(Arc::clone(mirrors));
             }
+            // WP14.2: every 10 s, the sweep deletes the before-images of succeeded takeover
+            // jobs; it stops with the server.
+            // shortcut: every node that builds the mirror service sweeps, so two controllers
+            // both sweep (harmless: a batch whose image the other moved fails its
+            // precondition and is dropped); make it a leader service when the cluster data
+            // plane lands.
+            let sweep_task = mirrors.is_some().then(|| {
+                let sweeper = tenko_migrate::takeover::sweep::Sweeper::new(Arc::clone(&store_dyn));
+                let mut stop = metrics_stop.clone();
+                tokio::spawn(async move {
+                    loop {
+                        tokio::select! {
+                            () = tokio::time::sleep(Duration::from_secs(10)) => {
+                                sweeper.tick(tenko_core::Timestamp::now()).await;
+                            }
+                            _ = stop.changed() => return,
+                        }
+                    }
+                })
+            });
             let module_switch: Arc<dyn tenko_api::routes::system::modules::ModuleService> =
                 Arc::new(crate::modules::ModuleSwitch::new(
                     Arc::clone(&store_dyn),
@@ -2221,6 +2241,7 @@ async fn start(
             .map_err(|error| StartError::new("api", "start.metrics.bind", error.to_string()))?;
             metrics_tasks.push(findings_task);
             metrics_tasks.push(disk_task);
+            metrics_tasks.extend(sweep_task);
             metrics_tasks.push(tenko_api::routes::integrations::spawn_expiry_alarm(
                 Arc::clone(&client_certs),
                 state.clone(),

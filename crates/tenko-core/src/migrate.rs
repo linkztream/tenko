@@ -483,7 +483,7 @@ impl KeyCodec for ImageKind {
 /// the job, the kind and the row's key in its table), staged in the batch of the change: the
 /// job's first write of the row expects the image absent; a later one keeps `before`,
 /// replaces `after_hash` and `push_seq`, and expects the image's revision. Deleted by the
-/// restore of a rollback or, after the commit, by the cleanup job. Never served.
+/// restore of a rollback or, after the commit, by the sweep. Never served.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TakeoverImage {
     /// The row before the change, as its table encodes it; none when the change created it.
