@@ -49,9 +49,18 @@ struct Probe {
     refuse: Mutex<BTreeMap<usize, StoreError>>,
     before: Mutex<Vec<Hook>>,
     pause: Mutex<Option<Pause>>,
+    failed_reads: Mutex<usize>,
 }
 
 impl Probe {
+    /// The next `count` reads fail without a quorum.
+    fn fail_reads(&self, count: usize) {
+        *self
+            .failed_reads
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = count;
+    }
+
     fn batches(&self) -> Vec<WriteBatch> {
         self.batches
             .lock()
@@ -132,6 +141,16 @@ impl Store for Probe {
     }
 
     async fn read(&self, consistency: ReadConsistency) -> Result<Arc<dyn ReadView>, StoreError> {
+        {
+            let mut failed = self
+                .failed_reads
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if *failed > 0 {
+                *failed -= 1;
+                return Err(StoreError::NoQuorum);
+            }
+        }
         self.inner.read(consistency).await
     }
 
@@ -908,4 +927,231 @@ async fn s9_a_succeeded_job_behind_4097_kept_prefixes_is_swept_within_3_ticks() 
         .expect("scan")
         .len();
     assert_eq!(left, kept.len(), "S2: every kept image stays");
+}
+
+/// S6: a tick reads exactly 4 096 job prefixes: a succeeded job as prefix 4 096 is swept in
+/// the first tick, one as prefix 4 097 is not (it is in the next).
+#[tokio::test]
+async fn s6_a_tick_reads_exactly_4096_job_prefixes() {
+    let lab = Lab::new();
+    let kept = lab.orphans(BUDGET - 1).await;
+    let last = lab.job_with(Some(JobState::Succeeded), 10).await;
+    let beyond = lab.job_with(Some(JobState::Succeeded), 10).await;
+    let keys = [*kept.last().expect("a job"), last, beyond].map(|job| encode_key(&(job,)));
+    assert!(keys.is_sorted(), "setup: the kept prefixes sort first");
+    lab.tick().await;
+    assert_eq!(
+        lab.left(last).await,
+        0,
+        "S6: prefix 4 096 is read in the first tick"
+    );
+    assert_eq!(lab.left(beyond).await, 10, "S6: prefix 4 097 is not");
+    lab.tick().await;
+    assert_eq!(
+        lab.left(beyond).await,
+        0,
+        "S6: the next tick goes on from there"
+    );
+}
+
+/// S4: with 4 096 kept prefixes before a succeeded job, a refusal in the middle of a tick
+/// leaves the key at the refused batch's first key, not at the table's start: from the
+/// start the next tick would read the kept prefixes and stop before the job.
+#[tokio::test]
+async fn s4_a_refused_batch_keeps_the_key_at_its_first_key() {
+    let lab = Lab::new();
+    let kept = lab.orphans(BUDGET).await;
+    let job = lab.job_with(Some(JobState::Succeeded), 900).await;
+    let last = encode_key(&(*kept.last().expect("a job"),));
+    assert!(
+        last < encode_key(&(job,)),
+        "setup: the kept prefixes sort first"
+    );
+    let tick = lab.tick().await;
+    assert_eq!(
+        tick.deleted, 0,
+        "S6: the first tick stops after the kept prefixes"
+    );
+    lab.probe.refuse(2, StoreError::NoQuorum);
+    let tick = lab.tick().await;
+    assert!(tick.dropped, "S4: the second batch was refused");
+    let batches = lab.probe.batches();
+    assert_eq!(batches.len(), 2, "S4: nothing else is written");
+    let refused = deletes(&batches[1]);
+    let landed = deletes(&batches[0]).len();
+    let tick = lab.tick().await;
+    assert_eq!(
+        (tick.deleted, tick.dropped),
+        (900 - landed, false),
+        "S4: the next tick starts at the refused batch's first key"
+    );
+    let next = lab.probe.batches();
+    let first = deletes(&next[2]);
+    assert!(
+        refused.iter().all(|key| first.contains(key)),
+        "S4: the next tick's first batch covers the refused batch's keys"
+    );
+    assert_eq!(lab.left(job).await, 0);
+    assert_eq!(
+        lab.view()
+            .await
+            .scan(TAKEOVER_IMAGES.name(), KeyRange::all(), usize::MAX, false)
+            .expect("scan")
+            .len(),
+        kept.len(),
+        "S2: every kept image stays"
+    );
+}
+
+/// S11: after a warn line, a refusal at an earlier `now` (the clock stepped back) is due a
+/// warn line again.
+#[tokio::test]
+async fn s11_a_clock_stepped_back_makes_the_warn_line_due() {
+    let lab = Lab::new();
+    lab.job_with(Some(JobState::Succeeded), 10).await;
+    lab.probe.refuse(1, StoreError::NoQuorum);
+    lab.probe.refuse(2, StoreError::NoQuorum);
+    let tick = lab.sweeper.tick(lab.at(100)).await;
+    assert_eq!(
+        (tick.dropped, tick.warned),
+        (true, true),
+        "S4: the first warn line"
+    );
+    let tick = lab.sweeper.tick(lab.at(50)).await;
+    assert!(tick.dropped, "S11: the second tick was refused");
+    assert!(tick.warned, "S11: a now before the last warn counts as due");
+}
+
+/// S10: a failed store read ends the tick with nothing written and the key unchanged: the
+/// next tick's first batch goes on where the tick before stopped, not at the table's start.
+#[tokio::test]
+async fn s10_a_failed_read_keeps_the_key_and_writes_nothing() {
+    let lab = Lab::new();
+    let behind = lab.job_with(Some(JobState::Running), 50).await;
+    let job = lab.job_with(Some(JobState::Succeeded), BUDGET + 600).await;
+    let tick = lab.tick().await;
+    assert_eq!(
+        tick.deleted, BUDGET,
+        "setup: the first tick deletes its budget"
+    );
+    lab.record(behind, JobState::Succeeded).await;
+    let rest: Vec<Bytes> = lab.stored(job).await.into_keys().collect();
+    let written = lab.probe.batches().len();
+    lab.probe.fail_reads(1);
+    let tick = lab.tick().await;
+    assert_eq!(tick.deleted, 0, "S10: the failed read deleted nothing");
+    assert_eq!(lab.probe.batches().len(), written, "S10: nothing written");
+    assert_eq!(lab.left(behind).await, 50);
+    lab.tick().await;
+    let batches = lab.probe.batches();
+    assert!(batches.len() > written, "S10: the next tick wrote a batch");
+    let first = deletes(&batches[written]);
+    assert_eq!(
+        first,
+        rest[..first.len()],
+        "S10: the next tick goes on at the key of the tick before"
+    );
+    assert_eq!(lab.left(job).await, 0);
+}
+
+/// The bytes of a valid image, for rows whose key is bad.
+fn image_bytes() -> Bytes {
+    let image = TakeoverImage {
+        before: None,
+        after_hash: TakeoverImage::row_hash(Some(&[4, 5, 6])),
+        push_seq: 7,
+    };
+    TAKEOVER_IMAGES.encode(&image).expect("image")
+}
+
+/// S10: `bad` (rows already written that do not decode, or whose job record does not)
+/// sorts before a succeeded job: that job is swept, the bad rows are kept, no tick is
+/// refused, and a job that succeeds after the first tick is swept by a later one.
+async fn s10_passes(lab: &Lab, bad: Vec<Bytes>) {
+    let job = lab.job_with(Some(JobState::Succeeded), 300).await;
+    assert!(
+        bad.iter().all(|key| key[..] < encode_key(&(job,))[..]),
+        "setup: the bad rows sort first"
+    );
+    let tick = lab.tick().await;
+    assert!(!tick.dropped, "S10: a bad row is not a refused batch");
+    assert_eq!(
+        lab.left(job).await,
+        0,
+        "S10: the succeeded job after it is swept"
+    );
+    let later = lab.job_with(Some(JobState::Succeeded), 20).await;
+    for _ in 0..2 {
+        let tick = lab.tick().await;
+        assert!(!tick.dropped, "S10: no tick is refused for ever");
+    }
+    assert_eq!(lab.left(later).await, 0, "S10: later jobs are still swept");
+    let view = lab.view().await;
+    for key in &bad {
+        let row = view.get(TAKEOVER_IMAGES.name(), key).expect("read");
+        assert!(row.is_some(), "S10: the bad row {key:?} is kept");
+    }
+}
+
+/// S10: an image key whose kind byte is unknown.
+#[tokio::test]
+async fn s10_an_unknown_image_kind_is_kept_and_passed() {
+    let lab = Lab::new();
+    let job = lab.job(None).await;
+    let mut key = encode_key(&(job,)).to_vec();
+    key.push(3);
+    key.extend_from_slice(&[7, 0, 1]);
+    let key = Bytes::from(key);
+    let value = image_bytes();
+    lab.write(|batch| {
+        batch.put(TAKEOVER_IMAGES.name().clone(), key.clone(), value);
+    })
+    .await;
+    s10_passes(&lab, vec![key]).await;
+}
+
+/// S10: an image key with a valid job id and kind and garbage after them (a bad escape).
+#[tokio::test]
+async fn s10_garbage_after_a_job_id_is_kept_and_passed() {
+    let lab = Lab::new();
+    let job = lab.job(None).await;
+    let mut key = encode_key(&(job,)).to_vec();
+    key.extend_from_slice(&[0, 9, 0, 5]);
+    let key = Bytes::from(key);
+    let value = image_bytes();
+    lab.write(|batch| {
+        batch.put(TAKEOVER_IMAGES.name().clone(), key.clone(), value);
+    })
+    .await;
+    s10_passes(&lab, vec![key]).await;
+}
+
+/// S10: an image key too short to hold a job id: that one key is passed.
+#[tokio::test]
+async fn s10_a_key_without_a_job_id_is_kept_and_passed() {
+    let lab = Lab::new();
+    let key = Bytes::from_static(&[0]);
+    let value = image_bytes();
+    lab.write(|batch| {
+        batch.put(TAKEOVER_IMAGES.name().clone(), key.clone(), value);
+    })
+    .await;
+    s10_passes(&lab, vec![key]).await;
+}
+
+/// S10: a job record that does not decode: its images are kept.
+#[tokio::test]
+async fn s10_a_job_record_that_does_not_decode_keeps_its_images() {
+    let lab = Lab::new();
+    let job = lab.job_with(None, 40).await;
+    lab.write(|batch| {
+        batch.put(
+            JOBS.name().clone(),
+            JOBS.key(&job),
+            Bytes::from_static(b"not a job"),
+        );
+    })
+    .await;
+    let bad: Vec<Bytes> = lab.stored(job).await.into_keys().collect();
+    s10_passes(&lab, bad).await;
 }
