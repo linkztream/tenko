@@ -1068,9 +1068,11 @@ impl<A: Authority> Engine<A> {
         }
         match tokio::time::timeout_at(deadline.into(), entered.result()).await {
             Ok(Some(resolved)) => resolved,
-            // This question's clock ended, or the resolution ended without a result (a
-            // panic, the runtime's stop): a failure of this question alone.
-            Ok(None) | Err(_) => Arc::new(self.stopped(question, carry, true)),
+            // The resolution ended without a result (a panic, the runtime's stop): a failure
+            // of this question alone, and no limit of its own.
+            Ok(None) => Arc::new(self.stopped(question, carry, false)),
+            // This question's clock ended.
+            Err(_) => Arc::new(self.stopped(question, carry, true)),
         }
     }
 

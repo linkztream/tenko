@@ -132,11 +132,12 @@ impl BogusReason {
 /// closed (bogus, extended error 6) and is kept nowhere: the limit belongs to that query.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Limit {
-    /// The sub-queries of the walk (`validate::chain::MAX_FETCHES`).
+    /// The sub-queries of the walk (`validate::chain::MAX_FETCHES`), or the node's budget of
+    /// one sub-query.
     FetchCap,
     /// The client query's quota of queries to authorities.
     Quota,
-    /// The client query's wall clock.
+    /// The client query's wall clock, or the node's clock of one sub-query.
     WallClock,
     /// The signature checks of the client query ([`ValidationCaps::per_query`]).
     Checks,

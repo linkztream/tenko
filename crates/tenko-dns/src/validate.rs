@@ -840,6 +840,15 @@ impl<A: Authority + 'static> KeyFetch for EngineFetch<A> {
                 self.quota_limit(std::time::Instant::now())
                     .unwrap_or(Limit::Quota),
             )),
+            // A bound of the node's own (the resolution's clock or budget, now or held in the
+            // failure cache) says nothing about the zone: a limit, never an unreachable zone.
+            crate::recurse::Outcome::Failed {
+                cause: crate::recursion::FailureCause::Budget(bound),
+                ..
+            } => Err(FetchError::Budget(match bound {
+                crate::recursion::BudgetBound::Time => Limit::WallClock,
+                _ => Limit::FetchCap,
+            })),
             _ => Err(FetchError::Unreachable),
         }
     }

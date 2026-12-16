@@ -1886,6 +1886,10 @@ impl Authority for Panicking {
 
 #[tokio::test]
 async fn a_run_that_panics_takes_its_key_out_and_fails_only_its_subscribers() {
+    use crate::recursion::{
+        KeyFetch,
+        validator::{FetchError, Limit},
+    };
     let lab = Arc::new(lab());
     let settings = settings();
     let engine = Arc::new(Engine::new(
@@ -1910,7 +1914,8 @@ async fn a_run_that_panics_takes_its_key_out_and_fails_only_its_subscribers() {
             None,
         )
         .await;
-    assert!(failed.stopped_by_quota && failed.rcode == 2, "{failed:?}");
+    // A panic is no limit of the query's own: its quota and clock were not spent.
+    assert!(!failed.stopped_by_quota && failed.rcode == 2, "{failed:?}");
     tenko_core::testing::wait_until_async("the key is out", async || engine.joins.is_empty()).await;
     let key = CacheKey::new(None, &www, types::A, 1);
     assert_eq!(engine.failures.lookup(&key, Instant::now()), None);
@@ -1919,6 +1924,22 @@ async fn a_run_that_panics_takes_its_key_out_and_fails_only_its_subscribers() {
         matches!(next.outcome, Outcome::Answered),
         "{:?}",
         next.outcome
+    );
+    // A validation's fetch whose resolution panics stops the walk on the node's bound, not
+    // on the client query's quota, and no zone is unreachable.
+    engine.authority.armed.store(true, Ordering::Relaxed);
+    let fetch = crate::validate::EngineFetch::new(Arc::clone(&engine))
+        .with_quota(quota(WorkBudget::DEFAULT.wall));
+    let fetched = fetch
+        .fetch(
+            &name("other.example.test"),
+            tenko_core::dns::Rtype(types::A),
+        )
+        .await;
+    assert!(
+        matches!(fetched, Err(FetchError::Budget(Limit::WallClock))),
+        "{:?}",
+        fetched.err()
     );
 }
 

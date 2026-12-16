@@ -221,7 +221,14 @@ fn authorities(lab: &Arc<MemAuthority>, script: &Arc<Script>) -> u16 {
         let (lab, script) = (Arc::clone(lab), Arc::clone(script));
         tokio::spawn(async move {
             let mut buf = vec![0u8; 4096];
-            while let Ok((len, from)) = socket.recv_from(&mut buf).await {
+            loop {
+                let (len, from) = match socket.recv_from(&mut buf).await {
+                    Ok(received) => received,
+                    // Windows reports a late answer to a client port already closed (an
+                    // exchange its deadline ended) at the next receive: the server goes on.
+                    Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => continue,
+                    Err(_) => break,
+                };
                 let query = buf[..len].to_vec();
                 let (socket, lab, script) =
                     (Arc::clone(&socket), Arc::clone(&lab), Arc::clone(&script));

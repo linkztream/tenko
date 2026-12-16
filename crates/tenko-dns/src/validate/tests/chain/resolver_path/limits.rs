@@ -3,18 +3,21 @@
 //! query that spends its signature checks on zones of its own leaves no healthy zone failed
 //! for the next client (C14); the parts of an answer validated in several routes count
 //! against one pair of caps (C15); an answer combined over two routes fails closed when
-//! either part is cut short (C12); one clock covers a forwarded client query (invariant 2); each
-//! limit is named in the extended error, the metric and one log line; and what stays as
-//! today (C6 to C9).
+//! either part is cut short (C12); a sub-query that the node's own clock stops, shared or
+//! remembered, fails the walks that wait on it alone and holds no zone failed (C13); one clock
+//! covers a forwarded client query (invariant 2); each limit is named in the extended error,
+//! the metric and one log line; and what stays as today (C6 to C9).
 
 use std::{
     net::IpAddr,
     sync::{
         Arc, Mutex, OnceLock, PoisonError,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
     },
     time::{Duration, Instant},
 };
+
+use tokio::sync::Semaphore;
 
 use tenko_core::dns::{
     DnsName, DnssecAlgorithm, ForwardRule, ForwardRuleId, ForwardTransport, RecordData, Rtype,
@@ -707,6 +710,129 @@ async fn an_alias_whose_second_part_is_cut_short_is_servfail_and_kept_nowhere() 
         &["alias.example.test", "www.example.test"],
     )
     .await;
+}
+
+// ---------------------------------------------------------------------------------------
+// C13: a sub-query that the node's own clock stops.
+
+/// The node recursing from the lab under a clock of `wall`, the DS question of example.test
+/// held until the test lets it go: the node, the DS questions that arrived and the gate.
+fn gated_ds(keys: &LabKeys, wall: Duration) -> (Arc<Node>, Arc<AtomicU32>, Arc<Semaphore>) {
+    let arrived = Arc::new(AtomicU32::new(0));
+    let gate = Arc::new(Semaphore::new(0));
+    let script = Script {
+        gate_ds: Some((
+            name("example.test").to_wire(),
+            Arc::clone(&arrived),
+            Arc::clone(&gate),
+        )),
+        ..Script::default()
+    };
+    let budget = WorkBudget {
+        wall,
+        ..WorkBudget::DEFAULT
+    };
+    let node = Arc::new(recursion_over(
+        keys,
+        lab_on(keys, variant(), loopback),
+        script,
+        budget,
+        &[],
+    ));
+    (node, arrived, gate)
+}
+
+/// A client's question through the node in a task of its own.
+fn spawn_ask(
+    node: &Arc<Node>,
+    qname: &'static str,
+    qtype: u16,
+) -> tokio::task::JoinHandle<Vec<u8>> {
+    let (node, client) = (Arc::clone(node), client_socket(Duration::from_secs(10)));
+    tokio::spawn(async move {
+        node.ask_from(&client, qname, qtype, false)
+            .await
+            .expect("a reply")
+    })
+}
+
+/// The gate opened, the zone answers secure again once the failure cache lets the DS
+/// question go (`FAILURE_MIN`), long before a zone held bogus would (`BOGUS_HOLD`).
+async fn assert_zone_secure_again(node: &Node, gate: &Semaphore) {
+    gate.add_permits(10_000);
+    tenko_core::testing::wait_until_async_within(
+        "an honest answer of the zone is secure again",
+        BOGUS_HOLD / 3,
+        || async {
+            verdict(&node.ask("txt.example.test", TXT_TYPE, false).await) == (0, true, None)
+        },
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_walk_that_waits_on_a_sub_query_the_node_s_clock_stops_fails_alone() {
+    // The first client starts the DS question of example.test; the second comes halfway
+    // through the first one's clock and waits on it. The first client's clock ends its
+    // wait; the node's clock, as long and started later, ends the question while the
+    // second still waits. The second gets that stop as a limit (SERVFAIL, extended error
+    // 6), never as an unreachable zone held bogus for every client (extended error 9).
+    let keys = LabKeys::new();
+    let wall = Duration::from_millis(600);
+    let (node, arrived, gate) = gated_ds(&keys, wall);
+    let engine = Arc::clone(node.forwarder.engine().expect("the engine"));
+    let started = Instant::now();
+    let first = spawn_ask(&node, "www.example.test", A);
+    tenko_core::testing::wait_until_async("the first walk asks for the DS", || async {
+        arrived.load(Ordering::SeqCst) > 0
+    })
+    .await;
+    tenko_core::testing::wait_until_async("half the first client's clock", || async {
+        started.elapsed() >= wall / 2
+    })
+    .await;
+    let joined = engine.counters().joined;
+    let second = spawn_ask(&node, "txt.example.test", TXT_TYPE);
+    let (first, second) = (first.await.expect("joins"), second.await.expect("joins"));
+    assert!(
+        engine.counters().joined > joined,
+        "the second walk waited on the first one's DS question"
+    );
+    assert_eq!(
+        (verdict(&first), verdict(&second)),
+        ((SERVFAIL, false, Some(6)), (SERVFAIL, false, Some(6))),
+        "the first client (its own clock) and the second (the node's clock)"
+    );
+    assert_zone_secure_again(&node, &gate).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_walk_that_meets_a_remembered_stop_of_the_node_s_clock_fails_alone() {
+    // The node's clock stops the DS question of the first client's walk, and the failure
+    // cache keeps that stop for the question. The next client's walk meets it there: a
+    // limit (SERVFAIL, extended error 6), never an unreachable zone held bogus.
+    let keys = LabKeys::new();
+    let (node, _, gate) = gated_ds(&keys, Duration::from_millis(400));
+    let engine = Arc::clone(node.forwarder.engine().expect("the engine"));
+    let first = node.ask("www.example.test", A, false).await;
+    let ds = crate::cache::CacheKey::new(
+        None,
+        &name("example.test").to_wire(),
+        crate::recurse::message::types::DS,
+        1,
+    );
+    tenko_core::testing::wait_until_async("the stop of the DS question is remembered", || {
+        let remembered = engine.failures().lookup(&ds, Instant::now()).is_some();
+        async move { remembered }
+    })
+    .await;
+    let second = node.ask("txt.example.test", TXT_TYPE, false).await;
+    assert_eq!(
+        (verdict(&first), verdict(&second)),
+        ((SERVFAIL, false, Some(6)), (SERVFAIL, false, Some(6))),
+        "the first client (its own clock) and the second (the remembered stop)"
+    );
+    assert_zone_secure_again(&node, &gate).await;
 }
 
 // ---------------------------------------------------------------------------------------
