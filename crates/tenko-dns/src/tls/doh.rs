@@ -71,6 +71,9 @@ pub const PATH: &str = "/dns-query";
 /// The media type of a DNS message (RFC 8484 section 6).
 pub const MEDIA_TYPE: &str = "application/dns-message";
 
+/// The type of an SOA record.
+const TYPE_SOA: u16 = 6;
+
 /// How long a request waits for the forwarder's answer.
 const FORWARD_WAIT: Duration = Duration::from_secs(15);
 
@@ -353,8 +356,9 @@ pub fn decode_base64url(text: &str, out: &mut Vec<u8>) -> bool {
 }
 
 /// The freshness of an answer for `Cache-Control` (RFC 8484 section 5.1): the smallest
-/// TTL of the answer and authority sections, 0 for an answer without records or one that
-/// does not parse.
+/// TTL of the answer and authority sections, and for an answer without an Answer record
+/// (NXDOMAIN, NODATA) at most the MINIMUM of an SOA in the authority section as well; 0
+/// for an answer without records or one that does not parse.
 pub fn max_age(answer: &[u8]) -> u32 {
     let Some(header) = wire::parse_header(answer) else {
         return 0;
@@ -363,6 +367,7 @@ pub fn max_age(answer: &[u8]) -> u32 {
         return 0;
     };
     let mut smallest: Option<u32> = None;
+    let mut minimum: Option<u32> = None;
     for _ in 0..u32::from(header.ancount) + u32::from(header.nscount) {
         let Some(record) = wire::read_record(answer, pos) else {
             return 0;
@@ -376,9 +381,15 @@ pub fn max_age(answer: &[u8]) -> u32 {
             };
             smallest = Some(smallest.map_or(ttl, |current| current.min(ttl)));
         }
+        // Without an Answer record every record here is in the authority section.
+        if header.ancount == 0 && record.rtype == TYPE_SOA && record.rdlen >= 20 {
+            let data = record.data(answer);
+            let tail = &data[data.len() - 4..];
+            minimum = Some(u32::from_be_bytes([tail[0], tail[1], tail[2], tail[3]]));
+        }
         pos = record.end();
     }
-    smallest.unwrap_or(0)
+    smallest.map_or(0, |ttl| minimum.map_or(ttl, |minimum| ttl.min(minimum)))
 }
 
 #[cfg(test)]
@@ -460,5 +471,54 @@ mod tests {
         assert_eq!(max_age(&query), 0);
         answer.truncate(answer.len() - 3);
         assert_eq!(max_age(&answer), 0);
+    }
+
+    /// An answer to `www.example.test` with `rcode`, an A record per TTL in `answers`, and
+    /// an SOA of `(TTL, MINIMUM)` in the authority section; `short` cuts the SOA's data to
+    /// four octets.
+    fn answer_with(rcode: u8, answers: &[u32], soa: (u32, u32), short: bool) -> Vec<u8> {
+        let mut out = Vec::new();
+        wire::write_query(&mut out, 7, "www.example.test", 1, None);
+        out[2] |= 0x80;
+        out[3] |= rcode;
+        out[7] = u8::try_from(answers.len()).expect("a count");
+        out[9] = 1;
+        for ttl in answers {
+            out.extend_from_slice(&[0xc0, 0x0c, 0, 1, 0, 1]);
+            out.extend_from_slice(&ttl.to_be_bytes());
+            out.extend_from_slice(&[0, 4, 192, 0, 2, 1]);
+        }
+        out.extend_from_slice(&[0xc0, 0x0c, 0, 6, 0, 1]);
+        out.extend_from_slice(&soa.0.to_be_bytes());
+        if short {
+            out.extend_from_slice(&[0, 4]);
+            out.extend_from_slice(&soa.1.to_be_bytes());
+            return out;
+        }
+        out.extend_from_slice(&[0, 22, 0, 0]);
+        for field in [1, 3_600, 900, 1_209_600, soa.1] {
+            out.extend_from_slice(&field.to_be_bytes());
+        }
+        out
+    }
+
+    /// RFC 8484 section 5.1: the freshness of a negative answer is at most the SOA's
+    /// MINIMUM as well as its TTL; an answer with records keeps its smallest TTL.
+    #[test]
+    fn max_age_of_a_negative_answer_is_at_most_the_soa_minimum() {
+        const NXDOMAIN: u8 = 3;
+        assert_eq!(max_age(&answer_with(NXDOMAIN, &[], (3_600, 60), false)), 60);
+        assert_eq!(
+            max_age(&answer_with(0, &[], (3_600, 60), false)),
+            60,
+            "NODATA"
+        );
+        assert_eq!(max_age(&answer_with(NXDOMAIN, &[], (30, 60), false)), 30);
+        assert_eq!(max_age(&answer_with(0, &[300], (600, 60), false)), 300);
+        // An SOA too short to hold a MINIMUM bounds by its TTL alone.
+        assert_eq!(
+            max_age(&answer_with(NXDOMAIN, &[], (3_600, 60), true)),
+            3_600
+        );
     }
 }

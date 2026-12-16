@@ -37,12 +37,15 @@ use tenko_core::{
 };
 use tenko_dns::{
     DnsData,
+    authoritative::{Authoritative, Settings},
     catalog::{Catalog, CatalogHandle},
     log::{QueryLogEntry, QueryLogSink},
     metrics::{QUERY_COUNTER, query_index},
+    respond::{ForwardQuery, ForwardSink, ReplyPath},
     server::{Hooks, Server, ServerConfig},
     tls::{self, Termination, TlsListen},
     transport::udp::UdpSettings,
+    wire,
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
@@ -931,6 +934,65 @@ async fn the_same_get_from_two_views_gets_two_private_answers() {
             got.cache_control.as_deref(),
             Some("private, max-age=300"),
             "{client}"
+        );
+    }
+    server.stop().await;
+}
+
+/// An upstream that answers every query without a record: NXDOMAIN for A, NODATA for any
+/// other type, with an SOA whose TTL (3600) is above its MINIMUM (60), as an authority may
+/// send it.
+struct NegativeUpstream;
+
+impl ForwardSink for NegativeUpstream {
+    fn submit(&self, query: ForwardQuery) {
+        let message = query.message;
+        let end = wire::questions_end(&message, 1).expect("a question");
+        let qtype = u16::from_be_bytes([message[end - 4], message[end - 3]]);
+        let mut answer = message[..end].to_vec();
+        answer[2] |= 0x80;
+        answer[3] = if qtype == 1 { 3 } else { 0 };
+        answer[6..12].copy_from_slice(&[0, 0, 0, 1, 0, 0]);
+        answer.extend_from_slice(&[0xc0, 0x0c, 0, 6, 0, 1]);
+        answer.extend_from_slice(&3_600u32.to_be_bytes());
+        answer.extend_from_slice(&[0, 22, 0, 0]);
+        for field in [1u32, 3_600, 900, 1_209_600, 60] {
+            answer.extend_from_slice(&field.to_be_bytes());
+        }
+        if let ReplyPath::Tcp(sender) = query.reply {
+            sender
+                .try_send(answer)
+                .expect("the reply path takes the answer");
+        }
+    }
+}
+
+/// RFC 8484 section 5.1: a forwarded answer without records is fresh for at most the SOA's
+/// MINIMUM, not the larger TTL the upstream gave the SOA.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_forwarded_negative_answer_is_fresh_for_at_most_the_soa_minimum() {
+    let catalog = catalog();
+    let resolver = Authoritative::new(catalog.clone()).with_settings(Settings {
+        default_forwarder: true,
+        ..Settings::default()
+    });
+    let hooks = Hooks {
+        forward: Some(Arc::new(NegativeUpstream)),
+        ..Hooks::default()
+    };
+    let server = Server::start(behind_proxy(), catalog, resolver, hooks)
+        .await
+        .expect("start");
+    for (qtype, rcode) in [(1, NXDOMAIN), (28, NOERROR)] {
+        let message = query("www.example.org", qtype).rd().bytes(0);
+        let got = forwarded_get(&server, "192.0.2.7", &message).await;
+        assert_eq!(got.status, StatusCode::OK);
+        let answer = decode(&got.body);
+        assert_eq!((answer.rcode, answer.answers.len()), (rcode, 0), "{qtype}");
+        assert_eq!(
+            got.cache_control.as_deref(),
+            Some("private, max-age=60"),
+            "{qtype}"
         );
     }
     server.stop().await;
