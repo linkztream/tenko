@@ -128,7 +128,9 @@ pub(super) fn refuse_held_zone(
     Err(ApiError::new(
         tenko_core::migrate::codes::TAKEOVER_RUNNING,
         409,
-        format!("a takeover job of the zone {name} is open: {what} it once the job has ended"),
+        format!(
+            "an open takeover or revert job targets the zone {name} (see that zone's job under Jobs): {what} it once the job has ended"
+        ),
     )
     .with_param("reason", "job")
     .with_param("zone", name))
