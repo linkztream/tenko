@@ -282,7 +282,7 @@ A path spells the root `root` (a URL turns the segment `.` into a dot segment); 
 | `tenko_dns_recursion_subqueries` | histogram (1 to 32, no unit) | |
 | `tenko_dns_authority_queries` | counter | `transport` (`udp`, `tcp`), `outcome` (`ok`, `referral`, `lame`, `timeout`, `unreachable`, `malformed`, `tc`, `badcookie`) |
 | `tenko_dns_authority_rtt_seconds` | histogram (50 µs to 2 s) | |
-| `tenko_dns_validation` | counter | `state` (`secure`, `insecure`, `bogus`, `indeterminate`), `reason` (bogus: `signature`, `expired`, `not_yet_valid`, `missing_key`, `missing_rrsig`, `nsec`, `cap`, `algorithm`) |
+| `tenko_dns_validation` | counter | `state`, `reason` (the values: [observability.md](observability.md)) |
 | `tenko_dns_validation_verifications` | counter | |
 | `tenko_dns_infra_entries` | gauge, set before a scrape | `kind` (`zone`, `server`) |
 | `tenko_dns_denial` | counter | `kind` (`nxdomain`, `nodata`, `wildcard`, `nxdomain_cut`) |

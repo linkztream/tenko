@@ -51,7 +51,9 @@ type ParentDenials<'p> = (Vec<Nsec<'p>>, Vec<Nsec3<'p>>, u32);
 /// The DNSKEY type.
 pub const DNSKEY: u16 = 48;
 
-/// The walk could not finish. Nothing it found on the way is kept for the zone.
+/// The walk could not finish: no zone is held in a state for it. The zones it proved on
+/// the way stay in the key table, so the next walk usually gets further; one that fails
+/// again and again meets a chain too deep for the limits, or a hostile one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Incomplete {
     /// A sub-query it needed was not asked (the client set CD): the answer stays
