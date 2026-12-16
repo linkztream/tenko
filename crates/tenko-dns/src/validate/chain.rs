@@ -63,7 +63,7 @@ pub enum Incomplete {
 
 /// The reason and extended error of a verification fault of the zone's data, or the limit
 /// of the client query that stopped it.
-fn judged(fault: Fault) -> Result<(BogusReason, ExtendedError), Incomplete> {
+pub(super) fn judged(fault: Fault) -> Result<(BogusReason, ExtendedError), Incomplete> {
     match fault {
         Fault::QueryCap => Err(Incomplete::Limit(Limit::Checks)),
         other => Ok(fault_reason(other)),

@@ -65,7 +65,7 @@ use crate::{
 };
 
 use self::{
-    chain::{Incomplete, Walker, checked, fault_reason},
+    chain::{Incomplete, Walker, checked, judged},
     keys::{KeyTable, ZoneState},
     nsec::{Nsec, ProofFault},
     nsec3::{Chain, Nsec3},
@@ -352,9 +352,8 @@ impl DnssecValidator {
         checked().await;
         Ok(match verified {
             Ok(verified) => Judged::secure(verified.expiration, verified.wildcard_labels),
-            Err(rrset::Fault::QueryCap) => return Err(Incomplete::Limit(Limit::Checks)),
             Err(fault) => {
-                let (reason, ede) = fault_reason(fault);
+                let (reason, ede) = judged(fault)?;
                 Judged::bogus(reason, ede)
             }
         })
@@ -495,13 +494,8 @@ impl DnssecValidator {
 
     /// One log line for `limit`, at most once a minute: a client cannot flood the log.
     fn log_limit(&self, qname: Option<&DnsName>, limit: Limit) {
-        let Some(slot) = Limit::ALL
-            .iter()
-            .position(|known| *known == limit)
-            .and_then(|at| self.logged.get(at))
-        else {
-            return;
-        };
+        // `logged` follows `Limit::ALL`, the order of declaration.
+        let slot = &self.logged[limit as usize];
         let minute = self.started.elapsed().as_secs() / 60 + 1;
         if slot.swap(minute, Ordering::Relaxed) == minute {
             return;
