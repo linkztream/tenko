@@ -861,9 +861,10 @@ impl Holder {
     /// Asserts that nothing of the holder's acts: its session, its grants, the grant under
     /// them, in the index and in the administrator's list.
     async fn assert_ended(&self, env: &Env, admin: &RequestCtx, label: &str) {
+        let session = env.session_ctx(&self.session).await;
         assert!(
-            env.session_ctx(&self.session).await.is_err(),
-            "{label}: the session acts"
+            matches!(session, Err(AuthError::Unauthenticated)),
+            "{label}: the session acts: {session:?}"
         );
         assert!(!self.reader_reads(env), "{label}: the grant under it acts");
         let listed = env
@@ -877,22 +878,18 @@ impl Holder {
                 .all(|grant| grant.subject.id != self.id && grant.id != self.under),
             "{label}: a list shows an ended grant"
         );
-        assert!(
-            env.service
-                .authorizer()
-                .check(
-                    &Principal::User {
-                        id: self.id,
-                        session: tenko_core::SessionId::generate(),
-                        strength: tenko_core::AuthStrength::Passkey,
-                        delegation: None,
-                    },
-                    tenko_core::Action::Read,
-                    &ObjectRef::from(VRF),
-                )
-                .is_err(),
-            "{label}: the holder acts"
-        );
+        let holder = Principal::User {
+            id: self.id,
+            session: tenko_core::SessionId::generate(),
+            strength: tenko_core::AuthStrength::Passkey,
+            delegation: None,
+        };
+        let decided = env
+            .service
+            .authorizer()
+            .check(&holder, tenko_core::Action::Read, &ObjectRef::from(VRF))
+            .map_or_else(|denied| denied.code(), |()| "ok");
+        assert_eq!(decided, "auth.unauthenticated", "{label}: the holder acts");
     }
 }
 

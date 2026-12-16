@@ -3849,8 +3849,15 @@ async fn a_holder_whose_record_cannot_be_read_fails_a_removal_that_deletes_nothi
 
     let admin = lab.admin().await;
     let revoked = lab.env.service.revoke_grant(&admin, other.id).await;
-    assert!(revoked.is_err(), "{revoked:?}");
-    assert!(lab.env.service.list_grants(&admin, None).await.is_err());
+    assert!(
+        matches!(revoked, Err(AuthError::Store(StoreError::Codec(_)))),
+        "{revoked:?}"
+    );
+    let listed = lab.env.service.list_grants(&admin, None).await;
+    assert!(
+        matches!(listed, Err(AuthError::Store(StoreError::Codec(_)))),
+        "{listed:?}"
+    );
     assert_eq!(stored_keys(&lab).await, before, "nothing deleted");
 }
 
