@@ -347,6 +347,9 @@ impl Planner<'_> {
         self.ws.expect(&tree_counter(vrf))?;
         let role = patch.role.unwrap_or(before.role);
         let moved = patch.cidr.is_some_and(|cidr| cidr != before.cidr);
+        if moved {
+            self.renumber_dhcp_scope(&before)?;
+        }
         let descendants = if let Some(cidr) = patch.cidr.filter(|cidr| *cidr != before.cidr) {
             let descendants = self.move_prefix(&before, cidr, role)?;
             after.cidr = cidr;
@@ -520,6 +523,30 @@ impl Planner<'_> {
             .param("prefix", prefix.cidr));
         }
         Ok(())
+    }
+
+    // T5: a prefix whose DHCP scope a takeover holds keeps its network (409
+    // `migrate.takeover.running`, the rule of `crate::takeover::scope_held`). Otherwise the
+    // scope row is written again unchanged in the same batch: its new revision refuses a
+    // takeover window or a scope write that judged the scope at the old network. The read is
+    // tracked, so a scope written meanwhile makes the plan stale and the new plan judges again.
+    fn renumber_dhcp_scope(&mut self, prefix: &Prefix) -> IpamResult<()> {
+        let scopes = &tenko_core::dhcp::tables::SCOPES;
+        let Some((scope, _)) = self.ws.get_typed(scopes, &prefix.id, true)? else {
+            return Ok(());
+        };
+        let held = crate::takeover::scope_held(self.ws.view(), prefix.id, prefix.cidr)?;
+        if let Some(reason) = held {
+            return Err(IpamError::new(
+                tenko_core::migrate::codes::TAKEOVER_RUNNING,
+                409,
+                crate::takeover::held_detail(prefix.cidr, reason),
+            )
+            .titled("A takeover holds the prefix's DHCP scope")
+            .param("reason", reason)
+            .param("scope", prefix.cidr));
+        }
+        self.ws.put_typed(scopes, &prefix.id, &scope)
     }
 
     pub(super) fn delete_prefix(

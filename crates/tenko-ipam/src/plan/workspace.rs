@@ -40,6 +40,11 @@ impl<'v> Workspace<'v> {
         }
     }
 
+    /// The underlying view, without the staged writes; its reads record nothing.
+    pub(crate) fn view(&self) -> &'v dyn ReadView {
+        self.view
+    }
+
     /// The revision of the underlying view.
     pub(crate) fn revision(&self) -> Revision {
         self.view.revision()
