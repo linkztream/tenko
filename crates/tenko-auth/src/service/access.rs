@@ -322,14 +322,15 @@ const RECORD_SLACK: usize = 128;
 
 /// The audit context of a removal, the one place that builds it: `draft` with the `named`
 /// ended grants, the count `ended` when not every ended grant is named (`ended_count`,
-/// `unnamed_count`), and apart from them (`dead_rows`) each row not in force that it
-/// deleted, as `key:cause`, the cause being the first absent ancestor, `cycle` or
-/// `misplaced`.
+/// `unnamed_count`), the count of the subjects it does not name (`unnamed_subjects`), and
+/// apart from them (`dead_rows`) each row not in force that it deleted, as `key:cause`, the
+/// cause being the first absent ancestor, `cycle` or `misplaced`.
 fn removal_record(
     draft: AuditDraft,
     form: Form,
     named: &[GrantId],
     ended: usize,
+    unnamed_subjects: usize,
     dead: &[(GrantId, Standing)],
 ) -> AuditDraft {
     let joined = || {
@@ -350,6 +351,9 @@ fn removal_record(
         draft = draft
             .with_context("ended_count", ended.to_string())
             .with_context("unnamed_count", (ended - named.len()).to_string());
+    }
+    if unnamed_subjects > 0 {
+        draft = draft.with_context("unnamed_subjects", unnamed_subjects.to_string());
     }
     if !dead.is_empty() {
         draft = draft.with_context(
@@ -377,6 +381,12 @@ fn name_bytes(id: GrantId) -> usize {
     id.to_string().len() + 1
 }
 
+/// The bytes one subject adds to a record's objects: an id of fixed length.
+fn subject_bytes() -> Result<usize, AuthError> {
+    let any = ObjectRef::from(UserId::from_uuid(uuid::Uuid::nil()));
+    Ok(tenko_core::codec::to_cbor(&any)?.len())
+}
+
 /// The bytes one delete of the row stored under `key` adds to a batch.
 fn delete_bytes(key: &GrantId) -> usize {
     GRANTS.name().as_str().len() + GRANTS.key(key).len()
@@ -390,13 +400,15 @@ fn delete_bytes(key: &GrantId) -> usize {
 /// the rows (c) deletes; (c) the deletes of `descendants`, then of `dead` rows, within
 /// min(B/2, what is left), none without its name when not every ended row is named. A row
 /// left out is not in force (its chain lost a top row) and goes with a later removal,
-/// which names it. Deletes go by key. Returns the ended rows, top rows first.
+/// which names it. Deletes go by key. A revoke's record names, as objects, the subjects of
+/// its top row (in `draft`) and of the rows it names, each charged to the batch where it
+/// is named; it counts the others. Returns the ended rows, top rows first.
 fn compose_removal(
     read: &GrantRead,
     batch: &mut WriteBatch,
     limit: usize,
     lists: [&[usize]; 3],
-    draft: AuditDraft,
+    mut draft: AuditDraft,
     form: Form,
 ) -> Result<Vec<GrantId>, AuthError> {
     let [tops, descendants, dead] = lists;
@@ -405,14 +417,29 @@ fn compose_removal(
         .chain(descendants)
         .map(|at| read.key(*at))
         .collect();
+    let subject = |at: &usize| read.record(*at).subject;
+    let mut subjects: BTreeSet<UserId> = BTreeSet::new();
+    let mut unnamed_subjects = 0;
+    if form == Form::Revoke {
+        subjects.extend(tops.iter().map(subject));
+        let every: BTreeSet<UserId> = tops.iter().chain(descendants).map(subject).collect();
+        unnamed_subjects = every.len() - subjects.len();
+    }
+    let subject_bytes = subject_bytes()?;
+    let mut fresh = Vec::new();
     let fixed = batch.mutations.len();
     for at in tops {
         batch.delete_typed(&GRANTS, &read.key(*at));
     }
     // (a), with the counts of a record that names nothing.
-    batch
-        .audit
-        .push(removal_record(draft.clone(), form, &[], ended.len(), &[]));
+    batch.audit.push(removal_record(
+        draft.clone(),
+        form,
+        &[],
+        ended.len(),
+        unnamed_subjects,
+        &[],
+    ));
     let base = batch.payload_size() + RECORD_SLACK;
     batch.audit.pop();
     if base > limit {
@@ -426,12 +453,22 @@ fn compose_removal(
     // (b)
     let mut name_room = MAX_NAME_BYTES.min(left);
     let every: usize = ended.iter().map(|id| name_bytes(*id)).sum();
-    let all_named = every <= name_room;
+    let all_subjects = unnamed_subjects * subject_bytes;
+    let all_named = every <= name_room && every + all_subjects <= left;
     let mut named: Vec<GrantId> = Vec::new();
     if all_named {
         named.clone_from(&ended);
         name_room -= every;
-        left -= every;
+        left -= every + all_subjects;
+        if form == Form::Revoke {
+            fresh.extend(
+                descendants
+                    .iter()
+                    .map(subject)
+                    .filter(|id| subjects.insert(*id)),
+            );
+            unnamed_subjects = 0;
+        }
     } else {
         for id in &ended[..tops.len()] {
             let cost = name_bytes(*id);
@@ -456,12 +493,19 @@ fn compose_removal(
     for at in descendants {
         let key = read.key(*at);
         let name = if all_named { 0 } else { name_bytes(key) };
-        if !take(delete_bytes(&key), name, &mut name_room) {
+        let new_subject = form == Form::Revoke && !all_named && !subjects.contains(&subject(at));
+        let objects = if new_subject { subject_bytes } else { 0 };
+        if !take(delete_bytes(&key) + objects, name, &mut name_room) {
             break;
         }
         batch.delete_typed(&GRANTS, &key);
         if !all_named {
             named.push(key);
+        }
+        if new_subject {
+            subjects.insert(subject(at));
+            fresh.push(subject(at));
+            unnamed_subjects -= 1;
         }
     }
     let mut deleted = Vec::new();
@@ -478,9 +522,15 @@ fn compose_removal(
         batch.delete_typed(&GRANTS, &key);
         deleted.push((key, cause));
     }
-    batch
-        .audit
-        .push(removal_record(draft, form, &named, ended.len(), &deleted));
+    draft.objects.extend(fresh.into_iter().map(ObjectRef::from));
+    batch.audit.push(removal_record(
+        draft,
+        form,
+        &named,
+        ended.len(),
+        unnamed_subjects,
+        &deleted,
+    ));
     Ok(ended)
 }
 
@@ -791,17 +841,9 @@ impl AuthService {
         let tops = [target];
         let descendants = read.descendants(&tops);
         let dead = self.dead_rows(&read);
-        let subjects: BTreeSet<UserId> = tops
-            .iter()
-            .chain(&descendants)
-            .map(|at| read.record(*at).subject)
-            .collect();
         let draft = Self::audit(
             actions::GRANT_REVOKE,
-            subjects
-                .iter()
-                .map(|subject| ObjectRef::from(*subject))
-                .collect(),
+            vec![ObjectRef::from(read.record(target).subject)],
             ctx,
         )
         .with_context("grant", id.to_string())
@@ -1602,15 +1644,22 @@ mod tests {
         &batch.audit.last().expect("the record").details.context
     }
 
-    /// Part (a) of a removal of `tops` as the composing function measures it.
-    fn part_a(read: &GrantRead, tops: &[usize], ended: usize, form: Form) -> usize {
+    /// Part (a) of a removal of `tops` as the composing function measures it, with
+    /// `subjects` subjects it does not name yet.
+    fn part_a(
+        read: &GrantRead,
+        tops: &[usize],
+        ended: usize,
+        subjects: usize,
+        form: Form,
+    ) -> usize {
         let mut batch = empty_batch();
         for at in tops {
             batch.delete_typed(&GRANTS, &read.key(*at));
         }
         batch
             .audit
-            .push(removal_record(draft(), form, &[], ended, &[]));
+            .push(removal_record(draft(), form, &[], ended, subjects, &[]));
         batch.payload_size() + RECORD_SLACK
     }
 
@@ -1664,7 +1713,7 @@ mod tests {
     #[test]
     fn a_removal_without_room_for_names_deletes_its_top_rows_and_counts_the_rest() {
         let (read, lists) = chain();
-        let limit = part_a(&read, &lists[0], 3, Form::Revoke);
+        let limit = part_a(&read, &lists[0], 3, 2, Form::Revoke);
         let (batch, ended) = compose(&read, &lists, limit, Form::Revoke);
         assert_eq!(ended.expect("composed"), [gid(1), gid(2), gid(3)]);
         assert_eq!(deleted(&batch), [gid(1)].into(), "nothing deleted unnamed");
@@ -1680,7 +1729,9 @@ mod tests {
     fn a_removal_with_room_for_the_names_but_no_delete_names_every_ended_row() {
         let (read, lists) = chain();
         let names: usize = [1, 2, 3].map(|n| name_bytes(gid(n))).iter().sum();
-        let limit = part_a(&read, &lists[0], 3, Form::Revoke) + names + 1;
+        // Each row has a subject of its own: the two below the top are named with them.
+        let subjects = 2 * subject_bytes().expect("a size");
+        let limit = part_a(&read, &lists[0], 3, 2, Form::Revoke) + names + subjects + 1;
         assert!(delete_bytes(&gid(2)) > 1);
         let (batch, _) = compose(&read, &lists, limit, Form::Revoke);
         assert_eq!(deleted(&batch), [gid(1)].into());
@@ -1698,7 +1749,7 @@ mod tests {
         let read = read_of((1..=50).map(|n| grant(n, None)).collect());
         let tops: Vec<usize> = (0..50).collect();
         let lists = [tops, Vec::new(), Vec::new()];
-        let limit = part_a(&read, &lists[0], 50, Form::Account) - 1;
+        let limit = part_a(&read, &lists[0], 50, 0, Form::Account) - 1;
         let (batch, ended) = compose(&read, &lists, limit, Form::Account);
         assert!(
             matches!(
@@ -1721,7 +1772,7 @@ mod tests {
         let one =
             delete_bytes(&gid(100)) + dead_name(gid(100), Standing::Absent(gid(99))).len() + 1;
         let limit =
-            (part_a(&first, &[0], 1, Form::Revoke) + name_bytes(gid(1)) + one).max(2 * one + 2);
+            (part_a(&first, &[0], 1, 0, Form::Revoke) + name_bytes(gid(1)) + one).max(2 * one + 2);
         let mut rounds = 0;
         while !dead.is_empty() {
             rounds += 1;
@@ -1743,5 +1794,48 @@ mod tests {
                 assert!(context(&batch)["dead_rows"].contains(&key.to_string()));
             }
         }
+    }
+
+    /// The record of a revoke of one top row with `rows` rows under it, each held by a
+    /// subject of its own.
+    fn revoke_record(rows: u128) -> AuditDraft {
+        let read = read_of(
+            std::iter::once(grant(1, None))
+                .chain((2..rows + 2).map(|n| grant(n, Some(1))))
+                .collect(),
+        );
+        let tops = vec![read.find(gid(1)).expect("in force")];
+        let descendants = read.descendants(&tops);
+        let mut batch = empty_batch();
+        let draft = AuditDraft::success(
+            actions::GRANT_REVOKE,
+            vec![ObjectRef::from(read.record(tops[0]).subject)],
+        );
+        compose_removal(
+            &read,
+            &mut batch,
+            16 * 1024 * 1024,
+            [&tops, &descendants, &[]],
+            draft,
+            Form::Revoke,
+        )
+        .expect("composed");
+        batch.audit.pop().expect("the record")
+    }
+
+    #[test]
+    fn a_revoke_names_the_subjects_of_the_rows_it_names_and_counts_the_rest() {
+        let all = revoke_record(3);
+        assert_eq!(all.objects.len(), 4, "the top row's subject and three more");
+        assert!(!all.details.context.contains_key("unnamed_subjects"));
+        // 40,000 rows: 1 MiB of names holds about 28,000.
+        let some = revoke_record(40_000);
+        let named = some.details.context["revoked"].split(',').count();
+        assert!(named < 40_001);
+        assert_eq!(some.objects.len(), named, "one subject per named row");
+        assert_eq!(
+            some.details.context["unnamed_subjects"],
+            (40_001 - named).to_string()
+        );
     }
 }
