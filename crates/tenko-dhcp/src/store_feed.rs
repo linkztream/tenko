@@ -128,6 +128,28 @@ impl Queue {
         self.lock().items.len()
     }
 
+    /// After a read of a whole image failed: the next read is at or above every item queued
+    /// now, so they are dropped, except the last queued image and what follows it (the next
+    /// snapshot takes that image, and the store pushes in revision order). The age of what is
+    /// dropped stays until a reset is applied. Keeps the queue bounded while reads fail.
+    fn drop_covered(&self) {
+        let mut waiting = self.lock();
+        let keep = waiting
+            .items
+            .iter()
+            .rposition(|(_, item)| matches!(item, Pushed::Image(_)))
+            .unwrap_or(waiting.items.len());
+        if let Some(at) = waiting
+            .items
+            .front()
+            .map(|(at, _)| *at)
+            .filter(|_| keep > 0)
+        {
+            waiting.taken.get_or_insert(at);
+        }
+        waiting.items.drain(..keep);
+    }
+
     /// The stamp of the oldest item the follower has not applied: one it took, else the
     /// first one queued.
     fn oldest(&self) -> Option<Instant> {
@@ -466,7 +488,10 @@ impl DhcpFeed for StoreFeed {
         };
         let data = match queued {
             Some((_, Pushed::Image(data))) => *data,
-            _ => self.read_fresh().await?,
+            _ => self
+                .read_fresh()
+                .await
+                .inspect_err(|_| self.queue.drop_covered())?,
         };
         self.held = data.revision;
         self.pushed
@@ -599,5 +624,136 @@ mod tests {
             Duration::from_secs(10),
             "a pending reset"
         );
+    }
+
+    /// A store over [`tenko_store::MemStore`] whose reads fail while `refuse` is set.
+    #[derive(Debug, Default)]
+    struct Refusing {
+        inner: tenko_store::MemStore,
+        refuse: std::sync::atomic::AtomicBool,
+    }
+
+    #[async_trait::async_trait]
+    impl Store for Refusing {
+        async fn propose(
+            &self,
+            batch: tenko_store::WriteBatch,
+        ) -> Result<tenko_store::Committed, StoreError> {
+            self.inner.propose(batch).await
+        }
+
+        async fn read(
+            &self,
+            consistency: ReadConsistency,
+        ) -> Result<Arc<dyn ReadView>, StoreError> {
+            if self.refuse.load(Ordering::SeqCst) {
+                return Err(StoreError::Timeout);
+            }
+            self.inner.read(consistency).await
+        }
+
+        fn watch(
+            &self,
+            from: Option<Revision>,
+            filter: WatchFilter,
+        ) -> Result<tenko_store::ChangeStream, StoreError> {
+            self.inner.watch(from, filter)
+        }
+
+        fn register_index(&self, index: Arc<dyn DerivedIndex>) -> Result<(), StoreError> {
+            self.inner.register_index(index)
+        }
+
+        fn status(&self) -> tenko_store::StoreStatus {
+            self.inner.status()
+        }
+
+        fn leadership(&self) -> tokio::sync::watch::Receiver<Option<tenko_store::Leadership>> {
+            self.inner.leadership()
+        }
+    }
+
+    /// A feed over a [`Refusing`] store, its first image taken, on `now`.
+    async fn refusing(now: fn() -> Instant) -> (Arc<Refusing>, StoreFeed) {
+        let store = Arc::new(Refusing::default());
+        let mut feed =
+            register_with_clock(Arc::clone(&store) as Arc<dyn Store>, now).expect("the feed");
+        feed.snapshot().await.expect("the first image");
+        (store, feed)
+    }
+
+    fn image(revision: u64) -> Pushed {
+        Pushed::Image(Box::new(DhcpData {
+            revision: Revision(revision),
+            ..DhcpData::default()
+        }))
+    }
+
+    /// The revisions of the queued items.
+    fn queued(feed: &StoreFeed) -> Vec<u64> {
+        let waiting = feed.queue.lock();
+        waiting
+            .items
+            .iter()
+            .map(|(_, item)| match item {
+                Pushed::Image(data) => data.revision.get(),
+                Pushed::Changes { revision, .. } | Pushed::Lost(revision) => revision.get(),
+            })
+            .collect()
+    }
+
+    static BOUNDED_SKEW: AtomicU64 = AtomicU64::new(0);
+
+    fn bounded_clock() -> Instant {
+        static BASE: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+        *BASE.get_or_init(Instant::now) + Duration::from_secs(BOUNDED_SKEW.load(Ordering::SeqCst))
+    }
+
+    // Public issue 88 follow-up: the follower retries a failed read every second, and the
+    // store keeps pushing meanwhile.
+    #[tokio::test]
+    async fn the_queue_stays_bounded_while_reads_fail_and_the_age_keeps_growing() {
+        let (store, mut feed) = refusing(bounded_clock).await;
+        let progress = feed.progress();
+        let held = feed.held.get();
+        store.refuse.store(true, Ordering::SeqCst);
+        let mut revision = held;
+        for secs in 0..100u64 {
+            BOUNDED_SKEW.store(secs, Ordering::SeqCst);
+            for _ in 0..10 {
+                revision += 1;
+                feed.queue.push(changes(revision));
+            }
+            assert!(feed.snapshot().await.is_err(), "the read is refused");
+            assert_eq!(queued(&feed), Vec::<u64>::new(), "after failed read {secs}");
+            assert_eq!(
+                progress.behind(),
+                Duration::from_secs(secs),
+                "the age grows"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_read_drops_only_what_stands_before_the_last_queued_image() {
+        let (store, mut feed) = refusing(Instant::now).await;
+        let held = feed.held.get();
+        store.refuse.store(true, Ordering::SeqCst);
+        feed.queue.push(changes(held + 5));
+        feed.queue.push(image(held + 6));
+        feed.queue.push(changes(held + 7));
+        assert!(feed.snapshot().await.is_err(), "the read is refused");
+        assert_eq!(
+            queued(&feed),
+            [held + 6, held + 7],
+            "set 7 stays behind the image"
+        );
+
+        let data = feed.snapshot().await.expect("the queued image, no read");
+        assert_eq!(data.revision.get(), held + 6);
+        let Ok(FeedEvent::Delta(delta)) = feed.next().await else {
+            panic!("set 7 as a delta");
+        };
+        assert_eq!((delta.from.get(), delta.to.get()), (held + 6, held + 7));
     }
 }
