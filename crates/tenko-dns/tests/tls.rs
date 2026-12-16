@@ -941,7 +941,7 @@ async fn the_same_get_from_two_views_gets_two_private_answers() {
 
 /// An upstream that answers every query without a record: NXDOMAIN for A, NODATA for any
 /// other type, with an SOA whose TTL (3600) is above its MINIMUM (60), as an authority may
-/// send it.
+/// send it. A TXT query it drops unanswered, which ends the DoH request with `504`.
 struct NegativeUpstream;
 
 impl ForwardSink for NegativeUpstream {
@@ -949,6 +949,9 @@ impl ForwardSink for NegativeUpstream {
         let message = query.message;
         let end = wire::questions_end(&message, 1).expect("a question");
         let qtype = u16::from_be_bytes([message[end - 4], message[end - 3]]);
+        if qtype == 16 {
+            return;
+        }
         let mut answer = message[..end].to_vec();
         answer[2] |= 0x80;
         answer[3] = if qtype == 1 { 3 } else { 0 };
@@ -995,5 +998,14 @@ async fn a_forwarded_negative_answer_is_fresh_for_at_most_the_soa_minimum() {
             "{qtype}"
         );
     }
+    // No answer from the forwarder: 504, not stored either.
+    let got = forwarded_get(
+        &server,
+        "192.0.2.7",
+        &query("www.example.org", 16).rd().bytes(0),
+    )
+    .await;
+    assert_eq!(got.status, StatusCode::GATEWAY_TIMEOUT);
+    assert_eq!(got.cache_control.as_deref(), Some("no-store"));
     server.stop().await;
 }

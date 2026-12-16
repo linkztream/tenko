@@ -40,6 +40,11 @@ All notable changes to Tenko DDI are recorded here, one section per release, in 
 - A person replaces a run's window also when a job of it committed and its takeover record was reverted; before, only rolled-back and canceled jobs released the window.
 - The DHCPv4 server no longer sends a NAK to a client whose address lies in a disabled scope of a shared network, when the client reaches the server on the link of an enabled scope of that shared network. Its reboot (INIT-REBOOT) and its rebinding through the relay get no answer, and its INFORM through the relay gets no answer instead of the enabled scope's options (RFC 2131 section 4.3.2). Before, the NAK made the client drop a lease that another server, such as a Windows server with the scope active, still held. Who notices: an administrator who disables a scope to push its clients to a sibling scope. These clients now move only when their lease ends, and the `nak` count of `tenko_dhcp_packets_total` falls while `ignored` rises. To move them at once, delete the scope (an address of a deleted scope is still refused with a NAK), or shorten the scope's lease time one lease before you disable it.
 - A DNS over HTTPS (DoH) answer is marked private: it carries `Cache-Control: private, max-age=N` instead of `max-age=N`, for `GET` and `POST`, and every other DoH status carries `Cache-Control: no-store`, so that a shared HTTP cache in front of DoH stores neither. A cache that is configured to ignore these headers still stores them; a cache in front of DoH should be purged under `/dns-query` after the upgrade (`docs/dns-resolver.md` section 7.1).
+- A DNS over HTTPS (DoH) answer is marked private: it carries `Cache-Control: private, max-age=N` instead of `max-age=N`, for `GET` and `POST`, and every other DoH status Tenko sends carries `Cache-Control: no-store`, so that a shared HTTP cache in front of DoH stores neither. A cache that is configured to ignore these headers still stores them (`docs/dns-resolver.md` section 7.1); see Action required.
+
+### Action required
+
+- If a shared HTTP cache (a caching reverse proxy, a proxy cache, a CDN) stands in front of DNS over HTTPS, purge every entry it holds under `/dns-query` after the upgrade (`docs/dns-resolver.md` section 7.1).
 
 ### Fixed
 

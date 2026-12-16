@@ -9,7 +9,9 @@
 //!   order, with an idle timeout; ALPN `dot`.
 //! - [`doh`]: `GET /dns-query?dns=<base64url>` and `POST /dns-query` with
 //!   `application/dns-message` over HTTP/2 and HTTP/1.1; ALPN `h2` and `http/1.1`. One DNS
-//!   message in, one out; the answer's smallest TTL is its `max-age`.
+//!   message in, one out; the answer is `private` with its smallest TTL as `max-age` (at
+//!   most the SOA's MINIMUM without an Answer record), every other status Tenko sends
+//!   `no-store`.
 //!
 //! # TLS material
 //!
