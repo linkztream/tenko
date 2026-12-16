@@ -382,6 +382,52 @@ fn subject_bytes() -> Result<usize, AuthError> {
     Ok(tenko_core::codec::to_cbor(&any)?.len())
 }
 
+/// The subjects a revoke's record names as objects: those of its top rows (in its draft)
+/// and of the rows it names; it counts the others (`unnamed`). An account's removal names
+/// none: its record's object is the account.
+struct Subjects {
+    named: BTreeSet<UserId>,
+    /// The subjects named after the draft, in the order they were named.
+    fresh: Vec<UserId>,
+    unnamed: usize,
+    /// The bytes one subject adds to the record.
+    bytes: usize,
+}
+
+impl Subjects {
+    fn of(read: &GrantRead, form: Form, tops: &[usize], rest: &[usize]) -> Result<Self, AuthError> {
+        let subject = |at: &usize| read.record(*at).subject;
+        let mut out = Self {
+            named: BTreeSet::new(),
+            fresh: Vec::new(),
+            unnamed: 0,
+            bytes: subject_bytes()?,
+        };
+        if form == Form::Revoke {
+            out.named.extend(tops.iter().map(subject));
+            let every: BTreeSet<UserId> = tops.iter().chain(rest).map(subject).collect();
+            out.unnamed = every.len() - out.named.len();
+        }
+        Ok(out)
+    }
+
+    /// The bytes naming `subject` adds to the batch.
+    fn cost(&self, subject: UserId) -> usize {
+        if self.unnamed > 0 && !self.named.contains(&subject) {
+            self.bytes
+        } else {
+            0
+        }
+    }
+
+    fn name(&mut self, subject: UserId) {
+        if self.unnamed > 0 && self.named.insert(subject) {
+            self.fresh.push(subject);
+            self.unnamed -= 1;
+        }
+    }
+}
+
 /// The bytes one delete of the row stored under `key` adds to a batch.
 fn delete_bytes(key: &GrantId) -> usize {
     GRANTS.name().as_str().len() + GRANTS.key(key).len()
@@ -413,15 +459,7 @@ fn compose_removal(
         .map(|at| read.key(*at))
         .collect();
     let subject = |at: &usize| read.record(*at).subject;
-    let mut subjects: BTreeSet<UserId> = BTreeSet::new();
-    let mut unnamed_subjects = 0;
-    if form == Form::Revoke {
-        subjects.extend(tops.iter().map(subject));
-        let every: BTreeSet<UserId> = tops.iter().chain(descendants).map(subject).collect();
-        unnamed_subjects = every.len() - subjects.len();
-    }
-    let subject_bytes = subject_bytes()?;
-    let mut fresh = Vec::new();
+    let mut subjects = Subjects::of(read, form, tops, descendants)?;
     let fixed = batch.mutations.len();
     for at in tops {
         batch.delete_typed(&GRANTS, &read.key(*at));
@@ -432,7 +470,7 @@ fn compose_removal(
         form,
         &[],
         ended.len(),
-        unnamed_subjects,
+        subjects.unnamed,
         &[],
     ));
     let base = batch.payload_size() + RECORD_SLACK;
@@ -445,24 +483,18 @@ fn compose_removal(
         }));
     }
     let mut left = limit - base;
-    // (b)
+    // (b), with the subjects the names add charged to the batch.
     let mut name_room = MAX_NAME_BYTES.min(left);
     let every: usize = ended.iter().map(|id| name_bytes(*id)).sum();
-    let all_subjects = unnamed_subjects * subject_bytes;
+    let all_subjects = subjects.unnamed * subjects.bytes;
     let all_named = every <= name_room && every + all_subjects <= left;
     let mut named: Vec<GrantId> = Vec::new();
     if all_named {
         named.clone_from(&ended);
         name_room -= every;
         left -= every + all_subjects;
-        if form == Form::Revoke {
-            fresh.extend(
-                descendants
-                    .iter()
-                    .map(subject)
-                    .filter(|id| subjects.insert(*id)),
-            );
-            unnamed_subjects = 0;
+        for at in descendants {
+            subjects.name(subject(at));
         }
     } else {
         for id in &ended[..tops.len()] {
@@ -488,42 +520,35 @@ fn compose_removal(
     for at in descendants {
         let key = read.key(*at);
         let name = if all_named { 0 } else { name_bytes(key) };
-        let new_subject = form == Form::Revoke && !all_named && !subjects.contains(&subject(at));
-        let objects = if new_subject { subject_bytes } else { 0 };
-        if !take(delete_bytes(&key) + objects, name, &mut name_room) {
+        let delete = delete_bytes(&key) + subjects.cost(subject(at));
+        if !take(delete, name, &mut name_room) {
             break;
         }
         batch.delete_typed(&GRANTS, &key);
         if !all_named {
             named.push(key);
         }
-        if new_subject {
-            subjects.insert(subject(at));
-            fresh.push(subject(at));
-            unnamed_subjects -= 1;
-        }
+        subjects.name(subject(at));
     }
     let mut deleted = Vec::new();
     for at in dead {
         let key = read.key(*at);
         let cause = read.standing[*at];
-        if !take(
-            delete_bytes(&key),
-            dead_name(key, cause).len() + 1,
-            &mut name_room,
-        ) {
+        let name = dead_name(key, cause).len() + 1;
+        if !take(delete_bytes(&key), name, &mut name_room) {
             break;
         }
         batch.delete_typed(&GRANTS, &key);
         deleted.push((key, cause));
     }
-    draft.objects.extend(fresh.into_iter().map(ObjectRef::from));
+    let fresh = subjects.fresh.into_iter().map(ObjectRef::from);
+    draft.objects.extend(fresh);
     batch.audit.push(removal_record(
         draft,
         form,
         &named,
         ended.len(),
-        unnamed_subjects,
+        subjects.unnamed,
         &deleted,
     ));
     Ok(ended)
