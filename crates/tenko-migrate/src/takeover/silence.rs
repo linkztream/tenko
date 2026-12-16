@@ -35,7 +35,7 @@ use tenko_core::{
     clock::HELD,
     codec::{from_cbor, to_cbor},
     dhcp::{audit::SCOPE_TAKEOVER, tables::SCOPES},
-    dns::tables::ZONES,
+    dns::{Zone, ZoneId, tables::ZONES},
     error::codes::INVALID_REQUEST,
     ipam::Stamp,
     ir::dhcp::{IrBinding, IrLeaseState},
@@ -219,9 +219,28 @@ fn changed(run: DelegationId, what: &str, name: String) -> CodedError {
         .with_param(what, name)
 }
 
-/// The rows of step 1 the notice's batch expects at step 1's revisions, each with its
-/// [`changed`] refusal.
+/// The rows of step 1 a batch expects at step 1's revisions, each with its [`changed`]
+/// refusal.
 type Expected = Vec<(TableName, Bytes, CodedError)>;
+
+/// The name of `zone` as a person sees it (its apex), from its row `value` as read; its id
+/// when the row is gone or cannot be decoded.
+fn zone_name(zone: &ZoneId, value: Option<&[u8]>) -> String {
+    (value.and_then(|value| from_cbor::<Zone>(value).ok()))
+        .map_or_else(|| zone.to_string(), |row| row.name.to_string())
+}
+
+/// `batch` expects the `table` row `key` at step 1's `revision`, and `expected` keeps its
+/// `refusal`.
+fn expect_at(
+    (batch, expected): (&mut WriteBatch, &mut Expected),
+    (table, key): (&TableName, Bytes),
+    revision: Revision,
+    refusal: CodedError,
+) {
+    batch.expect_version(table.clone(), key.clone(), Some(revision));
+    expected.push((table.clone(), key, refusal));
+}
 
 /// The bytes of `member`'s rows that the commit puts or expects, as the store counts them:
 /// its job record, its scope row, and its zone preconditions with the targets its job audit
@@ -244,8 +263,7 @@ fn commit_rows(
         if found != Some(step_1) {
             return Err(refusal);
         }
-        batch.expect_version(table.clone(), key.clone(), Some(step_1));
-        expected.push((table.clone(), key, refusal));
+        expect_at((&mut *batch, &mut *expected), (table, key), step_1, refusal);
         Ok(())
     };
     let (job, _) = row(JOBS.name(), &JOBS.key(&member.job.id))?;
@@ -260,12 +278,12 @@ fn commit_rows(
         let key = ZONES.key(zone);
         let found = view.get(ZONES.name(), &key).map_err(store)?;
         zones += ZONES.name().as_str().len() + key.len() + 8;
-        let refusal = changed(run, "zone", zone.to_string());
+        let name = zone_name(zone, found.as_ref().map(|row| &row.value[..]));
         expect(
             ZONES.name(),
             key,
             (found.map(|row| row.revision), *revision),
-            refusal,
+            changed(run, "zone", name),
         )?;
     }
     Ok([job, scope, zones])
@@ -291,6 +309,12 @@ fn changed_in(error: &JobError, expected: &Expected) -> Option<CodedError> {
 )]
 fn store(error: StoreError) -> CodedError {
     error.to_coded_error()
+}
+
+/// A job error of a batch that expects the rows of `expected` as the call on `run` answers
+/// it: the [`changed`] refusal of a row it names, else as [`job_error`].
+fn answer(run: DelegationId, expected: &Expected) -> impl Fn(JobError) -> CodedError + '_ {
+    move |error| changed_in(&error, expected).unwrap_or_else(|| job_error(run)(error))
 }
 
 /// A job error as the call on `run` answers it: a failed precondition of the call's own
@@ -710,7 +734,11 @@ impl Silence {
         batch.audit(audit);
         // The commit's size, before Windows is told to be silent: this batch, the rows the
         // commit rewrites or expects as stored now, and the headroom of each scope.
-        let bindings = batch.payload_size();
+        // The step-1 revisions the batch expects are counted in the zones and the headroom.
+        let step_1 = (expected.iter())
+            .map(|(table, key, _)| table.as_str().len() + key.len() + 8)
+            .sum::<usize>();
+        let bindings = batch.payload_size().saturating_sub(step_1);
         let n = members.len();
         let size = bindings + jobs + scopes + zones + n * COMMIT_HEADROOM + NOTE_TERM;
         let limit = self.engine.store().max_batch_bytes();
@@ -720,9 +748,7 @@ impl Silence {
         (self.engine)
             .set_manual_deadlines(&items(&members), deadline, cx, batch.into())
             .await
-            .map_err(|error| {
-                changed_in(&error, &expected).unwrap_or_else(|| job_error(run)(error))
-            })?;
+            .map_err(answer(run, &expected))?;
         Ok(Notice {
             silencing_at: now,
             deadline,
@@ -900,13 +926,21 @@ impl Silence {
         // The commit: every scope on, every row done, every job succeeded, one batch.
         let mut batch = WriteBatch::for_request(cx);
         let mut objects = Vec::new();
+        let mut expected = Expected::new();
         for (member, checked, counts) in commits {
             objects.push(ObjectRef::from(checked.scope));
             let (mut scope, _) = (view.get_typed(&SCOPES, &checked.scope).map_err(store)?)
                 .ok_or_else(|| member.refused("scope_gone"))?;
             scope.enabled = true;
             scope.updated = Stamp::new(now, cx.principal.clone());
-            batch.expect_typed(&SCOPES, &checked.scope, Some(checked.scope_rev));
+            let refusal = changed(run, "scope", member.params.scope.to_string());
+            let key = SCOPES.key(&checked.scope);
+            expect_at(
+                (&mut batch, &mut expected),
+                (SCOPES.name(), key),
+                checked.scope_rev,
+                refusal,
+            );
             batch
                 .put_typed(&SCOPES, &checked.scope, &scope)
                 .map_err(store)?;
@@ -915,7 +949,15 @@ impl Silence {
                 .iter()
                 .map(|(zone, _, revision)| (zone, revision));
             for (zone, revision) in forward.chain(&checked.reverse) {
-                batch.expect_typed(&ZONES, zone, Some(*revision));
+                let key = ZONES.key(zone);
+                let found = view.get(ZONES.name(), &key).map_err(store)?;
+                let name = zone_name(zone, found.as_ref().map(|row| &row.value[..]));
+                expect_at(
+                    (&mut batch, &mut expected),
+                    (ZONES.name(), key),
+                    *revision,
+                    changed(run, "zone", name),
+                );
             }
             let (mut row, revision) = member.row.clone().ok_or_else(|| member.refused("row"))?;
             row.state = TakeoverState::Done;
@@ -940,7 +982,7 @@ impl Silence {
         (self.engine)
             .complete_final_manual_set(&items(&members), None, cx, batch.into())
             .await
-            .map_err(job_error(run))?;
+            .map_err(answer(run, &expected))?;
         Ok(())
     }
 }
