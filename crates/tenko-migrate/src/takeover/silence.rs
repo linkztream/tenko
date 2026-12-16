@@ -12,6 +12,7 @@
 //! | notice | a newest push without bindings, or with none on | `migrate.takeover.no_final_push` (`unread`, `quiet`) |
 //! | notice | a budget under [`SILENCE_BUDGET_MIN`], a scope's own lease time unknown, a job's deadline before the budget's end; a commit that could exceed the store's batch limit | `migrate.takeover.budget` (`lease`, `unknown`, `job`, `size`) |
 //! | notice | a scope or zone row changed since step 1, also while the notice runs | `migrate.takeover.state` (`changed`, `scope` or `zone`) |
+//! | silence | a note over [`tenko_jobs::MAX_NOTE_BYTES`] bytes or with a hidden character | `sys.invalid_request` (400) |
 //! | both | an empty window; no notice, a row not `silencing`, a deadline unset | `migrate.takeover.state` |
 //! | silence | the two newest pushes of a window mirror are no evidence | `migrate.takeover.no_final_push` |
 //! | silence | an absent lease ending after [`ABSENT_GRACE_SECS`]; a new skip in the delta | `migrate.takeover.absent`, `migrate.takeover.skips` |
@@ -35,6 +36,7 @@ use tenko_core::{
     codec::{from_cbor, to_cbor},
     dhcp::{audit::SCOPE_TAKEOVER, tables::SCOPES},
     dns::tables::ZONES,
+    error::codes::INVALID_REQUEST,
     ipam::Stamp,
     ir::dhcp::{IrBinding, IrLeaseState},
     migrate::{
@@ -77,7 +79,7 @@ const SILENCE_STEP: u16 = 3;
 /// least twice their estimated largest size (WP14.2 T5 contract, section 4.0).
 const COMMIT_HEADROOM: usize = 8_192;
 /// The silence call's note at its largest, with its context key.
-const NOTE_TERM: usize = 4_096 + 64;
+const NOTE_TERM: usize = tenko_jobs::MAX_NOTE_BYTES + 64;
 
 /// The notice and the silence call of every run on this node, with what they keep in
 /// memory.
@@ -730,8 +732,9 @@ impl Silence {
 
     /// The silence call of `run`'s window: the evidence, the delta and the commit. Called
     /// again after the commit, it answers success and writes nothing. `note`, the person's
-    /// word on the window (at most 4,096 bytes, as the notice counts it), is the context
-    /// `note` of the commit's success audit `migrate.takeover.silence`.
+    /// word on the window (at most [`tenko_jobs::MAX_NOTE_BYTES`] bytes, as the notice
+    /// counts it, and no hidden character), is the context `note` of the commit's success
+    /// audit `migrate.takeover.silence`.
     ///
     /// # Errors
     ///
@@ -748,6 +751,19 @@ impl Silence {
         run: DelegationId,
         note: Option<&str>,
     ) -> Result<(), CodedError> {
+        // Before any read, as the override reason of a mirror delete; the refusal never
+        // repeats the note.
+        if note.is_some_and(|note| {
+            note.len() > tenko_jobs::MAX_NOTE_BYTES
+                || tenko_core::text::first_hidden(note).is_some()
+        }) {
+            let detail = format!(
+                "`note` holds at most {} bytes, with no control character and no character \
+                 that hides or reorders text",
+                tenko_jobs::MAX_NOTE_BYTES
+            );
+            return Err(CodedError::new(INVALID_REQUEST, 400, detail));
+        }
         let mut audited = self.audited.lock().await;
         let view = self.view().await?;
         let (record, _, members) = window(view.as_ref(), run)?;
