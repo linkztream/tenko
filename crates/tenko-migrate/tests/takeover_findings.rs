@@ -628,7 +628,7 @@ impl Lab {
     }
 
     async fn silence(&self) -> Result<(), CodedError> {
-        self.silence_calls().silence(&self.cx(), self.run).await
+        self.silence_calls().silence(&self.cx(), self.run, None).await
     }
 
     fn later(&self, secs: u64) {

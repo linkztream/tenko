@@ -588,7 +588,9 @@ impl Silence {
     }
 
     /// The silence call of `run`'s window: the evidence, the delta and the commit. Called
-    /// again after the commit, it answers success and writes nothing.
+    /// again after the commit, it answers success and writes nothing. `note`, the person's
+    /// word on the window, is not stored yet: an inert shape the commit's success audit will
+    /// carry.
     ///
     /// # Errors
     ///
@@ -599,7 +601,13 @@ impl Silence {
         clippy::too_many_lines,
         reason = "the call's steps, read top to bottom"
     )]
-    pub async fn silence(&self, cx: &RequestCtx, run: DelegationId) -> Result<(), CodedError> {
+    pub async fn silence(
+        &self,
+        cx: &RequestCtx,
+        run: DelegationId,
+        note: Option<&str>,
+    ) -> Result<(), CodedError> {
+        let _ = note;
         let mut audited = self.audited.lock().await;
         let view = self.view().await?;
         let (record, _, members) = window(view.as_ref(), run)?;
