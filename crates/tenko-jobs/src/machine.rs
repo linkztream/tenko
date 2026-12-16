@@ -579,17 +579,19 @@ impl<'a> Machine<'a> {
         earliest(self.now.checked_add(timeout), job)
     }
 
-    /// Aborts the current step if it was running or waiting.
+    /// Aborts the current step if it was running or waiting, or waits to run again: a step
+    /// that already ran may have had effects, a write whose outcome was unknown among them.
     fn abort_current(&mut self, error: &CodedError) {
         if let Some(step) = self.current_step()
-            && matches!(
-                self.state_of(step),
+            && match self.state_of(step) {
                 Some(
                     StepState::Running
-                        | StepState::WaitingForObservation { .. }
-                        | StepState::WaitingForManual { .. }
-                )
-            )
+                    | StepState::WaitingForObservation { .. }
+                    | StepState::WaitingForManual { .. },
+                ) => true,
+                Some(StepState::Pending) => self.job.steps[usize::from(step)].attempts > 0,
+                _ => false,
+            }
         {
             self.set_step(
                 step,
@@ -989,6 +991,30 @@ mod tests {
             job.steps[1].state
         );
         assert_eq!(job.steps[0].state, StepState::Compensated);
+    }
+
+    #[test]
+    fn a_cancel_or_the_job_deadline_compensates_a_step_waiting_to_run_again() {
+        // A rerun after an unknown outcome leaves the step pending with its attempts kept.
+        let mut job = job_in(JobState::Running, StepState::Pending);
+        job.cancel_requested = Some(Stamp::new(at(1), Principal::system(SystemComponent::Jobs)));
+        let (boundary, _, job) = advance(job, at(1));
+        assert_eq!(boundary, Boundary::Compensate { step: 0 });
+        assert_eq!(code(&job), Some(CANCELED));
+        let (boundary, _, job) = advance(job_in(JobState::Running, StepState::Pending), at(3600));
+        assert_eq!(boundary, Boundary::Compensate { step: 0 });
+        assert_eq!(code(&job), Some(JOB_TIMEOUT));
+    }
+
+    #[test]
+    fn a_cancel_does_not_compensate_a_step_that_never_ran() {
+        let mut job = job_in(JobState::Running, StepState::Pending);
+        job.steps[0].attempts = 0;
+        job.cancel_requested = Some(Stamp::new(at(1), Principal::system(SystemComponent::Jobs)));
+        let (boundary, _, job) = advance(job, at(1));
+        assert_eq!(boundary, Boundary::Terminal);
+        assert_eq!(job.state, JobState::Canceled);
+        assert_eq!(job.steps[0].state, StepState::Pending);
     }
 
     #[test]

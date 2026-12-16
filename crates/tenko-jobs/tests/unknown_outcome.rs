@@ -21,8 +21,8 @@ use tenko_core::{
     testing::wait_until_async,
 };
 use tenko_jobs::{
-    EngineConfig, Job, JobEngine, JobState, RunnerHandle, StagedWrite, StepContext, StepError,
-    StepHandler, StepKind, StepOutcome, StepPreview, StepState,
+    EngineConfig, Job, JobEngine, JobError, JobState, RunnerHandle, StagedWrite, StepContext,
+    StepError, StepHandler, StepKind, StepOutcome, StepPreview, StepState,
     testing::{Scripted, spec, step},
 };
 use tenko_store::{
@@ -42,6 +42,8 @@ const STAGED: AuditAction = AuditAction::from_static("jobs.test.staged");
 struct Holding {
     inner: RaftStore,
     holds: Mutex<u32>,
+    /// Told when an apply is held.
+    held: tokio::sync::Notify,
 }
 
 impl Holding {
@@ -54,6 +56,7 @@ impl Holding {
         Arc::new(Self {
             inner,
             holds: Mutex::new(holds),
+            held: tokio::sync::Notify::new(),
         })
     }
 
@@ -89,6 +92,7 @@ impl Store for Holding {
         }
         let file = self.inner.config().data_dir.join(HOLD_APPLY);
         fs::write(&file, b"").expect("hold the applies");
+        self.held.notify_one();
         let answer = self.inner.propose(batch).await;
         fs::remove_file(&file).expect("release the applies");
         assert!(
@@ -185,8 +189,11 @@ impl StepHandler for Writer {
     }
 }
 
-/// Runs a job of one step per handler, in order, to its end.
-async fn run(store: &Arc<Holding>, handlers: Vec<Arc<dyn StepHandler>>) -> (Job, RunnerHandle) {
+/// Starts a job of one step per handler, in order.
+async fn start(
+    store: &Arc<Holding>,
+    handlers: Vec<Arc<dyn StepHandler>>,
+) -> (JobEngine, JobId, RunnerHandle) {
     let mut engine = JobEngine::new(
         Arc::clone(store) as Arc<dyn Store>,
         EngineConfig {
@@ -209,12 +216,21 @@ async fn run(store: &Arc<Holding>, handlers: Vec<Arc<dyn StepHandler>>) -> (Job,
         )
         .await
         .expect("submit");
-    let job = wait_until_async("the job ends", async || {
+    (engine, id, runner)
+}
+
+async fn ended(engine: &JobEngine, id: JobId) -> Job {
+    wait_until_async("the job ends", async || {
         let job = engine.job(id).await.expect("job");
         job.state.is_terminal().then_some(job)
     })
-    .await;
-    (job, runner)
+    .await
+}
+
+/// Runs a job of one step per handler, in order, to its end.
+async fn run(store: &Arc<Holding>, handlers: Vec<Arc<dyn StepHandler>>) -> (Job, RunnerHandle) {
+    let (engine, id, runner) = start(store, handlers).await;
+    (ended(&engine, id).await, runner)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -229,6 +245,46 @@ async fn an_idempotent_step_whose_write_landed_after_a_timeout_runs_again_and_su
     assert_eq!(job.state, JobState::Succeeded, "{job:#?}");
     assert_eq!(job.steps[0].attempts, 2);
     assert!(store.row().await.is_some(), "the landed write stays");
+    runner.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cancel_while_the_write_is_held_undoes_the_step_that_would_run_again() {
+    let store = Holding::open(1).await;
+    let writer = Writer {
+        kind: "jobs.test.write_once",
+        idempotent: true,
+        always: false,
+    };
+    let (engine, id, runner) = start(&store, vec![Arc::new(writer)]).await;
+    store.held.notified().await;
+    // The cancel's own write waits behind the held apply: it may answer Timeout and land.
+    let cancel = engine
+        .cancel(id, &tenko_core::RequestCtx::system(SystemComponent::Jobs))
+        .await;
+    assert!(
+        cancel.is_ok() || matches!(&cancel, Err(JobError::Store(error)) if error.outcome_unknown()),
+        "{cancel:?}"
+    );
+    let job = ended(&engine, id).await;
+    assert_eq!(job.state, JobState::Canceled, "{job:#?}");
+    assert_eq!(job.steps[0].state, StepState::Compensated, "{job:#?}");
+    assert!(
+        store.row().await.is_none(),
+        "the compensation removed the landed write"
+    );
+    // The log tells this compensation from one of a step that never wrote.
+    let detail = engine.detail(id, None).await.expect("detail");
+    assert!(
+        detail.transitions.iter().any(|row| row.step == Some(0)
+            && row.step_state == Some(StepState::Pending)
+            && row
+                .note
+                .as_deref()
+                .is_some_and(|note| note.contains(StoreError::TIMEOUT))),
+        "{:#?}",
+        detail.transitions
+    );
     runner.stop().await;
 }
 
