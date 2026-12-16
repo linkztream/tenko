@@ -12,6 +12,9 @@
 //! - The late answer ([`GatedStore::time_out_after_commit`]): one proposal, chosen by its
 //!   content, commits and is then answered with [`StoreError::Timeout`], as a store answers
 //!   a write whose outcome it cannot report in time.
+//!
+//! Its disk pressure ([`GatedStore::pressure`]) is what the test sets; the inner store
+//! admits every write whatever it shows, as a store whose pressure fell after a reading.
 #![allow(
     dead_code,
     reason = "each test crate that includes the module uses a part of it"
@@ -27,10 +30,10 @@ use std::{
 
 use tenko_core::Revision;
 use tenko_store::{
-    ChangeStream, Committed, DerivedIndex, MemStore, ReadConsistency, ReadView, Store, StoreError,
-    StoreStatus, WatchFilter, WriteBatch,
+    ChangeStream, Committed, DerivedIndex, MemStore, Pressure, ReadConsistency, ReadView, Store,
+    StoreError, StoreStatus, WatchFilter, WriteBatch,
 };
-use tokio::sync::{Barrier, Notify};
+use tokio::sync::{Barrier, Notify, watch};
 
 /// How long a proposal waits at the barrier for the other request's proposal, and how long
 /// a held proposal and the test wait for each other. The limit is no part of what the tests
@@ -54,6 +57,8 @@ pub struct GatedStore {
     arrived: Notify,
     released: Notify,
     late: Mutex<Option<Choice>>,
+    /// The disk pressure the store shows (normal until the test sets it).
+    pub pressure: watch::Sender<Pressure>,
 }
 
 impl GatedStore {
@@ -68,6 +73,7 @@ impl GatedStore {
             arrived: Notify::new(),
             released: Notify::new(),
             late: Mutex::new(None),
+            pressure: watch::channel(Pressure::Normal).0,
         }
     }
 
@@ -183,5 +189,9 @@ impl Store for GatedStore {
 
     fn max_batch_bytes(&self) -> usize {
         self.inner.max_batch_bytes()
+    }
+
+    fn pressure(&self) -> watch::Receiver<Pressure> {
+        self.pressure.subscribe()
     }
 }

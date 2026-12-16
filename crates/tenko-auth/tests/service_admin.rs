@@ -16,8 +16,8 @@ use tenko_auth::{
     hibp::BreachMode,
     lockout::LockoutMode,
     model::{
-        ALARMS, AlarmKind, CREDENTIAL_IDS, CREDENTIALS, SESSIONS, TOKENS, USER_NAMES,
-        USER_SESSIONS, USER_TOKENS, USERS,
+        ALARMS, AlarmKind, CREDENTIAL_IDS, CREDENTIALS, GRANTS, GrantId, GrantRecord, SESSIONS,
+        TOKENS, USER_NAMES, USER_SESSIONS, USER_TOKENS, USERS,
     },
     password::{
         PolicyViolation,
@@ -42,10 +42,13 @@ use tenko_auth::{
 };
 use tenko_core::{
     AuthStrength, Coded, Credentials, DenyReason, ObjectKind, ObjectRef, Principal, RequestCtx,
-    Revision, SessionId, SystemComponent, UserId,
+    Revision, ScopeRule, SessionId, SystemComponent, UserId, VrfId,
     audit::{AuditOutcome, AuditRecord},
 };
-use tenko_store::{KeyRange, MemStore, ReadConsistency, ReadViewExt, Store, WriteBatch, tables};
+use tenko_store::{
+    KeyRange, MemStore, Pressure, ReadConsistency, ReadViewExt, Store, StoreError, WriteBatch,
+    tables,
+};
 use tenko_vault::{MemVault, SecretBytes, SecretPurpose, SecretSpec, Vault};
 
 mod gate;
@@ -2498,6 +2501,92 @@ async fn concurrent_disables_cannot_remove_the_last_administrator() {
 #[tokio::test]
 async fn concurrent_deletions_cannot_remove_the_last_administrator() {
     assert!(remove_both_administrators_at_once(Removal::Delete).await >= 1);
+}
+
+/// An enable deletes first the grant rows its account held while disabled. When its sweep
+/// read the disk short of room and deleted nothing, the enable is refused as a write on a
+/// full disk is, also when the store admits its write; with room it passes and the rows go.
+#[tokio::test]
+async fn an_enable_whose_sweep_deleted_nothing_is_refused_for_room() {
+    let gated = gated_installation().await;
+    let enabled = UserUpdate {
+        disabled: Some(false),
+        ..UserUpdate::default()
+    };
+    let enable = || {
+        gated
+            .service
+            .update_user(&gated.system, gated.admins[1].id, &enabled, None)
+    };
+    // A disabled account that holds a grant and no record of its end, as an older release
+    // left one it gave a grant to while disabled.
+    let id = gated.admins[1].id;
+    let view = gated
+        .store
+        .read(ReadConsistency::Local)
+        .await
+        .expect("view");
+    let (mut account, _) = view
+        .get_typed(&USERS, &id)
+        .expect("read")
+        .expect("the account");
+    account.disabled = true;
+    let grant = GrantRecord {
+        id: GrantId::generate(),
+        subject: id,
+        role: RoleName::Viewer,
+        scope: ScopeRule::Vrf(VrfId::from_uuid(uuid::Uuid::from_u128(1))),
+        delegable: false,
+        granted_by: None,
+        granted_at: gated.system.now,
+        parent: None,
+    };
+    let mut batch = WriteBatch::new(Principal::system(SystemComponent::Auth), gated.system.now);
+    batch.put_typed(&USERS, &id, &account).expect("encode");
+    batch.put_typed(&GRANTS, &grant.id, &grant).expect("encode");
+    gated
+        .store
+        .propose(batch)
+        .await
+        .expect("the older release's rows");
+    let stored = async || {
+        let view = gated
+            .store
+            .read(ReadConsistency::Local)
+            .await
+            .expect("view");
+        let disabled = view
+            .get_typed(&USERS, &id)
+            .expect("read")
+            .expect("the account")
+            .0
+            .disabled;
+        let grant = view.get_typed(&GRANTS, &grant.id).expect("read").is_some();
+        (disabled, grant)
+    };
+
+    gated.store.pressure.send_replace(Pressure::Margin);
+    let refused = enable().await;
+    assert!(
+        matches!(
+            refused,
+            Err(AuthError::Store(StoreError::DiskReserve { .. }))
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(
+        stored().await,
+        (true, true),
+        "the refused enable changed nothing"
+    );
+
+    gated.store.pressure.send_replace(Pressure::Normal);
+    enable().await.expect("an enable with room");
+    assert_eq!(
+        stored().await,
+        (false, false),
+        "the enable deleted the row first"
+    );
 }
 
 #[tokio::test]

@@ -659,6 +659,8 @@ impl AuthService {
 
     /// When `updated` enables `user`: deletes first what the disable ended, so that none of
     /// it comes back; the enable's `batch` expects the account's record of the end to be gone.
+    /// A sweep that may have left grant rows (the disk short of room when it read) refuses
+    /// the enable as a full disk refuses a write, also when the room came back since.
     async fn sweep_before_enable(
         &self,
         view: &dyn ReadView,
@@ -674,7 +676,14 @@ impl AuthService {
         let ends = view
             .get_typed(&ACCESS_ENDS, &id)?
             .map(|(_, revision)| revision);
-        self.sweep_account(id, view.revision(), now, ends).await?;
+        let (_, swept) = self.sweep_account(id, view.revision(), now, ends).await?;
+        if !swept {
+            let (free, needed) = self
+                .store
+                .safety()
+                .map_or((0, 0), |safety| (safety.free_bytes, safety.margin_bytes));
+            return Err(tenko_store::StoreError::DiskReserve { free, needed }.into());
+        }
         batch.expect_typed(&ACCESS_ENDS, &id, None);
         Ok(())
     }

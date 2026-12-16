@@ -375,14 +375,15 @@ impl AuthService {
     /// being disabled or gone ends ([`AuthService::sweep_grants`]). With `record` (the
     /// revision of the account's row of [`ACCESS_ENDS`]) the row goes afterwards, unless a
     /// later end wrote it again or grant rows may be left. Returns how many credential rows
-    /// went.
+    /// went, and whether the grant rows were swept to the end (`false` when rows may be left:
+    /// below the disk's margin nothing is deleted).
     pub(super) async fn sweep_account(
         &self,
         id: UserId,
         from: tenko_core::Revision,
         now: Timestamp,
         record: Option<tenko_core::Revision>,
-    ) -> Result<usize, AuthError> {
+    ) -> Result<(usize, bool), AuthError> {
         let settings = self.settings();
         // The kinds with rows left, each with where its next step starts.
         let mut open: Vec<(Kind, Option<Vec<u8>>)> =
@@ -424,7 +425,7 @@ impl AuthService {
                 Err(error) => return Err(error),
             }
         }
-        Ok(removed)
+        Ok((removed, swept))
     }
 
     /// Looks at every recorded end once more and removes its record (the hourly sweep): it
@@ -442,7 +443,7 @@ impl AuthService {
             view.scan_typed(&ACCESS_ENDS, KeyRange::all(), LIST_LIMIT, false)?
         {
             match self.sweep_account(id, revision, now, Some(revision)).await {
-                Ok(rows) => removed += rows,
+                Ok((rows, _)) => removed += rows,
                 // One account the store refuses does not hold up the others.
                 Err(error) => {
                     tracing::warn!(%error, user = %id, "the credentials of an ended account could not be removed");
