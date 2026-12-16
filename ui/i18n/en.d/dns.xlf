@@ -2288,10 +2288,10 @@
       </unit>
       <unit id="dns.dnssec.parent_ds">
         <notes><note category="description">Manual step of a KSK or CSK rollover.</note></notes>
-        <segment><source>Put the new DS records of {zone} at the parent zone and confirm once the parent serves them: {ds}</source></segment>
+        <segment><source>Put these DS records of {zone} at the parent zone. Confirm when the parent has served them for at least the TTL of the old DS records. If you confirm earlier, resolvers that validate can fail for the zone until that time has passed. The records: {ds}</source></segment>
       </unit>
       <unit id="dns.dnssec.parent_ds_undo">
-        <segment><source>Remove the new DS records from the parent zone again.</source></segment>
+        <segment><source>Remove the new DS record from the parent zone only if no active key of the zone has its key tag. The DNSSEC tab of the zone shows the keys. If the new key is active, keep its DS record: without it, the zone fails for resolvers that validate.</source></segment>
       </unit>
       <unit id="dns.dnssec.status">
         <notes><note category="description">Heading of the state card of the DNSSEC tab.</note></notes>

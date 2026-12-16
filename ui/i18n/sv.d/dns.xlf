@@ -2288,10 +2288,10 @@
       </unit>
       <unit id="dns.dnssec.parent_ds">
         <notes><note category="description">Manual step of a KSK or CSK rollover.</note></notes>
-        <segment><source>Put the new DS records of {zone} at the parent zone and confirm once the parent serves them: {ds}</source><target>Lägg in de nya DS-posterna för {zone} i föräldrazonen och bekräfta när föräldern serverar dem: {ds}</target></segment>
+        <segment><source>Put these DS records of {zone} at the parent zone. Confirm when the parent has served them for at least the TTL of the old DS records. If you confirm earlier, resolvers that validate can fail for the zone until that time has passed. The records: {ds}</source><target>Lägg in de här DS-posterna för {zone} i föräldrazonen. Bekräfta när föräldern har serverat dem minst så länge som de gamla DS-posternas TTL. Om du bekräftar tidigare kan zonen sluta fungera för resolvrar som validerar, tills den tiden har gått. Posterna: {ds}</target></segment>
       </unit>
       <unit id="dns.dnssec.parent_ds_undo">
-        <segment><source>Remove the new DS records from the parent zone again.</source><target>Ta bort de nya DS-posterna från föräldrazonen igen.</target></segment>
+        <segment><source>Remove the new DS record from the parent zone only if no active key of the zone has its key tag. The DNSSEC tab of the zone shows the keys. If the new key is active, keep its DS record: without it, the zone fails for resolvers that validate.</source><target>Ta bort den nya DS-posten från föräldrazonen bara om ingen aktiv nyckel i zonen har dess nyckeltagg. Zonens DNSSEC-flik visar nycklarna. Om den nya nyckeln är aktiv ska DS-posten vara kvar: utan den slutar zonen fungera för resolvrar som validerar.</target></segment>
       </unit>
       <unit id="dns.dnssec.status">
         <notes><note category="description">Heading of the state card of the DNSSEC tab.</note></notes>
