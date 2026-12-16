@@ -11,7 +11,6 @@ import { renderRoute } from "../app/testing/render";
 import { WAIT_LIMIT_MS } from "../app/testing/setup";
 import { InstallProgress } from "./InstallProgress";
 import { pageActions } from "./restart";
-import { updatesFail } from "./testkit";
 
 const JOB = "0b9d0c1e-0000-4000-8000-000000000001";
 const KINDS = ["sys.update.fetch", "sys.update.verify", "sys.update.check", "sys.update.switch"] as const;
@@ -210,30 +209,66 @@ describe("the install progress when the job cannot be read", () => {
     expect(within(progress).queryByTestId("updates-lost")).toBeNull();
   });
 
-  it("ends with the advice to check the service when the server stays away past the restart time", async () => {
-    // The switch was missed: the last read saw the check running.
+  /** Lost reads until the advice shows: the restart's wait (180 s) in poll intervals (3 s). */
+  const ADVICE_AFTER = 60;
+  const lostReads = (n: number) => Array.from({ length: n }, () => "network" as const);
+
+  it("adds the advice after that many reads without an answer, and keeps reading", async () => {
+    // The last read saw the check running; the switch may have been missed.
     answerJob(detail("running", ["done", "done", "running"]), "network");
-    updatesFail(500, "sys.internal");
     const progress = await mount();
     await wait(() => expect(stepStates(progress)).toEqual(["done", "done", "running", "pending"]));
-    // 120 s of ready time and 60 s more, counted from the first failed read.
-    await vi.advanceTimersByTimeAsync(3100 + 170_000);
-    expect(progress.getAttribute("data-state")).toBe("job");
+    await vi.advanceTimersByTimeAsync(3000 * (ADVICE_AFTER - 1) + 100);
+    expect(reads).toBe(ADVICE_AFTER);
     expect(within(progress).getByTestId("updates-lost")).toBeTruthy();
-    await vi.advanceTimersByTimeAsync(14_000);
-    await wait(() => expect(progress.getAttribute("data-state")).toBe("timeout"));
-    await wait(() => expect(within(progress).getByTestId("updates-timeout").textContent).toContain("did not answer within 180 seconds"));
+    expect(within(progress).queryByTestId("updates-lost-advice")).toBeNull();
+
+    await vi.advanceTimersByTimeAsync(3000);
+    const advice = await wait(() => within(progress).getByTestId("updates-lost-advice"));
+    expect(advice.textContent).toContain("The Tenko service is running");
+    // It says nothing about the job or a version.
+    expect(advice.textContent).not.toMatch(/version|job/i);
+    expect(progress.getAttribute("data-state")).toBe("job");
+    await vi.advanceTimersByTimeAsync(9000);
+    expect(reads).toBe(ADVICE_AFTER + 4);
+    expect(progress.getAttribute("data-state")).toBe("job");
+    expect(within(progress).queryByTestId("updates-timeout")).toBeNull();
   });
 
-  it("counts the restart time again after a good read", async () => {
-    const lost = Array.from({ length: 30 }, () => "network" as const);
-    answerJob(detail("running", ["done", "done", "running"]), ...lost, detail("running", ["done", "done", "running"]), "network");
+  it("clears the line and the advice with the next good read, and shows its steps", async () => {
+    answerJob(detail("running", ["done", "done", "running"]), ...lostReads(ADVICE_AFTER), detail("running", ["done", "done", "done", "running"]));
     const progress = await mount();
     await wait(() => expect(stepStates(progress)).toHaveLength(4));
-    // Thirty lost reads (about 90 s), one good read, then lost again for 150 s: 240 s in all.
-    await vi.advanceTimersByTimeAsync(240_000);
+    await vi.advanceTimersByTimeAsync(3000 * ADVICE_AFTER + 100);
+    await wait(() => expect(within(progress).getByTestId("updates-lost-advice")).toBeTruthy());
+    await vi.advanceTimersByTimeAsync(3000);
+    await wait(() => expect(stepStates(progress)).toEqual(["done", "done", "done", "running"]));
+    expect(within(progress).queryByTestId("updates-lost")).toBeNull();
+    expect(within(progress).queryByTestId("updates-lost-advice")).toBeNull();
+  });
+
+  it("neither advises nor ends when the clock jumps hours between two lost reads (a computer that slept)", async () => {
+    answerJob(detail("running", ["running"]), "network", "network", detail("running", ["done", "running"]));
+    const progress = await mount();
+    await wait(() => expect(stepStates(progress)).toHaveLength(4));
+    await vi.advanceTimersByTimeAsync(3100);
+    await wait(() => expect(within(progress).getByTestId("updates-lost")).toBeTruthy());
+    vi.setSystemTime(Date.now() + 5 * 3_600_000);
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(reads).toBe(3);
     expect(progress.getAttribute("data-state")).toBe("job");
-    expect(within(progress).getByTestId("updates-lost")).toBeTruthy();
+    expect(within(progress).queryByTestId("updates-lost-advice")).toBeNull();
+    await vi.advanceTimersByTimeAsync(3000);
+    await wait(() => expect(stepStates(progress)).toEqual(["done", "running", "pending", "pending"]));
+  });
+
+  it("goes to the restart as usual when the job finishes after a long loss", async () => {
+    answerJob(detail("running", ["done", "done", "running"]), ...lostReads(ADVICE_AFTER + 10), detail("succeeded", ["done", "done", "done", "done"]));
+    const progress = await mount();
+    await wait(() => expect(stepStates(progress)).toHaveLength(4));
+    await vi.advanceTimersByTimeAsync(3000 * (ADVICE_AFTER + 11) + 100);
+    await wait(() => expect(progress.getAttribute("data-state")).toBe("restarting"));
+    expect(within(progress).queryByTestId("updates-lost-advice")).toBeNull();
   });
 
   it("ends in the failure when the job failed while the connection was away", async () => {
@@ -286,6 +321,27 @@ describe("the install progress when the job cannot be read", () => {
     expect(sent[0]?.aborted).toBe(true);
     await vi.advanceTimersByTimeAsync(30_000);
     expect(reads).toBe(1);
+  });
+
+  it.each([
+    ["this job's attempt", JOB, "rolled_back"],
+    ["an earlier job's attempt", "0b9d0c1e-0000-4000-8000-0000000000aa", "timeout"],
+  ])("after the restart wait, shows %s only when it is this job's", async (_name, jobId, state) => {
+    answerJob(detail("succeeded", ["done", "done", "done", "done"]));
+    server.use(
+      http.get("/api/v1/system/updates", () =>
+        HttpResponse.json({ attempt: { from: "0.1.0", to: "0.2.0", state: "rolled_back", at: "2026-01-01T00:00:00Z", job_id: jobId, reason: "update.not_ready" } }),
+      ),
+    );
+    vi.useFakeTimers();
+    renderRoute(() => <InstallProgress jobId={JOB} version="0.2.0" readyTimeoutSecs={120} restarting />);
+    const progress = await wait(() => screen.getByTestId("updates-progress"));
+    await vi.advanceTimersByTimeAsync(184_000);
+    await wait(() => expect(progress.getAttribute("data-state")).toBe(state));
+    if (state === "timeout") {
+      expect(within(progress).getByTestId("updates-timeout")).toBeTruthy();
+      expect(within(progress).queryByTestId("updates-outcome")).toBeNull();
+    }
   });
 
   it("shows a read slower than the poll interval and starts the next one only after it", async () => {

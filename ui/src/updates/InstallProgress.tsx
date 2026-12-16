@@ -63,11 +63,12 @@ export function InstallProgress(props: {
   // The last read that failed: a lost connection, or an answer that is an error.
   const [readError, setReadError] = createSignal<unknown>(null);
   const lost = () => isNetworkError(readError());
+  // Reads in a row without an answer; from the restart's wait in poll intervals on, the advice shows.
+  const [lostReads, setLostReads] = createSignal(0);
+  const adviseAfter = () => Math.ceil(restartTimeoutMs(props.readyTimeoutSecs) / JOB_POLL_MS);
 
   let disposed = false;
   let inFlight: AbortController | undefined;
-  /** When the first of the failed reads in a row without an answer ended. */
-  let lostSince: number | undefined;
   let reading = false;
   let readAgain = false;
   let next: ReturnType<typeof setTimeout> | undefined;
@@ -79,7 +80,7 @@ export function InstallProgress(props: {
     try {
       const detail = await readJob(jobId, controller.signal);
       if (disposed) return;
-      lostSince = undefined;
+      setLostReads(0);
       setJob(detail);
       setReadError(null);
       if (untrack(phase) !== "job") return;
@@ -91,13 +92,8 @@ export function InstallProgress(props: {
       // switch it is a lost connection, and the next read tells (a missed switch reads as succeeded).
       if (isNetworkError(err) && switching(untrack(job))) setPhase("restarting");
       else setReadError(err);
-      if (!isNetworkError(err)) {
-        lostSince = undefined;
-        return;
-      }
-      // A switch the reads missed and a server that does not come back: give up as the restart does.
-      lostSince ??= Date.now();
-      if (untrack(phase) === "job" && Date.now() - lostSince >= restartTimeoutMs(untrack(() => props.readyTimeoutSecs))) setPhase("timeout");
+      // Counted in reads, not in clock time: a computer that slept adds nothing.
+      setLostReads(isNetworkError(err) ? untrack(lostReads) + 1 : 0);
     } finally {
       clearTimeout(limit);
     }
@@ -161,7 +157,9 @@ export function InstallProgress(props: {
       if (p !== "timeout" && p !== "failed") return;
       void (async () => {
         try {
-          setAttempt((await readUpdates()).attempt ?? null);
+          // Only this job's attempt: the record may still be an earlier install's.
+          const recorded = (await readUpdates()).attempt ?? null;
+          setAttempt(recorded?.job_id === jobId ? recorded : null);
         } catch {
           setAttempt(null);
         }
@@ -217,9 +215,17 @@ export function InstallProgress(props: {
           <Show
             when={!lost()}
             fallback={
-              <p class="muted" data-testid="updates-lost">
-                {t("updates.progress.lost")}
-              </p>
+              <>
+                <p class="muted" data-testid="updates-lost">
+                  {t("updates.progress.lost")}
+                </p>
+                {/* Only what is true before the switch: the other checks speak of the new version. */}
+                <Show when={lostReads() >= adviseAfter()}>
+                  <ul data-testid="updates-lost-advice">
+                    <li>{t("updates.restart.check_service")}</li>
+                  </ul>
+                </Show>
+              </>
             }
           >
             <ErrorNotice error={readError()} />
