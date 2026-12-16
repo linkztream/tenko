@@ -621,7 +621,7 @@ impl Harness {
                 cd: true,
                 anchors,
                 infra: self.infra.as_ref(),
-                fetch: &NoFetch,
+                fetch: &NoFetch::default(),
                 now: SystemTime::now(),
                 caps: self.caps,
             };
@@ -1273,6 +1273,63 @@ async fn a_fetch_that_joined_a_resolution_another_quota_stopped_asks_again() {
         engine.counters().joined >= 1,
         "the second joined the first's resolution"
     );
+}
+
+#[tokio::test]
+async fn with_cd_the_parts_of_a_client_query_count_against_one_check_cap() {
+    // C15 with CD: the walk may not ask, but the signature checks it runs on what the key
+    // table holds count over every part of the client query, as without CD.
+    use crate::recursion::validator::Spent;
+    let keys = LabKeys::new();
+    let mut lab = harness(&keys, Variant::default()).await;
+    let (warm, _) = lab.ask("www.example.test", A, false).await;
+    assert_eq!(warm.state, SecurityState::Secure, "{warm:?}");
+    // One part alone, with CD: secure from the table, at the cost of `part` checks.
+    let (alone, _) = lab.ask("www.example.test", A, true).await;
+    let part = alone.verifications;
+    assert!(
+        alone.state == SecurityState::Secure && part >= 1,
+        "{alone:?}"
+    );
+    lab.caps.per_query = part;
+    let key_sets = lab.validator.report().key_sets;
+    let wire = name("www.example.test").to_wire();
+    let resolved = lab
+        .engine
+        .resolve(Question {
+            qname: &wire,
+            qtype: A,
+            qclass: 1,
+            view: None,
+        })
+        .await;
+    let spent = Arc::new(Spent::default());
+    let fetch = NoFetch::new(Arc::clone(&spent));
+    let qname = name("www.example.test");
+    let root = DnsName::root();
+    let ctx = ChainContext {
+        qname: &qname,
+        qtype: A,
+        zone: &root,
+        cd: true,
+        anchors: &lab.anchors,
+        infra: lab.infra.as_ref(),
+        fetch: &fetch,
+        now: SystemTime::now(),
+        caps: lab.caps,
+    };
+    // Two parts of one client query: the first spends the cap, the second meets it and
+    // gives the data unvalidated (no AD), kept for no zone.
+    let first = lab.validator.validate(&resolved.message, &ctx).await;
+    let second = lab.validator.validate(&resolved.message, &ctx).await;
+    assert_eq!(first.state, SecurityState::Secure, "{first:?}");
+    assert_eq!(
+        (second.state, second.reason, second.ede),
+        (SecurityState::Unvalidated, None, None),
+        "{second:?}"
+    );
+    assert!(spent.get().1 <= part, "{:?} of {part}", spent.get());
+    assert_eq!(lab.validator.report().key_sets, key_sets);
 }
 
 // The verdict on the resolver's whole path: the reply and the caches.

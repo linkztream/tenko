@@ -1308,7 +1308,8 @@ impl Shared {
                 let fetch = EngineFetch::new(Arc::clone(engine))
                     .with_quota(quota)
                     .with_spent(Arc::clone(&chain.spent));
-                let fetch: &dyn KeyFetch = if question.cd { &NoFetch } else { &fetch };
+                let no_fetch = NoFetch::new(Arc::clone(&chain.spent));
+                let fetch: &dyn KeyFetch = if question.cd { &no_fetch } else { &fetch };
                 Some(
                     self.validate_part(
                         validator,
@@ -1856,7 +1857,8 @@ impl Shared {
                 let upstream = UpstreamFetch::new(Arc::clone(&set), self.budget())
                     .until(chain.deadline)
                     .with_spent(Arc::clone(&chain.spent));
-                let fetch: &dyn KeyFetch = if question.cd { &NoFetch } else { &upstream };
+                let no_fetch = NoFetch::new(Arc::clone(&chain.spent));
+                let fetch: &dyn KeyFetch = if question.cd { &no_fetch } else { &upstream };
                 Some(
                     self.validate_part(validator, &answer, &question, crossing.as_ref(), fetch)
                         .await,

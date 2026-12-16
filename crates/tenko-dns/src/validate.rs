@@ -714,14 +714,26 @@ impl Validator for DnssecValidator {
 }
 
 /// A [`KeyFetch`] that refuses every sub-query: the validator judges from the key table
-/// alone (a query with CD, recursion plan section 2.3).
-#[derive(Debug, Clone, Copy, Default)]
-pub struct NoFetch;
+/// alone (a query with CD, recursion plan section 2.3), its signature checks counted in the
+/// client query's [`Spent`] as without CD.
+#[derive(Debug, Default)]
+pub struct NoFetch(Arc<Spent>);
+
+impl NoFetch {
+    /// The walk's checks counted in `spent`, the client query's.
+    pub fn new(spent: Arc<Spent>) -> Self {
+        Self(spent)
+    }
+}
 
 #[async_trait::async_trait]
 impl KeyFetch for NoFetch {
     async fn fetch(&self, _name: &DnsName, _rtype: Rtype) -> Result<Fetched, FetchError> {
         Err(FetchError::Refused)
+    }
+
+    fn spent(&self) -> Option<&Spent> {
+        Some(&self.0)
     }
 }
 
