@@ -11,7 +11,7 @@ use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU32, Ordering},
+        atomic::{AtomicU32, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -28,15 +28,17 @@ use super::{
 };
 use crate::{
     Request,
+    authoritative::rcode::SERVFAIL,
     catalog::{Catalog, CatalogHandle},
     codec::{Codec, DomainCodec},
     feed::DnsData,
     forward::{ForwardSettings, Forwarder, RecursionDefault, RecursionPolicy, ValidationSettings},
+    log::{QueryLogEntry, QueryLogSink},
     pool::UpstreamSpec,
-    recurse::{EngineSettings, Question},
+    recurse::{EngineSettings, Question, message::types::DS},
     recursion::{
         Authority, AuthorityQuery, KeyFetch, MemAuthority, Minimization, Outbound,
-        RecursionSettings, WorkBudget,
+        RecursionSettings, ValidationCaps, WorkBudget,
         validator::{FetchError, Fetched},
     },
     respond::{ForwardQuery, ForwardSink, Intake, IntakeQuery, ReplyPath},
@@ -44,16 +46,16 @@ use crate::{
     wire,
 };
 
-const DS: u16 = 43;
-const SERVFAIL: u8 = 2;
-
 fn loopback(last: u8) -> IpAddr {
     IpAddr::V4(Ipv4Addr::new(127, 0, 0, last))
 }
 
 /// The deepest name of the lab's example zone, as many labels below `example.test` as
-/// `DEEP`; every name between is an empty non-terminal.
-const DEEP: usize = 30;
+/// `DEEP`; every name between is an empty non-terminal. Its walk asks the root's DNSKEY,
+/// two questions each for `test` and `example.test` and one DS question per label: past the
+/// cap on sub-queries (`MAX_FETCHES`, 64), and with `x.` before it still a name of at most
+/// 255 octets. The tests that need the cap prove that it was the cap that stopped the walk.
+const DEEP: usize = 62;
 
 /// The last `labels` labels of the lab's deepest name below `example.test`: a name that
 /// exists, `labels` labels below the zone's apex.
@@ -93,8 +95,8 @@ struct Script {
     /// Every answer to DS is held this long.
     hold_ds: Option<Duration>,
     /// Every answer to DS at this name (lower-case wire form) waits for a permit of the
-    /// gate; the flag is set when the first such question arrived.
-    gate_ds: Option<(Vec<u8>, Arc<AtomicBool>, Arc<tokio::sync::Semaphore>)>,
+    /// gate; the count is of the questions that arrived.
+    gate_ds: Option<(Vec<u8>, Arc<AtomicU32>, Arc<tokio::sync::Semaphore>)>,
 }
 
 impl Script {
@@ -125,7 +127,7 @@ impl Script {
         if let Some((held, arrived, gate)) = &self.gate_ds
             && qname.to_ascii_lowercase() == *held
         {
-            arrived.store(true, Ordering::SeqCst);
+            arrived.fetch_add(1, Ordering::SeqCst);
             drop(gate.acquire().await);
         }
     }
@@ -322,9 +324,37 @@ fn upstream(harness: Harness, script: Arc<Script>) -> SocketAddr {
     address
 }
 
+/// The query log's entries: name (lower-case wire form), type, RCODE, validation state and
+/// extended error.
+type Entry = (Vec<u8>, u16, u16, Option<SecurityState>, Option<u16>);
+
+/// A query log that keeps its entries.
+#[derive(Default)]
+struct Logged(std::sync::Mutex<Vec<Entry>>);
+
+impl QueryLogSink for Logged {
+    fn record(&self, entry: &QueryLogEntry<'_>) {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push((
+                entry.qname.to_vec(),
+                entry.qtype,
+                entry.rcode,
+                entry.validation,
+                entry.ede,
+            ));
+    }
+
+    fn dropped(&self) -> u64 {
+        0
+    }
+}
+
 /// The node: the forwarder with a cache and the validator over the lab root's anchor.
 struct Node {
     forwarder: Arc<Forwarder>,
+    log: Arc<Logged>,
     client: Arc<std::net::UdpSocket>,
     stop: CancellationToken,
     _hints: Option<tempfile::TempDir>,
@@ -352,10 +382,11 @@ fn start(
     hints: Option<tempfile::TempDir>,
 ) -> Node {
     let stop = CancellationToken::new();
+    let log = Arc::new(Logged::default());
     let (forwarder, _task) = Forwarder::start(
         settings,
         catalog,
-        None,
+        Some(Arc::clone(&log) as Arc<dyn QueryLogSink>),
         Arc::new(RecursionPolicy::new(RecursionDefault::KnownPrefixes)),
         stop.clone(),
     );
@@ -365,14 +396,22 @@ fn start(
         .expect("timeout");
     Node {
         forwarder,
+        log,
         client: Arc::new(client),
         stop,
         _hints: hints,
     }
 }
 
-/// The node recursing from the lab's authorities on `port` within `budget`, under `rules`.
-fn recursing(keys: &LabKeys, port: u16, budget: WorkBudget, rules: &[ForwardRule]) -> Node {
+/// The node recursing from the lab's authorities on `port` within `budget`, under `rules`,
+/// the validator under `caps`.
+fn recursing(
+    keys: &LabKeys,
+    port: u16,
+    budget: WorkBudget,
+    rules: &[ForwardRule],
+    caps: ValidationCaps,
+) -> Node {
     let hints = tempfile::tempdir().expect("a directory");
     let path = hints.path().join("root.hints");
     std::fs::write(
@@ -402,7 +441,10 @@ fn recursing(keys: &LabKeys, port: u16, budget: WorkBudget, rules: &[ForwardRule
             authority_port: port,
             unwanted_flush: false,
         }),
-        validation: Some(ValidationSettings::default()),
+        validation: Some(ValidationSettings {
+            caps,
+            ..ValidationSettings::default()
+        }),
         ..ForwardSettings::default()
     };
     start(settings, catalog(keys, rules), Some(hints))
@@ -410,6 +452,16 @@ fn recursing(keys: &LabKeys, port: u16, budget: WorkBudget, rules: &[ForwardRule
 
 /// The node forwarding to `upstream`, under `rules`.
 fn forwarding(keys: &LabKeys, upstream: SocketAddr, rules: &[ForwardRule]) -> Node {
+    forwarding_with(keys, upstream, rules, ValidationCaps::DEFAULT)
+}
+
+/// As [`forwarding`], the validator under `caps`.
+fn forwarding_with(
+    keys: &LabKeys,
+    upstream: SocketAddr,
+    rules: &[ForwardRule],
+    caps: ValidationCaps,
+) -> Node {
     let settings = ForwardSettings {
         upstreams: vec![UpstreamSpec {
             address: upstream,
@@ -421,7 +473,10 @@ fn forwarding(keys: &LabKeys, upstream: SocketAddr, rules: &[ForwardRule]) -> No
         timeout: Duration::from_millis(2_000),
         metrics: true,
         cache: Some(crate::cache::CacheSettings::default()),
-        validation: Some(ValidationSettings::default()),
+        validation: Some(ValidationSettings {
+            caps,
+            ..ValidationSettings::default()
+        }),
         ..ForwardSettings::default()
     };
     start(settings, catalog(keys, rules), None)
@@ -507,17 +562,39 @@ impl Node {
         (intake, out)
     }
 
-    /// The wanted outcome of a validation cut short: SERVFAIL to the client, and nothing
-    /// for the next one in the answer cache, the failure cache or the denial cache (another
-    /// type at the same name, a name below it).
+    /// The query log's first entry for `qname`/`qtype`: RCODE, state, extended error.
+    async fn logged(&self, qname: &str, qtype: u16) -> (u16, Option<SecurityState>, Option<u16>) {
+        let wire = name(qname).to_wire();
+        tenko_core::testing::wait_until_async("the query log's entry", || {
+            let found = self
+                .log
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .iter()
+                .find(|entry| entry.0 == wire && entry.1 == qtype)
+                .map(|entry| (entry.2, entry.3, entry.4));
+            async move { found }
+        })
+        .await
+    }
+
+    /// The wanted outcome of a validation cut short: SERVFAIL to the client, logged as
+    /// bogus with extended error 6, and nothing for the next one in the answer cache, the
+    /// failure cache or the denial cache (another type at the same name, a name below it).
     async fn assert_failed_and_kept_nowhere(&self, qname: &str) {
         let reply = self.ask(qname, A, false).await;
+        assert_eq!(
+            self.logged(qname, A).await,
+            (SERVFAIL, Some(SecurityState::Bogus), Some(6)),
+            "{qname}: the query log's RCODE, state and extended error"
+        );
         let header = wire::parse_header(&reply).expect("header");
         let (intake, _) = self.next_client(qname, A);
         let (other, _) = self.next_client(qname, AAAA);
         let (below, _) = self.next_client(&format!("x.{qname}"), A);
         assert!(
-            header.rcode == SERVFAIL
+            u16::from(header.rcode) == SERVFAIL
                 && matches!(intake, Intake::Forward)
                 && matches!(other, Intake::Forward)
                 && matches!(below, Intake::Forward),
@@ -526,6 +603,19 @@ impl Node {
             header.rcode,
             header.ancount,
             header.tc,
+        );
+    }
+
+    /// As [`Self::assert_failed_and_kept_nowhere`], and the cap on sub-queries is what
+    /// stopped the walk: the client query is counted once under the reason `fetch_cap`.
+    async fn assert_capped_and_kept_nowhere(&self, qname: &str) {
+        let before = limits::validation_count(Some("fetch_cap")).unwrap_or(0);
+        self.assert_failed_and_kept_nowhere(qname).await;
+        let after = limits::validation_count(Some("fetch_cap"));
+        assert_eq!(
+            after,
+            Some(before + 1),
+            "{qname}: the reason fetch_cap, counted before and after"
         );
     }
 
@@ -556,8 +646,20 @@ fn recursion_over(
     budget: WorkBudget,
     rules: &[ForwardRule],
 ) -> Node {
+    recursion_over_with(keys, lab, script, budget, rules, ValidationCaps::DEFAULT)
+}
+
+/// As [`recursion_over`], the validator under `caps`.
+fn recursion_over_with(
+    keys: &LabKeys,
+    lab: MemAuthority,
+    script: Script,
+    budget: WorkBudget,
+    rules: &[ForwardRule],
+    caps: ValidationCaps,
+) -> Node {
     let port = authorities(&Arc::new(lab), &Arc::new(script));
-    recursing(keys, port, budget, rules)
+    recursing(keys, port, budget, rules, caps)
 }
 
 /// The upstream over the lab with `script`, and the node forwarding to it.
@@ -580,31 +682,34 @@ async fn recursion_an_unsigned_answer_the_walk_judges_is_servfail() {
         WorkBudget::DEFAULT,
     );
     let reply = node.ask(name, A, false).await;
-    assert_eq!(wire::parse_header(&reply).expect("header").rcode, SERVFAIL);
+    assert_eq!(
+        u16::from(wire::parse_header(&reply).expect("header").rcode),
+        SERVFAIL
+    );
 }
 
 // ---------------------------------------------------------------------------------------
-// The cap on sub-queries (32 per validation).
+// The cap on sub-queries (64 per client query).
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn recursion_a_walk_past_the_fetch_cap_is_servfail_and_kept_nowhere() {
     let keys = LabKeys::new();
-    let name = deep(30);
+    let name = deep(DEEP);
     let node = recursion_lab(
         &keys,
         Script::forge(&name, Forged::Data(1)),
         WorkBudget::DEFAULT,
     );
-    node.assert_failed_and_kept_nowhere(&name).await;
+    node.assert_capped_and_kept_nowhere(&name).await;
     node.assert_zone_still_secure().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn forwarding_a_walk_past_the_fetch_cap_is_servfail_and_kept_nowhere() {
     let keys = LabKeys::new();
-    let name = deep(30);
+    let name = deep(DEEP);
     let node = forwarding_lab(&keys, Script::forge(&name, Forged::Data(1)), &[]).await;
-    node.assert_failed_and_kept_nowhere(&name).await;
+    node.assert_capped_and_kept_nowhere(&name).await;
     node.assert_zone_still_secure().await;
 }
 
@@ -614,7 +719,7 @@ async fn forwarding_a_walk_past_the_fetch_cap_is_servfail_and_kept_nowhere() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn recursion_a_walk_the_quota_stops_is_servfail_and_kept_nowhere() {
-    // 20 labels: 25 sub-queries, under the cap of 32; a quota of 4 x 6 = 24 queries.
+    // 20 labels: 25 sub-queries, under the cap of 64; a quota of 4 x 6 = 24 queries.
     let keys = LabKeys::new();
     let name = deep(20);
     let budget = WorkBudget {
@@ -658,13 +763,17 @@ async fn recursion_an_answer_over_512_records_never_reaches_the_validator() {
     );
     let reply = node.ask(name, A, false).await;
     let header = wire::parse_header(&reply).expect("header");
-    assert_eq!((header.rcode, header.ancount), (SERVFAIL, 0));
+    assert_eq!((u16::from(header.rcode), header.ancount), (SERVFAIL, 0));
     let (intake, out) = node.next_client(name, A);
     match intake {
         Intake::Forward => {}
         Intake::Answered { .. } => {
             let header = wire::parse_header(&out).expect("header");
-            assert_eq!((header.rcode, header.ancount), (SERVFAIL, 0), "{intake:?}");
+            assert_eq!(
+                (u16::from(header.rcode), header.ancount),
+                (SERVFAIL, 0),
+                "{intake:?}"
+            );
         }
         other => panic!("{other:?}"),
     }
@@ -686,26 +795,26 @@ async fn recursion_a_name_error_past_the_fetch_cap_is_servfail_and_kept_nowhere(
     // The SOA claims a cut one label up: the walk to it passes the cap, and the denial
     // cache would deny every name below the question.
     let keys = LabKeys::new();
-    let name = deep(30);
+    let name = deep(DEEP);
     let node = recursion_lab(
         &keys,
         Script::forge(&name, Forged::Nxdomain(deep(DEEP - 1))),
         WorkBudget::DEFAULT,
     );
-    node.assert_failed_and_kept_nowhere(&name).await;
+    node.assert_capped_and_kept_nowhere(&name).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn forwarding_a_name_error_past_the_fetch_cap_is_servfail_and_kept_nowhere() {
     let keys = LabKeys::new();
-    let name = deep(30);
+    let name = deep(DEEP);
     let node = forwarding_lab(
         &keys,
         Script::forge(&name, Forged::Nxdomain(deep(DEEP - 1))),
         &[],
     )
     .await;
-    node.assert_failed_and_kept_nowhere(&name).await;
+    node.assert_capped_and_kept_nowhere(&name).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -747,7 +856,7 @@ async fn assert_cd_gets_the_data_alone(node: &Node, name: &str) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn recursion_cd_gets_the_data_and_the_shared_entry_stays_empty() {
     let keys = LabKeys::new();
-    let name = deep(30);
+    let name = deep(DEEP);
     let node = recursion_lab(
         &keys,
         Script::forge(&name, Forged::Data(1)),
@@ -759,7 +868,7 @@ async fn recursion_cd_gets_the_data_and_the_shared_entry_stays_empty() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn forwarding_cd_gets_the_data_and_the_shared_entry_stays_empty() {
     let keys = LabKeys::new();
-    let name = deep(30);
+    let name = deep(DEEP);
     let node = forwarding_lab(&keys, Script::forge(&name, Forged::Data(1)), &[]).await;
     assert_cd_gets_the_data_alone(&node, &name).await;
 }
@@ -767,7 +876,7 @@ async fn forwarding_cd_gets_the_data_and_the_shared_entry_stays_empty() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn forwarding_a_rule_without_validation_gives_the_data() {
     let keys = LabKeys::new();
-    let name = deep(30);
+    let name = deep(DEEP);
     let rule = ForwardRule {
         id: ForwardRuleId::generate(),
         suffix: tenko_core::dns::DnsName::new("example.test").expect("suffix"),

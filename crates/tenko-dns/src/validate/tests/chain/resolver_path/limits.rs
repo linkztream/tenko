@@ -12,7 +12,7 @@ use std::{
     net::IpAddr,
     sync::{
         Arc, Mutex, OnceLock, PoisonError,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -29,8 +29,9 @@ use super::super::{
     sign, soa,
 };
 use super::{
-    A, Forged, Node, SERVFAIL, Script, client_socket, deep, forwarding, forwarding_lab, harness,
-    lab_on, loopback, recursion_lab, recursion_over, upstream, variant,
+    A, DEEP, Forged, Node, SERVFAIL, Script, client_socket, deep, forwarding, forwarding_lab,
+    forwarding_with, harness, lab_on, loopback, recursion_lab, recursion_over, recursion_over_with,
+    upstream, variant,
 };
 use crate::{
     recurse::Question,
@@ -86,9 +87,9 @@ fn ede_of(reply: &[u8]) -> Option<u16> {
 }
 
 /// The rcode, AD and extended error of `reply`.
-fn verdict(reply: &[u8]) -> (u8, bool, Option<u16>) {
+fn verdict(reply: &[u8]) -> (u16, bool, Option<u16>) {
     let header = wire::parse_header(reply).expect("header");
-    (header.rcode, header.ad, ede_of(reply))
+    (u16::from(header.rcode), header.ad, ede_of(reply))
 }
 
 fn glue_at(ip: fn(u8) -> IpAddr, last: u8) -> RecordData {
@@ -435,13 +436,70 @@ enum Routes {
     TwoRules,
 }
 
-/// The smaller of the two caps of one client query.
-fn tighter_cap() -> usize {
-    usize::try_from(MAX_FETCHES.min(ValidationCaps::DEFAULT.per_query)).expect("cap")
+/// The cap of one client query a C15 case passes; the other is lifted out of reach.
+#[derive(Debug, Clone, Copy)]
+enum Cap {
+    /// The sub-queries (`MAX_FETCHES`), the signature checks unbounded.
+    Fetches,
+    /// The signature checks, at [`CHECKS`]; the sub-queries stay far under their cap.
+    Checks,
+}
+
+/// The signature checks of one client query in the [`Cap::Checks`] cases.
+const CHECKS: u32 = 24;
+
+impl Cap {
+    /// The validator's caps.
+    fn caps(self) -> ValidationCaps {
+        let per_query = match self {
+            Cap::Fetches => u32::MAX,
+            Cap::Checks => CHECKS,
+        };
+        ValidationCaps {
+            per_query,
+            ..ValidationCaps::DEFAULT
+        }
+    }
+
+    /// The metric's reason for this cap.
+    fn reason(self) -> &'static str {
+        match self {
+            Cap::Fetches => "fetch_cap",
+            Cap::Checks => "cap",
+        }
+    }
+
+    /// Zones per chain: each part alone under the cap, both together past it. Part `a`
+    /// costs the root's DNSKEY, `test`'s DS and DNSKEY and two per zone (sub-queries;
+    /// checks one more for the CNAME); part `b` two per zone (one more check for the
+    /// address).
+    fn zones(self) -> usize {
+        match self {
+            Cap::Fetches => {
+                let cap = usize::try_from(MAX_FETCHES).expect("cap");
+                (cap - 5) / 2
+            }
+            Cap::Checks => {
+                let zones = 8;
+                let cap = usize::try_from(CHECKS).expect("cap");
+                let fetches = usize::try_from(MAX_FETCHES).expect("cap");
+                assert!(
+                    4 + 2 * zones < cap && 5 + 4 * zones > cap && 3 + 4 * zones < fetches,
+                    "the lab fits the cap {cap} and stays under {fetches} sub-queries"
+                );
+                zones
+            }
+        }
+    }
 }
 
 /// The node over `nested` with the parts routed as `routes`, cold for the node's validator.
-async fn nested_node(keys: &LabKeys, nested: &Nested, routes: Routes) -> Node {
+async fn nested_node(
+    keys: &LabKeys,
+    nested: &Nested,
+    routes: Routes,
+    caps: ValidationCaps,
+) -> Node {
     let harness = harness_over(nested.lab(keys, lab_ip), keys).await;
     // The upstream knows the delegations already: its own budget never stops it.
     let (qname, target) = nested.question();
@@ -464,48 +522,58 @@ async fn nested_node(keys: &LabKeys, nested: &Nested, routes: Routes) -> Node {
         ..WorkBudget::DEFAULT
     };
     match routes {
-        Routes::RecursionThenRule => recursion_over(
+        Routes::RecursionThenRule => recursion_over_with(
             keys,
             nested.lab(keys, loopback),
             Script::default(),
             budget,
             &[rule("b.test", address)],
+            caps,
         ),
-        Routes::RuleThenRecursion => recursion_over(
+        Routes::RuleThenRecursion => recursion_over_with(
             keys,
             nested.lab(keys, loopback),
             Script::default(),
             budget,
             &[rule("a.test", address)],
+            caps,
         ),
-        Routes::TwoRules => forwarding(
+        Routes::TwoRules => forwarding_with(
             keys,
             address,
             &[rule("a.test", address), rule("b.test", address)],
+            caps,
         ),
     }
 }
 
-/// Each part alone stays under the caps; together they pass them. Part `a` costs the
-/// root's DNSKEY, `test`'s DS and DNSKEY and two per zone (sub-queries; checks one more for
-/// the CNAME); part `b` two per zone (one more check for the address).
-async fn assert_parts_count_together(routes: Routes) {
-    let cap = tighter_cap();
-    let zones = (cap - 5) / 2;
-    assert!(
-        3 + 2 * zones < cap && 6 + 4 * zones > cap,
-        "the lab fits the cap {cap}"
-    );
+/// Each part alone, asked of a cold node, stays under `cap`; together, in one client
+/// query, they pass it: SERVFAIL with extended error 6, counted under the cap's reason.
+async fn assert_parts_count_together(routes: Routes, cap: Cap) {
+    let zones = cap.zones();
     let keys = LabKeys::new();
     let nested = Nested::new(zones);
-    let node = nested_node(&keys, &nested, routes).await;
     let (qname, target) = nested.question();
+    let cold = || nested_node(&keys, &nested, routes, cap.caps());
+    // The first part alone (the CNAME itself), then the second alone.
+    cold()
+        .await
+        .assert_secure(&qname, Rtype::CNAME.0, "nothing: the first part alone")
+        .await;
+    cold()
+        .await
+        .assert_secure(&target, A, "nothing: the second part alone")
+        .await;
+    let node = cold().await;
+    let before = validation_count(Some(cap.reason())).unwrap_or(0);
     let reply = node.ask(&qname, A, false).await;
     let (rcode, ad, ede) = verdict(&reply);
+    let after = validation_count(Some(cap.reason()));
     assert!(
-        rcode == SERVFAIL && ede == Some(6),
-        "{routes:?}: parts of {zones} zones each, cap {cap}: rcode {rcode}, AD {ad}, \
-         extended error {ede:?}"
+        rcode == SERVFAIL && ede == Some(6) && after == Some(before + 1),
+        "{routes:?}, {cap:?}: parts of {zones} zones each: rcode {rcode}, AD {ad}, extended \
+         error {ede:?}; reason {}: {before} before, {after:?} after",
+        cap.reason()
     );
     // Another client, for the second part alone: neither stopped by the first client's
     // count nor left a failed zone.
@@ -515,28 +583,43 @@ async fn assert_parts_count_together(routes: Routes) {
 
 /// The same chain just under the caps: the data, secure.
 async fn assert_parts_under_the_caps_are_secure(routes: Routes) {
-    let cap = tighter_cap();
+    let cap = usize::try_from(MAX_FETCHES.min(ValidationCaps::DEFAULT.per_query)).expect("cap");
     let zones = (cap - 6) / 4;
     let keys = LabKeys::new();
     let nested = Nested::new(zones);
-    let node = nested_node(&keys, &nested, routes).await;
+    let node = nested_node(&keys, &nested, routes, ValidationCaps::DEFAULT).await;
     let (qname, _) = nested.question();
     node.assert_secure(&qname, A, "nothing").await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn recursion_then_rule_parts_count_against_one_pair_of_caps() {
-    assert_parts_count_together(Routes::RecursionThenRule).await;
+async fn recursion_then_rule_parts_count_against_one_fetch_cap() {
+    assert_parts_count_together(Routes::RecursionThenRule, Cap::Fetches).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn rule_then_recursion_parts_count_against_one_pair_of_caps() {
-    assert_parts_count_together(Routes::RuleThenRecursion).await;
+async fn rule_then_recursion_parts_count_against_one_fetch_cap() {
+    assert_parts_count_together(Routes::RuleThenRecursion, Cap::Fetches).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn two_rules_parts_count_against_one_pair_of_caps() {
-    assert_parts_count_together(Routes::TwoRules).await;
+async fn two_rules_parts_count_against_one_fetch_cap() {
+    assert_parts_count_together(Routes::TwoRules, Cap::Fetches).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recursion_then_rule_parts_count_against_one_check_cap() {
+    assert_parts_count_together(Routes::RecursionThenRule, Cap::Checks).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rule_then_recursion_parts_count_against_one_check_cap() {
+    assert_parts_count_together(Routes::RuleThenRecursion, Cap::Checks).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_rules_parts_count_against_one_check_cap() {
+    assert_parts_count_together(Routes::TwoRules, Cap::Checks).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -582,7 +665,7 @@ async fn an_alias_whose_first_part_is_cut_short_is_servfail_and_kept_nowhere() {
     // The first part by recursion: an unsigned CNAME deep in the signed zone, past the cap
     // on sub-queries; the second part, its target, by a rule, honest.
     let keys = LabKeys::new();
-    let qname = deep(30);
+    let qname = deep(DEEP);
     let address = upstream(harness(&keys, variant()).await, Arc::new(Script::default()));
     let node = recursion_over(
         &keys,
@@ -591,7 +674,13 @@ async fn an_alias_whose_first_part_is_cut_short_is_servfail_and_kept_nowhere() {
         WorkBudget::DEFAULT,
         &[rule("www.example.test", address)],
     );
+    let before = validation_count(Some("fetch_cap")).unwrap_or(0);
     assert_cut_short_and_kept_nowhere(&node, &qname, &[&qname]).await;
+    assert_eq!(
+        validation_count(Some("fetch_cap")),
+        Some(before + 1),
+        "the cap on sub-queries stopped the first part"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -628,8 +717,13 @@ async fn an_alias_whose_second_part_is_cut_short_is_servfail_and_kept_nowhere() 
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_walk_that_joined_a_sub_query_another_client_stopped_asks_again() {
+    // The DS question of example.test is held until the test lets it go. The engine asks
+    // the server after 300 ms once more and would give up on it after three unanswered
+    // tries (0.3 + 0.6 + 1 s, `infra::servers`); a clock of 600 ms stops the first
+    // client's resolution in its second try, so its clock alone ends what the second
+    // client's walk joined, and the server stays usable.
     let keys = LabKeys::new();
-    let arrived = Arc::new(AtomicBool::new(false));
+    let arrived = Arc::new(AtomicU32::new(0));
     let gate = Arc::new(Semaphore::new(0));
     let script = Script {
         gate_ds: Some((
@@ -639,7 +733,7 @@ async fn a_walk_that_joined_a_sub_query_another_client_stopped_asks_again() {
         )),
         ..Script::default()
     };
-    let wall = Duration::from_secs(2);
+    let wall = Duration::from_millis(600);
     let budget = WorkBudget {
         wall,
         ..WorkBudget::DEFAULT
@@ -651,22 +745,27 @@ async fn a_walk_that_joined_a_sub_query_another_client_stopped_asks_again() {
         budget,
         &[],
     ));
+    let engine = Arc::clone(node.forwarder.engine().expect("the engine"));
     let started = Instant::now();
     let first = {
         let (node, client) = (Arc::clone(&node), client_socket(Duration::from_secs(10)));
         tokio::spawn(async move { node.ask_from(&client, "www.example.test", A, false).await })
     };
-    tenko_core::testing::wait_until_async("the first walk asks for the DS of example.test", || {
+    let asked = |more_than: u32, what: &'static str| {
         let arrived = Arc::clone(&arrived);
-        async move { arrived.load(Ordering::SeqCst) }
-    })
-    .await;
-    // The second client starts halfway through the first one's clock: it joins the DS
-    // question in flight, and its own clock outlasts the first one's by half.
+        tenko_core::testing::wait_until_async(what, move || {
+            let arrived = Arc::clone(&arrived);
+            async move { arrived.load(Ordering::SeqCst) > more_than }
+        })
+    };
+    asked(0, "the first walk asks for the DS of example.test").await;
+    // The second client starts halfway through the first one's clock, so its own clock
+    // outlasts the first one's by half.
     tenko_core::testing::wait_until_async("half the first client's clock", || async {
         started.elapsed() >= wall / 2
     })
     .await;
+    let joined = engine.counters().joined;
     let second = {
         let (node, client) = (Arc::clone(&node), client_socket(Duration::from_secs(10)));
         tokio::spawn(async move {
@@ -678,22 +777,35 @@ async fn a_walk_that_joined_a_sub_query_another_client_stopped_asks_again() {
         .await
         .expect("joins")
         .expect("the first client's reply");
-    // The first client's quota stopped the DS question; from now on it is answered.
+    let before = arrived.load(Ordering::SeqCst);
+    // The second walk got the resolution the first client's clock stopped (the state of
+    // C13), and asks again under its own quota: one more DS question waits at the gate.
+    tenko_core::testing::wait_until_async("the second walk joined the stopped DS question", || {
+        let engine = Arc::clone(&engine);
+        async move { engine.counters().joined > joined }
+    })
+    .await;
+    asked(
+        before,
+        "the second walk asks for the DS of example.test again",
+    )
+    .await;
     gate.add_permits(1_000);
     let second = second
         .await
         .expect("joins")
         .expect("the second client's reply");
-    let (rcode, ad, ede) = verdict(&second);
-    assert!(
-        rcode == 0 && ad,
-        "the second client: rcode {rcode}, AD {ad}, extended error {ede:?}; the first got {:?}",
-        verdict(&first)
+    assert_eq!(
+        (verdict(&first), verdict(&second).0, verdict(&second).1),
+        ((SERVFAIL, false, Some(6)), 0, true),
+        "the first client (its own clock: SERVFAIL, extended error 6) and the second \
+         (secure); the second got {:?}",
+        verdict(&second)
     );
     node.assert_secure(
         "www.example.test",
         A,
-        "a sub-query another client's quota stopped",
+        "a sub-query another client's clock stopped",
     )
     .await;
 }
@@ -740,7 +852,7 @@ async fn forwarding_an_alias_chain_ends_at_the_client_query_clock() {
 
 /// The value of `tenko_dns_validation_total` for state bogus and `reason`, or every
 /// series together without a reason.
-fn validation_count(reason: Option<&str>) -> Option<u64> {
+pub(super) fn validation_count(reason: Option<&str>) -> Option<u64> {
     let registry = tenko_core::metrics::Registry::new();
     crate::metrics::register_recursion(&registry);
     let mut text = String::new();
@@ -836,7 +948,7 @@ async fn assert_diagnosed(node: &Node, qname: &str, qtype: u16, limit: &str) {
 async fn recursion_the_fetch_cap_is_diagnosed_once_a_minute() {
     log_lines();
     let keys = LabKeys::new();
-    let name = deep(30);
+    let name = deep(DEEP);
     let node = recursion_lab(
         &keys,
         Script::forge(&name, Forged::Data(1)),
@@ -856,7 +968,7 @@ async fn recursion_the_fetch_cap_is_diagnosed_once_a_minute() {
 async fn forwarding_the_fetch_cap_is_diagnosed() {
     log_lines();
     let keys = LabKeys::new();
-    let name = deep(30);
+    let name = deep(DEEP);
     let node = forwarding_lab(&keys, Script::forge(&name, Forged::Data(1)), &[]).await;
     assert_diagnosed(&node, &name, A, "fetch_cap").await;
 }
@@ -914,7 +1026,7 @@ async fn recursion_spent_checks_are_diagnosed() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn recursion_cd_past_the_fetch_cap_has_no_extended_error_and_no_count() {
     let keys = LabKeys::new();
-    let name = deep(30);
+    let name = deep(DEEP);
     let node = recursion_lab(
         &keys,
         Script::forge(&name, Forged::Data(1)),
@@ -932,7 +1044,7 @@ async fn recursion_cd_past_the_fetch_cap_has_no_extended_error_and_no_count() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn forwarding_cd_past_the_fetch_cap_has_no_extended_error_and_no_count() {
     let keys = LabKeys::new();
-    let name = deep(30);
+    let name = deep(DEEP);
     let node = forwarding_lab(&keys, Script::forge(&name, Forged::Data(1)), &[]).await;
     let before = validation_count(None);
     let (rcode, ad, ede) = verdict(&node.ask(&name, A, true).await);
@@ -946,7 +1058,7 @@ async fn forwarding_cd_past_the_fetch_cap_has_no_extended_error_and_no_count() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn forwarding_a_rule_without_validation_caches_the_data_uncounted() {
     let keys = LabKeys::new();
-    let name = deep(30);
+    let name = deep(DEEP);
     let address = upstream(
         harness(&keys, variant()).await,
         Arc::new(Script::forge(&name, Forged::Data(1))),
@@ -1041,11 +1153,9 @@ async fn recursion_spent_checks_hold_a_healthy_zone_for_the_key_hold_alone() {
 // count nor charged to the next.
 
 async fn assert_a_capped_query_stops_no_other_client(routes: Routes) {
-    let cap = tighter_cap();
-    let zones = (cap - 5) / 2;
     let keys = LabKeys::new();
-    let nested = Nested::new(zones);
-    let node = nested_node(&keys, &nested, routes).await;
+    let nested = Nested::new(Cap::Fetches.zones());
+    let node = nested_node(&keys, &nested, routes, ValidationCaps::DEFAULT).await;
     let (qname, target) = nested.question();
     // The first client's query, past the caps together (C15 judges its reply).
     node.ask(&qname, A, false).await;
