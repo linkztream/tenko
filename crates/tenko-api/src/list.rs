@@ -212,7 +212,7 @@ pub fn decode_cursor<T: DeserializeOwned>(scope: CursorScope, cursor: &str) -> R
     Ok(body.p)
 }
 
-fn invalid_cursor() -> ApiError {
+pub(crate) fn invalid_cursor() -> ApiError {
     ApiError::new(
         codes::INVALID_CURSOR,
         400,

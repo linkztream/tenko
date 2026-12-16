@@ -4,7 +4,8 @@
 use std::{collections::BTreeMap, net::IpAddr};
 
 use tenko_core::{
-    Authenticated, DelegationId, MirrorId, ObjectRef, Principal, RequestCtx, Revision, Timestamp,
+    Authenticated, DelegationId, MirrorId, ObjectRef, Principal, RequestCtx, Revision, TakeoverId,
+    Timestamp,
     audit::AuditDraft,
     auth::Delegated,
     dns::{Zone, ZoneId, tables::ZONES},
@@ -13,7 +14,7 @@ use tenko_core::{
         codes,
         plan::TakeoverPlan,
         run::{RunRecord, RunWindow, WindowEntry, WindowMirror},
-        tables::{MIRRORS, RUN_DOMAINS, RUN_PLANS, RUNS},
+        tables::{MIRRORS, RUN_DOMAINS, RUN_PLANS, RUNS, TAKEOVERS},
     },
 };
 use tenko_store::{KeyRange, ReadViewExt, WriteBatch};
@@ -42,6 +43,12 @@ const NO_ZONE: AuthError = AuthError::NoObject {
 /// did not create.
 const NO_MIRROR: AuthError = AuthError::NoObject {
     code: codes::MIRROR_NOT_FOUND,
+};
+
+/// The answer for a takeover that does not exist and, to a delegated session, for a takeover of
+/// another run or of none.
+const NO_TAKEOVER: AuthError = AuthError::NoObject {
+    code: codes::TAKEOVER_NOT_FOUND,
 };
 
 /// A refusal of the check with the outcome its audit record names.
@@ -169,6 +176,13 @@ impl AuthService {
                     }
                     (owner, NO_MIRROR)
                 }
+                Object::Takeover => (
+                    match value.parse::<TakeoverId>() {
+                        Ok(id) => view.get_typed(&TAKEOVERS, &id)?.map(|(row, _)| row.run),
+                        Err(_) => None,
+                    },
+                    NO_TAKEOVER,
+                ),
             };
             match owner {
                 Some(run) if run == Some(delegated.id) => {}
