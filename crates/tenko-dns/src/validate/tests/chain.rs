@@ -545,7 +545,11 @@ async fn harness_over(authority: MemAuthority, keys: &LabKeys) -> Harness {
         hints: None,
         // The documentation prefix 2001:db8::/32 is served locally (RFC 6303) but for the
         // measurement of a reverse chain.
-        local_zones_except: vec![name("test"), name("8.b.d.0.1.0.0.2.ip6.arpa")],
+        local_zones_except: vec![
+            name("test"),
+            name("8.b.d.0.1.0.0.2.ip6.arpa"),
+            name("2.0.192.in-addr.arpa"),
+        ],
         metrics: false,
         authority_port: 53,
         unwanted_flush: false,
@@ -1076,3 +1080,6 @@ async fn a_validation_the_client_quota_stops_leaves_no_zone_bogus_for_others() {
 
 // The verdict on the resolver's whole path: the reply and the caches.
 mod resolver_path;
+
+// The cost of an honest validation, by cause.
+mod walk_cost;

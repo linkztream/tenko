@@ -768,6 +768,10 @@ struct Case {
     state: SecurityState,
 }
 
+#[allow(
+    clippy::too_many_lines,
+    reason = "one lab, zone by zone, then the walk"
+)]
 async fn measure(case: &Case) -> (SecurityState, u32, u16) {
     use super::{Keys, Window, apex, glue, lab_ip, ns, sign};
     use crate::recursion::{ChainContext, MemAnchors, MemZone, Validator};
@@ -807,7 +811,7 @@ async fn measure(case: &Case) -> (SecurityState, u32, u16) {
                 zones[up] = delegation(std::mem::replace(
                     &mut zones[up],
                     MemZone::new(DnsName::root()),
-                ))
+                ));
             }
             None => root = delegation(root),
         }
