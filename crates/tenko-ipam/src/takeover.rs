@@ -9,9 +9,12 @@
 //! | [`governing_row`] | every row of `migrate.takeovers` (never purged) |
 //! | [`scope_held`] | the first and the third above; for a `silencing` or `reverted` row the `jobs.by_target` row of the prefix and the row's job, then the prefix, the default VRF's two name rows and its `ipam.prefix_cidrs` row of the network |
 //!
-//! A job submitted after a writer's read and landing alone changes no row the writer expects,
-//! so the writer's commit is not refused: the known gap of a person's scope write. A start
-//! batch that rewrites each scope row of its window would close it.
+//! A writer that read before a job was submitted judged the scope unheld. The start of a
+//! takeover window writes each scope row again in the batch of its job, so a writer that
+//! expects the scope row's revision is refused: a scope's update and deletion, an exclusion,
+//! a pool's settings, a scope's options set, a policy of the scope written. A write that
+//! expects other rows still lands after the start: a pool's or a policy's deletion, a pool's
+//! options set, any options cleared, the prepare's removal of reservations, a zone's own row.
 
 use tenko_core::{
     JobId, ObjectRef, PrefixId, Revision, VrfId,

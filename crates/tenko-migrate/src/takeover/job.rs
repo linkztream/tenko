@@ -31,7 +31,7 @@ use tenko_core::{
     codec::{from_cbor, to_cbor},
     dns::{DnsName, tables::ZONES},
     migrate::{
-        Snapshot, TakeoverCounts, WAIT_SECS, codes,
+        SkippedItem, Snapshot, TakeoverCounts, WAIT_SECS, codes,
         tables::{MIRRORS, RUN_PLANS, RUNS, SNAPSHOTS},
     },
     serde_util::HexBytes,
@@ -317,6 +317,32 @@ pub struct Adopted {
     /// The items step 3 skipped (a lease's address, a name, a PTR owner): bounded by the
     /// leases of the window mirrors' snapshots ([`tenko_core::ir::mirror::MAX_LEASES`] each).
     pub skipped: BTreeSet<String>,
+    /// Per skip code, the ascending positions in `skipped` of the items skipped with it; none
+    /// in an output written before the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub causes: Option<BTreeMap<String, Vec<u32>>>,
+}
+
+/// `items` as step 3's output keeps them: each item once, in order, and per code the
+/// positions in that order of the items skipped with it (an item of two codes under both).
+pub fn skipped_with_causes(
+    items: &[SkippedItem],
+) -> (BTreeSet<String>, BTreeMap<String, Vec<u32>>) {
+    let skipped: BTreeSet<String> = items.iter().map(|item| item.item.clone()).collect();
+    let order: Vec<&String> = skipped.iter().collect();
+    let mut causes: BTreeMap<String, Vec<u32>> = BTreeMap::new();
+    for item in items {
+        if let Ok(at) = order.binary_search(&&item.item) {
+            // At most twice `MAX_LEASES` items: far below `u32::MAX`.
+            let at = u32::try_from(at).unwrap_or(u32::MAX);
+            causes.entry(item.code.clone()).or_default().push(at);
+        }
+    }
+    for positions in causes.values_mut() {
+        positions.sort_unstable();
+        positions.dedup();
+    }
+    (skipped, causes)
 }
 
 /// What the takeover job's steps share.
@@ -436,10 +462,12 @@ impl Step {
         .await;
         let error = match pass {
             Ok(pass) => {
+                let (skipped, causes) = skipped_with_causes(&pass.skipped);
                 let output = Adopted {
                     counts: pass.counts,
                     sequences,
-                    skipped: pass.skipped.into_iter().map(|item| item.item).collect(),
+                    skipped,
+                    causes: Some(causes),
                 };
                 let output = to_cbor(&output).map_err(|error| invalid(&error))?;
                 return Ok(StepOutcome::Done {

@@ -8,6 +8,7 @@
 //! | [`job`] | the job `migrate.takeover` and its start |
 //! | [`images`] | the before-images and their restore in a rollback |
 //! | [`silence`] | the notices, the silence call, its delta and the commit |
+//! | [`start`] | the start of a run's window and the run's view of it |
 //! | [`revert`] | the revert and the resume |
 //! | [`sweep`] | the deletion of a succeeded job's before-images |
 //!
@@ -19,4 +20,5 @@ pub mod images;
 pub mod job;
 pub mod revert;
 pub mod silence;
+pub mod start;
 pub mod sweep;
