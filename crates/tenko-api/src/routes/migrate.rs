@@ -1896,6 +1896,26 @@ mod tests {
         assert_eq!(policy.asked().len(), 3);
     }
 
+    /// Row G3: the override action checks the right of the plain delete (`Action::Delete` on
+    /// the mirror) before anything else of a valid body.
+    #[tokio::test]
+    async fn g3_the_override_checks_the_delete_right_on_its_mirror() {
+        let (router, policy) = with_policy(true, false);
+        send(
+            &router,
+            "POST",
+            &format!("/migrate/mirrors/{MIRROR}/delete"),
+            Some(r#"{"reason":"the server was rebuilt"}"#),
+        )
+        .await
+        .assert_problem(403, "auth.forbidden");
+        let asked = policy.asked();
+        let (action, object) = asked.last().expect("a question");
+        assert_eq!(*action, Action::Delete);
+        assert_eq!(object.kind, ObjectKind::Mirror);
+        assert_eq!(object.id.to_string(), MIRROR);
+    }
+
     #[tokio::test]
     async fn a_malformed_path_is_refused_after_the_right_or_before_the_stub() {
         let (router, _) = with_policy(true, true);

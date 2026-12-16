@@ -406,6 +406,7 @@ mod tests {
             ("GET", "/migrate/runs"),
             ("POST", "/migrate/runs/{id}/close"),
             ("POST", "/migrate/mirrors/{id}/token"),
+            ("POST", "/migrate/mirrors/{id}/delete"),
         ] {
             assert!(
                 !admits(&session, method, route, at(1_000)),

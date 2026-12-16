@@ -1204,3 +1204,272 @@ fn section_4_the_route_texts_equal_their_units() {
         );
     }
 }
+
+// ---------------------------------------------------------------------------------------
+// The delete refusal and the override (WP14.2, T4f-a2, rows G1, G3, G4, G6 and G7 over HTTP;
+// G5 is in `routes/tests/mirrors.rs`)
+
+/// Moves the sign-in of the session `secret` back by `secs`, as if it happened then.
+async fn signed_in_ago(harness: &Harness, secret: &str, secs: u64) {
+    use tenko_auth::model::SESSIONS;
+    let view = harness
+        .env
+        .store
+        .read(ReadConsistency::Local)
+        .await
+        .expect("a view");
+    let hash = tenko_auth::secret::hash_secret(secret);
+    let (mut record, _) = (view.get_typed(&SESSIONS, &hash).expect("read")).expect("the session");
+    record.authenticated_at = harness
+        .env
+        .clock
+        .now()
+        .checked_sub(Duration::from_secs(secs))
+        .expect("a time");
+    let mut batch = tenko_store::WriteBatch::new(
+        tenko_core::Principal::system(tenko_core::SystemComponent::Auth),
+        tenko_core::Timestamp::now(),
+    );
+    batch.put_typed(&SESSIONS, &hash, &record).expect("encode");
+    harness.env.store.propose(batch).await.expect("commit");
+}
+
+/// The context of each `migrate.mirror.delete` record, oldest first.
+async fn mirror_deletes(harness: &Harness) -> Vec<std::collections::BTreeMap<String, String>> {
+    let view = harness
+        .env
+        .store
+        .read(ReadConsistency::Local)
+        .await
+        .expect("a view");
+    view.scan_typed(&tables::AUDIT, KeyRange::all(), 100_000, false)
+        .expect("audit")
+        .into_iter()
+        .filter(|(_, record, _)| record.draft.action.as_str() == "migrate.mirror.delete")
+        .map(|(_, record, _)| record.draft.details.context)
+        .collect()
+}
+
+/// A mirror `dc1` that a committed takeover of `192.0.2.0/24` still needs: Tenko's scope is
+/// disabled and no push restores the row. The mirror's id and the takeover's.
+async fn unrestored_mirror(harness: &Harness, admin: &str) -> (String, String) {
+    let (id, _) = mirror(harness, admin, "dc1").await;
+    let now = harness.env.clock.now();
+    let takeover =
+        put_committed_takeover(harness, id.parse().expect("a mirror id"), None, now, now).await;
+    (id, takeover.to_string())
+}
+
+/// The override action's path for mirror `id`.
+fn override_path(id: &str) -> String {
+    format!("/migrate/mirrors/{id}/delete")
+}
+
+/// Row G1 over HTTP: the plain `DELETE` of a mirror a takeover still needs answers 409
+/// `migrate.mirror.unrestored` with `reason`, `scopes`, `takeovers` and `count`, and a detail
+/// that names the override action; the mirror stays.
+#[tokio::test]
+async fn g1_the_plain_delete_answers_409_naming_the_override_action() {
+    let (harness, admin) = harness().await;
+    let (id, takeover) = unrestored_mirror(&harness, &admin).await;
+    let path = format!("/migrate/mirrors/{id}");
+    let reply = harness.call("DELETE", &path, Cookie(&admin), None).await;
+    reply.assert_problem(409, "migrate.mirror.unrestored");
+    let params = &reply.body["params"];
+    assert_eq!(params["reason"], "evidence", "{}", reply.body);
+    assert_eq!(params["scopes"], "192.0.2.0/24", "{}", reply.body);
+    assert_eq!(params["takeovers"], takeover, "{}", reply.body);
+    assert_eq!(params["count"], "1", "{}", reply.body);
+    let detail = reply.body["detail"].as_str().expect("a detail");
+    assert!(
+        detail.contains("POST")
+            && detail.contains("/migrate/mirrors/")
+            && detail.contains("/delete"),
+        "{detail}"
+    );
+    harness
+        .call("GET", &path, Cookie(&admin), None)
+        .await
+        .assert_status(200);
+    assert_eq!(mirror_deletes(&harness).await.len(), 0);
+}
+
+/// Row G3 over HTTP: a person's fresh session deletes the mirror with a reason: 204, the
+/// mirror gone, one record `migrate.mirror.delete` with `override` = the reason and
+/// `unrestored` = the takeover; a second call answers 404 `migrate.mirror.not_found`.
+#[tokio::test]
+async fn g3_the_override_answers_204_and_audits_the_reason_and_the_takeovers() {
+    let (harness, admin) = harness().await;
+    let (id, takeover) = unrestored_mirror(&harness, &admin).await;
+    let body = json!({ "reason": "the server was rebuilt" });
+    harness
+        .call("POST", &override_path(&id), Cookie(&admin), Some(&body))
+        .await
+        .assert_status(204);
+    harness
+        .call(
+            "GET",
+            &format!("/migrate/mirrors/{id}"),
+            Cookie(&admin),
+            None,
+        )
+        .await
+        .assert_problem(404, "migrate.mirror.not_found");
+    let deletes = mirror_deletes(&harness).await;
+    assert_eq!(deletes.len(), 1, "{deletes:?}");
+    assert_eq!(
+        deletes[0].get("override").map(String::as_str),
+        Some("the server was rebuilt")
+    );
+    assert_eq!(
+        deletes[0].get("unrestored").map(String::as_str),
+        Some(takeover.as_str())
+    );
+    harness
+        .call("POST", &override_path(&id), Cookie(&admin), Some(&body))
+        .await
+        .assert_problem(404, "migrate.mirror.not_found");
+}
+
+/// Row G4: the override with a valid body from a session that signed in more than five
+/// minutes ago answers 403 `auth.step_up_required`; the mirror stays.
+#[tokio::test]
+async fn g4_an_old_sign_in_needs_a_step_up() {
+    let (harness, admin) = harness().await;
+    let (id, _) = unrestored_mirror(&harness, &admin).await;
+    signed_in_ago(&harness, &admin, 301).await;
+    harness
+        .call(
+            "POST",
+            &override_path(&id),
+            Cookie(&admin),
+            Some(&json!({ "reason": "the server was rebuilt" })),
+        )
+        .await
+        .assert_problem(403, "auth.step_up_required");
+    harness
+        .call(
+            "GET",
+            &format!("/migrate/mirrors/{id}"),
+            Cookie(&admin),
+            None,
+        )
+        .await
+        .assert_status(200);
+}
+
+/// Row G6: a body without `reason`, a `reason` empty after trimming, above 4,096 bytes (also
+/// in fewer characters), or with a control or hidden character answers 400
+/// `sys.invalid_request`, judged before the sign-in's age (G4) and before a token's refusal
+/// (G7); 4,096 bytes after trimming are accepted.
+#[tokio::test]
+async fn g6_a_missing_empty_long_or_hidden_reason_is_refused_first() {
+    let (harness, admin) = harness().await;
+    let (id, _) = unrestored_mirror(&harness, &admin).await;
+    let path = override_path(&id);
+    for body in [
+        json!({}),
+        json!({ "reason": "" }),
+        json!({ "reason": "   " }),
+        json!({ "reason": "a".repeat(4_097) }),
+        json!({ "reason": "\u{e9}".repeat(2_049) }),
+        json!({ "reason": "rebuilt\u{202e}tliuber" }),
+        json!({ "reason": "rebuilt\u{7}" }),
+    ] {
+        harness
+            .call("POST", &path, Cookie(&admin), Some(&body))
+            .await
+            .assert_problem(400, "sys.invalid_request");
+    }
+    let personal = harness
+        .call(
+            "POST",
+            "/auth/tokens",
+            Cookie(&admin),
+            Some(&json!({ "name": "automation", "expires_in_days": 30 })),
+        )
+        .await;
+    personal.assert_status(201);
+    let personal = personal.body["token"].as_str().expect("token").to_owned();
+    harness
+        .call(
+            "POST",
+            &path,
+            Bearer(&personal),
+            Some(&json!({ "reason": " " })),
+        )
+        .await
+        .assert_problem(400, "sys.invalid_request");
+    harness
+        .call(
+            "GET",
+            &format!("/migrate/mirrors/{id}"),
+            Cookie(&admin),
+            None,
+        )
+        .await
+        .assert_status(200);
+    let longest = json!({ "reason": format!("  {}  ", "a".repeat(4_096)) });
+    harness
+        .call("POST", &path, Cookie(&admin), Some(&longest))
+        .await
+        .assert_status(204);
+
+    let (harness, admin) = self::harness().await;
+    let (id, _) = unrestored_mirror(&harness, &admin).await;
+    signed_in_ago(&harness, &admin, 301).await;
+    harness
+        .call(
+            "POST",
+            &override_path(&id),
+            Cookie(&admin),
+            Some(&json!({ "reason": "" })),
+        )
+        .await
+        .assert_problem(400, "sys.invalid_request");
+}
+
+/// Row G7: a token is refused on both routes as today, 403 `auth.forbidden`, the override with
+/// a valid body too; the mirror stays.
+#[tokio::test]
+async fn g7_a_token_is_refused_on_both_routes() {
+    let (harness, admin) = harness().await;
+    let (id, _) = unrestored_mirror(&harness, &admin).await;
+    let personal = harness
+        .call(
+            "POST",
+            "/auth/tokens",
+            Cookie(&admin),
+            Some(&json!({ "name": "automation", "expires_in_days": 30 })),
+        )
+        .await;
+    personal.assert_status(201);
+    let personal = personal.body["token"].as_str().expect("token").to_owned();
+    harness
+        .call(
+            "DELETE",
+            &format!("/migrate/mirrors/{id}"),
+            Bearer(&personal),
+            None,
+        )
+        .await
+        .assert_problem(403, "auth.forbidden");
+    harness
+        .call(
+            "POST",
+            &override_path(&id),
+            Bearer(&personal),
+            Some(&json!({ "reason": "the server was rebuilt" })),
+        )
+        .await
+        .assert_problem(403, "auth.forbidden");
+    harness
+        .call(
+            "GET",
+            &format!("/migrate/mirrors/{id}"),
+            Cookie(&admin),
+            None,
+        )
+        .await
+        .assert_status(200);
+}

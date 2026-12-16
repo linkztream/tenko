@@ -253,3 +253,128 @@ async fn a_run_deletes_its_mirrors_within_five_minutes_of_an_approval() {
         .await
         .assert_status(204);
 }
+
+/// A committed takeover row of `scope` naming mirror `id`, whose job record is absent
+/// (Tenko's side `unknown`, so off) and which no push restores: an unrestored row of the
+/// mirror (contract row G1).
+async fn needed_by_a_takeover(env: &TestEnv, id: &str, scope: &str) {
+    use tenko_core::migrate::{
+        Takeover, TakeoverCounts, TakeoverId, TakeoverState, tables::TAKEOVERS,
+    };
+    let job = tenko_core::JobId::generate();
+    let now = Timestamp::now();
+    let row = Takeover {
+        id: TakeoverId::for_job(job),
+        mirror: id.parse().expect("an id"),
+        scope: scope.parse().expect("net"),
+        sequence: 1,
+        state: TakeoverState::Done,
+        counts: TakeoverCounts::default(),
+        partner: None,
+        job,
+        at: now,
+        by: tenko_core::UserId::generate(),
+        run: None,
+        silencing_at: Some(now),
+        restore: std::collections::BTreeMap::new(),
+        committed_at: Some(now),
+        final_seq: std::collections::BTreeMap::new(),
+    };
+    let mut batch = WriteBatch::new(Principal::system(SystemComponent::Auth), now);
+    batch.put_typed(&TAKEOVERS, &row.id, &row).expect("encode");
+    env.store.propose(batch).await.expect("commit");
+}
+
+/// Row G1 for a delegated session: the refusal comes after its existing checks. A mirror its
+/// run did not create answers 404 as before; its run's mirror of an earlier sitting, within
+/// five minutes of the approval, answers 409 `migrate.mirror.unrestored` while a takeover
+/// needs it, and stays.
+#[tokio::test]
+async fn g1_a_delegated_session_gets_the_refusal_after_its_own_checks() {
+    let (env, admin, app) = served().await;
+    let session = delegated(&env, &admin, SCRIPT).await;
+    let secret = session.secret.expose().to_owned();
+    let (own, _) = create(&app, Bearer(&secret), DHCP1).await;
+    rewrite(&env, &own, |mirror| {
+        mirror.created.at = Timestamp::now()
+            .checked_sub(Duration::from_secs(3_600))
+            .expect("a time");
+        if let Principal::User { session, .. } = &mut mirror.created.by {
+            *session = tenko_core::SessionId::generate();
+        }
+    })
+    .await;
+    let (operators, _) = create(&app, Cookie(&admin), LAB).await;
+    // Each its own scope: only a scope's newest row is judged.
+    needed_by_a_takeover(&env, &own, "192.0.2.0/24").await;
+    needed_by_a_takeover(&env, &operators, "198.51.100.0/24").await;
+    approve_at(&env, &secret, Timestamp::now()).await;
+    let delete = |id: &str| {
+        from(
+            SCRIPT,
+            "DELETE",
+            &format!("/migrate/mirrors/{id}"),
+            Bearer(&secret),
+            None,
+        )
+    };
+    send(&app, delete(&operators))
+        .await
+        .assert_problem(404, "migrate.mirror.not_found");
+    let refused = send(&app, delete(&own)).await;
+    refused.assert_problem(409, "migrate.mirror.unrestored");
+    assert_eq!(
+        refused.body["params"]["reason"], "evidence",
+        "{}",
+        refused.text
+    );
+    send(
+        &app,
+        from(
+            SCRIPT,
+            "GET",
+            &format!("/migrate/mirrors/{own}"),
+            Cookie(&admin),
+            None,
+        ),
+    )
+    .await
+    .assert_status(200);
+}
+
+/// Row G5 (green today: the allow-list refuses before any handler; a guard): a takeover
+/// script's delegated session never reaches the override, 403 `auth.delegation.refused`
+/// `unlisted`, for its run's mirror and for one that does not exist alike; the mirror stays.
+#[tokio::test]
+async fn g5_a_delegated_session_never_reaches_the_override() {
+    let (env, admin, app) = served().await;
+    let session = delegated(&env, &admin, SCRIPT).await;
+    let secret = session.secret.expose().to_owned();
+    let (own, _) = create(&app, Bearer(&secret), DHCP1).await;
+    for id in [own.clone(), MirrorId::generate().to_string()] {
+        let reply = send(
+            &app,
+            from(
+                SCRIPT,
+                "POST",
+                &format!("/migrate/mirrors/{id}/delete"),
+                Bearer(&secret),
+                Some(r#"{"reason":"the script is done"}"#),
+            ),
+        )
+        .await;
+        assert_refused(&reply, "unlisted");
+    }
+    send(
+        &app,
+        from(
+            SCRIPT,
+            "GET",
+            &format!("/migrate/mirrors/{own}"),
+            Cookie(&admin),
+            None,
+        ),
+    )
+    .await
+    .assert_status(200);
+}
