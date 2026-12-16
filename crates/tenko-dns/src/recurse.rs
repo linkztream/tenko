@@ -1787,7 +1787,14 @@ impl<A: Authority> Engine<A> {
                     self.count_authority(query.tcp, "malformed");
                     return Err(error);
                 }
-                self.note_error(address, &error, timeout, query.tcp);
+                if matches!(error, AuthorityError::Timeout) && deadline < now + timeout {
+                    // The client query's clock, not the server's own time-out, ended the
+                    // wait: that proves nothing about the server, so no failure for every
+                    // client (invariant 1); the exchange is still counted.
+                    self.count_authority(query.tcp, error.outcome());
+                } else {
+                    self.note_error(address, &error, timeout, query.tcp);
+                }
                 Err(error)
             }
         }

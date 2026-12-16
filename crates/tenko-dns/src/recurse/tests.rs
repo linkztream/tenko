@@ -1384,3 +1384,51 @@ async fn a_fetch_the_client_quota_stops_is_the_budget_not_an_unreachable_zone() 
     ));
     assert_eq!(lab.asked().len(), asked, "nothing sent past the deadline");
 }
+
+#[tokio::test]
+async fn a_wait_the_client_clock_cuts_short_is_no_failure_of_the_server() {
+    // Invariant 1: a client whose clock ends an exchange before the server's own time-out
+    // learns nothing about the server, so it backs the server off for no other client; a
+    // server silent for its whole time-out still is backed off.
+    let lab = Arc::new(lab());
+    let engine = primed(&lab).await;
+    let silent = lab_ip(SILENT);
+    let asked = |lab: &MemAuthority| {
+        lab.asked()
+            .iter()
+            .filter(|asked| asked.server == silent)
+            .count()
+    };
+    let short = || {
+        Quota::for_client(
+            &WorkBudget {
+                wall: Duration::from_millis(300),
+                ..WorkBudget::DEFAULT
+            },
+            Instant::now(),
+        )
+    };
+    assert!(
+        Duration::from_millis(300) < engine.servers.timeout(silent, engine.settings.timeout),
+        "the client's clock ends before the server's time-out"
+    );
+    for n in 0..4 {
+        let qname = wire_name(&format!("short{n}.unreachable"));
+        engine
+            .resolve_carrying(question(&qname, types::A), false, Some(short()), None)
+            .await;
+    }
+    assert!(
+        asked(&lab)
+            >= usize::try_from(crate::infra::servers::FAILURES_BEFORE_BACKOFF).expect("small"),
+        "the silent server was asked: {}",
+        asked(&lab)
+    );
+    assert!(!engine.servers.down(silent, Instant::now()), "no back-off");
+    // The server's own time-out, three in a row: backed off for every client.
+    for n in 0..4 {
+        let qname = wire_name(&format!("long{n}.unreachable"));
+        engine.resolve(question(&qname, types::A)).await;
+    }
+    assert!(engine.servers.down(silent, Instant::now()), "backed off");
+}
