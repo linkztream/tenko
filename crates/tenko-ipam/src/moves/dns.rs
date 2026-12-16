@@ -5,8 +5,11 @@
 //! A or AAAA record and the PTR of the old address and writes those of the new one,
 //! through the actuator with the move treated as in flight, and keeps the changed records
 //! as its output (JSON of [`MoveDnsOutput`]). A name whose RRset another origin holds stops
-//! it with 409 `ipam.move.dns_collision`, and the job rolls back. Its compensation plans
-//! again without the move and writes the old records back.
+//! it with 409 `ipam.move.dns_collision`, and the job rolls back. A write the store answered
+//! with an unknown outcome fails the step with the store's code, so the engine runs it again
+//! or undoes it. Its compensation plans again without the move, from the store whether or
+//! not the step kept an output, and writes the old records back; a name another origin holds
+//! by then is left to it.
 //!
 //! Otherwise it is the manual task of Slice 1: point the name to the new address.
 
@@ -17,7 +20,7 @@ use tenko_core::{CodedError, JobId, MessageKey, dns::DnsName};
 use tenko_jobs::{
     ManualTask, StepContext, StepError, StepHandler, StepKind, StepOutcome, StepPreview,
 };
-use tenko_store::{ReadConsistency, ReadView};
+use tenko_store::{ReadConsistency, ReadView, StoreError};
 
 use super::{codes, steps::MoveStepParams};
 use crate::dns::{
@@ -102,32 +105,43 @@ fn failed(name: &DnsName, report: &DnsActuation) -> Option<StepError> {
     } else {
         codes::DNS_FAILED
     };
-    Some(StepError::Coded(Box::new(
-        CodedError::new(
-            code,
-            409,
-            format!(
-                "the DNS records of {name} could not be written in {}: {}",
-                first.zone, first.detail
-            ),
-        )
-        .with_param("name", name.to_string())
-        .with_param("zone", first.zone.clone())
-        .with_param("cause", first.code.clone()),
-    )))
+    let mut error = CodedError::new(
+        code,
+        409,
+        format!(
+            "the DNS records of {name} could not be written in {}: {}",
+            first.zone, first.detail
+        ),
+    )
+    .with_param("name", name.to_string())
+    .with_param("zone", first.zone.clone())
+    .with_param("cause", first.code.clone());
+    // The batch may have landed: the store's code lets the engine run the step again or
+    // undo it.
+    if StoreError::outcome_unknown_code(&first.code) {
+        error.code = first.code.clone().into();
+        error.status = 503;
+    }
+    Some(StepError::Coded(Box::new(error)))
 }
 
-/// Plans the records of `name` with the options and writes them; the changed records.
+/// Plans the records of `name` with the options and writes them; the changed records. A
+/// name another origin holds stops the forward step before any write; the undo leaves it.
 async fn apply(
     actuator: &DnsActuator,
     cx: &StepContext,
     name: &DnsName,
     options: &PlanOptions,
+    undo: bool,
 ) -> Result<MoveDnsOutput, StepError> {
     let view = cx.store.read(ReadConsistency::Local).await?;
     let planned = plan::plan(view.as_ref(), options).map_err(|error| StepError::coded(&error))?;
     drop(view);
     let held = held_for(&planned, name);
+    if !held.is_empty() && undo {
+        tracing::warn!(job = %cx.job, %name, held = %held.join("; "), "the DNS records of a move are not put back: another origin holds the name");
+        return Ok(MoveDnsOutput::default());
+    }
     if !held.is_empty() {
         return Err(collision(name, &held));
     }
@@ -202,7 +216,7 @@ impl StepHandler for MoveDnsStep {
         let Some((actuator, name)) = self.automatic(&params) else {
             return Ok(StepOutcome::Manual(Self::task(&params)));
         };
-        let output = apply(actuator, cx, &name, &options(&params, cx.job, true)).await?;
+        let output = apply(actuator, cx, &name, &options(&params, cx.job, true), false).await?;
         let bytes = serde_json::to_vec(&output)
             .map_err(|error| StepError::InvalidParams(error.to_string()))?;
         Ok(StepOutcome::Done {
@@ -213,7 +227,7 @@ impl StepHandler for MoveDnsStep {
     async fn compensate(
         &self,
         params: &[u8],
-        output: Option<&[u8]>,
+        _output: Option<&[u8]>,
         cx: &StepContext,
     ) -> Result<(), StepError> {
         let params = MoveStepParams::decode(params)?;
@@ -222,10 +236,9 @@ impl StepHandler for MoveDnsStep {
         let Some((actuator, name)) = self.automatic(&params) else {
             return Ok(());
         };
-        if output.is_none() {
-            return Ok(());
-        }
-        apply(actuator, cx, &name, &options(&params, cx.job, false))
+        // Planned from the store, not from the output: a write of a failed attempt that landed
+        // is put back too, and nothing is written when nothing landed.
+        apply(actuator, cx, &name, &options(&params, cx.job, false), true)
             .await
             .map(drop)
             .inspect_err(|_| {
