@@ -341,6 +341,15 @@ impl MirrorService {
             drop(view);
             let scope = scope.map(|(_, revision)| revision);
             remove_writes(cx, writers, sitting.id, (&prefix, revision), scope).await?;
+        } else if let Some(reason) = tenko_ipam::takeover::network_held(view.as_ref(), cidr)? {
+            // No prefix yet, so no job targets it: the network's row alone holds it, and the
+            // refusal comes before IPAM writes the prefix and its range.
+            let detail = tenko_ipam::takeover::held_detail(cidr, reason);
+            let refusal = ConfigError::new(codes::TAKEOVER_RUNNING, 409, detail);
+            return Err(refusal
+                .param("reason", reason)
+                .param("scope", cidr.to_string())
+                .into());
         }
 
         let prefix = PrefixId::generate();
