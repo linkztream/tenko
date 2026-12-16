@@ -180,4 +180,8 @@ impl Store for GatedStore {
     fn leadership(&self) -> tokio::sync::watch::Receiver<Option<tenko_store::Leadership>> {
         self.inner.leadership()
     }
+
+    fn max_batch_bytes(&self) -> usize {
+        self.inner.max_batch_bytes()
+    }
 }

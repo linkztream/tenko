@@ -3097,8 +3097,8 @@ async fn past_a_hundred_thousand_rows_a_removal_finds_the_newest_and_leaves_no_d
 }
 
 /// A store whose batches hold at most 256 KiB, so that a removal meets its share of the
-/// batch with a few thousand rows.
-async fn small_batch_lab() -> Lab<MemStore> {
+/// batch with a few thousand rows; gated, so that a test can order two requests.
+async fn small_batch_lab() -> Lab<GatedStore> {
     let mem = Arc::new(MemStore::new(MemStoreConfig {
         coalescer: CoalescerConfig {
             max_batch_bytes: 256 * 1024,
@@ -3106,7 +3106,63 @@ async fn small_batch_lab() -> Lab<MemStore> {
         },
         ..MemStoreConfig::default()
     }));
-    Lab::over(mem.clone(), mem).await
+    Lab::over(Arc::new(GatedStore::new(mem.clone())), mem).await
+}
+
+/// C10b: R to dana, P under R to erin, and more rows under R than the revoke's share of
+/// the batch, all older than P, so that the revoke of R leaves P in the store. Erin's
+/// delegation under P reads before that revoke and commits after it: 409, never 201.
+#[tokio::test]
+async fn a_delegation_under_a_grant_a_revoke_left_in_the_store_is_a_conflict() {
+    let lab = small_batch_lab().await;
+    let dana = lab.user("dana", Some(PIN_DANA), &[]).await;
+    let erin = lab.user("erin", Some(PIN_ERIN), &[]).await;
+    let gus = lab.user("gus", None, &[]).await;
+    let filler = lab.user("filler", None, &[]).await;
+    let top = lab
+        .grant(dana.id, RoleName::Operator, prefix(P1, true), true)
+        .await;
+    let padding: Vec<_> = (0..5_000)
+        .map(|_| grant_row(filler.id, Some(top.id)))
+        .collect();
+    put_grants(&lab, &padding).await;
+    let dana_ctx = lab.sign_in("dana", PIN_DANA).await;
+    let parent = lab
+        .try_grant(
+            &dana_ctx,
+            erin.id,
+            RoleName::Operator,
+            prefix(P2, true),
+            true,
+        )
+        .await
+        .expect("P under R");
+    let erin_ctx = lab.sign_in("erin", PIN_ERIN).await;
+
+    lab.env.store.hold(creates_under(parent.id));
+    let (created, revoked) = tokio::join!(
+        lab.try_grant(&erin_ctx, gus.id, RoleName::Viewer, prefix(P2, true), false),
+        async {
+            lab.env.store.held().await;
+            let revoked = lab
+                .env
+                .service
+                .revoke_grant(&lab.admin().await, top.id)
+                .await;
+            lab.env.store.release();
+            revoked
+        }
+    );
+    revoked.expect("the revoke of R commits");
+    assert!(
+        stored_keys(&lab).await.contains(&parent.id),
+        "the revoke left P in the store: the case of C10b"
+    );
+    assert_eq!(code_of(created), "auth.conflict");
+    assert_eq!(
+        lab.list(&lab.admin().await, Some(gus.id)).await,
+        BTreeSet::new()
+    );
 }
 
 /// C10, C13: a revoke whose descendants pass its share of the batch succeeds; at its
