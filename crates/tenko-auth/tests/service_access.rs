@@ -2835,7 +2835,7 @@ impl Chain {
     }
 }
 
-/// C1, C2: a removal reads; a delegation under the removed chain commits; the removal
+/// A removal reads; a delegation under the removed chain commits; the removal
 /// commits. At the removal's revision the delegation is not in force for the session and
 /// the scoped token of its holder, and no list shows it.
 async fn removal_then_raced_delegation(depth: usize, removal: Removal) {
@@ -2861,7 +2861,7 @@ async fn removal_then_raced_delegation(depth: usize, removal: Removal) {
     chain.assert_bystander_untouched(&label).await;
 }
 
-/// C1, C2 in the reverse order: a delegation reads; the removal commits; the delegation's
+/// In the reverse order: a delegation reads; the removal commits; the delegation's
 /// commit is refused as a conflict.
 async fn raced_delegation_then_removal(depth: usize, removal: Removal) {
     let label = format!("{removal:?} at depth {depth}");
@@ -2925,7 +2925,7 @@ async fn a_delegation_read_before_its_giver_chain_is_disabled_or_deleted_is_a_co
     }
 }
 
-/// C2 for the deletion of a mirror's account. The account signs in nowhere, so a grant
+/// The same for the deletion of a mirror's account. The account signs in nowhere, so a grant
 /// under its own is written straight into the store, between the removal's read and its
 /// commit, as a delegation that committed there. The reverse order has no delegation to
 /// refuse: nothing can give under the account's grant through the service.
@@ -3012,7 +3012,7 @@ async fn a_grant_committed_under_a_mirror_account_while_it_is_deleted_is_not_in_
     }
 }
 
-/// C3: two equal delegations from two givers in the same moment may both commit; each is
+/// Two equal delegations from two givers in the same moment may both commit; each is
 /// listed, each is revoked by its own id, and a revoke of one leaves the other.
 #[tokio::test]
 async fn two_equal_delegations_at_once_are_each_listed_and_revoked_by_their_own_id() {
@@ -3085,7 +3085,7 @@ async fn two_equal_delegations_at_once_are_each_listed_and_revoked_by_their_own_
     }
 }
 
-/// C4: a delegable grant that is not in force gives nothing to pass on.
+/// A delegable grant that is not in force gives nothing to pass on.
 #[tokio::test]
 async fn a_giver_whose_only_delegable_grant_is_not_in_force_exceeds_its_own() {
     let lab = Lab::new().await;
@@ -3131,7 +3131,7 @@ async fn pad_grants<S: Store>(lab: &Lab<S>, filler: UserId, rows: usize) {
     put_rows_by(lab, &padding, 25_000).await;
 }
 
-/// C5: past 100,000 rows a removal still finds the newest rows and leaves no descendant in
+/// Past 100,000 rows a removal still finds the newest rows and leaves no descendant in
 /// force. The 100,000 older rows are written straight into the store, and so are the
 /// descendants, so that only the removals go through the service's reads.
 #[tokio::test]
@@ -3250,7 +3250,7 @@ async fn a_delegation_under_a_grant_a_revoke_left_in_the_store_is_a_conflict() {
     );
 }
 
-/// C10, C13: a revoke whose descendants pass its share of the batch succeeds; at its
+/// A revoke whose descendants pass its share of the batch succeeds; at its
 /// revision none of them is in force; the answer and the audit record name every grant it
 /// ended; later removals delete the rows it left. 5,000 descendants in a store whose
 /// batches hold 256 KiB.
@@ -3332,7 +3332,7 @@ async fn a_revoke_with_more_descendants_than_its_share_of_the_batch_ends_them_al
     }
 }
 
-/// C10: an account that holds 10,001 grants from others, with one delegation under the
+/// An account that holds 10,001 grants from others, with one delegation under the
 /// newest: after a disable or a delete none of them is in force.
 #[tokio::test]
 async fn an_account_with_ten_thousand_and_one_grants_ends_them_all_when_disabled_or_deleted() {
@@ -3396,7 +3396,7 @@ async fn an_account_with_ten_thousand_and_one_grants_ends_them_all_when_disabled
     }
 }
 
-/// C11: a grant write whose store answers `Timeout` after it committed is an error to the
+/// A grant write whose store answers `Timeout` after it committed is an error to the
 /// caller; the state is the one of a success, and a second revoke finds nothing.
 #[tokio::test]
 async fn a_grant_write_answered_with_a_timeout_is_an_error_and_its_state_that_of_a_success() {
@@ -3462,7 +3462,7 @@ async fn a_grant_write_answered_with_a_timeout_is_an_error_and_its_state_that_of
     );
 }
 
-/// C13: the answer of a revoke names every grant it ended; its audit record names them,
+/// The answer of a revoke names every grant it ended; its audit record names them,
 /// and names apart each row of the third kind it deleted, with the ancestor that row lacks.
 #[tokio::test]
 async fn a_revoke_names_what_it_ended_and_apart_the_dead_rows_it_deleted() {
@@ -3530,7 +3530,7 @@ async fn a_revoke_names_what_it_ended_and_apart_the_dead_rows_it_deleted() {
     );
 }
 
-/// C14: a grant an administrator gave has no parent and stays when that administrator is
+/// A grant an administrator gave has no parent and stays when that administrator is
 /// disabled or loses the role; a living chain survives the removals of others, rows
 /// without a parent and their deletion.
 #[tokio::test]
@@ -3623,7 +3623,7 @@ async fn an_honest_grant_stays_through_its_givers_disable_and_role_loss_and_othe
     check("another holder disabled and deleted").await;
 }
 
-/// C6: a store that already holds a row whose parent is absent: after the start the row
+/// A store that already holds a row whose parent is absent: after the start the row
 /// and its descendants are not in force and in no list, and the next removal deletes them.
 #[tokio::test]
 async fn rows_under_an_absent_parent_are_not_in_force_after_the_start_and_go_with_a_removal() {
@@ -3679,7 +3679,7 @@ async fn rows_under_an_absent_parent_are_not_in_force_after_the_start_and_go_wit
     );
 }
 
-/// C8: a row stored under a key that is not its record's id is not in force, is no parent
+/// A row stored under a key that is not its record's id is not in force, is no parent
 /// by its record's id, and a removal deletes it by its key.
 #[tokio::test]
 async fn a_row_under_a_key_that_is_not_its_id_is_not_in_force_and_goes_by_its_key() {
@@ -3714,7 +3714,7 @@ async fn a_row_under_a_key_that_is_not_its_id_is_not_in_force_and_goes_by_its_ke
     );
 }
 
-/// C9: a row that cannot be decoded refuses a removal, as today, and nothing is deleted.
+/// A row that cannot be decoded refuses a removal, as today, and nothing is deleted.
 #[tokio::test]
 async fn a_row_that_cannot_be_decoded_refuses_a_removal_and_nothing_is_deleted() {
     let lab = Lab::new().await;

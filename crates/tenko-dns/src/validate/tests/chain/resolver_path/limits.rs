@@ -1,12 +1,12 @@
 //! The limits of one client query on the resolver's whole path (the rows of the contract
 //! "a validation cut short fails closed"): they belong to that query and to no other. A
 //! query that spends its signature checks on zones of its own leaves no healthy zone failed
-//! for the next client (C14); the parts of an answer validated in several routes count
-//! against one pair of caps (C15); an answer combined over two routes fails closed when
-//! either part is cut short (C12); a sub-query that the node's own clock stops, shared or
-//! remembered, fails the walks that wait on it alone and holds no zone failed (C13); one clock
+//! for the next client; the parts of an answer validated in several routes count
+//! against one pair of caps; an answer combined over two routes fails closed when
+//! either part is cut short; a sub-query that the node's own clock stops, shared or
+//! remembered, fails the walks that wait on it alone and holds no zone failed; one clock
 //! covers a forwarded client query (invariant 2); each limit is named in the extended error,
-//! the metric and one log line; and what stays as today (C6 to C9).
+//! the metric and one log line; and what stays as today.
 
 use std::{
     net::IpAddr,
@@ -131,7 +131,7 @@ impl Node {
 }
 
 // ---------------------------------------------------------------------------------------
-// C14: the client query's signature checks spent on zones of its own.
+// The client query's signature checks spent on zones of its own.
 
 /// The CNAME links of the chain that spends the checks: each link's RRset carries
 /// `per_rrset - 1` spoiled signatures before its good one, so it costs `per_rrset` checks;
@@ -340,7 +340,7 @@ async fn recursion_a_healthy_zone_failed_by_spent_checks_heals_after_the_hold() 
 }
 
 // ---------------------------------------------------------------------------------------
-// C15: an answer validated in several parts counts against one pair of caps.
+// An answer validated in several parts counts against one pair of caps.
 
 /// The keys of two chains of nested signed zones, `a.test` and `b.test` downwards.
 struct Nested {
@@ -436,7 +436,7 @@ enum Routes {
     TwoRules,
 }
 
-/// The cap of one client query a C15 case passes; the other is lifted out of reach.
+/// The cap of one client query a case of several parts passes; the other is lifted out of reach.
 #[derive(Debug, Clone, Copy)]
 enum Cap {
     /// The sub-queries (`MAX_FETCHES`), the signature checks unbounded.
@@ -638,7 +638,7 @@ async fn two_rules_parts_under_the_caps_are_secure() {
 }
 
 // ---------------------------------------------------------------------------------------
-// C12: an answer combined over two routes, a limit in either part.
+// An answer combined over two routes, a limit in either part.
 
 /// The client gets SERVFAIL with extended error 6, and the next client finds nothing kept
 /// for any of `kept_nowhere` (the combined answer, and the part the limit cut short when it
@@ -713,7 +713,7 @@ async fn an_alias_whose_second_part_is_cut_short_is_servfail_and_kept_nowhere() 
 }
 
 // ---------------------------------------------------------------------------------------
-// C13: a sub-query that the node's own clock stops.
+// A sub-query that the node's own clock stops.
 
 /// The node recursing from the lab under a clock of `wall`, the DS question of example.test
 /// held until the test lets it go: the node, the DS questions that arrived and the gate.
@@ -1046,7 +1046,7 @@ async fn recursion_spent_checks_are_diagnosed() {
 }
 
 // ---------------------------------------------------------------------------------------
-// C6 to C9: what stays as today.
+// What stays as today.
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn recursion_cd_past_the_fetch_cap_has_no_extended_error_and_no_count() {
@@ -1174,7 +1174,7 @@ async fn recursion_spent_checks_hold_a_healthy_zone_for_the_key_hold_alone() {
 }
 
 // ---------------------------------------------------------------------------------------
-// C15, the other clients: a result one client's query shared is neither stopped by its
+// The other clients: a result one client's query shared is neither stopped by its
 // count nor charged to the next.
 
 async fn assert_a_capped_query_stops_no_other_client(routes: Routes) {
@@ -1182,7 +1182,7 @@ async fn assert_a_capped_query_stops_no_other_client(routes: Routes) {
     let nested = Nested::new(Cap::Fetches.zones());
     let node = nested_node(&keys, &nested, routes, ValidationCaps::DEFAULT).await;
     let (qname, target) = nested.question();
-    // The first client's query, past the caps together (C15 judges its reply).
+    // The first client's query, past the caps together (another test judges its reply).
     node.ask(&qname, A, false).await;
     // The second part alone, and the whole chain again over what the first one learned.
     node.assert_secure(&target, A, "a query past the caps")
@@ -1201,7 +1201,7 @@ async fn two_rules_a_capped_query_stops_no_other_client() {
 }
 
 // ---------------------------------------------------------------------------------------
-// C16: the validation yields to the runtime after every RRset whose signatures it checked.
+// The validation yields to the runtime after every RRset whose signatures it checked.
 
 #[tokio::test]
 async fn a_validation_from_the_key_table_yields_between_the_rrsets_it_checks() {

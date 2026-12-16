@@ -1261,7 +1261,7 @@ async fn gated_engine() -> (
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_fetch_that_waits_on_a_resolution_whose_starter_left_gets_its_answer() {
-    // C13: the first client's clock ends its wait for the DS question it started; the
+    // The first client's clock ends its wait for the DS question it started; the
     // question is the node's and goes on, and the second client, waiting on it, gets its
     // answer, never the first one's stop.
     use crate::recursion::{
@@ -1343,7 +1343,7 @@ async fn a_fetch_joined_to_another_resolution_waits_no_longer_than_its_own_clock
 
 #[tokio::test]
 async fn with_cd_the_parts_of_a_client_query_count_against_one_check_cap() {
-    // C15 with CD: the walk may not ask, but the signature checks it runs on what the key
+    // With CD: the walk may not ask, but the signature checks it runs on what the key
     // table holds count over every part of the client query, as without CD.
     use crate::recursion::validator::Spent;
     let keys = LabKeys::new();

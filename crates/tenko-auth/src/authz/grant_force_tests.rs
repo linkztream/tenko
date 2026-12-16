@@ -90,7 +90,7 @@ async fn assert_in_force(rows: &[(GrantId, GrantRecord)], expected: &BTreeSet<Gr
     assert_eq!(&in_force(&applied), expected, "after the applies");
 }
 
-/// C6: a row whose parent is absent, and every row below it, is not in force.
+/// A row whose parent is absent, and every row below it, is not in force.
 #[tokio::test]
 async fn a_row_under_an_absent_parent_and_its_descendants_are_not_in_force() {
     let (_, user) = store_with_user().await;
@@ -109,7 +109,7 @@ async fn a_row_under_an_absent_parent_and_its_descendants_are_not_in_force() {
     assert_in_force(&keyed(&rows), &ids(&[&living, &below_living])).await;
 }
 
-/// C7: a chain that returns to itself is not in force, and the index build ends.
+/// A chain that returns to itself is not in force, and the index build ends.
 #[tokio::test]
 async fn a_chain_that_returns_to_itself_is_not_in_force() {
     let (_, user) = store_with_user().await;
@@ -124,7 +124,7 @@ async fn a_chain_that_returns_to_itself_is_not_in_force() {
     assert_in_force(&keyed(&rows), &ids(&[&living])).await;
 }
 
-/// C7: chains 100,000 deep are judged on a small stack, at the build and at an apply: one
+/// Chains 100,000 deep are judged on a small stack, at the build and at an apply: one
 /// under an absent parent (none in force), one under a living root (all in force).
 #[tokio::test]
 async fn a_chain_a_hundred_thousand_deep_is_judged_on_a_small_stack() {
@@ -179,7 +179,7 @@ async fn a_chain_a_hundred_thousand_deep_is_judged_on_a_small_stack() {
     assert!(applied == expected, "after an apply: the living chain only");
 }
 
-/// C8: a row under a key that is not its record's id is not in force, and no row is in
+/// A row under a key that is not its record's id is not in force, and no row is in
 /// force under it, whether found by the record's id or by the key.
 #[tokio::test]
 async fn a_row_under_a_key_that_is_not_its_id_is_not_in_force_nor_a_parent() {
@@ -198,7 +198,7 @@ async fn a_row_under_a_key_that_is_not_its_id_is_not_in_force_nor_a_parent() {
     assert_in_force(&rows, &ids(&[&living])).await;
 }
 
-/// C9: a row that cannot be decoded fails the index build, as today.
+/// A row that cannot be decoded fails the index build, as today.
 #[tokio::test]
 async fn a_row_that_cannot_be_decoded_fails_the_index_build() {
     let (store, _) = store_with_user().await;
@@ -218,7 +218,7 @@ async fn a_row_that_cannot_be_decoded_fails_the_index_build() {
     );
 }
 
-/// C12: after a commit that deleted the top row and left its descendants (the process
+/// After a commit that deleted the top row and left its descendants (the process
 /// stopped before the rest went), the next start honors none of them.
 #[tokio::test]
 async fn a_start_after_a_crash_builds_the_rows_in_force_by_the_rule() {
