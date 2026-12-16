@@ -1864,6 +1864,95 @@ async fn a_stream_of_queries_for_a_silent_name_holds_one_run_and_each_ends_on_it
     );
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_runs_in_flight_stay_within_twice_the_queries_in_work() {
+    // Each of `SLOTS` queries in work (the forwarder's permits, scaled down) is followed at
+    // once by the next. Every other one starts its run at the last moment of its clock
+    // (its own work took the rest) and leaves the run behind; the next starts its own run
+    // at once. Every name is new and its only server silent, so each run lasts its whole
+    // clock: the most a stream of distinct names can hold in flight.
+    const SLOTS: usize = 32;
+    const ROUNDS: usize = 6;
+    let wall = Duration::from_millis(400);
+    let lab = Arc::new(lab());
+    let mut settings = settings();
+    settings.recursion.budget.wall = wall;
+    let engine = Arc::new(Engine::new(
+        Hanging(Arc::clone(&lab)),
+        Arc::new(Infra::new(settings.recursion.infra)),
+        Arc::new(ServerTable::new(1_000, Duration::from_secs(900))),
+        Arc::new(Failures::new(FAILURE_MAX, FAILURE_BOUND)),
+        hints::parse(LAB_HINTS).expect("hints"),
+        &settings,
+    ));
+    engine.prime().await.expect("primed");
+    let most = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let sampling = Arc::new(AtomicBool::new(true));
+    let sampler = tokio::spawn({
+        let (engine, most, sampling) = (
+            Arc::clone(&engine),
+            Arc::clone(&most),
+            Arc::clone(&sampling),
+        );
+        async move {
+            let mut pace = tokio::time::interval(Duration::from_millis(5));
+            while sampling.load(Ordering::Relaxed) {
+                pace.tick().await;
+                most.fetch_max(engine.joins.len(), Ordering::Relaxed);
+            }
+        }
+    });
+    let slots: Vec<_> = (0..SLOTS)
+        .map(|slot| {
+            let engine = Arc::clone(&engine);
+            tokio::spawn(async move {
+                let mut left = 0;
+                for round in 0..ROUNDS {
+                    let quota = quota(wall);
+                    if round % 2 == 0 {
+                        // test-lint: allow sleep the query's own work before its run
+                        tokio::time::sleep_until(
+                            quota
+                                .deadline
+                                .checked_sub(Duration::from_millis(30))
+                                .expect("a deadline")
+                                .into(),
+                        )
+                        .await;
+                    }
+                    let qname = wire_name(&format!("s{slot}r{round}.unreachable"));
+                    let resolved = engine
+                        .resolve_carrying(question(&qname, types::A), false, Some(quota), None)
+                        .await;
+                    left += usize::from(resolved.stopped_by_quota);
+                }
+                left
+            })
+        })
+        .collect();
+    let mut left = 0;
+    for slot in slots {
+        left += slot.await.expect("a slot");
+    }
+    sampling.store(false, Ordering::Relaxed);
+    sampler.await.expect("the sampler");
+    let most = most.load(Ordering::Relaxed);
+    #[allow(clippy::cast_precision_loss, reason = "a small count")]
+    let factor = most as f64 / SLOTS as f64;
+    println!(
+        "RUNS|queries in work {SLOTS}|left on their clocks {left}|most runs in flight {most}|factor {factor:.2}"
+    );
+    assert!(
+        left >= SLOTS * ROUNDS / 2,
+        "every query that started its run late left it on its clock: {left}"
+    );
+    assert!(
+        most <= 2 * SLOTS,
+        "{most} runs in flight for {SLOTS} queries in work"
+    );
+    no_run(&engine).await;
+}
+
 /// The lab's authority, panicking in its next exchange once armed.
 struct Panicking {
     lab: Arc<MemAuthority>,
