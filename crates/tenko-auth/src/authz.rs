@@ -364,7 +364,10 @@ impl AuthImage {
                 "auth index: grants past the limit are not in force"
             );
         }
-        let (standing, _) = crate::grants::standing(&rows);
+        // A holder past the users' cut counts as not enabled: it fails closed.
+        let (standing, _) = crate::grants::standing(&rows, |id| {
+            self.users.get(&id).is_some_and(|user| !user.disabled)
+        });
         let mut grants: HashMap<UserId, Vec<GrantRecord>> = HashMap::new();
         let mut dead = NotInForce::default();
         for ((_, grant), standing) in rows.into_iter().zip(standing) {
@@ -373,6 +376,7 @@ impl AuthImage {
                 Standing::Absent(_) => dead.absent += 1,
                 Standing::Cycle => dead.cycle += 1,
                 Standing::Misplaced => dead.misplaced += 1,
+                Standing::Holder(_) => dead.holder += 1,
             }
         }
         self.grants = Arc::new(grants);
@@ -530,6 +534,8 @@ struct NotInForce {
     absent: usize,
     cycle: usize,
     misplaced: usize,
+    /// Under a holder that is not an enabled account: the sweep of its end deletes them.
+    holder: usize,
 }
 
 /// Largest number of users read when the index is built.
@@ -577,7 +583,12 @@ impl DerivedIndex for AuthIndex {
         image.load_operator_secrets(view)?;
         image.load_languages(view)?;
         let dead = image.load_grants(view)?;
-        if dead != NotInForce::default() {
+        // A downgrade needs this count at 0: an older binary honors these rows again.
+        tracing::info!(
+            holder = dead.holder,
+            "auth index: stored grants not in force because their holder is not an enabled account"
+        );
+        if (dead.absent, dead.cycle, dead.misplaced) != (0, 0, 0) {
             tracing::warn!(
                 absent = dead.absent,
                 cycle = dead.cycle,
@@ -612,9 +623,17 @@ impl DerivedIndex for AuthIndex {
             let table = &change.table;
             let result = if table == USERS.name() {
                 match USERS.decode_key(&change.key) {
-                    Ok(id) => image.load_user(view, id).inspect_err(|_| {
-                        Arc::make_mut(&mut image.users).remove(&id);
-                    }),
+                    Ok(id) => {
+                        let enabled =
+                            |image: &AuthImage| image.users.get(&id).map(|user| !user.disabled);
+                        let before = enabled(&image);
+                        let result = image.load_user(view, id).inspect_err(|_| {
+                            Arc::make_mut(&mut image.users).remove(&id);
+                        });
+                        // The rows a holder holds stand or fall with the account.
+                        grants |= enabled(&image) != before;
+                        result
+                    }
                     Err(error) => Err(error.into()),
                 }
             } else if table == crate::model::SETTINGS.name() {
@@ -1289,7 +1308,11 @@ mod tests {
         index.apply(&change_of(USERS.name(), USERS.key(&user.id)), &view);
         let image = index.image();
         assert!(image.user(user.id).is_some_and(|loaded| loaded.disabled));
-        assert_eq!(image.grants_of(user.id).len(), 1, "the rest is intact");
+        assert_eq!(image.tokens.len(), 1, "the rest is intact");
+        assert!(
+            image.grants_of(user.id).is_empty(),
+            "the grant of a disabled holder is not in force"
+        );
     }
 
     async fn put_pack(store: &MemStore, tag: &str, state: PackState) {

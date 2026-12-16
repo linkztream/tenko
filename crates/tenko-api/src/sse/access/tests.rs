@@ -34,7 +34,7 @@ use tenko_store::{ReadConsistency, ReadViewExt, Store, WriteBatch};
 use tokio::sync::watch;
 use tower::ServiceExt as _;
 
-use super::Held;
+use super::{AccessTables, Check, Held};
 use crate::{
     API_BASE,
     dto::events::TopicSet,
@@ -689,6 +689,91 @@ async fn losing_the_read_of_the_topic_ends_the_stream_and_a_new_one_opens() {
         .await;
 }
 
+/// A stream that reads through a grant issued under another account's grant ends with
+/// `access_changed` when that account is disabled, before any event of a later commit.
+#[tokio::test]
+async fn disabling_the_giver_of_a_grant_ends_the_stream_that_reads_through_it() {
+    let lab = Lab::new().await;
+    let admin = Cookie(&lab.admin);
+    let scope = json!({ "kind": "prefix", "value": { "id": lab.prefix, "subtree": true } });
+    let giver = lab.harness.create_user(&lab.admin, "giver", PIN, &[]).await;
+    let giver = giver["id"].as_str().expect("an id").to_owned();
+    lab.call(
+        "POST",
+        "/access/grants",
+        admin,
+        Some(&json!({ "subject": giver, "role": "viewer", "scope": scope, "delegable": true })),
+    )
+    .await
+    .assert_status(201);
+    let giver_session = lab.harness.login("giver", PIN).await;
+    let created = lab
+        .call(
+            "POST",
+            "/access/service-accounts",
+            admin,
+            Some(&json!({ "name": "reader", "display_name": "reader" })),
+        )
+        .await;
+    created.assert_status(201);
+    let user = created.body["id"].as_str().expect("an id").to_owned();
+    let grant = lab
+        .call(
+            "POST",
+            "/access/grants",
+            Cookie(&giver_session),
+            Some(&json!({ "subject": user, "role": "viewer", "scope": scope, "delegable": false })),
+        )
+        .await;
+    grant.assert_status(201);
+    let token = lab
+        .call(
+            "POST",
+            &format!("/access/service-accounts/{user}/tokens"),
+            admin,
+            Some(&json!({ "name": "stream", "grants": [{ "role": "viewer", "scope": scope }] })),
+        )
+        .await;
+    token.assert_status(201);
+    let holder = Holder {
+        kind: Kind::Service,
+        user,
+        secret: token.body["token"].as_str().expect("a secret").to_owned(),
+        token: token.body["info"]["id"].as_str().map(str::to_owned),
+        grant: grant.body["id"].as_str().map(str::to_owned),
+        own: None,
+    };
+    let mut events = lab.open(&holder).await.expect("the stream opens");
+    lab.touch().await;
+    events.read_until(|text| text.contains("event: ipam")).await;
+    assert!(
+        events.text.contains("event: ipam") && !events.closed,
+        "{}",
+        events.text
+    );
+    let before = events.text.len();
+    lab.call(
+        "PATCH",
+        &format!("/users/{giver}"),
+        admin,
+        Some(&json!({ "disabled": true })),
+    )
+    .await
+    .assert_status(200);
+    lab.touch().await;
+    events.read_until(|_| false).await;
+    let after = &events.text[before..];
+    assert!(events.closed, "the stream is still open: {after}");
+    assert!(
+        !after.contains("event: ipam"),
+        "an event after the disable: {after}"
+    );
+    assert!(
+        after.ends_with("event: end\ndata: {\"reason\":\"access_changed\"}\n\n"),
+        "{after}"
+    );
+}
+
 /// The controller that serves a stream is not the one through which the end is committed:
 /// two controllers with their own authentication service, hub and memory over one store,
 /// as two members of a cluster share one replicated journal.
@@ -949,4 +1034,19 @@ async fn a_change_of_another_account_does_not_end_the_stream() {
         Some(&b": keep-alive\n\n"[..]),
         "another account's change is not this stream's end"
     );
+}
+
+/// A change of any account's record makes every stream compute its topics again: a disable
+/// ends the grants issued under the account's, which another stream may read through.
+#[test]
+fn a_change_of_any_account_makes_every_stream_compute_its_topics_again() {
+    let change = AccessTables::default()
+        .change(&change_set(11, vec![user_row(UserId::generate())]))
+        .expect("a change that concerns the streams");
+    assert_eq!(change.check(&fake(UserId::generate())), Check::Reads);
+    let own = UserId::generate();
+    let change = AccessTables::default()
+        .change(&change_set(12, vec![user_row(own)]))
+        .expect("a change");
+    assert_eq!(change.check(&fake(own)), Check::Credential);
 }

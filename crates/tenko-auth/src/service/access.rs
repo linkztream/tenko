@@ -3,13 +3,13 @@
 //! behavior; ADR 0015 the decisions.
 
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     time::Duration,
 };
 
 use tenko_core::{
     Action, Anchors, ApiTokenId, AuthStrength, ObjectKind, ObjectRef, Principal, RequestCtx,
-    Revision, ScopeRule, Timestamp, UserId, audit::AuditDraft,
+    Revision, ScopeRule, SystemComponent, Timestamp, UserId, audit::AuditDraft,
 };
 use tenko_store::{KeyRange, ReadView, ReadViewExt, WriteBatch};
 
@@ -202,7 +202,9 @@ struct GrantRead {
 }
 
 impl GrantRead {
-    /// Reads every grant row through `view`, to the end.
+    /// Reads every grant row through `view`, to the end, and the record of each holder by
+    /// a point read in the same view. A read or decode error fails the read: a removal
+    /// deletes what it judges not in force, so a holder is never taken for absent.
     fn of(view: &dyn ReadView) -> Result<Self, AuthError> {
         let mut rows = Vec::new();
         let mut revisions = Vec::new();
@@ -212,11 +214,26 @@ impl GrantRead {
             rows.push((key, record));
             revisions.push(revision);
         }
-        Ok(Self::judged(rows, revisions))
+        let mut enabled = HashSet::new();
+        let mut read = HashSet::new();
+        for (_, record) in &rows {
+            if read.insert(record.subject)
+                && view
+                    .get_typed(&USERS, &record.subject)?
+                    .is_some_and(|(user, _)| !user.disabled)
+            {
+                enabled.insert(record.subject);
+            }
+        }
+        Ok(Self::judged(rows, revisions, &enabled))
     }
 
-    fn judged(rows: Vec<(GrantId, GrantRecord)>, revisions: Vec<Revision>) -> Self {
-        let (standing, by_key) = standing(&rows);
+    fn judged(
+        rows: Vec<(GrantId, GrantRecord)>,
+        revisions: Vec<Revision>,
+        enabled: &HashSet<UserId>,
+    ) -> Self {
+        let (standing, by_key) = standing(&rows, |id| enabled.contains(&id));
         Self {
             rows,
             revisions,
@@ -319,7 +336,7 @@ const RECORD_SLACK: usize = 128;
 /// ended grants, the count `ended` when not every ended grant is named (`ended_count`,
 /// `unnamed_count`), the count of the subjects it does not name (`unnamed_subjects`), and
 /// apart from them (`dead_rows`) each row not in force that it deleted, as `key:cause`, the
-/// cause being the first absent ancestor, `cycle` or `misplaced`.
+/// cause being the first absent ancestor, `cycle`, `misplaced` or `holder:<account>`.
 fn removal_record(
     draft: AuditDraft,
     form: Form,
@@ -367,6 +384,7 @@ fn dead_name(key: GrantId, cause: Standing) -> String {
     match cause {
         Standing::Absent(ancestor) => format!("{key}:{ancestor}"),
         Standing::Cycle => format!("{key}:cycle"),
+        Standing::Holder(holder) => format!("{key}:holder:{holder}"),
         Standing::Misplaced | Standing::InForce => format!("{key}:misplaced"),
     }
 }
@@ -748,11 +766,17 @@ impl AuthService {
             };
             Some(at)
         };
-        let (subject, _) = Self::load_user(view.as_ref(), request.subject)?;
+        let (subject, subject_revision) = Self::load_user(view.as_ref(), request.subject)?;
         if subject.break_glass {
             return Err(AuthError::invalid(
                 "subject",
                 "the break-glass account holds the admin role only",
+            ));
+        }
+        if subject.disabled {
+            return Err(AuthError::invalid(
+                "subject",
+                "a disabled account holds no grant",
             ));
         }
         self.validate_rule(view.as_ref(), &request.scope)?;
@@ -782,6 +806,8 @@ impl AuthService {
                 batch.expect_typed(&GRANTS, &read.key(up), Some(read.revisions[up]));
             }
         }
+        // A disable of the subject that commits first makes this batch fail.
+        batch.expect_typed(&USERS, &request.subject, Some(subject_revision));
         batch.expect_typed(&GRANTS, &record.id, None);
         batch.put_typed(&GRANTS, &record.id, &record)?;
         let mut draft = Self::audit(
@@ -1452,6 +1478,93 @@ impl AuthService {
         Ok(())
     }
 
+    /// Adds the record of the disable of `id` to `batch`: `draft` with the count of the grant
+    /// rows the disable ends (its own in force and those under them), and no names. It
+    /// deletes nothing: the rule ends them at the commit, and the sweep of the account's end
+    /// deletes them ([`AuthService::sweep_grants`]).
+    ///
+    /// # Errors
+    ///
+    /// A store error.
+    pub(super) fn stage_disable_record(
+        view: &dyn ReadView,
+        batch: &mut WriteBatch,
+        id: UserId,
+        draft: AuditDraft,
+    ) -> Result<(), AuthError> {
+        let read = GrantRead::of(view)?;
+        let tops: Vec<usize> = read
+            .in_force()
+            .filter(|(_, grant)| grant.subject == id)
+            .map(|(at, _)| at)
+            .collect();
+        let ended = tops.len() + read.descendants(&tops).len();
+        batch.audit(removal_record(draft, Form::Account, &[], ended, 0, &[]));
+        Ok(())
+    }
+
+    /// Deletes the grant rows that `id` being disabled or gone ends, at revision `from` or
+    /// later: the rows the rule ends for that cause at the first read, in pages of
+    /// [`compose_removal`], children first, each page conditional on the account's record as
+    /// it read it and named in its record (`dead_rows`). Answers `false` when rows may be
+    /// left: below the disk's margin it deletes nothing.
+    ///
+    /// # Errors
+    ///
+    /// A store error; the pages that committed deleted only rows not in force.
+    pub(super) async fn sweep_grants(
+        &self,
+        id: UserId,
+        mut from: Revision,
+        now: Timestamp,
+    ) -> Result<bool, AuthError> {
+        let mut known: Option<HashSet<GrantId>> = None;
+        loop {
+            let view = self
+                .store
+                .read(tenko_store::ReadConsistency::AtLeast(from))
+                .await?;
+            let holder = view.get_typed(&USERS, &id)?;
+            if holder.as_ref().is_some_and(|(user, _)| !user.disabled) {
+                return Ok(true);
+            }
+            if *self.store.pressure().borrow() != tenko_store::Pressure::Normal {
+                return Ok(false);
+            }
+            let read = GrantRead::of(view.as_ref())?;
+            let known = known.get_or_insert_with(|| {
+                (0..read.rows.len())
+                    .filter(|at| read.standing[*at] == Standing::Holder(id))
+                    .map(|at| read.key(at))
+                    .collect()
+            });
+            // Children first: a child's key (UUIDv7) sorts after its parent's.
+            let dead: Vec<usize> = (0..read.rows.len())
+                .rev()
+                .filter(|at| known.contains(&read.key(*at)) && !read.is_in_force(*at))
+                .collect();
+            if dead.is_empty() {
+                return Ok(true);
+            }
+            let mut batch = WriteBatch::new(Principal::system(SystemComponent::Auth), now);
+            batch.expect_typed(&USERS, &id, holder.map(|(_, revision)| revision));
+            let draft = AuditDraft::success(actions::GRANT_REVOKE, vec![ObjectRef::from(id)]);
+            let limit = self.store.max_batch_bytes();
+            compose_removal(
+                &read,
+                &mut batch,
+                limit,
+                [&[], &[], &dead],
+                draft,
+                Form::Account,
+            )?;
+            if batch.mutations.is_empty() {
+                return Ok(false);
+            }
+            from = self.commit(batch).await?.revision;
+        }
+    }
+
     /// The scoped token `id` of `owner` with its hash, if there is one.
     pub(super) fn scoped_token_hash(
         view: &dyn ReadView,
@@ -1572,9 +1685,11 @@ mod tests {
             grant(5, None),
         ];
         let revisions = vec![Revision(1); all.len()];
+        let enabled = all.iter().map(|grant| grant.subject).collect();
         let read = GrantRead::judged(
             all.into_iter().map(|grant| (grant.id, grant)).collect(),
             revisions,
+            &enabled,
         );
         let id = |n: u128| GrantId::from_uuid(uuid::Uuid::from_u128(n));
         let descendants = |root: u128| -> Vec<GrantId> {
@@ -1625,9 +1740,11 @@ mod tests {
     /// A read of `rows`, each stored under its own id.
     fn read_of(rows: Vec<GrantRecord>) -> GrantRead {
         let revisions = vec![Revision(1); rows.len()];
+        let enabled = rows.iter().map(|grant| grant.subject).collect();
         GrantRead::judged(
             rows.into_iter().map(|grant| (grant.id, grant)).collect(),
             revisions,
+            &enabled,
         )
     }
 

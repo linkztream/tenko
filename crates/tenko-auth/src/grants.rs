@@ -13,7 +13,7 @@
 
 use std::collections::HashMap;
 
-use tenko_core::{Anchors, ObjectKind, ObjectRef, ScopeRule};
+use tenko_core::{Anchors, ObjectKind, ObjectRef, ScopeRule, UserId};
 
 use crate::{
     model::{GrantId, GrantRecord},
@@ -150,7 +150,8 @@ pub fn describe(rule: &ScopeRule) -> String {
 /// Whether a stored grant row is in force, and if not, why ([`standing`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Standing {
-    /// In force: its key is its id, and it has no parent or its parent is in force.
+    /// In force: its key is its id, its holder is an enabled account, and it has no parent
+    /// or its parent is in force.
     InForce,
     /// Its key, or the key of an ancestor, is not the record's id.
     Misplaced,
@@ -158,15 +159,18 @@ pub(crate) enum Standing {
     Absent(GrantId),
     /// Its chain of parents returns to itself.
     Cycle,
+    /// It or an ancestor is held by this account, which is disabled or has no record.
+    Holder(UserId),
 }
 
 /// The standing of every row of one complete read of the grant table, in the order of
-/// `rows` (key, record): a row is in force when its key equals its record's id and it has
-/// no parent, or its parent (found by key) is in force by this same rule; a chain that
-/// returns to itself is not. One memoized, iterative pass: O(n), with no call per level.
-/// Returns as well the row stored under each key.
+/// `rows` (key, record): a row is in force when its key equals its record's id, `enabled`
+/// says its holder is an enabled account, and it has no parent, or its parent (found by key)
+/// is in force by this same rule; a chain that returns to itself is not. One memoized,
+/// iterative pass: O(n), with no call per level. Returns as well the row stored under each key.
 pub(crate) fn standing(
     rows: &[(GrantId, GrantRecord)],
+    enabled: impl Fn(UserId) -> bool,
 ) -> (Vec<Standing>, HashMap<GrantId, usize>) {
     #[derive(Clone, Copy)]
     enum State {
@@ -195,6 +199,9 @@ pub(crate) fn standing(
             let (key, record) = &rows[at];
             if *key != record.id {
                 break Standing::Misplaced;
+            }
+            if !enabled(record.subject) {
+                break Standing::Holder(record.subject);
             }
             let Some(parent) = record.parent else {
                 break Standing::InForce;
@@ -473,7 +480,7 @@ mod tests {
             row(11, 11, Some(18)),
         ];
         assert_eq!(
-            standing(&rows).0,
+            standing(&rows, |_| true).0,
             [
                 Standing::InForce,
                 Standing::InForce,
@@ -487,5 +494,32 @@ mod tests {
                 Standing::Absent(id(18)),
             ]
         );
+    }
+
+    #[test]
+    fn a_row_of_a_holder_that_is_not_enabled_ends_with_every_row_under_it() {
+        let id = |n: u128| GrantId::from_uuid(uuid::Uuid::from_u128(n));
+        let mut rows = vec![
+            row(1, 1, None),
+            row(2, 2, Some(1)),
+            row(3, 3, Some(2)),
+            row(4, 4, Some(3)),
+            row(5, 5, None),
+        ];
+        let off = rows[1].1.subject;
+        rows[3].1.subject = off;
+        let (standing, _) = standing(&rows, |holder| holder != off);
+        assert_eq!(
+            standing,
+            [
+                Standing::InForce,
+                Standing::Holder(off),
+                Standing::Holder(off),
+                Standing::Holder(off),
+                Standing::InForce,
+            ],
+            "the nearest holder that is not enabled names the cause"
+        );
+        assert_eq!(rows[0].1.id, id(1));
     }
 }

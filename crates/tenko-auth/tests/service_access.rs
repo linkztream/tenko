@@ -2627,6 +2627,16 @@ fn deletes_grant(grant: GrantId) -> impl Fn(&WriteBatch) -> bool + Send + Sync +
     }
 }
 
+/// Chooses a batch that writes the account record of `user`.
+fn writes_user(user: UserId) -> impl Fn(&WriteBatch) -> bool + Send + Sync + 'static {
+    let wanted = USERS.key(&user);
+    move |batch| {
+        batch.mutations.iter().any(|mutation| {
+            matches!(mutation, Mutation::Put { table, key, .. } if table == USERS.name() && *key == wanted)
+        })
+    }
+}
+
 /// Chooses a batch that writes a grant issued under `parent`.
 fn creates_under(parent: GrantId) -> impl Fn(&WriteBatch) -> bool + Send + Sync + 'static {
     creates_grant(move |row| row.parent == Some(parent))
@@ -2841,7 +2851,11 @@ impl Chain {
 async fn removal_then_raced_delegation(depth: usize, removal: Removal) {
     let label = format!("{removal:?} at depth {depth}");
     let chain = Chain::new(depth).await;
-    chain.store().hold(deletes_grant(chain.top.id));
+    // A disable deletes no grant row in its write: the write that disables is held.
+    match removal {
+        Removal::Disable => chain.store().hold(writes_user(chain.dana.id)),
+        Removal::Revoke | Removal::Delete => chain.store().hold(deletes_grant(chain.top.id)),
+    }
     let (removed, raced) = tokio::join!(chain.remove(removal), async {
         chain.store().held().await;
         let raced = chain
@@ -3804,4 +3818,126 @@ async fn measure_grant_reads() {
              {apply:?}, index build {build:?}, index image {memory} bytes"
         );
     }
+}
+
+// ---------------------------------------------------------------------------------------
+// A grant is in force only while its holder is an enabled account
+// ---------------------------------------------------------------------------------------
+
+/// A holder whose account record cannot be read fails the request: no removal takes the
+/// unread account for one that is gone, so none deletes its grants.
+#[tokio::test]
+async fn a_holder_whose_record_cannot_be_read_fails_a_removal_that_deletes_nothing() {
+    let lab = Lab::new().await;
+    let dana = lab.user("dana", None, &[]).await;
+    let erin = lab.user("erin", None, &[]).await;
+    let held = lab
+        .grant(dana.id, RoleName::Viewer, prefix(P2, true), false)
+        .await;
+    let other = lab
+        .grant(erin.id, RoleName::Viewer, prefix(P3, true), false)
+        .await;
+    let mut garbage = WriteBatch::new(Principal::system(SystemComponent::Auth), lab.env.now());
+    garbage.put(
+        USERS.name().clone(),
+        USERS.key(&dana.id),
+        bytes::Bytes::from_static(b"\xff not a record"),
+    );
+    lab.env.store.propose(garbage).await.expect("the row");
+    let before = stored_keys(&lab).await;
+    assert!(before.contains(&held.id));
+
+    let admin = lab.admin().await;
+    let revoked = lab.env.service.revoke_grant(&admin, other.id).await;
+    assert!(revoked.is_err(), "{revoked:?}");
+    assert!(lab.env.service.list_grants(&admin, None).await.is_err());
+    assert_eq!(stored_keys(&lab).await, before, "nothing deleted");
+}
+
+/// A grant whose holder has no account record is in force nowhere, nor is a grant under it;
+/// the next removal deletes both and names them with their cause.
+#[tokio::test]
+async fn a_grant_of_a_holder_with_no_record_is_in_force_nowhere_and_goes_with_a_removal() {
+    let lab = Lab::new().await;
+    let erin = lab.user("erin", None, &[]).await;
+    let gone = UserId::generate();
+    let top = GrantRecord {
+        delegable: true,
+        ..grant_row(gone, None)
+    };
+    let under = grant_row(erin.id, Some(top.id));
+    put_grants(&lab, &[top.clone(), under.clone()]).await;
+    let admin = lab.admin().await;
+    assert_eq!(lab.list(&admin, None).await, BTreeSet::new());
+    assert_eq!(
+        lab.code(&person(erin.id, AuthStrength::Pin), Action::Read, HOST_P2),
+        "auth.forbidden"
+    );
+
+    let other = lab
+        .grant(erin.id, RoleName::Viewer, prefix(P3, true), false)
+        .await;
+    lab.env
+        .service
+        .revoke_grant(&admin, other.id)
+        .await
+        .expect("a revoke");
+    assert_eq!(stored_keys(&lab).await, BTreeSet::new());
+    let record = lab.audit("auth.grant.revoke").await;
+    let dead = &record.last().expect("the record").draft.details.context["dead_rows"];
+    for row in [top.id, under.id] {
+        assert!(dead.contains(&format!("{row}:holder:{gone}")), "{dead}");
+    }
+}
+
+/// A grant to a disabled account is refused like one to the break-glass account, and
+/// nothing is written; a create that read the subject enabled and commits after its disable
+/// is a conflict.
+#[tokio::test]
+async fn a_grant_to_a_disabled_account_is_refused_also_when_the_disable_commits_first() {
+    let lab = Lab::gated().await;
+    let dana = lab.user("dana", None, &[]).await;
+    lab.disable(dana.id, true).await.expect("disable");
+    let before = stored_keys(&lab).await;
+    let refused = lab
+        .try_grant(
+            &lab.admin().await,
+            dana.id,
+            RoleName::Viewer,
+            prefix(P2, true),
+            false,
+        )
+        .await
+        .expect_err("a disabled subject");
+    assert!(
+        matches!(
+            refused,
+            AuthError::Invalid {
+                field: "subject",
+                ..
+            }
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(refused.code(), "auth.invalid_request");
+    assert_eq!(refused.http_status(), 400);
+    assert_eq!(stored_keys(&lab).await, before, "nothing written");
+
+    let erin = lab.user("erin", None, &[]).await;
+    lab.env
+        .store
+        .hold(creates_grant(move |row| row.subject == erin.id));
+    let admin = lab.admin().await;
+    let (created, disabled) = tokio::join!(
+        lab.try_grant(&admin, erin.id, RoleName::Viewer, prefix(P2, true), false),
+        async {
+            lab.env.store.held().await;
+            let disabled = lab.disable(erin.id, true).await;
+            lab.env.store.release();
+            disabled
+        }
+    );
+    disabled.expect("the disable commits first");
+    assert_eq!(code_of(created), "auth.conflict");
+    assert_eq!(stored_keys(&lab).await, before, "nothing written");
 }

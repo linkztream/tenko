@@ -48,8 +48,14 @@ const WRONG: &str = "not the password at all";
 /// A Standard installation on a single-voter Raft store, with a second administrator so
 /// that [`ADMIN`] is not the last one (the last one never locks).
 async fn installed() -> (Env, NewSession) {
+    installed_with(|_| {}).await
+}
+
+/// [`installed`] on a store whose configuration `configure` changes.
+async fn installed_with(configure: impl FnOnce(&mut RaftStoreConfig)) -> (Env, NewSession) {
     let mut config = RaftStoreConfig::new("unused");
     config.fsync_probe_samples = 0;
+    configure(&mut config);
     let raft = Arc::new(RaftStore::open_temp(config).await.expect("open"));
     let store: Arc<dyn Store> = raft.clone();
     let ring = KekRing::new(Arc::new(MemKek::generate("disk-margin-1")));
@@ -764,5 +770,275 @@ async fn below_the_margin_a_revoke_passes_and_leaves_the_rows_not_in_force() {
         .await
         .expect("a revoke with room");
     assert!(stored().await.is_empty(), "with room the dead rows go");
+    env.store.shutdown().await.expect("shutdown");
+}
+
+/// The batch limit of the store in the disable tests: an account's grant rows below pass it.
+const SMALL_BATCH: usize = 64 * 1024;
+/// The grant rows each disabled account holds: their deletes pass [`SMALL_BATCH`].
+const HELD_ROWS: usize = 3_000;
+
+/// An account to disable: an administrator signed in, holding [`HELD_ROWS`] grants over the
+/// VRF (written straight into the store), one of them delegable with a viewer's grant under
+/// it held by `reader`, a person with no role.
+struct Holder {
+    id: UserId,
+    session: NewSession,
+    reader: UserId,
+    under: GrantId,
+}
+
+async fn holder(env: &Env, name: &str) -> Holder {
+    let password = "amber river falcon 2290";
+    let id = env.add_admin(name, password).await;
+    let Ok(LoginOutcome::Session(session)) = login_as(env, "192.0.2.40", name, password).await
+    else {
+        panic!("a session");
+    };
+    let reader = UserRecord::new(
+        format!("{name}-reader"),
+        format!("{name} reader"),
+        Vec::new(),
+        env.now(),
+    );
+    let row = |subject: UserId, parent: Option<GrantId>| GrantRecord {
+        id: GrantId::generate(),
+        subject,
+        role: RoleName::Viewer,
+        scope: ScopeRule::Vrf(VRF),
+        delegable: true,
+        granted_by: None,
+        granted_at: env.now(),
+        parent,
+    };
+    let held: Vec<GrantRecord> = (0..HELD_ROWS).map(|_| row(id, None)).collect();
+    let under = row(reader.id, Some(held[0].id));
+    let mut batch = WriteBatch::new(Principal::system(SystemComponent::Auth), env.now());
+    batch
+        .put_typed(&USERS, &reader.id, &reader)
+        .expect("encode");
+    batch.put_typed(&GRANTS, &under.id, &under).expect("encode");
+    env.store.propose(batch).await.expect("the reader");
+    for chunk in held.chunks(200) {
+        let mut batch = WriteBatch::new(Principal::system(SystemComponent::Auth), env.now());
+        for row in chunk {
+            batch.put_typed(&GRANTS, &row.id, row).expect("encode");
+        }
+        env.store.propose(batch).await.expect("the rows");
+    }
+    Holder {
+        id,
+        session,
+        reader: reader.id,
+        under: under.id,
+    }
+}
+
+impl Holder {
+    /// Whether the reader may read the VRF through the grant under the holder's.
+    fn reader_reads(&self, env: &Env) -> bool {
+        let reader = Principal::User {
+            id: self.reader,
+            session: tenko_core::SessionId::generate(),
+            strength: tenko_core::AuthStrength::Passkey,
+            delegation: None,
+        };
+        env.service
+            .authorizer()
+            .check(&reader, tenko_core::Action::Read, &ObjectRef::from(VRF))
+            .is_ok()
+    }
+
+    /// The stored grant rows of the holder and the row under them.
+    async fn stored(&self, env: &Env) -> usize {
+        rows(env, &GRANTS)
+            .await
+            .into_iter()
+            .filter(|row| row.subject == self.id || row.id == self.under)
+            .count()
+    }
+
+    /// Asserts that nothing of the holder's acts: its session, its grants, the grant under
+    /// them, in the index and in the administrator's list.
+    async fn assert_ended(&self, env: &Env, admin: &RequestCtx, label: &str) {
+        assert!(
+            env.session_ctx(&self.session).await.is_err(),
+            "{label}: the session acts"
+        );
+        assert!(!self.reader_reads(env), "{label}: the grant under it acts");
+        let listed = env
+            .service
+            .list_grants(admin, None)
+            .await
+            .expect("the list");
+        assert!(
+            listed
+                .iter()
+                .all(|grant| grant.subject.id != self.id && grant.id != self.under),
+            "{label}: a list shows an ended grant"
+        );
+        assert!(
+            env.service
+                .authorizer()
+                .check(
+                    &Principal::User {
+                        id: self.id,
+                        session: tenko_core::SessionId::generate(),
+                        strength: tenko_core::AuthStrength::Passkey,
+                        delegation: None,
+                    },
+                    tenko_core::Action::Read,
+                    &ObjectRef::from(VRF),
+                )
+                .is_err(),
+            "{label}: the holder acts"
+        );
+    }
+}
+
+async fn disable(
+    env: &Env,
+    admin: &RequestCtx,
+    id: UserId,
+    disabled: bool,
+) -> Result<(), AuthError> {
+    env.service
+        .update_user(
+            admin,
+            id,
+            &tenko_auth::service::UserUpdate {
+                disabled: Some(disabled),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .map(drop)
+}
+
+/// An administrator with a live session disables an account at every free-space level the
+/// store's own guard knows, down to the floor, also when the deletes of the account's grant
+/// rows would pass the batch limit: at that revision nothing of the account acts and no
+/// grant under its grants. Below the margin nothing is deleted; once there is room the
+/// hourly sweep deletes the rows and names each. An enable after a disable below the margin
+/// brings none of it back, and a delete of a disabled account passes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_disable_passes_at_every_free_space_level_and_ends_every_grant_under_the_account() {
+    let (env, session) = installed_with(|config| {
+        config.coalescer.max_batch_bytes = SMALL_BATCH;
+    })
+    .await;
+    env.service.set_anchor_resolver(Arc::new(OneVrf));
+    let normal = holder(&env, "dana").await;
+    let margin = holder(&env, "erin").await;
+    let reserve = holder(&env, "finn").await;
+    let other = holder(&env, "gus").await;
+    assert!(
+        normal.reader_reads(&env),
+        "the grant under the holder's acts"
+    );
+    // The administrator signs in with a second factor, as administering users asks.
+    let seed = enroll_totp(&env, &session).await;
+    env.clock.advance(Duration::from_secs(30));
+    let challenge_id = challenge(&env).await.expect("the password step");
+    let session = login_totp(&env, challenge_id, code(&env, &seed))
+        .await
+        .expect("a session with a second factor");
+    let admin = env.session_ctx(&session).await.expect("the administrator");
+
+    disable(&env, &admin, normal.id, true)
+        .await
+        .expect("a disable with room");
+    normal.assert_ended(&env, &admin, "with room").await;
+    assert_eq!(
+        normal.stored(&env).await,
+        0,
+        "with room the sweep deletes them"
+    );
+    let records = rows(&env, &tables::AUDIT).await;
+    let record = records
+        .iter()
+        .rev()
+        .find(|record| record.draft.action.as_str() == "auth.user.update")
+        .expect("the disable's record");
+    let ended = (HELD_ROWS + 1).to_string();
+    assert_eq!(record.draft.details.context["grants_revoked"], ended);
+    assert_eq!(record.draft.details.context["ended_count"], ended);
+
+    below_the_margin(&env).await;
+    disable(&env, &admin, margin.id, true)
+        .await
+        .expect("a disable below the margin");
+    margin.assert_ended(&env, &admin, "below the margin").await;
+    assert_eq!(margin.stored(&env).await, HELD_ROWS + 1, "nothing deleted");
+    // Anything else of a user's below the margin is refused as before.
+    refused_for_room(&disable(&env, &admin, normal.id, false).await);
+    refused_for_room(
+        &env.service
+            .update_user(
+                &admin,
+                other.id,
+                &tenko_auth::service::UserUpdate {
+                    disabled: Some(true),
+                    display_name: Some("Gus".to_owned()),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await,
+    );
+
+    below_the_reserve(&env).await;
+    disable(&env, &admin, reserve.id, true)
+        .await
+        .expect("a disable below the reserve");
+    reserve
+        .assert_ended(&env, &admin, "below the reserve")
+        .await;
+    assert_eq!(reserve.stored(&env).await, HELD_ROWS + 1, "nothing deleted");
+    free_space(&env, DISK_FLOOR_BYTES - 1, Pressure::Reserve).await;
+    let floor = disable(&env, &admin, other.id, true).await;
+    assert!(
+        matches!(&floor, Err(AuthError::Store(StoreError::DiskReserve { needed, .. })) if *needed == DISK_FLOOR_BYTES),
+        "{floor:?}"
+    );
+    assert!(
+        other.reader_reads(&env),
+        "a refused disable changed nothing"
+    );
+
+    // With room: an enable deletes first what the disable ended; nothing comes back.
+    room(&env).await;
+    disable(&env, &admin, margin.id, false)
+        .await
+        .expect("an enable");
+    assert_eq!(margin.stored(&env).await, 0, "the enable's sweep");
+    assert!(!margin.reader_reads(&env), "the grant under it came back");
+    assert!(
+        env.service
+            .list_grants(&admin, None)
+            .await
+            .expect("the list")
+            .iter()
+            .all(|grant| grant.subject.id != margin.id && grant.id != margin.under),
+        "a grant came back"
+    );
+    // The hourly sweep deletes the rest, naming each row once with its holder.
+    env.service
+        .resume_account_ends(env.now())
+        .await
+        .expect("the hourly sweep");
+    assert_eq!(reserve.stored(&env).await, 0, "the hourly sweep");
+    let named: usize = rows(&env, &tables::AUDIT)
+        .await
+        .iter()
+        .filter_map(|record| record.draft.details.context.get("dead_rows"))
+        .map(|dead| dead.matches(&format!(":holder:{}", reserve.id)).count())
+        .sum();
+    assert_eq!(named, HELD_ROWS + 1, "each deleted row named once");
+    env.service
+        .delete_user(&admin, reserve.id)
+        .await
+        .expect("a delete of the disabled account");
     env.store.shutdown().await.expect("shutdown");
 }

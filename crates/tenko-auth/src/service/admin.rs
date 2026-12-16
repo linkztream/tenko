@@ -20,8 +20,8 @@ use crate::{
     authz::AuthImage,
     error::AuthError,
     model::{
-        AccountLock, CREDENTIAL_IDS, CREDENTIALS, CredentialRecord, INSTALLATION, LAST_LOGINS,
-        LOCKS, SETTINGS, USER_NAMES, USERS, UserRecord,
+        ACCESS_ENDS, AccountLock, CREDENTIAL_IDS, CREDENTIALS, CredentialRecord, INSTALLATION,
+        LAST_LOGINS, LOCKS, SETTINGS, USER_NAMES, USERS, UserRecord,
     },
     roles::{RoleName, satisfies},
     settings::{AuditExport, MfaRequirement, SecuritySettings, SettingsPatch, changes},
@@ -536,12 +536,18 @@ impl AuthService {
         Self::info(self.view().await?.as_ref(), user.id, ctx.now)
     }
 
-    /// `PATCH /users/{id}`.
+    /// `PATCH /users/{id}`. A disable deletes nothing in its write; a request that only
+    /// disables an enabled account is one small write that the store takes on a full disk
+    /// too. An enable first deletes what the disable ended.
     ///
     /// # Errors
     ///
     /// [`AuthError::Denied`], [`AuthError::NotFound`], [`AuthError::Conflict`] when
     /// `expect` is stale, [`AuthError::LastAdministrator`].
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "the disable of an account is the one writer of the marked disable"
+    )]
     pub async fn update_user(
         &self,
         ctx: &RequestCtx,
@@ -619,6 +625,8 @@ impl AuthService {
             return Self::info(view.as_ref(), id, ctx.now);
         }
         let mut batch = WriteBatch::for_request(ctx);
+        self.sweep_before_enable(view.as_ref(), &mut batch, &user, &updated, ctx.now)
+            .await?;
         if user.is_admin() && updated.disabled != user.disabled {
             Self::guard_admins(view.as_ref(), &mut batch)?;
         }
@@ -632,9 +640,12 @@ impl AuthService {
         if let Some(end) = &end {
             draft = end.annotate(draft);
         }
-        // A delegation needs its source: grants issued under a disabled account's end too.
+        // The grants the account holds, and those under them, end by the rule at the commit.
         if updated.disabled && !user.disabled {
-            self.stage_grant_removal(view.as_ref(), &mut batch, id, draft)?;
+            Self::stage_disable_record(view.as_ref(), &mut batch, id, draft)?;
+            if only_disables(request) {
+                batch.mark_access_removal();
+            }
         } else {
             batch.audit(draft);
         }
@@ -644,6 +655,28 @@ impl AuthService {
                 .await;
         }
         Self::info(self.view().await?.as_ref(), id, ctx.now)
+    }
+
+    /// When `updated` enables `user`: deletes first what the disable ended, so that none of
+    /// it comes back; the enable's `batch` expects the account's record of the end to be gone.
+    async fn sweep_before_enable(
+        &self,
+        view: &dyn ReadView,
+        batch: &mut WriteBatch,
+        user: &UserRecord,
+        updated: &UserRecord,
+        now: tenko_core::Timestamp,
+    ) -> Result<(), AuthError> {
+        if !user.disabled || updated.disabled {
+            return Ok(());
+        }
+        let id = user.id;
+        let ends = view
+            .get_typed(&ACCESS_ENDS, &id)?
+            .map(|(_, revision)| revision);
+        self.sweep_account(id, view.revision(), now, ends).await?;
+        batch.expect_typed(&ACCESS_ENDS, &id, None);
+        Ok(())
     }
 
     /// `DELETE /users/{id}`: removes the account with its sessions, tokens, credentials,
@@ -1173,6 +1206,18 @@ impl AuthService {
 fn pin_stands_alone(settings: &SecuritySettings) -> bool {
     super::account::admits_pin(&settings.password_policy)
         && settings.mfa == MfaRequirement::Optional
+}
+
+/// Whether `request` disables and changes nothing else; a field added later fails the build
+/// here.
+fn only_disables(request: &UserUpdate) -> bool {
+    let UserUpdate {
+        display_name,
+        disabled,
+        language,
+        password,
+    } = request;
+    *disabled == Some(true) && display_name.is_none() && language.is_none() && password.is_none()
 }
 
 fn change(field: &str, old: &str, new: &str) -> FieldChange {

@@ -34,15 +34,17 @@ fn batch() -> WriteBatch {
     )
 }
 
-/// A store with one user, whose id the rows use as their subject.
+/// A store with one enabled user, whose id the rows use as their subject: the same id in
+/// every store, since a row is in force only when its holder is an enabled account.
 async fn store_with_user() -> (MemStore, UserId) {
     let store = MemStore::default();
-    let user = UserRecord::new(
+    let mut user = UserRecord::new(
         "ada".to_owned(),
         "Ada".to_owned(),
         Vec::new(),
         Timestamp::UNIX_EPOCH,
     );
+    user.id = UserId::from_uuid(uuid::Uuid::from_u128(7));
     let mut write = batch();
     write.put_typed(&USERS, &user.id, &user).expect("user");
     store.propose(write).await.expect("commit");
@@ -255,20 +257,24 @@ async fn the_build_counts_the_rows_not_in_force_by_cause() {
     a.parent = Some(b.id);
     let mut rows = keyed(&[row(user, None), orphan, below, a, b]);
     rows.push((GrantId::generate(), row(user, None)));
+    // A holder with no record, and a row under its row.
+    let gone = row(UserId::generate(), None);
+    rows.extend(keyed(&[row(user, Some(gone.id)), gone]));
     put_rows(&store, &rows).await;
     let view = store
         .read(tenko_store::ReadConsistency::Local)
         .await
         .expect("a view");
-    let counted = AuthImage::default()
-        .load_grants(view.as_ref())
-        .expect("loaded");
+    let mut image = AuthImage::default();
+    image.load_user(view.as_ref(), user).expect("the user");
+    let counted = image.load_grants(view.as_ref()).expect("loaded");
     assert_eq!(
         counted,
         NotInForce {
             absent: 2,
             cycle: 2,
-            misplaced: 1
+            misplaced: 1,
+            holder: 2,
         }
     );
 }

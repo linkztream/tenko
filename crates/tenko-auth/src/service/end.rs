@@ -33,7 +33,8 @@
 //!
 //! The first write raises the generations, carries the caller's audit record with the
 //! count of each kind of credential that still held, removes up to [`PAGE`] rows of each
-//! kind and records the account in [`ACCESS_ENDS`]. When more rows are left,
+//! kind (a disable none: its write deletes nothing) and records the account in
+//! [`ACCESS_ENDS`]. When more rows are left, or the end is a disable,
 //! [`AuthService::sweep_account`] removes them right after, in steps of at most [`PAGE`]
 //! rows of each kind. The hourly sweep ([`AuthService::resume_account_ends`]) looks at every
 //! recorded account once more and then removes its record: it finishes what a crash
@@ -314,15 +315,18 @@ impl AuthService {
             settings: &settings,
             now: batch.proposed_at,
         };
+        // A disable deletes nothing in its write, so that it passes on a full disk: the
+        // sweep after it deletes the credentials and the grants the rule ends.
+        let disable = reason == EndReason::Disable;
         let mut end = AccountEnd {
             user: user.id,
             sessions: 0,
             tokens: 0,
             known_devices: 0,
-            rest: false,
+            rest: disable,
         };
         for kind in Kind::ALL {
-            let mut first = true;
+            let mut first = !disable;
             let mut after: Option<Vec<u8>> = None;
             loop {
                 let page = judge.page(view, kind, user.id, after.as_deref())?;
@@ -351,8 +355,8 @@ impl AuthService {
     }
 
     /// Removes what an end left after its first write (`committed` is that write), when it
-    /// left more than one step. A failure is logged: the rows authenticate nothing, and the
-    /// hourly sweep goes on with them.
+    /// left more than one step or was a disable. A failure is logged: the rows authenticate
+    /// nothing, and the hourly sweep goes on with them.
     pub(super) async fn finish_account_end(
         &self,
         end: &AccountEnd,
@@ -367,10 +371,12 @@ impl AuthService {
     }
 
     /// Removes the credentials of `id` that its generations refuse, in steps of at most
-    /// [`PAGE`] rows of each kind, reading at least revision `from`. With `record` (the
+    /// [`PAGE`] rows of each kind, reading at least revision `from`, then the grant rows its
+    /// being disabled or gone ends ([`AuthService::sweep_grants`]). With `record` (the
     /// revision of the account's row of [`ACCESS_ENDS`]) the row goes afterwards, unless a
-    /// later end wrote it again. Returns how many rows went.
-    async fn sweep_account(
+    /// later end wrote it again or grant rows may be left. Returns how many credential rows
+    /// went.
+    pub(super) async fn sweep_account(
         &self,
         id: UserId,
         from: tenko_core::Revision,
@@ -408,7 +414,8 @@ impl AuthService {
                 break;
             }
         }
-        if let Some(revision) = record {
+        let swept = self.sweep_grants(id, from, now).await?;
+        if let Some(revision) = record.filter(|_| swept) {
             let mut batch = WriteBatch::new(Principal::system(SystemComponent::Auth), now);
             batch.expect_typed(&ACCESS_ENDS, &id, Some(revision));
             batch.delete_typed(&ACCESS_ENDS, &id);

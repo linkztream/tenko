@@ -7,8 +7,8 @@
 //! credentials or of authorization ([`AccessTables`]). A stream whose credential's rows (its
 //! account's record, its session's or token's row) or the security settings changed reads the
 //! credential again with the rules of a request (one read of its controller's copy of the
-//! store); a change of grants, role policies or the strength rules makes every stream compute
-//! the topics it reads again, from the authorization index. It ends with an `end` event when:
+//! store); a change of grants, role policies, the strength rules or any account's record makes
+//! every stream compute the topics it reads again, from the authorization index. It ends with an `end` event when:
 //!
 //! - the credential no longer acts (`access_ended`): signed out, revoked, expired, ended with
 //!   the account's access (a password change or reset, sign-out everywhere, the break-glass
@@ -33,6 +33,7 @@ use bytes::Bytes;
 use futures::future::BoxFuture;
 use tenko_auth::{
     AuthError, AuthService,
+    model::USERS,
     service::{Follow, Hold},
 };
 use tenko_core::{Revision, TableName, Timestamp};
@@ -97,6 +98,9 @@ impl AccessTables {
             match self.0.get(&row.table) {
                 Some(Follow::Row) => {
                     change.rows.insert((row.table.clone(), row.key.clone()));
+                    // An account disabled or gone ends the grants under its own, which other
+                    // streams may read through.
+                    change.reads |= row.table == *USERS.name();
                 }
                 Some(Follow::Credentials) => change.credentials = true,
                 Some(Follow::Reads) => change.reads = true,
