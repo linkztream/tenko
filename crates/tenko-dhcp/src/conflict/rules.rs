@@ -102,7 +102,10 @@ pub fn candidate(
 ) -> Option<Candidate> {
     let addr = yiaddr(reply)?;
     let mut joined = [0u8; MAX_DATAGRAM_LEN];
-    let message = Message::parse(received.bytes).ok()?.join(&mut joined).ok()?;
+    let message = Message::parse(received.bytes)
+        .ok()?
+        .join(&mut joined)
+        .ok()?;
     if message.message_type().ok()?? != MessageType::Discover || addr.is_unspecified() {
         return None;
     }

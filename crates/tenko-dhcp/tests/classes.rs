@@ -87,10 +87,11 @@ fn a_vendor_class_sent_in_portions_matches_as_one_value_rfc_3396() {
     }
     .bytes();
     // Option 60 in two portions of 7 and 8 octets, at the start of the options field.
-    let at = 240 + printer[240..]
-        .windows(2)
-        .position(|pair| pair == [code::VENDOR_CLASS_IDENTIFIER, 15])
-        .expect("option 60");
+    let at = 240
+        + printer[240..]
+            .windows(2)
+            .position(|pair| pair == [code::VENDOR_CLASS_IDENTIFIER, 15])
+            .expect("option 60");
     let mut split = printer[..at].to_vec();
     split.extend([code::VENDOR_CLASS_IDENTIFIER, 7]);
     split.extend(b"Printer");

@@ -148,7 +148,8 @@ impl<'a> Message<'a> {
             if count[at] < 2 {
                 continue;
             }
-            let len = u16::try_from(total[at]).map_err(|_| DecodeError::BufferTooSmall { needed })?;
+            let len =
+                u16::try_from(total[at]).map_err(|_| DecodeError::BufferTooSmall { needed })?;
             buf[end] = code;
             buf[end + 1..end + 3].copy_from_slice(&len.to_be_bytes());
             end += 3;
@@ -176,7 +177,8 @@ impl<'a> Message<'a> {
     fn joined(&self, code: u8) -> Option<&'a [u8]> {
         let mut rest = self.joined;
         while let [at, high, low, tail @ ..] = rest {
-            let (value, next) = tail.split_at_checked(usize::from(u16::from_be_bytes([*high, *low])))?;
+            let (value, next) =
+                tail.split_at_checked(usize::from(u16::from_be_bytes([*high, *low])))?;
             if *at == code {
                 return Some(value);
             }

@@ -370,10 +370,8 @@ fn dropped(request: Option<MessageType>, reason: DropReason, selector: Selector)
 /// Handles one received datagram: the reply in `scratch.reply`, the lease change in
 /// `scratch.change`, and what to do with them.
 pub fn handle(ctx: &Context<'_>, received: &Received<'_>, scratch: &mut Scratch) -> Answer {
-    // RFC 3396 section 7: an option sent in several instances is read as one value.
-    let mut joined = [0u8; MAX_DATAGRAM_LEN];
-    let Ok(message) = Message::parse(received.bytes).and_then(|message| message.join(&mut joined))
-    else {
+    let mut joined = [0u8; MAX_DATAGRAM_LEN]; // RFC 3396: split options read as one value
+    let Ok(message) = Message::parse(received.bytes).and_then(|m| m.join(&mut joined)) else {
         return answer(None, Action::Drop(DropReason::Malformed));
     };
     if message.op() != BOOTREQUEST {

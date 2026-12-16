@@ -206,7 +206,7 @@ fn a_request_for_an_address_of_another_link_gets_not_on_link_in_that_ia() {
     assert!(matches!(answer.action, Action6::Reply { .. }), "{answer:?}");
     let reply = reply.expect("reply");
     assert_eq!(statuses(&reply).0, vec![Some(status::NOT_ON_LINK)]);
-    assert!(addresses(&reply).is_empty());
+    assert_eq!(addresses(&reply), []);
     assert_eq!(world.rows(), 1);
 }
 
@@ -303,7 +303,11 @@ fn confirm_checks_every_address_of_every_ia_na() {
     let ninth = message(MessageType::Confirm, 2, |b| {
         client_options(b, &duid);
         for iaid in 1..=8u16 {
-            ia_na(b, u32::from(iaid), Some(addr(&format!("2001:db8:1::{iaid:x}"))));
+            ia_na(
+                b,
+                u32::from(iaid),
+                Some(addr(&format!("2001:db8:1::{iaid:x}"))),
+            );
         }
         ia_na(b, 9, Some(addr("2001:db8:2::9")));
     });
