@@ -1626,9 +1626,9 @@ async fn a_query_joined_to_a_resolution_another_quota_stopped_takes_over_the_lea
 }
 
 #[tokio::test]
-async fn an_attacker_short_of_quota_who_leads_twice_never_fails_the_query_behind_it() {
-    // Two queries short of clock lead in turn; the client behind them in the line gets an
-    // answer under its own quota, never one of their stops.
+async fn two_attackers_short_of_clock_ahead_in_line_never_fail_the_client_behind_them() {
+    // The first stops on its clock; the client behind the second in line gets an answer
+    // under its own quota, never one of their stops.
     let (lab, engine) = half().await;
     behind_silent(&engine);
     let first = ask_www(&engine, SHORT);
@@ -1690,4 +1690,67 @@ async fn crowd(cancel: bool) -> (usize, usize) {
 async fn fifty_waiters_on_a_stopped_leader_start_one_resolution() {
     assert_eq!(crowd(false).await, (2, 50), "stopped by its clock");
     assert_eq!(crowd(true).await, (2, 50), "dropped");
+}
+
+#[tokio::test]
+async fn the_lead_goes_to_the_waiter_whose_clock_ends_last_not_the_first_in_line() {
+    // A query with a clock of 1 s waits first, one with the default clock after it. The
+    // first would ask the silent server again, its clock ending the wait; the lead goes to
+    // the second, whose resolution asks it once and then the live one.
+    let (lab, engine) = half().await;
+    behind_silent(&engine);
+    let leader = ask_www(&engine, SHORT);
+    let line = async {
+        silent_asked(&lab).await;
+        let mut short = std::pin::pin!(ask_www(&engine, Duration::from_secs(1)));
+        // Its first poll puts it in line.
+        assert!(futures::poll!(short.as_mut()).is_pending());
+        tokio::join!(short, ask_www(&engine, WorkBudget::DEFAULT.wall))
+    };
+    let (leader, (short, long)) = tokio::join!(leader, line);
+    assert!(leader.stopped_by_quota && short.stopped_by_quota);
+    assert!(
+        matches!(long.outcome, Outcome::Answered),
+        "{:?}",
+        long.outcome
+    );
+    assert_eq!(
+        lab.asked_of(lab_ip(QUIET)),
+        2,
+        "the leader's and the long one's"
+    );
+}
+
+#[test]
+fn a_waiter_whose_quota_cannot_pay_for_a_resolution_ranks_after_every_one_that_can() {
+    let engine = engine_with(&Arc::new(MemAuthority::new()), &settings());
+    let now = Instant::now();
+    let clock = |wall: u64| {
+        Quota::for_client(
+            &WorkBudget {
+                wall: Duration::from_secs(wall),
+                ..WorkBudget::DEFAULT
+            },
+            now,
+        )
+    };
+    let (early, late, short) = (clock(2), clock(10), clock(20));
+    let whole =
+        u16::try_from(u32::from(WorkBudget::DEFAULT.queries) * QUOTA_RESOLUTIONS).expect("small");
+    short.spend(whole - WorkBudget::DEFAULT.queries - 2);
+    let rank = |quota: &Quota| engine.rank(Some(quota));
+    assert!(rank(&late) > rank(&early), "the clock that ends last");
+    assert!(
+        rank(&short) < rank(&early),
+        "a quota of {} cannot pay",
+        short.left()
+    );
+    assert!(engine.rank(None) > rank(&late), "no client clock");
+    let paying = clock(20);
+    paying.spend(whole - WorkBudget::DEFAULT.queries - 3);
+    assert!(
+        rank(&paying) > rank(&late),
+        "a quota of {} pays",
+        paying.left()
+    );
 }

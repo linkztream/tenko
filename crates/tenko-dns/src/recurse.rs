@@ -448,6 +448,14 @@ pub struct Border {
     pub leaves: Arc<Leaves>,
 }
 
+/// The rank of a query that waits on a resolution in flight: whom the join table gives the
+/// lead when the leader stops on a limit of its own. First a query whose quota pays for a
+/// whole resolution, so that the quota of the one that takes over cannot stop it while one
+/// that can pay waits; then one with no client clock (no quota); then the one whose clock
+/// ends last, so that when it stops on its clock, every query in line at the hand-over had
+/// less time left.
+type Rank = (bool, bool, Option<Instant>);
+
 /// The test of a [`Border`]: whether another route governs a name.
 pub type Leaves = dyn Fn(&[u8]) -> bool + Send + Sync;
 
@@ -543,7 +551,7 @@ pub struct Engine<A> {
     local: LocalZones,
     secret: [u8; 16],
     priming: Mutex<Priming>,
-    joins: Joins<Resolved>,
+    joins: Joins<Resolved, Rank>,
     counters: Counters,
     /// Whether answers carry their delegation, held for [`CARRY_HOLD`] after the last
     /// name-server trigger was seen, and when that was.
@@ -1026,6 +1034,7 @@ impl<A: Authority> Engine<A> {
         // resolves under its own (invariant 1).
         let run = self.joins.run(
             &join,
+            self.rank(quota.as_deref()),
             || {
                 led.store(true, Ordering::Relaxed);
                 self.resolve_now(question, &key, carry, quota, border)
@@ -1051,6 +1060,16 @@ impl<A: Authority> Engine<A> {
             self.count(|c| &c.joined);
         }
         resolved
+    }
+
+    /// The [`Rank`] of a query with `quota` in the join table. Its quota is read once: while
+    /// a query waits in line, no other part of its client query runs.
+    fn rank(&self, quota: Option<&Quota>) -> Rank {
+        quota.map_or((true, true, None), |quota| {
+            // A resolution sends at most its budget and the two retries of its last exchange.
+            let whole = u32::from(self.settings.budget.queries) + 2;
+            (quota.left() > whole, false, Some(quota.deadline))
+        })
     }
 
     /// The failure of a client query whose clock ran out while it waited for a resolution
