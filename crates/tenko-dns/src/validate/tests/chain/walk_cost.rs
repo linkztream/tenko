@@ -35,12 +35,15 @@ use crate::{
     },
     recurse::{
         Outcome, Question,
-        message::{self, types},
+        message::{
+            self,
+            types::{self, A, DS},
+        },
     },
     recursion::{
         BogusReason, ChainContext, KeyFetch, MemAuthority, MemZone, Quirks, Validation,
         ValidationCaps, Validator,
-        validator::{FetchError, Fetched},
+        validator::{FetchError, Fetched, Limit},
     },
     validate::{
         EngineFetch,
@@ -50,11 +53,6 @@ use crate::{
         rrset::{Budget, group},
     },
 };
-
-const A: u16 = 1;
-const PTR: u16 = 12;
-const TXT: u16 = 16;
-const DS: u16 = 43;
 
 /// How the parents deny a DS.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -610,12 +608,11 @@ async fn cost(spec: &Spec, denial: Denial, two_servers: bool) {
     .await;
     let capped = counting.fetches();
     let stopped = match (cold.state, cold.reason) {
-        (SecurityState::Unvalidated, _) if capped >= MAX_FETCHES => "fetches",
-        (SecurityState::Bogus, Some(BogusReason::Cap))
-            if cold.verifications >= ValidationCaps::DEFAULT.per_query =>
-        {
-            "verifications"
+        (SecurityState::Bogus, Some(BogusReason::Limit(Limit::FetchCap))) => {
+            assert!(capped >= MAX_FETCHES, "{}: {capped} fetches", spec.what);
+            "fetches"
         }
+        (SecurityState::Bogus, Some(BogusReason::Limit(Limit::Checks))) => "verifications",
         (SecurityState::Bogus, Some(BogusReason::Cap)) => "hashes",
         _ => "-",
     };
@@ -632,7 +629,9 @@ async fn cost(spec: &Spec, denial: Denial, two_servers: bool) {
     let whole = loop {
         runs += 1;
         let validation = judge(&free, &counting, &answer, qname, qtype, lifted).await;
-        if validation.state != SecurityState::Unvalidated || runs == 16 {
+        // A run the cap on sub-queries cuts short fails closed; the next one resumes over
+        // what the key table learned.
+        if validation.reason != Some(BogusReason::Limit(Limit::FetchCap)) || runs == 16 {
             break validation;
         }
     };
@@ -756,7 +755,7 @@ fn reverse(prefix: usize, deepest_signed: bool) -> Spec {
         zones,
         data: vec![(qname.clone(), ptr()), (sibling.clone(), ptr())],
         qname,
-        qtype: PTR,
+        qtype: Rtype::PTR.0,
         sibling,
         state: if deepest_signed {
             SecurityState::Secure
@@ -860,7 +859,7 @@ async fn walk_cost_of_forward_names() {
                 ("_dmarc.example.test".to_owned(), txt()),
             ],
             qname: dkim,
-            qtype: TXT,
+            qtype: Rtype::TXT.0,
             sibling: "_dmarc.example.test".to_owned(),
             state: SecurityState::Secure,
         },
@@ -869,7 +868,7 @@ async fn walk_cost_of_forward_names() {
             zones: vec![signed("x"), signed("y.x")],
             data: vec![(long.clone(), txt()), (long_sibling.clone(), txt())],
             qname: long.clone(),
-            qtype: TXT,
+            qtype: Rtype::TXT.0,
             sibling: long_sibling.clone(),
             state: SecurityState::Secure,
         },
@@ -878,7 +877,7 @@ async fn walk_cost_of_forward_names() {
             zones: vec![signed("x"), signed("y.x"), unsigned(&deep_zone)],
             data: vec![(long.clone(), txt()), (long_sibling.clone(), txt())],
             qname: long,
-            qtype: TXT,
+            qtype: Rtype::TXT.0,
             sibling: long_sibling,
             state: SecurityState::Insecure,
         },
@@ -910,7 +909,7 @@ async fn walk_cost_of_reverse_ipv4_names() {
                 ("6.2.0.192.in-addr.arpa".to_owned(), ptr()),
             ],
             qname: "5.2.0.192.in-addr.arpa".to_owned(),
-            qtype: PTR,
+            qtype: Rtype::PTR.0,
             sibling: "6.2.0.192.in-addr.arpa".to_owned(),
             state: SecurityState::Secure,
         },
@@ -930,7 +929,7 @@ async fn walk_cost_of_reverse_ipv4_names() {
                 ("6.0/28.2.0.192.in-addr.arpa".to_owned(), ptr()),
             ],
             qname: "5.2.0.192.in-addr.arpa".to_owned(),
-            qtype: PTR,
+            qtype: Rtype::PTR.0,
             sibling: "6.2.0.192.in-addr.arpa".to_owned(),
             state: SecurityState::Secure,
         },
@@ -1070,7 +1069,7 @@ async fn the_cpu_time_of_one_cold_validation() {
             zones: vec![signed("x"), signed("y.x")],
             data: vec![(long.clone(), txt())],
             qname: long.clone(),
-            qtype: TXT,
+            qtype: Rtype::TXT.0,
             sibling: long,
             state: SecurityState::Secure,
         },
