@@ -87,11 +87,12 @@
 //! | Z2 | the count above the limit | notice | 409 `budget`, `reason=size`, the size, the limit and the parts; nothing written |
 //! | Z3 | the count at the limit | notice | accepted; one byte under the count it is refused |
 //! | Z4 | 256 scopes, a pair, the measured sizes (771 IPv6 bindings per mirror here) | notice | Z2's refusal (16 MiB store) |
-//! | Z5 | windows (a), (b), (c) | notice, silence | the commit's real size at most the count; the rest per scope at most half the headroom |
+//! | Z5 | windows (a), (b), (c), (d) | notice, silence | the commit's real size at most the count; the rest per scope at most half the headroom |
 //! | Z6 | a note, or none | silence | one success audit `migrate.takeover.silence` in the commit, with the note |
 //! | Z7 | every row `silencing`, the limit at 1 B | notice again | the stored answer, no count |
 //! | Z8 | a scope, takeover or zone row written after the notice | silence | refused; a scope row grown past the limit on its size first |
-//! | N1 | a scope or zone row written after step 1 | notice | 409 `reason=changed`; nothing written |
+//! | N1 | a scope or zone row written after step 1, or while the notice runs | notice | 409 `state`, `reason=changed`, the scope or zone named; nothing written |
+//! | N2 | a note over `MAX_NOTE_BYTES` bytes, or with a hidden character | silence | 400 before any read |
 
 // The package's refusals are coded errors, as the routes of T5 will answer them.
 #![allow(clippy::result_large_err)]
@@ -2767,7 +2768,7 @@ async fn an_older_binary_reads_the_new_takeover_row() {
 /// What the count adds per scope for the commit's other writes (`COMMIT_HEADROOM`).
 const COMMIT_HEADROOM: usize = 8_192;
 /// The note at its largest and its context key (`NOTE_TERM`).
-const NOTE_TERM: usize = 4_096 + 64;
+const NOTE_TERM: usize = tenko_jobs::MAX_NOTE_BYTES + 64;
 /// The store's error for a batch above its limit.
 const TOO_LARGE: &str = "sys.store.batch_too_large";
 
@@ -3246,7 +3247,7 @@ async fn measured(lab: &Lab, on: &[IrBinding]) {
     lab.push_all(&off).await;
     lab.push_all(&off).await;
     meter.enforce();
-    let note = "n".repeat(4_096);
+    let note = "n".repeat(tenko_jobs::MAX_NOTE_BYTES);
     (calls.silence(&now(), lab.run, Some(&note)).await).expect("the commit within the count");
     lab.assert_committed().await;
     let real = meter.with_audit(SCOPE_TAKEOVER.as_str()).payload_size();
@@ -3327,6 +3328,20 @@ async fn z5_the_count_holds_the_commit_of_one_scope_without_a_forward_zone() {
     })
     .await;
     measured(&lab, &[binding(0, true)]).await;
+}
+
+/// Row Z5, window (d) (review 2 of P0): four scopes of a pair with 700 IPv6 interface
+/// bindings on each mirror, so that a write of the commit that grows with the bindings is
+/// larger than the headroom.
+#[tokio::test]
+async fn z5_the_count_holds_the_commit_of_scopes_with_many_bindings() {
+    let lab = Lab::new(Setup {
+        scopes: 4,
+        paired: true,
+        ..Setup::default()
+    })
+    .await;
+    measured(&lab, &v6(700)).await;
 }
 
 /// Row Z6: the commit holds one success audit `migrate.takeover.silence` naming the window's
