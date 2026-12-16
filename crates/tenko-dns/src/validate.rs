@@ -792,39 +792,50 @@ impl<A: Authority + 'static> EngineFetch<A> {
 #[async_trait::async_trait]
 impl<A: Authority + 'static> KeyFetch for EngineFetch<A> {
     async fn fetch(&self, name: &DnsName, rtype: Rtype) -> Result<Fetched, FetchError> {
-        // The client query's quota spent: the walk stops on that limit (remembered for no
-        // zone), never as an unreachable zone.
-        if let Some(limit) = self.quota_limit(std::time::Instant::now()) {
-            return Err(FetchError::Budget(limit));
-        }
         let qname = name.to_wire();
-        let resolved = self
-            .engine
-            .resolve_carrying(
-                crate::recurse::Question {
-                    qname: &qname,
-                    qtype: rtype.0,
-                    qclass: 1,
-                    view: None,
-                },
-                false,
-                self.quota.clone(),
-                None,
-            )
-            .await;
-        self.sent
-            .fetch_add(u64::from(resolved.subqueries), Ordering::Relaxed);
-        match resolved.outcome {
-            crate::recurse::Outcome::Answered => Ok(Fetched {
-                message: resolved.message.clone(),
-                zone: name.clone(),
-            }),
-            _ if resolved.stopped_by_quota => Err(FetchError::Budget(
-                self.quota_limit(std::time::Instant::now())
-                    .unwrap_or(Limit::Quota),
-            )),
-            _ => Err(FetchError::Unreachable),
+        // A resolution stopped by a quota may have been another client's, joined in flight:
+        // that stop is not this query's, which asks once more under its own quota.
+        for asked in 0..2 {
+            // The client query's quota spent: the walk stops on that limit (remembered for
+            // no zone), never as an unreachable zone.
+            if let Some(limit) = self.quota_limit(std::time::Instant::now()) {
+                return Err(FetchError::Budget(limit));
+            }
+            let resolved = self
+                .engine
+                .resolve_carrying(
+                    crate::recurse::Question {
+                        qname: &qname,
+                        qtype: rtype.0,
+                        qclass: 1,
+                        view: None,
+                    },
+                    false,
+                    self.quota.clone(),
+                    None,
+                )
+                .await;
+            self.sent
+                .fetch_add(u64::from(resolved.subqueries), Ordering::Relaxed);
+            match resolved.outcome {
+                crate::recurse::Outcome::Answered => {
+                    return Ok(Fetched {
+                        message: resolved.message.clone(),
+                        zone: name.clone(),
+                    });
+                }
+                _ if resolved.stopped_by_quota => {
+                    if let Some(limit) = self.quota_limit(std::time::Instant::now()) {
+                        return Err(FetchError::Budget(limit));
+                    }
+                    if asked == 1 {
+                        return Err(FetchError::Budget(Limit::Quota));
+                    }
+                }
+                _ => return Err(FetchError::Unreachable),
+            }
         }
+        Err(FetchError::Budget(Limit::Quota))
     }
 
     fn spent(&self) -> Option<&Spent> {

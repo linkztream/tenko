@@ -1115,8 +1115,10 @@ impl<A: Authority> Engine<A> {
                 }
             }
             Err(failed) => {
-                // A resolution the client query's quota stopped failed for that query, not
-                // for the name: no other query is answered from it.
+                // A resolution the client query's quota stopped (a query in flight when its
+                // clock ran out included) failed for that query, not for the name.
+                let now = Instant::now();
+                work.quota_spent |= work.quota.as_ref().is_some_and(|q| q.spent(now));
                 if !work.quota_spent {
                     self.failures.record(key, failed.cause, Instant::now());
                 }

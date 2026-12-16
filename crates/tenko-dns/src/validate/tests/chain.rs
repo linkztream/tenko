@@ -1090,6 +1090,99 @@ async fn a_validation_the_client_quota_stops_leaves_no_zone_bogus_for_others() {
     assert_eq!(validation.state, SecurityState::Secure, "{validation:?}");
 }
 
+/// The lab's authorities, with every DS question at `held` (lower-case wire form) held
+/// until the gate opens, or until the query's deadline passes as a time-out.
+struct Gated {
+    inner: Arc<MemAuthority>,
+    held: Vec<u8>,
+    gate: Arc<tokio::sync::Semaphore>,
+}
+
+impl Authority for Gated {
+    async fn exchange<'a>(
+        &'a self,
+        query: &'a AuthorityQuery<'a>,
+        answer: &'a mut Vec<u8>,
+    ) -> Result<Exchange, AuthorityError> {
+        if query.qtype == Rtype::DS.0 && query.qname.eq_ignore_ascii_case(&self.held) {
+            tokio::select! {
+                permit = self.gate.acquire() => drop(permit),
+                () = tokio::time::sleep_until(query.deadline.into()) => {
+                    return Err(AuthorityError::Timeout);
+                }
+            }
+        }
+        self.inner.exchange(query, answer).await
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fetch_that_joined_a_resolution_another_quota_stopped_asks_again() {
+    // C13: the first client's clock stops the DS question it started; the second client,
+    // joined to it, is not stopped by that: it asks once more under its own quota.
+    use crate::recursion::{
+        KeyFetch, WorkBudget,
+        validator::{FetchError, Limit},
+    };
+    let keys = LabKeys::new();
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let settings = EngineSettings {
+        recursion: RecursionSettings {
+            outbound: Outbound::V4,
+            ..RecursionSettings::default()
+        },
+        hints: None,
+        local_zones_except: vec![name("test")],
+        metrics: false,
+        authority_port: 53,
+        unwanted_flush: false,
+    };
+    let infra = Arc::new(crate::infra::Infra::new(settings.recursion.infra));
+    let engine = Arc::new(Engine::new(
+        Gated {
+            inner: Arc::new(lab(&keys, Variant::default())),
+            held: name("example.test").to_wire(),
+            gate: Arc::clone(&gate),
+        },
+        Arc::clone(&infra) as Arc<dyn InfraCache>,
+        Arc::new(crate::infra::ServerTable::new(
+            1_000,
+            Duration::from_secs(900),
+        )),
+        Arc::new(Failures::new(FAILURE_MAX, FAILURE_BOUND)),
+        hints::parse(LAB_HINTS).expect("hints"),
+        &settings,
+    ));
+    engine.prime().await.expect("primed");
+    let quota = |wall: Duration| {
+        crate::recurse::Quota::for_client(
+            &WorkBudget {
+                wall,
+                ..WorkBudget::DEFAULT
+            },
+            std::time::Instant::now(),
+        )
+    };
+    let ds = |quota| {
+        let fetch = EngineFetch::new(Arc::clone(&engine)).with_quota(quota);
+        tokio::spawn(async move { fetch.fetch(&name("example.test"), Rtype::DS).await })
+    };
+    let first = ds(quota(Duration::from_millis(400)));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let second = ds(quota(Duration::from_secs(10)));
+    let first = first.await.expect("joins");
+    gate.add_permits(1_000);
+    let second = second.await.expect("joins");
+    assert!(
+        matches!(first, Err(FetchError::Budget(Limit::WallClock))) && second.is_ok(),
+        "the first client: {first:?}; the second: {second:?}"
+    );
+    assert!(
+        engine.counters().joined >= 1,
+        "the second joined the first's resolution"
+    );
+}
+
 // The verdict on the resolver's whole path: the reply and the caches.
 mod resolver_path;
 
