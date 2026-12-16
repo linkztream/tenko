@@ -3948,3 +3948,54 @@ async fn a_grant_to_a_disabled_account_is_refused_also_when_the_disable_commits_
     assert_eq!(code_of(created), "auth.conflict");
     assert_eq!(stored_keys(&lab).await, before, "nothing written");
 }
+
+/// An account enabled, and given a grant, between the hourly sweep's read and its page keeps
+/// every grant: the page expects the account's record as the sweep read it, and is refused.
+/// The enable here writes the record without the deletes an enable makes first (as a restore
+/// writes it), so the row the sweep read as not in force is in force when its page arrives.
+#[tokio::test]
+async fn an_account_enabled_between_the_hourly_sweeps_read_and_its_page_keeps_its_grants() {
+    let lab = Lab::gated().await;
+    let dana = lab.user("dana", None, &[]).await;
+    lab.disable(dana.id, true).await.expect("disable");
+    lab.env
+        .service
+        .resume_account_ends(lab.env.now())
+        .await
+        .expect("the hourly sweep finishes the disable");
+    // A grant an older release gave the account while it was disabled.
+    let old = grant_row(dana.id, None);
+    put_grants(&lab, std::slice::from_ref(&old)).await;
+    lab.env.store.hold(deletes_grant(old.id));
+    let (swept, given) = tokio::join!(lab.env.service.resume_account_ends(lab.env.now()), async {
+        lab.env.store.held().await;
+        let view = lab
+            .env
+            .store
+            .read(ReadConsistency::Local)
+            .await
+            .expect("a view");
+        let (mut record, _) = view
+            .get_typed(&USERS, &dana.id)
+            .expect("the read")
+            .expect("the account");
+        record.disabled = false;
+        let mut batch = WriteBatch::new(Principal::system(SystemComponent::Auth), lab.env.now());
+        batch.put_typed(&USERS, &dana.id, &record).expect("encode");
+        lab.env.store.propose(batch).await.expect("the enable");
+        let given = lab
+            .grant(dana.id, RoleName::Viewer, prefix(P3, true), false)
+            .await;
+        lab.env.store.release();
+        given
+    });
+    swept.expect("the hourly sweep logs the refused page and goes on");
+    let both = BTreeSet::from([old.id, given.id]);
+    assert_eq!(stored_keys(&lab).await, both, "nothing deleted");
+    assert_eq!(lab.list(&lab.admin().await, Some(dana.id)).await, both);
+    assert_eq!(
+        lab.code(&person(dana.id, AuthStrength::Pin), Action::Read, HOST_P2),
+        "ok",
+        "the grant the sweep read is in force"
+    );
+}
