@@ -140,7 +140,7 @@ use tenko_core::{
         },
     },
     migrate::{
-        SkippedItem, TakeoverCounts, TakeoverId, TakeoverPartner, TakeoverState,
+        SkippedItem, Takeover, TakeoverCounts, TakeoverId, TakeoverPartner, TakeoverState,
         audit::{TAKEOVER_NOTICE, TAKEOVER_SILENCE},
         codes,
         plan::TakeoverPlan,
@@ -3381,11 +3381,162 @@ async fn z8_a_scope_or_zone_row_written_after_the_notice_refuses_the_commit() {
     }
 }
 
-/// Row Z8, the takeover row: a write of a window's takeover row between the notice and the
-/// silence call (here unchanged, at a new revision) refuses the commit as Z8's other rows do.
+impl Lab {
+    /// Scope 1's takeover row as the store holds it.
+    async fn takeover_row(&self) -> Takeover {
+        let id = TakeoverId::for_job(self.jobs[1]);
+        let view = self.view().await;
+        let (row, _) = (view.get_typed(&TAKEOVERS, &id).expect("read")).expect("a row");
+        row
+    }
+
+    /// Scope 1's takeover row changed by `change` and written back, or deleted when `change`
+    /// answers false.
+    async fn write_takeover(&self, change: impl FnOnce(&mut Takeover) -> bool) {
+        let id = TakeoverId::for_job(self.jobs[1]);
+        let mut row = self.takeover_row().await;
+        let keep = change(&mut row);
+        self.write(|batch| {
+            if keep {
+                batch.put_typed(&TAKEOVERS, &id, &row).expect("row");
+            } else {
+                batch.delete_typed(&TAKEOVERS, &id);
+            }
+        })
+        .await;
+    }
+}
+
+/// Row Z8, the takeover row (a): a write of a window's takeover row after the notice that
+/// leaves it `silencing` is no hazard. The silence call reads the row itself, requires its
+/// state and expects that revision in the commit, so the commit goes through and the done row
+/// builds on the newest row: a field the commit does not set (`sequence`) keeps the value that
+/// write gave it.
 #[tokio::test]
-async fn z8_a_takeover_row_written_after_the_notice_refuses_the_commit() {
-    written_after_the_notice("takeover").await;
+async fn z8_a_takeover_row_still_silencing_after_the_notice_commits_on_its_newest_value() {
+    let lab = Lab::new(Setup {
+        scopes: 2,
+        ..Setup::default()
+    })
+    .await;
+    lab.notice().await.expect("noticed");
+    lab.write_takeover(|row| {
+        row.sequence = 4_711;
+        true
+    })
+    .await;
+    lab.quiet().await;
+    lab.quiet().await;
+    lab.silence().await.expect("committed");
+    lab.assert_committed().await;
+    let row = lab.takeover_row().await;
+    assert_eq!((row.state, row.sequence), (TakeoverState::Done, 4_711));
+}
+
+/// Row Z8, the takeover row (b): a row moved out of `silencing` (here `reverted`) or deleted
+/// after the notice refuses the commit as a window not where the call needs it
+/// (`migrate.takeover.state`, `state=not_silencing`), and nothing is written.
+#[tokio::test]
+async fn z8_a_takeover_row_moved_or_deleted_after_the_notice_refuses_the_commit() {
+    for deleted in [false, true] {
+        let lab = Lab::new(Setup {
+            scopes: 2,
+            ..Setup::default()
+        })
+        .await;
+        lab.notice().await.expect("noticed");
+        lab.write_takeover(|row| {
+            row.state = TakeoverState::Reverted;
+            !deleted
+        })
+        .await;
+        lab.quiet().await;
+        lab.quiet().await;
+        let before = lab.revision().await;
+        let (code, status, params) = refusal(lab.silence().await);
+        assert_eq!(
+            (
+                code.as_str(),
+                status,
+                params.get("state").map(String::as_str)
+            ),
+            (STATE, 409, Some("not_silencing")),
+            "deleted {deleted}: {params:?}"
+        );
+        assert_eq!(lab.revision().await, before, "deleted {deleted}");
+        assert_eq!(lab.audits(SCOPE_TAKEOVER.as_str()).await, 0);
+        assert!(
+            lab.job_states()
+                .await
+                .iter()
+                .all(|state| *state == JobState::Waiting)
+        );
+    }
+}
+
+/// Row Z8, the takeover row (c): a write of the row between the silence call's own read and
+/// its commit (the engine's store lets it in before its first proposal) refuses the commit
+/// on the revision it read: `reason=changed`, everything pending.
+#[tokio::test]
+async fn z8_a_takeover_row_written_inside_the_silence_call_refuses_the_commit() {
+    let lab = Lab::new(Setup {
+        scopes: 2,
+        ..Setup::default()
+    })
+    .await;
+    lab.notice().await.expect("noticed");
+    lab.quiet().await;
+    lab.quiet().await;
+    let probe = Arc::new(Probe {
+        inner: (*lab.store).clone(),
+        ..Probe::default()
+    });
+    let engine = lab.engine_over(Arc::clone(&probe) as Arc<dyn Store>, &lab.service);
+    let calls = Silence::new(engine, Arc::clone(&lab.service), lab.writer.clone());
+    let (table, key) = lab.named("takeover");
+    let view = lab.view().await;
+    let value = (view.get(&table, &key).expect("read"))
+        .expect("a row")
+        .value;
+    drop(view);
+    let (store, admin) = (Arc::clone(&lab.store), lab.admin.clone());
+    probe.before_next(Box::pin(async move {
+        let mut batch = WriteBatch::for_request(&admin);
+        batch.put(table, key, Bytes::from(value.to_vec()));
+        store.propose(batch).await.expect("written");
+    }));
+    assert_eq!(
+        reason(calls.silence(&lab.cx(), lab.run, None).await),
+        (STATE.to_owned(), Some("changed".to_owned()))
+    );
+    lab.assert_pending().await;
+}
+
+/// Row Z8, the takeover row (d): a row grown after the notice past the store's limit, still
+/// `silencing`, is in the commit's own batch, so the store refuses the commit for its size.
+#[tokio::test]
+async fn z8_a_takeover_row_grown_past_the_limit_refuses_the_commit_for_its_size() {
+    let lab = Lab::new(Setup::default()).await;
+    lab.notice().await.expect("noticed");
+    let id = TakeoverId::for_job(lab.jobs[0]);
+    let view = lab.view().await;
+    let (mut row, _) = (view.get_typed(&TAKEOVERS, &id).expect("read")).expect("a row");
+    drop(view);
+    // Under a mirror the window does not bind, so the evidence does not read it.
+    row.restore.insert(MirrorId::generate(), v6(20_000));
+    lab.write(|batch| {
+        batch.put_typed(&TAKEOVERS, &id, &row).expect("row");
+    })
+    .await;
+    lab.quiet().await;
+    lab.quiet().await;
+    let meter = Meter::over(&lab.store);
+    meter.report(256 * 1024);
+    meter.enforce();
+    let calls = lab.metered(&meter);
+    let (code, status, _) = refusal(calls.silence(&lab.cx(), lab.run, None).await);
+    assert_eq!((code.as_str(), status), (TOO_LARGE, 413));
+    lab.assert_pending().await;
 }
 
 /// Z8's case `what`: the row it names written after the notice, then the silence call.
