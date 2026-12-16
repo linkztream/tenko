@@ -79,7 +79,7 @@
 //! Package P0 of T5 (its frozen contract, section 4.0 and the row N1 it takes from P2b): the
 //! notice counts the bytes of the commit that follows it and refuses a window the store would
 //! refuse for its size, before Windows is told to be silent. The engine of these tests runs
-//! over [`Meter`], a store that reports a limit the test sets and records every batch.
+//! over [`Probe::over`], a store that reports a limit the test sets and records every batch.
 //!
 //! | Row | Given | Action | Expected |
 //! |---|---|---|---|
@@ -295,15 +295,58 @@ impl tenko_auth::clock::Clock for Shared {
 type Hook = Pin<Box<dyn Future<Output = ()> + Send>>;
 
 /// The writer's store: before its first proposal after [`Probe::before_next`], a hook runs.
+/// Made by [`Probe::over`], the store of a test's engine: it also reports the limit the test
+/// sets, records every batch proposed through it, and, once told to, refuses a batch above
+/// that limit as a store does, before the batch reaches the store.
 #[derive(Default)]
 struct Probe {
     inner: MemStore,
     hook: Mutex<Option<Hook>>,
+    /// The limit reported; 0, the writer's store: the inner store's, and nothing recorded.
+    limit: AtomicUsize,
+    enforce: AtomicBool,
+    batches: Mutex<Vec<WriteBatch>>,
 }
 
 impl Probe {
+    /// A probe over `store`'s data, reporting the default limit and refusing nothing.
+    fn over(store: &MemStore) -> Arc<Self> {
+        Arc::new(Self {
+            inner: store.clone(),
+            limit: AtomicUsize::new(CoalescerConfig::default().max_batch_bytes),
+            ..Self::default()
+        })
+    }
+
     fn before_next(&self, hook: Hook) {
         *self.hook.lock().unwrap_or_else(PoisonError::into_inner) = Some(hook);
+    }
+
+    fn report(&self, limit: usize) {
+        self.limit.store(limit, Ordering::SeqCst);
+    }
+
+    fn enforce(&self) {
+        self.enforce.store(true, Ordering::SeqCst);
+    }
+
+    fn batches(&self) -> Vec<WriteBatch> {
+        self.batches
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// The last batch proposed with an audit of `action`.
+    fn with_audit(&self, action: &str) -> WriteBatch {
+        (self.batches().into_iter().rev())
+            .find(|batch| {
+                batch
+                    .audit
+                    .iter()
+                    .any(|draft| draft.action.as_str() == action)
+            })
+            .unwrap_or_else(|| panic!("no batch audits {action}"))
     }
 }
 
@@ -317,6 +360,12 @@ impl Store for Probe {
             .take();
         if let Some(hook) = hook {
             hook.await;
+        }
+        if self.limit.load(Ordering::SeqCst) != 0 {
+            (self.batches.lock().unwrap_or_else(PoisonError::into_inner)).push(batch.clone());
+        }
+        if self.enforce.load(Ordering::SeqCst) {
+            batch.validate(self.max_batch_bytes())?;
         }
         self.inner.propose(batch).await
     }
@@ -343,6 +392,13 @@ impl Store for Probe {
 
     fn leadership(&self) -> tokio::sync::watch::Receiver<Option<Leadership>> {
         self.inner.leadership()
+    }
+
+    fn max_batch_bytes(&self) -> usize {
+        match self.limit.load(Ordering::SeqCst) {
+            0 => self.inner.max_batch_bytes(),
+            limit => limit,
+        }
     }
 }
 
@@ -2772,94 +2828,6 @@ const NOTE_TERM: usize = tenko_jobs::MAX_NOTE_BYTES + 64;
 /// The store's error for a batch above its limit.
 const TOO_LARGE: &str = "sys.store.batch_too_large";
 
-/// The store of the P0 tests' engine: it reports the limit the test sets, records every
-/// batch proposed through it, and, once told to, refuses a batch above that limit as a store
-/// does, before the batch reaches the store.
-#[derive(Default)]
-struct Meter {
-    inner: MemStore,
-    limit: AtomicUsize,
-    enforce: AtomicBool,
-    batches: Mutex<Vec<WriteBatch>>,
-}
-
-impl Meter {
-    /// A meter over `store`'s data, reporting the default limit and refusing nothing.
-    fn over(store: &MemStore) -> Arc<Self> {
-        Arc::new(Self {
-            inner: store.clone(),
-            limit: AtomicUsize::new(CoalescerConfig::default().max_batch_bytes),
-            ..Self::default()
-        })
-    }
-
-    fn report(&self, limit: usize) {
-        self.limit.store(limit, Ordering::SeqCst);
-    }
-
-    fn enforce(&self) {
-        self.enforce.store(true, Ordering::SeqCst);
-    }
-
-    fn batches(&self) -> Vec<WriteBatch> {
-        self.batches
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
-    }
-
-    /// The last batch proposed with an audit of `action`.
-    fn with_audit(&self, action: &str) -> WriteBatch {
-        (self.batches().into_iter().rev())
-            .find(|batch| {
-                batch
-                    .audit
-                    .iter()
-                    .any(|draft| draft.action.as_str() == action)
-            })
-            .unwrap_or_else(|| panic!("no batch audits {action}"))
-    }
-}
-
-#[async_trait::async_trait]
-impl Store for Meter {
-    async fn propose(&self, batch: WriteBatch) -> Result<Committed, StoreError> {
-        (self.batches.lock().unwrap_or_else(PoisonError::into_inner)).push(batch.clone());
-        if self.enforce.load(Ordering::SeqCst) {
-            batch.validate(self.limit.load(Ordering::SeqCst))?;
-        }
-        self.inner.propose(batch).await
-    }
-
-    async fn read(&self, consistency: ReadConsistency) -> Result<Arc<dyn ReadView>, StoreError> {
-        self.inner.read(consistency).await
-    }
-
-    fn watch(
-        &self,
-        from: Option<Revision>,
-        filter: WatchFilter,
-    ) -> Result<ChangeStream, StoreError> {
-        self.inner.watch(from, filter)
-    }
-
-    fn register_index(&self, index: Arc<dyn DerivedIndex>) -> Result<(), StoreError> {
-        self.inner.register_index(index)
-    }
-
-    fn status(&self) -> StoreStatus {
-        self.inner.status()
-    }
-
-    fn leadership(&self) -> tokio::sync::watch::Receiver<Option<Leadership>> {
-        self.inner.leadership()
-    }
-
-    fn max_batch_bytes(&self) -> usize {
-        self.limit.load(Ordering::SeqCst)
-    }
-}
-
 /// The exact terms of the count as the notice reads them, summed over the window's jobs: B,
 /// the job records; C, the scope rows; D, one precondition per zone step 1 found; E, the
 /// targets each job audit names.
@@ -3009,7 +2977,7 @@ fn skipped(k: usize, leases: usize, name_len: usize) -> Vec<String> {
 
 impl Lab {
     /// The package's calls over an engine on `meter`, with the takeover job's handlers.
-    fn metered(&self, meter: &Arc<Meter>) -> Silence {
+    fn metered(&self, meter: &Arc<Probe>) -> Silence {
         let engine = self.engine_over(Arc::clone(meter) as Arc<dyn Store>, &self.service);
         Silence::new(engine, Arc::clone(&self.service), self.writer.clone())
     }
@@ -3101,7 +3069,7 @@ async fn z1_the_count_adds_no_batch_to_the_notice() {
         ..Setup::default()
     })
     .await;
-    let meter = Meter::over(&lab.store);
+    let meter = Probe::over(&lab.store);
     let calls = lab.metered(&meter);
     calls.notice(&lab.cx(), lab.run).await.expect("noticed");
     let batches = meter.batches();
@@ -3125,7 +3093,7 @@ async fn z2_a_commit_above_the_limit_refuses_the_notice_with_its_size_and_parts(
         ..Setup::default()
     })
     .await;
-    let meter = Meter::over(&lab.store);
+    let meter = Probe::over(&lab.store);
     let calls = lab.metered(&meter);
     let terms = Terms::read(lab.view().await.as_ref(), &lab.jobs);
     let before = (lab.revision().await, lab.all_audits().await);
@@ -3177,7 +3145,7 @@ async fn z3_a_count_at_the_limit_lets_the_notice_go_on() {
         ..Setup::default()
     })
     .await;
-    let meter = Meter::over(&lab.store);
+    let meter = Probe::over(&lab.store);
     let calls = lab.metered(&meter);
     meter.report(1);
     let size = counted(calls.notice(&lab.cx(), lab.run).await, 1, 2);
@@ -3224,7 +3192,7 @@ async fn z4_the_measured_window_is_refused_at_the_notice() {
 async fn measured(lab: &Lab, on: &[IrBinding]) {
     lab.clock.advance(Duration::from_nanos(123_456_789));
     lab.push_all(on).await;
-    let meter = Meter::over(&lab.store);
+    let meter = Probe::over(&lab.store);
     let calls = lab.metered(&meter);
     let session = lab.session();
     let now = || session.clone().at(lab.clock.now());
@@ -3354,7 +3322,7 @@ async fn z6_the_commit_audits_the_silence_with_its_note() {
             ..Setup::default()
         })
         .await;
-        let meter = Meter::over(&lab.store);
+        let meter = Probe::over(&lab.store);
         let calls = lab.metered(&meter);
         calls.notice(&lab.cx(), lab.run).await.expect("noticed");
         lab.quiet().await;
@@ -3390,7 +3358,7 @@ async fn z7_a_second_notice_is_not_counted_again() {
         ..Setup::default()
     })
     .await;
-    let meter = Meter::over(&lab.store);
+    let meter = Probe::over(&lab.store);
     let calls = lab.metered(&meter);
     let first = calls.notice(&lab.cx(), lab.run).await.expect("noticed");
     meter.report(1);
@@ -3517,12 +3485,8 @@ async fn z8_a_takeover_row_written_inside_the_silence_call_refuses_the_commit() 
     lab.notice().await.expect("noticed");
     lab.quiet().await;
     lab.quiet().await;
-    let probe = Arc::new(Probe {
-        inner: (*lab.store).clone(),
-        ..Probe::default()
-    });
-    let engine = lab.engine_over(Arc::clone(&probe) as Arc<dyn Store>, &lab.service);
-    let calls = Silence::new(engine, Arc::clone(&lab.service), lab.writer.clone());
+    let probe = Probe::over(&lab.store);
+    let calls = lab.metered(&probe);
     lab.touch_before_next(&probe, "takeover").await;
     assert_eq!(
         reason(calls.silence(&lab.cx(), lab.run, None).await),
@@ -3549,7 +3513,7 @@ async fn z8_a_takeover_row_grown_past_the_limit_refuses_the_commit_for_its_size(
     .await;
     lab.quiet().await;
     lab.quiet().await;
-    let meter = Meter::over(&lab.store);
+    let meter = Probe::over(&lab.store);
     meter.report(256 * 1024);
     meter.enforce();
     let calls = lab.metered(&meter);
@@ -3602,7 +3566,7 @@ async fn z8_a_scope_row_grown_past_the_limit_refuses_the_commit_for_its_size() {
             .expect("scope");
     })
     .await;
-    let meter = Meter::over(&lab.store);
+    let meter = Probe::over(&lab.store);
     meter.report(256 * 1024);
     meter.enforce();
     let calls = lab.metered(&meter);
@@ -3673,12 +3637,8 @@ async fn n1_a_scope_or_zone_written_while_the_notice_runs_refuses_it() {
             ..Setup::default()
         })
         .await;
-        let probe = Arc::new(Probe {
-            inner: (*lab.store).clone(),
-            ..Probe::default()
-        });
-        let engine = lab.engine_over(Arc::clone(&probe) as Arc<dyn Store>, &lab.service);
-        let calls = Silence::new(engine, Arc::clone(&lab.service), lab.writer.clone());
+        let probe = Probe::over(&lab.store);
+        let calls = lab.metered(&probe);
         lab.touch_before_next(&probe, what).await;
         refused_as_changed(&lab, what, calls.notice(&lab.cx(), lab.run).await).await;
     }
