@@ -166,6 +166,21 @@ pub struct DhcpStatus {
     pub relays: crate::relay::RelayReport,
     /// The limits in force and their refusals ([`crate::limits`]).
     pub limits: crate::limits::LimitReport,
+    // WP14.2 T4d-a: the warning `dhcp.role.lagging`.
+    /// While the role decides on an image the store has left: its oldest change set not
+    /// applied (a pending reset included) waited more than 60 s, or the lease fence warned
+    /// within 600 s. Always none yet: the shape the builder fills.
+    pub lagging: Option<Lagging>,
+}
+
+/// Why the role decides on an image the store has left ([`DhcpStatus::lagging`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Lagging {
+    /// Seconds the oldest change set of the role's tables that the role has not applied
+    /// has waited.
+    pub behind_secs: u64,
+    /// The scopes whose lease changes the fence warned about within 600 s.
+    pub scopes: Vec<tenko_core::PrefixId>,
 }
 
 /// A node's DHCP role as the API reaches it: locally in Phase 3.
@@ -233,6 +248,13 @@ impl LocalNode {
     /// The lease table.
     pub fn leases(&self) -> &SharedLeases {
         &self.leases
+    }
+
+    // WP14.2 T4d-a: a follower that stopped, for the tests of `dhcp.role.lagging`.
+    /// While `held`, the follower takes nothing from its feed, as one that stopped; a
+    /// release lets it catch up. Does nothing yet: the shape the builder fills.
+    pub fn hold_follower(&self, held: bool) {
+        let _ = held;
     }
 
     // WP9.1: the DHCPv6 side.
@@ -632,6 +654,7 @@ impl DhcpNode for LocalNode {
             limits: server.as_ref().map_or_else(Default::default, |server| {
                 server.guard().limit_report(image.as_deref())
             }),
+            lagging: None,
         }
     }
 

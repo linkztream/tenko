@@ -383,6 +383,11 @@ pub const DHCP_ROLE_STORE_REFUSED: &str = tenko_dhcp::lease::refusal::FINDING;
 /// (ADR 0030).
 pub const DHCP_ROLE_DERIVED_DROPPED: &str = tenko_dhcp::lease::derived::FINDING;
 
+// WP14.2 T4d-a: the warning of a role that decides on an image the store has left.
+/// Warning code of a `dhcp` role that decides on an image the store has left
+/// ([`tenko_dhcp::role::DhcpStatus::lagging`]). Not raised yet: the shape the builder fills.
+pub const DHCP_ROLE_LAGGING: &str = "dhcp.role.lagging";
+
 /// Warning code of a profile that expects conflict detection while no `probe` role runs
 /// (TGL-16 under Hardened).
 pub const DHCP_PROBE_MISSING: &str = "dhcp.probe.missing";

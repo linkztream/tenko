@@ -186,6 +186,7 @@ fn status(serving: bool, revision: Revision, started: Timestamp) -> DhcpStatus {
         server_duid: None,
         relays: tenko_dhcp::relay::RelayReport::default(),
         limits: tenko_dhcp::limits::LimitReport::default(),
+        lagging: None,
     }
 }
 

@@ -79,6 +79,10 @@ use crate::store::{CommitError, Completion, LeaseStore, SubmitError, Ticket};
 
 /// The committer's limits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(
+    unpredictable_function_pointer_comparisons,
+    reason = "two settings compare equal only with the same clock; a test gives its own"
+)]
 pub struct CommitSettings {
     /// Changes the hand-off queue holds; a full queue drops the request (`queue`). E32: the
     /// role starts it at the room of the image ([`crate::sizing`]), this value its cap.
@@ -92,6 +96,10 @@ pub struct CommitSettings {
     pub retry_after: Duration,
     /// The asynchronous writer of the derived rows (ADR 0030).
     pub derived: DerivedSettings,
+    // WP14.2 T4d-a: the clock of the fence's warning and the role's lag warning.
+    /// The clock of the timers of the lease fence's warning and of the role's warning
+    /// `dhcp.role.lagging`; a test gives its own. Not read yet: the shape the builder fills.
+    pub now: fn() -> std::time::Instant,
 }
 
 impl Default for CommitSettings {
@@ -102,6 +110,7 @@ impl Default for CommitSettings {
             commit_wait: Duration::from_secs(2),
             retry_after: Duration::from_secs(1),
             derived: DerivedSettings::default(),
+            now: std::time::Instant::now,
         }
     }
 }
