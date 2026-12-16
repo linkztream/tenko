@@ -359,13 +359,16 @@ pub struct PendingFingerprint {
     pub architecture: Option<u16>,
 }
 
+/// The most octets of option 82 a lease keeps: one instance's.
+pub const MAX_RELAY_INFO: usize = 255;
+
 /// What the relay said, in fixed-capacity form: `giaddr` and option 82 as received.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PendingRelay {
     /// `giaddr`.
     pub giaddr: Ipv4Addr,
     /// Option 82's data.
-    pub raw: InlineBytes<255>,
+    pub raw: InlineBytes<MAX_RELAY_INFO>,
 }
 
 /// A lease change as the DORA path builds it: no field on the heap. The committer

@@ -49,10 +49,7 @@ use super::{
 use crate::{
     class::Facts,
     image::ConfigImage,
-    v4::{
-        BOOTREQUEST, EncodeError, MAX_DATAGRAM_LEN, Message, MessageBuilder, MessageType,
-        RelayAgentInfo, code,
-    },
+    v4::{BOOTREQUEST, EncodeError, Message, MessageBuilder, MessageType, RelayAgentInfo, code},
 };
 
 /// The prefix of option 60 of PXE firmware and iPXE.
@@ -186,7 +183,7 @@ fn answer(request: Option<MessageType>, action: Action) -> Answer {
     reason = "the request's checks in the order the module comment gives them, top to bottom"
 )]
 pub fn proxy(ctx: &Context<'_>, received: &Received<'_>, scratch: &mut Scratch) -> Answer {
-    let mut joined = [0u8; MAX_DATAGRAM_LEN]; // RFC 3396: split options read as one value
+    let mut joined = None; // RFC 3396: split options read as one value
     let Ok(message) = Message::parse(received.bytes).and_then(|m| m.join(&mut joined)) else {
         return answer(None, Action::Drop(DropReason::Malformed));
     };

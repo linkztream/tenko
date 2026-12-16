@@ -91,7 +91,7 @@ pub use self::{
     offers::{OfferBook, OfferTable},
     select::Selector,
 };
-use super::{BOOTREQUEST, MAX_DATAGRAM_LEN, Message, MessageBuilder, MessageType, RelayAgentInfo};
+use super::{BOOTREQUEST, Message, MessageBuilder, MessageType, RelayAgentInfo};
 // WP8.4: the classes and policies of the request.
 use crate::class::{Decision, Facts};
 use crate::{
@@ -370,7 +370,7 @@ fn dropped(request: Option<MessageType>, reason: DropReason, selector: Selector)
 /// Handles one received datagram: the reply in `scratch.reply`, the lease change in
 /// `scratch.change`, and what to do with them.
 pub fn handle(ctx: &Context<'_>, received: &Received<'_>, scratch: &mut Scratch) -> Answer {
-    let mut joined = [0u8; MAX_DATAGRAM_LEN]; // RFC 3396: split options read as one value
+    let mut joined = None; // RFC 3396: split options read as one value
     let Ok(message) = Message::parse(received.bytes).and_then(|m| m.join(&mut joined)) else {
         return answer(None, Action::Drop(DropReason::Malformed));
     };

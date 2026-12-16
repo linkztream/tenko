@@ -172,17 +172,37 @@ fn build_reply(message: &Message<'_>) {
     assert_eq!(first.code, code::MESSAGE_TYPE);
 }
 
-/// RFC 3396: the joined message fits a buffer of the datagram's length (option 52 in
-/// several instances is the one refusal), and every option reads as the concatenation of
-/// its instances, so no reader of a joined message can see another value.
+/// RFC 3396: the joined message fits the receive buffer (option 52 in several instances,
+/// and option 61 or 82 joined longer than a lease keeps, are the refusals), and every
+/// option reads as the concatenation of its instances, so no reader of a joined message can
+/// see another value.
 fn check_joined(message: &Message<'_>, len: usize) {
-    let mut buf = vec![0u8; len];
+    let mut buf = None;
+    let mut concatenated = vec![0u8; len];
     let joined = match message.join(&mut buf) {
         Ok(joined) => joined,
         Err(DecodeError::Split { code: code::OVERLOAD }) => return,
+        Err(DecodeError::BadLength { code, len: joined_len })
+            if matches!(code, code::CLIENT_IDENTIFIER | code::RELAY_AGENT_INFORMATION) =>
+        {
+            let whole = message.option_data(code, &mut concatenated);
+            assert!(joined_len > 255, "option {code} refused at {joined_len} octets");
+            assert_eq!(whole.map(|value| value.map(<[u8]>::len)), Ok(Some(joined_len)));
+            return;
+        }
         Err(error) => panic!("the joined options exceed their datagram: {error:?}"),
     };
-    let mut concatenated = vec![0u8; len];
+    assert_eq!(
+        buf.is_some(),
+        message.options().map_while(Result::ok).enumerate().any(|(at, option)| {
+            message
+                .options()
+                .map_while(Result::ok)
+                .skip(at + 1)
+                .any(|other| other.code == option.code)
+        }),
+        "the buffer is filled exactly when an option repeats"
+    );
     for option in 1..code::END {
         assert_eq!(
             joined.option(option),

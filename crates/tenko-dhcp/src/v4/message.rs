@@ -3,9 +3,12 @@
 
 use std::{fmt, net::Ipv4Addr};
 
+use tenko_core::dhcp::lease::MAX_CLIENT_ID;
+
 use super::{
     CHADDR_LEN, DEFAULT_MAX_LEN, DecodeError, FILE_LEN, FLAG_BROADCAST, HTYPE_ETHERNET,
-    IP_UDP_HEADERS_LEN, MAGIC_COOKIE, MIN_DATAGRAM_LEN, OPTIONS_START, SNAME_LEN, code,
+    IP_UDP_HEADERS_LEN, MAGIC_COOKIE, MAX_DATAGRAM_LEN, MIN_DATAGRAM_LEN, OPTIONS_START, SNAME_LEN,
+    code,
     name::DomainSearch,
     offset,
     option::{
@@ -13,6 +16,7 @@ use super::{
         RelayAgentInfo, Routes, UserClass, VendorClasses, VendorInfos,
     },
 };
+use crate::lease::MAX_RELAY_INFO;
 
 /// Where an option was found: the `options` field, or `file` and `sname` when option 52
 /// lends them to options.
@@ -107,47 +111,70 @@ impl<'a> Message<'a> {
     /// [`Message::option_data`] and every typed accessor then return the joined value, so
     /// that no two readers of the message see different values. Instances after a
     /// malformed option are not seen, as for every accessor. The joined values are part of
-    /// the datagram, so a buffer of the datagram's length always holds them. Nothing is
-    /// copied when no option is split.
+    /// the datagram, so a buffer of the datagram's length always holds them. A message
+    /// that repeats no option costs one walk: `buf` stays `None` and nothing is copied.
     ///
     /// # Errors
     ///
     /// [`DecodeError::Split`] for option 52 in several instances: it says where the
-    /// options are, so it is never joined. [`DecodeError::BufferTooSmall`] when the joined
-    /// values (three octets more per option) do not fit into `buf`.
-    pub fn join<'b>(&self, buf: &'b mut [u8]) -> Result<Message<'b>, DecodeError>
+    /// options are, so it is never joined. [`DecodeError::BadLength`] for option 61 or 82
+    /// joined longer than a lease keeps of it ([`MAX_CLIENT_ID`],
+    /// [`MAX_RELAY_INFO`]): cut, it would be another client's identity or relay data that
+    /// no longer parses. [`DecodeError::BufferTooSmall`] when the joined values (three
+    /// octets more per option) do not fit into `buf`.
+    pub fn join<'b>(
+        &self,
+        buf: &'b mut Option<[u8; MAX_DATAGRAM_LEN]>,
+    ) -> Result<Message<'b>, DecodeError>
     where
         'a: 'b,
     {
-        let mut count = [0u16; 256];
-        let mut total = [0usize; 256];
+        // The cheap pass: a bit per code, set in `repeated` at the second instance.
+        let mut seen = [0u64; 4];
+        let mut repeated = [0u64; 4];
         for item in self.options() {
             let Ok(option) = item else { break };
-            let at = usize::from(option.code);
-            count[at] = count[at].saturating_add(1);
-            total[at] += option.data.len();
+            let (word, bit) = (usize::from(option.code >> 6), 1u64 << (option.code & 63));
+            repeated[word] |= seen[word] & bit;
+            seen[word] |= bit;
         }
-        if count[usize::from(code::OVERLOAD)] > 1 {
+        if repeated == [0; 4] {
+            return Ok(*self);
+        }
+        let repeats = |code: u8| repeated[usize::from(code >> 6)] & (1u64 << (code & 63)) != 0;
+        if repeats(code::OVERLOAD) {
             return Err(DecodeError::Split {
                 code: code::OVERLOAD,
             });
         }
-        let needed: usize = (0..256)
-            .filter(|&at| count[at] > 1)
-            .map(|at| 3 + total[at])
-            .sum();
-        if needed == 0 {
-            return Ok(*self);
+        let mut total = [0usize; 256];
+        for item in self.options() {
+            let Ok(option) = item else { break };
+            if repeats(option.code) {
+                total[usize::from(option.code)] += option.data.len();
+            }
         }
+        for (code, max) in [
+            (code::CLIENT_IDENTIFIER, MAX_CLIENT_ID),
+            (code::RELAY_AGENT_INFORMATION, MAX_RELAY_INFO),
+        ] {
+            let len = total[usize::from(code)];
+            if len > max {
+                return Err(DecodeError::BadLength { code, len });
+            }
+        }
+        let needed: usize = (0..=u8::MAX)
+            .filter(|&code| repeats(code))
+            .map(|code| 3 + total[usize::from(code)])
+            .sum();
+        let buf = buf.insert([0; MAX_DATAGRAM_LEN]);
         if needed > buf.len() {
             return Err(DecodeError::BufferTooSmall { needed });
         }
         // Each joined value's header, then `total` turns into where its next octets go.
         let mut end = 0;
-        for (at, code) in (0..=u8::MAX).enumerate() {
-            if count[at] < 2 {
-                continue;
-            }
+        for code in (0..=u8::MAX).filter(|&code| repeats(code)) {
+            let at = usize::from(code);
             let len =
                 u16::try_from(total[at]).map_err(|_| DecodeError::BufferTooSmall { needed })?;
             buf[end] = code;
@@ -158,10 +185,10 @@ impl<'a> Message<'a> {
         }
         for item in self.options() {
             let Ok(option) = item else { break };
-            let at = usize::from(option.code);
-            if count[at] < 2 {
+            if !repeats(option.code) {
                 continue;
             }
+            let at = usize::from(option.code);
             buf[total[at]..total[at] + option.data.len()].copy_from_slice(option.data);
             total[at] += option.data.len();
         }
