@@ -6,15 +6,12 @@
 //! | Rule | Reads |
 //! |---|---|
 //! | [`open_job_targeting`] | the `jobs.by_state` rows of the states not final, one `jobs.by_target` point read for each, and the record of a hit |
-//! | [`open_job_targets`] | the `jobs.by_state` rows of the states not final and the record of each |
 //! | [`governing_row`] | every row of `migrate.takeovers` (never purged) |
 //! | [`scope_held`] | the first and the third above; for a `silencing` or `reverted` row the `jobs.by_target` row of the prefix and the row's job, then the prefix, the default VRF's two name rows and its `ipam.prefix_cidrs` row of the network |
 //!
 //! A job submitted after a writer's read and landing alone changes no row the writer expects,
 //! so the writer's commit is not refused: the known gap of a person's scope write. A start
 //! batch that rewrites each scope row of its window would close it.
-
-use std::collections::BTreeMap;
 
 use tenko_core::{
     JobId, ObjectRef, PrefixId, Revision, VrfId,
@@ -32,9 +29,6 @@ use tenko_jobs::{
 use tenko_store::{KeyRange, ReadView, ReadViewExt, StoreError};
 
 use crate::tables::{PREFIX_CIDRS, PREFIXES, TENANT_NAMES, VRF_NAMES};
-
-/// The job kinds that hold: a takeover and its revert.
-const KINDS: [&str; 2] = [TAKEOVER, REVERT];
 
 /// The governing takeover row of the scope `cidr`: among the rows of `migrate.takeovers`
 /// whose `scope` is `cidr`, every `RolledBack` row ignored (a rolled-back window restored the
@@ -81,7 +75,7 @@ pub fn open_job_targeting(
     view: &dyn ReadView,
     target: &ObjectRef,
 ) -> Result<Option<JobId>, StoreError> {
-    let kinds = KINDS.map(JobKind::from_static);
+    let kinds = [TAKEOVER, REVERT].map(JobKind::from_static);
     for state in JobState::ALL
         .into_iter()
         .filter(|state| !state.is_terminal())
@@ -97,22 +91,6 @@ pub fn open_job_targeting(
         }
     }
     Ok(None)
-}
-
-/// Every object an open takeover or revert job targets, with one such job: what
-/// [`open_job_targeting`] answers for each object, read once for many objects.
-///
-/// # Errors
-///
-/// The store's error.
-pub fn open_job_targets(view: &dyn ReadView) -> Result<BTreeMap<ObjectRef, JobId>, StoreError> {
-    let mut targets = BTreeMap::new();
-    for job in tenko_jobs::query::open_jobs(view, &KINDS.map(JobKind::from_static))? {
-        for target in job.spec.targets {
-            targets.entry(target).or_insert(job.id);
-        }
-    }
-    Ok(targets)
 }
 
 /// Whether the job `id` was submitted with `target` among its targets.
@@ -210,7 +188,13 @@ pub fn held_detail(cidr: ipnet::IpNet, reason: &str) -> String {
         format!(
             "{cidr} was reverted to its source server: its scope is not switched on, created, deleted or moved to another network"
         )
+    } else if reason == "job" {
+        format!(
+            "an open takeover or revert job of {cidr} holds it (see that network's job under Jobs): it cannot be changed while the job is open"
+        )
     } else {
-        format!("a takeover holds {cidr} ({reason}): it cannot be changed while the hold stands")
+        format!(
+            "a takeover of {cidr} holds it ({reason}; see the takeover or revert job of that network under Jobs): it cannot be changed while the hold stands"
+        )
     }
 }

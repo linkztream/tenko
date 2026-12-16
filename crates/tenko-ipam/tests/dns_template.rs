@@ -589,3 +589,30 @@ async fn a_reverse_zone_below_a_held_one_takes_only_the_values_the_held_one_has(
         assert_eq!(lab.servers(apex).await, ["ns2.example.test"], "{apex}");
     }
 }
+
+/// A queued job whose record does not decode, whose state no other read of the plan
+/// decodes, and which targets a reverse zone, does not stop the plan while no zone is to
+/// change: the plan asks for a zone's job only for a zone it would adopt or change.
+#[tokio::test]
+async fn an_undecodable_open_job_stops_no_plan_while_no_zone_is_to_change() {
+    let lab = lab().await;
+    lab.zone("a.example.test", "ns1.example.test").await;
+    lab.network("192.0.2.0/24").await;
+    lab.actuate().await;
+    lab.actuate().await;
+    let id = tenko_core::JobId::generate();
+    let target = tenko_core::ObjectRef::from(lab.id_of(REVERSE).await);
+    let mut batch = WriteBatch::for_request(&person());
+    batch.put(JOBS.name().clone(), JOBS.key(&id), &b"\xffnot a job"[..]);
+    batch
+        .put_typed(&BY_STATE, &(JobState::Queued, id), &())
+        .expect("state");
+    batch
+        .put_typed(&BY_TARGET, &(target, id), &())
+        .expect("target");
+    lab.store.propose(batch).await.expect("the record");
+    let before = lab.state(REVERSE).await;
+    let report = lab.actuate().await;
+    assert_eq!(report.zones_followed, 0);
+    assert_eq!(lab.state(REVERSE).await, before);
+}
