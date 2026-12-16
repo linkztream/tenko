@@ -11,7 +11,7 @@
 //! | notice | step 1's window and reservation rules ([`check`]) | their codes |
 //! | notice | a newest push without bindings, or with none on | `migrate.takeover.no_final_push` (`unread`, `quiet`) |
 //! | notice | a budget under [`SILENCE_BUDGET_MIN`], a scope's own lease time unknown, a job's deadline before the budget's end; a commit that could exceed the store's batch limit | `migrate.takeover.budget` (`lease`, `unknown`, `job`, `size`) |
-//! | notice | a scope or zone row changed since step 1 | `migrate.takeover.state` (`changed`) |
+//! | notice | a scope or zone row changed since step 1, also while the notice runs | `migrate.takeover.state` (`changed`, `scope` or `zone`) |
 //! | both | an empty window; no notice, a row not `silencing`, a deadline unset | `migrate.takeover.state` |
 //! | silence | the two newest pushes of a window mirror are no evidence | `migrate.takeover.no_final_push` |
 //! | silence | an absent lease ending after [`ABSENT_GRACE_SECS`]; a new skip in the delta | `migrate.takeover.absent`, `migrate.takeover.skips` |
@@ -26,6 +26,7 @@ use std::{
     time::Duration,
 };
 
+use bytes::Bytes;
 use tenko_core::{
     Coded as _, CodedError, DelegationId, JobId, MirrorId, ObjectRef, RequestCtx, Revision,
     TableName, Timestamp,
@@ -48,7 +49,9 @@ use tenko_core::{
 use tenko_jobs::{
     Job, JobEngine, JobError, JobKind, JobState, StagedWrite, StepState, tables::JOBS,
 };
-use tenko_store::{ReadConsistency, ReadView, ReadViewExt as _, StoreError, WriteBatch};
+use tenko_store::{
+    FailedPrecondition, ReadConsistency, ReadView, ReadViewExt as _, StoreError, WriteBatch,
+};
 use tokio::sync::Mutex;
 
 use super::{
@@ -200,44 +203,84 @@ fn too_large(
     })
 }
 
+/// The refusal of `run` when its `what` (`scope` or `zone`) `name` is no longer at the
+/// revision step 1 read: step 1 keeps that revision, so no later call passes.
+fn changed(run: DelegationId, what: &str, name: String) -> CodedError {
+    let detail = format!(
+        "{run}: the {what} {name} changed since step 1 read it; cancel this window and start a \
+         new one"
+    );
+    CodedError::new(codes::TAKEOVER_STATE, 409, detail)
+        .with_param("id", run.to_string())
+        .with_param("state", "changed")
+        .with_param("reason", "changed")
+        .with_param(what, name)
+}
+
+/// The rows of step 1 the notice's batch expects at step 1's revisions, each with its
+/// [`changed`] refusal.
+type Expected = Vec<(TableName, Bytes, CodedError)>;
+
 /// The bytes of `member`'s rows that the commit puts or expects, as the store counts them:
 /// its job record, its scope row, and its zone preconditions with the targets its job audit
-/// names. Refused as `changed` when the scope row or a zone row of step 1 is no longer at the
-/// revision step 1 read.
+/// names. The scope row and every zone row of step 1 must still be at the revision step 1
+/// read, else [`changed`]; `batch` expects them there, so a write that lands before it
+/// commits refuses it, and `expected` keeps their refusals.
 fn commit_rows(
     view: &dyn ReadView,
-    run: DelegationId,
-    member: &Member,
-    checked: &Checked,
+    (run, member, checked): (DelegationId, &Member, &Checked),
+    batch: &mut WriteBatch,
+    expected: &mut Expected,
 ) -> Result<[usize; 3], CodedError> {
-    let changed = || refused_state(&run, "changed").with_param("reason", "changed");
     let row = |table: &TableName, key: &[u8]| {
         let found = view.get(table, key).map_err(store)?;
         let size =
             table.as_str().len() + key.len() + found.as_ref().map_or(0, |row| row.value.len());
         Ok::<_, CodedError>((size, found.map(|row| row.revision)))
     };
+    let mut expect = |table: &TableName, key: Bytes, (found, step_1), refusal| {
+        if found != Some(step_1) {
+            return Err(refusal);
+        }
+        batch.expect_version(table.clone(), key.clone(), Some(step_1));
+        expected.push((table.clone(), key, refusal));
+        Ok(())
+    };
     let (job, _) = row(JOBS.name(), &JOBS.key(&member.job.id))?;
-    let (scope, revision) = row(SCOPES.name(), &SCOPES.key(&checked.scope))?;
-    if revision != Some(checked.scope_rev) {
-        return Err(changed());
-    }
+    let key = SCOPES.key(&checked.scope);
+    let (scope, revision) = row(SCOPES.name(), &key)?;
+    let refusal = changed(run, "scope", member.params.scope.to_string());
+    expect(SCOPES.name(), key, (revision, checked.scope_rev), refusal)?;
     let targets = to_cbor(&member.job.spec.targets).map_err(|error| error.to_coded_error())?;
     let mut zones = targets.len();
     let forward = (checked.forward.iter()).map(|(zone, _, revision)| (zone, revision));
     for (zone, revision) in forward.chain(&checked.reverse) {
         let key = ZONES.key(zone);
-        if view
-            .get(ZONES.name(), &key)
-            .map_err(store)?
-            .map(|row| row.revision)
-            != Some(*revision)
-        {
-            return Err(changed());
-        }
+        let found = view.get(ZONES.name(), &key).map_err(store)?;
         zones += ZONES.name().as_str().len() + key.len() + 8;
+        let refusal = changed(run, "zone", zone.to_string());
+        expect(
+            ZONES.name(),
+            key,
+            (found.map(|row| row.revision), *revision),
+            refusal,
+        )?;
     }
     Ok([job, scope, zones])
+}
+
+/// The [`changed`] refusal of the first row of `expected` that `error` names as a failed
+/// precondition.
+fn changed_in(error: &JobError, expected: &Expected) -> Option<CodedError> {
+    let JobError::Store(StoreError::PreconditionFailed(failures)) = error else {
+        return None;
+    };
+    failures.iter().find_map(|failure| match failure {
+        FailedPrecondition::Version { table, key, .. } => (expected.iter())
+            .find(|(at, row, _)| at == table && row == key)
+            .map(|(.., refusal)| refusal.clone()),
+        FailedPrecondition::Counter { .. } => None,
+    })
 }
 
 #[allow(
@@ -593,9 +636,15 @@ impl Silence {
         let mut objects = Vec::new();
         let mut named = BTreeSet::new();
         let [mut jobs, mut scopes, mut zones] = [0; 3];
+        let mut expected = Expected::new();
         for member in &members {
             let (checked, adopted) = member.outputs()?;
-            let [job, scope, near] = commit_rows(view.as_ref(), run, member, &checked)?;
+            let [job, scope, near] = commit_rows(
+                view.as_ref(),
+                (run, member, &checked),
+                &mut batch,
+                &mut expected,
+            )?;
             jobs += job;
             scopes += scope;
             zones += near;
@@ -669,7 +718,9 @@ impl Silence {
         (self.engine)
             .set_manual_deadlines(&items(&members), deadline, cx, batch.into())
             .await
-            .map_err(job_error(run))?;
+            .map_err(|error| {
+                changed_in(&error, &expected).unwrap_or_else(|| job_error(run)(error))
+            })?;
         Ok(Notice {
             silencing_at: now,
             deadline,
