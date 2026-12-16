@@ -1090,6 +1090,86 @@ async fn a_validation_the_client_quota_stops_leaves_no_zone_bogus_for_others() {
     assert_eq!(validation.state, SecurityState::Secure, "{validation:?}");
 }
 
+#[tokio::test]
+async fn a_walk_past_the_cap_on_sub_queries_fails_closed_and_fails_no_zone() {
+    // The TXT 62 labels below example.test without its signature: the walk to the zone of
+    // the unsigned set asks the root's DNSKEY, two questions each for test and example.test,
+    // then one DS question per label: past the cap.
+    use crate::{
+        recurse::message::{self, Composed, types},
+        recursion::validator::Limit,
+        validate::chain::MAX_FETCHES,
+    };
+    let deep = 62;
+    assert!(5 + deep > usize::try_from(MAX_FETCHES).expect("cap"));
+    let keys = LabKeys::new();
+    let lab = harness(
+        &keys,
+        Variant {
+            deep,
+            ..Variant::default()
+        },
+    )
+    .await;
+    let labels: Vec<String> = (0..deep).map(|label| format!("l{label}")).collect();
+    let qname = name(&format!("{}.example.test", labels.join(".")));
+    let wire = qname.to_wire();
+    let resolved = lab
+        .engine
+        .resolve(Question {
+            qname: &wire,
+            qtype: 16,
+            qclass: 1,
+            view: None,
+        })
+        .await;
+    let parsed = message::parse(&resolved.message).expect("parses");
+    let unsigned: Vec<_> = parsed
+        .answer
+        .iter()
+        .filter(|rr| rr.rtype != types::RRSIG)
+        .cloned()
+        .collect();
+    assert!(!unsigned.is_empty() && unsigned.len() < parsed.answer.len());
+    let stripped = message::compose(&Composed {
+        qname: &wire,
+        qtype: 16,
+        qclass: 1,
+        rcode: 0,
+        answer: &unsigned,
+        authority: &[],
+        additional: &[],
+    });
+    let fetch = EngineFetch::new(Arc::clone(&lab.engine));
+    let root = DnsName::root();
+    let ctx = ChainContext {
+        qname: &qname,
+        qtype: 16,
+        zone: &root,
+        cd: false,
+        anchors: &lab.anchors,
+        infra: lab.infra.as_ref(),
+        fetch: &fetch,
+        now: SystemTime::now(),
+        caps: lab.caps,
+    };
+    let validation = lab.validator.validate(&stripped, &ctx).await;
+    assert_eq!(
+        (validation.state, validation.reason, validation.ede),
+        (
+            SecurityState::Bogus,
+            Some(BogusReason::Limit(Limit::FetchCap)),
+            Some(ExtendedError::DNSSEC_BOGUS)
+        ),
+        "{validation:?}"
+    );
+    assert!(validation.verifications <= ValidationCaps::DEFAULT.per_query);
+    assert_eq!(lab.validator.counters().bogus, 1);
+    // What the walk learned on the way is honest and kept; no zone is failed.
+    let (validation, _) = lab.ask("www.example.test", A, false).await;
+    assert_eq!(validation.state, SecurityState::Secure, "{validation:?}");
+}
+
 /// The lab's authorities, with every DS question at `held` (lower-case wire form) held
 /// until the gate opens, or until the query's deadline passes as a time-out.
 struct Gated {
