@@ -328,10 +328,10 @@ async fn the_close_with_the_apply_held_ends_and_answers_shutting_down() {
     let store = temp(write_timeout).await;
     let held = Hook::set(&store, HOLD_APPLY);
     let task = claimed(&store, 1, true).await;
-    // The contract bounds the close at its wait (`write_timeout`); the limit here only
-    // proves that it does not wait for the apply.
-    let closed =
-        tokio::time::timeout(write_timeout + Duration::from_secs(10), store.shutdown()).await;
+    // The close takes its own wait (`write_timeout`) and then up to 10 s for the engine's
+    // tasks. The apply is held for the whole of it, so any end proves that it does not wait
+    // for the apply.
+    let closed = tokio::time::timeout(WAIT, store.shutdown()).await;
     let outcome = answer(task, WAIT).await;
     drop(held);
     assert!(closed.is_ok(), "the close ends while the apply is held");
