@@ -52,7 +52,7 @@ use crate::{
     error::{IpamError, IpamResult, codes},
     net::Family,
     query,
-    tables::{ADDRESS_IPS, HOST_INTERFACES, TENANT_NAMES, VRF_NAMES},
+    tables::{ADDRESS_IPS, HOST_INTERFACES},
 };
 
 /// The name of a new interface when the request names none.
@@ -202,16 +202,6 @@ fn named<T: Entity>(view: &dyn ReadView, id: T::Id, field: &str) -> IpamResult<T
     read_live::<T>(view, id)?.ok_or_else(|| IpamError::reference_missing(field, id.into()))
 }
 
-/// The default VRF, when it exists.
-fn default_vrf(view: &dyn ReadView) -> IpamResult<Option<VrfId>> {
-    let Some((tenant, _)) = view.get_typed(&TENANT_NAMES, &"default".to_owned())? else {
-        return Ok(None);
-    };
-    Ok(view
-        .get_typed(&VRF_NAMES, &(tenant, "default".to_owned()))?
-        .map(|(vrf, _)| vrf))
-}
-
 /// The live interfaces of a host, by identifier.
 fn interfaces_of(view: &dyn ReadView, host: HostId) -> IpamResult<Vec<Interface>> {
     let range = KeyRange::prefix(encode_key(&host));
@@ -252,7 +242,7 @@ fn find_address(
             };
             let vrf = match input.vrf {
                 Some(vrf) => Some(vrf),
-                None => default_vrf(view)?,
+                None => crate::takeover::default_vrf(view)?,
             };
             let found = match vrf {
                 Some(vrf) => match view.get_typed(&ADDRESS_IPS, &(vrf, ip))? {
