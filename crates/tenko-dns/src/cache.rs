@@ -61,6 +61,7 @@ use tenko_core::dns::{ClientFlags, ExtendedError, ForwardRuleId, SecurityState, 
 use crate::{
     metrics,
     name::{self, MAX_NAME_LEN},
+    recurse::message::types,
     wire::{self, HEADER_LEN, OPTION_COOKIE, OPTION_EXTENDED_ERROR, TYPE_OPT},
 };
 
@@ -82,9 +83,6 @@ const TYPE_SOA: u16 = 6;
 
 /// The type of a TSIG record.
 const TYPE_TSIG: u16 = 250;
-
-/// The type ANY of a question.
-const TYPE_ANY: u16 = 255;
 
 /// The DNSSEC types a client without DO does not get (RFC 4035 section 3.2.1).
 const TYPE_RRSIG: u16 = 46;
@@ -1032,7 +1030,7 @@ impl Layout {
                 _ => {}
             }
             layout.smallest = layout.smallest.min(record.ttl);
-            layout.data |= section == 0 && (record.rtype == qtype || qtype == TYPE_ANY);
+            layout.data |= section == 0 && (record.rtype == qtype || qtype == types::ANY);
             if section == 1 && record.rtype == TYPE_SOA && record.rdlen >= 20 {
                 let data = record.data(message);
                 let minimum = u32::from_be_bytes([
