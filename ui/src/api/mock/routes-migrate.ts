@@ -22,6 +22,8 @@ export interface MirrorSeed {
   item: MirrorItem;
   losses?: S["MirrorLossItem"][];
   diffs?: Record<string, S["ScopeDiff"]>;
+  /** The params of one refusal of the plain delete (a takeover not proven restored); the next delete passes. */
+  unrestored?: Record<string, string>;
 }
 
 const mirrors = new Map<string, MirrorSeed>();
@@ -131,7 +133,14 @@ const patch = route("patch", "/api/v1/migrate/mirrors/{id}", async (ctx) => {
 
 const remove = route("delete", "/api/v1/migrate/mirrors/{id}", (ctx) => {
   requireAdmin();
-  pair(found(ctx.params.id), null);
+  const seed = found(ctx.params.id);
+  const params = seed.unrestored;
+  if (params) {
+    seed.unrestored = undefined;
+    const detail = `a takeover that needs the mirror is not proven restored (${params.reason ?? ""}); to delete it anyway, use POST /migrate/mirrors/{id}/delete with a reason`;
+    throw new Problem("migrate.mirror.unrestored", { status: 409, detail, params });
+  }
+  pair(seed, null);
   mirrors.delete(ctx.params.id);
   return noContent();
 });

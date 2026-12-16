@@ -46266,7 +46266,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
-            /** @description Not implemented yet (`sys.not_implemented`) */
+            /** @description No mirror service or authentication service on this node (`sys.not_implemented`) */
             501: {
                 headers: {
                     [name: string]: unknown;

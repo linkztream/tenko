@@ -19,7 +19,7 @@ use std::{
 
 use ipnet::IpNet;
 use tenko_core::{
-    MirrorId, ObjectRef, TakeoverId, Timestamp,
+    MirrorId, ObjectRef, PrefixId, TakeoverId, Timestamp,
     clock::stands_before,
     codec::{encode_key, from_cbor},
     dhcp::tables::SCOPES,
@@ -157,6 +157,66 @@ pub(crate) struct Inputs<'a> {
     pub(crate) held: bool,
 }
 
+/// Whether a mirror's latest push restores a row (`restored(m, R)`), and if all but its age.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Restore {
+    Proven,
+    /// Every condition but `fresh` holds: the push received then.
+    Stale(Timestamp),
+    Not,
+}
+
+/// What the delete gate reads of a row (contract rows G1, G2), from the same judgment as the
+/// findings.
+pub(crate) struct Gate {
+    /// T is `serves`.
+    pub(crate) serves: bool,
+    /// T is `not_judged`.
+    pub(crate) not_judged: bool,
+    /// Each mirror of M*(R) with its restore.
+    pub(crate) restores: Vec<(MirrorId, Restore)>,
+    /// Tenko's scope row, when the job's step-1 output names it.
+    pub(crate) scope: Option<PrefixId>,
+}
+
+impl Gate {
+    /// cleared(R): every mirror of M*(R), and at least one, restores the row.
+    pub(crate) fn cleared(&self) -> bool {
+        !self.restores.is_empty()
+            && (self.restores.iter()).all(|(_, restore)| *restore == Restore::Proven)
+    }
+}
+
+/// R per scope: a `silencing` row first, else the greatest (`silencing_at`, job).
+pub(crate) fn newest<T>(rows: impl IntoIterator<Item = (Takeover, T)>) -> Vec<(Takeover, T)> {
+    let mut newest: BTreeMap<IpNet, (Takeover, T)> = BTreeMap::new();
+    let key = |row: &Takeover| {
+        (
+            row.state == TakeoverState::Silencing,
+            row.silencing_at,
+            row.job,
+        )
+    };
+    for (row, extra) in rows {
+        match newest.get(&row.scope) {
+            Some((held, _)) if key(held) >= key(&row) => {}
+            _ => {
+                newest.insert(row.scope, (row, extra));
+            }
+        }
+    }
+    newest.into_values().collect()
+}
+
+/// The gate's reading of one newest row.
+///
+/// # Errors
+///
+/// Any store error.
+pub(crate) fn gate(inputs: &Inputs<'_>, row: &Takeover) -> Result<Gate, MirrorError> {
+    judge(inputs, row).map(|(_, gate)| gate)
+}
+
 /// The takeover findings of every scope's newest row.
 ///
 /// # Errors
@@ -166,26 +226,9 @@ pub(crate) fn takeover_findings(
     inputs: &Inputs<'_>,
     takeovers: Vec<Takeover>,
 ) -> Result<Vec<Finding>, MirrorError> {
-    // R: per scope a `silencing` row first, else the greatest (`silencing_at`, job).
-    let mut newest: BTreeMap<IpNet, Takeover> = BTreeMap::new();
-    for row in takeovers {
-        let key = |row: &Takeover| {
-            (
-                row.state == TakeoverState::Silencing,
-                row.silencing_at,
-                row.job,
-            )
-        };
-        match newest.get(&row.scope) {
-            Some(held) if key(held) >= key(&row) => {}
-            _ => {
-                newest.insert(row.scope, row);
-            }
-        }
-    }
     let mut found: BTreeMap<(&'static str, Option<&'static str>), Collected> = BTreeMap::new();
-    for row in newest.into_values() {
-        for raise in judge(inputs, &row)? {
+    for (row, ()) in newest(takeovers.into_iter().map(|row| (row, ()))) {
+        for raise in judge(inputs, &row)?.0 {
             let entry = found.entry((raise.code, raise.case)).or_default();
             entry.1.insert(row.scope);
             entry.2.insert(row.id);
@@ -271,12 +314,12 @@ fn decoded<T>(read: Result<T, StoreError>) -> Result<Option<T>, StoreError> {
     }
 }
 
-/// The findings one newest row raises.
+/// The findings one newest row raises, and the delete gate's reading of it.
 #[allow(
     clippy::too_many_lines,
     reason = "the rows of the contract, read top to bottom"
 )]
-fn judge(inputs: &Inputs<'_>, row: &Takeover) -> Result<Vec<Raise>, MirrorError> {
+fn judge(inputs: &Inputs<'_>, row: &Takeover) -> Result<(Vec<Raise>, Gate), MirrorError> {
     let (view, now, held) = (inputs.view, inputs.now, inputs.held);
     // `clock::passed`, with the clock guard looked at once per call.
     let passed = |since: Timestamp, secs: u64| {
@@ -369,12 +412,27 @@ fn judge(inputs: &Inputs<'_>, row: &Takeover) -> Result<Vec<Raise>, MirrorError>
                     && now.saturating_since(push.received).as_secs() <= mirror.stale_after_secs()
             })
     };
-    let restored = |id: &MirrorId| {
-        counted(id).is_some_and(|push| {
-            bound_for(push, row.restore.get(id), row.scope, true) && fresh(id, push)
-        }) && (row.state != TakeoverState::Silencing || quiet_after_silence(id))
+    // restored(m, R), and for the gate whether only `fresh` fails.
+    let restore = |id: &MirrorId| match counted(id) {
+        Some(push)
+            if bound_for(push, row.restore.get(id), row.scope, true)
+                && (row.state != TakeoverState::Silencing || quiet_after_silence(id)) =>
+        {
+            if fresh(id, push) {
+                Restore::Proven
+            } else {
+                Restore::Stale(push.received)
+            }
+        }
+        _ => Restore::Not,
     };
-    let cleared = !members.is_empty() && members.iter().all(restored);
+    let gate = Gate {
+        serves: tenko == Tenko::Serves,
+        not_judged: tenko == Tenko::NotJudged,
+        restores: members.iter().map(|id| (*id, restore(id))).collect(),
+        scope: checked.as_ref().map(|checked| checked.scope),
+    };
+    let cleared = gate.cleared();
     let raise = |code, case, mirrors: Vec<MirrorId>| Raise {
         code,
         case,
@@ -401,7 +459,19 @@ fn judge(inputs: &Inputs<'_>, row: &Takeover) -> Result<Vec<Raise>, MirrorError>
                 Tenko::NotServing => cases::NOT_SERVING,
                 _ => cases::UNKNOWN,
             }),
-        };
+        }
+        // G8: with no mirror left, only the delete gate's proof or an audited override took
+        // the last one away; B1, B2 and B5 rest on Tenko's side alone and stay (B10).
+        .filter(|case| {
+            !members.is_empty()
+                || ![
+                    cases::STUCK,
+                    cases::ROLLED_BACK,
+                    cases::REVERTING,
+                    cases::REVERTED,
+                ]
+                .contains(case)
+        });
         if let Some(case) = case {
             let deadline = window.then(|| {
                 record
@@ -468,7 +538,7 @@ fn judge(inputs: &Inputs<'_>, row: &Takeover) -> Result<Vec<Raise>, MirrorError>
             raises.push(raise(TAKEOVER_NOT_STOPPED, None, running));
         }
     }
-    Ok(raises)
+    Ok((raises, gate))
 }
 
 /// While the job's silence step (step 4) waits for its task: its deadline field, set by the

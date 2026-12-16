@@ -48,6 +48,7 @@ use tenko_core::{
     UserId,
     audit::AuditDraft,
     codec::{canonical_sha256, encode_key},
+    dhcp::tables::SCOPES,
     ipam::Stamp,
     ir::{
         LossEntry, MirrorOrigin, MirrorSnapshot, SourceKindLabel,
@@ -1068,18 +1069,65 @@ impl MirrorService {
     }
 
     /// Deletes a mirror with its snapshot, its acknowledgments, its account and its token;
-    /// the takeover records stay. Audited as `migrate.mirror.delete`.
+    /// the takeover records stay. Audited as `migrate.mirror.delete`. Refused while a takeover
+    /// row that needs the mirror is not proven restored ([`Self::delete_overriding`] passes).
+    ///
+    /// # Errors
+    ///
+    /// [`MirrorError::NotFound`], [`MirrorError::Unrestored`], [`MirrorError::Conflict`], a
+    /// store error.
+    pub async fn delete(&self, ctx: &RequestCtx, id: MirrorId) -> Result<(), MirrorError> {
+        self.delete_gated(ctx, id, None).await
+    }
+
+    /// Deletes a mirror as [`Self::delete`] does, also while a takeover that needs it is not
+    /// proven restored: a person's override, audited as `migrate.mirror.delete` with the
+    /// context `override` (the reason) and `unrestored` (the takeovers the plain delete would
+    /// have refused for).
     ///
     /// # Errors
     ///
     /// [`MirrorError::NotFound`], [`MirrorError::Conflict`], a store error.
-    pub async fn delete(&self, ctx: &RequestCtx, id: MirrorId) -> Result<(), MirrorError> {
+    pub async fn delete_overriding(
+        &self,
+        ctx: &RequestCtx,
+        id: MirrorId,
+        reason: &str,
+    ) -> Result<(), MirrorError> {
+        self.delete_gated(ctx, id, Some(reason)).await
+    }
+
+    async fn delete_gated(
+        &self,
+        ctx: &RequestCtx,
+        id: MirrorId,
+        reason: Option<&str>,
+    ) -> Result<(), MirrorError> {
         self.rewrite(ctx, id, |view, mirror, batch| {
+            let refusal = self.gate(view, id, batch)?;
             let mut draft = AuditDraft::success(audit::MIRROR_DELETE, vec![mirror_object(id)])
                 .with_source_ip(ctx.source_ip)
                 .with_context("name", mirror.name.clone());
             if let Some(partner) = mirror.partner {
                 draft = draft.with_context("partner", partner.to_string());
+            }
+            match (reason, refusal) {
+                (None, Some(refusal)) => return Err(refusal),
+                (Some(reason), refusal) => {
+                    let unrestored = match refusal {
+                        Some(MirrorError::Unrestored { takeovers, .. }) => takeovers,
+                        _ => Vec::new(),
+                    };
+                    draft = draft
+                        .with_context("override", reason.to_owned())
+                        .with_context(
+                            "unrestored",
+                            (unrestored.iter().map(ToString::to_string))
+                                .collect::<Vec<_>>()
+                                .join(","),
+                        );
+                }
+                (None, None) => {}
             }
             // The partner's row forgets the pair in the same batch.
             Self::pair(
@@ -1104,21 +1152,77 @@ impl MirrorService {
         Ok(())
     }
 
-    /// Deletes a mirror as [`Self::delete`] does, also while a takeover that needs it is not
-    /// proven restored: a person's override, audited as `migrate.mirror.delete` with the
-    /// context `override` (the reason) and `unrestored` (the takeovers the plain delete would
-    /// have refused for).
-    ///
-    /// # Errors
-    ///
-    /// As [`Self::delete`].
-    pub async fn delete_overriding(
+    /// The delete gate (contract rows G1, G2): each scope's newest takeover row with `id` in
+    /// M*(R), judged as the findings judge it, its revision, its scope row's and its mirror
+    /// rows' expected by `batch`. The refusal when one is neither served by Tenko nor
+    /// cleared, with the first reason of all such rows: `not_judged`, `evidence`, `stale`.
+    fn gate(
         &self,
-        ctx: &RequestCtx,
+        view: &dyn ReadView,
         id: MirrorId,
-        _reason: &str,
-    ) -> Result<(), MirrorError> {
-        self.delete(ctx, id).await
+        batch: &mut WriteBatch,
+    ) -> Result<Option<MirrorError>, MirrorError> {
+        let rows = Self::rows(view)?;
+        let scanned = view.scan_typed(&tables::TAKEOVERS, KeyRange::all(), usize::MAX, false)?;
+        let mine: Vec<(Takeover, Revision)> =
+            super::findings::newest(scanned.into_iter().map(|(_, row, at)| (row, at)))
+                .into_iter()
+                .filter(|(row, _)| super::findings::members(row, &rows).contains(&id))
+                .collect();
+        if mine.is_empty() {
+            return Ok(None);
+        }
+        let pushes = self.pushes(mine.iter().map(|(row, _)| row), &rows);
+        let inputs = self.inputs(view, (&rows, &pushes), self.now(), true);
+        let revision = |table: &tenko_store::TableName, key: &[u8]| {
+            view.get(table, key)
+                .map(|found| found.map(|found| found.revision))
+        };
+        let (mut scopes, mut takeovers, mut why) = (Vec::new(), Vec::new(), None);
+        for (row, at) in &mine {
+            let gate = super::findings::gate(&inputs, row)?;
+            batch.expect_typed(&tables::TAKEOVERS, &row.id, Some(*at));
+            if let Some(scope) = gate.scope {
+                let at = revision(SCOPES.name(), &SCOPES.key(&scope))?;
+                batch.expect_typed(&SCOPES, &scope, at);
+            }
+            for (member, _) in &gate.restores {
+                let at = revision(tables::MIRRORS.name(), &tables::MIRRORS.key(member))?;
+                batch.expect_typed(&tables::MIRRORS, member, at);
+            }
+            if gate.serves || gate.cleared() {
+                continue;
+            }
+            scopes.push(row.scope);
+            takeovers.push(row.id);
+            let stale = (gate.restores.iter()).find_map(|(member, restore)| match restore {
+                super::findings::Restore::Stale(received) => Some((*received, *member)),
+                _ => None,
+            });
+            let not = (gate.restores.iter())
+                .any(|(_, restore)| *restore == super::findings::Restore::Not);
+            // Not cleared, so with no mirror lacking a restore one of them is stale.
+            let reason = if gate.not_judged {
+                (0, None)
+            } else if not {
+                (1, None)
+            } else {
+                (2, stale)
+            };
+            why = Some(why.map_or(reason, |held: (u8, _)| held.min(reason)));
+        }
+        Ok(why.map(|(order, stale)| MirrorError::Unrestored {
+            scopes,
+            takeovers,
+            reason: ["not_judged", "evidence", "stale"][usize::from(order)],
+            stale: stale.map(|(received, member)| {
+                let name = rows.iter().find(|mirror| mirror.id == member);
+                (
+                    received,
+                    name.map(|mirror| mirror.name.clone()).unwrap_or_default(),
+                )
+            }),
+        }))
     }
 
     /// Replaces the mirror's token; the old one stops at the commit, and the last accepted
@@ -1713,38 +1817,8 @@ impl MirrorService {
             })
             .collect();
         let rows = Self::rows(view.as_ref())?;
-        // Only the mirrors the rows judge: the memory holds up to 32 x 1,000 bindings.
-        let judged: BTreeSet<MirrorId> = takeovers
-            .iter()
-            .flat_map(|row| super::findings::members(row, &rows))
-            .collect();
-        let pushes: HashMap<MirrorId, super::findings::Pushes> = {
-            let memory = self.memory();
-            judged
-                .into_iter()
-                .filter_map(|id| {
-                    let held = memory.get(&id)?;
-                    let pushes = super::findings::Pushes {
-                        evidence: held.evidence.clone(),
-                        last_quiet: held.last_quiet,
-                    };
-                    Some((id, pushes))
-                })
-                .collect()
-        };
-        let inputs = super::findings::Inputs {
-            view: view.as_ref(),
-            mirrors: &rows,
-            pushes: &pushes,
-            // The role's report is read only when a row needs it.
-            role: match self.role.as_ref().filter(|_| !takeovers.is_empty()) {
-                Some(read) => super::findings::Role::Status(read().map(Box::new)),
-                None => super::findings::Role::Absent,
-            },
-            started: self.started,
-            now,
-            held: tenko_core::clock::plausible_now().is_err(),
-        };
+        let pushes = self.pushes(takeovers.iter(), &rows);
+        let inputs = self.inputs(view.as_ref(), (&rows, &pushes), now, !takeovers.is_empty());
         let mut found = super::findings::takeover_findings(&inputs, takeovers)?;
         let mut alone: BTreeMap<&'static str, Vec<(MirrorId, String)>> = BTreeMap::new();
         let soon = Duration::from_secs(u64::from(TOKEN_EXPIRING_DAYS) * 86_400);
@@ -1793,6 +1867,53 @@ impl MirrorService {
         }));
         found.sort_by_key(|finding| (finding.code, finding.case));
         Ok(found)
+    }
+
+    /// This controller's memory of the mirrors `takeovers` judge, only those: the memory
+    /// holds up to 32 x 1,000 bindings.
+    fn pushes<'a>(
+        &self,
+        takeovers: impl Iterator<Item = &'a Takeover>,
+        rows: &[Mirror],
+    ) -> HashMap<MirrorId, super::findings::Pushes> {
+        let judged: BTreeSet<MirrorId> = takeovers
+            .flat_map(|row| super::findings::members(row, rows))
+            .collect();
+        let memory = self.memory();
+        judged
+            .into_iter()
+            .filter_map(|id| {
+                let held = memory.get(&id)?;
+                let pushes = super::findings::Pushes {
+                    evidence: held.evidence.clone(),
+                    last_quiet: held.last_quiet,
+                };
+                Some((id, pushes))
+            })
+            .collect()
+    }
+
+    /// What the takeover rows are judged on at `now`: when `rows` is set (a row needs it),
+    /// one report of the DHCP role.
+    fn inputs<'a>(
+        &self,
+        view: &'a dyn ReadView,
+        (mirrors, pushes): (&'a [Mirror], &'a HashMap<MirrorId, super::findings::Pushes>),
+        now: Timestamp,
+        rows: bool,
+    ) -> super::findings::Inputs<'a> {
+        super::findings::Inputs {
+            view,
+            mirrors,
+            pushes,
+            role: match self.role.as_ref().filter(|_| rows) {
+                Some(read) => super::findings::Role::Status(read().map(Box::new)),
+                None => super::findings::Role::Absent,
+            },
+            started: self.started,
+            now,
+            held: tenko_core::clock::plausible_now().is_err(),
+        }
     }
 
     /// Sets the metric series of every mirror from memory: the pushes by outcome and the

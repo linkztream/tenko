@@ -515,6 +515,7 @@ impl Silence {
 
         let mut batch = WriteBatch::for_request(cx);
         let mut objects = Vec::new();
+        let mut named = BTreeSet::new();
         for member in &members {
             let (checked, adopted) = member.outputs()?;
             let id = TakeoverId::for_job(member.job.id);
@@ -557,6 +558,19 @@ impl Silence {
             batch.expect_typed(&TAKEOVERS, &id, None);
             batch.put_typed(&TAKEOVERS, &id, &row).map_err(store)?;
             objects.push(ObjectRef::from(checked.scope));
+            named.insert(row.mirror);
+            named.extend(row.partner.as_ref().map(|partner| partner.mirror));
+            let own = view.get_typed(&MIRRORS, &row.mirror).map_err(store)?;
+            named.extend(own.and_then(|(own, _)| own.partner));
+        }
+        // M(R) of every new row, written again unchanged at the revision read: a delete of
+        // one of them and this notice cannot both commit (contract row G2b).
+        for mirror in named {
+            let key = MIRRORS.key(&mirror);
+            if let Some(found) = view.get(MIRRORS.name(), &key).map_err(store)? {
+                batch.expect_version(MIRRORS.name().clone(), key.clone(), Some(found.revision));
+                batch.put(MIRRORS.name().clone(), key, found.value);
+            }
         }
         let audit = AuditDraft::success(TAKEOVER_NOTICE, objects)
             .with_context("state", "silencing".to_owned())

@@ -25229,7 +25229,7 @@
             }
           },
           "501": {
-            "description": "Not implemented yet (`sys.not_implemented`)",
+            "description": "No mirror service or authentication service on this node (`sys.not_implemented`)",
             "content": {
               "application/problem+json": {
                 "schema": {

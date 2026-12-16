@@ -506,10 +506,21 @@ impl fmt::Display for MirrorError {
                 f,
                 "someone else changed Tenko's switched-off scope ({item}), so the run's session neither rebuilds nor removes it: an administrator's session removes it with DELETE /api/v1/migrate/runs/<run>/scopes/<network>"
             ),
-            Self::Unrestored { reason, .. } => write!(
-                f,
-                "a takeover that needs the mirror is not proven restored ({reason}): delete it with POST /migrate/mirrors/{{id}}/delete and a reason"
-            ),
+            Self::Unrestored { reason, stale, .. } => {
+                write!(
+                    f,
+                    "a takeover that needs the mirror is not proven restored ({reason})"
+                )?;
+                if let Some((received, mirror)) = stale {
+                    write!(
+                        f,
+                        ": the push of {mirror} received {received} that restores it is older than the mirror's freshness limit, so its exporter must push again"
+                    )?;
+                }
+                f.write_str(
+                    "; to delete it anyway, use POST /migrate/mirrors/{id}/delete with a reason",
+                )
+            }
             Self::Auth(error) => error.fmt(f),
             Self::Dhcp(error) => error.fmt(f),
             Self::Store(error) => error.fmt(f),

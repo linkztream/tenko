@@ -276,6 +276,17 @@ describe("the mirror page", () => {
     expect(migratePaths.mirror(MIRROR, "scopes")).toBe(`/connectors/mirrors/${MIRROR}`);
   });
 
+  it("shows the refusal of a mirror a takeover still needs and keeps the page", async () => {
+    seedMirror({ item: item(), unrestored: { reason: "evidence", scopes: SCOPE, takeovers: "0190d1c2-0000-7000-8000-00000000c001", count: "1" } });
+    const view = open("settings");
+    fireEvent.click(await screen.findByTestId("mirror-delete"));
+    fireEvent.click(await screen.findByTestId("confirm-ok"));
+    const notice = await screen.findByTestId("error-notice");
+    expect(notice.dataset.code).toBe("migrate.mirror.unrestored");
+    expect(notice.textContent).toBe("Conflict");
+    expect(view.location()).toBe(`/connectors/mirrors/${MIRROR}/settings`);
+  });
+
   it("speaks Swedish", async () => {
     seed();
     await setLocale("sv");

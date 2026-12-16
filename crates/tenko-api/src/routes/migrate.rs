@@ -787,16 +787,38 @@ pub struct MirrorDeleteOverride {
         (status = 403, description = "The principal lacks the scope `migrate.write`, a token was used, the sign-in is older than five minutes (`auth.step_up_required`), or a takeover script's delegated session (`auth.delegation.refused`, `params.reason` `unlisted`)", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 404, description = "No such mirror (`migrate.mirror.not_found`)", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 409, description = "The row changed under every attempt (`migrate.mirror.conflict`)", body = ProblemDetails, content_type = "application/problem+json"),
-        (status = 501, description = "Not implemented yet (`sys.not_implemented`)", body = ProblemDetails, content_type = "application/problem+json")
+        (status = 501, description = "No mirror service or authentication service on this node (`sys.not_implemented`)", body = ProblemDetails, content_type = "application/problem+json")
     )
 )]
 async fn delete_mirror_overriding(
-    Ctx(_cx): Ctx,
-    Path(_id): Path<String>,
-    ApiJson(_body): ApiJson<MirrorDeleteOverride>,
+    State(app): State<AppState>,
+    mirrors: Mirrors,
+    auth: Option<Extension<Arc<AuthService>>>,
+    Ctx(cx): Ctx,
+    Path(id): Path<String>,
+    ApiJson(body): ApiJson<MirrorDeleteOverride>,
 ) -> Result<Response, ApiError> {
-    Err(not_implemented("POST", "/migrate/mirrors/{id}/delete"))
+    const PATH: &str = "/migrate/mirrors/{id}/delete";
+    // The body first (G6), and its refusal never repeats the reason.
+    let reason = body.reason.trim();
+    if reason.is_empty()
+        || reason.len() > MAX_OVERRIDE_BYTES
+        || tenko_core::text::first_hidden(reason).is_some()
+    {
+        return Err(MirrorError::Request(format!(
+            "`reason` holds 1 to {MAX_OVERRIDE_BYTES} bytes after trimming, with no control character and no character that hides or reorders text"
+        ))
+        .into());
+    }
+    let (id, service) = mirror_op(&app, mirrors, &cx, &id, Action::Delete, ("POST", PATH))?;
+    super::needs_a_fresh_session(auth, &cx, PATH).await?;
+    service.delete_overriding(&cx, id, reason).await?;
+    Ok(StatusCode::NO_CONTENT.into_response())
 }
+
+/// The longest override reason, in bytes after trimming: the mechanism's number, as a job
+/// task's note (`tenko_jobs::engine::MAX_NOTE_BYTES`).
+const MAX_OVERRIDE_BYTES: usize = 4_096;
 
 #[utoipa::path(
     post,
