@@ -78,6 +78,16 @@ use crate::{
 /// How long the role waits before it reads a new image after its feed failed.
 const FEED_RETRY: Duration = Duration::from_secs(1);
 
+// WP14.2 T4d-a: the two triggers of `dhcp.role.lagging`.
+/// The oldest change the role has not applied waited longer than this: the warning (a).
+/// The interval of the fence's warning, and near a client's longest retransmission (RFC
+/// 2131 section 4.1).
+const LAGGING_AFTER: Duration = Duration::from_secs(60);
+
+/// The lease fence warned about a scope at most this long ago: the warning (b). The fence
+/// warns again only on a client's retry, so a shorter time would flap.
+const FENCE_WARNED_WITHIN: Duration = Duration::from_secs(600);
+
 /// What the role starts with.
 #[derive(Debug, Clone)]
 pub struct RoleSettings {
@@ -169,7 +179,7 @@ pub struct DhcpStatus {
     // WP14.2 T4d-a: the warning `dhcp.role.lagging`.
     /// While the role decides on an image the store has left: its oldest change set not
     /// applied (a pending reset included) waited more than 60 s, or the lease fence warned
-    /// within 600 s. Always none yet: the shape the builder fills.
+    /// within 600 s. Not `lag`: the role's own lease commits raise both sides of it.
     pub lagging: Option<Lagging>,
 }
 
@@ -227,6 +237,9 @@ pub struct LocalNode {
     lease_store6: StoreLeases6,
     // WP9.2: what the router advertisement check heard.
     ra: Arc<crate::ra::RaWatch>,
+    // WP14.2 T4d-a: a test stops the follower (`hold_follower`).
+    #[cfg(feature = "test-hooks")]
+    hold: tokio::sync::watch::Sender<bool>,
 }
 
 impl std::fmt::Debug for LocalNode {
@@ -251,10 +264,24 @@ impl LocalNode {
     }
 
     // WP14.2 T4d-a: a follower that stopped, for the tests of `dhcp.role.lagging`.
-    /// While `held`, the follower takes nothing from its feed, as one that stopped; a
-    /// release lets it catch up. Does nothing yet: the shape the builder fills.
+    /// While `held`, the follower applies nothing from its feed, as one that stopped; a
+    /// release lets it catch up. Feature `test-hooks` only, never in a release build.
+    #[cfg(feature = "test-hooks")]
     pub fn hold_follower(&self, held: bool) {
-        let _ = held;
+        self.hold.send_replace(held);
+    }
+
+    // WP14.2 T4d-a: `dhcp.role.lagging`.
+    /// Whether the role decides on an image the store has left: (a) the oldest
+    /// change it has not applied waited more than [`LAGGING_AFTER`], or (b) the lease fence
+    /// warned about a scope within [`FENCE_WARNED_WITHIN`].
+    fn lagging(&self) -> Option<Lagging> {
+        let behind = self.progress.behind();
+        let scopes = self.lease_store.fence_warned(FENCE_WARNED_WITHIN);
+        (behind > LAGGING_AFTER || !scopes.is_empty()).then_some(Lagging {
+            behind_secs: behind.as_secs(),
+            scopes,
+        })
     }
 
     // WP9.1: the DHCPv6 side.
@@ -654,7 +681,7 @@ impl DhcpNode for LocalNode {
             limits: server.as_ref().map_or_else(Default::default, |server| {
                 server.guard().limit_report(image.as_deref())
             }),
-            lagging: None,
+            lagging: self.lagging(),
         }
     }
 
@@ -707,16 +734,22 @@ struct Follower {
     lease_store6: StoreLeases6,
     /// The configured queue size, the cap of both.
     queue_cap: usize,
+    // WP14.2 T4d-a: `LocalNode::hold_follower`.
+    #[cfg(feature = "test-hooks")]
+    hold: tokio::sync::watch::Receiver<bool>,
 }
 
 impl Follower {
     // E32: the hand-off queues sized from the image.
-    /// Grows the committers' queues to the room `image` needs, before the workers serve it.
+    /// Grows the committers' queues to the room `image` needs, before the workers serve it,
+    /// and drops what the lease fence holds of a scope `image` no longer has (WP14.2 T4d-a).
     fn fit_queues(&self, image: &crate::image::ConfigImage) {
         self.lease_store
             .grow(sizing::room(sizing::leasable(image), self.queue_cap));
         self.lease_store6
             .grow(sizing::room(sizing::leasable6(image.v6()), self.queue_cap));
+        self.lease_store
+            .fence_retain(|scope| image.scope(scope).is_some());
     }
 
     /// Applies a delta: the lease rows into the table at the delta's revision, the
@@ -820,12 +853,31 @@ impl Follower {
         tracing::info!(%revision, "the dhcp role installed a new image of its rows");
     }
 
+    /// Waits while a test holds the follower; whether the role stopped meanwhile.
+    #[cfg(feature = "test-hooks")]
+    async fn held(&mut self, stop: &CancellationToken) -> bool {
+        loop {
+            if !*self.hold.borrow_and_update() {
+                return false;
+            }
+            tokio::select! {
+                () = stop.cancelled() => return true,
+                changed = self.hold.changed() => if changed.is_err() { return false },
+            }
+        }
+    }
+
     async fn run(mut self, mut feed: StoreFeed, stop: CancellationToken) {
         loop {
             let event = tokio::select! {
                 () = stop.cancelled() => return,
                 event = feed.next() => event,
             };
+            // WP14.2 T4d-a: a test holds the follower here, the event taken, not applied.
+            #[cfg(feature = "test-hooks")]
+            if self.held(&stop).await {
+                return;
+            }
             let outcome = match event {
                 Ok(FeedEvent::Delta(delta)) => self.apply(&delta),
                 Ok(FeedEvent::Reset(data)) => {
@@ -835,6 +887,7 @@ impl Follower {
                 Err(error) => Err(error),
             };
             let Err(error) = outcome else {
+                feed.applied();
                 continue;
             };
             if !matches!(error, FeedError::Gap { .. }) {
@@ -845,7 +898,11 @@ impl Follower {
                 }
             }
             match feed.snapshot().await {
-                Ok(data) => self.reset(data),
+                Ok(data) => {
+                    self.reset(data);
+                    feed.applied();
+                }
+                // The age of what the role took keeps growing: `dhcp.role.lagging` (a).
                 Err(error) => {
                     tracing::warn!(%error, "the dhcp role could not read its rows; it keeps serving the rows it holds");
                 }
@@ -923,10 +980,12 @@ impl Role {
         settings: RoleSettings,
     ) -> Result<Self, StartError> {
         let feed_store = Arc::clone(&store);
-        let mut feed = tokio::task::spawn_blocking(move || store_feed::register(feed_store))
-            .await
-            .map_err(|join| StartError::Feed(join.to_string()))?
-            .map_err(|error| StartError::Feed(error.to_string()))?;
+        let now = settings.commit.now;
+        let mut feed =
+            tokio::task::spawn_blocking(move || store_feed::register_with_clock(feed_store, now))
+                .await
+                .map_err(|join| StartError::Feed(join.to_string()))?
+                .map_err(|error| StartError::Feed(error.to_string()))?;
         let progress = feed.progress();
         let mut data = feed
             .snapshot()
@@ -1109,6 +1168,8 @@ impl Role {
             stop.child_token(),
         ));
         let installs = Arc::new(AtomicU64::new(0));
+        #[cfg(feature = "test-hooks")]
+        let (hold_sender, hold_receiver) = tokio::sync::watch::channel(false);
         let follower = Follower {
             server: Arc::clone(&server),
             server6: server6.clone(),
@@ -1120,6 +1181,8 @@ impl Role {
             lease_store: lease_store.clone(),
             lease_store6: lease_store6.clone(),
             queue_cap,
+            #[cfg(feature = "test-hooks")]
+            hold: hold_receiver,
         };
         let follow = tokio::spawn(follower.run(feed, stop.child_token()));
         // WP9.2: the router advertisement check runs with the probe role, whose drop-in
@@ -1143,6 +1206,8 @@ impl Role {
             leases6,
             lease_store6,
             ra,
+            #[cfg(feature = "test-hooks")]
+            hold: hold_sender,
         });
         let mut tasks = vec![follow, wake, reporter, committer, committer6];
         tasks.extend(wake6);

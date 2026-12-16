@@ -98,7 +98,7 @@ pub struct CommitSettings {
     pub derived: DerivedSettings,
     // WP14.2 T4d-a: the clock of the fence's warning and the role's lag warning.
     /// The clock of the timers of the lease fence's warning and of the role's warning
-    /// `dhcp.role.lagging`; a test gives its own. Not read yet: the shape the builder fills.
+    /// `dhcp.role.lagging`; a test gives its own.
     pub now: fn() -> std::time::Instant,
 }
 
@@ -194,6 +194,28 @@ impl Fence {
         }
         due
     }
+
+    /// The scopes warned about at most `within` before `now`, in order.
+    fn warned(&self, now: Instant, within: Duration) -> Vec<PrefixId> {
+        let mut scopes: Vec<PrefixId> = self
+            .behind
+            .iter()
+            .filter(|(_, entry)| {
+                entry
+                    .warned
+                    .is_some_and(|at| now.saturating_duration_since(at) <= within)
+            })
+            .map(|(scope, _)| *scope)
+            .collect();
+        scopes.sort_unstable();
+        scopes
+    }
+
+    /// Forgets the scopes `keep` refuses: the memory stays one entry per scope that exists.
+    fn retain(&mut self, keep: impl Fn(PrefixId) -> bool) {
+        self.unstamped.retain(|scope| keep(*scope));
+        self.behind.retain(|scope, _| keep(*scope));
+    }
 }
 
 /// Whether the store refused a batch for the row of `scope` in `dhcp.scopes`, whatever
@@ -232,8 +254,9 @@ struct Shared {
     counters: Counters,
     // WP9.6: the writer of the derived rows.
     derived: DerivedWriter,
-    // WP14.2 T4d-a: the lease fence.
+    // WP14.2 T4d-a: the lease fence and the clock of its warning.
     fence: Mutex<Fence>,
+    now: fn() -> Instant,
 }
 
 impl std::fmt::Debug for Shared {
@@ -256,7 +279,7 @@ impl Shared {
             .fence
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .behind(scope, revision, Instant::now());
+            .behind(scope, revision, (self.now)());
         if warn {
             tracing::warn!(%scope, %revision, "for 5 s the dhcp role has decided on a row of this scope that the store no longer holds; its new leases are refused until the role reads the store again");
         }
@@ -317,6 +340,7 @@ impl StoreLeases {
             counters: Counters::default(),
             derived,
             fence: Mutex::new(Fence::default()),
+            now: settings.now,
         });
         (
             Self {
@@ -371,6 +395,27 @@ impl StoreLeases {
             held_by_other: counters.held_by_other.load(Ordering::Relaxed),
             fenced: counters.fenced.load(Ordering::Relaxed),
         }
+    }
+
+    // WP14.2 T4d-a: `dhcp.role.lagging` (b).
+    /// The scopes the lease fence warned about (an image the store has left) at most
+    /// `within` ago by the committer's clock, in order.
+    pub fn fence_warned(&self, within: Duration) -> Vec<PrefixId> {
+        self.shared
+            .fence
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .warned((self.shared.now)(), within)
+    }
+
+    /// Forgets what the lease fence holds of the scopes `keep` refuses (a scope deleted).
+    /// Called by the role when it installs an image, never on the DORA path.
+    pub fn fence_retain(&self, keep: impl Fn(PrefixId) -> bool) {
+        self.shared
+            .fence
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(keep);
     }
 
     // E32: the queue grows with the image.
@@ -899,6 +944,30 @@ mod tests {
         assert!(!fence.behind(two, Revision(7), at(start, 5)));
         assert!(fence.behind(one, Revision(7), at(start, 5)));
         assert!(fence.behind(two, Revision(7), at(start, 10)));
+    }
+
+    #[test]
+    fn the_scopes_warned_about_are_those_of_the_window_in_order_and_a_dropped_scope_leaves() {
+        let (mut fence, start) = (Fence::default(), Instant::now());
+        let (mut one, mut two) = (PrefixId::generate(), PrefixId::generate());
+        if two < one {
+            std::mem::swap(&mut one, &mut two);
+        }
+        let within = Duration::from_secs(600);
+        assert!(!fence.behind(two, Revision(7), start));
+        assert!(fence.behind(two, Revision(7), at(start, 5)));
+        assert!(!fence.behind(one, Revision(7), at(start, 5)));
+        assert!(fence.behind(one, Revision(7), at(start, 10)));
+        assert_eq!(fence.warned(at(start, 10), within), vec![one, two]);
+        assert_eq!(fence.warned(at(start, 605), within), vec![one, two]);
+        assert_eq!(fence.warned(at(start, 606), within), vec![one]);
+        assert_eq!(fence.warned(at(start, 611), within), Vec::new());
+
+        assert!(fence.unstamped.insert(one));
+        assert!(fence.unstamped.insert(two));
+        fence.retain(|scope| scope == two);
+        assert_eq!(fence.warned(at(start, 10), within), vec![two]);
+        assert_eq!(fence.unstamped, HashSet::from([two]));
     }
 
     fn failure(table: &tenko_core::TableName, key: bytes::Bytes) -> FailedPrecondition {

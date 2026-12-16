@@ -29,6 +29,7 @@ use std::{
         Arc, Mutex, PoisonError,
         atomic::{AtomicU64, Ordering},
     },
+    time::{Duration, Instant},
 };
 
 use bytes::Bytes;
@@ -86,33 +87,60 @@ const DECODE_ASIDE: usize = 64;
 const MERGE_ROWS: usize = 100_000;
 
 /// The queue between the store's apply path and the feed: never blocks the store.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct Queue {
-    items: Mutex<VecDeque<Pushed>>,
+    items: Mutex<Waiting>,
     ready: Notify,
+    // WP14.2 T4d-a: the clock of the stamps (`CommitSettings::now`).
+    now: fn() -> Instant,
+}
+
+// WP14.2 T4d-a: `dhcp.role.lagging` (a) reads the age of the oldest item not applied.
+/// The queued items, each stamped when the store pushed it, and the stamp of the oldest item
+/// the follower took and has not applied yet: kept while a reset fails.
+#[derive(Debug, Default)]
+struct Waiting {
+    items: VecDeque<(Instant, Pushed)>,
+    taken: Option<Instant>,
+}
+
+impl Default for Queue {
+    fn default() -> Self {
+        Self::new(Instant::now)
+    }
 }
 
 impl Queue {
+    fn new(now: fn() -> Instant) -> Self {
+        Self {
+            items: Mutex::default(),
+            ready: Notify::new(),
+            now,
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Waiting> {
+        self.items.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     fn push(&self, item: Pushed) {
-        self.items
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push_back(item);
+        let mut waiting = self.lock();
+        waiting.items.push_back(((self.now)(), item));
+        drop(waiting);
         self.ready.notify_one();
     }
 
-    fn pop(&self) -> Option<Pushed> {
-        self.items
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .pop_front()
+    fn len(&self) -> usize {
+        self.lock().items.len()
     }
 
-    fn len(&self) -> usize {
-        self.items
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .len()
+    /// The stamp of the oldest item the follower has not applied: one it took, else the
+    /// first one queued.
+    fn oldest(&self) -> Option<Instant> {
+        let waiting = self.lock();
+        waiting
+            .taken
+            .or_else(|| waiting.items.front().map(|(at, _)| *at))
     }
 }
 
@@ -284,6 +312,7 @@ impl DerivedIndex for StoreIndex {
 #[derive(Debug, Clone, Default)]
 pub struct FeedProgress {
     pushed: Arc<AtomicU64>,
+    queue: Arc<Queue>,
 }
 
 impl FeedProgress {
@@ -295,6 +324,16 @@ impl FeedProgress {
     /// Revisions between that change and `held` (0 when the role holds it).
     pub fn lag(&self, held: Revision) -> u64 {
         self.store_revision().get().saturating_sub(held.get())
+    }
+
+    // WP14.2 T4d-a: `dhcp.role.lagging` (a).
+    /// How long the oldest change of the role's tables that the role has not applied has
+    /// waited, a pending reset included; zero when it holds every change pushed. Measured
+    /// by the feed's clock, with no traffic needed.
+    pub fn behind(&self) -> Duration {
+        self.queue.oldest().map_or(Duration::ZERO, |at| {
+            (self.queue.now)().saturating_duration_since(at)
+        })
     }
 }
 
@@ -323,7 +362,21 @@ impl std::fmt::Debug for StoreFeed {
 ///
 /// The store error of the first build.
 pub fn register(store: Arc<dyn Store>) -> Result<StoreFeed, StoreError> {
-    let queue = Arc::new(Queue::default());
+    register_with_clock(store, Instant::now)
+}
+
+// WP14.2 T4d-a: the role's clock stamps the queue (`CommitSettings::now`).
+/// [`register`] with the clock that stamps each change the store pushes
+/// ([`FeedProgress::behind`]).
+///
+/// # Errors
+///
+/// The store error of the first build.
+pub fn register_with_clock(
+    store: Arc<dyn Store>,
+    now: fn() -> Instant,
+) -> Result<StoreFeed, StoreError> {
+    let queue = Arc::new(Queue::new(now));
     let pushed = Arc::new(AtomicU64::new(0));
     store.register_index(Arc::new(StoreIndex {
         queue: Arc::clone(&queue),
@@ -342,7 +395,15 @@ impl StoreFeed {
     pub fn progress(&self) -> FeedProgress {
         FeedProgress {
             pushed: Arc::clone(&self.pushed),
+            queue: Arc::clone(&self.queue),
         }
+    }
+
+    // WP14.2 T4d-a: what the follower took is applied; `behind` counts from the next.
+    /// Says that the follower applied the last event it took (or a reset): the age of
+    /// [`FeedProgress::behind`] counts from the next queued change.
+    pub fn applied(&self) {
+        self.queue.lock().taken = None;
     }
 
     async fn read_fresh(&self) -> Result<DhcpData, FeedError> {
@@ -360,17 +421,13 @@ impl StoreFeed {
     /// Appends the change sets queued right behind one, up to [`MERGE_ROWS`] rows, and
     /// moves `revision` to the last of them.
     fn merge_queued(&self, revision: &mut Revision, rows: &mut Vec<RawRow>) {
-        let mut items = self
-            .queue
-            .items
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let mut waiting = self.queue.lock();
         while rows.len() < MERGE_ROWS {
-            let Some(Pushed::Changes { revision: next, .. }) = items.front() else {
+            let Some((_, Pushed::Changes { revision: next, .. })) = waiting.items.front() else {
                 break;
             };
             *revision = *next;
-            if let Some(Pushed::Changes { rows: mut more, .. }) = items.pop_front() {
+            if let Some((_, Pushed::Changes { rows: mut more, .. })) = waiting.items.pop_front() {
                 rows.append(&mut more);
             }
         }
@@ -384,13 +441,19 @@ impl StoreFeed {
         Ok(FeedEvent::Reset(Box::new(data)))
     }
 
+    /// The next queued item the feed does not hold yet; the follower has taken it until
+    /// [`Self::applied`] (an item the feed holds already is dropped, never taken).
     fn next_queued(&mut self) -> Option<Pushed> {
-        while let Some(item) = self.queue.pop() {
-            let revision = match &item {
-                Pushed::Changes { revision, .. } | Pushed::Lost(revision) => *revision,
-                Pushed::Image(data) => data.revision,
+        let mut waiting = self.queue.lock();
+        while let Some((at, item)) = waiting.items.pop_front() {
+            // WP14.2 T4d-a: an image the store installs is a reset also at the revision
+            // the feed holds: a snapshot install rebuilds the image.
+            let fresh = match &item {
+                Pushed::Changes { revision, .. } | Pushed::Lost(revision) => *revision > self.held,
+                Pushed::Image(data) => data.revision >= self.held,
             };
-            if revision > self.held {
+            if fresh {
+                waiting.taken.get_or_insert(at);
                 return Some(item);
             }
         }
@@ -401,18 +464,14 @@ impl StoreFeed {
 impl DhcpFeed for StoreFeed {
     async fn snapshot(&mut self) -> Result<DhcpData, FeedError> {
         let queued = {
-            let mut items = self
-                .queue
-                .items
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            match items.front() {
-                Some(Pushed::Image(_)) => items.pop_front(),
+            let mut waiting = self.queue.lock();
+            match waiting.items.front() {
+                Some((_, Pushed::Image(_))) => waiting.items.pop_front(),
                 _ => None,
             }
         };
         let data = match queued {
-            Some(Pushed::Image(data)) => *data,
+            Some((_, Pushed::Image(data))) => *data,
             _ => self.read_fresh().await?,
         };
         self.held = data.revision;
@@ -464,5 +523,76 @@ impl DhcpFeed for StoreFeed {
             }
             notified.await;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    static SKEW: AtomicU64 = AtomicU64::new(0);
+
+    fn clock() -> Instant {
+        static BASE: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+        *BASE.get_or_init(Instant::now) + Duration::from_secs(SKEW.load(Ordering::SeqCst))
+    }
+
+    fn changes(revision: u64) -> Pushed {
+        Pushed::Changes {
+            revision: Revision(revision),
+            rows: Vec::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn the_age_counts_from_the_oldest_item_not_applied_and_never_from_one_held() {
+        let store: Arc<dyn Store> = Arc::new(tenko_store::MemStore::default());
+        let mut feed = register_with_clock(store, clock).expect("the feed");
+        let progress = feed.progress();
+        feed.snapshot().await.expect("the first image");
+        let held = feed.held.get();
+        SKEW.store(0, Ordering::SeqCst);
+        assert_eq!(progress.behind(), Duration::ZERO, "nothing queued");
+
+        // A queued change counts from its push.
+        feed.queue.push(changes(held + 1));
+        SKEW.store(30, Ordering::SeqCst);
+        assert_eq!(progress.behind(), Duration::from_secs(30));
+        // Taken, it keeps counting until applied, also behind a newer one.
+        assert!(feed.next_queued().is_some());
+        feed.held = Revision(held + 1);
+        feed.queue.push(changes(held + 2));
+        SKEW.store(50, Ordering::SeqCst);
+        assert_eq!(progress.behind(), Duration::from_secs(50), "the taken one");
+        feed.applied();
+        assert_eq!(
+            progress.behind(),
+            Duration::from_secs(20),
+            "the next queued"
+        );
+        assert!(feed.next_queued().is_some());
+        feed.held = Revision(held + 2);
+        feed.applied();
+        assert_eq!(progress.behind(), Duration::ZERO);
+
+        // A change the feed holds already is dropped, never taken.
+        feed.queue.push(changes(held + 2));
+        assert!(feed.next_queued().is_none());
+        SKEW.store(90, Ordering::SeqCst);
+        assert_eq!(progress.behind(), Duration::ZERO, "a dropped change");
+
+        // An image at the revision the feed holds is a reset to apply.
+        let data = DhcpData {
+            revision: Revision(held + 2),
+            ..DhcpData::default()
+        };
+        feed.queue.push(Pushed::Image(Box::new(data)));
+        assert!(matches!(feed.next_queued(), Some(Pushed::Image(_))));
+        SKEW.store(100, Ordering::SeqCst);
+        assert_eq!(
+            progress.behind(),
+            Duration::from_secs(10),
+            "a pending reset"
+        );
     }
 }

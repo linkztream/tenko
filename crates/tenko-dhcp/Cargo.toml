@@ -7,6 +7,11 @@ rust-version.workspace = true
 license.workspace = true
 publish = false
 
+[features]
+# WP14.2 T4d-a: the test hooks of the role (`LocalNode::hold_follower`), for the tests of the
+# warning `dhcp.role.lagging`; never in a release build.
+test-hooks = []
+
 [dependencies]
 # WP7.0: the model, the IPAM rows the image derives from, and the feed's channel.
 ipnet = { workspace = true }
@@ -60,6 +65,8 @@ tokio = { workspace = true }
 tempfile = { workspace = true }
 tenko-core = { workspace = true, features = ["testing"] }
 tenko-store = { workspace = true, features = ["raft", "testing", "test-hooks"] }
+# WP14.2 T4d-a: the crate's own test hooks for its tests.
+tenko-dhcp = { path = ".", features = ["test-hooks"] }
 
 # The no-allocation tests are their own harness (`tests/harness`): the counting allocator
 # counts every thread, and libtest's main thread allocates right after it has spawned the
