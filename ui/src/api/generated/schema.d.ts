@@ -49382,7 +49382,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
-            /** @description The store is unavailable (`node.roles.store`) */
+            /** @description The store did not answer (`node.roles.store`): if the request was a change, it may have been made; read it before you try again */
             503: {
                 headers: {
                     [name: string]: unknown;
@@ -49484,7 +49484,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
-            /** @description The store is unavailable (`node.roles.store`) */
+            /** @description The store did not answer (`node.roles.store`): if the request was a change, it may have been made; read it before you try again */
             503: {
                 headers: {
                     [name: string]: unknown;
@@ -54043,7 +54043,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
-            /** @description The store is unavailable (`sys.store.no_quorum`, `sys.store.timeout`, `sys.store.shutting_down`) */
+            /** @description The store did not answer (`sys.store.no_quorum`, `sys.store.timeout`, `sys.store.shutting_down`, `sys.store.stopped`): if the request was a change, it may have been made; read it before you try again */
             503: {
                 headers: {
                     [name: string]: unknown;
@@ -54126,7 +54126,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
-            /** @description The store is unavailable (`sys.store.no_quorum`, `sys.store.timeout`, `sys.store.shutting_down`) */
+            /** @description The store did not answer (`sys.store.no_quorum`, `sys.store.timeout`, `sys.store.shutting_down`, `sys.store.stopped`): if the request was a change, it may have been made; read it before you try again */
             503: {
                 headers: {
                     [name: string]: unknown;
@@ -54175,7 +54175,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
-            /** @description The store is unavailable (`sys.store.no_quorum`, `sys.store.timeout`, `sys.store.shutting_down`) */
+            /** @description The store did not answer (`sys.store.no_quorum`, `sys.store.timeout`, `sys.store.shutting_down`, `sys.store.stopped`): if the request was a change, it may have been made; read it before you try again */
             503: {
                 headers: {
                     [name: string]: unknown;
@@ -54258,7 +54258,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
-            /** @description The store is unavailable (`sys.store.no_quorum`, `sys.store.timeout`, `sys.store.shutting_down`) */
+            /** @description The store did not answer (`sys.store.no_quorum`, `sys.store.timeout`, `sys.store.shutting_down`, `sys.store.stopped`): if the request was a change, it may have been made; read it before you try again */
             503: {
                 headers: {
                     [name: string]: unknown;
@@ -54305,7 +54305,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
-            /** @description The store is unavailable */
+            /** @description The store did not answer (`sys.store.no_quorum`, `sys.store.timeout`, `sys.store.shutting_down`, `sys.store.stopped`): if the request was a change, it may have been made; read it before you try again */
             503: {
                 headers: {
                     [name: string]: unknown;
@@ -54383,7 +54383,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
-            /** @description The store is unavailable */
+            /** @description The store did not answer (`sys.store.no_quorum`, `sys.store.timeout`, `sys.store.shutting_down`, `sys.store.stopped`): if the request was a change, it may have been made; read it before you try again */
             503: {
                 headers: {
                     [name: string]: unknown;
@@ -54437,7 +54437,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
-            /** @description The store is unavailable */
+            /** @description The store did not answer (`sys.store.no_quorum`, `sys.store.timeout`, `sys.store.shutting_down`, `sys.store.stopped`): if the request was a change, it may have been made; read it before you try again */
             503: {
                 headers: {
                     [name: string]: unknown;
@@ -54512,7 +54512,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
-            /** @description The store is unavailable */
+            /** @description The store did not answer (`sys.store.no_quorum`, `sys.store.timeout`, `sys.store.shutting_down`, `sys.store.stopped`): if the request was a change, it may have been made; read it before you try again */
             503: {
                 headers: {
                     [name: string]: unknown;
@@ -54602,7 +54602,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
-            /** @description The store is unavailable */
+            /** @description The store did not answer (`sys.store.no_quorum`, `sys.store.timeout`, `sys.store.shutting_down`, `sys.store.stopped`): if the request was a change, it may have been made; read it before you try again */
             503: {
                 headers: {
                     [name: string]: unknown;
@@ -54668,7 +54668,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
-            /** @description The store is unavailable */
+            /** @description The store did not answer (`sys.store.no_quorum`, `sys.store.timeout`, `sys.store.shutting_down`, `sys.store.stopped`): if the request was a change, it may have been made; read it before you try again */
             503: {
                 headers: {
                     [name: string]: unknown;
@@ -55572,7 +55572,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
-            /** @description The store is unavailable (`sys.store.no_quorum`, `sys.store.timeout`, `sys.store.shutting_down`) */
+            /** @description The store did not answer (`sys.store.no_quorum`, `sys.store.timeout`, `sys.store.shutting_down`, `sys.store.stopped`): if the request was a change, it may have been made; read it before you try again */
             503: {
                 headers: {
                     [name: string]: unknown;
@@ -55668,7 +55668,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
-            /** @description The store is unavailable (`sys.store.no_quorum`, `sys.store.timeout`, `sys.store.shutting_down`) */
+            /** @description The store did not answer (`sys.store.no_quorum`, `sys.store.timeout`, `sys.store.shutting_down`, `sys.store.stopped`): if the request was a change, it may have been made; read it before you try again */
             503: {
                 headers: {
                     [name: string]: unknown;
@@ -55760,7 +55760,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
-            /** @description The store is unavailable (`sys.store.no_quorum`, `sys.store.timeout`, `sys.store.shutting_down`) */
+            /** @description The store did not answer (`sys.store.no_quorum`, `sys.store.timeout`, `sys.store.shutting_down`, `sys.store.stopped`): if the request was a change, it may have been made; read it before you try again */
             503: {
                 headers: {
                     [name: string]: unknown;
@@ -55949,7 +55949,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
-            /** @description The store is unavailable (`sys.store.no_quorum`, `sys.store.timeout`, `sys.store.shutting_down`) */
+            /** @description The store did not answer (`sys.store.no_quorum`, `sys.store.timeout`, `sys.store.shutting_down`, `sys.store.stopped`): if the request was a change, it may have been made; read it before you try again */
             503: {
                 headers: {
                     [name: string]: unknown;
@@ -56043,7 +56043,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
-            /** @description The store is unavailable (`sys.store.no_quorum`, `sys.store.timeout`, `sys.store.shutting_down`) */
+            /** @description The store did not answer (`sys.store.no_quorum`, `sys.store.timeout`, `sys.store.shutting_down`, `sys.store.stopped`): if the request was a change, it may have been made; read it before you try again */
             503: {
                 headers: {
                     [name: string]: unknown;
@@ -56108,7 +56108,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
-            /** @description The store is unavailable (`sys.store.no_quorum`, `sys.store.timeout`, `sys.store.shutting_down`) */
+            /** @description The store did not answer (`sys.store.no_quorum`, `sys.store.timeout`, `sys.store.shutting_down`, `sys.store.stopped`): if the request was a change, it may have been made; read it before you try again */
             503: {
                 headers: {
                     [name: string]: unknown;

@@ -443,3 +443,95 @@ async fn a_persons_zone_routes_are_unchanged() {
                 == Some("true")
     }));
 }
+
+/// The zone service's store: a write applies, then its answer is lost (`Timeout`).
+struct Lands {
+    inner: Arc<dyn Store>,
+}
+
+impl Store for Lands {
+    fn propose<'life0, 'async_trait>(
+        &'life0 self,
+        batch: WriteBatch,
+    ) -> Boxed<'async_trait, Result<Committed, StoreError>>
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async move {
+            self.inner.propose(batch).await?;
+            Err(StoreError::Timeout)
+        })
+    }
+
+    fn read<'life0, 'async_trait>(
+        &'life0 self,
+        consistency: ReadConsistency,
+    ) -> Boxed<'async_trait, Result<Arc<dyn ReadView>, StoreError>>
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.inner.read(consistency)
+    }
+
+    fn watch(
+        &self,
+        from: Option<Revision>,
+        filter: WatchFilter,
+    ) -> Result<ChangeStream, StoreError> {
+        self.inner.watch(from, filter)
+    }
+
+    fn register_index(&self, index: Arc<dyn DerivedIndex>) -> Result<(), StoreError> {
+        self.inner.register_index(index)
+    }
+
+    fn status(&self) -> StoreStatus {
+        self.inner.status()
+    }
+
+    fn leadership(&self) -> tokio::sync::watch::Receiver<Option<Leadership>> {
+        self.inner.leadership()
+    }
+}
+
+/// A create whose write landed but whose answer was lost: the 503 says that the change may
+/// have been made and to read it first, and the zone is there.
+#[tokio::test]
+async fn a_write_whose_answer_was_lost_says_it_may_have_been_made() {
+    let (env, admin, app) = served().await;
+    let store: Arc<dyn Store> = Arc::new(Lands {
+        inner: env.store.clone(),
+    });
+    let zones = ZoneService::with_direct_jobs(store, None, ZoneConfig::default());
+    let app = app.layer(Extension(zones));
+    let reply = call(&app, "POST", "/dns/zones", Cookie(&admin), Some(LAB)).await;
+    reply.assert_problem(503, "sys.store.timeout");
+    assert_eq!(
+        reply.body["detail"],
+        "store operation timed out. If this request was a change, it may have been made: \
+         read it before you try again.",
+        "{}",
+        reply.text
+    );
+    let view = env
+        .store
+        .read(ReadConsistency::Local)
+        .await
+        .expect("a view");
+    let stored = view
+        .scan_typed(
+            &tables::ZONES,
+            tenko_store::KeyRange::all(),
+            usize::MAX,
+            false,
+        )
+        .expect("the zones");
+    assert!(
+        stored
+            .iter()
+            .any(|(_, zone, _)| zone.name.to_string().trim_end_matches('.') == "lab.example.test"),
+        "the change was made"
+    );
+}

@@ -213,6 +213,32 @@ mod tests {
         assert_eq!(API_BASE, "/api/v1");
     }
 
+    /// Every 503 that answers for the store tells a client that a change may have been made.
+    #[cfg(feature = "server")]
+    #[test]
+    fn store_503_descriptions_say_a_change_may_have_been_made() {
+        let value: serde_json::Value = serde_json::from_str(&openapi_json()).expect("JSON");
+        let descriptions: Vec<&str> = value["paths"]
+            .as_object()
+            .expect("paths")
+            .values()
+            .filter_map(serde_json::Value::as_object)
+            .flat_map(|operations| operations.values())
+            .filter_map(|operation| operation["responses"]["503"]["description"].as_str())
+            .filter(|text| text.contains("`sys.store.") || text.contains("`node.roles.store`"))
+            .collect();
+        assert_eq!(descriptions.len(), 18, "{descriptions:#?}");
+        for text in descriptions {
+            assert!(
+                text.ends_with(
+                    "if the request was a change, it may have been made; read it before you \
+                     try again"
+                ),
+                "{text}"
+            );
+        }
+    }
+
     #[cfg(feature = "server")]
     #[test]
     fn openapi_json_is_pretty_and_ends_with_a_newline() {

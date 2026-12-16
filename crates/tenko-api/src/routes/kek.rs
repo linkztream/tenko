@@ -368,7 +368,7 @@ async fn require_fresh(auth: &AuthService, ctx: &RequestCtx) -> Result<(), ApiEr
         (status = 401, description = "No valid session or token", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 403, description = "Not allowed (`auth.forbidden`)", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 501, description = "This server has no key-encryption key service (`sys.not_implemented`)", body = ProblemDetails, content_type = "application/problem+json"),
-        (status = 503, description = "The store is unavailable (`sys.store.no_quorum`, `sys.store.timeout`, `sys.store.shutting_down`)", body = ProblemDetails, content_type = "application/problem+json")
+        (status = 503, description = "The store did not answer (`sys.store.no_quorum`, `sys.store.timeout`, `sys.store.shutting_down`, `sys.store.stopped`): if the request was a change, it may have been made; read it before you try again", body = ProblemDetails, content_type = "application/problem+json")
     )
 )]
 async fn get_kek_status(
@@ -400,7 +400,7 @@ async fn get_kek_status(
         (status = 403, description = "Not allowed (`auth.forbidden`), or the session was not signed in within the last five minutes (`auth.step_up_required`, parameter `required`: `fresh`); personal tokens are refused with `auth.forbidden`", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 409, description = "A rotation is already running (`vault.kek.rotation_in_progress`), or a concurrent request won (`sys.store.precondition_failed`; repeat the request)", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 501, description = "This server has no key-encryption key service (`sys.not_implemented`)", body = ProblemDetails, content_type = "application/problem+json"),
-        (status = 503, description = "The store is unavailable (`sys.store.no_quorum`, `sys.store.timeout`, `sys.store.shutting_down`)", body = ProblemDetails, content_type = "application/problem+json")
+        (status = 503, description = "The store did not answer (`sys.store.no_quorum`, `sys.store.timeout`, `sys.store.shutting_down`, `sys.store.stopped`): if the request was a change, it may have been made; read it before you try again", body = ProblemDetails, content_type = "application/problem+json")
     ),
     security(("session" = []))
 )]

@@ -63,7 +63,7 @@ pub(crate) fn routes() -> OpenApiRouter<AppState> {
             headers(("ETag" = String, description = "The revision of the stored settings, for `If-Match` of `PUT /settings/reconciler`; absent while none are stored"))),
         (status = 401, description = "No valid session or token", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 403, description = "Not allowed (`auth.forbidden`)", body = ProblemDetails, content_type = "application/problem+json"),
-        (status = 503, description = "The store is unavailable (`sys.store.no_quorum`, `sys.store.timeout`, `sys.store.shutting_down`)", body = ProblemDetails, content_type = "application/problem+json")
+        (status = 503, description = "The store did not answer (`sys.store.no_quorum`, `sys.store.timeout`, `sys.store.shutting_down`, `sys.store.stopped`): if the request was a change, it may have been made; read it before you try again", body = ProblemDetails, content_type = "application/problem+json")
     ),
     security(("session" = []))
 )]
@@ -108,7 +108,7 @@ async fn get_reconciler_settings(
         (status = 403, description = "Not allowed (`auth.forbidden`)", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 409, description = "`If-Match` is stale or a concurrent change won (`sys.store.precondition_failed`)", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 422, description = "A value is outside its limits (`ipam.reconciler.settings.invalid`, parameter `field`)", body = ProblemDetails, content_type = "application/problem+json"),
-        (status = 503, description = "The store is unavailable (`sys.store.no_quorum`, `sys.store.timeout`, `sys.store.shutting_down`)", body = ProblemDetails, content_type = "application/problem+json")
+        (status = 503, description = "The store did not answer (`sys.store.no_quorum`, `sys.store.timeout`, `sys.store.shutting_down`, `sys.store.stopped`): if the request was a change, it may have been made; read it before you try again", body = ProblemDetails, content_type = "application/problem+json")
     ),
     security(("session" = []))
 )]

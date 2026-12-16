@@ -152,7 +152,7 @@ pub async fn summary_of(
         (status = 401, description = "No valid session or token", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 403, description = "Not allowed (`auth.forbidden`)", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 501, description = "This server has no backup service (`sys.not_implemented`)", body = ProblemDetails, content_type = "application/problem+json"),
-        (status = 503, description = "The store is unavailable (`sys.store.no_quorum`, `sys.store.timeout`, `sys.store.shutting_down`)", body = ProblemDetails, content_type = "application/problem+json")
+        (status = 503, description = "The store did not answer (`sys.store.no_quorum`, `sys.store.timeout`, `sys.store.shutting_down`, `sys.store.stopped`): if the request was a change, it may have been made; read it before you try again", body = ProblemDetails, content_type = "application/problem+json")
     )
 )]
 async fn get_backups(
@@ -192,7 +192,7 @@ async fn get_backups(
         (status = 422, description = "No recipient is configured and no passphrase given (`backup.key.missing`), the passphrase is shorter than 12 characters (`backup.passphrase.weak`, parameter `min`), or the configured recipient is invalid (`backup.key.invalid`)", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 500, description = "The backup could not be written (`backup.io`, `backup.internal`); the failure is recorded", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 501, description = "This server has no backup service (`sys.not_implemented`)", body = ProblemDetails, content_type = "application/problem+json"),
-        (status = 503, description = "The store is unavailable (`sys.store.no_quorum`, `sys.store.timeout`, `sys.store.shutting_down`)", body = ProblemDetails, content_type = "application/problem+json")
+        (status = 503, description = "The store did not answer (`sys.store.no_quorum`, `sys.store.timeout`, `sys.store.shutting_down`, `sys.store.stopped`): if the request was a change, it may have been made; read it before you try again", body = ProblemDetails, content_type = "application/problem+json")
     ),
     security(("session" = []))
 )]
@@ -234,7 +234,7 @@ async fn create_backup(
         (status = 409, description = "`If-Match` is stale or a concurrent change won (`sys.store.precondition_failed`)", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 422, description = "A value is out of range or the target directory is not absolute (`backup.settings.invalid`), the schedule is turned on without a recipient (`backup.key.missing`), or the recipient does not parse (`backup.key.invalid`)", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 501, description = "This server has no backup service (`sys.not_implemented`)", body = ProblemDetails, content_type = "application/problem+json"),
-        (status = 503, description = "The store is unavailable (`sys.store.no_quorum`, `sys.store.timeout`, `sys.store.shutting_down`)", body = ProblemDetails, content_type = "application/problem+json")
+        (status = 503, description = "The store did not answer (`sys.store.no_quorum`, `sys.store.timeout`, `sys.store.shutting_down`, `sys.store.stopped`): if the request was a change, it may have been made; read it before you try again", body = ProblemDetails, content_type = "application/problem+json")
     ),
     security(("session" = []))
 )]

@@ -1283,8 +1283,13 @@ pub enum StoreError {
     /// One or more preconditions did not hold; nothing was applied. Re-read and retry.
     #[error("{} precondition(s) failed", .0.len())]
     PreconditionFailed(Vec<FailedPrecondition>),
-    /// The idempotency key was used before for a different batch.
-    #[error("idempotency key reused for a different request")]
+    /// The idempotency key was used before for a different batch: a change was made under
+    /// the key, perhaps by an earlier attempt of the same request whose batch carried a new
+    /// id or time.
+    #[error(
+        "a change was already made under this idempotency key, perhaps by an earlier \
+         attempt of this request: read it before you try again; a new request needs a new key"
+    )]
     IdempotencyMismatch,
     /// The batch exceeds the payload limit.
     #[error("batch of {size} bytes exceeds the limit of {limit} bytes")]

@@ -1338,7 +1338,7 @@ async fn openapi_document() -> Response {
         (status = 403, description = "Not allowed, or a token was used (`auth.forbidden`), or the sign-in is older than five minutes (`auth.step_up_required`)", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 409, description = "The body names another node than the one that answers (`sys.clock.other_node`, parameter `node`: this node's name)", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 501, description = "This server has no authentication service (`sys.not_implemented`)", body = ProblemDetails, content_type = "application/problem+json"),
-        (status = 503, description = "The store is unavailable (`sys.store.no_quorum`, `sys.store.timeout`, `sys.store.shutting_down`)", body = ProblemDetails, content_type = "application/problem+json")
+        (status = 503, description = "The store did not answer (`sys.store.no_quorum`, `sys.store.timeout`, `sys.store.shutting_down`, `sys.store.stopped`): if the request was a change, it may have been made; read it before you try again", body = ProblemDetails, content_type = "application/problem+json")
     )
 )]
 async fn confirm_clock(

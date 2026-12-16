@@ -69,7 +69,7 @@ fn coded(error: tenko_ipam::IpamError) -> ApiError {
         (status = 200, description = "The default order, the stored rules and the hosts' preferred sources", body = NameAuthorityView),
         (status = 401, description = "No valid session or token", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 403, description = "Not allowed (`auth.forbidden`)", body = ProblemDetails, content_type = "application/problem+json"),
-        (status = 503, description = "The store is unavailable", body = ProblemDetails, content_type = "application/problem+json")
+        (status = 503, description = "The store did not answer (`sys.store.no_quorum`, `sys.store.timeout`, `sys.store.shutting_down`, `sys.store.stopped`): if the request was a change, it may have been made; read it before you try again", body = ProblemDetails, content_type = "application/problem+json")
     ),
     security(("session" = []))
 )]
@@ -101,7 +101,7 @@ async fn get_name_authority(
         (status = 403, description = "Not allowed (`auth.forbidden`)", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 409, description = "A concurrent change won (`sys.store.precondition_failed`)", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 422, description = "The order is empty or names a kind twice (`ipam.name_authority.invalid`, parameter `field`)", body = ProblemDetails, content_type = "application/problem+json"),
-        (status = 503, description = "The store is unavailable", body = ProblemDetails, content_type = "application/problem+json")
+        (status = 503, description = "The store did not answer (`sys.store.no_quorum`, `sys.store.timeout`, `sys.store.shutting_down`, `sys.store.stopped`): if the request was a change, it may have been made; read it before you try again", body = ProblemDetails, content_type = "application/problem+json")
     ),
     security(("session" = []))
 )]
@@ -129,7 +129,7 @@ async fn set_name_authority(
         (status = 401, description = "No valid session", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 403, description = "Not allowed (`auth.forbidden`)", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 409, description = "A concurrent change won (`sys.store.precondition_failed`)", body = ProblemDetails, content_type = "application/problem+json"),
-        (status = 503, description = "The store is unavailable", body = ProblemDetails, content_type = "application/problem+json")
+        (status = 503, description = "The store did not answer (`sys.store.no_quorum`, `sys.store.timeout`, `sys.store.shutting_down`, `sys.store.stopped`): if the request was a change, it may have been made; read it before you try again", body = ProblemDetails, content_type = "application/problem+json")
     ),
     security(("session" = []))
 )]
@@ -161,7 +161,7 @@ async fn clear_name_authority(
         (status = 404, description = "No such site (`ipam.not_found`)", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 409, description = "A concurrent change won (`sys.store.precondition_failed`)", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 422, description = "The order is empty or names a kind twice (`ipam.name_authority.invalid`, parameter `field`)", body = ProblemDetails, content_type = "application/problem+json"),
-        (status = 503, description = "The store is unavailable", body = ProblemDetails, content_type = "application/problem+json")
+        (status = 503, description = "The store did not answer (`sys.store.no_quorum`, `sys.store.timeout`, `sys.store.shutting_down`, `sys.store.stopped`): if the request was a change, it may have been made; read it before you try again", body = ProblemDetails, content_type = "application/problem+json")
     ),
     security(("session" = []))
 )]
@@ -192,7 +192,7 @@ async fn set_site_name_authority(
         (status = 401, description = "No valid session", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 403, description = "Not allowed (`auth.forbidden`)", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 409, description = "A concurrent change won (`sys.store.precondition_failed`)", body = ProblemDetails, content_type = "application/problem+json"),
-        (status = 503, description = "The store is unavailable", body = ProblemDetails, content_type = "application/problem+json")
+        (status = 503, description = "The store did not answer (`sys.store.no_quorum`, `sys.store.timeout`, `sys.store.shutting_down`, `sys.store.stopped`): if the request was a change, it may have been made; read it before you try again", body = ProblemDetails, content_type = "application/problem+json")
     ),
     security(("session" = []))
 )]
@@ -224,7 +224,7 @@ async fn clear_site_name_authority(
         (status = 403, description = "Not allowed (`auth.forbidden`)", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 404, description = "The host prefers no source (`ipam.not_found`)", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 409, description = "A concurrent change won (`sys.store.precondition_failed`)", body = ProblemDetails, content_type = "application/problem+json"),
-        (status = 503, description = "The store is unavailable", body = ProblemDetails, content_type = "application/problem+json")
+        (status = 503, description = "The store did not answer (`sys.store.no_quorum`, `sys.store.timeout`, `sys.store.shutting_down`, `sys.store.stopped`): if the request was a change, it may have been made; read it before you try again", body = ProblemDetails, content_type = "application/problem+json")
     ),
     security(("session" = []))
 )]

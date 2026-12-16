@@ -249,10 +249,15 @@ impl Kind {
 }
 
 fn store_error(error: &StoreError) -> CodedError {
+    let outcome = if error.outcome_unknown() {
+        format!(". {}", crate::problem::OUTCOME_UNKNOWN)
+    } else {
+        String::new()
+    };
     CodedError::new(
         "node.roles.store",
         503,
-        format!("the store is unavailable: {error}"),
+        format!("the store is unavailable: {error}{outcome}"),
     )
 }
 
@@ -641,7 +646,7 @@ fn roles_answer(roles: NodeRoles) -> Response {
         (status = 401, description = "No valid session or token", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 403, description = "Not allowed to read nodes", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 404, description = "No such node (`cluster.node.not_found`)", body = ProblemDetails, content_type = "application/problem+json"),
-        (status = 503, description = "The store is unavailable (`node.roles.store`)", body = ProblemDetails, content_type = "application/problem+json")
+        (status = 503, description = "The store did not answer (`node.roles.store`): if the request was a change, it may have been made; read it before you try again", body = ProblemDetails, content_type = "application/problem+json")
     )
 )]
 async fn get_node_roles(
@@ -682,7 +687,7 @@ async fn get_node_roles(
         (status = 409, description = "`--roles` pins the roles (`node.roles.pinned`), the last controller keeps its role (`node.roles.last_controller`), or the controller role follows the cluster membership (`node.roles.controller`)", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 412, description = "The roles changed since they were read (`node.roles.revision_mismatch`)", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 422, description = "No role (`node.roles.empty`), or roles a node without the controller role does not run (`node.roles.unsupported`)", body = ProblemDetails, content_type = "application/problem+json"),
-        (status = 503, description = "The store is unavailable (`node.roles.store`)", body = ProblemDetails, content_type = "application/problem+json")
+        (status = 503, description = "The store did not answer (`node.roles.store`): if the request was a change, it may have been made; read it before you try again", body = ProblemDetails, content_type = "application/problem+json")
     )
 )]
 async fn put_node_roles(

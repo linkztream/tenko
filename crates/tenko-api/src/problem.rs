@@ -74,6 +74,12 @@ pub mod codes {
     pub const BODY_TIMEOUT: &str = tenko_core::error::codes::BODY_TIMEOUT;
 }
 
+/// The sentence that ends the detail of a store error after which a write may still apply
+/// (`StoreError::outcome_unknown_code`): the answer does not say whether the change was made.
+#[cfg(feature = "server")]
+pub const OUTCOME_UNKNOWN: &str =
+    "If this request was a change, it may have been made: read it before you try again.";
+
 /// Body sent when a problem document cannot be serialized, which should never happen.
 #[cfg(feature = "server")]
 const FALLBACK_BODY: &str = concat!(
@@ -221,6 +227,15 @@ impl fmt::Display for ApiError {
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let mut problem = ProblemDetails::from(*self.0);
+        // A forwarded answer may carry the sentence already.
+        if tenko_store::StoreError::outcome_unknown_code(&problem.code)
+            && !problem.detail.ends_with(OUTCOME_UNKNOWN)
+        {
+            problem.detail = format!(
+                "{}. {OUTCOME_UNKNOWN}",
+                problem.detail.trim_end_matches('.')
+            );
+        }
         // A status outside 100..=999 is a bug of the error type; answer 500 and keep the
         // document consistent with the response line.
         let status = StatusCode::from_u16(problem.status).unwrap_or_else(|_| {
@@ -414,6 +429,67 @@ mod tests {
         let body = body_json(response).await;
         assert_eq!(body["status"], 500);
         assert_eq!(body["code"], "sys.internal");
+    }
+
+    /// A store error after which the write may still apply says so, once, whatever its
+    /// status; a refusal does not.
+    #[tokio::test]
+    async fn an_unknown_outcome_says_the_change_may_have_been_made() {
+        use tenko_store::StoreError;
+        let body = body_json(ApiError::from(StoreError::Timeout).into_response()).await;
+        assert_eq!(body["status"], 503);
+        assert_eq!(body["code"], StoreError::TIMEOUT);
+        assert_eq!(
+            body["detail"],
+            "store operation timed out. If this request was a change, it may have been made: \
+             read it before you try again."
+        );
+        for error in [
+            StoreError::NoQuorum,
+            StoreError::ShuttingDown,
+            StoreError::Stopped,
+            StoreError::Storage("disk".to_owned()),
+        ] {
+            let body = body_json(ApiError::from(error.clone()).into_response()).await;
+            let detail = body["detail"].as_str().expect("a detail");
+            assert!(detail.starts_with(&error.to_string()), "{detail}");
+            assert!(detail.ends_with(OUTCOME_UNKNOWN), "{detail}");
+        }
+        let forwarded = ApiError::from_coded_error(CodedError::new(
+            StoreError::TIMEOUT,
+            503,
+            format!("store operation timed out. {OUTCOME_UNKNOWN}"),
+        ));
+        let body = body_json(forwarded.into_response()).await;
+        assert_eq!(
+            body["detail"]
+                .as_str()
+                .map(|d| d.matches(OUTCOME_UNKNOWN).count()),
+            Some(1)
+        );
+        let refused = StoreError::PreconditionFailed(Vec::new());
+        let body = body_json(ApiError::from(refused).into_response()).await;
+        assert!(
+            !body["detail"]
+                .as_str()
+                .expect("a detail")
+                .contains(OUTCOME_UNKNOWN)
+        );
+    }
+
+    /// The store's 422 under a reused key proves that a change was made under the key, maybe
+    /// by an earlier attempt of the same request.
+    #[tokio::test]
+    async fn a_reused_store_key_says_a_change_was_made_under_it() {
+        let error = tenko_store::StoreError::IdempotencyMismatch;
+        let body = body_json(ApiError::from(error).into_response()).await;
+        assert_eq!(body["status"], 422);
+        assert_eq!(body["code"], "sys.store.idempotency_mismatch");
+        assert_eq!(
+            body["detail"],
+            "a change was already made under this idempotency key, perhaps by an earlier \
+             attempt of this request: read it before you try again; a new request needs a new key"
+        );
     }
 
     #[test]

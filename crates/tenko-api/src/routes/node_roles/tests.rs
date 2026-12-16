@@ -421,3 +421,21 @@ async fn the_own_answer_subtracts_the_local_stop() {
     assert_eq!(answer.body["stopped"], json!(["dns"]));
     assert_eq!(answer.body["restart"], "none", "{}", answer.body);
 }
+
+/// A store error after which the change may still apply says so under the routes' own code;
+/// a refusal does not.
+#[test]
+fn a_store_error_with_an_unknown_outcome_says_the_change_may_have_been_made() {
+    let unknown = super::store_error(&tenko_store::StoreError::Timeout);
+    assert_eq!(unknown.code, "node.roles.store");
+    assert_eq!(
+        unknown.detail,
+        "the store is unavailable: store operation timed out. If this request was a change, \
+         it may have been made: read it before you try again."
+    );
+    let refused = super::store_error(&tenko_store::StoreError::Codec("bad".to_owned()));
+    assert_eq!(
+        refused.detail,
+        "the store is unavailable: encoding failure: bad"
+    );
+}
