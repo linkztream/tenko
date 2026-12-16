@@ -590,6 +590,9 @@ impl World {
     }
 }
 
+/// The reverse zones that follow their template, and the templates to record.
+type Followed = (Vec<ZoneFollow>, Vec<(ZoneId, ReverseTemplate)>);
+
 /// The reverse zones that follow their template, and the templates to record for zones in
 /// step with theirs (see the module documentation). Shorter apexes go first, so a zone
 /// whose template is a reverse zone that follows in the same run takes its new values.
@@ -598,7 +601,7 @@ fn follow_templates(
     world: &World,
     frozen: &BTreeSet<ZoneId>,
     held: &mut BTreeMap<DnsName, JobId>,
-) -> IpamResult<(Vec<ZoneFollow>, Vec<(ZoneId, ReverseTemplate)>)> {
+) -> IpamResult<Followed> {
     let mut follow = Vec::new();
     let mut stamps = Vec::new();
     let mut planned: BTreeMap<ZoneId, (SoaDefaults, Vec<DnsName>)> = BTreeMap::new();
