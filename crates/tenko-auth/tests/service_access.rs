@@ -13,19 +13,23 @@
 use std::{
     collections::{BTreeSet, HashMap},
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use tenko_auth::{
     AuthConfig, AuthError, AuthService, LoginOutcome, NewSession,
-    authz::{AUDIT_OBJECT, METRICS_OBJECT, anywhere},
+    authz::{AUDIT_OBJECT, AuthIndex, METRICS_OBJECT, anywhere},
     lockout::LockoutMode,
-    model::{GrantId, RoleMfa, TOKENS, TokenGrant, TokenRecord, TokenScope, USER_TOKENS},
+    model::{
+        GRANTS, GrantId, GrantRecord, RoleMfa, TOKENS, TokenGrant, TokenRecord, TokenScope,
+        USER_TOKENS,
+    },
     roles::{RoleName, default_policy, required_strength},
     secret::{TOKEN_PREFIX, hash_secret},
     service::{
         GrantCreate, GrantView, MirrorTokenTerms, PasswordLogin, RolePolicyUpdate,
-        ServiceAccountCreate, TokenCreate, TokenRequest, UserCreate, UserInfo, types::SecretString,
+        ServiceAccountCreate, TokenCreate, TokenRequest, UserCreate, UserInfo, UserUpdate,
+        types::SecretString,
     },
     settings::{Profile, SettingsPatch, TokenMaxLifetime},
     testing::{TestEnv, env::ADMIN_PASSWORD},
@@ -33,14 +37,19 @@ use tenko_auth::{
 use tenko_core::{
     Action, Anchors, ApiTokenId, AuthStrength, Coded, Credentials, Denied, DenyReason, ObjectKind,
     ObjectRef, PrefixId, Principal, RequestCtx, ScopeFilter, ScopeRule, SessionId, SiteId,
-    SystemComponent, UserId, VrfId,
+    SystemComponent, Timestamp, UserId, VrfId,
     audit::{AuditOutcome, AuditRecord},
 };
 use tenko_store::{
-    AnchorResolver, KeyRange, ReadConsistency, ReadView, ReadViewExt, Store, StoreError,
-    WriteBatch, tables,
+    AnchorResolver, CoalescerConfig, IndexImage, KeyRange, MemStore, MemStoreConfig, Mutation,
+    ReadConsistency, ReadView, ReadViewExt, Store, StoreError, WriteBatch, tables,
 };
+use tenko_vault::MemVault;
 use uuid::Uuid;
+
+mod gate;
+
+use gate::GatedStore;
 
 const V1: VrfId = VrfId::from_uuid(Uuid::from_u128(0x01));
 const V2: VrfId = VrfId::from_uuid(Uuid::from_u128(0x02));
@@ -170,8 +179,8 @@ impl AnchorResolver for FixedAnchors {
 
 /// An installation under the Home profile (PIN passwords, so every session meets every
 /// requirement unless a test raises one) with the anchors wired.
-struct Lab {
-    env: TestEnv,
+struct Lab<S = MemStore> {
+    env: TestEnv<S, MemVault>,
     admin_session: NewSession,
     admin_id: UserId,
 }
@@ -188,6 +197,30 @@ impl Lab {
     async fn unwired() -> Lab {
         let (env, admin_session) = TestEnv::installed(Profile::Home).await;
         let admin_id = admin_session.info.user.id;
+        Lab {
+            env,
+            admin_session,
+            admin_id,
+        }
+    }
+}
+
+impl Lab<GatedStore> {
+    /// A wired installation over a [`GatedStore`], whose modes order concurrent requests.
+    async fn gated() -> Self {
+        let mem = Arc::new(MemStore::default());
+        Lab::over(Arc::new(GatedStore::new(mem.clone())), mem).await
+    }
+}
+
+impl<S: Store + 'static> Lab<S> {
+    /// A wired installation over `store`, whose writes land in `mem` (the vault's store).
+    async fn over(store: Arc<S>, mem: Arc<MemStore>) -> Self {
+        let env = TestEnv::over(store, Arc::new(MemVault::with_store(mem))).await;
+        let admin_session = env.setup(Profile::Home).await.expect("setup");
+        let admin_id = admin_session.info.user.id;
+        env.service
+            .set_anchor_resolver(Arc::new(FixedAnchors::new()));
         Lab {
             env,
             admin_session,
@@ -2440,4 +2473,1194 @@ async fn a_mirror_token_pushes_its_own_mirror_and_nothing_else() {
         Some("the credentials were not accepted"),
         "the token went with its account"
     );
+}
+
+// ---------------------------------------------------------------------------------------
+// Complete revocation of delegated grants
+// ---------------------------------------------------------------------------------------
+
+/// A grant row as a test writes it straight into the store: a viewer over P2 and its
+/// subtree, issued under `parent`.
+fn grant_row(subject: UserId, parent: Option<GrantId>) -> GrantRecord {
+    GrantRecord {
+        id: GrantId::generate(),
+        subject,
+        role: RoleName::Viewer,
+        scope: prefix(P2, true),
+        delegable: false,
+        granted_by: None,
+        granted_at: Timestamp::UNIX_EPOCH,
+        parent,
+    }
+}
+
+/// Writes `rows` straight into the store, each under the key of its pair, in batches of
+/// 1,000 rows (they fit a batch of 256 KiB).
+async fn put_rows<S: Store>(lab: &Lab<S>, rows: &[(GrantId, GrantRecord)]) {
+    put_rows_by(lab, rows, 1_000).await;
+}
+
+/// Writes `rows` as [`put_rows`] does, in batches of `chunk` rows.
+async fn put_rows_by<S: Store>(lab: &Lab<S>, rows: &[(GrantId, GrantRecord)], chunk: usize) {
+    for chunk in rows.chunks(chunk) {
+        let mut batch = WriteBatch::new(Principal::system(SystemComponent::Auth), lab.env.now());
+        for (key, row) in chunk {
+            batch.put_typed(&GRANTS, key, row).expect("encode");
+        }
+        lab.env.store.propose(batch).await.expect("the rows commit");
+    }
+}
+
+/// Writes `rows` straight into the store, each under its own id.
+async fn put_grants<S: Store>(lab: &Lab<S>, rows: &[GrantRecord]) {
+    let keyed: Vec<_> = rows.iter().map(|row| (row.id, row.clone())).collect();
+    put_rows(lab, &keyed).await;
+}
+
+/// The keys of the grant rows in the store.
+async fn stored_keys<S: Store>(lab: &Lab<S>) -> BTreeSet<GrantId> {
+    let view = lab
+        .env
+        .store
+        .read(ReadConsistency::Local)
+        .await
+        .expect("a view");
+    view.scan(GRANTS.name(), KeyRange::all(), usize::MAX, false)
+        .expect("the grants")
+        .into_iter()
+        .map(|(key, _)| GRANTS.decode_key(&key).expect("a grant key"))
+        .collect()
+}
+
+/// Chooses a batch that deletes the row of `grant`.
+fn deletes_grant(grant: GrantId) -> impl Fn(&WriteBatch) -> bool + Send + Sync + 'static {
+    let wanted = GRANTS.key(&grant);
+    move |batch| {
+        batch.mutations.iter().any(|mutation| {
+            matches!(mutation, Mutation::Delete { table, key } if table == GRANTS.name() && *key == wanted)
+        })
+    }
+}
+
+/// Chooses a batch that writes a grant issued under `parent`.
+fn creates_under(parent: GrantId) -> impl Fn(&WriteBatch) -> bool + Send + Sync + 'static {
+    creates_grant(move |row| row.parent == Some(parent))
+}
+
+/// Chooses a batch that writes a grant that `wanted` picks.
+fn creates_grant(
+    wanted: impl Fn(&GrantRecord) -> bool + Send + Sync + 'static,
+) -> impl Fn(&WriteBatch) -> bool + Send + Sync + 'static {
+    move |batch| {
+        batch.mutations.iter().any(|mutation| match mutation {
+            Mutation::Put { table, value, .. } if table == GRANTS.name() => {
+                GRANTS.decode(value).is_ok_and(|row| wanted(&row))
+            }
+            _ => false,
+        })
+    }
+}
+
+impl<S: Store + 'static> Lab<S> {
+    async fn list(&self, ctx: &RequestCtx, subject: Option<UserId>) -> BTreeSet<GrantId> {
+        grant_ids(
+            &self
+                .env
+                .service
+                .list_grants(ctx, subject)
+                .await
+                .expect("the list"),
+        )
+    }
+
+    async fn disable(&self, id: UserId, disabled: bool) -> Result<(), AuthError> {
+        self.env
+            .service
+            .update_user(
+                &self.admin().await,
+                id,
+                &UserUpdate {
+                    disabled: Some(disabled),
+                    ..UserUpdate::default()
+                },
+                None,
+            )
+            .await
+            .map(drop)
+    }
+
+    /// A scoped token of the signed-in `ctx` for an operator over P2 and its subtree, as
+    /// the principal it acts as.
+    async fn operator_token(&self, ctx: &RequestCtx) -> Principal {
+        let created = self
+            .env
+            .service
+            .create_token_with(ctx, &scoped(RoleName::Operator, prefix(P2, true)))
+            .await
+            .expect("a scoped token");
+        self.token_ctx(created.token.expose()).await.principal
+    }
+
+    /// Asserts that neither the session `who` nor its scoped `token` may act on a host in
+    /// P2, and that no list shows `grant`.
+    async fn assert_ended(
+        &self,
+        label: &str,
+        who: &RequestCtx,
+        token: Option<&Principal>,
+        grant: GrantId,
+    ) {
+        assert_eq!(
+            self.code(&who.principal, Action::Update, HOST_P2),
+            "auth.forbidden",
+            "{label}: the holder's session acts on the ended grant"
+        );
+        if let Some(token) = token {
+            for action in [Action::Update, Action::Read] {
+                assert_eq!(
+                    self.code(token, action, HOST_P2),
+                    "auth.forbidden",
+                    "{label}: the holder's scoped token acts on the ended grant ({action:?})"
+                );
+            }
+        }
+        assert!(
+            !self.list(&self.admin().await, None).await.contains(&grant),
+            "{label}: the administrator's list shows the ended grant"
+        );
+        assert!(
+            !self.list(who, None).await.contains(&grant),
+            "{label}: the holder's list shows the ended grant"
+        );
+    }
+}
+
+/// A removal of the top grant of a chain.
+#[derive(Clone, Copy, Debug)]
+enum Removal {
+    Revoke,
+    Disable,
+    Delete,
+}
+
+/// An administrator's delegable grant `top` to dana, `depth` levels of delegable grants
+/// (depth 2: dana gives erin an operator's delegable grant over P2), and gus, who receives
+/// the raced delegation from the holder of the last level. Beside it hal's living chain:
+/// hal holds a delegable grant over P3 and gave ivy a viewer's grant under it.
+struct Chain {
+    lab: Lab<GatedStore>,
+    dana: UserInfo,
+    top: GrantView,
+    giver: RequestCtx,
+    parent: GrantId,
+    gus: UserId,
+    gus_ctx: RequestCtx,
+    bystander: (GrantId, GrantId, UserId),
+}
+
+impl Chain {
+    async fn new(depth: usize) -> Self {
+        let lab = Lab::gated().await;
+        let dana = lab.user("dana", Some(PIN_DANA), &[]).await;
+        let erin = lab.user("erin", Some(PIN_ERIN), &[]).await;
+        let gus = lab.user("gus", Some(PIN_GUS), &[]).await;
+        let hal = lab.user("hal", Some(PIN_FINN), &[]).await;
+        let ivy = lab.user("ivy", None, &[]).await;
+        let top = lab
+            .grant(dana.id, RoleName::Operator, prefix(P1, true), true)
+            .await;
+        let dana_ctx = lab.sign_in("dana", PIN_DANA).await;
+        let (giver, parent) = if depth == 1 {
+            (dana_ctx, top.id)
+        } else {
+            let middle = lab
+                .try_grant(
+                    &dana_ctx,
+                    erin.id,
+                    RoleName::Operator,
+                    prefix(P2, true),
+                    true,
+                )
+                .await
+                .expect("level two");
+            (lab.sign_in("erin", PIN_ERIN).await, middle.id)
+        };
+        let held = lab
+            .grant(hal.id, RoleName::Operator, prefix(P3, true), true)
+            .await;
+        let hal_ctx = lab.sign_in("hal", PIN_FINN).await;
+        let issued = lab
+            .try_grant(&hal_ctx, ivy.id, RoleName::Viewer, prefix(P3, true), false)
+            .await
+            .expect("hal's delegation");
+        let gus_ctx = lab.sign_in("gus", PIN_GUS).await;
+        Chain {
+            lab,
+            dana,
+            top,
+            giver,
+            parent,
+            gus: gus.id,
+            gus_ctx,
+            bystander: (held.id, issued.id, ivy.id),
+        }
+    }
+
+    fn store(&self) -> &GatedStore {
+        &self.lab.env.store
+    }
+
+    /// The raced delegation: an operator's grant over P2 and its subtree to gus.
+    async fn delegate(&self) -> Result<GrantView, AuthError> {
+        self.lab
+            .try_grant(
+                &self.giver,
+                self.gus,
+                RoleName::Operator,
+                prefix(P2, true),
+                false,
+            )
+            .await
+    }
+
+    async fn remove(&self, removal: Removal) -> Result<(), AuthError> {
+        let service = &self.lab.env.service;
+        let admin = self.lab.admin().await;
+        match removal {
+            Removal::Revoke => service.revoke_grant(&admin, self.top.id).await.map(drop),
+            Removal::Disable => self.lab.disable(self.dana.id, true).await,
+            Removal::Delete => service.delete_user(&admin, self.dana.id).await,
+        }
+    }
+
+    /// Asserts that hal's chain, which no removal touched, is listed and in force.
+    async fn assert_bystander_untouched(&self, label: &str) {
+        let (held, issued, ivy) = self.bystander;
+        let listed = self.lab.list(&self.lab.admin().await, None).await;
+        assert!(
+            listed.contains(&held) && listed.contains(&issued),
+            "{label}: a living chain lost a grant"
+        );
+        assert_eq!(
+            self.lab
+                .code(&person(ivy, AuthStrength::Pin), Action::Read, HOST_P3),
+            "ok",
+            "{label}: a living chain stopped acting"
+        );
+    }
+}
+
+/// C1, C2: a removal reads; a delegation under the removed chain commits; the removal
+/// commits. At the removal's revision the delegation is not in force for the session and
+/// the scoped token of its holder, and no list shows it.
+async fn removal_then_raced_delegation(depth: usize, removal: Removal) {
+    let label = format!("{removal:?} at depth {depth}");
+    let chain = Chain::new(depth).await;
+    chain.store().hold(deletes_grant(chain.top.id));
+    let (removed, raced) = tokio::join!(chain.remove(removal), async {
+        chain.store().held().await;
+        let raced = chain
+            .delegate()
+            .await
+            .expect("the delegation commits while the removal waits");
+        let token = chain.lab.operator_token(&chain.gus_ctx).await;
+        chain.store().release();
+        (raced, token)
+    });
+    removed.unwrap_or_else(|error| panic!("{label}: the removal commits: {error:?}"));
+    let (raced, token) = raced;
+    chain
+        .lab
+        .assert_ended(&label, &chain.gus_ctx, Some(&token), raced.id)
+        .await;
+    chain.assert_bystander_untouched(&label).await;
+}
+
+/// C1, C2 in the reverse order: a delegation reads; the removal commits; the delegation's
+/// commit is refused as a conflict.
+async fn raced_delegation_then_removal(depth: usize, removal: Removal) {
+    let label = format!("{removal:?} at depth {depth}");
+    let chain = Chain::new(depth).await;
+    chain.store().hold(creates_under(chain.parent));
+    let (created, removed) = tokio::join!(chain.delegate(), async {
+        chain.store().held().await;
+        let removed = chain.remove(removal).await;
+        chain.store().release();
+        removed
+    });
+    removed.unwrap_or_else(|error| panic!("{label}: the removal commits: {error:?}"));
+    assert_eq!(code_of(created), "auth.conflict", "{label}");
+    assert_eq!(
+        chain
+            .lab
+            .list(&chain.lab.admin().await, Some(chain.gus))
+            .await,
+        BTreeSet::new(),
+        "{label}: nothing was given to gus"
+    );
+    assert_eq!(
+        chain
+            .lab
+            .code(&chain.gus_ctx.principal, Action::Update, HOST_P2),
+        "auth.forbidden",
+        "{label}"
+    );
+    chain.assert_bystander_untouched(&label).await;
+}
+
+#[tokio::test]
+async fn a_delegation_committed_while_its_chain_is_revoked_is_not_in_force() {
+    for depth in [1, 2] {
+        removal_then_raced_delegation(depth, Removal::Revoke).await;
+    }
+}
+
+#[tokio::test]
+async fn a_delegation_read_before_its_chain_is_revoked_is_refused_as_a_conflict() {
+    for depth in [1, 2] {
+        raced_delegation_then_removal(depth, Removal::Revoke).await;
+    }
+}
+
+#[tokio::test]
+async fn a_delegation_committed_while_its_giver_chain_is_disabled_or_deleted_is_not_in_force() {
+    for removal in [Removal::Disable, Removal::Delete] {
+        for depth in [1, 2] {
+            removal_then_raced_delegation(depth, removal).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_delegation_read_before_its_giver_chain_is_disabled_or_deleted_is_a_conflict() {
+    for removal in [Removal::Disable, Removal::Delete] {
+        for depth in [1, 2] {
+            raced_delegation_then_removal(depth, removal).await;
+        }
+    }
+}
+
+/// C2 for the deletion of a mirror's account. The account signs in nowhere, so a grant
+/// under its own is written straight into the store, between the removal's read and its
+/// commit, as a delegation that committed there. The reverse order has no delegation to
+/// refuse: nothing can give under the account's grant through the service.
+#[tokio::test]
+async fn a_grant_committed_under_a_mirror_account_while_it_is_deleted_is_not_in_force() {
+    for depth in [1, 2] {
+        let label = format!("mirror deletion at depth {depth}");
+        let lab = Lab::new().await;
+        let admin = lab.admin().await;
+        let gus = lab.user("gus", Some(PIN_GUS), &[]).await;
+        let erin = lab.user("erin", None, &[]).await;
+        let mirror = tenko_core::MirrorId::generate();
+        let view = lab
+            .env
+            .store
+            .read(ReadConsistency::Local)
+            .await
+            .expect("a view");
+        let mut batch = WriteBatch::for_request(&admin);
+        let credentials = lab
+            .env
+            .service
+            .stage_mirror_account(
+                &admin,
+                view.as_ref(),
+                &mut batch,
+                mirror,
+                "dhcp1",
+                &MirrorTokenTerms {
+                    expires_in_days: Some(30),
+                    source_prefixes: Vec::new(),
+                },
+            )
+            .await
+            .expect("staged");
+        lab.env.store.propose(batch).await.expect("committed");
+        let held = lab
+            .grant(
+                credentials.account,
+                RoleName::Operator,
+                prefix(P1, true),
+                true,
+            )
+            .await;
+
+        let view = lab
+            .env
+            .store
+            .read(ReadConsistency::Local)
+            .await
+            .expect("the removal's view");
+        let mut removal = WriteBatch::for_request(&admin);
+        lab.env
+            .service
+            .stage_mirror_account_removal(&admin, view.as_ref(), &mut removal, credentials.account)
+            .expect("staged");
+
+        let mut parent = held.id;
+        if depth == 2 {
+            let middle = GrantRecord {
+                role: RoleName::Operator,
+                delegable: true,
+                granted_by: Some(credentials.account),
+                ..grant_row(erin.id, Some(parent))
+            };
+            parent = middle.id;
+            put_grants(&lab, &[middle]).await;
+        }
+        let raced = GrantRecord {
+            role: RoleName::Operator,
+            granted_by: Some(credentials.account),
+            ..grant_row(gus.id, Some(parent))
+        };
+        put_grants(&lab, std::slice::from_ref(&raced)).await;
+        let gus_ctx = lab.sign_in("gus", PIN_GUS).await;
+        let token = lab.operator_token(&gus_ctx).await;
+        lab.env
+            .store
+            .propose(removal)
+            .await
+            .expect("the removal commits");
+        lab.assert_ended(&label, &gus_ctx, Some(&token), raced.id)
+            .await;
+    }
+}
+
+/// C3: two equal delegations from two givers in the same moment may both commit; each is
+/// listed, each is revoked by its own id, and a revoke of one leaves the other.
+#[tokio::test]
+async fn two_equal_delegations_at_once_are_each_listed_and_revoked_by_their_own_id() {
+    let lab = Lab::gated().await;
+    let dana = lab.user("dana", Some(PIN_DANA), &[]).await;
+    let hal = lab.user("hal", Some(PIN_FINN), &[]).await;
+    let erin = lab.user("erin", None, &[]).await;
+    lab.grant(dana.id, RoleName::Operator, prefix(P1, true), true)
+        .await;
+    lab.grant(hal.id, RoleName::Operator, prefix(P1, true), true)
+        .await;
+    let dana_ctx = lab.sign_in("dana", PIN_DANA).await;
+    let hal_ctx = lab.sign_in("hal", PIN_FINN).await;
+    let armed = &lab.env.store.armed;
+    armed.store(true, std::sync::atomic::Ordering::SeqCst);
+    let (a, b) = tokio::join!(
+        lab.try_grant(
+            &dana_ctx,
+            erin.id,
+            RoleName::Viewer,
+            prefix(P2, true),
+            false
+        ),
+        lab.try_grant(&hal_ctx, erin.id, RoleName::Viewer, prefix(P2, true), false)
+    );
+    armed.store(false, std::sync::atomic::Ordering::SeqCst);
+    lab.env.store.assert_raced();
+    let mut committed = Vec::new();
+    for (giver, result) in [(&dana_ctx, a), (&hal_ctx, b)] {
+        match result {
+            Ok(view) => committed.push((giver, view)),
+            Err(error) => assert!(
+                matches!(error.code(), "auth.grant.duplicate" | "auth.conflict"),
+                "the equal delegation that lost is refused as such: {error:?}"
+            ),
+        }
+    }
+    assert!(!committed.is_empty(), "one of the two commits");
+    let admin = lab.admin().await;
+    let listed = lab.list(&admin, Some(erin.id)).await;
+    for (_, view) in &committed {
+        assert!(listed.contains(&view.id), "{} is listed", view.id);
+    }
+    let reader = person(erin.id, AuthStrength::Pin);
+    for (index, (giver, view)) in committed.iter().enumerate() {
+        let revoked = lab
+            .env
+            .service
+            .revoke_grant(giver, view.id)
+            .await
+            .expect("each giver revokes its own by its id");
+        assert_eq!(revoked.revoked, [view.id]);
+        let others: BTreeSet<_> = committed[index + 1..]
+            .iter()
+            .map(|(_, view)| view.id)
+            .collect();
+        assert_eq!(
+            lab.list(&admin, Some(erin.id)).await,
+            others,
+            "a revoke of one leaves the other"
+        );
+        assert_eq!(
+            lab.code(&reader, Action::Read, HOST_P2),
+            if others.is_empty() {
+                "auth.forbidden"
+            } else {
+                "ok"
+            }
+        );
+    }
+}
+
+/// C4: a delegable grant that is not in force gives nothing to pass on.
+#[tokio::test]
+async fn a_giver_whose_only_delegable_grant_is_not_in_force_exceeds_its_own() {
+    let lab = Lab::new().await;
+    let dana = lab.user("dana", Some(PIN_DANA), &[]).await;
+    let hal = lab.user("hal", Some(PIN_FINN), &[]).await;
+    let erin = lab.user("erin", None, &[]).await;
+    let delegable = |subject: UserId, parent: GrantId| GrantRecord {
+        role: RoleName::Operator,
+        scope: prefix(P1, true),
+        delegable: true,
+        ..grant_row(subject, Some(parent))
+    };
+    // Dana's parent is absent; hal's parent is there, but its own parent is absent.
+    let dead_above = delegable(erin.id, GrantId::generate());
+    let rows = [
+        delegable(dana.id, GrantId::generate()),
+        dead_above.clone(),
+        delegable(hal.id, dead_above.id),
+    ];
+    put_grants(&lab, &rows).await;
+    for (name, pin) in [("dana", PIN_DANA), ("hal", PIN_FINN)] {
+        let ctx = lab.sign_in(name, pin).await;
+        let result = lab
+            .try_grant(&ctx, erin.id, RoleName::Viewer, prefix(P2, true), false)
+            .await;
+        assert_eq!(
+            result.expect_err(&format!("{name}'s delegable grant is not in force")),
+            AuthError::GrantExceedsOwn
+        );
+    }
+}
+
+/// Grants that pad the grant table: viewers of P3 for `filler`, with no parent.
+async fn pad_grants<S: Store>(lab: &Lab<S>, filler: UserId, rows: usize) {
+    let padding: Vec<_> = (0..rows)
+        .map(|_| GrantRecord {
+            scope: prefix(P3, true),
+            ..grant_row(filler, None)
+        })
+        .map(|row| (row.id, row))
+        .collect();
+    // Few large batches: the index applies each batch once.
+    put_rows_by(lab, &padding, 25_000).await;
+}
+
+/// C5: past 100,000 rows a removal still finds the newest rows and leaves no descendant in
+/// force. The 100,000 older rows are written straight into the store, and so are the
+/// descendants, so that only the removals go through the service's reads.
+#[tokio::test]
+async fn past_a_hundred_thousand_rows_a_removal_finds_the_newest_and_leaves_no_descendant() {
+    let lab = Lab::new().await;
+    let filler = lab.user("filler", None, &[]).await;
+    pad_grants(&lab, filler.id, 100_000).await;
+    let erin = lab.user("erin", None, &[]).await;
+    let newest = lab
+        .grant(erin.id, RoleName::Viewer, ScopeRule::Vrf(V2), false)
+        .await;
+    let revoked = lab
+        .env
+        .service
+        .revoke_grant(&lab.admin().await, newest.id)
+        .await
+        .expect("the newest row is found");
+    assert_eq!(revoked.revoked, [newest.id]);
+
+    for removal in [Removal::Revoke, Removal::Disable, Removal::Delete] {
+        let name = format!("{removal:?}").to_lowercase();
+        let holder = lab.user(&format!("{name}-holder"), None, &[]).await;
+        let receiver = lab.user(&format!("{name}-receiver"), None, &[]).await;
+        let top = lab
+            .grant(holder.id, RoleName::Operator, prefix(P1, true), true)
+            .await;
+        let middle = GrantRecord {
+            delegable: true,
+            ..grant_row(holder.id, Some(top.id))
+        };
+        let bottom = grant_row(receiver.id, Some(middle.id));
+        put_grants(&lab, &[middle, bottom]).await;
+        let reader = person(receiver.id, AuthStrength::Pin);
+        assert_eq!(lab.code(&reader, Action::Read, HOST_P2), "ok", "{name}");
+        let admin = lab.admin().await;
+        match removal {
+            Removal::Revoke => lab.env.service.revoke_grant(&admin, top.id).await.map(drop),
+            Removal::Disable => lab.disable(holder.id, true).await,
+            Removal::Delete => lab.env.service.delete_user(&admin, holder.id).await,
+        }
+        .unwrap_or_else(|error| panic!("{name}: {error:?}"));
+        assert_eq!(
+            lab.code(&reader, Action::Read, HOST_P2),
+            "auth.forbidden",
+            "{name}: a descendant is in force"
+        );
+    }
+}
+
+/// A store whose batches hold at most 256 KiB, so that a removal meets its share of the
+/// batch with a few thousand rows.
+async fn small_batch_lab() -> Lab<MemStore> {
+    let mem = Arc::new(MemStore::new(MemStoreConfig {
+        coalescer: CoalescerConfig {
+            max_batch_bytes: 256 * 1024,
+            ..CoalescerConfig::default()
+        },
+        ..MemStoreConfig::default()
+    }));
+    Lab::over(mem.clone(), mem).await
+}
+
+/// C10, C13: a revoke whose descendants pass its share of the batch succeeds; at its
+/// revision none of them is in force; the answer and the audit record name every grant it
+/// ended; later removals delete the rows it left. 5,000 descendants in a store whose
+/// batches hold 256 KiB.
+#[tokio::test]
+async fn a_revoke_with_more_descendants_than_its_share_of_the_batch_ends_them_all() {
+    let lab = small_batch_lab().await;
+    let dana = lab.user("dana", Some(PIN_DANA), &[]).await;
+    let erin = lab.user("erin", Some(PIN_ERIN), &[]).await;
+    let gus = lab.user("gus", None, &[]).await;
+    let top = lab
+        .grant(dana.id, RoleName::Operator, prefix(P1, true), true)
+        .await;
+    let descendants: Vec<_> = (0..5_000)
+        .map(|_| GrantRecord {
+            role: RoleName::Operator,
+            granted_by: Some(dana.id),
+            ..grant_row(erin.id, Some(top.id))
+        })
+        .collect();
+    put_grants(&lab, &descendants).await;
+    let erin_ctx = lab.sign_in("erin", PIN_ERIN).await;
+    let token = lab.operator_token(&erin_ctx).await;
+    assert_eq!(lab.code(&token, Action::Update, HOST_P2), "ok");
+
+    let revoked = lab
+        .env
+        .service
+        .revoke_grant(&lab.admin().await, top.id)
+        .await
+        .expect("the revoke succeeds");
+    let ended: BTreeSet<_> = descendants
+        .iter()
+        .map(|row| row.id)
+        .chain([top.id])
+        .collect();
+    assert_eq!(revoked.revoked.first(), Some(&top.id));
+    assert_eq!(
+        revoked.revoked.iter().copied().collect::<BTreeSet<_>>(),
+        ended,
+        "the answer names every grant the revoke ended, deleted or not"
+    );
+    let audit = lab.audit("auth.grant.revoke").await;
+    let named = &audit
+        .last()
+        .expect("the revoke's record")
+        .draft
+        .details
+        .context["revoked"];
+    assert!(
+        ended.iter().all(|id| named.contains(&id.to_string())),
+        "the audit record names every grant the revoke ended"
+    );
+    for descendant in descendants.iter().step_by(499) {
+        lab.assert_ended("the large revoke", &erin_ctx, Some(&token), descendant.id)
+            .await;
+    }
+
+    // Later removals (revokes of unrelated grants) delete what the revoke left.
+    let rest = |keys: &BTreeSet<GrantId>| ended.intersection(keys).count();
+    let mut left = rest(&stored_keys(&lab).await);
+    let mut removals = 0;
+    while left > 0 {
+        removals += 1;
+        assert!(removals <= 20, "{left} rows left after 20 removals");
+        let other = lab
+            .grant(gus.id, RoleName::Viewer, ScopeRule::Vrf(V2), false)
+            .await;
+        lab.env
+            .service
+            .revoke_grant(&lab.admin().await, other.id)
+            .await
+            .expect("a later removal");
+        let now = rest(&stored_keys(&lab).await);
+        assert!(
+            now < left,
+            "a later removal deleted none of the {left} rows left"
+        );
+        left = now;
+    }
+}
+
+/// C10: an account that holds 10,001 grants from others, with one delegation under the
+/// newest: after a disable or a delete none of them is in force.
+#[tokio::test]
+async fn an_account_with_ten_thousand_and_one_grants_ends_them_all_when_disabled_or_deleted() {
+    for removal in [Removal::Disable, Removal::Delete] {
+        let label = format!("{removal:?}");
+        let lab = Lab::new().await;
+        let dana = lab.user("dana", Some(PIN_DANA), &[]).await;
+        let erin = lab.user("erin", Some(PIN_ERIN), &[]).await;
+        let mut held: Vec<_> = (0..10_001)
+            .map(|_| GrantRecord {
+                role: RoleName::Operator,
+                scope: prefix(P1, true),
+                granted_by: Some(lab.admin_id),
+                ..grant_row(dana.id, None)
+            })
+            .collect();
+        held.last_mut().expect("the newest").delegable = true;
+        put_grants(&lab, &held).await;
+        let newest = held.last().expect("the newest").id;
+        let dana_ctx = lab.sign_in("dana", PIN_DANA).await;
+        let issued = lab
+            .try_grant(
+                &dana_ctx,
+                erin.id,
+                RoleName::Operator,
+                prefix(P2, true),
+                false,
+            )
+            .await
+            .expect("a delegation under the newest");
+        assert_eq!(issued.parent, Some(newest));
+        let erin_ctx = lab.sign_in("erin", PIN_ERIN).await;
+        let token = lab.operator_token(&erin_ctx).await;
+
+        match removal {
+            Removal::Disable => lab.disable(dana.id, true).await,
+            _ => {
+                lab.env
+                    .service
+                    .delete_user(&lab.admin().await, dana.id)
+                    .await
+            }
+        }
+        .unwrap_or_else(|error| panic!("{label}: {error:?}"));
+        lab.assert_ended(&label, &erin_ctx, Some(&token), issued.id)
+            .await;
+        if matches!(removal, Removal::Disable) {
+            // Enabled again, dana holds none of them.
+            lab.disable(dana.id, false).await.expect("enabled again");
+            assert_eq!(
+                lab.code(&person(dana.id, AuthStrength::Pin), Action::Read, HOST_P2),
+                "auth.forbidden",
+                "a grant of the disabled account stayed in force"
+            );
+        }
+        let listed = lab.list(&lab.admin().await, None).await;
+        assert!(
+            held.iter().all(|row| !listed.contains(&row.id)),
+            "{label}: a grant of the account is listed"
+        );
+    }
+}
+
+/// C11: a grant write whose store answers `Timeout` after it committed is an error to the
+/// caller; the state is the one of a success, and a second revoke finds nothing.
+#[tokio::test]
+async fn a_grant_write_answered_with_a_timeout_is_an_error_and_its_state_that_of_a_success() {
+    let lab = Lab::gated().await;
+    let dana = lab.user("dana", Some(PIN_DANA), &[]).await;
+    let erin = lab.user("erin", Some(PIN_ERIN), &[]).await;
+    let admin = lab.admin().await;
+
+    let dana_id = dana.id;
+    lab.env
+        .store
+        .time_out_after_commit(creates_grant(move |row| {
+            row.subject == dana_id && row.parent.is_none()
+        }));
+    let created = lab
+        .try_grant(&admin, dana.id, RoleName::Operator, prefix(P1, true), true)
+        .await;
+    assert_eq!(
+        created.expect_err("a create answered with a timeout succeeded"),
+        AuthError::Store(StoreError::Timeout)
+    );
+    let listed = lab
+        .env
+        .service
+        .list_grants(&admin, Some(dana.id))
+        .await
+        .expect("the list");
+    let top = listed.first().expect("the create landed").id;
+    assert_eq!(
+        lab.code(&person(dana.id, AuthStrength::Pin), Action::Update, HOST_P2),
+        "ok"
+    );
+
+    let dana_ctx = lab.sign_in("dana", PIN_DANA).await;
+    let issued = lab
+        .try_grant(
+            &dana_ctx,
+            erin.id,
+            RoleName::Operator,
+            prefix(P2, true),
+            false,
+        )
+        .await
+        .expect("a delegation");
+    let erin_ctx = lab.sign_in("erin", PIN_ERIN).await;
+    let token = lab.operator_token(&erin_ctx).await;
+    lab.env.store.time_out_after_commit(deletes_grant(top));
+    let revoked = lab.env.service.revoke_grant(&admin, top).await;
+    assert_eq!(
+        revoked.expect_err("a revoke answered with a timeout succeeded"),
+        AuthError::Store(StoreError::Timeout)
+    );
+    lab.assert_ended("the timed-out revoke", &erin_ctx, Some(&token), issued.id)
+        .await;
+    assert!(!lab.list(&admin, None).await.contains(&top));
+    assert_eq!(
+        lab.env
+            .service
+            .revoke_grant(&admin, top)
+            .await
+            .expect_err("revoked already"),
+        AuthError::NotFound { kind: "grant" }
+    );
+}
+
+/// C13: the answer of a revoke names every grant it ended; its audit record names them,
+/// and names apart each row of the third kind it deleted, with the ancestor that row lacks.
+#[tokio::test]
+async fn a_revoke_names_what_it_ended_and_apart_the_dead_rows_it_deleted() {
+    let lab = Lab::new().await;
+    let dana = lab.user("dana", Some(PIN_DANA), &[]).await;
+    let erin = lab.user("erin", None, &[]).await;
+    let gus = lab.user("gus", None, &[]).await;
+    let top = lab
+        .grant(dana.id, RoleName::Operator, prefix(P1, true), true)
+        .await;
+    let dana_ctx = lab.sign_in("dana", PIN_DANA).await;
+    let issued = lab
+        .try_grant(
+            &dana_ctx,
+            erin.id,
+            RoleName::Viewer,
+            prefix(P2, true),
+            false,
+        )
+        .await
+        .expect("a delegation");
+    let absent = GrantId::generate();
+    let dead = grant_row(gus.id, Some(absent));
+    put_grants(&lab, std::slice::from_ref(&dead)).await;
+
+    let revoked = lab
+        .env
+        .service
+        .revoke_grant(&lab.admin().await, top.id)
+        .await
+        .expect("the revoke");
+    assert_eq!(revoked.revoked.first(), Some(&top.id));
+    let answered: BTreeSet<_> = revoked.revoked.iter().copied().collect();
+    assert!(answered.is_superset(&BTreeSet::from([top.id, issued.id])));
+    assert!(
+        !stored_keys(&lab).await.contains(&dead.id),
+        "the revoke deletes the row without its parent"
+    );
+    let audit = lab.audit("auth.grant.revoke").await;
+    let context = &audit
+        .last()
+        .expect("the revoke's record")
+        .draft
+        .details
+        .context;
+    for id in [top.id, issued.id] {
+        assert!(
+            context["revoked"].contains(&id.to_string()),
+            "{id} is named"
+        );
+    }
+    let apart = context
+        .iter()
+        .filter(|(key, _)| key.as_str() != "revoked")
+        .map(|(_, value)| value.as_str())
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        apart.contains(&dead.id.to_string()),
+        "the dead row is named apart from the revoked ones: {context:?}"
+    );
+    assert!(
+        apart.contains(&absent.to_string()),
+        "the dead row is named with its absent ancestor: {context:?}"
+    );
+}
+
+/// C14: a grant an administrator gave has no parent and stays when that administrator is
+/// disabled or loses the role; a living chain survives the removals of others, rows
+/// without a parent and their deletion.
+#[tokio::test]
+async fn an_honest_grant_stays_through_its_givers_disable_and_role_loss_and_others_removals() {
+    let lab = Lab::new().await;
+    let boris = lab.env.add_admin("boris", ADMIN_PASSWORD).await;
+    let boris_ctx = lab.sign_in("boris", ADMIN_PASSWORD).await;
+    let erin = lab.user("erin", None, &[]).await;
+    let given = lab
+        .try_grant(
+            &boris_ctx,
+            erin.id,
+            RoleName::Viewer,
+            prefix(P2, true),
+            false,
+        )
+        .await
+        .expect("boris gives");
+    assert_eq!(given.parent, None);
+    let dana = lab.user("dana", Some(PIN_DANA), &[]).await;
+    let finn = lab.user("finn", None, &[]).await;
+    let living = lab
+        .grant(dana.id, RoleName::Operator, prefix(P3, true), true)
+        .await;
+    let dana_ctx = lab.sign_in("dana", PIN_DANA).await;
+    let below = lab
+        .try_grant(
+            &dana_ctx,
+            finn.id,
+            RoleName::Viewer,
+            prefix(P3, true),
+            false,
+        )
+        .await
+        .expect("dana gives");
+    let admin = lab.admin().await;
+    let check = |label: &'static str| {
+        let lab = &lab;
+        let admin = admin.clone();
+        async move {
+            let listed = lab.list(&admin, None).await;
+            for id in [given.id, living.id, below.id] {
+                assert!(listed.contains(&id), "{label}: {id} is gone");
+            }
+            assert_eq!(
+                lab.code(&person(erin.id, AuthStrength::Pin), Action::Read, HOST_P2),
+                "ok",
+                "{label}"
+            );
+            assert_eq!(
+                lab.code(&person(finn.id, AuthStrength::Pin), Action::Read, HOST_P3),
+                "ok",
+                "{label}"
+            );
+        }
+    };
+
+    lab.disable(boris, true).await.expect("disabled");
+    check("the giver disabled").await;
+    lab.disable(boris, false).await.expect("enabled");
+    lab.env
+        .service
+        .set_user_roles(&admin, boris, &[RoleName::Viewer], None)
+        .await
+        .expect("the role is taken");
+    check("the giver lost the role").await;
+
+    let hal = lab.user("hal", Some(PIN_FINN), &[]).await;
+    let ivy = lab.user("ivy", None, &[]).await;
+    let other = lab
+        .grant(hal.id, RoleName::Operator, prefix(P1, true), true)
+        .await;
+    let hal_ctx = lab.sign_in("hal", PIN_FINN).await;
+    lab.try_grant(&hal_ctx, ivy.id, RoleName::Viewer, prefix(P2, true), false)
+        .await
+        .expect("hal gives");
+    put_grants(&lab, &[grant_row(ivy.id, Some(GrantId::generate()))]).await;
+    lab.env
+        .service
+        .revoke_grant(&admin, other.id)
+        .await
+        .expect("another chain revoked");
+    check("another chain revoked").await;
+    lab.disable(hal.id, true).await.expect("hal disabled");
+    lab.env
+        .service
+        .delete_user(&admin, hal.id)
+        .await
+        .expect("hal deleted");
+    check("another holder disabled and deleted").await;
+}
+
+/// C6: a store that already holds a row whose parent is absent: after the start the row
+/// and its descendants are not in force and in no list, and the next removal deletes them.
+#[tokio::test]
+async fn rows_under_an_absent_parent_are_not_in_force_after_the_start_and_go_with_a_removal() {
+    let lab = Lab::new().await;
+    let erin = lab.user("erin", None, &[]).await;
+    let gus = lab.user("gus", None, &[]).await;
+    let orphan = grant_row(erin.id, Some(GrantId::generate()));
+    let below = grant_row(gus.id, Some(orphan.id));
+    put_grants(&lab, &[orphan.clone(), below.clone()]).await;
+
+    // The start: a new service over the same store builds its index from the rows.
+    let service = AuthService::new(
+        lab.env.store.clone(),
+        lab.env.vault.clone(),
+        AuthConfig::default(),
+    )
+    .await
+    .expect("the service starts");
+    service.set_anchor_resolver(Arc::new(FixedAnchors::new()));
+    let started = Lab {
+        env: TestEnv {
+            store: lab.env.store.clone(),
+            vault: lab.env.vault.clone(),
+            clock: lab.env.clock.clone(),
+            service,
+        },
+        admin_session: lab.admin_session,
+        admin_id: lab.admin_id,
+    };
+    let admin = started.admin().await;
+    for (row, who) in [(&orphan, erin.id), (&below, gus.id)] {
+        assert_eq!(
+            started.code(&person(who, AuthStrength::Pin), Action::Read, HOST_P2),
+            "auth.forbidden",
+            "{} is in force after the start",
+            row.id
+        );
+        assert!(!started.list(&admin, None).await.contains(&row.id));
+    }
+    let next = started
+        .grant(erin.id, RoleName::Viewer, ScopeRule::Vrf(V2), false)
+        .await;
+    started
+        .env
+        .service
+        .revoke_grant(&admin, next.id)
+        .await
+        .expect("the next removal");
+    let keys = stored_keys(&started).await;
+    assert!(
+        !keys.contains(&orphan.id) && !keys.contains(&below.id),
+        "the next removal deletes the rows under an absent parent"
+    );
+}
+
+/// C8: a row stored under a key that is not its record's id is not in force, is no parent
+/// by its record's id, and a removal deletes it by its key.
+#[tokio::test]
+async fn a_row_under_a_key_that_is_not_its_id_is_not_in_force_and_goes_by_its_key() {
+    let lab = Lab::new().await;
+    let erin = lab.user("erin", None, &[]).await;
+    let gus = lab.user("gus", None, &[]).await;
+    let misplaced = grant_row(erin.id, None);
+    let key = GrantId::generate();
+    let below = grant_row(gus.id, Some(misplaced.id));
+    put_rows(&lab, &[(key, misplaced.clone()), (below.id, below.clone())]).await;
+    let admin = lab.admin().await;
+    let listed = lab.list(&admin, None).await;
+    for (id, who) in [(misplaced.id, erin.id), (below.id, gus.id)] {
+        assert_eq!(
+            lab.code(&person(who, AuthStrength::Pin), Action::Read, HOST_P2),
+            "auth.forbidden",
+            "{id} is in force"
+        );
+        assert!(!listed.contains(&id), "{id} is listed");
+    }
+    let next = lab
+        .grant(erin.id, RoleName::Viewer, ScopeRule::Vrf(V2), false)
+        .await;
+    lab.env
+        .service
+        .revoke_grant(&admin, next.id)
+        .await
+        .expect("a removal");
+    assert!(
+        !stored_keys(&lab).await.contains(&key),
+        "the removal deletes the row by its key"
+    );
+}
+
+/// C9: a row that cannot be decoded refuses a removal, as today, and nothing is deleted.
+#[tokio::test]
+async fn a_row_that_cannot_be_decoded_refuses_a_removal_and_nothing_is_deleted() {
+    let lab = Lab::new().await;
+    let dana = lab.user("dana", None, &[]).await;
+    let top = lab
+        .grant(dana.id, RoleName::Operator, prefix(P1, true), true)
+        .await;
+    let mut batch = WriteBatch::new(Principal::system(SystemComponent::Auth), lab.env.now());
+    batch.put(
+        GRANTS.name().clone(),
+        GRANTS.key(&GrantId::generate()),
+        bytes::Bytes::from_static(b"\xff\x00not a grant"),
+    );
+    lab.env.store.propose(batch).await.expect("the row commits");
+    let before = stored_keys(&lab).await;
+    let admin = lab.admin().await;
+    let refused = |result: Result<(), AuthError>| {
+        let error = result.expect_err("refused");
+        assert!(
+            matches!(error, AuthError::Store(StoreError::Codec(_))),
+            "{error:?}"
+        );
+    };
+    refused(lab.env.service.revoke_grant(&admin, top.id).await.map(drop));
+    refused(lab.disable(dana.id, true).await);
+    assert_eq!(
+        stored_keys(&lab).await,
+        before,
+        "a refused removal deleted a row"
+    );
+}
+
+/// Prints the time of one full read of the grants by the service and of one index apply,
+/// and the size of the rows read and of the index, at 10,000 and 100,000 rows. Run with
+/// `cargo nextest run -p tenko-auth --all-features --run-ignored only -E
+/// 'test(measure_grant_reads)' --no-capture`.
+#[tokio::test]
+#[ignore = "a measurement that prints times and sizes; runner: crates/tenko-auth/tests/service_access.rs"]
+async fn measure_grant_reads() {
+    for rows in [10_000, 100_000] {
+        let lab = Lab::new().await;
+        let filler = lab.user("filler", None, &[]).await;
+        pad_grants(&lab, filler.id, rows).await;
+        let admin = lab.admin().await;
+
+        // A revoke of an unknown grant reads the grants and answers `NotFound`.
+        let start = Instant::now();
+        let missing = lab
+            .env
+            .service
+            .revoke_grant(&admin, GrantId::generate())
+            .await;
+        let read = start.elapsed();
+        assert_eq!(
+            missing.expect_err("unknown"),
+            AuthError::NotFound { kind: "grant" }
+        );
+        let view = lab
+            .env
+            .store
+            .read(ReadConsistency::Local)
+            .await
+            .expect("a view");
+        let read_bytes: usize = view
+            .scan(GRANTS.name(), KeyRange::all(), usize::MAX, false)
+            .expect("the grants")
+            .iter()
+            .map(|(key, versioned)| key.len() + versioned.value.len())
+            .sum();
+
+        // One row through the store: the service's index applies it.
+        let start = Instant::now();
+        put_grants(&lab, &[grant_row(filler.id, None)]).await;
+        let apply = start.elapsed();
+
+        // A second index over the same rows: its build and its size.
+        let index = Arc::new(AuthIndex::new());
+        let start = Instant::now();
+        lab.env
+            .store
+            .register_index(index.clone())
+            .expect("the index builds");
+        let build = start.elapsed();
+        let memory = index.image().memory_bytes();
+        println!(
+            "grants {rows}: full read {read:?} ({read_bytes} bytes of rows), one apply \
+             {apply:?}, index build {build:?}, index image {memory} bytes"
+        );
+    }
 }

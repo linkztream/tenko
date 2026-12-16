@@ -1151,12 +1151,13 @@ mod tests {
                 },
             )
             .expect("token");
+        let grant = crate::model::GrantId::generate();
         write
             .put_typed(
                 &GRANTS,
-                &crate::model::GrantId::generate(),
+                &grant,
                 &GrantRecord {
-                    id: crate::model::GrantId::generate(),
+                    id: grant,
                     subject: user.id,
                     role: RoleName::Operator,
                     scope: ScopeRule::Vrf(tenko_core::VrfId::generate()),
@@ -1387,3 +1388,6 @@ mod tests {
         assert!(Reach::Scoped(vec![only(1)]).admits(&one, AnchorMode::All));
     }
 }
+
+#[cfg(test)]
+mod grant_force_tests;
