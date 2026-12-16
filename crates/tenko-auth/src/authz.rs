@@ -1290,14 +1290,30 @@ mod tests {
     #[tokio::test]
     async fn an_update_that_cannot_be_read_rebuilds_the_index_when_it_can() {
         let (store, index, user, _) = indexed().await;
+        let held = index.image().grants_of(user.id).to_vec();
         let mut disabled = user.clone();
         disabled.disabled = true;
+        // Another holder, enabled, whose grant the image before the rebuild lacks.
+        let other = crate::model::UserRecord::new(
+            "bea".to_owned(),
+            "Bea".to_owned(),
+            Vec::new(),
+            Timestamp::UNIX_EPOCH,
+        );
+        let grant = GrantRecord {
+            subject: other.id,
+            id: crate::model::GrantId::generate(),
+            ..held[0].clone()
+        };
         let mut write = batch();
         write.put_typed(&USERS, &user.id, &disabled).expect("user");
+        write.put_typed(&USERS, &other.id, &other).expect("user");
+        write.put_typed(&GRANTS, &grant.id, &grant).expect("grant");
         store.propose(write).await.expect("commit");
         index.install(Box::new({
             let mut before = AuthImage::clone(&index.image());
             Arc::make_mut(&mut before.users).insert(user.id, user_authz(user.clone()));
+            before.grants = Arc::new(HashMap::from([(user.id, held)]));
             before
         }));
         // Point reads fail, scans work: the rebuild reads the disable.
@@ -1312,6 +1328,11 @@ mod tests {
         assert!(
             image.grants_of(user.id).is_empty(),
             "the grant of a disabled holder is not in force"
+        );
+        assert_eq!(
+            image.grants_of(other.id),
+            [grant],
+            "the rebuild reloaded the grants"
         );
     }
 
