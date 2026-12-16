@@ -57,7 +57,7 @@ use tenko_ipam::{
     command::{PrefixInput, RangeInput},
 };
 use tenko_jobs::{
-    JobState, MockClock, StepContext, StepHandler, TAKEOVER_SILENCE,
+    JobState, MockClock, StepContext, StepHandler, StepState, TAKEOVER_SILENCE,
     tables::JOBS,
     testing::{TestEngine, manual},
 };
@@ -2027,6 +2027,29 @@ async fn own_error_failure_still_restores() {
     assert!(lab.probe.sizes().len() >= 2);
     assert_eq!(lab.images(id).await, 0);
     assert_eq!(lab.data().await, before);
+}
+
+/// A chunk's proposal answered with an outcome the adopt step does not retry itself (the
+/// store stopped): the engine runs the step again and the job goes on.
+#[tokio::test]
+async fn an_unknown_outcome_past_the_adopts_own_retry_runs_the_step_again() {
+    let mut engine = TestEngine::new();
+    let (lab, spec, _) = takeover_job(&mut engine, held).await;
+    lab.probe.fail_at(2);
+    let id = engine
+        .engine
+        .submit(spec, &engine.ctx())
+        .await
+        .expect("job");
+    let driven = engine.engine.drive_once(id).await.expect("driven");
+    let adopt = driven
+        .steps
+        .iter()
+        .find(|record| record.kind == job::ADOPT)
+        .expect("the adopt step");
+    assert_eq!(adopt.state, StepState::Done, "{driven:#?}");
+    assert_eq!(adopt.attempts, 2, "{driven:#?}");
+    assert!(driven.error.is_none(), "{driven:#?}");
 }
 
 /// The lab's job has no run plan in the store; its spec is built by hand from the same
