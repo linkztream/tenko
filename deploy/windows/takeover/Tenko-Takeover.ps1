@@ -1152,7 +1152,12 @@ function Connect-TkNode {
     # The DNS window needs a node whose compare leaves the apex NS set of a zone it holds as
     # primary out; a node of this script's own version does, and the equality below admits no other.
     if ($health.Status -ne 200 -or $version -ne $script:TkVersion) {
-        Exit-TkTakeover 1 "Tenko at $hostName runs version $(ConvertTo-TkSafeText $version); this script is version $($script:TkVersion): take the script of the node's own release"
+        try { Exit-TkTakeover 1 "Tenko at $hostName runs version $(ConvertTo-TkSafeText $version); this script is version $($script:TkVersion): take the script of the node's own release" }
+        catch {
+            # A node that answers with its version is reachable; Test-TkReachable passes this on.
+            if ($health.Status -eq 200) { $_.Exception.Data['tk.answered'] = $true }
+            throw
+        }
     }
 }
 
@@ -4696,8 +4701,9 @@ function Invoke-Takeover {
 }
 
 function Test-TkReachable {
+    # A node of another version is refused, not unreachable: the script of its version reverses both halves.
     param([string]$Address)
-    try { Connect-TkNode -Address $Address; return $true } catch { return $false }
+    try { Connect-TkNode -Address $Address; return $true } catch { if ($_.Exception.Data['tk.answered']) { throw }; return $false }
 }
 
 # Dot-sourced by the tests: define the functions and stop here.

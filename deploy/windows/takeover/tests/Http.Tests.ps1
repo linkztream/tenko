@@ -241,6 +241,23 @@ Describe 'The node''s address' {
         Connect-TkNode -Address 'tenko.corp.example.test' 3>$null
         $script:tried | Should -Be @('192.0.2.53', '2001:db8::53')
     }
+
+    It 'counts the node unreachable when it takes no connection, answers nothing in time or does not resolve' {
+        Mock Invoke-TkHttp { throw 'Tenko at tenko.corp.example.test:8443 did not accept a connection within 30 s' }
+        Test-TkReachable 'tenko.corp.example.test' 3>$null | Should -BeFalse
+        Mock Invoke-TkHttp { $late = [System.Exception]::new("Tenko's answer took longer than 30 s"); $late.Data['tk.timeout'] = $true; throw $late }
+        Test-TkReachable 'tenko.corp.example.test' 3>$null | Should -BeFalse
+        Mock Get-TkHostAddress { @() }
+        Test-TkReachable 'tenko.corp.example.test' | Should -BeFalse
+    }
+
+    It 'does not count a node that answers with another version unreachable, and refuses with exit 1 naming both versions' {
+        Mock Invoke-TkHttp { @{ Status = 200; Json = @{ version = '9.9.9' } } }
+        $failure = $null
+        try { [void](Test-TkReachable 'tenko.corp.example.test') } catch { $failure = $_.Exception }
+        $failure.Data['tk.exit'] | Should -Be 1
+        $failure.Message | Should -Match 'runs version 9\.9\.9; this script is version 0\.0\.0-test: take the script of the node''s own release'
+    }
 }
 
 Describe 'A refused collect' {

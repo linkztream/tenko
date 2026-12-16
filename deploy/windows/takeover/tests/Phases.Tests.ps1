@@ -2497,6 +2497,27 @@ Describe 'Without Tenko' {
         @((Read-State).values['pending.5']).Count | Should -BeGreaterThan 0
     }
 
+    It 'refuses the Windows half alone with exit 1 when Tenko answers with another version, and changes nothing' {
+        # The real reachability test and connect, against a node that answers its health with another version.
+        $reachable = ${function:Test-TkReachable}
+        $connect = ${function:Connect-TkNode}
+        Install-FakeWorld
+        Invoke-FakeRun -Answers $script:FirstSitting | Should -Be 3 -Because $script:lastError
+        $script:world.addresses['tenko.corp.example.test'] = @('192.0.2.53')
+        Mock Test-TkReachable $reachable
+        Mock Connect-TkNode $connect
+        Mock Invoke-TkHttp { @{ Status = 200; Json = @{ version = '9.9.9' } } }
+        $shape = Get-WindowsShape
+        $changes = @(Get-WindowsChange).Count
+        $prompts = $script:world.prompts.Count
+        Invoke-FakeRun -Reverse -Answers @('corp.example.test') 3>$null | Should -Be 1
+        $script:lastError | Should -Match "runs version 9\.9\.9; this script is version $([regex]::Escape($script:TkVersion)): take the script of the node's own release"
+        @(Get-WindowsChange).Count | Should -Be $changes
+        Get-WindowsShape | Should -Be $shape
+        $script:world.prompts.Count | Should -Be $prompts -Because 'no half reverse is offered'
+        (Read-State).values.Contains('pending.5') | Should -BeFalse
+    }
+
     It 'sets every zone back from the freeze when it reverses the DNS window, and names each zone Tenko may still hold as primary' {
         Install-FakeWorld
         # A stop at the first flip with Tenko gone: the zone recorded as flipped stays frozen.

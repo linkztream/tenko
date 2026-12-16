@@ -496,6 +496,9 @@ elevated process can hold.
 When Tenko cannot be reached, `-Reverse` offers the Windows half alone, after a warning
 that a node whose API is unreachable may still serve DHCP; Tenko's half is recorded in the
 state file as pending.
+A node that answers with another version than the script's is not unreachable: `-Reverse`
+stops with exit 1 before any change and names both versions; reverse with the script of the
+node's own release.
 
 ## What the lab still has to confirm
 
