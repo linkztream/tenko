@@ -185,7 +185,7 @@ A scope serves exactly one IPAM prefix of role network and is keyed by it; `POST
 
 | Setting | Default | Notes |
 |---|---|---|
-| `enabled` | true | a disabled scope stays in the store and is not served; its leases keep the DNS names they hold until they end (section 13.3) |
+| `enabled` | true | a disabled scope stays in the store and is not served; its leases keep the DNS names they hold until they end (section 13.3). A client with an address of a disabled scope of a shared network gets no NAK on the link of an enabled sibling: its INIT-REBOOT, its REBINDING and its INFORM through the relay are ignored (section 9.2), so it keeps a lease another server may hold and moves when that lease ends. To move such clients at once, delete the scope, or shorten its lease time before you disable it |
 | `lease` | the server's | `default_secs`, `min_secs`, `max_secs`, optional `t1_secs` and `t2_secs` (half and seven eighths when absent); `0 < min <= default <= max <= one year`, `t1 < t2 < default` |
 | `authoritative` | the server's (true) | NAK for addresses of other networks |
 | `server_id` | the listener's address | of the prefix's family |
@@ -380,15 +380,15 @@ A request whose hardware type is Ethernet (1) or IEEE 802 (6) must have a `chadd
 |---|---|---|---|
 | DISCOVER | | OFFER with the allocator's address; dropped as `pool_full` without one | Nothing; the address is held in memory for `offer_secs` (10 s) |
 | REQUEST with option 54 and 50 | SELECTING | Option 54 of another server: ignored. The requested address, when the allocator gives it to this client: ACK after the commit. Otherwise NAK | The lease (`granted`, or `renewed` for the client's own bound lease) |
-| REQUEST with option 50, no 54, no `ciaddr` | INIT-REBOOT | An address outside the network: NAK on an authoritative scope, else ignored. No reservation and no lease of the client: ignored (RFC 2131 says the server stays silent). The client's address: ACK after the commit; another address: NAK (authoritative) | The lease |
+| REQUEST with option 50, no 54, no `ciaddr` | INIT-REBOOT | An address of a disabled scope of the shared network: ignored (RFC 2131 section 4.3.2: no record, and another server may hold it). An address outside the network: NAK on an authoritative scope, else ignored. No reservation and no lease of the client: ignored (RFC 2131 says the server stays silent). The client's address: ACK after the commit; another address: NAK (authoritative) | The lease |
 | REQUEST with `ciaddr`, not relayed | RENEWING | From an address of another network than `ciaddr`'s: dropped (`wrong_network`). On the listener's network: the client's address, or a free pool address it holds without a record (a lost lease is taken back): ACK to the source address after the commit; another client's address: NAK (authoritative), else ignored (another identity form of a reservation keyed by MAC is the same client, section 9.1). On another network (routed to the server): the client's own lease only, else ignored (section 9.1) | `renewed`, or `granted` |
-| REQUEST with `ciaddr`, relayed | REBINDING | As RENEWING on the listener's network, to the relay | `rebound`, or `granted` |
+| REQUEST with `ciaddr`, relayed | REBINDING | An address of a disabled scope of the shared network: ignored. Otherwise as RENEWING on the listener's network, to the relay | `rebound`, or `granted` |
 | DECLINE | | The client's address: no reply. Another client's address or another server's: ignored | The address `abandoned` for `[dhcp.decline] hold_secs` (86,400) with no client, so that it is offered to nobody, the decliner included, until the hold ends |
 | RELEASE | | The client's active lease, from its network (section 9.1): no reply; beyond ten an hour per client dropped as `rate_limited` (section 14.9). Otherwise ignored | The lease `released`, ending now |
-| INFORM | | From its network (section 9.1): ACK with the options and no lease times, `yiaddr` 0, to the source address | Nothing |
+| INFORM | | From its network (section 9.1): ACK with the options and no lease times, `yiaddr` 0, to the source address. Through a relay from an address of a disabled scope of the shared network: ignored | Nothing |
 | Any other type, a BOOTREPLY, BOOTP without option 53 | | Ignored | Nothing |
 
-A NAK carries option 53, 54, a message (option 56), option 61 and option 82 and nothing else; through a relay it has the broadcast bit set so that the relay broadcasts it (RFC 2131 section 4.3.2). In SELECTING a NAK is sent on every scope, since the client chose this server; in the other states only on an authoritative scope.
+A NAK carries option 53, 54, a message (option 56), option 61 and option 82 and nothing else; through a relay it has the broadcast bit set so that the relay broadcasts it (RFC 2131 section 4.3.2). In SELECTING a NAK is sent on every scope, since the client chose this server; in the other states only on an authoritative scope, and never for an address of a disabled scope of the selected scope's shared network (that address is on the client's link, and another server may hold it; an address of a deleted scope is NAKed).
 
 While the store refuses lease writes (P3-Q14), a REQUEST for a bound lease of the client is answered with an ACK for the time the lease still has and nothing is written, a DISCOVER is answered only for a client with a bound lease, and everything else is dropped as `store_refused`; a commit that fails after the hand-off drops its ACK the same way.
 

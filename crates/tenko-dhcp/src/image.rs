@@ -16,12 +16,15 @@
 //! against a reference over random configurations; WP7.0 fixes the shape the engine (WP7.3)
 //! and the allocator read.
 
-use std::{collections::BTreeMap, net::Ipv4Addr};
+use std::{
+    collections::BTreeMap,
+    net::{IpAddr, Ipv4Addr},
+};
 
 // WP8.4: the compiled classes and policies.
 use crate::class::Matcher;
 
-use ipnet::Ipv4Net;
+use ipnet::{IpNet, Ipv4Net};
 use tenko_core::{
     HostId, InterfaceId, PrefixId, RangeId, Revision, VrfId,
     dhcp::{
@@ -62,7 +65,7 @@ impl PoolImage {
 }
 
 // WP14.2 T4w: what the DDNS worker needs of a disabled scope; the role never serves it.
-/// The DDNS part of a disabled scope.
+/// The DDNS part of a disabled scope, and where it lies.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DisabledScope {
     /// The scope's stored DDNS settings.
@@ -70,6 +73,10 @@ pub struct DisabledScope {
     /// Its domain option as the scope would serve it, merged over the server's and its
     /// shared network's levels: option 15 of a DHCPv4 scope, option 24 of a DHCPv6 one.
     pub domain: Option<OptionValue>,
+    /// The network.
+    pub network: IpNet,
+    /// The shared network: an address of the scope is on the link of its enabled siblings.
+    pub shared_network: Option<SharedNetworkId>,
 }
 
 /// One enabled DHCPv4 scope, precompiled.
@@ -231,6 +238,17 @@ impl ConfigImage {
     /// they hold, as long as its settings still want them, until they end, and get none.
     pub fn disabled(&self, prefix: PrefixId) -> Option<&DisabledScope> {
         self.disabled.get(&prefix)
+    }
+
+    /// Whether `addr` lies in a disabled scope of `scope`'s shared network: then it is on
+    /// `scope`'s link, and the server has no record of it (RFC 2131 section 4.3.2).
+    pub fn disabled_holds(&self, scope: &ScopeImage, addr: Ipv4Addr) -> bool {
+        scope.shared_network.is_some_and(|shared| {
+            self.disabled.values().any(|disabled| {
+                disabled.shared_network == Some(shared)
+                    && disabled.network.contains(&IpAddr::V4(addr))
+            })
+        })
     }
 
     /// The scope whose network holds `addr`: the selection by link selection, option 118,

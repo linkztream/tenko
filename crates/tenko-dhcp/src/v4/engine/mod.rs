@@ -242,6 +242,10 @@ pub enum IgnoreReason {
     /// A request on a proxy DHCP listener from a client that is not a boot client, or one
     /// its scope gives no boot file.
     NotBootClient,
+    /// An INIT-REBOOT, a relayed REBINDING or a relayed INFORM for an address of a disabled
+    /// scope of the selected scope's shared network: the server has no record of it, and
+    /// another server may hold it (RFC 2131 section 4.3.2).
+    DisabledScope,
 }
 
 /// What to do with a request.
@@ -933,6 +937,12 @@ fn request(
         return Action::Ignore(IgnoreReason::NoRecord);
     }
     let Some(home) = home else {
+        // RFC 2131 section 4.3.2: an address of a disabled scope of the shared network is on
+        // this link and no record of the server's; another server may hold it. SELECTING
+        // chose this server, so it keeps its NAK.
+        if state != State::Selecting && ctx.image.disabled_holds(scope, target) {
+            return Action::Ignore(IgnoreReason::DisabledScope);
+        }
         return refuse(scratch, b"the address is not on this network");
     };
     if state == State::InitReboot {
@@ -1334,7 +1344,14 @@ fn inform(
     if ciaddr.is_unspecified() {
         return Action::Ignore(IgnoreReason::Incomplete);
     }
-    let home = home(ctx.image, scope, ciaddr).unwrap_or(scope);
+    let home = match home(ctx.image, scope, ciaddr) {
+        Some(home) => home,
+        // As in `request`: no record, and the scope's options are not the client's.
+        None if ctx.image.disabled_holds(scope, ciaddr) => {
+            return Action::Ignore(IgnoreReason::DisabledScope);
+        }
+        None => scope,
+    };
     let levels = assemble::Levels {
         scope: home,
         pool: home.pool_of(ciaddr),

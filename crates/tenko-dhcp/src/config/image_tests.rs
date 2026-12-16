@@ -310,6 +310,8 @@ fn reference_disabled(data: &DhcpData, id: PrefixId, scope: &Scope) -> Option<Di
     Some(DisabledScope {
         ddns: scope.ddns.clone(),
         domain,
+        network: row.cidr,
+        shared_network: scope.shared_network,
     })
 }
 
@@ -1440,14 +1442,18 @@ fn a_disabled_scope_of_a_live_network_gives_its_ddns_settings_apart_and_is_not_s
         held(id),
         Some(DisabledScope {
             ddns: ddns.clone(),
-            domain: Some(v4_domain)
+            domain: Some(v4_domain),
+            network: data.prefixes[&id].cidr,
+            shared_network: None,
         })
     );
     assert_eq!(
         held(v6_id),
         Some(DisabledScope {
             ddns: ddns.clone(),
-            domain: Some(v6_domain)
+            domain: Some(v6_domain),
+            network: "2001:db8::/64".parse().expect("a network"),
+            shared_network: None,
         })
     );
     assert_eq!(held(supernet_id), None);

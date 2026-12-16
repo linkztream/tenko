@@ -245,6 +245,8 @@ fn disabled(data: &DhcpData, prefix: PrefixId) -> Option<DisabledScope> {
     Some(DisabledScope {
         ddns: scope.ddns.clone(),
         domain,
+        network: row.cidr,
+        shared_network: scope.shared_network,
     })
 }
 
