@@ -109,10 +109,10 @@ $script:TkScriptFile = $PSCommandPath
 # "Cancel all" waits at most one adoption's own limit for every job of the window to end.
 $script:TkCancelWaitSec = 600
 # An interface name that reaches the page's commands (no quote, $, backtick, ; or |).
-$script:TkAliasPattern = '^[A-Za-z0-9][A-Za-z0-9 ._()#-]{0,63}$'
+$script:TkAliasPattern = '^[A-Za-z0-9][A-Za-z0-9 ._()#-]{0,63}\z'
 # The person to call, typed once at the DHCP window and printed on its page as text only.
-$script:TkContactName = '^[\p{L}0-9][\p{L}0-9 .,()-]{0,63}$'
-$script:TkContactPhone = '^[+0-9][0-9 ()-]{0,63}$'
+$script:TkContactName = '^[\p{L}0-9][\p{L}0-9 .,()-]{0,63}\z'
+$script:TkContactPhone = '^[+0-9][0-9 ()-]{0,63}\z'
 $script:TkGpoName = 'Tenko takeover: DNS client registration off'
 $script:TkMarkerKey = 'HKLM:\SOFTWARE\Tenko\Takeover'
 $script:TkMirrorAccount = 'tenko-mirror'
@@ -4000,11 +4000,14 @@ function Invoke-TkWindowCancel {
         $open = @()
         try {
             $View = Read-TkRunView -State $State
+            # Silence is read from a list of jobs: a view without one proves nothing.
+            if (-not ($View -is [System.Collections.IDictionary] -and $View['takeover'] -is [array])) { throw 'its run view names no jobs of the window' }
             $open = @(@(Get-TkField $View 'takeover') | Where-Object { -not (Test-TkTenkoSilent $_) } | ForEach-Object { "$(ConvertTo-TkSafeText (Get-TkField $_ 'scope')) (job $(ConvertTo-TkSafeText (Get-TkField $_ 'job')))" })
         } catch {
             if ($_.Exception.Data.Contains('tk.exit')) { throw }
             $why = ConvertTo-TkSafeText $_.Exception.Message
             $open = @(Get-TkWindowJobId -State $State -View $null | ForEach-Object { "job $_ (Tenko did not answer: $why)" })
+            if ($open.Count -eq 0) { $open = @("any job of the window (Tenko did not answer: $why)") }
         }
         if ($open.Count -eq 0) { return }
         if ($waited -ge $script:TkCancelWaitSec) {
@@ -4070,10 +4073,17 @@ function Invoke-TkWindowStart {
             Invoke-TkWindowCancel -State $State -View $null
             Exit-TkTakeover 2 "Tenko refused the start of the DHCP window ($text): the window's jobs are canceled and Windows serves; a person replaces the window in Tenko (the run's page), then runs the script again" -Named
         }
-        # No answer, or one of 5xx: the run view says whether the start was made.
+        # No answer, or one of 5xx: the run view says whether the start was made; a later
+        # refusal no longer proves that nothing was started.
+        $ever = $true
         for ($look = 1; $look -le $(if ($try -gt 3) { 2 } else { 1 }); $look++) {
             if ($look -gt 1) { Start-Sleep -Seconds $script:TkPollSec }
-            $listed = @(@(Get-TkField (Read-TkRunView -State $State) 'takeover') | Where-Object { [string](Get-TkField $_ 'job') -cmatch $script:TkUuidPattern })
+            $view = Read-TkRunView -State $State
+            if (-not ($view -is [System.Collections.IDictionary] -and $view['takeover'] -is [array])) {
+                Invoke-TkWindowCancel -State $State -View $null
+                Exit-TkTakeover 2 "Tenko did not answer the start of the DHCP window ($text), and its run view names no jobs of the window: Windows serves; a person replaces the window in Tenko (the run's page), then runs the script again" -Named
+            }
+            $listed = @(@(Get-TkField $view 'takeover') | Where-Object { [string](Get-TkField $_ 'job') -cmatch $script:TkUuidPattern })
             if ($listed.Count -gt 0) { Save-TkWindowJob -State $State -Jobs $listed; return }
         }
         if ($try -gt 3) { Exit-TkTakeover 1 "Tenko did not start the DHCP window ($text), and its run shows no job of it; nothing of the DHCP window was changed" }
@@ -4180,11 +4190,13 @@ function Confirm-TkSkipped {
 function Get-TkBoundInterface {
     # A server's interfaces bound for DHCP, each name of the exact form; '' or why not.
     param([string]$Server)
-    $bound = @(Invoke-TkRemote -Server $Server -Name ReadBinding | Where-Object { $_.Bound -eq $true } | ForEach-Object { [ordered]@{ alias = [string]$_.Alias; address = [string]$_.Address } })
+    $read = @(Invoke-TkRemote -Server $Server -Name ReadBinding)
+    $bound = @($read | Where-Object { $_.Bound -eq $true } | ForEach-Object { [ordered]@{ alias = [string]$_.Alias; address = [string]$_.Address } })
     $parsed = $null
     if ($bound.Count -eq 0) { return @{ Bound = $bound; Why = "$Server serves DHCP on no interface" } }
+    # Every name read, bound or not; the name itself stays out of the message and the state file.
+    if (@($read | Where-Object { [string]$_.Alias -cnotmatch $script:TkAliasPattern }).Count -gt 0) { return @{ Bound = $bound; Why = "$Server has an interface whose name the page cannot carry: rename it to letters, digits, spaces and . _ ( ) # - only" } }
     foreach ($entry in $bound) {
-        if ($entry.alias -cnotmatch $script:TkAliasPattern) { return @{ Bound = $bound; Why = "$Server has an interface whose name the page cannot carry ($(ConvertTo-TkSafeText $entry.alias)): rename it to letters, digits, spaces and . _ ( ) # - only" } }
         if (-not [System.Net.IPAddress]::TryParse($entry.address, [ref]$parsed) -or $parsed.AddressFamily -ne 'InterNetwork' -or $parsed.ToString() -cne $entry.address) { return @{ Bound = $bound; Why = "$Server names an interface address that is not of the exact form" } }
     }
     return @{ Bound = $bound; Why = '' }
@@ -4268,8 +4280,10 @@ function Get-TkWindowPage {
     $lines.Add('     Then:  Set-Service DHCPServer -StartupType Automatic; Start-Service DHCPServer')
     $lines.Add('   Each:  Set-DhcpServerSetting -ConflictDetectionAttempts 2')
     foreach ($server in $servers) {
-        $aliases = @(@((Get-TkField $d.values "w.bindings.$($server.name)").bound) | Where-Object { $_ } | ForEach-Object { "'$($_.alias)'" })
-        foreach ($line in @(Format-TkPageCommand $label[$server.name] "Set-DhcpServerv4Binding -InterfaceAlias $($aliases -join ',') -BindingState `$true")) { $lines.Add($line.Substring(2)) }
+        # One line per interface: -InterfaceAlias takes one name.
+        foreach ($entry in @(@((Get-TkField $d.values "w.bindings.$($server.name)").bound) | Where-Object { $_ })) {
+            foreach ($line in @(Format-TkPageCommand $label[$server.name] "Set-DhcpServerv4Binding -InterfaceAlias '$($entry.alias)' -BindingState `$true")) { $lines.Add($line.Substring(2)) }
+        }
     }
     $lines.Add('   Proof on each: Get-DhcpServerv4Binding shows True for these names. An error: call now.')
     $lines.Add('B3 A client in each network: ipconfig /renew works; ipconfig /all names a server above.')
@@ -4556,6 +4570,7 @@ function Assert-TkStateShape {
     foreach ($key in @($Data.values.Keys)) {
         $value = $Data.values[$key]
         if ($key -like 'w.job.*' -and [string]$value -cnotmatch $script:TkUuidPattern) { Exit-TkTakeover 4 "the state file's job $key is not of its exact form; nothing was run" }
+        if ($key -eq 'w.contact' -and -not ((Get-TkField $value 'name') -is [string] -and $value.name -cmatch $script:TkContactName -and (Get-TkField $value 'phone') -is [string] -and $value.phone -cmatch $script:TkContactPhone)) { Exit-TkTakeover 4 "the state file's person to call is not of its exact form; nothing was run" }
         if ($key -like 'w.bindings.*') {
             $addresses += Get-TkField $value 'address'
             foreach ($entry in @(Get-TkField $value 'bound')) { $addresses += Get-TkField $entry 'address'; $aliases += , (Get-TkField $entry 'alias') }
@@ -4726,11 +4741,9 @@ function Invoke-Takeover {
             $dnsNote = $(if ($data.readings.dns_credential -eq 'create') { " The DHCP servers' DNS credential names $($script:TkDnsCredentialUser), an account the finish deletes: to serve again, a server needs another, set with Set-DhcpServerDnsCredential after its service is started unauthorized and before it is authorized." })
             if ($phase -eq '6' -and -not $finishing) {
                 Write-TkFinishRelease -State $state
-                $open = @(@(Get-TkField $data.values 'unproven') | Where-Object { $_ })
-                $note = $(if ($open.Count -gt 0) { " Tenko reports no answered client yet for $($open -join ', ')." } else { '' })
                 $text = "The parallel period is over. The finish (phase 6) releases the frozen names in Tenko's zones and removes the exporter and its account, the zones' objects in the directory partitions and Tenko's mirrors. After it there is no scripted way back: -Reverse is refused and going back is manual work. " +
                 "Each DHCP server keeps the DHCP Server role and its database; the finish neither starts nor authorizes its service. $(Get-TkDhcpEndText $data.readings) Removing the role is yours to do later (README.md). " +
-                "The export of phase 2 stays in Program Files\Tenko\takeover\backup on each DHCP server and in $(Join-Path $state.Dir 'backup') here.$dnsNote$note Type the domain's name to go on"
+                "The export of phase 2 stays in Program Files\Tenko\takeover\backup on each DHCP server and in $(Join-Path $state.Dir 'backup') here.$dnsNote Type the domain's name to go on"
                 if (-not (Confirm-TkTyped $text $domain)) { Exit-TkTakeover 3 'waiting for the parallel period' }
                 Write-TkFinishRelease -State $state -First
             }

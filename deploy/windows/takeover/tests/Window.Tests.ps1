@@ -158,10 +158,10 @@ Describe 'The page of the DHCP window' {
         @{ servers = 1; networks = 1 }, @{ servers = 2; networks = 1 }, @{ servers = 1; networks = 2 }, @{ servers = 2; networks = 2 }, @{ servers = 3; networks = 3 }
     ) {
         $page = @(Get-TkWindowPage -State (Get-PageState -Servers $servers -Networks $networks) -Stamp '20261216T220512Z')
-        # A command wider than 90 characters stands on a line of its own below its label: one more line each.
-        $split = @($page | Where-Object { $_ -cmatch '^ +[A-Z0-9-]+:$' }).Count
-        $split | Should -Be $(if ($servers -eq 3) { 2 } else { 0 }) -Because 'only a server that serves three networks has a binding command that wide'
-        $page.Count | Should -BeLessOrEqual (45 + ($networks - 1) + 2 * ($servers - 1) + $split)
+        # One binding line per interface: each server after the first serves every network on
+        # an interface of its own, so it adds one line per further network.
+        @($page | Where-Object { $_ -cmatch '^ +[A-Z0-9-]+:$' }) | Should -BeNullOrEmpty -Because 'no command of these names is wider than a line'
+        $page.Count | Should -BeLessOrEqual (45 + ($networks - 1) + 2 * ($servers - 1) + ($servers - 1) * ($networks - 1))
         $page.Count | Should -BeGreaterThan 40 -Because 'each line is one element'
         @($page | Where-Object { $_.Length -gt 90 }) | Should -BeNullOrEmpty
         ($page -join "`n") | Should -Not -Match '<'
@@ -177,7 +177,10 @@ Describe 'The page of the DHCP window' {
         $text | Should -Match '198\.51\.100\.0/24 +DHCP1 198\.51\.100\.11, DHCP2 198\.51\.100\.12'
         $text | Should -Match '203\.0\.113\.0/24 +DHCP2 203\.0\.113\.12'
         $text | Should -Match 'DHCP1: Add-DhcpServerInDC -DnsName dhcp1\.example\.test -IPAddress 192\.0\.2\.11'
-        $text | Should -Match "DHCP2: Set-DhcpServerv4Binding -InterfaceAlias 'LAN-A','LAN-B' -BindingState \`$true"
+        # One line per interface: -InterfaceAlias takes one name.
+        $text | Should -Match "(?m)^   DHCP2: Set-DhcpServerv4Binding -InterfaceAlias 'LAN-A' -BindingState \`$true\r?$"
+        $text | Should -Match "(?m)^   DHCP2: Set-DhcpServerv4Binding -InterfaceAlias 'LAN-B' -BindingState \`$true\r?$"
+        $text | Should -Not -Match "','"
         $text | Should -Match 'Tape this to the node'
         $text | Should -Match 'Tenko runs on tenko1\.'
         $text | Should -Match 'on tenko1\.example\.test as root'
@@ -248,11 +251,11 @@ Describe 'The refusals before the start' {
     }
 
     It 'an interface name the page cannot carry (<alias>) stops with 1, naming the server and asking to rename it' -ForEach @(
-        @{ alias = "LAN'A" }, @{ alias = 'LAN$x' }, @{ alias = 'LAN;A' }, @{ alias = 'LAN|A' }, @{ alias = 'LAN`A' }, @{ alias = ' LAN' }, @{ alias = ('L' * 65) }
+        @{ alias = "LAN'A" }, @{ alias = 'LAN$x' }, @{ alias = 'LAN;A' }, @{ alias = 'LAN|A' }, @{ alias = 'LAN`A' }, @{ alias = ' LAN' }, @{ alias = ('L' * 65) }, @{ alias = "LAN-A`n" }
     ) {
         $script:world.bindings.dc2 = @(@{ Alias = $alias; Address = '192.0.2.12'; Bound = $true })
         Invoke-ToWindow | Should -Be 1
-        $script:lastError | Should -Match '^dc2\.corp\.example\.test has an interface whose name the page cannot carry .*rename it'
+        $script:lastError | Should -Match '^dc2\.corp\.example\.test has an interface whose name the page cannot carry: rename it'
         Get-Start | Should -BeNullOrEmpty
     }
 
@@ -334,6 +337,22 @@ Describe 'The start of the window''s jobs' {
         Invoke-ToWindow | Should -Be 1
         @(Get-Start).Count | Should -Be 4
         $script:lastError | Should -Match 'its run shows no job of it; nothing of the DHCP window was changed$'
+    }
+
+    It 'cancels and stops with 2 on a refusal after a start that got no answer: that start may have made jobs' {
+        [void]$script:world.startPlan.Add('down')
+        [void]$script:world.startPlan.Add('409 migrate.takeover.scope_enabled')
+        Invoke-ToWindow | Should -Be 2
+        $script:lastError | Should -Match '^Tenko refused the start of the DHCP window .*a person replaces the window in Tenko'
+        $script:lastError | Should -Not -Match 'nothing of the DHCP window was changed'
+    }
+
+    It 'cancels and stops with 2, never claiming that nothing changed, when the run view after an unanswered start names no jobs' {
+        foreach ($i in 1..4) { [void]$script:world.startPlan.Add('down') }
+        Mock Invoke-FakeTenko -ParameterFilter { $Method -eq 'GET' -and $Path -match '^/migrate/runs/[^/]+$' -and $script:world.calls -contains 'tenko|start=down' } { $view = Get-FakeRunView; $view.Remove('takeover'); $view }
+        Invoke-ToWindow | Should -Be 2
+        $script:lastError | Should -Not -Match 'nothing of the DHCP window was changed'
+        @(Get-Start).Count | Should -Be 1
     }
 
     It 'goes on when a later start is answered' {
@@ -506,6 +525,24 @@ Describe 'Cancel all' {
         $script:world.wjobs[0].state | Should -Be 'canceled'
     }
 
+    It 'does not reverse phase 5 when the run view <case> and no job was recorded: 2 after the wait, phase 5 kept' -ForEach @(
+        @{ case = 'gets no answer'; fault = { Mock Invoke-FakeTenko -ParameterFilter { $Method -eq 'GET' -and $Path -match '^/migrate/runs/[^/]+$' } { Invoke-FakeRefusal -Method GET -Path $Path -Status 503 -Code 'sys.unavailable' } } }
+        @{ case = 'lists no jobs'; fault = { $script:world.oldView = $true } }
+    ) {
+        # A sitting that died between the start and its answer: Tenko holds jobs the state file does not name.
+        [void]$script:world.startPlan.Add('lost')
+        $script:died = $false
+        Mock Invoke-FakeTenko -ParameterFilter { $Method -eq 'GET' -and $Path -match '^/migrate/runs/[^/]+$' -and $script:world.wjobs.Count -gt 0 -and -not $script:died } { $script:died = $true; throw 'injected: the sitting ended' }
+        Invoke-ToWindow | Should -Be 2
+        @((Read-State).values.Keys | Where-Object { $_ -like 'w.job.*' }) | Should -BeNullOrEmpty
+        & $fault
+        $out = @(Invoke-FakeRun -Reverse 6>&1)
+        $out[-1] | Should -Be 2 -Because $script:lastError
+        ($out -join "`n") | Should -Not -Match 'is reversed'
+        $script:lastError | Should -Match 'Tenko does not show them ended'
+        (Read-State).phases['5'] | Should -Not -Be 'reversed'
+    }
+
     It 'stops with 2 when Tenko no longer shows the run to the session' {
         Invoke-ToWindow | Should -Be 3 -Because $script:lastError
         Mock Invoke-FakeTenko -ParameterFilter { $Method -eq 'GET' -and $Path -like '/migrate/runs/*' } { Invoke-FakeRefusal -Method GET -Path $Path -Status 404 -Code 'migrate.run.not_found' }
@@ -627,6 +664,9 @@ Describe 'The state file of the window' {
         @{ key = 'address'; edit = { param($v) $v['w.bindings.dc1.corp.example.test'].bound[0].address = '192.0.2.011' } }
         @{ key = 'server address'; edit = { param($v) $v['w.bindings.dc2.corp.example.test'].address = 'dc2' } }
         @{ key = 'job'; edit = { param($v) $v['w.job.192.0.2.0/24'] = 'not-a-job' } }
+        @{ key = 'contact name'; edit = { param($v) $v['w.contact'].name = 'ops"; Stop-Computer; "' } }
+        @{ key = 'contact phone'; edit = { param($v) $v['w.contact'].phone = '<555-0100>' } }
+        @{ key = 'contact with a line end'; edit = { param($v) $v['w.contact'].name = "Network on-call`n" } }
     ) {
         Invoke-ToWindow | Should -Be 3 -Because $script:lastError
         $state = Read-State
