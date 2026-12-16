@@ -11,9 +11,14 @@
 //! by the outer one, and is conservative where the containment depends on data that can
 //! change (a prefix and its subtree inside a site).
 
+use std::collections::HashMap;
+
 use tenko_core::{Anchors, ObjectKind, ObjectRef, ScopeRule};
 
-use crate::roles::RoleName;
+use crate::{
+    model::{GrantId, GrantRecord},
+    roles::RoleName,
+};
 
 /// Roles a scoped grant may carry: the administrator role stays global (it administers
 /// users, settings and the system, which no scope reaches) and the auditor role is global
@@ -140,6 +145,73 @@ pub fn describe(rule: &ScopeRule) -> String {
         }
         ScopeRule::Object(object) => format!("object:{object}"),
     }
+}
+
+/// Whether a stored grant row is in force, and if not, why ([`standing`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Standing {
+    /// In force: its key is its id, and it has no parent or its parent is in force.
+    InForce,
+    /// Its key, or the key of an ancestor, is not the record's id.
+    Misplaced,
+    /// It or an ancestor names a parent that no row is stored under.
+    Absent(GrantId),
+    /// Its chain of parents returns to itself.
+    Cycle,
+}
+
+/// The standing of every row of one complete read of the grant table, in the order of
+/// `rows` (key, record): a row is in force when its key equals its record's id and it has
+/// no parent, or its parent (found by key) is in force by this same rule; a chain that
+/// returns to itself is not. One memoized, iterative pass: O(n), with no call per level.
+pub(crate) fn standing(rows: &[(GrantId, GrantRecord)]) -> Vec<Standing> {
+    #[derive(Clone, Copy)]
+    enum State {
+        Unknown,
+        Visiting,
+        Done(Standing),
+    }
+    let by_key: HashMap<GrantId, usize> = rows
+        .iter()
+        .enumerate()
+        .map(|(index, (key, _))| (*key, index))
+        .collect();
+    let mut state = vec![State::Unknown; rows.len()];
+    let mut stack = Vec::new();
+    for start in 0..rows.len() {
+        let mut at = start;
+        // The standing of the highest row on the stack; every row below it inherits it.
+        let found = loop {
+            match state[at] {
+                State::Done(found) => break found,
+                State::Visiting => break Standing::Cycle,
+                State::Unknown => {}
+            }
+            state[at] = State::Visiting;
+            stack.push(at);
+            let (key, record) = &rows[at];
+            if *key != record.id {
+                break Standing::Misplaced;
+            }
+            let Some(parent) = record.parent else {
+                break Standing::InForce;
+            };
+            match by_key.get(&parent) {
+                Some(&next) => at = next,
+                None => break Standing::Absent(parent),
+            }
+        };
+        for index in stack.drain(..) {
+            state[index] = State::Done(found);
+        }
+    }
+    state
+        .into_iter()
+        .map(|state| match state {
+            State::Done(found) => found,
+            State::Unknown | State::Visiting => unreachable!("every row is judged"),
+        })
+        .collect()
 }
 
 /// Whether the kind of object a rule names is one the rule kind expects (used when
@@ -362,5 +434,54 @@ mod tests {
                 ..Anchors::default()
             }
         ));
+    }
+
+    fn row(key: u128, id: u128, parent: Option<u128>) -> (GrantId, GrantRecord) {
+        let grant = |n: u128| GrantId::from_uuid(uuid::Uuid::from_u128(n));
+        (
+            grant(key),
+            GrantRecord {
+                id: grant(id),
+                subject: tenko_core::UserId::generate(),
+                role: RoleName::Viewer,
+                scope: ScopeRule::Vrf(VrfId::generate()),
+                delegable: true,
+                granted_by: None,
+                granted_at: tenko_core::Timestamp::UNIX_EPOCH,
+                parent: parent.map(grant),
+            },
+        )
+    }
+
+    #[test]
+    fn standing_names_the_cause_a_row_is_not_in_force() {
+        let id = |n: u128| GrantId::from_uuid(uuid::Uuid::from_u128(n));
+        let rows = [
+            row(1, 1, None),
+            row(2, 2, Some(1)),
+            row(3, 3, Some(9)),
+            row(4, 4, Some(3)),
+            row(5, 5, Some(6)),
+            row(6, 6, Some(5)),
+            row(7, 7, Some(5)),
+            row(8, 18, None),
+            row(10, 10, Some(8)),
+            row(11, 11, Some(18)),
+        ];
+        assert_eq!(
+            standing(&rows),
+            [
+                Standing::InForce,
+                Standing::InForce,
+                Standing::Absent(id(9)),
+                Standing::Absent(id(9)),
+                Standing::Cycle,
+                Standing::Cycle,
+                Standing::Cycle,
+                Standing::Misplaced,
+                Standing::Misplaced,
+                Standing::Absent(id(18)),
+            ]
+        );
     }
 }

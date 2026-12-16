@@ -55,8 +55,8 @@ use tenko_vault::tables::OPERATOR_INDEX;
 
 use crate::{
     model::{
-        GRANTS, GrantRecord, ROLE_POLICIES, RoleMfa, SCOPED_TOKENS, TOKENS, TokenGrant, TokenScope,
-        USERS, UserKind,
+        GRANTS, GrantId, GrantRecord, ROLE_POLICIES, RoleMfa, SCOPED_TOKENS, TOKENS, TokenGrant,
+        TokenScope, USERS, UserKind,
     },
     roles::{RoleName, interactive_only, required_strength, satisfies},
     settings::SecuritySettings,
@@ -348,10 +348,27 @@ impl AuthImage {
         Ok(())
     }
 
+    /// Loads the grant rows in force ([`crate::grants::standing`]). Past [`MAX_ROWS`] a row
+    /// is not in force; a parent's key (UUIDv7) sorts before its children's, so the cut
+    /// never leaves a child in force without its parent.
     fn load_grants(&mut self, view: &dyn ReadView) -> Result<(), StoreError> {
+        let rows: Vec<(GrantId, GrantRecord)> = view
+            .scan_typed(&GRANTS, KeyRange::all(), MAX_ROWS, false)?
+            .into_iter()
+            .map(|(key, grant, _)| (key, grant))
+            .collect();
+        if rows.len() == MAX_ROWS {
+            tracing::warn!(
+                limit = MAX_ROWS,
+                "auth index: grants past the limit are not in force"
+            );
+        }
+        let standing = crate::grants::standing(&rows);
         let mut grants: HashMap<UserId, Vec<GrantRecord>> = HashMap::new();
-        for (_, grant, _) in view.scan_typed(&GRANTS, KeyRange::all(), MAX_ROWS, false)? {
-            grants.entry(grant.subject).or_default().push(grant);
+        for ((_, grant), standing) in rows.into_iter().zip(standing) {
+            if standing == crate::grants::Standing::InForce {
+                grants.entry(grant.subject).or_default().push(grant);
+            }
         }
         self.grants = Arc::new(grants);
         Ok(())
