@@ -71,9 +71,6 @@ pub const PATH: &str = "/dns-query";
 /// The media type of a DNS message (RFC 8484 section 6).
 pub const MEDIA_TYPE: &str = "application/dns-message";
 
-/// The type of an SOA record.
-const TYPE_SOA: u16 = 6;
-
 /// How long a request waits for the forwarder's answer.
 const FORWARD_WAIT: Duration = Duration::from_secs(15);
 
@@ -382,10 +379,12 @@ pub fn max_age(answer: &[u8]) -> u32 {
             smallest = Some(smallest.map_or(ttl, |current| current.min(ttl)));
         }
         // Without an Answer record every record here is in the authority section.
-        if header.ancount == 0 && record.rtype == TYPE_SOA && record.rdlen >= 20 {
-            let data = record.data(answer);
-            let tail = &data[data.len() - 4..];
-            minimum = Some(u32::from_be_bytes([tail[0], tail[1], tail[2], tail[3]]));
+        // Of several SOAs the smallest MINIMUM counts.
+        if header.ancount == 0
+            && record.rtype == wire::TYPE_SOA
+            && let Some(soa) = wire::soa_minimum(record.data(answer))
+        {
+            minimum = Some(minimum.map_or(soa, |current| current.min(soa)));
         }
         pos = record.end();
     }
@@ -520,5 +519,14 @@ mod tests {
             max_age(&answer_with(NXDOMAIN, &[], (3_600, 60), true)),
             3_600
         );
+        // Two SOAs in the authority section: the smallest MINIMUM counts, in either order.
+        for minimums in [[60, 600], [600, 60]] {
+            let mut answer = answer_with(NXDOMAIN, &[], (3_600, minimums[0]), false);
+            let first = answer_with(NXDOMAIN, &[], (3_600, minimums[1]), false);
+            let soa_start = first.len() - 34;
+            answer.extend_from_slice(&first[soa_start..]);
+            answer[9] = 2;
+            assert_eq!(max_age(&answer), 60, "{minimums:?}");
+        }
     }
 }

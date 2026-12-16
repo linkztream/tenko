@@ -28,8 +28,20 @@ pub const CLASSIC_UDP_LEN: usize = 512;
 /// The largest message (TCP, RFC 1035).
 pub const MAX_MESSAGE_LEN: usize = 65_535;
 
+/// The MINIMUM of an SOA record's data (its last four octets, RFC 1035 section 3.3.13);
+/// `None` when the data is shorter than the SOA's 20 octets of fixed fields.
+pub fn soa_minimum(data: &[u8]) -> Option<u32> {
+    if data.len() < 20 {
+        return None;
+    }
+    data.last_chunk::<4>().map(|tail| u32::from_be_bytes(*tail))
+}
+
 /// The record type of OPT.
 pub const TYPE_OPT: u16 = 41;
+
+/// The record type of SOA.
+pub const TYPE_SOA: u16 = 6;
 
 /// The record type of TSIG.
 pub const TYPE_TSIG: u16 = 250;
@@ -366,6 +378,18 @@ pub fn write_query(out: &mut Vec<u8>, id: u16, qname: &str, qtype: u16, edns_udp
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_soa_minimum_is_the_last_four_octets_of_the_fixed_fields() {
+        let mut data = vec![0, 0];
+        for field in [1u32, 3_600, 900, 1_209_600, 60] {
+            data.extend_from_slice(&field.to_be_bytes());
+        }
+        assert_eq!(soa_minimum(&data), Some(60));
+        assert_eq!(soa_minimum(&data[2..]), Some(60), "20 octets");
+        assert_eq!(soa_minimum(&data[3..]), None, "19 octets");
+        assert_eq!(soa_minimum(&[]), None);
+    }
 
     #[test]
     fn a_header_parses_and_formerr_copies_the_id() {
