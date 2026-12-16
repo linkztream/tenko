@@ -86,7 +86,7 @@
 //! | Z1 | any window | notice | the count proposes nothing: one batch, the notice's own |
 //! | Z2 | the count above the limit | notice | 409 `budget`, `reason=size`, the size, the limit and the parts; nothing written |
 //! | Z3 | the count at the limit | notice | accepted; one byte under the count it is refused |
-//! | Z4 | 256 scopes, a pair, 642 IPv6 bindings per mirror | notice | Z2's refusal (16 MiB store) |
+//! | Z4 | 256 scopes, a pair, the measured sizes (771 IPv6 bindings per mirror here) | notice | Z2's refusal (16 MiB store) |
 //! | Z5 | windows (a), (b), (c) | notice, silence | the commit's real size at most the count; the rest per scope at most half the headroom |
 //! | Z6 | a note, or none | silence | one success audit `migrate.takeover.silence` in the commit, with the note |
 //! | Z7 | every row `silencing`, the limit at 1 B | notice again | the stored answer, no count |
@@ -3177,10 +3177,13 @@ async fn z3_a_count_at_the_limit_lets_the_notice_go_on() {
     assert_eq!(lab.row_states().await, [Some(TakeoverState::Silencing); 2]);
 }
 
-/// Row Z4, the measured case: 256 scopes of a failover pair, 642 IPv6 interface bindings per
-/// mirror. Before the count its notice (about 16.6 MB) was accepted and its commit (about
-/// 16.9 MB) refused after Windows went silent. Under the memory store's own limit the
-/// notice now refuses it for its size and writes nothing.
+/// Row Z4, the measured case: 256 scopes of a failover pair, a notice of about 16.6 MB that
+/// the store accepted and a commit of about 16.9 MB that it refused after Windows went
+/// silent. The contract names 642 IPv6 interface bindings per mirror; this test's bindings
+/// encode shorter, and 642 of them give a notice of 13,998,532 B and a commit of
+/// 14,282,455 B, which fits. 771 per mirror give the measured sizes on the base of the
+/// package (notice 16,638,916 B accepted, commit 16,922,839 B refused). Under the memory
+/// store's own limit the notice now refuses the window for its size and writes nothing.
 #[tokio::test]
 async fn z4_the_measured_window_is_refused_at_the_notice() {
     let lab = Lab::new(Setup {
@@ -3189,7 +3192,7 @@ async fn z4_the_measured_window_is_refused_at_the_notice() {
         ..Setup::default()
     })
     .await;
-    lab.push_all(&v6(642)).await;
+    lab.push_all(&v6(771)).await;
     let before = lab.revision().await;
     let limit = CoalescerConfig::default().max_batch_bytes;
     let size = counted(lab.notice().await, limit, 256);
