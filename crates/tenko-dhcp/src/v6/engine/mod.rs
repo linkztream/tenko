@@ -1232,6 +1232,18 @@ fn stateful(
     if count == 0 && pd_count == 0 {
         return Action6::Ignore(Ignore6::Incomplete);
     }
+    // RFC 9915 section 16: an invalid message may be discarded. The walk over an IA's
+    // addresses ends at a malformed IA Address option, so the on-link check below would
+    // miss the addresses after it; the REQUEST is dropped, as CONFIRM is.
+    if kind == MessageType::Request
+        && inbound
+            .message
+            .ia_nas()
+            .flatten()
+            .any(|ia| ia.addresses().any(|given| given.is_err()))
+    {
+        return Action6::Drop(DropReason::Malformed);
+    }
     let fqdn = (count > 0).then(|| fqdn_of(inbound, scope)).flatten();
     let image = ctx.image.v6();
     let mut replies = [IaReply::new(0); MAX_BINDINGS];
