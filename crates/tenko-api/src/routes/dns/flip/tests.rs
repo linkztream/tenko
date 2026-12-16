@@ -521,3 +521,41 @@ async fn the_publish_mapping_of_a_held_zone_is_not_changed() {
     let refused = h.call("DELETE", &uri, Cookie(&operator), None).await;
     assert_zone_refused(&h, &refused, before);
 }
+
+/// The order of the checks on a held zone: a caller without the DNS rights gets 403
+/// `auth.forbidden` for the flip, the change, the deletion, the import and the publish
+/// mapping, not the hold's 409, so the refusal tells it nothing of a takeover.
+#[tokio::test]
+async fn a_caller_without_dns_rights_is_forbidden_before_the_hold_of_a_zone() {
+    let (h, admin, _, viewer) = harness().await;
+    let (id, before) = held_zone(&h, &admin).await;
+    let path = format!("/dns/zones/{id}");
+    let file = "$ORIGIN example.test.\n$TTL 300\n@ SOA ns2.example.test. hostmaster.example.test. 4000000000 3600 600 86400 300\n";
+    for (method, uri, body) in [
+        (
+            "POST",
+            format!("{path}/flip"),
+            Some(to_secondary(&json!({"address": "192.0.2.5"}))),
+        ),
+        (
+            "PATCH",
+            path.clone(),
+            Some(json!({"description": "changed"})),
+        ),
+        ("DELETE", path.clone(), None),
+        (
+            "POST",
+            format!("{path}/records/import"),
+            Some(json!({"zone_file": file, "replace": false})),
+        ),
+        ("DELETE", format!("{path}/scopes/default/publish"), None),
+    ] {
+        let refused = h.call(method, &uri, Cookie(&viewer), body.as_ref()).await;
+        refused.assert_problem(403, "auth.forbidden");
+        assert_eq!(
+            h.env.store.status().revision,
+            before,
+            "{method} {uri}: nothing written"
+        );
+    }
+}

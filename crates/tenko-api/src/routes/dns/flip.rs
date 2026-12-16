@@ -100,7 +100,8 @@ pub(super) async fn flip_dns_zone(
     body.validate()?;
     let service = zones.get()?;
     if let ZoneFlip::Secondary { primaries } = &body {
-        refuse_takeover(&service, id).await?;
+        // One view before the flip: a job submitted after it is the known gap of a scope write.
+        refuse_held_zone(service.view(None).await?.as_ref(), id, "flip")?;
         let keys: Vec<_> = primaries.iter().filter_map(|p| p.key.as_ref()).collect();
         check_key_references(&app, &cx, &service, keys).await?;
         let source = SecondarySource {
@@ -110,13 +111,6 @@ pub(super) async fn flip_dns_zone(
     }
     let report = service.flip(&cx, id, &body, run.as_ref()).await?;
     Ok((StatusCode::OK, Json(report)).into_response())
-}
-
-/// Refuses the flip to secondary of a zone that an open takeover or revert job targets: 409
-/// `migrate.takeover.running` with `reason` `job` and `zone`, the zone's name. Judged in
-/// one view before the flip; a job submitted after it is the known gap of a scope write.
-async fn refuse_takeover(service: &ZoneService, id: ZoneId) -> Result<(), ApiError> {
-    refuse_held_zone(service.view(None).await?.as_ref(), id, "flip")
 }
 
 /// Refuses `what` (a write of the zone's own row) while an open takeover or revert job
