@@ -3854,7 +3854,8 @@ export interface paths {
          * @description A queued job is canceled at once. A running or waiting job is marked: the runner stops
          *     it at the next step boundary, rolls back what ran and ends it as `canceled`; the answer
          *     shows `cancel_requested: true` until then. Canceling twice is harmless. A job that is
-         *     rolling back or finished cannot be canceled.
+         *     rolling back or finished cannot be canceled. A takeover script's delegated session (ADR
+         *     0038) cancels, once a person started its run's window, a takeover job of its own run only.
          */
         post: operations["cancel_job"];
         delete?: never;
@@ -4053,46 +4054,6 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/v1/migrate/mirrors/{id}/scopes/{cidr}/revert": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /**
-         * Revert the takeover of a mirrored scope
-         * @description Scope: `migrate.write`, an interactive session. Starts the reverse action of plan section 2.10: Tenko's scope disabled, its leases and records kept; the operator activates the source's scope again. Audited as `dhcp.scope.revert`.
-         */
-        post: operations["revert_mirror_scope"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/migrate/mirrors/{id}/scopes/{cidr}/takeover": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /**
-         * Take over a mirrored scope
-         * @description Scope: `migrate.write`, an interactive session. Starts the takeover job of plan section 2.7: the checks, the task that waits for a push showing the source's scope inactive, the adoption of the records and the leases (section 2.8), the scope enabled, the record in `migrate.takeovers`. A failure rolls the job back from the before-images. Audited as `dhcp.scope.takeover` with its counts.
-         */
-        post: operations["take_over_mirror_scope"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
     "/api/v1/migrate/mirrors/{id}/snapshot": {
         parameters: {
             query?: never;
@@ -4146,7 +4107,7 @@ export interface paths {
         };
         /**
          * Get a takeover run
-         * @description Scope: `migrate.read`. An open run of a takeover script (ADR 0038): its sittings, its mirrors and its plan. A run's delegated session reads its own run only; any other id answers 404, whether or not such a run exists.
+         * @description Scope: `migrate.read`. An open run of a takeover script (ADR 0038): its sittings, its mirrors, its plan and its window, with one entry per takeover job of the window (`takeover`, the job's state and step, the state of its takeover record and of Tenko's scope) and what their adoptions skipped (`skipped`), all read in one view. A run's delegated session reads its own run only; any other id answers 404, whether or not such a run exists.
          */
         get: operations["get_run"];
         put?: never;
@@ -4177,6 +4138,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/migrate/runs/{id}/notice": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Send the silencing notice of a run's window
+         * @description A takeover script's delegated session (ADR 0038) only, for its own run, once a person started the run's window; a person is refused. While every job of the window waits at its silence step (step index 3), Tenko writes one `silencing` takeover record per scope with the interface bindings a rollback restores, and the window's one deadline on every job, in one write, after the evidence, the budget and the size of the commit are checked; then the script tells the Windows servers to stop. Called again while every record is `silencing`, it answers the stored values. Without the takeover job's steps on this node it answers 501.
+         */
+        post: operations["notice_run_window"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/migrate/runs/{id}/scopes/{cidr}": {
         parameters: {
             query?: never;
@@ -4197,6 +4178,46 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/migrate/runs/{id}/silence": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Commit a run's window once Windows is silent
+         * @description A takeover script's delegated session (ADR 0038) only, for its own run, once a person started the run's window; a person is refused. After the notice, the two newest pushes of every window mirror must show the Windows servers silent; then the delta since the adoption is written and every scope of the window is committed in one write: Tenko's scopes are switched on and every takeover record is `done`. The body is empty or `{"note": "..."}`, the person's word on the window, kept only in the commit's audit record `migrate.takeover.silence`. Called again after the commit, it answers the records and writes nothing. Without the takeover job's steps on this node it answers 501.
+         */
+        post: operations["silence_run_window"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/migrate/runs/{id}/takeover": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Start the takeover jobs of a run's window
+         * @description A takeover script's delegated session (ADR 0038) only, for its own run, once a person started the run's window, and only for a plan with the operation `takeover`; a person is refused. Starts one takeover job per plan scope that has none in the window yet, each in one write with the run row that lists it; the scope's own row is written again unchanged, so that a change of the scope that read it before the start is refused. A scope that has a window job, in any state, is answered from it and started no more in this window, so a repeated call converges. Each job checks the scope, waits for a push showing the source's scope inactive, adopts its leases and names, and then waits for the silence call. An `Idempotency-Key` is not stored with the jobs. Without the takeover job's steps on this node (the DHCP and DNS modules) it answers 501 and starts nothing.
+         */
+        post: operations["start_run_takeover"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/migrate/runs/{id}/window": {
         parameters: {
             query?: never;
@@ -4208,7 +4229,7 @@ export interface paths {
         put?: never;
         /**
          * Start a takeover run's window
-         * @description Scope: `migrate.write`, an interactive session that signed in within five minutes. A person starts the window of a takeover run (ADR 0038): for each DHCP server of the plan the run's mirror and the configuration hash the person was shown, which must be the stored one and the newest push this controller took since its start, with no open loss entry; the two mirrors of a two-server plan paired with each other; and every zone of the plan created by the run. From then on the run's delegated session creates no mirror and no zone; the script's phase 4 checks the bound configurations before any change. A later call replaces the window, with no takeover job in it, once every takeover job of the window rolled back or was canceled; the run's close ends it. Audited as `migrate.run.window`.
+         * @description Scope: `migrate.write`, an interactive session that signed in within five minutes. A person starts the window of a takeover run (ADR 0038): for each DHCP server of the plan the run's mirror and the configuration hash the person was shown, which must be the stored one and the newest push this controller took since its start, with no open loss entry; the two mirrors of a two-server plan paired with each other; and every zone of the plan created by the run. From then on the run's delegated session creates no mirror and no zone; the script's phase 4 checks the bound configurations before any change. A later call replaces the window, with no takeover job in it, once every takeover job of the window rolled back, was canceled, or succeeded and was reverted; the run's close ends it. Audited as `migrate.run.window`.
          */
         post: operations["start_run_window"];
         delete?: never;
@@ -4251,6 +4272,26 @@ export interface paths {
         get: operations["get_takeover"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/migrate/takeovers/{id}/revert": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Revert a takeover
+         * @description Scope: `migrate.write` and `dhcp.write` on the takeover's scope, a person's interactive session; a takeover script's delegated session is refused (`auth.delegation.refused`, `params.reason` `unlisted`). The person confirms by typing the takeover's run in `confirm`. Not built yet: a valid request answers 501.
+         */
+        post: operations["revert_takeover"];
         delete?: never;
         options?: never;
         head?: never;
@@ -16398,6 +16439,22 @@ export interface components {
              */
             vrf?: string | null;
         };
+        /** @description What the silencing notice answers: the window's stored values. */
+        NoticeAccepted: {
+            /**
+             * Format: int64
+             * @description `deadline` minus `silencing_at`, in seconds.
+             */
+            budget_secs: number;
+            /** @description The window's one deadline: past it every job of the window rolls back. */
+            deadline: components["schemas"]["Timestamp"];
+            /** @description Per window mirror, the interface bindings a rollback restores. */
+            restore: {
+                [key: string]: components["schemas"]["IrBinding"][];
+            };
+            /** @description When the notice was accepted, by Tenko's clock. */
+            silencing_at: components["schemas"]["Timestamp"];
+        };
         /** @description A server that receives NOTIFY for a zone (RFC 1996). */
         NotifyTarget: {
             /**
@@ -22058,6 +22115,14 @@ export interface components {
             /** @description Addresses and networks (CIDR) of the proxies allowed to connect. */
             trusted_proxies: string[];
         };
+        /** @description `POST /migrate/takeovers/{id}/revert`: the person's confirmation. */
+        RevertRequest: {
+            /**
+             * @description The takeover's run (`GET /migrate/runs/{id}`), typed by the person to confirm the
+             *     revert.
+             */
+            confirm: string;
+        };
         /**
          * Format: int64
          * @description Store revision: incremented by exactly one per applied write batch, store-wide. It is
@@ -22376,10 +22441,16 @@ export interface components {
          * @enum {string}
          */
         RunTrigger: "schedule" | "manual";
-        /** @description `GET /migrate/runs/{id}`: an open takeover run with its plan. */
+        /** @description `GET /migrate/runs/{id}`: an open takeover run with its plan and its window's jobs. */
         RunView: components["schemas"]["RunRecord"] & {
             /** @description The plan as its first sitting's approval fixed it. */
             plan: components["schemas"]["TakeoverPlan"];
+            skipped?: components["schemas"]["WindowSkipped"] | null;
+            /**
+             * @description One entry per takeover job of the window, in the window's order (at most one per plan
+             *     scope); empty before the start.
+             */
+            takeover: components["schemas"]["WindowJobView"][];
         };
         /**
          * @description The window of a run (plan section 2.16.5): the configuration of each DHCP server the
@@ -23123,18 +23194,6 @@ export interface components {
             tenko_enabled: boolean;
             tenko_scope?: components["schemas"]["PrefixId"] | null;
         };
-        /** @description The answer of the prepare, the takeover and the revert: the job that runs it. */
-        ScopeJobStarted: {
-            /** @description The job. */
-            job: components["schemas"]["JobId"];
-            /** @description The mirror. */
-            mirror: components["schemas"]["MirrorId"];
-            /**
-             * @description The scope.
-             * @example 192.0.2.0/24
-             */
-            scope: string;
-        };
         /** @description Zone scope name ([a-z0-9][a-z0-9_-]{0,62}); `default` for the default scope */
         ScopeName: string;
         /** @description The answer of a prepare: Tenko's scope of the network, switched off. */
@@ -23687,6 +23746,29 @@ export interface components {
         };
         /** @description Windows security identifier (`S-1-5-21-1004336348-1177238915-682003330-512`) */
         Sid: string;
+        /** @description `POST /migrate/runs/{id}/silence`. */
+        SilenceRequest: {
+            /**
+             * @description The person's word on the window, kept as `note` in the commit's audit record
+             *     `migrate.takeover.silence`: at most 4,096 bytes, without a control character or a
+             *     character that hides or reorders text.
+             */
+            note?: string | null;
+        };
+        /** @description A takeover record after the silence call. */
+        SilencedTakeover: {
+            /** @description The commit's counts. */
+            counts: components["schemas"]["TakeoverCounts"];
+            /** @description The record (its job's id). */
+            id: components["schemas"]["TakeoverId"];
+            /**
+             * @description The scope.
+             * @example 192.0.2.0/24
+             */
+            scope: string;
+            /** @description Where it stands: `done` after the commit. */
+            state: components["schemas"]["TakeoverState"];
+        };
         /** @description A sink as stored. */
         Sink: {
             /** @description Whether the sink exports; a disabled sink keeps its cursor. */
@@ -26562,6 +26644,34 @@ export interface components {
             /** @description The run's mirror. */
             mirror: components["schemas"]["MirrorId"];
         };
+        /** @description One takeover job of a run's window as `GET /migrate/runs/{id}` shows it. */
+        WindowJobView: {
+            answered_at?: components["schemas"]["Timestamp"] | null;
+            /** @description Whether a cancel was asked for. */
+            cancel_requested?: boolean | null;
+            counts?: components["schemas"]["TakeoverCounts"] | null;
+            deadline?: components["schemas"]["Timestamp"] | null;
+            /** @description The code of the job's error. */
+            error_code?: string | null;
+            /** @description The job. */
+            job: components["schemas"]["JobId"];
+            row_state?: components["schemas"]["TakeoverState"] | null;
+            /**
+             * @description The scope; null without the job's record.
+             * @example 192.0.2.0/24
+             */
+            scope?: string | null;
+            /** @description Whether Tenko's scope is switched on; null when its row is gone. */
+            scope_enabled?: boolean | null;
+            /** @description The job's state, or `missing` when its record is gone or cannot be read. */
+            state: string;
+            /**
+             * Format: int32
+             * @description The index, from 0, of the first step that is not done (0 the check, 1 the wait for
+             *     the push, 2 the adoption, 3 the silence); null once the job is final.
+             */
+            step?: number | null;
+        };
         /** @description A mirror the window bound, with the configuration hash the person was shown. */
         WindowMirror: {
             /** @description Its stored configuration's hash (`last_hash`), lowercase hexadecimal. */
@@ -26572,6 +26682,25 @@ export interface components {
              */
             mirror: string;
         };
+        /** @description What the silence call answers: each takeover record of the window after it. */
+        WindowSilenced: {
+            /** @description The records, in the window's order. */
+            takeovers: components["schemas"]["SilencedTakeover"][];
+        };
+        /** @description The items the window's adoptions skipped (`GET /migrate/runs/{id}`). */
+        WindowSkipped: {
+            /**
+             * @description Per skip code, the number of items; null while a job's causes are missing (shown as
+             *     "cause missing", never as none skipped).
+             */
+            by_code?: {
+                [key: string]: number;
+            } | null;
+            /** @description The window jobs whose adoption (step index 2) is done. */
+            jobs_done: number;
+            /** @description The items those adoptions skipped. */
+            total: number;
+        };
         /** @description `POST /migrate/runs/{id}/window`: the configurations a person binds. */
         WindowStart: {
             /**
@@ -26579,6 +26708,21 @@ export interface components {
              *     person was shown (`last_hash` of `GET /migrate/mirrors/{id}`), and no other entry.
              */
             mirrors: components["schemas"]["WindowEntry"][];
+        };
+        /** @description What a start answers: every takeover job of the window (`POST /migrate/runs/{id}/takeover`). */
+        WindowStarted: {
+            /** @description Every job of the window, in its order. */
+            jobs: components["schemas"]["WindowStartedJob"][];
+        };
+        /** @description A takeover job of a window and its scope. */
+        WindowStartedJob: {
+            /** @description The job. */
+            job: components["schemas"]["JobId"];
+            /**
+             * @description The scope.
+             * @example 192.0.2.0/24
+             */
+            scope: string;
         };
         /** @description "Keep on this WLAN": the WLAN rules skip this host on this SSID. */
         WlanException: {
@@ -35283,7 +35427,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
-            /** @description A code the server sets itself (`dhcp.option.code_reserved`), or the DHCP module is off (`dhcp.module.disabled`) */
+            /** @description A code the server sets itself (`dhcp.option.code_reserved`), or the DHCP module is off (`dhcp.module.disabled`). A takeover holds the scope: `migrate.takeover.running`, `params.reason` (`job`: an open takeover, revert or restore job; `silencing`; `reverted`) and `params.scope`; nothing is written. */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -35361,7 +35505,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
-            /** @description The DHCP module is off (`dhcp.module.disabled`) */
+            /** @description The DHCP module is off (`dhcp.module.disabled`). A takeover holds the scope: `migrate.takeover.running`, `params.reason` (`job`: an open takeover, revert or restore job; `silencing`; `reverted`) and `params.scope`; nothing is written. */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -35506,7 +35650,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
-            /** @description The DHCP module is off (`dhcp.module.disabled`) */
+            /** @description The DHCP module is off (`dhcp.module.disabled`). A takeover holds the scope: `migrate.takeover.running`, `params.reason` (`job`: an open takeover, revert or restore job; `silencing`; `reverted`) and `params.scope`; nothing is written. */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -35643,7 +35787,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
-            /** @description The DHCP module is off (`dhcp.module.disabled`) */
+            /** @description The DHCP module is off (`dhcp.module.disabled`). A takeover holds the scope: `migrate.takeover.running`, `params.reason` (`job`: an open takeover, revert or restore job; `silencing`; `reverted`) and `params.scope`; nothing is written. */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -35727,7 +35871,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
-            /** @description The DHCP module is off (`dhcp.module.disabled`) */
+            /** @description The DHCP module is off (`dhcp.module.disabled`). A takeover holds the scope: `migrate.takeover.running`, `params.reason` (`job`: an open takeover, revert or restore job; `silencing`; `reverted`) and `params.scope`; nothing is written. */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -35953,7 +36097,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
-            /** @description The range's role is not `dhcp_pool` (`dhcp.pool.not_pool`), or the DHCP module is off (`dhcp.module.disabled`) */
+            /** @description The range's role is not `dhcp_pool` (`dhcp.pool.not_pool`), or the DHCP module is off (`dhcp.module.disabled`). A takeover holds the scope: `migrate.takeover.running`, `params.reason` (`job`: an open takeover, revert or restore job; `silencing`; `reverted`) and `params.scope`; nothing is written. */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -36031,7 +36175,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
-            /** @description The DHCP module is off (`dhcp.module.disabled`) */
+            /** @description The DHCP module is off (`dhcp.module.disabled`). A takeover holds the scope: `migrate.takeover.running`, `params.reason` (`job`: an open takeover, revert or restore job; `silencing`; `reverted`) and `params.scope`; nothing is written. */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -36305,7 +36449,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
-            /** @description The prefix has a scope already (`dhcp.scope.exists`), the prefix is a supernet, not a network a scope can serve (`dhcp.scope.not_network`), or the DHCP module is off (`dhcp.module.disabled`) */
+            /** @description The prefix has a scope already (`dhcp.scope.exists`), the prefix is a supernet, not a network a scope can serve (`dhcp.scope.not_network`), or the DHCP module is off (`dhcp.module.disabled`). A takeover holds the scope: `migrate.takeover.running`, `params.reason` (`job`: an open takeover, revert or restore job; `silencing`; `reverted`) and `params.scope`; nothing is written. */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -36442,7 +36586,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
-            /** @description The DHCP module is off (`dhcp.module.disabled`) */
+            /** @description The DHCP module is off (`dhcp.module.disabled`). A takeover holds the scope: `migrate.takeover.running`, `params.reason` (`job`: an open takeover, revert or restore job; `silencing`; `reverted`) and `params.scope`; nothing is written. */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -36526,7 +36670,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
-            /** @description The DHCP module is off (`dhcp.module.disabled`) */
+            /** @description The DHCP module is off (`dhcp.module.disabled`). A takeover holds the scope: `migrate.takeover.running`, `params.reason` (`job`: an open takeover, revert or restore job; `silencing`; `reverted`) and `params.scope`; nothing is written. */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -36769,7 +36913,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
-            /** @description The DHCP module is off (`dhcp.module.disabled`) */
+            /** @description The DHCP module is off (`dhcp.module.disabled`). A takeover holds the scope: `migrate.takeover.running`, `params.reason` (`job`: an open takeover, revert or restore job; `silencing`; `reverted`) and `params.scope`; nothing is written. */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -36840,7 +36984,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
-            /** @description The DHCP module is off (`dhcp.module.disabled`) */
+            /** @description The DHCP module is off (`dhcp.module.disabled`). A takeover holds the scope: `migrate.takeover.running`, `params.reason` (`job`: an open takeover, revert or restore job; `silencing`; `reverted`) and `params.scope`; nothing is written. */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -40717,7 +40861,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
-            /** @description The zone is not of the kind the flip starts from, or is a catalog zone (`dns.zone.flip.not_secondary`, `dns.zone.flip.not_primary`, `dns.zone.flip.catalog`); for a takeover script's delegated session, a zone a person changed since the run created it whose transfer settings are not the run's (`migrate.run.transfer`, `params.zone`), the run's access list holding an entry that is not an address of the plan's domain controllers, or a person's list holding its name (`migrate.run.acl`, `params.name`); each `detail` says what to do */
+            /** @description The zone is not of the kind the flip starts from, or is a catalog zone (`dns.zone.flip.not_secondary`, `dns.zone.flip.not_primary`, `dns.zone.flip.catalog`); for a takeover script's delegated session, a zone a person changed since the run created it whose transfer settings are not the run's (`migrate.run.transfer`, `params.zone`), the run's access list holding an entry that is not an address of the plan's domain controllers, or a person's list holding its name (`migrate.run.acl`, `params.name`); each `detail` says what to do. A takeover, revert or restore job targets the zone: `migrate.takeover.running`, `params.reason` `job` and `params.zone`; nothing is written. */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -45754,7 +45898,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
-            /** @description No such job (`jobs.not_found`) */
+            /** @description No such job (`jobs.not_found`); to a takeover script's delegated session (ADR 0038) also any job but a takeover job of its own run */
             404: {
                 headers: {
                     [name: string]: unknown;
@@ -46537,7 +46681,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
-            /** @description The principal lacks the scope `migrate.write`, or a token was used; a takeover script's delegated session (`auth.delegation.refused`, `params.reason`): `run` without an open run, `plan` for a scope its plan does not prepare, `condition` for a rebuild of a scope its own sitting prepared */
+            /** @description The principal lacks the scope `migrate.write`, or a token was used; a takeover script's delegated session (`auth.delegation.refused`, `params.reason`): `run` without an open run, `plan` for a scope its plan does not prepare, `condition` once a person started the run's window or for a rebuild of a scope its own sitting prepared */
             403: {
                 headers: {
                     [name: string]: unknown;
@@ -46555,7 +46699,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
-            /** @description The scope is not ready, `detail` saying what to do: open loss entries (`migrate.takeover.losses`, `params.scope`, `params.count`), a diff row, a value of the snapshot or a change by someone else that the prepare does not take (`migrate.takeover.diff`, `params.item`), the run's scope switched on (`migrate.takeover.scope_enabled`, `params.item`); a prefix or a network not the run's at, around or inside the network (`ipam.prefix.overlap`), a scope not the run's on its prefix (`dhcp.scope.exists`), or a write the IPAM or DHCP rules refuse */
+            /** @description The scope is not ready, `detail` saying what to do: open loss entries (`migrate.takeover.losses`, `params.scope`, `params.count`), a diff row, a value of the snapshot or a change by someone else that the prepare does not take (`migrate.takeover.diff`, `params.item`), the run's scope switched on (`migrate.takeover.scope_enabled`, `params.item`); a prefix or a network not the run's at, around or inside the network (`ipam.prefix.overlap`), a scope not the run's on its prefix (`dhcp.scope.exists`), or a write the IPAM or DHCP rules refuse. A takeover holds the scope: `migrate.takeover.running`, `params.reason` (`job`: an open takeover, revert or restore job; `silencing`; `reverted`) and `params.scope`; nothing is written. */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -46584,164 +46728,6 @@ export interface operations {
             };
             /** @description IPAM not configured (`ipam.unavailable`) */
             503: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/problem+json": components["schemas"]["ProblemDetails"];
-                };
-            };
-        };
-    };
-    revert_mirror_scope: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                /** @description Mirror identifier (UUID) */
-                id: string;
-                /** @description The scope's network with its length, the slash percent-encoded (`192.0.2.0%2F24`) */
-                cidr: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description The job */
-            202: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ScopeJobStarted"];
-                };
-            };
-            /** @description The request is malformed (`sys.invalid_request`) */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/problem+json": components["schemas"]["ProblemDetails"];
-                };
-            };
-            /** @description No valid session */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/problem+json": components["schemas"]["ProblemDetails"];
-                };
-            };
-            /** @description The principal lacks the scope `migrate.write`, or a token was used */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/problem+json": components["schemas"]["ProblemDetails"];
-                };
-            };
-            /** @description No such mirror or no completed takeover of the scope (`migrate.mirror.not_found`, `migrate.takeover.not_found`) */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/problem+json": components["schemas"]["ProblemDetails"];
-                };
-            };
-            /** @description A job of the scope runs already (`migrate.takeover.running`) */
-            409: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/problem+json": components["schemas"]["ProblemDetails"];
-                };
-            };
-            /** @description Not built yet (`sys.not_implemented`) */
-            501: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/problem+json": components["schemas"]["ProblemDetails"];
-                };
-            };
-        };
-    };
-    take_over_mirror_scope: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                /** @description Mirror identifier (UUID) */
-                id: string;
-                /** @description The scope's network with its length, the slash percent-encoded (`192.0.2.0%2F24`) */
-                cidr: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description The job */
-            202: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ScopeJobStarted"];
-                };
-            };
-            /** @description The request is malformed (`sys.invalid_request`) */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/problem+json": components["schemas"]["ProblemDetails"];
-                };
-            };
-            /** @description No valid session */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/problem+json": components["schemas"]["ProblemDetails"];
-                };
-            };
-            /** @description The principal lacks the scope `migrate.write`, or a token was used */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/problem+json": components["schemas"]["ProblemDetails"];
-                };
-            };
-            /** @description No such mirror, no push yet, or no such scope (`migrate.mirror.not_found`, `migrate.mirror.no_snapshot`, `migrate.mirror.scope_not_found`) */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/problem+json": components["schemas"]["ProblemDetails"];
-                };
-            };
-            /** @description A check of step 1 failed (`migrate.takeover.not_fresh`, `migrate.takeover.losses`, `migrate.takeover.diff`, `migrate.takeover.zone`, `migrate.takeover.scope_enabled`, `migrate.takeover.running`) */
-            409: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/problem+json": components["schemas"]["ProblemDetails"];
-                };
-            };
-            /** @description Not built yet (`sys.not_implemented`) */
-            501: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -47142,6 +47128,92 @@ export interface operations {
             };
         };
     };
+    notice_run_window: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Run identifier (UUID) */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The window's stored values */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["NoticeAccepted"];
+                };
+            };
+            /** @description The request is malformed or has a body (`sys.invalid_request`) */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description No valid session */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description The principal lacks the scope `migrate.write`; a person (`migrate.run.session_only`); a takeover script's delegated session before a person started its run's window (`auth.delegation.refused`, `params.reason` `condition`) or whose run is not open (`run`) */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description No such open run, or not the session's own (`migrate.run.not_found`) */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description The notice's refusals, each unchanged: a job not waiting at its silence step, or a scope or zone changed since step 1 (`migrate.takeover.state`, `params.reason`); a newest push without bindings or with none on (`migrate.takeover.no_final_push`); a budget too short or unknown, or a commit that could exceed the store's batch limit (`migrate.takeover.budget`, `params.reason` `lease`, `unknown`, `job` or `size`); step 1's window and reservation rules (their codes) */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description The takeover job's steps do not run on this node (`sys.not_implemented`) */
+            501: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description The node's clock is held (`sys.clock.held`) */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+        };
+    };
     remove_run_scope: {
         parameters: {
             query?: never;
@@ -47199,7 +47271,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
-            /** @description The scope is enabled, or for a delegated session someone else changed it; `params.item` names the network or the kind of object, `detail` what to do (`migrate.takeover.scope_enabled`); or an address of someone else holds the prefix (`ipam.in_use`) */
+            /** @description The scope is enabled, or for a delegated session someone else changed it; `params.item` names the network or the kind of object, `detail` what to do (`migrate.takeover.scope_enabled`); or an address of someone else holds the prefix (`ipam.in_use`). A takeover holds the scope: `migrate.takeover.running`, `params.reason` (`job`: an open takeover, revert or restore job; `silencing`; `reverted`) and `params.scope`; nothing is written. */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -47219,6 +47291,173 @@ export interface operations {
             };
             /** @description IPAM not configured (`ipam.unavailable`) */
             503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+        };
+    };
+    silence_run_window: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Run identifier (UUID) */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["SilenceRequest"] | null;
+            };
+        };
+        responses: {
+            /** @description Each takeover record of the window after the call */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WindowSilenced"];
+                };
+            };
+            /** @description The request is malformed, has a field the body does not know, or a note of more than 4,096 bytes or with a hidden character (`sys.invalid_request`) */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description No valid session */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description The principal lacks the scope `migrate.write`; a person (`migrate.run.session_only`); a takeover script's delegated session before a person started its run's window (`auth.delegation.refused`, `params.reason` `condition`) or whose run is not open (`run`) */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description No such open run, or not the session's own (`migrate.run.not_found`) */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description The silence call's refusals, each unchanged: no notice, a record not `silencing`, a job not waiting, or a scope, zone or record changed (`migrate.takeover.state`); the pushes are no evidence (`migrate.takeover.no_final_push`, `params.reason`); an absent lease or a new skip (`migrate.takeover.absent`, `migrate.takeover.skips`); the engine's refusals of the commit (`jobs.step.deadline_passed`, `jobs.timeout`) */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description The takeover job's steps do not run on this node (`sys.not_implemented`) */
+            501: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+        };
+    };
+    start_run_takeover: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Run identifier (UUID) */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Every plan scope had a window job: nothing was started; the window's jobs */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WindowStarted"];
+                };
+            };
+            /** @description Jobs were started; every job of the window */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WindowStarted"];
+                };
+            };
+            /** @description The request is malformed or has a body (`sys.invalid_request`) */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description No valid session */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description The principal lacks the scope `migrate.write`; a person (`migrate.run.session_only`); a takeover script's delegated session before a person started its run's window (`auth.delegation.refused`, `params.reason` `condition`) or whose run is not open (`run`) */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description No such open run, or not the session's own (`migrate.run.not_found`); no window mirror's snapshot holds a plan scope (`migrate.mirror.scope_not_found`, `params.mirror`, `params.scope`); no Tenko scope of the network (`dhcp.scope.not_found`, `params.prefix`) */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description A takeover holds the scope (`migrate.takeover.running`, `params.reason` `job` with `params.job`, `silencing` or `done`: revert first; `params.scope`); Tenko's scope is switched on (`migrate.takeover.scope_enabled`, `params.scope`); the window's binding, freshness, clock or scope rule (`migrate.run.binding`, `migrate.takeover.not_fresh`, `migrate.takeover.clock`, `migrate.takeover.scope_left`); a window job whose record is gone (`migrate.takeover.state`, `params.reason` `missing`: cancel the run's window and start it again); the window changed during the start, or three writes lost on the run's revision (`auth.conflict`) */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description The takeover job's steps do not run on this node (`sys.not_implemented`) */
+            501: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -47287,7 +47526,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
-            /** @description The run is not ready, `detail` says what to do (`migrate.run.binding`, `params.reason`: `missing` a server without its run mirror or without an entry for it; `hash` a hash that is not the stored one, or not that of the newest push this controller took since its start and within the mirror's stale time; `losses` open loss entries; `pair` mirrors not paired with each other; each with `params.server`; `extra` an entry that names no run mirror of the plan, or a second entry for one, with the plan's number of DHCP servers in `params.servers`; `zones` a plan zone the run did not create, `params.zone`); a takeover job of the window that is not final, committed, failed or gone keeps the window (`migrate.run.busy`, `params.jobs` names the window's jobs not rolled back or canceled); or the run changed meanwhile (`auth.conflict`) */
+            /** @description The run is not ready, `detail` says what to do (`migrate.run.binding`, `params.reason`: `missing` a server without its run mirror or without an entry for it; `hash` a hash that is not the stored one, or not that of the newest push this controller took since its start and within the mirror's stale time; `losses` open loss entries; `pair` mirrors not paired with each other; each with `params.server`; `extra` an entry that names no run mirror of the plan, or a second entry for one, with the plan's number of DHCP servers in `params.servers`; `zones` a plan zone the run did not create, `params.zone`); a takeover job of the window that is not final, committed and not reverted, failed or gone keeps the window (`migrate.run.busy`, `params.jobs` names the window's jobs not rolled back, canceled or reverted); or the run changed meanwhile (`auth.conflict`) */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -47414,6 +47653,69 @@ export interface operations {
                 };
             };
             /** @description The principal lacks the scope `migrate.read` */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description No such takeover (`migrate.takeover.not_found`) */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description Not built yet (`sys.not_implemented`) */
+            501: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+        };
+    };
+    revert_takeover: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Takeover identifier (UUID) */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RevertRequest"];
+            };
+        };
+        responses: {
+            /** @description The request is malformed, or `confirm` is not the takeover's run (`sys.invalid_request`, `params.field` `confirm`) */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description No valid session */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description The principal lacks the scope `migrate.write` or `dhcp.write` on the scope, a token was used, or a takeover script's delegated session (`auth.delegation.refused`) */
             403: {
                 headers: {
                     [name: string]: unknown;

@@ -112,7 +112,7 @@ fn every_operation_declares_its_security_requirement() {
     assert_eq!(schemes["token"]["scheme"], "bearer");
 
     let all = operations();
-    assert_eq!(all.len(), 475, "every operation of the document");
+    assert_eq!(all.len(), 477, "every operation of the document");
     let public: BTreeSet<String> = PUBLIC.iter().map(|key| (*key).to_owned()).collect();
     assert_eq!(with(Requirement::Public), public, "the public operations");
     let until_setup: BTreeSet<String> = PUBLIC_UNTIL_SETUP
@@ -122,7 +122,7 @@ fn every_operation_declares_its_security_requirement() {
     assert_eq!(with(Requirement::PublicUntilSetup), until_setup);
     assert_eq!(
         with(Requirement::Session).len(),
-        112,
+        114,
         "the session-only operations"
     );
     assert_eq!(
@@ -277,7 +277,7 @@ async fn an_anonymous_request_is_refused_on_every_operation_but_the_public_ones(
     }
     assert_eq!(
         refused,
-        475 - PUBLIC.len() - PUBLIC_UNTIL_SETUP.len() - with(Requirement::Certificate).len()
+        477 - PUBLIC.len() - PUBLIC_UNTIL_SETUP.len() - with(Requirement::Certificate).len()
     );
 }
 
@@ -350,6 +350,17 @@ const SCRIPT: &str = "192.0.2.10";
 /// with the internal authority's root of the test script's codes, and the secret of the
 /// administrator's session.
 async fn served() -> (TestEnv, String, axum::Router) {
+    let (env, admin, app, _) = served_parts().await;
+    (env, admin, app)
+}
+
+/// As [`served`], with the router's mirror service, which holds the pushes it took.
+async fn served_parts() -> (
+    TestEnv,
+    String,
+    axum::Router,
+    Arc<tenko_migrate::mirror::MirrorService>,
+) {
     use tenko_cluster::ca::{TlsMode, TlsPolicy, TlsService};
     let env = TestEnv::new().await;
     env.clock.set(Timestamp::now());
@@ -386,10 +397,10 @@ async fn served() -> (TestEnv, String, axum::Router) {
         .expect("the application")
         .layer(Extension(ipam))
         .layer(Extension(dhcp_config(store)))
-        .layer(Extension(mirrors))
+        .layer(Extension(Arc::clone(&mirrors)))
         .layer(Extension(Arc::new(root)))
         .layer(Extension(Arc::clone(&env.service)));
-    (env, admin, app)
+    (env, admin, app, mirrors)
 }
 
 /// The DHCP configuration service as the server sets it up: under the stored Hardened profile
@@ -545,7 +556,7 @@ async fn a_delegated_session_reaches_its_allow_list_and_nothing_else() {
     let routes = routed(&app).await;
     assert_eq!(
         routes.len(),
-        479,
+        481,
         "every route of the router: decide whether a delegated session reaches a new one \
          (tenko_auth::delegation::TAKEOVER) and count it here"
     );
@@ -1476,5 +1487,6 @@ async fn a_close_names_only_its_own_runs_open_jobs_in_state_order() {
 
 mod mirrors;
 mod prepare;
+mod takeover;
 mod window;
 mod zones;

@@ -232,6 +232,14 @@
         <notes><note category="description">Error: under the Hardened profile a domain controller of the plan (controller) has no address inside the networks of the site, so the approval is refused and the request still waits.</note></notes>
         <segment><source>Under the Hardened profile the domain controller {controller} has no address inside the networks of the site, so it could not copy the zones from Tenko. Add its network under Zone transfers in the security settings, or use the Standard profile, then approve again. The request still waits.</source><target>Under profilen Hardened har domänkontrollanten {controller} ingen adress i platsens nätverk. Därför kan den inte kopiera zonerna från Tenko. Lägg till dess nätverk under Zonöverföringar i säkerhetsinställningarna, eller använd profilen Standard, och godkänn sedan igen. Begäran väntar fortfarande.</target></segment>
       </unit>
+      <unit id="errors.migrate.run.session_only">
+        <notes><note category="description">Error: a person called a takeover window step (start, silencing notice, silence call) that only the takeover script's own session makes.</note></notes>
+        <segment><source>Only the takeover script makes this step, with its own session, for its own run. Run the script; it starts the takeover, sends the notice and commits.</source><target>Bara övertagandeskriptet gör det här steget, med sin egen session, för sin egen körning. Kör skriptet; det startar övertagandet, skickar meddelandet och bekräftar.</target></segment>
+      </unit>
+      <unit id="errors.migrate.takeover.state">
+        <notes><note category="description">Error: a job or takeover record of the window is not where the step needs it. reason is missing (a window job has no stored record), changed (a scope or zone changed after the job checked it) or another state.</note></notes>
+        <segment><source>{reason, select, missing {A takeover job of this window has no stored record. Tenko does not start a scope of this window again. Cancel the window's other jobs, close the run and start a new run.} changed {A scope or zone of the window changed after the takeover checked it. Cancel the window's jobs and start the window again.} other {The takeover window is not in the state this step needs. Open the run to see where each job is.}}</source><target>{reason, select, missing {Ett övertagandejobb i det här fönstret har ingen sparad post. Tenko startar inte om något nät i fönstret. Avbryt fönstrets övriga jobb, stäng körningen och starta en ny körning.} changed {Ett nät eller en zon i fönstret ändrades efter att övertagandet kontrollerade det. Avbryt fönstrets jobb och starta fönstret igen.} other {Övertagandefönstret är inte i det läge som det här steget kräver. Öppna körningen för att se var varje jobb står.}}</target></segment>
+      </unit>
     </group>
   </file>
 </xliff>

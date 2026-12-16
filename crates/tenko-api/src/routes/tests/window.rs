@@ -440,6 +440,31 @@ impl Ready {
         shown
     }
 
+    /// Writes the takeover record of `job` in `state`.
+    async fn record(&self, job: tenko_core::JobId, state: tenko_core::migrate::TakeoverState) {
+        use tenko_core::migrate::{Takeover, TakeoverId, tables::TAKEOVERS};
+        let row = Takeover {
+            id: TakeoverId::for_job(job),
+            mirror: self.mirrors[0].0.parse().expect("an id"),
+            scope: "192.0.2.0/24".parse().expect("a network"),
+            sequence: 1,
+            state,
+            counts: tenko_core::migrate::TakeoverCounts::default(),
+            partner: None,
+            job,
+            at: Timestamp::now(),
+            by: tenko_core::UserId::generate(),
+            run: Some(self.run),
+            silencing_at: None,
+            restore: std::collections::BTreeMap::new(),
+            committed_at: None,
+            final_seq: std::collections::BTreeMap::new(),
+        };
+        let mut batch = WriteBatch::new(Principal::system(SystemComponent::Auth), Timestamp::now());
+        batch.put_typed(&TAKEOVERS, &row.id, &row).expect("encode");
+        self.env.store.propose(batch).await.expect("commit");
+    }
+
     /// The jobs of the run's window.
     async fn window_jobs(&self) -> Vec<tenko_core::JobId> {
         let view = self.view().await;
@@ -512,17 +537,21 @@ async fn job_in(
     id
 }
 
-/// After a rollback a person starts a new window: every job of the window rolled back or
-/// canceled lets the re-bind replace it (its jobs empty). A job not final, or one that
-/// committed (`Succeeded`: Windows stays off, and the run's read is the script's only sign of
-/// it), keeps the window: 409 `migrate.run.busy`, nothing written.
+/// After a rollback a person starts a new window: every job of the window rolled back,
+/// canceled, or committed and reverted (its takeover record `reverted`) lets the re-bind
+/// replace it (its jobs empty). A job not final, or one that committed and was not reverted
+/// (`Succeeded` with its record `done`: Windows stays off, and the run's read is the script's
+/// only sign of it), keeps the window: 409 `migrate.run.busy`, nothing written.
 #[tokio::test]
 async fn a_window_whose_jobs_all_rolled_back_is_bound_again() {
+    use tenko_core::migrate::TakeoverState::{Done, Reverted};
     use tenko_jobs::JobState::{Canceled, RolledBack, Succeeded, Waiting};
-    for (states, bound) in [
-        ([RolledBack, Succeeded], false),
-        ([RolledBack, Waiting], false),
-        ([RolledBack, Canceled], true),
+    for (states, row, bound) in [
+        ([RolledBack, Succeeded], None, false),
+        ([RolledBack, Succeeded], Some(Done), false),
+        ([RolledBack, Succeeded], Some(Reverted), true),
+        ([RolledBack, Waiting], Some(Reverted), false),
+        ([RolledBack, Canceled], None, true),
     ] {
         let run = ready(false, 2).await;
         let clock = tenko_jobs::MockClock::new(Timestamp::now());
@@ -540,16 +569,23 @@ async fn a_window_whose_jobs_all_rolled_back_is_bound_again() {
         for state in states {
             jobs.push(job_in(&engine, &clock, &person, state).await);
         }
+        if let Some(state) = row {
+            run.record(jobs[1], state).await;
+        }
         let shown = run.started(&jobs).await;
         let before = run.revision().await;
         let reply = run.bind(Cookie(&run.admin), &shown).await;
         if bound {
             reply.assert_status(204);
-            assert_eq!(run.window_jobs().await, [], "{states:?}");
+            assert_eq!(run.window_jobs().await, [], "{states:?} {row:?}");
         } else {
             reply.assert_problem(409, tenko_core::migrate::codes::RUN_BUSY);
-            assert_eq!(run.revision().await, before, "{states:?}: nothing written");
-            assert_eq!(run.window_jobs().await, jobs, "{states:?}");
+            assert_eq!(
+                run.revision().await,
+                before,
+                "{states:?} {row:?}: nothing written"
+            );
+            assert_eq!(run.window_jobs().await, jobs, "{states:?} {row:?}");
         }
     }
 }

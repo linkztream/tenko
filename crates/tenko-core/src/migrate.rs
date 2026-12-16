@@ -658,7 +658,11 @@ pub mod codes {
     /// Tenko's scope is enabled, so a prepare or a takeover cannot run, or someone else
     /// changed it, so a run's session does not remove it (409). Params: `item`.
     pub const TAKEOVER_SCOPE_ENABLED: &str = "migrate.takeover.scope_enabled";
-    /// A takeover or a prepare of the scope runs already (409). Params: `scope`, `job`.
+    /// A takeover holds the object, so a person's change or a start is refused (409). Params:
+    /// `reason` (`job`: an open takeover, revert or restore job targets it; `silencing`,
+    /// `reverted` or `done`: the newest takeover record of the network that was not rolled
+    /// back; `module`: the module switch while such a job is open), and `scope` (the network),
+    /// `zone` (a zone's name), `mirror`, `job` (only a start's, for `job`) or `jobs`.
     pub const TAKEOVER_RUNNING: &str = "migrate.takeover.running";
 
     /// The latest snapshot is not the one the request was made from: a newer push came in
@@ -686,6 +690,8 @@ pub mod codes {
     pub const RUN_PLAN: &str = "migrate.run.plan";
     /// No such takeover run, or for a delegated session one outside its own run (404).
     pub const RUN_NOT_FOUND: &str = "migrate.run.not_found";
+    /// A call that only a takeover run's delegated session makes was made by a person (403).
+    pub const RUN_SESSION_ONLY: &str = "migrate.run.session_only";
     /// The run still has a mirror, an unserved zone or a job that is not final, which a person
     /// deletes or ends before closing it (409). Params: `mirrors`, `zones`, `jobs`.
     pub const RUN_BUSY: &str = "migrate.run.busy";
@@ -762,7 +768,7 @@ pub mod codes {
     pub const MIRROR_UNRESTORED: &str = "migrate.mirror.unrestored";
 
     /// Every code of the module, for the contracts document and its test.
-    pub const ALL: [&str; 48] = [
+    pub const ALL: [&str; 49] = [
         MIRROR_NOT_FOUND,
         MIRROR_EXISTS,
         MIRROR_INVALID_SETTINGS,
@@ -794,6 +800,7 @@ pub mod codes {
         MIRROR_BUSY,
         RUN_PLAN,
         RUN_NOT_FOUND,
+        RUN_SESSION_ONLY,
         RUN_BUSY,
         RUN_BINDING,
         RUN_SITE,

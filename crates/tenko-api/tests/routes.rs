@@ -772,19 +772,13 @@ const ENDPOINTS: &[(&str, &str, &str)] = &[
         "/migrate/mirrors/{id}/scopes/{cidr}/prepare",
         "prepare_mirror_scope",
     ),
-    (
-        "POST",
-        "/migrate/mirrors/{id}/scopes/{cidr}/takeover",
-        "take_over_mirror_scope",
-    ),
-    (
-        "POST",
-        "/migrate/mirrors/{id}/scopes/{cidr}/revert",
-        "revert_mirror_scope",
-    ),
     ("GET", "/migrate/takeovers", "list_takeovers"),
     ("GET", "/migrate/takeovers/{id}", "get_takeover"),
+    ("POST", "/migrate/takeovers/{id}/revert", "revert_takeover"),
     ("GET", "/migrate/runs/{id}", "get_run"),
+    ("POST", "/migrate/runs/{id}/takeover", "start_run_takeover"),
+    ("POST", "/migrate/runs/{id}/notice", "notice_run_window"),
+    ("POST", "/migrate/runs/{id}/silence", "silence_run_window"),
     ("POST", "/migrate/runs/{id}/close", "close_run"),
     ("POST", "/migrate/runs/{id}/window", "start_run_window"),
     (

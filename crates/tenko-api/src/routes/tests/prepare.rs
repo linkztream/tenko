@@ -50,7 +50,7 @@ use super::*;
 const CIDR: &str = "192.0.2.0%2F24";
 
 /// The mirror host of the test plan, the one address its mirror tokens are bound to.
-const MIRROR_HOST: &str = "192.0.2.30";
+pub(super) const MIRROR_HOST: &str = "192.0.2.30";
 
 /// The snapshot's scope: one pool, an exclusion pushed twice, eight days, DDNS with a forward
 /// zone and a TTL of its own, a router option.
@@ -76,7 +76,7 @@ fn scope() -> Value {
 }
 
 /// A snapshot at `sequence` of [`scope`] after `edit`.
-fn envelope(sequence: u64, edit: impl FnOnce(&mut Value)) -> Value {
+pub(super) fn envelope(sequence: u64, edit: impl FnOnce(&mut Value)) -> Value {
     let mut envelope = json!({
         "format": 1, "sequence": sequence, "taken_at": "2026-11-01T08:00:00Z",
         "source": {
@@ -117,7 +117,7 @@ async fn run() -> Run {
 }
 
 /// Stores the data format record at `version`, as an installation holds it.
-async fn set_format(env: &TestEnv, version: u32) {
+pub(super) async fn set_format(env: &TestEnv, version: u32) {
     let view = env
         .store
         .read(ReadConsistency::Local)

@@ -4788,7 +4788,9 @@ export type MessageKey =
   | "errors.ipam.vlan.controllers_unavailable"
   | "errors.ipam.vlan.duplicate"
   | "errors.ipam.vlan.invalid_request"
+  | "errors.migrate.run.session_only"
   | "errors.migrate.run.site"
+  | "errors.migrate.takeover.state"
   | "errors.modules.conflict"
   | "errors.modules.pinned"
   | "errors.modules.store"
@@ -9638,6 +9640,7 @@ export interface MessageArgs {
   "errors.ipam.topology.invalid": { field: string | number };
   "errors.ipam.vlan.duplicate": { vid: string | number };
   "errors.migrate.run.site": { controller: string | number };
+  "errors.migrate.takeover.state": { reason: string };
   "errors.sys.clock.other_node": { node: string | number };
   "errors.vault.pin_coupling": { accounts: string | number };
   "errors.vault.reveal.rate_limited": { retry_after: string | number };
@@ -15264,7 +15267,9 @@ export const messageKeys: readonly MessageKey[] = [
   "errors.ipam.vlan.controllers_unavailable",
   "errors.ipam.vlan.duplicate",
   "errors.ipam.vlan.invalid_request",
+  "errors.migrate.run.session_only",
   "errors.migrate.run.site",
+  "errors.migrate.takeover.state",
   "errors.modules.conflict",
   "errors.modules.pinned",
   "errors.modules.store",

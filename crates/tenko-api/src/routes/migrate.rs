@@ -23,11 +23,13 @@
 //! | `POST /migrate/mirrors/{id}/losses/ack` | `migrate.write`, a session | Acknowledge loss entries |
 //! | `GET /migrate/mirrors/{id}/scopes/{cidr}/diff` | `migrate.read` | The diff of a mirrored scope against Tenko's |
 //! | `POST /migrate/mirrors/{id}/scopes/{cidr}/prepare` | a takeover run's delegated session, for its plan's scopes | Prepare Tenko's scope, switched off |
-//! | `POST /migrate/mirrors/{id}/scopes/{cidr}/takeover` | `migrate.write`, a session | Start the takeover job |
-//! | `POST /migrate/mirrors/{id}/scopes/{cidr}/revert` | `migrate.write`, a session | Start the revert job |
 //! | `GET /migrate/takeovers` | `migrate.read` | List takeover records |
 //! | `GET /migrate/takeovers/{id}` | `migrate.read` | Get a takeover record |
-//! | `GET /migrate/runs/{id}` | `migrate.read`; a delegated session its own run only | Get a takeover run with its plan |
+//! | `POST /migrate/takeovers/{id}/revert` | `migrate.write` and `dhcp.write`, a person's session | Revert a takeover (not built yet) |
+//! | `GET /migrate/runs/{id}` | `migrate.read`; a delegated session its own run only | Get a takeover run with its plan and its window's jobs |
+//! | `POST /migrate/runs/{id}/takeover` | a takeover run's delegated session, after the window started | Start the window's takeover jobs |
+//! | `POST /migrate/runs/{id}/notice` | the same | Send the silencing notice |
+//! | `POST /migrate/runs/{id}/silence` | the same | Commit the window once Windows is silent |
 //! | `POST /migrate/runs/{id}/close` | `migrate.write`, a fresh session | Close a takeover run |
 //! | `DELETE /migrate/runs/{id}/scopes/{cidr}` | `migrate.write`, a session; a delegated session its run's untouched scopes | Remove a run's switched-off scope |
 //!
@@ -38,14 +40,14 @@
 //!
 //! The scopes are `migrate.read` (administrators and operators) and `migrate.write`
 //! (administrators) of `tenko_core::migrate::MigrateScope`. Creating, changing and deleting
-//! a mirror, replacing its token, acknowledging losses and starting the three scope jobs
+//! a mirror, replacing its token, acknowledging losses and the calls of a takeover window
 //! are interactive: a personal token is refused (`tenko_auth::roles::interactive_only`
 //! covers the kinds `mirror` and `takeover`), so those operations declare
 //! `security(("session" = []))`. The push authorizes `Action::Execute` on the mirror, the
 //! one action the mirror's own token reaches; it is the only operation of the API such a
 //! token reaches (plan section 2.1, rule 2; `ad.mirror_token` of WP14.4 proves it).
 
-use std::{net::IpAddr, sync::Arc};
+use std::{collections::BTreeMap, net::IpAddr, sync::Arc};
 
 use axum::{
     Extension, Json,
@@ -63,18 +65,20 @@ use tenko_auth::{
 };
 use tenko_core::{
     Action, Authenticated, Coded as _, CodedError, DelegationId, Denied, DenyReason, JobId,
-    MirrorId, ObjectKind, RequestCtx, TakeoverId, Timestamp, UserId,
+    MirrorId, NodeId, ObjectKind, RequestCtx, TakeoverId, Timestamp, UserId,
     auth::Delegated,
     error::codes,
-    ir::{MirrorSnapshot, SourceKindLabel},
+    ir::{MirrorSnapshot, SourceKindLabel, dhcp::IrBinding},
     migrate::{
         LossAck, Mirror, SkippedItem, Snapshot, TakeoverCounts, TakeoverState, findings,
         mirror_object,
-        plan::TakeoverPlan,
+        plan::{PlanOperation, TakeoverPlan},
         run::{RunRecord, WindowEntry},
+        tables::{RUN_PLANS, RUNS, TAKEOVERS},
         takeover_object,
     },
 };
+use tenko_jobs::{JobEngine, JobState, tables::JOBS};
 pub use tenko_migrate::mirror::{
     DiffAction, DiffKind, DiffRow, MirrorItem, MirrorLossItem, MirrorLosses, MirrorPatch,
     MirroredScope, ScopeDiff, ScopePrepared, SnapshotAccepted, SnapshotCounts,
@@ -83,6 +87,10 @@ use tenko_migrate::mirror::{
     MirrorError, MirrorService,
     body::{self, MAX_BODY_BYTES},
     service::{Decoded, NewMirror, blocking},
+};
+use tenko_migrate::takeover::{
+    silence::Silence,
+    start::{Entry, Skipped, plan_start, run_view},
 };
 use tenko_store::{ReadConsistency, ReadViewExt as _};
 use utoipa::{IntoParams, ToSchema};
@@ -94,7 +102,7 @@ use crate::{
     extract::Ctx,
     list::PageParams,
     problem::{ApiError, ProblemDetails},
-    routes::auth::ApiJson,
+    routes::auth::{ApiJson, OptionalJson},
     state::AppState,
 };
 
@@ -1035,9 +1043,9 @@ async fn get_mirror_scope_diff(
         (status = 200, description = "Tenko's scope of the network, switched off", body = ScopePrepared),
         (status = 400, description = "The request is malformed (`sys.invalid_request`)", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 401, description = "No valid session", body = ProblemDetails, content_type = "application/problem+json"),
-        (status = 403, description = "The principal lacks the scope `migrate.write`, or a token was used; a takeover script's delegated session (`auth.delegation.refused`, `params.reason`): `run` without an open run, `plan` for a scope its plan does not prepare, `condition` for a rebuild of a scope its own sitting prepared", body = ProblemDetails, content_type = "application/problem+json"),
+        (status = 403, description = "The principal lacks the scope `migrate.write`, or a token was used; a takeover script's delegated session (`auth.delegation.refused`, `params.reason`): `run` without an open run, `plan` for a scope its plan does not prepare, `condition` once a person started the run's window or for a rebuild of a scope its own sitting prepared", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 404, description = "No such mirror, for a delegated session not one its run created (`migrate.mirror.not_found`), no push yet, or no such scope (`migrate.mirror.no_snapshot`, `migrate.mirror.scope_not_found`); or the prefix of this prepare was removed between its two batches by a later sitting's prepare of the network, which made the scope (`ipam.not_found`)", body = ProblemDetails, content_type = "application/problem+json"),
-        (status = 409, description = "The scope is not ready, `detail` saying what to do: open loss entries (`migrate.takeover.losses`, `params.scope`, `params.count`), a diff row, a value of the snapshot or a change by someone else that the prepare does not take (`migrate.takeover.diff`, `params.item`), the run's scope switched on (`migrate.takeover.scope_enabled`, `params.item`); a prefix or a network not the run's at, around or inside the network (`ipam.prefix.overlap`), a scope not the run's on its prefix (`dhcp.scope.exists`), or a write the IPAM or DHCP rules refuse", body = ProblemDetails, content_type = "application/problem+json"),
+        (status = 409, description = "The scope is not ready, `detail` saying what to do: open loss entries (`migrate.takeover.losses`, `params.scope`, `params.count`), a diff row, a value of the snapshot or a change by someone else that the prepare does not take (`migrate.takeover.diff`, `params.item`), the run's scope switched on (`migrate.takeover.scope_enabled`, `params.item`); a prefix or a network not the run's at, around or inside the network (`ipam.prefix.overlap`), a scope not the run's on its prefix (`dhcp.scope.exists`), or a write the IPAM or DHCP rules refuse. A takeover holds the scope: `migrate.takeover.running`, `params.reason` (`job`: an open takeover, revert or restore job; `silencing`; `reverted`) and `params.scope`; nothing is written.", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 429, description = "Another read of a stored snapshot held the node's one for 2 s (`migrate.mirror.busy`, `Retry-After`)", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 501, description = "A person's request (`sys.not_implemented`): only a takeover run's session prepares", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 503, description = "IPAM not configured (`ipam.unavailable`)", body = ProblemDetails, content_type = "application/problem+json")
@@ -1067,74 +1075,6 @@ async fn prepare_mirror_scope(
         .prepare(&cx, (&ipam, &config), &sitting, id, scope)
         .await;
     Ok(answered(prepared.map_err(unnamed)))
-}
-
-#[utoipa::path(
-    post,
-    path = "/migrate/mirrors/{id}/scopes/{cidr}/takeover",
-    tag = "migrate",
-    operation_id = "take_over_mirror_scope",
-    summary = "Take over a mirrored scope",
-    description = "Scope: `migrate.write`, an interactive session. Starts the takeover job of plan section 2.7: the checks, the task that waits for a push showing the source's scope inactive, the adoption of the records and the leases (section 2.8), the scope enabled, the record in `migrate.takeovers`. A failure rolls the job back from the before-images. Audited as `dhcp.scope.takeover` with its counts.",
-    params(
-        ("id" = String, Path, description = "Mirror identifier (UUID)"),
-        ("cidr" = String, Path, description = "The scope's network with its length, the slash percent-encoded (`192.0.2.0%2F24`)")
-    ),
-    security(("session" = [])),
-    responses(
-        (status = 202, description = "The job", body = ScopeJobStarted),
-        (status = 400, description = "The request is malformed (`sys.invalid_request`)", body = ProblemDetails, content_type = "application/problem+json"),
-        (status = 401, description = "No valid session", body = ProblemDetails, content_type = "application/problem+json"),
-        (status = 403, description = "The principal lacks the scope `migrate.write`, or a token was used", body = ProblemDetails, content_type = "application/problem+json"),
-        (status = 404, description = "No such mirror, no push yet, or no such scope (`migrate.mirror.not_found`, `migrate.mirror.no_snapshot`, `migrate.mirror.scope_not_found`)", body = ProblemDetails, content_type = "application/problem+json"),
-        (status = 409, description = "A check of step 1 failed (`migrate.takeover.not_fresh`, `migrate.takeover.losses`, `migrate.takeover.diff`, `migrate.takeover.zone`, `migrate.takeover.scope_enabled`, `migrate.takeover.running`)", body = ProblemDetails, content_type = "application/problem+json"),
-        (status = 501, description = "Not built yet (`sys.not_implemented`)", body = ProblemDetails, content_type = "application/problem+json")
-    )
-)]
-async fn take_over_mirror_scope(
-    State(app): State<AppState>,
-    Ctx(cx): Ctx,
-    Path((id, cidr)): Path<(String, String)>,
-) -> Result<Response, ApiError> {
-    mirror_and_scope(&app, &cx, &id, &cidr, Action::Create, ObjectKind::Takeover)?;
-    Err(not_implemented(
-        "POST",
-        "/migrate/mirrors/{id}/scopes/{cidr}/takeover",
-    ))
-}
-
-#[utoipa::path(
-    post,
-    path = "/migrate/mirrors/{id}/scopes/{cidr}/revert",
-    tag = "migrate",
-    operation_id = "revert_mirror_scope",
-    summary = "Revert the takeover of a mirrored scope",
-    description = "Scope: `migrate.write`, an interactive session. Starts the reverse action of plan section 2.10: Tenko's scope disabled, its leases and records kept; the operator activates the source's scope again. Audited as `dhcp.scope.revert`.",
-    params(
-        ("id" = String, Path, description = "Mirror identifier (UUID)"),
-        ("cidr" = String, Path, description = "The scope's network with its length, the slash percent-encoded (`192.0.2.0%2F24`)")
-    ),
-    security(("session" = [])),
-    responses(
-        (status = 202, description = "The job", body = ScopeJobStarted),
-        (status = 400, description = "The request is malformed (`sys.invalid_request`)", body = ProblemDetails, content_type = "application/problem+json"),
-        (status = 401, description = "No valid session", body = ProblemDetails, content_type = "application/problem+json"),
-        (status = 403, description = "The principal lacks the scope `migrate.write`, or a token was used", body = ProblemDetails, content_type = "application/problem+json"),
-        (status = 404, description = "No such mirror or no completed takeover of the scope (`migrate.mirror.not_found`, `migrate.takeover.not_found`)", body = ProblemDetails, content_type = "application/problem+json"),
-        (status = 409, description = "A job of the scope runs already (`migrate.takeover.running`)", body = ProblemDetails, content_type = "application/problem+json"),
-        (status = 501, description = "Not built yet (`sys.not_implemented`)", body = ProblemDetails, content_type = "application/problem+json")
-    )
-)]
-async fn revert_mirror_scope(
-    State(app): State<AppState>,
-    Ctx(cx): Ctx,
-    Path((id, cidr)): Path<(String, String)>,
-) -> Result<Response, ApiError> {
-    mirror_and_scope(&app, &cx, &id, &cidr, Action::Update, ObjectKind::Takeover)?;
-    Err(not_implemented(
-        "POST",
-        "/migrate/mirrors/{id}/scopes/{cidr}/revert",
-    ))
 }
 
 // ---------------------------------------------------------------------------------------
@@ -1188,10 +1128,68 @@ async fn get_takeover(
     Err(not_implemented("GET", "/migrate/takeovers/{id}"))
 }
 
+/// `POST /migrate/takeovers/{id}/revert`: the person's confirmation.
+#[derive(Debug, Clone, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RevertRequest {
+    /// The takeover's run (`GET /migrate/runs/{id}`), typed by the person to confirm the
+    /// revert.
+    pub confirm: String,
+}
+
+#[utoipa::path(
+    post,
+    path = "/migrate/takeovers/{id}/revert",
+    tag = "migrate",
+    operation_id = "revert_takeover",
+    summary = "Revert a takeover",
+    description = "Scope: `migrate.write` and `dhcp.write` on the takeover's scope, a person's interactive session; a takeover script's delegated session is refused (`auth.delegation.refused`, `params.reason` `unlisted`). The person confirms by typing the takeover's run in `confirm`. Not built yet: a valid request answers 501.",
+    params(("id" = String, Path, description = "Takeover identifier (UUID)")),
+    request_body(content = RevertRequest, content_type = "application/json"),
+    security(("session" = [])),
+    responses(
+        (status = 400, description = "The request is malformed, or `confirm` is not the takeover's run (`sys.invalid_request`, `params.field` `confirm`)", body = ProblemDetails, content_type = "application/problem+json"),
+        (status = 401, description = "No valid session", body = ProblemDetails, content_type = "application/problem+json"),
+        (status = 403, description = "The principal lacks the scope `migrate.write` or `dhcp.write` on the scope, a token was used, or a takeover script's delegated session (`auth.delegation.refused`)", body = ProblemDetails, content_type = "application/problem+json"),
+        (status = 404, description = "No such takeover (`migrate.takeover.not_found`)", body = ProblemDetails, content_type = "application/problem+json"),
+        (status = 501, description = "Not built yet (`sys.not_implemented`)", body = ProblemDetails, content_type = "application/problem+json")
+    )
+)]
+async fn revert_takeover(
+    State(app): State<AppState>,
+    Ctx(cx): Ctx,
+    Path(id): Path<String>,
+    body: Result<ApiJson<RevertRequest>, ApiError>,
+) -> Result<Response, ApiError> {
+    let id = parse_id::<TakeoverId>("id", &id)?;
+    app.authorize(&cx.principal, Action::Update, &takeover_object(id))?;
+    let view = app.store.read(ReadConsistency::Local).await?;
+    let (row, _) = view.get_typed(&TAKEOVERS, &id)?.ok_or_else(|| {
+        let detail = "no such takeover";
+        ApiError::from_coded_error(CodedError::new(
+            tenko_core::migrate::codes::TAKEOVER_NOT_FOUND,
+            404,
+            detail,
+        ))
+    })?;
+    // The scope's right through the prefix the job targeted, as a scoped grant reaches it.
+    let prefix = (view.get_typed(&JOBS, &row.job)?)
+        .and_then(|(job, _)| job.spec.targets.first().copied())
+        .filter(|target| target.kind == ObjectKind::Prefix)
+        .map(|target| tenko_core::dhcp::scope_object(tenko_core::PrefixId::from_uuid(target.id)));
+    let scope = prefix.unwrap_or_else(|| anywhere(ObjectKind::DhcpScope));
+    app.authorize(&cx.principal, Action::Update, &scope)?;
+    let ApiJson(body) = body?;
+    if row.run.map(|run| run.to_string()) != Some(body.confirm) {
+        return Err(invalid("confirm", "`confirm` is not the takeover's run"));
+    }
+    Err(not_implemented("POST", "/migrate/takeovers/{id}/revert"))
+}
+
 // ---------------------------------------------------------------------------------------
 // Runs
 
-/// `GET /migrate/runs/{id}`: an open takeover run with its plan.
+/// `GET /migrate/runs/{id}`: an open takeover run with its plan and its window's jobs.
 #[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct RunView {
     /// The run.
@@ -1199,6 +1197,136 @@ pub struct RunView {
     pub run: RunRecord,
     /// The plan as its first sitting's approval fixed it.
     pub plan: TakeoverPlan,
+    /// One entry per takeover job of the window, in the window's order (at most one per plan
+    /// scope); empty before the start.
+    #[schema(value_type = Vec<WindowJobView>)]
+    pub takeover: Vec<Entry>,
+    /// What the window's adoptions skipped; null before a window job's adoption (step index 2)
+    /// is done.
+    #[schema(value_type = Option<WindowSkipped>)]
+    pub skipped: Option<Skipped>,
+}
+
+/// One takeover job of a run's window as `GET /migrate/runs/{id}` shows it.
+#[derive(ToSchema)]
+#[allow(
+    dead_code,
+    reason = "the schema of an answer that tenko-migrate serializes"
+)]
+pub struct WindowJobView {
+    /// The scope; null without the job's record.
+    #[schema(value_type = Option<String>, example = "192.0.2.0/24")]
+    scope: Option<IpNet>,
+    /// The job.
+    job: JobId,
+    /// The job's state, or `missing` when its record is gone or cannot be read.
+    state: String,
+    /// The index, from 0, of the first step that is not done (0 the check, 1 the wait for
+    /// the push, 2 the adoption, 3 the silence); null once the job is final.
+    step: Option<u16>,
+    /// Whether a cancel was asked for.
+    cancel_requested: Option<bool>,
+    /// The code of the job's error.
+    error_code: Option<String>,
+    /// The job's own deadline (its first step's start plus its timeout); null before its
+    /// first step starts.
+    deadline: Option<Timestamp>,
+    /// The state of this job's takeover record; null before the silencing notice.
+    row_state: Option<TakeoverState>,
+    /// That record's counts.
+    counts: Option<TakeoverCounts>,
+    /// Whether Tenko's scope is switched on; null when its row is gone.
+    scope_enabled: Option<bool>,
+    /// Once the record is `done`: the newest client transaction this node answered in the
+    /// scope more than 60 s after the commit; null before.
+    answered_at: Option<Timestamp>,
+}
+
+/// The items the window's adoptions skipped (`GET /migrate/runs/{id}`).
+#[derive(ToSchema)]
+#[allow(
+    dead_code,
+    reason = "the schema of an answer that tenko-migrate serializes"
+)]
+pub struct WindowSkipped {
+    /// The window jobs whose adoption (step index 2) is done.
+    jobs_done: usize,
+    /// The items those adoptions skipped.
+    total: usize,
+    /// Per skip code, the number of items; null while a job's causes are missing (shown as
+    /// "cause missing", never as none skipped).
+    by_code: Option<BTreeMap<String, usize>>,
+}
+
+/// What a start answers: every takeover job of the window (`POST /migrate/runs/{id}/takeover`).
+#[derive(ToSchema)]
+#[allow(
+    dead_code,
+    reason = "the schema of an answer that tenko-migrate serializes"
+)]
+pub struct WindowStarted {
+    /// Every job of the window, in its order.
+    jobs: Vec<WindowStartedJob>,
+}
+
+/// A takeover job of a window and its scope.
+#[derive(ToSchema)]
+#[allow(
+    dead_code,
+    reason = "the schema of an answer that tenko-migrate serializes"
+)]
+pub struct WindowStartedJob {
+    /// The scope.
+    #[schema(value_type = String, example = "192.0.2.0/24")]
+    scope: IpNet,
+    /// The job.
+    job: JobId,
+}
+
+/// What the silencing notice answers: the window's stored values.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct NoticeAccepted {
+    /// When the notice was accepted, by Tenko's clock.
+    pub silencing_at: Timestamp,
+    /// The window's one deadline: past it every job of the window rolls back.
+    pub deadline: Timestamp,
+    /// `deadline` minus `silencing_at`, in seconds.
+    pub budget_secs: u64,
+    /// Per window mirror, the interface bindings a rollback restores.
+    #[schema(value_type = BTreeMap<String, Vec<IrBinding>>)]
+    pub restore: BTreeMap<MirrorId, Vec<IrBinding>>,
+}
+
+/// `POST /migrate/runs/{id}/silence`.
+#[derive(Debug, Clone, Default, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SilenceRequest {
+    /// The person's word on the window, kept as `note` in the commit's audit record
+    /// `migrate.takeover.silence`: at most 4,096 bytes, without a control character or a
+    /// character that hides or reorders text.
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
+/// What the silence call answers: each takeover record of the window after it.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct WindowSilenced {
+    /// The records, in the window's order.
+    pub takeovers: Vec<SilencedTakeover>,
+}
+
+/// A takeover record after the silence call.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct SilencedTakeover {
+    /// The scope.
+    #[schema(value_type = String, example = "192.0.2.0/24")]
+    pub scope: IpNet,
+    /// The record (its job's id).
+    pub id: TakeoverId,
+    /// Where it stands: `done` after the commit.
+    pub state: TakeoverState,
+    /// The commit's counts.
+    pub counts: TakeoverCounts,
 }
 
 /// The authentication service, which keeps the runs, or the `501` stub answer without it.
@@ -1217,7 +1345,7 @@ fn runs_of(
     tag = "migrate",
     operation_id = "get_run",
     summary = "Get a takeover run",
-    description = "Scope: `migrate.read`. An open run of a takeover script (ADR 0038): its sittings, its mirrors and its plan. A run's delegated session reads its own run only; any other id answers 404, whether or not such a run exists.",
+    description = "Scope: `migrate.read`. An open run of a takeover script (ADR 0038): its sittings, its mirrors, its plan and its window, with one entry per takeover job of the window (`takeover`, the job's state and step, the state of its takeover record and of Tenko's scope) and what their adoptions skipped (`skipped`), all read in one view. A run's delegated session reads its own run only; any other id answers 404, whether or not such a run exists.",
     params(("id" = String, Path, description = "Run identifier (UUID): the `delegation` of the collect")),
     responses(
         (status = 200, description = "The run", body = RunView),
@@ -1236,8 +1364,29 @@ async fn get_run(
 ) -> Result<Response, ApiError> {
     app.authorize(&cx.principal, Action::Read, &anywhere(ObjectKind::Takeover))?;
     let id = parse_id::<DelegationId>("id", &id)?;
-    let (run, plan) = runs_of(auth, "GET", "/migrate/runs/{id}")?.run(id).await?;
-    Ok(Json(RunView { run, plan }).into_response())
+    runs_of(auth, "GET", "/migrate/runs/{id}")?;
+    let node = app.platform.node.id.unwrap_or(NodeId(1));
+    let view = app.store.read(ReadConsistency::Local).await?;
+    // Off the async threads: after the commit a read covers every lease row of the window's
+    // finished scopes. The run, its plan and its jobs come from the one view.
+    let read = tokio::task::spawn_blocking(move || -> Result<RunView, ApiError> {
+        let no_run = || AuthError::NoObject {
+            code: tenko_core::migrate::codes::RUN_NOT_FOUND,
+        };
+        let (run, _) = view.get_typed(&RUNS, &id)?.ok_or_else(no_run)?;
+        let (plan, _) = view.get_typed(&RUN_PLANS, &id)?.ok_or_else(no_run)?;
+        let window = run_view(view.as_ref(), &run, node)?;
+        Ok(RunView {
+            run,
+            plan,
+            takeover: window.takeover,
+            skipped: window.skipped,
+        })
+    });
+    let run = read.await.map_err(|_| {
+        ApiError::from_coded_error(CodedError::internal("the read of the run was interrupted"))
+    })??;
+    Ok(Json(run).into_response())
 }
 
 #[utoipa::path(
@@ -1325,7 +1474,7 @@ pub struct WindowStart {
     tag = "migrate",
     operation_id = "start_run_window",
     summary = "Start a takeover run's window",
-    description = "Scope: `migrate.write`, an interactive session that signed in within five minutes. A person starts the window of a takeover run (ADR 0038): for each DHCP server of the plan the run's mirror and the configuration hash the person was shown, which must be the stored one and the newest push this controller took since its start, with no open loss entry; the two mirrors of a two-server plan paired with each other; and every zone of the plan created by the run. From then on the run's delegated session creates no mirror and no zone; the script's phase 4 checks the bound configurations before any change. A later call replaces the window, with no takeover job in it, once every takeover job of the window rolled back or was canceled; the run's close ends it. Audited as `migrate.run.window`.",
+    description = "Scope: `migrate.write`, an interactive session that signed in within five minutes. A person starts the window of a takeover run (ADR 0038): for each DHCP server of the plan the run's mirror and the configuration hash the person was shown, which must be the stored one and the newest push this controller took since its start, with no open loss entry; the two mirrors of a two-server plan paired with each other; and every zone of the plan created by the run. From then on the run's delegated session creates no mirror and no zone; the script's phase 4 checks the bound configurations before any change. A later call replaces the window, with no takeover job in it, once every takeover job of the window rolled back, was canceled, or succeeded and was reverted; the run's close ends it. Audited as `migrate.run.window`.",
     params(("id" = String, Path, description = "Run identifier (UUID)")),
     request_body(content = WindowStart, content_type = "application/json"),
     security(("session" = [])),
@@ -1335,7 +1484,7 @@ pub struct WindowStart {
         (status = 401, description = "No valid session", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 403, description = "The principal lacks the scope `migrate.write`, a token was used, the sign-in is older than five minutes (`auth.step_up_required`), or a takeover script's delegated session (`auth.delegation.refused`, `params.reason` `unlisted`)", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 404, description = "No such open run (`migrate.run.not_found`)", body = ProblemDetails, content_type = "application/problem+json"),
-        (status = 409, description = "The run is not ready, `detail` says what to do (`migrate.run.binding`, `params.reason`: `missing` a server without its run mirror or without an entry for it; `hash` a hash that is not the stored one, or not that of the newest push this controller took since its start and within the mirror's stale time; `losses` open loss entries; `pair` mirrors not paired with each other; each with `params.server`; `extra` an entry that names no run mirror of the plan, or a second entry for one, with the plan's number of DHCP servers in `params.servers`; `zones` a plan zone the run did not create, `params.zone`); a takeover job of the window that is not final, committed, failed or gone keeps the window (`migrate.run.busy`, `params.jobs` names the window's jobs not rolled back or canceled); or the run changed meanwhile (`auth.conflict`)", body = ProblemDetails, content_type = "application/problem+json"),
+        (status = 409, description = "The run is not ready, `detail` says what to do (`migrate.run.binding`, `params.reason`: `missing` a server without its run mirror or without an entry for it; `hash` a hash that is not the stored one, or not that of the newest push this controller took since its start and within the mirror's stale time; `losses` open loss entries; `pair` mirrors not paired with each other; each with `params.server`; `extra` an entry that names no run mirror of the plan, or a second entry for one, with the plan's number of DHCP servers in `params.servers`; `zones` a plan zone the run did not create, `params.zone`); a takeover job of the window that is not final, committed and not reverted, failed or gone keeps the window (`migrate.run.busy`, `params.jobs` names the window's jobs not rolled back, canceled or reverted); or the run changed meanwhile (`auth.conflict`)", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 501, description = "No authentication or mirror service (`sys.not_implemented`)", body = ProblemDetails, content_type = "application/problem+json")
     )
 )]
@@ -1360,8 +1509,8 @@ async fn start_run_window(
     // What this controller holds of each run mirror: its row, the newest push's hash, the losses.
     let mut pushed = std::collections::BTreeMap::new();
     let (record, _) = auth.run(id).await?;
-    // The window's jobs that leave Windows as it was: rolled back or canceled. Any other
-    // (open, committed, failed or without a record) keeps the window.
+    // The window's jobs that leave Windows as it was: rolled back, canceled, or succeeded and
+    // reverted. Any other (open, committed, failed or without a record) keeps the window.
     let view = app.store.read(ReadConsistency::Local).await?;
     let window = record
         .window
@@ -1369,11 +1518,17 @@ async fn start_run_window(
         .map_or(&[][..], |window| &window.jobs);
     let mut released = Vec::new();
     for job in window {
-        let state = (view.get_typed(&tenko_jobs::tables::JOBS, job)?).map(|(job, _)| job.state);
-        if matches!(
-            state,
-            Some(tenko_jobs::JobState::RolledBack | tenko_jobs::JobState::Canceled)
-        ) {
+        let state = (view.get_typed(&JOBS, job)?).map(|(job, _)| job.state);
+        let reverted = || -> Result<bool, tenko_store::StoreError> {
+            let row = view.get_typed(&TAKEOVERS, &TakeoverId::for_job(*job))?;
+            Ok(row.is_some_and(|(row, _)| row.state == TakeoverState::Reverted))
+        };
+        let free = match state {
+            Some(JobState::RolledBack | JobState::Canceled) => true,
+            Some(JobState::Succeeded) => reverted()?,
+            _ => false,
+        };
+        if free {
             released.push(*job);
         }
     }
@@ -1409,7 +1564,7 @@ async fn start_run_window(
         (status = 401, description = "No valid session", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 403, description = "The principal lacks the scope `migrate.write`, or a token was used; `auth.delegation.refused` with `params.reason` `plan` for a network the run's plan does not prepare, and for its delegated session `condition` past five minutes after its approval or for a scope its own sitting prepared, or `run` without an open run", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 404, description = "No such open run (`migrate.run.not_found`), or the network has no prefix or scope the run created (`dhcp.scope.not_found`)", body = ProblemDetails, content_type = "application/problem+json"),
-        (status = 409, description = "The scope is enabled, or for a delegated session someone else changed it; `params.item` names the network or the kind of object, `detail` what to do (`migrate.takeover.scope_enabled`); or an address of someone else holds the prefix (`ipam.in_use`)", body = ProblemDetails, content_type = "application/problem+json"),
+        (status = 409, description = "The scope is enabled, or for a delegated session someone else changed it; `params.item` names the network or the kind of object, `detail` what to do (`migrate.takeover.scope_enabled`); or an address of someone else holds the prefix (`ipam.in_use`). A takeover holds the scope: `migrate.takeover.running`, `params.reason` (`job`: an open takeover, revert or restore job; `silencing`; `reverted`) and `params.scope`; nothing is written.", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 501, description = "The server runs no mirror service (`sys.not_implemented`)", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 503, description = "IPAM not configured (`ipam.unavailable`)", body = ProblemDetails, content_type = "application/problem+json")
     )
@@ -1447,6 +1602,203 @@ async fn remove_run_scope(
         }
     })?;
     Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+// ---------------------------------------------------------------------------------------
+// The calls of a run's window (ADR 0038): its delegated session's only
+
+/// The notice and the silence call of every run on this node, which the server adds as a
+/// request extension once the takeover job's steps are registered with the engine; without
+/// it the start, the notice and the silence call answer 501, so nothing can start.
+type Calls = Option<Extension<Arc<Silence>>>;
+
+/// The run of a window call and the calls, in this order: the right on takeovers; the
+/// session's own run (403 `migrate.run.session_only` to a person; the allow-list refused
+/// another run with 404 and a run without a window with 403 `condition` before any handler);
+/// the calls, else 501.
+fn window_call(
+    app: &AppState,
+    (cx, who): (&RequestCtx, Option<Extension<Authenticated>>),
+    raw: &str,
+    action: Action,
+    calls: Calls,
+    (method, path): (&str, &str),
+) -> Result<(DelegationId, Arc<Silence>), ApiError> {
+    app.authorize(&cx.principal, action, &anywhere(ObjectKind::Takeover))?;
+    let id = parse_id::<DelegationId>("id", raw)?;
+    let Some(sitting) = sitting(cx, who)? else {
+        let detail = "only a takeover script's delegated session makes this call, for its own run";
+        return Err(ApiError::from_coded_error(
+            CodedError::new(tenko_core::migrate::codes::RUN_SESSION_ONLY, 403, detail)
+                .with_title("Only a takeover script's session"),
+        ));
+    };
+    if sitting.id != id {
+        return Err(AuthError::NoObject {
+            code: tenko_core::migrate::codes::RUN_NOT_FOUND,
+        }
+        .into());
+    }
+    let calls = calls.ok_or_else(|| not_implemented(method, path))?;
+    Ok((id, calls.0))
+}
+
+/// Refuses a body on a call that takes none (400 `sys.invalid_request`); the body is never
+/// read back to the caller or logged.
+fn no_body(body: &Bytes) -> Result<(), ApiError> {
+    if body.is_empty() {
+        Ok(())
+    } else {
+        Err(invalid("body", "this call takes no body"))
+    }
+}
+
+/// The 403 line every window call shares.
+const WINDOW_CALL_403: &str = "The principal lacks the scope `migrate.write`; a person (`migrate.run.session_only`); a takeover script's delegated session before a person started its run's window (`auth.delegation.refused`, `params.reason` `condition`) or whose run is not open (`run`)";
+
+#[utoipa::path(
+    post,
+    path = "/migrate/runs/{id}/takeover",
+    tag = "migrate",
+    operation_id = "start_run_takeover",
+    summary = "Start the takeover jobs of a run's window",
+    description = "A takeover script's delegated session (ADR 0038) only, for its own run, once a person started the run's window, and only for a plan with the operation `takeover`; a person is refused. Starts one takeover job per plan scope that has none in the window yet, each in one write with the run row that lists it; the scope's own row is written again unchanged, so that a change of the scope that read it before the start is refused. A scope that has a window job, in any state, is answered from it and started no more in this window, so a repeated call converges. Each job checks the scope, waits for a push showing the source's scope inactive, adopts its leases and names, and then waits for the silence call. An `Idempotency-Key` is not stored with the jobs. Without the takeover job's steps on this node (the DHCP and DNS modules) it answers 501 and starts nothing.",
+    params(("id" = String, Path, description = "Run identifier (UUID)")),
+    security(("session" = [])),
+    responses(
+        (status = 200, description = "Every plan scope had a window job: nothing was started; the window's jobs", body = WindowStarted),
+        (status = 202, description = "Jobs were started; every job of the window", body = WindowStarted),
+        (status = 400, description = "The request is malformed or has a body (`sys.invalid_request`)", body = ProblemDetails, content_type = "application/problem+json"),
+        (status = 401, description = "No valid session", body = ProblemDetails, content_type = "application/problem+json"),
+        (status = 403, description = WINDOW_CALL_403, body = ProblemDetails, content_type = "application/problem+json"),
+        (status = 404, description = "No such open run, or not the session's own (`migrate.run.not_found`); no window mirror's snapshot holds a plan scope (`migrate.mirror.scope_not_found`, `params.mirror`, `params.scope`); no Tenko scope of the network (`dhcp.scope.not_found`, `params.prefix`)", body = ProblemDetails, content_type = "application/problem+json"),
+        (status = 409, description = "A takeover holds the scope (`migrate.takeover.running`, `params.reason` `job` with `params.job`, `silencing` or `done`: revert first; `params.scope`); Tenko's scope is switched on (`migrate.takeover.scope_enabled`, `params.scope`); the window's binding, freshness, clock or scope rule (`migrate.run.binding`, `migrate.takeover.not_fresh`, `migrate.takeover.clock`, `migrate.takeover.scope_left`); a window job whose record is gone (`migrate.takeover.state`, `params.reason` `missing`: cancel the run's window and start it again); the window changed during the start, or three writes lost on the run's revision (`auth.conflict`)", body = ProblemDetails, content_type = "application/problem+json"),
+        (status = 501, description = "The takeover job's steps do not run on this node (`sys.not_implemented`)", body = ProblemDetails, content_type = "application/problem+json")
+    )
+)]
+async fn start_run_takeover(
+    State(app): State<AppState>,
+    (mirrors, engine, calls): (Mirrors, Option<Extension<JobEngine>>, Calls),
+    auth: Option<Extension<Arc<AuthService>>>,
+    Ctx(cx): Ctx,
+    who: Option<Extension<Authenticated>>,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    let route = ("POST", "/migrate/runs/{id}/takeover");
+    let (run, _) = window_call(&app, (&cx, who), &id, Action::Create, calls, route)?;
+    no_body(&body)?;
+    let (_, plan) = runs_of(auth, route.0, route.1)?.run(run).await?;
+    if !plan.operations.contains(&PlanOperation::Takeover) {
+        return Err(plan_refused());
+    }
+    let service = service(mirrors, route.0, route.1)?;
+    let Some(Extension(engine)) = engine else {
+        return Err(not_implemented(route.0, route.1));
+    };
+    let started =
+        (plan_start(&engine, &service, &cx, run).await).map_err(ApiError::from_coded_error)?;
+    let status = if started.submitted > 0 {
+        StatusCode::ACCEPTED
+    } else {
+        StatusCode::OK
+    };
+    Ok((status, Json(started)).into_response())
+}
+
+#[utoipa::path(
+    post,
+    path = "/migrate/runs/{id}/notice",
+    tag = "migrate",
+    operation_id = "notice_run_window",
+    summary = "Send the silencing notice of a run's window",
+    description = "A takeover script's delegated session (ADR 0038) only, for its own run, once a person started the run's window; a person is refused. While every job of the window waits at its silence step (step index 3), Tenko writes one `silencing` takeover record per scope with the interface bindings a rollback restores, and the window's one deadline on every job, in one write, after the evidence, the budget and the size of the commit are checked; then the script tells the Windows servers to stop. Called again while every record is `silencing`, it answers the stored values. Without the takeover job's steps on this node it answers 501.",
+    params(("id" = String, Path, description = "Run identifier (UUID)")),
+    security(("session" = [])),
+    responses(
+        (status = 200, description = "The window's stored values", body = NoticeAccepted),
+        (status = 400, description = "The request is malformed or has a body (`sys.invalid_request`)", body = ProblemDetails, content_type = "application/problem+json"),
+        (status = 401, description = "No valid session", body = ProblemDetails, content_type = "application/problem+json"),
+        (status = 403, description = WINDOW_CALL_403, body = ProblemDetails, content_type = "application/problem+json"),
+        (status = 404, description = "No such open run, or not the session's own (`migrate.run.not_found`)", body = ProblemDetails, content_type = "application/problem+json"),
+        (status = 409, description = "The notice's refusals, each unchanged: a job not waiting at its silence step, or a scope or zone changed since step 1 (`migrate.takeover.state`, `params.reason`); a newest push without bindings or with none on (`migrate.takeover.no_final_push`); a budget too short or unknown, or a commit that could exceed the store's batch limit (`migrate.takeover.budget`, `params.reason` `lease`, `unknown`, `job` or `size`); step 1's window and reservation rules (their codes)", body = ProblemDetails, content_type = "application/problem+json"),
+        (status = 501, description = "The takeover job's steps do not run on this node (`sys.not_implemented`)", body = ProblemDetails, content_type = "application/problem+json"),
+        (status = 503, description = "The node's clock is held (`sys.clock.held`)", body = ProblemDetails, content_type = "application/problem+json")
+    )
+)]
+async fn notice_run_window(
+    State(app): State<AppState>,
+    calls: Calls,
+    Ctx(cx): Ctx,
+    who: Option<Extension<Authenticated>>,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    let route = ("POST", "/migrate/runs/{id}/notice");
+    let (run, calls) = window_call(&app, (&cx, who), &id, Action::Update, calls, route)?;
+    no_body(&body)?;
+    let notice = (calls.notice(&cx, run).await).map_err(ApiError::from_coded_error)?;
+    Ok(Json(NoticeAccepted {
+        budget_secs: notice
+            .deadline
+            .saturating_since(notice.silencing_at)
+            .as_secs(),
+        silencing_at: notice.silencing_at,
+        deadline: notice.deadline,
+        restore: notice.restore,
+    })
+    .into_response())
+}
+
+#[utoipa::path(
+    post,
+    path = "/migrate/runs/{id}/silence",
+    tag = "migrate",
+    operation_id = "silence_run_window",
+    summary = "Commit a run's window once Windows is silent",
+    description = "A takeover script's delegated session (ADR 0038) only, for its own run, once a person started the run's window; a person is refused. After the notice, the two newest pushes of every window mirror must show the Windows servers silent; then the delta since the adoption is written and every scope of the window is committed in one write: Tenko's scopes are switched on and every takeover record is `done`. The body is empty or `{\"note\": \"...\"}`, the person's word on the window, kept only in the commit's audit record `migrate.takeover.silence`. Called again after the commit, it answers the records and writes nothing. Without the takeover job's steps on this node it answers 501.",
+    params(("id" = String, Path, description = "Run identifier (UUID)")),
+    request_body(content = Option<SilenceRequest>, content_type = "application/json"),
+    security(("session" = [])),
+    responses(
+        (status = 200, description = "Each takeover record of the window after the call", body = WindowSilenced),
+        (status = 400, description = "The request is malformed, has a field the body does not know, or a note of more than 4,096 bytes or with a hidden character (`sys.invalid_request`)", body = ProblemDetails, content_type = "application/problem+json"),
+        (status = 401, description = "No valid session", body = ProblemDetails, content_type = "application/problem+json"),
+        (status = 403, description = WINDOW_CALL_403, body = ProblemDetails, content_type = "application/problem+json"),
+        (status = 404, description = "No such open run, or not the session's own (`migrate.run.not_found`)", body = ProblemDetails, content_type = "application/problem+json"),
+        (status = 409, description = "The silence call's refusals, each unchanged: no notice, a record not `silencing`, a job not waiting, or a scope, zone or record changed (`migrate.takeover.state`); the pushes are no evidence (`migrate.takeover.no_final_push`, `params.reason`); an absent lease or a new skip (`migrate.takeover.absent`, `migrate.takeover.skips`); the engine's refusals of the commit (`jobs.step.deadline_passed`, `jobs.timeout`)", body = ProblemDetails, content_type = "application/problem+json"),
+        (status = 501, description = "The takeover job's steps do not run on this node (`sys.not_implemented`)", body = ProblemDetails, content_type = "application/problem+json")
+    )
+)]
+async fn silence_run_window(
+    State(app): State<AppState>,
+    calls: Calls,
+    Ctx(cx): Ctx,
+    who: Option<Extension<Authenticated>>,
+    Path(id): Path<String>,
+    body: Result<OptionalJson<SilenceRequest>, ApiError>,
+) -> Result<Response, ApiError> {
+    let route = ("POST", "/migrate/runs/{id}/silence");
+    let (run, calls) = window_call(&app, (&cx, who), &id, Action::Update, calls, route)?;
+    let OptionalJson(body) = body?;
+    // The note's bound is the call's own, on the bytes it stores.
+    (calls.silence(&cx, run, body.note.as_deref()).await).map_err(ApiError::from_coded_error)?;
+    let view = app.store.read(ReadConsistency::Linearizable).await?;
+    let (record, _) = view.get_typed(&RUNS, &run)?.ok_or(AuthError::NoObject {
+        code: tenko_core::migrate::codes::RUN_NOT_FOUND,
+    })?;
+    let mut takeovers = Vec::new();
+    for job in record.window.iter().flat_map(|window| &window.jobs) {
+        if let Some((row, _)) = view.get_typed(&TAKEOVERS, &TakeoverId::for_job(*job))? {
+            takeovers.push(SilencedTakeover {
+                scope: row.scope,
+                id: row.id,
+                state: row.state,
+                counts: row.counts,
+            });
+        }
+    }
+    Ok(Json(WindowSilenced { takeovers }).into_response())
 }
 
 // ---------------------------------------------------------------------------------------
@@ -1674,12 +2026,14 @@ fn scope_and_takeover_routes() -> OpenApiRouter<AppState> {
     OpenApiRouter::new()
         .routes(routes!(get_mirror_scope_diff))
         .routes(routes!(prepare_mirror_scope))
-        .routes(routes!(take_over_mirror_scope))
-        .routes(routes!(revert_mirror_scope))
         .routes(routes!(list_takeovers))
         .routes(routes!(get_takeover))
+        .routes(routes!(revert_takeover))
         .routes(routes!(get_run))
         .routes(routes!(close_run))
+        .routes(routes!(start_run_takeover))
+        .routes(routes!(notice_run_window))
+        .routes(routes!(silence_run_window))
         .routes(routes!(start_run_window))
         .routes(routes!(remove_run_scope))
 }
@@ -1764,7 +2118,7 @@ mod tests {
     async fn every_operation_checks_its_right_on_its_object_then_answers_501() {
         let (router, policy) = with_policy(true, true);
         let scope = format!("/migrate/mirrors/{MIRROR}/scopes/192.0.2.0%2F24");
-        let cases: [(&str, String, Option<&str>, Action, ObjectKind); 16] = [
+        let cases: [(&str, String, Option<&str>, Action, ObjectKind); 14] = [
             (
                 "GET",
                 "/migrate/mirrors".to_owned(),
@@ -1850,20 +2204,6 @@ mod tests {
                 ObjectKind::Takeover,
             ),
             (
-                "POST",
-                format!("{scope}/takeover"),
-                None,
-                Action::Create,
-                ObjectKind::Takeover,
-            ),
-            (
-                "POST",
-                format!("{scope}/revert"),
-                None,
-                Action::Update,
-                ObjectKind::Takeover,
-            ),
-            (
                 "GET",
                 "/migrate/takeovers".to_owned(),
                 None,
@@ -1910,7 +2250,7 @@ mod tests {
         send(
             &router,
             "POST",
-            &format!("/migrate/mirrors/{MIRROR}/scopes/not-a-network/takeover"),
+            &format!("/migrate/mirrors/{MIRROR}/scopes/not-a-network/prepare"),
             None,
         )
         .await

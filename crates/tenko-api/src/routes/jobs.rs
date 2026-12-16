@@ -457,7 +457,8 @@ async fn get_job(
 /// A queued job is canceled at once. A running or waiting job is marked: the runner stops
 /// it at the next step boundary, rolls back what ran and ends it as `canceled`; the answer
 /// shows `cancel_requested: true` until then. Canceling twice is harmless. A job that is
-/// rolling back or finished cannot be canceled.
+/// rolling back or finished cannot be canceled. A takeover script's delegated session (ADR
+/// 0038) cancels, once a person started its run's window, a takeover job of its own run only.
 #[utoipa::path(
     post,
     path = "/jobs/{id}/cancel",
@@ -470,7 +471,7 @@ async fn get_job(
         (status = 400, description = "The identifier is malformed (`jobs.query.invalid`)", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 401, description = "No valid session or token", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 403, description = "The principal may not cancel the job", body = ProblemDetails, content_type = "application/problem+json"),
-        (status = 404, description = "No such job (`jobs.not_found`)", body = ProblemDetails, content_type = "application/problem+json"),
+        (status = 404, description = "No such job (`jobs.not_found`); to a takeover script's delegated session (ADR 0038) also any job but a takeover job of its own run", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 409, description = "The job is rolling back or finished (`jobs.invalid_transition`)", body = ProblemDetails, content_type = "application/problem+json")
     )
 )]
@@ -482,6 +483,15 @@ async fn cancel_job(
 ) -> Result<(StatusCode, Json<JobSummary>), ApiError> {
     let engine = engine_or_stub(engine, "POST", "/jobs/{id}/cancel")?;
     let id = parse_id(&id)?;
+    // A delegated session cancels a takeover job of its own run only; any other job is
+    // answered as a missing one, before the right is asked, so that it learns nothing of it.
+    if let Some(run) = cx.principal.delegation() {
+        let view = engine.store().read(ReadConsistency::Local).await?;
+        let kinds = [JobKind::from_static(tenko_core::migrate::jobs::TAKEOVER)];
+        if !tenko_jobs::job_in_run(view.as_ref(), id, run, &kinds)? {
+            return Err(tenko_jobs::JobError::NotFound(id).into());
+        }
+    }
     authorize(&app, &cx, Action::Execute, id)?;
     engine.cancel(id, &cx).await?;
     let job = engine.job(id).await?;
@@ -1577,5 +1587,77 @@ mod tests {
         }
         let problem = &json["paths"]["/api/v1/jobs/{id}"]["get"]["responses"]["404"]["content"];
         assert!(problem["application/problem+json"].is_object());
+    }
+
+    /// A takeover run's delegated session of `run` for every request, its allow-list passed.
+    struct Delegated(tenko_core::DelegationId);
+
+    impl tenko_core::Authenticator for Delegated {
+        fn authenticate<'a>(
+            &'a self,
+            _credentials: &'a tenko_core::Credentials,
+            _source_ip: Option<std::net::IpAddr>,
+            _now: tenko_core::Timestamp,
+        ) -> tenko_core::auth::AuthFuture<'a> {
+            let run = self.0;
+            Box::pin(async move {
+                Ok(tenko_core::Authenticated {
+                    principal: Principal::User {
+                        id: tenko_core::UserId::generate(),
+                        session: tenko_core::SessionId::generate(),
+                        strength: tenko_core::AuthStrength::Password,
+                        delegation: Some(run),
+                    },
+                    user: None,
+                    roles: std::collections::BTreeSet::new(),
+                    strength: tenko_core::AuthStrength::Password,
+                    expires_at: None,
+                    flags: tenko_core::AuthFlags::default(),
+                })
+            })
+        }
+    }
+
+    /// A delegated session's cancel of a job outside its run's takeover jobs is a
+    /// missing job, answered before any right is asked; its own takeover job is then judged by
+    /// the right (here refused).
+    #[tokio::test]
+    async fn a_session_s_cancel_asks_for_its_run_before_the_right() {
+        let engine = engine();
+        let run = tenko_core::DelegationId::generate();
+        let policy = crate::routes::tenancy::testkit::Policy::new(true, false);
+        let (router, _) = OpenApiRouter::<AppState>::new()
+            .nest(API_BASE, routes())
+            .split_for_parts();
+        let router = router
+            .with_state(AppState {
+                auth: Some(Arc::new(Delegated(run))),
+                authorizer: Some(Arc::clone(&policy) as Arc<dyn Authorizer>),
+                ..AppState::default()
+            })
+            .layer(Extension(engine.clone()));
+        let session = RequestCtx::new(Principal::User {
+            id: tenko_core::UserId::generate(),
+            session: tenko_core::SessionId::generate(),
+            strength: tenko_core::AuthStrength::Password,
+            delegation: Some(run),
+        });
+        let mut takeover = spec(tenko_core::migrate::jobs::TAKEOVER, host());
+        let own = engine
+            .submit(takeover.clone(), &session)
+            .await
+            .expect("submit");
+        takeover.kind = JobKind::from_static("ipam.move");
+        let other_kind = engine.submit(takeover, &session).await.expect("submit");
+        let other_run = queued(&engine, tenko_core::migrate::jobs::TAKEOVER, host()).await;
+        for job in [other_kind, other_run, JobId::generate()] {
+            let reply = post(&router, &format!("/jobs/{job}/cancel")).await;
+            reply.assert_problem(404, "jobs.not_found");
+            assert_eq!(reply.body["params"]["job"], job.to_string());
+        }
+        assert_eq!(policy.asked(), Vec::new(), "no right asked");
+        let reply = post(&router, &format!("/jobs/{own}/cancel")).await;
+        reply.assert_problem(403, "auth.forbidden");
+        assert_eq!(policy.asked().len(), 1);
     }
 }

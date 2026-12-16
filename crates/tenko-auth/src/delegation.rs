@@ -123,13 +123,15 @@ pub struct Entry {
 /// run's zones only, a zone it creates is an unserved secondary of its plan, created only
 /// before a person started the run's window, as its mirrors are, and it deletes an
 /// unserved zone of its run only (each handler's rule). It reads its run's mirrors, pairs its
-/// two mirrors with each other and deletes them, and nothing else of a mirror. It prepares the
-/// scopes of its plan from its run's mirrors, switched off, and removes such a scope while
-/// nobody else touched it ([`scope_in_plan`] and the handlers' rules). Once a person started
-/// the run's window it reads its zones' records and transfer state, has them transferred and
-/// compared with its plan's domain controllers, reads its mirrors' snapshots, and flips its
-/// zones with its plan's values only ([`flip_in_plan`]), which writes the run's transfer list
-/// ([`run_lists`]).
+/// two mirrors with each other and deletes them, and nothing else of a mirror. Before a person
+/// started the run's window it prepares the scopes of its plan from its run's mirrors, switched
+/// off, and it removes such a scope while nobody else touched it ([`scope_in_plan`] and the
+/// handlers' rules). Once a person started the run's window it reads its zones' records and
+/// transfer state, has them transferred and compared with its plan's domain controllers, reads
+/// its mirrors' snapshots, and flips its zones with its plan's values only ([`flip_in_plan`]),
+/// which writes the run's transfer list ([`run_lists`]); it starts the window's takeover jobs,
+/// sends the silencing notice and the silence call of its own run, and cancels a takeover job
+/// of its own run.
 pub const TAKEOVER: &[Entry] = &[
     Entry {
         method: "GET",
@@ -236,7 +238,7 @@ pub const TAKEOVER: &[Entry] = &[
     Entry {
         method: "POST",
         route: "/migrate/mirrors/{id}/scopes/{cidr}/prepare",
-        condition: Condition::Always,
+        condition: Condition::BeforeWindow,
         objects: &[("id", Object::Mirror)],
     },
     Entry {
@@ -244,6 +246,31 @@ pub const TAKEOVER: &[Entry] = &[
         route: "/migrate/runs/{id}/scopes/{cidr}",
         condition: Condition::WithinApproval,
         objects: &[("id", Object::Run)],
+    },
+    Entry {
+        method: "POST",
+        route: "/migrate/runs/{id}/takeover",
+        condition: Condition::AfterWindow,
+        objects: &[("id", Object::Run)],
+    },
+    Entry {
+        method: "POST",
+        route: "/migrate/runs/{id}/notice",
+        condition: Condition::AfterWindow,
+        objects: &[("id", Object::Run)],
+    },
+    Entry {
+        method: "POST",
+        route: "/migrate/runs/{id}/silence",
+        condition: Condition::AfterWindow,
+        objects: &[("id", Object::Run)],
+    },
+    // The handler cancels only a takeover job of the session's own run.
+    Entry {
+        method: "POST",
+        route: "/jobs/{id}/cancel",
+        condition: Condition::AfterWindow,
+        objects: &[],
     },
 ];
 
@@ -376,8 +403,6 @@ mod tests {
         assert!(admits(&session, "POST", "/auth/logout", at(30_000)));
         assert!(admits(&session, "GET", "/migrate/runs/{id}", at(30_000)));
         assert!(admits(&session, "GET", "/migrate/mirrors/{id}", at(30_000)));
-        let prepare = "/migrate/mirrors/{id}/scopes/{cidr}/prepare";
-        assert!(admits(&session, "POST", prepare, at(30_000)));
         assert!(admits(&session, "POST", "/dns/zones", at(30_000)));
         for (method, route) in [
             ("PATCH", "/migrate/mirrors/{id}"),
@@ -403,6 +428,12 @@ mod tests {
             ("GET", "/dns/zones/{id}"),
             ("PATCH", "/dns/zones/{id}"),
             ("POST", "/migrate/mirrors/{id}/scopes/{cidr}/takeover"),
+            ("POST", "/migrate/takeovers/{id}/revert"),
+            ("GET", "/migrate/takeovers"),
+            ("GET", "/migrate/takeovers/{id}"),
+            ("GET", "/jobs/{id}"),
+            ("POST", "/jobs/{id}/steps/{index}/complete"),
+            ("GET", "/dhcp/leases"),
             ("GET", "/migrate/runs"),
             ("POST", "/migrate/runs/{id}/close"),
             ("POST", "/migrate/mirrors/{id}/token"),
@@ -427,6 +458,7 @@ mod tests {
             window: None,
         };
         let create = entry("POST", "/dns/zones").expect("listed");
+        let prepare = entry("POST", "/migrate/mirrors/{id}/scopes/{cidr}/prepare").expect("listed");
         let after = [
             ("POST", "/dns/zones/{id}/flip"),
             ("GET", "/dns/zones/{id}/records"),
@@ -434,11 +466,16 @@ mod tests {
             ("POST", "/dns/zones/{id}/transfer"),
             ("POST", "/dns/zones/{id}/compare"),
             ("GET", "/migrate/mirrors/{id}/snapshot"),
+            ("POST", "/migrate/runs/{id}/takeover"),
+            ("POST", "/migrate/runs/{id}/notice"),
+            ("POST", "/migrate/runs/{id}/silence"),
+            ("POST", "/jobs/{id}/cancel"),
         ]
         .map(|(method, route)| entry(method, route).expect("listed"));
         // A missing run passes, for the run's own refusal to answer.
         assert!(create.condition.holds(&session, None, at(30_000)));
         assert!(create.condition.holds(&session, Some(&run), at(30_000)));
+        assert!(prepare.condition.holds(&session, Some(&run), at(30_000)));
         for entry in after {
             assert!(entry.condition.holds(&session, None, at(30_000)));
             assert!(!entry.condition.holds(&session, Some(&run), at(30_000)));
@@ -450,6 +487,7 @@ mod tests {
             jobs: Vec::new(),
         });
         assert!(!create.condition.holds(&session, Some(&run), at(1_000)));
+        assert!(!prepare.condition.holds(&session, Some(&run), at(30_000)));
         for entry in after {
             let (method, route) = (entry.method, entry.route);
             let open = entry.condition.holds(&session, Some(&run), at(30_000));

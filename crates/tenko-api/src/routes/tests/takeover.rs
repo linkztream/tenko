@@ -1,0 +1,558 @@
+//! The calls of a takeover run's window over the served router (WP14.2): the start, the
+//! silencing notice and the silence call are its delegated session's only, for its own run,
+//! after a person started the window; the run's read shows the window's jobs; the session
+//! cancels a takeover job of its run and nothing else. Without the takeover job's steps on the
+//! node the three calls answer 501 and nothing starts. Documentation addresses only.
+
+use std::time::Duration;
+
+use tenko_core::{
+    DelegationId, JobId, MirrorId, Principal, RequestCtx, SystemComponent, UserId,
+    migrate::{
+        Takeover, TakeoverCounts, TakeoverId, TakeoverState,
+        codes::{RUN_NOT_FOUND, RUN_SESSION_ONLY, TAKEOVER_STATE},
+        plan::{PlanOperation, TakeoverPlan},
+        run::{RunWindow, WindowMirror},
+        tables::{RUN_PLANS, RUNS, TAKEOVERS},
+    },
+};
+use tenko_dns::zone::{ZoneConfig, ZoneService};
+use tenko_ipam::reserve::WINDOWS_KEY_FORMAT;
+use tenko_jobs::{
+    EngineConfig, JobEngine, JobKind, ManualStep, ManualTask, SystemClock, tables::JOBS,
+};
+use tenko_migrate::{
+    mirror::MirrorService,
+    takeover::{
+        images::Writer,
+        job::{self, TakeoverSteps},
+        silence::Silence,
+    },
+};
+use tenko_store::{KeyRange, ReadConsistency, ReadView, ReadViewExt as _, WriteBatch};
+
+use super::{
+    prepare::{MIRROR_HOST, envelope, set_format},
+    *,
+};
+
+/// Scope `k` of a plan of `n`: the reference plan's `192.0.2.0/24` alone, else
+/// `198.18.k.0/24` (RFC 2544).
+fn net(n: usize, k: usize) -> String {
+    if n == 1 {
+        "192.0.2.0/24".to_owned()
+    } else {
+        format!("198.18.{k}.0/24")
+    }
+}
+
+/// A run of `n` plan scopes whose mirror pushed them, each prepared by its session, with no
+/// window yet: `app` serves the takeover job's steps and the calls, `bare` is the served router
+/// as it is without them.
+struct World {
+    env: TestEnv,
+    admin: String,
+    app: axum::Router,
+    bare: axum::Router,
+    secret: String,
+    run: DelegationId,
+    mirror: MirrorId,
+    mirrors: Arc<MirrorService>,
+    engine: JobEngine,
+}
+
+impl World {
+    async fn new(n: usize) -> Self {
+        let (env, admin, bare, mirrors) = served_parts().await;
+        set_format(&env, WINDOWS_KEY_FORMAT).await;
+        let mut plan = tenko_auth::testing::approval::plan();
+        plan["scopes"] = (0..n).map(|k| json!(net(n, k))).collect();
+        if n > 1 {
+            // A plan names only the reverse zones of its own scopes.
+            plan["zones"] = json!(["corp.example.test", "_msdcs.corp.example.test"]);
+        }
+        let credentials = tenko_core::Credentials::Session(admin.clone());
+        let person = env.ctx_for(&credentials).await.expect("the administrator");
+        let script = Script::default();
+        let source = SCRIPT.parse().expect("an address");
+        let session = env.delegate_for(&person, &script, source, &plan).await;
+        let session = session.expect("a delegated session");
+        let store: Arc<dyn Store> = env.store.clone();
+        let zones =
+            || ZoneService::with_direct_jobs(Arc::clone(&store), None, ZoneConfig::default());
+        let mut engine = JobEngine::with_clock(
+            Arc::clone(&store),
+            EngineConfig::default(),
+            Arc::new(SystemClock),
+        );
+        let held = Arc::clone(&mirrors);
+        let steps = Arc::new(TakeoverSteps {
+            writer: Writer::new(Arc::clone(&store), zones()),
+            newest: Arc::new(move |mirror, token| held.newest(mirror, token)),
+            check: job::check_with(
+                Arc::clone(&mirrors),
+                Arc::clone(&store),
+                Arc::new(|_, _| None),
+                3_600,
+                tenko_core::NodeId(1),
+            ),
+            poll: Duration::from_millis(10),
+        });
+        for handler in steps.handlers() {
+            engine.register(handler);
+        }
+        let writer = Writer::new(Arc::clone(&store), zones());
+        let calls = Arc::new(Silence::new(engine.clone(), Arc::clone(&mirrors), writer));
+        let app = (bare.clone())
+            .layer(Extension(engine.clone()))
+            .layer(Extension(calls));
+        let mut world = Self {
+            env,
+            admin,
+            app,
+            bare,
+            secret: session.secret.expose().to_owned(),
+            run: session.delegation,
+            mirror: MirrorId::generate(),
+            mirrors,
+            engine,
+        };
+        let created = world.script("POST", "/migrate/mirrors", Some(DHCP1)).await;
+        created.assert_status(201);
+        world.mirror = created.body["mirror"]["id"]
+            .as_str()
+            .expect("an id")
+            .parse()
+            .expect("a mirror id");
+        let token = created.body["token"].as_str().expect("a token").to_owned();
+        let pushed = envelope(1, |envelope| {
+            envelope["taken_at"] = json!(Timestamp::now());
+            let one = envelope["dhcp"]["scopes"][0].clone();
+            let scopes: Vec<Value> = (0..n)
+                .map(|k| {
+                    let cidr = net(n, k);
+                    let prefix = cidr.trim_end_matches(".0/24");
+                    let mut scope = one.clone();
+                    scope["cidr"] = json!(cidr);
+                    scope["ranges"] =
+                        json!([{ "first": format!("{prefix}.100"), "last": format!("{prefix}.199") }]);
+                    scope["exclusions"] =
+                        json!([{ "first": format!("{prefix}.100"), "last": format!("{prefix}.109") }]);
+                    scope["options"] = json!([]);
+                    scope
+                })
+                .collect();
+            envelope["dhcp"]["scopes"] = json!(scopes);
+        });
+        let path = format!("/migrate/mirrors/{}/snapshot", world.mirror);
+        let push = from(
+            MIRROR_HOST,
+            "PUT",
+            &path,
+            Bearer(&token),
+            Some(&pushed.to_string()),
+        );
+        send(&world.app, push).await.assert_status(200);
+        for k in 0..n {
+            let cidr = net(n, k).replace('/', "%2F");
+            let path = format!("/migrate/mirrors/{}/scopes/{cidr}/prepare", world.mirror);
+            world.script("POST", &path, None).await.assert_status(200);
+        }
+        world
+    }
+
+    /// `method` on `path` through the run's delegated session, on `app`.
+    async fn script_on(
+        &self,
+        app: &axum::Router,
+        method: &str,
+        path: &str,
+        body: Option<&str>,
+    ) -> Reply {
+        send(app, from(SCRIPT, method, path, Bearer(&self.secret), body)).await
+    }
+
+    async fn script(&self, method: &str, path: &str, body: Option<&str>) -> Reply {
+        self.script_on(&self.app, method, path, body).await
+    }
+
+    async fn person(&self, method: &str, path: &str, body: Option<&str>) -> Reply {
+        send(
+            &self.app,
+            from(SCRIPT, method, path, Cookie(&self.admin), body),
+        )
+        .await
+    }
+
+    /// `/migrate/runs/{run}` and `call` after it.
+    fn path(&self, call: &str) -> String {
+        format!("/migrate/runs/{}{call}", self.run)
+    }
+
+    async fn view(&self) -> Arc<dyn ReadView> {
+        (self.env.store.read(ReadConsistency::Local).await).expect("a view")
+    }
+
+    async fn write(&self, put: impl FnOnce(&mut WriteBatch)) {
+        let mut batch = WriteBatch::new(Principal::system(SystemComponent::Auth), Timestamp::now());
+        put(&mut batch);
+        self.env.store.propose(batch).await.expect("commit");
+    }
+
+    /// A person's window over the mirror's stored push, written as the window's bind writes it.
+    async fn open_window(&self) {
+        let hash = (self
+            .mirrors
+            .snapshot(self.mirror)
+            .await
+            .expect("stored")
+            .hash)
+            .clone();
+        let view = self.view().await;
+        let (mut run, _) = (view.get_typed(&RUNS, &self.run).expect("read")).expect("the run");
+        run.window = Some(RunWindow {
+            started_by: "admin".to_owned(),
+            started_at: Timestamp::now(),
+            mirrors: vec![WindowMirror {
+                mirror: self.mirror,
+                hash,
+            }],
+            jobs: Vec::new(),
+        });
+        self.write(|batch| {
+            batch.put_typed(&RUNS, &self.run, &run).expect("encode");
+        })
+        .await;
+    }
+
+    /// Rewrites the run's plan after `change`.
+    async fn replan(&self, change: impl FnOnce(&mut TakeoverPlan)) {
+        let view = self.view().await;
+        let (mut plan, _) = (view.get_typed(&RUN_PLANS, &self.run).expect("read")).expect("plan");
+        change(&mut plan);
+        self.write(|batch| {
+            batch
+                .put_typed(&RUN_PLANS, &self.run, &plan)
+                .expect("encode");
+        })
+        .await;
+    }
+
+    async fn job_count(&self) -> usize {
+        let view = self.view().await;
+        let jobs = view.scan_typed(&JOBS, KeyRange::all(), usize::MAX, false);
+        jobs.expect("the jobs").len()
+    }
+
+    /// The `found` and `reason` of each refusal the allow-list audited, oldest first.
+    async fn judged(&self) -> Vec<String> {
+        let view = self.view().await;
+        let audit = view.scan_typed(
+            &tenko_store::tables::AUDIT,
+            KeyRange::all(),
+            usize::MAX,
+            false,
+        );
+        (audit.expect("the audit").into_iter())
+            .filter(|(_, record, _)| record.draft.action.as_str() == "auth.delegation.refuse")
+            .map(|(_, record, _)| {
+                let context = &record.draft.details.context;
+                format!("{:?}{:?}", context.get("found"), context.get("reason"))
+            })
+            .collect()
+    }
+
+    /// Starts the window through the session; its 202 answer.
+    async fn started(&self) -> Reply {
+        self.open_window().await;
+        let reply = self.script("POST", &self.path("/takeover"), None).await;
+        reply.assert_status(202);
+        reply
+    }
+
+    /// A job of `kind` that `by` submitted.
+    async fn submit(&self, kind: &'static str, by: &RequestCtx) -> JobId {
+        let task = ManualTask {
+            instruction: tenko_core::MessageKey::from_static("migrate.test.step"),
+            args: std::collections::BTreeMap::new(),
+            undo: None,
+        };
+        let spec = tenko_jobs::JobSpec {
+            kind: JobKind::from_static(kind),
+            title: tenko_core::MessageKey::from_static("migrate.test.title"),
+            targets: Vec::new(),
+            steps: vec![ManualStep::spec(&task, None).expect("task encodes")],
+            timeout: Duration::from_secs(3_600),
+            group: None,
+            group_limit: None,
+            idempotency: None,
+            node: None,
+        };
+        self.engine.submit(spec, by).await.expect("submit")
+    }
+}
+
+/// A request context of a delegated session of `run`.
+fn session_of(run: DelegationId) -> RequestCtx {
+    RequestCtx::new(Principal::User {
+        id: UserId::generate(),
+        session: tenko_core::SessionId::generate(),
+        strength: tenko_core::AuthStrength::Password,
+        delegation: Some(run),
+    })
+}
+
+/// The served router without the takeover job's steps answers the three calls 501 and
+/// starts nothing, for the session after its window started; a person is refused first. The
+/// removed per-scope calls are not routed.
+#[tokio::test]
+async fn without_the_takeover_steps_the_window_calls_answer_501_and_start_nothing() {
+    let world = World::new(1).await;
+    world.open_window().await;
+    for call in ["/takeover", "/notice", "/silence"] {
+        let path = world.path(call);
+        let reply = world.script_on(&world.bare, "POST", &path, None).await;
+        reply.assert_problem(501, "sys.not_implemented");
+        let person = from(SCRIPT, "POST", &path, Cookie(&world.admin), None);
+        (send(&world.bare, person).await).assert_problem(403, RUN_SESSION_ONLY);
+    }
+    assert_eq!(world.job_count().await, 0, "nothing submitted");
+    // The per-scope calls are gone, for the session as for a person.
+    for call in ["takeover", "revert"] {
+        let path = format!(
+            "/migrate/mirrors/{}/scopes/192.0.2.0%2F24/{call}",
+            world.mirror
+        );
+        let reply = world.script_on(&world.bare, "POST", &path, None).await;
+        reply.assert_problem(404, "sys.route_not_found");
+        let person = from(SCRIPT, "POST", &path, Cookie(&world.admin), None);
+        (send(&world.bare, person).await).assert_problem(404, "sys.route_not_found");
+    }
+}
+
+/// Before the window the allow-list refuses the calls and any
+/// cancel (`condition`); a person is refused; a body is refused; a plan without the takeover
+/// is refused; the first start answers 202 with its jobs, a repeat
+/// 200 with the same jobs; the run's read shows them.
+#[tokio::test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "one run from before its window to its start"
+)]
+async fn a_session_starts_its_own_window_once_and_reads_it() {
+    let world = World::new(1).await;
+    let start = world.path("/takeover");
+    // Before the window the allow-list refuses each call and the cancel of any job.
+    for call in ["/takeover", "/notice", "/silence"] {
+        let reply = world.script("POST", &world.path(call), None).await;
+        assert_refused(&reply, "condition");
+    }
+    let cancel = format!("/jobs/{}/cancel", JobId::generate());
+    assert_refused(&world.script("POST", &cancel, None).await, "condition");
+    world.open_window().await;
+    let read = world.script("GET", &world.path(""), None).await;
+    read.assert_status(200);
+    assert_eq!(
+        (&read.body["takeover"], &read.body["skipped"]),
+        (&json!([]), &Value::Null)
+    );
+    (world.person("POST", &start, None).await).assert_problem(403, RUN_SESSION_ONLY);
+    let body = world.script("POST", &start, Some("{}")).await;
+    body.assert_problem(400, "sys.invalid_request");
+    world
+        .replan(|plan| plan.operations.retain(|op| *op != PlanOperation::Takeover))
+        .await;
+    assert_refused(&world.script("POST", &start, None).await, "plan");
+    world
+        .replan(|plan| plan.operations.push(PlanOperation::Takeover))
+        .await;
+    assert_eq!(world.job_count().await, 0, "nothing submitted before");
+
+    let first = world.script("POST", &start, None).await;
+    first.assert_status(202);
+    let jobs = first.body["jobs"].as_array().expect("the jobs").clone();
+    assert_eq!(jobs.len(), 1, "{}", first.text);
+    assert_eq!(jobs[0]["scope"], "192.0.2.0/24");
+    let again = world.script("POST", &start, None).await;
+    again.assert_status(200);
+    assert_eq!(again.body, first.body);
+    assert_eq!(world.job_count().await, 1);
+
+    let read = world.script("GET", &world.path(""), None).await;
+    read.assert_status(200);
+    let entry = &read.body["takeover"][0];
+    assert_eq!(entry["job"], jobs[0]["job"]);
+    assert_eq!(entry["scope"], "192.0.2.0/24");
+    assert_eq!(entry["state"], "queued");
+    assert_eq!(entry["step"], 0);
+    assert_eq!(entry["scope_enabled"], false);
+    for field in [
+        "row_state",
+        "counts",
+        "deadline",
+        "answered_at",
+        "error_code",
+    ] {
+        assert_eq!(entry[field], Value::Null, "{field}");
+    }
+    assert_eq!(read.body["skipped"], Value::Null);
+    assert_eq!(read.body["plan"]["domain"], "corp.example.test");
+}
+
+/// Another run's window call is refused by the allow-list (its refusal audited as
+/// `outside_run`, at most once a minute per session, so one session per call) with the 404 of
+/// a missing run.
+#[tokio::test]
+async fn the_allow_list_refuses_another_runs_window_calls() {
+    for call in ["takeover", "notice", "silence"] {
+        let world = World::new(1).await;
+        world.open_window().await;
+        let other = put_run(&world.env, &other_plan()).await;
+        let elsewhere = format!("/migrate/runs/{other}/{call}");
+        let reply = world.script("POST", &elsewhere, None).await;
+        reply.assert_problem(404, RUN_NOT_FOUND);
+        let judged = world.judged().await;
+        assert_eq!(judged, ["Some(\"outside_run\")None"], "{call}");
+    }
+}
+
+/// A body on the notice and a note past its bound or an unknown field on the
+/// silence call are refused 400; the calls' own refusals pass through unchanged.
+#[tokio::test]
+async fn the_notice_and_the_silence_call_bound_their_bodies_and_pass_refusals_through() {
+    let world = World::new(1).await;
+    world.started().await;
+    let (notice, silence) = (world.path("/notice"), world.path("/silence"));
+    (world.script("POST", &notice, Some("{}")).await).assert_problem(400, "sys.invalid_request");
+    // The jobs are queued, not waiting at their silence step.
+    (world.script("POST", &notice, None).await).assert_problem(409, TAKEOVER_STATE);
+    let long = json!({ "note": "x".repeat(tenko_jobs::MAX_NOTE_BYTES + 1) }).to_string();
+    let hidden = json!({ "note": "a\u{202e}b" }).to_string();
+    for body in [r#"{"note":"ok","other":1}"#, &long, hidden.as_str()] {
+        let reply = world.script("POST", &silence, Some(body)).await;
+        reply.assert_problem(400, "sys.invalid_request");
+        assert!(!reply.text.contains("xxxx"), "the note is not repeated");
+    }
+    let at_bound = json!({ "note": "x".repeat(tenko_jobs::MAX_NOTE_BYTES) }).to_string();
+    for body in [None, Some(at_bound.as_str())] {
+        let reply = world.script("POST", &silence, body).await;
+        reply.assert_problem(409, TAKEOVER_STATE);
+    }
+}
+
+/// The session cancels a takeover job of its own run (202); a job of another kind, of
+/// another run, and a missing job answer the same 404; a person cancels as before.
+#[tokio::test]
+async fn the_session_cancels_a_takeover_job_of_its_own_run_only() {
+    let world = World::new(1).await;
+    let started = world.started().await;
+    let own = started.body["jobs"][0]["job"]
+        .as_str()
+        .expect("a job")
+        .to_owned();
+    let theirs = world
+        .submit(
+            tenko_core::migrate::jobs::TAKEOVER,
+            &session_of(DelegationId::generate()),
+        )
+        .await;
+    let other_kind = world.submit("ipam.move", &session_of(world.run)).await;
+    let missing = JobId::generate();
+    let mut bodies = Vec::new();
+    for job in [theirs, other_kind, missing] {
+        let reply = world
+            .script("POST", &format!("/jobs/{job}/cancel"), None)
+            .await;
+        reply.assert_problem(404, "jobs.not_found");
+        bodies.push((
+            reply.body["title"].clone(),
+            reply.body["params"].as_object().map(serde_json::Map::len),
+        ));
+    }
+    assert!(
+        bodies.windows(2).all(|pair| pair[0] == pair[1]),
+        "{bodies:?}"
+    );
+    let cancel = world
+        .script("POST", &format!("/jobs/{own}/cancel"), None)
+        .await;
+    cancel.assert_status(202);
+    assert_eq!(cancel.body["id"], own.as_str());
+    let person = world
+        .person("POST", &format!("/jobs/{theirs}/cancel"), None)
+        .await;
+    person.assert_status(202);
+}
+
+/// Once a person started the window, the session prepares nothing (403 `condition`).
+#[tokio::test]
+async fn the_session_prepares_before_the_window_only() {
+    let world = World::new(1).await;
+    world.open_window().await;
+    let path = format!(
+        "/migrate/mirrors/{}/scopes/192.0.2.0%2F24/prepare",
+        world.mirror
+    );
+    assert_refused(&world.script("POST", &path, None).await, "condition");
+}
+
+/// The session does not reach the revert; a person's confirmation that is not the
+/// record's run is refused 400 `confirm`; a valid one answers 501 until the revert is built; no
+/// record answers 404.
+#[tokio::test]
+async fn the_revert_shell_checks_the_confirmation_and_answers_501() {
+    let world = World::new(1).await;
+    let job = JobId::generate();
+    let row = Takeover {
+        id: TakeoverId::for_job(job),
+        mirror: world.mirror,
+        scope: "192.0.2.0/24".parse().expect("a network"),
+        sequence: 1,
+        state: TakeoverState::Done,
+        counts: TakeoverCounts::default(),
+        partner: None,
+        job,
+        at: Timestamp::now(),
+        by: UserId::generate(),
+        run: Some(world.run),
+        silencing_at: None,
+        restore: std::collections::BTreeMap::new(),
+        committed_at: None,
+        final_seq: std::collections::BTreeMap::new(),
+    };
+    world
+        .write(|batch| {
+            batch.put_typed(&TAKEOVERS, &row.id, &row).expect("encode");
+        })
+        .await;
+    let path = format!("/migrate/takeovers/{}/revert", row.id);
+    let confirm = |text: &str| json!({ "confirm": text }).to_string();
+    let run = world.run.to_string();
+    assert_refused(
+        &world.script("POST", &path, Some(&confirm(&run))).await,
+        "unlisted",
+    );
+    let wrong = world
+        .person("POST", &path, Some(&confirm("another run")))
+        .await;
+    wrong.assert_problem(400, "sys.invalid_request");
+    assert_eq!(wrong.body["params"]["field"], "confirm");
+    (world.person("POST", &path, Some(&confirm(&run))).await)
+        .assert_problem(501, "sys.not_implemented");
+    let none = format!("/migrate/takeovers/{}/revert", JobId::generate());
+    let missing = world.person("POST", &none, Some(&confirm(&run))).await;
+    missing.assert_problem(404, "migrate.takeover.not_found");
+}
+
+/// At the bound, a window of 256 scopes starts 256 jobs, and one read of the run shows
+/// one entry per job (the read is the poller's whole cost: one view, the window's jobs, no
+/// more).
+#[tokio::test]
+async fn a_window_of_256_scopes_starts_and_reads_256_entries() {
+    let world = World::new(256).await;
+    let started = world.started().await;
+    assert_eq!(started.body["jobs"].as_array().map(Vec::len), Some(256));
+    let read = world.script("GET", &world.path(""), None).await;
+    read.assert_status(200);
+    assert_eq!(read.body["takeover"].as_array().map(Vec::len), Some(256));
+}
