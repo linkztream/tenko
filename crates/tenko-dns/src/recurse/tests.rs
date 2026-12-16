@@ -1576,38 +1576,44 @@ async fn the_random_choice_explores_only_what_can_fail_no_client() {
     );
 }
 
-#[tokio::test]
-async fn a_query_joined_to_a_resolution_another_quota_stopped_asks_again_under_its_own() {
-    // Invariant 1: the leader's clock ends the shared resolution; the client that joined it
-    // resolves under its own clock instead of taking the leader's failure.
-    let (lab, engine) = half().await;
-    // The live server in back-off: the silent one is asked first, with no random choice.
+/// The live server of `half` in back-off: the silent one is asked first, with no random
+/// choice, and the live one after it.
+fn behind_silent(engine: &Engine<Hanging>) {
     for _ in 0..crate::infra::servers::FAILURES_BEFORE_BACKOFF {
         engine
             .servers
             .failed(lab_ip(LIVE), engine.settings.timeout, Instant::now());
     }
+}
+
+/// `www.half` under a clock of `wall`.
+async fn ask_www(engine: &Engine<Hanging>, wall: Duration) -> Arc<Resolved> {
     let www = wire_name("www.half");
-    let leader = engine.resolve_carrying(
-        question(&www, types::A),
-        false,
-        Some(quota(Duration::from_millis(300))),
-        None,
-    );
+    engine
+        .resolve_carrying(question(&www, types::A), false, Some(quota(wall)), None)
+        .await
+}
+
+/// Waits until the resolution in flight waits on the silent server.
+async fn silent_asked(lab: &MemAuthority) {
+    tenko_core::testing::wait_until_async("the leader waits on the silent server", async || {
+        lab.asked_of(lab_ip(QUIET)) > 0
+    })
+    .await;
+}
+
+const SHORT: Duration = Duration::from_millis(300);
+
+#[tokio::test]
+async fn a_query_joined_to_a_resolution_another_quota_stopped_takes_over_the_lead() {
+    // Invariant 1: the leader's clock ends the shared resolution; the client that joined it
+    // resolves under its own clock instead of taking the leader's failure.
+    let (lab, engine) = half().await;
+    behind_silent(&engine);
+    let leader = ask_www(&engine, SHORT);
     let joiner = async {
-        tenko_core::testing::wait_until_async(
-            "the leader waits on the silent server",
-            async || lab.asked_of(lab_ip(QUIET)) > 0,
-        )
-        .await;
-        engine
-            .resolve_carrying(
-                question(&www, types::A),
-                false,
-                Some(quota(WorkBudget::DEFAULT.wall)),
-                None,
-            )
-            .await
+        silent_asked(&lab).await;
+        ask_www(&engine, WorkBudget::DEFAULT.wall).await
     };
     let (leader, joiner) = tokio::join!(leader, joiner);
     assert!(leader.stopped_by_quota, "{:?}", leader.outcome);
@@ -1617,4 +1623,71 @@ async fn a_query_joined_to_a_resolution_another_quota_stopped_asks_again_under_i
         "{:?}",
         joiner.outcome
     );
+}
+
+#[tokio::test]
+async fn an_attacker_short_of_quota_who_leads_twice_never_fails_the_query_behind_it() {
+    // Two queries short of clock lead in turn; the client behind them in the line gets an
+    // answer under its own quota, never one of their stops.
+    let (lab, engine) = half().await;
+    behind_silent(&engine);
+    let first = ask_www(&engine, SHORT);
+    let rest = async {
+        silent_asked(&lab).await;
+        // The second attacker joins the line before the client, and outlives the first.
+        tokio::join!(
+            ask_www(&engine, SHORT + Duration::from_millis(150)),
+            ask_www(&engine, WorkBudget::DEFAULT.wall),
+        )
+    };
+    let (first, (second, client)) = tokio::join!(first, rest);
+    assert!(first.stopped_by_quota && second.stopped_by_quota);
+    assert!(
+        matches!(client.outcome, Outcome::Answered),
+        "{:?}",
+        client.outcome
+    );
+}
+
+/// The resolutions started for 50 queries that wait on one leader whose clock stops it, or
+/// that is dropped (`cancel`): the silent server is the first asked by each.
+async fn crowd(cancel: bool) -> (usize, usize) {
+    const WAITERS: usize = 50;
+    let (lab, engine) = half().await;
+    behind_silent(&engine);
+    let polled = std::sync::atomic::AtomicUsize::new(0);
+    let leader = async {
+        let lead = ask_www(&engine, SHORT);
+        if cancel {
+            tokio::select! {
+                _ = lead => {}
+                () = tenko_core::testing::wait_until_async("the waiters in line", async || {
+                    polled.load(Ordering::Relaxed) == WAITERS
+                }) => {}
+            }
+        } else {
+            lead.await;
+        }
+    };
+    let waiters = async {
+        silent_asked(&lab).await;
+        futures::future::join_all((0..WAITERS).map(|_| async {
+            // Counted before the first poll of the query, which puts it in the line.
+            polled.fetch_add(1, Ordering::Relaxed);
+            ask_www(&engine, WorkBudget::DEFAULT.wall).await
+        }))
+        .await
+    };
+    let ((), waiters) = tokio::join!(leader, waiters);
+    let answered = waiters
+        .iter()
+        .filter(|resolved| matches!(resolved.outcome, Outcome::Answered))
+        .count();
+    (lab.asked_of(lab_ip(QUIET)), answered)
+}
+
+#[tokio::test]
+async fn fifty_waiters_on_a_stopped_leader_start_one_resolution() {
+    assert_eq!(crowd(false).await, (2, 50), "stopped by its clock");
+    assert_eq!(crowd(true).await, (2, 50), "dropped");
 }

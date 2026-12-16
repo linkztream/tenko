@@ -1007,30 +1007,6 @@ impl<A: Authority> Engine<A> {
         quota: Option<Arc<Quota>>,
         border: Option<Border>,
     ) -> Arc<Resolved> {
-        let (resolved, led) = self
-            .resolve_joining(question, carry, quota.clone(), border.clone())
-            .await;
-        // A resolution joined in flight that its leader's quota stopped failed for the
-        // leader alone: this query asks once more under its own (invariant 1).
-        if !led
-            && resolved.stopped_by_quota
-            && quota
-                .as_ref()
-                .is_none_or(|quota| !quota.spent(Instant::now()))
-        {
-            return self.resolve_joining(question, carry, quota, border).await.0;
-        }
-        resolved
-    }
-
-    /// [`Engine::resolve_carrying`] once; returns whether this query led the resolution.
-    async fn resolve_joining(
-        &self,
-        question: Question<'_>,
-        carry: bool,
-        quota: Option<Arc<Quota>>,
-        border: Option<Border>,
-    ) -> (Arc<Resolved>, bool) {
         let key = CacheKey::new(
             question.view,
             question.qname,
@@ -1046,10 +1022,16 @@ impl<A: Authority> Engine<A> {
         }
         let deadline = quota.as_ref().map(|quota| quota.deadline);
         let led = AtomicBool::new(false);
-        let run = self.joins.run(&join, || {
-            led.store(true, Ordering::Relaxed);
-            self.resolve_now(question, &key, carry, quota, border)
-        });
+        // A stop by the leader's own quota is not shared: the lead passes to a waiter, which
+        // resolves under its own (invariant 1).
+        let run = self.joins.run(
+            &join,
+            || {
+                led.store(true, Ordering::Relaxed);
+                self.resolve_now(question, &key, carry, quota, border)
+            },
+            |resolved| !resolved.stopped_by_quota,
+        );
         let (resolved, joined) = match deadline {
             None => run.await,
             Some(deadline) => {
@@ -1068,7 +1050,7 @@ impl<A: Authority> Engine<A> {
         if joined {
             self.count(|c| &c.joined);
         }
-        (resolved, led.load(Ordering::Relaxed))
+        resolved
     }
 
     /// The failure of a client query whose clock ran out while it waited for a resolution

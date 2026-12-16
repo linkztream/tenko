@@ -813,7 +813,8 @@ impl<A: Authority + 'static> KeyFetch for EngineFetch<A> {
         if let Some(limit) = self.quota_limit(std::time::Instant::now()) {
             return Err(FetchError::Budget(limit));
         }
-        // A stop by another client's quota, joined in flight, the engine asked once more.
+        // A resolution joined in flight that another client's quota stopped is never this
+        // fetch's answer: the join table passes the lead on instead.
         let resolved = self
             .engine
             .resolve_carrying(

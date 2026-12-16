@@ -778,13 +778,9 @@ async fn a_walk_that_joined_a_sub_query_another_client_stopped_asks_again() {
         .expect("joins")
         .expect("the first client's reply");
     let before = arrived.load(Ordering::SeqCst);
-    // The second walk got the resolution the first client's clock stopped (the state of
-    // C13), and asks again under its own quota: one more DS question waits at the gate.
-    tenko_core::testing::wait_until_async("the second walk joined the stopped DS question", || {
-        let engine = Arc::clone(&engine);
-        async move { engine.counters().joined > joined }
-    })
-    .await;
+    // The second walk waited on the resolution the first client's clock stopped (the state
+    // of C13), and the lead passed to it: it asks again under its own quota, and one more
+    // DS question waits at the gate.
     asked(
         before,
         "the second walk asks for the DS of example.test again",
@@ -795,6 +791,10 @@ async fn a_walk_that_joined_a_sub_query_another_client_stopped_asks_again() {
         .await
         .expect("joins")
         .expect("the second client's reply");
+    assert!(
+        engine.counters().joined > joined,
+        "the second walk waited on the stopped DS question"
+    );
     assert_eq!(
         (verdict(&first), verdict(&second).0, verdict(&second).1),
         ((SERVFAIL, false, Some(6)), 0, true),
