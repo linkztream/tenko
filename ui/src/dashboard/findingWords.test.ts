@@ -163,18 +163,18 @@ describe("findingEvidence", () => {
   });
 
   it("names the scopes and no wait when only the lease fence raised dhcp.role.lagging", () => {
-    const params = { node: "1", behind_secs: "0", scopes: "s-1,s-2" };
+    const params = { node: "1", behind_secs: "0", scopes: "192.0.2.0/24,198.51.100.0/24" };
     const fenced = finding({ kind: "health", source: "health", code: "dhcp.role.lagging", params });
     expect(findingEvidence(fenced).text).toBe(
-      "The DHCP role on 1 decides on rows the store has left: the lease fence refused leases of the scopes s-1, s-2 decided on an old row of each. These scopes changed since then and lease nothing new. Read the log for the dhcp role's lines, then restart the service.",
+      "The DHCP role on 1 decides on rows the store has left: the lease fence refused leases of the scopes 192.0.2.0/24, 198.51.100.0/24 decided on an old row of each. These scopes changed since then and lease nothing new. Read the log for the dhcp role's lines, then restart the service.",
     );
   });
 
   it("says both causes of dhcp.role.lagging when a change waited and the fence named a scope", () => {
-    const params = { node: "1", behind_secs: "75", scopes: "s-1" };
+    const params = { node: "1", behind_secs: "75", scopes: "192.0.2.0/24" };
     const both = finding({ kind: "health", source: "health", code: "dhcp.role.lagging", params });
     expect(findingEvidence(both).text).toBe(
-      "The DHCP role on 1 decides on rows the store has left: the oldest change it has not applied waited 75 s, and the lease fence refused leases of the scopes s-1 decided on an old row of each. Scopes changed since then lease nothing new. Read the log for the dhcp role's lines, then restart the service.",
+      "The DHCP role on 1 decides on rows the store has left: the oldest change it has not applied waited 75 s, and the lease fence refused leases of the scopes 192.0.2.0/24 decided on an old row of each. Scopes changed since then lease nothing new. Read the log for the dhcp role's lines, then restart the service.",
     );
   });
 

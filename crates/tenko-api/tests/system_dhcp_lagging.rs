@@ -1,7 +1,8 @@
 //! The warning `dhcp.role.lagging` of the system status (WP14.2 T4d-a, the lease fence): a
 //! dhcp role that decides on an image the store has left, because a change set of its
 //! tables waited more than 60 s or because the fence warned about a scope within 600 s. The
-//! warning carries the node, the seconds behind and, for the fence, the scopes; its severity
+//! warning carries the node, the seconds behind (0 when only the fence warned) and, for the
+//! fence, the scopes by their network; its severity
 //! is a warning; the start page has its text in both languages and the documentation names
 //! it.
 
@@ -79,6 +80,7 @@ fn f12a_a_change_set_waiting_more_than_60_s_warns_with_node_and_behind_secs() {
     let warnings = lagging_of(&status(Some(Lagging {
         behind_secs: 75,
         scopes: Vec::new(),
+        networks: Vec::new(),
     })));
     assert_eq!(warnings.len(), 1, "{warnings:?}");
     let expected: BTreeMap<String, String> = [("node", "7"), ("behind_secs", "75")]
@@ -90,11 +92,12 @@ fn f12a_a_change_set_waiting_more_than_60_s_warns_with_node_and_behind_secs() {
 }
 
 #[test]
-fn f12b_a_fence_warning_names_its_scopes_in_the_params() {
+fn f12b_a_fence_warning_names_its_scopes_by_network_in_the_params() {
     let (a, b) = (PrefixId::generate(), PrefixId::generate());
     let warnings = lagging_of(&status(Some(Lagging {
         behind_secs: 0,
         scopes: vec![a, b],
+        networks: vec!["192.0.2.0/24".to_owned(), "198.51.100.0/24".to_owned()],
     })));
     assert_eq!(warnings.len(), 1, "{warnings:?}");
     let params = &warnings[0].params;
@@ -105,9 +108,14 @@ fn f12b_a_fence_warning_names_its_scopes_in_the_params() {
     );
     assert_eq!(params["node"], "7");
     assert_eq!(params["behind_secs"], "0");
-    for scope in [a, b] {
-        assert!(params["scopes"].contains(&scope.to_string()), "{params:?}");
-    }
+    assert_eq!(params["scopes"], "192.0.2.0/24,198.51.100.0/24");
+    // What the start page says: no wait, and "since then" after the old rows.
+    let detail = &warnings[0].detail;
+    assert!(!detail.contains("waited"), "{detail}");
+    assert!(
+        detail.contains("the scopes 192.0.2.0/24, 198.51.100.0/24 decided on an old row of each. These scopes changed since then and lease nothing new;"),
+        "{detail}"
+    );
 }
 
 /// A file of the repository.

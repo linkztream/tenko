@@ -498,31 +498,39 @@ fn lagging_warning(
     lagging: &tenko_dhcp::role::Lagging,
 ) -> StatusWarning {
     params.insert("behind_secs".to_owned(), lagging.behind_secs.to_string());
-    // The role raises (a) only past 60 s; below that only the fence warned.
-    let waited = (lagging.behind_secs >= 60).then(|| {
+    // The role sends 0 unless the wait is past its threshold.
+    let waited = (lagging.behind_secs > 0).then(|| {
         format!(
             "the oldest change it has not applied waited {} s",
             lagging.behind_secs
         )
     });
     let fenced = (!lagging.scopes.is_empty()).then(|| {
-        let named: Vec<_> = lagging.scopes.iter().map(ToString::to_string).collect();
-        params.insert("scopes".to_owned(), named.join(","));
+        params.insert("scopes".to_owned(), lagging.networks.join(","));
         format!(
             "the lease fence refused leases of the scopes {} decided on an old row of each",
-            named.join(", ")
+            lagging.networks.join(", ")
         )
     });
-    let cause = match (waited, fenced) {
-        (Some(waited), Some(fenced)) => format!("{waited}, and {fenced}"),
-        (waited, fenced) => waited.or(fenced).unwrap_or_default(),
+    let (cause, changed) = match (waited, fenced) {
+        (Some(waited), Some(fenced)) => (
+            format!("{waited}, and {fenced}"),
+            "Scopes changed since then lease nothing new",
+        ),
+        (None, Some(fenced)) => (
+            fenced,
+            "These scopes changed since then and lease nothing new",
+        ),
+        (waited, None) => (
+            waited.unwrap_or_default(),
+            "Scopes changed since then lease nothing new",
+        ),
     };
     StatusWarning {
         code: DHCP_ROLE_LAGGING.to_owned(),
         detail: format!(
-            "the dhcp role of this node decides on rows the store has left: {cause}. Scopes \
-             changed since then lease nothing new; read the log for the dhcp role's lines \
-             and restart the service"
+            "the dhcp role of this node decides on rows the store has left: {cause}. \
+             {changed}; read the log for the dhcp role's lines and restart the service"
         ),
         params,
     }
@@ -1460,6 +1468,7 @@ mod tests {
                 std::collections::BTreeMap::new(),
                 &tenko_dhcp::role::Lagging {
                     behind_secs,
+                    networks: scopes.iter().map(ToString::to_string).collect(),
                     scopes,
                 },
             )
@@ -1470,11 +1479,17 @@ mod tests {
             tenko_core::PrefixId::generate(),
         );
         let waited = detail(75, Vec::new());
-        assert!(waited.contains("waited 75 s. Scopes"), "{waited}");
+        assert!(
+            waited.contains("waited 75 s. Scopes changed since then"),
+            "{waited}"
+        );
         assert!(!waited.contains("fence"), "{waited}");
         let fenced = detail(0, vec![a, b]);
         assert!(
-            fenced.contains(&format!("the scopes {a}, {b} decided")),
+            fenced.contains(&format!(
+                "the scopes {a}, {b} decided on an old row of each. These scopes changed \
+                 since then and lease nothing new;"
+            )),
             "{fenced}"
         );
         assert!(!fenced.contains("waited"), "{fenced}");

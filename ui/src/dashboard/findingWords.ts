@@ -93,12 +93,13 @@ export function findingEvidence(finding: Finding): { text: string; mono: boolean
 }
 
 /**
- * The cause of `dhcp.role.lagging` (docs/dhcp.md section 10.6): a change waited past 60 s
- * (`behind`), the lease fence named scopes (`fence`), or both; the scopes as a list.
+ * The cause of `dhcp.role.lagging` (docs/dhcp.md section 10.6): a change waited past its
+ * threshold (`behind`; the server sends `behind_secs` 0 otherwise), the lease fence named
+ * scopes (`fence`), or both; the scopes as a list.
  */
 function laggingWords(params: Record<string, string>): Record<string, string> {
   if (params.behind_secs === undefined) return params;
-  const waited = Number(params.behind_secs) >= 60;
+  const waited = Number(params.behind_secs) > 0;
   if (!params.scopes) return { ...params, cause: "behind" };
   return { ...params, cause: waited ? "both" : "fence", scopes: params.scopes.split(",").join(", ") };
 }

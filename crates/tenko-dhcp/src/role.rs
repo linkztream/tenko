@@ -187,10 +187,13 @@ pub struct DhcpStatus {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Lagging {
     /// Seconds the oldest change set of the role's tables that the role has not applied
-    /// has waited.
+    /// has waited, while that is more than 60 s; 0 otherwise.
     pub behind_secs: u64,
     /// The scopes whose lease changes the fence warned about within 600 s.
     pub scopes: Vec<tenko_core::PrefixId>,
+    /// Each of `scopes` by its network, or by its id when the role's image no longer holds
+    /// it.
+    pub networks: Vec<String>,
 }
 
 /// A node's DHCP role as the API reaches it: locally in Phase 3.
@@ -275,11 +278,20 @@ impl LocalNode {
     /// Whether the role decides on an image the store has left: (a) the oldest
     /// change it has not applied waited more than [`LAGGING_AFTER`], or (b) the lease fence
     /// warned about a scope within [`FENCE_WARNED_WITHIN`].
-    fn lagging(&self) -> Option<Lagging> {
+    fn lagging(&self, image: Option<&crate::image::ConfigImage>) -> Option<Lagging> {
         let behind = self.progress.behind();
         let scopes = self.lease_store.fence_warned(FENCE_WARNED_WITHIN);
-        (behind > LAGGING_AFTER || !scopes.is_empty()).then_some(Lagging {
-            behind_secs: behind.as_secs(),
+        let waited = behind > LAGGING_AFTER;
+        (waited || !scopes.is_empty()).then(|| Lagging {
+            behind_secs: if waited { behind.as_secs() } else { 0 },
+            networks: scopes
+                .iter()
+                .map(|&scope| {
+                    image
+                        .and_then(|image| image.scope(scope))
+                        .map_or_else(|| scope.to_string(), |found| found.network.to_string())
+                })
+                .collect(),
             scopes,
         })
     }
@@ -681,7 +693,7 @@ impl DhcpNode for LocalNode {
             limits: server.as_ref().map_or_else(Default::default, |server| {
                 server.guard().limit_report(image.as_deref())
             }),
-            lagging: self.lagging(),
+            lagging: self.lagging(image.as_deref()),
         }
     }
 

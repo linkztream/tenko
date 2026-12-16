@@ -489,6 +489,8 @@ async fn a_deleted_scope_leaves_the_scopes_of_the_lagging_warning() {
     }
     let lagging = node.status().lagging.expect("the fence's warning");
     assert_eq!(lagging.scopes, vec![s]);
+    assert_eq!(lagging.networks, ["192.0.2.0/24"], "named by its network");
+    assert_eq!(lagging.behind_secs, 0, "no wait past its threshold");
 
     // Another scope's edit installs a new image: s stays named.
     let edited = scope_rows(store.as_ref(), &[other]).await;
