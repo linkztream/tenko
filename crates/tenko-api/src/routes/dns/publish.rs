@@ -100,6 +100,7 @@ async fn write(
     let scope = ScopeName::new(scope).map_err(|_| invalid("scope", "not a scope name"))?;
     app.authorize(&cx.principal, Action::Update, &ObjectRef::from(id))?;
     let service = zones.get()?;
+    super::flip::refuse_held_zone(service.view(None).await?.as_ref(), id, "change")?;
     let expect = if_match(headers)?;
     if let Some(publish) = &publish {
         check_targets(&service, id, publish).await?;

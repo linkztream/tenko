@@ -29,7 +29,8 @@ use tenko_store::{KeyRange, ReadConsistency, ReadViewExt as _};
 use super::{
     ClaimHeldName, ClaimHeldReason, ClaimableName, DnsJobStarted, DryRunParams, ExportParams,
     ImportLoss, ImportTypeCount, RecordBatch, RecordBatchResult, RecordDiff, RecordFilters,
-    RecordOp, RrSetItem, ZoneFileClaimable, ZoneFileImport, ZoneFileImportReport, Zones, parse_id,
+    RecordOp, RrSetItem, ZoneFileClaimable, ZoneFileImport, ZoneFileImportReport, Zones,
+    flip::refuse_held_zone, parse_id,
 };
 use crate::{
     API_BASE,
@@ -399,7 +400,8 @@ pub(super) async fn import_dns_zone_file(
         let report = service.preview_import(&cx, &request).await?;
         return Ok(Json(import_report(report)).into_response());
     }
-    let (job_id, _) = service.start_import(&cx, request).await?;
+    let zone_row = |view: &dyn tenko_store::ReadView| refuse_held_zone(view, id, "import into");
+    let (job_id, _) = service.start_import_with(&cx, request, zone_row).await?;
     let mut response = (StatusCode::ACCEPTED, Json(DnsJobStarted { job_id })).into_response();
     if let Ok(location) = HeaderValue::from_str(&format!("{API_BASE}/jobs/{job_id}")) {
         response.headers_mut().insert(header::LOCATION, location);

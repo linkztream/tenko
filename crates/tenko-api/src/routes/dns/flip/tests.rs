@@ -432,3 +432,92 @@ async fn a_record_write_into_a_zone_of_an_open_takeover_job_is_accepted() {
         .await;
     written.assert_status(200);
 }
+
+/// The zone of `h` with an open takeover job on it, and the store's revision after it.
+async fn held_zone(h: &Harness, admin: &str) -> (String, tenko_core::Revision) {
+    use tenko_core::migrate::jobs::TAKEOVER;
+    let id = zone(h, admin).await;
+    let zone_id: tenko_core::dns::ZoneId = id.parse().expect("a zone id");
+    let targets = vec![tenko_core::ObjectRef::from(zone_id)];
+    put_job(h, TAKEOVER, targets, tenko_jobs::JobState::Waiting).await;
+    (id, h.env.store.status().revision)
+}
+
+#[track_caller]
+fn assert_zone_refused(
+    h: &Harness,
+    refused: &crate::routes::auth::testkit::Reply,
+    before: tenko_core::Revision,
+) {
+    refused.assert_problem(409, "migrate.takeover.running");
+    assert_eq!(refused.body["params"]["reason"], "job");
+    assert_eq!(refused.body["params"]["zone"], "example.test");
+    assert_eq!(h.env.store.status().revision, before, "nothing written");
+}
+
+/// H18, the deletion alone: refused while the job is open.
+#[tokio::test]
+async fn a_zone_of_an_open_takeover_job_is_not_deleted() {
+    let (h, admin, operator, _) = harness().await;
+    let (id, before) = held_zone(&h, &admin).await;
+    let refused = h
+        .call(
+            "DELETE",
+            &format!("/dns/zones/{id}"),
+            Cookie(&operator),
+            None,
+        )
+        .await;
+    assert_zone_refused(&h, &refused, before);
+}
+
+/// H18, the import alone: a file whose SOA would change the zone's own row is refused.
+#[tokio::test]
+async fn an_import_that_changes_the_soa_of_a_held_zone_is_refused() {
+    let (h, admin, operator, _) = harness().await;
+    let (id, before) = held_zone(&h, &admin).await;
+    let file = "$ORIGIN example.test.\n$TTL 300\n@ SOA ns2.example.test. hostmaster.example.test. 4000000000 3600 600 86400 300\nwww A 192.0.2.10\n";
+    let body = json!({"zone_file": file, "replace": false});
+    let uri = format!("/dns/zones/{id}/records/import");
+    let refused = h.call("POST", &uri, Cookie(&operator), Some(&body)).await;
+    assert_zone_refused(&h, &refused, before);
+}
+
+/// The neighbor of H18: an import that keeps the zone's SOA (the zone's own export, and a
+/// file without an SOA) writes records only and is accepted while the job is open.
+#[tokio::test]
+async fn an_import_that_keeps_the_soa_of_a_held_zone_is_accepted() {
+    let (h, admin, operator, _) = harness().await;
+    let (id, _) = held_zone(&h, &admin).await;
+    let export = h
+        .call(
+            "GET",
+            &format!("/dns/zones/{id}/records/export"),
+            Cookie(&admin),
+            None,
+        )
+        .await;
+    export.assert_status(200);
+    let exported = export.text.clone();
+    assert!(exported.contains("SOA"), "{exported}");
+    let uri = format!("/dns/zones/{id}/records/import");
+    for file in [
+        exported,
+        "$ORIGIN example.test.\nwww 300 A 192.0.2.10\n".to_owned(),
+    ] {
+        let body = json!({"zone_file": file, "replace": false});
+        let started = h.call("POST", &uri, Cookie(&operator), Some(&body)).await;
+        started.assert_status(202);
+    }
+}
+
+/// H18 on the other writer of the zone's own row: a scope's publish mapping is not changed
+/// while the job is open.
+#[tokio::test]
+async fn the_publish_mapping_of_a_held_zone_is_not_changed() {
+    let (h, admin, operator, _) = harness().await;
+    let (id, before) = held_zone(&h, &admin).await;
+    let uri = format!("/dns/zones/{id}/scopes/default/publish");
+    let refused = h.call("DELETE", &uri, Cookie(&operator), None).await;
+    assert_zone_refused(&h, &refused, before);
+}

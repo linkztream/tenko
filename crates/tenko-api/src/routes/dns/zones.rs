@@ -39,7 +39,8 @@ use tenko_store::ReadViewExt as _;
 use utoipa::{IntoParams, ToSchema};
 
 use super::{
-    OriginCount, ZoneCreate, ZoneItem, ZonePatch, Zones, lists::Egress, parse_id, with_etag,
+    OriginCount, ZoneCreate, ZoneItem, ZonePatch, Zones, flip::refuse_held_zone, lists::Egress,
+    parse_id, with_etag,
 };
 use crate::{
     dto::Page,
@@ -337,6 +338,7 @@ pub(super) async fn update_dns_zone(
     let id = parse_id::<ZoneId>(&id)?;
     app.authorize(&cx.principal, Action::Update, &ObjectRef::from(id))?;
     let service = zones.get()?;
+    refuse_held_zone(service.view(None).await?.as_ref(), id, "change")?;
     check_key_references(
         &app,
         &cx,
@@ -404,6 +406,7 @@ pub(super) async fn delete_dns_zone(
     let id = parse_id::<ZoneId>(&id)?;
     app.authorize(&cx.principal, Action::Delete, &ObjectRef::from(id))?;
     let service = zones.get()?;
+    refuse_held_zone(service.view(None).await?.as_ref(), id, "delete")?;
     let mut expect = if_match(&headers)?;
     // ADR 0038: a delegated session deletes an unserved zone only, at the revision read here.
     if cx.principal.delegation().is_some() {

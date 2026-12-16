@@ -33,6 +33,7 @@ use tenko_core::{
     dns::{SecondarySource, ZoneFlip, ZoneId, ZoneRelease},
 };
 use tenko_dns::zone::ZoneService;
+use tenko_store::ReadView;
 
 use super::{
     Zones,
@@ -115,15 +116,25 @@ pub(super) async fn flip_dns_zone(
 /// `migrate.takeover.running` with `reason` `job` and `zone`, the zone's name. Judged in
 /// one view before the flip; a job submitted after it is the known gap of a scope write.
 async fn refuse_takeover(service: &ZoneService, id: ZoneId) -> Result<(), ApiError> {
-    let view = service.view(None).await?;
-    if tenko_dhcp::config::open_job_targeting(view.as_ref(), &ObjectRef::from(id))?.is_none() {
+    refuse_held_zone(service.view(None).await?.as_ref(), id, "flip")
+}
+
+/// Refuses `what` (a write of the zone's own row) while an open takeover or revert job
+/// targets the zone (rows H14 and H18): 409 `migrate.takeover.running` with `reason` `job`
+/// and `zone`, the zone's name. A record write is not refused.
+pub(super) fn refuse_held_zone(
+    view: &dyn ReadView,
+    id: ZoneId,
+    what: &str,
+) -> Result<(), ApiError> {
+    if tenko_dhcp::config::open_job_targeting(view, &ObjectRef::from(id))?.is_none() {
         return Ok(());
     }
-    let name = ZoneService::zone(view.as_ref(), id)?.zone.name.to_string();
+    let name = ZoneService::zone(view, id)?.zone.name.to_string();
     Err(ApiError::new(
         tenko_core::migrate::codes::TAKEOVER_RUNNING,
         409,
-        format!("a takeover job of the zone {name} is open: flip it once the job has ended"),
+        format!("a takeover job of the zone {name} is open: {what} it once the job has ended"),
     )
     .with_param("reason", "job")
     .with_param("zone", name))

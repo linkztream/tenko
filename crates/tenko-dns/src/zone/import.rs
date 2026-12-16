@@ -788,6 +788,9 @@ struct Previewed {
     writes: u64,
     /// The digest of the claimable set and the set (a planned Windows file).
     approved: Option<(ClaimDigest, ClaimSet)>,
+    /// Whether the import would rewrite the zone's own row: a file SOA in the default scope
+    /// whose values differ from the zone's.
+    zone_row: bool,
 }
 
 /// The claimable set an approval stands for: the preview's set when its digest is the
@@ -1098,10 +1101,16 @@ impl ZoneService {
             MAX_ZONE_RRSETS,
         )
         .await?;
+        let zone_row = request.scope == ScopeName::DEFAULT
+            && groups
+                .soa
+                .as_ref()
+                .is_some_and(|soa| soa.values != zone.soa);
         Ok(Previewed {
             report,
             writes,
             approved,
+            zone_row,
         })
     }
 
@@ -1124,10 +1133,42 @@ impl ZoneService {
         cx: &RequestCtx,
         request: ImportRequest,
     ) -> ZoneResult<(JobId, ImportReport)> {
+        self.start_import_with(cx, request, |_| Ok(())).await
+    }
+
+    /// [`start_import`](Self::start_import) that first asks `zone_row` when the import would
+    /// rewrite the zone's own row (a file SOA in the default scope whose values differ from
+    /// the zone's), in a view read after the preview and before anything is staged; its
+    /// error refuses the import and nothing is written.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`start_import`](Self::start_import), and `zone_row`'s.
+    pub async fn start_import_with<E: From<ZoneError>>(
+        &self,
+        cx: &RequestCtx,
+        request: ImportRequest,
+        zone_row: impl FnOnce(&dyn ReadView) -> Result<(), E>,
+    ) -> Result<(JobId, ImportReport), E> {
         check_claim(&request)?;
         self.check_staging(request.zone).await?;
+        let previewed = self
+            .preview(cx, &request, request.claim.approval.is_some())
+            .await?;
+        if previewed.zone_row {
+            zone_row(self.view(None).await?.as_ref())?;
+        }
+        Ok(self.submit_import(cx, request, previewed).await?)
+    }
+
+    /// Stages a previewed import and submits its job.
+    async fn submit_import(
+        &self,
+        cx: &RequestCtx,
+        request: ImportRequest,
+        mut previewed: Previewed,
+    ) -> ZoneResult<(JobId, ImportReport)> {
         let approval = request.claim.approval;
-        let mut previewed = self.preview(cx, &request, approval.is_some()).await?;
         let approved = match approval {
             None => None,
             Some(approval) => Some(Arc::new(approved_set(&mut previewed, approval)?)),
