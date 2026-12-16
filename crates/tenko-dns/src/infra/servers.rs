@@ -4,7 +4,7 @@
 //!
 //! - **Round-trip times.** The smoothed round-trip time is an EWMA with weight 1/8 (a
 //!   server never measured counts as the fastest, so it is measured first); a failure
-//!   doubles it, up to the longest attempt; a wait that a client query's clock ended raises
+//!   doubles it, up to the longest attempt; a wait that a resolution's clock ended raises
 //!   it to the time waited ([`ServerTable::waited`]). The p50 and p99 come from the answers of the
 //!   last minute (at most the last [`WINDOW`]).
 //! - **The timeout of an attempt** ([`ServerTable::timeout`]): four times the smoothed time,
@@ -255,7 +255,7 @@ impl ServerTable {
         });
     }
 
-    /// An attempt to `address` of `timeout` that a client query's clock ended after `waited`
+    /// An attempt to `address` of `timeout` that a resolution's clock ended after `waited`
     /// without an answer: the smoothed time rises to the time waited, for an address never
     /// measured to at least what keeps its attempt time (`longest` the `timeout_ms`), and
     /// never above what a failure of the attempt gives; no failure, no back-off.

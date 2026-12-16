@@ -745,9 +745,9 @@ impl KeyFetch for NoFetch {
 }
 
 /// The sub-queries of the chain walk through the iterative engine: each one a
-/// resolution of its own (joined with any in flight, counted in the engine's figures),
-/// never through the answer cache, and with the client query's quota all of them together
-/// within it.
+/// resolution of its own (shared with any in flight, counted in the engine's figures),
+/// never through the answer cache; one the fetch starts is paid from the client query's
+/// quota, so all of them together stay within it.
 pub struct EngineFetch<A> {
     engine: Arc<crate::recurse::Engine<A>>,
     sent: AtomicU64,
@@ -813,8 +813,8 @@ impl<A: Authority + 'static> KeyFetch for EngineFetch<A> {
         if let Some(limit) = self.quota_limit(std::time::Instant::now()) {
             return Err(FetchError::Budget(limit));
         }
-        // A resolution joined in flight that another client's quota stopped is never this
-        // fetch's answer: the join table passes the lead on instead.
+        // A resolution in flight is the node's, under the node's limits: another client's
+        // limits never stop it, and this fetch waits for it no longer than its own clock.
         let resolved = self
             .engine
             .resolve_carrying(

@@ -45,8 +45,8 @@
 //! families in force (REC-Q9), not lame for the zone, not marked unreachable; the ones
 //! asked least for this query first, then the fastest smoothed round-trip time (one never
 //! measured first), servers in back-off last; one choice in 16 at random among the rest
-//! that have not failed since their last answer and whose attempt ends inside the clock
-//! the query has left, so that the exploration fails no client;
+//! outside their back-off whose attempt and one more at the first of them end inside the
+//! clock the resolution has left, so that the exploration fails no resolution;
 //! the timeout of an attempt is four times the server's smoothed time between 300 ms and
 //! `timeout_ms`. Each exchange carries 0x20 (unless the server broke it twice: then lower
 //! case for the infrastructure TTL; a mismatch is retried in lower case at once), EDNS with
@@ -88,7 +88,7 @@ use tenko_core::{
 
 use self::{
     hints::Hints,
-    join::Joins,
+    join::Runs,
     local::LocalZones,
     message::{Composed, GlueKind, Rr, Step, types},
 };
@@ -134,8 +134,8 @@ pub const QUOTA_RESOLUTIONS: u32 = 4;
 #[derive(Debug)]
 pub struct Quota {
     left: AtomicU32,
-    /// The client query's wall clock: its resolution and every fetch of its validation
-    /// end by then, each also within its own `budget_ms`.
+    /// The client query's wall clock: it waits for its resolution and every fetch of its
+    /// validation no longer, and starts none after it.
     deadline: Instant,
 }
 
@@ -159,18 +159,28 @@ impl Quota {
         self.left() == 0 || now >= self.deadline
     }
 
-    fn spend(&self, queries: u16) {
+    /// Takes `queries` at `now` when the client query has that many left and its clock
+    /// has not ended; returns whether it took them.
+    fn take(&self, queries: u32, now: Instant) -> bool {
+        if now >= self.deadline {
+            return false;
+        }
         let mut left = self.left.load(Ordering::Relaxed);
-        loop {
-            let next = left.saturating_sub(u32::from(queries));
+        while let Some(next) = left.checked_sub(queries) {
             match self
                 .left
                 .compare_exchange_weak(left, next, Ordering::Relaxed, Ordering::Relaxed)
             {
-                Ok(_) => return,
+                Ok(_) => return true,
                 Err(now) => left = now,
             }
         }
+        false
+    }
+
+    /// Gives back `queries` taken and not sent.
+    fn give_back(&self, queries: u32) {
+        self.left.fetch_add(queries, Ordering::Relaxed);
     }
 }
 
@@ -402,8 +412,10 @@ pub struct Resolved {
     /// without it does not show the RPZ triggers NSDNAME and NSIP the delegation it came
     /// from, so the answer cache must not keep it while the carry is on.
     pub carried: bool,
-    /// Whether the client query's [`Quota`] stopped it: a failure of that query, not of the
-    /// name (a validation fetch reports it as its budget, never as an unreachable zone).
+    /// Whether a limit of the asking query's own ended it, not the resolution of the name:
+    /// its clock ran out while it waited, or its [`Quota`] could not pay for a whole
+    /// resolution (a validation fetch reports it as its budget, never as an unreachable
+    /// zone). A resolution's own result is never one.
     pub stopped_by_quota: bool,
 }
 
@@ -448,18 +460,10 @@ pub struct Border {
     pub leaves: Arc<Leaves>,
 }
 
-/// The rank of a query that waits on a resolution in flight: whom the join table gives the
-/// lead when the leader stops on a limit of its own. First a query whose quota pays for a
-/// whole resolution, so that the quota of the one that takes over cannot stop it while one
-/// that can pay waits; then one with no client clock (no quota); then the one whose clock
-/// ends last, so that when it stops on its clock, every query in line at the hand-over had
-/// less time left.
-type Rank = (bool, bool, Option<Instant>);
-
 /// The test of a [`Border`]: whether another route governs a name.
 pub type Leaves = dyn Fn(&[u8]) -> bool + Send + Sync;
 
-/// The state of one client query's resolution.
+/// The state of one resolution, under the node's budget and clock.
 #[derive(Debug)]
 struct Work {
     budget: WorkBudget,
@@ -470,39 +474,21 @@ struct Work {
     stack: Vec<Vec<u8>>,
     /// The CNAME and DNAME links followed.
     links: u8,
-    /// The client query's quota, when the resolution is part of one.
-    quota: Option<Arc<Quota>>,
-    /// Whether the quota, not this resolution's own budget, stopped it.
-    quota_spent: bool,
 }
 
 impl Work {
-    fn new(budget: WorkBudget, now: Instant, quota: Option<Arc<Quota>>) -> Self {
-        let own = now + budget.wall;
+    fn new(budget: WorkBudget, now: Instant) -> Self {
         Self {
             budget,
-            deadline: quota.as_ref().map_or(own, |quota| own.min(quota.deadline)),
+            deadline: now + budget.wall,
             sent: 0,
             lower_case: Vec::new(),
             stack: Vec::new(),
             links: 0,
-            quota,
-            quota_spent: false,
         }
     }
 
-    fn check(&mut self, now: Instant) -> Result<(), FailureCause> {
-        // The client query's quota first: a resolution it stops failed for that query.
-        if let Some(quota) = &self.quota
-            && quota.spent(now)
-        {
-            self.quota_spent = true;
-            return Err(FailureCause::Budget(if quota.left() == 0 {
-                BudgetBound::Queries
-            } else {
-                BudgetBound::Time
-            }));
-        }
+    fn check(&self, now: Instant) -> Result<(), FailureCause> {
         if now >= self.deadline {
             return Err(FailureCause::Budget(BudgetBound::Time));
         }
@@ -512,12 +498,9 @@ impl Work {
         Ok(())
     }
 
-    /// Counts `queries` sent, against the resolution's budget and the client query's quota.
+    /// Counts `queries` sent against the resolution's budget.
     fn spend(&mut self, queries: u16) {
         self.sent = self.sent.saturating_add(queries);
-        if let Some(quota) = &self.quota {
-            quota.spend(queries);
-        }
     }
 }
 
@@ -551,7 +534,7 @@ pub struct Engine<A> {
     local: LocalZones,
     secret: [u8; 16],
     priming: Mutex<Priming>,
-    joins: Joins<Resolved, Rank>,
+    joins: Runs<Resolved>,
     counters: Counters,
     /// Whether answers carry their delegation, held for [`CARRY_HOLD`] after the last
     /// name-server trigger was seen, and when that was.
@@ -619,7 +602,7 @@ impl<A: Authority> Engine<A> {
                 expires: None,
                 checked_hints: now,
             }),
-            joins: Joins::default(),
+            joins: Runs::default(),
             counters: Counters::default(),
             delegation: AtomicBool::new(false),
             triggers_seen: Mutex::new(None),
@@ -998,23 +981,39 @@ impl<A: Authority> Engine<A> {
     // The client query
 
     /// Resolves a client's question; identical questions in flight share one resolution.
-    pub async fn resolve(&self, question: Question<'_>) -> Arc<Resolved> {
+    /// The node's own question: it waits at most the node's clock.
+    pub async fn resolve(self: &Arc<Self>, question: Question<'_>) -> Arc<Resolved>
+    where
+        A: 'static,
+    {
         self.resolve_carrying(question, false, None, None).await
     }
 
     /// Resolves a client's question as [`Engine::resolve`] does; with `carry` the answer
     /// carries its delegation whatever the housekeeping noted last. The forwarder passes
     /// whether the catalog it reads has NSDNAME or NSIP triggers, so that an answer resolved
-    /// after a new trigger arrived carries it before the next tick. With `quota` its queries
-    /// count against the client query's [`Quota`] as well; with `border` the chain stops
-    /// where the route of the question ends ([`Border`]).
+    /// after a new trigger arrived carries it before the next tick. With `quota` the
+    /// question waits no longer than the client query's clock, and a resolution it starts
+    /// is paid from that quota; with `border` the chain stops where the route of the
+    /// question ends ([`Border`]).
+    ///
+    /// The question subscribes to the resolution of its key in flight ([`join`]). Else it
+    /// starts one when its quota can pay for a whole resolution: the budget and the two
+    /// retries of the last exchange are taken from the quota at the start and what was not
+    /// sent is given back at the end, so a client query never sends more than its quota.
+    /// The resolution runs under the node's budget and clock, never the client's: no
+    /// client's limit stops what others share. A quota that cannot pay ends the question as
+    /// a spent quota does, and starts nothing.
     pub async fn resolve_carrying(
-        &self,
+        self: &Arc<Self>,
         question: Question<'_>,
         carry: bool,
         quota: Option<Arc<Quota>>,
         border: Option<Border>,
-    ) -> Arc<Resolved> {
+    ) -> Arc<Resolved>
+    where
+        A: 'static,
+    {
         let key = CacheKey::new(
             question.view,
             question.qname,
@@ -1028,53 +1027,56 @@ impl<A: Authority> Engine<A> {
         if let Some(border) = &border {
             join.extend_from_slice(&border.epoch.to_be_bytes());
         }
-        let deadline = quota.as_ref().map(|quota| quota.deadline);
-        let led = AtomicBool::new(false);
-        // A stop by the leader's own quota is not shared: the lead passes to a waiter, which
-        // resolves under its own (invariant 1).
-        let run = self.joins.run(
-            &join,
-            self.rank(quota.as_deref()),
-            || {
-                led.store(true, Ordering::Relaxed);
-                self.resolve_now(question, &key, carry, quota, border)
-            },
-            |resolved| !resolved.stopped_by_quota,
-        );
-        let (resolved, joined) = match deadline {
-            None => run.await,
-            Some(deadline) => {
-                let mut run = std::pin::pin!(run);
-                match tokio::time::timeout_at(deadline.into(), &mut run).await {
-                    Ok(done) => done,
-                    // A resolution this query leads ends by its own clock (`Work`).
-                    Err(_) if led.load(Ordering::Relaxed) => run.await,
-                    // Joined to another client's resolution: this query waits no longer
-                    // than its own clock (invariant 2); the resolution goes on for the
-                    // others.
-                    Err(_) => (Arc::new(self.out_of_time(question, carry)), true),
-                }
-            }
-        };
-        if joined {
-            self.count(|c| &c.joined);
-        }
-        resolved
-    }
-
-    /// The [`Rank`] of a query with `quota` in the join table. Its quota is read once: while
-    /// a query waits in line, no other part of its client query runs.
-    fn rank(&self, quota: Option<&Quota>) -> Rank {
-        quota.map_or((true, true, None), |quota| {
+        let now = Instant::now();
+        let wall = self.settings.budget.wall;
+        let deadline = quota.as_ref().map_or(now + wall, |quota| quota.deadline);
+        let backstop = wall + self.settings.timeout;
+        let entered = self.joins.enter(&join, || {
             // A resolution sends at most its budget and the two retries of its last exchange.
             let whole = u32::from(self.settings.budget.queries) + 2;
-            (quota.left() > whole, false, Some(quota.deadline))
-        })
+            if quota.as_ref().is_some_and(|quota| !quota.take(whole, now)) {
+                return None;
+            }
+            let engine = Arc::clone(self);
+            let qname = question.qname.to_vec();
+            let (qtype, qclass, view) = (question.qtype, question.qclass, question.view);
+            Some(async move {
+                let question = Question {
+                    qname: &qname,
+                    qtype,
+                    qclass,
+                    view,
+                };
+                // Every exchange ends by the resolution's clock; this ends a resolution whose
+                // authority overstays a deadline, and keeps all it took from the quota.
+                let resolved = tokio::time::timeout(
+                    backstop,
+                    engine.resolve_now(question, &key, carry, border),
+                )
+                .await;
+                if let (Some(quota), Ok(resolved)) = (&quota, &resolved) {
+                    quota.give_back(whole.saturating_sub(u32::from(resolved.subqueries)));
+                }
+                resolved.unwrap_or_else(|_| engine.stopped(question, carry, false))
+            })
+        });
+        let Some(entered) = entered else {
+            return Arc::new(self.stopped(question, carry, true));
+        };
+        if entered.joined {
+            self.count(|c| &c.joined);
+        }
+        match tokio::time::timeout_at(deadline.into(), entered.result()).await {
+            Ok(Some(resolved)) => resolved,
+            // This question's clock ended, or the resolution ended without a result (a
+            // panic, the runtime's stop): a failure of this question alone.
+            Ok(None) | Err(_) => Arc::new(self.stopped(question, carry, true)),
+        }
     }
 
-    /// The failure of a client query whose clock ran out while it waited for a resolution
-    /// it joined: its own, not the name's.
-    fn out_of_time(&self, question: Question<'_>, carry: bool) -> Resolved {
+    /// A failure of `question` with no resolution behind it: `own` when a limit of the
+    /// asking query's own ended it, not the name's.
+    fn stopped(&self, question: Question<'_>, carry: bool, own: bool) -> Resolved {
         Resolved {
             message: message::compose(&Composed {
                 qname: question.qname,
@@ -1092,7 +1094,7 @@ impl<A: Authority> Engine<A> {
             },
             subqueries: 0,
             carried: carry || self.carries(),
-            stopped_by_quota: true,
+            stopped_by_quota: own,
         }
     }
 
@@ -1102,7 +1104,6 @@ impl<A: Authority> Engine<A> {
         question: Question<'_>,
         key: &CacheKey,
         carry: bool,
-        quota: Option<Arc<Quota>>,
         border: Option<Border>,
     ) -> Resolved {
         let started = Instant::now();
@@ -1148,7 +1149,7 @@ impl<A: Authority> Engine<A> {
                 stopped_by_quota: false,
             };
         }
-        let mut work = Work::new(self.settings.budget, started, quota);
+        let mut work = Work::new(self.settings.budget, started);
         let result = self
             .iterate(
                 qname,
@@ -1181,13 +1182,8 @@ impl<A: Authority> Engine<A> {
                 }
             }
             Err(failed) => {
-                // A resolution the client query's quota stopped (a query in flight when its
-                // clock ran out included) failed for that query, not for the name.
-                let now = Instant::now();
-                work.quota_spent |= work.quota.as_ref().is_some_and(|q| q.spent(now));
-                if !work.quota_spent {
-                    self.failures.record(key, failed.cause, Instant::now());
-                }
+                // The node's own bound or the name's failure: no client's limit stops it.
+                self.failures.record(key, failed.cause, Instant::now());
                 Resolved {
                     message: compose(2, &failed.chain, &[], &[]),
                     rcode: 2,
@@ -1197,7 +1193,7 @@ impl<A: Authority> Engine<A> {
                     },
                     subqueries,
                     carried: carried(),
-                    stopped_by_quota: work.quota_spent,
+                    stopped_by_quota: false,
                 }
             }
         };
@@ -1584,8 +1580,8 @@ impl<A: Authority> Engine<A> {
     /// The candidate to ask: the least asked, then not in back-off, then the fastest; one
     /// choice in 16 at random among those least asked, not in back-off, whose attempt and
     /// one more attempt at that first candidate end by `deadline`: an explored attempt that
-    /// times out is a failure of the server, never the end of the client's clock, and the
-    /// client still has an attempt at the best server left.
+    /// times out is a failure of the server, never the end of the resolution's clock, and
+    /// the resolution still has an attempt at the best server left.
     fn choose(
         &self,
         candidates: &[(IpAddr, u8)],
@@ -1868,10 +1864,10 @@ impl<A: Authority> Engine<A> {
                     return Err(error);
                 }
                 if matches!(error, AuthorityError::Timeout) && deadline < now + timeout {
-                    // The client query's clock, not the server's own time-out, ended the
+                    // The resolution's clock, not the server's own time-out, ended the
                     // wait: that proves nothing about the server, so no failure for every
-                    // client (invariant 1); the exchange is still counted, and the time
-                    // waited without an answer is true of the server for any client.
+                    // resolution; the exchange is still counted, and the time waited
+                    // without an answer is true of the server for any resolution.
                     self.count_authority(query.tcp, error.outcome());
                     self.servers.waited(
                         address,

@@ -1254,9 +1254,10 @@ async fn gated_engine() -> (
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_fetch_that_joined_a_resolution_another_quota_stopped_asks_again() {
-    // C13: the first client's clock stops the DS question it started; the second client,
-    // joined to it, is not stopped by that: it asks once more under its own quota.
+async fn a_fetch_that_waits_on_a_resolution_whose_starter_left_gets_its_answer() {
+    // C13: the first client's clock ends its wait for the DS question it started; the
+    // question is the node's and goes on, and the second client, waiting on it, gets its
+    // answer, never the first one's stop.
     use crate::recursion::{
         KeyFetch, WorkBudget,
         validator::{FetchError, Limit},
@@ -1295,9 +1296,9 @@ async fn a_fetch_that_joined_a_resolution_another_quota_stopped_asks_again() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_fetch_joined_to_another_resolution_waits_no_longer_than_its_own_clock() {
-    // Invariant 2: the second client, joined to the first client's held DS question, gets
-    // its clock's limit at its own deadline; the first client's resolution goes on and
-    // answers once the server does (the gate opens only after the second returned).
+    // Invariant 2: the second client, waiting on the DS question the first started, gets
+    // its clock's limit at its own deadline; the question goes on and answers once the
+    // server does (the gate opens only after the second returned).
     use crate::recursion::{
         KeyFetch, WorkBudget,
         validator::{FetchError, Limit},

@@ -3,8 +3,7 @@
 //! query that spends its signature checks on zones of its own leaves no healthy zone failed
 //! for the next client (C14); the parts of an answer validated in several routes count
 //! against one pair of caps (C15); an answer combined over two routes fails closed when
-//! either part is cut short (C12); a walk that joined a sub-query another client's quota
-//! stopped asks again (C13); one clock covers a forwarded client query (invariant 2); each
+//! either part is cut short (C12); one clock covers a forwarded client query (invariant 2); each
 //! limit is named in the extended error, the metric and one log line; and what stays as
 //! today (C6 to C9).
 
@@ -12,12 +11,10 @@ use std::{
     net::IpAddr,
     sync::{
         Arc, Mutex, OnceLock, PoisonError,
-        atomic::{AtomicBool, AtomicU32, Ordering},
+        atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
 };
-
-use tokio::sync::Semaphore;
 
 use tenko_core::dns::{
     DnsName, DnssecAlgorithm, ForwardRule, ForwardRuleId, ForwardTransport, RecordData, Rtype,
@@ -708,104 +705,6 @@ async fn an_alias_whose_second_part_is_cut_short_is_servfail_and_kept_nowhere() 
         &node,
         "alias.example.test",
         &["alias.example.test", "www.example.test"],
-    )
-    .await;
-}
-
-// ---------------------------------------------------------------------------------------
-// C13: a walk that joined a sub-query another client's quota stopped.
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_walk_that_joined_a_sub_query_another_client_stopped_asks_again() {
-    // The DS question of example.test is held until the test lets it go. The engine asks
-    // the server after 300 ms once more and would give up on it after three unanswered
-    // tries (0.3 + 0.6 + 1 s, `infra::servers`); a clock of 600 ms stops the first
-    // client's resolution in its second try, so its clock alone ends what the second
-    // client's walk joined, and the server stays usable.
-    let keys = LabKeys::new();
-    let arrived = Arc::new(AtomicU32::new(0));
-    let gate = Arc::new(Semaphore::new(0));
-    let script = Script {
-        gate_ds: Some((
-            name("example.test").to_wire(),
-            Arc::clone(&arrived),
-            Arc::clone(&gate),
-        )),
-        ..Script::default()
-    };
-    let wall = Duration::from_millis(600);
-    let budget = WorkBudget {
-        wall,
-        ..WorkBudget::DEFAULT
-    };
-    let node = Arc::new(recursion_over(
-        &keys,
-        lab_on(&keys, variant(), loopback),
-        script,
-        budget,
-        &[],
-    ));
-    let engine = Arc::clone(node.forwarder.engine().expect("the engine"));
-    let started = Instant::now();
-    let first = {
-        let (node, client) = (Arc::clone(&node), client_socket(Duration::from_secs(10)));
-        tokio::spawn(async move { node.ask_from(&client, "www.example.test", A, false).await })
-    };
-    let asked = |more_than: u32, what: &'static str| {
-        let arrived = Arc::clone(&arrived);
-        tenko_core::testing::wait_until_async(what, move || {
-            let arrived = Arc::clone(&arrived);
-            async move { arrived.load(Ordering::SeqCst) > more_than }
-        })
-    };
-    asked(0, "the first walk asks for the DS of example.test").await;
-    // The second client starts halfway through the first one's clock, so its own clock
-    // outlasts the first one's by half.
-    tenko_core::testing::wait_until_async("half the first client's clock", || async {
-        started.elapsed() >= wall / 2
-    })
-    .await;
-    let joined = engine.counters().joined;
-    let second = {
-        let (node, client) = (Arc::clone(&node), client_socket(Duration::from_secs(10)));
-        tokio::spawn(async move {
-            node.ask_from(&client, "txt.example.test", TXT_TYPE, false)
-                .await
-        })
-    };
-    let first = first
-        .await
-        .expect("joins")
-        .expect("the first client's reply");
-    let before = arrived.load(Ordering::SeqCst);
-    // The second walk waited on the resolution the first client's clock stopped (the state
-    // of C13), and the lead passed to it: it asks again under its own quota, and one more
-    // DS question waits at the gate.
-    asked(
-        before,
-        "the second walk asks for the DS of example.test again",
-    )
-    .await;
-    gate.add_permits(1_000);
-    let second = second
-        .await
-        .expect("joins")
-        .expect("the second client's reply");
-    assert!(
-        engine.counters().joined > joined,
-        "the second walk waited on the stopped DS question"
-    );
-    assert_eq!(
-        (verdict(&first), verdict(&second).0, verdict(&second).1),
-        ((SERVFAIL, false, Some(6)), 0, true),
-        "the first client (its own clock: SERVFAIL, extended error 6) and the second \
-         (secure); the second got {:?}",
-        verdict(&second)
-    );
-    node.assert_secure(
-        "www.example.test",
-        A,
-        "a sub-query another client's clock stopped",
     )
     .await;
 }

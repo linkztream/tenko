@@ -335,19 +335,31 @@ impl Authority for Arc<MemAuthority> {
     }
 }
 
-fn engine_with(lab: &Arc<MemAuthority>, settings: &EngineSettings) -> Lab {
-    let hints = hints::parse(LAB_HINTS).expect("hints");
-    Engine::new(
-        Arc::clone(lab),
-        Arc::new(Infra::new(settings.recursion.infra)),
-        Arc::new(ServerTable::new(1_000, Duration::from_secs(900))),
-        Arc::new(Failures::new(FAILURE_MAX, FAILURE_BOUND)),
-        hints,
+fn engine_with(lab: &Arc<MemAuthority>, settings: &EngineSettings) -> Arc<Lab> {
+    engine_over(
+        lab,
         settings,
+        &Arc::new(ServerTable::new(1_000, Duration::from_secs(900))),
     )
 }
 
-async fn primed(lab: &Arc<MemAuthority>) -> Lab {
+/// The engine over `lab` with the server figures of `servers`.
+fn engine_over(
+    lab: &Arc<MemAuthority>,
+    settings: &EngineSettings,
+    servers: &Arc<ServerTable>,
+) -> Arc<Lab> {
+    Arc::new(Engine::new(
+        Arc::clone(lab),
+        Arc::new(Infra::new(settings.recursion.infra)),
+        Arc::clone(servers),
+        Arc::new(Failures::new(FAILURE_MAX, FAILURE_BOUND)),
+        hints::parse(LAB_HINTS).expect("hints"),
+        settings,
+    ))
+}
+
+async fn primed(lab: &Arc<MemAuthority>) -> Arc<Lab> {
     let engine = engine_with(lab, &settings());
     engine.prime().await.expect("primed");
     lab.clear_log();
@@ -592,7 +604,7 @@ async fn every_case_of_e36_ends_within_the_budget_with_its_query_count() {
 async fn check_case(
     case: &Case,
     lab: &Arc<MemAuthority>,
-    engine: &Lab,
+    engine: &Arc<Lab>,
     qname: &[u8],
     resolved: &Resolved,
 ) {
@@ -678,7 +690,7 @@ async fn priming_from_a_hints_file_and_again_before_the_root_expires() {
 #[tokio::test]
 async fn priming_fails_with_unreachable_hints_and_names_the_problem() {
     let lab = Arc::new(MemAuthority::new());
-    let engine = Engine::new(
+    let engine = Arc::new(Engine::new(
         Arc::clone(&lab),
         Arc::new(Infra::default()),
         Arc::new(ServerTable::new(100, Duration::from_secs(900))),
@@ -688,7 +700,7 @@ async fn priming_fails_with_unreachable_hints_and_names_the_problem() {
             metrics: false,
             ..EngineSettings::default()
         },
-    );
+    ));
     assert_eq!(
         engine.prime().await,
         Err(FailureCause::NoReachableAuthority)
@@ -1055,14 +1067,14 @@ fn the_carry_turns_on_once_and_is_held_after_the_last_trigger() {
 async fn the_reference_infrastructure_cache_runs_the_engine_as_well() {
     let lab = Arc::new(lab());
     let settings = settings();
-    let engine = Engine::new(
+    let engine = Arc::new(Engine::new(
         Arc::clone(&lab),
         Arc::new(Infra::new(InfraBounds::HOME)),
         Arc::new(ServerTable::new(100, Duration::from_secs(900))),
         Arc::new(Failures::new(FAILURE_MAX, FAILURE_BOUND)),
         hints::parse(LAB_HINTS).expect("hints"),
         &settings,
-    );
+    ));
     let qname = wire_name("www.example.test");
     let resolved = engine.resolve(question(&qname, types::A)).await;
     assert_eq!(resolved.rcode, 0);
@@ -1101,7 +1113,7 @@ fn asked_of(lab: &MemAuthority, server: u8) -> Vec<String> {
         .collect()
 }
 
-async fn engine_in(lab: &Arc<MemAuthority>, mode: Minimization) -> Lab {
+async fn engine_in(lab: &Arc<MemAuthority>, mode: Minimization) -> Arc<Lab> {
     let mut settings = settings();
     settings.recursion.minimization = mode;
     let engine = engine_with(lab, &settings);
@@ -1285,7 +1297,7 @@ async fn the_sub_queries_of_a_validation_share_the_client_query_quota() {
         queries: 4,
         ..WorkBudget::DEFAULT
     };
-    let engine = Arc::new(engine_with(&lab, &settings));
+    let engine = engine_with(&lab, &settings);
     engine.prime().await.expect("primed");
     let warm = wire_name("www.example.test");
     assert_eq!(engine.resolve(question(&warm, types::A)).await.rcode, 0);
@@ -1306,18 +1318,20 @@ async fn the_sub_queries_of_a_validation_share_the_client_query_quota() {
             Err(_) => stopped.push(name),
         }
     }
+    // A name starts its resolution only while the quota pays for a whole one (four and
+    // two retries): eleven of them, five queries left that no resolution may take.
     assert_eq!(
         lab.asked().len(),
-        16,
-        "one client query, sixteen queries in all"
+        11,
+        "one client query, never past its sixteen queries"
     );
-    assert_eq!((answered, stopped.len()), (16, 4));
-    assert_eq!(quota.left(), 0);
+    assert_eq!((answered, stopped.len()), (11, 9));
+    assert_eq!(quota.left(), 5);
     // A name the quota stopped failed for that client query only: another query asks it.
     let again = stopped[0].to_wire();
     let resolved = engine.resolve(question(&again, types::A)).await;
     assert_eq!(resolved.rcode, 3, "{resolved:?}");
-    assert_eq!(lab.asked().len(), 17);
+    assert_eq!(lab.asked().len(), 12);
 }
 
 #[tokio::test]
@@ -1332,17 +1346,17 @@ async fn a_fetch_the_client_quota_stops_is_the_budget_not_an_unreachable_zone() 
         queries: 4,
         ..WorkBudget::DEFAULT
     };
-    let engine = Arc::new(engine_with(&lab, &settings));
+    let engine = engine_with(&lab, &settings);
     engine.prime().await.expect("primed");
     let warm = wire_name("www.example.test");
     assert_eq!(engine.resolve(question(&warm, types::A)).await.rcode, 0);
     lab.clear_log();
-    // Sixteen queries for the client query: fifteen names of one query each, then one that
-    // needs more (a referral to a quirk zone, then its answer).
+    // Sixteen queries for the client query: eleven names of one query each leave five,
+    // less than a whole resolution (four and two retries), so the next one starts none.
     let quota = Quota::for_client(&settings.recursion.budget, Instant::now());
     let fetch =
         crate::validate::EngineFetch::new(Arc::clone(&engine)).with_quota(Arc::clone(&quota));
-    for n in 0..15 {
+    for n in 0..11 {
         let name = name(&format!("gone{n}.example.test"));
         assert!(
             fetch
@@ -1358,7 +1372,7 @@ async fn a_fetch_the_client_quota_stops_is_the_budget_not_an_unreachable_zone() 
         "{:?}",
         stopped.err()
     );
-    assert_eq!(quota.left(), 0);
+    assert_eq!(quota.left(), 5);
     // Spent: the next fetch sends nothing.
     let asked = lab.asked().len();
     let next = fetch
@@ -1386,12 +1400,12 @@ async fn a_fetch_the_client_quota_stops_is_the_budget_not_an_unreachable_zone() 
 }
 
 #[tokio::test]
-async fn a_wait_the_client_clock_cuts_short_is_no_failure_of_the_server() {
-    // Invariant 1: a client whose clock ends an exchange before the server's own time-out
-    // learns nothing about the server, so it backs the server off for no other client; a
-    // server silent for its whole time-out still is backed off.
+async fn a_wait_the_resolution_s_clock_cuts_short_is_no_failure_of_the_server() {
+    // Invariant 1: a resolution whose clock ends an exchange before the server's own
+    // time-out learns nothing about the server, so it backs the server off for no other
+    // query; a server silent for its whole time-out still is backed off.
     let lab = Arc::new(lab());
-    let engine = primed(&lab).await;
+    let servers = Arc::new(ServerTable::new(1_000, Duration::from_secs(900)));
     let silent = lab_ip(SILENT);
     let asked = |lab: &MemAuthority| {
         lab.asked()
@@ -1399,24 +1413,17 @@ async fn a_wait_the_client_clock_cuts_short_is_no_failure_of_the_server() {
             .filter(|asked| asked.server == silent)
             .count()
     };
-    let short = || {
-        Quota::for_client(
-            &WorkBudget {
-                wall: Duration::from_millis(300),
-                ..WorkBudget::DEFAULT
-            },
-            Instant::now(),
-        )
-    };
+    let mut hurried = settings();
+    hurried.recursion.budget.wall = Duration::from_millis(300);
+    let engine = engine_over(&lab, &hurried, &servers);
+    engine.prime().await.expect("primed");
     assert!(
-        Duration::from_millis(300) < engine.servers.timeout(silent, engine.settings.timeout),
-        "the client's clock ends before the server's time-out"
+        hurried.recursion.budget.wall < servers.timeout(silent, engine.settings.timeout),
+        "the resolution's clock ends before the server's time-out"
     );
     for n in 0..4 {
         let qname = wire_name(&format!("short{n}.unreachable"));
-        engine
-            .resolve_carrying(question(&qname, types::A), false, Some(short()), None)
-            .await;
+        engine.resolve(question(&qname, types::A)).await;
     }
     assert!(
         asked(&lab)
@@ -1424,13 +1431,14 @@ async fn a_wait_the_client_clock_cuts_short_is_no_failure_of_the_server() {
         "the silent server was asked: {}",
         asked(&lab)
     );
-    assert!(!engine.servers.down(silent, Instant::now()), "no back-off");
-    // The server's own time-out, three in a row: backed off for every client.
+    assert!(!servers.down(silent, Instant::now()), "no back-off");
+    // The server's own time-out, three in a row: backed off for every query.
+    let engine = engine_over(&lab, &settings(), &servers);
     for n in 0..4 {
         let qname = wire_name(&format!("long{n}.unreachable"));
         engine.resolve(question(&qname, types::A)).await;
     }
-    assert!(engine.servers.down(silent, Instant::now()), "backed off");
+    assert!(servers.down(silent, Instant::now()), "backed off");
 }
 
 /// The lab's servers as a real one is: a silent server holds each exchange until its
@@ -1459,8 +1467,9 @@ const LIVE: u8 = 6;
 /// The names `n0.half` to `n199.half`, each asked once: a cold resolution each.
 const COLD: usize = 200;
 
-/// A primed engine over the TLD `half`, served by a silent and a live server.
-async fn half() -> (Arc<MemAuthority>, Arc<Engine<Hanging>>) {
+/// A primed engine over the TLD `half`, served by a silent and a live server, with a clock
+/// of `wall` for each resolution.
+async fn half_with(wall: Duration) -> (Arc<MemAuthority>, Arc<Engine<Hanging>>) {
     let servers = |zone: MemZone| {
         zone.record(name("half"), 3600, ns("ns1.half"))
             .record(name("ns1.half"), 3600, glue(QUIET))
@@ -1493,7 +1502,8 @@ async fn half() -> (Arc<MemAuthority>, Arc<Engine<Hanging>>) {
                 },
             ),
     );
-    let settings = settings();
+    let mut settings = settings();
+    settings.recursion.budget.wall = wall;
     let engine = Arc::new(Engine::new(
         Hanging(Arc::clone(&lab)),
         Arc::new(Infra::new(settings.recursion.infra)),
@@ -1504,6 +1514,10 @@ async fn half() -> (Arc<MemAuthority>, Arc<Engine<Hanging>>) {
     ));
     engine.prime().await.expect("primed");
     (lab, engine)
+}
+
+async fn half() -> (Arc<MemAuthority>, Arc<Engine<Hanging>>) {
+    half_with(WorkBudget::DEFAULT.wall).await
 }
 
 fn quota(wall: Duration) -> Arc<Quota> {
@@ -1517,23 +1531,25 @@ fn quota(wall: Duration) -> Arc<Quota> {
 }
 
 #[tokio::test]
-async fn a_silent_server_costs_clients_with_a_short_clock_no_lasting_share() {
-    // A client clock no longer than the attempt at a server never measured ends every wait
-    // on it, so the silent server is never charged a failure. The random choice (the real
-    // source) must still not send a lasting share of cold queries to it. The clock is as
-    // long as that allows: a live answer from memory has all of it.
-    let (lab, engine) = half().await;
+async fn a_silent_server_costs_resolutions_with_a_short_clock_no_lasting_share() {
+    // A resolution's clock no longer than the attempt at a server never measured ends every
+    // wait on it, so the silent server is never charged a failure. The random choice (the
+    // real source) must still not send a lasting share of cold queries to it. The clock is
+    // as long as that allows: a live answer from memory has all of it.
     let quiet = lab_ip(QUIET);
-    let wall = engine.servers.timeout(quiet, engine.settings.timeout);
+    let wall =
+        ServerTable::new(1, Duration::from_secs(900)).timeout(quiet, settings().recursion.timeout);
+    let (lab, engine) = half_with(wall).await;
     let mut failed = Vec::new();
     for n in 0..COLD {
         let qname = wire_name(&format!("n{n}.half"));
-        let resolved = engine
-            .resolve_carrying(question(&qname, types::A), false, Some(quota(wall)), None)
-            .await;
+        let resolved = engine.resolve(question(&qname, types::A)).await;
         if !matches!(resolved.outcome, Outcome::Answered) {
             failed.push(n);
         }
+        // A query whose clock ended as its resolution's did may return first: the next one
+        // starts after the resolution noted what it waited.
+        no_run(&engine).await;
     }
     assert!(lab.asked_of(quiet) > 0, "the silent server was waited on");
     let figures = engine.servers.figures(quiet, Instant::now());
@@ -1590,15 +1606,15 @@ fn behind_silent(engine: &Engine<Hanging>) {
             .servers
             .failed(lab_ip(LIVE), engine.settings.timeout, Instant::now());
     }
+    let later = Instant::now() + crate::infra::servers::MAX_BACKOFF / 2;
     assert!(
-        engine.servers.down_until(lab_ip(LIVE))
-            >= Some(Instant::now() + crate::infra::servers::MAX_BACKOFF / 2),
+        engine.servers.down(lab_ip(LIVE), later),
         "the live server's back-off outlasts the test"
     );
 }
 
 /// `www.half` under a clock of `wall`.
-async fn ask_www(engine: &Engine<Hanging>, wall: Duration) -> Arc<Resolved> {
+async fn ask_www(engine: &Arc<Engine<Hanging>>, wall: Duration) -> Arc<Resolved> {
     let www = wire_name("www.half");
     engine
         .resolve_carrying(question(&www, types::A), false, Some(quota(wall)), None)
@@ -1607,172 +1623,21 @@ async fn ask_www(engine: &Engine<Hanging>, wall: Duration) -> Arc<Resolved> {
 
 /// Waits until the resolution in flight waits on the silent server.
 async fn silent_asked(lab: &MemAuthority) {
-    tenko_core::testing::wait_until_async("the leader waits on the silent server", async || {
+    tenko_core::testing::wait_until_async("the run waits on the silent server", async || {
         lab.asked_of(lab_ip(QUIET)) > 0
     })
     .await;
 }
 
-const SHORT: Duration = Duration::from_millis(300);
-
-#[tokio::test]
-async fn a_query_joined_to_a_resolution_another_quota_stopped_takes_over_the_lead() {
-    // Invariant 1: the leader's clock ends the shared resolution; the client that joined it
-    // resolves under its own clock instead of taking the leader's failure.
-    let (lab, engine) = half().await;
-    behind_silent(&engine);
-    let leader = ask_www(&engine, SHORT);
-    let joiner = async {
-        silent_asked(&lab).await;
-        ask_www(&engine, WorkBudget::DEFAULT.wall).await
-    };
-    let (leader, joiner) = tokio::join!(leader, joiner);
-    assert!(leader.stopped_by_quota, "{:?}", leader.outcome);
-    assert_eq!(engine.counters.joined.load(Ordering::Relaxed), 1);
-    assert!(
-        matches!(joiner.outcome, Outcome::Answered),
-        "{:?}",
-        joiner.outcome
-    );
-}
-
-#[tokio::test]
-async fn two_attackers_short_of_clock_ahead_in_line_never_fail_the_client_behind_them() {
-    // The first stops on its clock; the client behind the second in line gets an answer
-    // under its own quota, never one of their stops.
-    let (lab, engine) = half().await;
-    behind_silent(&engine);
-    let first = ask_www(&engine, SHORT);
-    let rest = async {
-        silent_asked(&lab).await;
-        // The second attacker joins the line before the client, and outlives the first.
-        tokio::join!(
-            ask_www(&engine, SHORT + Duration::from_millis(150)),
-            ask_www(&engine, WorkBudget::DEFAULT.wall),
-        )
-    };
-    let (first, (second, client)) = tokio::join!(first, rest);
-    assert!(first.stopped_by_quota && second.stopped_by_quota);
-    assert!(
-        matches!(client.outcome, Outcome::Answered),
-        "{:?}",
-        client.outcome
-    );
-}
-
-/// The resolutions started for 50 queries that wait on one leader whose clock stops it, or
-/// that is dropped (`cancel`): the silent server is the first asked by each.
-async fn crowd(cancel: bool) -> (usize, usize) {
-    const WAITERS: usize = 50;
-    let (lab, engine) = half().await;
-    behind_silent(&engine);
-    let polled = std::sync::atomic::AtomicUsize::new(0);
-    let leader = async {
-        let lead = ask_www(&engine, SHORT);
-        if cancel {
-            tokio::select! {
-                _ = lead => {}
-                () = tenko_core::testing::wait_until_async("the waiters in line", async || {
-                    polled.load(Ordering::Relaxed) == WAITERS
-                }) => {}
-            }
-        } else {
-            lead.await;
-        }
-    };
-    let waiters = async {
-        silent_asked(&lab).await;
-        futures::future::join_all((0..WAITERS).map(|_| async {
-            // Counted before the first poll of the query, which puts it in the line.
-            polled.fetch_add(1, Ordering::Relaxed);
-            ask_www(&engine, WorkBudget::DEFAULT.wall).await
-        }))
-        .await
-    };
-    let ((), waiters) = tokio::join!(leader, waiters);
-    let answered = waiters
-        .iter()
-        .filter(|resolved| matches!(resolved.outcome, Outcome::Answered))
-        .count();
-    (lab.asked_of(lab_ip(QUIET)), answered)
-}
-
-#[tokio::test]
-async fn fifty_waiters_on_a_stopped_leader_start_one_resolution() {
-    assert_eq!(crowd(false).await, (2, 50), "stopped by its clock");
-    assert_eq!(crowd(true).await, (2, 50), "dropped");
-}
-
-#[tokio::test]
-async fn the_lead_goes_to_the_waiter_whose_clock_ends_last_not_the_first_in_line() {
-    // A query with a clock of 1 s waits first, one with the default clock after it. The
-    // first would ask the silent server again, its clock ending the wait; the lead goes to
-    // the second, whose resolution asks it once and then the live one.
-    let (lab, engine) = half().await;
-    behind_silent(&engine);
-    let leader = ask_www(&engine, SHORT);
-    let line = async {
-        silent_asked(&lab).await;
-        let mut short = std::pin::pin!(ask_www(&engine, Duration::from_secs(1)));
-        // Its first poll puts it in line.
-        assert!(futures::poll!(short.as_mut()).is_pending());
-        tokio::join!(short, ask_www(&engine, WorkBudget::DEFAULT.wall))
-    };
-    let (leader, (short, long)) = tokio::join!(leader, line);
-    assert!(leader.stopped_by_quota && short.stopped_by_quota);
-    assert!(
-        matches!(long.outcome, Outcome::Answered),
-        "{:?}",
-        long.outcome
-    );
-    assert_eq!(
-        lab.asked_of(lab_ip(QUIET)),
-        2,
-        "the leader's and the long one's"
-    );
-}
-
-#[test]
-fn a_waiter_whose_quota_cannot_pay_for_a_resolution_ranks_after_every_one_that_can() {
-    let engine = engine_with(&Arc::new(MemAuthority::new()), &settings());
-    let now = Instant::now();
-    let clock = |wall: u64| {
-        Quota::for_client(
-            &WorkBudget {
-                wall: Duration::from_secs(wall),
-                ..WorkBudget::DEFAULT
-            },
-            now,
-        )
-    };
-    let (early, late, short) = (clock(2), clock(10), clock(20));
-    let whole =
-        u16::try_from(u32::from(WorkBudget::DEFAULT.queries) * QUOTA_RESOLUTIONS).expect("small");
-    short.spend(whole - WorkBudget::DEFAULT.queries - 2);
-    let rank = |quota: &Quota| engine.rank(Some(quota));
-    assert!(rank(&late) > rank(&early), "the clock that ends last");
-    assert!(
-        rank(&short) < rank(&early),
-        "a quota of {} cannot pay",
-        short.left()
-    );
-    assert!(engine.rank(None) > rank(&late), "no client clock");
-    let paying = clock(20);
-    paying.spend(whole - WorkBudget::DEFAULT.queries - 3);
-    assert!(
-        rank(&paying) > rank(&late),
-        "a quota of {} pays",
-        paying.left()
-    );
-}
-
 /// Waits until no resolution is in flight.
-async fn no_run(engine: &Engine<Hanging>) {
+async fn no_run(engine: &Arc<Engine<Hanging>>) {
     tenko_core::testing::wait_until_async("no resolution in flight", async || {
         engine.joins.is_empty()
     })
     .await;
 }
+
+const SHORT: Duration = Duration::from_millis(300);
 
 #[tokio::test]
 async fn a_run_goes_on_when_its_starter_leaves_and_answers_a_later_query() {
@@ -1834,6 +1699,108 @@ async fn a_starter_s_short_clock_ends_its_wait_not_the_run_and_late_arrivals_sha
 }
 
 #[tokio::test]
+async fn two_attackers_short_of_clock_ahead_of_the_client_never_fail_it() {
+    // Both stop on their clocks; the client that came after them gets the answer of the
+    // one resolution, never one of their stops.
+    let (lab, engine) = half().await;
+    behind_silent(&engine);
+    let first = ask_www(&engine, SHORT);
+    let rest = async {
+        silent_asked(&lab).await;
+        tokio::join!(
+            ask_www(&engine, SHORT + Duration::from_millis(150)),
+            ask_www(&engine, WorkBudget::DEFAULT.wall),
+        )
+    };
+    let (first, (second, client)) = tokio::join!(first, rest);
+    assert!(first.stopped_by_quota && second.stopped_by_quota);
+    assert!(
+        matches!(client.outcome, Outcome::Answered),
+        "{:?}",
+        client.outcome
+    );
+}
+
+/// A resolution's most: the budget and the two retries of its last exchange.
+fn whole() -> u32 {
+    u32::from(WorkBudget::DEFAULT.queries) + 2
+}
+
+/// A client query's quota with `left` queries.
+fn quota_left(left: u32) -> Arc<Quota> {
+    let quota = quota(WorkBudget::DEFAULT.wall);
+    let all = quota.left();
+    assert!(quota.take(all - left, Instant::now()));
+    quota
+}
+
+#[tokio::test]
+async fn a_quota_that_cannot_pay_a_whole_run_starts_none_and_one_that_can_pays_what_it_sent() {
+    let lab = Arc::new(lab());
+    let engine = primed(&lab).await;
+    let www = wire_name("www.example.test");
+    let short = quota_left(whole() - 1);
+    let resolved = engine
+        .resolve_carrying(
+            question(&www, types::A),
+            false,
+            Some(Arc::clone(&short)),
+            None,
+        )
+        .await;
+    assert!(resolved.stopped_by_quota, "{:?}", resolved.outcome);
+    assert_eq!(resolved.rcode, 2);
+    assert!(lab.asked().is_empty(), "nothing sent");
+    assert_eq!(short.left(), whole() - 1, "nothing taken");
+    let key = CacheKey::new(None, &www, types::A, 1);
+    assert_eq!(engine.failures.lookup(&key, Instant::now()), None);
+    // Exactly a whole run: the run starts with nothing left to the client query, and no
+    // count of the client query stops it.
+    let exact = quota_left(whole());
+    let resolved = engine
+        .resolve_carrying(
+            question(&www, types::A),
+            false,
+            Some(Arc::clone(&exact)),
+            None,
+        )
+        .await;
+    assert!(
+        matches!(resolved.outcome, Outcome::Answered),
+        "{:?}",
+        resolved.outcome
+    );
+    assert!(resolved.subqueries > 0);
+    assert_eq!(
+        exact.left(),
+        whole() - u32::from(resolved.subqueries),
+        "what was not sent is given back"
+    );
+}
+
+#[tokio::test]
+async fn a_quota_that_cannot_pay_a_whole_run_shares_one_in_flight() {
+    let (lab, engine) = half().await;
+    behind_silent(&engine);
+    let starter = tokio::spawn({
+        let engine = Arc::clone(&engine);
+        async move { ask_www(&engine, WorkBudget::DEFAULT.wall).await }
+    });
+    silent_asked(&lab).await;
+    let www = wire_name("www.half");
+    let poor = engine
+        .resolve_carrying(question(&www, types::A), false, Some(quota_left(1)), None)
+        .await;
+    let starter = starter.await.expect("the starter");
+    assert!(
+        matches!(poor.outcome, Outcome::Answered) && matches!(starter.outcome, Outcome::Answered),
+        "{:?} {:?}",
+        poor.outcome,
+        starter.outcome
+    );
+}
+
+#[tokio::test]
 async fn a_stream_of_queries_for_a_silent_name_holds_one_run_and_each_ends_on_its_clock() {
     // Forty queries for a name whose only server is silent, one each 30 ms, each with a
     // clock of 200 ms: one resolution at a time serves them all, the table holds at most
@@ -1851,7 +1818,11 @@ async fn a_stream_of_queries_for_a_silent_name_holds_one_run_and_each_ends_on_it
     ));
     engine.prime().await.expect("primed");
     lab.clear_log();
-    let tasks = || tokio::runtime::Handle::current().metrics().num_alive_tasks();
+    let tasks = || {
+        tokio::runtime::Handle::current()
+            .metrics()
+            .num_alive_tasks()
+    };
     let before = tasks();
     let qname = wire_name("www.unreachable");
     let mut pace = tokio::time::interval(Duration::from_millis(30));
@@ -1891,4 +1862,86 @@ async fn a_stream_of_queries_for_a_silent_name_holds_one_run_and_each_ends_on_it
         most.0 <= 1 && most.1 <= 1,
         "one key and one run in flight at most: {most:?}"
     );
+}
+
+/// The lab's authority, panicking in its next exchange once armed.
+struct Panicking {
+    lab: Arc<MemAuthority>,
+    armed: std::sync::atomic::AtomicBool,
+}
+
+impl Authority for Panicking {
+    async fn exchange<'a>(
+        &'a self,
+        query: &'a AuthorityQuery<'a>,
+        answer: &'a mut Vec<u8>,
+    ) -> Result<crate::recursion::Exchange, AuthorityError> {
+        assert!(
+            !self.armed.swap(false, Ordering::Relaxed),
+            "the authority panics"
+        );
+        self.lab.exchange(query, answer).await
+    }
+}
+
+#[tokio::test]
+async fn a_run_that_panics_takes_its_key_out_and_fails_only_its_subscribers() {
+    let lab = Arc::new(lab());
+    let settings = settings();
+    let engine = Arc::new(Engine::new(
+        Panicking {
+            lab: Arc::clone(&lab),
+            armed: std::sync::atomic::AtomicBool::new(false),
+        },
+        Arc::new(Infra::new(settings.recursion.infra)),
+        Arc::new(ServerTable::new(1_000, Duration::from_secs(900))),
+        Arc::new(Failures::new(FAILURE_MAX, FAILURE_BOUND)),
+        hints::parse(LAB_HINTS).expect("hints"),
+        &settings,
+    ));
+    engine.prime().await.expect("primed");
+    engine.authority.armed.store(true, Ordering::Relaxed);
+    let www = wire_name("www.example.test");
+    let failed = engine
+        .resolve_carrying(
+            question(&www, types::A),
+            false,
+            Some(quota(WorkBudget::DEFAULT.wall)),
+            None,
+        )
+        .await;
+    assert!(failed.stopped_by_quota && failed.rcode == 2, "{failed:?}");
+    tenko_core::testing::wait_until_async("the key is out", async || engine.joins.is_empty()).await;
+    let key = CacheKey::new(None, &www, types::A, 1);
+    assert_eq!(engine.failures.lookup(&key, Instant::now()), None);
+    let next = engine.resolve(question(&www, types::A)).await;
+    assert!(
+        matches!(next.outcome, Outcome::Answered),
+        "{:?}",
+        next.outcome
+    );
+}
+
+#[tokio::test]
+async fn two_runs_that_need_each_other_end_without_waiting_on_each_other() {
+    // loop.example.test and loop2.example.test each name a server of the other, without
+    // glue: each resolution needs the other's name, which it looks up inside itself.
+    let lab = Arc::new(lab());
+    let engine = primed(&lab).await;
+    let (one, two) = (
+        wire_name("www.loop.example.test"),
+        wire_name("www.loop2.example.test"),
+    );
+    let (one, two) = tokio::join!(
+        engine.resolve(question(&one, types::A)),
+        engine.resolve(question(&two, types::A)),
+    );
+    for resolved in [one, two] {
+        assert_eq!(
+            (resolved.rcode, resolved.ede(), resolved.stopped_by_quota),
+            (2, Some(ExtendedError::NO_REACHABLE_AUTHORITY), false),
+            "{resolved:?}"
+        );
+    }
+    assert!(engine.joins.is_empty());
 }
