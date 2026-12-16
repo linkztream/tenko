@@ -319,6 +319,15 @@ impl BackupService {
                 };
                 let job = match self.record_job(ctx, &params).await {
                     Ok(job) => job,
+                    // The record may still land and name the file: it stays.
+                    Err(mut error) if StoreError::outcome_unknown_code(&error.code) => {
+                        error.detail = format!(
+                            "{}; the backup file {} is kept, since its record may still be stored",
+                            error.detail,
+                            created.file_name()
+                        );
+                        return Err(error);
+                    }
                     Err(error) => {
                         // An unrecorded backup would be invisible to the status and the keep
                         // count (a deposed leader's, for one): it goes again.

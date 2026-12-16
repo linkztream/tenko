@@ -22,6 +22,11 @@ struct Fixture {
 }
 
 async fn fixture() -> Fixture {
+    fixture_with(|store| store).await
+}
+
+/// As [`fixture`], with the job engine writing through `engine_store` over the store.
+async fn fixture_with(engine_store: impl FnOnce(Arc<dyn Store>) -> Arc<dyn Store>) -> Fixture {
     let dir = tempfile::tempdir().expect("dir");
     let data_dir = dir.path().join("data");
     let mut config = RaftStoreConfig::new(data_dir.join("store"));
@@ -42,7 +47,7 @@ async fn fixture() -> Fixture {
             .await
             .expect("vault"),
     );
-    let engine = JobEngine::new(shared, EngineConfig::default());
+    let engine = JobEngine::new(engine_store(shared), EngineConfig::default());
     let service = BackupService::new(
         store.clone(),
         vault,
@@ -323,6 +328,91 @@ async fn a_backup_has_no_age_for_an_update_while_the_clock_may_not_issue() {
     }
     let readiness = fixture.service.readiness().await.expect("readiness");
     assert!(readiness.age_seconds.is_some());
+}
+
+/// The store beneath, answering every write with `Timeout` without proposing it while
+/// `refuse` holds: an outcome the caller cannot know.
+struct TimingOut {
+    inner: Arc<dyn Store>,
+    refuse: Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[async_trait::async_trait]
+impl Store for TimingOut {
+    async fn propose(
+        &self,
+        batch: tenko_store::WriteBatch,
+    ) -> Result<tenko_store::Committed, StoreError> {
+        if self.refuse.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(StoreError::Timeout);
+        }
+        self.inner.propose(batch).await
+    }
+
+    async fn read(
+        &self,
+        consistency: ReadConsistency,
+    ) -> Result<Arc<dyn tenko_store::ReadView>, StoreError> {
+        self.inner.read(consistency).await
+    }
+
+    fn watch(
+        &self,
+        from: Option<tenko_core::Revision>,
+        filter: tenko_store::WatchFilter,
+    ) -> Result<tenko_store::ChangeStream, StoreError> {
+        self.inner.watch(from, filter)
+    }
+
+    fn register_index(&self, index: Arc<dyn tenko_store::DerivedIndex>) -> Result<(), StoreError> {
+        self.inner.register_index(index)
+    }
+
+    fn status(&self) -> tenko_store::StoreStatus {
+        self.inner.status()
+    }
+
+    fn leadership(&self) -> tokio::sync::watch::Receiver<Option<tenko_store::Leadership>> {
+        self.inner.leadership()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_backup_whose_record_write_timed_out_keeps_its_file() {
+    let refuse = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let fixture = fixture_with(|inner| {
+        Arc::new(TimingOut {
+            inner,
+            refuse: Arc::clone(&refuse),
+        })
+    })
+    .await;
+    refuse.store(true, std::sync::atomic::Ordering::SeqCst);
+    let error = fixture
+        .service
+        .run(
+            &ctx(),
+            RunReason::Manual,
+            None,
+            Some(Zeroizing::new("a long backup passphrase".to_owned())),
+            None,
+        )
+        .await
+        .expect_err("the record timed out");
+    assert_eq!(error.code, StoreError::TIMEOUT, "{error:?}");
+    // The record may still land: the file it would name stays, and the answer names it.
+    let files: Vec<String> = std::fs::read_dir(fixture.data_dir.join("backups"))
+        .expect("backups")
+        .map(|entry| {
+            entry
+                .expect("entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    assert_eq!(files.len(), 1, "{files:?}");
+    assert!(error.detail.contains(&files[0]), "{error:?}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
