@@ -1432,3 +1432,114 @@ async fn a_wait_the_client_clock_cuts_short_is_no_failure_of_the_server() {
     }
     assert!(engine.servers.down(silent, Instant::now()), "backed off");
 }
+
+/// The lab's servers as a real one is: a silent server holds each exchange until its
+/// deadline.
+struct Hanging(Arc<MemAuthority>);
+
+impl Authority for Hanging {
+    async fn exchange<'a>(
+        &'a self,
+        query: &'a AuthorityQuery<'a>,
+        answer: &'a mut Vec<u8>,
+    ) -> Result<crate::recursion::Exchange, AuthorityError> {
+        let result = self.0.exchange(query, answer).await;
+        if matches!(result, Err(AuthorityError::Timeout)) {
+            // test-lint: allow sleep a silent server answers at the query's deadline
+            tokio::time::sleep_until(query.deadline.into()).await;
+        }
+        result
+    }
+}
+
+/// The silent server of the TLD `half`, before the live one by address.
+const QUIET: u8 = 5;
+const LIVE: u8 = 6;
+
+/// A primed engine over the TLD `half`, served by a silent and a live server.
+async fn half() -> (Arc<MemAuthority>, Engine<Hanging>) {
+    let servers = |zone: MemZone| {
+        zone.record(name("half"), 3600, ns("ns1.half"))
+            .record(name("ns1.half"), 3600, glue(QUIET))
+            .record(name("half"), 3600, ns("ns2.half"))
+            .record(name("ns2.half"), 3600, glue(LIVE))
+    };
+    let root = servers(
+        MemZone::new(DnsName::root())
+            .record(DnsName::root(), 86_400, soa("root.test"))
+            .record(DnsName::root(), 86_400, ns("a.root.test"))
+            .record(name("a.root.test"), 86_400, glue(ROOT)),
+    );
+    let half = servers(MemZone::new(name("half")).record(name("half"), 3600, soa("half"))).record(
+        name("www.half"),
+        300,
+        a([192, 0, 2, 6]),
+    );
+    let lab = Arc::new(
+        MemAuthority::new()
+            .serve(lab_ip(ROOT), root)
+            .serve(lab_ip(LIVE), half)
+            .quirks(
+                lab_ip(QUIET),
+                Quirks {
+                    silent: true,
+                    ..Quirks::default()
+                },
+            ),
+    );
+    let settings = settings();
+    let engine = Engine::new(
+        Hanging(Arc::clone(&lab)),
+        Arc::new(Infra::new(settings.recursion.infra)),
+        Arc::new(ServerTable::new(1_000, Duration::from_secs(900))),
+        Arc::new(Failures::new(FAILURE_MAX, FAILURE_BOUND)),
+        hints::parse(LAB_HINTS).expect("hints"),
+        &settings,
+    );
+    engine.prime().await.expect("primed");
+    (lab, engine)
+}
+
+fn quota(wall: Duration) -> Arc<Quota> {
+    Quota::for_client(
+        &WorkBudget {
+            wall,
+            ..WorkBudget::DEFAULT
+        },
+        Instant::now(),
+    )
+}
+
+#[tokio::test]
+async fn a_silent_server_a_short_clock_waited_on_goes_behind_a_live_one() {
+    // A client clock at most half the server's time-out ends every wait on a server never
+    // measured: the time waited moves it behind the live one, so a later query resolves.
+    let (lab, engine) = half().await;
+    let (quiet, live) = (lab_ip(QUIET), lab_ip(LIVE));
+    let wall = Duration::from_millis(300);
+    assert!(wall <= engine.servers.timeout(quiet, engine.settings.timeout) / 2);
+    let www = wire_name("www.half");
+    let ask = || engine.resolve_carrying(question(&www, types::A), false, Some(quota(wall)), None);
+    // One choice in 16 is at random: ask until the silent server was waited on.
+    for _ in 0..8 {
+        if lab.asked_of(quiet) > 0 {
+            break;
+        }
+        ask().await;
+    }
+    assert!(lab.asked_of(quiet) > 0);
+    assert!(
+        engine.servers.srtt_micros(quiet) > engine.servers.srtt_micros(live),
+        "the silent server goes behind"
+    );
+    let figures = engine.servers.figures(quiet, Instant::now());
+    assert!(figures.failures == 0 && !figures.down, "{figures:?}");
+    let mut answered = false;
+    for _ in 0..3 {
+        answered = matches!(ask().await.outcome, Outcome::Answered);
+        if answered {
+            break;
+        }
+    }
+    assert!(answered, "a later query resolves");
+}

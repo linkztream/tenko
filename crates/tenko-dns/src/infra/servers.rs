@@ -4,7 +4,8 @@
 //!
 //! - **Round-trip times.** The smoothed round-trip time is an EWMA with weight 1/8 (a
 //!   server never measured counts as the fastest, so it is measured first); a failure
-//!   doubles it, up to the longest attempt. The p50 and p99 come from the answers of the
+//!   doubles it, up to the longest attempt; a wait that a client query's clock ended raises
+//!   it to the time waited ([`ServerTable::waited`]). The p50 and p99 come from the answers of the
 //!   last minute (at most the last [`WINDOW`]).
 //! - **The timeout of an attempt** ([`ServerTable::timeout`]): four times the smoothed time,
 //!   at least [`MIN_TIMEOUT`], at most `[dns.recursion] timeout_ms`; half of that most for a
@@ -242,6 +243,20 @@ impl ServerTable {
         });
     }
 
+    /// An attempt to `address` that a client query's clock ended after `waited` without an
+    /// answer: the smoothed time rises to at least `waited`, and for an address never
+    /// measured to at least what keeps its attempt time (`longest` the `timeout_ms`); no
+    /// failure, no back-off.
+    pub fn waited(&self, address: IpAddr, waited: Duration, longest: Duration, now: Instant) {
+        let micros = |time: Duration| u64::try_from(time.as_micros()).unwrap_or(u64::MAX);
+        let unmeasured = micros(longest.max(MIN_TIMEOUT) / 8);
+        self.with(address, now, |figures| {
+            // A maximum, never a mean: short clocks can only raise it to what they waited.
+            let floor = if figures.srtt == 0 { unmeasured } else { 0 };
+            figures.srtt = figures.srtt.max(micros(waited)).max(floor);
+        });
+    }
+
     /// An attempt to `address` of `timeout` failed.
     pub fn failed(&self, address: IpAddr, timeout: Duration, now: Instant) {
         let ceiling = u64::try_from(timeout.as_micros()).unwrap_or(u64::MAX);
@@ -440,6 +455,35 @@ mod tests {
         let figures = table.figures(server, now);
         assert_eq!(figures.answers, 2);
         assert!(figures.p50.is_some() && figures.p99.is_some());
+    }
+
+    #[test]
+    fn a_wait_a_client_clock_ends_raises_the_time_to_what_was_waited() {
+        let table = ServerTable::new(4, Duration::from_secs(900));
+        let now = Instant::now();
+        let longest = Duration::from_secs(2);
+        let (live, dead, new) = (address(1), address(2), address(3));
+        let ms = Duration::from_millis;
+        table.answered(live, ms(20), now);
+        table.failed(dead, longest, now);
+        let srtt = |address| table.figures(address, now).srtt;
+        // Many short waits of one client: no mean, no doubling, no failure.
+        for _ in 0..1_000 {
+            table.waited(live, ms(5), longest, now);
+        }
+        assert_eq!(srtt(live), Some(ms(20)));
+        for _ in 0..1_000 {
+            table.waited(live, ms(30), longest, now);
+        }
+        assert_eq!(srtt(live), Some(ms(30)));
+        assert!(srtt(live) < srtt(dead), "the live server stays ahead");
+        let figures = table.figures(live, now);
+        assert!(figures.failures == 0 && !figures.down);
+        // An address never measured goes behind the measured one, its attempt time kept.
+        table.waited(new, ms(5), longest, now);
+        assert!(table.srtt_micros(new) > table.srtt_micros(live));
+        assert_eq!(table.timeout(new, longest), longest / 2);
+        assert_eq!(table.figures(new, now).failures, 0);
     }
 
     #[test]

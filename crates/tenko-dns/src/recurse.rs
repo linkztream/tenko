@@ -1829,8 +1829,15 @@ impl<A: Authority> Engine<A> {
                 if matches!(error, AuthorityError::Timeout) && deadline < now + timeout {
                     // The client query's clock, not the server's own time-out, ended the
                     // wait: that proves nothing about the server, so no failure for every
-                    // client (invariant 1); the exchange is still counted.
+                    // client (invariant 1); the exchange is still counted, and the time
+                    // waited without an answer is true of the server for any client.
                     self.count_authority(query.tcp, error.outcome());
+                    self.servers.waited(
+                        address,
+                        now.elapsed(),
+                        self.settings.timeout,
+                        Instant::now(),
+                    );
                 } else {
                     self.note_error(address, &error, timeout, query.tcp);
                 }
