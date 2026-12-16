@@ -3074,6 +3074,21 @@ impl Lab {
         })
         .await;
     }
+
+    /// The row `what` names written again unchanged, as [`Lab::touch`] writes it, before
+    /// `probe`'s next proposal.
+    async fn touch_before_next(&self, probe: &Probe, what: &str) {
+        let (table, key) = self.named(what);
+        let view = self.view().await;
+        let row = (view.get(&table, &key).expect("read")).unwrap_or_else(|| panic!("{what}"));
+        drop(view);
+        let (store, admin) = (Arc::clone(&self.store), self.admin.clone());
+        probe.before_next(Box::pin(async move {
+            let mut batch = WriteBatch::for_request(&admin);
+            batch.put(table, key, Bytes::from(row.value.to_vec()));
+            store.propose(batch).await.expect("written");
+        }));
+    }
 }
 
 /// Row Z1 (green on today's notice; a guard): the count only reads. An accepted notice
@@ -3493,18 +3508,7 @@ async fn z8_a_takeover_row_written_inside_the_silence_call_refuses_the_commit() 
     });
     let engine = lab.engine_over(Arc::clone(&probe) as Arc<dyn Store>, &lab.service);
     let calls = Silence::new(engine, Arc::clone(&lab.service), lab.writer.clone());
-    let (table, key) = lab.named("takeover");
-    let view = lab.view().await;
-    let value = (view.get(&table, &key).expect("read"))
-        .expect("a row")
-        .value;
-    drop(view);
-    let (store, admin) = (Arc::clone(&lab.store), lab.admin.clone());
-    probe.before_next(Box::pin(async move {
-        let mut batch = WriteBatch::for_request(&admin);
-        batch.put(table, key, Bytes::from(value.to_vec()));
-        store.propose(batch).await.expect("written");
-    }));
+    lab.touch_before_next(&probe, "takeover").await;
     assert_eq!(
         reason(calls.silence(&lab.cx(), lab.run, None).await),
         (STATE.to_owned(), Some("changed".to_owned()))
@@ -3592,6 +3596,37 @@ async fn z8_a_scope_row_grown_past_the_limit_refuses_the_commit_for_its_size() {
     lab.assert_pending().await;
 }
 
+/// N1's refusal of the notice for the row `what` names: 409 `migrate.takeover.state`,
+/// `reason=changed`, the scope's network or the zone's id, and the way on (the window
+/// cancelled and started again); no row, no deadline.
+async fn refused_as_changed(lab: &Lab, what: &str, result: Result<Notice, CodedError>) {
+    let error = result.expect_err(what);
+    let (key, name) = match what {
+        "scope" => ("scope", net(1).to_string()),
+        "forward" => ("zone", lab.forward.to_string()),
+        _ => ("zone", lab.reverse.to_string()),
+    };
+    assert_eq!(
+        (
+            error.code.as_ref(),
+            error.status,
+            error.params.get("reason").map(String::as_str),
+            error.params.get(key)
+        ),
+        (STATE, 409, Some("changed"), Some(&name)),
+        "{what}: {error:?}"
+    );
+    assert!(
+        error
+            .detail
+            .contains("cancel this window and start a new one"),
+        "{what}: {}",
+        error.detail
+    );
+    assert!(lab.row_states().await.iter().all(Option::is_none), "{what}");
+    assert_eq!(lab.deadlines().await, [None; 2], "{what}");
+}
+
 /// Row N1 (P2b's row to P0): a scope row, the forward zone's row or the reverse zone's row
 /// written after step 1 read it (here unchanged, at a new revision) refuses the notice with
 /// 409 `reason=changed` before Windows is told to be silent: no row, no deadline, nothing
@@ -3606,14 +3641,65 @@ async fn n1_a_scope_or_zone_changed_after_step_1_refuses_the_notice() {
         .await;
         lab.touch(what).await;
         let before = lab.revision().await;
-        let (code, status, params) = refusal(lab.notice().await);
-        assert_eq!(
-            (status, params.get("reason").map(String::as_str)),
-            (409, Some("changed")),
-            "{what}: {code} {params:?}"
-        );
+        refused_as_changed(&lab, what, lab.notice().await).await;
         assert_eq!(lab.revision().await, before, "{what}: nothing written");
-        assert!(lab.row_states().await.iter().all(Option::is_none), "{what}");
-        assert_eq!(lab.deadlines().await, [None; 2], "{what}");
     }
+}
+
+/// Row N1, a write inside the notice (revision 3.4, review 1 of P0, B1): the row written
+/// after the notice compared its revision and before its batch commits (the engine's store
+/// lets it in before its first proposal) refuses the notice too, because the revisions it
+/// compares are preconditions of its own batch.
+#[tokio::test]
+async fn n1_a_scope_or_zone_written_while_the_notice_runs_refuses_it() {
+    for what in ["scope", "forward", "reverse"] {
+        let lab = Lab::new(Setup {
+            scopes: 2,
+            ..Setup::default()
+        })
+        .await;
+        let probe = Arc::new(Probe {
+            inner: (*lab.store).clone(),
+            ..Probe::default()
+        });
+        let engine = lab.engine_over(Arc::clone(&probe) as Arc<dyn Store>, &lab.service);
+        let calls = Silence::new(engine, Arc::clone(&lab.service), lab.writer.clone());
+        lab.touch_before_next(&probe, what).await;
+        refused_as_changed(&lab, what, calls.notice(&lab.cx(), lab.run).await).await;
+    }
+}
+
+/// Row N2: the silence call refuses a note of more than `tenko_jobs::MAX_NOTE_BYTES` bytes
+/// (here in two-byte characters, so fewer characters than the bound) or one with a hidden
+/// character with 400 `sys.invalid_request`, as an override reason is refused, before any
+/// read: the run does not exist, and nothing is written. A note of exactly the bound in the
+/// same characters is the commit's note.
+#[tokio::test]
+async fn n2_the_silence_call_refuses_a_note_too_long_in_bytes_or_hidden() {
+    let lab = Lab::new(Setup::default()).await;
+    let max = "\u{e4}".repeat(tenko_jobs::MAX_NOTE_BYTES / 2);
+    assert_eq!(max.len(), tenko_jobs::MAX_NOTE_BYTES);
+    let before = lab.revision().await;
+    for note in [format!("{max}n"), "switched off\u{202e}".to_owned()] {
+        let (code, status, _) = refusal(
+            (lab.silence_calls())
+                .silence(&lab.cx(), DelegationId::generate(), Some(&note))
+                .await,
+        );
+        assert_eq!(
+            (code.as_str(), status),
+            ("sys.invalid_request", 400),
+            "{} bytes",
+            note.len()
+        );
+    }
+    assert_eq!(lab.revision().await, before, "nothing written");
+    lab.notice().await.expect("noticed");
+    lab.quiet().await;
+    lab.quiet().await;
+    (lab.silence_calls())
+        .silence(&lab.cx(), lab.run, Some(&max))
+        .await
+        .expect("committed");
+    lab.assert_committed().await;
 }
