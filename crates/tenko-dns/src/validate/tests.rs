@@ -5,3 +5,4 @@
 mod chain;
 mod proofs;
 mod vectors;
+mod verify_cost;

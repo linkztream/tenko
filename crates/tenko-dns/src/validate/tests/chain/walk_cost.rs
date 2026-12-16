@@ -544,7 +544,7 @@ async fn resolve(harness: &Harness, qname: &str, qtype: u16) -> (Vec<u8>, u16) {
 
 async fn judge(
     harness: &Harness,
-    fetch: &Counting<'_>,
+    fetch: &dyn KeyFetch,
     answer: &[u8],
     qname: &str,
     qtype: u16,
@@ -949,5 +949,144 @@ async fn walk_cost_with_one_of_two_servers_silent() {
     ] {
         cost(&spec, Denial::Nsec, false).await;
         cost(&spec, Denial::Nsec, true).await;
+    }
+}
+
+/// The answers of a walk's sub-queries by name and type.
+type Recorded = Vec<((Vec<u8>, u16), Vec<u8>)>;
+
+/// A [`KeyFetch`] that keeps every answer `inner` gives, for [`Replay`].
+struct Recording<'a> {
+    inner: &'a dyn KeyFetch,
+    seen: Mutex<Recorded>,
+}
+
+#[async_trait::async_trait]
+impl KeyFetch for Recording<'_> {
+    async fn fetch(&self, name: &DnsName, rtype: Rtype) -> Result<Fetched, FetchError> {
+        let fetched = self.inner.fetch(name, rtype).await?;
+        self.seen
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(((name.to_wire(), rtype.0), fetched.message.clone()));
+        Ok(fetched)
+    }
+}
+
+/// A [`KeyFetch`] that answers from a recording at once: the walk's own work alone.
+struct Replay(Recorded);
+
+#[async_trait::async_trait]
+impl KeyFetch for Replay {
+    async fn fetch(&self, name: &DnsName, rtype: Rtype) -> Result<Fetched, FetchError> {
+        let key = (name.to_wire(), rtype.0);
+        self.0
+            .iter()
+            .find(|(asked, _)| *asked == key)
+            .map(|(_, message)| Fetched {
+                message: message.clone(),
+                zone: name.clone(),
+            })
+            .ok_or(FetchError::Unreachable)
+    }
+}
+
+/// The validator's own time for one cold validation of `spec` (the sub-queries answered
+/// from a recording), median and p99 over `runs` fresh key tables, with the verifications
+/// it reports.
+async fn cpu_of(spec: &Spec, denial: Denial, runs: usize) -> (f64, f64, Validation) {
+    let lab = Lab::new(spec, denial, false);
+    let (qname, qtype) = (spec.qname.as_str(), spec.qtype);
+    let first = harness_over(lab.authority(), &lab.root_keys).await;
+    let (answer, _) = resolve(&first, qname, qtype).await;
+    let engine_fetch = EngineFetch::new(Arc::clone(&first.engine));
+    let counting = Counting::new(&engine_fetch, &lab);
+    let recording = Recording {
+        inner: &counting,
+        seen: Mutex::default(),
+    };
+    judge(
+        &first,
+        &recording,
+        &answer,
+        qname,
+        qtype,
+        ValidationCaps::DEFAULT,
+    )
+    .await;
+    let replay = Replay(
+        recording
+            .seen
+            .into_inner()
+            .unwrap_or_else(PoisonError::into_inner),
+    );
+    let mut times = Vec::with_capacity(runs);
+    let mut last = None;
+    for _ in 0..runs {
+        let fresh = harness_over(lab.authority(), &lab.root_keys).await;
+        let start = std::time::Instant::now();
+        let validation = judge(
+            &fresh,
+            &replay,
+            &answer,
+            qname,
+            qtype,
+            ValidationCaps::DEFAULT,
+        )
+        .await;
+        times.push(start.elapsed());
+        last = Some(validation);
+    }
+    times.sort_unstable();
+    let micros = |index: usize| times[index].as_secs_f64() * 1e6;
+    (
+        micros(runs / 2),
+        micros(runs * 99 / 100),
+        last.expect("a run"),
+    )
+}
+
+#[tokio::test]
+#[ignore = "a measurement, not a check; run by hand in the release profile; runner: bench/README.md"]
+async fn the_cpu_time_of_one_cold_validation() {
+    let long = ones("a", 125, "y.x");
+    let specs = [
+        Spec {
+            what: "www two levels deep, signed".to_owned(),
+            zones: vec![signed("test"), signed("example.test")],
+            data: vec![
+                ("www.example.test".to_owned(), address()),
+                ("mail.example.test".to_owned(), address()),
+            ],
+            qname: "www.example.test".to_owned(),
+            qtype: A,
+            sibling: "mail.example.test".to_owned(),
+            state: SecurityState::Secure,
+        },
+        reverse(64, true),
+        reverse(124, true),
+        Spec {
+            what: "127 labels, signed, no cut below y.x".to_owned(),
+            zones: vec![signed("x"), signed("y.x")],
+            data: vec![(long.clone(), txt())],
+            qname: long.clone(),
+            qtype: TXT,
+            sibling: long,
+            state: SecurityState::Secure,
+        },
+    ];
+    println!(
+        "ECDSA P-256 zones; microseconds; caps MAX_FETCHES {MAX_FETCHES}, per_query {}",
+        ValidationCaps::DEFAULT.per_query
+    );
+    println!("| case | denial | median | p99 | state | verifications |");
+    for spec in &specs {
+        for denial in [Denial::Nsec, Denial::Nsec3] {
+            let (median, p99, validation) = cpu_of(spec, denial, 50).await;
+            println!(
+                "| {} | {denial:?} | {median:.0} | {p99:.0} | {:?} | {} |",
+                spec.what, validation.state, validation.verifications
+            );
+        }
     }
 }
