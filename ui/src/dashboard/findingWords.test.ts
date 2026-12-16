@@ -170,7 +170,7 @@ describe("findingEvidence", () => {
   });
 
   it("words a takeover finding by its code and case, and one without a case by its code", () => {
-    const evidence = "push 2026-10-09T12:00:00Z seq 2: bindings not read";
+    const evidence = "dhcp1: push 2026-10-09T12:00:00Z seq 2, bindings not read";
     const window = finding({
       kind: "health",
       source: "health",
@@ -180,10 +180,17 @@ describe("findingEvidence", () => {
     expect(findingEvidence(window).text).toBe(
       `Tenko does not serve the scope, and it is not proven that Windows answers it, since 2026-10-09T12:00:00Z: the takeover window is open and rolls back at 2026-10-09T12:10:00Z unless it is committed. Pushes: ${evidence}.`,
     );
-    const gone = finding({ kind: "health", source: "health", code: "migrate.takeover.both_silent", params: { case: "scope_off", silent_since: "2026-10-09T12:00:00Z" } });
-    expect(findingEvidence(gone).text).toBe(
-      "Tenko does not serve the scope, and it is not proven that Windows answers it, since 2026-10-09T12:00:00Z: Tenko's scope is disabled or deleted after the takeover. Pushes: .",
+    // No mirror left: the server sends the evidence "none"; the time is the commit's.
+    const gone = finding({ kind: "health", source: "health", code: "migrate.takeover.both_silent", params: { case: "scope_off", silent_since: "2026-10-09T12:00:00Z", evidence: "none" } });
+    expect(findingEvidence(gone).text).toMatch(/^Tenko does not serve the scope, and it is not proven that Windows answers it/);
+    expect(findingEvidence(gone).text).toContain("after the takeover committed at 2026-10-09T12:00:00Z");
+    expect(findingEvidence(gone).text).toMatch(/ none\.$/);
+    const behind = finding({ kind: "health", source: "health", code: "migrate.takeover.both_silent", params: { case: "behind", silent_since: "2026-10-09T11:00:00Z", evidence } });
+    expect(findingEvidence(behind).text).toMatch(
+      /^Tenko's DHCP role has not loaded the scope's latest change, so it is not known whether Tenko serves the scope, and it is not proven that Windows answers it/,
     );
+    expect(findingEvidence(behind).text).not.toContain("2026-10-09T11:00:00Z");
+    expect(findingEvidence(behind).text).toContain(evidence);
     const answer = finding({ kind: "health", source: "health", code: "migrate.mirror.scope_active", params: { case: "two_answer", mirrors: "dhcp1 (0a792b05)", evidence } });
     expect(findingEvidence(answer).text).toMatch(/^Tenko serves the scope and the Windows servers dhcp1 \(0a792b05\) have an interface of it bound/);
     const older = finding({ kind: "health", source: "health", code: "migrate.mirror.scope_active", params: { mirrors: "dhcp1 (0a792b05)" } });

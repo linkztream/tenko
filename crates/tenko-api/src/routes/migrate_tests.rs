@@ -666,7 +666,8 @@ async fn the_management_operations_answer_with_their_codes() {
 }
 
 // ---------------------------------------------------------------------------------------
-// The takeover findings in the status (WP14.2, T4f-a, rows O1 and O2)
+// The takeover findings in the status (WP14.2, T4f-a, rows O1, O2 and O5, and the texts of
+// section 4)
 
 /// The record of a takeover job that succeeded at `at`, its step 1 naming Tenko's scope
 /// `prefix` and the window mirror `mirror`.
@@ -735,12 +736,13 @@ fn committed_job(
     }
 }
 
-/// Records a takeover of `mirror` committed at `at` for `192.0.2.0/24`, as the commit leaves
-/// it, with its job's record (step 1's output naming Tenko's scope), and Tenko's scope
-/// disabled by a person at `disabled`.
+/// Records a takeover of `mirror` (with its failover `partner`) committed at `at` for
+/// `192.0.2.0/24`, as the commit leaves it, with its job's record (step 1's output naming
+/// Tenko's scope), and Tenko's scope disabled by a person at `disabled`.
 async fn put_committed_takeover(
     harness: &Harness,
     mirror: tenko_core::MirrorId,
+    partner: Option<tenko_core::MirrorId>,
     at: tenko_core::Timestamp,
     disabled: tenko_core::Timestamp,
 ) -> tenko_core::TakeoverId {
@@ -748,7 +750,10 @@ async fn put_committed_takeover(
         PrefixId, RequestCtx, SystemComponent, UserId,
         dhcp::{DdnsPolicy, Scope, tables::SCOPES},
         ipam::Stamp,
-        migrate::{Takeover, TakeoverCounts, TakeoverId, TakeoverState, tables::TAKEOVERS},
+        migrate::{
+            Takeover, TakeoverCounts, TakeoverId, TakeoverPartner, TakeoverState, tables::TAKEOVERS,
+        },
+        serde_util::HexBytes,
     };
 
     let by = RequestCtx::system(SystemComponent::Api);
@@ -778,7 +783,11 @@ async fn put_committed_takeover(
         sequence: 1,
         state: TakeoverState::Done,
         counts: TakeoverCounts::default(),
-        partner: None,
+        partner: partner.map(|mirror| TakeoverPartner {
+            mirror,
+            sequence: 1,
+            leases_hash: HexBytes(Vec::new()),
+        }),
         job: job_id,
         at,
         by: UserId::generate(),
@@ -800,7 +809,8 @@ async fn put_committed_takeover(
 
 /// Row O1: `both_silent` in the status: one warning per (code, case) with the English text
 /// of the case, its mirrors by name and id, its scopes, takeovers and evidence, and its
-/// times in the `Timestamp` form; a param without a value is left out.
+/// times in the `Timestamp` form; a param without a value is left out, and no warning
+/// carries `raised_at` (O5). The evidence text names its mirror.
 #[tokio::test]
 async fn o1_a_takeover_finding_carries_its_case_scopes_and_evidence() {
     let (harness, admin) = harness().await;
@@ -814,12 +824,12 @@ async fn o1_a_takeover_finding_carries_its_case_scopes_and_evidence() {
     let takeover = put_committed_takeover(
         &harness,
         id.parse().expect("a mirror id"),
+        None,
         committed,
         committed,
     )
     .await;
     later(&harness, 120);
-    let raised = harness.env.clock.now();
     let status = harness
         .call("GET", "/system/status", Cookie(&admin), None)
         .await;
@@ -849,9 +859,8 @@ async fn o1_a_takeover_finding_carries_its_case_scopes_and_evidence() {
             "count": "1",
             "scopes": "192.0.2.0/24",
             "takeovers": takeover.to_string(),
-            "evidence": format!("push {pushed} seq 1: bindings not read"),
+            "evidence": format!("dc1: push {pushed} seq 1, bindings not read"),
             "silent_since": committed.to_string(),
-            "raised_at": raised.to_string(),
         })
     );
 }
@@ -891,4 +900,305 @@ fn o2_the_level_of_both_silent_follows_its_severity() {
         health_level(&active.code, &active.params),
         FindingLevel::Act
     );
+}
+
+/// The warning of `code` in the status, with its `detail` and `params`.
+async fn status_warning_of(harness: &Harness, admin: &str, code: &str) -> serde_json::Value {
+    let status = harness
+        .call("GET", "/system/status", Cookie(admin), None)
+        .await;
+    status.assert_status(200);
+    status.body["warnings"]
+        .as_array()
+        .expect("warnings")
+        .iter()
+        .find(|warning| warning["code"] == code)
+        .unwrap_or_else(|| panic!("{code} in {:?}", status.body["warnings"]))
+        .clone()
+}
+
+/// The English source text of `key` in `ui/i18n/en.d/dashboard.xlf`, read as the UI sources
+/// are read in `routes/i18n/tests.rs`.
+fn dashboard_unit(key: &str) -> String {
+    let file =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../ui/i18n/en.d/dashboard.xlf");
+    let bytes = std::fs::read(&file).unwrap_or_else(|error| panic!("{}: {error}", file.display()));
+    crate::i18n::xliff::read(&bytes)
+        .expect("dashboard.xlf reads")
+        .units
+        .into_iter()
+        .find(|unit| unit.id == key)
+        .and_then(|unit| unit.source)
+        .unwrap_or_else(|| panic!("no unit {key} in dashboard.xlf"))
+}
+
+/// `template` with each `{name}` replaced by the param `name` in one pass, so that a value
+/// is never read as a placeholder; an unknown placeholder stays.
+fn fill(template: &str, params: &serde_json::Value) -> String {
+    let mut out = String::new();
+    let mut rest = template;
+    while let Some(open) = rest.find('{') {
+        out.push_str(&rest[..open]);
+        let after = &rest[open + 1..];
+        let Some(close) = after.find('}') else {
+            out.push_str(&rest[open..]);
+            return out;
+        };
+        let name = &after[..close];
+        match params.get(name).and_then(serde_json::Value::as_str) {
+            Some(value) => out.push_str(value),
+            None => out.push_str(&rest[open..=open + 1 + close]),
+        }
+        rest = &after[close + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Row O5: no warning carries `raised_at`, also when Tenko's scope was disabled long after
+/// the commit; `silent_since` is the commit.
+#[tokio::test]
+async fn o5_no_warning_carries_raised_at() {
+    let (harness, admin) = harness().await;
+    let (id, _) = mirror(&harness, &admin, "dc1").await;
+    let committed = harness.env.clock.now();
+    later(&harness, 300);
+    put_committed_takeover(
+        &harness,
+        id.parse().expect("a mirror id"),
+        None,
+        committed,
+        harness.env.clock.now(),
+    )
+    .await;
+    later(&harness, 200);
+    let warning = status_warning_of(&harness, &admin, "migrate.takeover.both_silent").await;
+    assert_eq!(warning["params"]["silent_since"], committed.to_string());
+    assert_eq!(warning["params"].get("raised_at"), None, "{warning}");
+}
+
+/// Section 2 evidence text and row O1: the texts of a pair each name their mirror, so the two
+/// can be told apart: one with its push, one with no push on this node.
+#[tokio::test]
+async fn o1_the_evidence_of_a_pair_names_each_mirror() {
+    let (harness, admin) = harness().await;
+    let (first, token) = mirror(&harness, &admin, "dc1").await;
+    let (second, _) = mirror(&harness, &admin, "dc2").await;
+    let pushed = harness.env.clock.now();
+    push(&harness, &first, &token, snapshot(1), &[])
+        .await
+        .assert_status(200);
+    later(&harness, 10);
+    let committed = harness.env.clock.now();
+    put_committed_takeover(
+        &harness,
+        first.parse().expect("a mirror id"),
+        Some(second.parse().expect("a mirror id")),
+        committed,
+        committed,
+    )
+    .await;
+    later(&harness, 120);
+    let warning = status_warning_of(&harness, &admin, "migrate.takeover.both_silent").await;
+    let evidence = warning["params"]["evidence"].as_str().expect("evidence");
+    let mut parts: Vec<&str> = evidence.split("; ").collect();
+    parts.sort_unstable();
+    assert_eq!(parts.len(), 2, "{evidence}");
+    assert_eq!(
+        parts[0],
+        format!("dc1: push {pushed} seq 1, bindings not read"),
+        "{evidence}"
+    );
+    assert!(
+        parts[1].starts_with("dc2: no push on this node since "),
+        "{evidence}"
+    );
+}
+
+/// Section 2 evidence text (B10): a `both_silent` finding with no mirror left carries the
+/// evidence "none"; the mirror-only codes carry no `evidence` param.
+#[tokio::test]
+async fn o1_none_without_a_mirror_and_no_evidence_for_the_mirror_codes() {
+    use tenko_core::migrate::tables::MIRRORS;
+
+    let (harness, admin) = harness().await;
+    let (id, _) = mirror(&harness, &admin, "dc1").await;
+    let committed = harness.env.clock.now();
+    put_committed_takeover(
+        &harness,
+        id.parse().expect("a mirror id"),
+        None,
+        committed,
+        committed,
+    )
+    .await;
+    // Fabricated: the mirror row removed, as a delete under the override leaves it.
+    let mirror_id: tenko_core::MirrorId = id.parse().expect("a mirror id");
+    let mut batch = tenko_store::WriteBatch::for_request(&tenko_core::RequestCtx::system(
+        tenko_core::SystemComponent::Api,
+    ));
+    batch.delete_typed(&MIRRORS, &mirror_id);
+    harness.env.store.propose(batch).await.expect("written");
+    later(&harness, 120);
+    let warning = status_warning_of(&harness, &admin, "migrate.takeover.both_silent").await;
+    assert_eq!(warning["params"]["evidence"], "none", "{warning}");
+
+    let reply = harness
+        .call(
+            "POST",
+            "/migrate/mirrors",
+            Cookie(&admin),
+            Some(&json!({ "name": "dc2", "kind": "windows-dhcp", "token_expires_in_days": 7 })),
+        )
+        .await;
+    reply.assert_status(201);
+    let expiring = status_warning_of(&harness, &admin, "migrate.mirror.token_expiring").await;
+    assert_eq!(expiring["params"].get("evidence"), None, "{expiring}");
+}
+
+/// Row N1's text: a mirror whose name contains "{evidence}" is printed as it is: the detail
+/// equals its unit in `dashboard.xlf` with the params put in, in one pass.
+#[tokio::test]
+async fn n1_a_mirror_name_with_a_placeholder_is_printed_as_it_is() {
+    let (harness, admin) = harness().await;
+    let (id, token) = mirror(&harness, &admin, "dc{evidence}").await;
+    let committed = harness.env.clock.now();
+    put_committed_takeover(
+        &harness,
+        id.parse().expect("a mirror id"),
+        None,
+        committed,
+        committed,
+    )
+    .await;
+    later(&harness, 601);
+    push(&harness, &id, &token, snapshot(1), &[])
+        .await
+        .assert_status(200);
+    let warning = status_warning_of(&harness, &admin, "migrate.takeover.not_stopped").await;
+    let unit = dashboard_unit("dashboard.finding.health.migrate.takeover.not_stopped");
+    assert!(
+        warning["params"]["mirrors"]
+            .as_str()
+            .is_some_and(|mirrors| mirrors.starts_with("dc{evidence}")),
+        "{warning}"
+    );
+    assert_eq!(
+        warning["detail"],
+        fill(&unit, &warning["params"]),
+        "{warning}"
+    );
+}
+
+/// Section 4, row B5: the text names the commit ("after the takeover committed at"), not the
+/// start of a silence, since Tenko may have served in between.
+#[tokio::test]
+async fn b5_the_text_names_the_commit() {
+    let (harness, admin) = harness().await;
+    let (id, _) = mirror(&harness, &admin, "dc1").await;
+    let committed = harness.env.clock.now();
+    later(&harness, 300);
+    put_committed_takeover(
+        &harness,
+        id.parse().expect("a mirror id"),
+        None,
+        committed,
+        harness.env.clock.now(),
+    )
+    .await;
+    later(&harness, 120);
+    let warning = status_warning_of(&harness, &admin, "migrate.takeover.both_silent").await;
+    let detail = warning["detail"].as_str().expect("detail");
+    assert!(
+        detail.contains(&format!("after the takeover committed at {committed}")),
+        "{detail}"
+    );
+    assert!(!detail.contains(&format!("since {committed}")), "{detail}");
+}
+
+/// Section 4: the cases' templates. B5's causes name the commit; B6 counts from
+/// `silent_since`; `behind` and `unknown` start with their own claim, and `behind` names no
+/// time and ends with the evidence.
+#[test]
+fn section_4_the_texts_of_b5_b6_behind_and_unknown() {
+    use tenko_core::migrate::findings::TAKEOVER_BOTH_SILENT as BS;
+    use tenko_migrate::mirror::findings::cases;
+
+    for case in [cases::SCOPE_OFF, cases::NOT_SERVING] {
+        let text = super::finding_text(BS, Some(case));
+        assert!(
+            text.contains("after the takeover committed at {silent_since}"),
+            "{case}: {text}"
+        );
+    }
+    let reverting = super::finding_text(BS, Some(cases::REVERTING));
+    assert!(
+        reverting.contains("while the takeover is being reverted (counted from {silent_since})"),
+        "{reverting}"
+    );
+    let behind = super::finding_text(BS, Some(cases::BEHIND));
+    assert!(
+        behind.starts_with(
+            "Tenko's DHCP role has not loaded the scope's latest change, so it is not known \
+             whether Tenko serves the scope, and it is not proven that Windows answers it"
+        ),
+        "{behind}"
+    );
+    assert!(!behind.contains("{silent_since}"), "{behind}");
+    assert!(
+        behind.trim_end_matches('.').ends_with("{evidence}"),
+        "{behind}"
+    );
+    let unknown = super::finding_text(BS, Some(cases::UNKNOWN));
+    assert!(
+        unknown.starts_with(
+            "Tenko cannot read whether it serves the scope (its record is unreadable), and it \
+             is not proven that Windows answers it"
+        ),
+        "{unknown}"
+    );
+}
+
+/// Section 4: each English text of the route equals its unit in `ui/i18n/en.d/dashboard.xlf`,
+/// one per (code, case), 14 keys.
+#[test]
+fn section_4_the_route_texts_equal_their_units() {
+    use tenko_core::migrate::findings::{
+        MIRROR_SCOPE_ACTIVE as SA, TAKEOVER_BOTH_SILENT as BS, TAKEOVER_NOT_STOPPED as NS,
+    };
+    use tenko_migrate::mirror::findings::cases;
+
+    let mut keys: Vec<(&str, Option<&str>)> = [
+        cases::WINDOW,
+        cases::ROLLING_BACK,
+        cases::STUCK,
+        cases::ROLLED_BACK,
+        cases::SCOPE_OFF,
+        cases::NOT_SERVING,
+        cases::BEHIND,
+        cases::UNKNOWN,
+        cases::REVERTING,
+        cases::REVERTED,
+    ]
+    .into_iter()
+    .map(|case| (BS, Some(case)))
+    .collect();
+    keys.extend(
+        [cases::WINDOW, cases::TWO_ANSWER, cases::UNREAD]
+            .into_iter()
+            .map(|case| (SA, Some(case))),
+    );
+    keys.push((NS, None));
+    assert_eq!(keys.len(), 14);
+    for (code, case) in keys {
+        let key = match case {
+            Some(case) => format!("dashboard.finding.health.{code}.{case}"),
+            None => format!("dashboard.finding.health.{code}"),
+        };
+        assert_eq!(
+            super::finding_text(code, case),
+            dashboard_unit(&key),
+            "{key}"
+        );
+    }
 }

@@ -1,9 +1,10 @@
 //! The takeover findings (WP14.2, package T4f-a) as the frozen contract states them, one test
 //! per row: `migrate.takeover.both_silent` (rows B1-B10), `migrate.mirror.scope_active`
 //! (A1-A6), `migrate.takeover.not_stopped` (N1, N2), the gauge and the shape of a finding
-//! (O3, O5, O6) and the failure rows F1-F8. The status route's params and levels (O1, O2) are
-//! tested in `tenko-api` (`routes/migrate_tests.rs`), the finding index's identity (O4) in
-//! `tenko-ipam` (`tests/takeover_finding_id.rs`).
+//! (O3, O6), the failure rows F1-F8, and the definitions of section 2 that revision 5.3
+//! changed (T, `fresh`, `answers`, R, store errors). The status route's params, texts and
+//! levels (O1, O2, O5) are tested in `tenko-api` (`routes/migrate_tests.rs`), the finding
+//! index's identity (O4) in `tenko-ipam` (`tests/takeover_finding_id.rs`).
 //!
 //! The tests drive the real store, the real job engine with the takeover job's own step
 //! handlers, the real notice, silence call and rollback, the real mirror service with its
@@ -12,8 +13,9 @@
 //! a helper named `fabricate_*` writes it directly, and the test's doc line says so: a
 //! `Failed` job of a `silencing` row (B3), a deleted or corrupt job record (B5 `unknown`), a
 //! revert job (B6, N2: T4d is not built), a `reverted` row (B7), rows of two windows (O6), a
-//! store whose reads fail (F8), and a mirror row removed as a delete under the override
-//! leaves it (B10: the override is package a2).
+//! store whose reads fail (F8), a second row of one scope (R), a deleted mirror row written
+//! back (F7), and a mirror row removed as a delete under the override leaves it (B10: the
+//! override is package a2).
 //!
 //! Not tested here (lab only): T39a, T43, T43r, T44r-b of the lab README; A2's "unless
 //! Windows' authorization stops it"; the failover claim behind "every" (K10); the role's
@@ -67,7 +69,7 @@ use tenko_jobs::{
 };
 use tenko_migrate::{
     mirror::{
-        Evidence, Finding, MirrorPatch, MirrorService, PushFact, RoleStatus, body,
+        Evidence, Finding, MirrorError, MirrorPatch, MirrorService, PushFact, RoleStatus, body,
         findings::cases,
         service::{Decoded, NewMirror, register_metrics},
     },
@@ -79,8 +81,9 @@ use tenko_migrate::{
     },
 };
 use tenko_store::{
-    ChangeStream, Committed, DerivedIndex, Leadership, MemStore, ReadConsistency, ReadView,
-    ReadViewExt as _, Store, StoreError, StoreStatus, WatchFilter, WriteBatch,
+    ChangeStream, Committed, CounterKey, DerivedIndex, KeyRange, Leadership, MemStore,
+    ReadConsistency, ReadView, ReadViewExt as _, Store, StoreError, StoreStatus, TableName,
+    Versioned, WatchFilter, WriteBatch,
 };
 
 const FIXTURE: &str = include_str!("../../tenko-core/tests/fixtures/mirror/snapshot.json");
@@ -134,6 +137,15 @@ fn inside(m: usize, bound: bool) -> IrBinding {
     let last = 1 + u8::try_from(m).expect("two mirrors");
     IrBinding {
         address: IpAddr::V4(addr(0, last)),
+        bound,
+    }
+}
+
+/// Mirror `m`'s second interface outside the window's scopes (a server of a relayed scope).
+fn second(m: usize, bound: bool) -> IrBinding {
+    let last = 31 + u8::try_from(m).expect("two mirrors");
+    IrBinding {
+        address: IpAddr::from([192, 0, 2, last]),
         bound,
     }
 }
@@ -232,6 +244,108 @@ impl Store for Failing {
     }
 }
 
+/// Which reads of a table a [`Picky`] store fails.
+#[derive(Clone, PartialEq, Eq)]
+enum Reads {
+    Every,
+    Scans,
+    /// The reads of one key.
+    Key(Vec<u8>),
+}
+
+/// The tables whose reads fail once armed, with the reads that fail.
+type Armed = Arc<Mutex<Vec<(TableName, Reads)>>>;
+
+/// A store whose views open, and then fail the armed reads (section 2 "store errors", F8: a
+/// read inside the call, not the opening of the view).
+struct Picky {
+    inner: Arc<dyn Store>,
+    armed: Armed,
+}
+
+struct PickyView {
+    inner: Arc<dyn ReadView>,
+    armed: Armed,
+}
+
+impl PickyView {
+    fn check(&self, table: &TableName, key: Option<&[u8]>) -> Result<(), StoreError> {
+        let armed = self.armed.lock().unwrap_or_else(PoisonError::into_inner);
+        if armed.iter().any(|(name, reads)| {
+            name == table
+                && match reads {
+                    Reads::Every => true,
+                    Reads::Scans => key.is_none(),
+                    Reads::Key(one) => key == Some(one.as_slice()),
+                }
+        }) {
+            return Err(StoreError::Timeout);
+        }
+        Ok(())
+    }
+}
+
+impl ReadView for PickyView {
+    fn revision(&self) -> Revision {
+        self.inner.revision()
+    }
+
+    fn get(&self, table: &TableName, key: &[u8]) -> Result<Option<Versioned>, StoreError> {
+        self.check(table, Some(key))?;
+        self.inner.get(table, key)
+    }
+
+    fn scan(
+        &self,
+        table: &TableName,
+        range: KeyRange,
+        limit: usize,
+        reverse: bool,
+    ) -> Result<Vec<(Bytes, Versioned)>, StoreError> {
+        self.check(table, None)?;
+        self.inner.scan(table, range, limit, reverse)
+    }
+
+    fn counter(&self, counter: &CounterKey) -> Result<u64, StoreError> {
+        self.inner.counter(counter)
+    }
+}
+
+#[async_trait::async_trait]
+impl Store for Picky {
+    async fn propose(&self, batch: WriteBatch) -> Result<Committed, StoreError> {
+        self.inner.propose(batch).await
+    }
+
+    async fn read(&self, consistency: ReadConsistency) -> Result<Arc<dyn ReadView>, StoreError> {
+        let inner = self.inner.read(consistency).await?;
+        Ok(Arc::new(PickyView {
+            inner,
+            armed: Arc::clone(&self.armed),
+        }))
+    }
+
+    fn watch(
+        &self,
+        from: Option<Revision>,
+        filter: WatchFilter,
+    ) -> Result<ChangeStream, StoreError> {
+        self.inner.watch(from, filter)
+    }
+
+    fn register_index(&self, index: Arc<dyn DerivedIndex>) -> Result<(), StoreError> {
+        self.inner.register_index(index)
+    }
+
+    fn status(&self) -> StoreStatus {
+        self.inner.status()
+    }
+
+    fn leadership(&self) -> tokio::sync::watch::Receiver<Option<Leadership>> {
+        self.inner.leadership()
+    }
+}
+
 /// The window's run row with `RunWindow.jobs`, as the start route of T5 will write it.
 #[derive(Serialize)]
 struct RunRow<'a> {
@@ -251,13 +365,24 @@ struct WindowRow<'a> {
     jobs: &'a [JobId],
 }
 
+/// The interfaces of each server besides its one outside the scopes ([`binding`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Interfaces {
+    /// None.
+    One,
+    /// One inside scope 0 ([`inside`]).
+    Inside,
+    /// A second one outside the scopes ([`second`]): scope 0 is relayed to two interfaces.
+    Relayed,
+}
+
 /// How a test's window is built.
 #[derive(Clone, Copy)]
 struct Setup {
     scopes: u16,
     paired: bool,
-    /// Each server also has an interface inside scope 0 ([`inside`]).
-    inside: bool,
+    /// Each server's interfaces.
+    interfaces: Interfaces,
     /// The mirror service reads the DHCP role's status (a node with the role).
     role: bool,
 }
@@ -267,7 +392,7 @@ impl Default for Setup {
         Self {
             scopes: 1,
             paired: false,
-            inside: false,
+            interfaces: Interfaces::One,
             role: true,
         }
     }
@@ -722,11 +847,13 @@ impl Lab {
 
     /// Mirror `m`'s interfaces, every one `bound` or not.
     fn bindings(&self, m: usize, bound: bool) -> Vec<IrBinding> {
-        if self.setup.inside {
-            vec![inside(m, bound), binding(m, bound)]
-        } else {
-            vec![binding(m, bound)]
+        let mut all = vec![binding(m, bound)];
+        match self.setup.interfaces {
+            Interfaces::One => {}
+            Interfaces::Inside => all.insert(0, inside(m, bound)),
+            Interfaces::Relayed => all.push(second(m, bound)),
         }
+        all
     }
 
     /// A push of every mirror while Windows serves: its interfaces bound.
@@ -811,6 +938,39 @@ impl Lab {
             batch.put_typed(&SCOPES, &prefix, &row).expect("scope");
         })
         .await;
+    }
+
+    /// A person edits the description of Tenko's scope `k` now; it stays enabled.
+    async fn edit_scope(&self, k: usize) {
+        let (mut row, _) = self.scope_row(k).await;
+        row.description = Some("edited".to_owned());
+        row.updated = Stamp::new(self.clock.now(), self.admin.principal.clone());
+        let prefix = self.prefixes[k];
+        self.write(|batch| {
+            batch.put_typed(&SCOPES, &prefix, &row).expect("scope");
+        })
+        .await;
+    }
+
+    /// Mirror `m`'s own freshness limit, `Mirror::stale_after_secs()`.
+    async fn stale_after(&self, m: usize) -> u64 {
+        let view = self.view().await;
+        let (mirror, _) =
+            (view.get_typed(&MIRRORS, &self.mirrors[m].0).expect("read")).expect("a mirror");
+        mirror.stale_after_secs()
+    }
+
+    /// The notice, a quiet push and a real cancel and rollback; the notice.
+    async fn rolled_back(&self) -> Notice {
+        let notice = self.notice().await.expect("noticed");
+        self.quiet().await;
+        self.engine
+            .cancel(self.jobs[0], &self.cx())
+            .await
+            .expect("cancel");
+        self.drive().await;
+        assert_eq!(self.row(0).await.state, TakeoverState::RolledBack, "setup");
+        notice
     }
 
     /// The notice, two quiet pushes and the commit; the row's `committed_at`.
@@ -1096,9 +1256,8 @@ async fn b4_rolled_back_until_a_restored_push() {
     assert_eq!(lab.code(BS).await, []);
 }
 
-/// Rows B5 and O5: after the commit a person disables Tenko's scope: case `scope_off`, an
-/// error, `silent_since` = the commit, `raised_at` = the scope row's change when that is
-/// later than S + 120 s.
+/// Row B5: after the commit a person disables Tenko's scope: case `scope_off`, an error,
+/// `silent_since` = the commit.
 #[tokio::test]
 async fn b5_scope_off_after_the_commit() {
     let lab = Lab::new(Setup::default()).await;
@@ -1110,7 +1269,6 @@ async fn b5_scope_off_after_the_commit() {
         [Finding {
             severity: Some("error"),
             silent_since: Some(committed),
-            raised_at: Some(secs(committed, 300)),
             ..lab.expected(BS, Some(cases::SCOPE_OFF))
         }]
     );
@@ -1128,8 +1286,9 @@ async fn b5_ends_when_the_run_is_closed() {
     assert_eq!(lab.code(BS).await, []);
 }
 
-/// Row B5: after the commit the role does not serve the scope (no status, not serving, or an
-/// image older than the scope row): case `not_serving`, an error.
+/// Row B5: after the commit the role does not serve the scope (no status, or not serving):
+/// case `not_serving`, an error; an image older than a scope row changed 120 s ago or more:
+/// case `behind` (section 2 T line 5), an error.
 #[tokio::test]
 async fn b5_not_serving_after_the_commit() {
     let lab = Lab::new(Setup::default()).await;
@@ -1147,14 +1306,6 @@ async fn b5_not_serving_after_the_commit() {
             "not serving",
             Some(status(false, Revision(u64::MAX), Timestamp::UNIX_EPOCH)),
         ),
-        (
-            "an older image",
-            Some(status(
-                true,
-                Revision(scope_rev.get() - 1),
-                Timestamp::UNIX_EPOCH,
-            )),
-        ),
     ] {
         lab.set_role(role);
         assert_eq!(
@@ -1163,15 +1314,33 @@ async fn b5_not_serving_after_the_commit() {
             "{what}"
         );
     }
+    lab.set_role(Some(status(
+        true,
+        Revision(scope_rev.get() - 1),
+        Timestamp::UNIX_EPOCH,
+    )));
+    assert_eq!(
+        lab.case(BS, Some(cases::BEHIND)).await,
+        [Finding {
+            case: Some(cases::BEHIND),
+            ..expected
+        }],
+        "an older image"
+    );
+    assert_eq!(
+        lab.case(BS, Some(cases::NOT_SERVING)).await,
+        [],
+        "an older image"
+    );
     lab.set_role(Some(status(true, scope_rev, Timestamp::UNIX_EPOCH)));
     assert_eq!(lab.code(BS).await, [], "the image of the scope row serves");
 }
 
 /// Row B5, fabricated (the job record deleted, made unreadable, or its step-1 output made
-/// unreadable): case `unknown`, an error.
+/// unreadable, or the scope row made unreadable): case `unknown`, an error.
 #[tokio::test]
 async fn b5_unknown_when_the_job_record_cannot_be_read() {
-    for how in ["deleted", "corrupt", "step 1 output"] {
+    for how in ["deleted", "corrupt", "step 1 output", "scope row"] {
         let lab = Lab::new(Setup::default()).await;
         let committed = lab.committed().await;
         let id = lab.jobs[0];
@@ -1192,10 +1361,21 @@ async fn b5_unknown_when_the_job_record_cannot_be_read() {
                 })
                 .await;
             }
-            _ => {
+            "step 1 output" => {
                 let mut job = lab.job_record(0).await;
                 job.steps[0].output = Some(HexBytes(vec![0xff, 0x00]));
                 lab.put_job(&job).await;
+            }
+            _ => {
+                let prefix = lab.prefixes[0];
+                lab.write(|batch| {
+                    batch.put(
+                        SCOPES.name().clone(),
+                        SCOPES.key(&prefix),
+                        Bytes::from_static(&[0xff, 0x00]),
+                    );
+                })
+                .await;
             }
         }
         lab.at(secs(committed, 120));
@@ -1365,7 +1545,7 @@ async fn a2_two_answer_when_tenko_serves_and_an_interface_is_bound() {
 #[tokio::test]
 async fn a2_the_interface_inside_the_scope_decides() {
     let lab = Lab::new(Setup {
-        inside: true,
+        interfaces: Interfaces::Inside,
         ..Setup::default()
     })
     .await;
@@ -1520,19 +1700,6 @@ async fn o3_the_gauge_counts_scopes_and_mirrors() {
     lab.restored().await;
     assert_eq!(Lab::gauge(&lab.service, &registry, SA).await, Some(1.0));
     assert_eq!(gauge_line(&registry, BS), Some(0.0));
-}
-
-/// Row O5: `raised_at` on `scope_off` is S + 120 s when the scope row changed before then.
-#[tokio::test]
-async fn o5_raised_at_is_s_plus_120_s_for_an_earlier_change() {
-    let lab = Lab::new(Setup::default()).await;
-    let committed = lab.committed().await;
-    lab.at(secs(committed, 10));
-    lab.disable_scope(0).await;
-    lab.at(secs(committed, 500));
-    let found = lab.case(BS, Some(cases::SCOPE_OFF)).await;
-    assert_eq!(found.len(), 1, "{found:?}");
-    assert_eq!(found[0].raised_at, Some(secs(committed, 120)));
 }
 
 /// Row O6, fabricated (one row's notice and job deadline moved earlier, as rows of two
@@ -1744,7 +1911,10 @@ async fn f6_a_disabled_mirror_keeps_its_evidence() {
     );
 }
 
-/// Row F7: the mirror's delete drops its evidence with it.
+/// Row F7: the mirror's delete drops its evidence with it. Fabricated (the deleted mirror
+/// row written back with its old bytes, as a restore of the row would): the mirror counts
+/// again, with no push on this node, so its bound push before the delete neither answers
+/// nor clears.
 #[tokio::test]
 async fn f7_a_delete_drops_the_evidence() {
     let lab = Lab::new(Setup::default()).await;
@@ -1752,11 +1922,37 @@ async fn f7_a_delete_drops_the_evidence() {
     lab.at(secs(committed, 10));
     lab.push(0, Some(vec![binding(0, true)])).await;
     assert_eq!(lab.case(SA, Some(cases::TWO_ANSWER)).await.len(), 1);
-    lab.service
-        .delete(&lab.admin, lab.mirrors[0].0)
-        .await
-        .expect("deleted");
+    let id = lab.mirrors[0].0;
+    let row = (lab.view().await.get(MIRRORS.name(), &MIRRORS.key(&id)))
+        .expect("read")
+        .expect("the mirror row")
+        .value;
+    lab.service.delete(&lab.admin, id).await.expect("deleted");
     assert_eq!(lab.code(SA).await, []);
+    lab.write(|batch| {
+        batch.put(MIRRORS.name().clone(), MIRRORS.key(&id), row);
+    })
+    .await;
+    assert_eq!(
+        lab.code(SA).await,
+        [],
+        "the row is back, its evidence is not"
+    );
+    lab.disable_scope(0).await;
+    lab.at(secs(committed, 200));
+    let found = lab.case(BS, Some(cases::SCOPE_OFF)).await;
+    assert_eq!(
+        found.len(),
+        1,
+        "the old bound push does not clear: {found:?}"
+    );
+    assert_eq!(
+        found[0].evidence,
+        [Evidence {
+            push: None,
+            ..lab.evidence(0)
+        }]
+    );
 }
 
 /// Rows F8 and O3, fabricated (a store whose reads fail): when the findings cannot be read,
@@ -1777,4 +1973,375 @@ async fn f8_a_failed_read_keeps_the_gauge() {
     failing.fail.store(true, Ordering::SeqCst);
     lab.at(secs(notice.silencing_at, 600));
     assert_eq!(Lab::gauge(&service, &registry, BS).await, Some(1.0));
+}
+
+// ---------------------------------------------------------------------------------------
+// Revision 5.3: the definitions of section 2 that changed
+
+/// Section 2 T line 3: after a start, a role that reports no status yet is not judged until
+/// 120 s after the service's start; at 120 s it is `not_serving`. A clock set back behind the
+/// start, or a held clock (K19), counts the 120 s as passed.
+#[tokio::test]
+async fn t3_no_status_is_not_judged_for_120_s_after_the_start() {
+    let mut lab = Lab::new(Setup::default()).await;
+    let committed = lab.committed().await;
+    lab.at(secs(committed, 500));
+    lab.restart();
+    lab.set_role(None);
+    let started = lab.started;
+    assert_eq!(lab.code(BS).await, [], "at the start");
+    lab.at(secs(started, 119));
+    assert_eq!(lab.code(BS).await, [], "119 s after the start");
+    let expected = Finding {
+        severity: Some("error"),
+        silent_since: Some(committed),
+        ..lab.expected(BS, Some(cases::NOT_SERVING))
+    };
+    lab.at(secs(started, 120));
+    assert_eq!(
+        lab.case(BS, Some(cases::NOT_SERVING)).await,
+        std::slice::from_ref(&expected),
+        "120 s after the start"
+    );
+    lab.at(back(started, 60));
+    assert_eq!(
+        lab.case(BS, Some(cases::NOT_SERVING)).await,
+        std::slice::from_ref(&expected),
+        "a clock set back behind the start"
+    );
+    lab.at(secs(started, 30));
+    let held = tenko_core::clock::testing::hold_jump(-3_600_000, started);
+    let found = lab.case(BS, Some(cases::NOT_SERVING)).await;
+    drop(held);
+    assert_eq!(found, [expected], "a held clock");
+}
+
+/// Section 2 T line 3 (`clock::passed`): a clock set back behind the role's own start ends
+/// its grace at once, rather than holding `not_judged` for as long as the step.
+#[tokio::test]
+async fn t3_a_clock_set_back_ends_the_role_grace_at_once() {
+    let lab = Lab::new(Setup::default()).await;
+    let committed = lab.committed().await;
+    let start = secs(committed, 500);
+    lab.at(start);
+    lab.set_role(Some(status(false, Revision(u64::MAX), start)));
+    assert_eq!(lab.code(BS).await, [], "the role started now");
+    lab.at(back(start, 60));
+    assert_eq!(
+        lab.case(BS, Some(cases::NOT_SERVING)).await,
+        [Finding {
+            severity: Some("error"),
+            silent_since: Some(committed),
+            ..lab.expected(BS, Some(cases::NOT_SERVING))
+        }],
+        "a clock set back behind the role's start"
+    );
+}
+
+/// Section 2 T line 5 and row B5: a person edits a committed scope while the role serves the
+/// image before the edit: nothing until 120 s after the row's change, then case `behind`, an
+/// error with `silent_since` = the commit; it ends when the role loads the edit.
+#[tokio::test]
+async fn t5_an_edit_with_the_image_behind() {
+    let lab = Lab::new(Setup::default()).await;
+    let committed = lab.committed().await;
+    let (_, before) = lab.scope_row(0).await;
+    lab.set_role(Some(status(true, before, Timestamp::UNIX_EPOCH)));
+    let edited = secs(committed, 300);
+    lab.at(edited);
+    assert_eq!(
+        lab.code(BS).await,
+        [],
+        "setup: the role serves the scope row"
+    );
+    lab.edit_scope(0).await;
+    let (_, after) = lab.scope_row(0).await;
+    assert!(
+        after.get() > before.get(),
+        "setup: the edit is a new revision"
+    );
+    assert_eq!(lab.code(BS).await, [], "at the edit");
+    lab.at(secs(edited, 119));
+    assert_eq!(lab.code(BS).await, [], "119 s after the edit");
+    lab.at(secs(edited, 120));
+    assert_eq!(
+        lab.code(BS).await,
+        [Finding {
+            severity: Some("error"),
+            silent_since: Some(committed),
+            ..lab.expected(BS, Some(cases::BEHIND))
+        }],
+        "120 s after the edit"
+    );
+    lab.set_role(Some(status(true, after, Timestamp::UNIX_EPOCH)));
+    assert_eq!(lab.code(BS).await, [], "the role loaded the edit");
+}
+
+/// Section 2 `fresh`, rows B4 and K16: a restore clears `rolled_back` while its push is no
+/// older than the mirror's `stale_after_secs()`, exactly at the limit included; one second
+/// later `rolled_back` is back.
+#[tokio::test]
+async fn b4_a_restore_counts_until_the_mirror_is_stale() {
+    let lab = Lab::new(Setup::default()).await;
+    let notice = lab.rolled_back().await;
+    lab.restored().await;
+    let pushed = lab.clock.now();
+    let limit = lab.stale_after(0).await;
+    lab.at(secs(pushed, limit));
+    assert_eq!(lab.code(BS).await, [], "at the limit");
+    lab.at(secs(pushed, limit + 1));
+    assert_eq!(
+        lab.case(BS, Some(cases::ROLLED_BACK)).await,
+        [Finding {
+            severity: Some("error"),
+            silent_since: Some(notice.silencing_at),
+            ..lab.expected(BS, Some(cases::ROLLED_BACK))
+        }],
+        "past the limit"
+    );
+}
+
+/// Section 2 `fresh`, row A1: in the open window a restore is `scope_active` case `window`
+/// up to the limit; past it B1 takes over.
+#[tokio::test]
+async fn a1_gives_way_to_b1_when_the_restore_is_stale() {
+    let lab = Lab::new(Setup::default()).await;
+    lab.notice().await.expect("noticed");
+    lab.quiet().await;
+    lab.restored().await;
+    let pushed = lab.clock.now();
+    let limit = lab.stale_after(0).await;
+    lab.at(secs(pushed, limit));
+    assert_eq!(
+        lab.case(SA, Some(cases::WINDOW)).await.len(),
+        1,
+        "at the limit"
+    );
+    assert_eq!(lab.code(BS).await, [], "at the limit");
+    lab.at(secs(pushed, limit + 1));
+    assert_eq!(lab.code(SA).await, [], "past the limit");
+    assert_eq!(
+        lab.case(BS, Some(cases::WINDOW)).await.len(),
+        1,
+        "past the limit"
+    );
+}
+
+/// Section 2 `fresh` (not `clock::passed`): while the clock is held and the pushes keep
+/// coming, a restored row stays cleared, also when the hold lasts longer than the limit.
+#[tokio::test]
+async fn a_held_clock_does_not_end_a_restore() {
+    let lab = Lab::new(Setup::default()).await;
+    lab.rolled_back().await;
+    lab.restored().await;
+    let limit = lab.stale_after(0).await;
+    lab.later(10);
+    let held = tenko_core::clock::testing::hold_jump(-3_600_000, lab.clock.now());
+    let first = lab.code(BS).await;
+    lab.later(limit);
+    lab.restored().await;
+    lab.later(10);
+    let then = lab.code(BS).await;
+    drop(held);
+    assert_eq!(first, [], "a held clock");
+    assert_eq!(then, [], "held past the limit, with a push during the hold");
+}
+
+/// Section 2 `fresh`, K21: a clock set back by more than the tolerance ends the restore
+/// until the mirror's next push, which clears again.
+#[tokio::test]
+async fn k21_a_step_back_ends_a_restore_until_the_next_push() {
+    let lab = Lab::new(Setup::default()).await;
+    let notice = lab.rolled_back().await;
+    lab.at(secs(notice.silencing_at, 300));
+    lab.restored().await;
+    assert_eq!(lab.code(BS).await, [], "setup: restored");
+    lab.at(back(lab.clock.now(), 60));
+    assert_eq!(
+        lab.case(BS, Some(cases::ROLLED_BACK)).await.len(),
+        1,
+        "a step back of 60 s"
+    );
+    lab.restored().await;
+    assert_eq!(lab.code(BS).await, [], "the next push");
+}
+
+/// Row A2 and section 2 `answers`: on a relayed scope (two interfaces outside it bound at the
+/// notice) one of them bound again is `two_answer` while Tenko serves. The same push does
+/// not clear `both_silent` while Tenko's scope is off (`restored` keeps "every"); both
+/// bound again do.
+#[tokio::test]
+async fn a2_relayed_one_restored_interface_is_enough() {
+    let relayed = Setup {
+        interfaces: Interfaces::Relayed,
+        ..Setup::default()
+    };
+    let one = vec![binding(0, true), second(0, false)];
+    let lab = Lab::new(relayed).await;
+    let committed = lab.committed().await;
+    assert_eq!(
+        lab.row(0).await.restore.get(&lab.mirrors[0].0),
+        Some(&vec![binding(0, true), second(0, true)]),
+        "setup: two interfaces outside the scope, bound at the notice"
+    );
+    lab.at(secs(committed, 10));
+    lab.push(0, Some(one.clone())).await;
+    assert_eq!(
+        lab.case(SA, Some(cases::TWO_ANSWER)).await,
+        [lab.expected(SA, Some(cases::TWO_ANSWER))]
+    );
+
+    let lab = Lab::new(relayed).await;
+    let committed = lab.committed().await;
+    lab.disable_scope(0).await;
+    lab.at(secs(committed, 10));
+    lab.push(0, Some(one)).await;
+    lab.at(secs(committed, 120));
+    assert_eq!(
+        lab.case(BS, Some(cases::SCOPE_OFF)).await.len(),
+        1,
+        "one interface of two"
+    );
+    assert_eq!(lab.code(SA).await, [], "Tenko's scope is off");
+    lab.later(10);
+    lab.push(0, Some(lab.bindings(0, true))).await;
+    assert_eq!(lab.code(BS).await, [], "both bound again");
+}
+
+/// Row B1's level: `error` after the deadline as at it, and while the clock guard holds
+/// before it.
+#[tokio::test]
+async fn b1_error_after_the_deadline_and_while_the_clock_is_held() {
+    let lab = Lab::new(Setup::default()).await;
+    let notice = lab.notice().await.expect("noticed");
+    let expected = Finding {
+        severity: Some("error"),
+        silent_since: Some(notice.silencing_at),
+        deadline: Some(notice.deadline),
+        ..lab.expected(BS, Some(cases::WINDOW))
+    };
+    lab.at(secs(notice.deadline, 60));
+    assert_eq!(
+        lab.case(BS, Some(cases::WINDOW)).await,
+        std::slice::from_ref(&expected),
+        "after the deadline"
+    );
+    lab.at(secs(notice.silencing_at, 200));
+    let held = tenko_core::clock::testing::hold_jump(-3_600_000, notice.silencing_at);
+    let found = lab.case(BS, Some(cases::WINDOW)).await;
+    drop(held);
+    assert_eq!(found, [expected], "a held clock before the deadline");
+}
+
+/// Section 2 R, fabricated (a second row of the scope written directly): a `silencing` row
+/// is the scope's row, also against a row with a later `silencing_at`.
+#[tokio::test]
+async fn r_a_silencing_row_wins_over_a_later_one() {
+    let lab = Lab::new(Setup::default()).await;
+    let notice = lab.notice().await.expect("noticed");
+    let s = notice.silencing_at;
+    let mut other = lab.row(0).await;
+    let job = JobId::generate();
+    other.id = TakeoverId::for_job(job);
+    other.job = job;
+    other.state = TakeoverState::RolledBack;
+    other.silencing_at = Some(secs(s, 10));
+    other.at = secs(s, 20);
+    lab.put_row(&other).await;
+    lab.at(secs(s, 120));
+    assert_eq!(
+        lab.case(BS, Some(cases::WINDOW)).await,
+        [Finding {
+            severity: Some("review"),
+            silent_since: Some(s),
+            deadline: Some(notice.deadline),
+            ..lab.expected(BS, Some(cases::WINDOW))
+        }]
+    );
+    assert_eq!(lab.case(BS, Some(cases::ROLLED_BACK)).await, []);
+}
+
+/// A service over `lab`'s store whose view fails the reads `fail` after it opens: the
+/// findings before, the call while it fails, and the findings after (section 2 "store
+/// errors", F8): the call fails, and the findings after are the ones before, same case and
+/// same id.
+async fn fails_while_armed(lab: &Lab, fail: Vec<(TableName, Reads)>) {
+    let armed: Armed = Arc::new(Mutex::new(Vec::new()));
+    let picky = Arc::new(Picky {
+        inner: lab.store.clone(),
+        armed: Arc::clone(&armed),
+    });
+    let service = service_over(picky, &lab.env, &lab.clock, Some(&lab.role));
+    let before = service.findings().await.expect("findings before");
+    assert!(
+        before.iter().any(|finding| finding.code == BS),
+        "setup: {before:?}"
+    );
+    *armed.lock().unwrap_or_else(PoisonError::into_inner) = fail;
+    let during = service.findings().await;
+    armed.lock().unwrap_or_else(PoisonError::into_inner).clear();
+    assert!(
+        matches!(during, Err(MirrorError::Store(StoreError::Timeout))),
+        "the call while a read fails: {during:?}"
+    );
+    assert_eq!(service.findings().await.expect("findings after"), before);
+}
+
+/// A committed row with Tenko's scope disabled, 120 s later: `scope_off`.
+async fn scope_off_lab() -> Lab {
+    let lab = Lab::new(Setup::default()).await;
+    let committed = lab.committed().await;
+    lab.disable_scope(0).await;
+    lab.at(secs(committed, 120));
+    lab
+}
+
+/// Section 2 "store errors" and F8: the read of the job record fails after the view has
+/// opened: the call fails, and the open window keeps its case and id.
+#[tokio::test]
+async fn f8_a_failed_job_read_fails_the_call() {
+    let lab = Lab::new(Setup::default()).await;
+    let notice = lab.notice().await.expect("noticed");
+    lab.at(secs(notice.silencing_at, 120));
+    fails_while_armed(&lab, vec![(JOBS.name().clone(), Reads::Every)]).await;
+}
+
+/// Section 2 "store errors" and F8: the read of the scope row fails after the view has
+/// opened: the call fails.
+#[tokio::test]
+async fn f8_a_failed_scope_read_fails_the_call() {
+    let lab = scope_off_lab().await;
+    fails_while_armed(&lab, vec![(SCOPES.name().clone(), Reads::Every)]).await;
+}
+
+/// Section 2 "store errors" and F8: the lookup of an open revert fails after the view has
+/// opened: the call fails. The revert is looked up by target; `jobs.by_target` is the jobs'
+/// only target index, and a scan of the jobs or of their states would find it too.
+#[tokio::test]
+async fn f8_a_failed_revert_lookup_fails_the_call() {
+    let lab = scope_off_lab().await;
+    let lookups = vec![
+        (tenko_jobs::tables::BY_TARGET.name().clone(), Reads::Scans),
+        (tenko_jobs::tables::BY_STATE.name().clone(), Reads::Scans),
+        (JOBS.name().clone(), Reads::Scans),
+    ];
+    fails_while_armed(&lab, lookups).await;
+}
+
+/// Section 2 "store errors" and F8, fabricated revert (T4d is not built): the read of the
+/// open revert's job record fails after the view has opened: the call fails, and
+/// `reverting` keeps its case and id.
+#[tokio::test]
+async fn f8_a_failed_revert_read_fails_the_call() {
+    let lab = Lab::new(Setup::default()).await;
+    let committed = lab.committed().await;
+    let revert = fabricate_revert(&lab).await;
+    lab.disable_scope(0).await;
+    lab.at(secs(committed, 120));
+    assert_eq!(lab.case(BS, Some(cases::REVERTING)).await.len(), 1, "setup");
+    fails_while_armed(
+        &lab,
+        vec![(JOBS.name().clone(), Reads::Key(JOBS.key(&revert).to_vec()))],
+    )
+    .await;
 }

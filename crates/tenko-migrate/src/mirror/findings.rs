@@ -59,6 +59,8 @@ pub mod cases {
     pub const NOT_SERVING: &str = "not_serving";
     /// `both_silent`: the takeover's job record cannot be read.
     pub const UNKNOWN: &str = "unknown";
+    /// `both_silent`: Tenko's DHCP role has not loaded the scope's latest change.
+    pub const BEHIND: &str = "behind";
     /// `both_silent`: a revert of the scope runs.
     pub const REVERTING: &str = "reverting";
     /// `both_silent`: the scope was reverted.
