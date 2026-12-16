@@ -495,6 +495,9 @@ impl DhcpFeed for StoreFeed {
                         mut rows,
                     } => {
                         self.merge_queued(&mut revision, &mut rows);
+                        // Public issue 88: past these rows also when they fail to decode, so
+                        // that the follower sees a gap until a whole image is read.
+                        let from = std::mem::replace(&mut self.held, revision);
                         let decoded = if rows.len() < DECODE_ASIDE {
                             decode(&rows)
                         } else {
@@ -503,22 +506,21 @@ impl DhcpFeed for StoreFeed {
                                 .map_err(|error| FeedError::Source(error.to_string()))?
                         };
                         match decoded {
-                            Ok(changes) => {
-                                let from = self.held;
-                                self.held = revision;
-                                Ok(FeedEvent::Delta(Delta {
-                                    from,
-                                    to: revision,
-                                    changes,
-                                }))
-                            }
+                            Ok(changes) => Ok(FeedEvent::Delta(Delta {
+                                from,
+                                to: revision,
+                                changes,
+                            })),
                             Err(error) => {
                                 tracing::error!(%error, %revision, "the DHCP feed could not decode a change set; it reads a whole image instead");
                                 self.reset().await
                             }
                         }
                     }
-                    Pushed::Lost(_) => self.reset().await,
+                    Pushed::Lost(revision) => {
+                        self.held = revision;
+                        self.reset().await
+                    }
                 };
             }
             notified.await;

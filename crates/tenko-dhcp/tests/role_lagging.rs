@@ -1,7 +1,8 @@
 //! The warning `dhcp.role.lagging` (WP14.2 T4d-a): it forgets a scope that left the store
 //! (the lease fence keeps one entry per scope, and a scope deleted leaves the list of scopes
-//! the fence warned about), and a reset that fails keeps it raised until a reset succeeds.
-//! Documentation addresses (RFC 5737) only.
+//! the fence warned about), and a reset that fails keeps it raised until a reset succeeds:
+//! no later change set is applied over one that was lost or could not be decoded (public
+//! issue 88). Documentation addresses (RFC 5737) only.
 
 mod lease_support;
 
@@ -15,10 +16,11 @@ use std::{
 
 use bytes::Bytes;
 
-use lease_support::{NODE, addr, change, decided_on, from_now, scope_rows};
+use lease_support::{NODE, addr, change, decided_on, from_now, scope_rows, t0};
 use tenko_core::{
     PrefixId, Principal, SystemComponent, Timestamp, VrfId,
     dhcp::{BindingState, LeaseEventKind, tables},
+    ipam::{AllocPolicy, Meta, Prefix, PrefixRole, Stamp, Status},
     testing::wait_until_async,
 };
 use tenko_dhcp::{
@@ -28,6 +30,7 @@ use tenko_dhcp::{
     store::{LeaseStore as _, Ticket},
     v6::server::Server6Config,
 };
+use tenko_ipam::tables::PREFIXES;
 use tenko_store::{
     ChangeSet, ChangeStream, Committed, CounterKey, DerivedIndex, IndexImage, KeyRange, Leadership,
     MemStore, ReadConsistency, ReadView, Store, StoreError, StoreStatus, TableName, Versioned,
@@ -46,6 +49,44 @@ static RESET_SKEW: AtomicU64 = AtomicU64::new(0);
 fn reset_clock() -> Instant {
     static BASE: OnceLock<Instant> = OnceLock::new();
     *BASE.get_or_init(Instant::now) + Duration::from_secs(RESET_SKEW.load(Ordering::SeqCst))
+}
+
+static LOST_SKEW: AtomicU64 = AtomicU64::new(0);
+
+fn lost_clock() -> Instant {
+    static BASE: OnceLock<Instant> = OnceLock::new();
+    *BASE.get_or_init(Instant::now) + Duration::from_secs(LOST_SKEW.load(Ordering::SeqCst))
+}
+
+static UNDECODED_SKEW: AtomicU64 = AtomicU64::new(0);
+
+fn undecoded_clock() -> Instant {
+    static BASE: OnceLock<Instant> = OnceLock::new();
+    *BASE.get_or_init(Instant::now) + Duration::from_secs(UNDECODED_SKEW.load(Ordering::SeqCst))
+}
+
+/// The role over `store`, its feed and fence on the clock `now`.
+async fn start(store: &Arc<dyn Store>, now: fn() -> Instant) -> Role {
+    Role::start(
+        Arc::clone(store),
+        NODE,
+        RoleSettings {
+            server: ServerConfig::default(),
+            commit: CommitSettings {
+                now,
+                derived: DerivedSettings {
+                    interval: Duration::from_secs(3_600),
+                    ..DerivedSettings::default()
+                },
+                ..CommitSettings::default()
+            },
+            probe: false,
+            probe_expected: false,
+            server6: Server6Config::default(),
+        },
+    )
+    .await
+    .expect("the role")
 }
 
 // ---------------------------------------------------------------------------------------
@@ -238,6 +279,111 @@ async fn a_failed_reset_keeps_the_warning_and_a_reset_that_succeeds_ends_it() {
     )
     .await;
     role.stop().await;
+}
+
+/// Lease row `k` of 192.0.2.0/24 in `batch`.
+fn put_lease(batch: &mut WriteBatch, vrf: VrfId, k: u8) {
+    let lease = change(
+        LeaseEventKind::Granted,
+        vrf,
+        PrefixId::generate(),
+        addr(k),
+        u32::from(k),
+        BindingState::Active,
+        Timestamp::now(),
+        from_now(3_600),
+    )
+    .to_lease(NODE, None);
+    batch
+        .put_typed(&tables::LEASES, &(vrf, addr(k)), &lease)
+        .expect("a lease row");
+}
+
+/// Whether the role's table holds lease row `k`.
+fn holds(node: &tenko_dhcp::role::LocalNode, vrf: VrfId, k: u8) -> bool {
+    node.leases()
+        .read()
+        .sorted_rows()
+        .contains_key(&(vrf, addr(k)))
+}
+
+/// A change set the feed loses (`lossy`) or cannot decode (a lease row that is no CBOR),
+/// both reads of a whole image refused, then a readable change set while reads still fail:
+/// the role applies nothing over the first set and the warning stands past 60 s. When reads
+/// work again, the next change set brings the whole image, the first set's row in it.
+async fn no_change_set_is_applied_over_one_skipped(
+    lossy: bool,
+    skew: &'static AtomicU64,
+    now: fn() -> Instant,
+) {
+    let failing = Arc::new(Failing {
+        inner: Arc::new(MemStore::default()),
+        lossy: Arc::new(AtomicBool::new(false)),
+        refuse: AtomicUsize::new(0),
+    });
+    let store: Arc<dyn Store> = Arc::clone(&failing) as Arc<dyn Store>;
+    let role = start(&store, now).await;
+    let node = role.node();
+    let vrf = VrfId::generate();
+    let garbage = tables::LEASES.key(&(vrf, addr(9)));
+    let batch = || WriteBatch::new(Principal::system(SystemComponent::Dhcp), Timestamp::now());
+
+    failing.lossy.store(lossy, Ordering::SeqCst);
+    failing.refuse.store(2, Ordering::SeqCst);
+    let mut first = batch();
+    put_lease(&mut first, vrf, 1);
+    if !lossy {
+        first.put(
+            tables::LEASES.name().clone(),
+            garbage.clone(),
+            Bytes::from_static(b"no CBOR"),
+        );
+    }
+    store.propose(first).await.expect("the first change set");
+    wait_until_async("both reads of a whole image failed", async || {
+        failing.refuse.load(Ordering::SeqCst) == 0
+    })
+    .await;
+
+    // A readable change set while every read fails.
+    failing.lossy.store(false, Ordering::SeqCst);
+    failing.refuse.store(1_000, Ordering::SeqCst);
+    let mut second = batch();
+    put_lease(&mut second, vrf, 2);
+    store.propose(second).await.expect("the second change set");
+    wait_until_async("the role took the second change set", async || {
+        holds(&node, vrf, 2) || failing.refuse.load(Ordering::SeqCst) < 1_000
+    })
+    .await;
+    skew.store(61, Ordering::SeqCst);
+    let lagging = node
+        .status()
+        .lagging
+        .expect("the first change set is not applied yet");
+    assert!(lagging.behind_secs >= 60, "{lagging:?}");
+    assert!(!holds(&node, vrf, 1) && !holds(&node, vrf, 2));
+
+    // Reads work again: the next change set brings the whole image.
+    failing.refuse.store(0, Ordering::SeqCst);
+    let mut third = batch();
+    put_lease(&mut third, vrf, 3);
+    third.delete(tables::LEASES.name().clone(), garbage);
+    store.propose(third).await.expect("the third change set");
+    wait_until_async("the image holds every change set", async || {
+        (1..=3).all(|k| holds(&node, vrf, k)) && node.status().lagging.is_none()
+    })
+    .await;
+    role.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_change_set_is_applied_over_a_lost_one() {
+    no_change_set_is_applied_over_one_skipped(true, &LOST_SKEW, lost_clock).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_change_set_is_applied_over_one_not_decoded() {
+    no_change_set_is_applied_over_one_skipped(false, &UNDECODED_SKEW, undecoded_clock).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
