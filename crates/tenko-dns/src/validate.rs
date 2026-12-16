@@ -18,7 +18,8 @@
 //! **The caps** (`CVE-2023-50387`, [`ValidationCaps`]): verifications per RRset, DNSKEY
 //! candidates per key tag and NSEC3 hashes per proof step belong to a zone's data; past
 //! one the answer is bogus with extended error 6 and the reason `cap`, and the zone is held
-//! bogus.
+//! bogus. The validation yields to the runtime after each RRset whose signatures it
+//! checked.
 //!
 //! **The limits of the client query** ([`Limit`]): its sub-queries
 //! ([`chain::MAX_FETCHES`]) and signature checks (`per_query`), counted over every part of
@@ -64,7 +65,7 @@ use crate::{
 };
 
 use self::{
-    chain::{Incomplete, Walker, fault_reason},
+    chain::{Incomplete, Walker, checked, fault_reason},
     keys::{KeyTable, ZoneState},
     nsec::{Nsec, ProofFault},
     nsec3::{Chain, Nsec3},
@@ -348,6 +349,7 @@ impl DnssecValidator {
             &caps,
             &mut walker.budget,
         );
+        checked().await;
         Ok(match verified {
             Ok(verified) => Judged::secure(verified.expiration, verified.wildcard_labels),
             Err(rrset::Fault::QueryCap) => return Err(Incomplete::Limit(Limit::Checks)),

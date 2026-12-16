@@ -70,6 +70,12 @@ fn judged(fault: Fault) -> Result<(BogusReason, ExtendedError), Incomplete> {
     }
 }
 
+/// Gives the thread back to the runtime after an RRset whose signatures were checked, so
+/// that at most `per_rrset` checks run without a break.
+pub async fn checked() {
+    tokio::task::yield_now().await;
+}
+
 /// The bogus reason and extended error of a verification fault.
 pub fn fault_reason(fault: Fault) -> (BogusReason, ExtendedError) {
     let reason = match fault {
@@ -267,6 +273,7 @@ impl<'a> Walker<'a> {
             &self.caps,
             &mut self.budget,
         );
+        checked().await;
         if anchor.zone.is_root() {
             self.clock_fault = Some(matches!(result, Err(Fault::Expired | Fault::NotYetValid)));
         }
@@ -287,7 +294,7 @@ impl<'a> Walker<'a> {
 
     /// The parent's NSEC and NSEC3 records of `parsed`, each verified with `keys` of
     /// `parent`; a record that fails makes the whole answer bogus.
-    fn parent_denials<'p>(
+    async fn parent_denials<'p>(
         &mut self,
         parsed: &'p Parsed,
         parent: &[u8],
@@ -326,6 +333,7 @@ impl<'a> Walker<'a> {
                 &self.caps,
                 &mut self.budget,
             );
+            checked().await;
             let verified = verified?;
             ttl = ttl.min(set.ttl).min(verified.original_ttl);
             for data in &set.records {
@@ -377,6 +385,7 @@ impl<'a> Walker<'a> {
                 &self.caps,
                 &mut self.budget,
             );
+            checked().await;
             let verified = match verified {
                 Ok(verified) => verified,
                 Err(fault) => {
@@ -400,7 +409,7 @@ impl<'a> Walker<'a> {
             return self.child_keys(child, &supported).await;
         }
         // No DS: what the parent's denial records say.
-        let (plain, hashed, ttl) = match self.parent_denials(&ds_answer, parent, &keys) {
+        let (plain, hashed, ttl) = match self.parent_denials(&ds_answer, parent, &keys).await {
             Ok(denials) => denials,
             Err(fault) => {
                 let (reason, ede) = judged(fault)?;
@@ -476,6 +485,7 @@ impl<'a> Walker<'a> {
             &self.caps,
             &mut self.budget,
         );
+        checked().await;
         match verified {
             Ok(verified) => Ok((
                 ZoneState::Secure(key_set(set)),
