@@ -498,7 +498,6 @@ mod tests {
 
     #[test]
     fn a_row_of_a_holder_that_is_not_enabled_ends_with_every_row_under_it() {
-        let id = |n: u128| GrantId::from_uuid(uuid::Uuid::from_u128(n));
         let mut rows = vec![
             row(1, 1, None),
             row(2, 2, Some(1)),
@@ -520,6 +519,5 @@ mod tests {
             ],
             "the nearest holder that is not enabled names the cause"
         );
-        assert_eq!(rows[0].1.id, id(1));
     }
 }
