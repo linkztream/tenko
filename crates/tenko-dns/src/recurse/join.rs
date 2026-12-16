@@ -130,11 +130,10 @@ mod tests {
 
     use super::*;
 
-    /// Waits until the table holds `runs`.
+    /// Waits until the table holds `count` runs.
     async fn in_flight(runs: &Runs<u32>, count: usize) {
-        while runs.len() != count {
-            tokio::task::yield_now().await;
-        }
+        tenko_core::testing::wait_until_async("the runs in flight", async || runs.len() == count)
+            .await;
     }
 
     #[tokio::test]
