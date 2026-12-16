@@ -310,7 +310,7 @@ async fn no_change_set_is_applied_over_one_skipped(
     let batch = || WriteBatch::new(Principal::system(SystemComponent::Dhcp), Timestamp::now());
 
     failing.lossy.store(lossy, Ordering::SeqCst);
-    failing.refuse.store(2, Ordering::SeqCst);
+    failing.refuse.store(REFUSE, Ordering::SeqCst);
     let mut first = batch();
     put_lease(&mut first, vrf, 1);
     if !lossy {
@@ -322,19 +322,20 @@ async fn no_change_set_is_applied_over_one_skipped(
     }
     store.propose(first).await.expect("the first change set");
     wait_until_async("both reads of a whole image failed", async || {
-        failing.refuse.load(Ordering::SeqCst) == 0
+        failing.refuse.load(Ordering::SeqCst) <= REFUSE - 2
     })
     .await;
 
     // A readable change set while every read fails.
     failing.lossy.store(false, Ordering::SeqCst);
-    failing.refuse.store(1_000, Ordering::SeqCst);
     let mut second = batch();
     put_lease(&mut second, vrf, 2);
     store.propose(second).await.expect("the second change set");
-    wait_until_async("the role took the second change set", async || {
-        holds(&node, vrf, 2) || failing.refuse.load(Ordering::SeqCst) < 1_000
-    })
+    let left = failing.refuse.load(Ordering::SeqCst);
+    wait_until_async(
+        "the role read again after the second change set",
+        async || holds(&node, vrf, 2) || failing.refuse.load(Ordering::SeqCst) < left,
+    )
     .await;
     skew.store(61, Ordering::SeqCst);
     let lagging = node
@@ -355,6 +356,65 @@ async fn no_change_set_is_applied_over_one_skipped(
     })
     .await;
     role.stop().await;
+}
+
+/// Reads a test refuses: more than the role makes in any test's run.
+const REFUSE: usize = 1_000_000;
+
+/// A store whose reads fail, and the role over it with a lost change set it cannot read.
+async fn lost_while_reads_fail(now: fn() -> Instant) -> (Arc<Failing>, Role, VrfId) {
+    let failing = Arc::new(Failing {
+        inner: Arc::new(MemStore::default()),
+        lossy: Arc::new(AtomicBool::new(false)),
+        refuse: AtomicUsize::new(0),
+    });
+    let store: Arc<dyn Store> = Arc::clone(&failing) as Arc<dyn Store>;
+    let role = start(&store, now).await;
+    let vrf = VrfId::generate();
+    failing.lossy.store(true, Ordering::SeqCst);
+    failing.refuse.store(REFUSE, Ordering::SeqCst);
+    let mut batch = WriteBatch::new(Principal::system(SystemComponent::Dhcp), Timestamp::now());
+    put_lease(&mut batch, vrf, 1);
+    store.propose(batch).await.expect("the lost change set");
+    failing.lossy.store(false, Ordering::SeqCst);
+    wait_until_async("the role retries its read", async || {
+        failing.refuse.load(Ordering::SeqCst) <= REFUSE - 3
+    })
+    .await;
+    (failing, role, vrf)
+}
+
+static QUIET_SKEW: AtomicU64 = AtomicU64::new(0);
+
+fn quiet_clock() -> Instant {
+    static BASE: OnceLock<Instant> = OnceLock::new();
+    *BASE.get_or_init(Instant::now) + Duration::from_secs(QUIET_SKEW.load(Ordering::SeqCst))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_quiet_store_heals_once_reads_work_again() {
+    let (failing, role, vrf) = lost_while_reads_fail(quiet_clock).await;
+    let node = role.node();
+    QUIET_SKEW.store(61, Ordering::SeqCst);
+    assert!(node.status().lagging.is_some(), "the lost change set waits");
+    assert!(!holds(&node, vrf, 1));
+
+    // Reads work again and nothing is written: the role reads its image by itself.
+    failing.refuse.store(0, Ordering::SeqCst);
+    wait_until_async(
+        "the role holds the lost change and the warning ends",
+        async || holds(&node, vrf, 1) && node.status().lagging.is_none(),
+    )
+    .await;
+    role.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stop_ends_the_follower_while_it_retries() {
+    let (_failing, role, _) = lost_while_reads_fail(Instant::now).await;
+    let stopping = tokio::spawn(role.stop());
+    wait_until_async("the stop returns", async || stopping.is_finished()).await;
+    stopping.await.expect("the stop");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

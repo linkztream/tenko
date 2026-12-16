@@ -897,16 +897,32 @@ impl Follower {
                     () = tokio::time::sleep(FEED_RETRY) => {}
                 }
             }
-            match feed.snapshot().await {
-                Ok(data) => {
-                    self.reset(data);
-                    feed.applied();
+            // Until a whole image is read, also in a quiet store; the age of what the role
+            // took keeps growing meanwhile: `dhcp.role.lagging` (a).
+            let mut failed = false;
+            let data = loop {
+                let read = tokio::select! {
+                    () = stop.cancelled() => return,
+                    read = feed.snapshot() => read,
+                };
+                match read {
+                    Ok(data) => break data,
+                    Err(error) if !failed => {
+                        failed = true;
+                        tracing::warn!(%error, "the dhcp role could not read its rows; it keeps serving the rows it holds and tries again every second");
+                    }
+                    Err(_) => {}
                 }
-                // The age of what the role took keeps growing: `dhcp.role.lagging` (a).
-                Err(error) => {
-                    tracing::warn!(%error, "the dhcp role could not read its rows; it keeps serving the rows it holds");
+                tokio::select! {
+                    () = stop.cancelled() => return,
+                    () = tokio::time::sleep(FEED_RETRY) => {}
                 }
+            };
+            if failed {
+                tracing::info!("the dhcp role read its rows again");
             }
+            self.reset(data);
+            feed.applied();
         }
     }
 }
