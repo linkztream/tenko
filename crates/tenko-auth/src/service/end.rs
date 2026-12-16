@@ -430,12 +430,14 @@ impl AuthService {
 
     /// Looks at every recorded end once more and removes its record (the hourly sweep): it
     /// finishes what a crash or a failed step left, and removes what a sign-in racing the
-    /// end wrote after it. Returns how many rows went.
+    /// end wrote after it. Then it deletes the grant rows of every disabled or deleted
+    /// holder, recorded or not ([`AuthService::sweep_holders`]). Returns how many credential
+    /// rows went.
     ///
     /// # Errors
     ///
-    /// A store error reading the records; an account whose rows cannot be removed is
-    /// logged and left for the next sweep.
+    /// A store error reading the records or the grants; an account whose rows cannot be
+    /// removed is logged and left for the next sweep.
     pub async fn resume_account_ends(&self, now: Timestamp) -> Result<usize, AuthError> {
         let view = self.store.read(ReadConsistency::Local).await?;
         let mut removed = 0;
@@ -450,6 +452,7 @@ impl AuthService {
                 }
             }
         }
+        self.sweep_holders(now).await?;
         Ok(removed)
     }
 }

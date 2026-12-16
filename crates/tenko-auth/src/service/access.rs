@@ -1565,6 +1565,32 @@ impl AuthService {
         }
     }
 
+    /// Runs [`AuthService::sweep_grants`] for every holder whose rows are not in force for
+    /// that cause (the hourly sweep): also for a holder no record of an end names, as an
+    /// account an older release gave a grant to while it was disabled, or one deleted while
+    /// the disk was short of room. One read of the grants; a holder that fails is logged.
+    ///
+    /// # Errors
+    ///
+    /// A store error reading the grants.
+    pub(super) async fn sweep_holders(&self, now: Timestamp) -> Result<(), AuthError> {
+        let view = self.store.read(tenko_store::ReadConsistency::Local).await?;
+        let holders: BTreeSet<UserId> = GrantRead::of(view.as_ref())?
+            .standing
+            .into_iter()
+            .filter_map(|standing| match standing {
+                Standing::Holder(id) => Some(id),
+                _ => None,
+            })
+            .collect();
+        for id in holders {
+            if let Err(error) = self.sweep_grants(id, view.revision(), now).await {
+                tracing::warn!(%error, user = %id, "the grant rows of a disabled or deleted account could not be removed");
+            }
+        }
+        Ok(())
+    }
+
     /// The scoped token `id` of `owner` with its hash, if there is one.
     pub(super) fn scoped_token_hash(
         view: &dyn ReadView,

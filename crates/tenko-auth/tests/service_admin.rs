@@ -2503,6 +2503,46 @@ async fn concurrent_deletions_cannot_remove_the_last_administrator() {
     assert!(remove_both_administrators_at_once(Removal::Delete).await >= 1);
 }
 
+/// Disables the second administrator and stores a grant for each of `subjects`, with no
+/// record of an end, as an older release left a grant it gave to a disabled account.
+async fn as_an_older_release_left<const N: usize>(
+    gated: &Gated,
+    subjects: [UserId; N],
+) -> [GrantId; N] {
+    let id = gated.admins[1].id;
+    let view = gated
+        .store
+        .read(ReadConsistency::Local)
+        .await
+        .expect("view");
+    let (mut account, _) = view
+        .get_typed(&USERS, &id)
+        .expect("read")
+        .expect("the account");
+    account.disabled = true;
+    let mut batch = WriteBatch::new(Principal::system(SystemComponent::Auth), gated.system.now);
+    batch.put_typed(&USERS, &id, &account).expect("encode");
+    let grants = subjects.map(|subject| GrantRecord {
+        id: GrantId::generate(),
+        subject,
+        role: RoleName::Viewer,
+        scope: ScopeRule::Vrf(VrfId::from_uuid(uuid::Uuid::from_u128(1))),
+        delegable: false,
+        granted_by: None,
+        granted_at: gated.system.now,
+        parent: None,
+    });
+    for grant in &grants {
+        batch.put_typed(&GRANTS, &grant.id, grant).expect("encode");
+    }
+    gated
+        .store
+        .propose(batch)
+        .await
+        .expect("the older release's rows");
+    grants.map(|grant| grant.id)
+}
+
 /// An enable deletes first the grant rows its account held while disabled. When its sweep
 /// read the disk short of room and deleted nothing, the enable is refused as a write on a
 /// full disk is, also when the store admits its write; with room it passes and the rows go.
@@ -2518,37 +2558,8 @@ async fn an_enable_whose_sweep_deleted_nothing_is_refused_for_room() {
             .service
             .update_user(&gated.system, gated.admins[1].id, &enabled, None)
     };
-    // A disabled account that holds a grant and no record of its end, as an older release
-    // left one it gave a grant to while disabled.
     let id = gated.admins[1].id;
-    let view = gated
-        .store
-        .read(ReadConsistency::Local)
-        .await
-        .expect("view");
-    let (mut account, _) = view
-        .get_typed(&USERS, &id)
-        .expect("read")
-        .expect("the account");
-    account.disabled = true;
-    let grant = GrantRecord {
-        id: GrantId::generate(),
-        subject: id,
-        role: RoleName::Viewer,
-        scope: ScopeRule::Vrf(VrfId::from_uuid(uuid::Uuid::from_u128(1))),
-        delegable: false,
-        granted_by: None,
-        granted_at: gated.system.now,
-        parent: None,
-    };
-    let mut batch = WriteBatch::new(Principal::system(SystemComponent::Auth), gated.system.now);
-    batch.put_typed(&USERS, &id, &account).expect("encode");
-    batch.put_typed(&GRANTS, &grant.id, &grant).expect("encode");
-    gated
-        .store
-        .propose(batch)
-        .await
-        .expect("the older release's rows");
+    let [grant] = as_an_older_release_left(&gated, [id]).await;
     let stored = async || {
         let view = gated
             .store
@@ -2561,7 +2572,7 @@ async fn an_enable_whose_sweep_deleted_nothing_is_refused_for_room() {
             .expect("the account")
             .0
             .disabled;
-        let grant = view.get_typed(&GRANTS, &grant.id).expect("read").is_some();
+        let grant = view.get_typed(&GRANTS, &grant).expect("read").is_some();
         (disabled, grant)
     };
 
@@ -2587,6 +2598,30 @@ async fn an_enable_whose_sweep_deleted_nothing_is_refused_for_room() {
         (false, false),
         "the enable deleted the row first"
     );
+}
+
+/// The hourly sweep deletes the grant rows of a disabled holder and of a deleted one that no
+/// record of an end names, and leaves those of an enabled holder.
+#[tokio::test]
+async fn the_hourly_sweep_deletes_the_rows_of_unrecorded_disabled_and_deleted_holders() {
+    let gated = gated_installation().await;
+    let grants = as_an_older_release_left(
+        &gated,
+        [gated.admins[1].id, UserId::generate(), gated.admins[0].id],
+    )
+    .await;
+    gated
+        .service
+        .resume_account_ends(gated.system.now)
+        .await
+        .expect("the hourly sweep");
+    let view = gated
+        .store
+        .read(ReadConsistency::Local)
+        .await
+        .expect("view");
+    let left = grants.map(|grant| view.get_typed(&GRANTS, &grant).expect("read").is_some());
+    assert_eq!(left, [false, false, true], "disabled, deleted, enabled");
 }
 
 #[tokio::test]

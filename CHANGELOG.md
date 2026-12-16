@@ -46,6 +46,7 @@ All notable changes to Tenko DDI are recorded here, one section per release, in 
 - If a shared HTTP cache (a caching reverse proxy, a proxy cache, a CDN) stands in front of DNS over HTTPS, purge every entry it holds under `/dns-query` after the upgrade (`docs/dns-resolver.md` section 7.1).
 - Do not downgrade below this release once it has run: an older release honors again the delegated grants that this release no longer holds in force, until a removal deletes them.
 - Do not downgrade below this release once it has run: an older release honors again the delegated grants that this release no longer holds in force, until a removal deletes them. That includes the grants of a disabled account and those under them until their sweep has run: before a downgrade, the start's information line on stored grants whose holder is not an enabled account must count 0 (`holder=0`).
+- Do not downgrade below this release once it has run: an older release honors again the delegated grants that this release no longer holds in force, until a removal deletes them. That includes the grants of a disabled or deleted account and those under them until the hourly sweep has deleted them, which it does while the disk is above its margin, also for an account an earlier release disabled or deleted: before a downgrade, the start's information line on stored grants whose holder is not an enabled account must count 0 (`holder=0`).
 
 ### Fixed
 
