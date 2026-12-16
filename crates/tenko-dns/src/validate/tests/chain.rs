@@ -340,14 +340,27 @@ struct Variant {
     stripped: bool,
     /// The child's DS in example.test names an unsupported algorithm.
     unsupported_child: bool,
+    /// The example zone has a TXT record this many labels below its apex (`l0.l1.`...),
+    /// every name above it an empty non-terminal; 0: none.
+    deep: usize,
 }
 
 /// The scripted lab: the root at .10, `test` at .20, `example.test` at .30, and under it
 /// `secure.example.test` (signed, its DS published) at .40, `insecure.example.test`
 /// (unsigned, no DS) at .40 and `bogus.example.test` (signed, a DS that matches no key)
 /// at .40.
-#[allow(clippy::too_many_lines, reason = "one lab, zone by zone")]
 fn lab(keys: &LabKeys, variant: Variant) -> MemAuthority {
+    lab_on(keys, variant, lab_ip)
+}
+
+/// [`lab`] with its servers at `ip(.10)` and so on: the addresses of the glue and of the
+/// scripted servers.
+#[allow(clippy::too_many_lines, reason = "one lab, zone by zone")]
+fn lab_on(keys: &LabKeys, variant: Variant, ip: fn(u8) -> IpAddr) -> MemAuthority {
+    let glue = |last: u8| match ip(last) {
+        IpAddr::V4(address) => a(address.octets()),
+        IpAddr::V6(_) => unreachable!("the lab is IPv4"),
+    };
     let root = MemZone::new(DnsName::root())
         .record(DnsName::root(), 86_400, soa(""))
         .record(DnsName::root(), 86_400, ns("a.root.test"))
@@ -423,6 +436,16 @@ fn lab(keys: &LabKeys, variant: Variant) -> MemAuthority {
         )
         .record(name("ns.bogus.example.test"), 3600, glue(CHILD))
         .record(name("bogus.example.test"), 3600, wrong_ds);
+    if variant.deep > 0 {
+        let owner: Vec<String> = (0..variant.deep).map(|label| format!("l{label}")).collect();
+        example = example.record(
+            name(&format!("{}.example.test", owner.join("."))),
+            300,
+            RecordData::Txt {
+                strings: vec![tenko_core::dns::TextBytes::from_text("deep")],
+            },
+        );
+    }
     let window = if variant.expired {
         Window::expired()
     } else {
@@ -453,12 +476,12 @@ fn lab(keys: &LabKeys, variant: Variant) -> MemAuthority {
         Window::valid(),
     );
     MemAuthority::new()
-        .serve(lab_ip(ROOT), root)
-        .serve(lab_ip(TLD), tld)
-        .serve(lab_ip(ZONE), example)
-        .serve(lab_ip(CHILD), secure)
-        .serve(lab_ip(CHILD), insecure)
-        .serve(lab_ip(CHILD), bogus)
+        .serve(ip(ROOT), root)
+        .serve(ip(TLD), tld)
+        .serve(ip(ZONE), example)
+        .serve(ip(CHILD), secure)
+        .serve(ip(CHILD), insecure)
+        .serve(ip(CHILD), bogus)
 }
 
 /// The authority shared between the engine and the test.
@@ -508,14 +531,21 @@ fn root_anchor(keys: &LabKeys) -> TrustAnchor {
 }
 
 async fn harness(keys: &LabKeys, variant: Variant) -> Harness {
-    let authority = Arc::new(lab(keys, variant));
+    harness_over(lab(keys, variant), keys).await
+}
+
+/// [`harness`] over the servers of `authority`, the root's at .10.
+async fn harness_over(authority: MemAuthority, keys: &LabKeys) -> Harness {
+    let authority = Arc::new(authority);
     let settings = EngineSettings {
         recursion: RecursionSettings {
             outbound: Outbound::V4,
             ..RecursionSettings::default()
         },
         hints: None,
-        local_zones_except: vec![name("test")],
+        // The documentation prefix 2001:db8::/32 is served locally (RFC 6303) but for the
+        // measurement of a reverse chain.
+        local_zones_except: vec![name("test"), name("8.b.d.0.1.0.0.2.ip6.arpa")],
         metrics: false,
         authority_port: 53,
         unwanted_flush: false,
@@ -1043,3 +1073,6 @@ async fn a_validation_the_client_quota_stops_leaves_no_zone_bogus_for_others() {
     let (validation, _) = lab.ask("www.example.test", A, false).await;
     assert_eq!(validation.state, SecurityState::Secure, "{validation:?}");
 }
+
+// The verdict on the resolver's whole path: the reply and the caches.
+mod resolver_path;
