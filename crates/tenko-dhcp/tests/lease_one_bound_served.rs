@@ -17,7 +17,7 @@ use std::{
 };
 
 use engine_world::{Ask, World, ip, mac};
-use lease_support::{mem_store, rows};
+use lease_support::{mem_store, rows, scope_rows};
 use one_lease_support::{GatedStore, bound, history};
 use tenko_core::{
     HostId, InterfaceId, NodeId, PrefixId, Revision,
@@ -61,8 +61,17 @@ impl Served {
             .enable_all()
             .build()
             .expect("a runtime");
-        let world = World::new();
+        let mut world = World::new();
         let gate = GatedStore::new(mem_store());
+        // The lease fence: the image is decided on the stored rows of its scopes.
+        let scopes: Vec<PrefixId> = world
+            .image
+            .scopes()
+            .iter()
+            .map(|scope| scope.prefix)
+            .collect();
+        let fence = rt.block_on(scope_rows(&*gate, &scopes));
+        world.reserve(|scope| scope.revision = fence, Vec::new());
         let store: Arc<dyn Store> = gate.clone();
         let table = SharedLeases::new(LeaseIndex::new());
         let stop = CancellationToken::new();

@@ -10,7 +10,7 @@ mod one_lease_support;
 
 use std::{net::Ipv6Addr, sync::Arc, time::Duration};
 
-use lease_support::{addr, change, completions, mem_store, rows, start};
+use lease_support::{addr, change, completions, decided_on, mem_store, rows, scope_rows, start};
 use one_lease_support::history;
 use tenko_core::{
     NodeId, PrefixId, Timestamp, VrfId,
@@ -61,9 +61,13 @@ async fn stored(
     let store = mem_store();
     let (leases, table, stop, _task) = start(Arc::clone(&store), CommitSettings::default());
     let (vrf, scope) = (VrfId::generate(), PrefixId::generate());
+    let fence = scope_rows(store.as_ref(), &[scope]).await;
     for (ticket, step) in (1u64..).zip(steps) {
         leases
-            .submit(&pending(vrf, scope, *step), Ticket(ticket))
+            .submit(
+                &decided_on(pending(vrf, scope, *step), fence),
+                Ticket(ticket),
+            )
             .expect("the queue has room");
         let done = completions(&leases, 1, Duration::from_secs(30)).await;
         assert_eq!(done.len(), 1);

@@ -10,7 +10,9 @@ mod lease_support;
 
 use std::{net::Ipv4Addr, sync::Arc, time::Duration};
 
-use lease_support::{NODE, addr, at, change, completions, mem_store, rows, start};
+use lease_support::{
+    NODE, addr, at, change, completions, decided_on, mem_store, rows, scope_row_of, start,
+};
 use tenko_core::{
     MirrorId, PrefixId, Principal, Revision, SystemComponent, Timestamp, VrfId,
     codec::to_cbor,
@@ -78,11 +80,12 @@ async fn the_history_read_joins_the_host_name_from_the_lease_row() {
     let store = mem_store();
     let (lease_store, _leases, stop, task) = start(Arc::clone(&store), CommitSettings::default());
     let (vrf, scope) = (VrfId::generate(), PrefixId::generate());
+    let fence = scope_row_of(store.as_ref(), scope).await;
     let mut ticket = 0;
     let mut commit = async |pending: PendingChange| {
         ticket += 1;
         lease_store
-            .submit(&pending, Ticket(ticket))
+            .submit(&decided_on(pending, fence), Ticket(ticket))
             .expect("the queue has room");
         let done = completions(&lease_store, 1, Duration::from_secs(10)).await;
         assert!(done[0].outcome.is_ok(), "{:?}", done[0].outcome);
@@ -225,8 +228,9 @@ async fn commit_all(
         leases.write().apply_at(row, revision);
     }
     for (ticket, pending) in (1..).zip(changes) {
+        let fence = scope_row_of(store.as_ref(), pending.scope).await;
         lease_store
-            .submit(pending, Ticket(ticket))
+            .submit(&decided_on(pending.clone(), fence), Ticket(ticket))
             .expect("the queue has room");
         let done = completions(&lease_store, 1, Duration::from_secs(10)).await;
         assert!(done[0].outcome.is_ok(), "{:?}", done[0].outcome);

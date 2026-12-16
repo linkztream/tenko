@@ -127,6 +127,7 @@ fn image(lease_secs: u32, relays: &[ipnet::IpNet], renew_cache_percent: u8) -> C
     let times = LeaseTimes::fixed(lease_secs);
     builder.scope(ScopeImage {
         prefix: PrefixId::generate(),
+        revision: Revision::ZERO,
         vrf: VrfId::generate(),
         network: network(),
         authoritative: true,

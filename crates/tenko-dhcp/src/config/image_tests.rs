@@ -201,6 +201,11 @@ fn reference_scope(data: &DhcpData, id: PrefixId, scope: &Scope) -> Option<Scope
     let borrowed: Vec<&[OptionValue]> = levels.iter().map(Vec::as_slice).collect();
     Some(ScopeImage {
         prefix: id,
+        revision: data
+            .scope_revisions
+            .get(&id)
+            .copied()
+            .unwrap_or(Revision::ZERO),
         vrf: row.vrf,
         network,
         authoritative: scope.authoritative.unwrap_or(settings.authoritative),
@@ -585,6 +590,9 @@ fn generate(seed: u64) -> DhcpData {
             1 => Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))),
             _ => Some(IpAddr::V6(Ipv6Addr::LOCALHOST)),
         };
+        // Not from `rng`: another draw would shift every later choice of the generator.
+        let revision = Revision(u64::try_from(data.scopes.len()).expect("few") * 7 + 1);
+        data.scope_revisions.insert(row.id, revision);
         data.scopes.insert(
             row.id,
             Scope {

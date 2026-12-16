@@ -84,6 +84,10 @@ pub struct DisabledScope {
 pub struct ScopeImage {
     /// The prefix.
     pub prefix: PrefixId,
+    // WP14.2 T4d-a: the lease fence.
+    /// The revision of the scope's row (`dhcp.scopes`) this image was built from: a lease
+    /// commit decided on it expects that row unchanged.
+    pub revision: Revision,
     /// The prefix's VRF.
     pub vrf: VrfId,
     /// The network.
@@ -559,6 +563,7 @@ mod tests {
         let network: Ipv4Net = network.parse().expect("a network");
         ScopeImage {
             prefix,
+            revision: Revision::ZERO,
             vrf: VrfId::generate(),
             network,
             authoritative: true,

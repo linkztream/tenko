@@ -254,6 +254,8 @@ impl StoreLeases6 {
             refused: counters.refused.load(Ordering::Relaxed),
             timed_out: counters.timed_out.load(Ordering::Relaxed),
             held_by_other: counters.held_by_other.load(Ordering::Relaxed),
+            // WP14.2 T4d-a: no fence on DHCPv6 (a revert window holds DHCPv4 scopes only).
+            fenced: 0,
         }
     }
 

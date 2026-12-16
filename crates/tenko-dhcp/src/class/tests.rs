@@ -6,7 +6,7 @@ use std::net::{IpAddr, Ipv4Addr};
 
 use ipnet::Ipv4Net;
 use tenko_core::{
-    PrefixId, RangeId, VrfId,
+    PrefixId, RangeId, Revision, VrfId,
     dhcp::{
         AddressRange, Class, ClassId, Condition, DdnsPolicy, Join, LeaseTimes, MacPattern, Match,
         OptionValue, Policy, PolicyAction, PolicyId, Term,
@@ -89,6 +89,7 @@ fn policy(scope: Option<PrefixId>, order: u32, join: Join, terms: Vec<Term>) -> 
 fn scope(prefix: PrefixId, classes: Vec<ClassId>, pools: Vec<PoolImage>) -> ScopeImage {
     ScopeImage {
         prefix,
+        revision: Revision::ZERO,
         vrf: VrfId::generate(),
         network: "192.0.2.0/24".parse::<Ipv4Net>().expect("net"),
         authoritative: true,

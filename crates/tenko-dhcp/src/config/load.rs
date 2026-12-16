@@ -52,12 +52,19 @@ where
 ///
 /// The store's error.
 pub fn data(view: &dyn ReadView, with_leases: bool) -> ConfigResult<DhcpData> {
+    let mut scopes = BTreeMap::new();
+    let mut scope_revisions = BTreeMap::new();
+    for (key, scope, revision) in view.scan_typed(&SCOPES, KeyRange::all(), usize::MAX, false)? {
+        scopes.insert(key, scope);
+        scope_revisions.insert(key, revision);
+    }
     Ok(DhcpData {
         revision: view.revision(),
         settings: view
             .get_typed(&SETTINGS, &())?
             .map(|(settings, _)| settings),
-        scopes: all(view, &SCOPES)?,
+        scopes,
+        scope_revisions,
         shared_networks: all(view, &SHARED_NETWORKS)?,
         pools: all(view, &POOLS)?,
         exclusions: all(view, &EXCLUSIONS)?,
@@ -177,7 +184,7 @@ pub fn scope_data(view: &dyn ReadView, prefix: PrefixId) -> ConfigResult<DhcpDat
     data.option_defs = all(view, &OPTION_DEFS)?;
     data.classes = all(view, &CLASSES)?;
     data.filters = all(view, &FILTERS)?;
-    let Some((scope, _)) = view.get_typed(&SCOPES, &prefix)? else {
+    let Some((scope, scope_revision)) = view.get_typed(&SCOPES, &prefix)? else {
         return Ok(data);
     };
     let Some((row, _)) = view.get_typed(&PREFIXES, &prefix)? else {
@@ -234,6 +241,7 @@ pub fn scope_data(view: &dyn ReadView, prefix: PrefixId) -> ConfigResult<DhcpDat
         }
     }
     data.scopes.insert(prefix, scope);
+    data.scope_revisions.insert(prefix, scope_revision);
     data.prefixes.insert(prefix, row);
     Ok(data)
 }

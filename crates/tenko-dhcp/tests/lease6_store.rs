@@ -16,6 +16,8 @@
 //!   counts as held for the jump past its end; after a step back the stored lifetimes are
 //!   the ones the client was told.
 
+mod lease_support;
+
 use std::{
     collections::{BTreeMap, BTreeSet},
     net::Ipv6Addr,
@@ -522,12 +524,19 @@ impl Store for TestStore {
     }
 }
 
-/// A DHCPv4 change for the other half of the shared gate.
-fn change4(client: u8, last: u8, cltt: Timestamp, ends: Timestamp) -> PendingChange {
-    PendingChange::new(
+/// A DHCPv4 change for the other half of the shared gate, decided on the row of `scope`
+/// stored at `fence`.
+fn change4(
+    (scope, fence): (PrefixId, Revision),
+    client: u8,
+    last: u8,
+    cltt: Timestamp,
+    ends: Timestamp,
+) -> PendingChange {
+    let mut change = PendingChange::new(
         LeaseEventKind::Granted,
         VrfId::generate(),
-        PrefixId::generate(),
+        scope,
         std::net::Ipv4Addr::new(192, 0, 2, last),
         1,
         &[0x00, 0x00, 0x5e, 0x00, 0x53, client],
@@ -535,7 +544,9 @@ fn change4(client: u8, last: u8, cltt: Timestamp, ends: Timestamp) -> PendingCha
         BindingState::Active,
         cltt,
         ends,
-    )
+    );
+    change.scope_revision = Some(fence);
+    change
 }
 
 async fn completions4(store: &StoreLeases, bound: Duration) -> Vec<Completion> {
@@ -586,6 +597,11 @@ async fn a_refusing_store_closes_the_gate_of_both_families_and_a_commit_opens_it
     let task6 = tokio::spawn(committer6.run(stop.clone()));
     let vrf = VrfId::generate();
     let scope = PrefixId::generate();
+    let scope4 = PrefixId::generate();
+    let scope4 = (
+        scope4,
+        lease_support::scope_rows(store.inner.as_ref(), &[scope4]).await,
+    );
 
     // A DHCPv6 commit goes through.
     let granted = grant(1, vrf, scope, addr(30), Timestamp::now(), from_now(3_600));
@@ -623,7 +639,10 @@ async fn a_refusing_store_closes_the_gate_of_both_families_and_a_commit_opens_it
         Err(SubmitError::Refused)
     );
     assert_eq!(
-        lease_store4.submit(&change4(1, 10, Timestamp::now(), from_now(60)), Ticket(4)),
+        lease_store4.submit(
+            &change4(scope4, 1, 10, Timestamp::now(), from_now(60)),
+            Ticket(4)
+        ),
         Err(SubmitError::Refused)
     );
     let finding = lease_store4.gate().finding().expect("a finding");
@@ -641,7 +660,10 @@ async fn a_refusing_store_closes_the_gate_of_both_families_and_a_commit_opens_it
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(lease_store6.accepting6());
     lease_store4
-        .submit(&change4(1, 10, Timestamp::now(), from_now(60)), Ticket(5))
+        .submit(
+            &change4(scope4, 1, 10, Timestamp::now(), from_now(60)),
+            Ticket(5),
+        )
         .expect("queued");
     assert!(
         completions4(&lease_store4, Duration::from_secs(5)).await[0]
@@ -654,7 +676,10 @@ async fn a_refusing_store_closes_the_gate_of_both_families_and_a_commit_opens_it
     // And the other way round: a DHCPv4 refusal closes the DHCPv6 hand-off.
     store.refuse.store(true, Ordering::SeqCst);
     lease_store4
-        .submit(&change4(2, 11, Timestamp::now(), from_now(60)), Ticket(6))
+        .submit(
+            &change4(scope4, 2, 11, Timestamp::now(), from_now(60)),
+            Ticket(6),
+        )
         .expect("queued");
     let done = completions4(&lease_store4, Duration::from_secs(5)).await;
     assert!(matches!(done[0].outcome, Err(CommitError::Refused(_))));

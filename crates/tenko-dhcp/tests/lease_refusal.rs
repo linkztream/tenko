@@ -14,7 +14,7 @@ mod lease_support;
 
 use std::{path::PathBuf, process::Command, sync::Arc, time::Duration};
 
-use lease_support::{NODE, addr, change, completions, from_now};
+use lease_support::{NODE, addr, change, completions, decided_on, from_now, scope_rows};
 use tenko_core::{
     PrefixId, Timestamp, VrfId,
     dhcp::{BindingState, LeaseEventKind},
@@ -93,15 +93,19 @@ async fn scenario(dir: PathBuf) {
 
     let vrf = VrfId::generate();
     let scope = PrefixId::generate();
-    let granted = change(
-        LeaseEventKind::Granted,
-        vrf,
-        scope,
-        addr(30),
-        4,
-        BindingState::Active,
-        Timestamp::now(),
-        from_now(3_600),
+    let fence = scope_rows(store.as_ref(), &[scope]).await;
+    let granted = decided_on(
+        change(
+            LeaseEventKind::Granted,
+            vrf,
+            scope,
+            addr(30),
+            4,
+            BindingState::Active,
+            Timestamp::now(),
+            from_now(3_600),
+        ),
+        fence,
     );
     lease_store.submit(&granted, Ticket(1)).expect("queued");
     let done = completions(&lease_store, 1, Duration::from_secs(10)).await;

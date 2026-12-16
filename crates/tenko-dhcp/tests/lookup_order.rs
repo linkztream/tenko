@@ -105,6 +105,7 @@ fn scope_image(prefix: PrefixId, network: &str, shared: Option<SharedNetworkId>)
     let network: Ipv4Net = network.parse().expect("a network");
     ScopeImage {
         prefix,
+        revision: Revision::ZERO,
         vrf: VrfId::generate(),
         network,
         authoritative: true,

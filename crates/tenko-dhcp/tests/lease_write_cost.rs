@@ -13,10 +13,10 @@ use std::{
     time::Duration,
 };
 
-use lease_support::{NODE, completions, from_now};
+use lease_support::{NODE, completions, decided_on, from_now, scope_rows};
 use tenko_core::testing::wait_until_async;
 use tenko_core::{
-    PrefixId, Timestamp, VrfId,
+    PrefixId, Revision, Timestamp, VrfId,
     dhcp::{BindingState, LeaseEventKind, tables},
 };
 use tenko_dhcp::{
@@ -204,9 +204,13 @@ fn grant(vrf: VrfId, scope: PrefixId, k: u32) -> PendingChange {
     change
 }
 
-/// Commits `LEASES` grants through a lease store on `store`; returns the lease store (for the
-/// derived writer), its stop token, the VRF and the scope once every grant completed.
-async fn commit_all(store: Arc<dyn Store>) -> (StoreLeases, CancellationToken, VrfId, PrefixId) {
+/// Commits `LEASES` grants of `scope`, decided on its row stored at `fence`, through a lease
+/// store on `store`; returns the lease store (for the derived writer), its stop token, the
+/// VRF and the scope once every grant completed.
+async fn commit_all(
+    store: Arc<dyn Store>,
+    (scope, fence): (PrefixId, Revision),
+) -> (StoreLeases, CancellationToken, VrfId, PrefixId) {
     let leases = SharedLeases::new(LeaseIndex::new());
     let (lease_store, committer) = StoreLeases::new(
         Arc::clone(&store),
@@ -226,10 +230,13 @@ async fn commit_all(store: Arc<dyn Store>) -> (StoreLeases, CancellationToken, V
     );
     let stop = CancellationToken::new();
     tokio::spawn(committer.run(stop.clone()));
-    let (vrf, scope) = (VrfId::generate(), PrefixId::generate());
+    let vrf = VrfId::generate();
     for k in 0..LEASES {
         lease_store
-            .submit(&grant(vrf, scope, k), Ticket(u64::from(k)))
+            .submit(
+                &decided_on(grant(vrf, scope, k), fence),
+                Ticket(u64::from(k)),
+            )
             .expect("the queue has room");
     }
     let done = completions(&lease_store, LEASES as usize, Duration::from_secs(60)).await;
@@ -239,6 +246,12 @@ async fn commit_all(store: Arc<dyn Store>) -> (StoreLeases, CancellationToken, V
         "every grant commits"
     );
     (lease_store, stop, vrf, scope)
+}
+
+/// A new scope and the revision of its row, written to `store` (the lease fence).
+async fn scope_fence(store: &dyn Store) -> (PrefixId, Revision) {
+    let scope = PrefixId::generate();
+    (scope, scope_rows(store, &[scope]).await)
 }
 
 #[allow(clippy::cast_precision_loss, reason = "test figures")]
@@ -254,7 +267,8 @@ fn mean(values: impl Iterator<Item = usize>) -> f64 {
 async fn the_synchronous_batch_of_a_lease_commit_stays_within_its_caps() {
     let recording = Recording::new();
     let store: Arc<dyn Store> = recording.clone();
-    let (lease_store, stop, _, _) = commit_all(Arc::clone(&store)).await;
+    let fence = scope_fence(&recording.inner).await;
+    let (lease_store, stop, _, _) = commit_all(Arc::clone(&store), fence).await;
     lease_store.derived().flush().await;
     let batches = recording.take();
     let commits: Vec<_> = batches.iter().filter(|batch| batch.lease).collect();
@@ -325,13 +339,17 @@ fn renewal(vrf: VrfId, scope: PrefixId, k: u32) -> PendingChange {
 async fn a_renewal_writes_one_lease_row_and_one_history_row() {
     let recording = Recording::new();
     let store: Arc<dyn Store> = recording.clone();
-    let (lease_store, stop, vrf, scope) = commit_all(Arc::clone(&store)).await;
+    let fence = scope_fence(&recording.inner).await;
+    let (lease_store, stop, vrf, scope) = commit_all(Arc::clone(&store), fence).await;
     lease_store.derived().flush().await;
     recording.take();
 
     for k in 0..LEASES {
         lease_store
-            .submit(&renewal(vrf, scope, k), Ticket(u64::from(LEASES + k)))
+            .submit(
+                &decided_on(renewal(vrf, scope, k), fence.1),
+                Ticket(u64::from(LEASES + k)),
+            )
             .expect("the queue has room");
     }
     let done = completions(&lease_store, LEASES as usize, Duration::from_secs(60)).await;
@@ -392,9 +410,10 @@ async fn the_raft_entries_of_lease_commits_stay_within_their_caps() {
     let mut config = RaftStoreConfig::new(dir.path());
     config.fsync_probe_samples = 0;
     let raft = RaftStore::open(config).await.expect("the store");
+    let fence = scope_fence(&raft).await;
     let before = raft.engine_stats();
     let store: Arc<dyn Store> = Arc::new(raft.clone());
-    let (lease_store, stop, _, _) = commit_all(Arc::clone(&store)).await;
+    let (lease_store, stop, _, _) = commit_all(Arc::clone(&store), fence).await;
     let after = raft.engine_stats();
     lease_store.derived().flush().await;
     let flushed = raft.engine_stats();
@@ -491,11 +510,14 @@ async fn the_writer_outruns_the_lease_commits_it_follows() {
     );
     let stop = CancellationToken::new();
     let task = tokio::spawn(committer.run(stop.clone()));
-    let (vrf, scope) = (VrfId::generate(), PrefixId::generate());
+    let (vrf, (scope, fence)) = (VrfId::generate(), scope_fence(store.as_ref()).await);
     let mut done = 0;
     for k in 0..CHANGES {
         lease_store
-            .submit(&grant_wide(vrf, scope, k), Ticket(u64::from(k)))
+            .submit(
+                &decided_on(grant_wide(vrf, scope, k), fence),
+                Ticket(u64::from(k)),
+            )
             .expect("the queue has room");
         if k % 4_000 == 3_999 {
             done += completions(&lease_store, 4_000, Duration::from_secs(60))
@@ -617,7 +639,7 @@ async fn ack_path(rate: u32, secs: u32) {
             }
         })
     };
-    let (vrf, scope) = (VrfId::generate(), PrefixId::generate());
+    let (vrf, (scope, fence)) = (VrfId::generate(), scope_fence(store.as_ref()).await);
     let started = tokio::time::Instant::now();
     let mut submitted = Vec::with_capacity(leases as usize);
     let mut most_queued = 0;
@@ -626,7 +648,10 @@ async fn ack_path(rate: u32, secs: u32) {
         tokio::time::sleep_until(due).await;
         submitted.push(std::time::Instant::now());
         lease_store
-            .submit(&grant_wide(vrf, scope, k), Ticket(u64::from(k)))
+            .submit(
+                &decided_on(grant_wide(vrf, scope, k), fence),
+                Ticket(u64::from(k)),
+            )
             .expect("the queue has room");
         if k % 250 == 0 {
             most_queued = most_queued.max(lease_store.derived().stats().queued);

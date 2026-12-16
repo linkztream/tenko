@@ -42,6 +42,10 @@ pub struct DhcpData {
     pub settings: Option<DhcpSettings>,
     /// `dhcp.scopes`.
     pub scopes: BTreeMap<PrefixId, Scope>,
+    // WP14.2 T4d-a: the lease fence expects the row a decision was made on.
+    /// The revision of each row of `scopes`, the row's own: a lease commit decided on this
+    /// image expects it (`crate::image::ScopeImage::revision`).
+    pub scope_revisions: BTreeMap<PrefixId, Revision>,
     /// `dhcp.shared_networks`.
     pub shared_networks: BTreeMap<SharedNetworkId, SharedNetwork>,
     /// `dhcp.pools`.
@@ -86,8 +90,8 @@ pub struct DhcpData {
 pub enum Change {
     /// The server settings.
     Settings(Option<DhcpSettings>),
-    /// A scope.
-    Scope(PrefixId, Option<Scope>),
+    /// A scope, with the revision of its row.
+    Scope(PrefixId, Option<(Scope, Revision)>),
     /// A shared network.
     SharedNetwork(SharedNetworkId, Option<SharedNetwork>),
     /// Pool settings.
@@ -147,7 +151,18 @@ impl DhcpData {
     pub fn apply_change(&mut self, change: &Change) {
         match change {
             Change::Settings(value) => self.settings.clone_from(value),
-            Change::Scope(key, value) => set(&mut self.scopes, key, value.as_ref()),
+            Change::Scope(key, value) => {
+                set(
+                    &mut self.scopes,
+                    key,
+                    value.as_ref().map(|(scope, _)| scope),
+                );
+                set(
+                    &mut self.scope_revisions,
+                    key,
+                    value.as_ref().map(|(_, revision)| revision),
+                );
+            }
             Change::SharedNetwork(key, value) => {
                 set(&mut self.shared_networks, key, value.as_ref());
             }

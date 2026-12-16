@@ -1076,6 +1076,8 @@ fn request(
         ctx.now,
         later(ctx.now, granted),
     );
+    // WP14.2 T4d-a: the commit expects the scope's row this decision was made on.
+    scratch.change.scope_revision = Some(home.revision);
     describe(client, &mut scratch.change);
     if let Some(held) = client.held.filter(|_| takeover) {
         scratch.change.reserved_by_mac = held.windows_key().is_none();

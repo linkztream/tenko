@@ -68,13 +68,15 @@ enum Pushed {
     Lost(Revision),
 }
 
-/// One changed row as stored: its table, its encoded key and its encoded value (`None`
-/// when it was removed).
+/// One changed row as stored: its table, its encoded key, its encoded value (`None` when it
+/// was removed) and, for a row of `dhcp.scopes`, the revision that wrote it (the lease
+/// fence, WP14.2 T4d-a).
 #[derive(Debug)]
 struct RawRow {
     table: TableName,
     key: Bytes,
     value: Option<Bytes>,
+    revision: Option<Revision>,
 }
 
 /// Change sets at least this large are decoded on the blocking pool.
@@ -144,16 +146,21 @@ impl StoreIndex {
     fn raw(changes: &ChangeSet, view: &dyn ReadView) -> Result<Vec<RawRow>, StoreError> {
         let mut rows = Vec::with_capacity(changes.changes.len());
         for change in &changes.changes {
-            let value = if change.deleted {
+            let stored = if change.deleted {
                 None
             } else {
                 view.get(&change.table, &change.key)?
-                    .map(|versioned| versioned.value)
             };
+            // The row's own revision, never the delta's: one delta folds several change sets.
+            let revision = stored
+                .as_ref()
+                .filter(|_| change.table == *SCOPES.name())
+                .map(|versioned| versioned.revision);
             rows.push(RawRow {
                 table: change.table.clone(),
                 key: change.key.clone(),
-                value,
+                value: stored.map(|versioned| versioned.value),
+                revision,
             });
         }
         Ok(rows)
@@ -188,8 +195,20 @@ fn decode_one(row: &RawRow) -> Result<Option<Change>, StoreError> {
         let ((), value) = decode_row(&SETTINGS, row)?;
         return Ok(Some(Change::Settings(value)));
     }
+    if table == SCOPES.name() {
+        let (key, value) = decode_row(&SCOPES, row)?;
+        let value = value
+            .map(|scope| {
+                row.revision
+                    .map(|revision| (scope, revision))
+                    .ok_or_else(|| {
+                        StoreError::Codec("a scope row of the DHCP feed has no revision".to_owned())
+                    })
+            })
+            .transpose()?;
+        return Ok(Some(Change::Scope(key, value)));
+    }
     pick!(
-        SCOPES => Scope,
         SHARED_NETWORKS => SharedNetwork,
         POOLS => Pool,
         EXCLUSIONS => Exclusion,

@@ -78,6 +78,7 @@ fn build(specs: &[Spec], shared: bool, reservations: &[(u8, usize, u8)]) -> (Con
         prefixes.push((prefix, network));
         builder.scope(ScopeImage {
             prefix,
+            revision: Revision::ZERO,
             vrf,
             network,
             authoritative: true,

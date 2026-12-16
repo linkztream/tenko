@@ -29,6 +29,14 @@
 //!    as the DNS update path answers SERVFAIL past its index wait; a commit that lands
 //!    later still reaches the table, and the client's retry finds the lease).
 //!
+//! WP14.2 T4d-a, the lease fence: the batch of a change that leaves its row `Active` expects
+//! the scope's row (`dhcp.scopes`) at the revision of the image the change was decided on
+//! ([`PendingChange::scope_revision`]). A store that holds another row (an edit, a disable)
+//! refuses the batch at apply, also after the wait, so no row of a scope becomes `Active`
+//! after the batch that disabled it. Such a refusal leaves the gate open; a scope whose
+//! changes keep expecting one old row for 5 s gets a warning (the role decides on an image
+//! the store has left).
+//!
 //! A refusal of the store closes the [`RefusalGate`] (P3-Q14): the hand-off refuses until
 //! the gate's trial interval passes, and the worker answers from
 //! [`RefusalGate::decide`].
@@ -38,7 +46,7 @@
 //! new image ([`StoreLeases::grow`]).
 
 use std::{
-    collections::{HashSet, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     hash::{BuildHasher, Hash, RandomState},
     pin::pin,
     sync::{
@@ -50,7 +58,7 @@ use std::{
 
 use futures::{StreamExt, future::BoxFuture, stream::FuturesUnordered};
 use tenko_core::{
-    NodeId, Revision, Timestamp,
+    NodeId, PrefixId, Revision, Timestamp,
     dhcp::{BindingState, Lease, lease::MAX_IDENTITY, tables},
 };
 use tenko_store::{
@@ -111,6 +119,10 @@ pub struct CommitStats {
     pub timed_out: u64,
     /// Changes refused because another client holds the address.
     pub held_by_other: u64,
+    // WP14.2 T4d-a: the lease fence.
+    /// Changes to an `Active` row refused by the lease fence: their scope's row changed
+    /// after the decision (also counted in `refused`), or they named no revision of it.
+    pub fenced: u64,
 }
 
 #[derive(Debug, Default)]
@@ -120,6 +132,74 @@ struct Counters {
     refused: AtomicU64,
     timed_out: AtomicU64,
     held_by_other: AtomicU64,
+    fenced: AtomicU64,
+}
+
+/// A scope's fenced changes that keep expecting one row this long mean an image behind
+/// the store.
+const BEHIND_AFTER: Duration = Duration::from_secs(5);
+
+/// At most one warning per scope in this time.
+const BEHIND_WARN_EVERY: Duration = Duration::from_secs(60);
+
+/// The fence's refusals of one scope: the revision they expected, the first of them, and
+/// the last warning.
+#[derive(Debug, Clone, Copy)]
+struct Behind {
+    revision: Revision,
+    first: Instant,
+    warned: Option<Instant>,
+}
+
+/// What the committer remembers of the lease fence: one entry per scope.
+#[derive(Debug, Default)]
+struct Fence {
+    /// Scopes with a change that named no revision of its scope (logged once each).
+    unstamped: HashSet<PrefixId>,
+    /// Scopes whose changes the store refused for their scope's row.
+    behind: HashMap<PrefixId, Behind>,
+}
+
+impl Fence {
+    /// Notes that the store refused a change of `scope` that expected its row at
+    /// `revision`; whether to warn now: the changes of the scope have expected that row
+    /// for at least [`BEHIND_AFTER`], and the scope had no warning in [`BEHIND_WARN_EVERY`].
+    /// Another revision starts the count again.
+    fn behind(&mut self, scope: PrefixId, revision: Revision, now: Instant) -> bool {
+        let entry = self.behind.entry(scope).or_insert(Behind {
+            revision,
+            first: now,
+            warned: None,
+        });
+        if entry.revision != revision {
+            entry.revision = revision;
+            entry.first = now;
+            return false;
+        }
+        let due = now.saturating_duration_since(entry.first) >= BEHIND_AFTER
+            && entry
+                .warned
+                .is_none_or(|at| now.saturating_duration_since(at) >= BEHIND_WARN_EVERY);
+        if due {
+            entry.warned = Some(now);
+        }
+        due
+    }
+}
+
+/// Whether the store refused a batch for the row of `scope` in `dhcp.scopes`, whatever
+/// else it reports.
+fn fenced_by(error: &StoreError, scope: PrefixId) -> bool {
+    let StoreError::PreconditionFailed(failures) = error else {
+        return false;
+    };
+    let key = tables::SCOPES.key(&scope);
+    failures.iter().any(|failure| match failure {
+        FailedPrecondition::Version {
+            table, key: failed, ..
+        } => table == tables::SCOPES.name() && *failed == key,
+        FailedPrecondition::Counter { .. } => false,
+    })
 }
 
 #[derive(Debug)]
@@ -143,6 +223,8 @@ struct Shared {
     counters: Counters,
     // WP9.6: the writer of the derived rows.
     derived: DerivedWriter,
+    // WP14.2 T4d-a: the lease fence.
+    fence: Mutex<Fence>,
 }
 
 impl std::fmt::Debug for Shared {
@@ -155,6 +237,22 @@ impl std::fmt::Debug for Shared {
 }
 
 impl Shared {
+    /// Counts a change the store refused for its scope's row, which changed after the
+    /// decision (the client retries and gets a decision on the new row), and warns once the
+    /// scope's changes keep expecting one old row ([`Fence::behind`]).
+    fn fenced(&self, scope: PrefixId, revision: Revision, error: &StoreError) {
+        self.counters.fenced.fetch_add(1, Ordering::Relaxed);
+        tracing::debug!(%error, %scope, "a lease change was refused: its scope changed after the decision");
+        let warn = self
+            .fence
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .behind(scope, revision, Instant::now());
+        if warn {
+            tracing::warn!(%scope, %revision, "for 5 s the dhcp role has decided on a row of this scope that the store no longer holds; its new leases are refused until the role reads the store again");
+        }
+    }
+
     fn complete(&self, ticket: Ticket, outcome: Result<Revision, CommitError>) {
         self.completions
             .lock()
@@ -209,6 +307,7 @@ impl StoreLeases {
             leases,
             counters: Counters::default(),
             derived,
+            fence: Mutex::new(Fence::default()),
         });
         (
             Self {
@@ -261,6 +360,7 @@ impl StoreLeases {
             refused: counters.refused.load(Ordering::Relaxed),
             timed_out: counters.timed_out.load(Ordering::Relaxed),
             held_by_other: counters.held_by_other.load(Ordering::Relaxed),
+            fenced: counters.fenced.load(Ordering::Relaxed),
         }
     }
 
@@ -557,10 +657,12 @@ impl Running {
     /// Builds the batch of `change` from the table at `now`, with the client's other active
     /// rows in the scope ended in it ([`batch::end_other`]), so an old address does not stay
     /// leased to the client until its end; returns the batch, the ended rows and the rows
-    /// they end as the table held them, with the revision it held them at.
+    /// they end as the table held them, with the revision it held them at. With `fence`
+    /// the batch expects the scope's row at that revision (WP14.2 T4d-a).
     fn build(
         &self,
         change: &PendingChange,
+        fence: Option<Revision>,
         now: Timestamp,
     ) -> Result<(batch::LeaseBatch, Vec<Lease>, Vec<Held>), BuildError> {
         let node = self.shared.node;
@@ -598,13 +700,59 @@ impl Running {
                 (row, revision)
             })
             .collect();
+        if let Some(revision) = fence {
+            built
+                .batch
+                .expect_typed(&tables::SCOPES, &change.scope, Some(revision));
+        }
         Ok((built, ended.into_iter().map(|(row, _)| row).collect(), held))
+    }
+
+    /// WP14.2 T4d-a: the revision of its scope's row a change to an `Active` row expects;
+    /// none for another change. A change to an `Active` row that names none is refused
+    /// ([`Self::unstamped`]): `Err` then.
+    fn fence_of(&self, queued: &Queued) -> Result<Option<Revision>, ()> {
+        if queued.change.state != BindingState::Active {
+            return Ok(None);
+        }
+        if let Some(revision) = queued.change.scope_revision {
+            return Ok(Some(revision));
+        }
+        self.unstamped(queued);
+        Err(())
+    }
+
+    /// Refuses a change to an `Active` row that names no revision of its scope: a fault in
+    /// the code, never a state; logged once per scope.
+    fn unstamped(&self, queued: &Queued) {
+        let scope = queued.change.scope;
+        self.shared.counters.fenced.fetch_add(1, Ordering::Relaxed);
+        let first = self
+            .shared
+            .fence
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .unstamped
+            .insert(scope);
+        if first {
+            tracing::error!(%scope, "a lease change to an active row names no revision of its scope; it is refused");
+        }
+        self.shared.complete(
+            queued.ticket,
+            Err(CommitError::Refused(
+                "the lease change names no revision of its scope".to_owned(),
+            )),
+        );
     }
 
     /// Builds the batch of a change and returns the future that commits it, or completes
     /// the ticket at once when the change cannot be built.
     fn start(&self, queued: &Queued, keys: [u64; 3]) -> Option<BoxFuture<'static, [u64; 3]>> {
-        let built = self.build(&queued.change, Timestamp::now());
+        let scope = queued.change.scope;
+        let Ok(fence) = self.fence_of(queued) else {
+            return None;
+        };
+        let built = self.build(&queued.change, fence, Timestamp::now());
         let (built, ended, held) = match built {
             Ok(built) => built,
             Err(error) => {
@@ -688,6 +836,10 @@ impl Running {
                         tracing::debug!(%error, "a lease change was refused for room on the disk");
                     } else if is_refusal(&error) {
                         shared.gate.refused(&error.to_string());
+                    } else if let Some(revision) = fence
+                        && fenced_by(&error, scope)
+                    {
+                        shared.fenced(scope, revision, &error);
                     } else {
                         tracing::warn!(%error, "a lease change was not committed");
                     }
@@ -698,5 +850,70 @@ impl Running {
             }
             keys
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn at(start: Instant, secs: u64) -> Instant {
+        start + Duration::from_secs(secs)
+    }
+
+    #[test]
+    fn a_scope_behind_warns_after_5_s_of_one_revision_then_once_a_minute() {
+        let (mut fence, scope, start) = (Fence::default(), PrefixId::generate(), Instant::now());
+        let old = Revision(7);
+        assert!(!fence.behind(scope, old, start));
+        assert!(!fence.behind(scope, old, at(start, 4)));
+        assert!(fence.behind(scope, old, at(start, 5)));
+        assert!(!fence.behind(scope, old, at(start, 6)));
+        assert!(!fence.behind(scope, old, at(start, 64)));
+        assert!(fence.behind(scope, old, at(start, 65)));
+    }
+
+    #[test]
+    fn another_revision_starts_the_count_again() {
+        let (mut fence, scope, start) = (Fence::default(), PrefixId::generate(), Instant::now());
+        assert!(!fence.behind(scope, Revision(7), start));
+        assert!(!fence.behind(scope, Revision(9), at(start, 5)));
+        assert!(!fence.behind(scope, Revision(9), at(start, 9)));
+        assert!(fence.behind(scope, Revision(9), at(start, 10)));
+    }
+
+    #[test]
+    fn each_scope_counts_on_its_own() {
+        let (mut fence, start) = (Fence::default(), Instant::now());
+        let (one, two) = (PrefixId::generate(), PrefixId::generate());
+        assert!(!fence.behind(one, Revision(7), start));
+        assert!(!fence.behind(two, Revision(7), at(start, 5)));
+        assert!(fence.behind(one, Revision(7), at(start, 5)));
+        assert!(fence.behind(two, Revision(7), at(start, 10)));
+    }
+
+    fn failure(table: &tenko_core::TableName, key: bytes::Bytes) -> FailedPrecondition {
+        FailedPrecondition::Version {
+            table: table.clone(),
+            key,
+            expected: Some(Revision(3)),
+            actual: Some(Revision(4)),
+        }
+    }
+
+    #[test]
+    fn a_refusal_is_the_fences_only_when_it_names_the_scopes_row() {
+        let scope = PrefixId::generate();
+        let lease = failure(tables::LEASES.name(), bytes::Bytes::from_static(b"lease"));
+        let own = failure(tables::SCOPES.name(), tables::SCOPES.key(&scope));
+        let other = failure(
+            tables::SCOPES.name(),
+            tables::SCOPES.key(&PrefixId::generate()),
+        );
+        let refused = StoreError::PreconditionFailed;
+        assert!(fenced_by(&refused(vec![own.clone()]), scope));
+        assert!(fenced_by(&refused(vec![lease.clone(), own]), scope));
+        assert!(!fenced_by(&refused(vec![lease, other]), scope));
+        assert!(!fenced_by(&StoreError::Timeout, scope));
     }
 }

@@ -111,6 +111,7 @@ fn scope(
     let [a, b, c, _] = network.network().octets();
     ScopeImage {
         prefix,
+        revision: Revision::ZERO,
         vrf,
         network,
         authoritative,

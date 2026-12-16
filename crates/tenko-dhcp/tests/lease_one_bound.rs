@@ -9,9 +9,12 @@
 mod lease_support;
 mod one_lease_support;
 
-use std::{net::Ipv4Addr, sync::Arc, time::Duration};
+use std::{collections::BTreeMap, net::Ipv4Addr, sync::Arc, time::Duration};
 
-use lease_support::{NODE, addr, change, completions, from_now, identity_of, mac, mem_store, rows};
+use lease_support::{
+    NODE, addr, change, completions, decided_on, from_now, identity_of, mac, mem_store, rows,
+    scope_rows,
+};
 use one_lease_support::{GatedStore, bound, history, seed};
 use tenko_core::{
     PrefixId, Revision, Timestamp, VrfId,
@@ -62,6 +65,8 @@ struct Committing {
     stop: tokio_util::sync::CancellationToken,
     task: tokio::task::JoinHandle<()>,
     ticket: u64,
+    /// The revision of each scope's stored row, written on first use.
+    fences: BTreeMap<PrefixId, Revision>,
 }
 
 impl Committing {
@@ -74,6 +79,7 @@ impl Committing {
             stop,
             task,
             ticket: 0,
+            fences: BTreeMap::new(),
         }
     }
 
@@ -81,11 +87,23 @@ impl Committing {
         Self::on(mem_store(), CommitSettings::default())
     }
 
+    /// The revision of `scope`'s stored row, which a change of the scope is decided on;
+    /// the row is written on first use.
+    async fn fence(&mut self, scope: PrefixId) -> Revision {
+        if let Some(revision) = self.fences.get(&scope) {
+            return *revision;
+        }
+        let revision = scope_rows(self.store.as_ref(), &[scope]).await;
+        self.fences.insert(scope, revision);
+        revision
+    }
+
     /// Hands `pending` off and waits for its completion; the history is written after.
     async fn commit(&mut self, pending: &PendingChange) -> Result<Revision, CommitError> {
+        let fence = self.fence(pending.scope).await;
         self.ticket += 1;
         self.leases
-            .submit(pending, Ticket(self.ticket))
+            .submit(&decided_on(pending.clone(), fence), Ticket(self.ticket))
             .expect("the queue has room");
         let done = completions(&self.leases, 1, Duration::from_secs(30)).await;
         assert_eq!(done.len(), 1, "one completion for one change");
@@ -402,6 +420,7 @@ async fn a_late_grant_of_the_former_address_is_ended_by_the_grant_handed_off_aft
     let mut world = Committing::on(gate.clone(), settings);
     let (vrf, scope) = (VrfId::generate(), PrefixId::generate());
     let t = Timestamp::now();
+    let fence = world.fence(scope).await;
     gate.close();
     let late = world.commit(&grant(vrf, scope, addr(Y), CLIENT, t)).await;
     assert!(
@@ -413,7 +432,7 @@ async fn a_late_grant_of_the_former_address_is_ended_by_the_grant_handed_off_aft
     world
         .leases
         .submit(
-            &grant(vrf, scope, addr(X), CLIENT, shifted(t, 1)),
+            &decided_on(grant(vrf, scope, addr(X), CLIENT, shifted(t, 1)), fence),
             Ticket(world.ticket),
         )
         .expect("the queue has room");

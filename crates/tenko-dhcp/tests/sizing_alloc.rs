@@ -43,6 +43,7 @@ fn home() -> ConfigImage {
     ] {
         builder.scope(ScopeImage {
             prefix: PrefixId::generate(),
+            revision: Revision::ZERO,
             vrf: VrfId::generate(),
             network: network.parse().expect("a network"),
             authoritative: true,

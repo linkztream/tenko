@@ -108,6 +108,7 @@ pub fn image(links: &[Ipv4Addr]) -> ConfigImage {
         let [a, b, c, _] = network.network().octets();
         builder.scope(ScopeImage {
             prefix: PrefixId::generate(),
+            revision: Revision::ZERO,
             vrf: VrfId::generate(),
             network,
             authoritative: true,

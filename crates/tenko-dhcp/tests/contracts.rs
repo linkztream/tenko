@@ -603,20 +603,23 @@ impl Ids {
                 let prefix = self.scopes[*index];
                 Change::Scope(
                     prefix,
-                    present.then(|| Scope {
-                        v6: None,
-                        prefix,
-                        enabled: true,
-                        lease: None,
-                        authoritative: None,
-                        server_id: None,
-                        ddns: DdnsPolicy::default(),
-                        shared_network: None,
-                        restricted: serial.is_multiple_of(2),
-                        classes: Vec::new(),
-                        description: None,
-                        created: stamp(),
-                        updated: stamp(),
+                    present.then(|| {
+                        let scope = Scope {
+                            v6: None,
+                            prefix,
+                            enabled: true,
+                            lease: None,
+                            authoritative: None,
+                            server_id: None,
+                            ddns: DdnsPolicy::default(),
+                            shared_network: None,
+                            restricted: serial.is_multiple_of(2),
+                            classes: Vec::new(),
+                            description: None,
+                            created: stamp(),
+                            updated: stamp(),
+                        };
+                        (scope, Revision(serial))
                     }),
                 )
             }
@@ -830,6 +833,7 @@ fn scope_image(
 ) -> ScopeImage {
     ScopeImage {
         prefix,
+        revision: Revision::ZERO,
         vrf,
         network,
         authoritative: true,

@@ -56,7 +56,7 @@ pub use table::{LeaseIndex, SharedLeases};
 use std::{collections::BTreeMap, net::Ipv4Addr};
 
 use tenko_core::{
-    NodeId, PrefixId, Timestamp, VrfId,
+    NodeId, PrefixId, Revision, Timestamp, VrfId,
     dhcp::{
         BindingState, ClientKey, Fingerprint, Lease, LeaseEvent, LeaseEventKind, RelayInfo,
         lease::{MAX_CHADDR, MAX_CLIENT_ID, MAX_IDENTITY, windows_key, write_identity},
@@ -418,6 +418,12 @@ pub struct PendingChange {
     /// ([`crate::image::ReservationImage::windows_key`]): the commit may replace a row whose
     /// key is the change's in another identity form, and never a row of another key.
     pub reserved_by_key: bool,
+    // WP14.2 T4d-a: the lease fence.
+    /// The revision of the scope's row in the image the change was decided on
+    /// ([`crate::image::ScopeImage::revision`]). A change that leaves its row `Active` is
+    /// committed only while the store holds that row at this revision; without it the
+    /// committer refuses the change.
+    pub scope_revision: Option<Revision>,
 }
 
 impl PendingChange {
@@ -459,6 +465,7 @@ impl PendingChange {
             fingerprint: None,
             reserved_by_mac: false,
             reserved_by_key: false,
+            scope_revision: None,
         }
     }
 

@@ -28,7 +28,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use lease_support::{NODE, change, from_now};
+use lease_support::{NODE, change, decided_on, from_now, scope_rows};
 use tenko_core::{
     PrefixId, Principal, SystemComponent, Timestamp, VrfId,
     dhcp::{BindingState, LeaseEventKind, LeaseRef, tables},
@@ -286,6 +286,7 @@ async fn commit_latency_at_a_paced_rate() {
     // 720 leases over the three documentation networks, renewed in turn.
     let vrf = VrfId::generate();
     let scope = PrefixId::generate();
+    let fence = scope_rows(raft.as_ref(), &[scope]).await;
     let addrs: Vec<Ipv4Addr> = [[192, 0, 2], [198, 51, 100], [203, 0, 113]]
         .iter()
         .flat_map(|[a, b, c]| (10..250u8).map(move |d| Ipv4Addr::new(*a, *b, *c, d)))
@@ -304,19 +305,22 @@ async fn commit_latency_at_a_paced_rate() {
         while next < total && next <= due {
             let i = usize::try_from(next).expect("small") % addrs.len();
             let client = u32::try_from(i).expect("small") + 256;
-            let pending = change(
-                if next < addrs.len() as u64 {
-                    LeaseEventKind::Granted
-                } else {
-                    LeaseEventKind::Renewed
-                },
-                vrf,
-                scope,
-                addrs[i],
-                client,
-                BindingState::Active,
-                Timestamp::now(),
-                from_now(3_600),
+            let pending = decided_on(
+                change(
+                    if next < addrs.len() as u64 {
+                        LeaseEventKind::Granted
+                    } else {
+                        LeaseEventKind::Renewed
+                    },
+                    vrf,
+                    scope,
+                    addrs[i],
+                    client,
+                    BindingState::Active,
+                    Timestamp::now(),
+                    from_now(3_600),
+                ),
+                fence,
             );
             next += 1;
             if lease_store.submit(&pending, Ticket(next)).is_ok() {

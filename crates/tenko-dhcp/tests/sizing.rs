@@ -36,6 +36,7 @@ fn image(revision: u64, pools: &[(&str, &str, &str)]) -> ConfigImage {
         let network: Ipv4Net = network.parse().expect("a network");
         builder.scope(ScopeImage {
             prefix: PrefixId::generate(),
+            revision: Revision::ZERO,
             vrf: VrfId::generate(),
             network,
             authoritative: true,

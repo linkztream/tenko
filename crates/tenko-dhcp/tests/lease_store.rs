@@ -19,7 +19,8 @@ use std::{
 };
 
 use lease_support::{
-    NODE, addr, change, completions, from_now, identity_of, mac, mem_store, rows, start,
+    NODE, addr, change, completions, decided_on, from_now, identity_of, mac, mem_store, rows,
+    scope_rows, start,
 };
 use proptest::prelude::*;
 use tenko_core::{
@@ -107,9 +108,10 @@ proptest! {
             let reference = MemLeaseStore::with_capacity(NODE, 1);
             let vrf = VrfId::generate();
             let scopes = [PrefixId::generate(), PrefixId::generate()];
+            let fence = scope_rows(store.as_ref(), &scopes).await;
             let base = Timestamp::now();
             for (i, spec) in specs.iter().enumerate() {
-                let pending = change_of(*spec, base, vrf, scopes);
+                let pending = decided_on(change_of(*spec, base, vrf, scopes), fence);
                 let held = reference.leases().get(&(vrf, pending.addr)).cloned();
                 let expect_ok = !held_by_other(&pending, held.as_ref(), Timestamp::now());
                 prop_assert_eq!(leases_store.submit(&pending, Ticket(i as u64)), Ok(()));
@@ -155,6 +157,7 @@ async fn a_burst_keeps_rows_index_and_table_equal() {
     let (leases_store, leases, stop, task) = start(Arc::clone(&store), CommitSettings::default());
     let vrf = VrfId::generate();
     let scopes = [PrefixId::generate(), PrefixId::generate()];
+    let fence = scope_rows(store.as_ref(), &scopes).await;
     let base = Timestamp::now();
     let total = 400usize;
     for i in 0..400u64 {
@@ -164,7 +167,7 @@ async fn a_burst_keeps_rows_index_and_table_equal() {
             step: u8::try_from(i % 3).expect("small"),
             secs: i,
         };
-        let pending = change_of(spec, base, vrf, scopes);
+        let pending = decided_on(change_of(spec, base, vrf, scopes), fence);
         leases_store
             .submit(&pending, Ticket(i))
             .expect("the queue has room");
@@ -240,6 +243,8 @@ async fn another_clients_binding_is_never_taken() {
         from_now(1),
         from_now(3_600),
     );
+    let fence = scope_rows(store.as_ref(), &[scope]).await;
+    let (first, second) = (decided_on(first, fence), decided_on(second, fence));
     leases_store.submit(&first, Ticket(1)).expect("queued");
     leases_store.submit(&second, Ticket(2)).expect("queued");
     let done = completions(&leases_store, 2, Duration::from_secs(10)).await;
@@ -343,15 +348,20 @@ async fn a_slow_commit_is_reported_at_its_bound_and_still_reaches_the_table() {
         ..CommitSettings::default()
     };
     let (leases_store, leases, stop, task) = start(store.clone(), settings);
-    let pending = change(
-        LeaseEventKind::Granted,
-        VrfId::generate(),
-        PrefixId::generate(),
-        addr(20),
-        3,
-        BindingState::Active,
-        Timestamp::now(),
-        from_now(600),
+    let scope = PrefixId::generate();
+    let fence = scope_rows(store.inner.as_ref(), &[scope]).await;
+    let pending = decided_on(
+        change(
+            LeaseEventKind::Granted,
+            VrfId::generate(),
+            scope,
+            addr(20),
+            3,
+            BindingState::Active,
+            Timestamp::now(),
+            from_now(600),
+        ),
+        fence,
     );
     leases_store.submit(&pending, Ticket(7)).expect("queued");
     let done = completions(&leases_store, 1, Duration::from_secs(5)).await;
@@ -361,7 +371,7 @@ async fn a_slow_commit_is_reported_at_its_bound_and_still_reaches_the_table() {
     );
     assert_eq!(leases_store.stats().timed_out, 1);
     // The commit lands later; the table takes it, and no second completion comes.
-    assert!(leases.wait_for(Revision(1), Duration::from_secs(5)).await);
+    assert!(leases.wait_for(fence.next(), Duration::from_secs(5)).await);
     assert!(leases.read().get(pending.vrf, pending.addr).is_some());
     tokio::time::sleep(Duration::from_millis(50)).await;
     let mut more = Vec::new();
@@ -373,6 +383,7 @@ async fn a_slow_commit_is_reported_at_its_bound_and_still_reaches_the_table() {
 }
 
 #[tokio::test]
+#[allow(clippy::too_many_lines, reason = "one scenario, read top to bottom")]
 async fn a_refusing_store_closes_the_gate_until_a_commit() {
     let store = Arc::new(TestStore {
         inner: mem_store(),
@@ -386,15 +397,19 @@ async fn a_refusing_store_closes_the_gate_until_a_commit() {
     let (leases_store, leases, stop, task) = start(store.clone(), settings);
     let vrf = VrfId::generate();
     let scope = PrefixId::generate();
-    let granted = change(
-        LeaseEventKind::Granted,
-        vrf,
-        scope,
-        addr(30),
-        4,
-        BindingState::Active,
-        Timestamp::now(),
-        from_now(3_600),
+    let fence = scope_rows(store.inner.as_ref(), &[scope]).await;
+    let granted = decided_on(
+        change(
+            LeaseEventKind::Granted,
+            vrf,
+            scope,
+            addr(30),
+            4,
+            BindingState::Active,
+            Timestamp::now(),
+            from_now(3_600),
+        ),
+        fence,
     );
     leases_store.submit(&granted, Ticket(1)).expect("queued");
     assert!(
@@ -555,10 +570,14 @@ async fn commit_over(
     held: Lease,
     change: &PendingChange,
 ) -> (Result<Revision, CommitError>, Lease, u64) {
-    let (leases_store, leases, stop, task) = start(mem_store(), CommitSettings::default());
+    let store = mem_store();
+    let fence = scope_rows(store.as_ref(), &[change.scope]).await;
+    let (leases_store, leases, stop, task) = start(store, CommitSettings::default());
     let (vrf, at) = (held.vrf, held.addr);
     leases.apply_at(held, Revision(1));
-    leases_store.submit(change, Ticket(1)).expect("queued");
+    leases_store
+        .submit(&decided_on(change.clone(), fence), Ticket(1))
+        .expect("queued");
     let done = completions(&leases_store, 1, Duration::from_secs(10)).await;
     let row = leases.read().lease(vrf, at).expect("a row");
     stop.cancel();
@@ -626,6 +645,7 @@ async fn changes_at_or_before_the_rows_client_time_keep_every_history_row() {
     let (vrf, scope) = (VrfId::generate(), PrefixId::generate());
     let now = Timestamp::now();
     let before = Timestamp::from_unix_nanos(now.unix_nanos() - 1_000_000_000).expect("a time");
+    let fence = scope_rows(store.as_ref(), &[scope]).await;
     let steps = [
         (LeaseEventKind::Granted, now, from_now(3_600)),
         (LeaseEventKind::Renewed, now, from_now(7_200)),
@@ -643,7 +663,7 @@ async fn changes_at_or_before_the_rows_client_time_keep_every_history_row() {
             ends,
         );
         leases_store
-            .submit(&pending, Ticket(ticket))
+            .submit(&decided_on(pending, fence), Ticket(ticket))
             .expect("queued");
         let done = completions(&leases_store, 1, Duration::from_secs(10)).await;
         assert!(done[0].outcome.is_ok(), "{:?}", done[0]);
@@ -724,6 +744,7 @@ async fn a_client_given_another_address_keeps_one_bound_row() {
     let store = mem_store();
     let (leases_store, leases, stop, task) = start(Arc::clone(&store), CommitSettings::default());
     let (vrf, scope, base) = (VrfId::generate(), PrefixId::generate(), Timestamp::now());
+    let fence = scope_rows(store.as_ref(), &[scope]).await;
     // Client 1 at .60, then at .61; client 2's two forms (no option 61, then option 61 of
     // type 1 with its MAC address) at .62 and .63; client 4 active at .64, then a release
     // at .65.
@@ -745,7 +766,7 @@ async fn a_client_given_another_address_keeps_one_bound_row() {
     ];
     for (ticket, pending) in (1..).zip(&changes) {
         leases_store
-            .submit(pending, Ticket(ticket))
+            .submit(&decided_on(pending.clone(), fence), Ticket(ticket))
             .expect("queued");
         let done = completions(&leases_store, 1, Duration::from_secs(10)).await;
         assert!(done[0].outcome.is_ok(), "{:?}", done[0]);
@@ -847,8 +868,9 @@ async fn a_late_commit_and_the_retry_at_another_address_leave_one_bound_row() {
     };
     let (leases_store, leases, stop, task) = start(store.clone(), settings);
     let (vrf, scope, base) = (VrfId::generate(), PrefixId::generate(), Timestamp::now());
-    let first = grant_at(vrf, scope, 5, 70, base, 0);
-    let retry = grant_at(vrf, scope, 5, 71, base, 1);
+    let fence = scope_rows(store.inner.as_ref(), &[scope]).await;
+    let first = decided_on(grant_at(vrf, scope, 5, 70, base, 0), fence);
+    let retry = decided_on(grant_at(vrf, scope, 5, 71, base, 1), fence);
     leases_store.submit(&first, Ticket(1)).expect("queued");
     leases_store.submit(&retry, Ticket(2)).expect("queued");
     let done = completions(&leases_store, 2, Duration::from_secs(30)).await;
@@ -856,7 +878,11 @@ async fn a_late_commit_and_the_retry_at_another_address_leave_one_bound_row() {
         done.iter().all(|completion| completion.outcome.is_err()),
         "{done:?}"
     );
-    assert!(leases.wait_for(Revision(2), Duration::from_secs(30)).await);
+    assert!(
+        leases
+            .wait_for(Revision(fence.get() + 2), Duration::from_secs(30))
+            .await
+    );
     stop.cancel();
     task.await.expect("the committer");
     let found = rows(store.as_ref()).await;
@@ -873,10 +899,13 @@ async fn a_late_commit_and_the_retry_at_another_address_leave_one_bound_row() {
     );
 }
 
-/// Commits `changes` one by one through `store` and waits for each.
-async fn commit_each(store: &StoreLeases, changes: &[PendingChange]) {
+/// Commits `changes`, decided on the scope row stored at `fence`, one by one through
+/// `store` and waits for each.
+async fn commit_each(store: &StoreLeases, fence: Revision, changes: &[PendingChange]) {
     for (ticket, pending) in (1..).zip(changes) {
-        store.submit(pending, Ticket(ticket)).expect("queued");
+        store
+            .submit(&decided_on(pending.clone(), fence), Ticket(ticket))
+            .expect("queued");
         let done = completions(store, 1, Duration::from_secs(10)).await;
         assert!(done[0].outcome.is_ok(), "{:?}", done[0]);
     }
@@ -904,12 +933,13 @@ async fn a_row_ended_by_a_move_keeps_its_expired_event_when_another_client_takes
     let store = mem_store();
     let (leases_store, _leases, stop, task) = start(Arc::clone(&store), CommitSettings::default());
     let (vrf, scope, base) = (VrfId::generate(), PrefixId::generate(), Timestamp::now());
+    let fence = scope_rows(store.as_ref(), &[scope]).await;
     let changes = [
         grant_at(vrf, scope, 1, 70, base, 10),
         grant_at(vrf, scope, 1, 71, base, 0),
         grant_at(vrf, scope, 2, 70, base, 5),
     ];
-    commit_each(&leases_store, &changes).await;
+    commit_each(&leases_store, fence, &changes).await;
     leases_store.derived().flush().await;
     stop.cancel();
     task.await.expect("the committer");
@@ -936,10 +966,16 @@ async fn a_row_the_sweep_ended_keeps_its_expired_event_when_another_client_takes
     let store = mem_store();
     let (leases_store, leases, stop, task) = start(Arc::clone(&store), CommitSettings::default());
     let (vrf, scope) = (VrfId::generate(), PrefixId::generate());
+    let fence = scope_rows(store.as_ref(), &[scope]).await;
     let granted_at = Timestamp::now()
         .checked_sub(Duration::from_secs(7_200))
         .expect("a time");
-    commit_each(&leases_store, &[grant_at(vrf, scope, 1, 72, granted_at, 0)]).await;
+    commit_each(
+        &leases_store,
+        fence,
+        &[grant_at(vrf, scope, 1, 72, granted_at, 0)],
+    )
+    .await;
     let swept = Timestamp::now();
     let service = ExpiryService::new(Arc::clone(&store), NODE, ExpirySettings::default())
         .with_table(leases.clone());
@@ -948,7 +984,12 @@ async fn a_row_the_sweep_ended_keeps_its_expired_event_when_another_client_takes
     let told = granted_at
         .checked_add(Duration::from_secs(3_600))
         .expect("a time");
-    commit_each(&leases_store, &[grant_at(vrf, scope, 2, 72, told, 0)]).await;
+    commit_each(
+        &leases_store,
+        fence,
+        &[grant_at(vrf, scope, 2, 72, told, 0)],
+    )
+    .await;
     leases_store.derived().flush().await;
     stop.cancel();
     task.await.expect("the committer");
@@ -975,12 +1016,13 @@ async fn a_move_after_the_old_leases_end_keeps_that_end() {
     let store = mem_store();
     let (leases_store, _leases, stop, task) = start(Arc::clone(&store), CommitSettings::default());
     let (vrf, scope, base) = (VrfId::generate(), PrefixId::generate(), Timestamp::now());
+    let fence = scope_rows(store.as_ref(), &[scope]).await;
     // The old lease ends an hour after `base`; the move comes two hours after it.
     let changes = [
         grant_at(vrf, scope, 1, 73, base, 0),
         grant_at(vrf, scope, 1, 74, base, 7_200),
     ];
-    commit_each(&leases_store, &changes).await;
+    commit_each(&leases_store, fence, &changes).await;
     leases_store.derived().flush().await;
     stop.cancel();
     task.await.expect("the committer");
@@ -1116,6 +1158,7 @@ proptest! {
             let sweeper = ExpiryService::new(Arc::clone(&store), NODE, ExpirySettings::default())
                 .with_table(leases.clone());
             let (vrf, scope) = (VrfId::generate(), PrefixId::generate());
+            let fence = scope_rows(store.as_ref(), &[scope]).await;
             let mut wall = Timestamp::now();
             let mut writes: BTreeMap<Ipv4Addr, (Option<Revision>, usize)> = BTreeMap::new();
             let mut told: BTreeMap<Ipv4Addr, Timestamp> = BTreeMap::new();
@@ -1129,7 +1172,7 @@ proptest! {
                             _ => (LeaseEventKind::Declined, BindingState::Abandoned, LEASE),
                         };
                         let ends = shifted(wall, i64::try_from(secs).expect("small"));
-                        let pending = change(kind, vrf, scope, addr(20 + last), client, state, wall, ends);
+                        let pending = decided_on(change(kind, vrf, scope, addr(20 + last), client, state, wall, ends), fence);
                         let view = store.read(ReadConsistency::Local).await.expect("a view");
                         let previous = view.get_typed(&tables::LEASES, &(vrf, pending.addr)).expect("a row").map(|(row, _)| row);
                         drop(view);
@@ -1238,6 +1281,7 @@ async fn a_move_after_a_step_back_ends_the_old_row_by_its_told_end() {
     let store = mem_store();
     let (leases_store, _leases, stop, task) = start(Arc::clone(&store), CommitSettings::default());
     let (vrf, scope, c) = (VrfId::generate(), PrefixId::generate(), Timestamp::now());
+    let fence = scope_rows(store.as_ref(), &[scope]).await;
     let at = |secs: i64| shifted(c, secs);
     let lease = |last: u8, cltt: Timestamp| {
         change(
@@ -1256,7 +1300,7 @@ async fn a_move_after_a_step_back_ends_the_old_row_by_its_told_end() {
         lease(80, at(-3_600)),
         lease(81, at(-3_590)),
     ];
-    commit_each(&leases_store, &changes).await;
+    commit_each(&leases_store, fence, &changes).await;
     leases_store.derived().flush().await;
     stop.cancel();
     task.await.expect("the committer");
@@ -1282,8 +1326,9 @@ async fn a_move_racing_the_sweep_ends_the_old_row_once() {
     let store = mem_store();
     let (leases_store, leases, stop, task) = start(Arc::clone(&store), CommitSettings::default());
     let (vrf, scope, now) = (VrfId::generate(), PrefixId::generate(), Timestamp::now());
+    let fence = scope_rows(store.as_ref(), &[scope]).await;
     let old = grant_at(vrf, scope, 1, 82, shifted(now, -7_200), 0);
-    commit_each(&leases_store, std::slice::from_ref(&old)).await;
+    commit_each(&leases_store, fence, std::slice::from_ref(&old)).await;
     // A sweep that does not tell this committer's table.
     let round = ExpiryService::new(Arc::clone(&store), NODE, ExpirySettings::default())
         .round(0, now)
@@ -1291,7 +1336,7 @@ async fn a_move_racing_the_sweep_ends_the_old_row_once() {
         .expect("a round");
     assert_eq!(round.expired, 1);
 
-    let moved = grant_at(vrf, scope, 1, 83, now, 0);
+    let moved = decided_on(grant_at(vrf, scope, 1, 83, now, 0), fence);
     leases_store.submit(&moved, Ticket(10)).expect("queued");
     let done = completions(&leases_store, 1, Duration::from_secs(10)).await;
     assert!(
@@ -1303,7 +1348,7 @@ async fn a_move_racing_the_sweep_ends_the_old_row_once() {
     let found = rows(store.as_ref()).await;
     let key = (vrf, addr(82));
     leases.apply_at(found.leases[&key].clone(), found.revisions[&key]);
-    commit_each(&leases_store, std::slice::from_ref(&moved)).await;
+    commit_each(&leases_store, fence, std::slice::from_ref(&moved)).await;
     leases_store.derived().flush().await;
     stop.cancel();
     task.await.expect("the committer");
@@ -1325,6 +1370,7 @@ async fn a_grant_heals_two_stored_active_rows_of_its_client() {
     let store = mem_store();
     let (leases_store, leases, stop, task) = start(Arc::clone(&store), CommitSettings::default());
     let (vrf, scope, base) = (VrfId::generate(), PrefixId::generate(), Timestamp::now());
+    let fence = scope_rows(store.as_ref(), &[scope]).await;
     for (last, secs) in [(84, 0), (85, 1)] {
         let row = grant_at(vrf, scope, 1, last, base, secs).to_lease(NODE, None);
         let mut batch = WriteBatch::new(Principal::system(SystemComponent::Dhcp), base);
@@ -1334,7 +1380,12 @@ async fn a_grant_heals_two_stored_active_rows_of_its_client() {
         let committed = store.propose(batch).await.expect("written");
         leases.apply_at(row, committed.revision);
     }
-    commit_each(&leases_store, &[grant_at(vrf, scope, 1, 86, base, 2)]).await;
+    commit_each(
+        &leases_store,
+        fence,
+        &[grant_at(vrf, scope, 1, 86, base, 2)],
+    )
+    .await;
     stop.cancel();
     task.await.expect("the committer");
 
@@ -1360,6 +1411,7 @@ async fn a_future_stamped_ended_row_leaves_a_grant_elsewhere_at_its_own_time() {
     let store = mem_store();
     let (leases_store, _leases, stop, task) = start(Arc::clone(&store), CommitSettings::default());
     let (vrf, scope, now) = (VrfId::generate(), PrefixId::generate(), Timestamp::now());
+    let fence = scope_rows(store.as_ref(), &[scope]).await;
     let mut released = grant_at(vrf, scope, 1, 87, now, 3_600);
     released.kind = LeaseEventKind::Released;
     released.state = BindingState::Released;
@@ -1368,7 +1420,7 @@ async fn a_future_stamped_ended_row_leaves_a_grant_elsewhere_at_its_own_time() {
         released,
         grant_at(vrf, scope, 1, 88, now, 0),
     ];
-    commit_each(&leases_store, &changes).await;
+    commit_each(&leases_store, fence, &changes).await;
     stop.cancel();
     task.await.expect("the committer");
 
@@ -1388,7 +1440,13 @@ async fn a_move_and_a_heal_commit_after_a_restart_and_a_promotion() {
         let (leases_store, leases, stop, task) =
             start(Arc::clone(&store), CommitSettings::default());
         let (vrf, scope, base) = (VrfId::generate(), PrefixId::generate(), Timestamp::now());
-        commit_each(&leases_store, &[grant_at(vrf, scope, 1, 90, base, 0)]).await;
+        let fence = scope_rows(store.as_ref(), &[scope]).await;
+        commit_each(
+            &leases_store,
+            fence,
+            &[grant_at(vrf, scope, 1, 90, base, 0)],
+        )
+        .await;
         for (last, secs) in [(91, 1), (92, 2)] {
             let row = grant_at(vrf, scope, 2, last, base, secs).to_lease(NODE, None);
             let mut write = WriteBatch::new(Principal::system(SystemComponent::Dhcp), base);
@@ -1399,11 +1457,12 @@ async fn a_move_and_a_heal_commit_after_a_restart_and_a_promotion() {
         }
         // A row due at `base`, written last: the image's revision is later than the others.
         let due = grant_at(vrf, scope, 3, 93, shifted(base, -7_200), 0);
-        commit_each(&leases_store, &[due]).await;
+        commit_each(&leases_store, fence, &[due]).await;
         reload(store.as_ref(), &leases, loaded).await;
 
         commit_each(
             &leases_store,
+            fence,
             &[
                 grant_at(vrf, scope, 1, 94, base, 10),
                 grant_at(vrf, scope, 2, 95, base, 10),

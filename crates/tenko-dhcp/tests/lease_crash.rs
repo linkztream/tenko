@@ -39,7 +39,7 @@ use std::{
 };
 
 use ipnet::Ipv4Net;
-use lease_support::{NODE, client_id, mac};
+use lease_support::{NODE, client_id, decided_on, mac, scope_row_of};
 use tenko_core::{
     PrefixId, Principal, RangeId, Revision, SystemComponent, Timestamp, VrfId,
     dhcp::{
@@ -97,6 +97,7 @@ fn image() -> ConfigImage {
     let mut builder = ImageBuilder::new(Revision::ZERO);
     builder.scope(ScopeImage {
         prefix: scope_id(),
+        revision: Revision::ZERO,
         vrf: vrf_id(),
         network: "192.0.2.0/24".parse::<Ipv4Net>().expect("a network"),
         authoritative: true,
@@ -214,6 +215,8 @@ async fn node(dir: PathBuf, seed: u64) {
     );
     let stop = CancellationToken::new();
     tokio::spawn(committer.run(stop.clone()));
+    // The lease fence: the first start on a data directory writes the scope's row.
+    let fence = scope_row_of(store.as_ref(), scope_id()).await;
     // ADR 0030: the start rebuilds the history a kill lost, as the role does.
     derived::catch_up(store.as_ref(), recent, lease_store.derived())
         .await
@@ -317,6 +320,7 @@ async fn node(dir: PathBuf, seed: u64) {
                     }
                 }
             };
+            let change = decided_on(change, fence);
             ticket += 1;
             if lease_store.submit(&change, Ticket(ticket)).is_ok() {
                 // A RELEASE gets no reply: the line says the client let the address go. It
@@ -1337,6 +1341,8 @@ struct TestNode {
     stop: CancellationToken,
     task: tokio::task::JoinHandle<()>,
     ticket: u64,
+    /// The revision of the scope's stored row.
+    fence: Revision,
     run: Logged,
 }
 
@@ -1344,6 +1350,7 @@ impl TestNode {
     async fn open(data: &Path) -> Self {
         let raft = RaftStore::open(store_config(data)).await.expect("opens");
         let store: Arc<dyn Store> = Arc::new(raft.clone());
+        let fence = scope_row_of(store.as_ref(), scope_id()).await;
         let view = raft.read(ReadConsistency::Local).await.expect("a view");
         let table = rebuild_from_view(view.as_ref()).expect("the table rebuilds");
         let (head, _, _) = reach(view.as_ref());
@@ -1364,6 +1371,7 @@ impl TestNode {
             stop,
             task,
             ticket: 0,
+            fence,
             run: Logged {
                 clock,
                 head,
@@ -1383,7 +1391,7 @@ impl TestNode {
         cltt: Timestamp,
         ends: Timestamp,
     ) -> Ack {
-        let change = change(client, addr, kind, cltt, ends);
+        let change = decided_on(change(client, addr, kind, cltt, ends), self.fence);
         self.ticket += 1;
         self.leases
             .submit(&change, Ticket(self.ticket))

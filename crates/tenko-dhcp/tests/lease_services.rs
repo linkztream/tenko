@@ -11,7 +11,8 @@ mod lease_support;
 use std::{sync::Arc, time::Duration};
 
 use lease_support::{
-    NODE, addr, change, completions, from_now, identity_of, mem_store, rows, start,
+    NODE, addr, change, completions, decided_on, from_now, identity_of, mem_store, rows,
+    scope_rows, start,
 };
 use tenko_core::{
     PrefixId, Principal, SystemComponent, Timestamp, VrfId,
@@ -36,11 +37,13 @@ fn ago(secs: u64) -> Timestamp {
 }
 
 #[tokio::test]
+#[allow(clippy::too_many_lines, reason = "one scenario, read top to bottom")]
 async fn expiry_writes_what_ran_out_and_nothing_else() {
     let store = mem_store();
     let (leases_store, leases, stop, task) = start(Arc::clone(&store), CommitSettings::default());
     let vrf = VrfId::generate();
     let scope = PrefixId::generate();
+    let fence = scope_rows(store.as_ref(), &[scope]).await;
     // Five leases that ran out, one declined address past its hold, two that hold.
     let mut ticket = 0;
     for (last, client, state, ends) in [
@@ -70,7 +73,7 @@ async fn expiry_writes_what_ran_out_and_nothing_else() {
             ends,
         );
         leases_store
-            .submit(&pending, Ticket(ticket))
+            .submit(&decided_on(pending.clone(), fence), Ticket(ticket))
             .expect("queued");
     }
     assert_eq!(
@@ -130,7 +133,9 @@ async fn expiry_writes_what_ran_out_and_nothing_else() {
         ago(100),
         ago(1),
     );
-    leases_store.submit(&pending, Ticket(99)).expect("queued");
+    leases_store
+        .submit(&decided_on(pending.clone(), fence), Ticket(99))
+        .expect("queued");
     assert_eq!(
         completions(&leases_store, 1, Duration::from_secs(5))
             .await
@@ -150,6 +155,7 @@ async fn expiry_is_fenced_and_loses_to_a_renewal() {
     let (leases_store, leases, stop, task) = start(Arc::clone(&store), CommitSettings::default());
     let vrf = VrfId::generate();
     let scope = PrefixId::generate();
+    let fence = scope_rows(store.as_ref(), &[scope]).await;
     let pending = change(
         LeaseEventKind::Granted,
         vrf,
@@ -160,7 +166,9 @@ async fn expiry_is_fenced_and_loses_to_a_renewal() {
         ago(100),
         ago(1),
     );
-    leases_store.submit(&pending, Ticket(1)).expect("queued");
+    leases_store
+        .submit(&decided_on(pending.clone(), fence), Ticket(1))
+        .expect("queued");
     completions(&leases_store, 1, Duration::from_secs(5)).await;
 
     // Another controller took office: the epoch moved on, the fence fails.
@@ -187,7 +195,9 @@ async fn expiry_is_fenced_and_loses_to_a_renewal() {
     renewal.kind = LeaseEventKind::Renewed;
     renewal.cltt = Timestamp::now();
     renewal.ends = from_now(3_600);
-    leases_store.submit(&renewal, Ticket(2)).expect("queued");
+    leases_store
+        .submit(&decided_on(renewal.clone(), fence), Ticket(2))
+        .expect("queued");
     completions(&leases_store, 1, Duration::from_secs(5)).await;
     let mut stale = WriteBatch::new(Principal::system(SystemComponent::Dhcp), Timestamp::now());
     stale.expect_typed(&tables::LEASES, &(vrf, addr(40)), Some(revision));
@@ -391,6 +401,7 @@ async fn a_held_clock_expires_no_lease_and_removes_no_move_row_until_the_release
     let store = mem_store();
     let (leases_store, leases, stop, task) = start(Arc::clone(&store), CommitSettings::default());
     let (vrf, scope) = (VrfId::generate(), PrefixId::generate());
+    let fence = scope_rows(store.as_ref(), &[scope]).await;
     let pending = change(
         LeaseEventKind::Granted,
         vrf,
@@ -401,7 +412,9 @@ async fn a_held_clock_expires_no_lease_and_removes_no_move_row_until_the_release
         ago(100),
         ago(1),
     );
-    leases_store.submit(&pending, Ticket(1)).expect("queued");
+    leases_store
+        .submit(&decided_on(pending.clone(), fence), Ticket(1))
+        .expect("queued");
     completions(&leases_store, 1, Duration::from_secs(5)).await;
     let moving = tenko_core::dhcp::MovingClient {
         job: tenko_core::JobId::generate(),

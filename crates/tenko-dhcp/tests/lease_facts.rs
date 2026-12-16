@@ -9,7 +9,7 @@ mod lease_support;
 
 use std::{net::Ipv6Addr, sync::Arc, time::Duration};
 
-use lease_support::{NODE, addr, change, from_now, mac, mem_store, rows};
+use lease_support::{NODE, addr, change, decided_on, from_now, mac, mem_store, rows, scope_row_of};
 use tenko_core::dhcp::{BindingState, LeaseEventKind};
 use tenko_core::testing::wait_until_async;
 use tenko_core::{
@@ -144,8 +144,9 @@ fn v6_change(
 /// store and the writer has flushed. (The role's server takes the completions, so the test
 /// reads the store.)
 async fn commit4(node: &LocalNode, store: &Arc<dyn Store>, pending: &PendingChange, ticket: u64) {
+    let fence = scope_row_of(store.as_ref(), pending.scope).await;
     node.lease_store()
-        .submit(pending, Ticket(ticket))
+        .submit(&decided_on(pending.clone(), fence), Ticket(ticket))
         .expect("the queue has room");
     wait_until_async("the DHCPv4 change is committed", async || {
         rows(store.as_ref())

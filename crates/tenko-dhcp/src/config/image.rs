@@ -48,7 +48,7 @@ use std::{
 
 use ipnet::IpNet;
 use tenko_core::{
-    HostId, InterfaceId, PrefixId,
+    HostId, InterfaceId, PrefixId, Revision,
     dhcp::{
         LeaseTimes, OptionOwner, OptionValue, ReservationCandidate, ReservationWarning, Scope,
         check_reservations, merge,
@@ -201,6 +201,13 @@ fn scope_image(data: &DhcpData, index: &Index<'_>, prefix: PrefixId) -> Option<S
     }
     Some(ScopeImage {
         prefix,
+        // A row without its revision (an image built by hand) gives one no store holds: its
+        // lease commits are refused, never let through.
+        revision: data
+            .scope_revisions
+            .get(&prefix)
+            .copied()
+            .unwrap_or(Revision::ZERO),
         vrf: row.vrf,
         network,
         authoritative: scope.authoritative.unwrap_or(settings.authoritative),

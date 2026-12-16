@@ -152,6 +152,7 @@ fn scope(
     let network: Ipv4Net = network.parse().expect("a network");
     ScopeImage {
         prefix,
+        revision: Revision::ZERO,
         vrf,
         network,
         authoritative: true,

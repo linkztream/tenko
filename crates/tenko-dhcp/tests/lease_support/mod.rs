@@ -6,16 +6,20 @@
 use std::{collections::BTreeMap, net::Ipv4Addr, sync::Arc, time::Duration};
 
 use tenko_core::{
-    NodeId, PrefixId, Timestamp, VrfId,
+    NodeId, PrefixId, Principal, Revision, SystemComponent, Timestamp, VrfId,
     dhcp::{
-        BindingState, Lease, LeaseEventKind, LeaseRef, lease::MAX_IDENTITY, tables, write_identity,
+        BindingState, DdnsPolicy, Lease, LeaseEventKind, LeaseRef, Scope, lease::MAX_IDENTITY,
+        tables, write_identity,
     },
+    ipam::Stamp,
 };
 use tenko_dhcp::{
     lease::{CommitSettings, LeaseIndex, PendingChange, SharedLeases, StoreLeases},
     store::{Completion, LeaseStore},
 };
-use tenko_store::{KeyRange, MemStore, MemStoreConfig, ReadConsistency, ReadViewExt, Store};
+use tenko_store::{
+    KeyRange, MemStore, MemStoreConfig, ReadConsistency, ReadViewExt, Store, WriteBatch,
+};
 use tokio_util::sync::CancellationToken;
 
 /// The node of the tests.
@@ -92,6 +96,58 @@ pub fn change(
         cltt,
         ends,
     )
+}
+
+/// An enabled scope row of `prefix`.
+pub fn scope_row(prefix: PrefixId) -> Scope {
+    let stamp = Stamp::new(t0(), Principal::system(SystemComponent::Dhcp));
+    Scope {
+        prefix,
+        enabled: true,
+        lease: None,
+        authoritative: None,
+        server_id: None,
+        ddns: DdnsPolicy::default(),
+        shared_network: None,
+        restricted: false,
+        classes: Vec::new(),
+        description: None,
+        v6: None,
+        created: stamp.clone(),
+        updated: stamp,
+    }
+}
+
+/// Writes a row of each scope to `store` in one batch and returns its revision: the lease
+/// fence commits a change to an `Active` row only while its scope's row is the one the
+/// change was decided on (WP14.2 T4d-a).
+pub async fn scope_rows(store: &dyn Store, scopes: &[PrefixId]) -> Revision {
+    let mut batch = WriteBatch::new(Principal::system(SystemComponent::Dhcp), Timestamp::now());
+    for scope in scopes {
+        batch
+            .put_typed(&tables::SCOPES, scope, &scope_row(*scope))
+            .expect("a scope row");
+    }
+    store.propose(batch).await.expect("the scope rows").revision
+}
+
+/// The revision of `scope`'s row in `store`, written by the first call.
+pub async fn scope_row_of(store: &dyn Store, scope: PrefixId) -> Revision {
+    let view = store.read(ReadConsistency::Local).await.expect("a view");
+    if let Some((_, revision)) = view
+        .get_typed(&tables::SCOPES, &scope)
+        .expect("the scope row")
+    {
+        return revision;
+    }
+    drop(view);
+    scope_rows(store, &[scope]).await
+}
+
+/// `pending` decided on the scope row stored at `revision`, as the engine stamps it.
+pub fn decided_on(mut pending: PendingChange, revision: Revision) -> PendingChange {
+    pending.scope_revision = Some(revision);
+    pending
 }
 
 /// An address of 192.0.2.0/24.

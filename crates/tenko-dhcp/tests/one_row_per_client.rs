@@ -10,7 +10,7 @@ mod lease_support;
 use std::{net::SocketAddrV4, sync::Arc, time::Duration};
 
 use engine_world::{Ask, World, ip, source_of};
-use lease_support::{completions, mem_store, rows, start};
+use lease_support::{completions, decided_on, mem_store, rows, scope_rows, start};
 use tenko_core::{
     Revision, Timestamp,
     dhcp::{BindingState, DhcpLimits, Lease, LeaseEventKind, LeaseRef},
@@ -95,6 +95,9 @@ async fn moved_client_is_known(back: u64) {
     let old = grant(&world, "192.0.2.150", now);
     let earlier = now.checked_sub(Duration::from_secs(back)).expect("a time");
     let new = grant(&world, "192.0.2.140", earlier);
+    assert_eq!(old.scope, new.scope, "one scope");
+    let fence = scope_rows(store.as_ref(), &[old.scope]).await;
+    let (old, new) = (decided_on(old, fence), decided_on(new, fence));
     commit(&leases_store, &old, 1).await;
     let first = rows(store.as_ref()).await.leases[&(world.vrf, old.addr)].clone();
     commit(&leases_store, &new, 2).await;
@@ -167,7 +170,8 @@ async fn moved_client_is_known(back: u64) {
         ),
         "{ack:?}"
     );
-    let renewed = scratch.change.clone();
+    // The world's image is built by hand: the renewal is decided on the stored scope row.
+    let renewed = decided_on(scratch.change.clone(), fence);
     commit(&leases_store, &renewed, 3).await;
     stop.cancel();
     task.await.expect("the committer");

@@ -13,7 +13,9 @@ use std::{
     time::Duration,
 };
 
-use lease_support::{addr, change, completions, from_now, mem_store, start};
+use lease_support::{
+    addr, change, completions, decided_on, from_now, mem_store, scope_rows, start,
+};
 use tenko_core::{
     PrefixId, Revision, Timestamp, VrfId,
     dhcp::{BindingState, LeaseEventKind},
@@ -88,16 +90,20 @@ async fn a_lease_refused_for_room_on_the_disk_leaves_the_next_renewal_open() {
     };
     let (leases, _, stop, task) = start(store.clone(), settings);
     let (vrf, scope) = (VrfId::generate(), PrefixId::generate());
+    let fence = scope_rows(store.inner.as_ref(), &[scope]).await;
     let lease = |kind, last, client, ends| {
-        change(
-            kind,
-            vrf,
-            scope,
-            addr(last),
-            client,
-            BindingState::Active,
-            Timestamp::now(),
-            from_now(ends),
+        decided_on(
+            change(
+                kind,
+                vrf,
+                scope,
+                addr(last),
+                client,
+                BindingState::Active,
+                Timestamp::now(),
+                from_now(ends),
+            ),
+            fence,
         )
     };
     leases
