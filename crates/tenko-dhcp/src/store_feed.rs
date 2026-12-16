@@ -756,4 +756,40 @@ mod tests {
         };
         assert_eq!((delta.from.get(), delta.to.get()), (held + 6, held + 7));
     }
+
+    // Public issue 88: past a change set lost or not decoded also when the reset fails, so
+    // that a caller of `next` after the `Err` sees a gap, never a delta over the set.
+    #[tokio::test]
+    async fn a_failed_reset_leaves_the_feed_past_the_set_it_skipped() {
+        let (store, mut feed) = refusing(Instant::now).await;
+        let held = feed.held.get();
+        let garbage = RawRow {
+            table: LEASES.name().clone(),
+            key: Bytes::from_static(b"no key"),
+            value: Some(Bytes::from_static(b"no CBOR")),
+            revision: None,
+        };
+        let skipped = [
+            Pushed::Lost(Revision(held + 1)),
+            Pushed::Changes {
+                revision: Revision(held + 3),
+                rows: vec![garbage],
+            },
+        ];
+        for (skipped, next) in skipped.into_iter().zip([held + 2, held + 4]) {
+            let at = match &skipped {
+                Pushed::Changes { revision, .. } | Pushed::Lost(revision) => revision.get(),
+                Pushed::Image(_) => unreachable!(),
+            };
+            store.refuse.store(true, Ordering::SeqCst);
+            feed.queue.push(skipped);
+            assert!(feed.next().await.is_err(), "the reset is refused");
+            store.refuse.store(false, Ordering::SeqCst);
+            feed.queue.push(changes(next));
+            let Ok(FeedEvent::Delta(delta)) = feed.next().await else {
+                panic!("the next set as a delta");
+            };
+            assert!(delta.from.get() >= at, "{} over {at}", delta.from.get());
+        }
+    }
 }
