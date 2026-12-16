@@ -866,8 +866,8 @@ mod tests {
             ),
             (&["migrate", "mirror", "list"], "migrate mirror list"),
             (
-                &["migrate", "takeover", "dc1", "192.0.2.0/24"],
-                "migrate takeover",
+                &["migrate", "prepare", "dc1", "192.0.2.0/24"],
+                "migrate prepare",
             ),
             (
                 &["dns", "record", "add", "z.test", "www", "A", "192.0.2.1"],

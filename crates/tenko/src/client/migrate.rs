@@ -1,12 +1,12 @@
-//! `tenko migrate ...`: mirrored sources and the takeover of their scopes (Windows takeover
-//! plan section 3.2, WP14.0). The commands are wired to the routes of `/api/v1/migrate`; the
-//! mirrors, the losses and the diff are built (WP14.1), the prepare, the takeover and the
-//! revert answer `501 sys.not_implemented` until WP14.2 builds them. A refusal prints the
-//! problem and exits with the server's status like every other client command.
+//! `tenko migrate ...`: mirrored sources and the diff and prepare of their scopes (Windows
+//! takeover plan section 3.2). The commands are wired to the routes of `/api/v1/migrate`. The
+//! prepare runs in a takeover script's delegated session; a person's prepare answers
+//! `501 sys.not_implemented`. The takeover itself runs per window from the takeover script,
+//! not from this client. A refusal prints the problem and exits with the server's status like
+//! every other client command.
 //!
 //! - `tenko migrate mirror list|create|show|token|delete|losses|ack`
-//! - `tenko migrate diff <mirror> <cidr>`
-//! - `tenko migrate prepare|takeover|revert <mirror> <cidr>`
+//! - `tenko migrate diff|prepare <mirror> <cidr>`
 //!
 //! A mirror is named by its identifier or its name; a scope by its network with its length
 //! (`192.0.2.0/24`), which the path carries with the slash percent-encoded.
@@ -34,11 +34,6 @@ pub enum MigrateCommand {
     Diff(ScopeArgs),
     /// Prepare Tenko's scope from a mirrored scope (a job).
     Prepare(ScopeArgs),
-    /// Take over a mirrored scope: its leases and names become Tenko's, the scope is enabled
-    /// (a job; an interactive session only).
-    Takeover(ScopeArgs),
-    /// Revert a takeover: Tenko's scope is disabled, its leases and records kept (a job).
-    Revert(ScopeArgs),
 }
 
 /// Subcommands of `tenko migrate mirror`.
@@ -168,9 +163,7 @@ impl MigrateCommand {
                 MirrorCommand::Token(args) => &args.client,
                 MirrorCommand::Ack(args) => &args.client,
             },
-            Self::Diff(args) | Self::Prepare(args) | Self::Takeover(args) | Self::Revert(args) => {
-                &args.client
-            }
+            Self::Diff(args) | Self::Prepare(args) => &args.client,
         }
     }
 
@@ -188,8 +181,6 @@ impl MigrateCommand {
             },
             Self::Diff(_) => "migrate diff",
             Self::Prepare(_) => "migrate prepare",
-            Self::Takeover(_) => "migrate takeover",
-            Self::Revert(_) => "migrate revert",
         }
     }
 }
@@ -213,8 +204,6 @@ pub async fn run(command: &MigrateCommand) -> Result<Output, Failure> {
         },
         MigrateCommand::Diff(args) => scope_diff(&target, args).await,
         MigrateCommand::Prepare(args) => scope_job(&target, args, "prepare").await,
-        MigrateCommand::Takeover(args) => scope_job(&target, args, "takeover").await,
-        MigrateCommand::Revert(args) => scope_job(&target, args, "revert").await,
     }
 }
 
