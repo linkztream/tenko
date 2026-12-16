@@ -15,6 +15,7 @@ use tenko_core::{
         ZoneId, ZoneKind, codes::DEFAULT_ZONE_INVALID,
     },
     ipam::Tenant,
+    migrate::jobs::{REVERT, TAKEOVER},
 };
 use tenko_dns::zone::{
     NewZone, ZoneChange, ZoneConfig, ZoneService,
@@ -23,9 +24,13 @@ use tenko_dns::zone::{
 use tenko_ipam::{
     IpamCommand, IpamService,
     command::{TenantPatch, UpdateTenant},
-    dns::{DnsActuation, DnsActuator, PlanOptions, REVERSE_TEMPLATES},
+    dns::{DnsActuation, DnsActuator, PlanOptions, REVERSE_TEMPLATES, ReverseTemplate},
 };
-use tenko_store::{MemStore, ReadConsistency, ReadViewExt, Store};
+use tenko_jobs::{
+    Job, JobKind, JobSpec, JobState,
+    tables::{BY_STATE, BY_TARGET, JOBS},
+};
+use tenko_store::{MemStore, ReadConsistency, ReadViewExt, Store, WriteBatch};
 
 fn name(text: &str) -> DnsName {
     DnsName::new(text).expect("name")
@@ -347,4 +352,190 @@ async fn the_default_zone_is_a_primary_forward_zone_of_the_tenant() {
     // Clearing it is always allowed.
     run(&lab.ipam, vec![Lab::set_default_zone(&tenant, None)]).await;
     assert_eq!(lab.default_tenant().await.dns.default_zone, None);
+}
+
+// --- A reverse zone an open takeover or revert job targets ---
+
+const OTHER_REVERSE: &str = "100.51.198.in-addr.arpa";
+
+/// What the actuator may change of a zone: its SOA values, apex name servers and
+/// description, its row's revision, `reverse_of`, and the template it recorded.
+type ZoneState = (
+    (SoaDefaults, Vec<String>, Option<String>),
+    tenko_core::Revision,
+    Option<tenko_core::PrefixId>,
+    Option<ReverseTemplate>,
+);
+
+impl Lab {
+    /// Submits a job of `kind` targeting the zone `apex`, left waiting, as a takeover's
+    /// steps leave it between their runs.
+    async fn open_job(&self, kind: &'static str, apex: &str) -> tenko_core::JobId {
+        let id = tenko_core::JobId::generate();
+        let created = tenko_core::ipam::Stamp::new(
+            "2026-12-01T12:00:00Z".parse().expect("time"),
+            person().principal,
+        );
+        let job = Job {
+            id,
+            spec: JobSpec {
+                kind: JobKind::from_static(kind),
+                title: tenko_core::MessageKey::from_static("jobs.test.title"),
+                targets: vec![tenko_core::ObjectRef::from(self.id_of(apex).await)],
+                steps: Vec::new(),
+                timeout: std::time::Duration::from_secs(3_600),
+                group: None,
+                group_limit: None,
+                idempotency: None,
+                node: None,
+            },
+            state: JobState::Waiting,
+            steps: Vec::new(),
+            created,
+            started: None,
+            runner: None,
+            revision: tenko_core::Revision::ZERO,
+            cancel_requested: None,
+            error: None,
+            finished: None,
+        };
+        let mut batch = WriteBatch::for_request(&person());
+        batch.put_typed(&JOBS, &id, &job).expect("job");
+        batch
+            .put_typed(&BY_STATE, &(job.state, id), &())
+            .expect("state");
+        for target in &job.spec.targets {
+            batch
+                .put_typed(&BY_TARGET, &(*target, id), &())
+                .expect("target");
+        }
+        self.store.propose(batch).await.expect("the job");
+        id
+    }
+
+    /// Ends the job `id` as succeeded.
+    async fn finish_job(&self, id: tenko_core::JobId) {
+        let view = self.store.read(ReadConsistency::Local).await.expect("view");
+        let (mut job, _) = view.get_typed(&JOBS, &id).expect("read").expect("job");
+        let mut batch = WriteBatch::for_request(&person());
+        batch.delete_typed(&BY_STATE, &(job.state, id));
+        job.state = JobState::Succeeded;
+        batch.put_typed(&JOBS, &id, &job).expect("job");
+        batch
+            .put_typed(&BY_STATE, &(job.state, id), &())
+            .expect("state");
+        self.store.propose(batch).await.expect("the state");
+    }
+
+    async fn state(&self, apex: &str) -> ZoneState {
+        let view = self.zones.view(None).await.expect("view");
+        let row = ZoneService::zone_by_name(view.as_ref(), &name(apex))
+            .expect("zones")
+            .expect("zone");
+        let stamp = (view.get_typed(&REVERSE_TEMPLATES, &row.zone.id))
+            .expect("read")
+            .map(|(template, _)| template);
+        (
+            self.apex(apex).await,
+            row.revision,
+            row.zone.reverse_of,
+            stamp,
+        )
+    }
+}
+
+/// Two reverse zones that follow `a.example.test`, then the tenant's default zone set to
+/// `home.example.test`, so that both would take another SOA, description and NS set;
+/// answers the job of `kind` that targets `REVERSE` and was opened before the change.
+async fn a_template_change_under(lab: &Lab, kind: &'static str) -> tenko_core::JobId {
+    lab.zone("a.example.test", "ns1.example.test").await;
+    let home = lab.zone("home.example.test", "ns2.example.test").await;
+    lab.network("192.0.2.0/24").await;
+    lab.network("198.51.100.0/24").await;
+    assert_eq!(lab.actuate().await.zones_created, 2);
+    let job = lab.open_job(kind, REVERSE).await;
+    let tenant = lab.default_tenant().await;
+    run(&lab.ipam, vec![Lab::set_default_zone(&tenant, Some(home))]).await;
+    job
+}
+
+/// H21: a reverse zone an open takeover or revert job targets does not follow its
+/// template (row, stamp and apex NS set unwritten), no failure is reported for it, and the
+/// other reverse zone follows in the same run.
+#[tokio::test]
+async fn a_reverse_zone_an_open_takeover_job_targets_does_not_follow_its_template() {
+    for kind in [TAKEOVER, REVERT] {
+        let lab = lab().await;
+        a_template_change_under(&lab, kind).await;
+        let before = lab.state(REVERSE).await;
+        let report = lab.actuate().await;
+        assert_eq!(
+            lab.state(REVERSE).await,
+            before,
+            "{kind}: the targeted zone"
+        );
+        assert_eq!(report.zones_followed, 1, "{kind}: the other zone only");
+        let (soa, servers, description) = lab.apex(OTHER_REVERSE).await;
+        assert_eq!(servers, ["ns2.example.test"], "{kind}");
+        assert_eq!(soa.mname, name("ns2.example.test"), "{kind}");
+        assert!(
+            description
+                .as_deref()
+                .is_some_and(|d| d.ends_with("from home.example.test")),
+            "{kind}: {description:?}"
+        );
+    }
+}
+
+/// H21: the first run after the job is final writes what the held runs left out.
+#[tokio::test]
+async fn a_reverse_zone_follows_its_template_once_the_job_is_final() {
+    let lab = lab().await;
+    let job = a_template_change_under(&lab, TAKEOVER).await;
+    lab.actuate().await;
+    lab.finish_job(job).await;
+    let report = lab.actuate().await;
+    assert_eq!(report.zones_followed, 1, "the zone left out follows now");
+    let ((soa, servers, description), _, _, stamp) = lab.state(REVERSE).await;
+    assert_eq!(servers, ["ns2.example.test"]);
+    assert_eq!(soa.mname, name("ns2.example.test"));
+    assert!(
+        description
+            .as_deref()
+            .is_some_and(|d| d.ends_with("from home.example.test")),
+        "{description:?}"
+    );
+    assert_eq!(
+        stamp.map(|stamp| stamp.template_name),
+        Some(name("home.example.test"))
+    );
+}
+
+/// H21: a zone an open job targets is not adopted as the reverse zone of a new prefix
+/// (`reverse_of`, row and stamp unwritten, no failure) while another prefix's reverse zone
+/// is created in the same run; the run after the job is final adopts it.
+#[tokio::test]
+async fn a_zone_an_open_takeover_job_targets_is_adopted_once_the_job_is_final() {
+    for kind in [TAKEOVER, REVERT] {
+        let lab = lab().await;
+        lab.zone("example.test", "ns1.example.test").await;
+        lab.zone(REVERSE, "ns1.example.test").await;
+        let job = lab.open_job(kind, REVERSE).await;
+        let before = lab.state(REVERSE).await;
+        assert_eq!(before.2, None, "{kind}: the fixture");
+        lab.network("192.0.2.0/24").await;
+        lab.network("198.51.100.0/24").await;
+        let report = lab.actuate().await;
+        assert_eq!(
+            lab.state(REVERSE).await,
+            before,
+            "{kind}: the targeted zone"
+        );
+        assert_eq!(report.zones_adopted, 0, "{kind}");
+        assert_eq!(report.zones_created, 1, "{kind}: the other prefix's zone");
+        lab.finish_job(job).await;
+        let report = lab.actuate().await;
+        assert_eq!(report.zones_adopted, 1, "{kind}: adopted after the job");
+        assert!(lab.state(REVERSE).await.2.is_some(), "{kind}");
+    }
 }

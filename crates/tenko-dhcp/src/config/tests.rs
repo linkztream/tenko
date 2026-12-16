@@ -2472,11 +2472,13 @@ mod takeover_guards {
     // --- H20: a scope outside the default VRF ---
 
     /// Every takeover row is of the default VRF: a `Silencing` or `Reverted` row of the same
-    /// network does not hold a scope of another VRF.
+    /// network does not hold a scope of another VRF while the default VRF has its own
+    /// prefix of that network, the one the row means.
     #[tokio::test]
     async fn a_row_does_not_hold_a_scope_outside_the_default_vrf() {
         for hold in [Hold::Silencing, Hold::Reverted] {
             let r = renumbering(true, true).await;
+            r.network_in_default_vrf(cidr()).await;
             hold.apply(&r.world).await;
             assert_eq!(held(&r.world).await, None, "{hold:?}");
             let service = &r.world.service;
@@ -2499,5 +2501,263 @@ mod takeover_guards {
             let update = (service.update_scope(&cx(), r.world.prefix, described("x"), None)).await;
             assert_refused(update, Hold::Job(kind), "update_scope");
         }
+    }
+
+    // --- H20b, H20c: which network a row means when the default VRF cannot tell ---
+
+    impl Renumbering {
+        async fn run(&self, commands: &[IpamCommand]) {
+            (self.ipam)
+                .execute(commands, &cx(), &PlanOptions::default())
+                .await
+                .unwrap_or_else(|error| panic!("{commands:?}: {error:?}"));
+        }
+
+        /// IPAM creates a prefix of `cidr` in the default VRF (created on first use).
+        async fn network_in_default_vrf(&self, cidr: IpNet) {
+            let input = PrefixInput {
+                id: None,
+                vrf: None,
+                cidr,
+                role: None,
+                status: None,
+                vlan: None,
+                site: None,
+                alarm: None,
+                alloc: None,
+                tags: std::collections::BTreeSet::new(),
+                custom: std::collections::BTreeMap::new(),
+                description: None,
+            };
+            self.run(&[IpamCommand::CreatePrefix(input)]).await;
+        }
+
+        /// The VRF of the world's prefix and the VRF the names call the default.
+        async fn vrfs(&self) -> (tenko_core::VrfId, Option<tenko_core::VrfId>) {
+            let view = view(&self.world.store).await;
+            let (row, _) = (view.get_typed(&PREFIXES, &self.world.prefix))
+                .expect("read")
+                .expect("the prefix");
+            let default = tenko_ipam::takeover::default_vrf(view.as_ref()).expect("read");
+            (row.vrf, default)
+        }
+
+        /// Switches the scope off, as a revert leaves it, so that switching it on is a change.
+        async fn switch_off(&self) {
+            let off = ScopeChange {
+                enabled: Some(false),
+                authoritative: Some(false),
+                ..ScopeChange::default()
+            };
+            (self.world.service)
+                .update_scope(&cx(), self.world.prefix, off, None)
+                .await
+                .expect("switched off");
+        }
+
+        /// The scope is held for `hold`'s reason: `scope_held`, a guarded scope write (any
+        /// write under `Silencing`), switching the scope on, and IPAM's renumbering are
+        /// refused, and nothing is written.
+        async fn assert_held(&self, hold: Hold, what: &str) {
+            assert_eq!(held(&self.world).await, Some(hold.reason()), "{what}");
+            let service = &self.world.service;
+            let before = revision(&self.world.store);
+            if hold == Hold::Silencing {
+                let update = service
+                    .update_scope(&cx(), self.world.prefix, described("x"), None)
+                    .await;
+                assert_refused(update, hold, &format!("{what}: update_scope"));
+            }
+            let on = ScopeChange {
+                enabled: Some(true),
+                ..ScopeChange::default()
+            };
+            let enabled = service
+                .update_scope(&cx(), self.world.prefix, on, None)
+                .await;
+            assert_refused(enabled, hold, &format!("{what}: enabled"));
+            assert_renumber_refused(self.renumber().await, hold);
+            assert_eq!(
+                revision(&self.world.store),
+                before,
+                "{what}: nothing written"
+            );
+        }
+    }
+
+    /// H20b: a row holds a scope of another VRF when the default VRF has no prefix of the
+    /// row's network, or when no VRF is the default: which network the row means cannot be
+    /// told, so it holds.
+    #[tokio::test]
+    async fn a_row_holds_a_scope_outside_the_default_vrf_when_the_default_vrf_lacks_its_network() {
+        for hold in [Hold::Silencing, Hold::Reverted] {
+            for default_has_another in [false, true] {
+                let what =
+                    format!("{hold:?}, a default VRF with another network: {default_has_another}");
+                let r = renumbering(true, true).await;
+                if default_has_another {
+                    r.network_in_default_vrf(other()).await;
+                }
+                let (vrf, default) = r.vrfs().await;
+                assert_eq!(
+                    default.is_some(),
+                    default_has_another,
+                    "{what}: the fixture"
+                );
+                assert_ne!(Some(vrf), default, "{what}: the fixture");
+                r.switch_off().await;
+                hold.apply(&r.world).await;
+                r.assert_held(hold, &what).await;
+            }
+        }
+    }
+
+    /// What a person renames through IPAM in H20c.
+    #[derive(Debug, Clone, Copy)]
+    enum Rename {
+        Vrf,
+        Tenant,
+    }
+
+    /// H20c: a scope of the default VRF held by a row stays held after a person renames that
+    /// VRF or its tenant through IPAM, also once a server start has created a new, empty
+    /// default tenant and VRF.
+    #[tokio::test]
+    async fn a_held_scope_stays_held_after_its_vrf_or_tenant_is_renamed() {
+        for hold in [Hold::Silencing, Hold::Reverted] {
+            for rename in [Rename::Vrf, Rename::Tenant] {
+                for new_default in [false, true] {
+                    let what = format!("{hold:?}, {rename:?} renamed, new default: {new_default}");
+                    let r = renumbering(false, true).await;
+                    let (vrf, default) = r.vrfs().await;
+                    assert_eq!(default, Some(vrf), "{what}: the fixture");
+                    r.switch_off().await;
+                    hold.apply(&r.world).await;
+                    r.assert_held(hold, &format!("{what}, before")).await;
+                    let command = match rename {
+                        Rename::Vrf => IpamCommand::UpdateVrf(tenko_ipam::command::UpdateVrf {
+                            id: vrf,
+                            expected: None,
+                            patch: tenko_ipam::command::VrfPatch {
+                                name: Some("corp".to_owned()),
+                                ..tenko_ipam::command::VrfPatch::default()
+                            },
+                        }),
+                        Rename::Tenant => {
+                            let view = view(&r.world.store).await;
+                            let (tenant, _) = (view.get_typed(
+                                &tenko_ipam::tables::TENANT_NAMES,
+                                &"default".to_owned(),
+                            ))
+                            .expect("read")
+                            .expect("the default tenant");
+                            IpamCommand::UpdateTenant(tenko_ipam::command::UpdateTenant {
+                                id: tenant,
+                                expected: None,
+                                patch: tenko_ipam::command::TenantPatch {
+                                    name: Some("corp".to_owned()),
+                                    ..tenko_ipam::command::TenantPatch::default()
+                                },
+                            })
+                        }
+                    };
+                    r.run(&[command]).await;
+                    if new_default {
+                        (r.ipam.ensure_defaults(&cx()).await).expect("the defaults");
+                    }
+                    let (after, default) = r.vrfs().await;
+                    assert_eq!(after, vrf, "{what}: the prefix stays in its VRF");
+                    assert_eq!(default.is_some(), new_default, "{what}: the fixture");
+                    assert_ne!(default, Some(vrf), "{what}: the fixture");
+                    r.assert_held(hold, &what).await;
+                }
+            }
+        }
+    }
+
+    // --- H17b: the job rule's reads do not grow with the object's finished jobs ---
+
+    /// A view that counts what is read through it: one per get, and per scan one plus the
+    /// rows it answers.
+    struct Counted {
+        inner: Arc<dyn ReadView>,
+        rows: std::sync::atomic::AtomicUsize,
+    }
+
+    impl Counted {
+        fn add(&self, rows: usize) {
+            (self.rows).fetch_add(rows, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    impl ReadView for Counted {
+        fn revision(&self) -> Revision {
+            self.inner.revision()
+        }
+
+        fn get(
+            &self,
+            table: &tenko_store::TableName,
+            key: &[u8],
+        ) -> Result<Option<tenko_store::Versioned>, StoreError> {
+            self.add(1);
+            self.inner.get(table, key)
+        }
+
+        fn scan(
+            &self,
+            table: &tenko_store::TableName,
+            range: KeyRange,
+            limit: usize,
+            reverse: bool,
+        ) -> Result<Vec<(bytes::Bytes, tenko_store::Versioned)>, StoreError> {
+            let rows = self.inner.scan(table, range, limit, reverse)?;
+            self.add(1 + rows.len());
+            Ok(rows)
+        }
+
+        fn counter(&self, counter: &tenko_store::CounterKey) -> Result<u64, StoreError> {
+            self.add(1);
+            self.inner.counter(counter)
+        }
+    }
+
+    /// The rows `scope_held` of the world's scope reads, and its answer.
+    async fn reads_of_the_hold(world: &World) -> (usize, Option<&'static str>) {
+        let counted = Counted {
+            inner: view(&world.store).await,
+            rows: std::sync::atomic::AtomicUsize::new(0),
+        };
+        let held = scope_held(&counted, world.prefix, cidr()).expect("scope_held");
+        (counted.rows.into_inner(), held)
+    }
+
+    /// H17b: with 1,000 finished takeover and revert jobs on the prefix and none open, the
+    /// job rule reads as many rows as with none.
+    #[tokio::test]
+    async fn the_job_rule_reads_the_same_rows_after_a_thousand_finished_jobs() {
+        let world = world().await;
+        let none = reads_of_the_hold(&world).await;
+        assert_eq!(none.1, None, "nothing holds the scope");
+        let finals: Vec<JobState> = (JobState::ALL.into_iter())
+            .filter(|state| state.is_terminal())
+            .collect();
+        for chunk in 0..10 {
+            let mut batch = WriteBatch::new(principal(), stamp().at);
+            for n in 0..100 {
+                let index = chunk * 100 + n;
+                let kind = if index % 2 == 0 { TAKEOVER } else { REVERT };
+                let state = finals[index % finals.len()];
+                let job = job_record(JobId::generate(), kind, mine(&world), state);
+                stage_job(&mut batch, &job);
+            }
+            world.store.propose(batch).await.expect("the jobs");
+        }
+        let thousand = reads_of_the_hold(&world).await;
+        assert_eq!(thousand.1, None, "a finished job holds nothing");
+        assert_eq!(
+            thousand.0, none.0,
+            "rows read with 1,000 finished jobs on the prefix, against none"
+        );
     }
 }
