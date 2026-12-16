@@ -11,7 +11,7 @@ use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
     sync::{
         Arc,
-        atomic::{AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -79,22 +79,54 @@ enum Forged {
     Data(usize),
     /// NXDOMAIN with an unsigned SOA owned by this apex.
     Nxdomain(String),
+    /// NOERROR with an unsigned CNAME of the question's name to this target.
+    Cname(String),
+    /// This RCODE, no records.
+    Rcode(u8),
 }
 
 /// What the lab does besides answering from its zones.
 #[derive(Debug, Clone, Default)]
 struct Script {
-    /// The forged answer to A at this name (lower-case wire form).
-    forged: Option<(Vec<u8>, Forged)>,
+    /// The forged answers to A at these names (lower-case wire form).
+    forged: Vec<(Vec<u8>, Forged)>,
     /// Every answer to DS is held this long.
     hold_ds: Option<Duration>,
+    /// Every answer to DS at this name (lower-case wire form) waits for a permit of the
+    /// gate; the flag is set when the first such question arrived.
+    gate_ds: Option<(Vec<u8>, Arc<AtomicBool>, Arc<tokio::sync::Semaphore>)>,
 }
 
 impl Script {
     fn forge(qname: &str, forged: Forged) -> Self {
         Self {
-            forged: Some((name(qname).to_wire(), forged)),
-            hold_ds: None,
+            forged: vec![(name(qname).to_wire(), forged)],
+            ..Self::default()
+        }
+    }
+
+    /// The forged answer to `qtype` at `qname`, if any.
+    fn forged_for(&self, qname: &[u8], qtype: u16) -> Option<&Forged> {
+        let lower = qname.to_ascii_lowercase();
+        self.forged
+            .iter()
+            .find(|(forged_name, _)| qtype == A && *forged_name == lower)
+            .map(|(_, forged)| forged)
+    }
+
+    /// Waits as the script holds an answer to `qtype` at `qname`.
+    async fn hold(&self, qname: &[u8], qtype: u16) {
+        if qtype != DS {
+            return;
+        }
+        if let Some(hold) = self.hold_ds {
+            tokio::time::sleep(hold).await;
+        }
+        if let Some((held, arrived, gate)) = &self.gate_ds
+            && qname.to_ascii_lowercase() == *held
+        {
+            arrived.store(true, Ordering::SeqCst);
+            drop(gate.acquire().await);
         }
     }
 }
@@ -130,6 +162,8 @@ fn forged_answer(query: &[u8], forged: &Forged) -> Vec<u8> {
     let (rcode, answers, authority) = match forged {
         Forged::Data(count) => (0u8, *count, 0usize),
         Forged::Nxdomain(_) => (3, 0, 1),
+        Forged::Cname(_) => (0, 1, 0),
+        Forged::Rcode(rcode) => (*rcode, 0, 0),
     };
     let mut out = query[..2].to_vec();
     out.push(0x84 | (query[2] & 0x01));
@@ -140,7 +174,19 @@ fn forged_answer(query: &[u8], forged: &Forged) -> Vec<u8> {
     out.extend_from_slice(&query[wire::HEADER_LEN..end]);
     // Documentation addresses only: 192.0.2.0/24, 198.51.100.0/24, 203.0.113.0/24.
     let prefixes = [[192, 0, 2], [198, 51, 100], [203, 0, 113]];
+    if let Forged::Cname(target) = forged {
+        push_record(
+            &mut out,
+            &qname,
+            &RecordData::Cname {
+                target: name(target),
+            },
+        );
+    }
     for index in 0..answers {
+        if matches!(forged, Forged::Cname(_)) {
+            break;
+        }
         let [x, y, z] = prefixes[index / 256];
         let address = Ipv4Addr::new(x, y, z, u8::try_from(index % 256).expect("octet"));
         push_record(&mut out, &qname, &RecordData::A { address });
@@ -197,15 +243,9 @@ async fn authority_answer(
     query: &[u8],
 ) -> Option<Vec<u8>> {
     let (qname, qtype, _) = question(query)?;
-    if qtype == DS
-        && let Some(hold) = script.hold_ds
-    {
-        tokio::time::sleep(hold).await;
-    }
+    script.hold(&qname, qtype).await;
     if last == ZONE
-        && qtype == A
-        && let Some((forged_name, forged)) = &script.forged
-        && qname.to_ascii_lowercase() == *forged_name
+        && let Some(forged) = script.forged_for(&qname, qtype)
     {
         return Some(forged_answer(query, forged));
     }
@@ -250,34 +290,30 @@ fn upstream(harness: Harness, script: Arc<Script>) -> SocketAddr {
                 let Some((qname, qtype, end)) = question(&query) else {
                     return;
                 };
-                let reply = match &script.forged {
-                    Some((forged_name, forged))
-                        if qtype == A && qname.to_ascii_lowercase() == *forged_name =>
-                    {
-                        forged_answer(&query, forged)
+                script.hold(&qname, qtype).await;
+                let reply = if let Some(forged) = script.forged_for(&qname, qtype) {
+                    forged_answer(&query, forged)
+                } else {
+                    // The lab's zones match names in lower case only.
+                    let lower = qname.to_ascii_lowercase();
+                    let resolved = engine
+                        .resolve(Question {
+                            qname: &lower,
+                            qtype,
+                            qclass: 1,
+                            view: None,
+                        })
+                        .await;
+                    let mut message = resolved.message.clone();
+                    message[..2].copy_from_slice(&query[..2]);
+                    // The question as asked (the forwarder randomizes its case).
+                    if message.len() >= end {
+                        message[wire::HEADER_LEN..end]
+                            .copy_from_slice(&query[wire::HEADER_LEN..end]);
                     }
-                    _ => {
-                        // The lab's zones match names in lower case only.
-                        let lower = qname.to_ascii_lowercase();
-                        let resolved = engine
-                            .resolve(Question {
-                                qname: &lower,
-                                qtype,
-                                qclass: 1,
-                                view: None,
-                            })
-                            .await;
-                        let mut message = resolved.message.clone();
-                        message[..2].copy_from_slice(&query[..2]);
-                        // The question as asked (the forwarder randomizes its case).
-                        if message.len() >= end {
-                            message[wire::HEADER_LEN..end]
-                                .copy_from_slice(&query[wire::HEADER_LEN..end]);
-                        }
-                        message[2] |= query[2] & 0x01;
-                        message[3] |= 0x80;
-                        message
-                    }
+                    message[2] |= query[2] & 0x01;
+                    message[3] |= 0x80;
+                    message
                 };
                 let _ = socket.send_to(&reply, from).await;
             });
@@ -335,8 +371,8 @@ fn start(
     }
 }
 
-/// The node recursing from the lab's authorities on `port` within `budget`.
-fn recursing(keys: &LabKeys, port: u16, budget: WorkBudget) -> Node {
+/// The node recursing from the lab's authorities on `port` within `budget`, under `rules`.
+fn recursing(keys: &LabKeys, port: u16, budget: WorkBudget, rules: &[ForwardRule]) -> Node {
     let hints = tempfile::tempdir().expect("a directory");
     let path = hints.path().join("root.hints");
     std::fs::write(
@@ -349,7 +385,8 @@ fn recursing(keys: &LabKeys, port: u16, budget: WorkBudget) -> Node {
     .expect("the hints");
     let settings = ForwardSettings {
         timeout: Duration::from_millis(1_000),
-        metrics: false,
+        // The validation outcomes are counted (a test process has its own counters).
+        metrics: true,
         cache: Some(crate::cache::CacheSettings::default()),
         recursion: Some(EngineSettings {
             recursion: RecursionSettings {
@@ -368,7 +405,7 @@ fn recursing(keys: &LabKeys, port: u16, budget: WorkBudget) -> Node {
         validation: Some(ValidationSettings::default()),
         ..ForwardSettings::default()
     };
-    start(settings, catalog(keys, &[]), Some(hints))
+    start(settings, catalog(keys, rules), Some(hints))
 }
 
 /// The node forwarding to `upstream`, under `rules`.
@@ -382,7 +419,7 @@ fn forwarding(keys: &LabKeys, upstream: SocketAddr, rules: &[ForwardRule]) -> No
             path: None,
         }],
         timeout: Duration::from_millis(2_000),
-        metrics: false,
+        metrics: true,
         cache: Some(crate::cache::CacheSettings::default()),
         validation: Some(ValidationSettings::default()),
         ..ForwardSettings::default()
@@ -399,12 +436,32 @@ fn query(qname: &str, qtype: u16, cd: bool) -> Vec<u8> {
     out
 }
 
+/// A client socket that waits `wait` for a reply.
+fn client_socket(wait: Duration) -> Arc<std::net::UdpSocket> {
+    let client = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind the client");
+    client.set_read_timeout(Some(wait)).expect("timeout");
+    Arc::new(client)
+}
+
 impl Node {
     /// The reply to the client through the forwarder's runtime.
     async fn ask(&self, qname: &str, qtype: u16, cd: bool) -> Vec<u8> {
+        self.ask_from(&self.client, qname, qtype, cd)
+            .await
+            .expect("an answer")
+    }
+
+    /// The reply to a query from `client`, or the error of a wait that got none.
+    async fn ask_from(
+        &self,
+        client: &Arc<std::net::UdpSocket>,
+        qname: &str,
+        qtype: u16,
+        cd: bool,
+    ) -> std::io::Result<Vec<u8>> {
         self.forwarder.submit(ForwardQuery {
             message: query(qname, qtype, cd),
-            client: self.client.local_addr().expect("address"),
+            client: client.local_addr().expect("address"),
             transport: QueryTransport::Udp,
             view: None,
             rule: None,
@@ -413,12 +470,12 @@ impl Node {
                 std::net::UdpSocket::bind("127.0.0.1:0").expect("bind node"),
             )),
         });
-        let client = Arc::clone(&self.client);
+        let client = Arc::clone(client);
         tokio::task::spawn_blocking(move || {
             let mut buf = vec![0u8; 65_535];
-            let (len, _) = client.recv_from(&mut buf).expect("an answer");
+            let (len, _) = client.recv_from(&mut buf)?;
             buf.truncate(len);
-            buf
+            Ok(buf)
         })
         .await
         .expect("joins")
@@ -487,9 +544,20 @@ impl Node {
 
 /// The lab on loopback addresses with `script`, and the node recursing from it.
 fn recursion_lab(keys: &LabKeys, script: Script, budget: WorkBudget) -> Node {
-    let lab = Arc::new(lab_on(keys, variant(), loopback));
-    let port = authorities(&lab, &Arc::new(script));
-    recursing(keys, port, budget)
+    recursion_over(keys, lab_on(keys, variant(), loopback), script, budget, &[])
+}
+
+/// The authorities of `lab` on loopback addresses with `script`, and the node recursing
+/// from them under `rules`.
+fn recursion_over(
+    keys: &LabKeys,
+    lab: MemAuthority,
+    script: Script,
+    budget: WorkBudget,
+    rules: &[ForwardRule],
+) -> Node {
+    let port = authorities(&Arc::new(lab), &Arc::new(script));
+    recursing(keys, port, budget, rules)
 }
 
 /// The upstream over the lab with `script`, and the node forwarding to it.
@@ -979,3 +1047,5 @@ async fn the_sub_queries_of_an_honest_cold_validation() {
     }
     assert!(wrong.is_empty(), "honest answers not judged: {wrong:?}");
 }
+
+mod limits;
