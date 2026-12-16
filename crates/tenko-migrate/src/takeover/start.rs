@@ -32,7 +32,7 @@ use tenko_core::{
     RequestCtx, Revision, Timestamp,
     codec::from_cbor,
     dhcp::{
-        Scope,
+        BindingState, Scope,
         codes::SCOPE_NOT_FOUND,
         tables::{LEASES, SCOPES},
     },
@@ -366,17 +366,23 @@ fn precheck(
 fn window_jobs(view: &dyn ReadView, jobs: &[JobId]) -> Result<Vec<WindowJob>, CodedError> {
     (jobs.iter())
         .map(|id| {
-            let job = view
-                .get_typed(&JOBS, id)
-                .map_err(store)?
-                .map(|(job, _)| job);
-            let scope = job
-                .as_ref()
+            let scope = (job_of(view, *id).map_err(store)?.as_ref())
                 .and_then(scope_of)
                 .ok_or_else(|| state(*id, "missing"))?;
             Ok(WindowJob { scope, job: *id })
         })
         .collect()
+}
+
+/// A window job's record; none when it is gone or does not decode (a warning).
+fn job_of(view: &dyn ReadView, id: JobId) -> Result<Option<Job>, StoreError> {
+    match view.get_typed(&JOBS, &id) {
+        Err(StoreError::Codec(error)) => {
+            tracing::warn!(job = %id, %error, "a window job's record does not decode: missing");
+            Ok(None)
+        }
+        found => Ok(found?.map(|(job, _)| job)),
+    }
 }
 
 /// The scope of a takeover job, from its parameters.
@@ -434,11 +440,11 @@ fn conflict() -> CodedError {
 /// One window job as the run's view shows it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Entry {
-    /// The scope; none without the job's record.
+    /// The scope; none without a readable record of the job.
     pub scope: Option<IpNet>,
     /// The job.
     pub job: JobId,
-    /// The job's state; `missing` without its record.
+    /// The job's state; `missing` without a readable record (a warning).
     #[serde(serialize_with = "state_or_missing")]
     pub state: Option<JobState>,
     /// The index, from 0, of the first step not done; none once the job is final.
@@ -495,7 +501,7 @@ pub struct RunTakeover {
 ///
 /// # Errors
 ///
-/// The store's error; a step output that does not decode.
+/// The store's error.
 pub fn run_view(
     view: &dyn ReadView,
     record: &RunRecord,
@@ -506,9 +512,10 @@ pub fn run_view(
         .as_ref()
         .map_or(&[][..], |window| &window.jobs);
     let mut takeover = Vec::with_capacity(jobs.len());
-    let mut done: Vec<Adopted> = Vec::new();
+    // Per window job past step index 2, its output; none when absent or not decoding.
+    let mut done: Vec<Option<Adopted>> = Vec::new();
     for id in jobs {
-        let Some((job, _)) = view.get_typed(&JOBS, id)? else {
+        let Some(job) = job_of(view, *id)? else {
             takeover.push(Entry {
                 scope: None,
                 job: *id,
@@ -529,11 +536,11 @@ pub fn run_view(
             .get(2)
             .filter(|step| step.state == StepState::Done)
         {
-            let output = step
-                .output
-                .as_ref()
-                .map(|bytes| from_cbor::<Adopted>(&bytes.0));
-            done.push(output.transpose()?.unwrap_or_default());
+            let output = (step.output.as_ref()).map(|bytes| from_cbor::<Adopted>(&bytes.0));
+            if !matches!(output, Some(Ok(_))) {
+                tracing::warn!(job = %id, "an adoption output is absent or does not decode: causes missing");
+            }
+            done.push(output.and_then(Result::ok));
         }
         let row = view
             .get_typed(&TAKEOVERS, &TakeoverId::for_job(*id))?
@@ -576,9 +583,13 @@ pub fn run_view(
     }
     let skipped = (!done.is_empty()).then(|| Skipped {
         jobs_done: done.len(),
-        total: done.iter().map(|adopted| adopted.skipped.len()).sum(),
+        total: done
+            .iter()
+            .flatten()
+            .map(|adopted| adopted.skipped.len())
+            .sum(),
         by_code: done.iter().try_fold(BTreeMap::new(), |mut sum, adopted| {
-            for (code, n) in by_code(adopted)? {
+            for (code, n) in adopted.as_ref().and_then(by_code)? {
                 *sum.entry(code).or_default() += n;
             }
             Some(sum)
@@ -587,35 +598,39 @@ pub fn run_view(
     Ok(RunTakeover { takeover, skipped })
 }
 
-/// Per code, the number of items `adopted` skipped with it; none when its causes are absent
-/// or break their rule (positions ascending, inside `skipped`, each item under a code).
+/// Per code, the number of items `adopted` skipped with it; none, with a warning, when its
+/// causes are absent or break their rule (positions ascending, inside `skipped`, each item
+/// under a code).
 fn by_code(adopted: &Adopted) -> Option<BTreeMap<String, usize>> {
-    let causes = adopted.causes.as_ref()?;
+    let causes = adopted.causes.as_ref();
     let mut seen = vec![false; adopted.skipped.len()];
-    let valid = causes.values().all(|positions| {
-        positions.windows(2).all(|pair| pair[0] < pair[1])
-            && positions.iter().all(|at| {
-                let slot = usize::try_from(*at).ok().and_then(|at| seen.get_mut(at));
-                slot.map(|slot| *slot = true).is_some()
-            })
+    let valid = causes.is_some_and(|causes| {
+        causes.values().all(|positions| {
+            positions.windows(2).all(|pair| pair[0] < pair[1])
+                && positions.iter().all(|at| {
+                    let slot = usize::try_from(*at).ok().and_then(|at| seen.get_mut(at));
+                    slot.map(|slot| *slot = true).is_some()
+                })
+        })
     });
     if !(valid && seen.iter().all(|seen| *seen)) {
         tracing::warn!(
             items = adopted.skipped.len(),
-            "the causes of a takeover's skipped items do not match them: shown as missing"
+            "the causes of a takeover's skipped items are absent or broken: shown as missing"
         );
         return None;
     }
     Some(
-        causes
+        causes?
             .iter()
             .map(|(code, positions)| (code.clone(), positions.len()))
             .collect(),
     )
 }
 
-/// The greatest client transaction time after `after` among the lease rows of the scope
-/// `net` (Tenko's `prefix`) that `node` wrote: one ordered read of the scope's addresses.
+/// The greatest client transaction time after `after` among the `Active` lease rows of the
+/// scope `net` (Tenko's `prefix`) that `node` wrote (a RELEASE or a DECLINE also writes
+/// `cltt` and is not answered): one ordered read of the scope's addresses.
 fn answered_at(
     view: &dyn ReadView,
     prefix: PrefixId,
@@ -633,7 +648,9 @@ fn answered_at(
     let leases = view.scan_typed(&LEASES, range, usize::MAX, false)?;
     Ok((leases.into_iter())
         .map(|(_, lease, _)| lease)
-        .filter(|lease| lease.node == node && lease.cltt > after)
+        .filter(|lease| {
+            lease.state == BindingState::Active && lease.node == node && lease.cltt > after
+        })
         .map(|lease| lease.cltt)
         .max())
 }

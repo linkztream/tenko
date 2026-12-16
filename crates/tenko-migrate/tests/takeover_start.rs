@@ -17,7 +17,7 @@
 //! | 9 | the request carries an idempotency key | start | accepted; no `jobs.idempotency` row |
 //! | 10 | three scopes | start | three jobs, the run row lists them in plan order, one `jobs.job.submit` audit each, 202 (`submitted` 3) |
 //! | 11 | scope 0 switched on after the precheck, before its submit | start | the submit loses on the scope's revision; the next round refuses `scope_enabled`; no job |
-//! | 12 | a person's enable of scope 0 that read before the start and proposes after it | the enable | refused on the scope's revision; the scope stays off |
+//! | 12 | a person's enable of scope 0 through `update_scope` that read before the start and proposes after it | the enable | loses on the scope's revision, then 409 `migrate.takeover.running`; the scope stays off |
 //! | 13 | the window replaced after the first submit | start | 409 `auth.conflict`; one job, listed |
 //! | 14 | the run row written before the second and the third submit | start | two lost rounds, then every scope has one job |
 //! | 15 | the run row written before the second, third and fourth submit | start | 409 `auth.conflict` after three; the first job stays listed |
@@ -25,18 +25,21 @@
 //! | 17 | every scope has a job, one canceled | start again | 200 (`submitted` 0), the same jobs; none started again |
 //! | 18 | a started job | read its spec | timeout = `WAIT_SECS + ADOPT_SECS + ADOPT_WINDOW_SECS + DECIDE_SECS + SILENCE_BUDGET_MAX` |
 //! | 19 | the second submit fails (no quorum) | start, start again | the store's code; then one job per scope |
+//! | 19b | the first submit commits but answers no quorum | start, start again | the store's code; then that job listed, one job per scope |
+//! | 19c | a window job without a record, or whose record does not decode | start | 409 `migrate.takeover.state`, `reason` `missing`; nothing submitted |
 //! | 20 | the run closed before the first submit | start | 404 `migrate.run.not_found`; no job, no run row |
 //! | 21 | 256 scopes | start | 256 batches, 256 entries |
 //! | 22 | a run without a window | view | `takeover` empty, `skipped` none |
 //! | 23 | a started job | view | queued, step 0, no deadline, no row, scope off, no answer |
 //! | 24 | step states and job states | view | `step` = the first step not done; none once final; `deadline` = first start + timeout; row and counts |
-//! | 25 | a `done` row; lease rows of two nodes, at and after commit + 60 s, inside and outside the scope | view | the greatest `cltt` of this node later than commit + 60 s, inside the scope |
+//! | 25 | a `done` row; lease rows of two nodes, at and after commit + 60 s, inside and outside the scope, a RELEASE and a DECLINE later | view | the greatest `cltt` of an `Active` row of this node later than commit + 60 s, inside the scope; none without `committed_at` |
 //! | 26 | a /16 scope with 20,000 lease rows beside another of 20,000 | view, counted | the rows read |
 //! | 27 | a window job without a record | view | `missing`, every other field none |
+//! | 27b | a record or an adoption output that does not decode, an adoption done without output | view | one warning each; the record `missing`, `by_code` none, the rest shown |
 //! | 28 | two jobs past step index 2, one before | view | `jobs_done` 2, `total`, `by_code` summed |
 //! | 29 | causes absent, a position too high, not ascending, an item under no code | view | `by_code` none, `total` kept |
 //! | 30 | items with a repeat and an item of two codes | `skipped_with_causes` | positions in the order of `skipped`, under each code |
-//! | 31 | 20,000 lease items and 20,000 names | `skipped_with_causes`, encode | 20,000 positions under each code; the output below the batch limit |
+//! | 31 | 20,000 lease items and 20,000 names | `skipped_with_causes`, the job record proposed, view | 20,000 positions under each code; the store's batch limit passed; `by_code` 20,000 each |
 
 #![allow(clippy::result_large_err)]
 
@@ -53,14 +56,13 @@ use std::{
 };
 
 use ipnet::{IpNet, Ipv4Net};
-use serde::Serialize;
 use tenko_auth::{settings::Profile, testing::TestEnv};
 use tenko_core::{
     CodedError, DelegationId, IdempotencyKey, JobId, MessageKey, MirrorId, NodeId, ObjectRef,
     PrefixId, Principal, RequestCtx, Revision, TenantId, Timestamp, UserId, VrfId,
     codec::{from_cbor, to_cbor},
     dhcp::{
-        BindingState, ClientKey, DdnsPolicy, Scope,
+        BindingState, DdnsPolicy, LeaseEventKind, Scope,
         tables::{LEASES, SCOPES},
     },
     dns::DnsName,
@@ -74,6 +76,10 @@ use tenko_core::{
         tables::{RUN_PLANS, RUNS, TAKEOVERS},
     },
     serde_util::HexBytes,
+};
+use tenko_dhcp::{
+    config::{ConfigService, scopes::ScopeChange},
+    lease::PendingChange,
 };
 use tenko_dns::zone::{ZoneConfig, ZoneService};
 use tenko_ipam::tables::{PREFIX_CIDRS, PREFIXES, TENANT_NAMES, VRF_NAMES};
@@ -89,15 +95,15 @@ use tenko_migrate::{
         job::{self, ADOPT_SECS, Adopted, Params, TakeoverSteps, skipped_with_causes},
         silence::SILENCE_BUDGET_MAX,
         start::{
-            ADOPT_WINDOW_SECS, DECIDE_SECS, START_LOCK, Started, plan_start, run_view,
+            ADOPT_WINDOW_SECS, DECIDE_SECS, Entry, START_LOCK, Started, plan_start, run_view,
             window_conflict,
         },
     },
 };
 use tenko_store::{
-    ChangeStream, Committed, DerivedIndex, KeyRange, Leadership, MemStore, ReadConsistency,
-    ReadView, ReadViewExt as _, Store, StoreError, StoreStatus, TableName, Versioned, WatchFilter,
-    WriteBatch, tables::AUDIT,
+    ChangeStream, CoalescerConfig, Committed, DerivedIndex, KeyRange, Leadership, MemStore,
+    ReadConsistency, ReadView, ReadViewExt as _, Store, StoreError, StoreStatus, TableName,
+    Versioned, WatchFilter, WriteBatch, tables::AUDIT,
 };
 
 const FIXTURE: &str = include_str!("../../tenko-core/tests/fixtures/mirror/snapshot.json");
@@ -136,7 +142,8 @@ impl tenko_auth::clock::Clock for Shared {
 type Hook = Box<dyn FnOnce() -> Pin<Box<dyn Future<Output = ()> + Send>> + Send>;
 
 /// The engine's store: counts its proposals from 1, runs a hook before or after a numbered
-/// one, fails a numbered one with no quorum, and notes whether `START_LOCK` was held.
+/// one, fails a numbered one with no quorum before (`fail`) or after (`lost`) its commit, and
+/// notes whether `START_LOCK` was held.
 #[derive(Default)]
 struct Probe {
     inner: MemStore,
@@ -144,6 +151,7 @@ struct Probe {
     before: Mutex<BTreeMap<usize, Hook>>,
     after: Mutex<BTreeMap<usize, Hook>>,
     fail: Mutex<BTreeSet<usize>>,
+    lost: Mutex<BTreeSet<usize>>,
     locked: Mutex<Vec<bool>>,
 }
 
@@ -167,6 +175,10 @@ impl Store for Probe {
         let after = lock(&self.after).remove(&n);
         if let Some(hook) = after {
             hook().await;
+        }
+        if lock(&self.lost).contains(&n) {
+            result?;
+            return Err(StoreError::NoQuorum);
         }
         result
     }
@@ -816,27 +828,96 @@ async fn a_scope_switched_on_after_the_precheck_is_not_started() {
     assert!(world.jobs_by_scope().await.is_empty(), "no job");
 }
 
-/// The start writes the scope row again, so a person's enable that read the scope
-/// before the start and proposes after it is refused and the scope stays off.
+/// The start writes the scope row again, so a person's enable through `update_scope` that
+/// read the scope before the start and proposes after it loses on the scope's revision; read
+/// again, the start's job holds the scope, and the scope stays off.
 #[tokio::test]
 async fn a_stale_enable_after_the_start_is_refused() {
     let world = World::new(1, 1, all).await;
-    let id = world.prefixes[0];
-    let view = world.view().await;
-    let (mut row, read) = view.get_typed(&SCOPES, &id).expect("read").expect("scope");
-    world.start().await.expect("started");
-    row.enabled = true;
-    let mut batch = WriteBatch::for_request(&world.admin);
-    batch.expect_typed(&SCOPES, &id, Some(read));
-    batch.put_typed(&SCOPES, &id, &row).expect("scope");
-    let refused = world.store.propose(batch).await;
-    assert!(
-        matches!(refused, Err(StoreError::PreconditionFailed(_))),
-        "{refused:?}"
+    let held = Arc::new(Probe {
+        inner: (*world.store).clone(),
+        ..Probe::default()
+    });
+    let (engine, service, cx, run) = (
+        world.engine.clone(),
+        Arc::clone(&world.service),
+        world.cx(),
+        world.run,
+    );
+    lock(&held.before).insert(
+        1,
+        Box::new(move || {
+            Box::pin(async move {
+                plan_start(&engine, &service, &cx, run)
+                    .await
+                    .expect("started");
+            })
+        }),
+    );
+    let config = ConfigService::with_direct_jobs(Arc::clone(&held) as Arc<dyn Store>);
+    let enable = ScopeChange {
+        enabled: Some(true),
+        ..ScopeChange::default()
+    };
+    let refused = config
+        .update_scope(&world.admin, world.prefixes[0], enable, None)
+        .await
+        .expect_err("refused");
+    assert_eq!(refused.coded().code, "migrate.takeover.running");
+    assert_eq!(
+        world.window_jobs().await.len(),
+        1,
+        "the start went in first"
     );
     let view = world.view().await;
-    let (now, _) = view.get_typed(&SCOPES, &id).expect("read").expect("scope");
+    let (now, _) = (view.get_typed(&SCOPES, &world.prefixes[0]))
+        .expect("read")
+        .expect("scope");
     assert!(!now.enabled, "the scope stays off");
+}
+
+/// The store commits a submit but answers an error: the start fails, and a start again
+/// finds that job listed and starts only the rest.
+#[tokio::test]
+async fn a_submit_committed_behind_an_error_is_found_by_the_next_start() {
+    let world = World::new(2, 1, all).await;
+    lock(&world.probe.lost).insert(1);
+    let (code, _) = refusal(world.start().await);
+    assert_eq!(code, "sys.store.no_quorum");
+    let listed = world.window_jobs().await;
+    assert_eq!(listed.len(), 1, "committed and listed");
+    let started = world.start().await.expect("started");
+    assert_eq!((started.submitted, started.jobs.len()), (1, 2));
+    assert_eq!(started.jobs[0].job, listed[0]);
+    let by = world.jobs_by_scope().await;
+    assert!(
+        by.len() == 2 && by.values().all(|jobs| jobs.len() == 1),
+        "{by:?}"
+    );
+}
+
+/// A window job without a record, or whose record does not decode: the start refuses and
+/// submits nothing, since a guess could start a scope twice.
+#[tokio::test]
+async fn a_window_job_without_a_readable_record_refuses_the_start() {
+    for garbled in [false, true] {
+        let world = World::new(2, 1, all).await;
+        let lost = JobId::generate();
+        let mut record = world.record().await;
+        record.window.as_mut().expect("window").jobs.push(lost);
+        world
+            .write(|batch| {
+                batch.put_typed(&RUNS, &world.run, &record).expect("run");
+                if garbled {
+                    batch.put(JOBS.name().clone(), JOBS.key(&lost), vec![0xff, 0x00]);
+                }
+            })
+            .await;
+        let (code, params) = refusal(world.start().await);
+        assert_eq!(code, "migrate.takeover.state", "garbled {garbled}");
+        assert_eq!(params.get("reason").map(String::as_str), Some("missing"));
+        assert_eq!(world.probe.proposals.load(Ordering::SeqCst), 0);
+    }
 }
 
 /// The window replaced after the first submit stops the start.
@@ -1191,9 +1272,14 @@ async fn a_window_job_without_a_record_is_shown_missing() {
     let id = JobId::generate();
     record.window.as_mut().expect("window").jobs.push(id);
     let view = rows.view(&record).await;
-    let entry = serde_json::to_value(&view.takeover[0]).expect("json");
+    assert_missing(&view.takeover[0], id);
+}
+
+/// `entry` is `missing` with `job` set and every other field none.
+fn assert_missing(entry: &Entry, job: JobId) {
+    let entry = serde_json::to_value(entry).expect("json");
     assert_eq!(entry["state"], "missing");
-    assert_eq!(entry["job"], id.to_string());
+    assert_eq!(entry["job"], job.to_string());
     let others = entry
         .as_object()
         .expect("object")
@@ -1202,49 +1288,103 @@ async fn a_window_job_without_a_record_is_shown_missing() {
     assert!(others.clone().all(|(_, value)| value.is_null()), "{entry}");
 }
 
-/// A lease row of `addr` written by `node` with `cltt`.
-#[derive(Serialize)]
-struct LeaseRow {
-    addr: Ipv4Addr,
-    vrf: VrfId,
-    scope: PrefixId,
-    client: ClientKey,
-    state: BindingState,
-    cltt: Timestamp,
-    ends: Timestamp,
-    node: NodeId,
+/// The warnings `run` logs on this thread.
+fn warnings<T>(run: impl FnOnce() -> T) -> (T, usize) {
+    struct Count(AtomicUsize);
+    impl tracing::Subscriber for Count {
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            if *event.metadata().level() == tracing::Level::WARN {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+    let dispatch = tracing::Dispatch::new(Count(AtomicUsize::new(0)));
+    let out = tracing::dispatcher::with_default(&dispatch, run);
+    let count = dispatch.downcast_ref::<Count>().expect("the counter");
+    (out, count.0.load(Ordering::SeqCst))
 }
 
+/// A job record and adoption outputs that do not decode, and an adoption done without an
+/// output: each is one warning; the record's entry is `missing`, `by_code` none, and the
+/// rest of the view stands.
+#[tokio::test]
+async fn an_unreadable_record_or_output_shows_missing_with_a_warning() {
+    let rows = Rows::new(&[net(0), net(1), net(2)]).await;
+    let good = output(&[item("192.0.2.1", "migrate.skip.lease")]);
+    let mut garbled = adopted_job(&rows, 1, &good);
+    garbled.steps[2].output = Some(HexBytes(vec![0xff, 0x00]));
+    let mut bare = adopted_job(&rows, 2, &good);
+    bare.steps[2].output = None;
+    let mut record = rows
+        .jobs(&[adopted_job(&rows, 0, &good), garbled, bare])
+        .await;
+    let broken = JobId::generate();
+    rows.put(|batch| {
+        batch.put(JOBS.name().clone(), JOBS.key(&broken), vec![0xff, 0x00]);
+    })
+    .await;
+    record.window.as_mut().expect("window").jobs.push(broken);
+    let view = rows.store.read(ReadConsistency::Local).await.expect("view");
+    let (shown, warned) = warnings(|| run_view(view.as_ref(), &record, NODE));
+    let shown = shown.expect("the view stands");
+    assert_eq!(warned, 3);
+    assert_eq!(shown.takeover[1].state, Some(JobState::Waiting));
+    assert_missing(&shown.takeover[3], broken);
+    let skipped = shown.skipped.expect("past step index 2");
+    assert_eq!((skipped.jobs_done, skipped.by_code), (3, None));
+    assert_eq!(skipped.total, 1, "the items of the readable output");
+}
+
+/// The lease row of `addr` in scope `k` as the DHCP engine's change `kind` builds it
+/// (`PendingChange`, as its grant, release and decline do; the packet path is not run),
+/// written by `node` at `cltt`.
 fn lease_row(
     rows: &Rows,
     k: usize,
     addr: Ipv4Addr,
     node: NodeId,
-    cltt: Timestamp,
+    (cltt, kind): (Timestamp, LeaseEventKind),
 ) -> (bytes::Bytes, Vec<u8>) {
-    let row = LeaseRow {
-        addr,
-        vrf: rows.vrf,
-        scope: rows.prefixes[k],
-        client: ClientKey {
-            htype: 1,
-            chaddr: HexBytes(addr.octets().to_vec()),
-            client_id: None,
-        },
-        state: BindingState::Active,
-        cltt,
-        ends: secs(cltt, 3_600),
-        node,
+    let octets = addr.octets();
+    let (htype, chaddr, state, ends) = match kind {
+        LeaseEventKind::Released => (1, &octets[..], BindingState::Released, cltt),
+        LeaseEventKind::Declined => (0, &[][..], BindingState::Abandoned, secs(cltt, 3_600)),
+        _ => (1, &octets[..], BindingState::Active, secs(cltt, 3_600)),
     };
+    let change = PendingChange::new(
+        kind,
+        rows.vrf,
+        rows.prefixes[k],
+        addr,
+        htype,
+        chaddr,
+        None,
+        state,
+        cltt,
+        ends,
+    );
+    let row = change.to_lease(node, None);
     (
         LEASES.key(&(rows.vrf, addr)),
         to_cbor(&row).expect("lease").to_vec(),
     )
 }
 
-/// The greatest `cltt` this node wrote in the scope later than the commit + 60 s.
+/// The greatest `cltt` of an `Active` row this node wrote in the scope later than the commit
+/// + 60 s; a RELEASE and a DECLINE later still are no answer; no `committed_at`, no answer.
 #[tokio::test]
 async fn answered_at_is_this_node_s_newest_answer_after_the_commit() {
+    use LeaseEventKind::{Declined, Granted, Released};
     use StepState::Done;
     let rows = Rows::new(&[net(0), net(1)]).await;
     let committed = secs(AT, 1_000);
@@ -1257,16 +1397,19 @@ async fn answered_at_is_this_node_s_newest_answer_after_the_commit() {
     );
     let row = takeover(done.id, net(0), TakeoverState::Done, Some(committed));
     let at = |host: u8| Ipv4Addr::new(198, 18, 0, host);
+    let after = |s: u64| secs(committed, s);
     let leases = [
-        lease_row(&rows, 0, at(10), NODE, secs(committed, 60)),
-        lease_row(&rows, 0, at(11), NODE, secs(committed, 61)),
-        lease_row(&rows, 0, at(12), NodeId(2), secs(committed, 500)),
+        lease_row(&rows, 0, at(10), NODE, (after(60), Granted)),
+        lease_row(&rows, 0, at(11), NODE, (after(61), Granted)),
+        lease_row(&rows, 0, at(12), NodeId(2), (after(500), Granted)),
+        lease_row(&rows, 0, at(13), NODE, (after(600), Released)),
+        lease_row(&rows, 0, at(14), NODE, (after(700), Declined)),
         lease_row(
             &rows,
             1,
             Ipv4Addr::new(198, 18, 1, 10),
             NODE,
-            secs(committed, 900),
+            (after(900), Granted),
         ),
     ];
     let record = rows.jobs(std::slice::from_ref(&done)).await;
@@ -1281,6 +1424,18 @@ async fn answered_at_is_this_node_s_newest_answer_after_the_commit() {
     .await;
     let view = rows.view(&record).await;
     assert_eq!(view.takeover[0].answered_at, Some(secs(committed, 61)));
+    let unknown = takeover(done.id, net(0), TakeoverState::Done, None);
+    rows.put(|batch| {
+        batch
+            .put_typed(&TAKEOVERS, &unknown.id, &unknown)
+            .expect("row");
+    })
+    .await;
+    assert_eq!(
+        rows.view(&record).await.takeover[0].answered_at,
+        None,
+        "no commit time"
+    );
     let silencing = takeover(done.id, net(0), TakeoverState::Silencing, Some(committed));
     rows.put(|batch| {
         batch
@@ -1359,7 +1514,7 @@ async fn answered_at_reads_only_the_scope_s_own_lease_rows() {
                         k,
                         Ipv4Addr::new(198, second, high, low),
                         NODE,
-                        secs(committed, 61),
+                        (secs(committed, 61), LeaseEventKind::Granted),
                     );
                     batch.put(LEASES.name().clone(), key, value);
                 }
@@ -1412,9 +1567,11 @@ fn causes_hold_each_item_s_position_in_the_order_of_skipped() {
     );
 }
 
-/// The largest output of one scope: 20,000 under each of two codes, below the batch limit.
-#[test]
-fn the_largest_causes_fit_one_batch() {
+/// The largest output of one scope, 20,000 items under each of two codes: its job record
+/// goes in one batch past the store's own limit check (`MemStore` checks
+/// `CoalescerConfig::max_batch_bytes`), and the view counts it.
+#[tokio::test]
+async fn the_largest_causes_fit_one_batch() {
     let mut items: Vec<SkippedItem> = (0..20_000u32)
         .map(|n| {
             item(
@@ -1444,9 +1601,20 @@ fn the_largest_causes_fit_one_batch() {
         causes: Some(causes),
         ..Adopted::default()
     };
-    let bytes = to_cbor(&output).expect("encoded").len();
-    println!("the encoded output of 40,000 skipped items: {bytes} B");
-    assert!(bytes < 16 * 1024 * 1024 / 4, "{bytes} B");
+    let rows = Rows::new(&[net(0)]).await;
+    let job = adopted_job(&rows, 0, &output);
+    let mut batch = WriteBatch::new(Principal::system(tenko_core::SystemComponent::Jobs), AT);
+    batch.put_typed(&JOBS, &job.id, &job).expect("job");
+    let limit = CoalescerConfig::default().max_batch_bytes;
+    println!(
+        "the job record of 40,000 skipped items: {} B of {limit} B",
+        batch.payload_size()
+    );
+    let record = rows.jobs(&[job]).await;
+    let skipped = rows.view(&record).await.skipped.expect("past step index 2");
+    let each = |code: &str| (code.to_owned(), 20_000);
+    let codes = ["migrate.skip.lease", "migrate.skip.ptr_listed"];
+    assert_eq!(skipped.by_code, Some(codes.map(each).into()));
 }
 
 /// A job past step index 2 whose output is `adopted`.

@@ -1686,6 +1686,85 @@ async fn step3_after_a_restart_waits_for_a_push_and_changes_nothing() {
     assert_eq!(lab.data().await, before);
 }
 
+/// Step 3 run by its handler writes the causes of the items it skipped in its output: another
+/// client's binding at .152 skips that lease with `held_other`, and every position is under
+/// a code.
+#[tokio::test]
+async fn step3_writes_the_causes_of_its_skipped_items() {
+    let mut engine = TestEngine::new();
+    let (lab, spec, _) = takeover_job(&mut engine, held).await;
+    let id = engine
+        .engine
+        .submit(spec.clone(), &engine.ctx())
+        .await
+        .expect("job");
+    let view = lab.view().await;
+    let (mut record, _) = (view.get_typed(&JOBS, &id).expect("read")).expect("job");
+    let vrf = (view.get_typed(&tenko_ipam::tables::PREFIXES, &lab.scope))
+        .expect("read")
+        .expect("prefix")
+        .0
+        .vrf;
+    drop(view);
+    let output = tenko_core::codec::to_cbor(&lab.checked().await).expect("cbor");
+    record.steps[0].output = Some(HexBytes(output.to_vec()));
+    let other = tenko_dhcp::lease::PendingChange::new(
+        tenko_core::dhcp::LeaseEventKind::Granted,
+        vrf,
+        lab.scope,
+        ip(152),
+        1,
+        &mac(99),
+        None,
+        BindingState::Active,
+        lab.now,
+        lab.now.checked_add(Duration::from_secs(900)).expect("time"),
+    )
+    .to_lease(NodeId(1), None);
+    let mut batch = WriteBatch::for_request(&lab.cx());
+    batch.put_typed(&JOBS, &id, &record).expect("job");
+    batch
+        .put_typed(&LEASES, &(vrf, ip(152)), &other)
+        .expect("row");
+    lab.propose(batch).await;
+    let push = lab.push(6, vec![lab.lease(151, 1, "a"), lab.lease(152, 2, "b")]);
+    let steps = Arc::new(TakeoverSteps {
+        writer: lab.writer.clone(),
+        newest: held(&push),
+        check: fixed(lab.checked().await),
+        poll: Duration::from_millis(10),
+    });
+    let adopt = (steps.handlers().into_iter())
+        .find(|handler| handler.kind() == job::ADOPT)
+        .expect("step 3");
+    let done = adopt
+        .execute(&spec.steps[2].params.0, &step_cx(&lab, id, 2))
+        .await
+        .expect("step 3 done");
+    let tenko_jobs::StepOutcome::Done {
+        output: Some(output),
+    } = done
+    else {
+        unreachable!("step 3 ends with an output: {done:?}");
+    };
+    let adopted: job::Adopted = tenko_core::codec::from_cbor(&output).expect("output");
+    let at = (adopted.skipped.iter())
+        .position(|item| *item == ip(152).to_string())
+        .expect("the lease at .152 skipped");
+    let causes = adopted.causes.expect("causes written");
+    let at = u32::try_from(at).expect("position");
+    assert_eq!(causes.get(skip::HELD_OTHER), Some(&vec![at]), "{causes:?}");
+    let mut seen: Vec<u32> = causes.values().flatten().copied().collect();
+    seen.sort_unstable();
+    seen.dedup();
+    let all = u32::try_from(adopted.skipped.len()).expect("items");
+    assert_eq!(
+        seen,
+        (0..all).collect::<Vec<u32>>(),
+        "each item under a code"
+    );
+}
+
 /// Step 1's compensation without its output (step 1 never finished) writes nothing.
 #[tokio::test]
 async fn compensation_without_a_check_writes_nothing() {
