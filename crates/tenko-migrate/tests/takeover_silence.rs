@@ -146,7 +146,7 @@ use tenko_core::{
         codes,
         plan::TakeoverPlan,
         run::{RunMirror, RunWindow, Sitting, WindowMirror},
-        tables::{RUN_PLANS, RUNS, TAKEOVER_IMAGES, TAKEOVERS},
+        tables::{MIRRORS, RUN_PLANS, RUNS, TAKEOVER_IMAGES, TAKEOVERS},
     },
     net::HostName,
     serde_util::HexBytes,
@@ -2877,20 +2877,24 @@ fn adopted_of(job: &Job) -> Adopted {
 /// The takeover row puts of `batch` and their preconditions, as the store counts them (A's
 /// rows, without the notice's audit or the mirror rows).
 fn takeover_rows(batch: &WriteBatch) -> usize {
-    let table = TAKEOVERS.name();
+    rows_of(batch, &[TAKEOVERS.name()])
+}
+
+/// The puts of `batch` in `tables` and their preconditions, as the store counts them.
+fn rows_of(batch: &WriteBatch, tables: &[&TableName]) -> usize {
     let puts = (batch.mutations.iter())
         .map(|mutation| match mutation {
             Mutation::Put {
                 table: at,
                 key,
                 value,
-            } if at == table => at.as_str().len() + key.len() + value.len(),
+            } if tables.contains(&at) => at.as_str().len() + key.len() + value.len(),
             _ => 0,
         })
         .sum::<usize>();
     let expected = (batch.preconditions.iter())
         .map(|precondition| match precondition {
-            Precondition::Version { table: at, key, .. } if at == table => {
+            Precondition::Version { table: at, key, .. } if tables.contains(&at) => {
                 at.as_str().len() + key.len() + 8
             }
             _ => 0,
@@ -3083,8 +3087,9 @@ async fn z1_the_count_adds_no_batch_to_the_notice() {
 /// Row Z2: a count above the store's limit refuses the notice with the size, the limit, the
 /// scope count and the three large parts, each exact; the size is their sum with the scope
 /// rows, the headroom of each scope and the note's term. Nothing is written and nothing is
-/// proposed, so Windows still answers. The bindings' part lies between the notice's takeover
-/// rows and its whole batch, as the accepted notice that follows shows.
+/// proposed, so Windows still answers. The bindings' part is the accepted notice's takeover
+/// and mirror rows and its audit: the scope and zone revisions its batch expects are counted
+/// in the zones and the headroom, not again.
 #[tokio::test]
 async fn z2_a_commit_above_the_limit_refuses_the_notice_with_its_size_and_parts() {
     let lab = Lab::new(Setup {
@@ -3134,6 +3139,12 @@ async fn z2_a_commit_above_the_limit_refuses_the_notice_with_its_size_and_parts(
         takeover_rows(&notice),
         notice.payload_size()
     );
+    let audit = (notice.audit.iter())
+        .find(|draft| draft.action.as_str() == TAKEOVER_NOTICE.as_str())
+        .expect("the notice's audit");
+    let own = rows_of(&notice, &[TAKEOVERS.name(), MIRRORS.name()])
+        + to_cbor(&[audit]).expect("cbor").len();
+    assert_eq!(bindings, own, "A without the step-1 revisions it expects");
 }
 
 /// Row Z3: a count at the limit itself lets the notice go on as before the count; one byte
@@ -3522,7 +3533,8 @@ async fn z8_a_takeover_row_grown_past_the_limit_refuses_the_commit_for_its_size(
     lab.assert_pending().await;
 }
 
-/// Z8's case `what`: the row it names written after the notice, then the silence call.
+/// Z8's case `what`: the row it names written after the notice, then the silence call. The
+/// refusal names that row as the notice's does.
 async fn written_after_the_notice(what: &str) {
     let lab = Lab::new(Setup {
         scopes: 2,
@@ -3536,13 +3548,15 @@ async fn written_after_the_notice(what: &str) {
     let error = (lab.silence().await)
         .err()
         .unwrap_or_else(|| panic!("{what}: committed"));
+    let (key, name) = changed_name(what);
     assert_eq!(
         (
             error.code.as_ref(),
-            error.params.get("reason").map(String::as_str)
+            error.params.get("reason").map(String::as_str),
+            error.params.get(key)
         ),
-        (STATE, Some("changed")),
-        "{what}"
+        (STATE, Some("changed"), Some(&name)),
+        "{what}: {error:?}"
     );
     lab.assert_pending().await;
 }
@@ -3575,16 +3589,22 @@ async fn z8_a_scope_row_grown_past_the_limit_refuses_the_commit_for_its_size() {
     lab.assert_pending().await;
 }
 
+/// The param and its value that name the row `what` in a `changed` refusal: scope 1's
+/// network, or the zone's name as the zone's own refusals give it, never its id.
+fn changed_name(what: &str) -> (&'static str, String) {
+    match what {
+        "scope" => ("scope", net(1).to_string()),
+        "forward" => ("zone", name(DOMAIN).to_string()),
+        _ => ("zone", name(REVERSE).to_string()),
+    }
+}
+
 /// N1's refusal of the notice for the row `what` names: 409 `migrate.takeover.state`,
-/// `reason=changed`, the scope's network or the zone's id, and the way on (the window
+/// `reason=changed`, the scope's network or the zone's name, and the way on (the window
 /// canceled and started again); no row, no deadline.
 async fn refused_as_changed(lab: &Lab, what: &str, result: Result<Notice, CodedError>) {
     let error = result.expect_err(what);
-    let (key, name) = match what {
-        "scope" => ("scope", net(1).to_string()),
-        "forward" => ("zone", lab.forward.to_string()),
-        _ => ("zone", lab.reverse.to_string()),
-    };
+    let (key, name) = changed_name(what);
     assert_eq!(
         (
             error.code.as_ref(),
