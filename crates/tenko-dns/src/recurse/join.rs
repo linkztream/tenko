@@ -94,7 +94,9 @@ impl<T> Runs<T> {
 impl<T: Send + Sync + 'static> Runs<T> {
     /// Subscribes to the run of `key` in flight; else starts the run `start` gives in a task
     /// of its own and subscribes to it; `None` when there is none and `start` gives none.
-    /// `start` is called under the table's lock: it must not wait.
+    /// `start` is called under the table's lock: it must not wait. The task is spawned after
+    /// the lock is released: a runtime that is stopping drops it at once, and its end takes
+    /// the same lock.
     pub fn enter<F>(&self, key: &[u8], start: impl FnOnce() -> Option<F>) -> Option<Entered<T>>
     where
         F: Future<Output = T> + Send + 'static,
@@ -113,6 +115,7 @@ impl<T: Send + Sync + 'static> Runs<T> {
             table: Arc::clone(&self.table),
             key: key.into(),
         };
+        drop(table);
         tokio::spawn(async move {
             let _ended = ended;
             result.send_replace(Some(Arc::new(run.await)));
@@ -235,5 +238,35 @@ mod tests {
             .build()
             .expect("runtime");
         assert_eq!(after.block_on(entered.result()), None);
+    }
+
+    #[test]
+    fn a_run_started_while_the_runtime_stops_ends_and_takes_its_key_out() {
+        // The runtime's stop drops a task whose drop starts a run: the stopping runtime drops
+        // the new run's task at once, on the same thread.
+        struct StartsOnDrop(Arc<Runs<u32>>);
+        impl Drop for StartsOnDrop {
+            fn drop(&mut self) {
+                let _ = self.0.enter(b"key", || Some(async { 5 }));
+            }
+        }
+        let runs: Arc<Runs<u32>> = Arc::new(Runs::default());
+        let starts = StartsOnDrop(Arc::clone(&runs));
+        let (stopped, ended) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .expect("runtime");
+            runtime.spawn(async move {
+                let _starts = starts;
+                std::future::pending::<()>().await;
+            });
+            drop(runtime);
+            let _ = stopped.send(());
+        });
+        ended
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the runtime's stop ends");
+        assert!(runs.is_empty());
     }
 }
