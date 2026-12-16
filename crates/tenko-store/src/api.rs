@@ -134,6 +134,9 @@ pub enum SignIn {
     /// The writes of a failed sign-in: its record, a lock, an alarm; with the existing account
     /// it tried, which is never its principal (the audit chain records who wrote).
     Failed(Option<UserId>),
+    /// The one write that disables an account ([`WriteBatch::mark_access_removal`]): below the
+    /// margin it passes down to the floor when it is small and deletes nothing. Never forwarded.
+    Removal,
 }
 
 /// A set of mutations that applies atomically with one revision.
@@ -206,6 +209,13 @@ impl WriteBatch {
             sign_in: Some(SignIn::Failed(account)),
             ..Self::new(principal, proposed_at)
         }
+    }
+
+    /// Marks the batch as the write that disables an account, so that it passes the disk guard
+    /// below the margin while it holds at most 4 KiB, no delete and one small audit draft.
+    pub fn mark_access_removal(&mut self) -> &mut Self {
+        self.sign_in = Some(SignIn::Removal);
+        self
     }
 
     /// The sign-in the batch was made for, if any.

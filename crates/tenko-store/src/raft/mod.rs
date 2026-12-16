@@ -1258,7 +1258,9 @@ impl RaftStore {
         // leader's margin, which are the leader's own and shared with its local sign-ins,
         // never a write below its reserve, and nothing a controller could not already do to
         // its own disk.
-        decoded.sign_in = sign_in;
+        // A disable's mark is never taken from a peer: below this leader's margin a forwarded
+        // disable is refused.
+        decoded.sign_in = sign_in.filter(|mark| *mark != SignIn::Removal);
         decoded
             .validate(inner.config.coalescer.max_batch_bytes)
             .map_err(ForwardError::Store)?;

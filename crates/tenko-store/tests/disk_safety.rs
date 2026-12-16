@@ -468,3 +468,103 @@ async fn a_forwarded_sign_in_keeps_its_mark_below_the_leaders_margin() {
         .expect("completed sign-ins keep their own budget");
     cluster.shutdown().await;
 }
+
+async fn revision(store: &RaftStore) -> tenko_core::Revision {
+    store
+        .read(tenko_store::ReadConsistency::Local)
+        .await
+        .expect("view")
+        .revision()
+}
+
+/// A batch marked as an account's disable with a payload of exactly `bytes`.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "the store's own test of the marked batches"
+)]
+fn disable(n: u64, bytes: usize) -> WriteBatch {
+    let mut batch = batch();
+    batch.mark_access_removal();
+    let value = bytes - batch.payload_size() - ROWS.as_str().len() - encode_key(&n).len();
+    batch.put(ROWS, encode_key(&n), Bytes::from(vec![0_u8; value]));
+    assert_eq!(batch.payload_size(), bytes);
+    batch
+}
+
+/// A disable's marked batch passes below the margin and the reserve down to the floor while
+/// its payload is at most 4 KiB and it deletes nothing; what is refused is not written.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_marked_disable_passes_down_to_the_floor_and_nothing_else_of_it() {
+    let store = single().await;
+    store.propose(put(1)).await.expect("a row");
+    for (free, pressure) in [
+        (inside_the_margin(&store), Pressure::Margin),
+        (FLOOR + 1024 * 1024, Pressure::Reserve),
+    ] {
+        free_space(&store, free, pressure).await;
+        store
+            .propose(disable(10, 4096))
+            .await
+            .expect("4 KiB passes");
+        let before = revision(&store).await;
+        let refused = store
+            .propose(disable(11, 4097))
+            .await
+            .expect_err("one byte over");
+        assert_eq!(refused.http_status(), 507);
+        let mut deletes = disable(12, 1024);
+        deletes.delete(ROWS, encode_key(&1_u64));
+        let refused = store.propose(deletes).await.expect_err("a delete");
+        assert_eq!(refused.http_status(), 507);
+        assert_eq!(revision(&store).await, before, "nothing written");
+    }
+    free_space(&store, FLOOR - 1, Pressure::Reserve).await;
+    let refused = store
+        .propose(disable(13, 1024))
+        .await
+        .expect_err("below the floor");
+    assert!(
+        matches!(refused, StoreError::DiskReserve { needed, .. } if needed == FLOOR),
+        "{refused:?}"
+    );
+    store.shutdown().await.expect("shutdown");
+}
+
+/// A disable proposed on a follower reaches its leader without its mark: below the leader's
+/// margin it is refused, as every unmarked batch that grows the store.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_disable_proposed_on_a_follower_below_the_margin_is_refused() {
+    let cluster = InProcessCluster::start_with(3, &ConformanceConfig::default(), |config| {
+        config.fsync_probe_samples = 0;
+    })
+    .await;
+    let leader = cluster.wait_for_leader().await;
+    let follower = cluster.a_follower().await;
+    free_space(&leader, inside_the_margin(&leader), Pressure::Margin).await;
+    free_space(&follower, inside_the_margin(&follower), Pressure::Margin).await;
+    let refused = follower
+        .propose(disable(1, 1024))
+        .await
+        .expect_err("forwarded without its mark");
+    assert_eq!(refused.http_status(), 507);
+    let forwarded = leader
+        .accept_forwarded(
+            to_cbor(&disable(2, 1024)).expect("encoded"),
+            Some(SignIn::Removal),
+            &[],
+        )
+        .await
+        .expect_err("a peer's mark is not taken");
+    assert!(
+        matches!(
+            forwarded,
+            ForwardError::Store(StoreError::DiskReserve { .. })
+        ),
+        "{forwarded:?}"
+    );
+    leader
+        .propose(disable(3, 1024))
+        .await
+        .expect("on the leader itself it passes");
+    cluster.shutdown().await;
+}

@@ -26,6 +26,10 @@
 //!   take at most [`ACCOUNT_BYTES_PER_MINUTE`] of its budget. A failure passes only while a
 //!   completed sign-in of the same account would too, so a right and a wrong password are
 //!   refused alike. The mark is not encoded: a forwarded batch carries it beside.
+//! - Below the margin and the reserve, down to [`FLOOR`], a batch marked as an account's
+//!   disable ([`WriteBatch::mark_access_removal`]) passes when its payload is at most
+//!   [`REMOVAL_BATCH_BYTES`], it deletes nothing and it carries at most one audit draft of at
+//!   most [`MAX_DRAFT_BYTES`]. The mark is not forwarded: a follower's leader sees none.
 //! - Nothing else passes: a refused batch gets [`StoreError::DiskReserve`].
 //!
 //! A state is left only 10 percent above its line, so free space that hovers at a line does
@@ -64,6 +68,9 @@ pub(crate) const RESERVE_BATCH_CHANGES: usize = 16_384;
 /// reading of the free space (every 250 ms), not per batch: pages a commit frees are reused
 /// only after the next durable checkpoint.
 pub(crate) const FLOOR: u64 = crate::api::DISK_FLOOR_BYTES;
+/// The largest batch (its payload) marked as an account's disable that passes below the
+/// margin: one account's record and three small rows (the largest is about 3.6 KiB).
+pub(crate) const REMOVAL_BATCH_BYTES: u64 = 4096;
 /// The largest encoded audit draft a batch may carry below the margin.
 pub(crate) const MAX_DRAFT_BYTES: usize = 1024;
 /// How many batches that free space and carry an audit draft pass a minute below the margin.
@@ -332,6 +339,24 @@ impl Guard {
         let now = Instant::now();
         if let Some(kind) = batch.sign_in() {
             let size = u64::try_from(batch.payload_size()).unwrap_or(u64::MAX);
+            if kind == SignIn::Removal {
+                let draft_fits = match batch.audit.as_slice() {
+                    [] => true,
+                    [draft] => to_cbor(draft)?.len() <= MAX_DRAFT_BYTES,
+                    _ => false,
+                };
+                let deletes = batch
+                    .mutations
+                    .iter()
+                    .any(|mutation| matches!(mutation, Mutation::Delete { .. }));
+                return if size > REMOVAL_BATCH_BYTES || deletes || !draft_fits {
+                    refused(line)
+                } else if free < FLOOR {
+                    refused(FLOOR)
+                } else {
+                    Ok(())
+                };
+            }
             let passes = pressure == Pressure::Margin
                 && match kind {
                     SignIn::Completed => batch.principal.user().is_some_and(|user| {
@@ -341,6 +366,7 @@ impl Guard {
                     SignIn::Failed(account) => {
                         self.completed.spend(now, 0, account) && self.failed.spend(now, size, None)
                     }
+                    SignIn::Removal => false,
                 };
             return if passes { Ok(()) } else { refused(line) };
         }
@@ -752,6 +778,76 @@ mod tests {
         )
         .expect("decoded");
         assert_eq!(decoded.sign_in(), None);
+    }
+
+    /// A draft whose encoding holds exactly `bytes`.
+    fn draft_of(bytes: usize) -> AuditDraft {
+        (0..bytes)
+            .map(|pad| draft().with_context("pad", "x".repeat(pad)))
+            .find(|draft| to_cbor(draft).expect("encoded").len() == bytes)
+            .expect("a padding that fits")
+    }
+
+    /// A batch marked as a disable, with `drafts`, whose payload is exactly `bytes`.
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "the store's own test of the marked batches"
+    )]
+    fn removal(bytes: usize, drafts: &[AuditDraft]) -> WriteBatch {
+        let mut batch = batch();
+        batch.mark_access_removal();
+        for draft in drafts {
+            batch.audit(draft.clone());
+        }
+        let value = bytes - batch.payload_size() - ROWS.as_str().len() - 1;
+        batch.put(
+            ROWS,
+            Bytes::from_static(b"u"),
+            Bytes::from(vec![0_u8; value]),
+        );
+        assert_eq!(batch.payload_size(), bytes);
+        batch
+    }
+
+    #[test]
+    fn a_marked_disable_passes_below_the_margin_down_to_the_floor_while_small() {
+        let largest = removal(4096, &[draft_of(1024)]);
+        for pressure in [Pressure::Margin, Pressure::Reserve] {
+            let guard = at(pressure);
+            guard
+                .admit(&largest, nothing)
+                .expect("4 KiB with a 1 KiB draft");
+            let mut deletes = removal(4000, &[draft()]);
+            deletes.delete(ROWS, Bytes::from_static(b"k"));
+            for refused_batch in [
+                removal(4097, &[draft()]),
+                deletes,
+                removal(2048, &[draft(), draft()]),
+                removal(2048, &[draft_of(1025)]),
+            ] {
+                assert!(
+                    refused(&guard.admit(&refused_batch, stored)),
+                    "{pressure:?}"
+                );
+            }
+            // The same batch unmarked is refused.
+            let mut unmarked = largest.clone();
+            unmarked.sign_in = None;
+            assert!(refused(&guard.admit(&unmarked, nothing)));
+        }
+        let below = with_free(FLOOR - 1);
+        assert!(matches!(
+            below.admit(&largest, nothing),
+            Err(StoreError::DiskReserve { needed, .. }) if needed == FLOOR
+        ));
+        with_free(FLOOR)
+            .admit(&largest, nothing)
+            .expect("at the floor");
+        // The budgets of the sign-ins are not spent.
+        let guard = at(Pressure::Margin);
+        guard.admit(&largest, nothing).expect("passes");
+        assert_eq!(used(&guard.completed).0, 0);
+        assert_eq!(used(&guard.drafts).0, 0);
     }
 
     #[test]

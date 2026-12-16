@@ -226,7 +226,8 @@ impl From<WireStoreError> for StoreError {
 /// (`ProposeRequest.sign_in` and `.account`).
 pub fn sign_in_to(sign_in: Option<SignIn>) -> (i32, Vec<u8>) {
     let (mark, account) = match sign_in {
-        None => (crate::proto::v1::SignIn::None, None),
+        // A disable's mark is not forwarded: the leader refuses it below its margin.
+        None | Some(SignIn::Removal) => (crate::proto::v1::SignIn::None, None),
         Some(SignIn::Completed) => (crate::proto::v1::SignIn::Completed, None),
         Some(SignIn::Failed(account)) => (crate::proto::v1::SignIn::Failed, account),
     };
@@ -815,6 +816,11 @@ mod tests {
                     .expect("decoded");
             assert_eq!(sign_in_from(decoded.sign_in, &decoded.account), mark);
         }
+        assert_eq!(
+            sign_in_to(Some(SignIn::Removal)),
+            sign_in_to(None),
+            "a disable's mark is not forwarded"
+        );
         let failed = sign_in_to(Some(SignIn::Failed(None))).0;
         assert_eq!(
             sign_in_from(failed, &[7; 15]),

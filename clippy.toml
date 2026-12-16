@@ -9,6 +9,7 @@ too-many-arguments-threshold = 8
 disallowed-methods = [
   { path = "tenko_store::api::WriteBatch::completed_sign_in", reason = "only tenko-auth's sign-in code marks a batch as a sign-in's writes" },
   { path = "tenko_store::api::WriteBatch::failed_sign_in", reason = "only tenko-auth's sign-in code marks a batch as a sign-in's writes" },
+  { path = "tenko_store::api::WriteBatch::mark_access_removal", reason = "only tenko-auth's disable of an account marks a batch as a disable" },
 ]
 # Domain terms that `clippy::doc_markdown` would otherwise ask to wrap in backticks.
 # ".." keeps the default list.
