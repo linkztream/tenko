@@ -29,7 +29,7 @@ use crate::{
     recurse::message::{self, Parsed, types},
     recursion::{
         BogusReason, ChainContext, DsState, ValidationCaps,
-        validator::{FetchError, Fetched, Limit},
+        validator::{FetchError, Fetched, Limit, Spent},
     },
 };
 
@@ -103,8 +103,12 @@ pub struct Walker<'a> {
     now: Instant,
     now_ts: Timestamp,
     generation: u64,
-    /// The costs so far.
+    /// The costs so far, of the client query when its fetch carries them ([`Spent`]).
+    ///
+    /// [`Spent`]: crate::recursion::validator::Spent
     pub budget: Budget,
+    /// The verifications counted before this walk began.
+    base_verifications: u32,
     /// The root's DNSKEY set failed on time: the clock is probably wrong (OPS-09).
     pub clock_fault: Option<bool>,
 }
@@ -119,6 +123,7 @@ impl<'a> Walker<'a> {
         let now32 = u32::try_from(unix.as_secs() % (1 << 32)).unwrap_or(0);
         let now_ts = Timestamp::from_unix_nanos(i128::try_from(unix.as_nanos()).unwrap_or(0))
             .unwrap_or_else(|_| Timestamp::now());
+        let (fetches, verifications) = ctx.fetch.spent().map_or((0, 0), Spent::get);
         Self {
             ctx,
             table,
@@ -127,14 +132,26 @@ impl<'a> Walker<'a> {
             now: Instant::now(),
             now_ts,
             generation: ctx.anchors.generation(),
-            budget: Budget::default(),
+            budget: Budget {
+                fetches,
+                verifications,
+                hashes: 0,
+            },
+            base_verifications: verifications,
             clock_fault: None,
         }
     }
 
     /// The verifications this walk ran.
     pub fn verifications(&self) -> u32 {
-        self.budget.verifications
+        self.budget.verifications - self.base_verifications
+    }
+
+    /// Hands the costs of this walk to the client query's count.
+    pub fn settle(&self) {
+        if let Some(spent) = self.ctx.fetch.spent() {
+            spent.raise(self.budget.fetches, self.budget.verifications);
+        }
     }
 
     /// The caps.

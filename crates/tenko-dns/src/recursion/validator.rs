@@ -6,7 +6,11 @@
 //! Tenko's own code). [`Unvalidating`] is the reference for
 //! validation off (the Lab profile may switch it off, TGL-12).
 
-use std::{future::Future, time::SystemTime};
+use std::{
+    future::Future,
+    sync::atomic::{AtomicU32, Ordering},
+    time::SystemTime,
+};
 
 use tenko_core::dns::{DnsName, ExtendedError, Rtype, SecurityState};
 
@@ -22,7 +26,7 @@ pub struct ValidationCaps {
     pub key_candidates: u32,
     /// NSEC3 hash computations per proof step.
     pub nsec3_hashes_per_step: u32,
-    /// Signature verifications per client query.
+    /// Signature verifications per client query, over all the parts of its answer.
     pub per_query: u32,
     /// Above this many NSEC3 iterations a zone is insecure (RFC 9276).
     pub nsec3_insecure_above: u16,
@@ -162,6 +166,31 @@ impl Limit {
     }
 }
 
+/// The validation work of one client query so far, over every part of its answer (an alias
+/// chain across routes is validated in several parts): one pair of caps for all of them.
+#[derive(Debug, Default)]
+pub struct Spent {
+    fetches: AtomicU32,
+    verifications: AtomicU32,
+}
+
+impl Spent {
+    /// The sub-queries and the signature verifications so far.
+    pub fn get(&self) -> (u32, u32) {
+        (
+            self.fetches.load(Ordering::Relaxed),
+            self.verifications.load(Ordering::Relaxed),
+        )
+    }
+
+    /// Raises the counts to `fetches` and `verifications` (a part ends; they never fall).
+    pub fn raise(&self, fetches: u32, verifications: u32) {
+        self.fetches.fetch_max(fetches, Ordering::Relaxed);
+        self.verifications
+            .fetch_max(verifications, Ordering::Relaxed);
+    }
+}
+
 /// The validator's result.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Validation {
@@ -238,6 +267,12 @@ pub trait KeyFetch: Send + Sync {
     ///
     /// [`FetchError`] when no server answered or the budget is spent.
     async fn fetch(&self, name: &DnsName, rtype: Rtype) -> Result<Fetched, FetchError>;
+
+    /// The client query's work so far, when its answer may be validated in several parts;
+    /// `None` gives each validation caps of its own.
+    fn spent(&self) -> Option<&Spent> {
+        None
+    }
 }
 
 /// What the validator knows around an answer.

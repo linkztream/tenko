@@ -21,8 +21,9 @@
 //! bogus.
 //!
 //! **The limits of the client query** ([`Limit`]): its sub-queries
-//! ([`chain::MAX_FETCHES`]) and signature checks (`per_query`), its quota of queries, its
-//! wall clock, and an answer the parser refuses. A validation one of them cuts short fails closed: bogus with
+//! ([`chain::MAX_FETCHES`]) and signature checks (`per_query`), counted over every part of
+//! its answer ([`KeyFetch::spent`]), its quota of queries, its wall clock, and an answer
+//! the parser refuses. A validation one of them cuts short fails closed: bogus with
 //! extended error 6 and the limit as its reason, one log line per limit and minute, and
 //! nothing kept for the zone; the forwarder keeps such an answer in no cache. Another
 //! client's query never meets it.
@@ -58,7 +59,7 @@ use crate::{
     recurse::message::{self, Parsed, substitute, types},
     recursion::{
         Authority, BogusReason, ChainContext, KeyFetch, Validation, ValidationCaps, Validator,
-        validator::{FetchError, Fetched, Limit},
+        validator::{FetchError, Fetched, Limit, Spent},
     },
 };
 
@@ -525,6 +526,7 @@ impl DnssecValidator {
         }
         let mut walker = Walker::new(ctx, &self.table);
         let outcome = self.run_parsed(&mut walker, &parsed, ctx.qtype).await;
+        walker.settle();
         if let Some(clock) = walker.clock_fault {
             self.clock_wrong.store(clock, Ordering::Relaxed);
         }
@@ -735,6 +737,7 @@ pub struct EngineFetch<A> {
     engine: Arc<crate::recurse::Engine<A>>,
     sent: AtomicU64,
     quota: Option<Arc<crate::recurse::Quota>>,
+    spent: Option<Arc<Spent>>,
 }
 
 impl<A> std::fmt::Debug for EngineFetch<A> {
@@ -750,6 +753,7 @@ impl<A: Authority + 'static> EngineFetch<A> {
             engine,
             sent: AtomicU64::new(0),
             quota: None,
+            spent: None,
         }
     }
 
@@ -757,6 +761,13 @@ impl<A: Authority + 'static> EngineFetch<A> {
     #[must_use]
     pub fn with_quota(mut self, quota: Arc<crate::recurse::Quota>) -> Self {
         self.quota = Some(quota);
+        self
+    }
+
+    /// The walk's sub-queries and checks counted in `spent`, the client query's.
+    #[must_use]
+    pub fn with_spent(mut self, spent: Arc<Spent>) -> Self {
+        self.spent = Some(spent);
         self
     }
 
@@ -815,6 +826,10 @@ impl<A: Authority + 'static> KeyFetch for EngineFetch<A> {
             _ => Err(FetchError::Unreachable),
         }
     }
+
+    fn spent(&self) -> Option<&Spent> {
+        self.spent.as_deref()
+    }
 }
 
 /// The sub-queries of the chain walk through a forwarding rule's upstream set, as a
@@ -822,6 +837,7 @@ impl<A: Authority + 'static> KeyFetch for EngineFetch<A> {
 pub struct UpstreamFetch {
     set: Arc<crate::pool::UpstreamSet>,
     budget: crate::pool::Budget,
+    spent: Option<Arc<Spent>>,
 }
 
 impl std::fmt::Debug for UpstreamFetch {
@@ -833,7 +849,18 @@ impl std::fmt::Debug for UpstreamFetch {
 impl UpstreamFetch {
     /// Sub-queries through `set` within `budget`.
     pub fn new(set: Arc<crate::pool::UpstreamSet>, budget: crate::pool::Budget) -> Self {
-        Self { set, budget }
+        Self {
+            set,
+            budget,
+            spent: None,
+        }
+    }
+
+    /// The walk's sub-queries and checks counted in `spent`, the client query's.
+    #[must_use]
+    pub fn with_spent(mut self, spent: Arc<Spent>) -> Self {
+        self.spent = Some(spent);
+        self
     }
 }
 
@@ -858,6 +885,10 @@ impl KeyFetch for UpstreamFetch {
             message: answer,
             zone: name.clone(),
         })
+    }
+
+    fn spent(&self) -> Option<&Spent> {
+        self.spent.as_deref()
     }
 }
 

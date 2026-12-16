@@ -531,6 +531,8 @@ struct Chain {
     quota: Option<Arc<Quota>>,
     /// No part of the chain starts after this (the work budget's wall clock).
     deadline: Instant,
+    /// The validation's sub-queries and checks over every part: one pair of caps.
+    spent: Arc<crate::recursion::validator::Spent>,
 }
 
 /// How the rest of a chain that left its route was resolved.
@@ -1071,6 +1073,7 @@ impl Shared {
                 .as_ref()
                 .map(|_| Quota::for_client(&budget, now)),
             deadline: now + budget.wall,
+            spent: Arc::default(),
         }
     }
 
@@ -1301,7 +1304,9 @@ impl Shared {
         // it from what it holds.
         let validation = match (&self.validator, resolved.outcome) {
             (Some(validator), crate::recurse::Outcome::Answered) => {
-                let fetch = EngineFetch::new(Arc::clone(engine)).with_quota(quota);
+                let fetch = EngineFetch::new(Arc::clone(engine))
+                    .with_quota(quota)
+                    .with_spent(Arc::clone(&chain.spent));
                 let fetch: &dyn KeyFetch = if question.cd { &NoFetch } else { &fetch };
                 Some(
                     self.validate_part(
@@ -1847,7 +1852,8 @@ impl Shared {
             .unwrap_or(true);
         let validation = match &self.validator {
             Some(validator) if validates => {
-                let upstream = UpstreamFetch::new(Arc::clone(&set), self.budget());
+                let upstream = UpstreamFetch::new(Arc::clone(&set), self.budget())
+                    .with_spent(Arc::clone(&chain.spent));
                 let fetch: &dyn KeyFetch = if question.cd { &NoFetch } else { &upstream };
                 Some(
                     self.validate_part(validator, &answer, &question, crossing.as_ref(), fetch)
