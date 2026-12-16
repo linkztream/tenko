@@ -848,6 +848,7 @@ impl<A: Authority + 'static> KeyFetch for EngineFetch<A> {
 pub struct UpstreamFetch {
     set: Arc<crate::pool::UpstreamSet>,
     budget: crate::pool::Budget,
+    deadline: Option<Instant>,
     spent: Option<Arc<Spent>>,
 }
 
@@ -863,8 +864,16 @@ impl UpstreamFetch {
         Self {
             set,
             budget,
+            deadline: None,
             spent: None,
         }
+    }
+
+    /// No sub-query runs past `deadline`, the client query's wall clock.
+    #[must_use]
+    pub fn until(mut self, deadline: Instant) -> Self {
+        self.deadline = Some(deadline);
+        self
     }
 
     /// The walk's sub-queries and checks counted in `spent`, the client query's.
@@ -888,10 +897,20 @@ impl KeyFetch for UpstreamFetch {
             dnssec_ok: true,
         };
         let mut answer = Vec::new();
-        self.set
-            .query(&question, self.budget, &mut answer)
-            .await
-            .map_err(|_| FetchError::Unreachable)?;
+        let query = self.set.query(&question, self.budget, &mut answer);
+        let asked = match self.deadline {
+            None => query.await,
+            Some(deadline) => {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    return Err(FetchError::Budget(Limit::WallClock));
+                }
+                tokio::time::timeout(left, query)
+                    .await
+                    .map_err(|_| FetchError::Budget(Limit::WallClock))?
+            }
+        };
+        asked.map_err(|_| FetchError::Unreachable)?;
         Ok(Fetched {
             message: answer,
             zone: name.clone(),

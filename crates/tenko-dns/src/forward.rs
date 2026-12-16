@@ -529,7 +529,8 @@ struct Chain {
     links: usize,
     /// The engine's quota of the client query, shared by every part it resolves.
     quota: Option<Arc<Quota>>,
-    /// No part of the chain starts after this (the work budget's wall clock).
+    /// No part of the chain starts after this (the work budget's wall clock), and no
+    /// sub-query of a forwarded part's validation runs past it.
     deadline: Instant,
     /// The validation's sub-queries and checks over every part: one pair of caps.
     spent: Arc<crate::recursion::validator::Spent>,
@@ -1853,6 +1854,7 @@ impl Shared {
         let validation = match &self.validator {
             Some(validator) if validates => {
                 let upstream = UpstreamFetch::new(Arc::clone(&set), self.budget())
+                    .until(chain.deadline)
                     .with_spent(Arc::clone(&chain.spent));
                 let fetch: &dyn KeyFetch = if question.cd { &NoFetch } else { &upstream };
                 Some(
