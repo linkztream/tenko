@@ -12,6 +12,8 @@ $script:FakeDomain = 'corp.example.test'
 $script:FakeSid = 'S-1-5-21-1000-2000-3000'
 $script:MirrorDir = Join-Path (Join-Path (Join-Path (Join-Path $PSScriptRoot '..') '..') 'mirror') 'tests'
 $script:ContractInstaller = Join-Path (Join-Path $PSScriptRoot 'fixtures') 'Install-TenkoDhcpMirror.contract.ps1'
+# The script's own call, before any mock replaces it: a route a test marks unlisted reaches it.
+$script:RealTkCall = ${function:Invoke-TkCall}
 
 function Get-FakeRaw {
     # The exporter's reads as the mirror's recorded fixtures hold them.
@@ -251,6 +253,8 @@ function Get-FakeWorld {
         leases = @()
         answers = [System.Collections.ArrayList]@()
         unreachable = $false; disabled = $null; leaveOpen = $false; gpoMembers = @(); restartFails = $false
+        # 'METHOD /path' (no query) the node does not open to a takeover's session: 403 auth.delegation.refused, reason unlisted.
+        unlisted = @()
     }
 }
 
@@ -923,7 +927,14 @@ function Install-FakeWorld {
     Mock Request-TkApproval { $script:TkConn.Pinned = ('ab' * 32); $script:world.atCollect = "$($script:world.calls.Count)/$($script:world.answers.Count)"; $script:world.atMirror = ''; '0190d1c2-0000-7000-8000-00000000b001' }
     Mock Test-TkServedRoot { }
     Mock Close-TkSession { }
-    Mock Invoke-TkCall { Invoke-FakeTenko -Method $Method -Path $Path -Body $Body -TimeoutMs $TimeoutMs }
+    Mock Invoke-TkCall {
+        if ($script:world.unlisted -notcontains "$Method $($Path -replace '\?.*$', '')") { return Invoke-FakeTenko -Method $Method -Path $Path -Body $Body -TimeoutMs $TimeoutMs }
+        return , (& $script:RealTkCall -Method $Method -Path $Path -Body $Body -Expect $Expect -TimeoutMs $TimeoutMs)
+    }
+    Mock Invoke-TkHttp -ParameterFilter { $script:world.unlisted -contains "$Method $(($Path -replace '^/api/v1', '') -replace '\?.*$', '')" } {
+        $problem = [ordered]@{ code = 'auth.delegation.refused'; detail = 'route not listed'; params = [ordered]@{ reason = 'unlisted' } }
+        return @{ Status = 403; Json = $problem; Text = ''; Code = $problem.code; Detail = $problem.detail }
+    }
     Mock Read-TkAnswer {
         if ($script:world.answers.Count -eq 0) { throw "no answer queued for the prompt: $Prompt" }
         $next = $script:world.answers[0]

@@ -1417,6 +1417,14 @@ Describe 'The refusals' {
         }
     }
 
+    It 'a node that does not open the takeover list to the session (403 unlisted) is refused in the first sitting before any change' {
+        Install-FakeWorld
+        $script:world.unlisted = @('GET /migrate/takeovers')
+        Invoke-FakeRun -Answers $script:FirstSitting | Should -Be 1
+        $script:lastError | Should -Match "Tenko refused GET /migrate/takeovers with 403 auth\.delegation\.refused: route not listed \(this node's release does not open GET /migrate/takeovers to a takeover's session"
+        (Get-WindowsChange | Where-Object { $_ -notmatch '\|WriteMarker$' }) | Should -BeNullOrEmpty
+    }
+
     It 'the dry run shows the change list and every refusal before it ends with the policy''s exit 1' {
         $script:world.nrpt = @([pscustomobject]@{ Namespace = @('.corp.example.test'); NameServers = @('192.0.2.11'); DirectAccessDnsServers = @() })
         $out = @(Invoke-FakeRun -DryRun -Answers @('corp.example.test', 'y', '1') 3>&1 6>&1)
