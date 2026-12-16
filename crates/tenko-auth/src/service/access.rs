@@ -1504,9 +1504,7 @@ impl AuthService {
     }
 
     /// Deletes the grant rows that `id` being disabled or gone ends, at revision `from` or
-    /// later: the rows the rule ends for that cause at the first read, in pages of
-    /// [`compose_removal`], children first, each page conditional on the account's record as
-    /// it read it and named in its record (`dead_rows`). Answers `false` when rows may be
+    /// later ([`AuthService::sweep_rows`] with one read). Answers `false` when rows may be
     /// left: below the disk's margin it deletes nothing.
     ///
     /// # Errors
@@ -1515,43 +1513,49 @@ impl AuthService {
     pub(super) async fn sweep_grants(
         &self,
         id: UserId,
-        mut from: Revision,
+        from: Revision,
         now: Timestamp,
     ) -> Result<bool, AuthError> {
-        let mut known: Option<HashSet<GrantId>> = None;
-        loop {
-            let view = self
-                .store
-                .read(tenko_store::ReadConsistency::AtLeast(from))
-                .await?;
-            let holder = view.get_typed(&USERS, &id)?;
-            if holder.as_ref().is_some_and(|(user, _)| !user.disabled) {
-                return Ok(true);
-            }
+        let view = self
+            .store
+            .read(tenko_store::ReadConsistency::AtLeast(from))
+            .await?;
+        let read = GrantRead::of(view.as_ref())?;
+        let dead = (0..read.rows.len())
+            .rev()
+            .filter(|at| read.standing[*at] == Standing::Holder(id))
+            .collect();
+        self.sweep_rows(view.as_ref(), &read, id, dead, now).await
+    }
+
+    /// Deletes `dead`, the rows of `read` that `id` being disabled or gone ends, children
+    /// first (a child's key, UUIDv7, sorts after its parent's), in pages of
+    /// [`compose_removal`], each conditional on the account's record as `view` holds it and
+    /// named in its record (`dead_rows`). Answers `false` when rows may be left: below the
+    /// disk's margin it deletes nothing.
+    async fn sweep_rows(
+        &self,
+        view: &dyn ReadView,
+        read: &GrantRead,
+        id: UserId,
+        mut dead: Vec<usize>,
+        now: Timestamp,
+    ) -> Result<bool, AuthError> {
+        let holder = view.get_typed(&USERS, &id)?;
+        if holder.as_ref().is_some_and(|(user, _)| !user.disabled) {
+            return Ok(true);
+        }
+        let expected = holder.map(|(_, revision)| revision);
+        while !dead.is_empty() {
             if *self.store.pressure().borrow() != tenko_store::Pressure::Normal {
                 return Ok(false);
             }
-            let read = GrantRead::of(view.as_ref())?;
-            let known = known.get_or_insert_with(|| {
-                (0..read.rows.len())
-                    .filter(|at| read.standing[*at] == Standing::Holder(id))
-                    .map(|at| read.key(at))
-                    .collect()
-            });
-            // Children first: a child's key (UUIDv7) sorts after its parent's.
-            let dead: Vec<usize> = (0..read.rows.len())
-                .rev()
-                .filter(|at| known.contains(&read.key(*at)) && !read.is_in_force(*at))
-                .collect();
-            if dead.is_empty() {
-                return Ok(true);
-            }
             let mut batch = WriteBatch::new(Principal::system(SystemComponent::Auth), now);
-            batch.expect_typed(&USERS, &id, holder.map(|(_, revision)| revision));
+            batch.expect_typed(&USERS, &id, expected);
             let draft = AuditDraft::success(actions::GRANT_REVOKE, vec![ObjectRef::from(id)]);
             let limit = self.store.max_batch_bytes();
             compose_removal(
-                &read,
+                read,
                 &mut batch,
                 limit,
                 [&[], &[], &dead],
@@ -1561,30 +1565,33 @@ impl AuthService {
             if batch.mutations.is_empty() {
                 return Ok(false);
             }
-            from = self.commit(batch).await?.revision;
+            // The page deletes a prefix of `dead`: the rest goes with the next.
+            dead.drain(..batch.mutations.len());
+            self.commit(batch).await?;
         }
+        Ok(true)
     }
 
-    /// Runs [`AuthService::sweep_grants`] for every holder whose rows are not in force for
+    /// Runs [`AuthService::sweep_rows`] for every holder whose rows are not in force for
     /// that cause (the hourly sweep): also for a holder no record of an end names, as an
     /// account an older release gave a grant to while it was disabled, or one deleted while
-    /// the disk was short of room. One read of the grants; a holder that fails is logged.
+    /// the disk was short of room. One read of the grants for every holder; a holder that
+    /// fails is logged.
     ///
     /// # Errors
     ///
     /// A store error reading the grants.
     pub(super) async fn sweep_holders(&self, now: Timestamp) -> Result<(), AuthError> {
         let view = self.store.read(tenko_store::ReadConsistency::Local).await?;
-        let holders: BTreeSet<UserId> = GrantRead::of(view.as_ref())?
-            .standing
-            .into_iter()
-            .filter_map(|standing| match standing {
-                Standing::Holder(id) => Some(id),
-                _ => None,
-            })
-            .collect();
-        for id in holders {
-            if let Err(error) = self.sweep_grants(id, view.revision(), now).await {
+        let read = GrantRead::of(view.as_ref())?;
+        let mut holders: BTreeMap<UserId, Vec<usize>> = BTreeMap::new();
+        for at in (0..read.rows.len()).rev() {
+            if let Standing::Holder(id) = read.standing[at] {
+                holders.entry(id).or_default().push(at);
+            }
+        }
+        for (id, dead) in holders {
+            if let Err(error) = self.sweep_rows(view.as_ref(), &read, id, dead, now).await {
                 tracing::warn!(%error, user = %id, "the grant rows of a disabled or deleted account could not be removed");
             }
         }
