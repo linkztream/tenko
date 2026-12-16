@@ -84,12 +84,23 @@ export function findingEvidence(finding: Finding): { text: string; mono: boolean
       // One text per (code, case); the server sends the evidence "none" when no mirror is left,
       // and a finding without it reads "none" too, never an empty list.
       return {
-        text: tDynamic(`dashboard.finding.health.${finding.code}${params.case ? `.${params.case}` : ""}`, { evidence: "none", ...clockWords(params) }) ?? finding.summary,
+        text: tDynamic(`dashboard.finding.health.${finding.code}${params.case ? `.${params.case}` : ""}`, { evidence: "none", ...laggingWords(clockWords(params)) }) ?? finding.summary,
         mono: false,
       };
     default:
       return { text: finding.summary, mono: false };
   }
+}
+
+/**
+ * The cause of `dhcp.role.lagging` (docs/dhcp.md section 10.6): a change waited past 60 s
+ * (`behind`), the lease fence named scopes (`fence`), or both; the scopes as a list.
+ */
+function laggingWords(params: Record<string, string>): Record<string, string> {
+  if (params.behind_secs === undefined) return params;
+  const waited = Number(params.behind_secs) >= 60;
+  if (!params.scopes) return { ...params, cause: "behind" };
+  return { ...params, cause: waited ? "both" : "fence", scopes: params.scopes.split(",").join(", ") };
 }
 
 /** The node whose clock a confirm names: the name a person reads and the id the server compares. */

@@ -498,25 +498,31 @@ fn lagging_warning(
     lagging: &tenko_dhcp::role::Lagging,
 ) -> StatusWarning {
     params.insert("behind_secs".to_owned(), lagging.behind_secs.to_string());
-    let mut fenced = String::new();
-    if !lagging.scopes.is_empty() {
-        let scopes = lagging
-            .scopes
-            .iter()
-            .map(ToString::to_string)
-            .collect::<Vec<_>>()
-            .join(",");
-        fenced = format!(" (the lease fence refused leases of the scopes {scopes})");
-        params.insert("scopes".to_owned(), scopes);
-    }
+    // The role raises (a) only past 60 s; below that only the fence warned.
+    let waited = (lagging.behind_secs >= 60).then(|| {
+        format!(
+            "the oldest change it has not applied waited {} s",
+            lagging.behind_secs
+        )
+    });
+    let fenced = (!lagging.scopes.is_empty()).then(|| {
+        let named: Vec<_> = lagging.scopes.iter().map(ToString::to_string).collect();
+        params.insert("scopes".to_owned(), named.join(","));
+        format!(
+            "the lease fence refused leases of the scopes {} decided on an old row of each",
+            named.join(", ")
+        )
+    });
+    let cause = match (waited, fenced) {
+        (Some(waited), Some(fenced)) => format!("{waited}, and {fenced}"),
+        (waited, fenced) => waited.or(fenced).unwrap_or_default(),
+    };
     StatusWarning {
         code: DHCP_ROLE_LAGGING.to_owned(),
         detail: format!(
-            "the dhcp role of this node decides on rows the store has left: the oldest \
-             change it has not applied waited {} s{fenced}. Scopes changed since then \
-             lease nothing new; read the log for the dhcp role's lines and restart the \
-             service",
-            lagging.behind_secs
+            "the dhcp role of this node decides on rows the store has left: {cause}. Scopes \
+             changed since then lease nothing new; read the log for the dhcp role's lines \
+             and restart the service"
         ),
         params,
     }
@@ -1444,6 +1450,41 @@ mod tests {
 
     fn tls(mode: TlsMode) -> TlsService {
         TlsService::new(mode, TlsPolicy::default()).expect("tls service")
+    }
+
+    // WP14.2 T4d-a: the detail of `dhcp.role.lagging` says what holds and nothing else.
+    #[test]
+    fn the_lagging_detail_names_the_wait_the_scopes_or_both() {
+        let detail = |behind_secs, scopes: Vec<tenko_core::PrefixId>| {
+            lagging_warning(
+                std::collections::BTreeMap::new(),
+                &tenko_dhcp::role::Lagging {
+                    behind_secs,
+                    scopes,
+                },
+            )
+            .detail
+        };
+        let (a, b) = (
+            tenko_core::PrefixId::generate(),
+            tenko_core::PrefixId::generate(),
+        );
+        let waited = detail(75, Vec::new());
+        assert!(waited.contains("waited 75 s. Scopes"), "{waited}");
+        assert!(!waited.contains("fence"), "{waited}");
+        let fenced = detail(0, vec![a, b]);
+        assert!(
+            fenced.contains(&format!("the scopes {a}, {b} decided")),
+            "{fenced}"
+        );
+        assert!(!fenced.contains("waited"), "{fenced}");
+        let both = detail(75, vec![a]);
+        assert!(
+            both.contains(&format!(
+                "waited 75 s, and the lease fence refused leases of the scopes {a} "
+            )),
+            "{both}"
+        );
     }
 
     const FINGERPRINT: &str = "4f0c2b7e9a1d6c3b8e5f7a2d9c1b4e6f8a3d5c7e9b1f2a4c6e8d0b3f5a7c9e1";
