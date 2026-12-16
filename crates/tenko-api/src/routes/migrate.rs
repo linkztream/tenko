@@ -1459,7 +1459,7 @@ fn finding_text(code: &str, case: Option<&str>) -> &'static str {
             "The Windows servers {mirrors} pushed more than 600 s after the commit: their DHCP service ran then. Pushes: {evidence}."
         }
         (_, Some(cases::UNKNOWN)) => {
-            "Tenko cannot read whether it serves the scope (its record is unreadable), and it is not proven that Windows answers it, after the takeover committed at {silent_since}. Pushes: {evidence}."
+            "Tenko cannot read whether it serves the scope (a stored record it needs is missing or unreadable), and it is not proven that Windows answers it, after the takeover committed at {silent_since}. Pushes: {evidence}."
         }
         (_, Some(cases::BEHIND)) => {
             "Tenko's DHCP role has not loaded the scope's latest change, so it is not known whether Tenko serves the scope, and it is not proven that Windows answers it. Pushes: {evidence}."
@@ -1474,7 +1474,7 @@ fn finding_text(code: &str, case: Option<&str>) -> &'static str {
             "Tenko does not serve the scope, and it is not proven that Windows answers it, since {silent_since}: the takeover stays silencing while its job no longer waits. Pushes: {evidence}."
         }
         (_, Some(cases::ROLLED_BACK)) => {
-            "Tenko does not serve the scope, and it is not proven that Windows answers it, since {silent_since}: the takeover window rolled back, and no push since shows Windows' interfaces of the scope bound again. Pushes: {evidence}."
+            "Tenko does not serve the scope, and it is not proven that Windows answers it, since {silent_since}: the takeover window rolled back, and not every Windows server of the scope has proven since, with a recent push, that it answers again. Pushes: {evidence}."
         }
         (_, Some(cases::SCOPE_OFF)) => {
             "Tenko does not serve the scope, and it is not proven that Windows answers it, after the takeover committed at {silent_since}: Tenko's scope is disabled or deleted. Pushes: {evidence}."
@@ -1486,7 +1486,7 @@ fn finding_text(code: &str, case: Option<&str>) -> &'static str {
             "Tenko does not serve the scope, and it is not proven that Windows answers it, while the takeover is being reverted (counted from {silent_since}). Pushes: {evidence}."
         }
         _ => {
-            "Tenko does not serve the scope, and it is not proven that Windows answers it, since {silent_since}: the scope was reverted to Windows, and no push since shows Windows' interfaces of the scope bound again. Pushes: {evidence}."
+            "Tenko does not serve the scope, and it is not proven that Windows answers it, since {silent_since}: the scope was reverted to Windows, and not every Windows server of the scope has proven since, with a recent push, that it answers again. Pushes: {evidence}."
         }
     }
 }

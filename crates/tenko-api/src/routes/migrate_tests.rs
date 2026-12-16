@@ -1154,8 +1154,8 @@ fn section_4_the_texts_of_b5_b6_behind_and_unknown() {
     let unknown = super::finding_text(BS, Some(cases::UNKNOWN));
     assert!(
         unknown.starts_with(
-            "Tenko cannot read whether it serves the scope (its record is unreadable), and it \
-             is not proven that Windows answers it"
+            "Tenko cannot read whether it serves the scope (a stored record it needs is missing or \
+             unreadable), and it is not proven that Windows answers it"
         ),
         "{unknown}"
     );
