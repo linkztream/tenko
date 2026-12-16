@@ -847,7 +847,7 @@
         <segment><source>This value is not valid.</source></segment>
       </unit>
       <unit id="errors.client.network">
-        <segment><source>The server cannot be reached. Check the connection and try again.</source></segment>
+        <segment><source>No answer from the server. If this was a change, it may have been saved: reload and check before you try again.</source></segment>
       </unit>
       <unit id="errors.client.aborted">
         <segment><source>The request was canceled.</source></segment>
@@ -880,7 +880,19 @@
         <segment><source>Someone else changed this in the meantime. Reload and try again.</source></segment>
       </unit>
       <unit id="errors.sys.store.no_quorum">
-        <segment><source>The cluster cannot accept changes right now: too few controllers are reachable.</source></segment>
+        <segment><source>Too few controllers answered. If this was a change, it may have been saved: reload and check before you try again.</source></segment>
+      </unit>
+      <unit id="errors.sys.store.timeout">
+        <segment><source>The store did not answer in time. If this was a change, it may have been saved: reload and check before you try again.</source></segment>
+      </unit>
+      <unit id="errors.sys.store.shutting_down">
+        <segment><source>The store is shutting down. If this was a change, it may have been saved: reload and check before you try again.</source></segment>
+      </unit>
+      <unit id="errors.sys.store.stopped">
+        <segment><source>The store stopped on a storage failure. If this was a change, it may have been saved: reload and check before you try again.</source></segment>
+      </unit>
+      <unit id="errors.sys.store.storage">
+        <segment><source>The store failed to read or write its disk. If this was a change, it may have been saved: reload and check before you try again.</source></segment>
       </unit>
       <unit id="errors.auth.unauthenticated">
         <segment><source>Sign in to continue.</source></segment>

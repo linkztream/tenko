@@ -91,6 +91,40 @@ describe("requests", () => {
     expect(header(calls[2], "Idempotency-Key")).not.toBe("retry-1");
   });
 
+  it("sends the key again for an unchanged POST after an unknown outcome, and a new one after an answer or a change", async () => {
+    const answers: Array<() => Response> = [
+      () => problem(503, "sys.store.timeout"),
+      () => json({ id: "z1" }, 201),
+      () => json({ id: "z2" }, 201),
+      () => {
+        throw new TypeError("Failed to fetch");
+      },
+      () => problem(409, "sys.idempotency_in_flight"),
+      () => problem(503, "sys.store.no_quorum"),
+      () => problem(422, "dns.zone.invalid"),
+      () => json({ id: "z3" }, 201),
+    ];
+    const calls = stubFetch(() => (answers.shift() ?? (() => json({}, 201)))());
+    const zone = { name: "lab.example.test" };
+    const send = (body: object) => api.post("/api/v1/dns/zones", { body: body as never }).catch(() => undefined);
+    await send(zone);
+    await send(zone);
+    await send(zone);
+    await send(zone);
+    await send(zone);
+    await send(zone);
+    await send({ name: "other.example.test" });
+    await send({ name: "other.example.test" });
+    const keys = calls.map((call) => header(call, "Idempotency-Key"));
+    expect(keys[1]).toBe(keys[0]);
+    expect(keys[2]).not.toBe(keys[1]);
+    expect(keys[4]).toBe(keys[3]);
+    expect(keys[5]).toBe(keys[3]);
+    expect(keys[6]).not.toBe(keys[5]);
+    expect(keys[7]).not.toBe(keys[6]);
+    expect(new Set([keys[0], keys[2], keys[3], keys[6], keys[7]]).size).toBe(5);
+  });
+
   it("sends no Idempotency-Key when the caller passes null (large uploads)", async () => {
     const calls = stubFetch(() => new Response(null, { status: 204 }));
     const form = new FormData();
@@ -236,7 +270,24 @@ describe("problem details", () => {
     vi.stubGlobal("fetch", vi.fn(async () => Promise.reject(new TypeError("Failed to fetch"))));
     const e = (await api.get("/api/v1/health").catch((x: unknown) => x)) as ApiError;
     expect(e.code).toBe(CLIENT_CODES.network);
-    expect(errorMessage(e)).toBe("The server cannot be reached. Check the connection and try again.");
+    expect(errorMessage(e)).toBe(
+      "No answer from the server. If this was a change, it may have been saved: reload and check before you try again.",
+    );
+  });
+
+  it("says that a change may have been saved after a store error with an unknown outcome", () => {
+    const tail = " If this was a change, it may have been saved: reload and check before you try again.";
+    const words: Record<string, string> = {
+      "sys.store.no_quorum": "Too few controllers answered.",
+      "sys.store.timeout": "The store did not answer in time.",
+      "sys.store.shutting_down": "The store is shutting down.",
+      "sys.store.stopped": "The store stopped on a storage failure.",
+      "sys.store.storage": "The store failed to read or write its disk.",
+    };
+    for (const [code, lead] of Object.entries(words)) {
+      const status = code === "sys.store.storage" ? 500 : 503;
+      expect(errorMessage(new ApiError({ status, code, title: "", detail: "" }))).toBe(lead + tail);
+    }
   });
 
   it("tells the session store about a missing session, not about a failed sign-in", async () => {

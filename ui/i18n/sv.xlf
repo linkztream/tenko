@@ -847,7 +847,7 @@
         <segment><source>This value is not valid.</source><target>Värdet är inte giltigt.</target></segment>
       </unit>
       <unit id="errors.client.network">
-        <segment><source>The server cannot be reached. Check the connection and try again.</source><target>Servern går inte att nå. Kontrollera anslutningen och försök igen.</target></segment>
+        <segment><source>No answer from the server. If this was a change, it may have been saved: reload and check before you try again.</source><target>Inget svar från servern. Om detta var en ändring kan den ha sparats: läs in på nytt och kontrollera innan du försöker igen.</target></segment>
       </unit>
       <unit id="errors.client.aborted">
         <segment><source>The request was canceled.</source><target>Begäran avbröts.</target></segment>
@@ -880,7 +880,19 @@
         <segment><source>Someone else changed this in the meantime. Reload and try again.</source><target>Någon annan har ändrat detta under tiden. Läs in på nytt och försök igen.</target></segment>
       </unit>
       <unit id="errors.sys.store.no_quorum">
-        <segment><source>The cluster cannot accept changes right now: too few controllers are reachable.</source><target>Klustret kan inte ta emot ändringar just nu: för få controllers går att nå.</target></segment>
+        <segment><source>Too few controllers answered. If this was a change, it may have been saved: reload and check before you try again.</source><target>För få controllers svarade. Om detta var en ändring kan den ha sparats: läs in på nytt och kontrollera innan du försöker igen.</target></segment>
+      </unit>
+      <unit id="errors.sys.store.timeout">
+        <segment><source>The store did not answer in time. If this was a change, it may have been saved: reload and check before you try again.</source><target>Lagret svarade inte i tid. Om detta var en ändring kan den ha sparats: läs in på nytt och kontrollera innan du försöker igen.</target></segment>
+      </unit>
+      <unit id="errors.sys.store.shutting_down">
+        <segment><source>The store is shutting down. If this was a change, it may have been saved: reload and check before you try again.</source><target>Lagret stängs av. Om detta var en ändring kan den ha sparats: läs in på nytt och kontrollera innan du försöker igen.</target></segment>
+      </unit>
+      <unit id="errors.sys.store.stopped">
+        <segment><source>The store stopped on a storage failure. If this was a change, it may have been saved: reload and check before you try again.</source><target>Lagret stannade på ett lagringsfel. Om detta var en ändring kan den ha sparats: läs in på nytt och kontrollera innan du försöker igen.</target></segment>
+      </unit>
+      <unit id="errors.sys.store.storage">
+        <segment><source>The store failed to read or write its disk. If this was a change, it may have been saved: reload and check before you try again.</source><target>Lagret kunde inte läsa eller skriva sin disk. Om detta var en ändring kan den ha sparats: läs in på nytt och kontrollera innan du försöker igen.</target></segment>
       </unit>
       <unit id="errors.auth.unauthenticated">
         <segment><source>Sign in to continue.</source><target>Logga in för att fortsätta.</target></segment>

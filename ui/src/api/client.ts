@@ -3,7 +3,9 @@
 // document does not compile. Conventions (docs/plans/phase-1-execution.md, section 4):
 //
 // - POST carries an `Idempotency-Key` (API-04). Pass the same `idempotencyKey` when
-//   retrying one logical operation; otherwise every call gets a fresh one. `null` sends
+//   retrying one logical operation; otherwise a call gets a fresh one, unless the last POST
+//   to the same URL with the same body got a network error, `sys.idempotency_in_flight` or
+//   a store error after which the change may have been made: then its key goes again. `null` sends
 //   none, for uploads: the server compares a retry by reading at most 32 MiB of its body
 //   into a fingerprint, less than an upload may have.
 // - Every write (POST, PUT, PATCH, DELETE) carries `If-Match: "<revision>"` when `ifMatch` is
@@ -144,6 +146,20 @@ export function setStalenessHandler(handler: ((value: string | null) => void) | 
   onStaleness = handler;
 }
 
+/** Codes after which a POST may still have made its change, or is still making it. */
+const OUTCOME_UNKNOWN: ReadonlySet<string> = new Set([
+  "sys.store.timeout",
+  "sys.store.shutting_down",
+  "sys.store.stopped",
+  "sys.store.storage",
+  "sys.store.no_quorum",
+  "sys.idempotency_in_flight",
+  CLIENT_CODES.network,
+]);
+
+/** Per URL, the last POST without a key of its caller whose outcome is unknown: its body and key. */
+const unanswered = new Map<string, { body: string; key: string }>();
+
 export function newIdempotencyKey(): string {
   const c = globalThis.crypto;
   if (typeof c?.randomUUID === "function") return c.randomUUID();
@@ -226,9 +242,18 @@ export async function rawExchange<T>(
     headers["Content-Type"] = "application/json";
     body = JSON.stringify(options.body);
   }
+  // A POST whose answer left its outcome unknown goes again with the same key while its body
+  // is the same, so that the server can tell a retry from a second change.
+  const sent = method === "post" && options.idempotencyKey === undefined && (body === undefined || typeof body === "string") ? (body ?? "") : undefined;
   if (method === "post" && options.idempotencyKey !== null) {
-    headers["Idempotency-Key"] = options.idempotencyKey ?? newIdempotencyKey();
+    const again = sent === undefined ? undefined : unanswered.get(url);
+    headers["Idempotency-Key"] = options.idempotencyKey ?? (again !== undefined && again.body === sent ? again.key : newIdempotencyKey());
   }
+  const remember = (code: string | undefined) => {
+    if (sent === undefined) return;
+    if (code !== undefined && OUTCOME_UNKNOWN.has(code)) unanswered.set(url, { body: sent, key: headers["Idempotency-Key"] ?? "" });
+    else unanswered.delete(url);
+  };
   if (method !== "get" && options.ifMatch !== undefined) {
     headers["If-Match"] = options.ifMatch === ANY_REVISION ? ANY_REVISION : `"${options.ifMatch}"`;
   }
@@ -244,6 +269,7 @@ export async function rawExchange<T>(
     });
   } catch (err) {
     if (err instanceof DOMException && err.name === "AbortError") throw err;
+    remember(CLIENT_CODES.network);
     throw new ApiError({ status: 0, code: CLIENT_CODES.network, title: "", detail: String(err) });
   }
 
@@ -258,6 +284,7 @@ export async function rawExchange<T>(
   }
   if (!res.ok) {
     const err = new ApiError(toProblem(res.status, parsed), retryAfterSeconds(res));
+    remember(err.code);
     // A missing or expired session, not a failed sign-in attempt.
     if (res.status === 401 && (err.code === "auth.unauthenticated" || err.code === "auth.session_expired")) {
       onUnauthorized?.(err);
@@ -272,6 +299,7 @@ export async function rawExchange<T>(
     }
     throw err;
   }
+  remember(undefined);
   const etag = res.headers.get("etag");
   return { value: parsed as T, etag: etag === null ? null : etag.replace(/^W\//, "").replace(/^"(.*)"$/, "$1") };
 }

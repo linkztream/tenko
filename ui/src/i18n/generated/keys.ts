@@ -4834,6 +4834,10 @@ export type MessageKey =
   | "errors.sys.shutting_down"
   | "errors.sys.store.no_quorum"
   | "errors.sys.store.precondition_failed"
+  | "errors.sys.store.shutting_down"
+  | "errors.sys.store.stopped"
+  | "errors.sys.store.storage"
+  | "errors.sys.store.timeout"
   | "errors.tls.no_internal_ca"
   | "errors.update.backup_required"
   | "errors.update.backup_unavailable"
@@ -15313,6 +15317,10 @@ export const messageKeys: readonly MessageKey[] = [
   "errors.sys.shutting_down",
   "errors.sys.store.no_quorum",
   "errors.sys.store.precondition_failed",
+  "errors.sys.store.shutting_down",
+  "errors.sys.store.stopped",
+  "errors.sys.store.storage",
+  "errors.sys.store.timeout",
   "errors.tls.no_internal_ca",
   "errors.update.backup_required",
   "errors.update.backup_unavailable",
