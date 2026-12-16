@@ -197,7 +197,7 @@ Describe 'The batch-right step' {
         $old = Get-MirrorSid
         $script:world.accounts.Remove($script:TkMirrorAccount)
         $script:world.calls.Clear()
-        Invoke-FakeRun -Answers @('c', 'corp.example.test', 'Continue') | Should -Be 3 -Because $script:lastError
+        Invoke-FakeRun -Answers (@('c', 'corp.example.test') + $script:WindowAnswers) | Should -Be 3 -Because $script:lastError
         Get-MirrorSid | Should -Not -Be $old
         $script:world.batch.local | Should -Contain "*$(Get-MirrorSid)"
         $calls = @($script:world.calls)
@@ -212,7 +212,7 @@ Describe 'The batch-right step' {
         # Someone removed the grant meanwhile; only a new run of the step puts it back.
         $script:world.batch.local.Remove("*$(Get-MirrorSid)")
         $script:world.batch.runs.Clear()
-        Invoke-FakeRun -Answers @('c', 'corp.example.test', 'Continue') | Should -Be 3 -Because $script:lastError
+        Invoke-FakeRun -Answers (@('c', 'corp.example.test') + $script:WindowAnswers) | Should -Be 3 -Because $script:lastError
         @($script:world.batch.runs).Count | Should -Be 1
         $script:world.batch.local | Should -Contain "*$(Get-MirrorSid)"
     }
@@ -221,7 +221,7 @@ Describe 'The batch-right step' {
         $script:world.failRoute = 'prepare$'
         Invoke-FakeRun -Answers $script:FirstSitting | Should -Be 2
         $script:world.batch.runs.Clear()
-        Invoke-FakeRun -Answers @('c', 'corp.example.test', 'Continue') | Should -Be 3 -Because $script:lastError
+        Invoke-FakeRun -Answers (@('c', 'corp.example.test') + $script:WindowAnswers) | Should -Be 3 -Because $script:lastError
         @($script:world.batch.runs).Count | Should -Be 0
     }
 
@@ -288,6 +288,7 @@ Describe 'The batch-right step' {
 
     It 'is removed in the finish after the exporter and before the account' {
         Invoke-FakeRun -Answers $script:FirstSitting | Should -Be 3 -Because $script:lastError
+        Complete-FakeWindow
         $sid = Get-MirrorSid
         $script:world.calls.Clear()
         $script:world.batch.runs.Clear()

@@ -15,20 +15,16 @@
     { "method": "POST", "route": "/api/v1/dns/zones/{id}/flip", "session": "delegated" },
     { "method": "POST", "route": "/api/v1/dns/zones/{id}/release", "session": "delegated" },
     { "method": "POST", "route": "/api/v1/dns/kerberos/adopt", "session": "delegated" },
-    { "method": "GET", "route": "/api/v1/dhcp/leases", "session": "delegated" },
-    { "method": "GET", "route": "/api/v1/jobs/{id}", "session": "delegated" },
-    { "method": "POST", "route": "/api/v1/jobs/{id}/steps/{index}/complete", "session": "delegated" },
+    { "method": "POST", "route": "/api/v1/jobs/{id}/cancel", "session": "delegated" },
     { "method": "GET", "route": "/api/v1/migrate/runs/{id}", "session": "delegated" },
+    { "method": "POST", "route": "/api/v1/migrate/runs/{id}/takeover", "session": "delegated" },
+    { "method": "GET", "route": "/api/v1/migrate/runs/{id}/skipped", "session": "delegated" },
     { "method": "DELETE", "route": "/api/v1/migrate/runs/{id}/scopes/{cidr}", "session": "delegated" },
     { "method": "POST", "route": "/api/v1/migrate/mirrors", "session": "delegated" },
     { "method": "GET", "route": "/api/v1/migrate/mirrors/{id}", "session": "delegated" },
     { "method": "PATCH", "route": "/api/v1/migrate/mirrors/{id}", "session": "delegated" },
     { "method": "DELETE", "route": "/api/v1/migrate/mirrors/{id}", "session": "delegated" },
     { "method": "GET", "route": "/api/v1/migrate/mirrors/{id}/snapshot", "session": "delegated" },
-    { "method": "POST", "route": "/api/v1/migrate/mirrors/{id}/scopes/{cidr}/prepare", "session": "delegated" },
-    { "method": "POST", "route": "/api/v1/migrate/mirrors/{id}/scopes/{cidr}/takeover", "session": "delegated" },
-    { "method": "POST", "route": "/api/v1/migrate/mirrors/{id}/scopes/{cidr}/revert", "session": "delegated" },
-    { "method": "GET", "route": "/api/v1/migrate/takeovers", "session": "delegated" },
-    { "method": "POST", "route": "/api/v1/migrate/takeovers/{id}/resume", "session": "delegated" }
+    { "method": "POST", "route": "/api/v1/migrate/mirrors/{id}/scopes/{cidr}/prepare", "session": "delegated" }
   ]
 }

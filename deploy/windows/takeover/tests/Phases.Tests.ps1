@@ -10,7 +10,7 @@ BeforeAll {
     $savedRoot = $script:TkDataRoot
     function Get-WindowsChange {
         # The calls that change Windows, from the world's log.
-        $reads = 'ReadDomain', 'ReadZones', 'ReadDirectoryZones', 'ReadDhcpInDirectory', 'ReadDhcpServer', 'ReadComputers', 'ReadNameUse', 'ReadHardening', 'ReadLocalAdmins', 'ReadFeature', 'ReadMarker', 'ReadDhcpConfiguration', 'ReadRecords', 'ReadZone', 'ReadLeases', 'ReadAuthorization', 'ReadPwdLastSet', 'ReadSoa', 'ReadProgramFiles'
+        $reads = 'ReadDomain', 'ReadZones', 'ReadDirectoryZones', 'ReadDhcpInDirectory', 'ReadDhcpServer', 'ReadComputers', 'ReadNameUse', 'ReadHardening', 'ReadLocalAdmins', 'ReadFeature', 'ReadMarker', 'ReadDhcpConfiguration', 'ReadRecords', 'ReadZone', 'ReadLeases', 'ReadAuthorization', 'ReadPwdLastSet', 'ReadSoa', 'ReadProgramFiles', 'ReadBinding', 'ReadRebootPending', 'ReadDhcpService'
         return @($script:world.calls | Where-Object { $reads -notcontains $_.Split('|')[1] })
     }
     function Get-WindowsShape {
@@ -28,18 +28,19 @@ AfterAll { $script:TkDataRoot = $savedRoot }
 Describe 'A whole run' {
     BeforeAll { Install-FakeWorld }
 
-    It 'takes the domain through phases 2 to 5 in the first sitting and waits for the parallel period' {
+    It 'takes the domain through phases 2 to 4 and the DHCP window up to its notice in the first sitting, and stops there with Windows serving DHCP' {
         $script:start = Get-WindowsShape
         Invoke-FakeRun -Answers $script:FirstSitting | Should -Be 3 -Because $script:lastError
+        $script:lastError | Should -Match '^this version stops before the notice'
         $w = $script:world
-        $w.services.dc1.Status | Should -Be 'Stopped'
-        $w.services.dc2.Start | Should -Be 'Disabled'
-        @($w.authorized).Count | Should -Be 0
+        "$($w.services.dc1.Status)/$($w.services.dc1.Start) $($w.services.dc2.Status)/$($w.services.dc2.Start)" | Should -Be 'Running/Automatic Running/Automatic'
+        @($w.authorized).Count | Should -Be 2
         $w.zones['corp.example.test'].dc1.Type | Should -Be 'Secondary'
         $w.zones['corp.example.test'].dc2.Type | Should -Be 'Secondary'
         @($w.tasks).Count | Should -Be 2
         @($w.tzones.Values | Where-Object { $_.kind -eq 'primary' }).Count | Should -Be 3
         @($w.gpoMembers) | Should -Be @('pc1')
+        Complete-FakeWindow
         $script:beforeFinish = [System.IO.File]::ReadAllBytes((Join-Path (Get-TkStateDir 'corp.example.test') 'state.json'))
     }
 
@@ -121,6 +122,7 @@ Describe 'A whole run' {
     It 'resumes a finish cut short, with a step done and one running and no phase recorded, and refuses -Reverse meanwhile' {
         Install-FakeWorld
         Invoke-FakeRun -Answers $script:FirstSitting | Should -Be 3 -Because $script:lastError
+        Complete-FakeWindow
         $path = Join-Path (Get-TkStateDir 'corp.example.test') 'state.json'
         $text = [System.IO.File]::ReadAllText($path)
         $text = $text -replace '"steps":\{', '"steps":{"6.tenko":{"state":"done","at":"2026-11-24T10:00:00Z"},"6.exporter":{"state":"running","at":"2026-11-24T10:00:01Z"},'
@@ -138,6 +140,7 @@ Describe 'A whole run' {
     It 'does not start the finish when Tenko refuses its dry run: nothing of the finish is recorded and -Reverse still works' {
         Install-FakeWorld
         Invoke-FakeRun -Answers $script:FirstSitting | Should -Be 3 -Because $script:lastError
+        Complete-FakeWindow
         $script:world.failRoute = 'release$'
         Invoke-FakeRun -Answers @('c') | Should -Be 1
         $script:lastError | Should -Match '^finish not started, nothing changed, -Reverse works: release of [^:]+: Tenko refused POST /dns/zones/[^/]+/release'
@@ -152,6 +155,7 @@ Describe 'A whole run' {
     ) {
         Install-FakeWorld
         Invoke-FakeRun -Answers $script:FirstSitting | Should -Be 3 -Because $script:lastError
+        Complete-FakeWindow
         $script:refused = $_
         Mock Invoke-FakeTenko -ParameterFilter { $Path -like '*/release' -and -not $Body.dry_run } {
             $refusal = [System.Exception]::new("Tenko refused POST $Path with $($script:refused.status) $($script:refused.code): refused")
@@ -171,6 +175,7 @@ Describe 'A whole run' {
     ) {
         Install-FakeWorld
         Invoke-FakeRun -Answers $script:FirstSitting | Should -Be 3 -Because $script:lastError
+        Complete-FakeWindow
         $script:timedOut = $false
         $script:unknown = $status
         Mock Invoke-FakeTenko -ParameterFilter { $Path -like '*/release' -and -not $Body.dry_run -and -not $script:timedOut } {
@@ -192,6 +197,7 @@ Describe 'A whole run' {
     It 'records a refusal of a later zone''s release, after the first succeeded, as a failed step' {
         Install-FakeWorld
         Invoke-FakeRun -Answers $script:FirstSitting | Should -Be 3 -Because $script:lastError
+        Complete-FakeWindow
         $script:realReleases = 0
         Mock Invoke-FakeTenko -ParameterFilter { $Path -like '*/release' -and -not $Body.dry_run } {
             $script:realReleases++
@@ -210,6 +216,7 @@ Describe 'A whole run' {
         Install-FakeWorld
         $script:world.dnsUser = ''
         Invoke-FakeRun -Answers $script:FirstSitting | Should -Be 3 -Because $script:lastError
+        Complete-FakeWindow
         $script:world.accounts.Contains('tenko-dhcp-dns') | Should -BeTrue
         Invoke-FakeRun -Answers @('c', 'corp.example.test') | Should -Be 0 -Because $script:lastError
         $script:world.accounts.Contains('tenko-dhcp-dns') | Should -BeFalse
@@ -228,16 +235,13 @@ Describe 'A failure at a step' {
         @{ step = '2.gpo'; block = 'NewGpo' }
         @{ step = '2.tenko-zones'; route = '^POST /dns/zones$' }
         @{ step = '2.tenko-pair'; route = 'prepare$' }
-        @{ step = '3.review'; route = '^GET /migrate/runs/'; skip = 1 }
+        @{ step = '3.review'; route = '^GET /migrate/runs/'; skip = 2 }
         @{ step = '4.configuration'; block = 'ReadDhcpConfiguration' }
         @{ step = '4.freeze'; block = 'SetZoneUpdate' }
         @{ step = '4.tenko-flip'; route = 'flip$' }
         @{ step = '4.windows-secondaries'; block = 'ConvertToSecondary' }
         @{ step = '4.register'; block = 'RegisterDns' }
-        @{ step = '5.takeover'; route = 'takeover$' }
-        @{ step = '5.silence'; block = 'StopDhcp' }
-        @{ step = '5.silence'; block = 'ReadAuthorization' }
-        @{ step = '5.check'; route = '^GET /migrate/takeovers\?job=' }
+        @{ step = '5.refusals'; block = 'ReadBinding' }
     ) {
         Install-FakeWorld
         if ($_.ContainsKey('block')) { $script:world.failAt = $_.block } else { $script:world.failRoute = $_.route }
@@ -247,8 +251,8 @@ Describe 'A failure at a step' {
         $state.steps[$step].state | Should -Be 'failed'
         $state.steps[$step].error | Should -Match 'injected'
         # A new process: the mirrors' tokens are gone, and the mirrors step makes them anew.
-        # A sitting that starts the DNS window confirms it; the DHCP window asks its choice.
-        $resume = $(if ($step -like '5.*') { @('c', 'Continue') } else { @('c', 'corp.example.test', 'Continue') })
+        # A sitting that starts the DNS window confirms it; the DHCP window asks its own.
+        $resume = $(if ($step -like '5.*') { @('c') + $script:WindowAnswers } else { @('c', 'corp.example.test') + $script:WindowAnswers })
         Invoke-FakeRun -Answers $resume | Should -Be 3 -Because $script:lastError
         (Read-State).steps[$step].state | Should -Be 'done'
         @($script:world.tasks).Count | Should -Be 2
@@ -265,6 +269,7 @@ Describe 'A failure at a step' {
     ) {
         Install-FakeWorld
         Invoke-FakeRun -Answers $script:FirstSitting | Should -Be 3 -Because $script:lastError
+        Complete-FakeWindow
         if ($_.ContainsKey('pre')) { & $_.pre }
         if ($_.ContainsKey('block')) { $script:world.failAt = $_.block } else { $script:world.failRoute = $_.route }
         Invoke-FakeRun -Answers @('c', 'corp.example.test') | Should -Be 2
@@ -285,7 +290,7 @@ Describe 'The run''s mirrors' {
         $calls.IndexOf('tenko|pair') | Should -BeLessThan $calls.IndexOf('dc1|ExportDhcp')
         $first = @($script:world.mirrors.Keys)
         $script:world.calls.Clear()
-        Invoke-FakeRun -Answers @('c', 'corp.example.test', 'Continue') | Should -Be 3 -Because $script:lastError
+        Invoke-FakeRun -Answers (@('c', 'corp.example.test') + $script:WindowAnswers) | Should -Be 3 -Because $script:lastError
         $script:world.atMirror | Should -Be $script:world.atCollect
         $now = @($script:world.mirrors.Keys)
         $now | Should -HaveCount 2
@@ -317,7 +322,7 @@ Describe 'The run''s mirrors' {
         Invoke-FakeRun -Answers $script:FirstSitting | Should -Be 2
         $lost = @($script:world.mirrors.Keys)[0]
         @((Read-State).mirrors.Values) | Should -Not -Contain $lost
-        Invoke-FakeRun -Answers @('c', 'corp.example.test', 'Continue') | Should -Be 3 -Because $script:lastError
+        Invoke-FakeRun -Answers (@('c', 'corp.example.test') + $script:WindowAnswers) | Should -Be 3 -Because $script:lastError
         $script:world.tenkoCalls | Should -Contain "DELETE /migrate/mirrors/$lost"
         @($script:world.mirrors.Keys) | Should -HaveCount 2
         Install-FakeWorld
@@ -339,7 +344,7 @@ Describe 'The run''s mirrors' {
 
     It 'are made anew and the exporter installed again with them when a reverse stops at the exporter and the run goes on (phase 2 <phase2> before the reverse)' -ForEach @(
         @{ phase2 = 'failed'; route = 'prepare$'; skip = 0 }
-        @{ phase2 = 'done'; route = '^GET /migrate/runs/'; skip = 1 }
+        @{ phase2 = 'done'; route = '^GET /migrate/runs/'; skip = 2 }
     ) {
         $script:world.failRoute = $route
         $script:world.failSkip = $skip
@@ -350,7 +355,7 @@ Describe 'The run''s mirrors' {
         Invoke-FakeRun -Reverse | Should -Be 2
         @($script:world.mirrors.Keys) | Should -BeNullOrEmpty
         (Read-State).phases['2'] | Should -Be 'failed'
-        Invoke-FakeRun -Answers @('c', 'corp.example.test', 'Continue') | Should -Be 3 -Because $script:lastError
+        Invoke-FakeRun -Answers (@('c', 'corp.example.test') + $script:WindowAnswers) | Should -Be 3 -Because $script:lastError
         @($script:world.mirrors.Keys) | Should -HaveCount 2
         @($script:world.exported.Values) | Should -Be @($script:world.mirrors.Keys)
     }
@@ -377,8 +382,9 @@ Describe 'The run''s scopes' {
     }
 
     It 'are removed by a reverse of phase 2 right after the mirrors, and their prefixes leave the record' {
+        # The first read of the run view is the check of its lists before phase 2; the second is the review's.
         $script:world.failRoute = '^GET /migrate/runs/'
-        $script:world.failSkip = 1
+        $script:world.failSkip = 2
         Invoke-FakeRun -Answers $script:FirstSitting | Should -Be 2
         # The failed review is reversed first, then phase 2.
         Invoke-FakeRun -Reverse | Should -Be 5 -Because $script:lastError
@@ -392,8 +398,9 @@ Describe 'The run''s scopes' {
     }
 
     It 'that Tenko keeps with a 409 hold no Windows step of the reverse back: a warning names the scope and the administrator''s removal' {
+        # The first read of the run view is the check of its lists before phase 2; the second is the review's.
         $script:world.failRoute = '^GET /migrate/runs/'
-        $script:world.failSkip = 1
+        $script:world.failSkip = 2
         Invoke-FakeRun -Answers $script:FirstSitting | Should -Be 2
         Invoke-FakeRun -Reverse | Should -Be 5 -Because $script:lastError
         Mock Invoke-FakeTenko -ParameterFilter { $Method -eq 'DELETE' -and $Path -like '/migrate/runs/*/scopes/*' } {
@@ -658,7 +665,7 @@ Describe 'A value from Tenko that Windows contradicts' {
         (Read-State).steps['4.tenko-flip'].state | Should -Be 'done'
         $script:world.snapshotDiffers = $true
         $script:world.tenkoCalls.Clear()
-        Invoke-FakeRun -Answers @('c', 'corp.example.test') | Should -Be 3 -Because $script:lastError
+        Invoke-FakeRun -Answers (@('c', 'corp.example.test') + $script:WindowAnswers) | Should -Be 3 -Because $script:lastError
         $script:lastError | Should -Not -Match 'before any change'
         @($script:world.tenkoCalls | Where-Object { $_ -match '/snapshot$' }) | Should -BeNullOrEmpty
     }
@@ -689,6 +696,7 @@ Describe 'A value from Tenko that Windows contradicts' {
 
     It 'a later sitting whose locator answer differs from the discovery''s stops before any session' {
         Invoke-FakeRun -Answers $script:FirstSitting | Should -Be 3 -Because $script:lastError
+        Complete-FakeWindow
         $script:world.locator = @{ name = 'dc9.corp.example.test'; address = '203.0.113.9' }
         $script:world.calls.Clear()
         Invoke-FakeRun -Answers @('c', 'corp.example.test') | Should -Be 4
@@ -697,6 +705,7 @@ Describe 'A value from Tenko that Windows contradicts' {
 
     It 'a controller that resolves to an address the discovery did not record stops before any session' {
         Invoke-FakeRun -Answers $script:FirstSitting | Should -Be 3 -Because $script:lastError
+        Complete-FakeWindow
         $script:world.addresses['dc2.corp.example.test'] = @('203.0.113.12')
         $script:world.calls.Clear()
         Invoke-FakeRun -Answers @('c', 'corp.example.test') | Should -Be 4
@@ -904,7 +913,7 @@ Describe 'Tenko''s compare in the DNS window' {
         $script:world.failAt = 'ConvertToSecondary'
         Invoke-FakeRun -Answers $script:FirstSitting | Should -Be 2 -Because $script:lastError
         $script:world.records['corp.example.test'] += $ns
-        Invoke-FakeRun -Answers @('c', 'corp.example.test', 'Continue') | Should -Be 3 -Because $script:lastError
+        Invoke-FakeRun -Answers (@('c', 'corp.example.test') + $script:WindowAnswers) | Should -Be 3 -Because $script:lastError
         $script:world.zones['corp.example.test'].dc1.Type | Should -Be 'Secondary'
     }
 
@@ -916,12 +925,12 @@ Describe 'Tenko''s compare in the DNS window' {
         $script:world.compare['corp.example.test|dc1'] = @(@{ state = 'differs'; only_controller = 1; only_tenko = 0 }, 'equal')
         $script:world.tenkoCalls.Clear()
         # The sitting ends after the flip back; the next one checks the configuration again and flips.
-        $out = @(Invoke-FakeRun -Answers @('c', 'corp.example.test', 'Continue') 3>&1 6>&1)
+        $out = @(Invoke-FakeRun -Answers (@('c', 'corp.example.test') + $script:WindowAnswers) 3>&1 6>&1)
         $out[-1] | Should -Be 3 -Because $script:lastError
         $script:lastError | Should -Match '^corp\.example\.test is a secondary of the PDC emulator on Tenko again, .*run the script again to check the configuration and take it$'
         ($out -join "`n") | Should -Not -Match 'The step 4\.freeze failed'
         @($script:world.tenkoCalls | Where-Object { $_ -match '/snapshot$' }) | Should -BeNullOrEmpty
-        Invoke-FakeRun -Answers @('c', 'corp.example.test', 'Continue') | Should -Be 3 -Because $script:lastError
+        Invoke-FakeRun -Answers (@('c', 'corp.example.test') + $script:WindowAnswers) | Should -Be 3 -Because $script:lastError
         @($script:world.tenkoCalls | Where-Object { $_ -match '/snapshot$' }) | Should -Not -BeNullOrEmpty -Because 'the configuration is checked again before the zone''s flip'
         $calls = @($script:world.tenkoCalls | Where-Object { $_ -match 'flip$' })
         $calls.Count | Should -Be 2 -Because 'flipped back, then flipped again'
@@ -933,7 +942,7 @@ Describe 'Tenko''s compare in the DNS window' {
         $script:world.failAt = 'ConvertToSecondary'
         Invoke-FakeRun -Answers $script:FirstSitting | Should -Be 2 -Because $script:lastError
         $script:world.zones['corp.example.test'].dc1.Update = 'NonsecureAndSecure'
-        Invoke-FakeRun -Answers @('c', 'corp.example.test', 'Continue') | Should -Be 3 -Because $script:lastError
+        Invoke-FakeRun -Answers (@('c', 'corp.example.test') + $script:WindowAnswers) | Should -Be 3 -Because $script:lastError
         Invoke-FakeRun -Reverse | Should -Be 5 -Because $script:lastError
         (Read-State).phases['4'] | Should -Be 'reversed'
         @($script:world.tzones.Values | Where-Object { $_.kind -eq 'primary' } | ForEach-Object { $_.name }) | Should -BeNullOrEmpty
@@ -945,7 +954,7 @@ Describe 'Tenko''s compare in the DNS window' {
         Invoke-FakeRun -Answers $script:FirstSitting | Should -Be 2 -Because $script:lastError
         $script:world.zones['corp.example.test'].dc1.Update = 'NonsecureAndSecure'
         $script:world.tenkoWrites = $true
-        Invoke-FakeRun -Answers @('c', 'corp.example.test', 'Continue') | Should -Be 3 -Because $script:lastError
+        Invoke-FakeRun -Answers (@('c', 'corp.example.test') + $script:WindowAnswers) | Should -Be 3 -Because $script:lastError
         @($script:world.tzones.Values | Where-Object { $_.name -eq 'corp.example.test' })[0].kind | Should -Be 'secondary'
     }
 
@@ -954,7 +963,7 @@ Describe 'Tenko''s compare in the DNS window' {
         Invoke-FakeRun -Answers $script:FirstSitting | Should -Be 2 -Because $script:lastError
         $script:world.zones['corp.example.test'].dc1.Update = 'NonsecureAndSecure'
         $script:world.zones['corp.example.test'].dc2.Type = 'Secondary'
-        Invoke-FakeRun -Answers @('c', 'corp.example.test', 'Continue') | Should -Be 4 -Because $script:lastError
+        Invoke-FakeRun -Answers (@('c', 'corp.example.test') + $script:WindowAnswers) | Should -Be 4 -Because $script:lastError
         $script:lastError | Should -Match '^corp\.example\.test is primary on Tenko while a controller takes updates for it again'
         @($script:world.tzones.Values | Where-Object { $_.name -eq 'corp.example.test' })[0].kind | Should -Be 'primary'
     }
@@ -968,7 +977,7 @@ Describe 'Tenko''s compare in the DNS window' {
         [System.IO.File]::WriteAllBytes($path, (ConvertTo-TkJsonByte $data))
         $script:world.tenkoWrites = $true
         $script:world.compare['corp.example.test|dc1'] = @(@{ state = 'differs'; only_controller = 0; only_tenko = 1 })
-        Invoke-FakeRun -Answers @('c', 'corp.example.test', 'Continue') | Should -Be 4 -Because $script:lastError
+        Invoke-FakeRun -Answers (@('c', 'corp.example.test') + $script:WindowAnswers) | Should -Be 4 -Because $script:lastError
         $script:lastError | Should -Match 'the records only Tenko holds were deleted on Windows after the compare'
     }
 
@@ -979,7 +988,7 @@ Describe 'Tenko''s compare in the DNS window' {
         # Tenko deleted a record since its flip: its serial moved, and only a controller holds it.
         $script:world.tenkoWrites = $true
         $script:world.compare['corp.example.test|dc1'] = @(@{ state = 'differs'; only_controller = 1; only_tenko = 0 })
-        $out = @(Invoke-FakeRun -Answers @('c', 'corp.example.test', 'Continue') 3>&1 6>&1)
+        $out = @(Invoke-FakeRun -Answers (@('c', 'corp.example.test') + $script:WindowAnswers) 3>&1 6>&1)
         $out[-1] | Should -Be 4 -Because $script:lastError
         # Its own text names the ways out: no "stays frozen", no -Reverse from the step runner.
         ($out -join "`n") | Should -Not -Match '(?m)^corp\.example\.test stays frozen|The step 4\.freeze failed'
@@ -1279,7 +1288,7 @@ Describe 'Every controller: the transfer lists and the freeze' {
         $script:world.failRoute = 'flip$'
         Invoke-FakeRun -Answers $script:FirstSitting | Should -Be 2
         $script:world.updates.Clear()
-        Invoke-FakeRun -Answers @('c', 'corp.example.test', 'Continue') | Should -Be 3 -Because $script:lastError
+        Invoke-FakeRun -Answers (@('c', 'corp.example.test') + $script:WindowAnswers) | Should -Be 3 -Because $script:lastError
         @($script:world.updates | Where-Object { $_ -like '*|None' }).Count | Should -Be 6
         @($script:world.calls | Where-Object { $_ -eq 'sleep|200' }).Count | Should -Be 2
         $script:world.zones['corp.example.test'].dc2.Type | Should -Be 'Secondary'
@@ -1296,7 +1305,7 @@ Describe 'Every controller: the transfer lists and the freeze' {
             "$($dc2.Transfer) $(@($dc2.Secondaries) -join ',') $($dc2.Notify) $(@($dc2.NotifyServers) -join ',')" | Should -Be 'TransferToSecureServers 192.0.2.40,192.0.2.53 NotifyServers 192.0.2.40' -Because $zone
         }
         # Phase 4 again (the fake's DHCP window does not run twice; that is not this test).
-        [void](Invoke-FakeRun -Answers @('c', 'corp.example.test', 'Continue'))
+        [void](Invoke-FakeRun -Answers (@('c', 'corp.example.test') + $script:WindowAnswers))
         (Read-State).phases['4'] | Should -Be 'done' -Because $script:lastError
         @($script:world.tzones.Values | Where-Object { $_.kind -eq 'primary' }).Count | Should -Be 3
     }
@@ -1335,7 +1344,7 @@ Describe 'The masters of a converted zone' {
         $script:world.zones['corp.example.test'].dc2.Type | Should -Be 'Secondary'
         $script:world.mastersLostOn = ''
         $script:world.calls.Clear()
-        Invoke-FakeRun -Answers @('c', 'corp.example.test', 'Continue') | Should -Be 3 -Because $script:lastError
+        Invoke-FakeRun -Answers (@('c', 'corp.example.test') + $script:WindowAnswers) | Should -Be 3 -Because $script:lastError
         @($script:world.zones['corp.example.test'].dc2.Registry.Masters) | Should -Be @('192.0.2.53')
         @($script:world.calls | Where-Object { $_ -eq 'dc2|convert' }).Count | Should -Be 2 -Because 'only the two zones not converted before are converted'
     }
@@ -1406,22 +1415,20 @@ Describe 'The refusals' {
         (Read-State).steps['4.check'].state | Should -Be 'failed'
     }
 
-    It 'a node that cannot report answered clients is refused in the first sitting before any change' {
-        foreach ($form in 'missing', 'malformed') {
-            Install-FakeWorld
-            $script:world.takeoverList = $form
-            Invoke-FakeRun -Answers $script:FirstSitting | Should -Be 1 -Because $form
-            $script:lastError | Should -Match "this node's version of Tenko cannot report answered clients per takeover.*no DNS or DHCP setting was changed; this run's marker on the PDC emulator stays, so run the script again from this machine"
-            (Get-WindowsChange | Where-Object { $_ -notmatch '\|WriteMarker$' }) | Should -BeNullOrEmpty
-            $script:world.marker.Run | Should -Be (Read-State).id -Because 'the message says the marker stays'
-        }
+    It 'a node whose run view lacks the DHCP window''s lists is refused in the first sitting before any change' {
+        $script:world.oldView = $true
+        Invoke-FakeRun -Answers $script:FirstSitting | Should -Be 1
+        $script:lastError | Should -Match "this node's version of Tenko cannot run the DHCP window \(its run view names no jobs of a DHCP window or no skipped items\): no DNS or DHCP setting was changed; this run's marker on the PDC emulator stays, so run the script again from this machine"
+        (Get-WindowsChange | Where-Object { $_ -notmatch '\|WriteMarker$' }) | Should -BeNullOrEmpty
+        $script:world.marker.Run | Should -Be (Read-State).id -Because 'the message says the marker stays'
+        (Read-State).phases.Contains('2') | Should -BeFalse
     }
 
-    It 'a node that does not open the takeover list to the session (403 unlisted) is refused in the first sitting before any change' {
+    It 'a node that does not open the run view to the session (403 unlisted) is refused in the first sitting before any change' {
         Install-FakeWorld
-        $script:world.unlisted = @('GET /migrate/takeovers')
+        $script:world.unlisted = @('GET /migrate/runs/0190d1c2-0000-7000-8000-00000000b001')
         Invoke-FakeRun -Answers $script:FirstSitting | Should -Be 1
-        $script:lastError | Should -Match "Tenko refused GET /migrate/takeovers with 403 auth\.delegation\.refused: route not listed \(this node's release does not open GET /migrate/takeovers to a takeover's session"
+        $script:lastError | Should -Match "this node's version of Tenko cannot run the DHCP window \(Tenko refused GET /migrate/runs/\S+ with 403 auth\.delegation\.refused"
         (Get-WindowsChange | Where-Object { $_ -notmatch '\|WriteMarker$' }) | Should -BeNullOrEmpty
     }
 
@@ -1599,6 +1606,7 @@ Describe 'A stop before the approval' {
 
     It 'leaves a later sitting''s state as it was when its approval exits 4, and the next start goes on' {
         Invoke-FakeRun -Answers $script:FirstSitting | Should -Be 3 -Because $script:lastError
+        Complete-FakeWindow
         $before = Read-State
         $script:approvalFail = $script:slow
         Invoke-FakeRun -Answers @('c') | Should -Be 4
@@ -1725,6 +1733,7 @@ Describe 'The objects of the run' {
         $script:sentPlans = [System.Collections.ArrayList]::new()
         Mock Request-TkApproval { [void]$script:sentPlans.Add([System.Text.Encoding]::UTF8.GetString((ConvertTo-TkJsonByte $Plan))); $script:TkConn.Pinned = ('ab' * 32); '0190d1c2-0000-7000-8000-00000000b001' }
         Invoke-FakeRun -Answers $script:FirstSitting | Should -Be 3 -Because $script:lastError
+        Complete-FakeWindow
         Invoke-FakeRun -Answers @('c', 'corp.example.test') | Should -Be 0 -Because $script:lastError
         $script:sentPlans.Count | Should -Be 2
         $script:sentPlans[1] | Should -BeExactly $script:sentPlans[0]
@@ -1746,7 +1755,7 @@ Describe 'The objects of the run' {
         $mark = Get-TkRunMark -State @{ Data = @{ values = $values } } -Name 'tenko-mirror'
         $script:world.marks['tenko-mirror'] | Should -BeExactly $mark
         $mark | Should -Not -BeExactly (Get-TkRunMark -State @{ Data = @{ values = $values } } -Name 'tenko$') -Because 'a mark fits one name only'
-        Invoke-FakeRun -Answers @('c', 'corp.example.test', 'Continue') | Should -Be 3 -Because $script:lastError
+        Invoke-FakeRun -Answers (@('c', 'corp.example.test') + $script:WindowAnswers) | Should -Be 3 -Because $script:lastError
         (Read-State).values.mirror_account_sid | Should -Be $script:world.accounts['tenko-mirror']
     }
 
@@ -1789,44 +1798,10 @@ Describe 'The objects of the run' {
     }
 }
 
-Describe 'The DHCP window' {
-    BeforeAll {
-        Install-FakeWorld
-        $out = @(Invoke-FakeRun -Answers $script:FirstSitting 6>&1)
-        $out[-1] | Should -Be 3 -Because $script:lastError
-        $shown = ($out | Select-Object -SkipLast 1) -join "`n"
-        $calls = @($script:world.calls)
-        $tenko = @($script:world.tenkoCalls)
-    }
-
-    It 'puts the DHCP window''s warning into the DNS window''s own prompt, which stands for it within 15 minutes: no second question in one sitting' {
-        $script:world.choices | Should -Be 0
-        # In the prompt's text, which no redirection of the script's output can hide.
-        $prompt = @($script:world.prompts | Where-Object { $_ -match 'start the DNS window' })
-        $prompt.Count | Should -Be 1
-        $prompt[0] | Should -Match 'The window was started by admin at 2026-11-21T10:00:00Z, according to Tenko'
-        $prompt[0] | Should -Match 'stopped and disabled on dc1\.corp\.example\.test and dc2\.corp\.example\.test'
-        $prompt[0] | Should -Match 'Tenko starts answering 192\.0\.2\.0/24 at once'
-        $prompt[0] | Should -Match 'may take some minutes to reach every controller'
-        $prompt[0] | Should -Match 'Tenko-Takeover\.ps1 -Reverse'
-        $prompt[0] | Should -Match ([regex]::Escape((Get-TkSilenceText -Readings (Read-State).readings)))
-        $shown | Should -Match "The DNS window's confirmation 0 minutes ago stands for the DHCP window"
-    }
-
-    It 'stops DHCPServer on both servers and reads the silence back, completes Tenko''s task, and only then removes both authorizations and reads them back on each controller' {
-        $stop1 = [array]::IndexOf($calls, 'dc1|StopDhcp'); $stop2 = [array]::IndexOf($calls, 'dc2|StopDhcp')
-        $task = [array]::IndexOf($calls, 'tenko|task-complete')
-        $auth = [array]::IndexOf($calls, 'dc1|SetAuthorization')
-        $read1 = [array]::LastIndexOf($calls, 'dc1|ReadAuthorization'); $read2 = [array]::LastIndexOf($calls, 'dc2|ReadAuthorization')
-        $stop1 | Should -BeGreaterThan -1
-        $stop2 | Should -BeGreaterThan $stop1
-        $task | Should -BeGreaterThan $stop2 -Because 'Tenko goes on only once both silences are read back'
-        $auth | Should -BeGreaterThan $task -Because 'the authorizations follow Tenko''s task'
-        $read1 | Should -BeGreaterThan $auth
-        $read2 | Should -BeGreaterThan $auth
-        @($tenko | Where-Object { $_ -match '/steps/1/complete$' }).Count | Should -Be 1
-        @((Read-State).values.barrier_pending).Count | Should -Be 0
-    }
+Describe 'The barrier of the DHCP window' {
+    # The removal of the authorizations comes with the window's later steps; these cases seed
+    # what those steps leave, and run the reads that stay.
+    BeforeEach { Install-FakeWorld }
 
     It 'names the DHCP Server service exactly, never the DHCP client' {
         $text = $script:TkRemote.StopDhcp.ToString()
@@ -1834,422 +1809,48 @@ Describe 'The DHCP window' {
         $text | Should -Not -Match '-Name Dhcp\b'
     }
 
-    It 'is reversed with Windows ready before Tenko is silent: started unauthorized, the narrow write-back, authorized, and only then Tenko off and the restart' {
-        $script:world.calls.Clear(); $script:world.tenkoCalls.Clear()
-        $script:world.tenkoLeases = @(
-            [ordered]@{ ip = '192.0.2.102'; client_id = '00-00-5e-00-53-12'; remaining_secs = 99999; host_name = 'planted' }
-            [ordered]@{ ip = '192.0.2.155'; client_id = '00-00-5e-00-53-13'; remaining_secs = 60 }
-            [ordered]@{ ip = '192.0.2.120'; client_id = '00-00-5e-00-53-14'; remaining_secs = 60 }
-            [ordered]@{ ip = '198.51.100.7'; client_id = '00-00-5e-00-53-15'; remaining_secs = 60 }
-            [ordered]@{ ip = '192.0.2.0103'; client_id = '00-00-5e-00-53-16'; remaining_secs = 60 }
-            [ordered]@{ ip = '192.0.2.103'; client_id = 'evil"; Remove-Item'; remaining_secs = 60 }
-        )
-        Invoke-FakeRun -Answers @('r') | Should -Be 5 -Because $script:lastError
-        $written = @($script:world.written | Where-Object { $_ -like 'dc1|*' })
-        $written | Should -Contain 'dc1|192.0.2.101|00-00-5e-00-53-11|28800'
-        $written | Should -Contain 'dc1|192.0.2.102|00-00-5e-00-53-12|28800'
-        $written.Count | Should -Be 2 -Because 'the excluded, reserved, foreign, non-canonical and malformed leases are left out'
-        $calls = @($script:world.calls)
-        $startedUnauthorized = [array]::IndexOf($calls, 'dc1|serving=False')
-        $write = [array]::IndexOf($calls, 'dc1|WriteLeases')
-        $authorize = [array]::IndexOf($calls, 'dc1|SetAuthorization')
-        $off = [array]::IndexOf($calls, 'tenko|scopes-off')
-        $serving = [array]::IndexOf($calls, 'dc1|serving=True')
-        $startedUnauthorized | Should -BeGreaterThan -1
-        $write | Should -BeGreaterThan $startedUnauthorized
-        $authorize | Should -BeGreaterThan $write
-        $off | Should -BeGreaterThan $authorize -Because 'Tenko serves until Windows is ready'
-        $serving | Should -BeGreaterThan $off
-        $script:world.services.dc1.Status | Should -Be 'Running'
-        $script:world.services.dc1.Start | Should -Be 'Automatic'
-        (Read-State).values.Contains('reverted.takeover.192.0.2.0/24') | Should -BeTrue
-    }
-}
-
-Describe 'A failure inside the DHCP window' {
-    BeforeEach { Install-FakeWorld }
-
-    It 'keeps the lease pairs read before the stop when the step resumes' {
-        $script:world.failAt = 'ReadAuthorization'
-        Invoke-FakeRun -Answers $script:FirstSitting | Should -Be 2
-        @((Read-State).values.leases['dc1.corp.example.test|192.0.2.0']).Count | Should -Be 1
-        $script:world.calls.Clear()
-        Invoke-FakeRun -Answers @('c', 'corp.example.test') | Should -Be 3 -Because $script:lastError
-        $script:world.calls | Should -Not -Contain 'dc1|ReadLeases' -Because 'a resume never reads again what the state file holds'
-        @((Read-State).values.leases['dc1.corp.example.test|192.0.2.0']).Count | Should -Be 1
+    It 'offers a pending barrier recorded beside another run''s marker to a sitting without the state file, and finishes it' {
+        $script:world.marker = @{ Run = 'another-run'; Host = 'ADM2'; Time = '2026-11-21T10:00:00Z' }
+        $script:world.markerPending = 'dc1.corp.example.test,dc2.corp.example.test'
+        $script:world.authorized.Clear()
+        $out = @(Invoke-FakeRun -Answers @('corp.example.test', 'y', 'y') 3>$null 6>&1)
+        ($out -join "`n") | Should -Match 'has a pending step: the removal of the DHCP authorization of dc1\.corp\.example\.test, dc2\.corp\.example\.test'
+        ($out -join "`n") | Should -Match 'the pending step is done'
+        $script:world.markerPending | Should -Be ''
     }
 
-    It 'starts the first server again and leaves Tenko off when the stop of the second fails, and can still reverse' {
-        $script:world.failAt = 'StopDhcp'; $script:world.failOn = 'dc2'
-        Invoke-FakeRun -Answers $script:FirstSitting | Should -Be 2
-        $script:lastError | Should -Match 'started again as they were and answer, and Tenko''s scopes stay off'
-        $script:world.services.dc1.Status | Should -Be 'Running'
-        $script:world.services.dc1.Serving | Should -BeTrue
-        $script:world.scopesOn | Should -BeFalse
-        $script:world.calls | Should -Not -Contain 'tenko|task-complete'
-        $script:world.calls.Clear()
-        Invoke-FakeRun -Reverse -Answers @() | Should -Be 5 -Because $script:lastError
-        $script:world.services.dc1.Serving | Should -BeTrue
-        $script:world.services.dc2.Serving | Should -BeTrue
-    }
-
-    It 'leaves Windows serving and Tenko off when a silence is not read back' {
-        $script:world.stopFailsOn = 'dc2'
-        Invoke-FakeRun -Answers $script:FirstSitting | Should -Be 2
-        $script:lastError | Should -Match 'dc2\.corp\.example\.test is not silent'
-        $script:world.services.dc1.Status | Should -Be 'Running'
-        $script:world.services.dc1.Start | Should -Be 'Automatic'
-        $script:world.services.dc2.Serving | Should -BeTrue
-        $script:world.scopesOn | Should -BeFalse
-        @($script:world.authorized).Count | Should -Be 2
-        @((Read-State).values.stopped).Count | Should -Be 0
-    }
-
-    It 'asks Abort or Continue when more than 15 minutes have passed since the DNS window''s confirmation, and changes nothing on Abort, the default' {
-        $script:TkWindowHoldSec = 0
-        try {
-            $answers = @($script:FirstSitting) + 'Abort'
-            Invoke-FakeRun -Answers $answers | Should -Be 3
-            $script:world.choices | Should -Be 1
-            $script:world.lastChoice | Should -Match 'The DHCP window makes these changes'
-            $script:lastError | Should -Match 'aborted at the console'
-            $script:world.calls | Should -Not -Contain 'dc1|StopDhcp'
-            $script:world.calls | Should -Not -Contain 'tenko|task-complete'
-            $script:world.services.dc1.Serving | Should -BeTrue
-        } finally { $script:TkWindowHoldSec = 900 }
-        # A resumed sitting confirmed no DNS window in this process: it asks.
-        Invoke-FakeRun -Answers @('c', '') | Should -Be 3 -Because 'a choice that names neither is Abort'
-        $script:world.choices | Should -Be 2
-        $script:world.calls | Should -Not -Contain 'dc1|StopDhcp'
-        Invoke-FakeRun -Answers @('c', 'Continue') | Should -Be 3 -Because $script:lastError
-        $script:world.choices | Should -Be 3
-        $script:world.scopesOn | Should -BeTrue
-    }
-
-    It 'resumes after the silence into Tenko''s task without asking or stopping again' {
-        $script:world.crashAtComplete = $true
-        Invoke-FakeRun -Answers $script:FirstSitting | Should -Be 2
-        (Read-State).values.silenced | Should -BeTrue
-        $script:world.scopesOn | Should -BeFalse
-        Invoke-FakeRun -Answers @('c') | Should -Be 3 -Because $script:lastError
-        $script:world.choices | Should -Be 0 -Because 'one sitting asks no second question, and a resume after the silence asks none'
-        @($script:world.calls | Where-Object { $_ -like '*|StopDhcp' }).Count | Should -Be 2
-        @($script:world.calls | Where-Object { $_ -eq 'tenko|task-complete' }).Count | Should -Be 1
-        @($script:world.tenkoCalls | Where-Object { $_ -match '/takeover$' }).Count | Should -Be 1
-    }
-
-    It 'reads each service again on a resume and stops one that answers again before Tenko goes on' {
-        $script:world.crashAtComplete = $true
-        Invoke-FakeRun -Answers $script:FirstSitting | Should -Be 2
-        # Between the sittings someone starts dc1's service again.
-        $script:world.services.dc1.Status = 'Running'; $script:world.services.dc1.Start = 'Automatic'
-        $script:world.calls.Clear()
-        Invoke-FakeRun -Answers @('c') | Should -Be 3 -Because $script:lastError
-        $calls = @($script:world.calls)
-        [array]::IndexOf($calls, 'dc1|ReadDhcpService') | Should -BeGreaterThan -1
-        [array]::IndexOf($calls, 'dc1|StopDhcp') | Should -BeLessThan ([array]::IndexOf($calls, 'tenko|task-complete'))
-        $calls | Should -Not -Contain 'dc2|StopDhcp' -Because 'dc2 was read back silent'
-        $script:world.services.dc1.Status | Should -Be 'Stopped'
-    }
-
-    It 'starts Windows again, still authorized, and says who answers, when Tenko never completes its task' {
-        $script:world.completeFails = $true
-        $out = @(Invoke-FakeRun -Answers $script:FirstSitting 6>&1)
-        $out[-1] | Should -Be 2
-        $script:lastError | Should -Match 'Tenko did not complete the takeover of 192\.0\.2\.0/24 .*: Windows answers every scope again and Tenko is off; run Tenko-Takeover\.ps1 again to retry the DHCP window'
-        ($out -join "`n") | Should -Match '192\.0\.2\.0/24: Windows answers \(dc1\.corp\.example\.test, dc2\.corp\.example\.test\); Tenko is off'
-        $script:world.completes | Should -Be 3
-        $script:world.services.dc1.Serving | Should -BeTrue
-        $script:world.services.dc2.Serving | Should -BeTrue
-        $script:world.scopesOn | Should -BeFalse
-        @($script:world.authorized).Count | Should -Be 2
-        (Read-State).values.Contains('silenced') | Should -BeFalse
-        $script:world.completeFails = $false
-        Invoke-FakeRun -Answers @('c', 'Continue') | Should -Be 3 -Because $script:lastError
-        $script:world.scopesOn | Should -BeTrue
-    }
-
-    It 'reverts the completed takeover first, then starts Windows, when the second completion fails' {
-        $script:world.twoScopes = $true; $script:world.completeOk = 1
-        Invoke-FakeRun -Answers $script:FirstSitting | Should -Be 2
-        $script:lastError | Should -Match 'Windows answers every scope again and Tenko is off; run Tenko-Takeover\.ps1 -Reverse'
-        $calls = @($script:world.calls)
-        $off = [array]::IndexOf($calls, 'tenko|scopes-off')
-        $off | Should -BeGreaterThan ([array]::IndexOf($calls, 'tenko|task-complete'))
-        [array]::LastIndexOf($calls, 'dc1|serving=True') | Should -BeGreaterThan $off
-        $script:world.services.dc1.Serving | Should -BeTrue
-        $script:world.scopesOn | Should -BeFalse
-        $script:world.completeOk = 0
-        Invoke-FakeRun -Answers @('r') | Should -Be 5 -Because $script:lastError
-        $script:world.services.dc1.Serving | Should -BeTrue
-    }
-
-    It 'reverts and starts Windows again when Tenko''s job fails after its task was completed' {
-        $script:world.jobFailsAfter = $true
-        Invoke-FakeRun -Answers $script:FirstSitting | Should -Be 2
-        $script:lastError | Should -Match 'the takeover of 192\.0\.2\.0/24 ended failed after its task was completed: Windows answers every scope again'
-        $script:world.services.dc1.Serving | Should -BeTrue
-        $script:world.scopesOn | Should -BeFalse
-        @($script:world.calls | Where-Object { $_ -like '*|ReadAuthorization' }).Count | Should -Be 0 -Because 'nothing waits for a replica before Windows answers'
-    }
-
-    It 'takes a completion Tenko already made as made, and a job that already succeeded as completed' {
-        $script:world.completeThenFail = $true
+    It 'reads a pending barrier again in each later sitting, warns while a replica lags, and clears it once every controller shows it, without starting the window again' {
         Invoke-FakeRun -Answers $script:FirstSitting | Should -Be 3 -Because $script:lastError
-        $script:world.completes | Should -Be 1
-        $script:world.scopesOn | Should -BeTrue
-        # A record lost between the completion and the state file: the job's success counts.
-        Install-FakeWorld
-        $script:world.failAt = 'SetAuthorization'
-        Invoke-FakeRun -Answers $script:FirstSitting | Should -Be 2
         $path = Join-Path (Get-TkStateDir 'corp.example.test') 'state.json'
-        $data = ConvertFrom-TkJson -Chars ([System.IO.File]::ReadAllText($path)).ToCharArray()
-        $data.values.Remove('completed.takeover.192.0.2.0/24')
-        [System.IO.File]::WriteAllBytes($path, (ConvertTo-TkJsonByte $data))
-        Invoke-FakeRun -Answers @('c') | Should -Be 3 -Because $script:lastError
-        @($script:world.calls | Where-Object { $_ -eq 'tenko|task-complete' }).Count | Should -Be 1
-    }
-
-    It 'records a pending barrier beside the run''s marker, which a sitting without the state file offers to finish' {
-        $script:TkReplicaWaitSec = 0
-        try {
-            $script:world.staleReads = 1000
-            Invoke-FakeRun -Answers $script:FirstSitting 3>$null | Should -Be 3 -Because $script:lastError
-            $script:world.markerPending | Should -Be 'dc1.corp.example.test,dc2.corp.example.test'
-            Remove-Item -LiteralPath (Get-TkStateDir 'corp.example.test') -Recurse -Force
-            $script:world.staleReads = 0
-            $out = @(Invoke-FakeRun -Answers @('corp.example.test', 'y', 'y') 3>$null 6>&1)
-            ($out -join "`n") | Should -Match 'has a pending step: the removal of the DHCP authorization of dc1\.corp\.example\.test, dc2\.corp\.example\.test'
-            ($out -join "`n") | Should -Match 'the pending step is done'
-            $script:world.markerPending | Should -Be ''
-        } finally { $script:TkReplicaWaitSec = 300 }
-    }
-
-    It 'resumes inside the authorization barrier without completing Tenko''s task twice' {
-        $script:world.failAt = 'SetAuthorization'
-        Invoke-FakeRun -Answers $script:FirstSitting | Should -Be 2
-        $script:world.scopesOn | Should -BeTrue
-        Invoke-FakeRun -Answers @('c') | Should -Be 3 -Because $script:lastError
-        @($script:world.calls | Where-Object { $_ -eq 'tenko|task-complete' }).Count | Should -Be 1
-        $script:world.choices | Should -Be 0
-        @($script:world.authorized).Count | Should -Be 0
-    }
-
-    It 'ends the sitting with the barrier pending and a warning when a replica does not catch up, and a later sitting clears it' {
-        $script:TkReplicaWaitSec = 0
-        try {
-            $script:world.staleReads = 1000
-            $out = @(Invoke-FakeRun -Answers $script:FirstSitting 3>&1)
-            $out[-1] | Should -Be 3 -Because $script:lastError
-            $script:world.scopesOn | Should -BeTrue
-            @($out | Where-Object { $_ -is [System.Management.Automation.WarningRecord] } | ForEach-Object { $_.Message }) -join ' ' | Should -Match 'has not reached dc1\.corp\.example\.test, dc2\.corp\.example\.test yet'
-            @((Read-State).values.barrier_pending) | Should -Be @('dc1.corp.example.test', 'dc2.corp.example.test')
-            $script:world.staleReads = 0
-            $out = @(Invoke-FakeRun -Answers @('', '') 6>&1)
-            ($out -join "`n") | Should -Match 'Pending: the removal of the DHCP servers'' authorization has not reached'
-            ($out -join "`n") | Should -Match 'has now reached every controller'
-            @((Read-State).values.barrier_pending).Count | Should -Be 0
-        } finally { $script:TkReplicaWaitSec = 300 }
-    }
-
-    It 'turns Tenko''s scopes on again when the restart of Windows fails, so that one side serves' {
-        Invoke-FakeRun -Answers $script:FirstSitting | Should -Be 3 -Because $script:lastError
-        $script:world.restartFails = $true
-        $script:world.calls.Clear()
-        Invoke-FakeRun -Answers @('r') | Should -Be 2
-        $script:lastError | Should -Match "Tenko's scopes are on again"
-        $script:world.scopesOn | Should -BeTrue
-        $script:world.calls | Should -Contain 'tenko|scopes-on'
-    }
-
-    It 'stops the server that did restart before Tenko goes on again, when the other restart fails' {
-        Invoke-FakeRun -Answers $script:FirstSitting | Should -Be 3 -Because $script:lastError
-        $script:world.restartFailsOn = 'dc2'
-        $script:world.calls.Clear()
-        Invoke-FakeRun -Answers @('r') | Should -Be 2
-        $calls = @($script:world.calls)
-        $served = [array]::IndexOf($calls, 'dc1|serving=True')
-        $stopped = [array]::LastIndexOf($calls, 'dc1|StopDhcp')
-        $on = [array]::IndexOf($calls, 'tenko|scopes-on')
-        $served | Should -BeGreaterThan -1
-        $stopped | Should -BeGreaterThan $served
-        $on | Should -BeGreaterThan $stopped -Because 'Tenko goes on only once no Windows server serves'
-        $script:world.services.dc1.Status | Should -Be 'Stopped'
-        $script:world.services.dc1.Start | Should -Be 'Disabled'
-        @($script:world.authorized).Count | Should -Be 0 -Because 'the next reverse starts each server unauthorized again'
-        $script:world.restartFailsOn = ''
-        Invoke-FakeRun -Answers @('r') | Should -Be 5 -Because $script:lastError
-        $script:world.services.dc1.Serving | Should -BeTrue
-        $script:world.services.dc2.Serving | Should -BeTrue
-    }
-
-    It 'puts back the scopes already reverted when a later revert fails, with Windows stopped again' {
-        $script:world.twoScopes = $true
-        Invoke-FakeRun -Answers $script:FirstSitting | Should -Be 3 -Because $script:lastError
-        $script:world.revertFailAt = 2
-        $script:world.calls.Clear()
-        Invoke-FakeRun -Answers @('r') | Should -Be 2
-        $script:lastError | Should -Match "Tenko's revert failed"
-        @($script:world.calls | Where-Object { $_ -eq 'tenko|scopes-on' }).Count | Should -Be 1 -Because 'the one scope reverted is on again'
-        $script:world.calls | Should -Not -Contain 'dc1|serving=True'
-        $script:world.services.dc1.Status | Should -Be 'Stopped'
-        $script:world.revertFailAt = 0
-        Invoke-FakeRun -Answers @('r') | Should -Be 5 -Because $script:lastError
-    }
-
-    It 'tries the call that turns Tenko on again three times, then names what serves and the command that completes it' {
-        Invoke-FakeRun -Answers $script:FirstSitting | Should -Be 3 -Because $script:lastError
-        $script:world.restartFails = $true; $script:world.resumeFails = 'down'
-        Invoke-FakeRun -Answers @('r') | Should -Be 2
-        $script:world.resumeCalls | Should -Be 3
-        $script:lastError | Should -Match 'no server answers 192\.0\.2\.0/24 now, the Windows servers are stopped; run Tenko-Takeover\.ps1 -Reverse again once Tenko answers'
-        $script:world.services.dc1.Status | Should -Be 'Stopped'
-        $script:world.restartFails = $false; $script:world.resumeFails = ''
-        $script:world.calls.Clear()
-        Invoke-FakeRun -Answers @('r') | Should -Be 5 -Because $script:lastError
-        $calls = @($script:world.calls)
-        [array]::IndexOf($calls, 'tenko|scopes-on') | Should -BeLessThan ([array]::IndexOf($calls, 'dc1|serving=False')) -Because 'the next reverse turns Tenko on first'
-    }
-
-    It 'takes a refusal of that call as Tenko''s decision: no retry, and the next reverse brings Windows back without asking again' {
-        Invoke-FakeRun -Answers $script:FirstSitting | Should -Be 3 -Because $script:lastError
-        $script:world.restartFails = $true; $script:world.resumeFails = 'refuse'
-        Invoke-FakeRun -Answers @('r') | Should -Be 2
-        $script:world.resumeCalls | Should -Be 1
-        $script:lastError | Should -Match 'Tenko refused to turn 192\.0\.2\.0/24 on again .*make the Windows DHCP servers start again, then run Tenko-Takeover\.ps1 -Reverse'
-        $script:world.restartFails = $false
-        Invoke-FakeRun -Answers @('r') | Should -Be 5 -Because $script:lastError
-        $script:world.resumeCalls | Should -Be 1
-        $script:world.services.dc1.Serving | Should -BeTrue
-    }
-
-    It 'tells an ended session apart from a refusal: no permanent mark, and the next reverse asks Tenko again' {
-        Invoke-FakeRun -Answers $script:FirstSitting | Should -Be 3 -Because $script:lastError
-        $script:world.restartFails = $true; $script:world.resumeFails = 'session'
-        Invoke-FakeRun -Answers @('r') | Should -Be 2
-        $script:world.resumeCalls | Should -Be 1
-        $script:lastError | Should -Match 'the session with Tenko ended before it turned 192\.0\.2\.0/24 on again .*asks for a new approval'
-        (Read-State).values.Contains('refused.takeover.192.0.2.0/24') | Should -BeFalse
-        $script:world.restartFails = $false; $script:world.resumeFails = ''
-        Invoke-FakeRun -Answers @('r') | Should -Be 5 -Because $script:lastError
-        $script:world.resumeCalls | Should -Be 2 -Because 'the next sitting turns Tenko on first'
+        $state = Read-State
+        $state.values.barrier_pending = @('dc1.corp.example.test', 'dc2.corp.example.test')
+        [System.IO.File]::WriteAllBytes($path, (ConvertTo-TkJsonByte $state))
+        $script:world.marker.Run | Should -Be $state.id
+        $script:world.authorized.Clear()
+        $script:world.staleList = @('dc1', 'dc2')
+        $script:world.staleReads = 1000
+        $out = @(Invoke-FakeRun -Answers @('c') 3>&1 6>&1)
+        ($out -join "`n") | Should -Match 'Pending: the removal of the DHCP servers'' authorization has not reached dc1\.corp\.example\.test, dc2\.corp\.example\.test'
+        @($out | Where-Object { $_ -is [System.Management.Automation.WarningRecord] } | ForEach-Object { $_.Message }) -join ' ' | Should -Match 'has not reached dc1\.corp\.example\.test, dc2\.corp\.example\.test yet'
+        @((Read-State).values.barrier_pending) | Should -Be @('dc1.corp.example.test', 'dc2.corp.example.test')
+        $script:world.markerPending | Should -Be 'dc1.corp.example.test,dc2.corp.example.test'
+        $script:world.staleReads = 0
+        $script:world.tenkoCalls.Clear()
+        $out = @(Invoke-FakeRun -Answers @('c') 3>$null 6>&1)
+        ($out -join "`n") | Should -Match 'has now reached every controller'
+        @((Read-State).values.barrier_pending).Count | Should -Be 0
+        $script:world.markerPending | Should -Be ''
+        @($script:world.tenkoCalls | Where-Object { $_ -match '/takeover$' }) | Should -BeNullOrEmpty -Because 'the window''s jobs of this run were canceled, and a person replaces the window first'
     }
 
     It 'reads the replicas until they show the change, and judges the last read' {
-        $script:world.staleReads = 3
         Invoke-FakeRun -Answers $script:FirstSitting | Should -Be 3 -Because $script:lastError
-        @($script:world.calls | Where-Object { $_ -eq 'dc1|Replicate' }).Count | Should -BeGreaterThan 1
-    }
-
-    It 'finishes the check in a quiet network with the warning and the takeover recorded as unproven, and a later sitting says whether Tenko has answered since' {
-        $script:TkAckWaitSec = 0
-        try {
-            $script:world.acks = 0
-            $out = @(Invoke-FakeRun -Answers $script:FirstSitting 3>&1 6>&1)
-            $out[-1] | Should -Be 3 -Because $script:lastError
-            $text = @($out | Where-Object { $_ -is [System.Management.Automation.WarningRecord] } | ForEach-Object { $_.Message }) -join ' '
-            $text | Should -Match ([regex]::Escape($script:TkQuietText))
-            $text | Should -Match '87\.5 percent of the lease time.*ipconfig /renew.*or run -Reverse'
-            $text | Should -Match 'Not answered yet: 192\.0\.2\.0/24\.'
-            ($out -join "`n") | Should -Match "Tenko's scopes are on; not yet proven by an answered client: 192\.0\.2\.0/24"
-            ($out -join "`n") | Should -Not -Match 'Tenko serves the scopes'
-            (Read-State).steps['5.check'].state | Should -Be 'done'
-            @((Read-State).values.unproven) | Should -Be @('192.0.2.0/24')
-            $out = @(Invoke-FakeRun -Answers @('', '') 6>&1)
-            ($out -join "`n") | Should -Match 'Tenko reports no answered client yet for 192\.0\.2\.0/24'
-            @($script:world.prompts | Where-Object { $_ -match 'finish \(phase 6\)' })[-1] | Should -Match 'Tenko reports no answered client yet for 192\.0\.2\.0/24' -Because 'the finish names what is unproven, and does not refuse'
-            $script:world.acks = 2
-            $out = @(Invoke-FakeRun -Answers @('', '') 6>&1)
-            ($out -join "`n") | Should -Match 'Tenko reports that it has answered a client of every scope since the DHCP window'
-            (Read-State).values.Contains('unproven') | Should -BeFalse
-        } finally { $script:TkAckWaitSec = 300 }
-    }
-
-    It 'proves each scope on its own: the one with no answered client is named, and the record clears only when both are answered' {
-        $script:TkAckWaitSec = 0
-        try {
-            $script:world.twoScopes = $true
-            $script:world.acksByScope = @{ '192.0.2.0/24' = 3; '198.51.100.0/24' = 0 }
-            $out = @(Invoke-FakeRun -Answers $script:FirstSitting 3>&1)
-            $out[-1] | Should -Be 3 -Because $script:lastError
-            (@($out | Where-Object { $_ -is [System.Management.Automation.WarningRecord] } | ForEach-Object { $_.Message }) -join ' ') | Should -Match 'Not answered yet: 198\.51\.100\.0/24\.$'
-            @((Read-State).values.unproven) | Should -Be @('198.51.100.0/24')
-            # A counter that is not a number counts as not answered, and ends nothing.
-            $script:world.acksByScope['198.51.100.0/24'] = 'many'
-            $out = @(Invoke-FakeRun -Answers @('', '') 6>&1)
-            $out[-1] | Should -Be 3 -Because $script:lastError
-            @((Read-State).values.unproven) | Should -Be @('198.51.100.0/24')
-            $script:world.acksByScope['198.51.100.0/24'] = 1
-            [void](Invoke-FakeRun -Answers @('', ''))
-            (Read-State).values.Contains('unproven') | Should -BeFalse
-        } finally { $script:TkAckWaitSec = 300 }
-    }
-
-    It 'reads only the item of the scope''s own job, whatever the server lists first, and counts a scope without a job as unproven' {
-        $script:TkAckWaitSec = 0
-        try {
-            $script:world.acks = 0; $script:world.ignoreFilter = $true; $script:world.foreignFirst = $true
-            Invoke-FakeRun -Answers $script:FirstSitting 3>$null | Should -Be 3 -Because $script:lastError
-            @((Read-State).values.unproven) | Should -Be @('192.0.2.0/24') -Because 'another job''s counter is never this scope''s'
-        } finally { $script:TkAckWaitSec = 300 }
-        $state = @{ Data = @{ readings = [ordered]@{ dhcp = @([ordered]@{ scopes = @([ordered]@{ cidr = '198.51.100.0/24' }) }) }; jobs = [ordered]@{} } }
-        @(Get-TkUnproven -State $state) | Should -Be @('198.51.100.0/24')
-    }
-
-    It 'tells a node that reports no ACK counter apart from a counter of 0, and refuses two items of one job with exit 4' {
-        $script:TkAckWaitSec = 0
-        try {
-            # Right after the silence: the check stops and says which side serves.
-            $script:world.noCounterByJob = $true
-            Invoke-FakeRun -Answers $script:FirstSitting 3>$null | Should -Be 2
-            $script:lastError | Should -Match "Tenko's node does not report answered clients for 192\.0\.2\.0/24 \(its takeover has no ACK counter\).*Tenko's scopes are on and the Windows DHCP services are stopped: update the node, then run the script again, or run it with -Reverse"
-            (Read-State).steps['5.check'].state | Should -Be 'failed'
-            $script:world.services.dc1.Serving | Should -BeFalse
-            # A later sitting with no failed step reports it and goes on.
-            Install-FakeWorld
-            $script:world.acks = 0
-            Invoke-FakeRun -Answers $script:FirstSitting 3>$null | Should -Be 3 -Because $script:lastError
-            $script:world.noCounterByJob = $true
-            $out = @(Invoke-FakeRun -Answers @('', '') 3>&1 6>&1)
-            $out[-1] | Should -Be 3 -Because $script:lastError
-            (@($out | Where-Object { $_ -is [System.Management.Automation.WarningRecord] }).Message -join ' ') | Should -Match "does not report answered clients for 192\.0\.2\.0/24.*The scopes stay recorded as unproven\."
-            ($out -join "`n") | Should -Not -Match 'Tenko reports no answered client yet'
-            @((Read-State).values.unproven) | Should -Be @('192.0.2.0/24')
-        } finally { $script:TkAckWaitSec = 300 }
-        $job = '0190d1c2-0000-7000-8000-000000000001'
-        $state = @{ Data = @{ readings = [ordered]@{ dhcp = @([ordered]@{ scopes = @([ordered]@{ cidr = '192.0.2.0/24' }) }) }; jobs = [ordered]@{ 'takeover.192.0.2.0/24' = $job } } }
-        Mock Invoke-Tenko { [ordered]@{ items = @([ordered]@{ job = $job; acks = 0 }, [ordered]@{ job = $job; acks = 5 }) } }
-        $caught = $null
-        try { [void](Get-TkUnproven -State $state) } catch { $caught = $_.Exception }
-        $caught.Data['tk.exit'] | Should -Be 4
-        $caught.Message | Should -Match "lists the job $job of 192\.0\.2\.0/24 2 times"
-    }
-
-    It 'refuses with exit 4 a node that names one job for two scopes, while Windows still serves' {
-        $script:world.twoScopes = $true; $script:world.sameJob = $true
-        Invoke-FakeRun -Answers $script:FirstSitting | Should -Be 4
-        $script:lastError | Should -Match 'Tenko named the job \S+ for the takeover of 198\.51\.100\.0/24 and of 192\.0\.2\.0/24, so the script cannot prove each scope on its own\. Windows still serves\. Tenko may hold a takeover job for 198\.51\.100\.0/24 that this run did not record.*cancel it in Tenko before you run the script again'
-        $script:world.calls | Should -Not -Contain 'dc1|StopDhcp'
-        $script:world.services.dc1.Serving | Should -BeTrue
-    }
-
-    It 'refuses the DHCP window on a node that cannot report answered clients, before its question and any stop' {
-        $script:world.failRoute = 'takeover$'
-        Invoke-FakeRun -Answers $script:FirstSitting | Should -Be 2
-        $script:world.takeoverList = 'missing'
+        $readings = (Read-State).readings
         $script:world.calls.Clear()
-        Invoke-FakeRun -Answers @('c', 'Continue') | Should -Be 2
-        $script:lastError | Should -Match "this node's version of Tenko cannot report answered clients per takeover .*so the DHCP window is not started and Windows answers as before: update the node"
-        $script:world.choices | Should -Be 0
-        $script:world.calls | Should -Not -Contain 'dc1|StopDhcp'
-        $script:world.services.dc1.Serving | Should -BeTrue
-    }
-
-    It 'gives no warning when a client is answered within the wait' {
-        $out = @(Invoke-FakeRun -Answers $script:FirstSitting 3>&1)
-        $out[-1] | Should -Be 3 -Because $script:lastError
-        @($out | Where-Object { $_ -is [System.Management.Automation.WarningRecord] -and $_.Message -match 'has not answered a client yet' }) | Should -BeNullOrEmpty
-        (Read-State).values.Contains('unproven') | Should -BeFalse
+        $script:world.staleReads = 3
+        Write-TkAuthorization -Readings $readings -Servers @($readings.dhcp | ForEach-Object { $_.name }) -Authorized $false
+        @($script:world.calls | Where-Object { $_ -eq 'dc1|Replicate' }).Count | Should -BeGreaterThan 1
+        @($script:world.authorized).Count | Should -Be 0
     }
 
     It 'lets no confirmation of an earlier run in the same process stand for the next' {
@@ -2492,17 +2093,29 @@ Describe 'Tenko''s computer account' {
 }
 
 Describe 'Without Tenko' {
-    It 'reverses the Windows half after the confirmation and records Tenko''s half as pending' {
+    It 'refuses the reverse of the DHCP window without Tenko, which alone ends its jobs, and changes nothing' {
         Install-FakeWorld
         Invoke-FakeRun -Answers $script:FirstSitting | Should -Be 3 -Because $script:lastError
         $script:world.unreachable = $true
         $script:world.tenkoCalls.Clear()
-        $out = @(Invoke-FakeRun -Reverse -Answers @('corp.example.test') 3>&1)
-        $out[-1] | Should -Be 5 -Because $script:lastError
-        ($out | Where-Object { $_ -is [System.Management.Automation.WarningRecord] }).Message | Should -Match 'may still serve DHCP'
+        Invoke-FakeRun -Reverse -Answers @('corp.example.test') 3>$null | Should -Be 1
+        $script:lastError | Should -Match 'Tenko cannot be reached, and only Tenko ends the DHCP window''s jobs.*nothing was changed$'
         $script:world.tenkoCalls | Should -BeNullOrEmpty
         $script:world.services.dc1.Status | Should -Be 'Running'
-        @((Read-State).values['pending.5']).Count | Should -BeGreaterThan 0
+    }
+
+    It 'reverses the Windows half after the confirmation and records Tenko''s half as pending' {
+        Install-FakeWorld
+        Invoke-FakeRun -Answers $script:FirstSitting | Should -Be 3 -Because $script:lastError
+        Invoke-FakeRun -Reverse | Should -Be 5 -Because "the DHCP window is reversed ($script:lastError)"
+        $script:world.unreachable = $true
+        $script:world.tenkoCalls.Clear()
+        $out = @(Invoke-FakeRun -Reverse -Answers @('corp.example.test') 3>&1)
+        $out[-1] | Should -Be 5 -Because $script:lastError
+        @($out | Where-Object { $_ -is [System.Management.Automation.WarningRecord] } | ForEach-Object { $_.Message }) -join ' ' | Should -Match 'may still serve DHCP'
+        $script:world.tenkoCalls | Should -BeNullOrEmpty
+        $script:world.services.dc1.Status | Should -Be 'Running'
+        @((Read-State).values['pending.4']).Count | Should -BeGreaterThan 0
     }
 
     It 'refuses the Windows half alone with exit 1 when Tenko answers with another version, and changes nothing' {
@@ -2523,7 +2136,7 @@ Describe 'Without Tenko' {
         @(Get-WindowsChange).Count | Should -Be $changes
         Get-WindowsShape | Should -Be $shape
         $script:world.prompts.Count | Should -Be $prompts -Because 'no half reverse is offered'
-        (Read-State).values.Contains('pending.5') | Should -BeFalse
+        @((Read-State).values.Keys | Where-Object { $_ -like 'pending.*' }) | Should -BeNullOrEmpty
     }
 
     It 'sets every zone back from the freeze when it reverses the DNS window, and names each zone Tenko may still hold as primary' {

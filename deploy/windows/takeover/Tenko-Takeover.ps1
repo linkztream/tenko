@@ -88,7 +88,6 @@ $script:TkCompareReadMs = 150000           # one compare call: the route's own 1
 $script:TkHttpMaxBytes = 4MB               # an answer; resource bound, not a property of the data
 $script:TkJsonMaxDepth = 64
 $script:TkAckWaitSec = 300                 # the check waits 5 minutes for Tenko's first answer to a client
-$script:TkWindowHoldSec = 900              # the DNS window's confirmation stands for the DHCP window for 15 minutes
 $script:TkPasswordChangeSec = 600          # Tenko changes its account's password within 10 minutes
 $script:TkMinLeaseSec = 3600               # a scope under an hour refuses the DHCP window
 $script:TkPollSec = 5
@@ -105,7 +104,15 @@ $script:TkCompared = @('A', 'AAAA', 'CNAME', 'PTR', 'NS', 'MX', 'SRV', 'DHCID')
 # A zone's share of the DNS window's budget: the compare route's own 120 s deadline, the
 # transfer and the cmdlet read.
 $script:TkZoneBudgetSec = 150
-$script:TkResumeTries = 3                  # calls to turn Tenko's scopes on again before the run stops
+# The running file, whose SHA-256 the DHCP window's page prints.
+$script:TkScriptFile = $PSCommandPath
+# "Cancel all" waits at most one adoption's own limit for every job of the window to end.
+$script:TkCancelWaitSec = 600
+# An interface name that reaches the page's commands (no quote, $, backtick, ; or |).
+$script:TkAliasPattern = '^[A-Za-z0-9][A-Za-z0-9 ._()#-]{0,63}$'
+# The person to call, typed once at the DHCP window and printed on its page as text only.
+$script:TkContactName = '^[\p{L}0-9][\p{L}0-9 .,()-]{0,63}$'
+$script:TkContactPhone = '^[+0-9][0-9 ()-]{0,63}$'
 $script:TkGpoName = 'Tenko takeover: DNS client registration off'
 $script:TkMarkerKey = 'HKLM:\SOFTWARE\Tenko\Takeover'
 $script:TkMirrorAccount = 'tenko-mirror'
@@ -912,6 +919,8 @@ function Invoke-TkCall {
         $failure = [System.Exception]::new("Tenko refused $Method $Path with $($answer.Status) $($answer.Code): $($answer.Detail)$hint")
         $failure.Data['tk.status'] = [int]$answer.Status
         $failure.Data['tk.code'] = [string]$answer.Code
+        # The answer's params as data: the DHCP window reads params.reason and params.field.
+        $failure.Data['tk.params'] = Get-TkField $answer.Json 'params'
         throw $failure
     }
     return , $answer.Json
@@ -1578,6 +1587,27 @@ $script:TkRemote = @{
             if ($LASTEXITCODE -ne 0) { throw "the installer failed on this host (exit $LASTEXITCODE): $(@($failure)[-1])" }
         }
         @{ Task = ($null -ne (Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue)) }
+    }
+    ReadBinding           = {
+        # Each IPv4 interface the DHCP Server service may bind: its name, its address, whether it is bound.
+        Get-DhcpServerv4Binding | ForEach-Object { @{ Alias = [string]$_.InterfaceAlias; Address = [string]$_.IPAddress; Bound = [bool]$_.BindingState } }
+    }
+    ReadRebootPending     = {
+        # A restart the server waits for. Which keys say so is not measured in the lab yet:
+        # component servicing, Windows Update, and a file rename at the next start.
+        $session = Get-ItemProperty -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager' -Name PendingFileRenameOperations -ErrorAction SilentlyContinue
+        @{
+            Servicing = [bool](Test-Path -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending')
+            Update    = [bool](Test-Path -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired')
+            Rename    = ($null -ne $session -and @($session.PendingFileRenameOperations | Where-Object { $_ }).Count -gt 0)
+        }
+    }
+    WriteRestoreValues    = {
+        # The values the way back restores, as the script's own JSON text (data, never run),
+        # into the script's admin-only folder (made by ProtectDirectory first); read back whole.
+        param([string]$Path, [string]$Text)
+        Set-Content -LiteralPath $Path -Value $Text -Encoding ASCII -NoNewline
+        Get-Content -LiteralPath $Path -Raw
     }
     StartExporter         = {
         param([string]$TaskName)
@@ -2485,26 +2515,6 @@ function Get-TkZoneId {
     return $(if ($Item) { $null } else { '' })
 }
 
-function Wait-TkJob {
-    # A job of the run until it reaches a final state, or until a step waits for a person.
-    param([string]$Id, [string]$ManualKind)
-    if ($Id -cnotmatch $script:TkUuidPattern) { Exit-TkTakeover 4 'Tenko named a job that is not of the exact form' }
-    while ($true) {
-        $detail = Invoke-Tenko -Method GET -Path "/jobs/$Id"
-        $job = Get-TkField $detail 'job'
-        $state = [string](Get-TkField $job 'state')
-        if ($ManualKind) {
-            foreach ($step in @(Get-TkField $job 'steps')) {
-                if ([string](Get-TkField $step 'kind') -eq $ManualKind -and [string](Get-TkField (Get-TkField $step 'state') 'state') -eq 'waiting_for_manual') {
-                    return @{ State = $state; Step = [int](Get-TkField $step 'index') }
-                }
-            }
-        }
-        if ('succeeded', 'failed', 'rolled_back', 'canceled' -contains $state) { return @{ State = $state; Step = -1 } }
-        Start-Sleep -Seconds $script:TkPollSec
-    }
-}
-
 # ---------------------------------------------------------------------------------------
 # Phase 2: prepare, nothing served
 # ---------------------------------------------------------------------------------------
@@ -3028,7 +3038,7 @@ function Confirm-TkWindow {
     # Who started the window and the DHCP window's warning are part of the prompt itself, as
     # in the DHCP window's own choice, so that no redirection of the script's output hides
     # what the typed name approves.
-    $prompt = "The window was started by $by at $at, according to Tenko; next the DNS window (phase 4), then the DHCP window (phase 5).`n" + (Get-TkSilenceText -Readings $State.Data.readings) + "`nThis confirmation stands for the DHCP window too when its stop begins within 15 minutes; later, or in another sitting, it asks Abort or Continue.`nType the domain's name to start the DNS window and then the DHCP window"
+    $prompt = "The window was started by $by at $at, according to Tenko; next the DNS window (phase 4), then the DHCP window (phase 5).`n" + (Get-TkSilenceText -Readings $State.Data.readings) + "`nThe DHCP window asks again, with what Tenko could not adopt, before it changes anything.`nType the domain's name to start the DNS window and then the DHCP window"
     if (-not (Confirm-TkTyped $prompt $State.Data.domain)) { Exit-TkTakeover 3 'the window was not confirmed at the console; nothing was changed' }
     $script:TkWindowWatch = [System.Diagnostics.Stopwatch]::StartNew()
     return , $window
@@ -3803,19 +3813,11 @@ function Get-TkPhase4 {
     )
 }
 # ---------------------------------------------------------------------------------------
-# Phase 5: the DHCP window. Tenko holds the adopted leases before Windows is silent, and its
-# scopes go on in the step after; Windows is made silent by stopping the DHCP Server service
-# on both servers and removing both authorizations, read back on each controller.
+# Phase 5: the DHCP window. Tenko adopts each scope of the plan in a job that waits at its
+# silence step; the person confirms what Tenko could not adopt; the values the way back
+# restores are read and kept on each server, in the state file and on the page. This version
+# stops there: it cancels the window's jobs, and no Windows setting is changed.
 # ---------------------------------------------------------------------------------------
-
-function Show-TkRestoreLine {
-    param([System.Collections.IDictionary]$Readings)
-    Write-TkNote 'To bring a Windows DHCP server back by hand, run on it (or for it):'
-    foreach ($server in $Readings.dhcp) {
-        Write-TkNote "  Add-DhcpServerInDC -DnsName $($server.name) -IPAddress $($server.address)"
-        Write-TkNote "  Set-Service DHCPServer -StartupType Automatic; Start-Service DHCPServer    # on $($server.name)"
-    }
-}
 
 function Get-TkLaggingController {
     # The controllers whose own replica does not list exactly the given servers as authorized
@@ -3918,450 +3920,478 @@ function Get-TkSilenceText {
     $servers = @($Readings.dhcp | ForEach-Object { $_.name })
     $scopes = @($Readings.dhcp | ForEach-Object { $_.scopes } | ForEach-Object { $_.cidr } | Select-Object -Unique)
     return (@(
-            'The DHCP window makes these changes:'
-            "  1. The DHCP Server service is stopped and disabled on $($servers -join ' and ')."
-            "  2. Tenko starts answering $($scopes -join ', ') at once."
-            "  3. The servers' authorization in the directory is removed right after; it may take some minutes to reach every controller."
-            'To go back later, before the finish, run Tenko-Takeover.ps1 -Reverse: Tenko keeps answering until Windows answers again.'
+            'The DHCP window makes these changes, in this order:'
+            "  1. Tenko adopts $($scopes -join ', ') and holds each network in a job; Windows still answers."
+            "  2. $($servers -join ' and ') stop answering on the interfaces that serve these networks; for some minutes no server answers."
+            "  3. Tenko starts answering; then the DHCP Server service is stopped and disabled and the servers' authorization in the directory is removed."
+            'Until Tenko answers, a failure or -Reverse turns the same interfaces on again, so Windows answers as before.'
+            'This version of the script stops before step 2: it cancels the jobs of step 1, and Windows answers as before.'
         ) -join "`n")
 }
 
-function Confirm-TkSilence {
-    # The DHCP window's confirmation, right before anything is stopped: the DNS window's typed
-    # confirmation of this process stands for it within 15 minutes (a monotonic stopwatch,
-    # never a clock or a time from the state file); otherwise Abort, the default, or Continue.
-    param([System.Collections.IDictionary]$Readings)
-    if ($null -ne $script:TkWindowWatch -and $script:TkWindowWatch.Elapsed.TotalSeconds -le $script:TkWindowHoldSec) {
-        Write-TkNote "The DNS window's confirmation $([int]$script:TkWindowWatch.Elapsed.TotalMinutes) minutes ago stands for the DHCP window."
-        return $true
-    }
-    $message = (Get-TkSilenceText -Readings $Readings) + "`nAbort changes nothing."
-    return ((Read-TkChoice -Caption 'The DHCP window' -Message $message -Choices @('&Abort', '&Continue') -Default 0) -replace '&', '') -eq 'Continue'
+function Resume-TkSession {
+    # A session that ended while a prompt stood open (401): one new approval in this sitting,
+    # bound to the TLS root the run pinned. Any other failure goes on to the caller.
+    param([hashtable]$State, [System.Exception]$Failure)
+    if ([int]$Failure.Data['tk.status'] -ne 401) { throw $Failure }
+    $pinned = $script:TkConn.Pinned
+    $run = Request-TkApproval -Plan $State.Data.plan -Domain $State.Data.domain
+    if ($pinned -and $pinned -ne $script:TkConn.Pinned) { Exit-TkTakeover 4 'the new approval binds another TLS root than the run pinned' }
+    $State.Data.run = $run
+    Save-TkState $State
 }
 
-function Restore-TkWindowsSide {
-    # Tenko's side failed after the silence, while the Windows servers are stopped but still
-    # authorized: Tenko's completed takeovers reverted first, then Windows started again as it
-    # was, which answers at once; no replica is waited for. The last lines say which side
-    # answers each scope and what to run next.
-    param([hashtable]$State, [string]$Why)
-    $r = $State.Data.readings
-    $scopes = @($r.dhcp | ForEach-Object { $_.scopes } | ForEach-Object { $_.cidr } | Select-Object -Unique)
-    $completed = @($State.Data.values.Keys | Where-Object { $_ -like 'completed.*' })
-    if ($completed.Count -gt 0) {
-        try { Undo-TkTakeoverJob -State $State; Complete-TkRevert -State $State } catch {
-            throw "${Why}; Tenko's revert failed too ($($_.Exception.Message)): Tenko may still answer $(@($completed | ForEach-Object { $_.Substring(19) }) -join ', '), the Windows DHCP servers are stopped; run Tenko-Takeover.ps1 -Reverse once Tenko answers"
+function Read-TkRunView {
+    # The run view (C2). A refusal of 403 or 404 means the session or the run is gone.
+    param([hashtable]$State)
+    for ($renewed = $false; ; $renewed = $true) {
+        try { return , (Invoke-Tenko -Method GET -Path "/migrate/runs/$($State.Data.run)") } catch {
+            $status = [int]$_.Exception.Data['tk.status']
+            if ($status -eq 403 -or $status -eq 404) { Exit-TkTakeover 2 "Tenko no longer shows this run to the session ($(ConvertTo-TkSafeText $_.Exception.Message)): Windows serves; the window's jobs in Tenko end at their deadline; a person replaces the window in Tenko (the run's page), then runs the script again" -Named }
+            if ($renewed) { throw }
+            Resume-TkSession -State $State -Failure $_.Exception
         }
     }
-    Resume-TkWindowsDhcp -State $State
-    foreach ($key in @($State.Data.values.Keys | Where-Object { $_ -like 'completed.*' -or $_ -eq 'silenced' })) { $State.Data.values.Remove($key) }
-    Save-TkState $State
-    foreach ($scope in $scopes) { Write-TkNote "  ${scope}: Windows answers ($(@($r.dhcp | ForEach-Object { $_.name }) -join ', ')); Tenko is off" }
-    $next = $(if ($completed.Count -gt 0) { "run Tenko-Takeover.ps1 -Reverse, which undoes the window's takeover in Tenko, before the DHCP window again" } else { 'run Tenko-Takeover.ps1 again to retry the DHCP window, or -Reverse' })
-    throw "${Why}: Windows answers every scope again and Tenko is off; $next"
 }
 
-function Resume-TkWindowsDhcp {
-    # The Windows DHCP servers this run stopped, started again as the discovery read them,
-    # still authorized: they serve, and Tenko stays off.
-    param([hashtable]$State)
-    $r = $State.Data.readings
-    foreach ($server in $r.dhcp | Where-Object { @(Get-TkField $State.Data.values 'stopped') -contains $_.name }) {
-        Assert-TkRestoreValue -Readings $r -Value $server.service_start -Class discovered
-        $now = $null
-        try { $now = Invoke-TkRemote -Server $server.name -Name StartDhcp -Arguments @($server.service_start, $false) | Select-Object -Last 1 } catch { Write-Warning "the start of $($server.name) failed: $($_.Exception.Message)" }
-        if ($null -eq $now -or $now.Status -ne 'Running') { Write-Warning "$($server.name)'s DHCP Server service is not running again; start it there (Set-Service DHCPServer -StartupType $($server.service_start); Start-Service DHCPServer)" }
+function Test-TkTenkoSilent {
+    # Tenko is silent for one entry of the run view: its scope not enabled, its row in one of
+    # the listed states, and its job not waiting without a cancel. Anything else is not silent.
+    param([object]$Entry)
+    $enabled = Get-TkField $Entry 'scope_enabled'
+    if ($null -ne $enabled -and -not ($enabled -is [bool] -and -not $enabled)) { return $false }
+    $row = Get-TkField $Entry 'row_state'
+    if ($null -ne $row -and -not ($row -is [string] -and @('silencing', 'rolled_back', 'reverted') -ccontains $row)) { return $false }
+    $cancel = Get-TkField $Entry 'cancel_requested'
+    return -not ([string](Get-TkField $Entry 'state') -ceq 'waiting' -and -not ($cancel -is [bool] -and $cancel))
+}
+
+function Get-TkWindowJobId {
+    # The jobs of the window: those this run recorded and those the run view names.
+    param([hashtable]$State, [object]$View)
+    $ids = @(@($State.Data.values.Keys | Where-Object { $_ -like 'w.job.*' } | ForEach-Object { [string]$State.Data.values[$_] }) +
+        @(@(Get-TkField $View 'takeover') | ForEach-Object { [string](Get-TkField $_ 'job') }))
+    return @($ids | Where-Object { $_ -cmatch $script:TkUuidPattern } | Select-Object -Unique)
+}
+
+function Invoke-TkWindowCancel {
+    # Cancel all: each job of the window canceled (recorded, named by the run view, or named
+    # in Tenko's answer to the start), then the run view read until Tenko is silent for every
+    # entry, at most TkCancelWaitSec; otherwise the run stops naming the jobs still open.
+    # Windows is not changed here.
+    param([hashtable]$State, [object]$View, [string[]]$Named = @())
+    if ($null -eq $View) {
+        # No view at hand: read one for the jobs Tenko started; a failed read leaves the others.
+        try { $View = Read-TkRunView -State $State } catch { $View = $null }
     }
-    $State.Data.values.stopped = @()
+    $ids = @(@(Get-TkWindowJobId -State $State -View $View) + @($Named | Where-Object { $_ -cmatch $script:TkUuidPattern }) | Select-Object -Unique)
+    foreach ($id in $ids) {
+        for ($renewed = $false; ; $renewed = $true) {
+            try { [void](Invoke-Tenko -Method POST -Path "/jobs/$id/cancel" -Expect @(200, 202)); break } catch {
+                # A job that ended or that Tenko no longer holds: the run view decides.
+                if (@('jobs.invalid_transition', 'jobs.not_found') -ccontains [string]$_.Exception.Data['tk.code']) { break }
+                if (-not $renewed -and [int]$_.Exception.Data['tk.status'] -eq 401) { Resume-TkSession -State $State -Failure $_.Exception; continue }
+                Write-Warning "the cancel of the job $id failed: $(ConvertTo-TkSafeText $_.Exception.Message)"
+                break
+            }
+        }
+    }
+    for ($waited = 0; ; $waited += $script:TkPollSec) {
+        $open = @()
+        try {
+            $View = Read-TkRunView -State $State
+            $open = @(@(Get-TkField $View 'takeover') | Where-Object { -not (Test-TkTenkoSilent $_) } | ForEach-Object { "$(ConvertTo-TkSafeText (Get-TkField $_ 'scope')) (job $(ConvertTo-TkSafeText (Get-TkField $_ 'job')))" })
+        } catch {
+            if ($_.Exception.Data.Contains('tk.exit')) { throw }
+            $why = ConvertTo-TkSafeText $_.Exception.Message
+            $open = @(Get-TkWindowJobId -State $State -View $null | ForEach-Object { "job $_ (Tenko did not answer: $why)" })
+        }
+        if ($open.Count -eq 0) { return }
+        if ($waited -ge $script:TkCancelWaitSec) {
+            Exit-TkTakeover 2 "the window's jobs were canceled, but Tenko does not show them ended within $($script:TkCancelWaitSec / 60) minutes: $($open -join ', '). Windows serves, and Tenko holds these networks until each job has ended; run the script again later" -Named
+        }
+        Start-Sleep -Seconds $script:TkPollSec
+    }
+}
+
+function Save-TkWindowJob {
+    # The window's jobs as Tenko named them: each scope of the plan once, each job of UUID
+    # form and named once. Anything else cancels what Tenko started and stops with 4.
+    param([hashtable]$State, [object[]]$Jobs)
+    $plan = @($State.Data.plan.scopes)
+    $seen = @{}
+    $why = ''
+    foreach ($item in $Jobs) {
+        $scope = [string](Get-TkField $item 'scope')
+        $id = [string](Get-TkField $item 'job')
+        if ($id -cnotmatch $script:TkUuidPattern) { $why = 'a job that is not of the exact form' }
+        elseif ($plan -cnotcontains $scope) { $why = "a network outside the plan ($(ConvertTo-TkSafeText $scope))" }
+        elseif ($seen.ContainsKey($scope) -or @($seen.Values) -ccontains $id) { $why = "a network or a job twice ($scope)" }
+        else { $seen[$scope] = $id }
+    }
+    if (-not $why -and $seen.Count -ne $plan.Count) { $why = "no job for $(@($plan | Where-Object { -not $seen.ContainsKey($_) }) -join ', ')" }
+    if ($why) {
+        Invoke-TkWindowCancel -State $State -View $null -Named @($Jobs | ForEach-Object { [string](Get-TkField $_ 'job') })
+        Exit-TkTakeover 4 "Tenko answered the start of the DHCP window with $why; its jobs are canceled and Windows serves: a person replaces the window in Tenko (the run's page) before the next try" -Named
+    }
+    foreach ($scope in $plan) { $State.Data.values["w.job.$scope"] = $seen[$scope] }
     Save-TkState $State
+}
+
+function Invoke-TkWindowStart {
+    # W2: the start of the window's jobs (C1), sent again only as Tenko's rows say.
+    param([hashtable]$State)
+    $ever = @($State.Data.values.Keys | Where-Object { $_ -like 'w.job.*' }).Count + @(@(Get-TkField $State.Data.values 'w.old_windows') | Where-Object { $_ }).Count -gt 0
+    $conflicts = 0
+    for ($try = 1; ; $try++) {
+        $failure = $null
+        try {
+            $answer = Invoke-Tenko -Method POST -Path "/migrate/runs/$($State.Data.run)/takeover" -Expect @(200, 202)
+            Save-TkWindowJob -State $State -Jobs @(Get-TkField $answer 'jobs')
+            return
+        } catch {
+            if ($_.Exception.Data.Contains('tk.exit')) { throw }
+            $failure = $_.Exception
+        }
+        $status = [int]$failure.Data['tk.status']
+        $code = [string]$failure.Data['tk.code']
+        $text = ConvertTo-TkSafeText $failure.Message
+        if ($status -eq 409 -and $code -ceq 'auth.conflict') {
+            if (++$conflicts -le 3) { continue }
+            Invoke-TkWindowCancel -State $State -View $null
+            Exit-TkTakeover 2 "Tenko's run changed while the DHCP window started, four times ($text): the window's jobs are canceled and Windows serves; a person replaces the window in Tenko (the run's page), then runs the script again" -Named
+        }
+        if ($status -eq 409 -and $code -ceq 'migrate.takeover.running' -and [string](Get-TkField $failure.Data['tk.params'] 'reason') -ceq 'done') {
+            Exit-TkTakeover 1 "Tenko already holds a network of this plan from an earlier window ($text): revert the earlier window first; nothing of the DHCP window was changed"
+        }
+        if ($status -eq 501) { Exit-TkTakeover 1 "this node's version of Tenko cannot run the DHCP window ($text); nothing of the DHCP window was changed" }
+        if ($status -ge 400 -and $status -lt 500) {
+            if (-not $ever) { Exit-TkTakeover 1 "Tenko refused the start of the DHCP window ($text); nothing of the DHCP window was changed" }
+            Invoke-TkWindowCancel -State $State -View $null
+            Exit-TkTakeover 2 "Tenko refused the start of the DHCP window ($text): the window's jobs are canceled and Windows serves; a person replaces the window in Tenko (the run's page), then runs the script again" -Named
+        }
+        # No answer, or one of 5xx: the run view says whether the start was made.
+        for ($look = 1; $look -le $(if ($try -gt 3) { 2 } else { 1 }); $look++) {
+            if ($look -gt 1) { Start-Sleep -Seconds $script:TkPollSec }
+            $listed = @(@(Get-TkField (Read-TkRunView -State $State) 'takeover') | Where-Object { [string](Get-TkField $_ 'job') -cmatch $script:TkUuidPattern })
+            if ($listed.Count -gt 0) { Save-TkWindowJob -State $State -Jobs $listed; return }
+        }
+        if ($try -gt 3) { Exit-TkTakeover 1 "Tenko did not start the DHCP window ($text), and its run shows no job of it; nothing of the DHCP window was changed" }
+        Start-Sleep -Seconds $script:TkPollSec
+    }
+}
+
+function Wait-TkWindowJob {
+    # W3: the run view until every job of the window waits at its silence step without a
+    # cancel. Job states come from the run view alone. Returns the last view.
+    param([hashtable]$State)
+    $again = 'a person replaces the window in Tenko (the run''s page), then runs the script again'
+    for ($waited = 0; ; $waited += $script:TkPollSec) {
+        $view = Read-TkRunView -State $State
+        $entries = @(Get-TkField $view 'takeover')
+        $bad = @()
+        $pending = 0
+        foreach ($key in @($State.Data.values.Keys | Where-Object { $_ -like 'w.job.*' })) {
+            $entry = @($entries | Where-Object { [string](Get-TkField $_ 'job') -ceq [string]$State.Data.values[$key] }) | Select-Object -First 1
+            $jobState = [string](Get-TkField $entry 'state')
+            $cancel = Get-TkField $entry 'cancel_requested'
+            if ($null -eq $entry -or $jobState -ceq 'missing' -or @('succeeded', 'failed', 'rolled_back', 'canceled') -ccontains $jobState -or $null -ne (Get-TkField $entry 'error_code')) {
+                $bad += "$($key.Substring(6)) ($(if ($null -eq $entry) { 'not listed' } else { "$(ConvertTo-TkSafeText $jobState) $(ConvertTo-TkSafeText (Get-TkField $entry 'error_code'))".Trim() }))"
+            } elseif (-not ($jobState -ceq 'waiting' -and [string](Get-TkField $entry 'step') -ceq '3' -and $cancel -is [bool] -and -not $cancel)) { $pending++ }
+        }
+        if ($bad.Count -gt 0) {
+            Invoke-TkWindowCancel -State $State -View $view
+            Exit-TkTakeover 2 "Tenko's job of $($bad -join ', ') does not wait at its silence step: the window's jobs are canceled and Windows serves; $again" -Named
+        }
+        if ($pending -eq 0) { return , $view }
+        if ($waited -ge $script:TkCancelWaitSec) {
+            Invoke-TkWindowCancel -State $State -View $view
+            Exit-TkTakeover 2 "Tenko's jobs did not reach their silence step within $($script:TkCancelWaitSec / 60) minutes: they are canceled and Windows serves; $again" -Named
+        }
+        Start-Sleep -Seconds $script:TkPollSec
+    }
+}
+
+function Read-TkSkippedPage {
+    # One page of the window's skipped items (C3); a session that ended gets a new approval.
+    param([hashtable]$State, [string]$Query)
+    for ($renewed = $false; ; $renewed = $true) {
+        try { return , (Invoke-Tenko -Method GET -Path "/migrate/runs/$($State.Data.run)/skipped?$Query") } catch {
+            if ($renewed -or $_.Exception.Data.Contains('tk.exit')) { throw }
+            Resume-TkSession -State $State -Failure $_.Exception
+        }
+    }
+}
+
+function Get-TkOwnedOther {
+    # Every item Tenko skipped because another source owns it, over all pages. A cursor Tenko
+    # refuses is read again from the first page once; a second refusal cancels the window.
+    param([hashtable]$State, [long]$Total)
+    for ($start = 1; ; $start++) {
+        $items = [System.Collections.Generic.List[object]]::new()
+        $cursors = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
+        $cursor = ''
+        try {
+            while ($true) {
+                $page = Read-TkSkippedPage -State $State -Query "code=migrate.skip.owned_other&limit=1000$(if ($cursor) { "&cursor=$([uri]::EscapeDataString($cursor))" })"
+                foreach ($item in @(Get-TkField $page 'items')) { $items.Add($item) }
+                $cursor = [string](Get-TkField $page 'next')
+                if ($items.Count -gt $Total -or $cursor.Length -gt 4096 -or ($cursor -and -not $cursors.Add($cursor))) {
+                    Invoke-TkWindowCancel -State $State -View $null
+                    Exit-TkTakeover 4 "Tenko's list of skipped items is longer than its count ($Total), or names a page twice: the window's jobs are canceled and Windows serves; a person replaces the window in Tenko before the next try" -Named
+                }
+                if (-not $cursor) { return $items.ToArray() }
+            }
+        } catch {
+            if ($_.Exception.Data.Contains('tk.exit') -or [int]$_.Exception.Data['tk.status'] -ne 400 -or [string](Get-TkField $_.Exception.Data['tk.params'] 'field') -cne 'cursor') { throw }
+            if ($start -ge 2) {
+                Invoke-TkWindowCancel -State $State -View $null
+                Exit-TkTakeover 2 "Tenko refused its own page of skipped items twice ($(ConvertTo-TkSafeText $_.Exception.Message)): the window's jobs are canceled and Windows serves; a person replaces the window in Tenko (the run's page), then runs the script again" -Named
+            }
+        }
+    }
+}
+
+function Confirm-TkSkipped {
+    # W4: what Tenko could not adopt, with the silence text, in one prompt; Abort the default.
+    param([hashtable]$State, [object]$View)
+    $skipped = Get-TkField $View 'skipped'
+    $total = [long]0
+    [void][long]::TryParse([string](Get-TkField $skipped 'total'), [ref]$total)
+    $byCode = Get-TkField $skipped 'by_code'
+    $lines = @("Tenko could not adopt $total items of these networks.")
+    if ($byCode -is [System.Collections.IDictionary]) { foreach ($code in @($byCode.Keys | Sort-Object)) { $lines += "  $(ConvertTo-TkSafeText $code): $(ConvertTo-TkSafeText $byCode[$code])" } }
+    else { $lines += '  cause missing: Tenko does not say why for some of them.' }
+    $first = Read-TkSkippedPage -State $State -Query 'limit=1000'
+    $unknown = [long]0
+    if ([long]::TryParse([string](Get-TkField $first 'unknown'), [ref]$unknown) -and $unknown -gt 0) { $lines += "  cause missing: $unknown items." }
+    $owned = @(Get-TkOwnedOther -State $State -Total $total)
+    if ($owned.Count -gt 0) { $lines += 'Owned by another source, so Tenko leaves them as they are:' }
+    foreach ($item in $owned) { $lines += "  $(ConvertTo-TkSafeText (Get-TkField $item 'scope')) $(ConvertTo-TkSafeText (Get-TkField $item 'item'))" }
+    $message = ($lines -join "`n") + "`n" + (Get-TkSilenceText -Readings $State.Data.readings) + "`nAbort changes nothing in Windows and cancels the window's jobs in Tenko."
+    if (((Read-TkChoice -Caption 'The DHCP window' -Message $message -Choices @('&Abort', '&Continue') -Default 0) -replace '&', '') -ne 'Continue') {
+        Invoke-TkWindowCancel -State $State -View $View
+        Exit-TkTakeover 3 'aborted; a person replaces the window in Tenko before the next try. Windows serves as before' -Named
+    }
+    $State.Data.values['w.confirmed'] = $true
+    Save-TkState $State
+}
+
+function Get-TkBoundInterface {
+    # A server's interfaces bound for DHCP, each name of the exact form; '' or why not.
+    param([string]$Server)
+    $bound = @(Invoke-TkRemote -Server $Server -Name ReadBinding | Where-Object { $_.Bound -eq $true } | ForEach-Object { [ordered]@{ alias = [string]$_.Alias; address = [string]$_.Address } })
+    $parsed = $null
+    if ($bound.Count -eq 0) { return @{ Bound = $bound; Why = "$Server serves DHCP on no interface" } }
+    foreach ($entry in $bound) {
+        if ($entry.alias -cnotmatch $script:TkAliasPattern) { return @{ Bound = $bound; Why = "$Server has an interface whose name the page cannot carry ($(ConvertTo-TkSafeText $entry.alias)): rename it to letters, digits, spaces and . _ ( ) # - only" } }
+        if (-not [System.Net.IPAddress]::TryParse($entry.address, [ref]$parsed) -or $parsed.AddressFamily -ne 'InterNetwork' -or $parsed.ToString() -cne $entry.address) { return @{ Bound = $bound; Why = "$Server names an interface address that is not of the exact form" } }
+    }
+    return @{ Bound = $bound; Why = '' }
+}
+
+function Read-TkContact {
+    # The person to call, typed once: printed on the page as text, never part of a command.
+    param([hashtable]$State)
+    if ($null -ne (Get-TkField $State.Data.values 'w.contact')) { return }
+    $name = (Read-TkAnswer 'The person to call during the DHCP window: name').Trim()
+    $phone = (Read-TkAnswer 'Their phone number').Trim()
+    if ($name -cnotmatch $script:TkContactName -or $phone -cnotmatch $script:TkContactPhone) { Exit-TkTakeover 1 'the DHCP window needs a person to call, by name (letters, digits, spaces and . , ( ) -) and phone (digits, spaces, + ( ) -), each at most 64 characters; nothing of the DHCP window was changed' }
+    $State.Data.values['w.contact'] = [ordered]@{ name = $name; phone = $phone }
+    Save-TkState $State
+}
+
+function Format-TkPageCommand {
+    # A command line of the page, after its server's label; too wide, the command stands alone.
+    param([string]$Label, [string]$Command)
+    if ("     ${Label}: $Command".Length -le 90) { return "     ${Label}: $Command" }
+    return @("     ${Label}:", "       $Command")
+}
+
+function Get-TkWindowPage {
+    # The page of the DHCP window (its form in README.md): every value of this run filled in.
+    param([hashtable]$State, [string]$Stamp)
+    $d = $State.Data
+    $version = $(if ($script:TkVersion) { $script:TkVersion } else { 'unreleased' })
+    $hash = (ConvertTo-TkHex (Get-TkSha256 ([System.IO.File]::ReadAllBytes($script:TkScriptFile)))).ToUpperInvariant()
+    $node = [string]$d.tenko.node
+    $nodeHost = [string]$d.tenko.host
+    $admin = [System.Environment]::MachineName
+    $contact = Get-TkField $d.values 'w.contact'
+    $servers = @($d.readings.dhcp)
+    $label = @{}
+    foreach ($server in $servers) { $label[$server.name] = $server.name.Split('.')[0].ToUpperInvariant() }
+    $lines = [System.Collections.Generic.List[string]]::new()
+    $lines.Add("TENKO DHCP WINDOW: KEEP THIS PAGE UNTIL THE RUN'S PAGE IN TENKO SHOWS THIS RUN CLOSED")
+    $lines.Add("Run $($d.run), window $Stamp, script $version")
+    $lines.Add("CALL WHEN UNSURE, AND CHANGE NOTHING: $($contact.name), phone $($contact.phone).")
+    $lines.Add('Networks, with the Windows DHCP servers that served them before the window:')
+    foreach ($cidr in @($d.plan.scopes)) {
+        $network, $prefix = $cidr.Split('/')
+        $holders = @($servers | Where-Object { @($_.scopes | ForEach-Object { $_.cidr }) -contains $cidr } | ForEach-Object {
+                $bound = @(@((Get-TkField $d.values "w.bindings.$($_.name)").bound) | Where-Object { $_ -and (Test-TkInNetwork -Address $_.address -Network $network -Prefix ([int]$prefix)) })
+                "$($label[$_.name]) $(if ($bound.Count -gt 0) { $bound[0].address } else { $_.address })"
+            })
+        $lines.Add("   $($cidr.PadRight(17)) $($holders -join ', ')")
+    }
+    $lines.Add("Tenko runs on $node. It may serve other networks too; those are NOT part of this run.")
+    $lines.Add('DHCPServer "Running" does not mean that Windows serves: the bindings decide.')
+    $lines.Add('A. ALWAYS FIRST: RUN THE SCRIPT AGAIN. It reads both sides, decides and acts.')
+    $lines.Add("   On $admin as a Domain Admin, PowerShell as administrator, paste the")
+    $lines.Add('   start line of Start-Tenko.txt; it checks and runs Tenko-Takeover.ps1.')
+    $lines.Add("   $admin lost: on another domain computer, script $version from Tenko's release page.")
+    $lines.Add('   Get-FileHash Tenko-Takeover.ps1 must show this SHA-256, else do not run it:')
+    $lines.Add("     $hash")
+    $lines.Add("   Then: Tenko-Takeover.ps1 -TakeOver $($d.run)")
+    $lines.Add('   It asks for an approval: a Tenko administrator signs in to Tenko and gives it.')
+    $lines.Add('   Add -Reverse only when the on-call says so. Do what the script prints.')
+    $lines.Add('   Go to part B only when, on a client in EACH network above, ipconfig /renew ends')
+    $lines.Add('   with an error (unable to contact your DHCP server), AND the script cannot run,')
+    $lines.Add('   or cannot reach Tenko, or says that Tenko serves.')
+    $lines.Add('   Only some clients or some networks fail: call.')
+    $lines.Add('B. BY HAND: RENEW FAILS IN EVERY NETWORK AND THE SCRIPT DOES NOT HELP. Start at B1.')
+    $lines.Add("B1 Stop Tenko's DHCP: it stops for EVERY network on $node. Call first. No answer: go on")
+    $lines.Add("   only if renew fails in Tenko's other networks too; else change nothing, keep calling.")
+    $lines.Add("   A Linux node: on $nodeHost as root (console or SSH):")
+    $lines.Add('     sudo /usr/local/sbin/tenko dhcp shutdown')
+    $lines.Add("   Proof: ss -Hulpn 'sport = :67' prints nothing. (If it waits over a minute: Ctrl+C.)")
+    $lines.Add("   A Windows node: on $nodeHost, PowerShell as administrator:")
+    $lines.Add('     & "C:\Program Files\Tenko\tenko.exe" dhcp shutdown')
+    $lines.Add('   Proof: Get-NetUDPEndpoint -LocalPort 67 -ErrorAction SilentlyContinue prints nothing.')
+    $lines.Add('   No login, or the proof prints a line: power the node off and disconnect its network.')
+    $lines.Add('   No proof, no B2.')
+    $lines.Add('B2 Windows on. PowerShell as administrator, on each server named below. B2 uses each')
+    $lines.Add("   server's own address, not the network addresses above.")
+    $lines.Add('   Only where Get-Service DHCPServer shows Stopped:')
+    foreach ($server in $servers) { foreach ($line in @(Format-TkPageCommand $label[$server.name] "Add-DhcpServerInDC -DnsName $($server.name) -IPAddress $($server.address)")) { $lines.Add($line) } }
+    $lines.Add('     (Add-DhcpServerInDC needs an Enterprise Admin.)')
+    $lines.Add('     Then:  Set-Service DHCPServer -StartupType Automatic; Start-Service DHCPServer')
+    $lines.Add('   Each:  Set-DhcpServerSetting -ConflictDetectionAttempts 2')
+    foreach ($server in $servers) {
+        $aliases = @(@((Get-TkField $d.values "w.bindings.$($server.name)").bound) | Where-Object { $_ } | ForEach-Object { "'$($_.alias)'" })
+        foreach ($line in @(Format-TkPageCommand $label[$server.name] "Set-DhcpServerv4Binding -InterfaceAlias $($aliases -join ',') -BindingState `$true")) { $lines.Add($line.Substring(2)) }
+    }
+    $lines.Add('   Proof on each: Get-DhcpServerv4Binding shows True for these names. An error: call now.')
+    $lines.Add('B3 A client in each network: ipconfig /renew works; ipconfig /all names a server above.')
+    $lines.Add('B4 Tape this to the node, its VM, snapshots and backup. Tell the on-call what you did:')
+    $lines.Add('   "WINDOWS SERVES DHCP. Start this node, its backup, a snapshot or a replacement ONLY')
+    $lines.Add("   with its network disconnected. At its console first: B1's stop; its proof prints")
+    $lines.Add('   nothing. Then connect it and run the script, part A."')
+    return $lines.ToArray()
+}
+
+function Save-TkRestoreValue {
+    # W5: each server's bound interfaces, address and start type, and the leases Windows holds,
+    # read and kept: in the state file, on each server, and on the page.
+    param([hashtable]$State, [string]$Stamp)
+    $r = $State.Data.readings
+    # Written once: never again after the window changed a binding.
+    $fixed = @($State.Data.values.Keys | Where-Object { $_ -like 'w.silencing.*' }).Count -gt 0
+    foreach ($server in $r.dhcp) {
+        $read = Get-TkBoundInterface -Server $server.name
+        if ($read.Why) {
+            Invoke-TkWindowCancel -State $State -View $null
+            Exit-TkTakeover 2 "$($read.Why); the window's jobs are canceled and Windows serves: fix it on that server, then a person replaces the window in Tenko (the run's page) and runs the script again" -Named
+        }
+        $start = [string](Invoke-TkRemote -Server $server.name -Name ReadDhcpService | Select-Object -Last 1 | ForEach-Object { $_.Start })
+        if ($start -cnotmatch '^[A-Za-z]{1,32}$') { throw "$($server.name) names its DHCP Server service's start type in a form the script does not know" }
+        $parsed = $null
+        if (-not [System.Net.IPAddress]::TryParse([string]$server.address, [ref]$parsed) -or $parsed.ToString() -cne [string]$server.address) { throw "the recorded address of $($server.name) is not an address of its exact form" }
+        if (-not $fixed) { $State.Data.values["w.bindings.$($server.name)"] = [ordered]@{ bound = $read.Bound; address = $server.address; start_type = $start } }
+    }
+    # The pairs Windows holds, read once: all reads first, saved only when every one succeeded.
+    if (-not $State.Data.values.Contains('leases')) {
+        $pairs = [ordered]@{}
+        foreach ($server in $r.dhcp) {
+            foreach ($scope in $server.scopes) {
+                $pairs["$($server.name)|$($scope.id)"] = @(Invoke-TkRemote -Server $server.name -Name ReadLeases -Arguments @($scope.id) | ForEach-Object { [ordered]@{ ip = $_.Ip; client = $_.Client } })
+            }
+        }
+        $State.Data.values.leases = $pairs
+    }
+    Save-TkState $State
+    foreach ($server in $r.dhcp) {
+        $kept = $State.Data.values["w.bindings.$($server.name)"]
+        $text = [System.Text.Encoding]::ASCII.GetString((ConvertTo-TkJsonByte ([ordered]@{ run = $State.Data.run; window = $Stamp; server = $server.name; bound = $kept.bound; address = $kept.address; start_type = $kept.start_type })))
+        $dir = Protect-TkRemoteDirectory -Server $server.name -Below @('takeover')
+        $back = [string](Invoke-TkRemote -Server $server.name -Name WriteRestoreValues -Arguments @("$dir\restore-$($State.Data.run)-$Stamp.json", $text) | Select-Object -Last 1)
+        if ($back -cne $text) { throw "$($server.name) does not read back the restore values written to $dir" }
+    }
+    $page = Get-TkWindowPage -State $State -Stamp $Stamp
+    $path = Join-Path $State.Dir "window-$($State.Data.run).txt"
+    [System.IO.File]::WriteAllText($path, (($page -join "`r`n") + "`r`n"), [System.Text.UTF8Encoding]::new($false))
+    foreach ($line in $page) { Write-TkNote $line }
+    $message = "Print this page or copy it off this machine now ($path): a person without it changes nothing during the window.`nAbort changes nothing in Windows and cancels the window's jobs in Tenko."
+    if (((Read-TkChoice -Caption 'The page of the DHCP window' -Message $message -Choices @('&Abort', '&Continue') -Default 0) -replace '&', '') -ne 'Continue') {
+        Invoke-TkWindowCancel -State $State -View $null
+        Exit-TkTakeover 3 'aborted; a person replaces the window in Tenko before the next try. Windows serves as before' -Named
+    }
+}
+
+function Test-TkWindowNoticed {
+    # Whether the window went past its notice: from then on only a later version reverses it.
+    param([System.Collections.IDictionary]$Values)
+    return @($Values.Keys | Where-Object { $_ -eq 'w.noticed' -or $_ -like 'w.silencing.*' }).Count -gt 0
 }
 
 function Get-TkPhase5 {
     param([hashtable]$State)
     $r = $State.Data.readings
-    $names = @($r.dhcp | ForEach-Object { $_.name })
     return , @(
         @{ Name = 'refusals'
             Do = {
+                # W1: nothing is sent to Tenko and no server changed before all of these pass.
                 if (@($r.window_refusals).Count -gt 0) { Exit-TkTakeover 1 "the DHCP window is refused: $(@($r.window_refusals) -join '; ')" }
-            }
-        }
-        @{ Name = 'takeover'
-            Do = {
                 foreach ($server in $r.dhcp) {
-                    foreach ($scope in $server.scopes) {
-                        $key = "takeover.$($scope.cidr)"
-                        if (Get-TkField $State.Data.jobs $key) { continue }
-                        $job = Invoke-Tenko -Method POST -Path "/migrate/mirrors/$($State.Data.mirrors[$server.name])/scopes/$($scope.cidr -replace '/', '%2F')/takeover"
-                        $id = [string](Get-TkField $job 'id')
-                        $same = @($State.Data.jobs.Keys | Where-Object { $_ -like 'takeover.*' -and [string]$State.Data.jobs[$_] -ceq $id })
-                        if ($same.Count -gt 0) { Exit-TkTakeover 4 "Tenko named the job $id for the takeover of $($scope.cidr) and of $($same[0].Substring(9)), so the script cannot prove each scope on its own. Windows still serves. Tenko may hold a takeover job for $($scope.cidr) that this run did not record, waiting at its manual step: cancel it in Tenko before you run the script again, since completing it would turn Tenko on beside Windows" }
-                        $State.Data.jobs[$key] = $id
-                        Save-TkState $State
-                    }
+                    $pending = Invoke-TkRemote -Server $server.name -Name ReadRebootPending | Select-Object -Last 1
+                    if ($null -eq $pending -or $pending.Servicing -or $pending.Update -or $pending.Rename) { Exit-TkTakeover 1 "$($server.name) waits for a restart (or does not say whether it does): restart it before the DHCP window; nothing of the DHCP window was changed" }
+                    $read = Get-TkBoundInterface -Server $server.name
+                    if ($read.Why) { Exit-TkTakeover 1 "$($read.Why); nothing of the DHCP window was changed" }
                 }
-                foreach ($server in $r.dhcp) { [void](Invoke-TkRemote -Server $r.mirror_host.name -Name StartExporter -Arguments @("Tenko DHCP mirror $($server.name.Split('.')[0])")) }
+                Read-TkContact -State $State
             }
-            # Windows still serves here unless the silence ran, whose reverse comes first.
-            Undo = { Undo-TkTakeoverJob -State $State; Complete-TkRevert -State $State }
         }
-        @{ Name = 'silence'
+        @{ Name = 'window'
             Do = {
-                # The confirmation; the silence read back; Tenko's scopes on at once; then the
-                # authorizations removed, whose read-back may stay pending. Each part recorded,
-                # so a resume goes on where the last sitting stopped and asks nothing twice.
-                $waits = @{}
-                foreach ($key in @($State.Data.jobs.Keys | Where-Object { $_ -like 'takeover.*' })) {
-                    if ((Get-TkField $State.Data.values "completed.$key") -eq $true) { continue }
-                    $waits[$key] = Wait-TkJob -Id $State.Data.jobs[$key] -ManualKind 'migrate.takeover.silence'
-                    # A sitting that ended between a completion and its record: that job is done.
-                    if ($waits[$key].Step -lt 0 -and $waits[$key].State -eq 'succeeded' -and (Get-TkField $State.Data.values 'silenced') -eq $true) {
-                        $State.Data.values["completed.$key"] = $true
-                        Save-TkState $State
-                        $waits.Remove($key)
-                        continue
-                    }
-                    if ($waits[$key].Step -lt 0) { throw "the takeover job of $($key.Substring(9)) ended $($waits[$key].State) before Windows was made silent" }
+                $view = Read-TkRunView -State $State
+                $started = [string](Get-TkField (Get-TkField $view 'window') 'started_at')
+                $at = [datetime]::MinValue
+                if ($started -cnotmatch '^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d{1,9})?(Z|[+-]\d\d:\d\d)$' -or -not [datetime]::TryParse($started, [System.Globalization.CultureInfo]::InvariantCulture, [System.Globalization.DateTimeStyles]'AdjustToUniversal, AssumeUniversal', [ref]$at)) {
+                    Invoke-TkWindowCancel -State $State -View $view
+                    Exit-TkTakeover 2 "Tenko shows no started window of the exact form for this run: Windows serves; a person replaces the window in Tenko (the run's page), then runs the script again" -Named
                 }
-                $State.Data.values.method = 'stop'
-                # The pairs Windows holds, read once: all reads first, saved only when every
-                # one succeeded, never read again on a resume.
-                if (-not $State.Data.values.Contains('leases')) {
-                    $pairs = [ordered]@{}
-                    foreach ($server in $r.dhcp) {
-                        foreach ($scope in $server.scopes) {
-                            $pairs["$($server.name)|$($scope.id)"] = @(Invoke-TkRemote -Server $server.name -Name ReadLeases -Arguments @($scope.id) | ForEach-Object { [ordered]@{ ip = $_.Ip; client = $_.Client } })
-                        }
-                    }
-                    $State.Data.values.leases = $pairs
-                    Save-TkState $State
+                $stamp = $at.ToString("yyyyMMdd'T'HHmmss'Z'", [System.Globalization.CultureInfo]::InvariantCulture)
+                # A window a person replaced: the jobs of the earlier one are kept apart.
+                $known = [string](Get-TkField $State.Data.values 'w.window')
+                if ($known -and $known -cne $started) {
+                    $keys = @($State.Data.values.Keys | Where-Object { $_ -like 'w.job.*' })
+                    $State.Data.values['w.old_windows'] = @(@(Get-TkField $State.Data.values 'w.old_windows') | Where-Object { $_ }) + @([ordered]@{ window = $known; jobs = @($keys | ForEach-Object { $State.Data.values[$_] }) })
+                    foreach ($key in @($keys) + 'w.confirmed') { $State.Data.values.Remove($key) }
                 }
-                # Tenko never goes on while a Windows server of the pair may still answer: both
-                # silences read back first, or both servers started again and Tenko left off.
-                if ((Get-TkField $State.Data.values 'silenced') -eq $true -and $waits.Count -gt 0) {
-                    # A resume reads each service again before Tenko goes on: one that answers
-                    # again (a policy, a console) is stopped and disabled again.
-                    try {
-                        foreach ($server in $r.dhcp) {
-                            $now = Invoke-TkRemote -Server $server.name -Name ReadDhcpService | Select-Object -Last 1
-                            if ($now.Status -ne 'Stopped' -or $now.Start -ne 'Disabled' -or $now.Listening -ne 0) { $now = Invoke-TkRemote -Server $server.name -Name StopDhcp | Select-Object -Last 1 }
-                            if ($now.Status -ne 'Stopped' -or $now.Start -ne 'Disabled' -or $now.Listening -ne 0) { throw "$($server.name) is not silent: the service is $($now.Status), start $($now.Start), $($now.Listening) listeners on UDP 67" }
-                        }
-                    } catch {
-                        $why = $_.Exception.Message
-                        Resume-TkWindowsDhcp -State $State
-                        $State.Data.values.Remove('silenced')
-                        Save-TkState $State
-                        throw "the silence of the Windows DHCP servers was not read back again ($why): they are started again as they were and answer, and Tenko's scopes stay off"
-                    }
-                }
-                if ((Get-TkField $State.Data.values 'silenced') -ne $true) {
-                    # The proof of the window's last step, asked before any question or stop.
-                    Assert-TkTakeoverList -Code 2
-                    if (-not (Confirm-TkSilence -Readings $r)) { Exit-TkTakeover 3 'the DHCP window was aborted at the console; nothing of it was changed, Windows answers as before' }
-                    Show-TkRestoreLine $r
-                    try {
-                        foreach ($server in $r.dhcp) {
-                            # Recorded before the stop: a later sitting does not read a server that may be stopped.
-                            if (@(Get-TkField $State.Data.values 'stopped') -notcontains $server.name) { $State.Data.values.stopped = @(@(Get-TkField $State.Data.values 'stopped') | Where-Object { $_ }) + $server.name; Save-TkState $State }
-                            $now = Invoke-TkRemote -Server $server.name -Name StopDhcp | Select-Object -Last 1
-                            if ($now.Status -ne 'Stopped' -or $now.Start -ne 'Disabled' -or $now.Listening -ne 0) { throw "$($server.name) is not silent: the service is $($now.Status), start $($now.Start), $($now.Listening) listeners on UDP 67" }
-                        }
-                    } catch {
-                        $why = $_.Exception.Message
-                        Resume-TkWindowsDhcp -State $State
-                        throw "the silence of the Windows DHCP servers was not read back ($why): they are started again as they were and answer, and Tenko's scopes stay off"
-                    }
-                    $State.Data.values.silenced = $true
-                    Save-TkState $State
-                }
-                # Tenko's side failing after the silence leaves no server: Windows is started
-                # again (still authorized), Tenko's completed takeovers reverted first.
-                foreach ($key in @($waits.Keys)) {
-                    for ($try = 1; ; $try++) {
-                        try {
-                            [void](Invoke-Tenko -Method POST -Path "/jobs/$($State.Data.jobs[$key])/steps/$($waits[$key].Step)/complete" -Body ([ordered]@{ note = "Windows silent: DHCPServer stopped and disabled on $($names -join ', '), read back; the authorizations are removed next" }))
-                            break
-                        } catch {
-                            $why = $_.Exception.Message
-                            # Only Tenko's answer, or its absence, is Tenko's side failing.
-                            if ($why -notmatch '^(Tenko refused |the connection to Tenko failed|TLS to |Tenko at |Tenko''s answer)') { throw }
-                            # A completion already made (a sitting that ended before its record) is one.
-                            if ($why -match '^Tenko refused \S+ \S+ with 409') { break }
-                            if ($try -ge $script:TkResumeTries) { Restore-TkWindowsSide -State $State -Why "Tenko did not complete the takeover of $($key.Substring(9)) ($why)" }
-                            Start-Sleep -Seconds $script:TkPollSec
-                        }
-                    }
-                    $State.Data.values["completed.$key"] = $true
-                    Save-TkState $State
-                }
-                foreach ($key in @($State.Data.jobs.Keys | Where-Object { $_ -like 'takeover.*' })) {
-                    $done = Wait-TkJob -Id $State.Data.jobs[$key]
-                    if ($done.State -ne 'succeeded') { Restore-TkWindowsSide -State $State -Why "the takeover of $($key.Substring(9)) ended $($done.State) after its task was completed" }
-                }
-                $State.Data.values.deauthorized = $names
+                $State.Data.values['w.window'] = $started
                 Save-TkState $State
-                Sync-TkBarrier -State $State -Remove
+                if (@($State.Data.values.Keys | Where-Object { $_ -like 'w.job.*' }).Count -eq 0) {
+                    Invoke-TkWindowStart -State $State
+                    foreach ($server in $r.dhcp) { [void](Invoke-TkRemote -Server $r.mirror_host.name -Name StartExporter -Arguments @("Tenko DHCP mirror $($server.name.Split('.')[0])")) }
+                }
+                $view = Wait-TkWindowJob -State $State
+                if ((Get-TkField $State.Data.values 'w.confirmed') -ne $true) { Confirm-TkSkipped -State $State -View $view }
+                Save-TkRestoreValue -State $State -Stamp $stamp
+                Invoke-TkWindowCancel -State $State -View $null
+                Exit-TkTakeover 3 "this version stops before the notice: the window's jobs in Tenko are canceled and no Windows setting was changed, so Windows serves as before. The page and the restore values stay; a person replaces the window in Tenko (the run's page) before a later version of this script runs it" -Named
             }
             Undo = {
-                # Tenko serves until Windows is ready: each stopped service started while its
-                # server is not authorized (it serves nobody, its cmdlets answer), the leases
-                # written and read back, the authorization added and read back on each
-                # controller; only then Tenko silent and Windows restarted to serve. A failure
-                # after Tenko went silent leaves one side for every scope: the Windows servers
-                # stopped and disabled again and read back, then Tenko's scopes on again.
-                $stopped = @(@(Get-TkField $State.Data.values 'stopped') | Where-Object { $_ })
-                $down = @(@($stopped) + @(Get-TkField $State.Data.values 'deauthorized') | Where-Object { $_ } | Select-Object -Unique)
-                # An earlier sitting that stopped after Tenko went silent: that state first.
-                if (@(Get-TkResumable -State $State).Count -gt 0) {
-                    Suspend-TkWindowsDhcp -State $State -Servers $down -Why 'an earlier sitting stopped after Tenko went silent'
-                    Resume-TkTakeoverJob -State $State
-                }
-                # Each server starts unauthorized: its authorization read first, removed if there.
-                if ($stopped.Count -gt 0 -and -not (Test-TkAuthorization -Readings $r -Servers $stopped -Authorized $false)) {
-                    $State.Data.values.deauthorized = $down
-                    Save-TkState $State
-                    Write-TkAuthorization -Readings $r -Servers $stopped -Authorized $false
-                }
-                foreach ($server in $r.dhcp | Where-Object { $stopped -contains $_.name }) {
-                    Assert-TkRestoreValue -Readings $r -Value $server.service_start -Class discovered
-                    $now = Invoke-TkRemote -Server $server.name -Name StartDhcp -Arguments @($server.service_start, $false) | Select-Object -Last 1
-                    if ($now.Status -ne 'Running') { throw "$($server.name)'s DHCP Server service is $($now.Status) after the start; Tenko still serves" }
-                }
-                Write-TkLeaseBack -State $State
-                if ($down.Count -gt 0) { Write-TkAuthorization -Readings $r -Servers $down -Authorized $true }
-                # A revert that fails puts back what was reverted: Windows is not restarted then,
-                # so a silent scope would have no server.
-                try { Undo-TkTakeoverJob -State $State } catch { Restore-TkTenkoSide -State $State -Servers $down -Why "Tenko's revert failed ($($_.Exception.Message))" }
-                foreach ($server in $r.dhcp | Where-Object { $down -contains $_.name }) {
-                    $now = $null
-                    try { $now = Invoke-TkRemote -Server $server.name -Name StartDhcp -Arguments @($server.service_start, $true) | Select-Object -Last 1 } catch { Write-Warning "the restart of $($server.name) failed: $($_.Exception.Message)" }
-                    if ($null -eq $now -or $now.Status -ne 'Running' -or -not $now.Authorized) {
-                        Restore-TkTenkoSide -State $State -Servers $down -Why "$($server.name) did not serve after its restart (service $(if ($null -ne $now) { $now.Status } else { 'unknown' }), event 1044 $(if ($null -ne $now -and $now.Authorized) { 'read' } else { 'not read' }))"
-                    }
-                }
-                $State.Data.values.stopped = @()
-                $State.Data.values.deauthorized = @()
-                foreach ($key in @($State.Data.values.Keys | Where-Object { $_ -like 'completed.*' -or $_ -eq 'silenced' -or $_ -eq 'barrier_pending' -or $_ -eq 'unproven' })) { $State.Data.values.Remove($key) }
-                Complete-TkRevert -State $State
-            }
-        }
-        @{ Name = 'check'
-            Do = {
-                Sync-TkBarrier -State $State
-                # Tenko's ACK counters: a client answered within five minutes of its scopes on. A
-                # quiet network may show none yet: the takeover is then done and unproven.
-                $watch = [System.Diagnostics.Stopwatch]::StartNew()
-                $unproven = @(Get-TkUnproven -State $State)
-                while ($unproven.Count -gt 0) {
-                    if ($watch.Elapsed.TotalSeconds -gt $script:TkAckWaitSec) {
-                        Write-Warning "$($script:TkQuietText) Not answered yet: $($unproven -join ', ')."
-                        $State.Data.values.unproven = $unproven
-                        Save-TkState $State
-                        break
-                    }
-                    Start-Sleep -Seconds $script:TkPollSec
-                    $unproven = @(Get-TkUnproven -State $State)
-                }
-                if ($unproven.Count -gt 0) { Write-TkNote "Tenko's scopes are on; not yet proven by an answered client: $($unproven -join ', '). The parallel period starts: the exporter's tasks keep running and read nothing; a push from them now is the alarm." }
-                else { Write-TkNote 'Tenko serves the scopes. The parallel period starts: the exporter''s tasks keep running and read nothing; a push from them now is the alarm.' }
+                # Before the notice Tenko holds the networks only in its jobs: all canceled and
+                # read back silent. Windows was not changed.
+                if (Test-TkWindowNoticed $State.Data.values) { Exit-TkTakeover 1 'the reverse of the DHCP window comes with the next version of this script; nothing was changed' }
+                if ($script:TkOffline) { Exit-TkTakeover 1 "Tenko cannot be reached, and only Tenko ends the DHCP window's jobs; the window changed nothing in Windows. Run -Reverse again once Tenko answers; nothing was changed" }
+                Invoke-TkWindowCancel -State $State -View $null
             }
         }
     )
 }
 
 $script:TkQuietText = 'Tenko has not answered a client yet. That is normal in a quiet network: a client that holds a lease asks its old server directly until 87.5 percent of the lease time has passed, and only new, restarted or reconnecting clients ask openly. To prove it now, run ipconfig /renew on any client of the scope and look at the lease it gets. If a client that asks gets no answer, check the relay or the listener, or run -Reverse.'
-
-function Get-TkUnproven {
-    # The scopes whose takeover Tenko reports no answered client for yet: only the item whose
-    # job is that scope's own counts, and anything but an ACK counter greater than zero, a
-    # missing item or a scope without a job counts as not answered. An item without a counter
-    # is a node that does not report answered clients, and two items of one job are refused.
-    param([hashtable]$State)
-    foreach ($cidr in @($State.Data.readings.dhcp | ForEach-Object { $_.scopes } | ForEach-Object { $_.cidr } | Select-Object -Unique)) {
-        $job = [string](Get-TkField $State.Data.jobs "takeover.$cidr")
-        if (-not $job) { $cidr; continue }
-        $items = @(@(Get-TkField (Invoke-Tenko -Method GET -Path "/migrate/takeovers?job=$job") 'items') | Where-Object { [string](Get-TkField $_ 'job') -ceq $job })
-        if ($items.Count -gt 1) { Exit-TkTakeover 4 "Tenko lists the job $job of $cidr $($items.Count) times in its takeover list, so the script cannot tell which ACK counter is the scope's" }
-        if ($items.Count -eq 0) { $cidr; continue }
-        $value = Get-TkField $items[0] 'acks'
-        # Read only once Windows is silent: the check step and the sittings after it.
-        if ($null -eq $value) { throw "Tenko's node does not report answered clients for $cidr (its takeover has no ACK counter), so the script cannot tell a quiet network from a scope that no server answers. Tenko's scopes are on and the Windows DHCP services are stopped: update the node, then run the script again, or run it with -Reverse" }
-        $acks = [long]0
-        if (-not [long]::TryParse([string]$value, [ref]$acks) -or $acks -le 0) { $cidr }
-    }
-}
-
-function Assert-TkTakeoverList {
-    # Windows is made silent only on a node that can report answered clients: its takeover
-    # list answers, and every item carries a job and an ACK counter. Anything else refuses.
-    param([int]$Code)
-    $why = ''
-    try {
-        $answer = Invoke-TkCall -Method GET -Path '/migrate/takeovers' -Expect @(200)
-        $items = @(Get-TkField $answer 'items')
-        if (-not ($answer -is [System.Collections.IDictionary]) -or -not $answer.Contains('items')) { $why = 'its takeover list is not a list of items' }
-        elseif (@($items | Where-Object { -not ($_ -is [System.Collections.IDictionary]) -or -not [string](Get-TkField $_ 'job') -or $null -eq (Get-TkField $_ 'acks') }).Count -gt 0) { $why = 'its takeover list has an item without a job or an ACK counter' }
-    } catch { $why = ConvertTo-TkSafeText $_.Exception.Message }
-    if ($why) {
-        Exit-TkTakeover $Code "this node's version of Tenko cannot report answered clients per takeover ($why), so the DHCP window is not started and Windows answers as before: $(if ($Code -eq 1) { 'no DNS or DHCP setting was changed; this run''s marker on the PDC emulator stays, so run the script again from this machine once the node serves the takeover list' } else { 'update the node, then run the script again to resume, or run it with -Reverse' })"
-    }
-}
-
-function Undo-TkTakeoverJob {
-    # Tenko's revert of each takeover: its scopes silent. Recorded as reverting; final only
-    # once Windows serves (Complete-TkRevert).
-    param([hashtable]$State)
-    $r = $State.Data.readings
-    foreach ($key in @($State.Data.jobs.Keys | Where-Object { $_ -like 'takeover.*' })) {
-        if ((Get-TkField $State.Data.values "reverted.$key") -eq $true -or (Get-TkField $State.Data.values "reverting.$key") -eq $true) { continue }
-        if ($script:TkOffline) { $script:TkPending += "revert $($key.Substring(9))"; continue }
-        $cidr = $key.Substring(9)
-        $server = $r.dhcp | Where-Object { @($_.scopes | ForEach-Object { $_.cidr }) -contains $cidr } | Select-Object -First 1
-        $job = Invoke-Tenko -Method POST -Path "/migrate/mirrors/$($State.Data.mirrors[$server.name])/scopes/$($cidr -replace '/', '%2F')/revert"
-        $done = Wait-TkJob -Id ([string](Get-TkField $job 'id'))
-        if ($done.State -ne 'succeeded') { throw "the revert of $cidr ended $($done.State): Tenko's scopes may still answer, so Windows is not restarted" }
-        $State.Data.values["reverting.$key"] = $true
-        Save-TkState $State
-    }
-}
-
-function Get-TkResumable {
-    # The takeovers Tenko reverted for a reverse that has not finished, and has not refused
-    # to turn on again.
-    param([hashtable]$State)
-    return @($State.Data.jobs.Keys | Where-Object { (Get-TkField $State.Data.values "reverting.$_") -eq $true -and (Get-TkField $State.Data.values "refused.$_") -ne $true })
-}
-
-function Suspend-TkWindowsDhcp {
-    # The Windows DHCP servers a reverse started, stopped and disabled again and read back.
-    param([hashtable]$State, [string[]]$Servers, [string]$Why)
-    foreach ($server in $State.Data.readings.dhcp | Where-Object { $Servers -contains $_.name }) {
-        $now = $null
-        try { $now = Invoke-TkRemote -Server $server.name -Name StopDhcp | Select-Object -Last 1 } catch { Write-Warning "the stop of $($server.name) failed: $($_.Exception.Message)" }
-        if ($null -eq $now -or $now.Status -ne 'Stopped' -or $now.Start -ne 'Disabled' -or $now.Listening -ne 0) {
-            throw "${Why}; $($server.name) is not read back as stopped, so Tenko's scopes stay off while it may serve: stop it there (Stop-Service DHCPServer; Set-Service DHCPServer -StartupType Disabled), then run Tenko-Takeover.ps1 -Reverse again"
-        }
-    }
-}
-
-function Resume-TkTakeoverJob {
-    # Tenko's scopes on again for a reverse that cannot finish, the Windows servers stopped.
-    # An unanswered call is tried again; a refusal is Tenko's decision and stands.
-    param([hashtable]$State)
-    foreach ($key in @(Get-TkResumable -State $State)) {
-        $cidr = $key.Substring(9)
-        if ($script:TkOffline) { $script:TkPending += "resume $cidr"; continue }
-        for ($try = 1; ; $try++) {
-            try {
-                foreach ($item in @(Get-TkField (Invoke-Tenko -Method GET -Path "/migrate/takeovers?job=$($State.Data.jobs[$key])") 'items')) {
-                    $id = [string](Get-TkField $item 'id')
-                    if ($id -cmatch $script:TkUuidPattern) { [void](Invoke-Tenko -Method POST -Path "/migrate/takeovers/$id/resume") }
-                }
-                break
-            } catch {
-                $why = $_.Exception.Message
-                # Only a refusal that names the takeover is Tenko's decision about it; a session
-                # that ended or a route this session may not call is not.
-                if ($why -match '^Tenko refused \S+ \S+ with 401') {
-                    throw "the session with Tenko ended before it turned $cidr on again ($why): no server answers $cidr now, the Windows servers are stopped; run Tenko-Takeover.ps1 -Reverse again, which asks for a new approval and then turns Tenko's scopes on first"
-                }
-                if ($why -match '^Tenko refused \S+ \S+ with 4\d\d migrate\.takeover\.') {
-                    $State.Data.values["refused.$key"] = $true
-                    Save-TkState $State
-                    throw "Tenko refused to turn $cidr on again ($why): no server answers $cidr now; make the Windows DHCP servers start again, then run Tenko-Takeover.ps1 -Reverse, which brings Windows back without asking Tenko again"
-                }
-                if ($why -match '^Tenko refused \S+ \S+ with 4\d\d') {
-                    throw "Tenko did not take the call that turns $cidr on again ($why): no server answers $cidr now, the Windows servers are stopped; run Tenko-Takeover.ps1 -Reverse again once the node takes it, it turns Tenko's scopes on first"
-                }
-                if ($try -ge $script:TkResumeTries) { throw "Tenko did not answer the call that turns $cidr on again ($why): no server answers $cidr now, the Windows servers are stopped; run Tenko-Takeover.ps1 -Reverse again once Tenko answers, it turns Tenko's scopes on first" }
-                Start-Sleep -Seconds $script:TkPollSec
-            }
-        }
-        $State.Data.values.Remove("reverting.$key")
-        Save-TkState $State
-    }
-}
-
-function Restore-TkTenkoSide {
-    # A reverse that cannot finish leaves one side for every scope: the Windows servers it
-    # started stopped and disabled again, read back, then Tenko's scopes on again, then their
-    # authorizations removed again (the second barrier; the next reverse checks it first).
-    # Where Tenko refused before to turn on again, Windows is the only side and stays.
-    param([hashtable]$State, [string[]]$Servers, [string]$Why)
-    $reverting = @($State.Data.jobs.Keys | Where-Object { (Get-TkField $State.Data.values "reverting.$_") -eq $true })
-    if ($reverting.Count -gt 0 -and @(Get-TkResumable -State $State).Count -eq 0) {
-        throw "${Why}: Tenko refused earlier to turn its scopes on again, so the Windows servers are left as they are; make them serve, then run Tenko-Takeover.ps1 -Reverse again"
-    }
-    Suspend-TkWindowsDhcp -State $State -Servers $Servers -Why $Why
-    Resume-TkTakeoverJob -State $State
-    try { Write-TkAuthorization -Readings $State.Data.readings -Servers $Servers -Authorized $false } catch { Write-Warning "the authorizations of $($Servers -join ', ') are not read back as removed yet ($($_.Exception.Message)); the services are stopped and disabled, and the next reverse removes them first" }
-    throw "${Why}: the Windows DHCP servers are stopped and disabled again and Tenko's scopes are on again; run Tenko-Takeover.ps1 -Reverse again once the cause is fixed"
-}
-
-function Complete-TkRevert {
-    param([hashtable]$State)
-    foreach ($key in @($State.Data.jobs.Keys | Where-Object { (Get-TkField $State.Data.values "reverting.$_") -eq $true })) {
-        $State.Data.values.Remove("reverting.$key")
-        $State.Data.values.Remove("refused.$key")
-        $State.Data.values["reverted.$key"] = $true
-    }
-    Save-TkState $State
-}
-
-function Write-TkLeaseBack {
-    # Only addresses, client identifiers and ends, inside the pool, outside the exclusions and
-    # others' reservations, the end bounded by the scope's lease time, the count by the pool.
-    # The pairs read before the stop come first; nothing from Tenko but these three values.
-    # Each written address is read back.
-    param([hashtable]$State)
-    $r = $State.Data.readings
-    $ids = @($r.dhcp | ForEach-Object { $_.scopes } | ForEach-Object { $_.id } | Select-Object -Unique)
-    foreach ($id in $ids) {
-        $holders = @($r.dhcp | Where-Object { @($_.scopes | ForEach-Object { $_.id }) -contains $id })
-        $server = $holders[0]
-        $scope = @($server.scopes | Where-Object { $_.id -eq $id })[0]
-        $start = ConvertTo-TkUInt32 $scope.start
-        $end = ConvertTo-TkUInt32 $scope.end
-        $excluded = @($scope.exclusions | ForEach-Object { $a, $b = $_.Split('-'); , @((ConvertTo-TkUInt32 $a), (ConvertTo-TkUInt32 $b)) })
-        $reserved = @{}
-        foreach ($reservation in $scope.reservations) { $reserved[$reservation.ip] = $reservation.client }
-        $leases = [ordered]@{}
-        foreach ($holder in $holders) {
-            foreach ($pair in @(Get-TkField (Get-TkField $State.Data.values 'leases') "$($holder.name)|$id")) { if ($pair -and -not $leases.Contains($pair.ip)) { $leases[$pair.ip] = [ordered]@{ client = $pair.client; seconds = $scope.lease_secs } } }
-        }
-        $mirror = $State.Data.mirrors[$server.name]
-        $tenko = $null
-        try { $tenko = Invoke-Tenko -Method GET -Path "/dhcp/leases?scope=$($scope.cidr -replace '/', '%2F')&mirror=$mirror" } catch { Write-Warning "Tenko's leases of $($scope.cidr) could not be read: $($_.Exception.Message); only the pairs read before the stop are written" }
-        $items = @(Get-TkField $tenko 'items')
-        if ($items.Count -gt ($end - $start + 1)) { Exit-TkTakeover 4 "Tenko names $($items.Count) leases for $($scope.cidr), more than its pool of $($end - $start + 1) addresses holds" }
-        foreach ($item in $items) {
-            $ip = [string](Get-TkField $item 'ip')
-            $client = ([string](Get-TkField $item 'client_id')).ToLowerInvariant()
-            $seconds = [long](Get-TkField $item 'remaining_secs')
-            if ($leases.Contains($ip)) { continue }
-            # The canonical dotted form only, so that every comparison below is exact.
-            $parsed = $null
-            if (-not [System.Net.IPAddress]::TryParse($ip, [ref]$parsed) -or $parsed.AddressFamily -ne 'InterNetwork' -or $ip -cne $parsed.ToString() -or $client -notmatch '^([0-9a-f]{2}-){1,31}[0-9a-f]{2}$') { continue }
-            $leases[$ip] = [ordered]@{ client = $client; seconds = [math]::Min([math]::Max($seconds, 0), $scope.lease_secs) }
-        }
-        $write = @()
-        foreach ($ip in $leases.Keys) {
-            $value = ConvertTo-TkUInt32 $ip
-            if ($value -lt $start -or $value -gt $end) { continue }
-            if (@($excluded | Where-Object { $value -ge $_[0] -and $value -le $_[1] }).Count -gt 0) { continue }
-            if ($reserved.ContainsKey($ip) -and $reserved[$ip] -ne $leases[$ip].client) { continue }
-            $write += @{ Ip = $ip; Client = $leases[$ip].client; Seconds = [int]$leases[$ip].seconds }
-        }
-        # Windows accepts a written lease and does not replicate it: each server on its own.
-        foreach ($holder in $holders) {
-            $conflict = [math]::Max(1, [int](Get-TkField $holder 'conflict'))
-            $present = @(Invoke-TkRemote -Server $holder.name -Name WriteLeases -Arguments @($id, $write, $conflict))
-            $missing = @($write | Where-Object { $present -notcontains $_.Ip })
-            if ($missing.Count -gt 0) { throw "$($holder.name) does not list $($missing.Count) of the leases written (first $($missing[0].Ip)); Tenko still serves" }
-        }
-    }
-}
 
 # ---------------------------------------------------------------------------------------
 # Phase 6: the finish, after the parallel period. The DHCP Server service is never started,
@@ -4498,6 +4528,18 @@ function Invoke-TkPhase {
     Invoke-TkStepList -State $State -Phase $Phase -Steps $steps
 }
 
+function Assert-TkWindowApi {
+    # C0: the run view of a node that serves the DHCP window names its jobs and its skipped
+    # items. An older node is refused before phase 2 changes anything.
+    param([hashtable]$State)
+    $why = ''
+    try {
+        $view = Invoke-Tenko -Method GET -Path "/migrate/runs/$($State.Data.run)"
+        if (-not ($view -is [System.Collections.IDictionary]) -or -not $view.Contains('takeover') -or -not $view.Contains('skipped') -or $view['takeover'] -isnot [array]) { $why = 'its run view names no jobs of a DHCP window or no skipped items' }
+    } catch { if ($_.Exception.Data.Contains('tk.exit')) { throw }; $why = ConvertTo-TkSafeText $_.Exception.Message }
+    if ($why) { Exit-TkTakeover 1 "this node's version of Tenko cannot run the DHCP window ($why): no DNS or DHCP setting was changed; this run's marker on the PDC emulator stays, so run the script again from this machine once the node is updated" }
+}
+
 function Assert-TkStateShape {
     # The values of the state file that reach a command are of their exact form.
     param([System.Collections.IDictionary]$Data)
@@ -4508,6 +4550,21 @@ function Assert-TkStateShape {
     # Tenko's address goes into the controllers' transfer lists.
     $address = $null
     if (-not [System.Net.IPAddress]::TryParse([string]$Data.tenko.address, [ref]$address) -or $address.ToString() -cne [string]$Data.tenko.address) { Exit-TkTakeover 4 "the state file's address of Tenko is not an address of its exact form; nothing was run" }
+    # The DHCP window's values that reach the page's commands: addresses, interface names, job ids.
+    $addresses = @()
+    $aliases = @()
+    foreach ($key in @($Data.values.Keys)) {
+        $value = $Data.values[$key]
+        if ($key -like 'w.job.*' -and [string]$value -cnotmatch $script:TkUuidPattern) { Exit-TkTakeover 4 "the state file's job $key is not of its exact form; nothing was run" }
+        if ($key -like 'w.bindings.*') {
+            $addresses += Get-TkField $value 'address'
+            foreach ($entry in @(Get-TkField $value 'bound')) { $addresses += Get-TkField $entry 'address'; $aliases += , (Get-TkField $entry 'alias') }
+        }
+    }
+    foreach ($text in $addresses) {
+        if (-not ($text -is [string]) -or -not [System.Net.IPAddress]::TryParse($text, [ref]$address) -or $address.AddressFamily -ne 'InterNetwork' -or $address.ToString() -cne $text) { Exit-TkTakeover 4 "the state file holds a DHCP server's address that is not of its exact form; nothing was run" }
+    }
+    if (@($aliases | Where-Object { -not ($_ -is [string]) -or $_ -cnotmatch $script:TkAliasPattern }).Count -gt 0) { Exit-TkTakeover 4 "the state file holds an interface name that is not of its exact form; nothing was run" }
 }
 
 function Invoke-Takeover {
@@ -4572,6 +4629,8 @@ function Invoke-Takeover {
             if ($pending.Count -gt 0) { Write-TkNote "Pending: the removal of the DHCP servers' authorization has not reached $($pending -join ', '); this sitting reads it again." }
             if (-not $finishing -and (Read-TkAnswer "Continue with phase $phase, or reverse phase ${latest}? [C/r]").Trim().ToLowerInvariant() -eq 'r') { $Reverse = $true }
         }
+        # Past the DHCP window's notice only a later version reverses it: refused before any call.
+        if ($Reverse -and $latest -eq '5' -and (Test-TkWindowNoticed $data.values)) { Exit-TkTakeover 1 'the reverse of the DHCP window comes with the next version of this script; nothing was changed' }
         # A precondition of the DNS window's check, with the others: before any change.
         $checked = Get-TkField $data.steps '4.check'
         if (-not $Reverse -and ($null -eq $checked -or $checked.state -ne 'done')) { Assert-TkDirectAnswer -Domain $domain }
@@ -4653,17 +4712,8 @@ function Invoke-Takeover {
         $data.tenko.fingerprint = $script:TkConn.Pinned
         Save-TkState $state
         Test-TkServedRoot
-        # A precondition of the first sitting: the node can report answered clients.
-        if (-not $Reverse -and $null -eq (Get-TkField $data.phases '2')) { Assert-TkTakeoverList -Code 1 }
-        if (-not $Reverse -and @(@(Get-TkField $data.values 'unproven') | Where-Object { $_ }).Count -gt 0) {
-            # A sitting with no failed step only reports here: a node without counters is a warning.
-            $unproven = $null
-            try { $unproven = @(Get-TkUnproven -State $state) } catch { if ($_.Exception.Data.Contains('tk.exit')) { throw }; Write-Warning "$($_.Exception.Message). The scopes stay recorded as unproven." }
-            if ($null -eq $unproven) { Write-Verbose 'the record stays as it was' }
-            elseif ($unproven.Count -eq 0) { $data.values.Remove('unproven'); Write-TkNote 'Tenko reports that it has answered a client of every scope since the DHCP window.' }
-            else { $data.values.unproven = $unproven; Write-TkNote "Tenko reports no answered client yet for $($unproven -join ', '): a quiet network, or a client that asks gets no answer (README.md, the quiet network)." }
-            Save-TkState $state
-        }
+        # A precondition of the first sitting: the node serves the DHCP window's lists.
+        if (-not $Reverse -and $null -eq (Get-TkField $data.phases '2')) { Assert-TkWindowApi -State $state }
 
         if ($Reverse) {
             if (-not $latest) { Exit-TkTakeover 1 'nothing to reverse' }
@@ -4685,7 +4735,7 @@ function Invoke-Takeover {
                 Write-TkFinishRelease -State $state -First
             }
             # The DNS window is confirmed at the console in every sitting that starts it; the
-            # DHCP window by its own one confirmation, right before the silence.
+            # DHCP window by its own prompt once Tenko's jobs wait.
             if ($phase -eq '4' -and $null -eq $script:TkWindowWatch) { [void](Confirm-TkWindow -State $state) }
             Write-TkNote "Phase $phase"
             Invoke-TkPhase -State $state -Phase $phase -Payloads $payloads

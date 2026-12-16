@@ -190,17 +190,14 @@ function Get-FakeWorld {
         # fix-up ran on (fixed) and the start of authority names written there (soaSet).
         copies = @{}; lateAdds = @{}; restoreBreaks = $false; restoreBroken = $false; fixIgnored = $false; soaIgnored = $false; soaUnread = $false; soaSet = @{}; soa = $soa; fixed = @{}
         twoScopes = $false; staleReads = 0; staleList = @(); restartFailsOn = ''
-        reverts = 0; revertFailAt = 0; resumeFails = ''; resumeCalls = 0
         tenkoAcl = ''; srvDelegation = $false
-        nrpt = @(); takeoverList = ''; foreignFirst = $false; ignoreFilter = $false; sameJob = $false; noCounterByJob = $false
-        jobScopes = @{}; acksByScope = @{}; prompts = [System.Collections.ArrayList]@()
-        forge = $null; creators = @{}; timersTamper = $false; stopFailsOn = ''; choices = 0; lastChoice = ''; objectAcl = @{}; quotaComputer = $false; ttlTamper = $false; zoneScope = @{}; integratedScope = @{}
+        nrpt = @(); prompts = [System.Collections.ArrayList]@()
+        forge = $null; creators = @{}; timersTamper = $false; stopFailsOn = ''; choices = 0; lastChoice = ''; choiceLog = [System.Collections.ArrayList]@(); objectAcl = @{}; quotaComputer = $false; ttlTamper = $false; zoneScope = @{}; integratedScope = @{}
         tasks = [System.Collections.ArrayList]@()
         batch = (Get-FakeBatchRight)
         rsat = $true
         marker = $null
         markerThief = $false; markerPending = ''; finished = ''
-        completes = 0; completeFails = $false; completeOk = 0; completeThenFail = $false; completeFailedOnce = $false; jobFailsAfter = $false; crashAtComplete = $false; crashedAtComplete = $false
         dnsUser = 'CORP\dhcp-dns'
         v6 = @(); leaseSeconds = 28800; startPolicy = @(); gpp = @(); timeSource = 'time.example.test'
         pwdLastSet = '100'
@@ -238,9 +235,9 @@ function Get-FakeWorld {
         nameUse = @{ Sid = ''; Spns = 0 }
         badRemoteOwner = $false
         calls = [System.Collections.ArrayList]@()
-        failAt = ''; failOn = ''; failed = $false; acks = 3; mastersLostOn = ''
+        failAt = ''; failOn = ''; failed = $false; mastersLostOn = ''
         # Tenko
-        mirrors = [ordered]@{}; tzones = [ordered]@{}; zonePage = 1000; jobs = [ordered]@{}; window = $null; scopesOn = $false
+        mirrors = [ordered]@{}; tzones = [ordered]@{}; zonePage = 1000; window = $null
         # The run's list of mirrors by server; a create may commit and lose its answer
         # (loseCreate); an exporter may never push (noPush); where the logs stood at the
         # collect and at the sitting's first mirror call; the mirror each server's exporter holds.
@@ -248,14 +245,65 @@ function Get-FakeWorld {
         tenkoCalls = [System.Collections.ArrayList]@()
         failRoute = ''; failSkip = 0; tenkoFailed = $false
         badMirror = $false; badToken = $false; badPrefix = $false; fingerprint = ''
-        tenkoLeases = @()
         # Named leases both DHCP servers hold in 192.0.2.0 beside the unnamed one.
         leases = @()
         answers = [System.Collections.ArrayList]@()
         unreachable = $false; disabled = $null; leaveOpen = $false; gpoMembers = @(); restartFails = $false
         # 'METHOD /path' (no query) the node does not open to a takeover's session: 403 auth.delegation.refused, reason unlisted.
         unlisted = @()
+        # The DHCP window: each server's interfaces as Get-DhcpServerv4Binding lists them; a
+        # server that waits for a restart (rebootPending); the restore values written per path,
+        # and a server whose read-back differs (restoreTamper).
+        bindings = @{
+            dc1 = @(@{ Alias = 'Ethernet'; Address = '192.0.2.11'; Bound = $true }, @{ Alias = 'Backup'; Address = '203.0.113.11'; Bound = $false })
+            dc2 = @(@{ Alias = 'Ethernet'; Address = '192.0.2.12'; Bound = $true })
+        }
+        rebootPending = ''; restoreFiles = [ordered]@{}; restoreTamper = ''
+        # Tenko's window jobs, one entry per plan scope in the run view's shape (wjobs); the
+        # answers its start gives in turn, then 'ok' (startPlan: 'ok', 'lost' (jobs made, no
+        # answer), 'down' (no answer, no jobs), 'missing', 'twice', 'badjob', or
+        # 'status code reason'); run views that show the jobs still running (runningReads); a
+        # field set on every new entry (jobFields); cancels Tenko does not act on (cancelIgnored);
+        # a run view of an older node, without the window's lists (oldView).
+        wjobs = [System.Collections.ArrayList]@(); startIds = [System.Collections.ArrayList]@(); startPlan = [System.Collections.ArrayList]@(); runningReads = 0; jobFields = @{}; cancelIgnored = $false; oldView = $false
+        # What Tenko could not adopt: the run view's counts (skippedView, $null for none), the
+        # items its list pages through (skippedItems), the page size (skippedPage) and cursor
+        # refusals it gives before it takes one (cursorRefusals).
+        skippedView = [ordered]@{ jobs_done = 1; total = 3; by_code = [ordered]@{ 'migrate.skip.owned_other' = 2; 'migrate.skip.unsupported_option' = 1 } }
+        skippedItems = @(
+            [ordered]@{ scope = '192.0.2.0/24'; item = 'printer1.corp.example.test'; code = 'migrate.skip.owned_other' }
+            [ordered]@{ scope = '192.0.2.0/24'; item = '192.0.2.77'; code = 'migrate.skip.owned_other' }
+            [ordered]@{ scope = '192.0.2.0/24'; item = 'option 252'; code = 'migrate.skip.unsupported_option' }
+        )
+        skippedPage = 1000; cursorRefusals = 0
     }
+}
+
+function Invoke-FakeRefusal {
+    # A refusal as Invoke-TkCall raises it: status, code and params on the exception.
+    param([string]$Method, [string]$Path, [int]$Status, [string]$Code, [object]$Params = $null)
+    $failure = [System.Exception]::new("Tenko refused $Method $Path with $Status ${Code}: injected")
+    $failure.Data['tk.status'] = $Status
+    $failure.Data['tk.code'] = $Code
+    $failure.Data['tk.params'] = $Params
+    throw $failure
+}
+
+function Get-FakeRunView {
+    # The run view: the window, the mirrors, and the window's jobs and skipped items (V0-V4).
+    $w = $script:world
+    $view = [ordered]@{ window = $w.window; mirrors = @($w.runMirrors.Values) }
+    if ($w.oldView) { return $view }
+    $running = $w.runningReads -gt 0
+    if ($running) { $w.runningReads-- }
+    $view.takeover = @($w.wjobs | ForEach-Object {
+            $entry = [ordered]@{}
+            foreach ($key in $_.Keys) { $entry[$key] = $_[$key] }
+            if ($running -and $entry.state -eq 'waiting') { $entry.state = 'running'; $entry.step = 2 }
+            $entry
+        })
+    $view.skipped = $(if ($w.wjobs.Count -gt 0) { $w.skippedView })
+    return $view
 }
 
 # The hash of a mirror's snapshot as Tenko reports it: 64 lowercase hex digits per mirror.
@@ -650,6 +698,12 @@ function Invoke-FakeRemote {
             @('192.0.2.101') + @($a[1] | ForEach-Object { $_.Ip })
         }
         'RemoveZoneObject' { }
+        'ReadBinding' { foreach ($entry in @($w.bindings[$s])) { @{} + $entry } }
+        'ReadRebootPending' { @{ Servicing = ($w.rebootPending -eq $s); Update = $false; Rename = $false } }
+        'WriteRestoreValues' {
+            $w.restoreFiles["$s|$($a[0])"] = $a[1]
+            $(if ($w.restoreTamper -eq $s) { $a[1] + ' ' } else { $a[1] })
+        }
         default { throw "the fake has no block $Name" }
     }
 }
@@ -671,20 +725,6 @@ function ConvertTo-FakeRrSet {
     }
     $type = $(if ($Record.Type -eq 'DHCID') { 'TYPE49' } else { $Record.Type })
     return [ordered]@{ scope = 'default'; name = "$(if ($Record.Name -eq '@') { $Zone } else { "$($Record.Name).$Zone" })."; type = $type; ttl = 3600; records = @($typed) }
-}
-
-function Get-FakeJob {
-    param([string]$Kind)
-    $id = [guid]::NewGuid().ToString()
-    $steps = @([ordered]@{ index = 0; kind = 'migrate.takeover.check'; state = [ordered]@{ state = 'done' } })
-    $state = 'succeeded'
-    if ($Kind -eq 'takeover') {
-        $steps += [ordered]@{ index = 1; kind = 'migrate.takeover.silence'; state = [ordered]@{ state = 'waiting_for_manual' } }
-        $state = 'waiting'
-    }
-    if ($Kind -eq 'revert') { $script:world.scopesOn = $false; [void]$script:world.calls.Add('tenko|scopes-off') }
-    $script:world.jobs[$id] = [ordered]@{ id = $id; kind = $Kind; state = $state; steps = $steps }
-    return [ordered]@{ id = $id }
 }
 
 function Get-FakeTransferSerial {
@@ -765,43 +805,11 @@ function Invoke-FakeTenko {
             $partner = Get-TkField $w.mirrors[$Matches[1]] 'partner'
             return [ordered]@{ last_sequence = (Get-TkField $w.mirrors[$Matches[1]] 'last_sequence'); partner = $(if ($w.partnerDiffers) { [guid]::NewGuid().ToString() } else { $partner }) }
         }
-        '^POST /migrate/mirrors/[^/]+/scopes/[^/]+/revert$' {
-            $w.reverts++
-            if ($w.revertFailAt -eq $w.reverts) { throw "Tenko refused $Method $Path with 503 injected" }
-            return (Get-FakeJob 'revert')
-        }
         '^POST /migrate/mirrors/[^/]+/scopes/[^/]+/prepare$' {
             [void]$w.calls.Add('tenko|prepare')
             return [ordered]@{ prefix = $(if ($w.badPrefix) { '../x' } else { [guid]::NewGuid().ToString() }) }
         }
         '^DELETE /migrate/runs/[^/]+/scopes/[^/]+$' { [void]$w.calls.Add('tenko|unprepare'); return $null }
-        '^POST /migrate/mirrors/[^/]+/scopes/([^/]+)/takeover$' {
-            $scope = [uri]::UnescapeDataString($Matches[1])
-            # A node that names one job for two scopes (sameJob).
-            if ($w.sameJob -and $w.jobScopes.Count -gt 0) { return [ordered]@{ id = @($w.jobScopes.Keys)[0] } }
-            $job = Get-FakeJob 'takeover'
-            $w.jobScopes[$job.id] = $scope
-            return $job
-        }
-        '^GET /jobs/(.+)$' { return [ordered]@{ job = $w.jobs[$Matches[1]] } }
-        '^POST /jobs/([^/]+)/steps/(\d+)/complete$' {
-            # Tenko may not answer the completion (completeFails, or after completeOk calls), may
-            # answer after doing it (completeThenFail), and a job may fail once completed
-            # (jobFailsAfter). A second completion of a done step is a 409.
-            $job = $w.jobs[$Matches[1]]
-            $step = $job.steps[[int]$Matches[2]]
-            if ([string]$step.state.state -eq 'done') { throw "Tenko refused $Method $Path with 409 jobs.step.not_waiting: the step is done" }
-            # The sitting itself ends here, before the call (crashAtComplete): not Tenko's failure.
-            if ($w.crashAtComplete -and -not $w.crashedAtComplete) { $w.crashedAtComplete = $true; throw 'injected: the sitting ended' }
-            $w.completes++
-            if ($w.completeFails -or ($w.completeOk -gt 0 -and $w.completes -gt $w.completeOk)) { throw 'the connection to Tenko failed: injected' }
-            $step.state = [ordered]@{ state = 'done' }
-            $job.state = $(if ($w.jobFailsAfter) { 'failed' } else { 'succeeded' })
-            if (-not $w.jobFailsAfter) { $w.scopesOn = $true }
-            [void]$w.calls.Add('tenko|task-complete')
-            if ($w.completeThenFail -and -not $w.completeFailedOnce) { $w.completeFailedOnce = $true; throw 'the connection to Tenko failed: injected after the completion' }
-            return [ordered]@{}
-        }
         # Tenko lists every zone of the run; a zone keeps the body that created it.
         # A page of at most limit zones (100 without one) and at most zonePage, the cursor its start.
         '^GET /dns/zones$' {
@@ -843,41 +851,57 @@ function Invoke-FakeTenko {
         '^DELETE /dns/zones/(.+)$' { $w.tzones.Remove($Matches[1]); return $null }
         # The script reads a zone from the list and never changes one: no GET or PATCH of a zone.
         '^POST /dns/' { return [ordered]@{} }
+        '^GET /migrate/runs/[^/]+/skipped$' {
+            # Pages of the window's skipped items, the cursor 'c' and the index it starts at.
+            if ($query -match 'cursor=' -and $w.cursorRefusals -gt 0) { $w.cursorRefusals--; Invoke-FakeRefusal -Method $Method -Path $Path -Status 400 -Code 'sys.invalid_request' -Params ([ordered]@{ field = 'cursor' }) }
+            $code = $(if ($query -match 'code=([^&]+)') { [uri]::UnescapeDataString($Matches[1]) } else { '' })
+            $at = $(if ($query -match 'cursor=c(\d+)') { [int]$Matches[1] } else { 0 })
+            $items = @($w.skippedItems | Where-Object { -not $code -or $_.code -eq $code })
+            $page = [ordered]@{ items = @($items | Select-Object -Skip $at -First $w.skippedPage); next = $null; unknown = @($w.skippedItems | Where-Object { $null -eq $_.code }).Count }
+            if ($at + $w.skippedPage -lt $items.Count) { $page.next = "c$($at + $w.skippedPage)" }
+            [void]$w.calls.Add('tenko|skipped')
+            return $page
+        }
+        '^POST /migrate/runs/[^/]+/takeover$' {
+            # The window's start: one job per plan scope, made once; the answers of startPlan in turn.
+            $plan = $(if ($w.startPlan.Count -gt 0) { [string]$w.startPlan[0] } else { 'ok' })
+            if ($w.startPlan.Count -gt 0) { $w.startPlan.RemoveAt(0) }
+            [void]$w.calls.Add("tenko|start=$plan")
+            if ($plan -match '^(\d{3}) (\S+)(?: (\S+))?$') { Invoke-FakeRefusal -Method $Method -Path $Path -Status ([int]$Matches[1]) -Code $Matches[2] -Params $(if ($Matches[3]) { [ordered]@{ reason = $Matches[3] } }) }
+            if ($plan -eq 'down') { throw 'the connection to Tenko failed: injected' }
+            if ($w.wjobs.Count -eq 0) {
+                foreach ($cidr in @('192.0.2.0/24') + @($(if ($w.twoScopes) { '198.51.100.0/24' }))) {
+                    $id = [guid]::NewGuid().ToString()
+                    [void]$w.startIds.Add($id)
+                    $entry = [ordered]@{ scope = $cidr; job = $id; state = 'waiting'; step = 3; cancel_requested = $false; error_code = $null; deadline = '2026-11-21T10:30:00Z'; row_state = $null; counts = $null; scope_enabled = $false }
+                    foreach ($key in $w.jobFields.Keys) { $entry[$key] = $w.jobFields[$key] }
+                    [void]$w.wjobs.Add($entry)
+                }
+            }
+            if ($plan -eq 'lost') { throw 'the connection to Tenko failed: injected after the start' }
+            # The answer names the jobs as made, whatever jobFields later shows in the run view.
+            $jobs = @(for ($i = 0; $i -lt $w.wjobs.Count; $i++) { [ordered]@{ scope = $w.wjobs[$i].scope; job = $w.startIds[$i] } })
+            if ($plan -eq 'missing') { $jobs = @($jobs | Select-Object -Skip 1) }
+            if ($plan -eq 'twice') { $jobs = @($jobs) + @($jobs[0]) }
+            if ($plan -eq 'badjob') { $jobs[0] = [ordered]@{ scope = $jobs[0].scope; job = 'not-a-job' } }
+            return [ordered]@{ jobs = $jobs }
+        }
         '^GET /migrate/runs/' {
             # A person starts the window on the run page while the script waits at the review:
             # it shows from the review's first read on.
             if ($null -eq $w.window -and (Get-PSCallStack).FunctionName -contains 'Confirm-TkWindow') { $w.window = Get-FakeWindow }
-            return [ordered]@{ window = $w.window; mirrors = @($w.runMirrors.Values) }
+            return (Get-FakeRunView)
+        }
+        '^POST /jobs/([^/]+)/cancel$' {
+            # A canceled job ends at once (rolled back); a final one refuses; another run's, none.
+            $entry = @($w.wjobs | Where-Object { $_.job -eq $Matches[1] })[0]
+            [void]$w.calls.Add('tenko|cancel')
+            if ($null -eq $entry) { Invoke-FakeRefusal -Method $Method -Path $Path -Status 404 -Code 'jobs.not_found' }
+            if (@('succeeded', 'failed', 'rolled_back', 'canceled') -contains $entry.state) { Invoke-FakeRefusal -Method $Method -Path $Path -Status 409 -Code 'jobs.invalid_transition' }
+            if (-not $w.cancelIgnored) { $entry.cancel_requested = $true; $entry.state = 'canceled'; $entry.step = $null }
+            return [ordered]@{ id = $entry.job; state = $entry.state }
         }
         '^PUT /migrate/runs/' { return [ordered]@{} }
-        '^GET /migrate/takeovers$' {
-            # One item per takeover job with its scope's ACK counter (acksByScope, the world's
-            # otherwise). A node of an older release answers 501 (takeoverList 'missing') or items
-            # without their fields ('malformed'); a server may ignore the job filter (ignoreFilter)
-            # and list another job's takeover first (foreignFirst).
-            if ($w.takeoverList -eq 'missing') { throw "Tenko refused $Method $Path with 501 api.not_implemented: not implemented" }
-            $items = @(foreach ($id in $w.jobScopes.Keys) {
-                    $scope = [string]$w.jobScopes[$id]
-                    [ordered]@{ id = $id; job = $id; acks = $(if ($w.acksByScope.ContainsKey($scope)) { $w.acksByScope[$scope] } else { $w.acks }) }
-                })
-            if ($w.takeoverList -eq 'malformed') { $items = @([ordered]@{ id = '0190d1c2-0000-7000-8000-00000000f001'; acks = 1 }) }
-            if ($w.foreignFirst) { $items = @([ordered]@{ id = '0190d1c2-0000-7000-8000-0000000000ff'; job = '0190d1c2-0000-7000-8000-0000000000ff'; acks = 9 }) + $items }
-            $job = ($query -replace '^job=', '')
-            if ($query -and -not $w.ignoreFilter) { $items = @($items | Where-Object { $_.job -eq $job }) }
-            # A node that lists its takeovers by job without their counters (noCounterByJob).
-            if ($query -and $w.noCounterByJob) { $items = @($items | ForEach-Object { [ordered]@{ id = $_.id; job = $_.job } }) }
-            return [ordered]@{ items = $items }
-        }
-        '^POST /migrate/takeovers/[^/]+/resume$' {
-            # Tenko may refuse the call (a person reverted it in the UI, or it is not this
-            # session's revert), or not answer it.
-            $w.resumeCalls++
-            if ($w.resumeFails -eq 'refuse') { throw "Tenko refused $Method $Path with 409 migrate.takeover.not_resumable: reverted in the UI" }
-            if ($w.resumeFails -eq 'down') { throw 'the connection to Tenko failed: injected' }
-            if ($w.resumeFails -eq 'session') { throw "Tenko refused $Method $Path with 401 auth.session.expired: the session ended" }
-            $w.scopesOn = $true; [void]$w.calls.Add('tenko|scopes-on'); return [ordered]@{}
-        }
-        '^GET /dhcp/leases$' { return [ordered]@{ items = $w.tenkoLeases } }
         default { throw "the fake Tenko has no route $route" }
     }
 }
@@ -949,9 +973,24 @@ function Install-FakeWorld {
         $script:world.answers.RemoveAt(0)
         $script:world.choices++
         $script:world.lastChoice = $Message
+        [void]$script:world.choiceLog.Add([ordered]@{ Caption = $Caption; Message = $Message; Choices = @($Choices); Default = $Default })
         $picked = @($Choices | Where-Object { ($_ -replace '&', '') -eq $next })
         return $(if ($picked.Count -eq 1) { $picked[0] } else { $Choices[$Default] })
     }
+}
+
+function Complete-FakeWindow {
+    # The DHCP window as its later steps leave it, seeded after a first sitting that stopped
+    # before the notice: phase 5 done, both DHCP Server services stopped and disabled, both
+    # authorizations removed. The finish reads none of the window's own keys.
+    $path = Join-Path (Get-TkStateDir 'corp.example.test') 'state.json'
+    $state = ConvertFrom-TkJson -Chars ([System.IO.File]::ReadAllText($path).ToCharArray())
+    $state.phases['5'] = 'done'
+    $state.steps['5.window'] = [ordered]@{ state = 'done'; at = '2026-11-21T10:20:00Z' }
+    $state.values.stopped = @($state.readings.dhcp | ForEach-Object { $_.name })
+    [System.IO.File]::WriteAllBytes($path, (ConvertTo-TkJsonByte $state))
+    foreach ($dc in 'dc1', 'dc2') { $script:world.services[$dc].Status = 'Stopped'; $script:world.services[$dc].Start = 'Disabled'; $script:world.services[$dc].Serving = $false }
+    $script:world.authorized.Clear()
 }
 
 function Invoke-FakeRun {
@@ -973,7 +1012,11 @@ function Invoke-FakeRun {
     }
 }
 
+# The answers the DHCP window asks: the person to call (name, phone), Continue at what Tenko
+# could not adopt, Continue at the page.
+$script:WindowAnswers = @('Network on-call', '+1 555 0100', 'Continue', 'Continue')
+
 # The answers of a first sitting: the domain, the DHCP servers' confirmation, the mirror
-# host, Tenko's address, the change list's confirmation, the window's confirmation (which
-# stands for the DHCP window too within 15 minutes).
-$script:FirstSitting = @('corp.example.test', 'y', '1', 'tenko.corp.example.test', 'corp.example.test', 'corp.example.test')
+# host, Tenko's address, the change list's confirmation, the window's confirmation, then the
+# DHCP window's.
+$script:FirstSitting = @('corp.example.test', 'y', '1', 'tenko.corp.example.test', 'corp.example.test', 'corp.example.test') + $script:WindowAnswers
