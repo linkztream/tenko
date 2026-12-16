@@ -536,10 +536,20 @@ async fn harness(keys: &LabKeys, variant: Variant) -> Harness {
 
 /// [`harness`] over the servers of `authority`, the root's at .10.
 async fn harness_over(authority: MemAuthority, keys: &LabKeys) -> Harness {
+    harness_with(authority, keys, crate::recursion::WorkBudget::DEFAULT).await
+}
+
+/// [`harness_over`] with the engine's work budget `budget`.
+async fn harness_with(
+    authority: MemAuthority,
+    keys: &LabKeys,
+    budget: crate::recursion::WorkBudget,
+) -> Harness {
     let authority = Arc::new(authority);
     let settings = EngineSettings {
         recursion: RecursionSettings {
             outbound: Outbound::V4,
+            budget,
             ..RecursionSettings::default()
         },
         hints: None,
