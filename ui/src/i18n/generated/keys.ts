@@ -1651,6 +1651,7 @@ export type MessageKey =
   | "dashboard.finding.evidence.utilization_bare"
   | "dashboard.finding.health.auth.token.expiring"
   | "dashboard.finding.health.auth.token.revoked"
+  | "dashboard.finding.health.dhcp.role.lagging"
   | "dashboard.finding.health.dns.recursion.forwarders_unused"
   | "dashboard.finding.health.integration.certificate_expiring"
   | "dashboard.finding.health.integration.tls12_allowed"
@@ -9006,6 +9007,7 @@ export interface MessageArgs {
   "dashboard.finding.evidence.utilization_bare": { percent: string | number };
   "dashboard.finding.health.auth.token.expiring": { count: string | number; expires_at: string | number };
   "dashboard.finding.health.auth.token.revoked": { count: string | number };
+  "dashboard.finding.health.dhcp.role.lagging": { behind_secs: string | number; node: string | number };
   "dashboard.finding.health.dns.recursion.forwarders_unused": { count: string | number; node: string | number };
   "dashboard.finding.health.integration.certificate_expiring": { count: string | number; label: string | number; not_after: string | number };
   "dashboard.finding.health.migrate.mirror.scope_active": { mirrors: string | number };
@@ -12134,6 +12136,7 @@ export const messageKeys: readonly MessageKey[] = [
   "dashboard.finding.evidence.utilization_bare",
   "dashboard.finding.health.auth.token.expiring",
   "dashboard.finding.health.auth.token.revoked",
+  "dashboard.finding.health.dhcp.role.lagging",
   "dashboard.finding.health.dns.recursion.forwarders_unused",
   "dashboard.finding.health.integration.certificate_expiring",
   "dashboard.finding.health.integration.tls12_allowed",

@@ -385,7 +385,7 @@ pub const DHCP_ROLE_DERIVED_DROPPED: &str = tenko_dhcp::lease::derived::FINDING;
 
 // WP14.2 T4d-a: the warning of a role that decides on an image the store has left.
 /// Warning code of a `dhcp` role that decides on an image the store has left
-/// ([`tenko_dhcp::role::DhcpStatus::lagging`]). Not raised yet: the shape the builder fills.
+/// ([`tenko_dhcp::role::DhcpStatus::lagging`]): scopes changed since then lease nothing new.
 pub const DHCP_ROLE_LAGGING: &str = "dhcp.role.lagging";
 
 /// Warning code of a profile that expects conflict detection while no `probe` role runs
@@ -447,6 +447,10 @@ pub fn dhcp_role_warnings(role: &tenko_dhcp::role::DhcpStatus) -> Vec<StatusWarn
             params,
         });
     }
+    // WP14.2 T4d-a: the role decides on an image the store has left.
+    if let Some(lagging) = &role.lagging {
+        warnings.push(lagging_warning(node(), lagging));
+    }
     if role.probe_expected && !role.probe {
         warnings.push(StatusWarning {
             code: DHCP_PROBE_MISSING.to_owned(),
@@ -484,6 +488,38 @@ pub fn dhcp_role_warnings(role: &tenko_dhcp::role::DhcpStatus) -> Vec<StatusWarn
         });
     }
     warnings
+}
+
+// WP14.2 T4d-a: the warning `dhcp.role.lagging`.
+/// The warning of a dhcp role that decides on rows the store has left; `params` holds the
+/// node.
+fn lagging_warning(
+    mut params: std::collections::BTreeMap<String, String>,
+    lagging: &tenko_dhcp::role::Lagging,
+) -> StatusWarning {
+    params.insert("behind_secs".to_owned(), lagging.behind_secs.to_string());
+    let mut fenced = String::new();
+    if !lagging.scopes.is_empty() {
+        let scopes = lagging
+            .scopes
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        fenced = format!(" (the lease fence refused leases of the scopes {scopes})");
+        params.insert("scopes".to_owned(), scopes);
+    }
+    StatusWarning {
+        code: DHCP_ROLE_LAGGING.to_owned(),
+        detail: format!(
+            "the dhcp role of this node decides on rows the store has left: the oldest \
+             change it has not applied waited {} s{fenced}. Scopes changed since then \
+             lease nothing new; read the log for the dhcp role's lines and restart the \
+             service",
+            lagging.behind_secs
+        ),
+        params,
+    }
 }
 
 // WP8.2: the health row of the lease conflicts (IPAM-23).

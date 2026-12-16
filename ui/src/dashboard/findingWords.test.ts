@@ -155,6 +155,13 @@ describe("findingEvidence", () => {
     );
   });
 
+  it("says in words that the dhcp role decides on rows the store has left, and what to do", () => {
+    const lagging = finding({ kind: "health", source: "health", code: "dhcp.role.lagging", params: { node: "1", behind_secs: "75" } });
+    expect(findingEvidence(lagging).text).toBe(
+      "The DHCP role on 1 decides on rows the store has left: the oldest change it has not applied waited 75 s. Scopes changed since then lease nothing new. Read the log for the dhcp role's lines, then restart the service.",
+    );
+  });
+
   it("words a clock hold with the size of the jump and the end of its wait", () => {
     const params = { node: "ns1", reason: "jump", direction: "forward", jump_secs: "3600", until: "2026-10-14T13:00:00Z" };
     const jumped = finding({ kind: "health", source: "health", code: "sys.clock.jumped", params });
