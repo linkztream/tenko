@@ -243,6 +243,41 @@ fn confirm_says_whether_the_addresses_are_on_the_link() {
 }
 
 #[test]
+fn confirm_checks_every_address_of_every_ia_na() {
+    // RFC 9915 section 18.3.3: any address off the link makes the answer NotOnLink, also in
+    // an IA past the eight a message may bind.
+    let mut world = World6::new();
+    let duid = duid_ll(mac(8));
+    let ninth = message(MessageType::Confirm, 2, |b| {
+        client_options(b, &duid);
+        for iaid in 1..=8u16 {
+            ia_na(b, u32::from(iaid), Some(addr(&format!("2001:db8:1::{iaid:x}"))));
+        }
+        ia_na(b, 9, Some(addr("2001:db8:2::9")));
+    });
+    let (_, reply) = world.exchange(&relay1(&ninth));
+    assert_eq!(
+        statuses(&reply.expect("reply")).1,
+        Some(status::NOT_ON_LINK)
+    );
+    // An address after a malformed IA Address option is not left unchecked: the message
+    // is discarded (RFC 9915 section 16).
+    let hidden = message(MessageType::Confirm, 3, |b| {
+        client_options(b, &duid);
+        let mark = b.begin_ia_na(1, 0, 0).expect("ia");
+        b.ia_address(addr("2001:db8:1::1"), 0, 0).expect("on link");
+        b.option(code::IAADDR, &[0; 10]).expect("short");
+        b.ia_address(addr("2001:db8:2::1"), 0, 0).expect("off link");
+        b.end(mark).expect("end");
+    });
+    assert_eq!(
+        world.exchange(&relay1(&hidden)).0.action,
+        Action6::Drop(DropReason::Malformed)
+    );
+    assert_eq!(world.rows(), 0);
+}
+
+#[test]
 fn an_information_request_gets_the_options_and_no_address() {
     let mut world = World6::new();
     let info = message(MessageType::InformationRequest, 9, |b| {
