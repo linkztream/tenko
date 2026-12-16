@@ -1460,7 +1460,7 @@ const LIVE: u8 = 6;
 const COLD: usize = 200;
 
 /// A primed engine over the TLD `half`, served by a silent and a live server.
-async fn half() -> (Arc<MemAuthority>, Engine<Hanging>) {
+async fn half() -> (Arc<MemAuthority>, Arc<Engine<Hanging>>) {
     let servers = |zone: MemZone| {
         zone.record(name("half"), 3600, ns("ns1.half"))
             .record(name("ns1.half"), 3600, glue(QUIET))
@@ -1494,14 +1494,14 @@ async fn half() -> (Arc<MemAuthority>, Engine<Hanging>) {
             ),
     );
     let settings = settings();
-    let engine = Engine::new(
+    let engine = Arc::new(Engine::new(
         Hanging(Arc::clone(&lab)),
         Arc::new(Infra::new(settings.recursion.infra)),
         Arc::new(ServerTable::new(1_000, Duration::from_secs(900))),
         Arc::new(Failures::new(FAILURE_MAX, FAILURE_BOUND)),
         hints::parse(LAB_HINTS).expect("hints"),
         &settings,
-    );
+    ));
     engine.prime().await.expect("primed");
     (lab, engine)
 }
@@ -1581,14 +1581,20 @@ async fn the_random_choice_explores_only_what_the_clock_affords_and_is_not_backe
     assert_eq!(picks(now + Duration::from_secs(10)), 0, "in back-off");
 }
 
-/// The live server of `half` in back-off: the silent one is asked first, with no random
-/// choice, and the live one after it.
+/// The live server of `half` in back-off for the longest back-off (a minute, far past any
+/// of these tests): the silent one is asked first, with no random choice, and the live one
+/// after it.
 fn behind_silent(engine: &Engine<Hanging>) {
-    for _ in 0..crate::infra::servers::FAILURES_BEFORE_BACKOFF {
+    for _ in 0..crate::infra::servers::FAILURES_BEFORE_BACKOFF + 6 {
         engine
             .servers
             .failed(lab_ip(LIVE), engine.settings.timeout, Instant::now());
     }
+    assert!(
+        engine.servers.down_until(lab_ip(LIVE))
+            >= Some(Instant::now() + crate::infra::servers::MAX_BACKOFF / 2),
+        "the live server's back-off outlasts the test"
+    );
 }
 
 /// `www.half` under a clock of `wall`.
@@ -1757,5 +1763,132 @@ fn a_waiter_whose_quota_cannot_pay_for_a_resolution_ranks_after_every_one_that_c
         rank(&paying) > rank(&late),
         "a quota of {} pays",
         paying.left()
+    );
+}
+
+/// Waits until no resolution is in flight.
+async fn no_run(engine: &Engine<Hanging>) {
+    tenko_core::testing::wait_until_async("no resolution in flight", async || {
+        engine.joins.is_empty()
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_run_goes_on_when_its_starter_leaves_and_answers_a_later_query() {
+    // The starter's task is dropped while its resolution waits on the silent server; the
+    // resolution is the node's, not the starter's: a later query subscribes to it and gets
+    // its answer, and the silent server is asked once.
+    let (lab, engine) = half().await;
+    behind_silent(&engine);
+    let starter = tokio::spawn({
+        let engine = Arc::clone(&engine);
+        async move { ask_www(&engine, WorkBudget::DEFAULT.wall).await }
+    });
+    silent_asked(&lab).await;
+    starter.abort();
+    assert!(starter.await.is_err_and(|error| error.is_cancelled()));
+    let later = ask_www(&engine, WorkBudget::DEFAULT.wall).await;
+    assert!(
+        matches!(later.outcome, Outcome::Answered),
+        "{:?}",
+        later.outcome
+    );
+    assert_eq!(engine.counters.joined.load(Ordering::Relaxed), 1);
+    assert_eq!(lab.asked_of(lab_ip(QUIET)), 1, "one resolution");
+    no_run(&engine).await;
+}
+
+#[tokio::test]
+async fn a_starter_s_short_clock_ends_its_wait_not_the_run_and_late_arrivals_share_it() {
+    // The starter's clock ends while the resolution waits on the silent server: the starter
+    // fails alone, the resolution goes on under the node's clock, and a query that waited
+    // before the stop and one that came after it both get its answer.
+    let (lab, engine) = half().await;
+    behind_silent(&engine);
+    let starter = tokio::spawn({
+        let engine = Arc::clone(&engine);
+        async move { ask_www(&engine, SHORT).await }
+    });
+    silent_asked(&lab).await;
+    let early = tokio::spawn({
+        let engine = Arc::clone(&engine);
+        async move { ask_www(&engine, WorkBudget::DEFAULT.wall).await }
+    });
+    let starter = starter.await.expect("the starter");
+    assert!(starter.stopped_by_quota, "{:?}", starter.outcome);
+    let www = CacheKey::new(None, &wire_name("www.half"), types::A, 1);
+    assert_eq!(engine.failures.lookup(&www, Instant::now()), None);
+    let late = ask_www(&engine, WorkBudget::DEFAULT.wall).await;
+    let early = early.await.expect("the early one");
+    for resolved in [&early, &late] {
+        assert!(
+            matches!(resolved.outcome, Outcome::Answered),
+            "{:?}",
+            resolved.outcome
+        );
+    }
+    assert_eq!(engine.counters.joined.load(Ordering::Relaxed), 2);
+    assert_eq!(lab.asked_of(lab_ip(QUIET)), 1, "one resolution");
+    no_run(&engine).await;
+}
+
+#[tokio::test]
+async fn a_stream_of_queries_for_a_silent_name_holds_one_run_and_each_ends_on_its_clock() {
+    // Forty queries for a name whose only server is silent, one each 30 ms, each with a
+    // clock of 200 ms: one resolution at a time serves them all, the table holds at most
+    // its key, the runtime at most its task, and every query ends on its own clock.
+    let lab = Arc::new(lab());
+    let mut settings = settings();
+    settings.recursion.budget.wall = Duration::from_secs(30);
+    let engine = Arc::new(Engine::new(
+        Hanging(Arc::clone(&lab)),
+        Arc::new(Infra::new(settings.recursion.infra)),
+        Arc::new(ServerTable::new(1_000, Duration::from_secs(900))),
+        Arc::new(Failures::new(FAILURE_MAX, FAILURE_BOUND)),
+        hints::parse(LAB_HINTS).expect("hints"),
+        &settings,
+    ));
+    engine.prime().await.expect("primed");
+    lab.clear_log();
+    let tasks = || tokio::runtime::Handle::current().metrics().num_alive_tasks();
+    let before = tasks();
+    let qname = wire_name("www.unreachable");
+    let mut pace = tokio::time::interval(Duration::from_millis(30));
+    let mut queries = Vec::new();
+    let mut most = (0, 0);
+    for _ in 0..40 {
+        pace.tick().await;
+        let (asking, qname) = (Arc::clone(&engine), qname.clone());
+        queries.push(tokio::spawn(async move {
+            asking
+                .resolve_carrying(
+                    question(&qname, types::A),
+                    false,
+                    Some(quota(Duration::from_millis(200))),
+                    None,
+                )
+                .await
+        }));
+        let waiting = queries.iter().filter(|query| !query.is_finished()).count();
+        most = (
+            most.0.max(engine.joins.len()),
+            most.1.max(tasks().saturating_sub(before + waiting)),
+        );
+    }
+    let mut ended = 0;
+    for query in queries {
+        let resolved = query.await.expect("a query");
+        ended += usize::from(resolved.stopped_by_quota);
+    }
+    assert!(
+        lab.asked_of(lab_ip(SILENT)) <= usize::from(WorkBudget::DEFAULT.attempts),
+        "one resolution's attempts at the silent server, not one per query: {}",
+        lab.asked_of(lab_ip(SILENT))
+    );
+    assert_eq!(ended, 40, "each on its own clock");
+    assert!(
+        most.0 <= 1 && most.1 <= 1,
+        "one key and one run in flight at most: {most:?}"
     );
 }
