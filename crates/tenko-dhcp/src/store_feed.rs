@@ -673,6 +673,11 @@ mod tests {
         }
     }
 
+    /// Whether `result` is the error of a read the [`Refusing`] store refused.
+    fn refused<T>(result: Result<T, FeedError>) -> bool {
+        result.err() == Some(FeedError::Source(StoreError::Timeout.to_string()))
+    }
+
     /// A feed over a [`Refusing`] store, its first image taken, on `now`.
     async fn refusing(now: fn() -> Instant) -> (Arc<Refusing>, StoreFeed) {
         let store = Arc::new(Refusing::default());
@@ -724,7 +729,7 @@ mod tests {
                 revision += 1;
                 feed.queue.push(changes(revision));
             }
-            assert!(feed.snapshot().await.is_err(), "the read is refused");
+            assert!(refused(feed.snapshot().await), "the read is refused");
             assert_eq!(queued(&feed), Vec::<u64>::new(), "after failed read {secs}");
             assert_eq!(
                 progress.behind(),
@@ -742,7 +747,7 @@ mod tests {
         feed.queue.push(changes(held + 5));
         feed.queue.push(image(held + 6));
         feed.queue.push(changes(held + 7));
-        assert!(feed.snapshot().await.is_err(), "the read is refused");
+        assert!(refused(feed.snapshot().await), "the read is refused");
         assert_eq!(
             queued(&feed),
             [held + 6, held + 7],
@@ -783,7 +788,7 @@ mod tests {
             };
             store.refuse.store(true, Ordering::SeqCst);
             feed.queue.push(skipped);
-            assert!(feed.next().await.is_err(), "the reset is refused");
+            assert!(refused(feed.next().await), "the reset is refused");
             store.refuse.store(false, Ordering::SeqCst);
             feed.queue.push(changes(next));
             let Ok(FeedEvent::Delta(delta)) = feed.next().await else {
