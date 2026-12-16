@@ -627,21 +627,17 @@ impl AuthService {
             .transpose()?;
         batch.expect_typed(&USERS, &id, Some(revision));
         batch.put_typed(&USERS, &id, &updated)?;
-        // A delegation needs its source: grants issued under a disabled account's end too.
-        let grants = if updated.disabled && !user.disabled {
-            Self::stage_grant_removal(view.as_ref(), &mut batch, id)?
-        } else {
-            0
-        };
         let mut draft = Self::audit(actions::USER_UPDATE, vec![Self::user_object(id)], ctx);
         draft.details.changes = fields;
-        if grants > 0 {
-            draft = draft.with_context("grants_revoked", grants.to_string());
-        }
         if let Some(end) = &end {
             draft = end.annotate(draft);
         }
-        batch.audit(draft);
+        // A delegation needs its source: grants issued under a disabled account's end too.
+        if updated.disabled && !user.disabled {
+            self.stage_grant_removal(view.as_ref(), &mut batch, id, draft)?;
+        } else {
+            batch.audit(draft);
+        }
         let committed = self.commit(batch).await?;
         if let Some(end) = &end {
             self.finish_account_end(end, committed.revision, ctx.now)
@@ -687,7 +683,6 @@ impl AuthService {
             &mut user.clone(),
             EndReason::Delete,
         )?;
-        let grants = Self::stage_grant_removal(view.as_ref(), &mut batch, id)?;
         batch.delete_typed(&LAST_LOGINS, &id);
         Self::stage_preference_removal(view.as_ref(), &mut batch, id)?;
         for credential in Self::user_credentials(view.as_ref(), id)? {
@@ -697,14 +692,12 @@ impl AuthService {
         if let Some(totp) = &user.totp {
             self.vault.stage_delete(&mut batch, ctx, totp.secret);
         }
-        let mut draft = end.annotate(
+        let draft = end.annotate(
             Self::audit(actions::USER_DELETE, vec![Self::user_object(id)], ctx)
                 .with_context("name", user.name.clone()),
         );
-        if grants > 0 {
-            draft = draft.with_context("grants_revoked", grants.to_string());
-        }
-        batch.audit(draft);
+        // Last: the removal measures the batch with every other write in it.
+        self.stage_grant_removal(view.as_ref(), &mut batch, id, draft)?;
         let committed = self.commit(batch).await?;
         self.finish_account_end(&end, committed.revision, ctx.now)
             .await;

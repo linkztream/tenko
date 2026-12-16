@@ -185,7 +185,8 @@ impl AuthService {
     ///
     /// # Errors
     ///
-    /// A store or codec error.
+    /// A store or codec error, or `BatchTooLarge` when the account's grants in force alone
+    /// pass the batch limit.
     pub fn stage_mirror_account_removal(
         &self,
         ctx: &RequestCtx,
@@ -207,12 +208,13 @@ impl AuthService {
         )? {
             Self::stage_token_removal(view, batch, account, token, key)?;
         }
-        Self::stage_grant_removal(view, batch, account)?;
-        batch.audit(
+        self.stage_grant_removal(
+            view,
+            batch,
+            account,
             Self::audit(actions::USER_DELETE, vec![ObjectRef::from(account)], ctx)
                 .with_context("name", user.name),
-        );
-        Ok(())
+        )
     }
 
     /// The mirror whose push a principal's token is for, if it is a mirror token: the API

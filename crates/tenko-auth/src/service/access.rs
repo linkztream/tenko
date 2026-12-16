@@ -9,7 +9,7 @@ use std::{
 
 use tenko_core::{
     Action, Anchors, ApiTokenId, AuthStrength, ObjectKind, ObjectRef, Principal, RequestCtx,
-    ScopeRule, Timestamp, UserId, audit::AuditDraft,
+    Revision, ScopeRule, Timestamp, UserId, audit::AuditDraft,
 };
 use tenko_store::{KeyRange, ReadView, ReadViewExt, WriteBatch};
 
@@ -24,16 +24,16 @@ use super::{
 };
 use crate::{
     error::AuthError,
-    grants::{describe, grantable_role, grantable_rule, rule_exists, rule_object, rule_within},
+    grants::{
+        Standing, describe, grantable_role, grantable_rule, rule_exists, rule_object, rule_within,
+        standing,
+    },
     model::{
         GRANTS, GrantId, GrantRecord, ROLE_POLICIES, RolePolicy, SCOPED_TOKENS, ScopedTokenRecord,
         TokenGrant, TokenScope, USER_NAMES, USER_SCOPED_TOKENS, USERS, UserKind, UserRecord,
     },
     roles::{RoleName, default_policy, satisfies},
 };
-
-/// Most grants read for a listing or a cascade.
-const MAX_GRANTS: usize = 100_000;
 
 /// The holder or owner summary of a user record.
 fn subject_summary(user: &UserRecord) -> SubjectSummary {
@@ -188,26 +188,300 @@ fn token_lineage(
     Ok(Some(lineage))
 }
 
-/// Every grant issued under `root`, directly or through delegated grants, in issue order.
-fn descendants(all: &[GrantRecord], root: GrantId) -> Vec<GrantId> {
-    let mut children: HashMap<GrantId, Vec<GrantId>> = HashMap::new();
-    for grant in all {
-        if let Some(parent) = grant.parent {
-            children.entry(parent).or_default().push(grant.id);
+/// One complete read of the grant table, every row judged by [`standing`]: the service
+/// decides with the rows in force, as the index does, and a removal deletes the rest.
+struct GrantRead {
+    /// The rows (key, record), in key order.
+    rows: Vec<(GrantId, GrantRecord)>,
+    /// The revision of each row.
+    revisions: Vec<Revision>,
+    /// The standing of each row.
+    standing: Vec<Standing>,
+    /// The row stored under a key.
+    by_key: HashMap<GrantId, usize>,
+}
+
+impl GrantRead {
+    /// Reads every grant row through `view`, to the end.
+    fn of(view: &dyn ReadView) -> Result<Self, AuthError> {
+        let mut rows = Vec::new();
+        let mut revisions = Vec::new();
+        for (key, record, revision) in
+            view.scan_typed(&GRANTS, KeyRange::all(), usize::MAX, false)?
+        {
+            rows.push((key, record));
+            revisions.push(revision);
+        }
+        Ok(Self::judged(rows, revisions))
+    }
+
+    fn judged(rows: Vec<(GrantId, GrantRecord)>, revisions: Vec<Revision>) -> Self {
+        let standing = standing(&rows);
+        let by_key = rows
+            .iter()
+            .enumerate()
+            .map(|(index, (key, _))| (*key, index))
+            .collect();
+        Self {
+            rows,
+            revisions,
+            standing,
+            by_key,
         }
     }
-    let mut out = Vec::new();
-    let mut queue = vec![root];
-    let mut seen = BTreeSet::from([root]);
-    while let Some(next) = queue.pop() {
-        for child in children.get(&next).into_iter().flatten() {
-            if seen.insert(*child) {
-                out.push(*child);
-                queue.push(*child);
+
+    fn record(&self, at: usize) -> &GrantRecord {
+        &self.rows[at].1
+    }
+
+    fn key(&self, at: usize) -> GrantId {
+        self.rows[at].0
+    }
+
+    fn is_in_force(&self, at: usize) -> bool {
+        self.standing[at] == Standing::InForce
+    }
+
+    /// The rows in force, by index.
+    fn in_force(&self) -> impl Iterator<Item = (usize, &GrantRecord)> {
+        (0..self.rows.len())
+            .filter(|at| self.is_in_force(*at))
+            .map(|at| (at, self.record(at)))
+    }
+
+    /// The row in force with the id `id`.
+    fn find(&self, id: GrantId) -> Option<usize> {
+        self.by_key
+            .get(&id)
+            .copied()
+            .filter(|at| self.is_in_force(*at))
+    }
+
+    /// Every row in force issued under one of `roots`, directly or through delegated grants,
+    /// in issue order, without the roots. The child map is built once.
+    fn descendants(&self, roots: &[usize]) -> Vec<usize> {
+        let mut children: HashMap<GrantId, Vec<usize>> = HashMap::new();
+        for (at, grant) in self.in_force() {
+            if let Some(parent) = grant.parent {
+                children.entry(parent).or_default().push(at);
             }
         }
+        let mut seen: BTreeSet<usize> = roots.iter().copied().collect();
+        let mut out = Vec::new();
+        let mut queue: Vec<usize> = roots.to_vec();
+        while let Some(next) = queue.pop() {
+            for child in children.get(&self.key(next)).into_iter().flatten() {
+                if seen.insert(*child) {
+                    out.push(*child);
+                    queue.push(*child);
+                }
+            }
+        }
+        out.sort_unstable();
+        out
     }
-    out
+
+    /// The row in force at `at` and every ancestor of it: all in force, so the walk ends.
+    fn chain(&self, at: usize) -> Vec<usize> {
+        let mut out = vec![at];
+        let mut next = self.record(at).parent;
+        while let Some(parent) = next {
+            let Some(&up) = self.by_key.get(&parent) else {
+                break;
+            };
+            out.push(up);
+            next = self.record(up).parent;
+        }
+        out
+    }
+
+    /// The rows not in force, in key order.
+    fn dead(&self) -> Vec<usize> {
+        (0..self.rows.len())
+            .filter(|at| !self.is_in_force(*at))
+            .collect()
+    }
+}
+
+/// Which removal an audit record is of: the keys its context uses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Form {
+    /// A revoke: the ended grants under `revoked`.
+    Revoke,
+    /// A disable, delete or mirror deletion of an account: the complete count under
+    /// `grants_revoked`, the ended grants under `revoked_grants`.
+    Account,
+}
+
+/// Most bytes of names in one removal's record: an exported line stays under the offline
+/// verifier's 4 MiB.
+const MAX_NAME_BYTES: usize = 1024 * 1024;
+
+/// What the CBOR of the record adds around the names: the keys and the string headers.
+const RECORD_SLACK: usize = 128;
+
+/// The audit context of a removal, the one place that builds it: `draft` with the `named`
+/// ended grants, the count `ended` when not every ended grant is named (`ended_count`,
+/// `unnamed_count`), and apart from them (`dead_rows`) each row not in force that it
+/// deleted, as `key:cause`, the cause being the first absent ancestor, `cycle` or
+/// `misplaced`.
+fn removal_record(
+    draft: AuditDraft,
+    form: Form,
+    named: &[GrantId],
+    ended: usize,
+    dead: &[(GrantId, Standing)],
+) -> AuditDraft {
+    let joined = || {
+        named
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    let mut draft = match form {
+        Form::Revoke => draft.with_context("revoked", joined()),
+        Form::Account if ended == 0 => draft,
+        Form::Account => draft
+            .with_context("grants_revoked", ended.to_string())
+            .with_context("revoked_grants", joined()),
+    };
+    if named.len() < ended {
+        draft = draft
+            .with_context("ended_count", ended.to_string())
+            .with_context("unnamed_count", (ended - named.len()).to_string());
+    }
+    if !dead.is_empty() {
+        draft = draft.with_context(
+            "dead_rows",
+            dead.iter()
+                .map(|(key, cause)| dead_name(*key, *cause))
+                .collect::<Vec<_>>()
+                .join(","),
+        );
+    }
+    draft
+}
+
+/// `key:cause` of a row not in force.
+fn dead_name(key: GrantId, cause: Standing) -> String {
+    match cause {
+        Standing::Absent(ancestor) => format!("{key}:{ancestor}"),
+        Standing::Cycle => format!("{key}:cycle"),
+        Standing::Misplaced | Standing::InForce => format!("{key}:misplaced"),
+    }
+}
+
+/// The bytes a grant's name and its separator add to a record.
+fn name_bytes(id: GrantId) -> usize {
+    id.to_string().len() + 1
+}
+
+/// The bytes one delete of the row stored under `key` adds to a batch.
+fn delete_bytes(key: &GrantId) -> usize {
+    GRANTS.name().as_str().len() + GRANTS.key(key).len()
+}
+
+/// Composes a removal into `batch` from three lists of rows of `read`, measured with
+/// `payload_size()` against `limit` (the store's `max_batch_bytes`, B), in this order:
+/// (a) what `batch` holds already, the deletes of every top row and the record with its
+/// counts: past B the removal is refused with `BatchTooLarge`; (b) the names of every ended
+/// row when they fit in 1 MiB and what (a) leaves, else the top rows' first and then only
+/// the rows (c) deletes; (c) the deletes of `descendants`, then of `dead` rows, within
+/// min(B/2, what is left), none without its name when not every ended row is named. A row
+/// left out is not in force (its chain lost a top row) and goes with a later removal,
+/// which names it. Deletes go by key. Returns the ended rows, top rows first.
+fn compose_removal(
+    read: &GrantRead,
+    batch: &mut WriteBatch,
+    limit: usize,
+    lists: [&[usize]; 3],
+    draft: AuditDraft,
+    form: Form,
+) -> Result<Vec<GrantId>, AuthError> {
+    let [tops, descendants, dead] = lists;
+    let ended: Vec<GrantId> = tops
+        .iter()
+        .chain(descendants)
+        .map(|at| read.key(*at))
+        .collect();
+    let fixed = batch.mutations.len();
+    for at in tops {
+        batch.delete_typed(&GRANTS, &read.key(*at));
+    }
+    // (a), with the counts of a record that names nothing.
+    batch
+        .audit
+        .push(removal_record(draft.clone(), form, &[], ended.len(), &[]));
+    let base = batch.payload_size() + RECORD_SLACK;
+    batch.audit.pop();
+    if base > limit {
+        batch.mutations.truncate(fixed);
+        return Err(AuthError::Store(tenko_store::StoreError::BatchTooLarge {
+            size: base,
+            limit,
+        }));
+    }
+    let mut left = limit - base;
+    // (b)
+    let mut name_room = MAX_NAME_BYTES.min(left);
+    let every: usize = ended.iter().map(|id| name_bytes(*id)).sum();
+    let all_named = every <= name_room;
+    let mut named: Vec<GrantId> = Vec::new();
+    if all_named {
+        named.clone_from(&ended);
+        name_room -= every;
+        left -= every;
+    } else {
+        for id in &ended[..tops.len()] {
+            let cost = name_bytes(*id);
+            if cost > name_room {
+                break;
+            }
+            name_room -= cost;
+            left -= cost;
+            named.push(*id);
+        }
+    }
+    // (c): a name costs from both the names' bound and the batch.
+    let mut room = (limit / 2).min(left);
+    let mut take = |delete: usize, name: usize, names: &mut usize| {
+        if delete + name > room || name > *names {
+            return false;
+        }
+        room -= delete + name;
+        *names -= name;
+        true
+    };
+    for at in descendants {
+        let key = read.key(*at);
+        let name = if all_named { 0 } else { name_bytes(key) };
+        if !take(delete_bytes(&key), name, &mut name_room) {
+            break;
+        }
+        batch.delete_typed(&GRANTS, &key);
+        if !all_named {
+            named.push(key);
+        }
+    }
+    let mut deleted = Vec::new();
+    for at in dead {
+        let key = read.key(*at);
+        let cause = read.standing[*at];
+        if !take(
+            delete_bytes(&key),
+            dead_name(key, cause).len() + 1,
+            &mut name_room,
+        ) {
+            break;
+        }
+        batch.delete_typed(&GRANTS, &key);
+        deleted.push((key, cause));
+    }
+    batch
+        .audit
+        .push(removal_record(draft, form, &named, ended.len(), &deleted));
+    Ok(ended)
 }
 
 impl AuthService {
@@ -243,14 +517,6 @@ impl AuthService {
         rule_within(inner, outer, &|object: &ObjectRef| {
             self.scope.anchors_in(view, object)
         })
-    }
-
-    fn all_grants(view: &dyn ReadView) -> Result<Vec<GrantRecord>, AuthError> {
-        Ok(view
-            .scan_typed(&GRANTS, KeyRange::all(), MAX_GRANTS, false)?
-            .into_iter()
-            .map(|(_, grant, _)| grant)
-            .collect())
     }
 
     fn grant_view(view: &dyn ReadView, grant: &GrantRecord) -> Result<GrantView, AuthError> {
@@ -319,27 +585,24 @@ impl AuthService {
         // A scoped token reads its owner's grants only with a grant that reads users.
         let caller = self.own_account(ctx).await?;
         let view = self.view().await?;
-        let all = Self::all_grants(view.as_ref())?;
+        let read = GrantRead::of(view.as_ref())?;
         let everything = self
             .authorized(ctx, Action::Read, ObjectRef::singleton(ObjectKind::User))
             .is_ok();
-        let visible: BTreeSet<GrantId> = if everything {
-            all.iter().map(|grant| grant.id).collect()
+        let visible: Vec<usize> = if everything {
+            read.in_force().map(|(at, _)| at).collect()
         } else {
-            let own: Vec<GrantId> = all
-                .iter()
-                .filter(|grant| grant.subject == caller)
-                .map(|grant| grant.id)
+            let own: Vec<usize> = read
+                .in_force()
+                .filter(|(_, grant)| grant.subject == caller)
+                .map(|(at, _)| at)
                 .collect();
-            own.iter()
-                .copied()
-                .chain(own.iter().flat_map(|id| descendants(&all, *id)))
-                .collect()
+            let below = read.descendants(&own);
+            own.into_iter().chain(below).collect()
         };
         let mut out = Vec::new();
-        for grant in &all {
-            if visible.contains(&grant.id) && subject.is_none_or(|subject| grant.subject == subject)
-            {
+        for grant in visible.into_iter().map(|at| read.record(at)) {
+            if subject.is_none_or(|subject| grant.subject == subject) {
                 out.push(Self::grant_view(view.as_ref(), grant)?);
             }
         }
@@ -389,8 +652,8 @@ impl AuthService {
             ));
         }
         self.validate_rule(view.as_ref(), &request.scope)?;
-        let all = Self::all_grants(view.as_ref())?;
-        if all.iter().any(|grant| {
+        let read = GrantRead::of(view.as_ref())?;
+        if read.in_force().any(|(_, grant)| {
             grant.subject == request.subject
                 && grant.role == request.role
                 && grant.scope == request.scope
@@ -401,19 +664,21 @@ impl AuthService {
             None
         } else {
             let caller = caller.ok_or(AuthError::Unauthenticated)?;
-            let found = all.iter().find(|grant| {
+            let found = read.in_force().find(|(_, grant)| {
                 grant.subject == caller
                     && grant.delegable
                     && grant.role.covers(request.role)
                     && self.within(view.as_ref(), &request.scope, &grant.scope)
             });
-            let Some(grant) = found else {
+            let Some((at, _)) = found else {
                 self.record_refusal(ctx, actions::GRANT_CREATE, request.subject, &request.scope)
                     .await;
                 return Err(AuthError::GrantExceedsOwn);
             };
-            Some(grant.id)
+            Some(at)
         };
+        let delegating = parent;
+        let parent = delegating.map(|at| read.key(at));
         let record = GrantRecord {
             id: GrantId::generate(),
             subject: request.subject,
@@ -425,12 +690,12 @@ impl AuthService {
             parent,
         };
         let mut batch = WriteBatch::for_request(ctx);
-        if let Some(parent) = parent {
-            // A concurrent revocation of the delegating grant makes this batch fail.
-            let revision = view
-                .get_typed(&GRANTS, &parent)?
-                .map(|(_, revision)| revision);
-            batch.expect_typed(&GRANTS, &parent, revision);
+        if let Some(at) = delegating {
+            // A concurrent removal of the delegating grant or any ancestor of it makes this
+            // batch fail.
+            for up in read.chain(at) {
+                batch.expect_typed(&GRANTS, &read.key(up), Some(read.revisions[up]));
+            }
         }
         batch.expect_typed(&GRANTS, &record.id, None);
         batch.put_typed(&GRANTS, &record.id, &record)?;
@@ -476,9 +741,9 @@ impl AuthService {
         }
     }
 
-    /// `DELETE /access/grants/{id}`: revokes a grant and every grant issued under it, in one
-    /// batch. An administrator revokes any grant; a holder revokes its own grants and the
-    /// grants issued under them.
+    /// `DELETE /access/grants/{id}`: ends a grant in force and every grant issued under it
+    /// at its commit. An administrator revokes any grant; a holder revokes its own grants
+    /// and the grants issued under them.
     ///
     /// # Errors
     ///
@@ -495,58 +760,46 @@ impl AuthService {
             Some(self.delegating_user(ctx)?)
         };
         let view = self.view().await?;
-        let all = Self::all_grants(view.as_ref())?;
-        let target = all
-            .iter()
-            .find(|grant| grant.id == id)
-            .ok_or(AuthError::NotFound { kind: "grant" })?;
+        let read = GrantRead::of(view.as_ref())?;
+        let target = read.find(id).ok_or(AuthError::NotFound { kind: "grant" })?;
         if !admin {
             let caller = caller.ok_or(AuthError::Unauthenticated)?;
-            let own: Vec<GrantId> = all
-                .iter()
-                .filter(|grant| grant.subject == caller)
-                .map(|grant| grant.id)
+            let own: Vec<usize> = read
+                .in_force()
+                .filter(|(_, grant)| grant.subject == caller)
+                .map(|(at, _)| at)
                 .collect();
-            let reachable = own.contains(&id)
-                || own
-                    .iter()
-                    .any(|grant| descendants(&all, *grant).contains(&id));
-            if !reachable {
+            if !own.contains(&target) && !read.descendants(&own).contains(&target) {
                 return Err(AuthError::NotFound { kind: "grant" });
             }
         }
-        let mut revoked = vec![id];
-        revoked.extend(descendants(&all, id));
-        let by_id: BTreeMap<GrantId, &GrantRecord> =
-            all.iter().map(|grant| (grant.id, grant)).collect();
-        let mut subjects: BTreeSet<UserId> = BTreeSet::new();
+        let tops = [target];
+        let descendants = read.descendants(&tops);
+        let dead = read.dead();
+        let subjects: BTreeSet<UserId> = tops
+            .iter()
+            .chain(&descendants)
+            .map(|at| read.record(*at).subject)
+            .collect();
+        let draft = Self::audit(
+            actions::GRANT_REVOKE,
+            subjects
+                .iter()
+                .map(|subject| ObjectRef::from(*subject))
+                .collect(),
+            ctx,
+        )
+        .with_context("grant", id.to_string())
+        .with_context("scope", describe(&read.record(target).scope));
         let mut batch = WriteBatch::for_request(ctx);
-        for grant in &revoked {
-            batch.delete_typed(&GRANTS, grant);
-            if let Some(record) = by_id.get(grant) {
-                subjects.insert(record.subject);
-            }
-        }
-        batch.audit(
-            Self::audit(
-                actions::GRANT_REVOKE,
-                subjects
-                    .iter()
-                    .map(|subject| ObjectRef::from(*subject))
-                    .collect(),
-                ctx,
-            )
-            .with_context("grant", id.to_string())
-            .with_context("scope", describe(&target.scope))
-            .with_context(
-                "revoked",
-                revoked
-                    .iter()
-                    .map(ToString::to_string)
-                    .collect::<Vec<_>>()
-                    .join(","),
-            ),
-        );
+        let revoked = compose_removal(
+            &read,
+            &mut batch,
+            self.store.max_batch_bytes(),
+            [&tops, &descendants, &dead],
+            draft,
+            Form::Revoke,
+        )?;
         self.commit(batch).await?;
         Ok(GrantsRevoked { revoked })
     }
@@ -1088,23 +1341,38 @@ impl AuthService {
         Ok(policy_view(role, image.settings(), None))
     }
 
-    /// Adds the removal of every grant a user holds, and of the grants issued under them, to
-    /// a batch (the account is deleted or disabled).
+    /// Composes into `batch` the removal of every grant a user holds and of the grants
+    /// issued under them (the account is deleted or disabled), with `draft` as its audit
+    /// record ([`compose_removal`]).
+    ///
+    /// # Errors
+    ///
+    /// A store or codec error, or `BatchTooLarge` when the account's top rows alone pass
+    /// the store's batch limit.
     pub(super) fn stage_grant_removal(
+        &self,
         view: &dyn ReadView,
         batch: &mut WriteBatch,
         id: UserId,
-    ) -> Result<usize, AuthError> {
-        let all = Self::all_grants(view)?;
-        let mut removed: BTreeSet<GrantId> = BTreeSet::new();
-        for grant in all.iter().filter(|grant| grant.subject == id) {
-            removed.insert(grant.id);
-            removed.extend(descendants(&all, grant.id));
-        }
-        for grant in &removed {
-            batch.delete_typed(&GRANTS, grant);
-        }
-        Ok(removed.len())
+        draft: AuditDraft,
+    ) -> Result<(), AuthError> {
+        let read = GrantRead::of(view)?;
+        let tops: Vec<usize> = read
+            .in_force()
+            .filter(|(_, grant)| grant.subject == id)
+            .map(|(at, _)| at)
+            .collect();
+        let descendants = read.descendants(&tops);
+        let dead = read.dead();
+        compose_removal(
+            &read,
+            batch,
+            self.store.max_batch_bytes(),
+            [&tops, &descendants, &dead],
+            draft,
+            Form::Account,
+        )?;
+        Ok(())
     }
 
     /// The scoped token `id` of `owner` with its hash, if there is one.
@@ -1226,12 +1494,22 @@ mod tests {
             grant(4, Some(1)),
             grant(5, None),
         ];
+        let revisions = vec![Revision(1); all.len()];
+        let read = GrantRead::judged(
+            all.into_iter().map(|grant| (grant.id, grant)).collect(),
+            revisions,
+        );
         let id = |n: u128| GrantId::from_uuid(uuid::Uuid::from_u128(n));
-        let mut below = descendants(&all, id(1));
-        below.sort();
-        assert_eq!(below, vec![id(2), id(3), id(4)]);
-        assert_eq!(descendants(&all, id(2)), vec![id(3)]);
-        assert_eq!(descendants(&all, id(5)), Vec::<GrantId>::new());
+        let descendants = |root: u128| -> Vec<GrantId> {
+            let at = read.find(id(root)).expect("in force");
+            read.descendants(&[at])
+                .into_iter()
+                .map(|at| read.key(at))
+                .collect()
+        };
+        assert_eq!(descendants(1), vec![id(2), id(3), id(4)]);
+        assert_eq!(descendants(2), vec![id(3)]);
+        assert_eq!(descendants(5), Vec::<GrantId>::new());
     }
 
     #[test]
@@ -1265,5 +1543,190 @@ mod tests {
         );
         let lab = Profile::Lab.defaults();
         assert_eq!(token_expiry(&lab, None, now).expect("expiry"), None);
+    }
+
+    /// A read of `rows`, each stored under its own id.
+    fn read_of(rows: Vec<GrantRecord>) -> GrantRead {
+        let revisions = vec![Revision(1); rows.len()];
+        GrantRead::judged(
+            rows.into_iter().map(|grant| (grant.id, grant)).collect(),
+            revisions,
+        )
+    }
+
+    fn gid(n: u128) -> GrantId {
+        GrantId::from_uuid(uuid::Uuid::from_u128(n))
+    }
+
+    fn empty_batch() -> WriteBatch {
+        WriteBatch::new(
+            Principal::system(tenko_core::SystemComponent::Auth),
+            Timestamp::UNIX_EPOCH,
+        )
+    }
+
+    fn draft() -> AuditDraft {
+        AuditDraft::success(actions::GRANT_REVOKE, Vec::new())
+    }
+
+    /// The grant keys a batch deletes.
+    fn deleted(batch: &WriteBatch) -> BTreeSet<GrantId> {
+        batch
+            .mutations
+            .iter()
+            .filter_map(|mutation| match mutation {
+                tenko_store::Mutation::Delete { table, key } if table == GRANTS.name() => {
+                    Some(GRANTS.decode_key(key).expect("a grant key"))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn context(batch: &WriteBatch) -> &BTreeMap<String, String> {
+        &batch.audit.last().expect("the record").details.context
+    }
+
+    /// Part (a) of a removal of `tops` as the composing function measures it.
+    fn part_a(read: &GrantRead, tops: &[usize], ended: usize, form: Form) -> usize {
+        let mut batch = empty_batch();
+        for at in tops {
+            batch.delete_typed(&GRANTS, &read.key(*at));
+        }
+        batch
+            .audit
+            .push(removal_record(draft(), form, &[], ended, &[]));
+        batch.payload_size() + RECORD_SLACK
+    }
+
+    /// Top row 1, descendants 2 and 3, and row 10 under the absent 99.
+    fn chain() -> (GrantRead, [Vec<usize>; 3]) {
+        let read = read_of(vec![
+            grant(1, None),
+            grant(2, Some(1)),
+            grant(3, Some(2)),
+            grant(10, Some(99)),
+        ]);
+        let tops = vec![read.find(gid(1)).expect("in force")];
+        let descendants = read.descendants(&tops);
+        let dead = read.dead();
+        (read, [tops, descendants, dead])
+    }
+
+    fn compose(
+        read: &GrantRead,
+        lists: &[Vec<usize>; 3],
+        limit: usize,
+        form: Form,
+    ) -> (WriteBatch, Result<Vec<GrantId>, AuthError>) {
+        let mut batch = empty_batch();
+        let result = compose_removal(
+            read,
+            &mut batch,
+            limit,
+            [&lists[0], &lists[1], &lists[2]],
+            draft(),
+            form,
+        );
+        (batch, result)
+    }
+
+    #[test]
+    fn a_removal_whose_names_all_fit_names_and_deletes_every_row() {
+        let (read, lists) = chain();
+        let (batch, ended) = compose(&read, &lists, 16 * 1024 * 1024, Form::Revoke);
+        assert_eq!(ended.expect("composed"), [gid(1), gid(2), gid(3)]);
+        assert_eq!(deleted(&batch), [1, 2, 3, 10].map(gid).into());
+        let context = context(&batch);
+        assert_eq!(
+            context["revoked"],
+            format!("{},{},{}", gid(1), gid(2), gid(3))
+        );
+        assert_eq!(context["dead_rows"], format!("{}:{}", gid(10), gid(99)));
+        assert!(!context.contains_key("unnamed_count"));
+    }
+
+    #[test]
+    fn a_removal_without_room_for_names_deletes_its_top_rows_and_counts_the_rest() {
+        let (read, lists) = chain();
+        let limit = part_a(&read, &lists[0], 3, Form::Revoke);
+        let (batch, ended) = compose(&read, &lists, limit, Form::Revoke);
+        assert_eq!(ended.expect("composed"), [gid(1), gid(2), gid(3)]);
+        assert_eq!(deleted(&batch), [gid(1)].into(), "nothing deleted unnamed");
+        let context = context(&batch);
+        assert_eq!(context["revoked"], "");
+        assert_eq!(context["ended_count"], "3");
+        assert_eq!(context["unnamed_count"], "3");
+        assert!(!context.contains_key("dead_rows"));
+        assert!(batch.payload_size() <= limit);
+    }
+
+    #[test]
+    fn a_removal_with_room_for_the_names_but_no_delete_names_every_ended_row() {
+        let (read, lists) = chain();
+        let names: usize = [1, 2, 3].map(|n| name_bytes(gid(n))).iter().sum();
+        let limit = part_a(&read, &lists[0], 3, Form::Revoke) + names + 1;
+        assert!(delete_bytes(&gid(2)) > 1);
+        let (batch, _) = compose(&read, &lists, limit, Form::Revoke);
+        assert_eq!(deleted(&batch), [gid(1)].into());
+        let context = context(&batch);
+        assert_eq!(
+            context["revoked"],
+            format!("{},{},{}", gid(1), gid(2), gid(3))
+        );
+        assert!(!context.contains_key("unnamed_count"));
+        assert!(batch.payload_size() <= limit);
+    }
+
+    #[test]
+    fn a_removal_whose_top_rows_alone_pass_the_limit_is_refused_and_stages_nothing() {
+        let read = read_of((1..=50).map(|n| grant(n, None)).collect());
+        let tops: Vec<usize> = (0..50).collect();
+        let lists = [tops, Vec::new(), Vec::new()];
+        let limit = part_a(&read, &lists[0], 50, Form::Account) - 1;
+        let (batch, ended) = compose(&read, &lists, limit, Form::Account);
+        assert!(
+            matches!(
+                ended,
+                Err(AuthError::Store(
+                    tenko_store::StoreError::BatchTooLarge { .. }
+                ))
+            ),
+            "{ended:?}"
+        );
+        assert!(batch.mutations.is_empty() && batch.audit.is_empty());
+    }
+
+    #[test]
+    fn a_later_removal_with_room_after_its_top_rows_always_deletes_dead_rows() {
+        // 40 rows under an absent parent; each round revokes one new top row.
+        let mut dead: Vec<GrantRecord> = (100..140).map(|n| grant(n, Some(99))).collect();
+        let first = read_of(vec![grant(1, None)]);
+        // Room for one dead row's delete and name after (a), and B/2 above it.
+        let one =
+            delete_bytes(&gid(100)) + dead_name(gid(100), Standing::Absent(gid(99))).len() + 1;
+        let limit =
+            (part_a(&first, &[0], 1, Form::Revoke) + name_bytes(gid(1)) + one).max(2 * one + 2);
+        let mut rounds = 0;
+        while !dead.is_empty() {
+            rounds += 1;
+            assert!(rounds <= 40, "a removal made no progress");
+            let top = grant(1, None);
+            let mut rows = dead.clone();
+            rows.push(top);
+            let read = read_of(rows);
+            let tops = vec![read.find(gid(1)).expect("in force")];
+            let lists = [tops, Vec::new(), read.dead()];
+            let (batch, ended) = compose(&read, &lists, limit, Form::Revoke);
+            assert_eq!(ended.expect("composed"), [gid(1)]);
+            assert!(batch.payload_size() <= limit);
+            let gone = deleted(&batch);
+            let before = dead.len();
+            dead.retain(|row| !gone.contains(&row.id));
+            assert!(dead.len() < before, "round {rounds} deleted no dead row");
+            for key in gone.iter().filter(|key| **key != gid(1)) {
+                assert!(context(&batch)["dead_rows"].contains(&key.to_string()));
+            }
+        }
     }
 }
