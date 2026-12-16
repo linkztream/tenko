@@ -370,15 +370,16 @@ fn served_dnskeys(rows: &[RrSet]) -> Vec<u16> {
         .collect()
 }
 
-/// The key tags of the RRSIGs over every type but DNSKEY (type covered, then the key tag at
-/// offset 16; RFC 4034, section 3.1).
+/// The key tags of the RRSIGs over the zone's data: every type but DNSKEY, CDS and CDNSKEY,
+/// which the KSK signs (type covered, then the key tag at offset 16; RFC 4034, section 3.1,
+/// and RFC 7344, section 4.1).
 fn data_signers(rows: &[RrSet]) -> Vec<u16> {
     let mut tags: Vec<u16> = rows
         .iter()
         .filter(|row| row.rtype == Rtype::RRSIG)
         .flat_map(|row| row.rdata.iter())
         .map(tenko_core::dns::Rdata::as_bytes)
-        .filter(|bytes| u16::from_be_bytes([bytes[0], bytes[1]]) != 48)
+        .filter(|bytes| !matches!(u16::from_be_bytes([bytes[0], bytes[1]]), 48 | 59 | 60))
         .map(|bytes| u16::from_be_bytes([bytes[16], bytes[17]]))
         .collect();
     tags.sort_unstable();
