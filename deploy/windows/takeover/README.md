@@ -122,10 +122,10 @@ publishes the releases. For the stronger check, on any machine:
   setting stops that fetch. Windows PowerShell 5.1 is the supported and lab-tested runtime.
 - Tenko of the same version as the script (`GET /api/v1/health`), whose compare of a takeover
   zone (`POST /api/v1/dns/zones/{id}/compare`) leaves the apex NS set out once Tenko holds the
-  zone as primary (a node of the script's own version does; the script refuses any other version), and which serves the takeover
-  list (`GET /api/v1/migrate/takeovers`) with a `job` and an `acks` value per item: the
-  DHCP window's last step proves each scope by its own job's counter, so a node that cannot
-  answer it is refused in the first sitting, and again before the DHCP window stops Windows.
+  zone as primary (a node of the script's own version does; the script refuses any other version), and whose run view
+  (`GET /api/v1/migrate/runs/{run}`) names the DHCP window's jobs (`takeover`) and what it
+  could not adopt (`skipped`): a node without them is refused in the first sitting, before
+  phase 2 changes anything.
 - A machine with no Name Resolution Policy Table rule (local or from Group Policy) that sends
   the domain's names to name servers: the DNS window's check asks Tenko by address, and no
   form of the query goes around such a rule, so the script stops before any change (and
@@ -154,16 +154,19 @@ then delete that domain's `state.json`. You confirm by typing the domain's name:
 change, the DNS window before phase 4 (the script shows who started the window and when,
 according to Tenko), the finish (below), and, in the reverse of phase 4, the records Tenko added
 (below). The DNS window's confirmation carries the DHCP window's warning in its own prompt,
-where no redirection of the script's output can hide it: what happens
-(the DHCP Server service stopped and disabled on the named servers, Tenko answering their
-scopes at once, the authorizations removed right after and reaching every controller within
-some minutes) and how to go back (`-Reverse`). In the same run of the script it stands as
-the DHCP window's approval when the DHCP window's stop begins within 15 minutes of it,
-measured by a stopwatch of the process, never a clock or the state file. After more than 15
-minutes, or in a sitting that reaches the DHCP window without having confirmed the DNS
-window (a resumed or split sitting), the DHCP window asks once, right before anything is
-stopped, with the same warning: a choice of Abort (the default, which changes nothing, exit
-3) or Continue, as a dialog where the host has one.
+where no redirection of the script's output can hide it: the window's order (Tenko adopts
+each network in a job while Windows still answers; the Windows DHCP servers stop answering
+on the interfaces that serve those networks; Tenko answers; then the DHCP Server service is
+stopped and disabled and the authorizations are removed) and how to go back (`-Reverse`).
+This version stops before Windows stops answering (below). The DHCP window asks its own
+questions in every sitting that reaches them: once, the person to call during the window
+(a name, then a phone number, at most 64 characters each, printed on the page as text and
+never part of a command); once Tenko's jobs wait, what Tenko could not adopt (the count per
+cause, every item another source owns, and "cause missing" where Tenko does not say why)
+with the same warning, as a choice of Abort (the default) or Continue; and after the page, a
+choice of Abort (the default) or Continue that asks you to print the page or copy it off this
+machine. Abort cancels the window's jobs in Tenko, changes nothing in Windows and ends with
+exit 3; a person then replaces the window in Tenko (the run's page) before the next try.
 
 On Tenko's approval page the person types or pastes the code the script shows, once. An
 approval that is denied or withdrawn, or whose approving administrator signed out everywhere,
@@ -173,12 +176,12 @@ ends the sitting with nothing collected). Where a zone takes secure updates, the
 approval page shows names Tenko's computer account: the realm, `<NODE>$` and its service
 principal name.
 
-The first sitting, from the start to the parallel period, asks six answers at the console:
-three values (the domain, or Enter for the joined one; the mirror host's number; Tenko's
-address) and three confirmations (`y` for the DHCP servers; the domain's name for the change
-list and for the DNS window, which stands for the DHCP window too), and the code once on
-Tenko's approval page. When the windows are split across sittings, or more than 15 minutes
-apart, the DHCP window's Continue is a fourth confirmation.
+The first sitting, from the start to the end of the DHCP window in this version, asks ten
+answers at the console: five values (the domain, or Enter for the joined one; the mirror
+host's number; Tenko's address; the person to call and their phone number) and five
+confirmations (`y` for the DHCP servers; the domain's name for the change list and for the
+DNS window; Continue at what Tenko could not adopt and at the page), and the code once on
+Tenko's approval page.
 
 | Parameter | What it does |
 |---|---|
@@ -195,7 +198,7 @@ apart, the DHCP window's Continue is a fourth confirmation.
 | 2. Prepare, nothing served | Refused before any change while the release's installer lacks the parameters of the scripted install (`-ComputerName`, `-SkipDryRun`); backups (`Export-DhcpServer -Leases`, `Export-DnsServerZone`) into the state directory; the exporter's account in `DHCP Users`; the right **Log on as a batch job** for that account on the member server (below); the exporter's task per DHCP server on the member server; Tenko added to the transfer list of each zone on every controller that hosts it (the lists are per server and never replicate) and to the PDC emulator's notify list, each read back on its controller; the DHCP DNS credential where the servers differ; Tenko's computer account where a zone takes secure updates; the group policy object `Tenko takeover: DNS client registration off` for the member computers | The mirrors first and their pairing, within five minutes of the approval, made anew in every sitting until the exporter holds their tokens (refused with exit 1 once the run's window was started: reverse to the start, have a person close the run and start a new one); the secondary zones (not served; the controllers keep their conditional forwarders, which this release does not copy); the first pushes, awaited for ten minutes at most; the prepare of each scope, switched off | The mirrors deleted first, then the prepared scopes, both within five minutes of the approval (a scope Tenko keeps, because someone changed it or switched it on, is named in a warning with the administrator's removal), then everything else of the phase removed and each controller's lists restored from the state file |
 | 3. Review | None | You start the window on the run page; the script waits | None |
 | 4. DNS window | Each DHCP server's mirror checked first: the one this script made (exit 1 without one), paired with the other server's, and its snapshot the configuration the window bound by hash (exit 4 otherwise); then each DHCP server's configuration compared with that snapshot (leases are not); at the freeze's start, a zone Tenko holds as primary while a controller takes updates for it again (what a reverse without Tenko leaves) is flipped back to a secondary of the PDC emulator when no controller is a secondary of Tenko yet and Tenko took no write since its flip or every controller holds what Tenko holds; the sitting then ends with exit 3, and the next one checks the configuration again and takes the zone like any other; otherwise exit 4 (see the stops below); the freeze: every zone set to take no dynamic update (`DynamicUpdate None`) on every controller directly and read back on each, since a Set on one controller reaches another only at its directory poll (the interval read 180 s on both lab controllers; one poll took 196 s) and that one takes updates meanwhile; replication forced; a quiet period of 200 seconds, one directory poll and a margin, so that every write taken before the freeze has reached each controller before the comparison; just before each zone's flip the setting is read again on every controller that hosts the zone, and one that takes updates again, or no longer holds the zone, is exit 4. Every stop from the freeze until the conversions, and the reverse, first reads the zone on every controller that hosts it. The update setting of a directory-integrated zone is one value the controllers replicate, not each controller's own (lab, 2026-12-03): a write on any controller replaces, at the others' next directory poll, a value a person set on one. So where a directory-integrated copy shows a value other than `None` and the zone's own, the zone is left as it is on every controller, and a warning names the zone, the controller and the value and says that the script did not set it back (check the setting on each controller once replication has run, and where it still reads `None`, set it with the commands the warning gives); a controller that cannot be read is not written and is named like a controller that cannot be set back, while the others are set back, since it still holds the freeze's `None` unless someone changed it meanwhile and a zone frozen everywhere is the certain harm; otherwise each controller that the freeze left at `None` gets the zone's update setting back, directly, so that it takes registrations at once. The read and the write are separate calls: a change made between them, or one still replicating from seconds before, is not seen, and nothing outside the controllers can close that gap. The freeze writes the same `None` on every controller, so its read-back on each stays a proof of that controller. The set back skips a zone Tenko already holds as primary: that zone stays frozen on every controller, since a writable Windows copy beside Tenko's would take writes that its conversion drops, and the stop names it; run the script again to convert it, or `-Reverse`, which flips it back first and then sets it back. A `-Reverse` without Tenko (the Windows half alone) sets every zone back, since Windows is the authority again, and names each zone Tenko may still hold as primary: once Tenko answers, flip it back to a secondary of the PDC emulator in an administrator's session with `tenko dns zone flip <zone> --to secondary --primary <PDC emulator's address>` (the warning gives the line; Tenko's UI flips only toward primary). Tenko's answer decides which zones it holds; when Tenko cannot be asked, every zone the state file records as flipped (`flipped.<zone>`, written just before each flip call) stays frozen. A controller that cannot be set back is named in a warning of its own with the command that sets it back (`Set-DnsServerPrimaryZone -ComputerName <dc> -Name <zone> -DynamicUpdate <value>`). A sitting that ends without a stop inside the window (a closed console, a killed process, a restart, most likely during the 200 seconds) sets nothing back: its zones stay at `None` and take no client registration. Run the script again, or with `-Reverse`, at once, or set each zone back by hand with that command, except a zone the state file records as flipped, which stays frozen until the script runs again or with `-Reverse`; the next sitting warns about it first, with the commands for the others. Then per zone, `_msdcs` last: the PDC emulator's copy converted to a secondary of Tenko, then at once each other controller's still-loaded directory copy converted the same way (one that holds no copy gets a secondary added), so that no controller is without the zone, each set to refuse transfers; before a zone's conversion, Tenko's compare and the authenticated read run again on every controller not yet converted: a record a controller's still-writable copy holds that Tenko's copy lacks (written after the flip, in this sitting or before a stop) is exit 4, naming it, since the conversion would drop it: add it on Tenko or run `-Reverse`, then run the script again; while Tenko's serial is still the one its flip answered (Tenko took no write), a record Tenko holds that the PDC emulator lacks was deleted on Windows after the compare and is exit 4 too, since the conversion would bring it back (another controller gets one directory poll to follow the PDC emulator first): delete it on Tenko or put it back on Windows, or run `-Reverse`, then run the script again; a record Tenko holds that a controller lacks after Tenko took a write is Tenko's own and passes (it does not catch a write in the seconds between the check and the conversion, which is dropped; the freeze does not stop an administrator's change in the DNS console or by cmdlet: make none on Windows during the window, and undo with `-Reverse` such a stop that a rerun does not clear); the controllers register. The freeze refuses every dynamic update while it holds (a controller answers it with RCODE 4, NOTIMP, not 5, REFUSED; lab, 2026-12-03), and that costs names: a Windows client retries by itself (its record came back after about an hour in the lab), but the Windows DHCP server does not retry an update the frozen zone refused, and its lease still shows the name as registered, so that name is missing until the client renews, up to half the lease time. Start the window in a quiet time of the network. After the last conversion, before the controllers register, the script lists those names: it reads each DHCP server's active leases directly (`Get-DhcpServerv4Lease`) and lists each active lease whose name lies in a forward zone of the plan and whose A record at its address, or PTR record in a reverse zone of the plan, Tenko's copy lacks. A bare name is shown under the domain, not under the scope's own DNS domain (option 15). No lease is left out by its time, since a policy or a failover partner may give a shorter one than the scope's and a grant time reckoned from the scope's would hide a lost name; so the list also holds names that were missing before the freeze, a client that registers no name, and one that registers its own A record (a Windows client does, about an hour later). It does not name the A and PTR records of a lease released during the freeze, which stay in Tenko's zones until removed. Every line goes to `lost-names.txt` in the state folder, the first 200 to the console; a DHCP server or scope that cannot be read is a line of its own (`not read`), never an empty list. Nothing is written to DNS: each name comes back when its client renews, and a later version writes those still missing at the DHCP window's adoption. DHCPv6 leases are not read | After the quiet period, per zone: a transfer, then a wait of at most a minute until Tenko's copy holds the PDC emulator's serial (exit 4 otherwise); Tenko's compare of the zone with every controller of the plan (`POST /dns/zones/{id}/compare`, every type, by an unsigned transfer from each controller; asked again every 5 seconds for up to two minutes while another compare runs on the node or while it answers a serial behind the one waited for); then the authenticated read of each controller that hosts the zone with the DNS server cmdlets, in A, AAAA, CNAME, PTR, NS, MX, SRV and DHCID only, against Tenko's copy of those types (names without case, other data with its case; a record of those types a controller cannot read in full, or a page Tenko names past the bound of a zone the flip takes or a second time, is exit 4). Every zone agrees first, none flipped: while a controller other than the PDC emulator differs, fails or is not tried, the zone is taken and compared again every 30 seconds until twice the controllers' longest directory polling interval after the freeze, since a registration reaches the other controllers only at their poll (exit 4 after that, naming the controller; run the script again). Then per zone, within the budget below: the freeze read back on each host, both compares once more, any finding exit 4; the PDC emulator's records read with the cmdlets and kept for the way back; Tenko's copy and the PDC emulator still at the serial compared (exit 4 otherwise); then the flip, forward zones first, which also allows the controllers' transfers from Tenko through the access list `takeover-<run>` (it stays after the reverse and after the run's close; a person deletes it once no zone names it); a zone whose transfer settings a person changed on Tenko is refused before any conversion on Windows; the flip's answer gives Tenko's serial, kept in the state file (`flipserial.<zone>`) to tell later whether Tenko took a write since | First each zone on the PDC emulator is cut loose from Tenko: its secondary becomes a file-backed primary that takes no transfer, notify or update. Then those copies are compared with the records the PDC emulator held at the flip (read with the same cmdlets, so Windows is compared with Windows), counted per zone and type, and every difference is shown by name and type; a record that cannot be read in full or exactly shows there as `unrendered: not read`, to keep with the copy or to restore with the export, and is always a change, also where it read alike at the flip (`(at the flip)` marks that side). A TXT string is not exact when it holds a character that code page 1252 maps from an octet 0x80 to 0x9F, since Windows reads such an octet as that character: curly quotes and similar in a TXT record show as a change on every way back. A known limit: a NUL octet ends Windows' read of a TXT string, so a change after it does not show. Typing the domain's name keeps that version, except at the records that steer authentication or hand a subtree away (everything at or under `_msdcs`, `_tcp`, `_udp`, `_sites`, `DomainDnsZones` and `ForestDnsZones`, the `_kerberos`, `_kpasswd`, `_ldap` and `_gc` names, every NS and DNAME below the apex, the apex's A, AAAA, CNAME and DNAME, every wildcard, the controllers' own addresses, and the A and AAAA of a name server the zone names or of a name below a delegation), which go back to their flip-time records unless each name is typed too; anything else, or a difference there in a type the script cannot write back, restores the export of phase 2 (put in place under its own name and checked by its SHA-256 first, so that a stop halfway is finished by the next reverse). The start of authority goes back to its flip-time names, and the apex NS set, which Tenko's flip made Tenko alone, always goes back to the controllers with no question; each other controller reads it back once it loads the zone (every controller named, Tenko not, else exit 2). What the copy then holds is compared record by record with what was shown, every time to live and the start of authority's timers included (they are not shown, and come as the copy held them), and only then is it made directory-integrated in the partition the discovery read (a zone that was not directory-integrated, or whose partition the script cannot name, is refused in phase 0), its update setting set back and read back (a zone left open to unsigned updates fails the reverse), and its own transfer and notify lists restored as phase 2 left them, Tenko in them, so that a run forward again can transfer (only the reverse of phase 2 takes Tenko out); then each other controller loads the directory copy and gets its own lists back the same way; Tenko's flip back, which stops serving the copy so that the reverse of phase 2 deletes it |
-| 5. DHCP window | After the takeover's final pushes and adoption, the window's confirmation (the DNS window's typed one within 15 minutes in the same run, otherwise Abort or Continue); the manual restore lines printed; the DHCP Server service (`DHCPServer`, never the DHCP client) stopped and disabled on both servers and the silence read back on each (if it cannot be read back, both services are started again as they were and Tenko stays off); then the job's task completed, so Tenko answers at once; then both authorizations removed, replication forced, the removal read back on each controller's replica every 5 s for up to five minutes. A replica that has not caught up by then does not stop the run: the barrier is recorded as pending, a warning names the controllers, and the check step and every later sitting read it again until it holds (the services stay stopped and disabled meanwhile); it is also recorded beside the run's marker on the PDC emulator, so that a sitting without the state file and without `-Reverse` says so and offers to read it again. When Tenko's task is not completed after three tries, or Tenko's job fails after it, Tenko's completed takeovers are reverted first, then both Windows services start again as they were (still authorized, so they answer at once, with no wait for replicas), and the last lines name who answers each scope and what to run next. A resume reads each service again before it completes the task, and stops one that answers again | The takeover of each scope: final pushes, adoption with Tenko's scopes off, then Tenko's scopes on as soon as the script completes the job's task, right after the silence is read back | Tenko serves until Windows is ready: each service's start type restored and the service started while its server is still unauthorized (it serves nobody, its cmdlets answer); the leases written into both servers (addresses, client identifiers and ends only, inside the pool, outside exclusions and others' reservations) and read back; conflict detection on (at least 1, or the value the discovery read; it is not set back afterwards); the authorization added back, replicated and read back on each controller (each read-back repeats for up to five minutes); only then Tenko's scopes silent and each service restarted, event 1044 read back. A revert in Tenko or a restart that fails leaves one side for every scope: every Windows server the reverse started is stopped and disabled again and read back, and only then are Tenko's scopes on again. When Tenko does not answer that call (three tries), when the session has ended (the next sitting's approval opens a new one), or when Tenko refuses it for the takeover itself (that refusal stands: the next reverse brings Windows back without asking again), the script says that no server answers the scope and what to run next |
+| 5. DHCP window | Before any call of the window: the window's refusals (below); each DHCP server read for a pending restart (exit 1, restart it first) and for the interfaces it serves DHCP on (`Get-DhcpServerv4Binding`): none bound, or a bound interface whose name is not letters, digits, spaces and `. _ ( ) # -` (at most 64), is exit 1, naming the server, so rename the interface. Once Tenko's jobs wait and you continued: each server's bound interfaces with their addresses, the DHCP Server service's start type, and the leases (read once) kept in the state file (`w.bindings.<server>`, never rewritten once the window changed a binding), on each server as `restore-<run>-<window>.json` in the script's folder (`<window>` the window's start in UTC as `yyyyMMddTHHmmssZ`; values only, read back), and on the page (below). An interface gone or renamed by then cancels the jobs and is exit 2. No Windows setting is changed: this version stops here | The start of the window's jobs, one per network of the plan, sent once per window (sent again after a conflict, at most three times, and after an unanswered start only while the run view shows no job; a refusal before any job is exit 1; a network missing or named twice, or a job not of its form, cancels and is exit 4); then the run view, read until every job waits at its silence step without a cancel (a job missing, ended or with an error, or none waiting within ten minutes, cancels and is exit 2); what Tenko could not adopt, every page. Then this version cancels the jobs and ends with exit 3, "this version stops before the notice": Tenko's notice, the silence and the commit come with the next version. Every cancel is read back in the run view until Tenko is silent for each job, for at most ten minutes (exit 2 otherwise, naming the jobs still open: Windows serves and Tenko holds those networks until each job has ended). A session that ended while a question stood open gets a new approval in the same sitting | Before the notice: the window's jobs canceled and read back ended; Windows was not changed, so nothing is set back there (exit 5). Without Tenko it is refused with exit 1, since only Tenko ends the jobs. Once the state file records the notice or a silenced server, `-Reverse` of phase 5 is refused with exit 1 before any call, until the next version |
 | 6. Finish, after the parallel period | The exporter and its tasks removed; the account's batch logon right removed where no Group Policy defines it, otherwise a warning (below); the account removed; the DNS credential user removed when the script created it; the plan's zone objects deleted from the directory partitions. The DHCP Server role stays installed on each DHCP server with its database, the service stopped and disabled and the authorization removed, as in the parallel period; no role is removed or installed and no server restarted | The frozen names released; the mirrors deleted | None: `-Reverse` is refused (below) |
 
 The batch logon right. The exporter's task runs as the run's account, and a task whose
@@ -300,39 +303,77 @@ controller could make both sides of that compare agree. This is the accepted ris
 RFC 5936 row of `docs/CONFORMANCE.md`.
 
 The DHCP window refuses while a DHCPv6 or multicast scope exists that Tenko does not take
-over, while a group policy sets the start mode of `DHCPServer`, or while a scope's lease
-time is under an hour. A domain with a zone that takes secure updates only is refused in
+over, while a group policy sets the start mode of `DHCPServer`, while a scope's lease time
+is under an hour, while a DHCP server waits for a restart or serves on no interface or on
+one whose name the page cannot carry, or without a person to call; each before any call of
+the window, with exit 1. A domain with a zone that takes secure updates only is refused in
 phase 0 until a release whose notes say the Kerberos line is complete.
 
-To bring a Windows DHCP server back by hand, the script prints before the silence, and you
-run for each server:
+The page of the DHCP window. Before it changes anything in Windows the script shows a page
+and writes it to `window-<run>.txt` in the state folder, every value of the run filled in:
+who to call, the networks and the Windows servers that served them, what to run first (the
+script again, part A) and, only when renewals fail in every network and the script cannot
+help, how to stop Tenko's DHCP and turn Windows on by hand (part B). Print it, or copy it off
+this machine, before you continue. Its form, for one server and one network:
 
-```powershell
-Add-DhcpServerInDC -DnsName <server> -IPAddress <address>
-Set-Service DHCPServer -StartupType Automatic; Start-Service DHCPServer
+```text
+TENKO DHCP WINDOW: KEEP THIS PAGE UNTIL THE RUN'S PAGE IN TENKO SHOWS THIS RUN CLOSED
+Run <run>, window <window>, script <version>
+CALL WHEN UNSURE, AND CHANGE NOTHING: <name>, phone <phone>.
+Networks, with the Windows DHCP servers that served them before the window:
+   <network>    <SERVER> <the server's address on the interface that serves it>
+Tenko runs on <node>. It may serve other networks too; those are NOT part of this run.
+DHCPServer "Running" does not mean that Windows serves: the bindings decide.
+A. ALWAYS FIRST: RUN THE SCRIPT AGAIN. It reads both sides, decides and acts.
+   On <this machine> as a Domain Admin, PowerShell as administrator, paste the
+   start line of Start-Tenko.txt; it checks and runs Tenko-Takeover.ps1.
+   <this machine> lost: on another domain computer, script <version> from Tenko's release page.
+   Get-FileHash Tenko-Takeover.ps1 must show this SHA-256, else do not run it:
+     <the SHA-256 of the running script>
+   Then: Tenko-Takeover.ps1 -TakeOver <run>
+   It asks for an approval: a Tenko administrator signs in to Tenko and gives it.
+   Add -Reverse only when the on-call says so. Do what the script prints.
+   Go to part B only when, on a client in EACH network above, ipconfig /renew ends
+   with an error (unable to contact your DHCP server), AND the script cannot run,
+   or cannot reach Tenko, or says that Tenko serves.
+   Only some clients or some networks fail: call.
+B. BY HAND: RENEW FAILS IN EVERY NETWORK AND THE SCRIPT DOES NOT HELP. Start at B1.
+B1 Stop Tenko's DHCP: it stops for EVERY network on <node>. Call first. No answer: go on
+   only if renew fails in Tenko's other networks too; else change nothing, keep calling.
+   A Linux node: on <node's host name> as root (console or SSH):
+     sudo /usr/local/sbin/tenko dhcp shutdown
+   Proof: ss -Hulpn 'sport = :67' prints nothing. (If it waits over a minute: Ctrl+C.)
+   A Windows node: on <node's host name>, PowerShell as administrator:
+     & "C:\Program Files\Tenko\tenko.exe" dhcp shutdown
+   Proof: Get-NetUDPEndpoint -LocalPort 67 -ErrorAction SilentlyContinue prints nothing.
+   No login, or the proof prints a line: power the node off and disconnect its network.
+   No proof, no B2.
+B2 Windows on. PowerShell as administrator, on each server named below. B2 uses each
+   server's own address, not the network addresses above.
+   Only where Get-Service DHCPServer shows Stopped:
+     <SERVER>: Add-DhcpServerInDC -DnsName <server> -IPAddress <server's address>
+     (Add-DhcpServerInDC needs an Enterprise Admin.)
+     Then:  Set-Service DHCPServer -StartupType Automatic; Start-Service DHCPServer
+   Each:  Set-DhcpServerSetting -ConflictDetectionAttempts 2
+   <SERVER>: Set-DhcpServerv4Binding -InterfaceAlias '<interface>' -BindingState $true
+   Proof on each: Get-DhcpServerv4Binding shows True for these names. An error: call now.
+B3 A client in each network: ipconfig /renew works; ipconfig /all names a server above.
+B4 Tape this to the node, its VM, snapshots and backup. Tell the on-call what you did:
+   "WINDOWS SERVES DHCP. Start this node, its backup, a snapshot or a replacement ONLY
+   with its network disconnected. At its console first: B1's stop; its proof prints
+   nothing. Then connect it and run the script, part A."
 ```
+
+Each further network adds one line, each further server two (its `Add-DhcpServerInDC` and
+`Set-DhcpServerv4Binding` lines). A line is at most 90 characters; a command that carries a
+long name stands on a line of its own. The page names both forms of B1, since the script does
+not know the node's platform, and it cannot list the other networks Tenko serves.
 
 After the takeover every client's renewal ends in a broadcast that whichever server answers
 first can take: DHCP snooping or a DHCP guard on the switches keeps a rogue server out.
 
-The quiet network. The DHCP window's last step waits five minutes until Tenko reports an
-answered client in every scope. In a quiet network some scopes may have none yet, and that
-is normal: a client that holds a lease asks its old server directly until 87.5 percent of
-the lease time has passed, and only new, restarted or reconnecting clients ask openly. The
-step then finishes with a warning that says so and names the scopes not answered yet; the
-state file records them as unproven, the last line says that Tenko's scopes are on and which
-are not yet proven, and the sitting ends as usual. To prove a scope at once, run
-`ipconfig /renew` on any of its clients and look at the lease it gets; if a client that asks
-gets no answer, check the relay or the listener, or run `-Reverse`. Every later sitting says
-in one line which scopes Tenko still reports no answered client for, and the finish's
-confirmation names them (it does not refuse). A node that lists a scope's takeover without
-its counter is not a quiet network: the check stops (exit 2) and says that the node does not
-report answered clients, while Tenko's scopes are on and the Windows DHCP services are
-stopped; update the node and run the script again, or run `-Reverse`. A later sitting says
-the same as a warning and keeps the scopes recorded as unproven. A node that names one job
-for two scopes, or lists one job twice, is refused with exit 4; Tenko may then hold an
-unrecorded takeover job for the scope it names, waiting at its manual step: cancel it in
-Tenko before you run the script again.
+The check after the window (an answered client in every network, the quiet network) comes
+with the next version, with the notice and the silence.
 
 ## After the finish
 
@@ -448,7 +489,10 @@ folder the server names in its own registry (`<drive>:\Program Files`, nothing e
 the same rule: every level owned by SYSTEM or Administrators and written by them alone. A
 payload is hashed again from its bytes right before it runs. The state holds the plan, each
 step's state, the values the reverse restores, the record sets read at the flip, the
-servers this run stopped, the secret of the run's marks, and the SID of every account the run
+servers this run stopped, the DHCP window's values (`w.window`, the window's start;
+`w.job.<network>`, its job per network; `w.old_windows`, the jobs of a window a person
+replaced; `w.confirmed`; `w.contact`; `w.bindings.<server>`, each bound interface with its
+address, the server's address and the service's start type; `leases`), the secret of the run's marks, and the SID of every account the run
 created; it holds no password, token, session or code. Each object the run creates carries
 its own mark in its description: SHA-256 over that secret and the object's name, so that a
 mark anyone can read fits no other name. The secret is recorded before the run creates its
@@ -488,19 +532,27 @@ elevated process can hold.
 |---|---|
 | 0 | The phase is done |
 | 1 | Refused before any change (a precondition, a right missing, you declined) |
-| 2 | Stopped at a failed step, named in the state file: run again to resume there, or `-Reverse` |
-| 3 | Waiting for the review or for the parallel period |
-| 4 | A value from Tenko disagreed with Windows; nothing further was changed |
+| 2 | Stopped at a failed step, named in the state file: run again to resume there, or `-Reverse`; in the DHCP window also after it canceled its jobs, where a person replaces the window in Tenko first |
+| 3 | Waiting for the review or for the parallel period; the DHCP window aborted, or stopped before its notice in this version |
+| 4 | A value from Tenko disagreed with Windows or was not of its form; nothing further was changed |
 | 5 | Reversed |
 
 When Tenko cannot be reached, `-Reverse` offers the Windows half alone, after a warning
 that a node whose API is unreachable may still serve DHCP; Tenko's half is recorded in the
-state file as pending.
+state file as pending. The DHCP window is not reversed that way (exit 1): only Tenko ends its
+jobs, and it changed nothing in Windows.
 A node that answers with another version than the script's is not unreachable: `-Reverse`
 stops with exit 1 before any change and names both versions; reverse with the script of the
 node's own release.
 
 ## What the lab still has to confirm
+
+- Which registry values say that a server waits for a restart (the script reads the
+  component servicing `RebootPending` key, Windows Update's `RebootRequired` key and
+  `PendingFileRenameOperations`), and whether the last one is set on servers that need none.
+- The fields `Get-DhcpServerv4Binding` reports (`InterfaceAlias`, `IPAddress`,
+  `BindingState`) on the server versions the takeover supports, and the form of `scope` in
+  the answer to the window's start.
 
 - That the lease writes (`Add-DhcpServerv4Lease`) and `Set-DhcpServerSetting` work on a
   server whose DHCP Server service runs while it is not authorized, which the reverse of the
