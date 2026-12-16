@@ -1005,6 +1005,30 @@ impl<A: Authority> Engine<A> {
         quota: Option<Arc<Quota>>,
         border: Option<Border>,
     ) -> Arc<Resolved> {
+        let (resolved, led) = self
+            .resolve_joining(question, carry, quota.clone(), border.clone())
+            .await;
+        // A resolution joined in flight that its leader's quota stopped failed for the
+        // leader alone: this query asks once more under its own (invariant 1).
+        if !led
+            && resolved.stopped_by_quota
+            && quota
+                .as_ref()
+                .is_none_or(|quota| !quota.spent(Instant::now()))
+        {
+            return self.resolve_joining(question, carry, quota, border).await.0;
+        }
+        resolved
+    }
+
+    /// [`Engine::resolve_carrying`] once; returns whether this query led the resolution.
+    async fn resolve_joining(
+        &self,
+        question: Question<'_>,
+        carry: bool,
+        quota: Option<Arc<Quota>>,
+        border: Option<Border>,
+    ) -> (Arc<Resolved>, bool) {
         let key = CacheKey::new(
             question.view,
             question.qname,
@@ -1042,7 +1066,7 @@ impl<A: Authority> Engine<A> {
         if joined {
             self.count(|c| &c.joined);
         }
-        resolved
+        (resolved, led.load(Ordering::Relaxed))
     }
 
     /// The failure of a client query whose clock ran out while it waited for a resolution

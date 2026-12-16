@@ -968,7 +968,7 @@ The SOA is the one RFC 6303 section 3 writes: the zone as the primary name serve
 
 ### 10.9 Identical queries in flight
 
-Client queries with the same name, type, class and view that arrive while one of them is being resolved wait for that resolution and share its answer (the join table, in `recurse/join.rs`; `joined` in the status counts them). A burst of one name costs one resolution, and an attacker cannot have many identical queries outstanding at once, which is what the birthday attack on outstanding queries needs. The table lives on the runtime; the worker hands queries over as before. If the resolution that leads a group is dropped, the others resolve on their own.
+Client queries with the same name, type, class and view that arrive while one of them is being resolved wait for that resolution and share its answer (the join table, in `recurse/join.rs`; `joined` in the status counts them). A burst of one name costs one resolution, and an attacker cannot have many identical queries outstanding at once, which is what the birthday attack on outstanding queries needs. The table lives on the runtime; the worker hands queries over as before. If the resolution that leads a group is dropped, the others resolve on their own; if the leader's own quota stopped it (section 10.3), each of the others asks once more under its own quota.
 
 ### 10.10 The infrastructure cache
 

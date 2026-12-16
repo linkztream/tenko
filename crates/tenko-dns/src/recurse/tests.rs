@@ -1543,3 +1543,46 @@ async fn a_silent_server_a_short_clock_waited_on_goes_behind_a_live_one() {
     }
     assert!(answered, "a later query resolves");
 }
+
+#[tokio::test]
+async fn a_query_joined_to_a_resolution_another_quota_stopped_asks_again_under_its_own() {
+    // Invariant 1: the leader's clock ends the shared resolution; the client that joined it
+    // resolves under its own clock instead of taking the leader's failure.
+    let (lab, engine) = half().await;
+    // The live server in back-off: the silent one is asked first, with no random choice.
+    for _ in 0..crate::infra::servers::FAILURES_BEFORE_BACKOFF {
+        engine
+            .servers
+            .failed(lab_ip(LIVE), engine.settings.timeout, Instant::now());
+    }
+    let www = wire_name("www.half");
+    let leader = engine.resolve_carrying(
+        question(&www, types::A),
+        false,
+        Some(quota(Duration::from_millis(300))),
+        None,
+    );
+    let joiner = async {
+        tenko_core::testing::wait_until_async(
+            "the leader waits on the silent server",
+            async || lab.asked_of(lab_ip(QUIET)) > 0,
+        )
+        .await;
+        engine
+            .resolve_carrying(
+                question(&www, types::A),
+                false,
+                Some(quota(WorkBudget::DEFAULT.wall)),
+                None,
+            )
+            .await
+    };
+    let (leader, joiner) = tokio::join!(leader, joiner);
+    assert!(leader.stopped_by_quota, "{:?}", leader.outcome);
+    assert_eq!(engine.counters.joined.load(Ordering::Relaxed), 1);
+    assert!(
+        matches!(joiner.outcome, Outcome::Answered),
+        "{:?}",
+        joiner.outcome
+    );
+}
