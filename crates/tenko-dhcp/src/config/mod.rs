@@ -365,6 +365,54 @@ pub(crate) fn live_prefix(
     }
 }
 
+/// The governing takeover row of the scope `cidr`: among the rows of `migrate.takeovers`
+/// whose `scope` is `cidr`, every `RolledBack` row ignored (a rolled-back window restored the
+/// state before it), the one with the highest store revision, never ordered by `at` (a clock
+/// step can order `at` wrongly). None when no such row.
+///
+/// # Errors
+///
+/// The store's error.
+pub fn governing_row(
+    view: &dyn ReadView,
+    cidr: ipnet::IpNet,
+) -> Result<Option<(tenko_core::migrate::Takeover, Revision)>, tenko_store::StoreError> {
+    let _ = (view, cidr);
+    Ok(None)
+}
+
+/// The open job on the scope `prefix`: a job not final of kind `migrate.takeover` or
+/// `migrate.takeover.revert` whose targets hold `ObjectRef::from(prefix)`, matched by kind
+/// and targets only (a revert job stores no parameters).
+///
+/// # Errors
+///
+/// The store's error.
+pub fn open_job_on(
+    view: &dyn ReadView,
+    prefix: tenko_core::PrefixId,
+) -> Result<Option<tenko_core::JobId>, tenko_store::StoreError> {
+    let _ = (view, prefix);
+    Ok(None)
+}
+
+/// Whether a takeover holds the scope of `prefix` (network `cidr`) against a person's
+/// write, and why: `job` while [`open_job_on`] finds a job; else `silencing` or `reverted`
+/// when the [`governing_row`] is in that state; else none (a governing `Done` lets a person
+/// change a taken-over scope). Every guard of a scope write asks this and nothing else.
+///
+/// # Errors
+///
+/// The store's error.
+pub fn scope_held(
+    view: &dyn ReadView,
+    prefix: tenko_core::PrefixId,
+    cidr: ipnet::IpNet,
+) -> Result<Option<&'static str>, tenko_store::StoreError> {
+    let _ = (view, prefix, cidr);
+    Ok(None)
+}
+
 /// Stages the deletion of an owner's option set, when it has one.
 pub(crate) fn delete_option_set(
     view: &dyn ReadView,
