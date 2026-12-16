@@ -3,12 +3,15 @@
 import { screen, within } from "@solidjs/testing-library";
 import { delay, http, HttpResponse } from "msw";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { events } from "../api/events";
 import { server } from "../api/mock/node";
 import { Problem } from "../api/mock/reply";
 import type { JobDetail } from "../api/types";
 import { renderRoute } from "../app/testing/render";
+import { WAIT_LIMIT_MS } from "../app/testing/setup";
 import { InstallProgress } from "./InstallProgress";
 import { pageActions } from "./restart";
+import { updatesFail } from "./testkit";
 
 const JOB = "0b9d0c1e-0000-4000-8000-000000000001";
 const KINDS = ["sys.update.fetch", "sys.update.verify", "sys.update.check", "sys.update.switch"] as const;
@@ -34,6 +37,8 @@ function detail(state: JobDetail["job"]["state"], steps: readonly StepWord[]): J
 type Answer = JobDetail | "network" | { status: number; code: string } | { slowMs: number | "infinite"; then: JobDetail };
 let answers: Answer[] = [];
 let reads = 0;
+/** The signals of the reads, to see which were aborted. */
+let signals: AbortSignal[] = [];
 
 function answerJob(...next: Answer[]) {
   answers = next;
@@ -42,9 +47,11 @@ function answerJob(...next: Answer[]) {
 beforeEach(() => {
   vi.spyOn(pageActions, "reload").mockImplementation(() => undefined);
   reads = 0;
+  signals = [];
   server.use(
-    http.get("/api/v1/jobs/:id", async () => {
+    http.get("/api/v1/jobs/:id", async ({ request }) => {
       reads += 1;
+      signals.push(request.signal);
       const answer = answers.length > 1 ? answers.shift() : answers[0];
       if (answer === undefined || answer === "network") return HttpResponse.error();
       if ("slowMs" in answer) {
@@ -66,10 +73,16 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
+/** `vi.waitFor` with the suite's wait limit (docs/testing/rules.md, rule 2). */
+function wait<T>(check: () => T): Promise<T> {
+  return vi.waitFor(check, { timeout: WAIT_LIMIT_MS });
+}
+
 async function mount() {
   vi.useFakeTimers();
-  renderRoute(() => <InstallProgress jobId={JOB} version="0.2.0" readyTimeoutSecs={120} />);
-  return vi.waitFor(() => screen.getByTestId("updates-progress"));
+  const view = renderRoute(() => <InstallProgress jobId={JOB} version="0.2.0" readyTimeoutSecs={120} />);
+  const progress = await wait(() => screen.getByTestId("updates-progress"));
+  return Object.assign(progress, { unmount: view.unmount });
 }
 
 function stepStates(progress: HTMLElement): (string | null)[] {
@@ -82,17 +95,17 @@ describe("the install progress when the job cannot be read", () => {
   it("says the connection is lost during fetch, keeps the steps and the job, and recovers", async () => {
     answerJob(detail("running", ["running"]), "network", detail("running", ["done", "running"]));
     const progress = await mount();
-    await vi.waitFor(() => expect(stepStates(progress)).toEqual(["running", "pending", "pending", "pending"]));
+    await wait(() => expect(stepStates(progress)).toEqual(["running", "pending", "pending", "pending"]));
 
     await vi.advanceTimersByTimeAsync(3100);
-    await vi.waitFor(() => expect(within(progress).getByTestId("updates-lost")).toBeTruthy());
+    await wait(() => expect(within(progress).getByTestId("updates-lost")).toBeTruthy());
     expect(progress.getAttribute("data-state")).toBe("job");
     expect(within(progress).queryByTestId("updates-restarting")).toBeNull();
-    expect(within(progress).getByTestId("updates-lost").textContent).toContain("Trying again");
+    expect(within(progress).getByTestId("updates-lost").textContent).toContain("The server cannot be reached. Trying again");
     expect(stepStates(progress)).toEqual(["running", "pending", "pending", "pending"]);
 
     await vi.advanceTimersByTimeAsync(3100);
-    await vi.waitFor(() => expect(stepStates(progress)).toEqual(["done", "running", "pending", "pending"]));
+    await wait(() => expect(stepStates(progress)).toEqual(["done", "running", "pending", "pending"]));
     expect(within(progress).queryByTestId("updates-lost")).toBeNull();
     expect(progress.getAttribute("data-state")).toBe("job");
   });
@@ -100,10 +113,10 @@ describe("the install progress when the job cannot be read", () => {
   it("shows the restart as before when the server goes away during the switch", async () => {
     answerJob(detail("running", ["done", "done", "done", "running"]), "network");
     const progress = await mount();
-    await vi.waitFor(() => expect(stepStates(progress)).toEqual(["done", "done", "done", "running"]));
+    await wait(() => expect(stepStates(progress)).toEqual(["done", "done", "done", "running"]));
 
     await vi.advanceTimersByTimeAsync(3100);
-    await vi.waitFor(() => expect(progress.getAttribute("data-state")).toBe("restarting"));
+    await wait(() => expect(progress.getAttribute("data-state")).toBe("restarting"));
     expect(within(progress).getByTestId("updates-restarting")).toBeTruthy();
     expect(within(progress).queryByTestId("updates-lost")).toBeNull();
   });
@@ -112,25 +125,25 @@ describe("the install progress when the job cannot be read", () => {
     // The last read saw the check running; the server switched and restarted before the next.
     answerJob(detail("running", ["done", "done", "running"]), "network", "network", detail("succeeded", ["done", "done", "done", "done"]));
     const progress = await mount();
-    await vi.waitFor(() => expect(stepStates(progress)).toEqual(["done", "done", "running", "pending"]));
+    await wait(() => expect(stepStates(progress)).toEqual(["done", "done", "running", "pending"]));
 
     await vi.advanceTimersByTimeAsync(3100);
-    await vi.waitFor(() => expect(within(progress).getByTestId("updates-lost")).toBeTruthy());
+    await wait(() => expect(within(progress).getByTestId("updates-lost")).toBeTruthy());
     expect(progress.getAttribute("data-state")).toBe("job");
 
     await vi.advanceTimersByTimeAsync(6200);
-    await vi.waitFor(() => expect(progress.getAttribute("data-state")).toBe("restarting"));
+    await wait(() => expect(progress.getAttribute("data-state")).toBe("restarting"));
   });
 
   it("does not end in a false failure when the job succeeds after a lost connection", async () => {
     answerJob(detail("running", ["running"]), "network", detail("succeeded", ["done", "done", "done", "done"]));
     const progress = await mount();
-    await vi.waitFor(() => expect(stepStates(progress)).toHaveLength(4));
+    await wait(() => expect(stepStates(progress)).toHaveLength(4));
     await vi.advanceTimersByTimeAsync(3100);
-    await vi.waitFor(() => expect(within(progress).getByTestId("updates-lost")).toBeTruthy());
+    await wait(() => expect(within(progress).getByTestId("updates-lost")).toBeTruthy());
 
     await vi.advanceTimersByTimeAsync(3100);
-    await vi.waitFor(() => expect(progress.getAttribute("data-state")).toBe("restarting"));
+    await wait(() => expect(progress.getAttribute("data-state")).toBe("restarting"));
     expect(within(progress).queryByTestId("updates-lost")).toBeNull();
     // The restart wait starts from the read that saw the success, not from the lost connection.
     await vi.advanceTimersByTimeAsync(170_000);
@@ -144,10 +157,10 @@ describe("the install progress when the job cannot be read", () => {
   ])("shows an answer %i (%s) with a way on, and keeps asking", async (status, code) => {
     answerJob(detail("running", ["running"]), { status, code }, detail("running", ["done", "running"]));
     const progress = await mount();
-    await vi.waitFor(() => expect(stepStates(progress)).toHaveLength(4));
+    await wait(() => expect(stepStates(progress)).toHaveLength(4));
 
     await vi.advanceTimersByTimeAsync(3100);
-    const notice = await vi.waitFor(() => within(progress).getByTestId("error-notice"));
+    const notice = await wait(() => within(progress).getByTestId("error-notice"));
     expect(notice.getAttribute("data-code")).toBe(code);
     expect(notice.getAttribute("role")).toBe("alert");
     expect(within(progress).getByTestId("updates-read-failed").textContent).toContain("Trying again");
@@ -156,35 +169,130 @@ describe("the install progress when the job cannot be read", () => {
     expect(stepStates(progress)).toEqual(["running", "pending", "pending", "pending"]);
 
     await vi.advanceTimersByTimeAsync(3100);
-    await vi.waitFor(() => expect(stepStates(progress)).toEqual(["done", "running", "pending", "pending"]));
+    await wait(() => expect(stepStates(progress)).toEqual(["done", "running", "pending", "pending"]));
     expect(within(progress).queryByTestId("error-notice")).toBeNull();
   });
 
   it("counts a read that never ends as a lost connection once its time is up, and reads again", async () => {
-    const timeouts: AbortController[] = [];
-    vi.spyOn(AbortSignal, "timeout").mockImplementation(() => {
-      const c = new AbortController();
-      timeouts.push(c);
-      return c.signal;
-    });
     answerJob({ slowMs: "infinite", then: detail("running", ["running"]) }, detail("running", ["done", "running"]));
     const progress = await mount();
-    await vi.waitFor(() => expect(reads).toBe(1));
+    await wait(() => expect(reads).toBe(1));
     await vi.advanceTimersByTimeAsync(9000);
     expect(reads).toBe(1);
-
-    timeouts[0]?.abort(new DOMException("The read took too long.", "TimeoutError"));
-    await vi.waitFor(() => expect(within(progress).getByTestId("updates-lost")).toBeTruthy());
-    await vi.advanceTimersByTimeAsync(3100);
-    await vi.waitFor(() => expect(stepStates(progress)).toEqual(["done", "running", "pending", "pending"]));
     expect(within(progress).queryByTestId("updates-lost")).toBeNull();
+
+    await vi.advanceTimersByTimeAsync(1100);
+    await wait(() => expect(within(progress).getByTestId("updates-lost")).toBeTruthy());
+    await vi.advanceTimersByTimeAsync(3100);
+    await wait(() => expect(stepStates(progress)).toEqual(["done", "running", "pending", "pending"]));
+    expect(within(progress).queryByTestId("updates-lost")).toBeNull();
+  });
+
+  it.each([
+    [502, "sys.bad_gateway"],
+    [504, "sys.gateway_timeout"],
+  ])("counts a gateway's %i as a lost connection", async (status, code) => {
+    answerJob(detail("running", ["running"]), { status, code }, detail("running", ["done", "running"]));
+    const progress = await mount();
+    await wait(() => expect(stepStates(progress)).toHaveLength(4));
+    await vi.advanceTimersByTimeAsync(3100);
+    await wait(() => expect(within(progress).getByTestId("updates-lost").textContent).toContain("The server cannot be reached"));
+    expect(within(progress).queryByTestId("error-notice")).toBeNull();
+    expect(progress.getAttribute("data-state")).toBe("job");
+  });
+
+  it("shows Tenko's own 503 as an error answer", async () => {
+    answerJob(detail("running", ["running"]), { status: 503, code: "sys.unavailable" });
+    const progress = await mount();
+    await wait(() => expect(stepStates(progress)).toHaveLength(4));
+    await vi.advanceTimersByTimeAsync(3100);
+    await wait(() => expect(within(progress).getByTestId("error-notice").getAttribute("data-code")).toBe("sys.unavailable"));
+    expect(within(progress).queryByTestId("updates-lost")).toBeNull();
+  });
+
+  it("ends with the advice to check the service when the server stays away past the restart time", async () => {
+    // The switch was missed: the last read saw the check running.
+    answerJob(detail("running", ["done", "done", "running"]), "network");
+    updatesFail(500, "sys.internal");
+    const progress = await mount();
+    await wait(() => expect(stepStates(progress)).toEqual(["done", "done", "running", "pending"]));
+    // 120 s of ready time and 60 s more, counted from the first failed read.
+    await vi.advanceTimersByTimeAsync(3100 + 170_000);
+    expect(progress.getAttribute("data-state")).toBe("job");
+    expect(within(progress).getByTestId("updates-lost")).toBeTruthy();
+    await vi.advanceTimersByTimeAsync(14_000);
+    await wait(() => expect(progress.getAttribute("data-state")).toBe("timeout"));
+    await wait(() => expect(within(progress).getByTestId("updates-timeout").textContent).toContain("did not answer within 180 seconds"));
+  });
+
+  it("counts the restart time again after a good read", async () => {
+    const lost = Array.from({ length: 30 }, () => "network" as const);
+    answerJob(detail("running", ["done", "done", "running"]), ...lost, detail("running", ["done", "done", "running"]), "network");
+    const progress = await mount();
+    await wait(() => expect(stepStates(progress)).toHaveLength(4));
+    // Thirty lost reads (about 90 s), one good read, then lost again for 150 s: 240 s in all.
+    await vi.advanceTimersByTimeAsync(240_000);
+    expect(progress.getAttribute("data-state")).toBe("job");
+    expect(within(progress).getByTestId("updates-lost")).toBeTruthy();
+  });
+
+  it("ends in the failure when the job failed while the connection was away", async () => {
+    answerJob(detail("running", ["done", "running"]), "network", "network", detail("failed", ["done", "done"]));
+    const progress = await mount();
+    await wait(() => expect(stepStates(progress)).toHaveLength(4));
+    await vi.advanceTimersByTimeAsync(9300);
+    await wait(() => expect(progress.getAttribute("data-state")).toBe("failed"));
+    expect(within(progress).getByTestId("updates-failed")).toBeTruthy();
+    expect(within(progress).queryByTestId("updates-lost")).toBeNull();
+  });
+
+  it("reads exactly once more for an event during a read, and keeps one poll", async () => {
+    let onJobs: ((event: { objects: { kind: string; id: string }[] }) => void) | undefined;
+    const subscribe = events.subscribe.bind(events);
+    vi.spyOn(events, "subscribe").mockImplementation((topic, handler, since) => {
+      if (topic === "jobs") onJobs = handler as never;
+      return subscribe(topic, handler, since);
+    });
+    answerJob({ slowMs: 2000, then: detail("running", ["running"]) });
+    await mount();
+    await wait(() => expect(reads).toBe(1));
+    await vi.advanceTimersByTimeAsync(500);
+    // Two events while the first read runs: one more read after it, not two, and no abort.
+    onJobs?.({ objects: [{ kind: "job", id: JOB }] });
+    await vi.advanceTimersByTimeAsync(300);
+    onJobs?.({ objects: [] });
+    await vi.advanceTimersByTimeAsync(1300);
+    expect(reads).toBe(2);
+    expect(signals.map((x) => x.aborted)).toEqual([false, false]);
+    // The second read ends at 4 s; the next poll starts 3 s later, and only one.
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(reads).toBe(2);
+    await vi.advanceTimersByTimeAsync(3100);
+    expect(reads).toBe(3);
+  });
+
+  it("aborts the read in flight on unmount and starts no other", async () => {
+    // The signal the page hands to fetch (msw gives its handler a copy of the request).
+    const sent: (AbortSignal | null | undefined)[] = [];
+    const fetchThrough = globalThis.fetch.bind(globalThis);
+    vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => {
+      sent.push(init?.signal);
+      return fetchThrough(input, init);
+    });
+    answerJob({ slowMs: "infinite", then: detail("running", ["running"]) });
+    const progress = await mount();
+    await wait(() => expect(reads).toBe(1));
+    progress.unmount();
+    expect(sent[0]?.aborted).toBe(true);
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(reads).toBe(1);
   });
 
   it("shows a read slower than the poll interval and starts the next one only after it", async () => {
     answerJob({ slowMs: 5000, then: detail("running", ["done", "running"]) });
     const progress = await mount();
     await vi.advanceTimersByTimeAsync(5100);
-    await vi.waitFor(() => expect(stepStates(progress)).toEqual(["done", "running", "pending", "pending"]));
+    await wait(() => expect(stepStates(progress)).toEqual(["done", "running", "pending", "pending"]));
     expect(reads).toBe(1);
     expect(within(progress).queryByTestId("updates-lost")).toBeNull();
 

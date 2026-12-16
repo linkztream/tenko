@@ -3,8 +3,8 @@
   <file id="tenko-ui">
     <group id="update-progress">
       <unit id="updates.progress.lost">
-        <notes><note category="description">The install progress lost the connection to the server before the switch step; the last steps read stay shown.</note></notes>
-        <segment><source>The connection to the server is lost. Trying again…</source><target>Anslutningen till servern är bruten. Försöker igen…</target></segment>
+        <notes><note category="description">The install progress gets no answer from the server (network, time limit, gateway 502 or 504) before the switch step; the last steps read stay shown.</note></notes>
+        <segment><source>The server cannot be reached. Trying again…</source><target>Servern går inte att nå. Försöker igen…</target></segment>
       </unit>
       <unit id="updates.progress.read_failed">
         <notes><note category="description">Below the error of a failed read of the install job, before a link to the job page.</note></notes>

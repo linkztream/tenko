@@ -28,10 +28,13 @@ const JOB_READ_TIMEOUT_MS = 10_000;
 /** The step that ends in the server's restart (`crates/tenko/src/upgrade/steps.rs`, SWITCH). */
 const SWITCH_STEP = "sys.update.switch";
 
-/** No answer: the network, or the read timeout (an abort when it cut off the body). */
+/**
+ * No answer from Tenko: the network, the read's time limit (an abort when it cut off the body),
+ * or a gateway in front that could not reach it (502, 504). A 503 is Tenko's own answer.
+ */
 function isNetworkError(err: unknown): boolean {
   if (err instanceof DOMException) return true;
-  return err instanceof ApiError && err.code === CLIENT_CODES.network;
+  return err instanceof ApiError && (err.code === CLIENT_CODES.network || err.status === 502 || err.status === 504);
 }
 
 /** Whether the job reached the switch: from there on, a server that goes away is restarting. */
@@ -62,15 +65,21 @@ export function InstallProgress(props: {
   const lost = () => isNetworkError(readError());
 
   let disposed = false;
+  let inFlight: AbortController | undefined;
+  /** When the first of the failed reads in a row without an answer ended. */
+  let lostSince: number | undefined;
   let reading = false;
   let readAgain = false;
   let next: ReturnType<typeof setTimeout> | undefined;
 
   const readOnce = async () => {
+    const controller = new AbortController();
+    inFlight = controller;
+    const limit = setTimeout(() => controller.abort(new DOMException("The read of the job took too long.", "TimeoutError")), JOB_READ_TIMEOUT_MS);
     try {
-      const signal = typeof AbortSignal.timeout === "function" ? AbortSignal.timeout(JOB_READ_TIMEOUT_MS) : undefined;
-      const detail = await readJob(jobId, signal);
+      const detail = await readJob(jobId, controller.signal);
       if (disposed) return;
+      lostSince = undefined;
       setJob(detail);
       setReadError(null);
       if (untrack(phase) !== "job") return;
@@ -82,6 +91,15 @@ export function InstallProgress(props: {
       // switch it is a lost connection, and the next read tells (a missed switch reads as succeeded).
       if (isNetworkError(err) && switching(untrack(job))) setPhase("restarting");
       else setReadError(err);
+      if (!isNetworkError(err)) {
+        lostSince = undefined;
+        return;
+      }
+      // A switch the reads missed and a server that does not come back: give up as the restart does.
+      lostSince ??= Date.now();
+      if (untrack(phase) === "job" && Date.now() - lostSince >= restartTimeoutMs(untrack(() => props.readyTimeoutSecs))) setPhase("timeout");
+    } finally {
+      clearTimeout(limit);
     }
   };
 
@@ -113,6 +131,7 @@ export function InstallProgress(props: {
     const offReset = events.onReset("jobs", () => void loadJob());
     onCleanup(() => {
       disposed = true;
+      inFlight?.abort();
       clearTimeout(next);
       clearTimeout(debounce);
       offJobs();
