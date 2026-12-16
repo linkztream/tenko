@@ -1707,6 +1707,9 @@ async fn silence_run_window(
                 state: row.state,
                 counts: row.counts,
             });
+        } else {
+            // Every field of an entry comes from the record: the answer cannot show this job.
+            tracing::warn!(%run, %job, "a window job has no takeover record: left out of the silence call's answer");
         }
     }
     Ok(Json(WindowSilenced { takeovers }).into_response())
