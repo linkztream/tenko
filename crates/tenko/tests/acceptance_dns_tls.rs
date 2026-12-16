@@ -330,7 +330,7 @@ fn dot_and_doh_serve_the_internal_ca_certificate() {
     let got = doh(ports.doh, &ca, &query(0, WWW, TYPE_A), false);
     assert_eq!(got.status, 200);
     assert!(holds(&got.body, [192, 0, 2, 10]));
-    assert_eq!(got.cache_control.as_deref(), Some("max-age=300"));
+    assert_eq!(got.cache_control.as_deref(), Some("private, max-age=300"));
     let posted = doh(
         ports.doh,
         &ca,

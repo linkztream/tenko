@@ -3,12 +3,18 @@
 //! The endpoint is `/dns-query`. `GET` carries the query in the `dns` parameter as
 //! base64url without padding (padding is accepted), `POST` as an `application/dns-message`
 //! body of at most 65,535 octets. The answer is `200` with `application/dns-message` and
-//! `Cache-Control: max-age=<the smallest TTL of the answer and authority sections>` (0
-//! for an answer without records), whatever its RCODE (RFC 8484 section 4.2.1). Anything
-//! else gets an empty answer: `404` for another path, `405` for another method, `415` for
-//! another media type, `413` for a body over the size, `400` for a missing or undecodable
-//! parameter or a message that is no query (or that the resolver drops), `504` when the
-//! forwarder did not answer in time. One DNS message in, one out: no other HTTP semantics.
+//! `Cache-Control: private, max-age=<the smallest TTL of the answer and authority
+//! sections>` (0 for an answer without records), whatever its RCODE (RFC 8484 section
+//! 4.2.1). Anything else gets an empty answer with `Cache-Control: no-store`: `404` for
+//! another path, `405` for another method, `415` for another media type, `413` for a body
+//! over the size, `400` for a missing or undecodable parameter or a message that is no
+//! query (or that the resolver drops), `504` when the forwarder did not answer in time.
+//! One DNS message in, one out: no other HTTP semantics.
+//!
+//! An answer can differ per client (views, access lists, policy by client address), and no
+//! HTTP cache key holds the client: `private` keeps a shared cache from storing it (RFC
+//! 9111 section 5.2.2.7), `no-store` keeps any cache from storing a status (`404` and `405`
+//! are cacheable by default, RFC 9110 section 15.1).
 //!
 //! A request has [`Options::request_timeout`] from its headers to its answer, the body
 //! read included: a `POST` whose body does not arrive in time gets `408`, a forwarded
@@ -196,6 +202,9 @@ fn status(code: StatusCode) -> Response<Full<Bytes>> {
     let mut response = Response::new(Full::new(Bytes::new()));
     *response.status_mut() = code;
     response
+        .headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
 }
 
 fn dns_answer(message: Vec<u8>) -> Response<Full<Bytes>> {
@@ -203,7 +212,7 @@ fn dns_answer(message: Vec<u8>) -> Response<Full<Bytes>> {
     let mut response = Response::new(Full::new(Bytes::from(message)));
     let headers = response.headers_mut();
     headers.insert(CONTENT_TYPE, HeaderValue::from_static(MEDIA_TYPE));
-    if let Ok(value) = HeaderValue::from_str(&format!("max-age={max_age}")) {
+    if let Ok(value) = HeaderValue::from_str(&format!("private, max-age={max_age}")) {
         headers.insert(CACHE_CONTROL, value);
     }
     response

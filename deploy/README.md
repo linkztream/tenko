@@ -1201,6 +1201,14 @@ Tenko accepts); a bare `check` connects without it and is counted as a failed ha
 frontend already holds `:443`, route `/dns-query` there to `tenko_doh` with a
 `use_backend tenko_doh if { path /dns-query }` line instead of a second frontend.
 
+The example has no HTTP cache, and DoH needs none. Do not put a shared cache in front of
+`/dns-query`: a DoH answer can differ per client (views, the recursion access list, policy
+by client address), and no cache key separates clients. Tenko marks every answer
+`Cache-Control: private` and every other status `no-store`; a cache configured to ignore
+them stores answers again. A cache that held answers of an earlier Tenko must be purged
+under `/dns-query` after the upgrade. See
+[../docs/dns-resolver.md](../docs/dns-resolver.md) section 7.1.
+
 ## Windows
 
 `tenko service install` registers `tenko serve` as a Windows service; see

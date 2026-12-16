@@ -1,6 +1,7 @@
 //! DoT (RFC 7858) and DoH (RFC 8484) on real sockets with a rustls client that trusts a
 //! test CA: answers, pipelining, `GET` and `POST` over HTTP/2 and HTTP/1.1, the error
-//! statuses, the connection limits and the handshake timeout, the hot reload of an
+//! statuses, `Cache-Control` (answers private, statuses not stored, also for two views
+//! behind a proxy), the connection limits and the handshake timeout, the hot reload of an
 //! imported certificate through the process's TLS service, and the reverse-proxy mode
 //! with the PROXY protocol and `X-Forwarded-For`.
 
@@ -31,7 +32,7 @@ use support::{
 use tenko_cluster::ca::{TlsMode, TlsPolicy, TlsService};
 use tenko_core::{
     Revision,
-    dns::{QueryTransport, RrSet, ScopeName},
+    dns::{MatchRule, QueryTransport, RrSet, ScopeName, ScopeWeight, View, ViewId, ZoneScope},
     testing::wait_until_async,
 };
 use tenko_dns::{
@@ -51,6 +52,7 @@ use tokio_rustls::{TlsConnector, client::TlsStream};
 
 const NOERROR: u16 = 0;
 const NXDOMAIN: u16 = 3;
+const REFUSED: u16 = 5;
 
 fn catalog() -> CatalogHandle {
     let parent = zone("example.test");
@@ -412,7 +414,9 @@ async fn dot_and_doh_answer_with_the_imported_certificate() {
         (answer.header.id, answer.rcode, answer.answers.len()),
         (0, NOERROR, 1)
     );
-    assert_eq!(got.cache_control.as_deref(), Some("max-age=300"));
+    // A shared HTTP cache must not store an answer: it may differ per client (RFC 9111
+    // section 5.2.2.7).
+    assert_eq!(got.cache_control.as_deref(), Some("private, max-age=300"));
     let posted = collect(
         sender
             .send_request(post(
@@ -428,7 +432,23 @@ async fn dot_and_doh_answer_with_the_imported_certificate() {
     assert_eq!(answer.rcode, NXDOMAIN);
     // The SOA of a negative answer bounds its freshness: its TTL there is the smaller of
     // the SOA's TTL and its minimum (RFC 2308 section 5).
-    assert_eq!(posted.cache_control.as_deref(), Some("max-age=120"));
+    assert_eq!(
+        posted.cache_control.as_deref(),
+        Some("private, max-age=120")
+    );
+    // A refusal is an answer like any other: private, and stale at once.
+    let refused = collect(
+        sender
+            .send_request(get(&format!(
+                "/dns-query?dns={}",
+                URL_SAFE_NO_PAD.encode(query("www.example.org", 1).bytes(0))
+            )))
+            .await
+            .expect("a GET answer"),
+    )
+    .await;
+    assert_eq!(decode(&refused.body).rcode, REFUSED);
+    assert_eq!(refused.cache_control.as_deref(), Some("private, max-age=0"));
 
     // The statuses of what is not a DNS query.
     for (request, expected) in [
@@ -456,6 +476,8 @@ async fn dot_and_doh_answer_with_the_imported_certificate() {
     ] {
         let got = collect(sender.send_request(request).await.expect("an answer")).await;
         assert_eq!(got.status, expected);
+        // 404 and 405 are cacheable by default (RFC 9110 section 15.1): no status is stored.
+        assert_eq!(got.cache_control.as_deref(), Some("no-store"), "{expected}");
     }
 
     // DoH over HTTP/1.1.
@@ -473,6 +495,7 @@ async fn dot_and_doh_answer_with_the_imported_certificate() {
     let got = collect(sender.send_request(request).await.expect("an answer")).await;
     assert_eq!(got.status, StatusCode::OK);
     assert_eq!(decode(&got.body).answers.len(), 1);
+    assert_eq!(got.cache_control.as_deref(), Some("private, max-age=300"));
 
     // Counted with their own `proto`, shown in the layout.
     assert!(counted(QueryTransport::Dot, NOERROR) >= 5);
@@ -610,6 +633,10 @@ async fn a_doh_body_that_never_completes_ends_at_the_request_deadline() {
         .expect("the request ends at the deadline")
         .expect("a response");
     assert_eq!(response.status(), StatusCode::REQUEST_TIMEOUT);
+    assert_eq!(
+        response.headers().get(hyper::header::CACHE_CONTROL),
+        Some(&hyper::header::HeaderValue::from_static("no-store"))
+    );
     let took = started.elapsed();
     assert!(
         took >= Duration::from_millis(250) && took < Duration::from_secs(3),
@@ -803,4 +830,108 @@ async fn behind_a_proxy_plain_dns_and_http_answer_trusted_peers() {
             .await
             .is_err()
     );
+}
+
+/// `example.test` with `www` at 192.0.2.10 in the scope `inside` and 192.0.2.20 in
+/// `outside`, and a view for each: `inside` for 192.0.2.0/24, `outside` for the rest.
+fn split_catalog() -> CatalogHandle {
+    let mut parent = zone("example.test");
+    let scope = |text: &str| ScopeName::new(text).expect("a scope");
+    parent.scopes = vec![ZoneScope::default_scope()];
+    let mut image = DnsData::at(Revision(1));
+    for (order, (view, prefix, last)) in
+        [("inside", "192.0.2.0/24", 10), ("outside", "0.0.0.0/0", 20)]
+            .into_iter()
+            .enumerate()
+    {
+        parent.scopes.push(ZoneScope {
+            name: scope(view),
+            description: None,
+            publish: None,
+        });
+        for row in [
+            rrset_ttl(
+                &parent,
+                &scope(view),
+                "example.test",
+                600,
+                &[soa("example.test", 120)],
+            ),
+            rrset_ttl(&parent, &scope(view), "www.example.test", 300, &[a(last)]),
+        ] {
+            image.rrsets.insert(row.key(), row);
+        }
+        let view = View {
+            id: ViewId::generate(),
+            name: view.to_owned(),
+            rules: vec![MatchRule::ClientSubnet {
+                prefixes: vec![prefix.parse().expect("a prefix")],
+            }],
+            scope_map: vec![ScopeWeight {
+                zone: parent.id,
+                scope: scope(view),
+                weight: 1,
+            }],
+            order: u32::try_from(order).expect("an order"),
+            recursion: None,
+            resolution: None,
+            description: None,
+        };
+        image.views.insert(view.id, view);
+    }
+    image.zones.insert(parent.id, parent);
+    CatalogHandle::new(Catalog::build(&image))
+}
+
+/// Plain HTTP from the trusted loopback proxy, the client in `X-Forwarded-For`.
+fn behind_proxy() -> ServerConfig {
+    ServerConfig {
+        listen: vec!["127.0.0.1:0".parse().expect("address")],
+        tls: Some(listen(Termination::Proxy {
+            trusted: vec!["127.0.0.1/32".parse().expect("a network")],
+            proxy_protocol: false,
+        })),
+        ..ServerConfig::default()
+    }
+}
+
+/// A `GET` of `message` over HTTP/1.1 for `client`, as the proxy forwards it.
+async fn forwarded_get(server: &Server, client: &str, message: &[u8]) -> Http {
+    let tcp = TcpStream::connect(server.doh_addresses()[0])
+        .await
+        .expect("connect");
+    let mut sender = h1(tcp).await;
+    let request = Request::get(format!(
+        "/dns-query?dns={}",
+        URL_SAFE_NO_PAD.encode(message)
+    ))
+    .header(hyper::header::HOST, "dns.example.test")
+    .header("x-forwarded-for", client)
+    .body(Full::new(Bytes::new()))
+    .expect("a request");
+    collect(sender.send_request(request).await.expect("an answer")).await
+}
+
+/// The same `GET` from clients in two views gets each view's answer, and both are marked
+/// private: a shared cache keyed on the URI would otherwise hand one view's answer to the
+/// other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_same_get_from_two_views_gets_two_private_answers() {
+    let server = Server::start_authoritative(behind_proxy(), split_catalog(), Hooks::default())
+        .await
+        .expect("start");
+    let message = query("www.example.test", 1).bytes(0);
+    for (client, last) in [("192.0.2.7", 10), ("198.51.100.4", 20), ("192.0.2.8", 10)] {
+        let got = forwarded_get(&server, client, &message).await;
+        assert_eq!(got.status, StatusCode::OK, "{client}");
+        let answer = decode(&got.body);
+        assert_eq!(answer.answers.len(), 1, "{client}: {answer:?}");
+        assert_eq!(answer.answers[0].rdata.last(), Some(&last), "{client}");
+        assert_eq!(
+            got.cache_control.as_deref(),
+            Some("private, max-age=300"),
+            "{client}"
+        );
+    }
+    server.stop().await;
 }
