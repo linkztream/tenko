@@ -679,8 +679,8 @@ impl Silence {
 
     /// The silence call of `run`'s window: the evidence, the delta and the commit. Called
     /// again after the commit, it answers success and writes nothing. `note`, the person's
-    /// word on the window, is not stored yet: an inert shape the commit's success audit will
-    /// carry.
+    /// word on the window (at most 4,096 bytes, as the notice counts it), is the context
+    /// `note` of the commit's success audit `migrate.takeover.silence`.
     ///
     /// # Errors
     ///
@@ -697,7 +697,6 @@ impl Silence {
         run: DelegationId,
         note: Option<&str>,
     ) -> Result<(), CodedError> {
-        let _ = note;
         let mut audited = self.audited.lock().await;
         let view = self.view().await?;
         let (record, _, members) = window(view.as_ref(), run)?;
@@ -833,7 +832,9 @@ impl Silence {
 
         // The commit: every scope on, every row done, every job succeeded, one batch.
         let mut batch = WriteBatch::for_request(cx);
+        let mut objects = Vec::new();
         for (member, checked, counts) in commits {
+            objects.push(ObjectRef::from(checked.scope));
             let (mut scope, _) = (view.get_typed(&SCOPES, &checked.scope).map_err(store)?)
                 .ok_or_else(|| member.refused("scope_gone"))?;
             scope.enabled = true;
@@ -864,6 +865,11 @@ impl Silence {
                 vec![ObjectRef::from(checked.scope)],
             ));
         }
+        let audit = AuditDraft::success(TAKEOVER_SILENCE, objects);
+        batch.audit(match note {
+            Some(note) => audit.with_context("note", note),
+            None => audit,
+        });
         (self.engine)
             .complete_final_manual_set(&items(&members), None, cx, batch.into())
             .await
