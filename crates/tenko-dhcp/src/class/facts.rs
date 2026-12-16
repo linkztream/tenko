@@ -4,7 +4,8 @@
 use crate::v4::{LengthPrefixed, Message, RelayAgentInfo, code};
 
 /// The fields of a request that classes and policies test. Every field borrows its octets;
-/// building the facts of a received message walks its options once and allocates nothing.
+/// building the facts of a received message reads one option at a time and allocates
+/// nothing.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Facts<'a> {
     /// The Ethernet address (`htype` 1, six octets of `chaddr`).
@@ -27,61 +28,34 @@ pub struct Facts<'a> {
 }
 
 impl<'a> Facts<'a> {
-    /// The facts of a received request. An option sent in several instances (RFC 3396) or
-    /// with a malformed length counts as absent: a class never matches on half a value.
+    /// The facts of a received request. An option sent in several instances (RFC 3396) is
+    /// read joined in a message the engine joined ([`Message::join`]), as every other
+    /// reader of the message reads it; in a message that was not joined it counts as
+    /// absent, as does a malformed length: a class never matches on half a value.
     pub fn of(message: &Message<'a>) -> Self {
-        let mut facts = Self {
-            mac: message.mac().ok(),
-            ..Self::default()
+        let read = |code| {
+            message
+                .option(code)
+                .ok()
+                .flatten()
+                .filter(|data| !data.is_empty())
         };
-        let mut split = [false; 7];
-        for option in message.options() {
-            let Ok(option) = option else { break };
-            let (slot, index) = match option.code {
-                code::CLIENT_IDENTIFIER => (&mut facts.client_id, 0),
-                code::VENDOR_CLASS_IDENTIFIER => (&mut facts.vendor_class, 1),
-                code::USER_CLASS => (&mut facts.user_class, 2),
-                code::CLIENT_ARCHITECTURE => (&mut facts.architectures, 3),
-                code::HOST_NAME => (&mut facts.host_name, 4),
-                code::RELAY_AGENT_INFORMATION => (&mut facts.circuit_id, 5),
-                _ => continue,
-            };
-            if slot.is_some() {
-                split[index] = true;
-            }
-            *slot = Some(option.data);
-        }
-        for (index, slot) in [
-            &mut facts.client_id,
-            &mut facts.vendor_class,
-            &mut facts.user_class,
-            &mut facts.architectures,
-            &mut facts.host_name,
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            if split[index] || slot.is_some_and(<[u8]>::is_empty) {
-                *slot = None;
-            }
-        }
-        if facts
-            .architectures
-            .is_some_and(|data| !data.len().is_multiple_of(2))
-        {
-            facts.architectures = None;
-        }
-        // The relay agent information sat in the circuit-id slot during the walk.
-        let relay = facts
-            .circuit_id
-            .take()
-            .filter(|_| !split[5])
+        let relay = message
+            .option(code::RELAY_AGENT_INFORMATION)
+            .ok()
+            .flatten()
             .and_then(|data| RelayAgentInfo::parse(data).ok());
-        if let Some(info) = relay {
-            facts.circuit_id = info.circuit_id();
-            facts.remote_id = info.remote_id();
+        Self {
+            mac: message.mac().ok(),
+            client_id: read(code::CLIENT_IDENTIFIER),
+            vendor_class: read(code::VENDOR_CLASS_IDENTIFIER),
+            user_class: read(code::USER_CLASS),
+            circuit_id: relay.and_then(|info| info.circuit_id()),
+            remote_id: relay.and_then(|info| info.remote_id()),
+            architectures: read(code::CLIENT_ARCHITECTURE)
+                .filter(|data| data.len().is_multiple_of(2)),
+            host_name: read(code::HOST_NAME),
         }
-        facts
     }
 
     /// Whether option 93 lists the architecture type `kind`.

@@ -774,7 +774,7 @@ fn worker_loop<H: TableHandle>(
     mode: ListenMode,
 ) {
     let metrics = &shared.metrics[me];
-    let mut buf = vec![0u8; 4096];
+    let mut buf = vec![0u8; crate::v4::MAX_DATAGRAM_LEN];
     let mut scratch = Scratch::new();
     let mut seen = 0;
     let mut image = Arc::clone(&shared.image.read().unwrap_or_else(PoisonError::into_inner));
@@ -917,7 +917,7 @@ fn spawn_proxies<H: TableHandle>(
 /// A proxy DHCP worker: boot replies without an address, nothing committed.
 fn proxy_loop<H: TableHandle>(shared: &Shared<H>, socket: &UdpSocket, me: usize, local: Ipv4Addr) {
     let metrics = &shared.metrics[me];
-    let mut buf = vec![0u8; 4096];
+    let mut buf = vec![0u8; crate::v4::MAX_DATAGRAM_LEN];
     let mut scratch = Scratch::new();
     let none = (SocketAddrV4::new(local, 0), None);
     while !shared.stop.load(Ordering::Relaxed) {

@@ -26,7 +26,7 @@ use crate::{
     image::ConfigImage,
     lease::LeaseTable,
     v4::{
-        BOOTREPLY, Message, MessageType,
+        BOOTREPLY, MAX_DATAGRAM_LEN, Message, MessageType,
         engine::{self, Received, select},
     },
 };
@@ -81,7 +81,9 @@ pub fn yiaddr(reply: &[u8]) -> Option<Ipv4Addr> {
 /// The client identity of a request into `out`; its length, or `None` for a request that
 /// does not parse.
 pub fn identity_of(request: &[u8], out: &mut [u8; MAX_IDENTITY]) -> Option<usize> {
-    let message = Message::parse(request).ok()?;
+    // The identity the engine reads: options sent in portions joined (RFC 3396).
+    let mut joined = [0u8; MAX_DATAGRAM_LEN];
+    let message = Message::parse(request).ok()?.join(&mut joined).ok()?;
     let chaddr = message.chaddr().ok()?;
     let client_id = message.client_identifier().ok()?.map(|id| id.as_bytes());
     Some(write_identity(message.htype(), chaddr, client_id, out))
@@ -99,7 +101,8 @@ pub fn candidate(
     now: Timestamp,
 ) -> Option<Candidate> {
     let addr = yiaddr(reply)?;
-    let message = Message::parse(received.bytes).ok()?;
+    let mut joined = [0u8; MAX_DATAGRAM_LEN];
+    let message = Message::parse(received.bytes).ok()?.join(&mut joined).ok()?;
     if message.message_type().ok()?? != MessageType::Discover || addr.is_unspecified() {
         return None;
     }

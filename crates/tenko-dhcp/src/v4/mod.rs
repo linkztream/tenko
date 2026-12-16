@@ -9,7 +9,8 @@
 //! read the first instance of an option; when an option comes as several instances (RFC
 //! 3396) they return [`DecodeError::Split`] and the caller concatenates the instances with
 //! [`Message::option_data`] into a buffer of its own and reads them with the type's
-//! `parse`.
+//! `parse`, or joins every split option at once with [`Message::join`], after which every
+//! accessor reads the joined value. The server joins each request it reads.
 //!
 //! [`MessageBuilder`] writes a message into a caller's buffer: the fixed header (for a reply
 //! copied from the request by [`MessageBuilder::reply`]), option 53 first, the options with
@@ -59,6 +60,10 @@ pub const BOOTP_MIN_LEN: usize = 300;
 /// The smallest IP datagram every host accepts and the smallest legal option 57 (RFC 2131,
 /// section 4.1; RFC 2132, section 9.10).
 pub const MIN_DATAGRAM_LEN: usize = 576;
+
+/// The largest datagram the DHCPv4 server reads (its receive buffer). A message's options
+/// lie within it, so it also bounds the options a message joins ([`Message::join`]).
+pub const MAX_DATAGRAM_LEN: usize = 4096;
 
 /// The IPv4 and UDP headers without options, which option 57 counts and the DHCP message
 /// does not.

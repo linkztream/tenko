@@ -49,7 +49,7 @@ use super::{
 use crate::{
     class::Facts,
     image::ConfigImage,
-    v4::{BOOTREQUEST, EncodeError, Message, MessageBuilder, MessageType, RelayAgentInfo, code},
+    v4::{BOOTREQUEST, EncodeError, MAX_DATAGRAM_LEN, Message, MessageBuilder, MessageType, RelayAgentInfo, code},
 };
 
 /// The prefix of option 60 of PXE firmware and iPXE.
@@ -179,7 +179,10 @@ fn answer(request: Option<MessageType>, action: Action) -> Answer {
 /// or ACK with the boot information and no address, or nothing for a client that is not a
 /// boot client or has no boot file.
 pub fn proxy(ctx: &Context<'_>, received: &Received<'_>, scratch: &mut Scratch) -> Answer {
-    let Ok(message) = Message::parse(received.bytes) else {
+    // RFC 3396 section 7, as in `handle`.
+    let mut joined = [0u8; MAX_DATAGRAM_LEN];
+    let Ok(message) = Message::parse(received.bytes).and_then(|message| message.join(&mut joined))
+    else {
         return answer(None, Action::Drop(DropReason::Malformed));
     };
     if message.op() != BOOTREQUEST {

@@ -4,8 +4,8 @@ use std::net::Ipv4Addr;
 
 use libfuzzer_sys::fuzz_target;
 use tenko_dhcp::v4::{
-    DomainSearch, Message, MessageBuilder, MessageType, Route, Routes, WireName, code,
-    encode_classless_routes, encode_domain_search,
+    DecodeError, DomainSearch, Message, MessageBuilder, MessageType, Route, Routes, WireName,
+    code, encode_classless_routes, encode_domain_search,
 };
 
 /// Reads every field and every typed option; nothing may panic.
@@ -172,10 +172,33 @@ fn build_reply(message: &Message<'_>) {
     assert_eq!(first.code, code::MESSAGE_TYPE);
 }
 
+/// RFC 3396: the joined message fits a buffer of the datagram's length (option 52 in
+/// several instances is the one refusal), and every option reads as the concatenation of
+/// its instances, so no reader of a joined message can see another value.
+fn check_joined(message: &Message<'_>, len: usize) {
+    let mut buf = vec![0u8; len];
+    let joined = match message.join(&mut buf) {
+        Ok(joined) => joined,
+        Err(DecodeError::Split { code: code::OVERLOAD }) => return,
+        Err(error) => panic!("the joined options exceed their datagram: {error:?}"),
+    };
+    let mut concatenated = vec![0u8; len];
+    for option in 1..code::END {
+        assert_eq!(
+            joined.option(option),
+            message.option_data(option, &mut concatenated),
+            "option {option}"
+        );
+    }
+    read_everything(&joined);
+    build_reply(&joined);
+}
+
 fuzz_target!(|data: &[u8]| {
     let Ok(message) = Message::parse(data) else {
         return;
     };
     read_everything(&message);
     build_reply(&message);
+    check_joined(&message, data.len());
 });

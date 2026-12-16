@@ -53,6 +53,9 @@ pub struct RawOption<'a> {
 pub struct Message<'a> {
     header: &'a [u8; OPTIONS_START],
     options: &'a [u8],
+    /// The options sent in several instances, each joined ([`Message::join`]): per option
+    /// its code, its length in two octets and its value. Empty when none is.
+    joined: &'a [u8],
 }
 
 fn u16_at(bytes: &[u8], at: usize) -> u16 {
@@ -91,7 +94,95 @@ impl<'a> Message<'a> {
         if header[offset::COOKIE..] != MAGIC_COOKIE {
             return Err(DecodeError::NoCookie);
         }
-        Ok(Self { header, options })
+        Ok(Self {
+            header,
+            options,
+            joined: &[],
+        })
+    }
+
+    /// The message with every option sent in several instances read as one value (RFC
+    /// 3396 section 7): the instances of each such option are concatenated into `buf` in
+    /// the order of [`Message::options`], and [`Message::option`],
+    /// [`Message::option_data`] and every typed accessor then return the joined value, so
+    /// that no two readers of the message see different values. Instances after a
+    /// malformed option are not seen, as for every accessor. The joined values are part of
+    /// the datagram, so a buffer of the datagram's length always holds them. Nothing is
+    /// copied when no option is split.
+    ///
+    /// # Errors
+    ///
+    /// [`DecodeError::Split`] for option 52 in several instances: it says where the
+    /// options are, so it is never joined. [`DecodeError::BufferTooSmall`] when the joined
+    /// values (three octets more per option) do not fit into `buf`.
+    pub fn join<'b>(&self, buf: &'b mut [u8]) -> Result<Message<'b>, DecodeError>
+    where
+        'a: 'b,
+    {
+        let mut count = [0u16; 256];
+        let mut total = [0usize; 256];
+        for item in self.options() {
+            let Ok(option) = item else { break };
+            let at = usize::from(option.code);
+            count[at] = count[at].saturating_add(1);
+            total[at] += option.data.len();
+        }
+        if count[usize::from(code::OVERLOAD)] > 1 {
+            return Err(DecodeError::Split {
+                code: code::OVERLOAD,
+            });
+        }
+        let needed: usize = (0..256)
+            .filter(|&at| count[at] > 1)
+            .map(|at| 3 + total[at])
+            .sum();
+        if needed == 0 {
+            return Ok(*self);
+        }
+        if needed > buf.len() {
+            return Err(DecodeError::BufferTooSmall { needed });
+        }
+        // Each joined value's header, then `total` turns into where its next octets go.
+        let mut end = 0;
+        for (at, code) in (0..=u8::MAX).enumerate() {
+            if count[at] < 2 {
+                continue;
+            }
+            let len = u16::try_from(total[at]).map_err(|_| DecodeError::BufferTooSmall { needed })?;
+            buf[end] = code;
+            buf[end + 1..end + 3].copy_from_slice(&len.to_be_bytes());
+            end += 3;
+            total[at] = end;
+            end += usize::from(len);
+        }
+        for item in self.options() {
+            let Ok(option) = item else { break };
+            let at = usize::from(option.code);
+            if count[at] < 2 {
+                continue;
+            }
+            buf[total[at]..total[at] + option.data.len()].copy_from_slice(option.data);
+            total[at] += option.data.len();
+        }
+        Ok(Message {
+            header: self.header,
+            options: self.options,
+            joined: &buf[..end],
+        })
+    }
+
+    /// The joined value of option `code`, when it was sent in several instances and the
+    /// message was joined.
+    fn joined(&self, code: u8) -> Option<&'a [u8]> {
+        let mut rest = self.joined;
+        while let [at, high, low, tail @ ..] = rest {
+            let (value, next) = tail.split_at_checked(usize::from(u16::from_be_bytes([*high, *low])))?;
+            if *at == code {
+                return Some(value);
+            }
+            rest = next;
+        }
+        None
     }
 
     /// The fixed header with the magic cookie (240 octets).
@@ -315,6 +406,9 @@ impl<'a> Message<'a> {
     /// with [`Message::option_data`]); the malformed option that ends the walk when it
     /// comes before any instance.
     pub fn option(&self, code: u8) -> Result<Option<&'a [u8]>, DecodeError> {
+        if let Some(value) = self.joined(code) {
+            return Ok(Some(value));
+        }
         let mut found = None;
         for item in self.options() {
             match item {
@@ -346,6 +440,9 @@ impl<'a> Message<'a> {
     where
         'a: 'b,
     {
+        if let Some(value) = self.joined(code) {
+            return Ok(Some(value));
+        }
         let mut first: Option<&'a [u8]> = None;
         let mut count = 0usize;
         let mut total = 0usize;

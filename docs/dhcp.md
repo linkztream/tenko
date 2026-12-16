@@ -56,6 +56,7 @@ An option longer than 255 octets is sent as several instances of the same code, 
 
 - The typed accessors read the one instance of an option. When the message carries several instances of it they return `DecodeError::Split`.
 - `Message::option_data(code, &mut buf)` joins every instance into the caller's buffer and returns the joined value (one instance is returned from the message itself, without a copy). The type's `parse` then reads it: `DomainSearch::parse(message.option_data(119, &mut buf)?)`.
+- `Message::join(&mut buf)` joins every option sent in several instances at once and returns the message, whose accessors then read the joined values. The server joins each request before it reads it (the engine, the proxy DHCP worker and the conflict probe), so no two of its parts read different values of one option; its buffer is the 4,096-octet receive buffer (`MAX_DATAGRAM_LEN`), which holds the joined values of any datagram it reads. Nothing is copied when no option is split. Option 52 in several instances makes the request malformed: it says where the options are and is never joined. A fixed-length option sent twice, such as 53, joins to a value of the wrong length, and the request is dropped as malformed.
 
 The builder splits on its side (section 1.5).
 
