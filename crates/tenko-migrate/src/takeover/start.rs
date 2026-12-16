@@ -185,12 +185,7 @@ pub async fn plan_start(
         })
         .await
         .map_err(|error| CodedError::internal(format!("the check stopped: {error}")))??;
-        let submit = Submit {
-            engine,
-            cx: &cx,
-            first: &first,
-        };
-        if !submit.all((record, revision), planned, &mut own).await? {
+        if !submit_all((engine, &cx, &first), (record, revision), planned, &mut own).await? {
             lost += 1;
             if lost >= MAX_LOST {
                 return Err(conflict());
@@ -199,59 +194,51 @@ pub async fn plan_start(
     }
 }
 
-/// What every submit of one start shares.
-struct Submit<'a> {
-    engine: &'a JobEngine,
-    cx: &'a RequestCtx,
-    /// The window as the start first read it.
-    first: &'a RunWindow,
-}
-
-impl Submit<'_> {
-    /// Submits `planned` in order, the first against `record` as the precheck read it, each
-    /// later one against the run row read again, whose window must still be `first` with the
-    /// jobs in `own` added; false when a submit lost on a revision.
-    async fn all(
-        &self,
-        (mut record, mut revision): (RunRecord, Revision),
-        planned: Vec<Planned>,
-        own: &mut Vec<JobId>,
-    ) -> Result<bool, CodedError> {
-        for (n, planned) in planned.into_iter().enumerate() {
-            if n > 0 {
-                (record, revision, _) = run_of(read(self.engine).await?.as_ref(), record.id)?;
-            }
-            let mut now = record.window.clone();
-            if let Some(now) = &mut now {
-                now.jobs.retain(|job| !own.contains(job));
-            }
-            if now.as_ref() != Some(self.first) {
-                return Err(conflict());
-            }
-            let id = JobId::generate();
-            if let Some(window) = &mut record.window {
-                window.jobs.push(id);
-            }
-            let mut batch = WriteBatch::for_request(self.cx);
-            batch.expect_typed(&RUNS, &record.id, Some(revision));
-            // Written again unchanged: a person's scope write that read before this batch
-            // expects the old revision, and is refused.
-            batch.expect_typed(&SCOPES, &planned.prefix, Some(planned.revision));
-            batch
-                .put_typed(&SCOPES, &planned.prefix, &planned.row)
-                .map_err(store)?;
-            batch.put_typed(&RUNS, &record.id, &record).map_err(store)?;
-            let submitted = (self.engine)
-                .submit_with_id(planned.spec, self.cx, batch.into(), id)
-                .await;
-            match submitted {
-                Ok(_) => own.push(id),
-                Err(JobError::Store(StoreError::PreconditionFailed(_))) => return Ok(false),
-                Err(error) => return Err(error.to_coded_error()),
-            }
+/// Submits `planned` in order, the first against `record` as the precheck read it, each later
+/// one against the run row read again, whose window must still be `first` (as the start first
+/// read it) with the jobs in `own` added; false when a submit lost on a revision.
+async fn submit_all(
+    (engine, cx, first): (&JobEngine, &RequestCtx, &RunWindow),
+    (mut record, mut revision): (RunRecord, Revision),
+    planned: Vec<Planned>,
+    own: &mut Vec<JobId>,
+) -> Result<bool, CodedError> {
+    for (n, planned) in planned.into_iter().enumerate() {
+        if n > 0 {
+            (record, revision, _) = run_of(read(engine).await?.as_ref(), record.id)?;
         }
-        Ok(true)
+        let mut now = record.window.clone();
+        if let Some(now) = &mut now {
+            now.jobs.retain(|job| !own.contains(job));
+        }
+        if now.as_ref() != Some(first) {
+            return Err(conflict());
+        }
+        let id = JobId::generate();
+        if let Some(window) = &mut record.window {
+            window.jobs.push(id);
+        }
+        let mut batch = WriteBatch::for_request(cx);
+        batch.expect_typed(&RUNS, &record.id, Some(revision));
+        // Written again unchanged: a person's scope write that read before this batch
+        // expects the old revision, and is refused.
+        batch.expect_typed(&SCOPES, &planned.prefix, Some(planned.revision));
+        batch
+            .put_typed(&SCOPES, &planned.prefix, &planned.row)
+            .map_err(|error| error.to_coded_error())?;
+        batch
+            .put_typed(&RUNS, &record.id, &record)
+            .map_err(|error| error.to_coded_error())?;
+        let submitted = engine
+            .submit_with_id(planned.spec, cx, batch.into(), id)
+            .await;
+        match submitted {
+            Ok(_) => own.push(id),
+            Err(JobError::Store(StoreError::PreconditionFailed(_))) => return Ok(false),
+            Err(error) => return Err(error.to_coded_error()),
+        }
     }
+    Ok(true)
 }
 
 /// The checks of the scopes `rest` in one view, in the order of the module's table.
@@ -271,11 +258,11 @@ fn precheck(
     for id in &ids {
         let (row, _) = view
             .get_typed(&MIRRORS, id)
-            .map_err(store)?
+            .map_err(|error| error.to_coded_error())?
             .ok_or_else(|| state(*id, "mirror_gone"))?;
         let (stored, _) = view
             .get_typed(&SNAPSHOTS, id)
-            .map_err(store)?
+            .map_err(|error| error.to_coded_error())?
             .ok_or_else(|| state(*id, "snapshot_gone"))?;
         starts.insert(
             *id,
@@ -292,7 +279,7 @@ fn precheck(
             .collect();
         holds.push((*id, scopes));
     }
-    let vrf = default_vrf(view).map_err(store)?;
+    let vrf = default_vrf(view).map_err(|error| error.to_coded_error())?;
     let silence = Duration::from_secs(ADOPT_WINDOW_SECS + DECIDE_SECS + SILENCE_BUDGET_MAX);
     let mut planned = Vec::new();
     for scope in rest {
@@ -307,25 +294,23 @@ fn precheck(
                     .with_param("mirror", first)
                     .with_param("scope", cidr.to_string())
             })?;
-        let prefix = match vrf {
-            Some(vrf) => view.get_typed(&PREFIX_CIDRS, &(vrf, cidr)).map_err(store)?,
-            None => None,
-        };
-        let found = match prefix {
-            Some((prefix, _)) => view
-                .get_typed(&SCOPES, &prefix)
-                .map_err(store)?
-                .map(|row| (prefix, row)),
-            None => None,
-        };
-        let Some((prefix, (row, revision))) = found else {
+        let prefix = (vrf.map(|vrf| view.get_typed(&PREFIX_CIDRS, &(vrf, cidr))))
+            .transpose()
+            .map_err(|error| error.to_coded_error())?
+            .flatten()
+            .map(|(prefix, _)| prefix);
+        let found = (prefix.map(|prefix| view.get_typed(&SCOPES, &prefix)))
+            .transpose()
+            .map_err(|error| error.to_coded_error())?
+            .flatten();
+        let (Some(prefix), Some((row, revision))) = (prefix, found) else {
             return Err(
                 CodedError::new(SCOPE_NOT_FOUND, 404, format!("{cidr} has no DHCP scope"))
                     .with_param("prefix", cidr.to_string()),
             );
         };
-        if let Some(conflict) =
-            window_conflict(view, (prefix, cidr), &window.jobs).map_err(store)?
+        if let Some(conflict) = window_conflict(view, (prefix, cidr), &window.jobs)
+            .map_err(|error| error.to_coded_error())?
         {
             let detail = format!(
                 "a takeover holds {cidr} ({}): it cannot be started",
@@ -366,9 +351,11 @@ fn precheck(
 fn window_jobs(view: &dyn ReadView, jobs: &[JobId]) -> Result<Vec<WindowJob>, CodedError> {
     (jobs.iter())
         .map(|id| {
-            let scope = (job_of(view, *id).map_err(store)?.as_ref())
-                .and_then(scope_of)
-                .ok_or_else(|| state(*id, "missing"))?;
+            let scope = (job_of(view, *id)
+                .map_err(|error| error.to_coded_error())?
+                .as_ref())
+            .and_then(scope_of)
+            .ok_or_else(|| state(*id, "missing"))?;
             Ok(WindowJob { scope, job: *id })
         })
         .collect()
@@ -395,7 +382,7 @@ fn scope_of(job: &Job) -> Option<IpNet> {
 
 async fn read(engine: &JobEngine) -> Result<Arc<dyn ReadView>, CodedError> {
     let read = engine.store().read(ReadConsistency::Linearizable);
-    read.await.map_err(store)
+    read.await.map_err(|error| error.to_coded_error())
 }
 
 /// The run row with its revision, and its plan.
@@ -409,21 +396,13 @@ fn run_of(
     };
     let (record, revision) = view
         .get_typed(&RUNS, &run)
-        .map_err(store)?
+        .map_err(|error| error.to_coded_error())?
         .ok_or_else(gone)?;
     let (plan, _) = view
         .get_typed(&RUN_PLANS, &run)
-        .map_err(store)?
+        .map_err(|error| error.to_coded_error())?
         .ok_or_else(gone)?;
     Ok((record, revision, plan))
-}
-
-#[allow(
-    clippy::needless_pass_by_value,
-    reason = "the map_err adapter of store reads"
-)]
-fn store(error: StoreError) -> CodedError {
-    error.to_coded_error()
 }
 
 fn state(what: impl std::fmt::Display, reason: &str) -> CodedError {
