@@ -743,6 +743,11 @@ const ENDPOINTS: &[(&str, &str, &str)] = &[
     ("DELETE", "/migrate/mirrors/{id}", "delete_mirror"),
     (
         "POST",
+        "/migrate/mirrors/{id}/delete",
+        "delete_mirror_overriding",
+    ),
+    (
+        "POST",
         "/migrate/mirrors/{id}/token",
         "replace_mirror_token",
     ),

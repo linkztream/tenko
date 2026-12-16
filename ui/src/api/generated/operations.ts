@@ -294,6 +294,7 @@ export const apiOperations = [
   { id: "get_mirror", method: "get", path: "/api/v1/migrate/mirrors/{id}", tags: ["migrate"], summary: "Get a mirrored source" },
   { id: "update_mirror", method: "patch", path: "/api/v1/migrate/mirrors/{id}", tags: ["migrate"], summary: "Change a mirrored source" },
   { id: "delete_mirror", method: "delete", path: "/api/v1/migrate/mirrors/{id}", tags: ["migrate"], summary: "Delete a mirrored source" },
+  { id: "delete_mirror_overriding", method: "post", path: "/api/v1/migrate/mirrors/{id}/delete", tags: ["migrate"], summary: "Delete a mirrored source that a takeover still needs" },
   { id: "list_mirror_losses", method: "get", path: "/api/v1/migrate/mirrors/{id}/losses", tags: ["migrate"], summary: "The loss report of a mirrored source" },
   { id: "ack_mirror_losses", method: "post", path: "/api/v1/migrate/mirrors/{id}/losses/ack", tags: ["migrate"], summary: "Acknowledge loss entries of a mirrored source" },
   { id: "get_mirror_scope_diff", method: "get", path: "/api/v1/migrate/mirrors/{id}/scopes/{cidr}/diff", tags: ["migrate"], summary: "The diff of a mirrored scope against Tenko's scope" },

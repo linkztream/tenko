@@ -25032,7 +25032,7 @@
             }
           },
           "409": {
-            "description": "The row changed under every attempt (`migrate.mirror.conflict`)",
+            "description": "A takeover that needs the mirror is not proven restored (`migrate.mirror.unrestored`, `params.scopes`, `params.takeovers`, `params.count`, `params.reason`: `not_judged`, `evidence` or `stale` with `params.received` and `params.mirror`; delete it with `POST /migrate/mirrors/{id}/delete`), or the rows changed under every attempt (`migrate.mirror.conflict`)",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -25129,6 +25129,107 @@
           },
           "409": {
             "description": "A mirror of the new name exists (`migrate.mirror.exists`), the pairing is refused: the mirror itself, a mirror that does not exist, or a mirror already paired with another (`migrate.mirror.partner`, `params.reason`), or the row changed under every attempt (`migrate.mirror.conflict`)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session": []
+          }
+        ]
+      }
+    },
+    "/api/v1/migrate/mirrors/{id}/delete": {
+      "post": {
+        "tags": [
+          "migrate"
+        ],
+        "summary": "Delete a mirrored source that a takeover still needs",
+        "description": "Scope: `migrate.write`, a person's interactive session that signed in within five minutes. Deletes the mirror as `DELETE /migrate/mirrors/{id}` does, also while a takeover that needs it is not proven restored, which the plain delete refuses. Audited as `migrate.mirror.delete` with the context `override` (the reason) and `unrestored` (the takeovers the plain delete would have refused for). A takeover script's delegated session is refused.",
+        "operationId": "delete_mirror_overriding",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Mirror identifier (UUID)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MirrorDeleteOverride"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Deleted"
+          },
+          "400": {
+            "description": "The request is malformed, or `reason` is missing, empty after trimming, above 4,096 bytes or holds a hidden or control character (`sys.invalid_request`)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "No valid session",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The principal lacks the scope `migrate.write`, a token was used, the sign-in is older than five minutes (`auth.step_up_required`), or a takeover script's delegated session (`auth.delegation.refused`, `params.reason` `unlisted`)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such mirror (`migrate.mirror.not_found`)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The row changed under every attempt (`migrate.mirror.conflict`)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "501": {
+            "description": "Not implemented yet (`sys.not_implemented`)",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -64967,6 +65068,20 @@
             ]
           }
         }
+      },
+      "MirrorDeleteOverride": {
+        "type": "object",
+        "description": "`POST /migrate/mirrors/{id}/delete`: why a person deletes a mirror that a takeover still\nneeds.",
+        "required": [
+          "reason"
+        ],
+        "properties": {
+          "reason": {
+            "type": "string",
+            "description": "Why, for the audit log: 1 to 4,096 bytes after trimming, with no control character and\nno character that hides or reorders text."
+          }
+        },
+        "additionalProperties": false
       },
       "MirrorId": {
         "type": "string",

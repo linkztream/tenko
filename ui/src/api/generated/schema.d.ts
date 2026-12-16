@@ -3953,6 +3953,26 @@ export interface paths {
         patch: operations["update_mirror"];
         trace?: never;
     };
+    "/api/v1/migrate/mirrors/{id}/delete": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Delete a mirrored source that a takeover still needs
+         * @description Scope: `migrate.write`, a person's interactive session that signed in within five minutes. Deletes the mirror as `DELETE /migrate/mirrors/{id}` does, also while a takeover that needs it is not proven restored, which the plain delete refuses. Audited as `migrate.mirror.delete` with the context `override` (the reason) and `unrestored` (the takeovers the plain delete would have refused for). A takeover script's delegated session is refused.
+         */
+        post: operations["delete_mirror_overriding"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/migrate/mirrors/{id}/losses": {
         parameters: {
             query?: never;
@@ -15279,6 +15299,17 @@ export interface components {
             /** @description The token, for the exporter's `Install-TenkoDhcpMirror.ps1`; never shown again. */
             token: components["schemas"]["SecretString"];
             token_expires_at?: components["schemas"]["Timestamp"] | null;
+        };
+        /**
+         * @description `POST /migrate/mirrors/{id}/delete`: why a person deletes a mirror that a takeover still
+         *     needs.
+         */
+        MirrorDeleteOverride: {
+            /**
+             * @description Why, for the audit log: 1 to 4,096 bytes after trimming, with no control character and
+             *     no character that hides or reorders text.
+             */
+            reason: string;
         };
         /** Format: uuid */
         MirrorId: string;
@@ -46084,7 +46115,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
-            /** @description The row changed under every attempt (`migrate.mirror.conflict`) */
+            /** @description A takeover that needs the mirror is not proven restored (`migrate.mirror.unrestored`, `params.scopes`, `params.takeovers`, `params.count`, `params.reason`: `not_judged`, `evidence` or `stale` with `params.received` and `params.mirror`; delete it with `POST /migrate/mirrors/{id}/delete`), or the rows changed under every attempt (`migrate.mirror.conflict`) */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -46158,6 +46189,85 @@ export interface operations {
             };
             /** @description A mirror of the new name exists (`migrate.mirror.exists`), the pairing is refused: the mirror itself, a mirror that does not exist, or a mirror already paired with another (`migrate.mirror.partner`, `params.reason`), or the row changed under every attempt (`migrate.mirror.conflict`) */
             409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+        };
+    };
+    delete_mirror_overriding: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Mirror identifier (UUID) */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MirrorDeleteOverride"];
+            };
+        };
+        responses: {
+            /** @description Deleted */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The request is malformed, or `reason` is missing, empty after trimming, above 4,096 bytes or holds a hidden or control character (`sys.invalid_request`) */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description No valid session */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description The principal lacks the scope `migrate.write`, a token was used, the sign-in is older than five minutes (`auth.step_up_required`), or a takeover script's delegated session (`auth.delegation.refused`, `params.reason` `unlisted`) */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description No such mirror (`migrate.mirror.not_found`) */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description The row changed under every attempt (`migrate.mirror.conflict`) */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description Not implemented yet (`sys.not_implemented`) */
+            501: {
                 headers: {
                     [name: string]: unknown;
                 };

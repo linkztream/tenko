@@ -750,8 +750,16 @@ pub mod codes {
     /// waiting. Params: `count`, `items` (`item=code` pairs).
     pub const TAKEOVER_SKIPS: &str = "migrate.takeover.skips";
 
+    /// A takeover that needs the mirror is not proven restored, so the plain delete refuses
+    /// it (409); the detail names the override action `POST /migrate/mirrors/{id}/delete`.
+    /// Params: `scopes`, `takeovers`, `count`, `reason`, the first that holds for any such
+    /// row (`not_judged`: Tenko's side is not judged; `evidence`: no push restores the row;
+    /// `stale`: the latest push restores it but is older than the mirror's freshness limit,
+    /// with `received` and `mirror`).
+    pub const MIRROR_UNRESTORED: &str = "migrate.mirror.unrestored";
+
     /// Every code of the module, for the contracts document and its test.
-    pub const ALL: [&str; 47] = [
+    pub const ALL: [&str; 48] = [
         MIRROR_NOT_FOUND,
         MIRROR_EXISTS,
         MIRROR_INVALID_SETTINGS,
@@ -799,6 +807,7 @@ pub mod codes {
         TAKEOVER_STATE,
         TAKEOVER_ABSENT,
         TAKEOVER_SKIPS,
+        MIRROR_UNRESTORED,
     ];
 
     /// The reasons a takeover skips an item (plan section 2.8), the `code` of a

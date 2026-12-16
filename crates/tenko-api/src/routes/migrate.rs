@@ -739,7 +739,7 @@ async fn update_mirror(
         (status = 401, description = "No valid session", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 403, description = "The principal lacks the scope `migrate.write`, or a token was used; a takeover script's delegated session (`auth.delegation.refused`, `params.reason`): `condition` past five minutes after its approval or for a mirror made in this sitting, `run` without an open run", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 404, description = "No such mirror, or for a delegated session not one its run created (`migrate.mirror.not_found`)", body = ProblemDetails, content_type = "application/problem+json"),
-        (status = 409, description = "The row changed under every attempt (`migrate.mirror.conflict`)", body = ProblemDetails, content_type = "application/problem+json")
+        (status = 409, description = "A takeover that needs the mirror is not proven restored (`migrate.mirror.unrestored`, `params.scopes`, `params.takeovers`, `params.count`, `params.reason`: `not_judged`, `evidence` or `stale` with `params.received` and `params.mirror`; delete it with `POST /migrate/mirrors/{id}/delete`), or the rows changed under every attempt (`migrate.mirror.conflict`)", body = ProblemDetails, content_type = "application/problem+json")
     )
 )]
 async fn delete_mirror(
@@ -758,6 +758,44 @@ async fn delete_mirror(
     )?;
     service.delete(&cx, id).await?;
     Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+/// `POST /migrate/mirrors/{id}/delete`: why a person deletes a mirror that a takeover still
+/// needs.
+#[derive(Debug, Clone, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct MirrorDeleteOverride {
+    /// Why, for the audit log: 1 to 4,096 bytes after trimming, with no control character and
+    /// no character that hides or reorders text.
+    pub reason: String,
+}
+
+#[utoipa::path(
+    post,
+    path = "/migrate/mirrors/{id}/delete",
+    tag = "migrate",
+    operation_id = "delete_mirror_overriding",
+    summary = "Delete a mirrored source that a takeover still needs",
+    description = "Scope: `migrate.write`, a person's interactive session that signed in within five minutes. Deletes the mirror as `DELETE /migrate/mirrors/{id}` does, also while a takeover that needs it is not proven restored, which the plain delete refuses. Audited as `migrate.mirror.delete` with the context `override` (the reason) and `unrestored` (the takeovers the plain delete would have refused for). A takeover script's delegated session is refused.",
+    params(("id" = String, Path, description = "Mirror identifier (UUID)")),
+    request_body(content = MirrorDeleteOverride, content_type = "application/json"),
+    security(("session" = [])),
+    responses(
+        (status = 204, description = "Deleted"),
+        (status = 400, description = "The request is malformed, or `reason` is missing, empty after trimming, above 4,096 bytes or holds a hidden or control character (`sys.invalid_request`)", body = ProblemDetails, content_type = "application/problem+json"),
+        (status = 401, description = "No valid session", body = ProblemDetails, content_type = "application/problem+json"),
+        (status = 403, description = "The principal lacks the scope `migrate.write`, a token was used, the sign-in is older than five minutes (`auth.step_up_required`), or a takeover script's delegated session (`auth.delegation.refused`, `params.reason` `unlisted`)", body = ProblemDetails, content_type = "application/problem+json"),
+        (status = 404, description = "No such mirror (`migrate.mirror.not_found`)", body = ProblemDetails, content_type = "application/problem+json"),
+        (status = 409, description = "The row changed under every attempt (`migrate.mirror.conflict`)", body = ProblemDetails, content_type = "application/problem+json"),
+        (status = 501, description = "Not implemented yet (`sys.not_implemented`)", body = ProblemDetails, content_type = "application/problem+json")
+    )
+)]
+async fn delete_mirror_overriding(
+    Ctx(_cx): Ctx,
+    Path(_id): Path<String>,
+    ApiJson(_body): ApiJson<MirrorDeleteOverride>,
+) -> Result<Response, ApiError> {
+    Err(not_implemented("POST", "/migrate/mirrors/{id}/delete"))
 }
 
 #[utoipa::path(
@@ -1603,6 +1641,7 @@ fn mirror_routes() -> OpenApiRouter<AppState> {
         .routes(routes!(push_mirror_snapshot, get_mirror_snapshot))
         .routes(routes!(list_mirrors, create_mirror))
         .routes(routes!(get_mirror, update_mirror, delete_mirror))
+        .routes(routes!(delete_mirror_overriding))
         .routes(routes!(replace_mirror_token))
         .routes(routes!(list_mirror_losses))
         .routes(routes!(ack_mirror_losses))

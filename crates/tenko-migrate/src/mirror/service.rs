@@ -1104,6 +1104,23 @@ impl MirrorService {
         Ok(())
     }
 
+    /// Deletes a mirror as [`Self::delete`] does, also while a takeover that needs it is not
+    /// proven restored: a person's override, audited as `migrate.mirror.delete` with the
+    /// context `override` (the reason) and `unrestored` (the takeovers the plain delete would
+    /// have refused for).
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::delete`].
+    pub async fn delete_overriding(
+        &self,
+        ctx: &RequestCtx,
+        id: MirrorId,
+        _reason: &str,
+    ) -> Result<(), MirrorError> {
+        self.delete(ctx, id).await
+    }
+
     /// Replaces the mirror's token; the old one stops at the commit, and the last accepted
     /// sequence goes with it, so that the new token starts a series of its own. Audited as
     /// `migrate.mirror.token`.

@@ -27,7 +27,7 @@ use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
 use tenko_auth::AuthError;
 use tenko_core::{
-    Coded, MirrorId, PrefixId,
+    Coded, MirrorId, PrefixId, TakeoverId, Timestamp,
     error::codes::{BODY_TIMEOUT, INVALID_REQUEST},
     ir::{LossEntry, MirrorOrigin, SnapshotInvalid},
     migrate::{LossAck, Mirror, codes},
@@ -410,6 +410,18 @@ pub enum MirrorError {
         /// The kind of object.
         item: &'static str,
     },
+    /// A takeover that needs the mirror is not proven restored, so the plain delete refuses
+    /// it (409 `migrate.mirror.unrestored`).
+    Unrestored {
+        /// The scopes of the takeovers.
+        scopes: Vec<IpNet>,
+        /// The takeovers.
+        takeovers: Vec<TakeoverId>,
+        /// `not_judged`, `evidence` or `stale`.
+        reason: &'static str,
+        /// For `stale`: when the restoring push was received, and the mirror's name.
+        stale: Option<(Timestamp, String)>,
+    },
     /// The rows of the diff, and the IPAM and DHCP writes of the prepare.
     Dhcp(tenko_dhcp::config::ConfigError),
     /// The store.
@@ -494,6 +506,10 @@ impl fmt::Display for MirrorError {
                 f,
                 "someone else changed Tenko's switched-off scope ({item}), so the run's session neither rebuilds nor removes it: an administrator's session removes it with DELETE /api/v1/migrate/runs/<run>/scopes/<network>"
             ),
+            Self::Unrestored { reason, .. } => write!(
+                f,
+                "a takeover that needs the mirror is not proven restored ({reason}): delete it with POST /migrate/mirrors/{{id}}/delete and a reason"
+            ),
             Self::Auth(error) => error.fmt(f),
             Self::Dhcp(error) => error.fmt(f),
             Self::Store(error) => error.fmt(f),
@@ -527,6 +543,7 @@ impl Coded for MirrorError {
             Self::Takeover { code, .. } | Self::Touched { code, .. } => code,
             Self::Unwritten { .. } => codes::TAKEOVER_DIFF,
             Self::Losses { .. } => codes::TAKEOVER_LOSSES,
+            Self::Unrestored { .. } => codes::MIRROR_UNRESTORED,
             Self::Auth(error) => error.code(),
             Self::Dhcp(error) => error.code(),
             Self::Store(error) => error.code(),
@@ -546,6 +563,7 @@ impl Coded for MirrorError {
             | Self::Takeover { .. }
             | Self::Unwritten { .. }
             | Self::Losses { .. }
+            | Self::Unrestored { .. }
             | Self::Touched { .. } => 409,
             Self::BodyTimeout => 408,
             Self::Settings { .. } | Self::Request(_) => 400,
@@ -607,6 +625,31 @@ impl Coded for MirrorError {
             Self::Touched { item, .. } => BTreeMap::from([("item", (*item).to_owned())]),
             Self::Losses { scope, count } => {
                 BTreeMap::from([("scope", scope.to_string()), ("count", count.to_string())])
+            }
+            Self::Unrestored {
+                scopes,
+                takeovers,
+                reason,
+                stale,
+            } => {
+                let join = |items: Vec<String>| items.join(",");
+                let mut params = BTreeMap::from([
+                    (
+                        "scopes",
+                        join(scopes.iter().map(ToString::to_string).collect()),
+                    ),
+                    (
+                        "takeovers",
+                        join(takeovers.iter().map(ToString::to_string).collect()),
+                    ),
+                    ("count", takeovers.len().to_string()),
+                    ("reason", (*reason).to_owned()),
+                ]);
+                if let Some((received, mirror)) = stale {
+                    params.insert("received", received.to_string());
+                    params.insert("mirror", mirror.clone());
+                }
+                params
             }
             Self::Auth(error) => error.params(),
             Self::Dhcp(error) => error.params(),
