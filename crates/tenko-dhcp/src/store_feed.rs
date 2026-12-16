@@ -104,12 +104,6 @@ struct Waiting {
     taken: Option<Instant>,
 }
 
-impl Default for Queue {
-    fn default() -> Self {
-        Self::new(Instant::now)
-    }
-}
-
 impl Queue {
     fn new(now: fn() -> Instant) -> Self {
         Self {
@@ -309,7 +303,7 @@ impl DerivedIndex for StoreIndex {
 }
 
 /// What the role reads about its feed for the status report.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct FeedProgress {
     pushed: Arc<AtomicU64>,
     queue: Arc<Queue>,
