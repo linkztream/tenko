@@ -32,6 +32,7 @@ use tenko_core::{
     Action, ObjectRef,
     dns::{SecondarySource, ZoneFlip, ZoneId, ZoneRelease},
 };
+use tenko_dns::zone::ZoneService;
 
 use super::{
     Zones,
@@ -98,6 +99,7 @@ pub(super) async fn flip_dns_zone(
     body.validate()?;
     let service = zones.get()?;
     if let ZoneFlip::Secondary { primaries } = &body {
+        refuse_takeover(&service, id).await?;
         let keys: Vec<_> = primaries.iter().filter_map(|p| p.key.as_ref()).collect();
         check_key_references(&app, &cx, &service, keys).await?;
         let source = SecondarySource {
@@ -107,6 +109,24 @@ pub(super) async fn flip_dns_zone(
     }
     let report = service.flip(&cx, id, &body, run.as_ref()).await?;
     Ok((StatusCode::OK, Json(report)).into_response())
+}
+
+/// Refuses the flip to secondary of a zone that an open takeover or revert job targets: 409
+/// `migrate.takeover.running` with `reason` `job` and `zone`, the zone's name. Judged in
+/// one view before the flip; a job submitted after it is the known gap of a scope write.
+async fn refuse_takeover(service: &ZoneService, id: ZoneId) -> Result<(), ApiError> {
+    let view = service.view(None).await?;
+    if tenko_dhcp::config::open_job_targeting(view.as_ref(), &ObjectRef::from(id))?.is_none() {
+        return Ok(());
+    }
+    let name = ZoneService::zone(view.as_ref(), id)?.zone.name.to_string();
+    Err(ApiError::new(
+        tenko_core::migrate::codes::TAKEOVER_RUNNING,
+        409,
+        format!("a takeover job of the zone {name} is open: flip it once the job has ended"),
+    )
+    .with_param("reason", "job")
+    .with_param("zone", name))
 }
 
 #[utoipa::path(

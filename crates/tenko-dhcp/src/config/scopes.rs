@@ -25,7 +25,7 @@ use super::{
     image::build,
     live_prefix,
     load::{address_range, ranges_of, scope_data},
-    stamp, text,
+    refuse_held, stamp, text,
 };
 use crate::image::ScopeImage;
 
@@ -151,6 +151,7 @@ fn stamp_scope(
     prefix: PrefixId,
 ) -> ConfigResult<()> {
     let (mut scope, revision) = scope_of(view, prefix)?;
+    refuse_held(view, prefix, false)?;
     scope.updated = stamp(cx);
     batch.expect_typed(&SCOPES, &prefix, Some(revision));
     batch.put_typed(&SCOPES, &prefix, &scope)?;
@@ -425,6 +426,7 @@ impl ConfigService {
     ) -> ConfigResult<(Scope, Written)> {
         self.execute_write(cx, |view| {
             let (prefix, prefix_revision) = live_prefix(view, new.prefix)?;
+            refuse_held(view, new.prefix, true)?;
             if view.get_typed(&SCOPES, &new.prefix)?.is_some() {
                 return Err(ConfigError::new(
                     codes::SCOPE_EXISTS,
@@ -504,6 +506,8 @@ impl ConfigService {
             let (before, revision) = scope_of(view, prefix)?;
             check_expect(expect, revision)?;
             let (cidr_row, prefix_revision) = live_prefix(view, prefix)?;
+            let on = change.enabled == Some(true) || change.authoritative == Some(true);
+            refuse_held(view, prefix, on)?;
             let mut after = before.clone();
             if let Some(enabled) = change.enabled {
                 after.enabled = enabled;
@@ -586,6 +590,7 @@ impl ConfigService {
             .execute_write(cx, |view| {
                 let (_, revision) = scope_of(view, prefix)?;
                 check_expect(expect, revision)?;
+                refuse_held(view, prefix, true)?;
                 let cidr = view
                     .get_typed(&PREFIXES, &prefix)?
                     .map_or_else(|| prefix.to_string(), |(row, _)| row.cidr.to_string());

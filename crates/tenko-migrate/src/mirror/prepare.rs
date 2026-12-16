@@ -34,7 +34,7 @@ use tenko_core::{
     ir::dhcp::IrScope,
     migrate::{Snapshot, codes},
 };
-use tenko_dhcp::config::{ConfigError, ConfigService, load, scopes::NewScope};
+use tenko_dhcp::config::{ConfigError, ConfigService, load, refuse_held, scopes::NewScope};
 use tenko_ipam::{
     IpamCommand, IpamError, IpamService, PlanOptions,
     command::{PrefixInput, RangeInput},
@@ -328,6 +328,8 @@ impl MirrorService {
                     return Ok(ScopePrepared { prefix: prefix.id });
                 }
             }
+            // Before `remove_writes` deletes any reservation of a scope a takeover holds.
+            refuse_held(view.as_ref(), prefix.id, true)?;
             let code = codes::TAKEOVER_DIFF;
             refuse_touched(
                 view.as_ref(),
@@ -466,6 +468,7 @@ impl MirrorService {
                 return Err(refused(codes::TAKEOVER_SCOPE_ENABLED, &cidr));
             }
         }
+        refuse_held(view.as_ref(), prefix.id, true)?;
         if let Some(sitting) = sitting {
             let code = codes::TAKEOVER_SCOPE_ENABLED;
             refuse_touched(view.as_ref(), run, (sitting, &cx.principal), &prefix, code)?;

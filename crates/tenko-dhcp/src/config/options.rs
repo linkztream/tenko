@@ -25,7 +25,8 @@ use tenko_ipam::tables::{INTERFACES, RANGES};
 use tenko_store::{KeyRange, ReadView, ReadViewExt, WriteBatch};
 
 use super::{
-    ConfigError, ConfigResult, ConfigService, Planned, Written, check_expect, stamp, text,
+    ConfigError, ConfigResult, ConfigService, Planned, Written, check_expect, refuse_held, stamp,
+    text,
 };
 
 /// One entry of the catalog as the API lists it.
@@ -669,6 +670,7 @@ impl ConfigService {
     ) -> ConfigResult<(OptionSet, Option<Written>)> {
         self.execute(cx, |view| {
             let owner_row = owner_row(view, owner)?;
+            refuse_held_owner(view, owner)?;
             let current = view.get_typed(&OPTION_SETS, &owner)?;
             let revision = current
                 .as_ref()
@@ -751,6 +753,7 @@ impl ConfigService {
                     return Ok(Planned::nothing(()));
                 };
                 check_expect(expect, revision)?;
+                refuse_held_owner(view, owner)?;
                 let object =
                     owner_row(view, owner).map_or_else(|_| server_object(), |row| row.object);
                 let mut batch = WriteBatch::for_request(cx);
@@ -772,6 +775,16 @@ impl ConfigService {
             .await?;
         Ok(written)
     }
+}
+
+/// [`refuse_held`] for the option set of a scope or of a pool in it.
+fn refuse_held_owner(view: &dyn ReadView, owner: OptionOwner) -> ConfigResult<()> {
+    let prefix = match owner {
+        OptionOwner::Scope(prefix) => Some(prefix),
+        OptionOwner::Pool(range) => view.get_typed(&RANGES, &range)?.map(|(row, _)| row.prefix),
+        _ => None,
+    };
+    prefix.map_or(Ok(()), |prefix| refuse_held(view, prefix, false))
 }
 
 fn in_use(id: OptionDefId, using: &[(OptionOwner, Revision)]) -> ConfigError {

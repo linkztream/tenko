@@ -24,7 +24,7 @@ use tenko_store::{KeyRange, ReadView, ReadViewExt, WriteBatch};
 
 use super::{
     ConfigError, ConfigResult, ConfigService, Planned, Written, check_expect, delete_option_set,
-    live_prefix,
+    live_prefix, refuse_held,
     scopes::{expect_classes, scope_of},
     stamp, text,
 };
@@ -213,6 +213,7 @@ fn check_policy(view: &dyn ReadView, batch: &mut WriteBatch, policy: &Policy) ->
     policy.validate()?;
     if let Some(prefix) = policy.scope {
         let (_, revision) = scope_of(view, prefix)?;
+        refuse_held(view, prefix, false)?;
         batch.expect_typed(&SCOPES, &prefix, Some(revision));
         let (row, _) = live_prefix(view, prefix)?;
         if let Some(range) = &policy.action.range
@@ -635,6 +636,9 @@ impl ConfigService {
                     .get_typed(&POLICIES, &id)?
                     .ok_or_else(|| policy_not_found(id))?;
                 check_expect(expect, revision)?;
+                if let Some(prefix) = policy.scope {
+                    refuse_held(view, prefix, false)?;
+                }
                 let mut batch = WriteBatch::for_request(cx);
                 batch.expect_typed(&POLICIES, &id, Some(revision));
                 batch.delete_typed(&POLICIES, &id);

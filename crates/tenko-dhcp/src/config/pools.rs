@@ -21,6 +21,7 @@ use super::{
     image::build,
     live_prefix,
     load::{ranges_of, scope_data},
+    refuse_held,
     scopes::{dynamic_size, expect_classes, leases_of, scope_of},
     stamp,
 };
@@ -253,6 +254,7 @@ impl ConfigService {
             };
             let (_, scope_revision) = scope_of(view, row.prefix)?;
             let (prefix, _) = live_prefix(view, row.prefix)?;
+            refuse_held(view, row.prefix, false)?;
             let current = view.get_typed(&POOLS, &range)?;
             let revision = current
                 .as_ref()
@@ -319,6 +321,9 @@ impl ConfigService {
                     .ok_or_else(|| not_found(range))?;
                 check_expect(expect, revision)?;
                 let prefix = Self::pool_prefix(view, range).ok();
+                if let Some(prefix) = prefix {
+                    refuse_held(view, prefix, false)?;
+                }
                 let mut batch = WriteBatch::for_request(cx);
                 batch.expect_typed(&POOLS, &range, Some(revision));
                 batch.delete_typed(&POOLS, &range);

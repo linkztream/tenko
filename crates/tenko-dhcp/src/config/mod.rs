@@ -377,8 +377,13 @@ pub fn governing_row(
     view: &dyn ReadView,
     cidr: ipnet::IpNet,
 ) -> Result<Option<(tenko_core::migrate::Takeover, Revision)>, tenko_store::StoreError> {
-    let _ = (view, cidr);
-    Ok(None)
+    use tenko_core::migrate::{TakeoverState, tables::TAKEOVERS};
+    let rows = view.scan_typed(&TAKEOVERS, tenko_store::KeyRange::all(), usize::MAX, false)?;
+    Ok(rows
+        .into_iter()
+        .filter(|(_, row, _)| row.scope == cidr && row.state != TakeoverState::RolledBack)
+        .max_by_key(|(_, _, revision)| *revision)
+        .map(|(_, row, revision)| (row, revision)))
 }
 
 /// The open job on the scope `prefix`: a job not final of kind `migrate.takeover` or
@@ -392,8 +397,25 @@ pub fn open_job_on(
     view: &dyn ReadView,
     prefix: tenko_core::PrefixId,
 ) -> Result<Option<tenko_core::JobId>, tenko_store::StoreError> {
-    let _ = (view, prefix);
-    Ok(None)
+    open_job_targeting(view, &ObjectRef::from(prefix))
+}
+
+/// The open job of kind `migrate.takeover` or `migrate.takeover.revert` whose targets hold
+/// `target`: the rule of [`open_job_on`] for any object, a zone included.
+///
+/// # Errors
+///
+/// The store's error.
+pub fn open_job_targeting(
+    view: &dyn ReadView,
+    target: &ObjectRef,
+) -> Result<Option<tenko_core::JobId>, tenko_store::StoreError> {
+    use tenko_core::migrate::jobs::{REVERT, TAKEOVER};
+    let kinds = [TAKEOVER, REVERT].map(tenko_jobs::JobKind::from_static);
+    Ok(tenko_jobs::query::open_jobs(view, &kinds)?
+        .into_iter()
+        .find(|job| job.spec.targets.contains(target))
+        .map(|job| job.id))
 }
 
 /// Whether a takeover holds the scope of `prefix` (network `cidr`) against a person's
@@ -409,8 +431,53 @@ pub fn scope_held(
     prefix: tenko_core::PrefixId,
     cidr: ipnet::IpNet,
 ) -> Result<Option<&'static str>, tenko_store::StoreError> {
-    let _ = (view, prefix, cidr);
-    Ok(None)
+    use tenko_core::migrate::TakeoverState;
+    if open_job_on(view, prefix)?.is_some() {
+        return Ok(Some("job"));
+    }
+    Ok(match governing_row(view, cidr)?.map(|(row, _)| row.state) {
+        Some(TakeoverState::Silencing) => Some("silencing"),
+        Some(TakeoverState::Reverted) => Some("reverted"),
+        _ => None,
+    })
+}
+
+/// Refuses a person's write of the scope of `prefix` while [`scope_held`] holds it: 409
+/// `migrate.takeover.running` with `reason` and `scope` (the network). A `reverted` hold
+/// refuses only when `reverted` is set (switching the scope on, creating or deleting it). A
+/// prefix without its IPAM row has no network to match and is not refused here.
+///
+/// # Errors
+///
+/// `migrate.takeover.running`, or the store's error.
+pub fn refuse_held(
+    view: &dyn ReadView,
+    prefix: tenko_core::PrefixId,
+    reverted: bool,
+) -> ConfigResult<()> {
+    let Some((row, _)) = view.get_typed(&tenko_ipam::tables::PREFIXES, &prefix)? else {
+        return Ok(());
+    };
+    let cidr = row.cidr;
+    let (reason, detail) = match scope_held(view, prefix, cidr)? {
+        None => return Ok(()),
+        Some("reverted") if !reverted => return Ok(()),
+        Some(reason @ "reverted") => (
+            reason,
+            format!(
+                "{cidr} was reverted to its source server: it is not switched on, created or deleted again"
+            ),
+        ),
+        Some(reason) => (
+            reason,
+            format!("a takeover holds {cidr} ({reason}): change it once the takeover has ended"),
+        ),
+    };
+    Err(
+        ConfigError::new(tenko_core::migrate::codes::TAKEOVER_RUNNING, 409, detail)
+            .param("reason", reason)
+            .param("scope", cidr.to_string()),
+    )
 }
 
 /// Stages the deletion of an owner's option set, when it has one.
