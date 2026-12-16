@@ -570,20 +570,29 @@ mod tests {
             Duration::from_secs(20),
             "the next queued"
         );
+        // Taken again before an apply (a reset that failed): the older stamp stays.
         assert!(feed.next_queued().is_some());
         feed.held = Revision(held + 2);
+        feed.queue.push(changes(held + 3));
+        assert!(feed.next_queued().is_some());
+        feed.held = Revision(held + 3);
+        assert_eq!(
+            progress.behind(),
+            Duration::from_secs(20),
+            "the older taken one"
+        );
         feed.applied();
         assert_eq!(progress.behind(), Duration::ZERO);
 
         // A change the feed holds already is dropped, never taken.
-        feed.queue.push(changes(held + 2));
+        feed.queue.push(changes(held + 3));
         assert!(feed.next_queued().is_none());
         SKEW.store(90, Ordering::SeqCst);
         assert_eq!(progress.behind(), Duration::ZERO, "a dropped change");
 
         // An image at the revision the feed holds is a reset to apply.
         let data = DhcpData {
-            revision: Revision(held + 2),
+            revision: Revision(held + 3),
             ..DhcpData::default()
         };
         feed.queue.push(Pushed::Image(Box::new(data)));
