@@ -4,10 +4,7 @@
 
 use std::{
     collections::BTreeMap,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
-    },
+    sync::{Arc, atomic::Ordering},
     time::Duration,
 };
 
@@ -48,12 +45,12 @@ use tenko_core::{
     Revision, SessionId, SystemComponent, UserId,
     audit::{AuditOutcome, AuditRecord},
 };
-use tenko_store::{
-    ChangeStream, Committed, DerivedIndex, KeyRange, MemStore, ReadConsistency, ReadView,
-    ReadViewExt, Store, StoreError, StoreStatus, WatchFilter, WriteBatch, tables,
-};
+use tenko_store::{KeyRange, MemStore, ReadConsistency, ReadViewExt, Store, WriteBatch, tables};
 use tenko_vault::{MemVault, SecretBytes, SecretPurpose, SecretSpec, Vault};
-use tokio::sync::Barrier;
+
+mod gate;
+
+use gate::GatedStore;
 
 const PASSPHRASE: &str = "marble comet violin saffron";
 const NEW_ADMIN_PASSWORD: &str = "lantern harbor quartz 4821";
@@ -2340,87 +2337,6 @@ async fn every_settings_change_passes_while_the_vault_has_no_operator_secret() {
 // Concurrent requests
 // ---------------------------------------------------------------------------------------
 
-/// How long a proposal waits at the gate for the other request's proposal. The limit is no
-/// part of what the tests check: a proposal that reaches it means the race did not happen,
-/// and [`GatedStore::assert_raced`] fails the test.
-const GATE_LIMIT: Duration = Duration::from_secs(30);
-
-/// A store that holds the proposals of two requests at a gate until both are waiting, so
-/// that the two read the same state before either of them writes. Once they met, the gate
-/// opens for the rest of the requests' proposals. A request that the service serialized
-/// behind the other one never reaches the gate together with it: the wait ends at
-/// [`GATE_LIMIT`] and the test fails, because the race it names did not happen.
-struct GatedStore {
-    inner: Arc<MemStore>,
-    gate: Barrier,
-    armed: AtomicBool,
-    /// Proposals that passed the gate together with another one.
-    met: AtomicUsize,
-    /// Proposals that waited at the gate alone until its time-out.
-    missed: AtomicUsize,
-}
-
-impl GatedStore {
-    /// Asserts that the two requests met at the gate: both proposals passed it together,
-    /// none waited alone.
-    fn assert_raced(&self) {
-        assert_eq!(
-            (
-                self.met.load(Ordering::SeqCst),
-                self.missed.load(Ordering::SeqCst)
-            ),
-            (2, 0),
-            "the two requests did not reach the store together: the race did not happen"
-        );
-    }
-}
-
-#[async_trait::async_trait]
-impl Store for GatedStore {
-    async fn propose(&self, batch: WriteBatch) -> Result<Committed, StoreError> {
-        // Only a request's proposals: the service's own background writes (the PIN rule date
-        // at start, the sweeps) carry no request and would meet one request at the gate in
-        // place of the other.
-        if batch.request.is_some() && self.armed.load(Ordering::SeqCst) {
-            match tokio::time::timeout(GATE_LIMIT, self.gate.wait()).await {
-                Ok(_) => {
-                    self.met.fetch_add(1, Ordering::SeqCst);
-                    // One race per arming: later proposals of the same requests pass.
-                    self.armed.store(false, Ordering::SeqCst);
-                }
-                Err(_) => {
-                    self.missed.fetch_add(1, Ordering::SeqCst);
-                }
-            }
-        }
-        self.inner.propose(batch).await
-    }
-
-    async fn read(&self, consistency: ReadConsistency) -> Result<Arc<dyn ReadView>, StoreError> {
-        self.inner.read(consistency).await
-    }
-
-    fn watch(
-        &self,
-        from: Option<Revision>,
-        filter: WatchFilter,
-    ) -> Result<ChangeStream, StoreError> {
-        self.inner.watch(from, filter)
-    }
-
-    fn register_index(&self, index: Arc<dyn DerivedIndex>) -> Result<(), StoreError> {
-        self.inner.register_index(index)
-    }
-
-    fn status(&self) -> StoreStatus {
-        self.inner.status()
-    }
-
-    fn leadership(&self) -> tokio::sync::watch::Receiver<Option<tenko_store::Leadership>> {
-        self.inner.leadership()
-    }
-}
-
 /// A Home installation over a [`GatedStore`] with two administrators, `admin` and `boris`.
 struct Gated {
     service: Arc<AuthService>,
@@ -2433,13 +2349,7 @@ struct Gated {
 async fn gated_service() -> (Arc<AuthService>, Arc<GatedStore>, RequestCtx) {
     let mem = Arc::new(MemStore::default());
     let vault: Arc<dyn Vault> = Arc::new(MemVault::with_store(mem.clone()));
-    let store = Arc::new(GatedStore {
-        inner: mem,
-        gate: Barrier::new(2),
-        armed: AtomicBool::new(false),
-        met: AtomicUsize::new(0),
-        missed: AtomicUsize::new(0),
-    });
+    let store = Arc::new(GatedStore::new(mem));
     let service = AuthService::new(store.clone(), vault, AuthConfig::default())
         .await
         .expect("the service starts");
