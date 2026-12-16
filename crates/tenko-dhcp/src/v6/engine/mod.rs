@@ -582,6 +582,15 @@ fn hints(ia: &IaNa<'_>) -> ([Ipv6Addr; 4], usize) {
     (out, count)
 }
 
+/// Whether `addr` lies on the client's link: in the network of `scope` or of a scope of
+/// its shared network.
+fn on_link(ctx: &Context6<'_>, scope: &Scope6Image, addr: Ipv6Addr) -> bool {
+    ctx.image
+        .v6()
+        .siblings(scope)
+        .any(|sibling| sibling.network.contains(&addr))
+}
+
 // WP9.2: the IA_PDs of a message.
 /// The `IA_PD`s of the message, at most `room` (what its `IA_NA`s leave of
 /// [`MAX_BINDINGS`]); none when one is malformed.
@@ -1515,7 +1524,12 @@ fn stateful_pd<'a>(
     (delegated, first)
 }
 
-/// CONFIRM (RFC 8415 section 18.3.3): whether every address of the IAs is on the link.
+/// CONFIRM (RFC 9915 section 18.3.3): whether every address of every IA is on the link.
+/// Every `IA_NA` and address of the message is read, not only the [`MAX_BINDINGS`] a
+/// message may bind: the work is bounded by the datagram (an IA Address option takes 28
+/// octets), as for one `IA_NA` that holds them all. A malformed `IA_NA` or IA Address
+/// option discards the message (RFC 9915 section 16): the addresses after it could not be
+/// checked.
 fn confirm(
     ctx: &Context6<'_>,
     inbound: &Inbound<'_>,
@@ -1523,25 +1537,27 @@ fn confirm(
     received: &Received6<'_>,
     scratch: &mut Scratch6,
 ) -> Action6 {
-    let Some((list, count)) = ias(&inbound.message) else {
-        return Action6::Drop(DropReason::Malformed);
-    };
-    let image = ctx.image.v6();
     let mut any = false;
-    let mut on_link = true;
-    for ia in list[..count].iter().flatten() {
-        for addr in ia.addresses().flatten() {
+    let mut all_on_link = true;
+    for ia in inbound.message.ia_nas() {
+        let Ok(ia) = ia else {
+            return Action6::Drop(DropReason::Malformed);
+        };
+        for addr in ia.addresses() {
+            let Ok(addr) = addr else {
+                return Action6::Drop(DropReason::Malformed);
+            };
             any = true;
-            on_link &= image
-                .siblings(scope)
-                .any(|sibling| sibling.network.contains(&addr.addr));
+            // Past the first address off the link the answer is known; the walk goes on
+            // only to find a malformed option.
+            all_on_link = all_on_link && on_link(ctx, scope, addr.addr);
         }
     }
     if !any {
         // No address to check: the server sends no reply.
         return Action6::Ignore(Ignore6::Incomplete);
     }
-    let status = if on_link {
+    let status = if all_on_link {
         status::SUCCESS
     } else {
         status::NOT_ON_LINK

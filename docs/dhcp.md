@@ -1331,7 +1331,7 @@ A reservation of a DHCPv6 address is an IPv6 address of status `active` or `plan
 | REQUEST | REPLY after the commit; an IA without an address gets `NoAddrsAvail` | `granted` or `renewed` |
 | RENEW | REPLY after the commit with the binding's new lifetimes; an address of the IA that is not the client's binding or not on the link comes back with lifetimes of zero (RFC 8415 section 18.3.4); an IA without addresses and without a binding gets `NoBinding` | `renewed`, or `granted` for a lost binding taken back |
 | REBIND | As RENEW, without a Server Identifier | `rebound` or `granted` |
-| CONFIRM | REPLY with `Success` when every address of its IAs is on the link, else `NotOnLink`; no reply without an address (RFC 8415 section 18.3.3) | Nothing |
+| CONFIRM | REPLY with `Success` when every address of every IA is on the link, else `NotOnLink`, whatever the number of IAs; no reply without an address (RFC 8415 section 18.3.3), and none for a malformed IA or IA Address option (dropped as `malformed`, section 16) | Nothing |
 | RELEASE | REPLY with `Success` after the commit; an IA the client holds nothing of gets `NoBinding` | `released`, ending now |
 | DECLINE | As RELEASE | The address `abandoned` for `[dhcp.decline] hold_secs` |
 | INFORMATION-REQUEST | REPLY with the options; one that carries an IA is ignored | Nothing |
