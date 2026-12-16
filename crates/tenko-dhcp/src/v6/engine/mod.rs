@@ -1242,6 +1242,19 @@ fn stateful(
     begin_change(ctx, inbound, &mut scratch.change, fqdn.as_ref());
     for (index, ia) in list[..count].iter().flatten().enumerate() {
         let mut out = IaReply::new(ia.iaid);
+        // RFC 9915 section 18.3.2: an IA of a REQUEST that names an address off the link
+        // (a client that moved) is answered NotOnLink with no address, and binds nothing.
+        // Every address of the IA counts; they are bounded by the datagram.
+        if kind == MessageType::Request
+            && !ia
+                .addresses()
+                .flatten()
+                .all(|given| on_link(ctx, scope, given.addr))
+        {
+            out.status = Some(status::NOT_ON_LINK);
+            replies[index] = out;
+            continue;
+        }
         let (hinted, hint_count) = hints(ia);
         let hinted = &hinted[..hint_count];
         let pick = if ctx.accepting {
@@ -1348,8 +1361,12 @@ fn stateful(
                 out.status = Some(status::NO_ADDRS_AVAIL);
             }
             Err(_) => {
-                for hint in hinted {
-                    out.zero(*hint);
+                // RFC 9915 section 18.3.2: the IA of a REQUEST without an address holds
+                // none, only its status.
+                if kind != MessageType::Request {
+                    for hint in hinted {
+                        out.zero(*hint);
+                    }
                 }
                 out.status = Some(match kind {
                     MessageType::Request => status::NO_ADDRS_AVAIL,
@@ -1507,7 +1524,11 @@ fn stateful_pd<'a>(
                 let mut any = false;
                 for (prefix, len) in given() {
                     any = true;
-                    answer.zero_prefix(*prefix, *len);
+                    // RFC 9915 section 18.3.2: the IA_PD of a REQUEST without a prefix
+                    // holds none, only its status.
+                    if kind != MessageType::Request {
+                        answer.zero_prefix(*prefix, *len);
+                    }
                 }
                 answer.status = match kind {
                     MessageType::Request => Some(status::NO_PREFIX_AVAIL),

@@ -51,8 +51,14 @@ fn leased(world: &mut World6, duid: &[u8]) -> Ipv6Addr {
 }
 
 /// Asserts that a message the engine answered binds nothing outside the first link and
-/// gives `named` lifetimes of zero.
-fn listener_link_only(world: &World6, answer: &tenko_dhcp::v6::engine::Answer6, named: Ipv6Addr) {
+/// gives `named` lifetimes of zero; a REQUEST gets `NotOnLink` in the IA and no address
+/// (RFC 9915 section 18.3.2).
+fn listener_link_only(
+    world: &World6,
+    answer: &tenko_dhcp::v6::engine::Answer6,
+    named: Ipv6Addr,
+    kind: MessageType,
+) {
     assert_eq!(answer.selector, Some(Selector6::Listener));
     assert!(
         world
@@ -67,8 +73,18 @@ fn listener_link_only(world: &World6, answer: &tenko_dhcp::v6::engine::Answer6, 
     let (Action6::Reply { len, .. } | Action6::CommitThenReply { len, .. }) = answer.action else {
         panic!("a reply, got {answer:?}");
     };
-    let got = addresses(&world.scratch.reply[..len]);
-    assert!(got.contains(&(1, named, 0, 0)), "{named}: {got:?}");
+    let reply = &world.scratch.reply[..len];
+    let got = addresses(reply);
+    if kind == MessageType::Request {
+        assert_eq!(
+            statuses(reply).0,
+            vec![Some(status::NOT_ON_LINK)],
+            "{named}"
+        );
+        assert!(got.is_empty(), "{named}: {got:?}");
+    } else {
+        assert!(got.contains(&(1, named, 0, 0)), "{named}: {got:?}");
+    }
 }
 
 #[test]
@@ -91,7 +107,7 @@ fn a_message_that_is_not_relayed_is_a_client_of_the_listener_s_link_only() {
         for kind in kinds {
             for named in [theirs, free] {
                 let answer = world.handle_from(&request(&duid, Some(named), kind), from);
-                listener_link_only(&world, &answer, named);
+                listener_link_only(&world, &answer, named, kind);
             }
         }
         for kind in [MessageType::Release, MessageType::Decline] {

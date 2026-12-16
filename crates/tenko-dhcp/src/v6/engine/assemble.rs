@@ -179,12 +179,25 @@ pub fn write(buf: &mut [u8], limit: usize, reply: &Reply6<'_>) -> Result<usize, 
     if let Some(client) = reply.client_id {
         builder.option(code::CLIENTID, client)?;
     }
+    // RFC 9915 sections 18.1 and 18.3.2: one T1 and one T2 across the IAs that hold an
+    // address or a prefix, the smallest of theirs, so that the client renews them together
+    // and no IA is renewed later than its own times ask; each IA's T1 is at most its T2,
+    // so the smallest T1 is at most the smallest T2.
+    let shared = reply
+        .ias
+        .iter()
+        .filter(|ia| ia.addr.is_some())
+        .map(|ia| (ia.t1, ia.t2))
+        .reduce(|(t1, t2), (a, b)| (t1.min(a), t2.min(b)));
     for ia in reply.ias {
         let pd = ia.kind == Lease6Kind::Pd;
+        let (t1, t2) = shared
+            .filter(|_| ia.addr.is_some())
+            .unwrap_or((ia.t1, ia.t2));
         let mark = if pd {
-            builder.begin_ia_pd(ia.iaid, ia.t1, ia.t2)?
+            builder.begin_ia_pd(ia.iaid, t1, t2)?
         } else {
-            builder.begin_ia_na(ia.iaid, ia.t1, ia.t2)?
+            builder.begin_ia_na(ia.iaid, t1, t2)?
         };
         if let Some((addr, preferred, valid)) = ia.addr {
             if pd {
