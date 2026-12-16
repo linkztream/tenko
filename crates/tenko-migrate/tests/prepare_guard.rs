@@ -14,6 +14,8 @@
 //! | H12 | not held; held, then the job final | `remove` | removed, the reservation with it |
 //! | H12 | held, a newer snapshot | a later sitting's `prepare` (the rebuild branch) | 409 as above; nothing written, the reservation stays |
 //! | H12 | not held, a newer snapshot | the same rebuild | accepted |
+//! | H19 | a `Reverted` or `Silencing` row of the network, no prefix of it | the first sitting's `prepare` | 409 as H10; nothing written, no prefix, range or scope |
+//! | H19 | a `Done` or `RolledBack` row, no prefix | the same prepare | accepted |
 
 use std::{collections::BTreeMap, net::IpAddr, sync::Arc, time::Duration};
 
@@ -110,7 +112,9 @@ struct Lab {
 }
 
 impl Lab {
-    async fn new() -> Self {
+    /// The run, its mirror with one push, and the first sitting with its context, before
+    /// the sitting prepares the scope: no prefix of the network exists yet.
+    async fn pushed() -> (Self, Delegated, RequestCtx) {
         let (env, session) = TestEnv::installed(Profile::Home).await;
         let admin = env.session_ctx(&session).await.expect("a session");
         let store: Arc<dyn Store> = env.store.clone();
@@ -150,7 +154,7 @@ impl Lab {
             id: item.mirror.token,
             owner: item.mirror.account,
         });
-        let mut lab = Self {
+        let lab = Self {
             ipam: IpamService::with_direct_jobs(Arc::clone(&store)).expect("IPAM"),
             config: ConfigService::with_direct_jobs(store),
             env,
@@ -164,20 +168,34 @@ impl Lab {
         lab.push(1, 691_200).await;
         let sitting = lab.first_sitting().await;
         let run_cx = RequestCtx::new(principal).at(lab.env.now());
+        (lab, sitting, run_cx)
+    }
+
+    async fn new() -> Self {
+        let (mut lab, sitting, run_cx) = Self::pushed().await;
         let prepared = lab
-            .service
-            .prepare(
-                &run_cx,
-                (&*lab.ipam, &*lab.config),
-                &sitting,
-                lab.mirror,
-                cidr(),
-            )
+            .prepare_first(&sitting, &run_cx)
             .await
             .expect("prepared");
-        lab.prefix = prepared.prefix;
+        lab.prefix = prepared;
         assert!(lab.reservation().await, "setup: the reservation is written");
         lab
+    }
+
+    /// The first sitting's prepare of the scope; answers its prefix.
+    async fn prepare_first(
+        &self,
+        sitting: &Delegated,
+        run_cx: &RequestCtx,
+    ) -> Result<PrefixId, MirrorError> {
+        let prepared = self.service.prepare(
+            run_cx,
+            (&*self.ipam, &*self.config),
+            sitting,
+            self.mirror,
+            cidr(),
+        );
+        Ok(prepared.await?.prefix)
     }
 
     fn store(&self) -> Arc<dyn Store> {
@@ -442,21 +460,28 @@ impl Hold {
 
 #[track_caller]
 fn assert_refused<T: std::fmt::Debug>(result: Result<T, MirrorError>, hold: Hold, what: &str) {
+    assert_refused_as(result, hold.reason(), &format!("{what} under {hold:?}"));
+}
+
+/// The refusal of a held scope: 409 `migrate.takeover.running` with `reason` and the scope's
+/// network.
+#[track_caller]
+fn assert_refused_as<T: std::fmt::Debug>(result: Result<T, MirrorError>, reason: &str, what: &str) {
     let error = result.expect_err(what).to_coded_error();
     assert_eq!(
         (error.code.as_ref(), error.status),
         (TAKEOVER_RUNNING, 409),
-        "{what} under {hold:?}: {error:?}"
+        "{what}: {error:?}"
     );
     assert_eq!(
         error.params.get("reason").map(String::as_str),
-        Some(hold.reason()),
-        "{what} under {hold:?}"
+        Some(reason),
+        "{what}"
     );
     assert_eq!(
         error.params.get("scope").map(String::as_str),
         Some(CIDR),
-        "{what} under {hold:?}"
+        "{what}"
     );
 }
 
@@ -547,4 +572,64 @@ async fn a_scope_not_held_is_rebuilt() {
         .into_iter()
         .any(|(_, scope, _)| scope.lease == Some(LeaseTimes::fixed(86_400)));
     assert!(rebuilt, "the scope carries the newer lease time");
+}
+
+// --- H19: a fresh prepare of a network a row holds ---
+
+/// Whether the store holds a live prefix of the network, a range or a scope.
+async fn anything_prepared(lab: &Lab) -> (bool, usize, usize) {
+    let view = lab.view().await;
+    let prefixes = view.scan_typed(
+        &tenko_ipam::tables::PREFIXES,
+        KeyRange::all(),
+        usize::MAX,
+        false,
+    );
+    let prefix = (prefixes.expect("read").into_iter())
+        .any(|(_, prefix, _)| prefix.cidr == cidr() && !prefix.meta.is_deleted());
+    let ranges = view.scan_typed(
+        &tenko_ipam::tables::RANGES,
+        KeyRange::all(),
+        usize::MAX,
+        false,
+    );
+    let scopes = view.scan_typed(&SCOPES, KeyRange::all(), usize::MAX, false);
+    (
+        prefix,
+        ranges.expect("read").len(),
+        scopes.expect("read").len(),
+    )
+}
+
+/// A `Reverted` or `Silencing` row of the network, and no prefix of it: the first sitting's
+/// prepare is refused as a new scope of a held prefix is (H10), before IPAM writes the
+/// prefix or its range.
+#[tokio::test]
+async fn a_network_a_row_holds_is_not_prepared_and_nothing_is_written() {
+    for (state, reason) in [
+        (TakeoverState::Reverted, "reverted"),
+        (TakeoverState::Silencing, "silencing"),
+    ] {
+        let (lab, sitting, run_cx) = Lab::pushed().await;
+        put_row(&lab.store(), JobId::generate(), state).await;
+        assert_eq!(anything_prepared(&lab).await, (false, 0, 0), "{state:?}");
+        let before = lab.revision();
+        let result = lab.prepare_first(&sitting, &run_cx).await;
+        assert_refused_as(result, reason, &format!("prepare under {state:?}"));
+        assert_eq!(lab.revision(), before, "{state:?}: nothing written");
+        assert_eq!(anything_prepared(&lab).await, (false, 0, 0), "{state:?}");
+    }
+}
+
+/// The neighbor: a `Done` or `RolledBack` row of the network does not stop its prepare.
+/// Regression guard, green before the prepare's own check.
+#[tokio::test]
+async fn a_network_whose_row_is_done_or_rolled_back_is_prepared() {
+    for state in [TakeoverState::Done, TakeoverState::RolledBack] {
+        let (lab, sitting, run_cx) = Lab::pushed().await;
+        put_row(&lab.store(), JobId::generate(), state).await;
+        let prefix = lab.prepare_first(&sitting, &run_cx).await;
+        prefix.unwrap_or_else(|error| panic!("{state:?}: {error:?}"));
+        assert!(anything_prepared(&lab).await.0, "{state:?}");
+    }
 }

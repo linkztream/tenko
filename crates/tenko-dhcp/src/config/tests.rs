@@ -62,11 +62,8 @@ struct World {
 async fn world() -> World {
     let store = store();
     let service = ConfigService::with_direct_jobs(Arc::clone(&store));
-    let network = prefix(
-        tenko_core::VrfId::generate(),
-        "192.0.2.0/24",
-        PrefixRole::Network,
-    );
+    let vrf = tenko_core::VrfId::generate();
+    let network = prefix(vrf, "192.0.2.0/24", PrefixRole::Network);
     let pool = range(
         network.id,
         "192.0.2.100",
@@ -97,6 +94,7 @@ async fn world() -> World {
         interfaces: vec![printer_if.clone(), server_if, laptop_if],
     };
     ipam.write(&store).await;
+    default_vrf(&store, vrf).await;
     World {
         store,
         service,
@@ -104,6 +102,22 @@ async fn world() -> World {
         pool: pool.id,
         reserved_interface: printer_if.id,
     }
+}
+
+/// Names `vrf` the default VRF of the default tenant, as IPAM's name indexes do: the
+/// takeover rows are all of the default VRF, so a row holds only a scope there.
+async fn default_vrf(store: &Arc<dyn Store>, vrf: tenko_core::VrfId) {
+    use tenko_ipam::tables::{TENANT_NAMES, VRF_NAMES};
+    let tenant = tenko_core::TenantId::generate();
+    let name = "default".to_owned();
+    let mut batch = WriteBatch::new(principal(), stamp().at);
+    batch
+        .put_typed(&TENANT_NAMES, &name, &tenant)
+        .expect("tenant name");
+    batch
+        .put_typed(&VRF_NAMES, &(tenant, name.clone()), &vrf)
+        .expect("VRF name");
+    store.propose(batch).await.expect("the default VRF");
 }
 
 fn lease(
@@ -1340,9 +1354,14 @@ mod takeover_guards {
             pools::PoolChange,
             scope_held,
             scopes::{NewScope, ScopeChange},
-            testkit::{cx, ip, principal, stamp},
+            testkit::{cx, ip, principal, stamp, store},
         },
         World, new_scope, world,
+    };
+    use tenko_ipam::{
+        Applied, IpamCommand, IpamError, IpamService, PlanOptions,
+        command::{PrefixInput, PrefixPatch, UpdatePrefix, VrfInput},
+        tables::{PREFIX_CIDRS, PREFIXES},
     };
 
     const CIDR: &str = "192.0.2.0/24";
@@ -1980,6 +1999,8 @@ mod takeover_guards {
             tenko_ipam::tables::PREFIXES.name(),
             tenko_ipam::tables::RANGES.name(),
             tenko_ipam::tables::PREFIX_RANGES.name(),
+            tenko_ipam::tables::TENANT_NAMES.name(),
+            tenko_ipam::tables::VRF_NAMES.name(),
         ] {
             for (key, value) in source
                 .scan(table, KeyRange::all(), usize::MAX, false)
@@ -2170,6 +2191,313 @@ mod takeover_guards {
                 .delete_scope(&cx(), s.world.prefix, None)
                 .await;
             accepted(result.map(|_| ()), &format!("{hold:?} released"));
+        }
+    }
+
+    // --- H15-H16b: IPAM changes the network of a prefix ---
+
+    /// IPAM and the configuration service on one store, with the prefix of `CIDR` that IPAM
+    /// created. It holds no range or address, so that IPAM can move it anywhere; the world's
+    /// pool and interface are ids of nothing.
+    struct Renumbering {
+        world: World,
+        ipam: Arc<IpamService>,
+    }
+
+    fn other() -> IpNet {
+        OTHER.parse().expect("cidr")
+    }
+
+    /// The prefix of `CIDR` on `store`, in the default VRF or, with `own_vrf`, in a VRF of
+    /// its own; with its DHCP scope when `scoped`.
+    async fn renumbering_on(store: Arc<dyn Store>, own_vrf: bool, scoped: bool) -> Renumbering {
+        let ipam = IpamService::with_direct_jobs(Arc::clone(&store)).expect("IPAM");
+        let vrf = own_vrf.then(tenko_core::VrfId::generate);
+        if let Some(id) = vrf {
+            let input = VrfInput {
+                id: Some(id),
+                tenant: None,
+                name: "lab".to_owned(),
+                rd: None,
+                tags: std::collections::BTreeSet::new(),
+                custom: std::collections::BTreeMap::new(),
+                description: None,
+            };
+            let commands = [IpamCommand::CreateVrf(input)];
+            (ipam
+                .execute(&commands, &cx(), &PlanOptions::default())
+                .await)
+                .expect("the VRF");
+        }
+        let prefix = PrefixId::generate();
+        let input = PrefixInput {
+            id: Some(prefix),
+            vrf,
+            cidr: cidr(),
+            role: None,
+            status: None,
+            vlan: None,
+            site: None,
+            alarm: None,
+            alloc: None,
+            tags: std::collections::BTreeSet::new(),
+            custom: std::collections::BTreeMap::new(),
+            description: None,
+        };
+        let commands = [IpamCommand::CreatePrefix(input)];
+        (ipam
+            .execute(&commands, &cx(), &PlanOptions::default())
+            .await)
+            .expect("the prefix");
+        let service = ConfigService::with_direct_jobs(Arc::clone(&store));
+        if scoped {
+            (service.create_scope(&cx(), new_scope(prefix)).await).expect("the scope");
+        }
+        let world = World {
+            store,
+            service,
+            prefix,
+            pool: tenko_core::RangeId::generate(),
+            reserved_interface: tenko_core::InterfaceId::generate(),
+        };
+        Renumbering { world, ipam }
+    }
+
+    async fn renumbering(own_vrf: bool, scoped: bool) -> Renumbering {
+        renumbering_on(store(), own_vrf, scoped).await
+    }
+
+    impl Renumbering {
+        async fn update(&self, patch: PrefixPatch) -> Result<Applied, IpamError> {
+            let update = UpdatePrefix {
+                id: self.world.prefix,
+                expected: None,
+                patch,
+            };
+            let commands = [IpamCommand::UpdatePrefix(update)];
+            self.ipam
+                .execute(&commands, &cx(), &PlanOptions::default())
+                .await
+        }
+
+        /// IPAM moves the prefix from `CIDR` to `OTHER`.
+        async fn renumber(&self) -> Result<Applied, IpamError> {
+            let patch = PrefixPatch {
+                cidr: Some(other()),
+                ..PrefixPatch::default()
+            };
+            self.update(patch).await
+        }
+
+        /// The prefix's network and the prefix its index row names at (VRF, network).
+        async fn place(&self) -> (IpNet, Option<PrefixId>) {
+            let view = view(&self.world.store).await;
+            let (row, _) = (view.get_typed(&PREFIXES, &self.world.prefix))
+                .expect("read")
+                .expect("the prefix");
+            let indexed = view.get_typed(&PREFIX_CIDRS, &(row.vrf, row.cidr));
+            (row.cidr, indexed.expect("read").map(|(id, _)| id))
+        }
+
+        async fn scope(&self) -> Option<(tenko_core::dhcp::Scope, Revision)> {
+            let view = view(&self.world.store).await;
+            view.get_typed(&SCOPES, &self.world.prefix).expect("read")
+        }
+    }
+
+    /// The refusal of a renumber of a held scope: 409 `migrate.takeover.running` with the
+    /// reason and the old network.
+    #[track_caller]
+    fn assert_renumber_refused(result: Result<Applied, IpamError>, hold: Hold) {
+        let error = result.expect_err("the renumber of a held scope");
+        let coded = error.coded();
+        assert_eq!(
+            (coded.code.as_ref(), coded.status),
+            (TAKEOVER_RUNNING, 409),
+            "{hold:?}: {error:?}"
+        );
+        assert_eq!(
+            coded.params.get("reason").map(String::as_str),
+            Some(hold.reason()),
+            "{hold:?}"
+        );
+        assert_eq!(
+            coded.params.get("scope").map(String::as_str),
+            Some(CIDR),
+            "{hold:?}"
+        );
+    }
+
+    /// H15: under each hold (an open takeover or revert job, a `Silencing` row, a `Reverted`
+    /// row) IPAM does not move the prefix of the scope.
+    #[tokio::test]
+    async fn a_held_prefix_is_not_renumbered_and_nothing_is_written() {
+        for hold in Hold::EVERY {
+            let r = renumbering(false, true).await;
+            hold.apply(&r.world).await;
+            let scope = r.scope().await;
+            let before = revision(&r.world.store);
+            assert_renumber_refused(r.renumber().await, hold);
+            assert_eq!(
+                revision(&r.world.store),
+                before,
+                "{hold:?}: nothing written"
+            );
+            let place = (cidr(), Some(r.world.prefix));
+            assert_eq!(r.place().await, place, "{hold:?}: the prefix stays");
+            assert_eq!(r.scope().await, scope, "{hold:?}: the scope stays");
+        }
+    }
+
+    /// H15b: a change of a held prefix that keeps its network, also one that names the same
+    /// network. Regression guard, green before the renumber guard.
+    #[tokio::test]
+    async fn a_held_prefix_takes_a_change_that_keeps_its_network() {
+        for hold in Hold::EVERY {
+            let r = renumbering(false, true).await;
+            hold.apply(&r.world).await;
+            for patch in [
+                PrefixPatch {
+                    description: Some(Some("changed".to_owned())),
+                    ..PrefixPatch::default()
+                },
+                PrefixPatch {
+                    cidr: Some(cidr()),
+                    description: Some(Some("the same network".to_owned())),
+                    ..PrefixPatch::default()
+                },
+            ] {
+                let what = format!("{hold:?} {patch:?}");
+                r.update(patch)
+                    .await
+                    .unwrap_or_else(|error| panic!("{what}: {error:?}"));
+            }
+            let place = (cidr(), Some(r.world.prefix));
+            assert_eq!(r.place().await, place, "{hold:?}");
+        }
+    }
+
+    /// H16: a renumber of a scope nothing holds is accepted and rewrites the scope row in its
+    /// batch, unchanged, so that a window or a person that judged the old revision is refused.
+    #[tokio::test]
+    async fn a_renumber_gives_the_scope_a_new_revision_and_the_same_content() {
+        let r = renumbering(false, true).await;
+        let (scope, old) = r.scope().await.expect("the scope");
+        r.renumber().await.expect("not held");
+        assert_eq!(r.place().await, (other(), Some(r.world.prefix)));
+        let (after, new) = r.scope().await.expect("the scope");
+        assert_eq!(after, scope, "the content is unchanged");
+        assert!(new > old, "a new revision: {new:?} after {old:?}");
+        // A window's commit that expects the revision its window judged.
+        let mut batch = WriteBatch::new(principal(), stamp().at);
+        batch.expect_typed(&SCOPES, &r.world.prefix, Some(old));
+        batch
+            .put_typed(&SCOPES, &r.world.prefix, &scope)
+            .expect("scope");
+        let committed = r.world.store.propose(batch).await;
+        assert!(
+            matches!(committed, Err(StoreError::PreconditionFailed(_))),
+            "{committed:?}"
+        );
+        // A person's write with the old revision in `If-Match`.
+        let stale = (r.world.service)
+            .update_scope(&cx(), r.world.prefix, described("stale"), Some(old))
+            .await;
+        assert_eq!(stale.expect_err("stale").coded().status, 412);
+        assert_eq!(r.scope().await, Some((scope, new)), "nothing written");
+    }
+
+    /// H16b: a prefix without a scope gets none. Regression guard, green before the
+    /// renumber rewrite.
+    #[tokio::test]
+    async fn a_renumber_of_a_prefix_without_a_scope_writes_no_scope() {
+        let r = renumbering(false, false).await;
+        r.renumber().await.expect("renumbered");
+        assert_eq!(r.place().await, (other(), Some(r.world.prefix)));
+        assert_eq!(r.scope().await, None);
+    }
+
+    /// A job lands between IPAM's read and its commit together with a write of the scope row,
+    /// so the renumber, which expects the scope's revision (H16), is stale and plans again;
+    /// the new plan reads the job and refuses (H15). A job that lands alone changes no row
+    /// the renumber expects and does not stop it: the known gap of a person's scope write.
+    #[tokio::test]
+    async fn a_job_landing_with_a_scope_write_before_a_renumber_refuses_its_retry() {
+        let between = Arc::new(Between::default());
+        let r = renumbering_on(between.clone(), false, true).await;
+        let (scope, _) = r.scope().await.expect("the scope");
+        let mut other = WriteBatch::new(principal(), stamp().at);
+        other
+            .put_typed(&SCOPES, &r.world.prefix, &scope)
+            .expect("scope");
+        let job = job_record(
+            JobId::generate(),
+            TAKEOVER,
+            mine(&r.world),
+            JobState::Queued,
+        );
+        stage_job(&mut other, &job);
+        between.arm(other);
+        assert_renumber_refused(r.renumber().await, Hold::Job(TAKEOVER));
+        assert_eq!(r.place().await, (cidr(), Some(r.world.prefix)));
+    }
+
+    // --- H17: the job rule decodes only the jobs of its own target ---
+
+    /// An open job of another object whose record does not decode, beside a scope nothing
+    /// holds: every guarded write of the scope and its deletion are accepted.
+    #[tokio::test]
+    async fn an_undecodable_open_job_of_another_object_stops_no_write() {
+        let s = scoped().await;
+        let id = JobId::generate();
+        let elsewhere = ObjectRef::from(PrefixId::generate());
+        let mut batch = WriteBatch::new(principal(), stamp().at);
+        batch.put(JOBS.name().clone(), JOBS.key(&id), &b"\xffnot a job"[..]);
+        batch
+            .put_typed(&BY_STATE, &(JobState::Waiting, id), &())
+            .expect("state");
+        batch
+            .put_typed(&BY_TARGET, &(elsewhere, id), &())
+            .expect("target");
+        s.world.store.propose(batch).await.expect("the record");
+        every_guarded_write(&s, accepted).await;
+        let deleted = s
+            .world
+            .service
+            .delete_scope(&cx(), s.world.prefix, None)
+            .await;
+        accepted(deleted.map(|_| ()), "delete_scope");
+    }
+
+    // --- H20: a scope outside the default VRF ---
+
+    /// Every takeover row is of the default VRF: a `Silencing` or `Reverted` row of the same
+    /// network does not hold a scope of another VRF.
+    #[tokio::test]
+    async fn a_row_does_not_hold_a_scope_outside_the_default_vrf() {
+        for hold in [Hold::Silencing, Hold::Reverted] {
+            let r = renumbering(true, true).await;
+            hold.apply(&r.world).await;
+            assert_eq!(held(&r.world).await, None, "{hold:?}");
+            let service = &r.world.service;
+            let update = (service.update_scope(&cx(), r.world.prefix, described("x"), None)).await;
+            accepted(update.map(|_| ()), &format!("{hold:?} update_scope"));
+            let deleted = service.delete_scope(&cx(), r.world.prefix, None).await;
+            accepted(deleted.map(|_| ()), &format!("{hold:?} delete_scope"));
+        }
+    }
+
+    /// An open job holds a scope of another VRF by its prefix id. Regression guard, green
+    /// before the VRF rule.
+    #[tokio::test]
+    async fn an_open_job_holds_a_scope_outside_the_default_vrf() {
+        for kind in [TAKEOVER, REVERT] {
+            let r = renumbering(true, true).await;
+            Hold::Job(kind).apply(&r.world).await;
+            assert_eq!(held(&r.world).await, Some("job"), "{kind}");
+            let service = &r.world.service;
+            let update = (service.update_scope(&cx(), r.world.prefix, described("x"), None)).await;
+            assert_refused(update, Hold::Job(kind), "update_scope");
         }
     }
 }

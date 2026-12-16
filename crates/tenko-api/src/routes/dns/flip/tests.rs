@@ -4,7 +4,9 @@
 //! field, a sign-in older than five minutes needs a step-up for the flip and the release (a
 //! dry run apart), and a zone goes to secondary and back. What the zone service does behind them is
 //! `tenko-dns/tests/flip.rs`. Zones are kinds no scoped grant reaches, so a principal with
-//! the DNS rights reaches every tenant's zones and none without them.
+//! the DNS rights reaches every tenant's zones and none without them. While a takeover or
+//! revert job targets a zone, its flip to secondary (row H14), its change, its deletion and an
+//! import that would change its own row (row H18) are refused; a record write is not.
 
 use std::{sync::Arc, time::Duration};
 
@@ -347,4 +349,86 @@ async fn a_zone_without_an_open_job_on_it_is_flipped_to_secondary() {
         .await;
     flipped.assert_status(200);
     assert_eq!(flipped.body["kind"], "secondary");
+}
+
+/// Row H18: while a takeover or revert job that targets the zone is open, a change of the
+/// zone (`PATCH`; the zone has no `PUT`), its deletion and an import whose SOA would change
+/// the zone's own row are refused with `migrate.takeover.running` (`reason=job`, `zone` the
+/// zone's name), and nothing is written.
+#[tokio::test]
+async fn a_zone_of_an_open_takeover_or_revert_job_is_not_changed_deleted_or_reimported() {
+    use tenko_core::migrate::jobs::{REVERT, TAKEOVER};
+    for kind in [TAKEOVER, REVERT] {
+        let (h, admin, operator, _) = harness().await;
+        let id = zone(&h, &admin).await;
+        let path = format!("/dns/zones/{id}");
+        let read = h.call("GET", &path, Cookie(&admin), None).await;
+        read.assert_status(200);
+        let serial = read.body["soa_serial"].as_u64().expect("serial");
+        let zone_id: tenko_core::dns::ZoneId = id.parse().expect("a zone id");
+        let targets = vec![
+            tenko_core::ObjectRef::from(tenko_core::PrefixId::generate()),
+            tenko_core::ObjectRef::from(zone_id),
+        ];
+        put_job(&h, kind, targets, tenko_jobs::JobState::Waiting).await;
+        // A newer serial and another primary name: the import would rewrite the zone's SOA.
+        let file = format!(
+            "$ORIGIN example.test.\n$TTL 300\n@ SOA ns2.example.test. hostmaster.example.test. {} 3600 600 86400 300\nwww A 192.0.2.10\n",
+            serial + 10
+        );
+        let import = json!({"zone_file": file, "replace": false});
+        let before = h.env.store.status().revision;
+        for (method, uri, body) in [
+            (
+                "PATCH",
+                path.clone(),
+                Some(json!({"description": "changed"})),
+            ),
+            ("DELETE", path.clone(), None),
+            ("POST", format!("{path}/records/import"), Some(import)),
+        ] {
+            let refused = h.call(method, &uri, Cookie(&operator), body.as_ref()).await;
+            refused.assert_problem(409, "migrate.takeover.running");
+            assert_eq!(
+                refused.body["params"]["reason"], "job",
+                "{kind} {method} {uri}"
+            );
+            assert_eq!(
+                refused.body["params"]["zone"], "example.test",
+                "{kind} {method} {uri}"
+            );
+            assert_eq!(
+                h.env.store.status().revision,
+                before,
+                "{kind} {method} {uri}: nothing written"
+            );
+        }
+        let after = h.call("GET", &path, Cookie(&admin), None).await;
+        assert_eq!(after.body, read.body, "{kind}: the zone is unchanged");
+    }
+}
+
+/// The neighbor of H18: a record write into the zone of an open takeover job is accepted.
+/// Regression guard, green before the zone guard.
+#[tokio::test]
+async fn a_record_write_into_a_zone_of_an_open_takeover_job_is_accepted() {
+    use tenko_core::migrate::jobs::TAKEOVER;
+    let (h, admin, operator, _) = harness().await;
+    let id = zone(&h, &admin).await;
+    let zone_id: tenko_core::dns::ZoneId = id.parse().expect("a zone id");
+    let targets = vec![tenko_core::ObjectRef::from(zone_id)];
+    put_job(&h, TAKEOVER, targets, tenko_jobs::JobState::Waiting).await;
+    let change = json!({
+        "op": "set", "name": "www.example.test", "type": "A", "ttl": 300,
+        "records": [{"type": "A", "address": "192.0.2.10"}],
+    });
+    let written = h
+        .call(
+            "POST",
+            &format!("/dns/zones/{id}/records/batch"),
+            Cookie(&operator),
+            Some(&json!({ "changes": [change] })),
+        )
+        .await;
+    written.assert_status(200);
 }
