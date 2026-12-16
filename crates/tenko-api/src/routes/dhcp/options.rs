@@ -557,7 +557,7 @@ pub(super) async fn get_dhcp_option_set(
         (status = 401, description = "No valid session or token", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 403, description = "The principal lacks the scope `dhcp.write`", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 404, description = "The owner does not exist (`dhcp.scope.not_found`, `dhcp.shared_network.not_found`, `dhcp.pool.not_found`, `dhcp.policy.not_found`, `ipam.not_found`)", body = ProblemDetails, content_type = "application/problem+json"),
-        (status = 409, description = "A code the server sets itself (`dhcp.option.code_reserved`), or the DHCP module is off (`dhcp.module.disabled`)", body = ProblemDetails, content_type = "application/problem+json"),
+        (status = 409, description = "A code the server sets itself (`dhcp.option.code_reserved`), or the DHCP module is off (`dhcp.module.disabled`). A takeover holds the scope: `migrate.takeover.running`, `params.reason` (`job`: an open takeover, revert or restore job; `silencing`; `reverted`) and `params.scope`; nothing is written.", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 412, description = "The set changed since it was read (`If-Match`)", body = ProblemDetails, content_type = "application/problem+json")
     )
 )]
@@ -617,7 +617,7 @@ pub(super) async fn set_dhcp_option_set(
         (status = 401, description = "No valid session or token", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 403, description = "The principal lacks the scope `dhcp.write`", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 404, description = "The owner does not exist", body = ProblemDetails, content_type = "application/problem+json"),
-        (status = 409, description = "The DHCP module is off (`dhcp.module.disabled`)", body = ProblemDetails, content_type = "application/problem+json"),
+        (status = 409, description = "The DHCP module is off (`dhcp.module.disabled`). A takeover holds the scope: `migrate.takeover.running`, `params.reason` (`job`: an open takeover, revert or restore job; `silencing`; `reverted`) and `params.scope`; nothing is written.", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 412, description = "The set changed since it was read (`If-Match`)", body = ProblemDetails, content_type = "application/problem+json")
     )
 )]

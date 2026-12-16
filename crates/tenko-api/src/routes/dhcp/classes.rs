@@ -341,7 +341,7 @@ pub(super) async fn list_dhcp_policies(
         (status = 401, description = "No valid session or token", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 403, description = "The principal lacks the scope `dhcp.write`", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 404, description = "No such scope (`dhcp.scope.not_found`) or class (`dhcp.class.not_found`)", body = ProblemDetails, content_type = "application/problem+json"),
-        (status = 409, description = "The DHCP module is off (`dhcp.module.disabled`)", body = ProblemDetails, content_type = "application/problem+json")
+        (status = 409, description = "The DHCP module is off (`dhcp.module.disabled`). A takeover holds the scope: `migrate.takeover.running`, `params.reason` (`job`: an open takeover, revert or restore job; `silencing`; `reverted`) and `params.scope`; nothing is written.", body = ProblemDetails, content_type = "application/problem+json")
     )
 )]
 pub(super) async fn create_dhcp_policy(
@@ -429,7 +429,7 @@ pub(super) async fn get_dhcp_policy(
         (status = 401, description = "No valid session or token", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 403, description = "The principal lacks the scope `dhcp.write`", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 404, description = "No such policy (`dhcp.policy.not_found`) or class (`dhcp.class.not_found`)", body = ProblemDetails, content_type = "application/problem+json"),
-        (status = 409, description = "The DHCP module is off (`dhcp.module.disabled`)", body = ProblemDetails, content_type = "application/problem+json"),
+        (status = 409, description = "The DHCP module is off (`dhcp.module.disabled`). A takeover holds the scope: `migrate.takeover.running`, `params.reason` (`job`: an open takeover, revert or restore job; `silencing`; `reverted`) and `params.scope`; nothing is written.", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 412, description = "The policy changed since it was read (`If-Match`)", body = ProblemDetails, content_type = "application/problem+json")
     )
 )]
@@ -485,7 +485,7 @@ pub(super) async fn update_dhcp_policy(
         (status = 401, description = "No valid session or token", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 403, description = "The principal lacks the scope `dhcp.write`", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 404, description = "No such policy (`dhcp.policy.not_found`)", body = ProblemDetails, content_type = "application/problem+json"),
-        (status = 409, description = "The DHCP module is off (`dhcp.module.disabled`)", body = ProblemDetails, content_type = "application/problem+json"),
+        (status = 409, description = "The DHCP module is off (`dhcp.module.disabled`). A takeover holds the scope: `migrate.takeover.running`, `params.reason` (`job`: an open takeover, revert or restore job; `silencing`; `reverted`) and `params.scope`; nothing is written.", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 412, description = "The policy changed since it was read (`If-Match`)", body = ProblemDetails, content_type = "application/problem+json")
     )
 )]
