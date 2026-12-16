@@ -22,7 +22,7 @@ use tenko_auth::{
     lockout::LockoutMode,
     model::{
         GRANTS, GrantId, GrantRecord, RoleMfa, TOKENS, TokenGrant, TokenRecord, TokenScope,
-        USER_TOKENS,
+        USER_TOKENS, USERS,
     },
     roles::{RoleName, default_policy, required_strength},
     secret::{TOKEN_PREFIX, hash_secret},
@@ -811,6 +811,91 @@ async fn a_delegation_beyond_the_holders_own_grant_is_refused_and_audited() {
         })
         .collect();
     assert_eq!(failed.len(), refusals, "every refusal is on record");
+}
+
+/// A caller who may not delegate a role over a scope gets `auth.grant.exceeds_own`, audited,
+/// before anything is said about the subject (unknown, break-glass), the scope (absent) or
+/// a grant the subject holds (a duplicate). A delegator entitled to the role and scope gets
+/// the answers about them as before.
+#[tokio::test]
+async fn a_caller_who_may_not_delegate_learns_nothing_about_the_subject_or_its_grants() {
+    let lab = Lab::new().await;
+    let dana = lab.user("dana", Some(PIN_DANA), &[]).await;
+    lab.user("gil", Some(PIN_FINN), &[]).await;
+    let erin = lab.user("erin", None, &[]).await;
+    let guard = lab.user("guard", None, &[]).await;
+    let view = lab
+        .env
+        .store
+        .read(ReadConsistency::Local)
+        .await
+        .expect("a view");
+    let (mut record, _) = view
+        .get_typed(&USERS, &guard.id)
+        .expect("read")
+        .expect("the account");
+    record.break_glass = true;
+    let mut batch = WriteBatch::new(Principal::system(SystemComponent::Auth), lab.env.now());
+    batch.put_typed(&USERS, &guard.id, &record).expect("encode");
+    lab.env.store.propose(batch).await.expect("break-glass");
+    lab.grant(dana.id, RoleName::Operator, prefix(P2, true), true)
+        .await;
+    lab.grant(erin.id, RoleName::Viewer, prefix(P1, true), false)
+        .await;
+    let dana_ctx = lab.sign_in("dana", PIN_DANA).await;
+    let gil_ctx = lab.sign_in("gil", PIN_FINN).await;
+
+    // Gil may delegate nothing; P1 is outside Dana's P2.
+    let probes = [
+        ("an unknown subject", UserId::generate(), prefix(P1, true)),
+        ("the break-glass account", guard.id, prefix(P1, true)),
+        ("a grant erin holds", erin.id, prefix(P1, true)),
+        (
+            "a prefix that is not",
+            erin.id,
+            prefix(PrefixId::generate(), false),
+        ),
+    ];
+    let mut refusals = 0;
+    for ctx in [&gil_ctx, &dana_ctx] {
+        for (label, subject, scope) in probes.clone() {
+            let result = lab
+                .try_grant(ctx, subject, RoleName::Viewer, scope, false)
+                .await;
+            assert_eq!(code_of(result), "auth.grant.exceeds_own", "{label}");
+            refusals += 1;
+        }
+    }
+    let failed = lab
+        .audit("auth.grant.create")
+        .await
+        .into_iter()
+        .filter(|record| {
+            matches!(&record.draft.outcome, AuditOutcome::Failed { code } if code == "auth.grant.exceeds_own")
+        })
+        .count();
+    assert_eq!(failed, refusals, "every refusal is on record");
+
+    // Inside her own scope Dana gets the answers about the subject and its grants.
+    let inside = |subject| {
+        lab.try_grant(
+            &dana_ctx,
+            subject,
+            RoleName::Viewer,
+            prefix(P2, true),
+            false,
+        )
+    };
+    assert_eq!(
+        inside(UserId::generate()).await.expect_err("unknown"),
+        AuthError::NotFound { kind: "user" }
+    );
+    assert_eq!(code_of(inside(guard.id).await), "auth.invalid_request");
+    inside(erin.id).await.expect("a delegation");
+    assert_eq!(
+        inside(erin.id).await.expect_err("twice"),
+        AuthError::GrantDuplicate
+    );
 }
 
 #[tokio::test]

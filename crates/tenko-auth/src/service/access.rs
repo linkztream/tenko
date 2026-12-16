@@ -655,26 +655,16 @@ impl AuthService {
             });
         }
         let view = self.view().await?;
-        let (subject, _) = Self::load_user(view.as_ref(), request.subject)?;
-        if subject.break_glass {
-            return Err(AuthError::invalid(
-                "subject",
-                "the break-glass account holds the admin role only",
-            ));
-        }
-        self.validate_rule(view.as_ref(), &request.scope)?;
         let read = GrantRead::of(view.as_ref())?;
-        if read.in_force().any(|(_, grant)| {
-            grant.subject == request.subject
-                && grant.role == request.role
-                && grant.scope == request.scope
-        }) {
-            return Err(AuthError::GrantDuplicate);
-        }
-        let parent = if admin {
+        // A caller who may not delegate this role over this scope is refused before anything
+        // is said about the subject, the scope or the grants the subject holds.
+        let delegating = if admin {
             None
         } else {
             let caller = caller.ok_or(AuthError::Unauthenticated)?;
+            if !self.scope.is_wired() {
+                return Err(AuthError::ScopeUnavailable);
+            }
             let found = read.in_force().find(|(_, grant)| {
                 grant.subject == caller
                     && grant.delegable
@@ -688,7 +678,21 @@ impl AuthService {
             };
             Some(at)
         };
-        let delegating = parent;
+        let (subject, _) = Self::load_user(view.as_ref(), request.subject)?;
+        if subject.break_glass {
+            return Err(AuthError::invalid(
+                "subject",
+                "the break-glass account holds the admin role only",
+            ));
+        }
+        self.validate_rule(view.as_ref(), &request.scope)?;
+        if read.in_force().any(|(_, grant)| {
+            grant.subject == request.subject
+                && grant.role == request.role
+                && grant.scope == request.scope
+        }) {
+            return Err(AuthError::GrantDuplicate);
+        }
         let parent = delegating.map(|at| read.key(at));
         let record = GrantRecord {
             id: GrantId::generate(),
