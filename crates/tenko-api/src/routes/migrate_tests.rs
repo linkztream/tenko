@@ -1096,6 +1096,8 @@ async fn n1_a_mirror_name_with_a_placeholder_is_printed_as_it_is() {
 async fn b5_the_text_names_the_commit() {
     let (harness, admin) = harness().await;
     let (id, _) = mirror(&harness, &admin, "dc1").await;
+    // The start of the service and the commit are two instants: the evidence names the first.
+    later(&harness, 1);
     let committed = harness.env.clock.now();
     later(&harness, 300);
     put_committed_takeover(
