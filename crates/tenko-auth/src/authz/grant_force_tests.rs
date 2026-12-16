@@ -7,7 +7,7 @@ use std::{collections::BTreeSet, sync::Arc};
 use tenko_core::{Principal, ScopeRule, SystemComponent, Timestamp, VrfId};
 use tenko_store::{MemStore, Store, WriteBatch};
 
-use super::{AuthIndex, GRANTS, GrantRecord, RoleName, USERS, UserId};
+use super::{AuthImage, AuthIndex, GRANTS, GrantRecord, NotInForce, RoleName, USERS, UserId};
 use crate::model::{GrantId, UserRecord};
 
 /// The stack of the thread that builds and applies the index in the deep-chain test: far
@@ -254,5 +254,34 @@ async fn a_start_after_a_crash_builds_the_rows_in_force_by_the_rule() {
         in_force(&started),
         ids(&[&other]),
         "the descendants of the deleted row"
+    );
+}
+
+/// The start counts the stored rows not in force by cause, for its one warning.
+#[tokio::test]
+async fn the_build_counts_the_rows_not_in_force_by_cause() {
+    let (store, user) = store_with_user().await;
+    let orphan = row(user, Some(GrantId::generate()));
+    let below = row(user, Some(orphan.id));
+    let mut a = row(user, None);
+    let b = row(user, Some(a.id));
+    a.parent = Some(b.id);
+    let mut rows = keyed(&[row(user, None), orphan, below, a, b]);
+    rows.push((GrantId::generate(), row(user, None)));
+    put_rows(&store, &rows).await;
+    let view = store
+        .read(tenko_store::ReadConsistency::Local)
+        .await
+        .expect("a view");
+    let counted = AuthImage::default()
+        .load_grants(view.as_ref())
+        .expect("loaded");
+    assert_eq!(
+        counted,
+        NotInForce {
+            absent: 2,
+            cycle: 2,
+            misplaced: 1
+        }
     );
 }

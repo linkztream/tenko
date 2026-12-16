@@ -54,6 +54,7 @@ use uuid::Uuid;
 use tenko_vault::tables::OPERATOR_INDEX;
 
 use crate::{
+    grants::Standing,
     model::{
         GRANTS, GrantId, GrantRecord, ROLE_POLICIES, RoleMfa, SCOPED_TOKENS, TOKENS, TokenGrant,
         TokenScope, USERS, UserKind,
@@ -348,10 +349,10 @@ impl AuthImage {
         Ok(())
     }
 
-    /// Loads the grant rows in force ([`crate::grants::standing`]). Past [`MAX_ROWS`] a row
-    /// is not in force; a parent's key (UUIDv7) sorts before its children's, so the cut
-    /// never leaves a child in force without its parent.
-    fn load_grants(&mut self, view: &dyn ReadView) -> Result<(), StoreError> {
+    /// Loads the grant rows in force ([`crate::grants::standing`]) and counts the others.
+    /// Past [`MAX_ROWS`] a row is not in force; a parent's key (UUIDv7) sorts before its
+    /// children's, so the cut never leaves a child in force without its parent.
+    fn load_grants(&mut self, view: &dyn ReadView) -> Result<NotInForce, StoreError> {
         let rows: Vec<(GrantId, GrantRecord)> = view
             .scan_typed(&GRANTS, KeyRange::all(), MAX_ROWS, false)?
             .into_iter()
@@ -365,13 +366,17 @@ impl AuthImage {
         }
         let standing = crate::grants::standing(&rows);
         let mut grants: HashMap<UserId, Vec<GrantRecord>> = HashMap::new();
+        let mut dead = NotInForce::default();
         for ((_, grant), standing) in rows.into_iter().zip(standing) {
-            if standing == crate::grants::Standing::InForce {
-                grants.entry(grant.subject).or_default().push(grant);
+            match standing {
+                Standing::InForce => grants.entry(grant.subject).or_default().push(grant),
+                Standing::Absent(_) => dead.absent += 1,
+                Standing::Cycle => dead.cycle += 1,
+                Standing::Misplaced => dead.misplaced += 1,
             }
         }
         self.grants = Arc::new(grants);
-        Ok(())
+        Ok(dead)
     }
 
     fn load_policies(&mut self, view: &dyn ReadView) -> Result<(), StoreError> {
@@ -519,6 +524,14 @@ impl AuthIndex {
     }
 }
 
+/// The stored grant rows not in force, by cause ([`Standing`]).
+#[derive(Debug, Default, PartialEq, Eq)]
+struct NotInForce {
+    absent: usize,
+    cycle: usize,
+    misplaced: usize,
+}
+
 /// Largest number of users read when the index is built.
 const MAX_USERS: usize = 1_000_000;
 /// Largest number of grants or tokens read when the index is built.
@@ -563,7 +576,15 @@ impl DerivedIndex for AuthIndex {
         image.load_settings(view)?;
         image.load_operator_secrets(view)?;
         image.load_languages(view)?;
-        image.load_grants(view)?;
+        let dead = image.load_grants(view)?;
+        if dead != NotInForce::default() {
+            tracing::warn!(
+                absent = dead.absent,
+                cycle = dead.cycle,
+                misplaced = dead.misplaced,
+                "auth index: stored grants not in force, by cause; later removals delete them"
+            );
+        }
         image.load_policies(view)?;
         image.load_tokens(view)?;
         Ok(Box::new(image))
