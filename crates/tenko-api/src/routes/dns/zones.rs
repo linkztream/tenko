@@ -406,11 +406,11 @@ pub(super) async fn delete_dns_zone(
     let id = parse_id::<ZoneId>(&id)?;
     app.authorize(&cx.principal, Action::Delete, &ObjectRef::from(id))?;
     let service = zones.get()?;
-    refuse_held_zone(service.view(None).await?.as_ref(), id, "delete")?;
+    let view = service.view(None).await?;
+    refuse_held_zone(view.as_ref(), id, "delete")?;
     let mut expect = if_match(&headers)?;
     // ADR 0038: a delegated session deletes an unserved zone only, at the revision read here.
     if cx.principal.delegation().is_some() {
-        let view = service.view(None).await?;
         let row = ZoneService::zone(view.as_ref(), id)?;
         if row.zone.served {
             return Err(tenko_auth::AuthError::DelegationRefused { reason: "served" }.into());
@@ -418,6 +418,7 @@ pub(super) async fn delete_dns_zone(
         tenko_dns::zone::check_expect(expect, row.revision)?;
         expect = Some(row.revision);
     }
+    drop(view);
     service.delete(&cx, id, expect).await?;
     Ok(StatusCode::NO_CONTENT.into_response())
 }
