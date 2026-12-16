@@ -336,8 +336,11 @@ pub enum Fault {
     NotYetValid,
     /// A signature with a matching key does not verify.
     Signature,
-    /// A cost cap was hit.
+    /// A cost cap of the zone's data was hit (checks per RRset, key candidates).
     Cap,
+    /// The client query's signature checks are spent: a limit of the query, not a fault of
+    /// the zone.
+    QueryCap,
 }
 
 /// What a verified RRset tells.
@@ -408,7 +411,8 @@ fn in_window(sig: &Sig<'_>, now: u32) -> Result<(), Fault> {
 /// # Errors
 ///
 /// The [`Fault`] that describes every signature's failure: a time fault only when no
-/// signature failed otherwise, a cap when one was hit.
+/// signature failed otherwise, a cap when one was hit, [`Fault::QueryCap`] when the client
+/// query's checks are spent.
 pub fn verify(
     set: &RrSet<'_>,
     zone: &[u8],
@@ -476,8 +480,11 @@ pub fn verify(
                 note(&mut fault, &mut saw_time_fault, &mut saw_other, time);
                 break;
             }
-            if spent >= caps.per_rrset || budget.verifications >= caps.per_query {
+            if spent >= caps.per_rrset {
                 return Err(Fault::Cap);
+            }
+            if budget.verifications >= caps.per_query {
+                return Err(Fault::QueryCap);
             }
             spent += 1;
             budget.verifications += 1;

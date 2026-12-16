@@ -1322,7 +1322,10 @@ async fn the_sub_queries_of_a_validation_share_the_client_query_quota() {
 
 #[tokio::test]
 async fn a_fetch_the_client_quota_stops_is_the_budget_not_an_unreachable_zone() {
-    use crate::recursion::{KeyFetch, validator::FetchError};
+    use crate::recursion::{
+        KeyFetch,
+        validator::{FetchError, Limit},
+    };
     let lab = Arc::new(lab());
     let mut settings = settings();
     settings.recursion.budget = WorkBudget {
@@ -1351,7 +1354,7 @@ async fn a_fetch_the_client_quota_stops_is_the_budget_not_an_unreachable_zone() 
     let deep = name("www.tc.quirk.example.test");
     let stopped = fetch.fetch(&deep, tenko_core::dns::Rtype(types::A)).await;
     assert!(
-        matches!(stopped, Err(FetchError::Budget)),
+        matches!(stopped, Err(FetchError::Budget(Limit::Quota))),
         "{:?}",
         stopped.err()
     );
@@ -1361,7 +1364,7 @@ async fn a_fetch_the_client_quota_stops_is_the_budget_not_an_unreachable_zone() 
     let next = fetch
         .fetch(&name("more.example.test"), tenko_core::dns::Rtype(types::A))
         .await;
-    assert!(matches!(next, Err(FetchError::Budget)));
+    assert!(matches!(next, Err(FetchError::Budget(Limit::Quota))));
     assert_eq!(lab.asked().len(), asked);
     // The client query's wall clock bounds its fetches as well.
     let late = Quota::for_client(
@@ -1375,6 +1378,9 @@ async fn a_fetch_the_client_quota_stops_is_the_budget_not_an_unreachable_zone() 
     let timed_out = fetch
         .fetch(&name("late.example.test"), tenko_core::dns::Rtype(types::A))
         .await;
-    assert!(matches!(timed_out, Err(FetchError::Budget)));
+    assert!(matches!(
+        timed_out,
+        Err(FetchError::Budget(Limit::WallClock))
+    ));
     assert_eq!(lab.asked().len(), asked, "nothing sent past the deadline");
 }

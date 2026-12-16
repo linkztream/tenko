@@ -16,12 +16,21 @@
 //! parts: bogus before indeterminate before insecure before secure.
 //!
 //! **The caps** (`CVE-2023-50387`, [`ValidationCaps`]): verifications per RRset, DNSKEY
-//! candidates per key tag, NSEC3 hashes per proof step and verifications per client
-//! query; past a cap the answer is bogus with extended error 6 and the reason `cap`.
+//! candidates per key tag and NSEC3 hashes per proof step belong to a zone's data; past
+//! one the answer is bogus with extended error 6 and the reason `cap`, and the zone is held
+//! bogus.
+//!
+//! **The limits of the client query** ([`Limit`]): its sub-queries
+//! ([`chain::MAX_FETCHES`]) and signature checks (`per_query`), its quota of queries, its
+//! wall clock, and an answer the parser refuses. A validation one of them cuts short fails closed: bogus with
+//! extended error 6 and the limit as its reason, one log line per limit and minute, and
+//! nothing kept for the zone; the forwarder keeps such an answer in no cache. Another
+//! client's query never meets it.
 //!
 //! **CD** (RFC 4035 section 3.2.2): the forwarder gives a query with CD a [`KeyFetch`]
 //! that refuses every sub-query ([`NoFetch`]), so the validator judges from what the key
-//! table holds and reports the answer unvalidated when it would have to ask.
+//! table holds and reports the answer unvalidated when it would have to ask; a limit
+//! leaves it unvalidated as well.
 //!
 //! **The clock** (OPS-09): when the root's DNSKEY set fails as expired or not yet valid,
 //! [`DnssecValidator::clock_wrong`] is set (the finding `dns.validation.clock`) and
@@ -49,7 +58,7 @@ use crate::{
     recurse::message::{self, Parsed, substitute, types},
     recursion::{
         Authority, BogusReason, ChainContext, KeyFetch, Validation, ValidationCaps, Validator,
-        validator::{FetchError, Fetched},
+        validator::{FetchError, Fetched, Limit},
     },
 };
 
@@ -109,6 +118,9 @@ pub struct DnssecValidator {
     counters: Counters,
     clock_wrong: AtomicBool,
     metrics: bool,
+    /// The minute (since `started`, plus one) each limit was last logged in.
+    logged: [AtomicU64; Limit::ALL.len()],
+    started: Instant,
 }
 
 impl std::fmt::Debug for DnssecValidator {
@@ -230,6 +242,8 @@ impl DnssecValidator {
             counters: Counters::default(),
             clock_wrong: AtomicBool::new(false),
             metrics,
+            logged: Default::default(),
+            started: Instant::now(),
         }
     }
 
@@ -324,23 +338,23 @@ impl DnssecValidator {
         let keys: Vec<&[u8]> = keys.iter().map(Vec::as_slice).collect();
         let now32 = walker.now32;
         let caps = walker.caps();
-        Ok(
-            match verify(
-                set,
-                &signer,
-                &keys,
-                &|_| true,
-                now32,
-                &caps,
-                &mut walker.budget,
-            ) {
-                Ok(verified) => Judged::secure(verified.expiration, verified.wildcard_labels),
-                Err(fault) => {
-                    let (reason, ede) = fault_reason(fault);
-                    Judged::bogus(reason, ede)
-                }
-            },
-        )
+        let verified = verify(
+            set,
+            &signer,
+            &keys,
+            &|_| true,
+            now32,
+            &caps,
+            &mut walker.budget,
+        );
+        Ok(match verified {
+            Ok(verified) => Judged::secure(verified.expiration, verified.wildcard_labels),
+            Err(rrset::Fault::QueryCap) => return Err(Incomplete::Limit(Limit::Checks)),
+            Err(fault) => {
+                let (reason, ede) = fault_reason(fault);
+                Judged::bogus(reason, ede)
+            }
+        })
     }
 
     /// The signer `judge` checks `set` under ([`rrset::signer_of`]): once the set is
@@ -448,10 +462,63 @@ impl DnssecValidator {
         }
     }
 
+    /// The verdict on an answer a limit of the client query cut short: unvalidated with
+    /// CD (as the walk that may not ask), else bogus with extended error 6, counted and
+    /// logged once per limit and minute. `qname` is `None` when it does not read.
+    pub fn cut_short(
+        &self,
+        qname: Option<&DnsName>,
+        cd: bool,
+        limit: Limit,
+        verifications: u32,
+    ) -> Validation {
+        if cd {
+            return Validation {
+                verifications,
+                ..Validation::UNVALIDATED
+            };
+        }
+        let validation = Validation {
+            state: SecurityState::Bogus,
+            reason: Some(BogusReason::Limit(limit)),
+            ede: Some(ExtendedError::DNSSEC_BOGUS),
+            signature_expiry: None,
+            verifications,
+        };
+        self.tally(&validation, limit == Limit::Checks);
+        self.log_limit(qname, limit);
+        validation
+    }
+
+    /// One log line for `limit`, at most once a minute: a client cannot flood the log.
+    fn log_limit(&self, qname: Option<&DnsName>, limit: Limit) {
+        let Some(slot) = Limit::ALL
+            .iter()
+            .position(|known| *known == limit)
+            .and_then(|at| self.logged.get(at))
+        else {
+            return;
+        };
+        let minute = self.started.elapsed().as_secs() / 60 + 1;
+        if slot.swap(minute, Ordering::Relaxed) == minute {
+            return;
+        }
+        // The name as the network gave it, escaped (`DnsName` from the wire form).
+        let qname = qname.map_or_else(|| "(unreadable)".to_owned(), ToString::to_string);
+        tracing::warn!(
+            %qname,
+            limit = limit.as_str(),
+            "a DNSSEC validation was cut short by a limit of the client query: answered SERVFAIL, \
+             kept in no cache; this is no forged answer and no reason for a negative trust anchor \
+             (further ones of this limit are counted in tenko_dns_validation_total, logged again \
+             after a minute)"
+        );
+    }
+
     /// The whole judgment of one answer.
     async fn run(&self, answer: &[u8], ctx: &ChainContext<'_>) -> Validation {
         let Some(parsed) = message::parse(answer) else {
-            return Validation::UNVALIDATED;
+            return self.cut_short(Some(ctx.qname), ctx.cd, Limit::Unparsed, 0);
         };
         if parsed.rcode != 0 && parsed.rcode != 3 {
             return Validation::UNVALIDATED;
@@ -461,11 +528,17 @@ impl DnssecValidator {
         if let Some(clock) = walker.clock_fault {
             self.clock_wrong.store(clock, Ordering::Relaxed);
         }
-        let Ok(verdict) = outcome else {
-            return Validation {
-                verifications: walker.budget.verifications,
-                ..Validation::UNVALIDATED
-            };
+        let verdict = match outcome {
+            Ok(verdict) => verdict,
+            Err(Incomplete::Refused) => {
+                return Validation {
+                    verifications: walker.verifications(),
+                    ..Validation::UNVALIDATED
+                };
+            }
+            Err(Incomplete::Limit(limit)) => {
+                return self.cut_short(Some(ctx.qname), ctx.cd, limit, walker.verifications());
+            }
         };
         let signature_expiry = verdict.expiration.map(|expiration| {
             let left = crate::dnssec::sign::seconds_until(expiration, walker.now32).max(0);
@@ -482,7 +555,7 @@ impl DnssecValidator {
             signature_expiry: (verdict.state == SecurityState::Secure)
                 .then_some(signature_expiry)
                 .flatten(),
-            verifications: walker.budget.verifications,
+            verifications: walker.verifications(),
         };
         self.tally(&validation, verdict.reason == Some(BogusReason::Cap));
         validation
@@ -541,16 +614,18 @@ impl DnssecValidator {
             let Some(zone) = Self::signer(set) else {
                 continue;
             };
-            let entry = if let Some(index) = denials.iter().position(|entry| entry.zone == zone) {
-                &mut denials[index]
-            } else {
-                denials.push(Denials {
-                    zone,
-                    nsecs: Vec::new(),
-                    nsec3s: Vec::new(),
+            let at = denials
+                .iter()
+                .position(|entry| entry.zone == zone)
+                .unwrap_or_else(|| {
+                    denials.push(Denials {
+                        zone,
+                        nsecs: Vec::new(),
+                        nsec3s: Vec::new(),
+                    });
+                    denials.len() - 1
                 });
-                denials.last_mut().ok_or(Incomplete)?
-            };
+            let entry = &mut denials[at];
             for data in &set.records {
                 match set.rtype {
                     types::NSEC => entry.nsecs.extend(Nsec::parse(set.owner, data)),
@@ -648,7 +723,7 @@ pub struct NoFetch;
 #[async_trait::async_trait]
 impl KeyFetch for NoFetch {
     async fn fetch(&self, _name: &DnsName, _rtype: Rtype) -> Result<Fetched, FetchError> {
-        Err(FetchError::Budget)
+        Err(FetchError::Refused)
     }
 }
 
@@ -685,6 +760,18 @@ impl<A: Authority + 'static> EngineFetch<A> {
         self
     }
 
+    /// The limit of the client query's quota that is spent at `now`, if one is.
+    fn quota_limit(&self, now: std::time::Instant) -> Option<Limit> {
+        let quota = self.quota.as_ref()?;
+        quota.spent(now).then(|| {
+            if quota.left() == 0 {
+                Limit::Quota
+            } else {
+                Limit::WallClock
+            }
+        })
+    }
+
     /// The queries the sub-queries sent to authorities.
     pub fn subqueries(&self) -> u16 {
         u16::try_from(self.sent.load(Ordering::Relaxed)).unwrap_or(u16::MAX)
@@ -694,14 +781,10 @@ impl<A: Authority + 'static> EngineFetch<A> {
 #[async_trait::async_trait]
 impl<A: Authority + 'static> KeyFetch for EngineFetch<A> {
     async fn fetch(&self, name: &DnsName, rtype: Rtype) -> Result<Fetched, FetchError> {
-        // The client query's quota spent: the walk stops as on its own budget (incomplete,
-        // remembered for no zone), never as an unreachable zone.
-        if self
-            .quota
-            .as_ref()
-            .is_some_and(|quota| quota.spent(std::time::Instant::now()))
-        {
-            return Err(FetchError::Budget);
+        // The client query's quota spent: the walk stops on that limit (remembered for no
+        // zone), never as an unreachable zone.
+        if let Some(limit) = self.quota_limit(std::time::Instant::now()) {
+            return Err(FetchError::Budget(limit));
         }
         let qname = name.to_wire();
         let resolved = self
@@ -725,7 +808,10 @@ impl<A: Authority + 'static> KeyFetch for EngineFetch<A> {
                 message: resolved.message.clone(),
                 zone: name.clone(),
             }),
-            _ if resolved.stopped_by_quota => Err(FetchError::Budget),
+            _ if resolved.stopped_by_quota => Err(FetchError::Budget(
+                self.quota_limit(std::time::Instant::now())
+                    .unwrap_or(Limit::Quota),
+            )),
             _ => Err(FetchError::Unreachable),
         }
     }

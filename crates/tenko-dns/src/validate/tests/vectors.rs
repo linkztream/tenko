@@ -491,5 +491,5 @@ fn colliding_key_tags_cost_at_most_the_caps() {
         &caps,
         &mut spent,
     );
-    assert_eq!(result.unwrap_err(), Fault::Cap);
+    assert_eq!(result.unwrap_err(), Fault::QueryCap);
 }

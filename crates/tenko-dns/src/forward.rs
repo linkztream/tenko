@@ -109,7 +109,10 @@ use tenko_core::dns::{ExtendedError, SecurityState};
 
 use crate::{
     anchors::CatalogAnchors,
-    recursion::{ChainContext, InfraCache, KeyFetch, Validation, ValidationCaps, Validator as _},
+    recursion::{
+        ChainContext, InfraCache, KeyFetch, Validation, ValidationCaps, Validator as _,
+        validator::Limit,
+    },
     validate::{self, DnssecValidator, EngineFetch, NoFetch, UpstreamFetch},
 };
 // WP10.2: end.
@@ -1355,7 +1358,11 @@ impl Shared {
         // question asked before the trigger came) is answered but not kept: the cache would
         // serve it past the triggers NSDNAME and NSIP.
         let keep = resolved.carried || !(carry || engine.carries());
+        // A validation a limit of this client query cut short is its failure alone: no
+        // entry, no denial and no failure for any other client.
+        let cut_short = validation.is_some_and(|validation| validation.is_limit());
         if resolved.cacheable()
+            && !cut_short
             && let (Some(cache), Some(key)) = (&self.cache, key)
             && let Some(_admitted) = self.admit(ticket)
         {
@@ -1441,7 +1448,7 @@ impl Shared {
         fetch: &dyn KeyFetch,
     ) -> Validation {
         let Ok((qname, _)) = DnsName::from_wire(&question.qname) else {
-            return Validation::UNVALIDATED;
+            return validator.cut_short(None, question.cd, Limit::Unparsed, 0);
         };
         let root = DnsName::root();
         let infra: &dyn InfraCache = match &self.infra {
@@ -1870,6 +1877,8 @@ impl Shared {
         // validator could judge it (WP10.2). A combined answer's denials are its target's,
         // kept on its route.
         let verdict = match validation {
+            // A limit of this client query: kept for no other.
+            Some(validation) if validation.is_limit() => None,
             Some(validation) if validation.state != SecurityState::Unvalidated => {
                 Some(validation.verdict(self.failure_ttl()))
             }

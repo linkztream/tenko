@@ -347,6 +347,10 @@ pub static VALIDATION_COUNTER: CounterVec = CounterVec::fixed(
         &["bogus", "nsec"],
         &["bogus", "cap"],
         &["bogus", "algorithm"],
+        &["bogus", "fetch_cap"],
+        &["bogus", "quota"],
+        &["bogus", "wall_clock"],
+        &["bogus", "unparsed"],
     ],
 );
 
@@ -361,10 +365,18 @@ pub fn validation_index(
         (SecurityState::Insecure, _) => Some(1),
         (SecurityState::Bogus, None) => Some(2),
         (SecurityState::Indeterminate, _) => Some(3),
-        (SecurityState::Bogus, Some(reason)) => crate::recursion::BogusReason::ALL
-            .iter()
-            .position(|known| *known == reason)
-            .and_then(|at| u16::try_from(at + 4).ok()),
+        (SecurityState::Bogus, Some(reason)) => {
+            use crate::recursion::{BogusReason, validator::Limit};
+            // The client query's checks spent share the label of the caps: `cap`.
+            let reason = match reason {
+                BogusReason::Limit(Limit::Checks) => BogusReason::Cap,
+                other => other,
+            };
+            BogusReason::ALL
+                .iter()
+                .position(|known| *known == reason)
+                .and_then(|at| u16::try_from(at + 4).ok())
+        }
         (SecurityState::Unvalidated, _) => None,
     }
 }
@@ -734,6 +746,35 @@ mod tests {
         assert_eq!(validation_index(SecurityState::Unvalidated, None), None);
         let names: Vec<&str> = RECURSION_ALL.iter().map(|desc| desc.name).collect();
         assert!(names.iter().all(|name| name.starts_with("tenko_dns_")));
+    }
+
+    #[test]
+    fn every_bogus_reason_counts_under_its_own_label() {
+        use tenko_core::dns::SecurityState;
+
+        use crate::recursion::{BogusReason, validator::Limit};
+
+        let registry = Registry::new();
+        register_recursion(&registry);
+        let count = |reason: &str| {
+            let mut text = String::new();
+            encode(&registry.snapshot(), &mut text);
+            let series =
+                format!("tenko_dns_validation_total{{state=\"bogus\",reason=\"{reason}\"}} ");
+            text.lines()
+                .find_map(|line| line.strip_prefix(series.as_str())?.parse::<u64>().ok())
+                .unwrap_or_else(|| panic!("{series}\n{text}"))
+        };
+        let reasons = BogusReason::ALL
+            .into_iter()
+            .chain([BogusReason::Limit(Limit::Checks)]);
+        for reason in reasons {
+            let before = count(reason.as_str());
+            let index = validation_index(SecurityState::Bogus, Some(reason)).expect("series");
+            VALIDATION_COUNTER.inc(index);
+            assert_eq!(count(reason.as_str()), before + 1, "{reason:?}");
+        }
+        assert_eq!(BogusReason::Limit(Limit::Checks).as_str(), "cap");
     }
 
     // WP13.0: the GSS-TSIG families encode and check.

@@ -1068,11 +1068,23 @@ async fn a_validation_the_client_quota_stops_leaves_no_zone_bogus_for_others() {
         caps: lab.caps,
     };
     let stopped = lab.validator.validate(&resolved.message, &ctx).await;
-    assert_ne!(stopped.state, SecurityState::Bogus, "{stopped:?}");
-    assert_ne!(
-        stopped.state,
-        SecurityState::Secure,
-        "nothing was fetched: {stopped:?}"
+    // The client query fails closed on its own limit, and nothing is kept for the zones.
+    assert_eq!(
+        (stopped.state, stopped.reason, stopped.ede),
+        (
+            SecurityState::Bogus,
+            Some(BogusReason::Limit(
+                crate::recursion::validator::Limit::Quota
+            )),
+            Some(ExtendedError::DNSSEC_BOGUS)
+        ),
+        "{stopped:?}"
+    );
+    assert!(stopped.is_limit());
+    assert_eq!(
+        lab.validator.report().key_sets,
+        0,
+        "no zone in the key table"
     );
     let (validation, _) = lab.ask("www.example.test", A, false).await;
     assert_eq!(validation.state, SecurityState::Secure, "{validation:?}");

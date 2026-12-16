@@ -180,25 +180,29 @@ pub(super) fn combine(
     }))
 }
 
-/// The verdict of an answer made of two parts: the weaker state (bogus, indeterminate,
-/// unvalidated, insecure, secure, in that order), its reason and extended error, the
-/// earlier signature expiry. A part nobody validated (a rule with `validate = false`)
-/// leaves the whole unvalidated.
+/// The verdict of an answer made of two parts: the weaker state (a limit of the client
+/// query, bogus, indeterminate, unvalidated, insecure, secure, in that order), its reason and
+/// extended error, the earlier signature expiry. A part nobody validated (a rule with
+/// `validate = false`) leaves the whole unvalidated; a part a limit cut short leaves the
+/// whole cut short, so that it is kept nowhere.
 pub(super) fn merge(first: Option<Validation>, second: Option<Validation>) -> Option<Validation> {
-    fn rank(state: SecurityState) -> u8 {
-        match state {
-            SecurityState::Bogus => 0,
-            SecurityState::Indeterminate => 1,
-            SecurityState::Unvalidated => 2,
-            SecurityState::Insecure => 3,
-            SecurityState::Secure => 4,
+    fn rank(validation: &Validation) -> u8 {
+        if validation.is_limit() {
+            return 0;
+        }
+        match validation.state {
+            SecurityState::Bogus => 1,
+            SecurityState::Indeterminate => 2,
+            SecurityState::Unvalidated => 3,
+            SecurityState::Insecure => 4,
+            SecurityState::Secure => 5,
         }
     }
     if first.is_none() && second.is_none() {
         return None;
     }
     let [first, second] = [first, second].map(|part| part.unwrap_or(Validation::UNVALIDATED));
-    let weaker = if rank(second.state) < rank(first.state) {
+    let weaker = if rank(&second) < rank(&first) {
         second
     } else {
         first
@@ -372,5 +376,24 @@ mod tests {
             merged(None, Some(state(SecurityState::Bogus))),
             Some(SecurityState::Bogus)
         );
+    }
+
+    #[test]
+    fn a_part_a_limit_cut_short_leaves_the_whole_cut_short_in_either_order() {
+        use crate::recursion::{BogusReason, validator::Limit};
+        let bogus = Validation {
+            state: SecurityState::Bogus,
+            reason: Some(BogusReason::MissingRrsig),
+            ..Validation::UNVALIDATED
+        };
+        let cut = Validation {
+            reason: Some(BogusReason::Limit(Limit::WallClock)),
+            ..bogus
+        };
+        for (first, second) in [(bogus, cut), (cut, bogus), (cut, Validation::UNVALIDATED)] {
+            let merged = merge(Some(first), Some(second)).expect("a verdict");
+            assert!(merged.is_limit(), "{first:?} + {second:?}: {merged:?}");
+        }
+        assert!(merge(Some(cut), None).is_some_and(|merged| merged.is_limit()));
     }
 }

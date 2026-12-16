@@ -29,7 +29,7 @@ use crate::{
     recurse::message::{self, Parsed, types},
     recursion::{
         BogusReason, ChainContext, DsState, ValidationCaps,
-        validator::{FetchError, Fetched},
+        validator::{FetchError, Fetched, Limit},
     },
 };
 
@@ -40,8 +40,10 @@ use super::{
     rrset::{Budget, Fault, Key, RrSet, Verified, group, verify},
 };
 
-/// The most sub-queries one client query's validation may make.
-pub const MAX_FETCHES: u32 = 32;
+/// The most sub-queries one client query's validation may make, over every part of its
+/// answer. An honest cold walk needs one per label of the deepest zone (DS) and one per
+/// signed zone on the way, the root's included (DNSKEY).
+pub const MAX_FETCHES: u32 = 64;
 
 /// The denial records of a parent's DS answer and their TTL.
 type ParentDenials<'p> = (Vec<Nsec<'p>>, Vec<Nsec3<'p>>, u32);
@@ -49,10 +51,24 @@ type ParentDenials<'p> = (Vec<Nsec<'p>>, Vec<Nsec3<'p>>, u32);
 /// The DNSKEY type.
 pub const DNSKEY: u16 = 48;
 
-/// The walk could not finish: a sub-query it needed was refused (the client set CD, or
-/// the budget is spent), so the answer stays unvalidated.
+/// The walk could not finish. Nothing it found on the way is kept for the zone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Incomplete;
+pub enum Incomplete {
+    /// A sub-query it needed was not asked (the client set CD): the answer stays
+    /// unvalidated.
+    Refused,
+    /// A limit of the client query stopped it: the answer fails closed for that query.
+    Limit(Limit),
+}
+
+/// The reason and extended error of a verification fault of the zone's data, or the limit
+/// of the client query that stopped it.
+fn judged(fault: Fault) -> Result<(BogusReason, ExtendedError), Incomplete> {
+    match fault {
+        Fault::QueryCap => Err(Incomplete::Limit(Limit::Checks)),
+        other => Ok(fault_reason(other)),
+    }
+}
 
 /// The bogus reason and extended error of a verification fault.
 pub fn fault_reason(fault: Fault) -> (BogusReason, ExtendedError) {
@@ -63,6 +79,7 @@ pub fn fault_reason(fault: Fault) -> (BogusReason, ExtendedError) {
         Fault::NotYetValid => BogusReason::NotYetValid,
         Fault::Signature => BogusReason::Signature,
         Fault::Cap => BogusReason::Cap,
+        Fault::QueryCap => BogusReason::Limit(Limit::Checks),
     };
     (reason, reason.ede())
 }
@@ -113,6 +130,11 @@ impl<'a> Walker<'a> {
             budget: Budget::default(),
             clock_fault: None,
         }
+    }
+
+    /// The verifications this walk ran.
+    pub fn verifications(&self) -> u32 {
+        self.budget.verifications
     }
 
     /// The caps.
@@ -173,7 +195,7 @@ impl<'a> Walker<'a> {
     /// One sub-query.
     async fn fetch(&mut self, name: &[u8], rtype: u16) -> Result<Option<Parsed>, Incomplete> {
         if self.budget.fetches >= MAX_FETCHES {
-            return Err(Incomplete);
+            return Err(Incomplete::Limit(Limit::FetchCap));
         }
         self.budget.fetches += 1;
         let Ok((name, _)) = DnsName::from_wire(name) else {
@@ -186,7 +208,8 @@ impl<'a> Walker<'a> {
             .await
         {
             Ok(Fetched { message, .. }) => Ok(message::parse(&message)),
-            Err(FetchError::Budget) => Err(Incomplete),
+            Err(FetchError::Budget(limit)) => Err(Incomplete::Limit(limit)),
+            Err(FetchError::Refused) => Err(Incomplete::Refused),
             Err(FetchError::Unreachable) => Ok(None),
         }
     }
@@ -237,7 +260,7 @@ impl<'a> Walker<'a> {
                 state
             }
             Err(fault) => {
-                let (reason, ede) = fault_reason(fault);
+                let (reason, ede) = judged(fault)?;
                 let state = ZoneState::Bogus(reason, ede);
                 self.remember(&zone, state.clone(), BOGUS_HOLD);
                 state
@@ -252,7 +275,7 @@ impl<'a> Walker<'a> {
         parsed: &'p Parsed,
         parent: &[u8],
         keys: &[&[u8]],
-    ) -> Result<ParentDenials<'p>, (BogusReason, ExtendedError)> {
+    ) -> Result<ParentDenials<'p>, Fault> {
         let sets = group(&parsed.authority);
         let mut plain = Vec::new();
         let mut hashed = Vec::new();
@@ -285,8 +308,8 @@ impl<'a> Walker<'a> {
                 self.now32,
                 &self.caps,
                 &mut self.budget,
-            )
-            .map_err(fault_reason)?;
+            );
+            let verified = verified?;
             ttl = ttl.min(set.ttl).min(verified.original_ttl);
             for data in &set.records {
                 match set.rtype {
@@ -296,7 +319,7 @@ impl<'a> Walker<'a> {
             }
         }
         if plain.is_empty() && hashed.is_empty() && stripped {
-            return Err(fault_reason(Fault::NoSig));
+            return Err(Fault::NoSig);
         }
         Ok((plain, hashed, if ttl == u32::MAX { 0 } else { ttl }))
     }
@@ -328,7 +351,7 @@ impl<'a> Walker<'a> {
             .iter()
             .find(|set| set.owner == child && set.rtype == types::DS)
         {
-            let verified = match verify(
+            let verified = verify(
                 ds_set,
                 parent,
                 &keys,
@@ -336,10 +359,11 @@ impl<'a> Walker<'a> {
                 self.now32,
                 &self.caps,
                 &mut self.budget,
-            ) {
+            );
+            let verified = match verified {
                 Ok(verified) => verified,
                 Err(fault) => {
-                    let (reason, ede) = fault_reason(fault);
+                    let (reason, ede) = judged(fault)?;
                     return Ok(bogus(reason, ede));
                 }
             };
@@ -361,7 +385,10 @@ impl<'a> Walker<'a> {
         // No DS: what the parent's denial records say.
         let (plain, hashed, ttl) = match self.parent_denials(&ds_answer, parent, &keys) {
             Ok(denials) => denials,
-            Err((reason, ede)) => return Ok(bogus(reason, ede)),
+            Err(fault) => {
+                let (reason, ede) = judged(fault)?;
+                return Ok(bogus(reason, ede));
+            }
         };
         let hold = Duration::from_secs(u64::from(ttl));
         if !plain.is_empty() {
@@ -423,7 +450,7 @@ impl<'a> Walker<'a> {
                 .iter()
                 .any(|ds| crypto::ds_matches(child, key.data, ds))
         };
-        match verify(
+        let verified = verify(
             set,
             child,
             &set.records,
@@ -431,13 +458,14 @@ impl<'a> Walker<'a> {
             self.now32,
             &self.caps,
             &mut self.budget,
-        ) {
+        );
+        match verified {
             Ok(verified) => Ok((
                 ZoneState::Secure(key_set(set)),
                 self.hold_of(set.ttl, &verified),
             )),
             Err(fault) => {
-                let (reason, ede) = fault_reason(fault);
+                let (reason, ede) = judged(fault)?;
                 Ok((ZoneState::Bogus(reason, ede), BOGUS_HOLD))
             }
         }
@@ -448,7 +476,8 @@ impl<'a> Walker<'a> {
     ///
     /// # Errors
     ///
-    /// [`Incomplete`] when a sub-query was refused.
+    /// [`Incomplete`] when a sub-query was refused or a limit of the client query stopped
+    /// the walk.
     pub async fn keys_for(&mut self, zone: &[u8]) -> Result<ZoneState, Incomplete> {
         let Ok((zone_name, _)) = DnsName::from_wire(zone) else {
             return Ok(ZoneState::Bogus(
@@ -506,7 +535,8 @@ impl<'a> Walker<'a> {
     ///
     /// # Errors
     ///
-    /// [`Incomplete`] when a sub-query was refused.
+    /// [`Incomplete`] when a sub-query was refused or a limit of the client query stopped
+    /// the walk.
     pub async fn state_at(&mut self, owner: &[u8]) -> Result<ZoneState, Incomplete> {
         self.keys_for(owner).await
     }

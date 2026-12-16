@@ -36,7 +36,7 @@ impl ValidationCaps {
         per_rrset: 8,
         key_candidates: 16,
         nsec3_hashes_per_step: 4,
-        per_query: 32,
+        per_query: 64,
         nsec3_insecure_above: 100,
         nsec3_servfail_above: 500,
     };
@@ -67,11 +67,13 @@ pub enum BogusReason {
     Cap,
     /// An algorithm or digest makes the chain bogus rather than insecure.
     Algorithm,
+    /// A limit of the client query cut the validation short: no verdict on the data.
+    Limit(Limit),
 }
 
 impl BogusReason {
-    /// Every reason, in label order.
-    pub const ALL: [BogusReason; 8] = [
+    /// Every reason, in label order (`Limit(Limit::Checks)` shares the label `cap`).
+    pub const ALL: [BogusReason; 12] = [
         BogusReason::Signature,
         BogusReason::Expired,
         BogusReason::NotYetValid,
@@ -80,6 +82,10 @@ impl BogusReason {
         BogusReason::Nsec,
         BogusReason::Cap,
         BogusReason::Algorithm,
+        BogusReason::Limit(Limit::FetchCap),
+        BogusReason::Limit(Limit::Quota),
+        BogusReason::Limit(Limit::WallClock),
+        BogusReason::Limit(Limit::Unparsed),
     ];
 
     /// The label value.
@@ -93,19 +99,65 @@ impl BogusReason {
             BogusReason::Nsec => "nsec",
             BogusReason::Cap => "cap",
             BogusReason::Algorithm => "algorithm",
+            BogusReason::Limit(limit) => limit.as_str(),
         }
+    }
+
+    /// Whether a limit of the client query, not the data, made the verdict.
+    pub const fn is_limit(self) -> bool {
+        matches!(self, BogusReason::Limit(_))
     }
 
     /// The extended error that names the fault (RFC 8914).
     pub const fn ede(self) -> ExtendedError {
         match self {
-            BogusReason::Signature | BogusReason::Cap => ExtendedError::DNSSEC_BOGUS,
+            BogusReason::Signature | BogusReason::Cap | BogusReason::Limit(_) => {
+                ExtendedError::DNSSEC_BOGUS
+            }
             BogusReason::Expired => ExtendedError::SIGNATURE_EXPIRED,
             BogusReason::NotYetValid => ExtendedError::SIGNATURE_NOT_YET_VALID,
             BogusReason::MissingKey => ExtendedError::DNSKEY_MISSING,
             BogusReason::MissingRrsig => ExtendedError::RRSIGS_MISSING,
             BogusReason::Nsec => ExtendedError::NSEC_MISSING,
             BogusReason::Algorithm => ExtendedError::UNSUPPORTED_DNSKEY_ALGORITHM,
+        }
+    }
+}
+
+/// A limit of one client query that can cut its validation short. Such a validation fails
+/// closed (bogus, extended error 6) and is kept nowhere: the limit belongs to that query.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Limit {
+    /// The sub-queries of the walk (`validate::chain::MAX_FETCHES`).
+    FetchCap,
+    /// The client query's quota of queries to authorities.
+    Quota,
+    /// The client query's wall clock.
+    WallClock,
+    /// The signature checks of the client query ([`ValidationCaps::per_query`]).
+    Checks,
+    /// An answer or a question name the validator cannot read.
+    Unparsed,
+}
+
+impl Limit {
+    /// Every limit.
+    pub const ALL: [Limit; 5] = [
+        Limit::FetchCap,
+        Limit::Quota,
+        Limit::WallClock,
+        Limit::Checks,
+        Limit::Unparsed,
+    ];
+
+    /// The label value (the metric's `reason`, the log line's `limit`).
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Limit::FetchCap => "fetch_cap",
+            Limit::Quota => "quota",
+            Limit::WallClock => "wall_clock",
+            Limit::Checks => "cap",
+            Limit::Unparsed => "unparsed",
         }
     }
 }
@@ -136,6 +188,12 @@ impl Validation {
         verifications: 0,
     };
 
+    /// Whether a limit of the client query cut the validation short: the answer fails
+    /// closed for that query and is kept in no cache, failure cache or key table.
+    pub fn is_limit(&self) -> bool {
+        self.reason.is_some_and(BogusReason::is_limit)
+    }
+
     /// The cache's verdict, a bogus answer living at most `failure_ttl` seconds (RFC 9520).
     pub fn verdict(&self, failure_ttl: u32) -> Verdict {
         Verdict {
@@ -162,9 +220,12 @@ pub enum FetchError {
     /// No server answered.
     #[error("no server answered the sub-query")]
     Unreachable,
-    /// The client query's work budget is spent.
-    #[error("the work budget is spent")]
-    Budget,
+    /// A limit of the client query stopped it.
+    #[error("the client query's {} is spent", .0.as_str())]
+    Budget(Limit),
+    /// The fetch asks nothing (a query with CD judges from the key table alone).
+    #[error("the sub-query is not asked")]
+    Refused,
 }
 
 /// The sub-queries of the chain walk: through the engine (counted in the work budget), or
