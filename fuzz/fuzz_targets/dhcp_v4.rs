@@ -192,17 +192,6 @@ fn check_joined(message: &Message<'_>, len: usize) {
         }
         Err(error) => panic!("the joined options exceed their datagram: {error:?}"),
     };
-    assert_eq!(
-        buf.is_some(),
-        message.options().map_while(Result::ok).enumerate().any(|(at, option)| {
-            message
-                .options()
-                .map_while(Result::ok)
-                .skip(at + 1)
-                .any(|other| other.code == option.code)
-        }),
-        "the buffer is filled exactly when an option repeats"
-    );
     for option in 1..code::END {
         assert_eq!(
             joined.option(option),
@@ -212,6 +201,16 @@ fn check_joined(message: &Message<'_>, len: usize) {
     }
     read_everything(&joined);
     build_reply(&joined);
+    let mut seen = [false; 256];
+    let repeats = message
+        .options()
+        .map_while(Result::ok)
+        .any(|option| std::mem::replace(&mut seen[usize::from(option.code)], true));
+    assert_eq!(
+        buf.is_some(),
+        repeats,
+        "the buffer is filled exactly when an option repeats"
+    );
 }
 
 fuzz_target!(|data: &[u8]| {
