@@ -1,5 +1,7 @@
 //! The set commit (`complete_final_manual_set`), `submit_with`, the reserved step kind, the
 //! run in step audits and `job_in_run`: the contract the DHCP takeover's commit builds on.
+//! Also `open_jobs` and `submit_with_id`, the reading and the start the takeover's later
+//! packages use (rows P1-2 to P1-10b of their contract).
 
 use std::{
     collections::BTreeMap,
@@ -18,12 +20,14 @@ use tenko_core::{
 use tenko_jobs::{
     Clock, EngineConfig, Job, JobEngine, JobError, JobKind, JobQuery, JobState, ManualTask,
     MockClock, SetOutcome, StagedWrite, StepOutcome, StepSpec, TAKEOVER_SILENCE, job_in_run,
-    tables::JOBS,
+    query::open_jobs,
+    tables::{BY_STATE, BY_TARGET, JOBS, PREVIEWS},
     testing::{Scripted, TestEngine, manual, spec, step},
 };
 use tenko_store::{
-    ChangeStream, Committed, DerivedIndex, Leadership, MemStore, ReadConsistency, ReadView, Store,
-    StoreError, StoreStatus, WatchFilter, WriteBatch,
+    ChangeStream, Committed, CounterKey, DerivedIndex, KeyRange, Leadership, MemStore,
+    ReadConsistency, ReadView, ReadViewExt, Store, StoreError, StoreStatus, Versioned, WatchFilter,
+    WriteBatch,
 };
 
 const ROWS: TableName = TableName::from_static("migrate.test_rows");
@@ -892,4 +896,320 @@ async fn the_deadlines_of_a_set_are_refused_for_a_canceled_job() {
         assert_eq!(row(&t, b"row").await, None, "landing {landing}");
         assert_eq!(deadlines(&t, &[a, b]).await, [None; 2], "landing {landing}");
     }
+}
+
+// --- `open_jobs` (rows P1-2 to P1-5) -----------------------------------------------------
+
+const K1: JobKind = JobKind::from_static("migrate.test.k1");
+const K2: JobKind = JobKind::from_static("migrate.test.k2");
+
+/// A queued job of `kind`.
+async fn submitted(t: &TestEngine, kind: &JobKind) -> JobId {
+    let mut job = spec(final_manual(None));
+    job.kind = kind.clone();
+    t.engine.submit(job, &t.ctx()).await.expect("submit")
+}
+
+/// Puts a job in `state` directly: its record and its `jobs.by_state` row, as a transition
+/// leaves them.
+async fn put_state(t: &TestEngine, id: JobId, state: JobState) {
+    let view = t.store.read(ReadConsistency::Local).await.expect("view");
+    let (mut job, _) = view.get_typed(&JOBS, &id).expect("read").expect("the job");
+    let mut batch = WriteBatch::new(t.ctx().principal, t.clock.now());
+    batch.delete_typed(&BY_STATE, &(job.state, id));
+    job.state = state;
+    batch.put_typed(&JOBS, &id, &job).expect("encode");
+    batch
+        .put_typed(&BY_STATE, &(state, id), &())
+        .expect("encode");
+    t.store.propose(batch).await.expect("the state");
+}
+
+/// Two jobs of each kind K1 and K2 in each of the eight states, submitted in the reverse
+/// order of `JobState::ALL`, so that id order and state order disagree.
+async fn every_state(t: &TestEngine) -> Vec<(JobId, JobKind, JobState)> {
+    let mut jobs = Vec::new();
+    for state in JobState::ALL.into_iter().rev() {
+        for kind in [K1, K2] {
+            for _ in 0..2 {
+                let id = submitted(t, &kind).await;
+                put_state(t, id, state).await;
+                jobs.push((id, kind.clone(), state));
+            }
+        }
+    }
+    jobs
+}
+
+async fn open_of(t: &TestEngine, kinds: &[JobKind]) -> Vec<JobId> {
+    let view = t.store.read(ReadConsistency::Local).await.expect("view");
+    open_jobs(view.as_ref(), kinds)
+        .expect("open jobs")
+        .into_iter()
+        .map(|job| job.id)
+        .collect()
+}
+
+/// P1-2: exactly the jobs of the asked kind that are not final.
+#[tokio::test]
+async fn open_jobs_holds_exactly_the_kinds_jobs_not_final() {
+    let t = TestEngine::new();
+    let jobs = every_state(&t).await;
+    let mut expected: Vec<JobId> = jobs
+        .iter()
+        .filter(|(_, kind, state)| *kind == K1 && !state.is_terminal())
+        .map(|(id, _, _)| *id)
+        .collect();
+    expected.sort();
+    let mut open = open_of(&t, &[K1]).await;
+    open.sort();
+    assert_eq!(open, expected);
+}
+
+/// P1-3: in the order of `JobState::ALL` among the states not final, then by id, as
+/// `jobs.by_state` holds them.
+#[tokio::test]
+async fn open_jobs_are_in_state_order_then_id_order() {
+    let t = TestEngine::new();
+    let jobs = every_state(&t).await;
+    let rank = |state: JobState| JobState::ALL.iter().position(|s| *s == state);
+    let mut expected: Vec<(JobState, JobId)> = jobs
+        .iter()
+        .filter(|(_, kind, state)| *kind == K1 && !state.is_terminal())
+        .map(|(id, _, state)| (*state, *id))
+        .collect();
+    expected.sort_by_key(|(state, id)| (rank(*state), *id));
+    let expected: Vec<JobId> = expected.into_iter().map(|(_, id)| id).collect();
+    assert_eq!(open_of(&t, &[K1]).await, expected);
+}
+
+/// P1-4: a `jobs.by_state` row whose job record is gone is skipped, without an error.
+#[tokio::test]
+async fn open_jobs_skips_a_state_row_without_its_job() {
+    let t = TestEngine::new();
+    let open = submitted(&t, &K1).await;
+    let done = submitted(&t, &K1).await;
+    put_state(&t, done, JobState::Succeeded).await;
+    submitted(&t, &K2).await;
+    let mut orphan = WriteBatch::new(t.ctx().principal, t.clock.now());
+    orphan
+        .put_typed(&BY_STATE, &(JobState::Queued, JobId::generate()), &())
+        .expect("encode");
+    orphan
+        .put_typed(&BY_STATE, &(JobState::Waiting, JobId::generate()), &())
+        .expect("encode");
+    t.store.propose(orphan).await.expect("the orphan rows");
+    assert_eq!(open_of(&t, &[K1]).await, vec![open]);
+}
+
+/// A view that counts the scans made through it.
+struct Scans<'a> {
+    inner: &'a dyn ReadView,
+    count: std::sync::atomic::AtomicUsize,
+}
+
+impl ReadView for Scans<'_> {
+    fn revision(&self) -> Revision {
+        self.inner.revision()
+    }
+
+    fn get(&self, table: &TableName, key: &[u8]) -> Result<Option<Versioned>, StoreError> {
+        self.inner.get(table, key)
+    }
+
+    fn scan(
+        &self,
+        table: &TableName,
+        range: KeyRange,
+        limit: usize,
+        reverse: bool,
+    ) -> Result<Vec<(bytes::Bytes, Versioned)>, StoreError> {
+        self.count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.inner.scan(table, range, limit, reverse)
+    }
+
+    fn counter(&self, counter: &CounterKey) -> Result<u64, StoreError> {
+        self.inner.counter(counter)
+    }
+}
+
+/// P1-5: no kinds, no jobs, and no scan.
+#[tokio::test]
+async fn open_jobs_of_no_kind_is_empty_without_a_scan() {
+    let t = TestEngine::new();
+    submitted(&t, &K1).await;
+    submitted(&t, &K2).await;
+    let view = t.store.read(ReadConsistency::Local).await.expect("view");
+    let scans = Scans {
+        inner: view.as_ref(),
+        count: std::sync::atomic::AtomicUsize::new(0),
+    };
+    let open = open_jobs(&scans, &[]).expect("open jobs");
+    let scanned = scans.count.load(std::sync::atomic::Ordering::SeqCst);
+    assert_eq!((open.len(), scanned), (0, 0), "jobs and scans");
+}
+
+// --- `submit_with_id` (rows P1-7 to P1-10b) ----------------------------------------------
+
+fn keyed(t: &TestEngine, key: &str) -> RequestCtx {
+    t.ctx()
+        .with_idempotency(tenko_core::IdempotencyKey::new(key).expect("key"))
+}
+
+fn is_precondition(result: &Result<JobId, JobError>) -> bool {
+    matches!(
+        result,
+        Err(JobError::Store(StoreError::PreconditionFailed(_)))
+    )
+}
+
+/// P1-7: the job with the caller's id, its preview and index rows and the caller's writes,
+/// in one batch.
+#[tokio::test]
+async fn submit_with_id_writes_the_job_under_the_given_id_in_one_batch() {
+    let t = TestEngine::new();
+    let id = JobId::generate();
+    let job = spec(final_manual(None));
+    let before = t.revision();
+    let result = t
+        .engine
+        .submit_with_id(job.clone(), &t.ctx(), row_write(&t, b"run", None), id)
+        .await;
+    assert_eq!(result.ok(), Some(id), "the given id");
+    assert_eq!(t.revision(), Revision(before.0 + 1), "one batch");
+    let view = t.store.read(ReadConsistency::Local).await.expect("view");
+    let (stored, revision) = view.get_typed(&JOBS, &id).expect("read").expect("job");
+    assert_eq!(stored.spec, job);
+    assert_eq!(stored.state, JobState::Queued);
+    assert_eq!(revision, t.revision());
+    assert!(
+        view.get_typed(&PREVIEWS, &id).expect("read").is_some(),
+        "preview"
+    );
+    assert!(
+        (view
+            .get_typed(&BY_STATE, &(JobState::Queued, id))
+            .expect("read"))
+        .is_some(),
+        "state row"
+    );
+    for target in &job.targets {
+        assert!(
+            (view.get_typed(&BY_TARGET, &(*target, id)).expect("read")).is_some(),
+            "target row"
+        );
+    }
+    assert_eq!(row(&t, b"run").await, Some(revision), "the caller's write");
+}
+
+/// P1-8: an id that names a job already is refused, and nothing is written.
+#[tokio::test]
+async fn submit_with_id_of_an_existing_job_writes_nothing() {
+    let t = TestEngine::new();
+    let id = t
+        .engine
+        .submit(spec(final_manual(None)), &t.ctx())
+        .await
+        .expect("submit");
+    let job = t.engine.job(id).await.expect("job");
+    let before = t.revision();
+    let result = t
+        .engine
+        .submit_with_id(
+            spec(final_manual(None)),
+            &t.ctx(),
+            row_write(&t, b"run", None),
+            id,
+        )
+        .await;
+    assert!(is_precondition(&result), "{result:?}");
+    assert_eq!(t.revision(), before, "nothing written");
+    assert_eq!(row(&t, b"run").await, None);
+    assert_eq!(t.engine.job(id).await.expect("job"), job);
+}
+
+/// P1-9: a failed precondition of the caller's writes: no job, no write.
+#[tokio::test]
+async fn submit_with_id_with_a_failed_precondition_writes_nothing() {
+    let t = TestEngine::new();
+    let id = JobId::generate();
+    let before = t.revision();
+    let result = t
+        .engine
+        .submit_with_id(
+            spec(final_manual(None)),
+            &t.ctx(),
+            row_write(&t, b"run", Some(Revision(999))),
+            id,
+        )
+        .await;
+    assert!(is_precondition(&result), "{result:?}");
+    assert_eq!(t.revision(), before, "nothing written");
+    assert!(
+        matches!(t.engine.job(id).await, Err(JobError::NotFound(_))),
+        "no job"
+    );
+}
+
+/// P1-10: an idempotency key is refused as an invalid request (`jobs.spec.invalid`, 400),
+/// recorded or not: a replay would answer another job than the one the writes name.
+#[tokio::test]
+async fn submit_with_id_refuses_an_idempotency_key() {
+    let t = TestEngine::new();
+    let cx = keyed(&t, "start-1");
+    for recorded in [false, true] {
+        if recorded {
+            t.engine
+                .submit(spec(final_manual(None)), &cx)
+                .await
+                .expect("submit");
+        }
+        let id = JobId::generate();
+        let before = t.revision();
+        let result = t
+            .engine
+            .submit_with_id(
+                spec(final_manual(None)),
+                &cx,
+                row_write(&t, b"run", None),
+                id,
+            )
+            .await;
+        let refusal = result
+            .as_ref()
+            .err()
+            .map(|error| (code(error), error.http_status()));
+        assert_eq!(
+            refusal,
+            Some(("jobs.spec.invalid".to_owned(), 400)),
+            "recorded {recorded}: {result:?}"
+        );
+        assert_eq!(t.revision(), before, "recorded {recorded}: nothing written");
+        assert!(
+            matches!(t.engine.job(id).await, Err(JobError::NotFound(_))),
+            "recorded {recorded}: no job"
+        );
+    }
+}
+
+/// P1-10b: `submit_with` keeps its replay: the same subject and key answer the first job,
+/// and the second call's writes are not written.
+#[tokio::test]
+async fn submit_with_replays_a_recorded_key_and_writes_nothing() {
+    let t = TestEngine::new();
+    let cx = keyed(&t, "start-2");
+    let first = t
+        .engine
+        .submit_with(spec(final_manual(None)), &cx, row_write(&t, b"first", None))
+        .await
+        .expect("submit");
+    let before = t.revision();
+    let again = t
+        .engine
+        .submit_with(spec(final_manual(None)), &cx, row_write(&t, b"again", None))
+        .await
+        .expect("replay");
+    assert_eq!(again, first);
+    assert_eq!(t.revision(), before, "nothing written");
+    assert_eq!(row(&t, b"again").await, None);
 }

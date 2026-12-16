@@ -1403,6 +1403,77 @@ async fn a_run_with_an_open_takeover_job_is_busy() {
         .assert_status(204);
 }
 
+/// Row P1-6 of the job-kind contract: with open takeover and revert jobs of two runs and a
+/// person's takeover job, the close of one run names that run's open jobs only, by state
+/// order and then by id (`jobs.by_state`): its queued revert before its waiting takeover.
+#[tokio::test]
+async fn a_close_names_only_its_own_runs_open_jobs_in_state_order() {
+    use tenko_jobs::{
+        JobEngine, JobSpec, JobState, ManualStep, ManualTask,
+        tables::{BY_STATE, JOBS},
+    };
+    use tenko_store::ReadViewExt as _;
+    let (env, admin, app) = served().await;
+    let run = delegated(&env, &admin, SCRIPT).await.delegation;
+    let person = env
+        .ctx_for(&tenko_core::Credentials::Session(admin.clone()))
+        .await
+        .expect("the administrator");
+    let session = |delegation| {
+        tenko_core::RequestCtx::new(tenko_core::Principal::User {
+            id: tenko_core::UserId::generate(),
+            session: tenko_core::SessionId::generate(),
+            strength: tenko_core::AuthStrength::Password,
+            delegation: Some(delegation),
+        })
+    };
+    let (ours, other) = (session(run), session(tenko_core::DelegationId::generate()));
+    let engine = JobEngine::new(env.store.clone(), tenko_jobs::EngineConfig::default());
+    let submit = |kind: &'static str, cx| {
+        let task = ManualTask {
+            instruction: tenko_core::MessageKey::from_static("migrate.test.step"),
+            args: std::collections::BTreeMap::new(),
+            undo: None,
+        };
+        let spec = JobSpec {
+            kind: tenko_jobs::JobKind::from_static(kind),
+            title: tenko_core::MessageKey::from_static("migrate.test.title"),
+            targets: Vec::new(),
+            steps: vec![ManualStep::spec(&task, None).expect("task encodes")],
+            timeout: Duration::from_secs(3_600),
+            group: None,
+            group_limit: None,
+            idempotency: None,
+            node: None,
+        };
+        let engine = engine.clone();
+        async move { engine.submit(spec, cx).await.expect("submit") }
+    };
+    let takeover = submit("migrate.takeover", &ours).await;
+    submit("migrate.takeover", &other).await;
+    let revert = submit("migrate.takeover.revert", &ours).await;
+    submit("migrate.takeover.revert", &other).await;
+    submit("migrate.takeover", &person).await;
+    // The run's takeover waits: its record and its state row as a transition leaves them.
+    let view = env
+        .store
+        .read(tenko_store::ReadConsistency::Local)
+        .await
+        .expect("a view");
+    let (mut job, _) = (view.get_typed(&JOBS, &takeover).expect("read")).expect("the job");
+    let mut wait = tenko_store::WriteBatch::new(person.principal.clone(), Timestamp::now());
+    wait.delete_typed(&BY_STATE, &(job.state, takeover));
+    job.state = JobState::Waiting;
+    wait.put_typed(&JOBS, &takeover, &job).expect("encode");
+    wait.put_typed(&BY_STATE, &(JobState::Waiting, takeover), &())
+        .expect("encode");
+    env.store.propose(wait).await.expect("the wait");
+    let close = format!("/migrate/runs/{run}/close");
+    let busy = send(&app, from(SCRIPT, "POST", &close, Cookie(&admin), None)).await;
+    busy.assert_problem(409, "migrate.run.busy");
+    assert_eq!(busy.body["params"]["jobs"], format!("{revert},{takeover}"));
+}
+
 mod mirrors;
 mod prepare;
 mod window;

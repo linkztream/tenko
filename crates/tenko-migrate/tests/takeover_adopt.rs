@@ -2005,3 +2005,19 @@ async fn check_refuses_a_zone_outside_the_targets() {
     );
     let _ = IpAddr::from(ip(1));
 }
+
+/// Row P1-1 of the job-kind contract: the takeover's job kinds have one home in tenko-core,
+/// which other packages read without depending on this one, and keep their values.
+#[test]
+fn the_takeover_job_kinds_are_the_core_values() {
+    use tenko_core::migrate::jobs;
+    use tenko_migrate::takeover::revert::REVERT_JOB;
+    assert_eq!(
+        (job::TAKEOVER_JOB, REVERT_JOB),
+        (jobs::TAKEOVER, jobs::REVERT)
+    );
+    assert_eq!(
+        (jobs::TAKEOVER, jobs::REVERT),
+        ("migrate.takeover", "migrate.takeover.revert")
+    );
+}
