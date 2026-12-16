@@ -474,7 +474,7 @@ Describe 'The skipped list and the one question' {
         $run = Invoke-WindowRun
         $run.Exit | Should -Be 3 -Because $run.Text
         @($script:world.calls | Where-Object { $_ -like 'tenko|skipped *' -and $_ -match 'code=migrate\.skip\.owned_other' -and $_ -notmatch 'cursor=' }).Count | Should -Be 2
-        foreach ($n in 1..3) { (Get-Prompt "host-$n").Count | Should -Be 1 }
+        foreach ($n in 1..3) { @(Get-Prompt "host-$n").Count | Should -Be 1 }
     }
 
     It 'cancels every job and stops with exit 2 when the node refuses a cursor twice' {
