@@ -1394,6 +1394,7 @@ fn a_disabled_scope_of_a_live_network_gives_its_ddns_settings_apart_and_is_not_s
         enabled: true,
         ..DdnsPolicy::default()
     };
+    let shared = SharedNetworkId::generate();
     let scope = data.scopes.get_mut(&id).expect("scope");
     scope.enabled = false;
     scope.ddns = ddns.clone();
@@ -1413,6 +1414,7 @@ fn a_disabled_scope_of_a_live_network_gives_its_ddns_settings_apart_and_is_not_s
         );
         data.prefixes.insert(row.id, row);
     }
+    data.scopes.get_mut(&id).expect("scope").shared_network = Some(shared);
     // The DHCPv4 domain from the server's level, the DHCPv6 one from the scope's own.
     let v4_domain = OptionValue::v4(15, b"lan.example.test".to_vec());
     let v6_domain = OptionValue {
@@ -1444,7 +1446,7 @@ fn a_disabled_scope_of_a_live_network_gives_its_ddns_settings_apart_and_is_not_s
             ddns: ddns.clone(),
             domain: Some(v4_domain),
             network: data.prefixes[&id].cidr,
-            shared_network: None,
+            shared_network: Some(shared),
         })
     );
     assert_eq!(

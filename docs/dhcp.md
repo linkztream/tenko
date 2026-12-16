@@ -185,7 +185,7 @@ A scope serves exactly one IPAM prefix of role network and is keyed by it; `POST
 
 | Setting | Default | Notes |
 |---|---|---|
-| `enabled` | true | a disabled scope stays in the store and is not served; its leases keep the DNS names they hold until they end (section 13.3). A client with an address of a disabled scope of a shared network gets no NAK on the link of an enabled sibling: its INIT-REBOOT, its REBINDING and its INFORM through the relay are ignored (section 9.2), so it keeps a lease another server may hold and moves when that lease ends. To move such clients at once, delete the scope, or shorten its lease time before you disable it |
+| `enabled` | true | a disabled scope stays in the store and is not served; its leases keep the DNS names they hold until they end (section 13.3). A client with an address of a disabled scope of a shared network gets no NAK on the link of an enabled sibling: its INIT-REBOOT, its REBINDING and its INFORM through the relay are ignored (section 9.2), so it keeps a lease another server may hold and moves when that lease ends; such a request counts as `ignored` in the request counter and leaves no log line. To move such clients at once, delete the scope, or shorten its lease time before you disable it |
 | `lease` | the server's | `default_secs`, `min_secs`, `max_secs`, optional `t1_secs` and `t2_secs` (half and seven eighths when absent); `0 < min <= default <= max <= one year`, `t1 < t2 < default` |
 | `authoritative` | the server's (true) | NAK for addresses of other networks |
 | `server_id` | the listener's address | of the prefix's family |
