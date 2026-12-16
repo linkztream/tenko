@@ -469,7 +469,7 @@ impl Ready {
     async fn window_jobs(&self) -> Vec<tenko_core::JobId> {
         let view = self.view().await;
         let (row, _) = (view.get_typed(&RUNS, &self.run).expect("read")).expect("the run");
-        row.window.expect("the window").jobs
+        row.window.map(|window| window.jobs).unwrap_or_default()
     }
 }
 
