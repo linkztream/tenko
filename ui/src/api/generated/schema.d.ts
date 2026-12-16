@@ -26663,7 +26663,7 @@ export interface components {
             scope?: string | null;
             /** @description Whether Tenko's scope is switched on; null when its row is gone. */
             scope_enabled?: boolean | null;
-            /** @description The job's state, or `missing` when its record is gone or cannot be read. */
+            /** @description The job's state, or `missing` when its record is gone or cannot be read (a warning). */
             state: string;
             /**
              * Format: int32
@@ -47372,6 +47372,15 @@ export interface operations {
             };
             /** @description The takeover job's steps do not run on this node (`sys.not_implemented`) */
             501: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description The node's clock is held (`sys.clock.held`) */
+            503: {
                 headers: {
                     [name: string]: unknown;
                 };

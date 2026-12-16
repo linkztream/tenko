@@ -90,7 +90,7 @@ use tenko_migrate::mirror::{
 };
 use tenko_migrate::takeover::{
     silence::Silence,
-    start::{Entry, Skipped, plan_start, run_view},
+    start::{Entry, Skipped, Started, plan_start, run_view},
 };
 use tenko_store::{ReadConsistency, ReadViewExt as _};
 use utoipa::{IntoParams, ToSchema};
@@ -177,18 +177,6 @@ pub struct LossAckResult {
     pub acks: Vec<LossAck>,
     /// The revision that committed them.
     pub revision: tenko_core::Revision,
-}
-
-/// The answer of the prepare, the takeover and the revert: the job that runs it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
-pub struct ScopeJobStarted {
-    /// The job.
-    pub job: JobId,
-    /// The mirror.
-    pub mirror: MirrorId,
-    /// The scope.
-    #[schema(value_type = String, example = "192.0.2.0/24")]
-    pub scope: IpNet,
 }
 
 /// A takeover record (`GET /migrate/takeovers`, `GET /migrate/takeovers/{id}`), without the
@@ -1199,88 +1187,10 @@ pub struct RunView {
     pub plan: TakeoverPlan,
     /// One entry per takeover job of the window, in the window's order (at most one per plan
     /// scope); empty before the start.
-    #[schema(value_type = Vec<WindowJobView>)]
     pub takeover: Vec<Entry>,
     /// What the window's adoptions skipped; null before a window job's adoption (step index 2)
     /// is done.
-    #[schema(value_type = Option<WindowSkipped>)]
     pub skipped: Option<Skipped>,
-}
-
-/// One takeover job of a run's window as `GET /migrate/runs/{id}` shows it.
-#[derive(ToSchema)]
-#[allow(
-    dead_code,
-    reason = "the schema of an answer that tenko-migrate serializes"
-)]
-pub struct WindowJobView {
-    /// The scope; null without the job's record.
-    #[schema(value_type = Option<String>, example = "192.0.2.0/24")]
-    scope: Option<IpNet>,
-    /// The job.
-    job: JobId,
-    /// The job's state, or `missing` when its record is gone or cannot be read.
-    state: String,
-    /// The index, from 0, of the first step that is not done (0 the check, 1 the wait for
-    /// the push, 2 the adoption, 3 the silence); null once the job is final.
-    step: Option<u16>,
-    /// Whether a cancel was asked for.
-    cancel_requested: Option<bool>,
-    /// The code of the job's error.
-    error_code: Option<String>,
-    /// The job's own deadline (its first step's start plus its timeout); null before its
-    /// first step starts.
-    deadline: Option<Timestamp>,
-    /// The state of this job's takeover record; null before the silencing notice.
-    row_state: Option<TakeoverState>,
-    /// That record's counts.
-    counts: Option<TakeoverCounts>,
-    /// Whether Tenko's scope is switched on; null when its row is gone.
-    scope_enabled: Option<bool>,
-    /// Once the record is `done`: the newest client transaction this node answered in the
-    /// scope more than 60 s after the commit; null before.
-    answered_at: Option<Timestamp>,
-}
-
-/// The items the window's adoptions skipped (`GET /migrate/runs/{id}`).
-#[derive(ToSchema)]
-#[allow(
-    dead_code,
-    reason = "the schema of an answer that tenko-migrate serializes"
-)]
-pub struct WindowSkipped {
-    /// The window jobs whose adoption (step index 2) is done.
-    jobs_done: usize,
-    /// The items those adoptions skipped.
-    total: usize,
-    /// Per skip code, the number of items; null while a job's causes are missing (shown as
-    /// "cause missing", never as none skipped).
-    by_code: Option<BTreeMap<String, usize>>,
-}
-
-/// What a start answers: every takeover job of the window (`POST /migrate/runs/{id}/takeover`).
-#[derive(ToSchema)]
-#[allow(
-    dead_code,
-    reason = "the schema of an answer that tenko-migrate serializes"
-)]
-pub struct WindowStarted {
-    /// Every job of the window, in its order.
-    jobs: Vec<WindowStartedJob>,
-}
-
-/// A takeover job of a window and its scope.
-#[derive(ToSchema)]
-#[allow(
-    dead_code,
-    reason = "the schema of an answer that tenko-migrate serializes"
-)]
-pub struct WindowStartedJob {
-    /// The scope.
-    #[schema(value_type = String, example = "192.0.2.0/24")]
-    scope: IpNet,
-    /// The job.
-    job: JobId,
 }
 
 /// What the silencing notice answers: the window's stored values.
@@ -1666,8 +1576,8 @@ const WINDOW_CALL_403: &str = "The principal lacks the scope `migrate.write`; a 
     params(("id" = String, Path, description = "Run identifier (UUID)")),
     security(("session" = [])),
     responses(
-        (status = 200, description = "Every plan scope had a window job: nothing was started; the window's jobs", body = WindowStarted),
-        (status = 202, description = "Jobs were started; every job of the window", body = WindowStarted),
+        (status = 200, description = "Every plan scope had a window job: nothing was started; the window's jobs", body = Started),
+        (status = 202, description = "Jobs were started; every job of the window", body = Started),
         (status = 400, description = "The request is malformed or has a body (`sys.invalid_request`)", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 401, description = "No valid session", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 403, description = WINDOW_CALL_403, body = ProblemDetails, content_type = "application/problem+json"),
@@ -1767,7 +1677,8 @@ async fn notice_run_window(
         (status = 403, description = WINDOW_CALL_403, body = ProblemDetails, content_type = "application/problem+json"),
         (status = 404, description = "No such open run, or not the session's own (`migrate.run.not_found`)", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 409, description = "The silence call's refusals, each unchanged: no notice, a record not `silencing`, a job not waiting, or a scope, zone or record changed (`migrate.takeover.state`); the pushes are no evidence (`migrate.takeover.no_final_push`, `params.reason`); an absent lease or a new skip (`migrate.takeover.absent`, `migrate.takeover.skips`); the engine's refusals of the commit (`jobs.step.deadline_passed`, `jobs.timeout`)", body = ProblemDetails, content_type = "application/problem+json"),
-        (status = 501, description = "The takeover job's steps do not run on this node (`sys.not_implemented`)", body = ProblemDetails, content_type = "application/problem+json")
+        (status = 501, description = "The takeover job's steps do not run on this node (`sys.not_implemented`)", body = ProblemDetails, content_type = "application/problem+json"),
+        (status = 503, description = "The node's clock is held (`sys.clock.held`)", body = ProblemDetails, content_type = "application/problem+json")
     )
 )]
 async fn silence_run_window(

@@ -26470,6 +26470,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "The node's clock is held (`sys.clock.held`)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
           }
         },
         "security": [
@@ -93166,7 +93176,7 @@
           },
           "state": {
             "type": "string",
-            "description": "The job's state, or `missing` when its record is gone or cannot be read."
+            "description": "The job's state, or `missing` when its record is gone or cannot be read (a warning)."
           },
           "step": {
             "type": [

@@ -50,6 +50,7 @@ use tenko_ipam::{
 use tenko_jobs::{Job, JobEngine, JobError, JobState, StepState, tables::JOBS};
 use tenko_store::{KeyRange, ReadConsistency, ReadView, ReadViewExt as _, StoreError, WriteBatch};
 use tokio::sync::Mutex;
+use utoipa::ToSchema;
 
 use super::{
     check,
@@ -115,22 +116,24 @@ pub fn window_conflict(
     Ok(reason.map(|reason| Conflict { reason, job: None }))
 }
 
-/// A window job and its scope.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+/// A takeover job of a window and its scope.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
+#[schema(as = WindowStartedJob)]
 pub struct WindowJob {
     /// The scope.
+    #[schema(value_type = String, example = "192.0.2.0/24")]
     pub scope: IpNet,
     /// The job.
     pub job: JobId,
 }
 
-/// What a start answers: every window job in the window's order, and how many of them this
-/// start submitted (202 when any, else 200).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+/// What a start answers: every takeover job of the window (`POST /migrate/runs/{id}/takeover`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
+#[schema(as = WindowStarted)]
 pub struct Started {
-    /// Every window job.
+    /// Every job of the window, in its order.
     pub jobs: Vec<WindowJob>,
-    /// The jobs this start submitted.
+    /// The jobs this start submitted (202 when any, else 200); not sent.
     #[serde(skip)]
     pub submitted: usize,
 }
@@ -416,31 +419,37 @@ fn conflict() -> CodedError {
         .with_param("reason", "window")
 }
 
-/// One window job as the run's view shows it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+/// One takeover job of a run's window as `GET /migrate/runs/{id}` shows it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
+#[schema(as = WindowJobView)]
 pub struct Entry {
-    /// The scope; none without a readable record of the job.
+    /// The scope; null without the job's record.
+    #[schema(value_type = Option<String>, example = "192.0.2.0/24")]
     pub scope: Option<IpNet>,
     /// The job.
     pub job: JobId,
-    /// The job's state; `missing` without a readable record (a warning).
+    /// The job's state, or `missing` when its record is gone or cannot be read (a warning).
     #[serde(serialize_with = "state_or_missing")]
+    #[schema(value_type = String)]
     pub state: Option<JobState>,
-    /// The index, from 0, of the first step not done; none once the job is final.
+    /// The index, from 0, of the first step that is not done (0 the check, 1 the wait for
+    /// the push, 2 the adoption, 3 the silence); null once the job is final.
     pub step: Option<u16>,
     /// Whether a cancel was asked for.
     pub cancel_requested: Option<bool>,
     /// The code of the job's error.
     pub error_code: Option<String>,
-    /// The job's own deadline, once its first step started.
+    /// The job's own deadline (its first step's start plus its timeout); null before its
+    /// first step starts.
     pub deadline: Option<Timestamp>,
-    /// The state of this job's takeover row, once the notice wrote it.
+    /// The state of this job's takeover record; null before the silencing notice.
     pub row_state: Option<TakeoverState>,
-    /// That row's counts.
+    /// That record's counts.
     pub counts: Option<TakeoverCounts>,
-    /// Whether Tenko's scope is switched on; none when its row is gone.
+    /// Whether Tenko's scope is switched on; null when its row is gone.
     pub scope_enabled: Option<bool>,
-    /// The newest client transaction this node answered in the scope after the commit.
+    /// Once the record is `done`: the newest client transaction this node answered in the
+    /// scope more than 60 s after the commit; null before.
     pub answered_at: Option<Timestamp>,
 }
 
@@ -456,14 +465,16 @@ fn state_or_missing<S: Serializer>(state: &Option<JobState>, out: S) -> Result<S
     }
 }
 
-/// The items the window's adoptions skipped.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+/// The items the window's adoptions skipped (`GET /migrate/runs/{id}`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
+#[schema(as = WindowSkipped)]
 pub struct Skipped {
     /// The window jobs whose adoption (step index 2) is done.
     pub jobs_done: usize,
-    /// Their skipped items.
+    /// The items those adoptions skipped.
     pub total: usize,
-    /// Per skip code, the number of items; none while a job's causes are missing.
+    /// Per skip code, the number of items; null while a job's causes are missing (shown as
+    /// "cause missing", never as none skipped).
     pub by_code: Option<BTreeMap<String, usize>>,
 }
 
