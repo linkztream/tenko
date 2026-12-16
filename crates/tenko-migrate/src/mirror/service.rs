@@ -1142,9 +1142,10 @@ impl MirrorService {
             for key in Self::acks(view, id)?.into_keys() {
                 batch.delete_typed(&tables::LOSS_ACKS, &(id, key));
             }
+            // Before the account's removal, which measures the batch with this record in it.
+            batch.audit(draft);
             self.auth
                 .stage_mirror_account_removal(ctx, view, batch, mirror.account)?;
-            batch.audit(draft);
             Ok(())
         })
         .await?;

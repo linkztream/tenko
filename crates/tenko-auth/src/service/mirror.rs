@@ -181,7 +181,8 @@ impl AuthService {
     }
 
     /// Stages the removal of the mirror's account with every token and grant it holds; an
-    /// account that is gone already stages nothing.
+    /// account that is gone already stages nothing. Stage every other write of `batch`, its
+    /// audit record among them, before: the removal measures the batch with them.
     ///
     /// # Errors
     ///

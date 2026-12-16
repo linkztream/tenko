@@ -178,7 +178,30 @@ impl Lab {
     /// A lab whose mirror service writes to the store `store` makes of the environment's.
     async fn over(store: impl FnOnce(Arc<dyn Store>) -> Arc<dyn Store>) -> Self {
         let (env, session) = TestEnv::installed(Profile::Home).await;
-        let admin = env.session_ctx(&session).await.expect("a session");
+        Self::on(env, &session, store).await
+    }
+
+    /// A lab whose one store holds batches of at most `max_batch_bytes`.
+    async fn small(max_batch_bytes: usize) -> Self {
+        let store = Arc::new(MemStore::new(MemStoreConfig {
+            coalescer: CoalescerConfig {
+                max_batch_bytes,
+                ..CoalescerConfig::default()
+            },
+            ..MemStoreConfig::default()
+        }));
+        let vault = Arc::new(tenko_vault::MemVault::with_store(Arc::clone(&store)));
+        let env = TestEnv::over(store, vault).await;
+        let session = env.setup(Profile::Home).await.expect("setup");
+        Self::on(env, &session, |store| store).await
+    }
+
+    async fn on(
+        env: TestEnv,
+        session: &tenko_auth::NewSession,
+        store: impl FnOnce(Arc<dyn Store>) -> Arc<dyn Store>,
+    ) -> Self {
+        let admin = env.session_ctx(session).await.expect("a session");
         let base: Arc<dyn Store> = env.store.clone();
         let service = service_on(store(base), &env);
         let (item, _) = service
@@ -1590,6 +1613,62 @@ async fn a_snapshot_the_store_cannot_hold_is_too_large() {
     assert_eq!(
         (error.code(), error.http_status()),
         ("migrate.mirror.too_large", 413)
+    );
+}
+
+/// The deletion of a mirror measures its own audit record with the removal of its account's
+/// grants: with grants that fill the batch to its limit, an override's long reason still
+/// fits, and the delete commits.
+#[tokio::test]
+async fn a_mirror_deletion_with_a_long_reason_fits_beside_its_accounts_grants() {
+    use tenko_auth::{
+        model::{GRANTS, GrantId, GrantRecord},
+        roles::RoleName,
+    };
+    let lab = Lab::small(64 * 1024).await;
+    let Principal::Token { owner: account, .. } = lab.pusher.principal else {
+        panic!("the pusher is a token");
+    };
+    let row = |parent: Option<GrantId>| GrantRecord {
+        id: GrantId::generate(),
+        subject: account,
+        role: RoleName::Viewer,
+        scope: tenko_core::ScopeRule::Vrf(tenko_core::VrfId::generate()),
+        delegable: false,
+        granted_by: None,
+        granted_at: lab.env.now(),
+        parent,
+    };
+    // Grants the account holds, whose deletes and names take more than half the batch, and
+    // rows not in force that fill the rest.
+    let rows: Vec<GrantRecord> = (0..800)
+        .map(|_| row(None))
+        .chain((0..300).map(|_| row(Some(GrantId::generate()))))
+        .collect();
+    for chunk in rows.chunks(200) {
+        let mut batch = WriteBatch::new(
+            Principal::system(tenko_core::SystemComponent::Auth),
+            lab.env.now(),
+        );
+        for row in chunk {
+            batch.put_typed(&GRANTS, &row.id, row).expect("encode");
+        }
+        lab.env.store.propose(batch).await.expect("the rows");
+    }
+    lab.service
+        .delete_overriding(&lab.admin, lab.id, &"r".repeat(2_000))
+        .await
+        .expect("the delete fits its batch");
+    let view = lab
+        .env
+        .store
+        .read(ReadConsistency::Local)
+        .await
+        .expect("view");
+    assert!(
+        view.get_typed(&tables::MIRRORS, &lab.id)
+            .expect("row")
+            .is_none()
     );
 }
 
