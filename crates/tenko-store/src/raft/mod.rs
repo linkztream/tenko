@@ -143,7 +143,7 @@ use tokio::{
 use tracing::{Instrument as _, field::Empty};
 
 use self::{
-    coalescer::{CoalescerStats, Hold, Queued, Refused},
+    coalescer::{Claim, CoalescerStats, Hold, Queued, Refused},
     confirm::{Confirmation, Confirmer},
     fsync::FsyncProbe,
     leadership::LeadershipState,
@@ -1284,7 +1284,12 @@ impl RaftStore {
         }
         inner.admit(&decoded).map_err(ForwardError::Store)?;
         match inner
-            .queue_local(ProposedBatch { batch, fingerprint }, false, None)
+            .queue_local(
+                ProposedBatch { batch, fingerprint },
+                false,
+                None,
+                Instant::now() + inner.config.write_timeout,
+            )
             .await
         {
             Ok(committed) => Ok(committed),
@@ -1633,12 +1638,16 @@ impl RaftStore {
         if inner.closed.swap(true, Ordering::SeqCst) {
             return Ok(());
         }
-        // Close the queue: the coalescer proposes what is queued and ends.
+        // Close the queue: the coalescer proposes what is queued, waits for the answers of
+        // what it claimed and ends.
         drop(lock(&inner.queue).take());
         let coalescer = lock(&inner.tasks).drain(..).collect::<Vec<_>>();
         let mut handles = coalescer.into_iter();
-        if let Some(coalescer) = handles.next() {
-            let _ = tokio::time::timeout(inner.config.write_timeout, coalescer).await;
+        if let Some(mut coalescer) = handles.next() {
+            let _ = tokio::time::timeout(inner.config.write_timeout, &mut coalescer).await;
+            // Past the close wait nothing more is claimed: what is still queued is answered
+            // `ShuttingDown` and never applied.
+            coalescer.abort();
         }
         for task in handles {
             task.abort();
@@ -1921,14 +1930,16 @@ impl Inner {
 
     /// Queues an encoded batch to this node's coalescer and waits for its answer, in the
     /// span `tenko.store.coalesce` (from the enqueue to the commit notification).
-    /// `logged` fires at the entry's Raft commit.
+    /// `logged` fires at the entry's Raft commit. One `deadline` covers the entry into the
+    /// queue and the answer ([`coalescer::await_answer`]).
     async fn queue_local(
         &self,
         batch: ProposedBatch,
         background: bool,
         logged: Option<oneshot::Sender<()>>,
+        deadline: Instant,
     ) -> Result<Committed, Refused> {
-        self.queue_and_wait(batch, background, logged)
+        self.queue_and_wait(batch, background, logged, deadline)
             .instrument(tracing::info_span!("tenko.store.coalesce"))
             .await
     }
@@ -1938,27 +1949,29 @@ impl Inner {
         batch: ProposedBatch,
         background: bool,
         logged: Option<oneshot::Sender<()>>,
+        deadline: Instant,
     ) -> Result<Committed, Refused> {
         let sender = lock(&self.queue)
             .clone()
             .ok_or(Refused::Store(StoreError::ShuttingDown))?;
         let (reply, answer) = oneshot::channel();
-        sender
-            .send(Queued {
-                batch,
-                reply,
-                background,
-                logged,
-                at: Instant::now(),
-            })
+        let claim = Claim::default();
+        let queued = Queued {
+            batch,
+            reply,
+            background,
+            logged,
+            at: Instant::now(),
+            claim: claim.clone(),
+        };
+        // A batch that did not enter the channel by its deadline was never queued.
+        tokio::time::timeout_at(deadline.into(), sender.send(queued))
             .await
+            .map_err(|_| Refused::Store(StoreError::Timeout))?
             .map_err(|_| Refused::Store(StoreError::ShuttingDown))?;
         drop(sender);
-        match tokio::time::timeout(self.config.write_timeout, answer).await {
-            Ok(Ok(result)) => result,
-            Ok(Err(_)) => Err(Refused::Store(StoreError::ShuttingDown)),
-            Err(_) => Err(Refused::Store(StoreError::Timeout)),
-        }
+        let close_wait = self.config.write_timeout;
+        coalescer::await_answer(answer, &claim, deadline, &self.closed, close_wait).await
     }
 
     /// Waits until the leader this node knows differs from `seen`, at most 100 ms and never
@@ -2091,7 +2104,10 @@ impl Inner {
                         batch: encoded.clone(),
                         fingerprint,
                     };
-                    match self.queue_local(batch, background, logged.take()).await {
+                    match self
+                        .queue_local(batch, background, logged.take(), deadline)
+                        .await
+                    {
                         Ok(committed) => return Ok(committed),
                         Err(Refused::Store(error)) => return Err(error),
                         // openraft refused the entry: nothing was appended.

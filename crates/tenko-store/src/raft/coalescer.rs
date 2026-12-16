@@ -28,10 +28,18 @@
 //! entry learns it as [`Refused::NotLeader`]: nothing was appended, so the store forwards
 //! the batch to the new leader. A hand-over of leadership holds the coalescer
 //! ([`Hold`]) so that no entry refreshes the followers' leader lease meanwhile.
+//!
+//! Each queued batch has one deadline for its entry into the channel and its answer
+//! ([`await_answer`]) and one atomic state ([`Claim`]): the coalescer claims it when it
+//! packs it, or its waiter withdraws it at the deadline, never both. A withdrawn batch is
+//! dropped and never applied; a claimed one gets [`SETTLE`] more for its answer.
 
 use std::{
     collections::VecDeque,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU8, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -64,6 +72,65 @@ pub(crate) struct Queued {
     pub(crate) logged: Option<oneshot::Sender<()>>,
     /// When the batch was queued.
     pub(crate) at: Instant,
+    pub(crate) claim: Claim,
+}
+
+/// A queued batch's one state: queued, then claimed by the coalescer as it packs the batch
+/// or withdrawn by its waiter at the deadline. Only the first of the two takes effect.
+#[derive(Clone, Default)]
+pub(crate) struct Claim(Arc<AtomicU8>);
+
+impl Claim {
+    const CLAIMED: u8 = 1;
+    const WITHDRAWN: u8 = 2;
+
+    fn take(&self, to: u8) -> bool {
+        self.0
+            .compare_exchange(0, to, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+
+    /// Claims the batch for an entry; `false` when its waiter withdrew it.
+    pub(crate) fn claim(&self) -> bool {
+        self.take(Self::CLAIMED)
+    }
+
+    /// Withdraws the batch; `false` when the coalescer claimed it.
+    pub(crate) fn withdraw(&self) -> bool {
+        self.take(Self::WITHDRAWN)
+    }
+
+    fn withdrawn(&self) -> bool {
+        self.0.load(Ordering::Acquire) == Self::WITHDRAWN
+    }
+}
+
+/// How long a waiter waits past its deadline for a batch the coalescer claimed: one
+/// entry's fsync and apply.
+pub(crate) const SETTLE: Duration = Duration::from_secs(2);
+
+/// Waits for a queued batch's answer until `deadline`. A batch not claimed by then is
+/// withdrawn (`Timeout`, never applied); a claimed one gets [`SETTLE`] more, after which
+/// its outcome is unknown (`Timeout`). While the store closes (`closed`) no waiter
+/// withdraws: the close hands over what is queued within its own wait (`close_wait`).
+pub(crate) async fn await_answer(
+    mut answer: oneshot::Receiver<Result<Committed, Refused>>,
+    claim: &Claim,
+    deadline: Instant,
+    closed: &AtomicBool,
+    close_wait: Duration,
+) -> Result<Committed, Refused> {
+    let shut = || Err(Refused::Store(StoreError::ShuttingDown));
+    let settle = match tokio::time::timeout_at(deadline.into(), &mut answer).await {
+        Ok(answered) => return answered.unwrap_or_else(|_| shut()),
+        Err(_) if closed.load(Ordering::SeqCst) => close_wait + SETTLE,
+        Err(_) if claim.withdraw() => return Err(Refused::Store(StoreError::Timeout)),
+        Err(_) => SETTLE,
+    };
+    match tokio::time::timeout(settle, answer).await {
+        Ok(answered) => answered.unwrap_or_else(|_| shut()),
+        Err(_) => Err(Refused::Store(StoreError::Timeout)),
+    }
 }
 
 /// The encoded bytes of background batches an entry with foreground batches may carry: one
@@ -99,8 +166,11 @@ impl Waiting {
     }
 
     /// The batches of the next entry (at least one when any waits): the foreground ones in
-    /// order within the bound, then the background share.
+    /// order within the bound, then the background share. Withdrawn batches are dropped.
     pub(crate) fn next_entry(&mut self, config: &CoalescerConfig) -> Vec<Queued> {
+        self.foreground.retain(|queued| !queued.claim.withdrawn());
+        self.background
+            .retain(|(_, queued)| !queued.claim.withdrawn());
         let max_batches = config.max_batches_per_entry.max(1);
         let mut entry: Vec<Queued> = Vec::new();
         let mut bytes = 0;
@@ -190,14 +260,19 @@ async fn run(
     tracker: Arc<Tracker>,
 ) {
     let mut seq = 0_u64;
-    let inflight = Arc::new(Semaphore::new(config.max_inflight_entries.max(1)));
+    let entries = config.max_inflight_entries.max(1);
+    let inflight = Arc::new(Semaphore::new(entries));
     let mut waiting = Waiting::default();
     loop {
         if waiting.is_empty() {
-            match queue.recv().await {
-                Some(first) => waiting.push(first),
-                None => return,
-            }
+            let Some(first) = queue.recv().await else {
+                // Closed and drained: end once every claimed batch has its answer.
+                let _ = inflight
+                    .acquire_many(u32::try_from(entries).unwrap_or(u32::MAX))
+                    .await;
+                return;
+            };
+            waiting.push(first);
         }
         let Ok(permit) = Arc::clone(&inflight).acquire_owned().await else {
             fail(waiting.drain(), &Refused::Store(StoreError::ShuttingDown));
@@ -213,10 +288,15 @@ async fn run(
                 Err(_) => break,
             }
         }
-        let entry = waiting.next_entry(&config);
+        let mut entry = waiting.next_entry(&config);
+        // Claimed before the entry goes to openraft; a batch withdrawn meanwhile stays out.
+        entry.retain(|queued| queued.claim.claim());
         stats
             .waiting
             .store(waiting.len(), std::sync::atomic::Ordering::Relaxed);
+        if entry.is_empty() {
+            continue;
+        }
 
         stats
             .entries
@@ -344,6 +424,7 @@ mod tests {
             background,
             logged: None,
             at: Instant::now(),
+            claim: Claim::default(),
         }
     }
 
@@ -476,6 +557,91 @@ mod tests {
         tracker.committed(7);
         for signal in &mut signals {
             assert_eq!(signal.try_recv(), Ok(()), "each batch gets its own signal");
+        }
+    }
+
+    #[test]
+    fn a_withdrawn_batch_leaves_the_rest_of_its_entry_whole() {
+        let mut waiting = Waiting::default();
+        for (tag, background) in [(1, false), (2, false), (3, false), (4, true), (5, true)] {
+            let batch = queued(1_000, tag, background);
+            if tag % 2 == 0 {
+                assert!(batch.claim.withdraw());
+            }
+            waiting.push(batch);
+        }
+        let entry = waiting.next_entry(&ENTRY_BOUND);
+        assert_eq!(tags(&entry), [(1, false), (3, false), (5, true)]);
+        assert!(entry.iter().all(|queued| queued.claim.claim()));
+        assert!(waiting.is_empty(), "the withdrawn batches are dropped");
+    }
+
+    #[test]
+    fn a_claim_and_a_withdrawal_have_exactly_one_winner() {
+        for _ in 0..10_000 {
+            let claim = Claim::default();
+            let start = Arc::new(std::sync::Barrier::new(2));
+            let withdrawer = {
+                let (claim, start) = (claim.clone(), Arc::clone(&start));
+                std::thread::spawn(move || {
+                    start.wait();
+                    claim.withdraw()
+                })
+            };
+            start.wait();
+            let claimed = claim.claim();
+            let withdrawn = withdrawer.join().expect("the withdrawing thread");
+            assert_ne!(claimed, withdrawn, "exactly one of the two takes effect");
+            assert_eq!(claim.withdrawn(), withdrawn);
+        }
+    }
+
+    /// The deadline against the claim on a paused clock, so that no machine's pace decides
+    /// the order: the pack falls before, at and after the deadline, the apply takes up to
+    /// past the settle time. A batch answered `Timeout` is never applied while its waiter
+    /// waits, and every waiter is answered by its deadline plus the settle time.
+    #[tokio::test(start_paused = true)]
+    async fn a_batch_answered_timeout_is_never_applied_before_the_waiter_gave_up() {
+        let closed = AtomicBool::new(false);
+        for round in 0..10_000_u32 {
+            let (reply, answer) = oneshot::channel();
+            let claim = Claim::default();
+            // The paused clock is tokio's: the store's deadline is its `std` instant.
+            // test-lint: allow deadline the batch's deadline on a paused clock, not a wait
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(10);
+            let pack = Duration::from_micros(u64::from(round) * 2);
+            let apply = Duration::from_millis(u64::from(round % 3_001));
+            let packer = {
+                let claim = claim.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(pack).await;
+                    if !claim.claim() {
+                        return None;
+                    }
+                    tokio::time::sleep(apply).await;
+                    let committed = Committed {
+                        revision: tenko_core::Revision(u64::from(round)),
+                        audit: Vec::new(),
+                        replayed: false,
+                    };
+                    let _ = reply.send(Ok(committed));
+                    Some(tokio::time::Instant::now())
+                })
+            };
+            let outcome =
+                await_answer(answer, &claim, deadline.into_std(), &closed, Duration::ZERO).await;
+            assert!(
+                tokio::time::Instant::now() <= deadline + SETTLE,
+                "round {round}: answered late"
+            );
+            let applied = packer.await.expect("the packing task");
+            match (outcome, applied) {
+                (Ok(_), Some(_)) | (Err(Refused::Store(StoreError::Timeout)), None) => {}
+                (Err(Refused::Store(StoreError::Timeout)), Some(at)) => {
+                    assert!(at >= deadline + SETTLE, "round {round}: applied at {at:?}");
+                }
+                (outcome, applied) => panic!("round {round}: {outcome:?}, {applied:?}"),
+            }
         }
     }
 }
