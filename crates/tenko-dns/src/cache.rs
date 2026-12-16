@@ -1031,14 +1031,10 @@ impl Layout {
             }
             layout.smallest = layout.smallest.min(record.ttl);
             layout.data |= section == 0 && (record.rtype == qtype || qtype == types::ANY);
-            if section == 1 && record.rtype == TYPE_SOA && record.rdlen >= 20 {
-                let data = record.data(message);
-                let minimum = u32::from_be_bytes([
-                    data[data.len() - 4],
-                    data[data.len() - 3],
-                    data[data.len() - 2],
-                    data[data.len() - 1],
-                ]);
+            if section == 1
+                && record.rtype == TYPE_SOA
+                && let Some(minimum) = wire::soa_minimum(record.data(message))
+            {
                 layout.soa_ttl = Some(record.ttl.min(minimum));
             }
             layout.ttls.push(u16::try_from(record.fixed + 4).ok()?);
