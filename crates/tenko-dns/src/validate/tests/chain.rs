@@ -1202,14 +1202,13 @@ impl Authority for Gated {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_fetch_that_joined_a_resolution_another_quota_stopped_asks_again() {
-    // C13: the first client's clock stops the DS question it started; the second client,
-    // joined to it, is not stopped by that: it asks once more under its own quota.
-    use crate::recursion::{
-        KeyFetch, WorkBudget,
-        validator::{FetchError, Limit},
-    };
+/// A primed engine over the lab whose DS question for `example.test` is [`Gated`]: the
+/// engine, the gate and the flag of the first held question.
+async fn gated_engine() -> (
+    Arc<Engine<Gated>>,
+    Arc<tokio::sync::Semaphore>,
+    Arc<std::sync::atomic::AtomicBool>,
+) {
     let keys = LabKeys::new();
     let gate = Arc::new(tokio::sync::Semaphore::new(0));
     let arrived = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -1224,15 +1223,14 @@ async fn a_fetch_that_joined_a_resolution_another_quota_stopped_asks_again() {
         authority_port: 53,
         unwanted_flush: false,
     };
-    let infra = Arc::new(crate::infra::Infra::new(settings.recursion.infra));
-    let engine = Arc::new(Engine::new(
+    let engine = Engine::new(
         Gated {
             inner: Arc::new(lab(&keys, Variant::default())),
             held: name("example.test").to_wire(),
             gate: Arc::clone(&gate),
             arrived: Arc::clone(&arrived),
         },
-        Arc::clone(&infra) as Arc<dyn InfraCache>,
+        Arc::new(crate::infra::Infra::new(settings.recursion.infra)) as Arc<dyn InfraCache>,
         Arc::new(crate::infra::ServerTable::new(
             1_000,
             Duration::from_secs(900),
@@ -1240,34 +1238,85 @@ async fn a_fetch_that_joined_a_resolution_another_quota_stopped_asks_again() {
         Arc::new(Failures::new(FAILURE_MAX, FAILURE_BOUND)),
         hints::parse(LAB_HINTS).expect("hints"),
         &settings,
-    ));
+    );
     engine.prime().await.expect("primed");
-    let quota = |wall: Duration| {
-        crate::recurse::Quota::for_client(
+    (Arc::new(engine), gate, arrived)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fetch_that_joined_a_resolution_another_quota_stopped_asks_again() {
+    // C13: the first client's clock stops the DS question it started; the second client,
+    // joined to it, is not stopped by that: it asks once more under its own quota.
+    use crate::recursion::{
+        KeyFetch, WorkBudget,
+        validator::{FetchError, Limit},
+    };
+    let (engine, gate, arrived) = gated_engine().await;
+    let ds = |wall: Duration| {
+        let quota = crate::recurse::Quota::for_client(
             &WorkBudget {
                 wall,
                 ..WorkBudget::DEFAULT
             },
             std::time::Instant::now(),
-        )
-    };
-    let ds = |quota| {
+        );
         let fetch = EngineFetch::new(Arc::clone(&engine)).with_quota(quota);
         tokio::spawn(async move { fetch.fetch(&name("example.test"), Rtype::DS).await })
     };
-    let first = ds(quota(Duration::from_millis(400)));
+    let first = ds(Duration::from_millis(400));
     tenko_core::testing::wait_until_async("the first client's DS question is held", || {
         let arrived = Arc::clone(&arrived);
         async move { arrived.load(std::sync::atomic::Ordering::SeqCst) }
     })
     .await;
-    let second = ds(quota(Duration::from_secs(10)));
+    let second = ds(Duration::from_secs(10));
     let first = first.await.expect("joins");
     gate.add_permits(1_000);
     let second = second.await.expect("joins");
     assert!(
         matches!(first, Err(FetchError::Budget(Limit::WallClock))) && second.is_ok(),
         "the first client: {first:?}; the second: {second:?}"
+    );
+    assert!(
+        engine.counters().joined >= 1,
+        "the second joined the first's resolution"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fetch_joined_to_another_resolution_waits_no_longer_than_its_own_clock() {
+    // Invariant 2: the second client, joined to the first client's held DS question, gets
+    // its clock's limit at its own deadline; the first client's resolution goes on and
+    // answers once the server does (the gate opens only after the second returned).
+    use crate::recursion::{
+        KeyFetch, WorkBudget,
+        validator::{FetchError, Limit},
+    };
+    let (engine, gate, arrived) = gated_engine().await;
+    let ds = |wall: Duration| {
+        let quota = crate::recurse::Quota::for_client(
+            &WorkBudget {
+                wall,
+                ..WorkBudget::DEFAULT
+            },
+            std::time::Instant::now(),
+        );
+        let fetch = EngineFetch::new(Arc::clone(&engine)).with_quota(quota);
+        tokio::spawn(async move { fetch.fetch(&name("example.test"), Rtype::DS).await })
+    };
+    let first = ds(Duration::from_secs(30));
+    tenko_core::testing::wait_until_async("the first client's DS question is held", || {
+        let arrived = Arc::clone(&arrived);
+        async move { arrived.load(std::sync::atomic::Ordering::SeqCst) }
+    })
+    .await;
+    let second = ds(Duration::from_millis(300));
+    let second = second.await.expect("joins");
+    gate.add_permits(1_000);
+    let first = first.await.expect("leads");
+    assert!(
+        matches!(second, Err(FetchError::Budget(Limit::WallClock))) && first.is_ok(),
+        "the second client: {second:?}; the first: {first:?}"
     );
     assert!(
         engine.counters().joined >= 1,

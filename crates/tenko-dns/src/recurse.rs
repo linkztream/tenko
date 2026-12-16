@@ -1018,16 +1018,55 @@ impl<A: Authority> Engine<A> {
         if let Some(border) = &border {
             join.extend_from_slice(&border.epoch.to_be_bytes());
         }
-        let (resolved, joined) = self
-            .joins
-            .run(&join, || {
-                self.resolve_now(question, &key, carry, quota, border)
-            })
-            .await;
+        let deadline = quota.as_ref().map(|quota| quota.deadline);
+        let led = AtomicBool::new(false);
+        let run = self.joins.run(&join, || {
+            led.store(true, Ordering::Relaxed);
+            self.resolve_now(question, &key, carry, quota, border)
+        });
+        let (resolved, joined) = match deadline {
+            None => run.await,
+            Some(deadline) => {
+                let mut run = std::pin::pin!(run);
+                match tokio::time::timeout_at(deadline.into(), &mut run).await {
+                    Ok(done) => done,
+                    // A resolution this query leads ends by its own clock (`Work`).
+                    Err(_) if led.load(Ordering::Relaxed) => run.await,
+                    // Joined to another client's resolution: this query waits no longer
+                    // than its own clock (invariant 2); the resolution goes on for the
+                    // others.
+                    Err(_) => (Arc::new(self.out_of_time(question, carry)), true),
+                }
+            }
+        };
         if joined {
             self.count(|c| &c.joined);
         }
         resolved
+    }
+
+    /// The failure of a client query whose clock ran out while it waited for a resolution
+    /// it joined: its own, not the name's.
+    fn out_of_time(&self, question: Question<'_>, carry: bool) -> Resolved {
+        Resolved {
+            message: message::compose(&Composed {
+                qname: question.qname,
+                qtype: question.qtype,
+                qclass: question.qclass,
+                rcode: 2,
+                answer: &[],
+                authority: &[],
+                additional: &[],
+            }),
+            rcode: 2,
+            outcome: Outcome::Failed {
+                cause: FailureCause::Budget(BudgetBound::Time),
+                cached: false,
+            },
+            subqueries: 0,
+            carried: carry || self.carries(),
+            stopped_by_quota: true,
+        }
     }
 
     /// One resolution, the join table aside.
