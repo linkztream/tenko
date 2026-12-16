@@ -25,7 +25,11 @@
 //!
 //! A write that loses against a concurrent change of the job reloads the job and applies
 //! the same handler results again. Staged writes that conflict run an idempotent step
-//! again; other steps fail. Transient store errors are retried, then the runner backs off
+//! again; other steps fail. A step whose own write answered with an unknown outcome
+//! (`StoreError::outcome_unknown_code`) runs again while it is idempotent, at most
+//! `EngineConfig::stage_retries` times over its stored attempts; otherwise it fails and is
+//! compensated. A result dropped because the job moved on drops its staged writes: the
+//! commit that moved it applied them. Transient store errors are retried, then the runner backs off
 //! and looks at the job later; a step whose result could not be written then counts as
 //! interrupted.
 
@@ -161,8 +165,8 @@ pub(crate) fn lease(inner: &Inner, now: Timestamp) -> RunnerLease {
 /// What a drive carries from one cycle to the next.
 #[derive(Default)]
 struct Pending {
-    /// Handler results not yet committed.
-    results: Vec<ResultOp>,
+    /// Handler results not yet committed, each with the note of its step's row.
+    results: Vec<(ResultOp, Option<String>)>,
     /// Their staged writes.
     staged: StagedWrite,
     write_failures: u32,
@@ -204,7 +208,7 @@ pub(crate) async fn drive(
     let mut pending = Pending::default();
     loop {
         let stopping = stop.load(Ordering::SeqCst);
-        let decided = match decide(inner, id, &pending, stopping, scope).await {
+        let decided = match decide(inner, id, &mut pending, stopping, scope).await {
             Ok(decided) => decided,
             Err(end) => return end,
         };
@@ -238,13 +242,13 @@ pub(crate) async fn drive(
                 let request = inner.runner_ctx(&job);
                 let (op, writes) =
                     run_execute(inner, &job, step, execute_deadline, request, scope.epoch()).await;
-                pending.results.push(op);
+                pending.results.push(rerun(inner, &job, op));
                 pending.staged = writes;
             }
             Boundary::Compensate { step } => {
                 let request = inner.runner_ctx(&job);
                 let (op, writes) = run_compensate(inner, &job, step, request, scope.epoch()).await;
-                pending.results.push(op);
+                pending.results.push((op, None));
                 pending.staged = writes;
             }
             Boundary::Park { deadline } => {
@@ -259,12 +263,30 @@ pub(crate) async fn drive(
     }
 }
 
+/// A step whose own write answered with an unknown outcome runs again while it is idempotent
+/// and within its stage retries: the `Retry` commit enters the store's queue after that
+/// write, so the rerun reads it. The note of its row names the store's code.
+fn rerun(inner: &Inner, job: &Job, op: ResultOp) -> (ResultOp, Option<String>) {
+    if let ResultOp::ExecFailed { step, error } = &op
+        && StoreError::outcome_unknown_code(&error.code)
+        && let Some(record) = job.steps.get(usize::from(*step))
+        && record.attempts <= inner.config.stage_retries
+        && inner
+            .handler_info(&record.kind)
+            .is_some_and(|info| info.idempotent)
+    {
+        let note = format!("runs again after the unknown outcome {}", error.code);
+        return (ResultOp::Retry { step: *step }, Some(note));
+    }
+    (op, None)
+}
+
 /// Loads the job, checks ownership, applies the pending results and decides up to the
 /// next boundary (none while stopping).
 async fn decide(
     inner: &Arc<Inner>,
     id: JobId,
-    pending: &Pending,
+    pending: &mut Pending,
     stopping: bool,
     scope: Scope,
 ) -> Result<Decided, DriveEnd> {
@@ -339,9 +361,13 @@ async fn decide(
     if claims {
         machine.claim();
     }
-    for op in &pending.results {
+    for (op, note) in &pending.results {
         if !machine.apply(op) {
             tracing::warn!(job = %id, ?op, "a step result no longer fits the job and is dropped");
+            // Its staged writes go with it: a commit that landed unanswered applied them.
+            pending.staged = StagedWrite::default();
+        } else if let (ResultOp::Retry { step }, Some(_)) = (op, note) {
+            machine.note_step(*step, note.clone());
         }
     }
     // While stopping, commit what is known and start nothing new.
@@ -432,7 +458,7 @@ async fn commit(
         Err(error @ StoreError::PreconditionFailed(_)) => {
             // The takeover lost against a renewed lease, or staged writes conflict.
             pending.staged = StagedWrite::default();
-            let Some(last) = pending.results.pop() else {
+            let Some((last, _)) = pending.results.pop() else {
                 return Flow::End(DriveEnd::NotOwned);
             };
             let idempotent = |step: u16| {
@@ -451,7 +477,7 @@ async fn commit(
                 &mut pending.stage_conflicts,
                 idempotent,
             );
-            pending.results.extend(replacement);
+            pending.results.extend(replacement.map(|op| (op, None)));
             Flow::Again
         }
         Err(error) => {

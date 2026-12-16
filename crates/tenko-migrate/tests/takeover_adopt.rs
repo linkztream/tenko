@@ -127,7 +127,7 @@ type Hook = Box<dyn FnOnce(&MemStore) -> WriteBatch + Send>;
 struct Probe {
     inner: MemStore,
     sizes: Mutex<Vec<usize>>,
-    fail_at: Mutex<Option<usize>>,
+    fail_at: Mutex<Option<(usize, StoreError)>>,
     before: Mutex<Vec<Hook>>,
     pause: Mutex<Option<Pause>>,
 }
@@ -147,8 +147,14 @@ impl Probe {
             .clone()
     }
 
+    /// Proposal `proposal` fails with `Stopped`, as when the store stops before it.
     fn fail_at(&self, proposal: usize) {
-        *self.fail_at.lock().unwrap_or_else(PoisonError::into_inner) = Some(proposal);
+        self.refuse_at(proposal, StoreError::Stopped);
+    }
+
+    /// Proposal `proposal` fails with `error`, and nothing of it is applied.
+    fn refuse_at(&self, proposal: usize, error: StoreError) {
+        *self.fail_at.lock().unwrap_or_else(PoisonError::into_inner) = Some((proposal, error));
     }
 
     fn pause(&self, pause: Pause) {
@@ -199,8 +205,10 @@ impl Store for Probe {
             reached.send(()).expect("the test waits");
             go.await.expect("the test lets it go");
         }
-        if *self.fail_at.lock().unwrap_or_else(PoisonError::into_inner) == Some(number) {
-            return Err(StoreError::Stopped);
+        if let Some((at, error)) = &*self.fail_at.lock().unwrap_or_else(PoisonError::into_inner)
+            && *at == number
+        {
+            return Err(error.clone());
         }
         let hook = {
             let mut hooks = self.before.lock().unwrap_or_else(PoisonError::into_inner);
@@ -2005,8 +2013,10 @@ async fn spec_targets_the_scope_and_the_zones_it_can_write() {
 async fn own_error_failure_still_restores() {
     let mut engine = TestEngine::new();
     let (lab, spec, before) = takeover_job(&mut engine, held).await;
-    // The second chunk's proposal fails: step 3's own error, not an abort.
-    lab.probe.fail_at(2);
+    // The second chunk's proposal is refused: step 3's own error, neither an abort nor an
+    // unknown outcome (which runs the idempotent step again).
+    lab.probe
+        .refuse_at(2, StoreError::DiskReserve { free: 0, needed: 1 });
     let id = engine
         .engine
         .submit(spec, &engine.ctx())

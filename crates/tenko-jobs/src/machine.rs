@@ -26,7 +26,9 @@
 //!   job rolls back.
 //! - Rollback walks the steps in reverse. A step whose `execute` ran (done, or aborted
 //!   while running or waiting) is compensated; a step that failed with its own error had no
-//!   effect and is left alone. A step completed as a manual task whose task names an `undo`
+//!   effect and is left alone, unless that error is the store's unknown outcome
+//!   (`StoreError::outcome_unknown_code`): its write may have landed, so it is compensated,
+//!   or becomes a manual undo task when a step below it is compensated already. A step completed as a manual task whose task names an `undo`
 //!   message becomes a manual undo task with that message; a handler that answers
 //!   `NotCompensable` turns its step into a generic manual undo task (`jobs.undo.step`).
 //!   Undo tasks do not block the compensation of earlier steps; the rollback ends when the
@@ -37,6 +39,7 @@ use std::{collections::BTreeMap, time::Duration};
 use tenko_core::{
     Coded, CodedError, MessageKey, NodeId, Principal, RequestId, Timestamp, serde_util::HexBytes,
 };
+use tenko_store::StoreError;
 
 use crate::{
     model::{Job, JobAction, JobError, JobState, ManualTask, StepKind, StepOutcome, StepState},
@@ -111,7 +114,8 @@ pub enum ResultOp {
         /// The outcome.
         outcome: StepOutcome,
     },
-    /// `execute` failed with the handler's own error: no effect, no compensation.
+    /// `execute` failed with the handler's own error: no effect, no compensation; with the
+    /// store's unknown outcome, compensated.
     ExecFailed {
         /// The step.
         step: u16,
@@ -775,7 +779,30 @@ impl<'a> Machine<'a> {
                 Some(
                     StepState::Done | StepState::Running | StepState::WaitingForObservation { .. },
                 ) => true,
-                Some(StepState::Failed { error }) => ABORT_CODES.contains(&error.code.as_ref()),
+                // Passed over by a rollback stored before unknown outcomes were compensated:
+                // undoing it now would undo it after the steps below it.
+                Some(StepState::Failed { error })
+                    if StoreError::outcome_unknown_code(&error.code)
+                        && self.job.steps[..usize::from(step)]
+                            .iter()
+                            .any(|record| record.state == StepState::Compensated) =>
+                {
+                    let task = self.undo_task(step, None);
+                    self.set_step(
+                        step,
+                        StepState::WaitingForManual {
+                            task,
+                            deadline: None,
+                        },
+                    );
+                    undo_pending = true;
+                    false
+                }
+                // A write of the step itself may have landed: compensated like an abort.
+                Some(StepState::Failed { error }) => {
+                    ABORT_CODES.contains(&error.code.as_ref())
+                        || StoreError::outcome_unknown_code(&error.code)
+                }
                 Some(StepState::Compensating) => {
                     // Interrupted while compensating: compensations run again.
                     return Boundary::Compensate { step };
@@ -930,6 +957,38 @@ mod tests {
             release: Release::Wait,
             until: None,
         })
+    }
+
+    fn timed_out() -> StepState {
+        StepState::Failed {
+            error: CodedError::new("sys.store.timeout", 503, "store operation timed out"),
+        }
+    }
+
+    #[test]
+    fn a_step_failed_with_an_unknown_outcome_is_compensated() {
+        let (boundary, _, job) = advance(job_in(JobState::RollingBack, timed_out()), at(1));
+        assert_eq!(boundary, Boundary::Compensate { step: 0 });
+        assert_eq!(job.steps[0].state, StepState::Compensating);
+    }
+
+    #[test]
+    fn an_unknown_outcome_above_a_compensated_step_becomes_a_manual_undo() {
+        // A rollback stored before the walk knew unknown outcomes had passed step 1 by.
+        let mut job = job_in(JobState::RollingBack, StepState::Compensated);
+        let mut second = job.steps[0].clone();
+        second.index = 1;
+        second.state = timed_out();
+        job.steps.push(second);
+        job.spec.steps.push(job.spec.steps[0].clone());
+        let (boundary, _, job) = advance(job, at(1));
+        assert_eq!(boundary, Boundary::Park { deadline: None });
+        assert!(
+            matches!(&job.steps[1].state, StepState::WaitingForManual { task, .. } if task.instruction == UNDO_STEP),
+            "{:?}",
+            job.steps[1].state
+        );
+        assert_eq!(job.steps[0].state, StepState::Compensated);
     }
 
     #[test]

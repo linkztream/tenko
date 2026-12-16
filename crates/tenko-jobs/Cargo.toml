@@ -30,8 +30,9 @@ utoipa = { workspace = true }
 [dev-dependencies]
 serde_json = { workspace = true }
 tenko-core = { workspace = true, features = ["testing"] }
-# The in-process cluster of Raft stores for the leader-only runner tests.
-tenko-store = { workspace = true, features = ["raft", "testing"] }
+# The in-process cluster of Raft stores for the leader-only runner tests, and the held
+# apply of one Raft store for the tests of an unknown outcome.
+tenko-store = { workspace = true, features = ["raft", "test-hooks", "testing"] }
 # Enables the test support for this package's own integration tests.
 tenko-jobs = { path = ".", features = ["testing"] }
 
