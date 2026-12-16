@@ -7,7 +7,7 @@
 //! | 2 | Usage: invalid arguments, a command that does not exist on this platform, roles that Phase 1 does not implement, or an offline command refused as root over another account's files (`exec.unsafe_owner`, ADR 0023) |
 //! | 3 | The configuration is invalid (`tenko serve`, `tenko config check`) |
 //! | 4 | `tenko serve` refused to start: a start step failed; the message names the step and its code |
-//! | 5 | The server answered with an error (problem details; the code is printed), or gave no answer in time: the change may have been made; read it before you try again |
+//! | 5 | The server answered with an error (problem details; the code is printed), or gave no answer in time: a change may have been made; read it before you try again |
 //! | 6 | Not signed in, or the stored credentials were refused: run `tenko login` |
 //! | 7 | The server could not be reached (name, connection, TLS): nothing was sent |
 //! | 8 | A job or an import ended without success (rolled back, failed, canceled) |

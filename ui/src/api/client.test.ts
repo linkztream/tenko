@@ -262,8 +262,21 @@ describe("problem details", () => {
   });
 
   it("makes a synthetic problem from a body that is not one", () => {
-    expect(toProblem(502, "<html>")).toMatchObject({ status: 502, code: CLIENT_CODES.badResponse, params: { status: "502" } });
-    expect(errorMessage(new ApiError(toProblem(502, null)))).toBe("The server answered with status 502 and no explanation.");
+    expect(toProblem(500, "<html>")).toMatchObject({ status: 500, code: CLIENT_CODES.badResponse, params: { status: "500" } });
+    expect(errorMessage(new ApiError(toProblem(500, null)))).toBe("The server answered with status 500 and no explanation.");
+  });
+
+  it("takes a proxy's own 502 or 504 for no answer, and sends the key again", async () => {
+    for (const status of [502, 504]) {
+      expect(toProblem(status, "<html>")).toMatchObject({ status, code: CLIENT_CODES.network });
+      const answers = [() => new Response("<html>", { status }), () => json({ id: "z1" }, 201)];
+      const calls = stubFetch(() => (answers.shift() as () => Response)());
+      const send = () => api.post("/api/v1/dns/zones", { body: { name: `proxy-${status}.example.test` } as never }).catch(() => undefined);
+      await send();
+      await send();
+      const keys = calls.map((call) => header(call, "Idempotency-Key"));
+      expect(keys[1]).toBe(keys[0]);
+    }
   });
 
   it("reports an unreachable server as client.network", async () => {

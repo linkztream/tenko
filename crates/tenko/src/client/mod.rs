@@ -90,9 +90,14 @@ pub const CREDENTIALS_ENV: &str = "TENKO_CREDENTIALS";
 /// queue and the answer, so that a write that ends in the store gets its answer through.
 const TIMEOUT: Duration = Duration::from_secs(90);
 
+/// How long a raw request waits for its connection, as the typed client does: nothing was
+/// sent when it ends.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// What a command prints when a request got no answer in time: it reached the server, so
 /// a change it carried may have been made.
-const NO_ANSWER: &str = "no answer: the change may have been made; read it before you try again";
+const NO_ANSWER: &str =
+    "no answer: if this was a change, it may have been made; read it before you try again";
 
 /// The failure of a request that could not be sent or whose answer could not be read. No
 /// connection (name, refusal, handshake) or a request that could not be built sent
@@ -411,6 +416,7 @@ impl Target {
             .use_rustls_tls()
             .user_agent(format!("tenko/{}", crate::version()))
             .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(CONNECT_TIMEOUT)
             .timeout(TIMEOUT);
         if let Some(pem) = self.root_pem()? {
             let certificates = reqwest::Certificate::from_pem_bundle(&pem)
@@ -1158,7 +1164,7 @@ mod tests {
         assert_eq!(failure.status, exit::API, "{}", failure.message);
         assert_eq!(
             failure.message,
-            "no answer: the change may have been made; read it before you try again"
+            "no answer: if this was a change, it may have been made; read it before you try again"
         );
         let raw = Raw {
             http: reqwest::Client::builder()

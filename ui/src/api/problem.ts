@@ -79,7 +79,9 @@ export function toProblem(status: number, body: unknown): ProblemDetails {
       instance: typeof b.instance === "string" ? b.instance : null,
     };
   }
-  return { status, code: CLIENT_CODES.badResponse, title: "", detail: "", params: { status: String(status) } };
+  // A proxy's own 502 or 504: the server gave it no answer, and may still make the change.
+  const code = status === 502 || status === 504 ? CLIENT_CODES.network : CLIENT_CODES.badResponse;
+  return { status, code, title: "", detail: "", params: { status: String(status) } };
 }
 
 /** Numeric strings become numbers so plural and number arguments format correctly. */
