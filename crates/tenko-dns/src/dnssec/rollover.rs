@@ -300,6 +300,11 @@ impl RolloverStep {
                 .iter()
                 .any(|key| key.role == params.role && key.state == KeyState::Published)
             {
+                // A rerun after a write that landed unanswered: the key is served before Done.
+                self.signer
+                    .sync(zone.id, signer::key_trigger())
+                    .await
+                    .map_err(|error| coded(&error))?;
                 return Ok(StepOutcome::Done { output: None });
             }
             let Some(algorithm) = state
@@ -459,6 +464,19 @@ impl RolloverStep {
                 .iter()
                 .position(|key| key.role == params.role && key.state == KeyState::Published)
             else {
+                // A rerun after this job's activation landed unanswered: sign with the key now.
+                if state.rollover_job == Some(cx.job)
+                    && state
+                        .keys
+                        .iter()
+                        .any(|key| key.role == params.role && key.state == KeyState::Retired)
+                {
+                    self.signer
+                        .sync(zone.id, signer::key_trigger())
+                        .await
+                        .map_err(|error| coded(&error))?;
+                    return Ok(StepOutcome::Done { output: None });
+                }
                 return Ok(StepOutcome::Skip);
             };
             let mut audits = vec![Self::audit(&zone, params.role, "activate")];

@@ -12,7 +12,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     net::SocketAddr,
     sync::{
-        Arc, OnceLock,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
@@ -25,7 +25,7 @@ use aws_lc_rs::{
 use hickory_proto::serialize::binary::{BinEncodable, BinEncoder};
 use support::answer::{Query, query};
 use tenko_core::{
-    JobId, RequestCtx, SystemComponent, Timestamp,
+    JobId, RequestCtx, Revision, SystemComponent, Timestamp,
     dns::{
         Denial, DnsName, DnssecAlgorithm, DnssecMode, DnssecPolicy, KeyRole, KeyState, Origin,
         Rdata, RecordData, RrSet, Rtype, ScopeName, SerialPolicy, SignState, SoaDefaults, Zone,
@@ -47,8 +47,11 @@ use tenko_dns::{
         records::{Change, Op},
     },
 };
-use tenko_jobs::{Job, JobError, JobSpec};
-use tenko_store::{KeyRange, MemStore, ReadView, ReadViewExt, Store, WriteBatch};
+use tenko_jobs::{Job, JobError, JobSpec, StepContext, StepError, StepOutcome};
+use tenko_store::{
+    ChangeStream, Committed, DerivedIndex, KeyRange, MemStore, ReadConsistency, ReadView,
+    ReadViewExt, Store, StoreError, StoreStatus, WatchFilter, WriteBatch,
+};
 use tenko_vault::{
     DataKey, KekProtection, KekProvider, KekRing, MemKek, MemVault, Vault as _, VaultError,
 };
@@ -1312,6 +1315,143 @@ async fn a_zsk_rollover_publishes_signs_and_retires_with_the_zone_valid_througho
         .await
         .expect_err("not online");
     assert!(error.is(codes::DNSSEC_NOT_ONLINE));
+}
+
+/// The zone service's store, answering the next `lies` batches with `Timeout` after they
+/// applied: a write whose outcome the caller cannot know.
+struct Lying {
+    inner: Arc<dyn Store>,
+    lies: Mutex<u32>,
+}
+
+#[async_trait::async_trait]
+impl Store for Lying {
+    async fn propose(&self, batch: WriteBatch) -> Result<Committed, StoreError> {
+        let committed = self.inner.propose(batch).await?;
+        let mut lies = self.lies.lock().expect("lies");
+        if *lies == 0 {
+            return Ok(committed);
+        }
+        *lies -= 1;
+        Err(StoreError::Timeout)
+    }
+
+    async fn read(&self, consistency: ReadConsistency) -> Result<Arc<dyn ReadView>, StoreError> {
+        self.inner.read(consistency).await
+    }
+
+    fn watch(
+        &self,
+        from: Option<Revision>,
+        filter: WatchFilter,
+    ) -> Result<ChangeStream, StoreError> {
+        self.inner.watch(from, filter)
+    }
+
+    fn register_index(&self, index: Arc<dyn DerivedIndex>) -> Result<(), StoreError> {
+        self.inner.register_index(index)
+    }
+
+    fn status(&self) -> StoreStatus {
+        self.inner.status()
+    }
+
+    fn leadership(&self) -> tokio::sync::watch::Receiver<Option<tenko_store::Leadership>> {
+        self.inner.leadership()
+    }
+}
+
+/// Runs the rollover step `kind` of `job` once, its own write answered with `Timeout` after
+/// it applied when `lie`.
+async fn rollover_step(
+    setup: &Setup,
+    zone: ZoneId,
+    job: JobId,
+    kind: &str,
+    lie: bool,
+) -> Result<StepOutcome, StepError> {
+    let spec = rollover::job_spec(&zone_row(setup, zone).await, KeyRole::Zsk);
+    let (index, step) = spec
+        .steps
+        .iter()
+        .enumerate()
+        .find(|(_, step)| step.kind.to_string() == kind)
+        .expect("step");
+    let handler = rollover::step_handlers(&setup.signer)
+        .into_iter()
+        .find(|handler| handler.kind() == step.kind)
+        .expect("handler");
+    let store = Lying {
+        inner: Arc::clone(setup.zones.store()),
+        lies: Mutex::new(u32::from(lie)),
+    };
+    let context = StepContext {
+        job,
+        step: u16::try_from(index).expect("index"),
+        attempt: 1,
+        request: cx(),
+        store: Arc::new(store),
+        deadline: None,
+    };
+    handler.execute(&step.params.0, &context).await
+}
+
+#[tokio::test]
+async fn a_publish_whose_write_landed_unanswered_serves_the_new_key_after_its_rerun() {
+    let setup = setup();
+    let zone = new_zone(&setup).await;
+    enable(
+        &setup,
+        zone,
+        online(DnssecAlgorithm::EcdsaP256Sha256, Denial::Nsec),
+    )
+    .await;
+    assert_eq!(dnskeys(&zone_rows(&setup, zone).await).len(), 2);
+    let job = JobId::generate();
+    let error = rollover_step(&setup, zone, job, rollover::PUBLISH_STEP, true)
+        .await
+        .expect_err("answered Timeout");
+    assert!(
+        matches!(error, StepError::Store(StoreError::Timeout)),
+        "{error}"
+    );
+    let rerun = rollover_step(&setup, zone, job, rollover::PUBLISH_STEP, false).await;
+    assert!(matches!(rerun, Ok(StepOutcome::Done { .. })), "{rerun:?}");
+    assert_eq!(
+        dnskeys(&zone_rows(&setup, zone).await).len(),
+        3,
+        "the published key is in the served DNSKEY set"
+    );
+}
+
+#[tokio::test]
+async fn an_activation_whose_write_landed_unanswered_signs_with_the_new_key_after_its_rerun() {
+    let setup = setup();
+    let zone = new_zone(&setup).await;
+    enable(
+        &setup,
+        zone,
+        online(DnssecAlgorithm::EcdsaP256Sha256, Denial::Nsec),
+    )
+    .await;
+    let job = JobId::generate();
+    let published = rollover_step(&setup, zone, job, rollover::PUBLISH_STEP, false).await;
+    assert!(
+        matches!(published, Ok(StepOutcome::Done { .. })),
+        "{published:?}"
+    );
+    let error = rollover_step(&setup, zone, job, rollover::ACTIVATE_STEP, true)
+        .await
+        .expect_err("answered Timeout");
+    assert!(
+        matches!(error, StepError::Store(StoreError::Timeout)),
+        "{error}"
+    );
+    let rerun = rollover_step(&setup, zone, job, rollover::ACTIVATE_STEP, false).await;
+    // Every RRset is signed by the keys the state names: the new ZSK signs the data.
+    let rows = zone_rows(&setup, zone).await;
+    check_zone(&rows, &signing_tags(&setup, zone).await, false);
+    assert!(matches!(rerun, Ok(StepOutcome::Done { .. })), "{rerun:?}");
 }
 
 #[tokio::test]
