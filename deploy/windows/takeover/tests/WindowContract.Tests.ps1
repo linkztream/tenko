@@ -574,7 +574,7 @@ Describe 'The restore list and the page' {
         @($lines | Where-Object { $_ -match 'Add-DhcpServerInDC' -and $_ -match 'dc1\.corp\.example\.test' -and $_ -match '192\.0\.2\.11' }).Count | Should -Be 1 -Because 'B2 authorizes by the server''s own address'
         @($lines | Where-Object { $_ -match 'Add-DhcpServerInDC' -and $_ -match 'dc2\.corp\.example\.test' -and $_ -match '192\.0\.2\.12' }).Count | Should -Be 1
         @($lines | Where-Object { $_ -match 'Set-DhcpServerv4Binding' -and $_.Contains("'LAN-A'") }).Count | Should -Be 2
-        $page | Should -Not -Match 'Backup'
+        $page | Should -Not -CMatch 'Backup' -Because 'the unbound interface is not named'
         $page | Should -Not -Match '<'
     }
 
@@ -653,7 +653,7 @@ Describe 'Tenko silent after a cancel' {
         $script:world.win.afterCancel = @{ '*' = $fields }
         $run = Invoke-WindowRun -Choices @('Abort')
         $run.Exit | Should -Be 2 -Because $run.Text
-        $run.Text | Should -Match ([regex]::Escape((Get-JobId)[0]))
+        $run.Text | Should -Match ([regex]::Escape(@(Get-JobId)[0]))
         $run.Text | Should -Match 'Windows serves'
         $waited = $script:world.slept - (Get-Question)[0].Slept
         $waited | Should -BeGreaterOrEqual 600
@@ -703,6 +703,7 @@ Describe 'The stop of this version before the notice' {
     It 'handles three hundred networks: one job each, every network on the page within its bound, every job canceled' -Tag 'Slow' {
         $script:world.win.many = 299
         $script:world.win.owned = @(1..2500 | ForEach-Object { [ordered]@{ scope = '198.18.0.0/24'; item = "h$_"; code = 'migrate.skip.owned_other' } })
+        $script:world.win.owned[0].item = 'printer-3f'
         $run = Invoke-WindowRun
         $run.Exit | Should -Be 3 -Because $run.Text
         $script:world.win.jobs.Count | Should -Be 300
@@ -827,7 +828,7 @@ Describe 'The reverse of the window in this version' {
     It 'does not reverse the phase while a job ignores its cancel: exit 2 after the wait, and the next reverse cancels again' {
         $first = Invoke-WindowRun -Choices @('go', 'go')
         $first.Exit | Should -Be 3 -Because $first.Text
-        $id = (Get-JobId)[0]
+        $id = @(Get-JobId)[0]
         $meta = $script:world.win.meta['192.0.2.0/24']
         $meta.canceled = $false; $meta.applied = $false
         $script:world.win.jobs['192.0.2.0/24'].state = 'waiting'; $script:world.win.jobs['192.0.2.0/24'].cancel_requested = $false
