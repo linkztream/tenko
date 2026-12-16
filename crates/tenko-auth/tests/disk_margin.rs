@@ -1004,20 +1004,28 @@ async fn a_disable_passes_at_every_free_space_level_and_ends_every_grant_under_t
         "a refused disable changed nothing"
     );
 
-    // With room: an enable deletes first what the disable ended; nothing comes back.
     room(&env).await;
-    disable(&env, &admin, margin.id, false)
+    enable_then_sweep(&env, &admin, &margin, &reserve).await;
+    env.store.shutdown().await.expect("shutdown");
+}
+
+/// With room: an enable of `enabled` deletes first what its disable below the margin ended,
+/// so nothing comes back; the hourly sweep deletes the rows of `swept`, naming each once, and
+/// a delete of that disabled account passes.
+async fn enable_then_sweep(env: &Env, admin: &RequestCtx, enabled: &Holder, swept: &Holder) {
+    // With room: an enable deletes first what the disable ended; nothing comes back.
+    disable(env, admin, enabled.id, false)
         .await
         .expect("an enable");
-    assert_eq!(margin.stored(&env).await, 0, "the enable's sweep");
-    assert!(!margin.reader_reads(&env), "the grant under it came back");
+    assert_eq!(enabled.stored(env).await, 0, "the enable's sweep");
+    assert!(!enabled.reader_reads(env), "the grant under it came back");
     assert!(
         env.service
-            .list_grants(&admin, None)
+            .list_grants(admin, None)
             .await
             .expect("the list")
             .iter()
-            .all(|grant| grant.subject.id != margin.id && grant.id != margin.under),
+            .all(|grant| grant.subject.id != enabled.id && grant.id != enabled.under),
         "a grant came back"
     );
     // The hourly sweep deletes the rest, naming each row once with its holder.
@@ -1025,17 +1033,16 @@ async fn a_disable_passes_at_every_free_space_level_and_ends_every_grant_under_t
         .resume_account_ends(env.now())
         .await
         .expect("the hourly sweep");
-    assert_eq!(reserve.stored(&env).await, 0, "the hourly sweep");
-    let named: usize = rows(&env, &tables::AUDIT)
+    assert_eq!(swept.stored(env).await, 0, "the hourly sweep");
+    let named: usize = rows(env, &tables::AUDIT)
         .await
         .iter()
         .filter_map(|record| record.draft.details.context.get("dead_rows"))
-        .map(|dead| dead.matches(&format!(":holder:{}", reserve.id)).count())
+        .map(|dead| dead.matches(&format!(":holder:{}", swept.id)).count())
         .sum();
     assert_eq!(named, HELD_ROWS + 1, "each deleted row named once");
     env.service
-        .delete_user(&admin, reserve.id)
+        .delete_user(admin, swept.id)
         .await
         .expect("a delete of the disabled account");
-    env.store.shutdown().await.expect("shutdown");
 }
