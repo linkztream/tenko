@@ -1387,6 +1387,25 @@ impl StoreError {
     pub const STORAGE: &'static str = "sys.store.storage";
     /// [`StoreError::Codec`].
     pub const CODEC: &'static str = "sys.store.codec";
+
+    /// Whether the batch may still apply although this error answered it: an unknown
+    /// outcome, not a refusal. The caller reads before it writes again or gives up.
+    pub fn outcome_unknown(&self) -> bool {
+        Self::outcome_unknown_code(self.code())
+    }
+
+    /// [`StoreError::outcome_unknown`] for an error that crossed a crate or the wire as its
+    /// code.
+    pub fn outcome_unknown_code(code: &str) -> bool {
+        [
+            Self::TIMEOUT,
+            Self::SHUTTING_DOWN,
+            Self::STOPPED,
+            Self::STORAGE,
+            Self::NO_QUORUM,
+        ]
+        .contains(&code)
+    }
 }
 
 impl Coded for StoreError {
@@ -1457,7 +1476,11 @@ pub trait Store: Send + Sync + 'static {
     ///
     /// # Errors
     ///
-    /// Returns the [`StoreError`] that stopped the batch; nothing was applied.
+    /// Returns the [`StoreError`] that stopped the batch. A refusal (a failed precondition,
+    /// a batch too large, the disk reserve) applied nothing. An error for which
+    /// [`StoreError::outcome_unknown`] holds is an unknown outcome: after a `Timeout`, a
+    /// shutdown or a failed apply the batch may still commit and apply, at the latest at
+    /// the next start; the caller reads the store before it writes again.
     async fn propose(&self, batch: WriteBatch) -> Result<Committed, StoreError>;
 
     /// As [`Store::propose`], and fires `logged` once the batch can no longer be lost or
@@ -1645,6 +1668,28 @@ mod tests {
                 | StoreError::Storage(_)
                 | StoreError::Codec(_) => {}
             }
+        }
+        // An unknown outcome exactly where the batch may still apply.
+        let unknown: Vec<&str> = errors
+            .iter()
+            .filter(|error| error.outcome_unknown())
+            .map(Coded::code)
+            .collect();
+        assert_eq!(
+            unknown,
+            [
+                StoreError::NO_QUORUM,
+                StoreError::TIMEOUT,
+                StoreError::SHUTTING_DOWN,
+                StoreError::STOPPED,
+                StoreError::STORAGE
+            ]
+        );
+        for error in &errors {
+            assert_eq!(
+                StoreError::outcome_unknown_code(error.code()),
+                error.outcome_unknown()
+            );
         }
         let constants = [
             StoreError::PRECONDITION_FAILED,
