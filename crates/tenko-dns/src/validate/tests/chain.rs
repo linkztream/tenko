@@ -1176,6 +1176,8 @@ struct Gated {
     inner: Arc<MemAuthority>,
     held: Vec<u8>,
     gate: Arc<tokio::sync::Semaphore>,
+    /// Set when the first held question arrived.
+    arrived: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Authority for Gated {
@@ -1185,8 +1187,12 @@ impl Authority for Gated {
         answer: &'a mut Vec<u8>,
     ) -> Result<Exchange, AuthorityError> {
         if query.qtype == Rtype::DS.0 && query.qname.eq_ignore_ascii_case(&self.held) {
+            self.arrived
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            // A silent server: the query ends at its own deadline.
             tokio::select! {
                 permit = self.gate.acquire() => drop(permit),
+                // test-lint: allow sleep a silent server answers at the query's deadline
                 () = tokio::time::sleep_until(query.deadline.into()) => {
                     return Err(AuthorityError::Timeout);
                 }
@@ -1206,6 +1212,7 @@ async fn a_fetch_that_joined_a_resolution_another_quota_stopped_asks_again() {
     };
     let keys = LabKeys::new();
     let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let arrived = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let settings = EngineSettings {
         recursion: RecursionSettings {
             outbound: Outbound::V4,
@@ -1223,6 +1230,7 @@ async fn a_fetch_that_joined_a_resolution_another_quota_stopped_asks_again() {
             inner: Arc::new(lab(&keys, Variant::default())),
             held: name("example.test").to_wire(),
             gate: Arc::clone(&gate),
+            arrived: Arc::clone(&arrived),
         },
         Arc::clone(&infra) as Arc<dyn InfraCache>,
         Arc::new(crate::infra::ServerTable::new(
@@ -1248,7 +1256,11 @@ async fn a_fetch_that_joined_a_resolution_another_quota_stopped_asks_again() {
         tokio::spawn(async move { fetch.fetch(&name("example.test"), Rtype::DS).await })
     };
     let first = ds(quota(Duration::from_millis(400)));
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    tenko_core::testing::wait_until_async("the first client's DS question is held", || {
+        let arrived = Arc::clone(&arrived);
+        async move { arrived.load(std::sync::atomic::Ordering::SeqCst) }
+    })
+    .await;
     let second = ds(quota(Duration::from_secs(10)));
     let first = first.await.expect("joins");
     gate.add_permits(1_000);
