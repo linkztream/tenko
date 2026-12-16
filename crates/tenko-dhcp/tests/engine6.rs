@@ -211,6 +211,29 @@ fn a_request_for_an_address_of_another_link_gets_not_on_link_in_that_ia() {
 }
 
 #[test]
+fn a_request_with_a_malformed_ia_address_is_dropped_as_confirm_drops_it() {
+    // RFC 9915 section 16: an invalid message may be discarded. The walk over an IA's
+    // addresses ends at a malformed IA Address option, so the off-link address after it
+    // would go unchecked; the REQUEST is dropped and binds nothing.
+    let mut world = World6::new();
+    let duid = duid_ll(mac(12));
+    let hidden = message(MessageType::Request, 5, |b| {
+        client_options(b, &duid);
+        b.option(code::SERVERID, &SERVER_DUID).expect("sid");
+        let mark = b.begin_ia_na(1, 0, 0).expect("ia");
+        b.ia_address(addr("2001:db8:1::1"), 0, 0).expect("on link");
+        b.option(code::IAADDR, &[0; 10]).expect("short");
+        b.ia_address(addr("2001:db8:2::1"), 0, 0).expect("off link");
+        b.end(mark).expect("end");
+    });
+    assert_eq!(
+        world.exchange(&relay1(&hidden)).0.action,
+        Action6::Drop(DropReason::Malformed)
+    );
+    assert_eq!(world.rows(), 0);
+}
+
+#[test]
 fn a_request_the_server_cannot_serve_gets_an_ia_without_addresses() {
     // RFC 9915 section 18.3.2: NoAddrsAvail with no addresses in the IA, the hint included.
     let mut world = World6::with(|first, _, _| first.pools[0].last = first.pools[0].first);

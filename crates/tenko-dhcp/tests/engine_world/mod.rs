@@ -575,3 +575,28 @@ pub fn trusted_relay(text: &str) -> tenko_core::dhcp::TrustedRelay {
         tenko_core::dhcp::TrustedRelay::any_link(text.parse().expect("a relay prefix"))
     }
 }
+
+/// `bytes` with the first instance of option `code` in the options field sent in two
+/// portions, the first of `at` octets (RFC 3396 section 6).
+pub fn split_option(bytes: &[u8], code: u8, at: usize) -> Vec<u8> {
+    let mut pos = 240;
+    while bytes[pos] != 255 {
+        if bytes[pos] == 0 {
+            pos += 1;
+            continue;
+        }
+        let len = usize::from(bytes[pos + 1]);
+        if bytes[pos] == code {
+            let data = &bytes[pos + 2..pos + 2 + len];
+            let mut out = bytes[..pos].to_vec();
+            out.extend([code, u8::try_from(at).expect("short")]);
+            out.extend(&data[..at]);
+            out.extend([code, u8::try_from(len - at).expect("short")]);
+            out.extend(&data[at..]);
+            out.extend(&bytes[pos + 2 + len..]);
+            return out;
+        }
+        pos += 2 + len;
+    }
+    panic!("no option {code}");
+}

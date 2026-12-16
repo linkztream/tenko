@@ -26,7 +26,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use engine_world::{Ask, World, ip, mac};
+use engine_world::{Ask, World, ip, mac, split_option};
 use tenko_core::testing::wait_until;
 use tenko_core::{
     NodeId, Timestamp,
@@ -297,6 +297,22 @@ fn an_offer_waits_for_the_probe_and_goes_out_when_nobody_answered() {
     assert_eq!(fake.calls().len(), 1, "a clean address is not probed again");
     assert!(quick < Duration::from_millis(30), "{quick:?}");
     assert_eq!(lab.server.conflicts().stats().cached, 1);
+    lab.server.stop();
+}
+
+#[test]
+fn a_client_identifier_sent_in_portions_is_probed_as_one_value_rfc_3396() {
+    // The probe joins the portions as the engine does; without the join it reads no
+    // identity and the offer goes out unprobed.
+    let fake = Fake::new(|_, _| Answer::Clear(Duration::from_millis(1)));
+    let lab = lab(Some(fake.clone()));
+    let split = split_option(&relayed(MessageType::Discover, 0x36).bytes(), 61, 3);
+    lab.relay.send_to(&split, lab.address).expect("send");
+    let mut buf = [0u8; 1500];
+    let (len, _) = lab.relay.recv_from(&mut buf).expect("an offer");
+    let offer = Message::parse(&buf[..len]).expect("parse");
+    assert_eq!(offer.message_type().expect("53"), Some(MessageType::Offer));
+    assert_eq!(fake.calls(), vec![offer.yiaddr()]);
     lab.server.stop();
 }
 

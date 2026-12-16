@@ -7,7 +7,7 @@ mod engine_world;
 
 use std::net::{Ipv4Addr, SocketAddrV4};
 
-use engine_world::{Ask, RELAY, SERVER, World, at, identity_with_id, ip, mac, t0};
+use engine_world::{Ask, RELAY, SERVER, World, at, identity_with_id, ip, mac, split_option, t0};
 use tenko_core::{
     dhcp::{BindingState, Filter, FilterId, FilterKind, LeaseEventKind, MacPattern},
     ipam::Stamp,
@@ -851,31 +851,6 @@ fn a_full_scope_drops_the_discover() {
     assert_eq!(world.leases.len(), 52);
 }
 
-/// `bytes` with the first instance of option `code` in the options field sent in two
-/// portions, the first of `at` octets (RFC 3396 section 6).
-fn split_option(bytes: &[u8], code: u8, at: usize) -> Vec<u8> {
-    let mut pos = 240;
-    while bytes[pos] != 255 {
-        if bytes[pos] == 0 {
-            pos += 1;
-            continue;
-        }
-        let len = usize::from(bytes[pos + 1]);
-        if bytes[pos] == code {
-            let data = &bytes[pos + 2..pos + 2 + len];
-            let mut out = bytes[..pos].to_vec();
-            out.extend([code, u8::try_from(at).expect("short")]);
-            out.extend(&data[..at]);
-            out.extend([code, u8::try_from(len - at).expect("short")]);
-            out.extend(&data[at..]);
-            out.extend(&bytes[pos + 2 + len..]);
-            return out;
-        }
-        pos += 2 + len;
-    }
-    panic!("no option {code}");
-}
-
 /// `bytes` with one more instance of option `code` holding `data`, first in the options
 /// field.
 fn with_instance(bytes: &[u8], code: u8, data: &[u8]) -> Vec<u8> {
@@ -947,5 +922,65 @@ fn a_second_instance_of_a_fixed_length_option_or_of_the_overload_is_malformed() 
     for bytes in [twice_53, twice_52] {
         let answer = world.run(&bytes, t0(), &mut scratch);
         assert_eq!(answer.action, Action::Drop(DropReason::Malformed));
+    }
+}
+
+#[test]
+fn a_joined_client_identifier_or_relay_information_longer_than_its_store_is_malformed() {
+    // RFC 3396 joins portions into values up to the datagram's size, while the lease keeps
+    // at most 255 octets of option 61 and of option 82: 255 is stored whole and read back,
+    // 256 is dropped and never cut into another client's identity.
+    let mut world = World::new();
+    let mut scratch = Scratch::new();
+    for (len, client) in [(255, 0x32), (256, 0x33)] {
+        let id: Vec<u8> = (1..=u8::MAX).cycle().take(len).collect();
+        let request = with(ask(MessageType::Request, client), |a| {
+            a.requested = Some(ip(if len == 255 {
+                "192.0.2.152"
+            } else {
+                "192.0.2.153"
+            }));
+            a.server_id = Some(SERVER);
+            a.id = Some(id.clone());
+        });
+        let bytes = request.bytes();
+        let answer = world.run(&bytes, t0(), &mut scratch);
+        let mut probe = [0u8; tenko_core::dhcp::lease::MAX_IDENTITY];
+        let probed = tenko_dhcp::conflict::rules::identity_of(&bytes, &mut probe);
+        if len == 255 {
+            assert!(matches!(answer.action, Action::CommitThenReply { .. }));
+            let stored = scratch.change.client_id.expect("option 61");
+            assert_eq!(stored.as_slice(), id);
+            assert_eq!(probed.map(|n| probe[1..n].to_vec()), Some(id));
+            world.commit(&scratch.change.clone());
+        } else {
+            assert_eq!(answer.action, Action::Drop(DropReason::Malformed));
+            assert_eq!(probed, None, "the probe reads no identity either");
+        }
+    }
+    for (len, client) in [(255usize, 0x34), (256, 0x35)] {
+        // Circuit id of 120 octets, remote id of the rest.
+        let mut relay = vec![1, 120];
+        relay.extend([0x0a; 120]);
+        relay.extend([2, u8::try_from(len - 124).expect("short")]);
+        relay.extend(std::iter::repeat_n(0x0b, len - 124));
+        let request = with(ask(MessageType::Request, client), |a| {
+            a.requested = Some(ip(if len == 255 {
+                "192.0.2.154"
+            } else {
+                "192.0.2.155"
+            }));
+            a.server_id = Some(SERVER);
+            a.relay = Some(relay.clone());
+        });
+        let answer = world.run(&request.bytes(), t0(), &mut scratch);
+        if len == 255 {
+            assert!(matches!(answer.action, Action::CommitThenReply { .. }));
+            let stored = scratch.change.relay.expect("option 82").raw;
+            assert_eq!(stored.as_slice(), relay);
+            assert!(tenko_dhcp::v4::RelayAgentInfo::parse(stored.as_slice()).is_ok());
+        } else {
+            assert_eq!(answer.action, Action::Drop(DropReason::Malformed));
+        }
     }
 }
