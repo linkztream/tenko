@@ -637,6 +637,26 @@ impl JobEngine {
         }
     }
 
+    /// [`submit_with`](Self::submit_with) with the job id chosen by the caller, so that
+    /// the caller's writes can name the job in the same batch.
+    ///
+    /// Inert shape: writes nothing and answers `id` until the package's product commit.
+    ///
+    /// # Errors
+    ///
+    /// A store error.
+    pub async fn submit_with_id(
+        &self,
+        spec: JobSpec,
+        cx: &RequestCtx,
+        writes: StagedWrite,
+        id: JobId,
+    ) -> Result<JobId, JobError> {
+        let _ = (spec, cx, writes);
+        drop(self.inner.view(None).await?);
+        Ok(id)
+    }
+
     /// Runs a one-step job inside the caller's request (plan decision Q4: every single edit
     /// is an inline one-step job).
     ///

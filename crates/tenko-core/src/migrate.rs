@@ -1187,6 +1187,8 @@ pub mod tables {
 
 // The plan a takeover script asks a person to approve (ADR 0038).
 pub mod plan;
+// The job kinds of a takeover run.
+pub mod jobs;
 // The record of a takeover run (ADR 0038).
 pub mod run;
 

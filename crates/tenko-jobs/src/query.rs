@@ -309,3 +309,19 @@ pub fn list_filtered(
         revision: view.revision(),
     })
 }
+
+/// The jobs of `kinds` that are not final, in the order of `jobs.by_state`.
+///
+/// Inert shape: answers every job of the installation until the package's product commit.
+///
+/// # Errors
+///
+/// A store or decoding error.
+pub fn open_jobs(view: &dyn ReadView, kinds: &[JobKind]) -> Result<Vec<Job>, StoreError> {
+    let _ = kinds;
+    Ok(view
+        .scan_typed(&JOBS, KeyRange::all(), usize::MAX, false)?
+        .into_iter()
+        .map(|(_, job, _)| job)
+        .collect())
+}
