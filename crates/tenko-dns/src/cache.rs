@@ -13,7 +13,7 @@
 //!   the smallest TTL of their records, at most `max_ttl` and never past the earliest
 //!   signature expiry (RFC 4035 section 4.5); negative answers (NXDOMAIN, and NODATA: no
 //!   record of the type asked, RFC 2308) for the smaller of the SOA's TTL and its MINIMUM,
-//!   at most `negative_ttl` and, behind a CNAME or DNAME, the smallest TTL of their records;
+//!   at most `negative_ttl` and, behind a CNAME or DNAME, the smallest TTL in the answer;
 //!   a chain that stops without a record of the type asked and without an SOA is positive; the
 //!   validator may cap a lifetime further (a bogus entry lives for the failure time of RFC
 //!   9520). A negative answer without an SOA, a truncated answer and any other RCODE are
