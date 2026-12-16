@@ -1518,13 +1518,13 @@ fn quota(wall: Duration) -> Arc<Quota> {
 
 #[tokio::test]
 async fn a_silent_server_costs_clients_with_a_short_clock_no_lasting_share() {
-    // A client clock at most half the server's time-out ends every wait on a server never
-    // measured, so the silent server is never charged a failure. The random choice (the
-    // real source) must still not send a lasting share of cold queries to it.
+    // A client clock no longer than the attempt at a server never measured ends every wait
+    // on it, so the silent server is never charged a failure. The random choice (the real
+    // source) must still not send a lasting share of cold queries to it. The clock is as
+    // long as that allows: a live answer from memory has all of it.
     let (lab, engine) = half().await;
     let quiet = lab_ip(QUIET);
-    let wall = Duration::from_millis(300);
-    assert!(wall <= engine.servers.timeout(quiet, engine.settings.timeout) / 2);
+    let wall = engine.servers.timeout(quiet, engine.settings.timeout);
     let mut failed = Vec::new();
     for n in 0..COLD {
         let qname = wire_name(&format!("n{n}.half"));
@@ -1543,7 +1543,7 @@ async fn a_silent_server_costs_clients_with_a_short_clock_no_lasting_share() {
 }
 
 #[tokio::test]
-async fn the_random_choice_explores_only_what_can_fail_no_client() {
+async fn the_random_choice_explores_only_what_the_clock_affords_and_is_not_backed_off() {
     let (_lab, engine) = half().await;
     let (quiet, live) = (lab_ip(QUIET), lab_ip(LIVE));
     let now = Instant::now();
@@ -1558,22 +1558,27 @@ async fn the_random_choice_explores_only_what_can_fail_no_client() {
             .filter(|_| engine.choose(&candidates, now, deadline) == Some(quiet))
             .count()
     };
+    // The live server's attempt is 300 ms.
     assert_eq!(
-        picks(now + Duration::from_secs(1)),
+        picks(now + Duration::from_millis(1_300)),
         0,
-        "its attempt does not fit"
+        "its attempt fits, but not with one more at the live server"
     );
     assert!(
-        picks(now + Duration::from_secs(10)) > 0,
+        picks(now + Duration::from_millis(1_600)) > 0,
         "a slow server that works is explored"
     );
+    // A server that failed and came back is found again.
     let attempt = engine.servers.timeout(quiet, engine.settings.timeout);
     engine.servers.failed(quiet, attempt, now);
-    assert_eq!(
-        picks(now + Duration::from_secs(10)),
-        0,
-        "it failed since its last answer"
+    assert!(
+        picks(now + Duration::from_secs(10)) > 0,
+        "a server that failed, not in back-off"
     );
+    for _ in 1..crate::infra::servers::FAILURES_BEFORE_BACKOFF {
+        engine.servers.failed(quiet, attempt, now);
+    }
+    assert_eq!(picks(now + Duration::from_secs(10)), 0, "in back-off");
 }
 
 /// The live server of `half` in back-off: the silent one is asked first, with no random

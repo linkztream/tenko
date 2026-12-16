@@ -25,14 +25,15 @@ use tenko_core::{
 };
 
 use super::{
-    Harness, Keys, LabKeys, ROOT, Window, apex, cname, glue, harness_over, lab_ip, name, ns, sign,
-    soa, wire_of,
+    Harness, Keys, LabKeys, ROOT, Window, apex, cname, glue, harness_over, harness_with, lab_ip,
+    name, ns, sign, soa, wire_of,
 };
 use crate::{
     dnssec::{
         canonical::{RrsigHead, rrsig_labels, signed_data},
         chain::{HASH_LEN, hashed_owner, nsec3_hash},
     },
+    infra::servers::FAILURES_BEFORE_BACKOFF,
     recurse::{
         Outcome, Question,
         message::{
@@ -42,7 +43,7 @@ use crate::{
     },
     recursion::{
         BogusReason, ChainContext, KeyFetch, MemAuthority, MemZone, Quirks, Validation,
-        ValidationCaps, Validator,
+        ValidationCaps, Validator, WorkBudget,
         validator::{FetchError, Fetched, Limit},
     },
     validate::{
@@ -365,6 +366,19 @@ impl Lab {
         }
     }
 
+    /// The engine's budget. The deepest chain takes 30 of the 32 queries when every server
+    /// answers. One choice in 16 goes to a random server outside its back-off whose attempt
+    /// fits the clock, a silent one included, failed or not, until its third failure backs
+    /// it off for longer than this walk in memory takes: the resolution gets three queries
+    /// per silent server on top, or the deepest chain fails at random.
+    fn budget(&self) -> WorkBudget {
+        let explored = self.silent.len() * usize::try_from(FAILURES_BEFORE_BACKOFF).expect("small");
+        WorkBudget {
+            queries: WorkBudget::DEFAULT.queries + u16::try_from(explored).expect("few"),
+            ..WorkBudget::DEFAULT
+        }
+    }
+
     fn authority(&self) -> MemAuthority {
         let mut authority = MemAuthority::new();
         for (address, zone) in &self.servers {
@@ -592,8 +606,8 @@ fn with_reuse(ds: &[Said], denial: Denial) -> usize {
 async fn cost(spec: &Spec, denial: Denial, two_servers: bool) {
     let lab = Lab::new(spec, denial, two_servers);
     let (qname, qtype) = (spec.qname.as_str(), spec.qtype);
-    // Cold, under the shipped caps and the default work budget.
-    let today = harness_over(lab.authority(), &lab.root_keys).await;
+    // Cold, under today's caps.
+    let today = harness_with(lab.authority(), &lab.root_keys, lab.budget()).await;
     let (answer, _) = resolve(&today, qname, qtype).await;
     let engine_fetch = EngineFetch::new(Arc::clone(&today.engine));
     let counting = Counting::new(&engine_fetch, &lab);
@@ -617,7 +631,7 @@ async fn cost(spec: &Spec, denial: Denial, two_servers: bool) {
         _ => "-",
     };
     // Without the caps: the walk resumed over the key table until it finishes.
-    let free = harness_over(lab.authority(), &lab.root_keys).await;
+    let free = harness_with(lab.authority(), &lab.root_keys, lab.budget()).await;
     let (answer, resolution) = resolve(&free, qname, qtype).await;
     let engine_fetch = EngineFetch::new(Arc::clone(&free.engine));
     let counting = Counting::new(&engine_fetch, &lab);

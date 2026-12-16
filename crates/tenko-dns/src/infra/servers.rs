@@ -291,13 +291,6 @@ impl ServerTable {
         });
     }
 
-    /// Whether `address` failed since its last answer.
-    pub fn failing(&self, address: IpAddr) -> bool {
-        self.read(address, |figures| {
-            figures.is_some_and(|figures| figures.failures > 0)
-        })
-    }
-
     /// `address` answered in another case than asked; returns whether it is asked in lower
     /// case from now on.
     pub fn broke_case(&self, address: IpAddr, now: Instant) -> bool {
@@ -503,7 +496,7 @@ mod tests {
         assert!(srtt(live) < srtt(dead), "the live server stays ahead");
         let figures = table.figures(live, now);
         assert!(figures.failures == 0 && !figures.down);
-        assert!(!table.failing(live) && table.failing(dead));
+        assert_eq!(table.figures(dead, now).failures, 1);
         // An address never measured goes behind the measured one, its attempt time kept.
         table.waited(new, ms(5), table.timeout(new, longest), longest, now);
         assert!(table.srtt_micros(new) > table.srtt_micros(live));
@@ -525,7 +518,7 @@ mod tests {
         table.waited(waited, attempt, attempt, longest, now);
         table.failed(failed, attempt, now);
         assert_eq!(table.srtt_micros(waited), table.srtt_micros(failed));
-        assert!(!table.failing(waited));
+        assert_eq!(table.figures(waited, now).failures, 0);
         let unmeasured = (address(3), address(4));
         let attempt = table.timeout(unmeasured.0, longest);
         table.waited(unmeasured.0, attempt, attempt, longest, now);

@@ -1582,9 +1582,10 @@ impl<A: Authority> Engine<A> {
     }
 
     /// The candidate to ask: the least asked, then not in back-off, then the fastest; one
-    /// choice in 16 at random among those least asked that have not failed since their last
-    /// answer and whose attempt ends by `deadline`: an explored attempt that times out is a
-    /// failure of the server, never the end of the client's clock.
+    /// choice in 16 at random among those least asked, not in back-off, whose attempt and
+    /// one more attempt at that first candidate end by `deadline`: an explored attempt that
+    /// times out is a failure of the server, never the end of the client's clock, and the
+    /// client still has an attempt at the best server left.
     fn choose(
         &self,
         candidates: &[(IpAddr, u8)],
@@ -1604,13 +1605,12 @@ impl<A: Authority> Engine<A> {
             })
             .collect();
         pool.sort_unstable();
+        let attempt = |address| self.servers.timeout(address, self.settings.timeout);
+        let best = attempt(pool.first()?.2);
         let explored: Vec<IpAddr> = pool
             .iter()
+            .filter(|(down, _, address)| !down && now + attempt(*address) + best <= deadline)
             .map(|(_, _, address)| *address)
-            .filter(|address| {
-                !self.servers.failing(*address)
-                    && now + self.servers.timeout(*address, self.settings.timeout) <= deadline
-            })
             .collect();
         if explored.len() > 1 && crate::outbound::random_u32().is_multiple_of(16) {
             let pick = usize::try_from(crate::outbound::random_u32()).unwrap_or(0) % explored.len();
