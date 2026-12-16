@@ -494,8 +494,15 @@ impl DnssecValidator {
 
     /// One log line for `limit`, at most once a minute: a client cannot flood the log.
     fn log_limit(&self, qname: Option<&DnsName>, limit: Limit) {
-        // `logged` follows `Limit::ALL`, the order of declaration.
-        let slot = &self.logged[limit as usize];
+        // A new limit fails this match, and a slot past `Limit::ALL` fails the build
+        // (`unconditional_panic`): no index can panic here.
+        let slot = match limit {
+            Limit::FetchCap => &self.logged[0],
+            Limit::Quota => &self.logged[1],
+            Limit::WallClock => &self.logged[2],
+            Limit::Checks => &self.logged[3],
+            Limit::Unparsed => &self.logged[4],
+        };
         let minute = self.started.elapsed().as_secs() / 60 + 1;
         if slot.swap(minute, Ordering::Relaxed) == minute {
             return;
