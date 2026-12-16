@@ -257,6 +257,10 @@ impl AuthService {
     /// # Errors
     ///
     /// As [`AuthService::login_password`].
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "it writes a sign-in's marked batch"
+    )]
     pub async fn login_password_from(
         &self,
         ctx: &RequestCtx,
@@ -634,6 +638,10 @@ impl AuthService {
     /// The batch that completes a second-factor login: the user record, the used challenge
     /// and the session, committed together.
     #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "it writes a sign-in's marked batch"
+    )]
     async fn finish_second_factor(
         &self,
         ctx: &RequestCtx,
@@ -683,6 +691,10 @@ impl AuthService {
     ///
     /// [`AuthError::Unavailable`] before a host name exists, [`AuthError::ChallengeInvalid`]
     /// for an unknown password challenge.
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "it writes a sign-in's marked batch"
+    )]
     pub async fn webauthn_login_start(
         &self,
         ctx: &RequestCtx,
@@ -785,6 +797,10 @@ impl AuthService {
     /// # Errors
     ///
     /// As [`AuthService::webauthn_login_finish`].
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "it writes a sign-in's marked batch"
+    )]
     pub async fn webauthn_login_finish_from(
         &self,
         ctx: &RequestCtx,
@@ -962,6 +978,10 @@ impl AuthService {
 
     /// A failed WebAuthn login: audited, and for the break-glass account rate limited and
     /// alarmed.
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "it writes a sign-in's marked batch"
+    )]
     async fn webauthn_failed(
         &self,
         ctx: &RequestCtx,

@@ -419,6 +419,10 @@ impl AuthService {
     /// A wrong renewal secret with the valid token stored under `key`: a superseded member's
     /// secret revokes the family as reuse, the last of [`RENEWAL_FAILURES_MAX`] failures as
     /// such; any other is counted. Each is audited.
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "it writes a sign-in's marked batch"
+    )]
     async fn wrong_renewal_secret(
         &self,
         ctx: &RequestCtx,

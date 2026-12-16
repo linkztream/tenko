@@ -312,6 +312,10 @@ impl AuthService {
     /// by a write of its own that holds only if the record is still the one read, tried
     /// again when another write came first. At the budget the mark is removed. A mark
     /// removed meanwhile is never written back.
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "it writes a sign-in's marked batch"
+    )]
     pub(super) async fn count_mark_failure(
         &self,
         attempt: &Attempt,

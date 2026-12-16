@@ -23,22 +23,10 @@
 mod access;
 mod account;
 mod admin;
-#[allow(
-    clippy::disallowed_methods,
-    reason = "the sign-in code is the one writer of the marked sign-in batches"
-)]
 pub mod devices;
 mod end;
-#[allow(
-    clippy::disallowed_methods,
-    reason = "the sign-in code is the one writer of the marked sign-in batches"
-)]
 mod guard;
 mod hold;
-#[allow(
-    clippy::disallowed_methods,
-    reason = "the sign-in code is the one writer of the marked sign-in batches"
-)]
 mod login;
 pub(crate) mod misses;
 mod pins;
@@ -49,10 +37,6 @@ mod setup;
 pub mod types;
 mod unrecorded;
 // IAM-20 and IAM-21: renewal, reuse detection and source binding of scoped tokens.
-#[allow(
-    clippy::disallowed_methods,
-    reason = "the sign-in code is the one writer of the marked sign-in batches"
-)]
 mod renewal;
 // WP14.1: the service account and the token of a mirrored source (ADR 0033).
 mod mirror;

@@ -622,6 +622,10 @@ impl AuthService {
     /// Records a failed attempt: in memory first, then one audit record, the stored lock
     /// when one is reached, and the alarms. Answers [`AuthError::InvalidCredentials`], or the
     /// store's refusal for room (`record_failure`).
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "it writes a sign-in's marked batch"
+    )]
     pub(super) async fn login_failed(
         &self,
         ctx: &RequestCtx,
