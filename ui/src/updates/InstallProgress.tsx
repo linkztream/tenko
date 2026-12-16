@@ -2,13 +2,15 @@
 // then "Restarting into <version>" while the public health probe is asked every two seconds
 // for the new version. The page reloads when it answers; when it does not within the time the
 // server allows plus a minute, the last attempt says what happened.
+// A lost connection before the switch step says so and keeps reading the job; an error
+// answer is shown, and the reading goes on.
 import { A } from "@solidjs/router";
 import { createEffect, createSignal, For, on, onCleanup, onMount, Show, untrack } from "solid-js";
 import { events } from "../api/events";
 import { ApiError, CLIENT_CODES } from "../api/problem";
 import type { JobDetail } from "../api/types";
 import { paths } from "../app/paths";
-import { Notice } from "../components/Notice";
+import { ErrorNotice, Notice } from "../components/Notice";
 import { t } from "../i18n";
 import { isFinal } from "../jobs/model";
 import { JobStateChip, StepStateChip } from "../jobs/StateChip";
@@ -19,11 +21,23 @@ import { codeText, whenText } from "./words";
 
 type Phase = "job" | "restarting" | "timeout" | "failed";
 
-/** The safety poll of the job while no event arrives. */
+/** The safety poll of the job while no event arrives: the time from the end of one read to the next. */
 const JOB_POLL_MS = 3000;
+/** How long one read of the job may take; a read cut off counts as a lost connection. */
+const JOB_READ_TIMEOUT_MS = 10_000;
+/** The step that ends in the server's restart (`crates/tenko/src/upgrade/steps.rs`, SWITCH). */
+const SWITCH_STEP = "sys.update.switch";
 
+/** No answer: the network, or the read timeout (an abort when it cut off the body). */
 function isNetworkError(err: unknown): boolean {
+  if (err instanceof DOMException) return true;
   return err instanceof ApiError && err.code === CLIENT_CODES.network;
+}
+
+/** Whether the job reached the switch: from there on, a server that goes away is restarting. */
+function switching(detail: JobDetail | null): boolean {
+  const step = detail?.job.steps.find((s) => s.kind === SWITCH_STEP);
+  return step?.state.state === "running" || step?.state.state === "done";
 }
 
 export function InstallProgress(props: {
@@ -43,28 +57,52 @@ export function InstallProgress(props: {
 
   // ---- The job
 
-  let controller: AbortController | undefined;
-  const loadJob = async () => {
-    controller?.abort();
-    controller = new AbortController();
+  // The last read that failed: a lost connection, or an answer that is an error.
+  const [readError, setReadError] = createSignal<unknown>(null);
+  const lost = () => isNetworkError(readError());
+
+  let disposed = false;
+  let reading = false;
+  let readAgain = false;
+  let next: ReturnType<typeof setTimeout> | undefined;
+
+  const readOnce = async () => {
     try {
-      const detail = await readJob(jobId, controller.signal);
+      const signal = typeof AbortSignal.timeout === "function" ? AbortSignal.timeout(JOB_READ_TIMEOUT_MS) : undefined;
+      const detail = await readJob(jobId, signal);
+      if (disposed) return;
       setJob(detail);
+      setReadError(null);
       if (untrack(phase) !== "job") return;
       if (detail.job.state === "succeeded") setPhase("restarting");
       else if (isFinal(detail.job.state)) setPhase("failed");
     } catch (err) {
-      if (err instanceof DOMException && err.name === "AbortError") return;
-      // The server went away while the job ran: it is switching to the new version.
-      if (untrack(phase) === "job" && isNetworkError(err) && untrack(job) !== null) setPhase("restarting");
+      if (disposed || untrack(phase) !== "job") return;
+      // The server went away at the switch: it is restarting into the new version. Before the
+      // switch it is a lost connection, and the next read tells (a missed switch reads as succeeded).
+      if (isNetworkError(err) && switching(untrack(job))) setPhase("restarting");
+      else setReadError(err);
     }
+  };
+
+  // One read at a time; an event during a read asks for one more after it, never aborts it.
+  const loadJob = async () => {
+    if (reading) {
+      readAgain = true;
+      return;
+    }
+    reading = true;
+    clearTimeout(next);
+    do {
+      readAgain = false;
+      await readOnce();
+    } while (readAgain && !disposed);
+    reading = false;
+    if (!disposed && untrack(phase) === "job") next = setTimeout(() => void loadJob(), JOB_POLL_MS);
   };
 
   onMount(() => {
     void loadJob();
-    const poll = setInterval(() => {
-      if (untrack(phase) === "job") void loadJob();
-    }, JOB_POLL_MS);
     let debounce: ReturnType<typeof setTimeout> | undefined;
     const offJobs = events.subscribe("jobs", (event) => {
       if (untrack(phase) !== "job") return;
@@ -74,9 +112,9 @@ export function InstallProgress(props: {
     });
     const offReset = events.onReset("jobs", () => void loadJob());
     onCleanup(() => {
-      clearInterval(poll);
+      disposed = true;
+      clearTimeout(next);
       clearTimeout(debounce);
-      controller?.abort();
       offJobs();
       offReset();
     });
@@ -154,6 +192,25 @@ export function InstallProgress(props: {
               </ol>
             </>
           )}
+        </Show>
+
+        <Show when={phase() === "job" && readError()}>
+          <Show
+            when={!lost()}
+            fallback={
+              <p class="muted" data-testid="updates-lost">
+                {t("updates.progress.lost")}
+              </p>
+            }
+          >
+            <ErrorNotice error={readError()} />
+            <p data-testid="updates-read-failed">
+              {t("updates.progress.read_failed")}{" "}
+              <A href={paths.job(jobId)} data-testid="updates-read-failed-link">
+                {t("updates.progress.job_link")}
+              </A>
+            </p>
+          </Show>
         </Show>
 
         <Show when={phase() === "restarting"}>

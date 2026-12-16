@@ -31,7 +31,7 @@ function detail(state: JobDetail["job"]["state"], steps: readonly StepWord[]): J
 }
 
 /** What the next reads of the job answer, in order; the last one repeats. */
-type Answer = JobDetail | "network" | { status: number; code: string } | { slowMs: number; then: JobDetail };
+type Answer = JobDetail | "network" | { status: number; code: string } | { slowMs: number | "infinite"; then: JobDetail };
 let answers: Answer[] = [];
 let reads = 0;
 
@@ -158,6 +158,26 @@ describe("the install progress when the job cannot be read", () => {
     await vi.advanceTimersByTimeAsync(3100);
     await vi.waitFor(() => expect(stepStates(progress)).toEqual(["done", "running", "pending", "pending"]));
     expect(within(progress).queryByTestId("error-notice")).toBeNull();
+  });
+
+  it("counts a read that never ends as a lost connection once its time is up, and reads again", async () => {
+    const timeouts: AbortController[] = [];
+    vi.spyOn(AbortSignal, "timeout").mockImplementation(() => {
+      const c = new AbortController();
+      timeouts.push(c);
+      return c.signal;
+    });
+    answerJob({ slowMs: "infinite", then: detail("running", ["running"]) }, detail("running", ["done", "running"]));
+    const progress = await mount();
+    await vi.waitFor(() => expect(reads).toBe(1));
+    await vi.advanceTimersByTimeAsync(9000);
+    expect(reads).toBe(1);
+
+    timeouts[0]?.abort(new DOMException("The read took too long.", "TimeoutError"));
+    await vi.waitFor(() => expect(within(progress).getByTestId("updates-lost")).toBeTruthy());
+    await vi.advanceTimersByTimeAsync(3100);
+    await vi.waitFor(() => expect(stepStates(progress)).toEqual(["done", "running", "pending", "pending"]));
+    expect(within(progress).queryByTestId("updates-lost")).toBeNull();
   });
 
   it("shows a read slower than the poll interval and starts the next one only after it", async () => {

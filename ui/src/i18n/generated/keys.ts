@@ -8638,6 +8638,8 @@ export type MessageKey =
   | "updates.progress.failed_unknown"
   | "updates.progress.heading"
   | "updates.progress.job_link"
+  | "updates.progress.lost"
+  | "updates.progress.read_failed"
   | "updates.release.action_title"
   | "updates.release.action_unspecified"
   | "updates.release.format"
@@ -19112,6 +19114,8 @@ export const messageKeys: readonly MessageKey[] = [
   "updates.progress.failed_unknown",
   "updates.progress.heading",
   "updates.progress.job_link",
+  "updates.progress.lost",
+  "updates.progress.read_failed",
   "updates.release.action_title",
   "updates.release.action_unspecified",
   "updates.release.format",
