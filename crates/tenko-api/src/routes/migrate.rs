@@ -25,8 +25,10 @@
 //! | `POST /migrate/mirrors/{id}/scopes/{cidr}/prepare` | a takeover run's delegated session, for its plan's scopes | Prepare Tenko's scope, switched off |
 //! | `GET /migrate/takeovers` | `migrate.read` | List takeover records |
 //! | `GET /migrate/takeovers/{id}` | `migrate.read` | Get a takeover record |
+//! | `GET /migrate/takeovers/{id}/leases` | `migrate.read` and `dhcp.read` on the scope; a delegated session its run's takeovers only | The leases of a reverted takeover's scope |
 //! | `POST /migrate/takeovers/{id}/revert` | `migrate.write` and `dhcp.write`, a person's session | Revert a takeover (not built yet) |
 //! | `GET /migrate/runs/{id}` | `migrate.read`; a delegated session its own run only | Get a takeover run with its plan and its window's jobs |
+//! | `GET /migrate/runs/{id}/skipped` | `migrate.read`; a delegated session its own run only | What the window's adoptions skipped |
 //! | `POST /migrate/runs/{id}/takeover` | a takeover run's delegated session, after the window started | Start the window's takeover jobs |
 //! | `POST /migrate/runs/{id}/notice` | the same | Send the silencing notice |
 //! | `POST /migrate/runs/{id}/silence` | the same | Commit the window once Windows is silent |
@@ -47,7 +49,11 @@
 //! one action the mirror's own token reaches; it is the only operation of the API such a
 //! token reaches (plan section 2.1, rule 2; `ad.mirror_token` of WP14.4 proves it).
 
-use std::{collections::BTreeMap, net::IpAddr, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    net::{IpAddr, Ipv4Addr},
+    sync::Arc,
+};
 
 use axum::{
     Extension, Json,
@@ -65,12 +71,20 @@ use tenko_auth::{
 };
 use tenko_core::{
     Action, Authenticated, Coded as _, CodedError, DelegationId, Denied, DenyReason, JobId,
-    MirrorId, NodeId, ObjectKind, RequestCtx, TakeoverId, Timestamp, UserId,
+    MirrorId, NodeId, ObjectKind, PrefixId, RequestCtx, TakeoverId, Timestamp, UserId,
+    audit::AuditDraft,
     auth::Delegated,
+    dhcp::{
+        BindingState,
+        audit::LEASE_READ,
+        lease::windows_key,
+        scope_object,
+        tables::{LEASES, SCOPES},
+    },
     error::codes,
     ir::{MirrorSnapshot, SourceKindLabel, dhcp::IrBinding},
     migrate::{
-        LossAck, Mirror, SkippedItem, Snapshot, TakeoverCounts, TakeoverState, findings,
+        LossAck, Mirror, SkippedItem, Snapshot, Takeover, TakeoverCounts, TakeoverState, findings,
         mirror_object,
         plan::{PlanOperation, TakeoverPlan},
         run::{RunRecord, WindowEntry},
@@ -78,6 +92,7 @@ use tenko_core::{
         takeover_object,
     },
 };
+use tenko_ipam::tables::PREFIXES;
 use tenko_jobs::{JobEngine, JobState, tables::JOBS};
 pub use tenko_migrate::mirror::{
     DiffAction, DiffKind, DiffRow, MirrorItem, MirrorLossItem, MirrorLosses, MirrorPatch,
@@ -90,9 +105,9 @@ use tenko_migrate::mirror::{
 };
 use tenko_migrate::takeover::{
     silence::Silence,
-    start::{Entry, Skipped, Started, plan_start, run_view},
+    start::{Adoption, Entry, Skipped, Started, adoptions, plan_start, run_view},
 };
-use tenko_store::{ReadConsistency, ReadViewExt as _};
+use tenko_store::{KeyRange, ReadConsistency, ReadViewExt as _, WriteBatch};
 use utoipa::{IntoParams, ToSchema};
 use utoipa_axum::{router::OpenApiRouter, routes};
 
@@ -100,7 +115,7 @@ use super::{common::Ipam, dhcp::Configs, not_implemented, system::CaRootSource};
 use crate::{
     dto::Page,
     extract::Ctx,
-    list::PageParams,
+    list::{CursorScope, Filters, PageParams, encode_cursor},
     problem::{ApiError, ProblemDetails},
     routes::auth::{ApiJson, OptionalJson},
     state::AppState,
@@ -1152,26 +1167,193 @@ async fn revert_takeover(
     let id = parse_id::<TakeoverId>("id", &id)?;
     app.authorize(&cx.principal, Action::Update, &takeover_object(id))?;
     let view = app.store.read(ReadConsistency::Local).await?;
-    let (row, _) = view.get_typed(&TAKEOVERS, &id)?.ok_or_else(|| {
-        let detail = "no such takeover";
-        ApiError::from_coded_error(CodedError::new(
-            tenko_core::migrate::codes::TAKEOVER_NOT_FOUND,
-            404,
-            detail,
-        ))
-    })?;
-    // The scope's right through the prefix the job targeted, as a scoped grant reaches it.
-    let prefix = (view.get_typed(&JOBS, &row.job)?)
-        .and_then(|(job, _)| job.spec.targets.first().copied())
-        .filter(|target| target.kind == ObjectKind::Prefix)
-        .map(|target| tenko_core::dhcp::scope_object(tenko_core::PrefixId::from_uuid(target.id)));
-    let scope = prefix.unwrap_or_else(|| anywhere(ObjectKind::DhcpScope));
-    app.authorize(&cx.principal, Action::Update, &scope)?;
+    let (row, _) = view.get_typed(&TAKEOVERS, &id)?.ok_or_else(no_takeover)?;
+    let prefix = row_prefix(view.as_ref(), &row)?;
+    app.authorize(&cx.principal, Action::Update, &scope_of_row(prefix))?;
     let ApiJson(body) = body?;
     if row.run.map(|run| run.to_string()) != Some(body.confirm) {
         return Err(invalid("confirm", "`confirm` is not the takeover's run"));
     }
     Err(not_implemented("POST", "/migrate/takeovers/{id}/revert"))
+}
+
+fn no_takeover() -> ApiError {
+    let detail = "no such takeover";
+    ApiError::from_coded_error(CodedError::new(
+        tenko_core::migrate::codes::TAKEOVER_NOT_FOUND,
+        404,
+        detail,
+    ))
+}
+
+/// Tenko's scope of a takeover row: the prefix its job targeted; none without the job's record.
+fn row_prefix(
+    view: &dyn tenko_store::ReadView,
+    row: &Takeover,
+) -> Result<Option<PrefixId>, tenko_store::StoreError> {
+    Ok((view.get_typed(&JOBS, &row.job)?)
+        .and_then(|(job, _)| job.spec.targets.first().copied())
+        .filter(|target| target.kind == ObjectKind::Prefix)
+        .map(|target| PrefixId::from_uuid(target.id)))
+}
+
+/// The object of the scope's right, as a scoped grant reaches it; every scope without a prefix.
+fn scope_of_row(prefix: Option<PrefixId>) -> tenko_core::ObjectRef {
+    prefix.map_or_else(|| anywhere(ObjectKind::DhcpScope), scope_object)
+}
+
+/// Runs a read that covers many rows off the async threads.
+async fn off_thread<T: Send + 'static>(
+    read: impl FnOnce() -> Result<T, ApiError> + Send + 'static,
+) -> Result<T, ApiError> {
+    tokio::task::spawn_blocking(read)
+        .await
+        .map_err(|_| ApiError::from_coded_error(CodedError::internal("the read was interrupted")))?
+}
+
+/// One lease of a reverted takeover's scope.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct TakeoverLease {
+    /// The address.
+    #[schema(value_type = String, example = "192.0.2.10")]
+    pub addr: Ipv4Addr,
+    /// The client as `Get-DhcpServerv4Lease` shows it: the client identifier without its
+    /// first octet, else the hardware address, as lowercase hex pairs joined by `-`; null
+    /// without either.
+    pub client: Option<String>,
+    /// When the lease ends.
+    pub ends: Timestamp,
+}
+
+/// A page of `GET /migrate/takeovers/{id}/leases`.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct TakeoverLeases {
+    /// The leases, in address order.
+    pub items: Vec<TakeoverLease>,
+    /// The cursor of the next page; null on the last page.
+    pub next_cursor: Option<String>,
+    /// The leases of the scope on every page.
+    pub total: usize,
+}
+
+#[utoipa::path(
+    get,
+    path = "/migrate/takeovers/{id}/leases",
+    tag = "migrate",
+    operation_id = "list_takeover_leases",
+    summary = "List the leases of a reverted takeover",
+    description = "Scope: `migrate.read` and `dhcp.read` on the takeover's scope. The active leases Tenko holds in the scope of a reverted takeover, read from the store and not from the DHCP server, for the takeover script to write back to Windows. Each page is read in one consistent view that shows this takeover as the scope's last one, `reverted`, with Tenko's scope switched off; else nothing is listed. Before the revert, the ordinary lease list is the read. Audited as `dhcp.lease.read` before the page is answered. A takeover script's delegated session reads only a takeover of its own run, after a person started the run's window; any other id answers 404, whether or not such a takeover exists.",
+    params(
+        ("id" = String, Path, description = "Takeover identifier (UUID)"),
+        ("limit" = Option<u32>, Query, description = "Page size, 1 to 1,000 (default 100)"),
+        ("cursor" = Option<String>, Query, description = "Opaque cursor from the previous page's `next_cursor`")
+    ),
+    responses(
+        (status = 200, description = "A page of leases", body = TakeoverLeases),
+        (status = 400, description = "The request is malformed (`sys.invalid_request`, `sys.invalid_query`), or the cursor is not of this takeover (`sys.invalid_cursor`)", body = ProblemDetails, content_type = "application/problem+json"),
+        (status = 401, description = "No valid session or token", body = ProblemDetails, content_type = "application/problem+json"),
+        (status = 403, description = "The principal lacks the scope `migrate.read` or `dhcp.read` on the takeover's scope; a delegated session before the run's window (`auth.delegation.refused`, `params.reason` `condition`) or whose run is not open (`run`)", body = ProblemDetails, content_type = "application/problem+json"),
+        (status = 404, description = "No such takeover, or for a delegated session not one of its run (`migrate.takeover.not_found`)", body = ProblemDetails, content_type = "application/problem+json"),
+        (status = 409, description = "The takeover is not the scope's last one reverted with the scope switched off, or the scope is gone (`migrate.takeover.state`, `params.reason` `not_reverted`)", body = ProblemDetails, content_type = "application/problem+json"),
+        (status = 503, description = "The audit record could not be stored (`sys.store.no_quorum`, `sys.store.timeout`, ...); nothing is listed", body = ProblemDetails, content_type = "application/problem+json")
+    )
+)]
+async fn list_takeover_leases(
+    State(app): State<AppState>,
+    Ctx(cx): Ctx,
+    Path(id): Path<String>,
+    filters: Filters,
+) -> Result<Response, ApiError> {
+    let id = parse_id::<TakeoverId>("id", &id)?;
+    app.authorize(&cx.principal, Action::Read, &takeover_object(id))?;
+    // One view for the row, the check and the leases: a scope switched on again answers no page.
+    let view = app.store.read(ReadConsistency::Linearizable).await?;
+    let (row, _) = view.get_typed(&TAKEOVERS, &id)?.ok_or_else(no_takeover)?;
+    let prefix = row_prefix(view.as_ref(), &row)?;
+    app.authorize(&cx.principal, Action::Read, &scope_of_row(prefix))?;
+    filters.only(&[])?;
+    let page = filters.page()?;
+    let limit = page.limit()?;
+    let scope = CursorScope::new("migrate.takeovers.leases").with(&id.to_string());
+    let after: Option<Ipv4Addr> = page.cursor(scope)?;
+    let leases = off_thread(move || reverted_leases(view.as_ref(), &row, prefix)).await?;
+    let total = leases.len();
+    let mut items: Vec<_> = (leases.into_iter())
+        .filter(|lease| after.is_none_or(|after| lease.addr > after))
+        .take(limit + 1)
+        .collect();
+    let more = items.len() > limit;
+    items.truncate(limit);
+    let next = (items.last())
+        .filter(|_| more)
+        .map(|last| encode_cursor(scope, &last.addr));
+    let mut batch = WriteBatch::for_request(&cx);
+    batch.audit(
+        AuditDraft::success(LEASE_READ, vec![takeover_object(id)])
+            .with_context("read", "takeover")
+            .with_context("takeover", id.to_string())
+            .with_context("rows", items.len().to_string())
+            .with_context("filter.limit", limit.to_string())
+            .with_context(
+                "filter.after",
+                after.map(|at| at.to_string()).unwrap_or_default(),
+            ),
+    );
+    // Stored before the answer: a page whose read is not on record is not given.
+    app.store.propose(batch).await?;
+    let leases = TakeoverLeases {
+        items,
+        next_cursor: next,
+        total,
+    };
+    Ok(Json(leases).into_response())
+}
+
+/// The `Active` lease rows of `row`'s scope in address order, when `view` shows `row` governing
+/// the scope as `Reverted` and Tenko's scope switched off; else 409 `not_reverted`.
+fn reverted_leases(
+    view: &dyn tenko_store::ReadView,
+    row: &Takeover,
+    prefix: Option<PrefixId>,
+) -> Result<Vec<TakeoverLease>, ApiError> {
+    let governing = tenko_dhcp::config::governing_row(view, row.scope)?;
+    let reverted = governing.is_some_and(|(governing, _)| {
+        governing.id == row.id && governing.state == TakeoverState::Reverted
+    });
+    let off = match prefix {
+        Some(prefix) => {
+            (view.get_typed(&SCOPES, &prefix)?).is_some_and(|(scope, _)| !scope.enabled)
+        }
+        None => false,
+    };
+    let vrf = match prefix {
+        Some(prefix) => (view.get_typed(&PREFIXES, &prefix)?).map(|(prefix, _)| prefix.vrf),
+        None => None,
+    };
+    let (true, true, Some(vrf), IpNet::V4(net)) = (reverted, off, vrf, row.scope) else {
+        let detail =
+            "the takeover is not the scope's last one reverted with the scope switched off";
+        return Err(ApiError::from_coded_error(
+            CodedError::new(tenko_core::migrate::codes::TAKEOVER_STATE, 409, detail)
+                .with_param("reason", "not_reverted"),
+        ));
+    };
+    let range = KeyRange::between(
+        LEASES.key(&(vrf, net.network())),
+        LEASES.key(&(vrf, net.broadcast())),
+    );
+    let rows = view.scan_typed(&LEASES, range, usize::MAX, false)?;
+    Ok((rows.into_iter())
+        .filter(|(_, lease, _)| lease.state == BindingState::Active)
+        .map(|(_, lease, _)| TakeoverLease {
+            addr: lease.addr,
+            client: windows_key(&lease.client.identity()).map(|key| {
+                let pairs: Vec<String> = key.iter().map(|octet| format!("{octet:02x}")).collect();
+                pairs.join("-")
+            }),
+            ends: lease.ends,
+        })
+        .collect())
 }
 
 // ---------------------------------------------------------------------------------------
@@ -1279,12 +1461,9 @@ async fn get_run(
     let view = app.store.read(ReadConsistency::Local).await?;
     // Off the async threads: after the commit a read covers every lease row of the window's
     // finished scopes. The run, its plan and its jobs come from the one view.
-    let read = tokio::task::spawn_blocking(move || -> Result<RunView, ApiError> {
-        let no_run = || AuthError::NoObject {
-            code: tenko_core::migrate::codes::RUN_NOT_FOUND,
-        };
-        let (run, _) = view.get_typed(&RUNS, &id)?.ok_or_else(no_run)?;
-        let (plan, _) = view.get_typed(&RUN_PLANS, &id)?.ok_or_else(no_run)?;
+    let run = off_thread(move || {
+        let (run, _) = view.get_typed(&RUNS, &id)?.ok_or(NO_RUN)?;
+        let (plan, _) = view.get_typed(&RUN_PLANS, &id)?.ok_or(NO_RUN)?;
         let window = run_view(view.as_ref(), &run, node)?;
         Ok(RunView {
             run,
@@ -1293,10 +1472,110 @@ async fn get_run(
             skipped: window.skipped,
         })
     });
-    let run = read.await.map_err(|_| {
-        ApiError::from_coded_error(CodedError::internal("the read of the run was interrupted"))
-    })??;
-    Ok(Json(run).into_response())
+    Ok(Json(run.await?).into_response())
+}
+
+const NO_RUN: AuthError = AuthError::NoObject {
+    code: tenko_core::migrate::codes::RUN_NOT_FOUND,
+};
+
+/// One item a window's adoption skipped.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct SkippedRow {
+    /// The scope.
+    #[schema(value_type = Option<String>, example = "192.0.2.0/24")]
+    pub scope: Option<IpNet>,
+    /// A lease's address, a name, or a PTR's owner.
+    pub item: String,
+    /// The skip code; null when the adoption's causes are missing ("cause missing"). An item
+    /// skipped for two reasons is listed under each.
+    pub code: Option<String>,
+}
+
+/// A page of `GET /migrate/runs/{id}/skipped`.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct SkippedPage {
+    /// The items, in the window's order of jobs, then each adoption's order.
+    pub items: Vec<SkippedRow>,
+    /// The cursor of the next page; null on the last page.
+    pub next_cursor: Option<String>,
+    /// The items whose cause is missing, in the whole window; a `code` filter does not list them.
+    pub unknown: usize,
+}
+
+#[utoipa::path(
+    get,
+    path = "/migrate/runs/{id}/skipped",
+    tag = "migrate",
+    operation_id = "list_run_skipped",
+    summary = "List what a takeover window's adoptions skipped",
+    description = "Scope: `migrate.read`. The items each finished adoption of the run's window skipped, with their skip code, for every window job whose adoption is done, all read in one view. A cursor holds the adoptions done at its page: once another adoption is done, or the window is replaced, it is refused (`sys.invalid_cursor`) and the list is read again from its first page. A run's delegated session reads its own run only, after a person started the run's window; any other id answers 404, whether or not such a run exists.",
+    params(
+        ("id" = String, Path, description = "Run identifier (UUID)"),
+        ("code" = Option<String>, Query, description = "Only the items skipped with this code"),
+        ("limit" = Option<u32>, Query, description = "Page size, 1 to 1,000 (default 100)"),
+        ("cursor" = Option<String>, Query, description = "Opaque cursor from the previous page's `next_cursor`, with the same `code`")
+    ),
+    responses(
+        (status = 200, description = "A page of skipped items", body = SkippedPage),
+        (status = 400, description = "The request is malformed (`sys.invalid_request`, `sys.invalid_query`), or the cursor is not of this run and filter, or an adoption was done since its page (`sys.invalid_cursor`)", body = ProblemDetails, content_type = "application/problem+json"),
+        (status = 401, description = "No valid session or token", body = ProblemDetails, content_type = "application/problem+json"),
+        (status = 403, description = "The principal lacks the scope `migrate.read`; a delegated session before the run's window (`auth.delegation.refused`, `params.reason` `condition`) or whose run is not open (`run`)", body = ProblemDetails, content_type = "application/problem+json"),
+        (status = 404, description = "No such open run, or for a delegated session not its own (`migrate.run.not_found`)", body = ProblemDetails, content_type = "application/problem+json"),
+        (status = 501, description = "No authentication service (`sys.not_implemented`)", body = ProblemDetails, content_type = "application/problem+json")
+    )
+)]
+async fn list_run_skipped(
+    State(app): State<AppState>,
+    auth: Option<Extension<Arc<AuthService>>>,
+    Ctx(cx): Ctx,
+    Path(id): Path<String>,
+    filters: Filters,
+) -> Result<Response, ApiError> {
+    app.authorize(&cx.principal, Action::Read, &anywhere(ObjectKind::Takeover))?;
+    let id = parse_id::<DelegationId>("id", &id)?;
+    runs_of(auth, "GET", "/migrate/runs/{id}/skipped")?;
+    filters.only(&["code"])?;
+    let page = filters.page()?;
+    let limit = page.limit()?;
+    let code = filters.get("code")?.map(str::to_owned);
+    let scope = filters.scope("migrate.runs.skipped").with(&id.to_string());
+    let view = app.store.read(ReadConsistency::Local).await?;
+    let read = off_thread(move || {
+        let (run, _) = view.get_typed(&RUNS, &id)?.ok_or(NO_RUN)?;
+        let done = adoptions(view.as_ref(), &run)?;
+        // The cursor is bound to the adoptions done at its page: one done since would hold
+        // items before the cursor that its pages never showed.
+        let scope = (done.iter()).fold(scope, |scope, done| scope.with(&done.job.to_string()));
+        let after: Option<(JobId, usize)> = page.cursor(scope)?;
+        let start = match after {
+            Some((job, _)) => (done.iter().position(|done| done.job == job))
+                .ok_or_else(crate::list::invalid_cursor)?,
+            None => 0,
+        };
+        let (mut items, mut next) = (Vec::new(), None);
+        'jobs: for adoption in &done[start..] {
+            let skip = (after.filter(|(job, _)| *job == adoption.job)).map_or(0, |(_, at)| at);
+            let rows = adoption.rows(code.as_deref()).into_iter().enumerate();
+            for (at, (item, code)) in rows.skip(skip) {
+                if items.len() == limit {
+                    next = Some(encode_cursor(scope, &(adoption.job, at)));
+                    break 'jobs;
+                }
+                items.push(SkippedRow {
+                    scope: adoption.scope,
+                    item: item.to_owned(),
+                    code: code.map(str::to_owned),
+                });
+            }
+        }
+        Ok(SkippedPage {
+            items,
+            next_cursor: next,
+            unknown: done.iter().map(Adoption::unknown).sum(),
+        })
+    });
+    Ok(Json(read.await?).into_response())
 }
 
 #[utoipa::path(
@@ -1942,8 +2221,10 @@ fn scope_and_takeover_routes() -> OpenApiRouter<AppState> {
         .routes(routes!(prepare_mirror_scope))
         .routes(routes!(list_takeovers))
         .routes(routes!(get_takeover))
+        .routes(routes!(list_takeover_leases))
         .routes(routes!(revert_takeover))
         .routes(routes!(get_run))
+        .routes(routes!(list_run_skipped))
         .routes(routes!(close_run))
         .routes(routes!(start_run_takeover))
         .routes(routes!(notice_run_window))
