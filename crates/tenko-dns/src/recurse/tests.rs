@@ -1456,6 +1456,9 @@ impl Authority for Hanging {
 const QUIET: u8 = 5;
 const LIVE: u8 = 6;
 
+/// The names `n0.half` to `n199.half`, each asked once: a cold resolution each.
+const COLD: usize = 200;
+
 /// A primed engine over the TLD `half`, served by a silent and a live server.
 async fn half() -> (Arc<MemAuthority>, Engine<Hanging>) {
     let servers = |zone: MemZone| {
@@ -1470,10 +1473,13 @@ async fn half() -> (Arc<MemAuthority>, Engine<Hanging>) {
             .record(DnsName::root(), 86_400, ns("a.root.test"))
             .record(name("a.root.test"), 86_400, glue(ROOT)),
     );
-    let half = servers(MemZone::new(name("half")).record(name("half"), 3600, soa("half"))).record(
-        name("www.half"),
-        300,
-        a([192, 0, 2, 6]),
+    let half = (0..COLD).fold(
+        servers(MemZone::new(name("half")).record(name("half"), 3600, soa("half"))).record(
+            name("www.half"),
+            300,
+            a([192, 0, 2, 6]),
+        ),
+        |zone, n| zone.record(name(&format!("n{n}.half")), 300, a([192, 0, 2, 6])),
     );
     let lab = Arc::new(
         MemAuthority::new()
@@ -1511,37 +1517,63 @@ fn quota(wall: Duration) -> Arc<Quota> {
 }
 
 #[tokio::test]
-async fn a_silent_server_a_short_clock_waited_on_goes_behind_a_live_one() {
+async fn a_silent_server_costs_clients_with_a_short_clock_no_lasting_share() {
     // A client clock at most half the server's time-out ends every wait on a server never
-    // measured: the time waited moves it behind the live one, so a later query resolves.
+    // measured, so the silent server is never charged a failure. The random choice (the
+    // real source) must still not send a lasting share of cold queries to it.
     let (lab, engine) = half().await;
-    let (quiet, live) = (lab_ip(QUIET), lab_ip(LIVE));
+    let quiet = lab_ip(QUIET);
     let wall = Duration::from_millis(300);
     assert!(wall <= engine.servers.timeout(quiet, engine.settings.timeout) / 2);
-    let www = wire_name("www.half");
-    let ask = || engine.resolve_carrying(question(&www, types::A), false, Some(quota(wall)), None);
-    // One choice in 16 is at random: ask until the silent server was waited on.
-    for _ in 0..8 {
-        if lab.asked_of(quiet) > 0 {
-            break;
+    let mut failed = Vec::new();
+    for n in 0..COLD {
+        let qname = wire_name(&format!("n{n}.half"));
+        let resolved = engine
+            .resolve_carrying(question(&qname, types::A), false, Some(quota(wall)), None)
+            .await;
+        if !matches!(resolved.outcome, Outcome::Answered) {
+            failed.push(n);
         }
-        ask().await;
     }
-    assert!(lab.asked_of(quiet) > 0);
-    assert!(
-        engine.servers.srtt_micros(quiet) > engine.servers.srtt_micros(live),
-        "the silent server goes behind"
-    );
+    assert!(lab.asked_of(quiet) > 0, "the silent server was waited on");
     let figures = engine.servers.figures(quiet, Instant::now());
     assert!(figures.failures == 0 && !figures.down, "{figures:?}");
-    let mut answered = false;
-    for _ in 0..3 {
-        answered = matches!(ask().await.outcome, Outcome::Answered);
-        if answered {
-            break;
-        }
-    }
-    assert!(answered, "a later query resolves");
+    // The first asks the silent server, never measured, first; none after it fails.
+    assert_eq!(failed, [0], "the cold queries that failed");
+}
+
+#[tokio::test]
+async fn the_random_choice_explores_only_what_can_fail_no_client() {
+    let (_lab, engine) = half().await;
+    let (quiet, live) = (lab_ip(QUIET), lab_ip(LIVE));
+    let now = Instant::now();
+    engine.servers.answered(live, Duration::from_millis(1), now);
+    // Slow and working: its attempt is 1.2 s.
+    engine
+        .servers
+        .answered(quiet, Duration::from_millis(300), now);
+    let candidates = [(quiet, 0), (live, 0)];
+    let picks = |deadline: Instant| {
+        (0..4_000)
+            .filter(|_| engine.choose(&candidates, now, deadline) == Some(quiet))
+            .count()
+    };
+    assert_eq!(
+        picks(now + Duration::from_secs(1)),
+        0,
+        "its attempt does not fit"
+    );
+    assert!(
+        picks(now + Duration::from_secs(10)) > 0,
+        "a slow server that works is explored"
+    );
+    let attempt = engine.servers.timeout(quiet, engine.settings.timeout);
+    engine.servers.failed(quiet, attempt, now);
+    assert_eq!(
+        picks(now + Duration::from_secs(10)),
+        0,
+        "it failed since its last answer"
+    );
 }
 
 #[tokio::test]

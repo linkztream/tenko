@@ -44,7 +44,9 @@
 //! **Server selection** ([`crate::infra::ServerTable`]): the cut's addresses of the
 //! families in force (REC-Q9), not lame for the zone, not marked unreachable; the ones
 //! asked least for this query first, then the fastest smoothed round-trip time (one never
-//! measured first), servers in back-off last, one choice in 16 at random among the rest;
+//! measured first), servers in back-off last; one choice in 16 at random among the rest
+//! that have not failed since their last answer and whose attempt ends inside the clock
+//! the query has left, so that the exploration fails no client;
 //! the timeout of an attempt is four times the server's smoothed time between 300 ms and
 //! `timeout_ms`. Each exchange carries 0x20 (unless the server broke it twice: then lower
 //! case for the infrastructure TTL; a mismatch is retried in lower case at once), EDNS with
@@ -1579,8 +1581,15 @@ impl<A: Authority> Engine<A> {
     }
 
     /// The candidate to ask: the least asked, then not in back-off, then the fastest; one
-    /// choice in 16 at random among those least asked.
-    fn choose(&self, candidates: &[(IpAddr, u8)], now: Instant) -> Option<IpAddr> {
+    /// choice in 16 at random among those least asked that have not failed since their last
+    /// answer and whose attempt ends by `deadline`: an explored attempt that times out is a
+    /// failure of the server, never the end of the client's clock.
+    fn choose(
+        &self,
+        candidates: &[(IpAddr, u8)],
+        now: Instant,
+        deadline: Instant,
+    ) -> Option<IpAddr> {
         let fewest = candidates.iter().map(|(_, attempts)| *attempts).min()?;
         let mut pool: Vec<(bool, u64, IpAddr)> = candidates
             .iter()
@@ -1594,10 +1603,17 @@ impl<A: Authority> Engine<A> {
             })
             .collect();
         pool.sort_unstable();
-        let up = pool.iter().filter(|(down, _, _)| !down).count();
-        if up > 1 && crate::outbound::random_u32().is_multiple_of(16) {
-            let pick = usize::try_from(crate::outbound::random_u32()).unwrap_or(0) % up;
-            return Some(pool[pick].2);
+        let explored: Vec<IpAddr> = pool
+            .iter()
+            .map(|(_, _, address)| *address)
+            .filter(|address| {
+                !self.servers.failing(*address)
+                    && now + self.servers.timeout(*address, self.settings.timeout) <= deadline
+            })
+            .collect();
+        if explored.len() > 1 && crate::outbound::random_u32().is_multiple_of(16) {
+            let pick = usize::try_from(crate::outbound::random_u32()).unwrap_or(0) % explored.len();
+            return Some(explored[pick]);
         }
         pool.first().map(|(_, _, address)| *address)
     }
@@ -1631,7 +1647,7 @@ impl<A: Authority> Engine<A> {
             let now = Instant::now();
             work.check(now)?;
             let candidates = self.candidates(cut, work, &attempts, now);
-            let Some(address) = self.choose(&candidates, now) else {
+            let Some(address) = self.choose(&candidates, now, work.deadline) else {
                 if self.fetch_addresses(cut, depth, work, &mut fetched).await? {
                     continue;
                 }
@@ -1859,6 +1875,7 @@ impl<A: Authority> Engine<A> {
                     self.servers.waited(
                         address,
                         now.elapsed(),
+                        timeout,
                         self.settings.timeout,
                         Instant::now(),
                     );
