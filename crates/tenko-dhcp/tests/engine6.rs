@@ -176,6 +176,58 @@ fn a_renewal_of_an_address_of_another_link_gets_lifetimes_of_zero() {
 }
 
 #[test]
+fn a_request_for_an_address_of_another_link_gets_not_on_link_in_that_ia() {
+    // RFC 9915 section 18.3.2: a client that moved between links asks for its old address;
+    // that IA comes back with NotOnLink and no address, the client's other IA is served.
+    let mut world = World6::new();
+    let duid = duid_ll(mac(9));
+    let old = addr("2001:db8:2::150");
+    let req = message(MessageType::Request, 4, |b| {
+        client_options(b, &duid);
+        b.option(code::SERVERID, &SERVER_DUID).expect("sid");
+        ia_na(b, 1, Some(old));
+        ia_na(b, 2, None);
+    });
+    let (answer, reply) = world.exchange(&relay1(&req));
+    assert!(
+        matches!(answer.action, Action6::CommitThenReply { .. }),
+        "{answer:?}"
+    );
+    let reply = reply.expect("reply");
+    assert_eq!(statuses(&reply).0, vec![Some(status::NOT_ON_LINK), None]);
+    let got = addresses(&reply);
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert_eq!(got[0].0, 2);
+    assert!(got[0].3 > 0 && got[0].1.segments()[2] == 1, "{got:?}");
+    assert_eq!(world.rows(), 1, "only IA 2 is bound");
+    // With the off-link IA alone nothing is written.
+    let alone = request(&duid, 3, old, MessageType::Request);
+    let (answer, reply) = world.exchange(&relay1(&alone));
+    assert!(matches!(answer.action, Action6::Reply { .. }), "{answer:?}");
+    let reply = reply.expect("reply");
+    assert_eq!(statuses(&reply).0, vec![Some(status::NOT_ON_LINK)]);
+    assert!(addresses(&reply).is_empty());
+    assert_eq!(world.rows(), 1);
+}
+
+#[test]
+fn a_request_the_server_cannot_serve_gets_an_ia_without_addresses() {
+    // RFC 9915 section 18.3.2: NoAddrsAvail with no addresses in the IA, the hint included.
+    let mut world = World6::with(|first, _, _| first.pools[0].last = first.pools[0].first);
+    let only = lease(&mut world, &duid_ll(mac(10)), 1);
+    let (answer, reply) = world.exchange(&relay1(&request(
+        &duid_ll(mac(11)),
+        1,
+        only,
+        MessageType::Request,
+    )));
+    assert!(matches!(answer.action, Action6::Reply { .. }), "{answer:?}");
+    let reply = reply.expect("reply");
+    assert_eq!(statuses(&reply).0, vec![Some(status::NO_ADDRS_AVAIL)]);
+    assert!(addresses(&reply).is_empty(), "{:?}", addresses(&reply));
+}
+
+#[test]
 fn release_and_decline_commit_and_reply_success() {
     let mut world = World6::new();
     let duid = duid_ll(mac(5));

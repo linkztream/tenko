@@ -522,6 +522,61 @@ fn an_exhausted_pool_gives_no_prefix_avail_in_the_reply_and_in_the_advertise() {
 }
 
 #[test]
+fn a_request_the_server_cannot_serve_gets_an_ia_pd_without_prefixes() {
+    // RFC 9915 section 18.3.2: NoPrefixAvail with no prefixes in the IA_PD, the hint
+    // included.
+    let mut world = one_prefix_world();
+    let taken = delegate(&mut world, &duid_ll(mac(50)), 1, &[]);
+    let request = pd_message(MessageType::Request, &duid_ll(mac(51)), 1, &[(taken, 60)]);
+    let (answer, reply) = world.exchange(&relay1(&request));
+    assert!(matches!(answer.action, Action6::Reply { .. }), "{answer:?}");
+    let reply = reply.expect("reply");
+    assert_eq!(pd_statuses(&reply), vec![Some(status::NO_PREFIX_AVAIL)]);
+    assert!(prefixes(&reply).is_empty(), "{:?}", prefixes(&reply));
+}
+
+#[test]
+fn every_ia_of_a_reply_carries_the_same_t1_and_t2() {
+    // RFC 9915 sections 18.1 and 18.3.2: one T1 and one T2 across the IAs of a reply, so
+    // that the client renews them together. The address pool grants 1,000 s (T1 500, T2
+    // 800), the delegation pool 6,000 s (T1 1,500, T2 2,400 of the preferred 3,000).
+    let mut world = World6::with(|first, _, _| {
+        first.pools[0].lease.default_secs = 1_000;
+        first.pd_pools = vec![pd_pool_60()];
+    });
+    let duid = duid_ll(mac(52));
+    let times = |reply: &[u8]| {
+        let inner = unwrap(reply);
+        let message = Message::parse(&inner).expect("parses");
+        let mut out: Vec<(u32, u32)> = message
+            .ia_nas()
+            .map(|ia| ia.map(|ia| (ia.t1, ia.t2)).expect("ia_na"))
+            .collect();
+        out.extend(
+            message
+                .ia_pds()
+                .map(|ia| ia.map(|ia| (ia.t1, ia.t2)).expect("ia_pd")),
+        );
+        out
+    };
+    for kind in [MessageType::Solicit, MessageType::Request] {
+        let ask = message(kind, 0x00_1357, |b| {
+            client_options(b, &duid);
+            if kind == MessageType::Request {
+                b.option(code::SERVERID, &SERVER_DUID).expect("server id");
+            }
+            ia_na(b, 1, None);
+            ia_pd(b, 2, &[]);
+        });
+        let (_, reply) = world.exchange(&relay1(&ask));
+        let reply = reply.expect("a reply");
+        assert_eq!(addresses(&reply).len(), 1, "{kind:?}");
+        assert_eq!(prefixes(&reply).len(), 1, "{kind:?}");
+        assert_eq!(times(&reply), vec![(500, 800), (500, 800)], "{kind:?}");
+    }
+}
+
+#[test]
 fn a_solicit_for_an_address_and_a_prefix_gets_the_address_when_the_pool_is_exhausted() {
     let mut world = one_prefix_world();
     delegate(&mut world, &duid_ll(mac(50)), 1, &[]);
