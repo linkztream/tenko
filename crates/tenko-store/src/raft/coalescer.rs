@@ -237,7 +237,8 @@ pub(crate) struct CoalescerStats {
     pub(crate) waiting: std::sync::atomic::AtomicUsize,
 }
 
-/// Starts the coalescer task; it ends when every sender of `queue` is dropped.
+/// Starts the coalescer task; it ends when every sender of `queue` is dropped and the
+/// queue is drained. Also returns its permits of entries in flight ([`answered`]).
 pub(crate) fn spawn(
     raft: Raft,
     config: CoalescerConfig,
@@ -246,8 +247,26 @@ pub(crate) fn spawn(
     stats: Arc<CoalescerStats>,
     hold: Hold,
     tracker: Arc<Tracker>,
-) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(run(raft, config, journal, queue, stats, hold, tracker))
+) -> (tokio::task::JoinHandle<()>, Arc<Semaphore>) {
+    let inflight = Arc::new(Semaphore::new(config.max_inflight_entries.max(1)));
+    let task = tokio::spawn(run(
+        raft,
+        config,
+        journal,
+        queue,
+        stats,
+        hold,
+        tracker,
+        Arc::clone(&inflight),
+    ));
+    (task, inflight)
+}
+
+/// Waits at most `wait` until every entry handed to openraft has its answer: each holds one
+/// of the coalescer's `inflight` permits until then.
+pub(crate) async fn answered(inflight: &Semaphore, config: &CoalescerConfig, wait: Duration) {
+    let entries = u32::try_from(config.max_inflight_entries.max(1)).unwrap_or(u32::MAX);
+    let _ = tokio::time::timeout(wait, inflight.acquire_many(entries)).await;
 }
 
 async fn run(
@@ -258,21 +277,16 @@ async fn run(
     stats: Arc<CoalescerStats>,
     hold: Hold,
     tracker: Arc<Tracker>,
+    inflight: Arc<Semaphore>,
 ) {
     let mut seq = 0_u64;
-    let entries = config.max_inflight_entries.max(1);
-    let inflight = Arc::new(Semaphore::new(entries));
     let mut waiting = Waiting::default();
     loop {
         if waiting.is_empty() {
-            let Some(first) = queue.recv().await else {
-                // Closed and drained: end once every claimed batch has its answer.
-                let _ = inflight
-                    .acquire_many(u32::try_from(entries).unwrap_or(u32::MAX))
-                    .await;
-                return;
-            };
-            waiting.push(first);
+            match queue.recv().await {
+                Some(first) => waiting.push(first),
+                None => return,
+            }
         }
         let Ok(permit) = Arc::clone(&inflight).acquire_owned().await else {
             fail(waiting.drain(), &Refused::Store(StoreError::ShuttingDown));

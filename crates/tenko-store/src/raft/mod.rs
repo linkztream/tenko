@@ -569,6 +569,8 @@ struct Inner {
     /// Who leads, from the metrics (`Store::leadership`).
     leadership: Arc<LeadershipState>,
     tasks: Mutex<Vec<JoinHandle<()>>>,
+    /// The coalescer's permits of entries in flight ([`coalescer::answered`]).
+    inflight: Arc<tokio::sync::Semaphore>,
     /// A temporary data directory removed when the store is dropped.
     temp_dir: Option<PathBuf>,
     /// The free space of the data directory against the store's two lines (`disk`).
@@ -878,7 +880,7 @@ impl RaftStore {
         );
         let hold: Hold = Arc::new(tokio::sync::RwLock::new(()));
         sm.track(log.tracker());
-        let coalescer = coalescer::spawn(
+        let (coalescer, inflight) = coalescer::spawn(
             raft.clone(),
             config.coalescer,
             retention,
@@ -915,6 +917,7 @@ impl RaftStore {
             confirmer,
             leadership: Arc::new(LeadershipState::new(isolation_after)),
             tasks: Mutex::new(vec![coalescer]),
+            inflight,
             temp_dir,
             disk,
             stopped: OnceLock::new(),
@@ -1638,16 +1641,27 @@ impl RaftStore {
         if inner.closed.swap(true, Ordering::SeqCst) {
             return Ok(());
         }
-        // Close the queue: the coalescer proposes what is queued, waits for the answers of
-        // what it claimed and ends.
+        // Close the queue: the coalescer proposes what is queued and ends.
         drop(lock(&inner.queue).take());
         let coalescer = lock(&inner.tasks).drain(..).collect::<Vec<_>>();
         let mut handles = coalescer.into_iter();
         if let Some(mut coalescer) = handles.next() {
-            let _ = tokio::time::timeout(inner.config.write_timeout, &mut coalescer).await;
-            // Past the close wait nothing more is claimed: what is still queued is answered
-            // `ShuttingDown` and never applied.
-            coalescer.abort();
+            if tokio::time::timeout(inner.config.write_timeout, &mut coalescer)
+                .await
+                .is_err()
+            {
+                // Past the close wait nothing more is claimed: what is still queued is
+                // answered `ShuttingDown` and never applied.
+                coalescer.abort();
+                let _ = coalescer.await;
+            }
+            // Then the answers of what it handed over, within a share of the stop's budget.
+            coalescer::answered(
+                &inner.inflight,
+                &inner.config.coalescer,
+                inner.answer_wait(),
+            )
+            .await;
         }
         for task in handles {
             task.abort();
@@ -1928,6 +1942,12 @@ impl Inner {
         self.raft.metrics().borrow().current_leader
     }
 
+    /// How long a stop waits for the answers of the entries the coalescer handed over: the
+    /// write timeout, at most 5 s, a share of a service manager's stop limit.
+    fn answer_wait(&self) -> Duration {
+        self.config.write_timeout.min(Duration::from_secs(5))
+    }
+
     /// Queues an encoded batch to this node's coalescer and waits for its answer, in the
     /// span `tenko.store.coalesce` (from the enqueue to the commit notification).
     /// `logged` fires at the entry's Raft commit. One `deadline` covers the entry into the
@@ -1970,7 +1990,7 @@ impl Inner {
             .map_err(|_| Refused::Store(StoreError::Timeout))?
             .map_err(|_| Refused::Store(StoreError::ShuttingDown))?;
         drop(sender);
-        let close_wait = self.config.write_timeout;
+        let close_wait = self.config.write_timeout + self.answer_wait();
         coalescer::await_answer(answer, &claim, deadline, &self.closed, close_wait).await
     }
 

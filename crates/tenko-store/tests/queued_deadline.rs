@@ -230,17 +230,28 @@ async fn an_unclaimed_batch_past_its_deadline_is_never_written() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_claimed_batch_applied_within_the_settle_time_is_answered_ok() {
     let write_timeout = SHORT;
+    let margin = Duration::from_millis(200);
     let store = temp(write_timeout).await;
-    let held = Hook::set(&store, HOLD_APPLY);
-    let started = Instant::now();
-    let task = claimed(&store, 1, true).await;
-    // This row is about the deadline: the apply is released past it, well inside the
-    // settle time. test-lint: allow sleep the row releases the apply past the batch's own deadline
-    tokio::time::sleep_until((started + write_timeout + Duration::from_millis(500)).into()).await;
-    drop(held);
-    let outcome = answer(task, WAIT).await;
-    assert!(outcome.is_ok(), "{outcome:?}");
-    store.shutdown().await.expect("shutdown");
+    // The batch's deadline lies between its propose and its claim. A round whose claim or
+    // release came too late to fall inside the settle time proves nothing (`Timeout` is
+    // then allowed) and is tried again.
+    for n in 1..=5 {
+        let held = Hook::set(&store, HOLD_APPLY);
+        let proposed = Instant::now();
+        let task = claimed(&store, n, true).await;
+        // This row is about the deadline: the apply is released past it, inside the settle
+        // time. test-lint: allow sleep the row releases the apply past the batch's own deadline
+        tokio::time::sleep_until((Instant::now() + write_timeout + margin).into()).await;
+        drop(held);
+        let inside = Instant::now() + margin < proposed + write_timeout + SETTLE;
+        let outcome = answer(task, WAIT).await;
+        if inside {
+            assert!(outcome.is_ok(), "batch {n}: {outcome:?}");
+            store.shutdown().await.expect("shutdown");
+            return;
+        }
+    }
+    panic!("no round released the apply inside the settle time: the machine is too slow");
 }
 
 /// A claimed batch whose apply stays held is answered `Timeout` by its deadline plus the
@@ -324,20 +335,36 @@ async fn the_close_answers_a_claimed_batch_that_applies_ok() {
 /// `ShuttingDown`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_close_with_the_apply_held_ends_and_answers_shutting_down() {
-    let write_timeout = SHORT;
+    let write_timeout = Duration::from_secs(10);
     let store = temp(write_timeout).await;
     let held = Hook::set(&store, HOLD_APPLY);
     let task = claimed(&store, 1, true).await;
-    // The close takes its own wait (`write_timeout`) and then up to 10 s for the engine's
-    // tasks. The apply is held for the whole of it, so any end proves that it does not wait
-    // for the apply.
-    let closed = tokio::time::timeout(WAIT, store.shutdown()).await;
+    // Nothing is queued: the close waits for the claimed batch's answer at most 5 s (less
+    // than `write_timeout`), then stops Raft, which answers the waiter, then waits up to
+    // 10 s for the engine's tasks. The margins are for a loaded machine; the waiter's is
+    // below the 5 s that a wait of the whole `write_timeout` would add.
+    let started = Instant::now();
+    let shutdown = {
+        let store = store.clone();
+        tokio::spawn(async move { store.shutdown().await })
+    };
     let outcome = answer(task, WAIT).await;
+    let answered = started.elapsed();
+    let closed = tokio::time::timeout(WAIT, shutdown).await;
+    let ended = started.elapsed();
     drop(held);
-    assert!(closed.is_ok(), "the close ends while the apply is held");
     assert!(
         matches!(outcome, Err(StoreError::ShuttingDown)),
         "{outcome:?}"
+    );
+    assert!(
+        answered < Duration::from_secs(5 + 3),
+        "the waiter is answered {answered:?} after the close began"
+    );
+    assert!(closed.is_ok(), "the close ends while the apply is held");
+    assert!(
+        ended < Duration::from_secs(5 + 10 + 5),
+        "the close took {ended:?}"
     );
 }
 
@@ -414,23 +441,30 @@ async fn unclaimed_batches_at_the_end_of_the_close_wait_are_never_applied() {
     store.shutdown().await.expect("shutdown");
 }
 
-/// The deadline against the pack, 10 000 rounds: no batch answered `Timeout` is ever
-/// applied. Four proposers keep the single entry in flight busy, so that deadlines fall
-/// before, at and after the pack.
+/// The deadline against the pack, 10 000 rounds: no batch answered `Timeout` before its
+/// deadline plus the settle time (so not claimed) is ever applied. Four proposers keep the
+/// single entry in flight busy, so that deadlines fall before, at and after the pack. A
+/// `Timeout` that came later is a claimed batch whose entry took longer than the settle
+/// time; its outcome is unknown, so it may be applied.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn no_batch_answered_timeout_is_ever_applied() {
     const PROPOSERS: usize = 4;
     const ROUNDS: u64 = 10_000;
-    let store = temp(Duration::from_millis(2)).await;
+    // test-lint: allow deadline the store's write timeout under test, not a wait
+    let write_timeout = Duration::from_millis(2);
+    let store = temp(write_timeout).await;
     let proposers: Vec<JoinHandle<Vec<u64>>> = (0..PROPOSERS as u64)
         .map(|proposer| {
             let store = store.clone();
             tokio::spawn(async move {
                 let mut timed_out = Vec::new();
                 for n in (proposer..ROUNDS).step_by(PROPOSERS) {
+                    let started = Instant::now();
                     match store.propose(put(n)).await {
-                        Err(StoreError::Timeout) => timed_out.push(n),
-                        Ok(_) => {}
+                        Err(StoreError::Timeout) if started.elapsed() < write_timeout + SETTLE => {
+                            timed_out.push(n);
+                        }
+                        Err(StoreError::Timeout) | Ok(_) => {}
                         Err(error) => panic!("batch {n}: {error}"),
                     }
                 }
@@ -460,6 +494,10 @@ async fn no_batch_answered_timeout_is_ever_applied() {
         .filter(|n| view.get(&ROWS, &encode_key(n)).expect("get").is_some())
         .collect();
     drop(view);
+    assert!(
+        !timed_out.is_empty(),
+        "no batch was withdrawn at its deadline"
+    );
     assert!(
         applied.is_empty(),
         "{} of {} batches answered Timeout were applied, first {:?}",
