@@ -310,18 +310,30 @@ pub fn list_filtered(
     })
 }
 
-/// The jobs of `kinds` that are not final, in the order of `jobs.by_state`.
-///
-/// Inert shape: answers every job of the installation until the package's product commit.
+/// The jobs of `kinds` that are not final, in the order of `jobs.by_state`: by the state's
+/// place in [`JobState::ALL`], then by id. Only the jobs not yet final are read, never the
+/// whole history; a state row whose job record is gone is skipped.
 ///
 /// # Errors
 ///
 /// A store or decoding error.
 pub fn open_jobs(view: &dyn ReadView, kinds: &[JobKind]) -> Result<Vec<Job>, StoreError> {
-    let _ = kinds;
-    Ok(view
-        .scan_typed(&JOBS, KeyRange::all(), usize::MAX, false)?
+    let mut open = Vec::new();
+    if kinds.is_empty() {
+        return Ok(open);
+    }
+    for state in JobState::ALL
         .into_iter()
-        .map(|(_, job, _)| job)
-        .collect())
+        .filter(|state| !state.is_terminal())
+    {
+        let range = KeyRange::prefix(encode_key(&state));
+        for ((_, id), (), _) in view.scan_typed(&BY_STATE, range, usize::MAX, false)? {
+            if let Some((job, _)) = view.get_typed(&JOBS, &id)?
+                && kinds.contains(&job.spec.kind)
+            {
+                open.push(job);
+            }
+        }
+    }
+    Ok(open)
 }

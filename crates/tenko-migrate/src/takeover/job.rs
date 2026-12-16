@@ -50,7 +50,7 @@ use super::{
 use crate::mirror::{MirrorService, service::NewestLeases};
 
 /// The job kind of a scope's takeover.
-pub const TAKEOVER_JOB: &str = "migrate.takeover";
+pub use tenko_core::migrate::jobs::TAKEOVER as TAKEOVER_JOB;
 
 /// Step 1: the check.
 pub const CHECK: StepKind = StepKind::from_static("migrate.takeover.check");

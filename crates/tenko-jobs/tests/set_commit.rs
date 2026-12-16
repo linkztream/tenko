@@ -1213,3 +1213,39 @@ async fn submit_with_replays_a_recorded_key_and_writes_nothing() {
     assert_eq!(t.revision(), before, "nothing written");
     assert_eq!(row(&t, b"again").await, None);
 }
+
+/// P1-10 for the spec's own key: refused the same way as the request's, recorded or not.
+#[tokio::test]
+async fn submit_with_id_refuses_a_key_in_the_spec() {
+    let t = TestEngine::new();
+    let mut keyed = spec(final_manual(None));
+    keyed.idempotency = Some(tenko_core::IdempotencyKey::new("start-3").expect("key"));
+    for recorded in [false, true] {
+        if recorded {
+            t.engine
+                .submit(keyed.clone(), &t.ctx())
+                .await
+                .expect("submit");
+        }
+        let id = JobId::generate();
+        let before = t.revision();
+        let result = t
+            .engine
+            .submit_with_id(keyed.clone(), &t.ctx(), row_write(&t, b"run", None), id)
+            .await;
+        let refusal = result
+            .as_ref()
+            .err()
+            .map(|error| (code(error), error.http_status()));
+        assert_eq!(
+            refusal,
+            Some(("jobs.spec.invalid".to_owned(), 400)),
+            "recorded {recorded}: {result:?}"
+        );
+        assert_eq!(t.revision(), before, "recorded {recorded}: nothing written");
+        assert!(
+            matches!(t.engine.job(id).await, Err(JobError::NotFound(_))),
+            "recorded {recorded}: no job"
+        );
+    }
+}

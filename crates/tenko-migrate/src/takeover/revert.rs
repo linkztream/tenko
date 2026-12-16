@@ -2,4 +2,4 @@
 //! Package T4d of WP14.2 builds it.
 
 /// The job kind of the revert of a committed takeover.
-pub const REVERT_JOB: &str = "migrate.takeover.revert";
+pub use tenko_core::migrate::jobs::REVERT as REVERT_JOB;

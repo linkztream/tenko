@@ -604,14 +604,51 @@ impl JobEngine {
         cx: &RequestCtx,
         writes: StagedWrite,
     ) -> Result<JobId, JobError> {
+        self.submit_as(spec, cx, writes, None).await
+    }
+
+    /// [`submit_with`](Self::submit_with) with the job id chosen by the caller (from
+    /// [`JobId::generate`]), so that the caller's writes can name the job in the same batch.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`submit_with`](Self::submit_with); `jobs.spec.invalid` for an
+    /// idempotency key (a replay would answer another job than the one the writes name); a
+    /// job that has the id already as a failed precondition ([`JobError::Store`]).
+    pub async fn submit_with_id(
+        &self,
+        spec: JobSpec,
+        cx: &RequestCtx,
+        writes: StagedWrite,
+        id: JobId,
+    ) -> Result<JobId, JobError> {
+        self.submit_as(spec, cx, writes, Some(id)).await
+    }
+
+    /// The submission of [`submit_with`](Self::submit_with) and
+    /// [`submit_with_id`](Self::submit_with_id): `id`, else a new one.
+    async fn submit_as(
+        &self,
+        spec: JobSpec,
+        cx: &RequestCtx,
+        writes: StagedWrite,
+        id: Option<JobId>,
+    ) -> Result<JobId, JobError> {
         self.validate(&spec)?;
         let key = idempotency_key(&spec, cx);
+        if id.is_some() && key.is_some() {
+            return Err(invalid(
+                "jobs.spec.invalid",
+                400,
+                "a job with a chosen id takes no idempotency key",
+            ));
+        }
         let view = self.inner.view(None).await?;
         if let Some(id) = Self::replayed(view.as_ref(), key.as_ref())? {
             return Ok(id);
         }
         let preview = self.preview_in(&spec, view.as_ref()).await?;
-        let job = self.new_job(JobId::generate(), spec, cx);
+        let job = self.new_job(id.unwrap_or_else(JobId::generate), spec, cx);
         let mut batch = persist::batch(
             None,
             &job,
@@ -635,26 +672,6 @@ impl JobEngine {
             }
             Err(error) => Err(error.into()),
         }
-    }
-
-    /// [`submit_with`](Self::submit_with) with the job id chosen by the caller, so that
-    /// the caller's writes can name the job in the same batch.
-    ///
-    /// Inert shape: writes nothing and answers `id` until the package's product commit.
-    ///
-    /// # Errors
-    ///
-    /// A store error.
-    pub async fn submit_with_id(
-        &self,
-        spec: JobSpec,
-        cx: &RequestCtx,
-        writes: StagedWrite,
-        id: JobId,
-    ) -> Result<JobId, JobError> {
-        let _ = (spec, cx, writes);
-        drop(self.inner.view(None).await?);
-        Ok(id)
     }
 
     /// Runs a one-step job inside the caller's request (plan decision Q4: every single edit

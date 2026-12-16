@@ -84,7 +84,7 @@ use tenko_migrate::mirror::{
     body::{self, MAX_BODY_BYTES},
     service::{Decoded, NewMirror, blocking},
 };
-use tenko_store::{KeyRange, ReadConsistency, ReadViewExt as _};
+use tenko_store::{ReadConsistency, ReadViewExt as _};
 use utoipa::{IntoParams, ToSchema};
 use utoipa_axum::{router::OpenApiRouter, routes};
 
@@ -1240,29 +1240,14 @@ fn open_run_jobs(
     view: &dyn tenko_store::ReadView,
     run: DelegationId,
 ) -> Result<Vec<String>, tenko_store::StoreError> {
-    use tenko_jobs::{
-        JobState,
-        tables::{BY_STATE, JOBS},
-    };
-    use tenko_migrate::takeover::{job::TAKEOVER_JOB, revert::REVERT_JOB};
-    let mut open = Vec::new();
+    use tenko_core::migrate::jobs::{REVERT, TAKEOVER};
+    let kinds = [TAKEOVER, REVERT].map(tenko_jobs::JobKind::from_static);
     // By the state index: only the jobs not yet final are read, never the whole history.
-    for state in JobState::ALL
+    Ok(tenko_jobs::query::open_jobs(view, &kinds)?
         .into_iter()
-        .filter(|state| !state.is_terminal())
-    {
-        let range = KeyRange::prefix(tenko_core::codec::encode_key(&state));
-        for ((_, id), (), _) in view.scan_typed(&BY_STATE, range, usize::MAX, false)? {
-            let job = view.get_typed(&JOBS, &id)?.map(|(job, _)| job);
-            if job.is_some_and(|job| {
-                job.created.by.delegation() == Some(run)
-                    && [TAKEOVER_JOB, REVERT_JOB].contains(&job.spec.kind.as_str())
-            }) {
-                open.push(id.to_string());
-            }
-        }
-    }
-    Ok(open)
+        .filter(|job| job.created.by.delegation() == Some(run))
+        .map(|job| job.id.to_string())
+        .collect())
 }
 
 /// `POST /migrate/runs/{id}/window`: the configurations a person binds.
