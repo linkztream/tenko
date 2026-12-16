@@ -228,26 +228,7 @@ async fn a_failed_reset_keeps_the_warning_and_a_reset_that_succeeds_ends_it() {
         refuse: AtomicUsize::new(0),
     });
     let store: Arc<dyn Store> = Arc::clone(&failing) as Arc<dyn Store>;
-    let role = Role::start(
-        Arc::clone(&store),
-        NODE,
-        RoleSettings {
-            server: ServerConfig::default(),
-            commit: CommitSettings {
-                now: reset_clock,
-                derived: DerivedSettings {
-                    interval: Duration::from_secs(3_600),
-                    ..DerivedSettings::default()
-                },
-                ..CommitSettings::default()
-            },
-            probe: false,
-            probe_expected: false,
-            server6: Server6Config::default(),
-        },
-    )
-    .await
-    .expect("the role");
+    let role = start(&store, reset_clock).await;
     let node = role.node();
     let installs = node.status().installs;
 
@@ -386,29 +367,41 @@ async fn no_change_set_is_applied_over_one_not_decoded() {
     no_change_set_is_applied_over_one_skipped(false, &UNDECODED_SKEW, undecoded_clock).await;
 }
 
+/// The IPAM network `cidr` of `vrf`, written straight into the store: a scope row of it is
+/// a scope of the image.
+async fn network(store: &dyn Store, vrf: VrfId, cidr: &str) -> PrefixId {
+    let prefix = Prefix {
+        id: PrefixId::generate(),
+        vrf,
+        cidr: cidr.parse().expect("cidr"),
+        role: PrefixRole::Network,
+        status: Status::Active,
+        vlan: None,
+        site: None,
+        alarm: None,
+        alloc: AllocPolicy::Lowest,
+        dns_reverse: None,
+        meta: Meta::new(Stamp::new(t0(), Principal::system(SystemComponent::Api))),
+    };
+    let mut batch = WriteBatch::new(Principal::system(SystemComponent::Api), Timestamp::now());
+    batch
+        .put_typed(&PREFIXES, &prefix.id, &prefix)
+        .expect("prefix");
+    store.propose(batch).await.expect("the network");
+    prefix.id
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_deleted_scope_leaves_the_scopes_of_the_lagging_warning() {
     let store: Arc<dyn Store> = Arc::new(MemStore::default());
-    let (vrf, s) = (VrfId::generate(), PrefixId::generate());
-    let old = scope_rows(store.as_ref(), &[s]).await;
+    let vrf = VrfId::generate();
+    let s = network(store.as_ref(), vrf, "192.0.2.0/24").await;
+    let other = network(store.as_ref(), vrf, "198.51.100.0/24").await;
+    let old = scope_rows(store.as_ref(), &[s, other]).await;
     scope_rows(store.as_ref(), &[s]).await;
-    let role = Role::start(
-        Arc::clone(&store),
-        NODE,
-        RoleSettings {
-            server: ServerConfig::default(),
-            commit: CommitSettings {
-                now: clock,
-                ..CommitSettings::default()
-            },
-            probe: false,
-            probe_expected: false,
-            server6: Server6Config::default(),
-        },
-    )
-    .await
-    .expect("the role");
+    let role = start(&store, clock).await;
     let node = role.node();
+    assert_eq!(node.status().scopes, 2, "both scopes are in the image");
 
     // Changes decided on the old row, 5 s apart: the fence warns about s.
     let lease_store = node.lease_store();
@@ -435,12 +428,22 @@ async fn a_deleted_scope_leaves_the_scopes_of_the_lagging_warning() {
     let lagging = node.status().lagging.expect("the fence's warning");
     assert_eq!(lagging.scopes, vec![s]);
 
+    // Another scope's edit installs a new image: s stays named.
+    let edited = scope_rows(store.as_ref(), &[other]).await;
+    wait_until_async("the role holds the edit", async || {
+        node.status().revision >= edited
+    })
+    .await;
+    let lagging = node.status().lagging.expect("the fence's warning");
+    assert_eq!(lagging.scopes, vec![s], "an edit of another scope keeps s");
+
     // The scope is deleted: the warning names it no more, well inside its 600 s.
     let mut batch = WriteBatch::new(Principal::system(SystemComponent::Api), Timestamp::now());
     batch.delete_typed(&tables::SCOPES, &s);
     store.propose(batch).await.expect("the delete");
     wait_until_async("the deleted scope leaves the warning", async || {
-        node.status().lagging.is_none()
+        let status = node.status();
+        status.scopes == 1 && status.lagging.is_none()
     })
     .await;
     role.stop().await;
