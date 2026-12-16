@@ -410,7 +410,14 @@ async fn a_publish_rerun_after_a_landed_write_serves_the_new_key() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_activate_rerun_after_a_landed_write_signs_with_the_new_key() {
     let setup = setup(None).await;
-    let job = JobId::generate();
+    // The zone's rollover is this job's, as the product starts it; its runner stays off.
+    let job = setup
+        .zones
+        .start_rollover(&cx(), setup.zone, KeyRole::Zsk, |zone, _| {
+            rollover::job_spec(zone, KeyRole::Zsk)
+        })
+        .await
+        .expect("rollover");
     let published = setup.run(rollover::PUBLISH_STEP, job, 1).await;
     assert!(
         matches!(published, Ok(StepOutcome::Done { .. })),
