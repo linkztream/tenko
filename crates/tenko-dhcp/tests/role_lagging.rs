@@ -232,13 +232,14 @@ async fn a_failed_reset_keeps_the_warning_and_a_reset_that_succeeds_ends_it() {
     let node = role.node();
     let installs = node.status().installs;
 
-    // A change set the index cannot read, and both reads of a whole image fail: the one of
-    // the feed and the one of the follower's retry. The role keeps its old image.
+    // A change set the index cannot read, and every read of a whole image fails until the
+    // test lets them through: the feed's and each retry of the follower. The role keeps its
+    // old image.
     failing.lossy.store(true, Ordering::SeqCst);
-    failing.refuse.store(2, Ordering::SeqCst);
+    failing.refuse.store(REFUSE, Ordering::SeqCst);
     scope_rows(store.as_ref(), &[PrefixId::generate()]).await;
-    wait_until_async("both resets failed", async || {
-        failing.refuse.load(Ordering::SeqCst) == 0
+    wait_until_async("the reset and a retry failed", async || {
+        failing.refuse.load(Ordering::SeqCst) <= REFUSE - 2
     })
     .await;
     RESET_SKEW.store(61, Ordering::SeqCst);
@@ -247,10 +248,11 @@ async fn a_failed_reset_keeps_the_warning_and_a_reset_that_succeeds_ends_it() {
         .lagging
         .expect("a failed reset is still pending");
     assert!(lagging.behind_secs >= 60, "{lagging:?}");
+    assert_eq!(node.status().installs, installs, "no image installed");
 
-    // The next reset fails once and the retry reads the image: the warning ends.
-    failing.refuse.store(1, Ordering::SeqCst);
-    scope_rows(store.as_ref(), &[PrefixId::generate()]).await;
+    // Reads work again: the next reset succeeds and the warning ends.
+    failing.lossy.store(false, Ordering::SeqCst);
+    failing.refuse.store(0, Ordering::SeqCst);
     wait_until_async(
         "the retry installs an image and the warning ends",
         async || {
