@@ -2760,4 +2760,164 @@ mod takeover_guards {
             "rows read with 1,000 finished jobs on the prefix, against none"
         );
     }
+
+    // --- H20d: the prefix the governing row's own job targeted ---
+
+    impl Renumbering {
+        /// IPAM creates the VRF `name` in the default tenant and a prefix of `cidr` in it;
+        /// answers the VRF.
+        async fn network_in_vrf(&self, name: &str, cidr: IpNet) -> tenko_core::VrfId {
+            let id = tenko_core::VrfId::generate();
+            let vrf = VrfInput {
+                id: Some(id),
+                tenant: None,
+                name: name.to_owned(),
+                rd: None,
+                tags: std::collections::BTreeSet::new(),
+                custom: std::collections::BTreeMap::new(),
+                description: None,
+            };
+            self.run(&[IpamCommand::CreateVrf(vrf)]).await;
+            let prefix = PrefixInput {
+                id: None,
+                vrf: Some(id),
+                cidr,
+                role: None,
+                status: None,
+                vlan: None,
+                site: None,
+                alarm: None,
+                alloc: None,
+                tags: std::collections::BTreeSet::new(),
+                custom: std::collections::BTreeMap::new(),
+                description: None,
+            };
+            self.run(&[IpamCommand::CreatePrefix(prefix)]).await;
+            id
+        }
+
+        /// A person renames the VRF `id` to `name` through IPAM.
+        async fn rename_vrf(&self, id: tenko_core::VrfId, name: &str) {
+            let update = tenko_ipam::command::UpdateVrf {
+                id,
+                expected: None,
+                patch: tenko_ipam::command::VrfPatch {
+                    name: Some(name.to_owned()),
+                    ..tenko_ipam::command::VrfPatch::default()
+                },
+            };
+            self.run(&[IpamCommand::UpdateVrf(update)]).await;
+        }
+
+        /// Whether the VRF the names call the default has a prefix of `cidr` of its own.
+        async fn default_has(&self, cidr: IpNet) -> bool {
+            let (_, default) = self.vrfs().await;
+            let Some(default) = default else {
+                return false;
+            };
+            let view = view(&self.world.store).await;
+            (view.get_typed(&PREFIX_CIDRS, &(default, cidr)))
+                .expect("read")
+                .is_some()
+        }
+    }
+
+    /// How the default VRF comes to have a prefix of a held scope's network in H20d.
+    #[derive(Debug, Clone, Copy)]
+    enum WayIn {
+        /// The default VRF is renamed, a new default is created and gets the network.
+        NewDefault,
+        /// The default VRF is renamed, and another VRF that has the network is renamed to
+        /// the default.
+        RenamedToDefault,
+    }
+
+    /// H20d: a row holds the scope whose prefix its own job targeted, whatever VRF the
+    /// prefix is in now and whatever prefixes the default VRF has.
+    #[tokio::test]
+    async fn a_row_holds_the_prefix_its_own_job_targeted_whatever_the_default_vrf_has() {
+        for hold in [Hold::Silencing, Hold::Reverted] {
+            for way in [WayIn::NewDefault, WayIn::RenamedToDefault] {
+                let what = format!("{hold:?}, {way:?}");
+                let r = renumbering(false, true).await;
+                let (vrf, default) = r.vrfs().await;
+                assert_eq!(default, Some(vrf), "{what}: the fixture");
+                r.switch_off().await;
+                hold.apply(&r.world).await;
+                r.assert_held(hold, &format!("{what}, before")).await;
+                r.rename_vrf(vrf, "corp").await;
+                match way {
+                    WayIn::NewDefault => {
+                        (r.ipam.ensure_defaults(&cx()).await).expect("the defaults");
+                        r.network_in_default_vrf(cidr()).await;
+                    }
+                    WayIn::RenamedToDefault => {
+                        let lab = r.network_in_vrf("lab", cidr()).await;
+                        r.rename_vrf(lab, "default").await;
+                        assert_eq!(r.vrfs().await.1, Some(lab), "{what}: the fixture");
+                    }
+                }
+                let (after, default) = r.vrfs().await;
+                assert_eq!(after, vrf, "{what}: the prefix stays in its VRF");
+                assert!(
+                    default.is_some() && default != Some(vrf),
+                    "{what}: the fixture"
+                );
+                assert!(r.default_has(cidr()).await, "{what}: the fixture");
+                r.assert_held(hold, &what).await;
+            }
+        }
+    }
+
+    // --- H20, H20b: a row whose job targeted another prefix ---
+
+    /// A `Silencing` or `Reverted` row of `CIDR` whose job targeted another prefix only.
+    async fn row_of_another_prefix(world: &World, hold: Hold) {
+        let (job_state, row_state) = match hold {
+            Hold::Silencing => (JobState::Failed, TakeoverState::Silencing),
+            Hold::Reverted => (JobState::Succeeded, TakeoverState::Reverted),
+            Hold::Job(_) => unreachable!("a row's hold"),
+        };
+        let targets = vec![ObjectRef::from(PrefixId::generate())];
+        let job = put_job(&world.store, TAKEOVER, targets, job_state).await;
+        put_row(&world.store, cidr(), job, row_state, "2026-12-01T12:00:00Z").await;
+    }
+
+    /// Without the row's own job on the prefix, the row holds a scope of the default VRF
+    /// (as every row is of it), and a scope of another VRF when no VRF is the default or the
+    /// default VRF has no prefix of the network (H20b); it does not hold a scope of another
+    /// VRF while the default VRF has its own prefix of the network (H20).
+    #[tokio::test]
+    async fn a_row_whose_job_targeted_another_prefix_holds_by_the_default_vrf() {
+        // (the prefix in a VRF of its own, the network the default VRF gets, held)
+        let cases = [
+            (false, None, true),
+            (true, None, true),
+            (true, Some(other()), true),
+            (true, Some(cidr()), false),
+        ];
+        for hold in [Hold::Silencing, Hold::Reverted] {
+            for (own_vrf, network, holds) in cases {
+                let what = format!("{hold:?}, own VRF {own_vrf}, default VRF gets {network:?}");
+                let r = renumbering(own_vrf, true).await;
+                if let Some(network) = network {
+                    r.network_in_default_vrf(network).await;
+                }
+                let (vrf, default) = r.vrfs().await;
+                assert_eq!(default == Some(vrf), !own_vrf, "{what}: the fixture");
+                assert_eq!(
+                    default.is_some(),
+                    !own_vrf || network.is_some(),
+                    "{what}: the fixture"
+                );
+                r.switch_off().await;
+                row_of_another_prefix(&r.world, hold).await;
+                if holds {
+                    r.assert_held(hold, &what).await;
+                } else {
+                    assert_eq!(held(&r.world).await, None, "{what}");
+                }
+            }
+        }
+    }
 }
