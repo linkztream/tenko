@@ -850,3 +850,102 @@ fn a_full_scope_drops_the_discover() {
     assert_eq!(answer.action, Action::Drop(DropReason::PoolFull));
     assert_eq!(world.leases.len(), 52);
 }
+
+/// `bytes` with the first instance of option `code` in the options field sent in two
+/// portions, the first of `at` octets (RFC 3396 section 6).
+fn split_option(bytes: &[u8], code: u8, at: usize) -> Vec<u8> {
+    let mut pos = 240;
+    while bytes[pos] != 255 {
+        if bytes[pos] == 0 {
+            pos += 1;
+            continue;
+        }
+        let len = usize::from(bytes[pos + 1]);
+        if bytes[pos] == code {
+            let data = &bytes[pos + 2..pos + 2 + len];
+            let mut out = bytes[..pos].to_vec();
+            out.extend([code, u8::try_from(at).expect("short")]);
+            out.extend(&data[..at]);
+            out.extend([code, u8::try_from(len - at).expect("short")]);
+            out.extend(&data[at..]);
+            out.extend(&bytes[pos + 2 + len..]);
+            return out;
+        }
+        pos += 2 + len;
+    }
+    panic!("no option {code}");
+}
+
+/// `bytes` with one more instance of option `code` holding `data`, first in the options
+/// field.
+fn with_instance(bytes: &[u8], code: u8, data: &[u8]) -> Vec<u8> {
+    let mut out = bytes[..240].to_vec();
+    out.extend([code, u8::try_from(data.len()).expect("short")]);
+    out.extend(data);
+    out.extend(&bytes[240..]);
+    out
+}
+
+#[test]
+fn an_option_sent_in_portions_is_read_as_one_value_rfc_3396() {
+    let world = World::new();
+    let mut scratch = Scratch::new();
+    // Option 61 in two portions: the client gets its lease under the joined identifier.
+    let whole = ask(MessageType::Discover, 0x50).bytes();
+    let split = split_option(&whole, 61, 3);
+    let answer = world.run(&split, t0(), &mut scratch);
+    assert_eq!(expect_of(&answer), Expect::Reply(MessageType::Offer));
+    let (offer, _) = reply_of(&answer, &scratch);
+    let addr = offer.yiaddr();
+    let id = offer.client_identifier().expect("61").expect("echoed");
+    assert_eq!(id.as_bytes(), &identity_with_id(0x50)[1..]);
+    let scope = world.scope_of(addr).prefix;
+    assert!(
+        !world
+            .offers
+            .held_for_other(scope, addr, &identity_with_id(0x50), at(1)),
+        "held for the joined identifier"
+    );
+    // The conflict probe reads the same identifier as the engine.
+    let mut joined = [0u8; tenko_core::dhcp::lease::MAX_IDENTITY];
+    let mut plain = [0u8; tenko_core::dhcp::lease::MAX_IDENTITY];
+    let joined_len = tenko_dhcp::conflict::rules::identity_of(&split, &mut joined);
+    let plain_len = tenko_dhcp::conflict::rules::identity_of(&whole, &mut plain);
+    assert!(plain_len.is_some());
+    assert_eq!(
+        joined_len.map(|len| joined[..len].to_vec()),
+        plain_len.map(|len| plain[..len].to_vec())
+    );
+    // Option 82 split inside its link selection sub-option still selects that link.
+    let relay = vec![5, 4, 203, 0, 113, 0, 11, 4, 203, 0, 113, 1];
+    let discover = with(ask(MessageType::Discover, 0x51), |a| {
+        a.relay = Some(relay.clone());
+    });
+    let answer = world.run(&split_option(&discover.bytes(), 82, 4), t0(), &mut scratch);
+    assert_eq!(answer.selector, Some(Selector::LinkSelection));
+    let (offer, _) = reply_of(&answer, &scratch);
+    assert_eq!(offer.yiaddr().octets()[..3], [203, 0, 113]);
+    assert_eq!(
+        offer
+            .relay_agent_info()
+            .expect("82")
+            .expect("echoed")
+            .as_bytes(),
+        relay
+    );
+}
+
+#[test]
+fn a_second_instance_of_a_fixed_length_option_or_of_the_overload_is_malformed() {
+    // Joined, two instances of option 53 are a value of two octets; option 52 says where
+    // the options are and is never joined.
+    let world = World::new();
+    let mut scratch = Scratch::new();
+    let discover = ask(MessageType::Discover, 0x52).bytes();
+    let twice_53 = with_instance(&discover, 53, &[1]);
+    let twice_52 = with_instance(&with_instance(&discover, 52, &[1]), 52, &[1]);
+    for bytes in [twice_53, twice_52] {
+        let answer = world.run(&bytes, t0(), &mut scratch);
+        assert_eq!(answer.action, Action::Drop(DropReason::Malformed));
+    }
+}

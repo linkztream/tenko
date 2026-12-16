@@ -77,6 +77,39 @@ fn a_vendor_class_policy_selects_its_range_and_options() {
     }
 }
 
+#[test]
+fn a_vendor_class_sent_in_portions_matches_as_one_value_rfc_3396() {
+    let world = World::new();
+    let mut scratch = Scratch::new();
+    let printer = Ask {
+        vendor_class: Some(b"Printer-Laser-2".to_vec()),
+        ..Ask::discover(0x70)
+    }
+    .bytes();
+    // Option 60 in two portions of 7 and 8 octets, at the start of the options field.
+    let at = 240 + printer[240..]
+        .windows(2)
+        .position(|pair| pair == [code::VENDOR_CLASS_IDENTIFIER, 15])
+        .expect("option 60");
+    let mut split = printer[..at].to_vec();
+    split.extend([code::VENDOR_CLASS_IDENTIFIER, 7]);
+    split.extend(b"Printer");
+    split.extend([code::VENDOR_CLASS_IDENTIFIER, 8]);
+    split.extend(b"-Laser-2");
+    split.extend(&printer[at + 17..]);
+    let answer = world.run(&split, &mut scratch);
+    let message = reply(&answer.action, &scratch);
+    assert!(
+        in_range(message.yiaddr(), "192.0.2.150", "192.0.2.159"),
+        "{}",
+        message.yiaddr()
+    );
+    assert_eq!(
+        message.domain_name().expect("15"),
+        Some(&b"printers.example.test"[..])
+    );
+}
+
 /// The DDNS settings the matcher decides go to the lease row's change (the Slice 8
 /// follow-ups): a policy's, else none for the scope's.
 #[test]
