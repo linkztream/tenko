@@ -442,8 +442,8 @@ fn delete_bytes(key: &GrantId) -> usize {
 /// min(B/2, what is left), none without its name when not every ended row is named. A row
 /// left out is not in force (its chain lost a top row) and goes with a later removal,
 /// which names it. Deletes go by key. A revoke's record names, as objects, the subjects of
-/// its top row (in `draft`) and of the rows it names, each charged to the batch where it
-/// is named; it counts the others. Returns the ended rows, top rows first.
+/// its top row (in `draft`) and of the rows it names, each charged to the 1 MiB of names
+/// and to the batch where it is named; it counts the others. Returns the ended rows, top rows first.
 fn compose_removal(
     read: &GrantRead,
     batch: &mut WriteBatch,
@@ -483,15 +483,15 @@ fn compose_removal(
         }));
     }
     let mut left = limit - base;
-    // (b), with the subjects the names add charged to the batch.
+    // (b): a subject the names add costs from the names' bound and the batch.
     let mut name_room = MAX_NAME_BYTES.min(left);
     let every: usize = ended.iter().map(|id| name_bytes(*id)).sum();
     let all_subjects = subjects.unnamed * subjects.bytes;
-    let all_named = every <= name_room && every + all_subjects <= left;
+    let all_named = every + all_subjects <= name_room;
     let mut named: Vec<GrantId> = Vec::new();
     if all_named {
         named.clone_from(&ended);
-        name_room -= every;
+        name_room -= every + all_subjects;
         left -= every + all_subjects;
         for at in descendants {
             subjects.name(subject(at));
@@ -520,8 +520,8 @@ fn compose_removal(
     for at in descendants {
         let key = read.key(*at);
         let name = if all_named { 0 } else { name_bytes(key) };
-        let delete = delete_bytes(&key) + subjects.cost(subject(at));
-        if !take(delete, name, &mut name_room) {
+        let name = name + subjects.cost(subject(at));
+        if !take(delete_bytes(&key), name, &mut name_room) {
             break;
         }
         batch.delete_typed(&GRANTS, &key);
@@ -1830,7 +1830,10 @@ mod tests {
         let draft = AuditDraft::success(
             actions::GRANT_REVOKE,
             vec![ObjectRef::from(read.record(tops[0]).subject)],
-        );
+        )
+        .with_source_ip(Some("2001:db8::1".parse().expect("an address")))
+        .with_context("grant", gid(1).to_string())
+        .with_context("scope", describe(&read.record(tops[0]).scope));
         compose_removal(
             &read,
             &mut batch,
@@ -1857,5 +1860,52 @@ mod tests {
             some.details.context["unnamed_subjects"],
             (40_001 - named).to_string()
         );
+    }
+
+    /// The largest record a revoke writes, every ended row held by a subject of its own, is
+    /// one exported line the offline verifier reads, and its counts still add up to every
+    /// ended row and every holder.
+    #[test]
+    fn the_largest_revoke_record_is_one_line_the_verifier_reads() {
+        use crate::audit_export::format::{Event, Origin, json};
+        let origin = Origin {
+            hostname: "-".to_owned(),
+            version: "0".to_owned(),
+            sink: "s".to_owned(),
+        };
+        // Rows whose names and holders all fit 1 MiB, and rows past it.
+        for rows in [10_000, 18_000, 28_339, 40_000] {
+            let draft = revoke_record(rows);
+            let context = &draft.details.context;
+            let count = |key: &str| context.get(key).map_or(0, |n| n.parse().expect("a count"));
+            let named = context["revoked"].split(',').count();
+            let ended = usize::try_from(rows).expect("fits") + 1;
+            assert_eq!(named + count("unnamed_count"), ended, "{rows} rows");
+            assert_eq!(
+                draft.objects.len() + count("unnamed_subjects"),
+                ended,
+                "{rows} rows"
+            );
+            let record = tenko_core::audit::AuditRecord {
+                seq: tenko_core::AuditSeq(u64::MAX),
+                revision: Revision(u64::MAX),
+                at: Timestamp::UNIX_EPOCH,
+                principal: Principal::User {
+                    id: UserId::generate(),
+                    session: tenko_core::SessionId::generate(),
+                    strength: tenko_core::AuthStrength::HardwareKey,
+                    delegation: None,
+                },
+                request: Some(tenko_core::RequestId::generate()),
+                draft,
+                prev: tenko_core::audit::Digest::ZERO,
+                hash: tenko_core::audit::Digest::ZERO,
+            };
+            let line = json::render(&origin, &Event::Record(&record))
+                .expect("a line")
+                .len();
+            eprintln!("{rows} rows: {line} bytes, limit {}", json::MAX_LINE);
+            assert!(line <= json::MAX_LINE, "{rows} rows: {line} bytes");
+        }
     }
 }
