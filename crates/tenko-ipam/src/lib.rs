@@ -64,6 +64,7 @@
 //! | [`scope`] | anchors of IPAM objects for scoped authorization (IAM-01) and the plan check of scoped writes |
 //! | [`custom`] | custom field validation (IPAM-08) |
 //! | [`tables`] | the `ipam.*` tables and counters |
+//! | [`takeover`] | whether a DHCP takeover holds a scope or a zone against a write: the rules the DHCP configuration and IPAM's renumbering share |
 //! | [`error`] | [`IpamError`] and the `ipam.*` codes |
 
 #![forbid(unsafe_code)]
@@ -93,6 +94,7 @@ pub mod reserve;
 pub mod scope;
 pub mod service;
 pub mod tables;
+pub mod takeover;
 pub mod topology;
 pub mod tree;
 pub mod vlan;

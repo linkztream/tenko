@@ -71,6 +71,8 @@ use tenko_store::{ReadConsistency, ReadView, ReadViewExt, Store, WriteBatch};
 
 pub use error::{ConfigError, ConfigResult};
 pub use jobs::{WriteStep, Written};
+use tenko_ipam::takeover::held_detail;
+pub use tenko_ipam::takeover::{governing_row, open_job_on, open_job_targeting, scope_held};
 
 /// Limits of the service.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -365,83 +367,6 @@ pub(crate) fn live_prefix(
     }
 }
 
-/// The governing takeover row of the scope `cidr`: among the rows of `migrate.takeovers`
-/// whose `scope` is `cidr`, every `RolledBack` row ignored (a rolled-back window restored the
-/// state before it), the one with the highest store revision, never ordered by `at` (a clock
-/// step can order `at` wrongly). None when no such row.
-///
-/// # Errors
-///
-/// The store's error.
-pub fn governing_row(
-    view: &dyn ReadView,
-    cidr: ipnet::IpNet,
-) -> Result<Option<(tenko_core::migrate::Takeover, Revision)>, tenko_store::StoreError> {
-    use tenko_core::migrate::{TakeoverState, tables::TAKEOVERS};
-    let rows = view.scan_typed(&TAKEOVERS, tenko_store::KeyRange::all(), usize::MAX, false)?;
-    Ok(rows
-        .into_iter()
-        .filter(|(_, row, _)| row.scope == cidr && row.state != TakeoverState::RolledBack)
-        .max_by_key(|(_, _, revision)| *revision)
-        .map(|(_, row, revision)| (row, revision)))
-}
-
-/// The open job on the scope `prefix`: a job not final of kind `migrate.takeover` or
-/// `migrate.takeover.revert` whose targets hold `ObjectRef::from(prefix)`, matched by kind
-/// and targets only (a revert job stores no parameters).
-///
-/// # Errors
-///
-/// The store's error.
-pub fn open_job_on(
-    view: &dyn ReadView,
-    prefix: tenko_core::PrefixId,
-) -> Result<Option<tenko_core::JobId>, tenko_store::StoreError> {
-    open_job_targeting(view, &ObjectRef::from(prefix))
-}
-
-/// The open job of kind `migrate.takeover` or `migrate.takeover.revert` whose targets hold
-/// `target`: the rule of [`open_job_on`] for any object, a zone included.
-///
-/// # Errors
-///
-/// The store's error.
-pub fn open_job_targeting(
-    view: &dyn ReadView,
-    target: &ObjectRef,
-) -> Result<Option<tenko_core::JobId>, tenko_store::StoreError> {
-    use tenko_core::migrate::jobs::{REVERT, TAKEOVER};
-    let kinds = [TAKEOVER, REVERT].map(tenko_jobs::JobKind::from_static);
-    Ok(tenko_jobs::query::open_jobs(view, &kinds)?
-        .into_iter()
-        .find(|job| job.spec.targets.contains(target))
-        .map(|job| job.id))
-}
-
-/// Whether a takeover holds the scope of `prefix` (network `cidr`) against a person's
-/// write, and why: `job` while [`open_job_on`] finds a job; else `silencing` or `reverted`
-/// when the [`governing_row`] is in that state; else none (a governing `Done` lets a person
-/// change a taken-over scope). Every guard of a scope write asks this and nothing else.
-///
-/// # Errors
-///
-/// The store's error.
-pub fn scope_held(
-    view: &dyn ReadView,
-    prefix: tenko_core::PrefixId,
-    cidr: ipnet::IpNet,
-) -> Result<Option<&'static str>, tenko_store::StoreError> {
-    use tenko_core::migrate::TakeoverState;
-    if open_job_on(view, prefix)?.is_some() {
-        return Ok(Some("job"));
-    }
-    Ok(match governing_row(view, cidr)?.map(|(row, _)| row.state) {
-        Some(TakeoverState::Silencing) => Some("silencing"),
-        Some(TakeoverState::Reverted) => Some("reverted"),
-        _ => None,
-    })
-}
-
 /// Refuses a person's write of the scope of `prefix` while [`scope_held`] holds it: 409
 /// `migrate.takeover.running` with `reason` and `scope` (the network). A `reverted` hold
 /// refuses only when `reverted` is set (switching the scope on, creating or deleting it). A
@@ -459,20 +384,12 @@ pub fn refuse_held(
         return Ok(());
     };
     let cidr = row.cidr;
-    let (reason, detail) = match scope_held(view, prefix, cidr)? {
+    let reason = match scope_held(view, prefix, cidr)? {
         None => return Ok(()),
         Some("reverted") if !reverted => return Ok(()),
-        Some(reason @ "reverted") => (
-            reason,
-            format!(
-                "{cidr} was reverted to its source server: it is not switched on, created or deleted again"
-            ),
-        ),
-        Some(reason) => (
-            reason,
-            format!("a takeover holds {cidr} ({reason}): change it once the takeover has ended"),
-        ),
+        Some(reason) => reason,
     };
+    let detail = held_detail(cidr, reason);
     Err(
         ConfigError::new(tenko_core::migrate::codes::TAKEOVER_RUNNING, 409, detail)
             .param("reason", reason)

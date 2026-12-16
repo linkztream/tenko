@@ -40,7 +40,7 @@ use tenko_core::{
     serde_util::to_hex,
 };
 use tenko_dhcp::config::{load, options::describe};
-use tenko_ipam::tables::{PREFIX_CIDRS, TENANT_NAMES, VRF_NAMES};
+use tenko_ipam::tables::PREFIX_CIDRS;
 use tenko_store::{KeyRange, ReadView, ReadViewExt};
 
 use super::{DiffAction, DiffKind, DiffRow, MirrorError, ScopeDiff, reservations::identity};
@@ -75,11 +75,7 @@ pub(super) fn prefix_of(
     view: &dyn ReadView,
     cidr: IpNet,
 ) -> Result<Option<(PrefixId, bool)>, MirrorError> {
-    let default = "default".to_owned();
-    let Some((tenant, _)) = view.get_typed(&TENANT_NAMES, &default)? else {
-        return Ok(None);
-    };
-    let Some((vrf, _)) = view.get_typed(&VRF_NAMES, &(tenant, default))? else {
+    let Some(vrf) = tenko_ipam::takeover::default_vrf(view)? else {
         return Ok(None);
     };
     let Some((prefix, _)) = view.get_typed(&PREFIX_CIDRS, &(vrf, cidr))? else {
