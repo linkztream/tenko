@@ -3577,7 +3577,7 @@ async fn z8_a_scope_row_grown_past_the_limit_refuses_the_commit_for_its_size() {
 
 /// N1's refusal of the notice for the row `what` names: 409 `migrate.takeover.state`,
 /// `reason=changed`, the scope's network or the zone's id, and the way on (the window
-/// cancelled and started again); no row, no deadline.
+/// canceled and started again); no row, no deadline.
 async fn refused_as_changed(lab: &Lab, what: &str, result: Result<Notice, CodedError>) {
     let error = result.expect_err(what);
     let (key, name) = match what {
