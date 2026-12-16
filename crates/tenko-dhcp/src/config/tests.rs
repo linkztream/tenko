@@ -1281,3 +1281,895 @@ async fn a_new_relay_for_every_link_is_written_only_explicitly_and_never_under_h
         "{error:?}"
     );
 }
+
+// --- The takeover guards of a scope write (rows H1-H11 of the takeover start contract) ---
+//
+// | Row | Given | Action | Expected |
+// |---|---|---|---|
+// | H1 | an open job (queued, waiting, rolling back) of kind takeover or revert on the prefix | `scope_held` | `job`; `open_job_on` names it |
+// | H1 | the same job final, or of another kind, or on another prefix | `scope_held` | none |
+// | H2 | no open job; governing row silencing / reverted / done / rolled back / none | `scope_held` | `silencing` / `reverted` / none / none / none |
+// | H3 | done, then reverted (row A); a later row B silencing, then rolled back | `scope_held` | `reverted` (row B ignored) |
+// | H3 | a rolled-back row beside a newer row of the same scope | `governing_row` | the newer row |
+// | H3b | reverted at the lower revision, done at the higher with an earlier `at` | `scope_held` | none: the higher revision governs |
+// | H4-H8 | held by a job (either kind) or a silencing row | every guarded write | 409 `migrate.takeover.running`, `reason`, `scope`; store revision unchanged |
+// | H4-H8 | not held; held, then the job final and its row done | the same writes | accepted |
+// | H4 | a job lands between the write's read and its commit, with a change that makes it stale | `update_scope` | the retry plans in a new view and is refused |
+// | H9 | reverted | `update_scope` setting `enabled` or `authoritative` true | 409 |
+// | H9b | reverted | `update_scope` setting neither true; H5-H8 writes | accepted |
+// | H10 | held (job, silencing, reverted) on a prefix without a scope | `create_scope`, enabled or not | 409 |
+// | H11 | held (job, silencing, reverted) | `delete_scope` | 409 |
+//
+// Job records and takeover rows are written directly: tenko-dhcp cannot build a takeover
+// job's spec (`job::spec` lives in tenko-migrate, whose own test covers that form).
+mod takeover_guards {
+    use std::{
+        sync::{Arc, Mutex, PoisonError},
+        time::Duration,
+    };
+
+    use ipnet::IpNet;
+    use tenko_core::{
+        JobId, MessageKey, MirrorId, ObjectRef, PrefixId, Revision, TakeoverId, UserId,
+        dhcp::{
+            Condition, ExclusionId, Join, LeaseTimes, Match, OptionData, OptionOwner, OptionSpace,
+            PolicyAction, PolicyId, Term, tables::SCOPES,
+        },
+        migrate::{
+            Takeover, TakeoverCounts, TakeoverState,
+            codes::TAKEOVER_RUNNING,
+            jobs::{REVERT, TAKEOVER},
+            tables::TAKEOVERS,
+        },
+    };
+    use tenko_jobs::{
+        Job, JobKind, JobSpec, JobState,
+        tables::{BY_STATE, BY_TARGET, JOBS},
+    };
+    use tenko_store::{
+        ChangeStream, Committed, DerivedIndex, KeyRange, Leadership, MemStore, ReadConsistency,
+        ReadView, ReadViewExt as _, Store, StoreError, StoreStatus, WatchFilter, WriteBatch,
+    };
+
+    use super::{
+        super::{
+            ConfigError, ConfigService,
+            classes::{NewPolicy, PolicyChange},
+            governing_row, open_job_on,
+            options::OptionInput,
+            pools::PoolChange,
+            scope_held,
+            scopes::{NewScope, ScopeChange},
+            testkit::{cx, ip, principal, stamp},
+        },
+        World, new_scope, world,
+    };
+
+    const CIDR: &str = "192.0.2.0/24";
+    const OTHER: &str = "198.51.100.0/24";
+
+    fn cidr() -> IpNet {
+        CIDR.parse().expect("cidr")
+    }
+
+    fn job_record(id: JobId, kind: &'static str, targets: Vec<ObjectRef>, state: JobState) -> Job {
+        Job {
+            id,
+            spec: JobSpec {
+                kind: JobKind::from_static(kind),
+                title: MessageKey::from_static("jobs.test.title"),
+                targets,
+                steps: Vec::new(),
+                timeout: Duration::from_secs(3_600),
+                group: None,
+                group_limit: None,
+                idempotency: None,
+                node: None,
+            },
+            state,
+            steps: Vec::new(),
+            created: stamp(),
+            started: None,
+            runner: None,
+            revision: Revision::ZERO,
+            cancel_requested: None,
+            error: None,
+            finished: None,
+        }
+    }
+
+    /// Stages a job record as a submission and its transitions leave it: the record, its
+    /// state row and its target rows.
+    fn stage_job(batch: &mut WriteBatch, job: &Job) {
+        batch.put_typed(&JOBS, &job.id, job).expect("job");
+        batch
+            .put_typed(&BY_STATE, &(job.state, job.id), &())
+            .expect("state");
+        for target in &job.spec.targets {
+            batch
+                .put_typed(&BY_TARGET, &(*target, job.id), &())
+                .expect("target");
+        }
+    }
+
+    /// A job record of `kind` targeting `targets`, in `state`.
+    async fn put_job(
+        store: &Arc<dyn Store>,
+        kind: &'static str,
+        targets: Vec<ObjectRef>,
+        state: JobState,
+    ) -> JobId {
+        let id = JobId::generate();
+        let mut batch = WriteBatch::new(principal(), stamp().at);
+        stage_job(&mut batch, &job_record(id, kind, targets, state));
+        store.propose(batch).await.expect("the job");
+        id
+    }
+
+    /// Moves the job `id` to `state`, as a transition does.
+    async fn set_job(store: &Arc<dyn Store>, id: JobId, state: JobState) {
+        let view = view(store).await;
+        let (mut job, _) = view.get_typed(&JOBS, &id).expect("read").expect("the job");
+        let mut batch = WriteBatch::new(principal(), stamp().at);
+        batch.delete_typed(&BY_STATE, &(job.state, id));
+        job.state = state;
+        batch.put_typed(&JOBS, &id, &job).expect("job");
+        batch
+            .put_typed(&BY_STATE, &(state, id), &())
+            .expect("state");
+        store.propose(batch).await.expect("the state");
+    }
+
+    /// Writes the takeover row of the job `job` for `scope` in `state`, reached at `at`;
+    /// answers its store revision.
+    async fn put_row(
+        store: &Arc<dyn Store>,
+        scope: IpNet,
+        job: JobId,
+        state: TakeoverState,
+        at: &str,
+    ) -> Revision {
+        let row = Takeover {
+            id: TakeoverId::for_job(job),
+            mirror: MirrorId::generate(),
+            scope,
+            sequence: 1,
+            state,
+            counts: TakeoverCounts::default(),
+            partner: None,
+            job,
+            at: at.parse().expect("time"),
+            by: UserId::generate(),
+            run: None,
+            silencing_at: None,
+            restore: std::collections::BTreeMap::new(),
+            committed_at: None,
+            final_seq: std::collections::BTreeMap::new(),
+        };
+        let mut batch = WriteBatch::new(principal(), stamp().at);
+        batch.put_typed(&TAKEOVERS, &row.id, &row).expect("row");
+        store.propose(batch).await.expect("the row").revision
+    }
+
+    async fn view(store: &Arc<dyn Store>) -> Arc<dyn ReadView> {
+        store.read(ReadConsistency::Local).await.expect("view")
+    }
+
+    async fn held(world: &World) -> Option<&'static str> {
+        let view = view(&world.store).await;
+        scope_held(view.as_ref(), world.prefix, cidr()).expect("scope_held")
+    }
+
+    /// The governing row of the scope as (job, state, revision).
+    async fn governing(world: &World) -> Option<(JobId, TakeoverState, Revision)> {
+        let view = view(&world.store).await;
+        let row = governing_row(view.as_ref(), cidr()).expect("governing_row");
+        row.map(|(row, revision)| (row.job, row.state, revision))
+    }
+
+    fn revision(store: &Arc<dyn Store>) -> Revision {
+        store.status().revision
+    }
+
+    fn mine(world: &World) -> Vec<ObjectRef> {
+        vec![ObjectRef::from(world.prefix)]
+    }
+
+    /// What holds the scope in a test.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Hold {
+        /// An open (waiting) job of the kind, targeting the prefix and a zone.
+        Job(&'static str),
+        /// A `Silencing` row whose job is final (the stuck row of the known gaps).
+        Silencing,
+        /// A `Reverted` row whose job succeeded.
+        Reverted,
+    }
+
+    impl Hold {
+        /// The holds every write of rows H4-H8 refuses.
+        const GUARDED: [Self; 3] = [Self::Job(TAKEOVER), Self::Job(REVERT), Self::Silencing];
+        const EVERY: [Self; 4] = [
+            Self::Job(TAKEOVER),
+            Self::Job(REVERT),
+            Self::Silencing,
+            Self::Reverted,
+        ];
+
+        fn reason(self) -> &'static str {
+            match self {
+                Self::Job(_) => "job",
+                Self::Silencing => "silencing",
+                Self::Reverted => "reverted",
+            }
+        }
+
+        /// Holds the scope of `world`; answers the hold's job.
+        async fn apply(self, world: &World) -> JobId {
+            let targets = vec![
+                ObjectRef::from(world.prefix),
+                ObjectRef::from(tenko_core::dns::ZoneId::generate()),
+            ];
+            let at = "2026-12-01T12:00:00Z";
+            let (state, row) = match self {
+                Self::Job(kind) => {
+                    return put_job(&world.store, kind, targets, JobState::Waiting).await;
+                }
+                Self::Silencing => (JobState::Failed, TakeoverState::Silencing),
+                Self::Reverted => (JobState::Succeeded, TakeoverState::Reverted),
+            };
+            let job = put_job(&world.store, TAKEOVER, targets, state).await;
+            put_row(&world.store, cidr(), job, row, at).await;
+            job
+        }
+
+        /// Ends the hold as a committed takeover leaves it: the job succeeded and its row
+        /// `Done`.
+        async fn release(self, world: &World, job: JobId) {
+            set_job(&world.store, job, JobState::Succeeded).await;
+            let at = "2026-12-01T12:10:00Z";
+            put_row(&world.store, cidr(), job, TakeoverState::Done, at).await;
+        }
+    }
+
+    /// The refusal of a held scope: 409 `migrate.takeover.running` with the reason and the
+    /// scope's network.
+    #[track_caller]
+    fn assert_refused<T: std::fmt::Debug>(result: Result<T, ConfigError>, hold: Hold, what: &str) {
+        let error = result.expect_err(what);
+        let coded = error.coded();
+        assert_eq!(
+            (coded.code.as_ref(), coded.status),
+            (TAKEOVER_RUNNING, 409),
+            "{what} under {hold:?}: {error:?}"
+        );
+        assert_eq!(
+            coded.params.get("reason").map(String::as_str),
+            Some(hold.reason()),
+            "{what} under {hold:?}"
+        );
+        assert_eq!(
+            coded.params.get("scope").map(String::as_str),
+            Some(CIDR),
+            "{what} under {hold:?}"
+        );
+    }
+
+    #[track_caller]
+    fn accepted(result: Result<(), ConfigError>, what: &str) {
+        if let Err(error) = result {
+            panic!("{what} refused: {error:?}");
+        }
+    }
+
+    fn policy(name: &str, scope: Option<PrefixId>) -> NewPolicy {
+        NewPolicy {
+            name: name.to_owned(),
+            scope,
+            order: None,
+            enabled: None,
+            condition: Condition {
+                join: Join::And,
+                terms: vec![Term::Match(Match::Architecture { code: 7 })],
+            },
+            action: PolicyAction::default(),
+            description: None,
+        }
+    }
+
+    fn option(code: u16) -> OptionInput {
+        OptionInput {
+            space: OptionSpace::dhcp4(),
+            code,
+            data: None,
+            typed: Some(OptionData::Ipv4 {
+                values: vec![std::net::Ipv4Addr::new(192, 0, 2, 1)],
+            }),
+        }
+    }
+
+    fn described(text: &str) -> ScopeChange {
+        ScopeChange {
+            description: Some(text.to_owned()),
+            ..ScopeChange::default()
+        }
+    }
+
+    /// A world whose scope has an exclusion, pool settings, a policy and option sets of the
+    /// scope and of the pool: something for every guarded write to change or delete.
+    struct Scoped {
+        world: World,
+        exclusion: ExclusionId,
+        policy: PolicyId,
+    }
+
+    async fn scoped() -> Scoped {
+        let world = world().await;
+        let service = &world.service;
+        service
+            .create_scope(&cx(), new_scope(world.prefix))
+            .await
+            .expect("scope");
+        let (exclusion, _) = service
+            .create_exclusion(
+                &cx(),
+                world.prefix,
+                ip("192.0.2.120"),
+                ip("192.0.2.129"),
+                None,
+            )
+            .await
+            .expect("exclusion");
+        let pool = PoolChange {
+            classes: Vec::new(),
+            lease: Some(LeaseTimes::fixed(600)),
+        };
+        service
+            .set_pool(&cx(), world.pool, pool, None)
+            .await
+            .expect("pool");
+        let (policy, _) = service
+            .create_policy(&cx(), policy("uefi", Some(world.prefix)))
+            .await
+            .expect("policy");
+        for owner in [
+            OptionOwner::Scope(world.prefix),
+            OptionOwner::Pool(world.pool),
+        ] {
+            service
+                .set_option_set(&cx(), owner, vec![option(3)], None)
+                .await
+                .expect("options");
+        }
+        Scoped {
+            world,
+            exclusion: exclusion.id,
+            policy: policy.id,
+        }
+    }
+
+    /// Every write of rows H4-H8 on the scope of `s` (an `update_scope` that sets neither
+    /// `enabled` nor `authoritative` true), each answered as `check` says. The deletions run
+    /// last, so that each write before them finds its object.
+    async fn every_guarded_write(s: &Scoped, check: impl Fn(Result<(), ConfigError>, &str)) {
+        let service = &s.world.service;
+        let (prefix, pool) = (s.world.prefix, s.world.pool);
+        for (what, change) in [
+            ("update_scope description", described("changed")),
+            (
+                "update_scope lease",
+                ScopeChange {
+                    lease: Some(LeaseTimes::fixed(1_200)),
+                    ..ScopeChange::default()
+                },
+            ),
+            (
+                "update_scope enabled false",
+                ScopeChange {
+                    enabled: Some(false),
+                    ..ScopeChange::default()
+                },
+            ),
+        ] {
+            let result = service.update_scope(&cx(), prefix, change, None).await;
+            check(result.map(|_| ()), what);
+        }
+        let result = service
+            .create_exclusion(&cx(), prefix, ip("192.0.2.140"), ip("192.0.2.149"), None)
+            .await;
+        check(result.map(|_| ()), "create_exclusion");
+        let change = PoolChange {
+            classes: Vec::new(),
+            lease: Some(LeaseTimes::fixed(900)),
+        };
+        let result = service.set_pool(&cx(), pool, change, None).await;
+        check(result.map(|_| ()), "set_pool");
+        for (what, owner) in [
+            ("set_option_set scope", OptionOwner::Scope(prefix)),
+            ("set_option_set pool", OptionOwner::Pool(pool)),
+        ] {
+            let inputs = vec![option(3), option(6)];
+            let result = service.set_option_set(&cx(), owner, inputs, None).await;
+            check(result.map(|_| ()), what);
+        }
+        let result = service
+            .create_policy(&cx(), policy("pxe", Some(prefix)))
+            .await;
+        check(result.map(|_| ()), "create_policy");
+        let change = PolicyChange {
+            description: Some("changed".to_owned()),
+            ..PolicyChange::default()
+        };
+        let result = service.update_policy(&cx(), s.policy, change, None).await;
+        check(result.map(|_| ()), "update_policy");
+        let result = service
+            .delete_exclusion(&cx(), prefix, s.exclusion, None)
+            .await;
+        check(result.map(|_| ()), "delete_exclusion");
+        for (what, owner) in [
+            ("delete_option_set scope", OptionOwner::Scope(prefix)),
+            ("delete_option_set pool", OptionOwner::Pool(pool)),
+        ] {
+            let result = service.delete_option_set(&cx(), owner, None).await;
+            check(result.map(|_| ()), what);
+        }
+        let result = service.delete_pool(&cx(), pool, None).await;
+        check(result.map(|_| ()), "delete_pool");
+        let result = service.delete_policy(&cx(), s.policy, None).await;
+        check(result.map(|_| ()), "delete_policy");
+    }
+
+    // --- H1: the open job ---
+
+    #[tokio::test]
+    async fn an_open_takeover_or_revert_job_on_the_prefix_holds_the_scope_as_job() {
+        for kind in [TAKEOVER, REVERT] {
+            for state in [JobState::Queued, JobState::Waiting, JobState::RollingBack] {
+                let world = world().await;
+                // A revert job stores no parameters: matched by kind and targets only.
+                let targets = vec![
+                    ObjectRef::from(world.prefix),
+                    ObjectRef::from(tenko_core::dns::ZoneId::generate()),
+                ];
+                let job = put_job(&world.store, kind, targets, state).await;
+                assert_eq!(held(&world).await, Some("job"), "{kind} {state:?}");
+                let view = view(&world.store).await;
+                let found = open_job_on(view.as_ref(), world.prefix).expect("read");
+                assert_eq!(found, Some(job), "{kind} {state:?}");
+            }
+        }
+    }
+
+    /// Regression guard, green on the inert shape: a final job, a job of another kind and a
+    /// job on another prefix hold nothing.
+    #[tokio::test]
+    async fn a_final_job_another_kind_or_another_prefix_does_not_hold_the_scope() {
+        let world = world().await;
+        for state in [
+            JobState::Succeeded,
+            JobState::Failed,
+            JobState::RolledBack,
+            JobState::Canceled,
+        ] {
+            put_job(&world.store, TAKEOVER, mine(&world), state).await;
+            put_job(&world.store, REVERT, mine(&world), state).await;
+        }
+        put_job(&world.store, "dhcp.edit", mine(&world), JobState::Waiting).await;
+        let elsewhere = vec![ObjectRef::from(PrefixId::generate())];
+        put_job(&world.store, TAKEOVER, elsewhere, JobState::Waiting).await;
+        assert_eq!(held(&world).await, None);
+        let view = view(&world.store).await;
+        assert_eq!(
+            open_job_on(view.as_ref(), world.prefix).expect("read"),
+            None
+        );
+    }
+
+    // --- H2, H3, H3b: the governing row ---
+
+    #[tokio::test]
+    async fn without_an_open_job_the_governing_row_decides() {
+        for (state, expected) in [
+            (TakeoverState::Silencing, Some("silencing")),
+            (TakeoverState::Reverted, Some("reverted")),
+            (TakeoverState::Done, None),
+            (TakeoverState::RolledBack, None),
+        ] {
+            let world = world().await;
+            let job = put_job(&world.store, TAKEOVER, mine(&world), JobState::Succeeded).await;
+            let at = "2026-12-01T12:00:00Z";
+            let written = put_row(&world.store, cidr(), job, state, at).await;
+            assert_eq!(held(&world).await, expected, "{state:?}");
+            let row = (state != TakeoverState::RolledBack).then_some((job, state, written));
+            assert_eq!(governing(&world).await, row, "{state:?}");
+        }
+        let world = world().await;
+        assert_eq!(held(&world).await, None, "no row");
+        assert_eq!(governing(&world).await, None, "no row");
+    }
+
+    /// An open job answers `job` before any row: a job waiting beside its own `Silencing`
+    /// row.
+    #[tokio::test]
+    async fn an_open_job_answers_job_before_its_silencing_row() {
+        let world = world().await;
+        let job = put_job(&world.store, TAKEOVER, mine(&world), JobState::Waiting).await;
+        let at = "2026-12-01T12:00:00Z";
+        put_row(&world.store, cidr(), job, TakeoverState::Silencing, at).await;
+        assert_eq!(held(&world).await, Some("job"));
+    }
+
+    /// Rows of another scope never govern this one.
+    #[tokio::test]
+    async fn a_row_of_another_scope_does_not_govern() {
+        let world = world().await;
+        let other: IpNet = OTHER.parse().expect("cidr");
+        let at = "2026-12-01T12:00:00Z";
+        let job = JobId::generate();
+        put_row(&world.store, other, job, TakeoverState::Silencing, at).await;
+        assert_eq!(governing(&world).await, None);
+        assert_eq!(held(&world).await, None);
+        let view = view(&world.store).await;
+        let found = governing_row(view.as_ref(), other).expect("read");
+        assert_eq!(found.map(|(row, _)| row.job), Some(job));
+    }
+
+    /// The first read's sequence: window 1 done, its revert turns row A `Reverted`; window 2
+    /// notices (row B `Silencing`) and is canceled (row B `RolledBack`). Row B is ignored
+    /// and row A governs.
+    #[tokio::test]
+    async fn a_rolled_back_later_window_leaves_the_revert_governing() {
+        let world = world().await;
+        let first = put_job(&world.store, TAKEOVER, mine(&world), JobState::Succeeded).await;
+        let row = |job, state, at| put_row(&world.store, cidr(), job, state, at);
+        row(first, TakeoverState::Done, "2026-12-01T12:00:00Z").await;
+        put_job(&world.store, REVERT, mine(&world), JobState::Succeeded).await;
+        let a = row(first, TakeoverState::Reverted, "2026-12-01T13:00:00Z").await;
+        let second = put_job(&world.store, TAKEOVER, mine(&world), JobState::Waiting).await;
+        row(second, TakeoverState::Silencing, "2026-12-01T14:00:00Z").await;
+        set_job(&world.store, second, JobState::Canceled).await;
+        row(second, TakeoverState::RolledBack, "2026-12-01T14:05:00Z").await;
+        assert_eq!(held(&world).await, Some("reverted"));
+        let governing = governing(&world).await;
+        assert_eq!(governing, Some((first, TakeoverState::Reverted, a)));
+    }
+
+    /// A `RolledBack` row beside a newer row of the same scope: the newer row governs, here
+    /// with an `at` earlier than the rolled-back row's.
+    #[tokio::test]
+    async fn a_rolled_back_row_beside_a_newer_row_leaves_the_newer_governing() {
+        let world = world().await;
+        let old = put_job(&world.store, TAKEOVER, mine(&world), JobState::RolledBack).await;
+        let at = "2026-12-01T12:00:00Z";
+        put_row(&world.store, cidr(), old, TakeoverState::RolledBack, at).await;
+        let new = put_job(&world.store, TAKEOVER, mine(&world), JobState::Failed).await;
+        let at = "2026-12-01T11:00:00Z";
+        let newer = put_row(&world.store, cidr(), new, TakeoverState::Silencing, at).await;
+        assert_eq!(held(&world).await, Some("silencing"));
+        let governing = governing(&world).await;
+        assert_eq!(governing, Some((new, TakeoverState::Silencing, newer)));
+    }
+
+    /// H3b: `Reverted` at the lower revision, a later window's `Done` at the higher revision
+    /// with an earlier `at` (the clock stepped back): the higher revision governs.
+    #[tokio::test]
+    async fn the_highest_revision_governs_never_the_time() {
+        let world = world().await;
+        let first = put_job(&world.store, TAKEOVER, mine(&world), JobState::Succeeded).await;
+        let at = "2026-12-01T13:00:00Z";
+        let lower = put_row(&world.store, cidr(), first, TakeoverState::Reverted, at).await;
+        let second = put_job(&world.store, TAKEOVER, mine(&world), JobState::Succeeded).await;
+        let at = "2026-12-01T09:00:00Z";
+        let higher = put_row(&world.store, cidr(), second, TakeoverState::Done, at).await;
+        assert!(higher > lower);
+        assert_eq!(held(&world).await, None);
+        let governing = governing(&world).await;
+        assert_eq!(governing, Some((second, TakeoverState::Done, higher)));
+    }
+
+    // --- H4-H8: the guarded writes ---
+
+    #[tokio::test]
+    async fn every_write_of_a_held_scope_is_refused_and_writes_nothing() {
+        for hold in Hold::GUARDED {
+            let s = scoped().await;
+            hold.apply(&s.world).await;
+            let before = revision(&s.world.store);
+            every_guarded_write(&s, |result, what| assert_refused(result, hold, what)).await;
+            assert_eq!(
+                revision(&s.world.store),
+                before,
+                "{hold:?}: nothing written"
+            );
+        }
+    }
+
+    /// The neighbor: a scope not held, beside rows and jobs of another scope. Regression
+    /// guard, green on the inert shape.
+    #[tokio::test]
+    async fn every_write_of_a_scope_not_held_is_accepted() {
+        let s = scoped().await;
+        let other: IpNet = OTHER.parse().expect("cidr");
+        let elsewhere = vec![ObjectRef::from(PrefixId::generate())];
+        let job = put_job(&s.world.store, TAKEOVER, elsewhere, JobState::Waiting).await;
+        let at = "2026-12-01T12:00:00Z";
+        put_row(&s.world.store, other, job, TakeoverState::Silencing, at).await;
+        every_guarded_write(&s, accepted).await;
+    }
+
+    /// The neighbor: the same writes once the job is final and its row `Done`. Regression
+    /// guard, green on the inert shape.
+    #[tokio::test]
+    async fn every_write_is_accepted_once_the_job_is_final_and_its_row_done() {
+        for hold in Hold::GUARDED {
+            let s = scoped().await;
+            let job = hold.apply(&s.world).await;
+            hold.release(&s.world, job).await;
+            assert_eq!(held(&s.world).await, None, "{hold:?}");
+            every_guarded_write(&s, accepted).await;
+        }
+    }
+
+    /// A store that, once armed, lands another write just before its next proposal: the
+    /// write a test lands between a writer's read and its commit.
+    #[derive(Default)]
+    struct Between {
+        inner: MemStore,
+        next: Mutex<Option<WriteBatch>>,
+    }
+
+    impl Between {
+        fn arm(&self, batch: WriteBatch) {
+            *self.next.lock().unwrap_or_else(PoisonError::into_inner) = Some(batch);
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Store for Between {
+        async fn propose(&self, batch: WriteBatch) -> Result<Committed, StoreError> {
+            let other = self
+                .next
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take();
+            if let Some(other) = other {
+                self.inner.propose(other).await.expect("the other write");
+            }
+            self.inner.propose(batch).await
+        }
+
+        async fn read(
+            &self,
+            consistency: ReadConsistency,
+        ) -> Result<Arc<dyn ReadView>, StoreError> {
+            self.inner.read(consistency).await
+        }
+
+        fn watch(
+            &self,
+            from: Option<Revision>,
+            filter: WatchFilter,
+        ) -> Result<ChangeStream, StoreError> {
+            self.inner.watch(from, filter)
+        }
+
+        fn register_index(&self, index: Arc<dyn DerivedIndex>) -> Result<(), StoreError> {
+            self.inner.register_index(index)
+        }
+
+        fn status(&self) -> StoreStatus {
+            self.inner.status()
+        }
+
+        fn leadership(&self) -> tokio::sync::watch::Receiver<Option<Leadership>> {
+            self.inner.leadership()
+        }
+    }
+
+    /// "In the writer's own view": a job of the scope lands between the write's read and its
+    /// commit together with a rewrite of the scope row, so the write is stale and plans
+    /// again; the new plan reads the job and refuses, and the scope stays as it was.
+    #[tokio::test]
+    async fn a_job_landing_before_a_stale_write_refuses_its_retry() {
+        let base = world().await;
+        let between = Arc::new(Between::default());
+        // The world's IPAM rows, copied into the wrapped store.
+        let source = view(&base.store).await;
+        let mut copy = WriteBatch::new(principal(), stamp().at);
+        for table in [
+            tenko_ipam::tables::PREFIXES.name(),
+            tenko_ipam::tables::RANGES.name(),
+            tenko_ipam::tables::PREFIX_RANGES.name(),
+        ] {
+            for (key, value) in source
+                .scan(table, KeyRange::all(), usize::MAX, false)
+                .expect("read")
+            {
+                copy.put(table.clone(), key, value.value);
+            }
+        }
+        between.propose(copy).await.expect("copied");
+        let store: Arc<dyn Store> = between.clone();
+        let world = World {
+            service: ConfigService::with_direct_jobs(Arc::clone(&store)),
+            store,
+            prefix: base.prefix,
+            pool: base.pool,
+            reserved_interface: base.reserved_interface,
+        };
+        world
+            .service
+            .create_scope(&cx(), new_scope(world.prefix))
+            .await
+            .expect("scope");
+        let read = view(&world.store).await;
+        let (scope, _) = read
+            .get_typed(&SCOPES, &world.prefix)
+            .expect("read")
+            .expect("the scope");
+        drop(read);
+        let mut other = WriteBatch::new(principal(), stamp().at);
+        other
+            .put_typed(&SCOPES, &world.prefix, &scope)
+            .expect("scope");
+        let job = job_record(JobId::generate(), TAKEOVER, mine(&world), JobState::Queued);
+        stage_job(&mut other, &job);
+        between.arm(other);
+        let raced = world
+            .service
+            .update_scope(&cx(), world.prefix, described("raced"), None)
+            .await;
+        assert_refused(raced, Hold::Job(TAKEOVER), "update_scope raced by a job");
+        let read = view(&world.store).await;
+        let (after, _) = read
+            .get_typed(&SCOPES, &world.prefix)
+            .expect("read")
+            .expect("the scope");
+        assert_eq!(after, scope, "the scope is unchanged");
+    }
+
+    // --- H9, H9b: a reverted scope ---
+
+    #[tokio::test]
+    async fn a_reverted_scope_is_not_switched_on_again() {
+        for change in [
+            ScopeChange {
+                enabled: Some(true),
+                ..ScopeChange::default()
+            },
+            ScopeChange {
+                authoritative: Some(true),
+                ..ScopeChange::default()
+            },
+            ScopeChange {
+                enabled: Some(true),
+                description: Some("both".to_owned()),
+                ..ScopeChange::default()
+            },
+        ] {
+            let s = scoped().await;
+            let off = ScopeChange {
+                enabled: Some(false),
+                authoritative: Some(false),
+                ..ScopeChange::default()
+            };
+            s.world
+                .service
+                .update_scope(&cx(), s.world.prefix, off, None)
+                .await
+                .expect("switched off, as a revert leaves it");
+            Hold::Reverted.apply(&s.world).await;
+            let before = revision(&s.world.store);
+            let what = format!("{change:?}");
+            let result = s
+                .world
+                .service
+                .update_scope(&cx(), s.world.prefix, change, None)
+                .await;
+            assert_refused(result, Hold::Reverted, &what);
+            assert_eq!(revision(&s.world.store), before, "nothing written");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_reverted_scope_takes_every_other_write() {
+        let s = scoped().await;
+        Hold::Reverted.apply(&s.world).await;
+        assert_eq!(held(&s.world).await, Some("reverted"));
+        every_guarded_write(&s, accepted).await;
+        let change = ScopeChange {
+            authoritative: Some(false),
+            description: Some("off".to_owned()),
+            ..ScopeChange::default()
+        };
+        s.world
+            .service
+            .update_scope(&cx(), s.world.prefix, change, None)
+            .await
+            .expect("neither set true");
+    }
+
+    // --- H10, H11: creation and deletion ---
+
+    #[tokio::test]
+    async fn a_held_prefix_gets_no_new_scope() {
+        for hold in Hold::EVERY {
+            for enabled in [None, Some(false), Some(true)] {
+                let world = world().await;
+                hold.apply(&world).await;
+                let before = revision(&world.store);
+                let new = NewScope {
+                    enabled,
+                    ..new_scope(world.prefix)
+                };
+                let result = world.service.create_scope(&cx(), new).await;
+                assert_refused(result, hold, &format!("create_scope enabled {enabled:?}"));
+                assert_eq!(revision(&world.store), before, "{hold:?}: nothing written");
+            }
+        }
+    }
+
+    /// The neighbor of H10. Regression guard, green on the inert shape.
+    #[tokio::test]
+    async fn a_prefix_gets_a_scope_when_not_held_or_once_released() {
+        let world = world().await;
+        world
+            .service
+            .create_scope(&cx(), new_scope(world.prefix))
+            .await
+            .expect("not held");
+        for hold in Hold::GUARDED {
+            let world = super::world().await;
+            let job = hold.apply(&world).await;
+            hold.release(&world, job).await;
+            let result = world
+                .service
+                .create_scope(&cx(), new_scope(world.prefix))
+                .await;
+            accepted(result.map(|_| ()), &format!("{hold:?} released"));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_held_scope_is_not_deleted() {
+        for hold in Hold::EVERY {
+            let s = scoped().await;
+            hold.apply(&s.world).await;
+            let before = revision(&s.world.store);
+            let result = s
+                .world
+                .service
+                .delete_scope(&cx(), s.world.prefix, None)
+                .await;
+            assert_refused(result, hold, "delete_scope");
+            assert_eq!(
+                revision(&s.world.store),
+                before,
+                "{hold:?}: nothing written"
+            );
+        }
+    }
+
+    /// The neighbor of H11. Regression guard, green on the inert shape.
+    #[tokio::test]
+    async fn a_scope_is_deleted_when_not_held_or_once_released() {
+        let s = scoped().await;
+        let result = s
+            .world
+            .service
+            .delete_scope(&cx(), s.world.prefix, None)
+            .await;
+        accepted(result.map(|_| ()), "not held");
+        for hold in Hold::GUARDED {
+            let s = scoped().await;
+            let job = hold.apply(&s.world).await;
+            hold.release(&s.world, job).await;
+            let result = s
+                .world
+                .service
+                .delete_scope(&cx(), s.world.prefix, None)
+                .await;
+            accepted(result.map(|_| ()), &format!("{hold:?} released"));
+        }
+    }
+}

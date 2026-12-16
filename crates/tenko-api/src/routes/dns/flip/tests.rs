@@ -230,3 +230,121 @@ async fn a_sign_in_older_than_five_minutes_needs_a_step_up() {
     .await
     .assert_status(200);
 }
+
+/// Writes a job record of `kind` targeting `targets` in `state`, as a submission and its
+/// transitions leave it; answers its id.
+async fn put_job(
+    h: &Harness,
+    kind: &'static str,
+    targets: Vec<tenko_core::ObjectRef>,
+    state: tenko_jobs::JobState,
+) -> tenko_core::JobId {
+    use tenko_jobs::tables::{BY_STATE, BY_TARGET, JOBS};
+    let id = tenko_core::JobId::generate();
+    let principal = tenko_core::Principal::system(tenko_core::SystemComponent::Api);
+    let job = tenko_jobs::Job {
+        id,
+        spec: tenko_jobs::JobSpec {
+            kind: tenko_jobs::JobKind::from_static(kind),
+            title: tenko_core::MessageKey::from_static("jobs.test.title"),
+            targets,
+            steps: Vec::new(),
+            timeout: Duration::from_secs(3_600),
+            group: None,
+            group_limit: None,
+            idempotency: None,
+            node: None,
+        },
+        state,
+        steps: Vec::new(),
+        created: tenko_core::ipam::Stamp::new(Timestamp::now(), principal.clone()),
+        started: None,
+        runner: None,
+        revision: tenko_core::Revision::ZERO,
+        cancel_requested: None,
+        error: None,
+        finished: None,
+    };
+    let mut batch = WriteBatch::new(principal, Timestamp::now());
+    batch.put_typed(&JOBS, &id, &job).expect("job");
+    batch
+        .put_typed(&BY_STATE, &(state, id), &())
+        .expect("state");
+    for target in &job.spec.targets {
+        batch
+            .put_typed(&BY_TARGET, &(*target, id), &())
+            .expect("target");
+    }
+    h.env.store.propose(batch).await.expect("the job");
+    id
+}
+
+/// Row H14 of the takeover start contract: while a takeover or revert job that targets the
+/// zone is open, a flip to secondary is refused with `migrate.takeover.running`
+/// (`reason=job`, `zone` the zone's name) and the zone stays primary. A job of either kind targets the
+/// scope's prefix and every zone near it, so the zone is matched among its targets.
+#[tokio::test]
+async fn a_zone_of_an_open_takeover_or_revert_job_is_not_flipped_to_secondary() {
+    use tenko_core::migrate::jobs::{REVERT, TAKEOVER};
+    for kind in [TAKEOVER, REVERT] {
+        let (h, admin, operator, _) = harness().await;
+        let id = zone(&h, &admin).await;
+        let zone_id: tenko_core::dns::ZoneId = id.parse().expect("a zone id");
+        let targets = vec![
+            tenko_core::ObjectRef::from(tenko_core::PrefixId::generate()),
+            tenko_core::ObjectRef::from(zone_id),
+        ];
+        put_job(&h, kind, targets, tenko_jobs::JobState::Waiting).await;
+        let before = h.env.store.status().revision;
+        let flip = format!("/dns/zones/{id}/flip");
+        let refused = h
+            .call(
+                "POST",
+                &flip,
+                Cookie(&operator),
+                Some(&to_secondary(&json!({"address": "192.0.2.5"}))),
+            )
+            .await;
+        refused.assert_problem(409, "migrate.takeover.running");
+        assert_eq!(refused.body["params"]["reason"], "job", "{kind}");
+        assert_eq!(refused.body["params"]["zone"], "example.test", "{kind}");
+        assert_eq!(
+            h.env.store.status().revision,
+            before,
+            "{kind}: nothing written"
+        );
+        let read = h
+            .call("GET", &format!("/dns/zones/{id}"), Cookie(&admin), None)
+            .await;
+        assert_eq!(read.body["kind"], "primary", "{kind}");
+    }
+}
+
+/// The neighbor of H14: a job of the zone that is final, and an open job of another zone,
+/// leave the flip as it was. Regression guard, green on the inert shape.
+#[tokio::test]
+async fn a_zone_without_an_open_job_on_it_is_flipped_to_secondary() {
+    use tenko_core::migrate::jobs::TAKEOVER;
+    let (h, admin, operator, _) = harness().await;
+    let id = zone(&h, &admin).await;
+    let zone_id: tenko_core::dns::ZoneId = id.parse().expect("a zone id");
+    for state in [
+        tenko_jobs::JobState::Succeeded,
+        tenko_jobs::JobState::RolledBack,
+    ] {
+        let targets = vec![tenko_core::ObjectRef::from(zone_id)];
+        put_job(&h, TAKEOVER, targets, state).await;
+    }
+    let other = tenko_core::ObjectRef::from(tenko_core::dns::ZoneId::generate());
+    put_job(&h, TAKEOVER, vec![other], tenko_jobs::JobState::Waiting).await;
+    let flipped = h
+        .call(
+            "POST",
+            &format!("/dns/zones/{id}/flip"),
+            Cookie(&operator),
+            Some(&to_secondary(&json!({"address": "192.0.2.5"}))),
+        )
+        .await;
+    flipped.assert_status(200);
+    assert_eq!(flipped.body["kind"], "secondary");
+}

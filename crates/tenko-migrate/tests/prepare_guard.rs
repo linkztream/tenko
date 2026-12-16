@@ -1,0 +1,550 @@
+//! The takeover guards that need tenko-migrate (rows H1 and H12 of the takeover start
+//! contract): a job whose spec `job::spec` built holds its scope, and the removal or the
+//! rebuild of a run's scope is refused while a takeover holds it, before any of its
+//! reservations is deleted. The tests drive the real mirror service, IPAM and DHCP
+//! configuration services on the store of a test installation, with a run approved for the
+//! reference plan. Job records and takeover rows are written directly. Documentation
+//! addresses (RFC 5737), MACs (RFC 7042) and names (`example.test`).
+//!
+//! | Row | Given | Action | Expected |
+//! |---|---|---|---|
+//! | H1 | an open job whose spec `job::spec` built for the scope | `scope_held` | `job` |
+//! | H1 | the same job final | `scope_held` | none |
+//! | H12 | held (a `job::spec` job, a revert job, a `Reverted` row) | a person's `remove` | 409 `migrate.takeover.running`, `reason`, `scope`; store revision unchanged, the reservation stays |
+//! | H12 | not held; held, then the job final | `remove` | removed, the reservation with it |
+//! | H12 | held, a newer snapshot | a later sitting's `prepare` (the rebuild branch) | 409 as above; nothing written, the reservation stays |
+//! | H12 | not held, a newer snapshot | the same rebuild | accepted |
+
+use std::{collections::BTreeMap, net::IpAddr, sync::Arc, time::Duration};
+
+use ipnet::IpNet;
+use serde_json::{Value, json};
+use tenko_auth::{
+    clock::Clock,
+    settings::Profile,
+    testing::{TestEnv, approval},
+};
+use tenko_core::{
+    Coded, Credentials, DelegationId, JobId, MirrorId, ObjectRef, PrefixId, Principal, RequestCtx,
+    Revision, SessionId, SystemComponent, TakeoverId, Timestamp, UserId,
+    auth::Delegated,
+    dhcp::{LeaseTimes, tables::SCOPES},
+    ir::SourceKindLabel,
+    migrate::{
+        Takeover, TakeoverCounts, TakeoverState,
+        codes::TAKEOVER_RUNNING,
+        jobs::{REVERT, TAKEOVER},
+        tables::{RUNS, TAKEOVERS},
+    },
+};
+use tenko_dhcp::config::{ConfigService, scope_held};
+use tenko_ipam::{IpamService, reserve::WINDOWS_KEY_FORMAT, tables::HOSTS};
+use tenko_jobs::{
+    Job, JobKind, JobSpec, JobState,
+    tables::{BY_STATE, BY_TARGET, JOBS},
+};
+use tenko_migrate::{
+    mirror::{
+        MirrorError, MirrorService, body,
+        service::{Decoded, NewMirror},
+    },
+    takeover::job::{self, Params},
+};
+use tenko_store::{
+    KeyRange, ReadConsistency, ReadView, ReadViewExt as _, Store, WriteBatch,
+    format::{self, StoredFormat},
+};
+
+const CIDR: &str = "192.0.2.0/24";
+/// The script's address: the only one its delegated session is accepted from.
+const SCRIPT: &str = "192.0.2.40";
+/// The reserved host the snapshot names.
+const PRINTER: &str = "printer";
+
+fn cidr() -> IpNet {
+    CIDR.parse().expect("cidr")
+}
+
+/// A snapshot of the plan's scope at `sequence` with the lease time `lease_secs`, one pool
+/// and one reservation.
+fn snapshot(sequence: u64, lease_secs: u64) -> tenko_core::ir::MirrorSnapshot {
+    let origin = json!({ "sheet": "Get-DhcpServerv4Scope", "column": "ScopeId=192.0.2.0" });
+    let scope = json!({
+        "cidr": CIDR, "name": "Office", "description": "pushed text", "active": true,
+        "lease_secs": lease_secs,
+        "ranges": [{ "first": "192.0.2.100", "last": "192.0.2.199" }],
+        "exclusions": [],
+        "reservations": [
+            { "ip": "192.0.2.150", "client": { "mac": "00:00:5e:00:53:02" }, "name": PRINTER }
+        ],
+        "options": [],
+        "restricted": false, "delay_ms": 0, "origin": origin
+    });
+    let envelope: Value = json!({
+        "format": 1, "sequence": sequence, "taken_at": "2026-11-01T08:00:00Z",
+        "source": {
+            "kind": "windows-dhcp", "server": "dhcp1.corp.example.test",
+            "adapter": "Tenko-DhcpMirror.ps1", "adapter_version": "0.1.0"
+        },
+        "dhcp": {
+            "server_options": [], "option_defs": [], "classes": [], "scopes": [scope],
+            "superscopes": [], "policies": [], "filters": [], "failover": [], "leases": []
+        },
+        "losses": { "entries": [] }
+    });
+    body::decode(envelope.to_string().as_bytes(), false).expect("a snapshot")
+}
+
+/// A run approved for the reference plan, its mirror with one push, and the run's scope
+/// prepared by its first sitting.
+struct Lab {
+    env: TestEnv,
+    admin: RequestCtx,
+    service: Arc<MirrorService>,
+    ipam: Arc<IpamService>,
+    config: Arc<ConfigService>,
+    mirror: MirrorId,
+    pusher: RequestCtx,
+    run: DelegationId,
+    prefix: PrefixId,
+}
+
+impl Lab {
+    async fn new() -> Self {
+        let (env, session) = TestEnv::installed(Profile::Home).await;
+        let admin = env.session_ctx(&session).await.expect("a session");
+        let store: Arc<dyn Store> = env.store.clone();
+        set_format(&store).await;
+        let source: IpAddr = SCRIPT.parse().expect("an address");
+        let delegated = env
+            .delegate_for(
+                &admin,
+                &approval::Script::default(),
+                source,
+                &approval::plan(),
+            )
+            .await
+            .expect("a delegated session");
+        let bearer = Credentials::Bearer(delegated.secret.expose().to_owned());
+        let principal = env
+            .service
+            .authenticate_from(&bearer, Some(source), env.now())
+            .await
+            .expect("the session")
+            .principal;
+        let clock: Arc<dyn Clock> = env.clock.clone();
+        let service = Arc::new(
+            MirrorService::new(Arc::clone(&store), Arc::clone(&env.service)).with_clock(clock),
+        );
+        let new = NewMirror {
+            name: "dhcp1".to_owned(),
+            kind: SourceKindLabel::new("windows-dhcp").expect("label"),
+            interval_secs: None,
+            token: tenko_auth::service::MirrorTokenTerms {
+                expires_in_days: Some(30),
+                source_prefixes: Vec::new(),
+            },
+        };
+        let (item, _) = service.create(&admin, new).await.expect("a mirror");
+        let pusher = RequestCtx::new(Principal::Token {
+            id: item.mirror.token,
+            owner: item.mirror.account,
+        });
+        let mut lab = Self {
+            ipam: IpamService::with_direct_jobs(Arc::clone(&store)).expect("IPAM"),
+            config: ConfigService::with_direct_jobs(store),
+            env,
+            admin,
+            service,
+            mirror: item.mirror.id,
+            pusher,
+            run: delegated.delegation,
+            prefix: PrefixId::generate(),
+        };
+        lab.push(1, 691_200).await;
+        let sitting = lab.first_sitting().await;
+        let run_cx = RequestCtx::new(principal).at(lab.env.now());
+        let prepared = lab
+            .service
+            .prepare(
+                &run_cx,
+                (&*lab.ipam, &*lab.config),
+                &sitting,
+                lab.mirror,
+                cidr(),
+            )
+            .await
+            .expect("prepared");
+        lab.prefix = prepared.prefix;
+        assert!(lab.reservation().await, "setup: the reservation is written");
+        lab
+    }
+
+    fn store(&self) -> Arc<dyn Store> {
+        self.env.store.clone()
+    }
+
+    async fn view(&self) -> Arc<dyn ReadView> {
+        let read = self.env.store.read(ReadConsistency::Local);
+        read.await.expect("a view")
+    }
+
+    fn revision(&self) -> Revision {
+        self.env.store.status().revision
+    }
+
+    async fn push(&self, sequence: u64, lease_secs: u64) {
+        // A later push waits out the mirror's push rate.
+        if sequence > 1 {
+            let later = self.env.now().checked_add(Duration::from_secs(700));
+            self.env.clock.set(later.expect("time"));
+        }
+        self.service.admit(self.mirror).await.expect("admitted");
+        let decoded = Decoded::of(snapshot(sequence, lease_secs)).expect("decoded");
+        self.service
+            .push(&self.pusher, self.mirror, decoded, ())
+            .await
+            .expect("pushed");
+    }
+
+    /// The run's first sitting, as the run row records it.
+    async fn first_sitting(&self) -> Delegated {
+        let view = self.view().await;
+        let (record, _) = view
+            .get_typed(&RUNS, &self.run)
+            .expect("read")
+            .expect("the run");
+        let sitting = record.sittings.first().expect("a sitting");
+        Delegated {
+            id: self.run,
+            approval: sitting.approval,
+            approved_at: sitting.approved_at,
+        }
+    }
+
+    /// A later sitting of the run, approved a day after everything the first one wrote, and
+    /// the context of its session.
+    async fn later_sitting(&self) -> (Delegated, RequestCtx) {
+        let first = self.first_sitting().await;
+        let at = Timestamp::now()
+            .checked_add(Duration::from_secs(86_400))
+            .expect("time");
+        let sitting = Delegated {
+            approved_at: at,
+            ..first
+        };
+        let Principal::User { id, strength, .. } = self.run_principal().await else {
+            panic!("the run acts as a user");
+        };
+        let cx = RequestCtx::new(Principal::User {
+            id,
+            session: SessionId::generate(),
+            strength,
+            delegation: Some(self.run),
+        })
+        .at(at);
+        (sitting, cx)
+    }
+
+    /// The principal the run's first sitting wrote the prefix as.
+    async fn run_principal(&self) -> Principal {
+        let view = self.view().await;
+        let (prefix, _) = view
+            .get_typed(&tenko_ipam::tables::PREFIXES, &self.prefix)
+            .expect("read")
+            .expect("the prefix");
+        prefix.meta.created.by
+    }
+
+    /// Whether the reserved host the snapshot names is still live.
+    async fn reservation(&self) -> bool {
+        let view = self.view().await;
+        view.scan_typed(&HOSTS, KeyRange::all(), usize::MAX, false)
+            .expect("read")
+            .into_iter()
+            .any(|(_, host, _)| host.name.as_str() == PRINTER && !host.meta.is_deleted())
+    }
+
+    async fn held(&self) -> Option<&'static str> {
+        let view = self.view().await;
+        scope_held(view.as_ref(), self.prefix, cidr()).expect("scope_held")
+    }
+
+    /// The spec of the scope's takeover job, as `job::spec` builds it.
+    async fn spec(&self) -> JobSpec {
+        let params = Params {
+            run: self.run,
+            mirror: self.mirror,
+            scope: cidr(),
+            starts: BTreeMap::new(),
+        };
+        let view = self.view().await;
+        job::spec(
+            view.as_ref(),
+            &params,
+            self.prefix,
+            Duration::from_secs(3_600),
+        )
+        .expect("spec")
+    }
+
+    async fn remove(&self) -> Result<(), MirrorError> {
+        self.service
+            .remove(
+                &self.admin,
+                (&*self.ipam, &*self.config),
+                (self.run, None),
+                cidr(),
+            )
+            .await
+    }
+
+    /// The rebuild of the scope from a newer snapshot by a later sitting.
+    async fn rebuild(&self) -> Result<(), MirrorError> {
+        self.push(2, 86_400).await;
+        let (sitting, cx) = self.later_sitting().await;
+        self.service
+            .prepare(
+                &cx,
+                (&*self.ipam, &*self.config),
+                &sitting,
+                self.mirror,
+                cidr(),
+            )
+            .await
+            .map(|_| ())
+    }
+}
+
+async fn set_format(store: &Arc<dyn Store>) {
+    let view = store.read(ReadConsistency::Local).await.expect("a view");
+    let expected = format::read_stored(view.as_ref()).expect("read");
+    let mut batch = WriteBatch::new(Principal::system(SystemComponent::Api), Timestamp::now());
+    let record = StoredFormat {
+        version: WINDOWS_KEY_FORMAT,
+        written_by: String::new(),
+    };
+    format::stage_stored(&mut batch, expected.map(|(_, at)| at), &record).expect("stage");
+    store.propose(batch).await.expect("the format record");
+}
+
+/// Writes a job record with `spec` in `state`, as a submission and its transitions leave it.
+async fn put_job(store: &Arc<dyn Store>, spec: JobSpec, state: JobState) -> JobId {
+    let id = JobId::generate();
+    let job = Job {
+        id,
+        spec,
+        state,
+        steps: Vec::new(),
+        created: tenko_core::ipam::Stamp::new(
+            Timestamp::now(),
+            Principal::system(SystemComponent::Api),
+        ),
+        started: None,
+        runner: None,
+        revision: Revision::ZERO,
+        cancel_requested: None,
+        error: None,
+        finished: None,
+    };
+    let mut batch = WriteBatch::new(Principal::system(SystemComponent::Api), Timestamp::now());
+    batch.put_typed(&JOBS, &id, &job).expect("job");
+    batch
+        .put_typed(&BY_STATE, &(state, id), &())
+        .expect("state");
+    for target in &job.spec.targets {
+        batch
+            .put_typed(&BY_TARGET, &(*target, id), &())
+            .expect("target");
+    }
+    store.propose(batch).await.expect("the job");
+    id
+}
+
+async fn set_job(store: &Arc<dyn Store>, id: JobId, state: JobState) {
+    let view = store.read(ReadConsistency::Local).await.expect("a view");
+    let (mut job, _) = view.get_typed(&JOBS, &id).expect("read").expect("the job");
+    let mut batch = WriteBatch::new(Principal::system(SystemComponent::Api), Timestamp::now());
+    batch.delete_typed(&BY_STATE, &(job.state, id));
+    job.state = state;
+    batch.put_typed(&JOBS, &id, &job).expect("job");
+    batch
+        .put_typed(&BY_STATE, &(state, id), &())
+        .expect("state");
+    store.propose(batch).await.expect("the state");
+}
+
+async fn put_row(store: &Arc<dyn Store>, job: JobId, state: TakeoverState) {
+    let row = Takeover {
+        id: TakeoverId::for_job(job),
+        mirror: MirrorId::generate(),
+        scope: cidr(),
+        sequence: 1,
+        state,
+        counts: TakeoverCounts::default(),
+        partner: None,
+        job,
+        at: Timestamp::now(),
+        by: UserId::generate(),
+        run: None,
+        silencing_at: None,
+        restore: BTreeMap::new(),
+        committed_at: None,
+        final_seq: BTreeMap::new(),
+    };
+    let mut batch = WriteBatch::new(Principal::system(SystemComponent::Api), Timestamp::now());
+    batch.put_typed(&TAKEOVERS, &row.id, &row).expect("row");
+    store.propose(batch).await.expect("the row");
+}
+
+/// What holds the scope in a test.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Hold {
+    /// An open (waiting) takeover job whose spec `job::spec` built.
+    Takeover,
+    /// An open revert job: kind revert, the takeover job's targets, no parameters.
+    Revert,
+    /// A `Reverted` row whose job succeeded.
+    Reverted,
+}
+
+impl Hold {
+    const EVERY: [Self; 3] = [Self::Takeover, Self::Revert, Self::Reverted];
+
+    fn reason(self) -> &'static str {
+        match self {
+            Self::Takeover | Self::Revert => "job",
+            Self::Reverted => "reverted",
+        }
+    }
+
+    /// Holds the scope of `lab`; answers the hold's job.
+    async fn apply(self, lab: &Lab) -> JobId {
+        let mut spec = lab.spec().await;
+        let state = match self {
+            Self::Takeover => JobState::Waiting,
+            Self::Revert => {
+                spec.kind = JobKind::from_static(REVERT);
+                for step in &mut spec.steps {
+                    step.params = tenko_core::serde_util::HexBytes(Vec::new());
+                }
+                JobState::Waiting
+            }
+            Self::Reverted => JobState::Succeeded,
+        };
+        let job = put_job(&lab.store(), spec, state).await;
+        if self == Self::Reverted {
+            put_row(&lab.store(), job, TakeoverState::Reverted).await;
+        }
+        job
+    }
+}
+
+#[track_caller]
+fn assert_refused<T: std::fmt::Debug>(result: Result<T, MirrorError>, hold: Hold, what: &str) {
+    let error = result.expect_err(what).to_coded_error();
+    assert_eq!(
+        (error.code.as_ref(), error.status),
+        (TAKEOVER_RUNNING, 409),
+        "{what} under {hold:?}: {error:?}"
+    );
+    assert_eq!(
+        error.params.get("reason").map(String::as_str),
+        Some(hold.reason()),
+        "{what} under {hold:?}"
+    );
+    assert_eq!(
+        error.params.get("scope").map(String::as_str),
+        Some(CIDR),
+        "{what} under {hold:?}"
+    );
+}
+
+// --- H1: the spec `job::spec` writes ---
+
+#[tokio::test]
+async fn a_takeover_job_from_job_spec_holds_its_scope_until_it_ends() {
+    let lab = Lab::new().await;
+    let spec = lab.spec().await;
+    assert_eq!(spec.kind, JobKind::from_static(TAKEOVER));
+    assert!(spec.targets.contains(&ObjectRef::from(lab.prefix)));
+    let job = put_job(&lab.store(), spec, JobState::Waiting).await;
+    assert_eq!(lab.held().await, Some("job"));
+    set_job(&lab.store(), job, JobState::RolledBack).await;
+    assert_eq!(lab.held().await, None, "a final job holds nothing");
+}
+
+// --- H12: the removal ---
+
+#[tokio::test]
+async fn a_held_scope_is_not_removed_and_keeps_its_reservations() {
+    for hold in Hold::EVERY {
+        let lab = Lab::new().await;
+        hold.apply(&lab).await;
+        let before = lab.revision();
+        assert_refused(lab.remove().await, hold, "remove");
+        assert_eq!(lab.revision(), before, "{hold:?}: nothing written");
+        assert!(lab.reservation().await, "{hold:?}: the reservation stays");
+    }
+}
+
+/// The neighbor: a scope not held, and a scope whose job ended, are removed with their
+/// reservations. Regression guard, green on the inert shape.
+#[tokio::test]
+async fn a_scope_not_held_or_released_is_removed_with_its_reservations() {
+    for released in [false, true] {
+        let lab = Lab::new().await;
+        if released {
+            let job = Hold::Takeover.apply(&lab).await;
+            set_job(&lab.store(), job, JobState::RolledBack).await;
+            put_row(&lab.store(), job, TakeoverState::RolledBack).await;
+        }
+        lab.remove()
+            .await
+            .unwrap_or_else(|error| panic!("released {released}: {error:?}"));
+        assert!(!lab.reservation().await, "released {released}");
+        let view = lab.view().await;
+        let scope = view.get_typed(&SCOPES, &lab.prefix).expect("read");
+        assert!(scope.is_none(), "released {released}: the scope is gone");
+    }
+}
+
+// --- H12: the rebuild branch of the prepare ---
+
+#[tokio::test]
+async fn a_held_scope_is_not_rebuilt_and_keeps_its_reservations() {
+    for hold in Hold::EVERY {
+        let lab = Lab::new().await;
+        hold.apply(&lab).await;
+        let (sitting, cx) = lab.later_sitting().await;
+        lab.push(2, 86_400).await;
+        let before = lab.revision();
+        let result = lab
+            .service
+            .prepare(
+                &cx,
+                (&*lab.ipam, &*lab.config),
+                &sitting,
+                lab.mirror,
+                cidr(),
+            )
+            .await;
+        assert_refused(result, hold, "rebuild");
+        assert_eq!(lab.revision(), before, "{hold:?}: nothing written");
+        assert!(lab.reservation().await, "{hold:?}: the reservation stays");
+    }
+}
+
+/// The neighbor: the same rebuild of a scope not held. Regression guard, green on the inert
+/// shape.
+#[tokio::test]
+async fn a_scope_not_held_is_rebuilt() {
+    let lab = Lab::new().await;
+    lab.rebuild().await.expect("rebuilt");
+    let view = lab.view().await;
+    let rebuilt = (view.scan_typed(&SCOPES, KeyRange::all(), usize::MAX, false))
+        .expect("read")
+        .into_iter()
+        .any(|(_, scope, _)| scope.lease == Some(LeaseTimes::fixed(86_400)));
+    assert!(rebuilt, "the scope carries the newer lease time");
+}
