@@ -512,9 +512,9 @@ tenko prefix list
 | 2 | Usage: invalid arguments, a command that does not exist on this platform, or roles that Phase 1 does not implement |
 | 3 | The configuration is invalid (`tenko serve`, `tenko config check`, `tenko upgrade check`), or `tenko serve` found a data directory of a newer format than it reads (`upgrade.format_newer`) |
 | 4 | `tenko serve` refused to start: a start step failed |
-| 5 | The server answered with an error (the problem code is printed) |
+| 5 | The server answered with an error (the problem code is printed), or gave no answer in time: the change may have been made; read it before you try again |
 | 6 | Not signed in, or the stored credentials were refused: run `tenko login` |
-| 7 | The server could not be reached (connection, TLS, timeout) |
+| 7 | The server could not be reached (name, connection, TLS): nothing was sent |
 | 8 | A job or an import ended without success |
 | 9 | `tenko audit verify`: the audit chain does not verify |
 | 10 | `tenko upgrade check`: the data directory needs a migration and the dry run passed |

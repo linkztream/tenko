@@ -7,9 +7,9 @@
 //! | 2 | Usage: invalid arguments, a command that does not exist on this platform, roles that Phase 1 does not implement, or an offline command refused as root over another account's files (`exec.unsafe_owner`, ADR 0023) |
 //! | 3 | The configuration is invalid (`tenko serve`, `tenko config check`) |
 //! | 4 | `tenko serve` refused to start: a start step failed; the message names the step and its code |
-//! | 5 | The server answered with an error (problem details; the code is printed) |
+//! | 5 | The server answered with an error (problem details; the code is printed), or gave no answer in time: the change may have been made; read it before you try again |
 //! | 6 | Not signed in, or the stored credentials were refused: run `tenko login` |
-//! | 7 | The server could not be reached (connection, TLS, timeout) |
+//! | 7 | The server could not be reached (name, connection, TLS): nothing was sent |
 //! | 8 | A job or an import ended without success (rolled back, failed, canceled) |
 //! | 9 | `tenko audit verify`: the audit chain does not verify |
 //! | 10 | `tenko upgrade check`: the data directory needs a migration and the dry run passed |
@@ -30,11 +30,12 @@ pub const USAGE: u8 = 2;
 pub const CONFIG: u8 = 3;
 /// A start step failed.
 pub const START: u8 = 4;
-/// The server answered with problem details.
+/// The server answered with problem details, or gave no answer in time (the change may
+/// have been made).
 pub const API: u8 = 5;
 /// Not signed in, or the credentials were refused.
 pub const AUTH: u8 = 6;
-/// The server could not be reached.
+/// The server could not be reached; nothing was sent.
 pub const UNREACHABLE: u8 = 7;
 /// A job ended without success.
 pub const JOB: u8 = 8;

@@ -86,8 +86,27 @@ pub const TOKEN_ENV: &str = "TENKO_TOKEN";
 /// Environment variable naming the credentials file.
 pub const CREDENTIALS_ENV: &str = "TENKO_CREDENTIALS";
 
-/// Request timeout of the client commands.
-const TIMEOUT: Duration = Duration::from_secs(60);
+/// Request timeout of the client commands: above the store's 60 s for a write, plus the
+/// queue and the answer, so that a write that ends in the store gets its answer through.
+const TIMEOUT: Duration = Duration::from_secs(90);
+
+/// What a command prints when a request got no answer in time: it reached the server, so
+/// a change it carried may have been made.
+const NO_ANSWER: &str = "no answer: the change may have been made; read it before you try again";
+
+/// The failure of a request that could not be sent or whose answer could not be read. No
+/// connection (name, refusal, handshake) or a request that could not be built sent
+/// nothing: [`exit::UNREACHABLE`]. After the connection, no answer in time or a cut answer
+/// is [`exit::API`], since the server may have made the change.
+fn transport_failure(error: &reqwest::Error, unreachable: impl FnOnce() -> String) -> Failure {
+    if error.is_connect() || error.is_builder() {
+        Failure::new(exit::UNREACHABLE, unreachable())
+    } else if error.is_timeout() {
+        Failure::new(exit::API, NO_ANSWER)
+    } else {
+        Failure::new(exit::API, format!("{NO_ANSWER} ({})", chain(error)))
+    }
+}
 
 /// The options of a command that uses no API: the local role verbs.
 pub(crate) const NO_CLIENT: &ClientOpts = &ClientOpts {
@@ -612,10 +631,9 @@ impl Raw {
 
     async fn send(&self, request: reqwest::RequestBuilder) -> Result<RawResponse, Failure> {
         let response = request.send().await.map_err(|error| {
-            Failure::new(
-                exit::UNREACHABLE,
-                format!("cannot reach {}: {}", self.base, chain(&error)),
-            )
+            transport_failure(&error, || {
+                format!("cannot reach {}: {}", self.base, chain(&error))
+            })
         })?;
         let status = response.status();
         let headers = response.headers().clone();
@@ -624,10 +642,7 @@ impl Raw {
             .bytes()
             .await
             .map_err(|error| {
-                Failure::new(
-                    exit::UNREACHABLE,
-                    format!("reading the answer: {}", chain(&error)),
-                )
+                transport_failure(&error, || format!("reading the answer: {}", chain(&error)))
             })?
             .to_vec();
         Ok(RawResponse {
@@ -784,7 +799,7 @@ impl Failure {
     pub fn from_client(error: &ClientError) -> Self {
         match error {
             ClientError::Problem(problem) => Self::problem(problem.clone()),
-            ClientError::Transport(_) => Self::new(exit::UNREACHABLE, error.to_string()),
+            ClientError::Transport(transport) => transport_failure(transport, || error.to_string()),
             ClientError::UnexpectedStatus { status: 401, .. } => {
                 Self::new(exit::AUTH, error.to_string())
             }
@@ -1107,6 +1122,69 @@ mod tests {
         assert_eq!(err, b"");
         let value: serde_json::Value = serde_json::from_slice(&out).expect("JSON");
         assert_eq!(value["code"], "ipam.prefix.overlap");
+    }
+
+    /// The commands wait longer than a write may take in the store (60 s) with its queue and
+    /// answer, so that a server holding a write's answer for 70 s is waited for.
+    #[test]
+    fn the_commands_wait_90_seconds() {
+        assert_eq!(TIMEOUT, Duration::from_secs(90));
+    }
+
+    /// A request that reached the server and got no answer in time may have made its change:
+    /// exit 5 with a text that says so, for the typed client and the raw helper. A refused
+    /// connection sent nothing: exit 7.
+    #[tokio::test]
+    async fn no_answer_says_the_change_may_have_been_made_and_a_refusal_is_unreachable() {
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("a listener");
+        let base = format!("http://{}", silent.local_addr().expect("an address"));
+        let held = tokio::spawn(async move {
+            let mut open = Vec::new();
+            while let Ok((stream, _)) = silent.accept().await {
+                open.push(stream);
+            }
+        });
+        let mut config = ClientConfig::new(base.clone());
+        // test-lint: allow deadline the answer that does not come in time is what this test checks
+        config.timeout = Duration::from_secs(1);
+        let client = Client::new(config).expect("a client");
+        let error = client
+            .post::<_, serde_json::Value>("/prefixes", &serde_json::json!({}), Some("key"))
+            .await
+            .expect_err("no answer");
+        let failure = Failure::from_client(&error);
+        assert_eq!(failure.status, exit::API, "{}", failure.message);
+        assert_eq!(
+            failure.message,
+            "no answer: the change may have been made; read it before you try again"
+        );
+        let raw = Raw {
+            http: reqwest::Client::builder()
+                // test-lint: allow deadline the answer that does not come in time is what this test checks
+                .timeout(Duration::from_secs(1))
+                .build()
+                .expect("a client"),
+            origin: base.clone(),
+            base,
+            token: None,
+        };
+        let failure = raw
+            .post_json("/prefixes", &serde_json::json!({}), None)
+            .await
+            .expect_err("no answer");
+        assert_eq!(failure.status, exit::API, "{}", failure.message);
+        assert_eq!(failure.message, NO_ANSWER);
+        held.abort();
+
+        // Nothing listens on port 0: the connection is refused before anything is sent.
+        let client = Client::new(ClientConfig::new("http://127.0.0.1:0")).expect("a client");
+        let error = client
+            .post::<_, serde_json::Value>("/prefixes", &serde_json::json!({}), Some("key"))
+            .await
+            .expect_err("refused");
+        assert_eq!(Failure::from_client(&error).status, exit::UNREACHABLE);
     }
 
     #[test]
