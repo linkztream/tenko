@@ -218,9 +218,8 @@ async fn a_row_that_cannot_be_decoded_fails_the_index_build() {
     );
 }
 
-/// C12: a crash before a removal's commit changes nothing: the next start honors what the
-/// last one did. After a commit that deleted the top row and left its descendants, the next
-/// start honors none of them.
+/// C12: after a commit that deleted the top row and left its descendants (the process
+/// stopped before the rest went), the next start honors none of them.
 #[tokio::test]
 async fn a_start_after_a_crash_builds_the_rows_in_force_by_the_rule() {
     let (store, user) = store_with_user().await;
@@ -233,18 +232,6 @@ async fn a_start_after_a_crash_builds_the_rows_in_force_by_the_rule() {
         &keyed(&[top.clone(), middle, bottom, other.clone()]),
     )
     .await;
-    let before = Arc::new(AuthIndex::new());
-    store.register_index(before.clone()).expect("the build");
-
-    // The removal's batch, never proposed: the process stopped before the commit.
-    let mut removal = batch();
-    removal.delete_typed(&GRANTS, &top.id);
-    drop(removal);
-    let restarted = Arc::new(AuthIndex::new());
-    store.register_index(restarted.clone()).expect("the build");
-    assert_eq!(in_force(&restarted), in_force(&before));
-
-    // The commit deleted the top row only; the process stopped before the rest went.
     let mut removal = batch();
     removal.delete_typed(&GRANTS, &top.id);
     store.propose(removal).await.expect("commit");

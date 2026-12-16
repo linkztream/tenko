@@ -216,12 +216,7 @@ impl GrantRead {
     }
 
     fn judged(rows: Vec<(GrantId, GrantRecord)>, revisions: Vec<Revision>) -> Self {
-        let standing = standing(&rows);
-        let by_key = rows
-            .iter()
-            .enumerate()
-            .map(|(index, (key, _))| (*key, index))
-            .collect();
+        let (standing, by_key) = standing(&rows);
         Self {
             rows,
             revisions,

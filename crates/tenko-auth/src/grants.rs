@@ -164,7 +164,10 @@ pub(crate) enum Standing {
 /// `rows` (key, record): a row is in force when its key equals its record's id and it has
 /// no parent, or its parent (found by key) is in force by this same rule; a chain that
 /// returns to itself is not. One memoized, iterative pass: O(n), with no call per level.
-pub(crate) fn standing(rows: &[(GrantId, GrantRecord)]) -> Vec<Standing> {
+/// Returns as well the row stored under each key.
+pub(crate) fn standing(
+    rows: &[(GrantId, GrantRecord)],
+) -> (Vec<Standing>, HashMap<GrantId, usize>) {
     #[derive(Clone, Copy)]
     enum State {
         Unknown,
@@ -205,13 +208,14 @@ pub(crate) fn standing(rows: &[(GrantId, GrantRecord)]) -> Vec<Standing> {
             state[index] = State::Done(found);
         }
     }
-    state
+    let standing = state
         .into_iter()
         .map(|state| match state {
             State::Done(found) => found,
             State::Unknown | State::Visiting => unreachable!("every row is judged"),
         })
-        .collect()
+        .collect();
+    (standing, by_key)
 }
 
 /// Whether the kind of object a rule names is one the rule kind expects (used when
@@ -469,7 +473,7 @@ mod tests {
             row(11, 11, Some(18)),
         ];
         assert_eq!(
-            standing(&rows),
+            standing(&rows).0,
             [
                 Standing::InForce,
                 Standing::InForce,

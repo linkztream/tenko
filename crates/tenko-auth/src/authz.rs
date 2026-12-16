@@ -364,7 +364,7 @@ impl AuthImage {
                 "auth index: grants past the limit are not in force"
             );
         }
-        let standing = crate::grants::standing(&rows);
+        let (standing, _) = crate::grants::standing(&rows);
         let mut grants: HashMap<UserId, Vec<GrantRecord>> = HashMap::new();
         let mut dead = NotInForce::default();
         for ((_, grant), standing) in rows.into_iter().zip(standing) {
