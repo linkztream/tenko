@@ -2479,7 +2479,7 @@ mod takeover_guards {
         for hold in [Hold::Silencing, Hold::Reverted] {
             let r = renumbering(true, true).await;
             r.network_in_default_vrf(cidr()).await;
-            hold.apply(&r.world).await;
+            row_of_another_prefix(&r.world, hold).await;
             assert_eq!(held(&r.world).await, None, "{hold:?}");
             let service = &r.world.service;
             let update = (service.update_scope(&cx(), r.world.prefix, described("x"), None)).await;
