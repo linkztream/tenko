@@ -11,8 +11,10 @@
 //!   asked in the answer section), the [`SecurityState`] the validator gave it, the extended
 //!   error of a bogus answer and the earliest signature expiry. Positive answers live for
 //!   the smallest TTL of their records, at most `max_ttl` and never past the earliest
-//!   signature expiry (RFC 4035 section 4.5); negative answers (NXDOMAIN and NODATA, RFC
-//!   2308) for the smaller of the SOA's TTL and its MINIMUM, at most `negative_ttl`; the
+//!   signature expiry (RFC 4035 section 4.5); negative answers (NXDOMAIN, and NODATA: no
+//!   record of the type asked, RFC 2308) for the smaller of the SOA's TTL and its MINIMUM,
+//!   at most `negative_ttl` and, behind a CNAME or DNAME, the smallest TTL of their records;
+//!   a chain that stops without a record of the type asked and without an SOA is positive; the
 //!   validator may cap a lifetime further (a bogus entry lives for the failure time of RFC
 //!   9520). A negative answer without an SOA, a truncated answer and any other RCODE are
 //!   not cached.
@@ -80,6 +82,9 @@ const TYPE_SOA: u16 = 6;
 
 /// The type of a TSIG record.
 const TYPE_TSIG: u16 = 250;
+
+/// The type ANY of a question.
+const TYPE_ANY: u16 = 255;
 
 /// The DNSSEC types a client without DO does not get (RFC 4035 section 3.2.1).
 const TYPE_RRSIG: u16 = 46;
@@ -778,18 +783,26 @@ impl Cache {
         if !header.qr || header.tc || header.opcode != 0 || header.qdcount != 1 {
             return None;
         }
-        let negative = match header.rcode {
-            0 => header.ancount == 0,
-            3 => true,
-            _ => return None,
-        };
+        if !matches!(header.rcode, 0 | 3) {
+            return None;
+        }
         let question_end = wire::questions_end(message, 1)?;
         let layout = Layout::of(message, &header, question_end)?;
         if layout.tsig || layout.opt_misplaced {
             return None;
         }
+        // NODATA: no record of the type asked, and no records or an SOA (a chain that
+        // stops without one is an answer of its own).
+        let negative = header.rcode == 3
+            || (!layout.data && (header.ancount == 0 || layout.soa_ttl.is_some()));
         let mut ttl = if negative {
-            layout.soa_ttl?.min(self.settings.negative_ttl)
+            // The aliases in front of the denial live no longer than their own TTL.
+            let aliases = if header.ancount == 0 {
+                u32::MAX
+            } else {
+                layout.smallest
+            };
+            layout.soa_ttl?.min(self.settings.negative_ttl).min(aliases)
         } else {
             layout.smallest.min(self.settings.max_ttl)
         };
@@ -969,6 +982,8 @@ struct Layout {
     tsig: bool,
     /// The smallest TTL.
     smallest: u32,
+    /// A record of the type asked (any type for ANY) in the answer section.
+    data: bool,
     /// The negative TTL of an SOA in the authority section (RFC 2308).
     soa_ttl: Option<u32>,
 }
@@ -989,6 +1004,7 @@ impl Layout {
             opt_misplaced: false,
             tsig: false,
             smallest: u32::MAX,
+            data: false,
             soa_ttl: None,
         };
         let mut pos = question_end;
@@ -1016,6 +1032,7 @@ impl Layout {
                 _ => {}
             }
             layout.smallest = layout.smallest.min(record.ttl);
+            layout.data |= section == 0 && (record.rtype == qtype || qtype == TYPE_ANY);
             if section == 1 && record.rtype == TYPE_SOA && record.rdlen >= 20 {
                 let data = record.data(message);
                 let minimum = u32::from_be_bytes([

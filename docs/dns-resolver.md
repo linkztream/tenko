@@ -133,8 +133,9 @@ The cache (plan section 2.8, DNS-23) is per node and per view: its key is the vi
 
 | Answer | Cached for |
 |---|---|
-| NOERROR with records | The smallest TTL of its records, at most `max_ttl_secs` (one day) |
-| NXDOMAIN, or NOERROR without answer records (NODATA), with an SOA in the authority section | The smaller of the SOA's TTL and its MINIMUM (RFC 2308), at most `negative_ttl_secs` (one hour) |
+| NOERROR with a record of the type asked | The smallest TTL of its records, at most `max_ttl_secs` (one day) |
+| NXDOMAIN, or NOERROR without a record of the type asked (NODATA), with an SOA in the authority section | The smaller of the SOA's TTL and its MINIMUM (RFC 2308), at most `negative_ttl_secs` (one hour); behind a CNAME or DNAME, at most the smallest TTL of its records as well |
+| NOERROR with a CNAME chain that stops without a record of the type asked and without an SOA | As NOERROR with records |
 | A negative answer without an SOA, SERVFAIL, REFUSED, any other RCODE, a truncated answer, an answer with TSIG, a TTL of 0 | Not cached |
 
 The cache holds at most `entries` entries (10,000 under the Home profile, 100,000 under the others) and `max_bytes` octets of keys, answers and bookkeeping (16 MiB and 128 MiB). It is split into up to 64 shards by a hash of the key, each with its share of both bounds and its own least-recently-used list: a new entry that does not fit pushes out the least recently used of its shard, so the cache never holds more than `entries` entries. The octet figure counts the stored octets and the fixed size of each slot and map entry; the allocator's overhead comes on top (M24 measures the process).

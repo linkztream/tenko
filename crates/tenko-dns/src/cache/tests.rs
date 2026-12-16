@@ -293,6 +293,195 @@ fn negative_answers_live_for_the_soa_minimum() {
     );
 }
 
+const NS: u16 = 2;
+const CNAME: u16 = 5;
+const DNAME: u16 = 39;
+const ANY: u16 = 255;
+
+/// An alias record of `rtype` (CNAME or DNAME) to a name that does not exist.
+fn alias(rtype: u16, ttl: u32) -> Rec {
+    Rec {
+        rtype,
+        ttl,
+        data: wire_name("gone.example.test"),
+    }
+}
+
+/// Inserts `message`, the answer to `qname`/`qtype`, at `now`.
+fn put(cache: &Cache, qname: &str, qtype: u16, message: &[u8], now: Instant) {
+    assert!(cache.insert(&key(qname, qtype), message, now, None));
+}
+
+/// Whether the entry of `qname`/`qtype` still answers fresh `after` seconds past `now`.
+fn fresh(cache: &Cache, qname: &str, qtype: u16, now: Instant, after: u64) -> bool {
+    let asked = query(qname, qtype, None);
+    let mut out = Vec::new();
+    matches!(
+        cache.answer(
+            &key(qname, qtype),
+            now + Duration::from_secs(after),
+            &client(&asked, None, 512),
+            &mut out
+        ),
+        Hit::Fresh { .. }
+    )
+}
+
+#[test]
+fn a_denial_behind_an_alias_lives_no_longer_than_the_alias() {
+    let cache = small(100);
+    let now = Instant::now();
+    // NXDOMAIN behind a CNAME of TTL 30; the SOA's negative time is 600.
+    let nx = upstream(
+        "www.example.test",
+        A,
+        3,
+        &[alias(CNAME, 30)],
+        &[soa(3600, 600)],
+        false,
+    );
+    put(&cache, "www.example.test", A, &nx, now);
+    assert!(fresh(&cache, "www.example.test", A, now, 29));
+    assert!(!fresh(&cache, "www.example.test", A, now, 31));
+    // Two links: the shorter one counts.
+    let chain = upstream(
+        "ftp.example.test",
+        A,
+        3,
+        &[alias(CNAME, 300), alias(CNAME, 20)],
+        &[soa(3600, 600)],
+        false,
+    );
+    put(&cache, "ftp.example.test", A, &chain, now);
+    assert!(fresh(&cache, "ftp.example.test", A, now, 19));
+    assert!(!fresh(&cache, "ftp.example.test", A, now, 21));
+    // A DNAME and the CNAME made from it: the DNAME is the shorter.
+    let dname = upstream(
+        "mail.example.test",
+        A,
+        3,
+        &[alias(DNAME, 40), alias(CNAME, 3600)],
+        &[soa(3600, 600)],
+        false,
+    );
+    put(&cache, "mail.example.test", A, &dname, now);
+    assert!(fresh(&cache, "mail.example.test", A, now, 39));
+    assert!(!fresh(&cache, "mail.example.test", A, now, 41));
+    // NODATA behind a CNAME of TTL 30.
+    let nodata = upstream(
+        "www.example.test",
+        AAAA,
+        0,
+        &[alias(CNAME, 30)],
+        &[soa(3600, 600)],
+        false,
+    );
+    put(&cache, "www.example.test", AAAA, &nodata, now);
+    assert!(fresh(&cache, "www.example.test", AAAA, now, 29));
+    assert!(!fresh(&cache, "www.example.test", AAAA, now, 31));
+}
+
+#[test]
+fn a_denial_behind_an_alias_lives_no_longer_than_the_negative_time() {
+    let defaults = small(100);
+    let cache = Cache::new(CacheSettings {
+        entries: 100,
+        negative_ttl: 45,
+        ..CacheSettings::default()
+    });
+    let now = Instant::now();
+    for (rcode, qtype) in [(3, A), (0, AAAA)] {
+        // The SOA's negative time (60) is shorter than the alias (3600).
+        let short = upstream(
+            "www.example.test",
+            qtype,
+            rcode,
+            &[alias(CNAME, 3600)],
+            &[soa(3600, 60)],
+            false,
+        );
+        put(&defaults, "www.example.test", qtype, &short, now);
+        assert!(fresh(&defaults, "www.example.test", qtype, now, 59));
+        assert!(
+            !fresh(&defaults, "www.example.test", qtype, now, 61),
+            "RCODE {rcode}: the SOA's negative time caps the alias"
+        );
+        // `negative_ttl` (45) is shorter than both.
+        let long = upstream(
+            "ftp.example.test",
+            qtype,
+            rcode,
+            &[alias(CNAME, 3600)],
+            &[soa(3600, 600)],
+            false,
+        );
+        put(&cache, "ftp.example.test", qtype, &long, now);
+        assert!(fresh(&cache, "ftp.example.test", qtype, now, 44));
+        assert!(
+            !fresh(&cache, "ftp.example.test", qtype, now, 46),
+            "RCODE {rcode}: negative_ttl caps the alias"
+        );
+    }
+}
+
+#[test]
+fn an_answer_with_data_or_without_an_soa_and_a_plain_denial_live_as_before() {
+    let cache = small(100);
+    let now = Instant::now();
+    // A chain that ends in data lives the smallest TTL of its records, past the SOA's
+    // negative time.
+    let data = upstream(
+        "www.example.test",
+        A,
+        0,
+        &[alias(CNAME, 300), a(1, 300)],
+        &[soa(3600, 60)],
+        false,
+    );
+    put(&cache, "www.example.test", A, &data, now);
+    assert!(fresh(&cache, "www.example.test", A, now, 299));
+    assert!(!fresh(&cache, "www.example.test", A, now, 301));
+    // Any record answers ANY.
+    let any = upstream(
+        "www.example.test",
+        ANY,
+        0,
+        &[a(1, 300)],
+        &[soa(3600, 60)],
+        false,
+    );
+    put(&cache, "www.example.test", ANY, &any, now);
+    assert!(fresh(&cache, "www.example.test", ANY, now, 299));
+    // A chain that stops without an SOA is an answer of its own, for the alias's TTL.
+    let stopped = upstream("ftp.example.test", A, 0, &[alias(CNAME, 300)], &[], false);
+    put(&cache, "ftp.example.test", A, &stopped, now);
+    assert!(fresh(&cache, "ftp.example.test", A, now, 299));
+    assert!(!fresh(&cache, "ftp.example.test", A, now, 301));
+    // A denial without an alias lives the SOA's negative time, whatever else the
+    // authority section holds.
+    for (rcode, qtype) in [(3, A), (0, AAAA)] {
+        let ns = Rec {
+            rtype: NS,
+            ttl: 30,
+            data: wire_name("ns1.example.test"),
+        };
+        let plain = upstream(
+            "mail.example.test",
+            qtype,
+            rcode,
+            &[],
+            &[soa(3600, 600), ns],
+            false,
+        );
+        put(&cache, "mail.example.test", qtype, &plain, now);
+        assert!(
+            fresh(&cache, "mail.example.test", qtype, now, 599),
+            "RCODE {rcode}"
+        );
+        assert!(!fresh(&cache, "mail.example.test", qtype, now, 601));
+    }
+}
+
 #[test]
 fn what_is_not_cached() {
     let cache = small(100);

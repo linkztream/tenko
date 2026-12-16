@@ -46,6 +46,8 @@ enum Behavior {
     /// A stub zone's source: NS queries get `ns1.<apex>` with glue 127.0.0.1, every other
     /// query one A record 192.0.2.77.
     Stub,
+    /// Answers NXDOMAIN behind a CNAME of this TTL (see [`alias_to_missing`]).
+    AliasToMissing(u32),
 }
 
 fn record(out: &mut Vec<u8>, rtype: u16, ttl: u32, data: &[u8]) {
@@ -101,6 +103,24 @@ fn stub_answer(query: &[u8]) -> Vec<u8> {
     out.extend_from_slice(&3600u32.to_be_bytes());
     out.extend_from_slice(&4u16.to_be_bytes());
     out.extend_from_slice(&[127, 0, 0, 1]);
+    out
+}
+
+/// An NXDOMAIN to `query` behind a CNAME of `ttl` to a name that does not exist, with an
+/// SOA whose TTL and MINIMUM are 3600.
+fn alias_to_missing(query: &[u8], ttl: u32) -> Vec<u8> {
+    const TYPE_CNAME: u16 = 5;
+    const TYPE_SOA: u16 = 6;
+    let mut out = answer_to(query, 0, 0, false);
+    out[3] = 0x83;
+    out[7] = 1;
+    out[9] = 1;
+    record(&mut out, TYPE_CNAME, ttl, b"\x04gone\x07example\x03org\x00");
+    let mut soa = b"\x03ns1\xc0\x0c\x0ahostmaster\xc0\x0c".to_vec();
+    for value in [1u32, 3600, 900, 1_209_600, 3600] {
+        soa.extend_from_slice(&value.to_be_bytes());
+    }
+    record(&mut out, TYPE_SOA, 3600, &soa);
     out
 }
 
@@ -166,6 +186,7 @@ fn udp_upstream(behavior: Behavior) -> Upstream {
                 Behavior::Large(records) => answer_to(&query, records, 60, false),
                 Behavior::Silent => continue,
                 Behavior::Stub => stub_answer(&query),
+                Behavior::AliasToMissing(ttl) => alias_to_missing(&query, ttl),
             };
             let _ = socket.send_to(&reply, from);
         }
@@ -312,6 +333,18 @@ fn intake(
     view: Option<ViewId>,
     out: &mut Vec<u8>,
 ) -> Intake {
+    intake_at(forwarder, message, client, view, Instant::now(), out)
+}
+
+/// [`intake`] with the query arriving at `now`.
+fn intake_at(
+    forwarder: &Forwarder,
+    message: &[u8],
+    client: &str,
+    view: Option<ViewId>,
+    now: Instant,
+    out: &mut Vec<u8>,
+) -> Intake {
     let mut request = Request::default();
     DomainCodec::new()
         .parse(message, &mut request)
@@ -327,7 +360,7 @@ fn intake(
             max_len: 512,
             udp_size: SERVER_UDP_PAYLOAD,
             cookie: None,
-            now: Instant::now(),
+            now,
         },
         out,
     )
@@ -500,6 +533,46 @@ async fn the_second_query_is_answered_from_the_cache_on_the_query_path() {
         intake(&forwarder, &message, "127.0.0.1:4000", None, &mut out),
         Intake::Forward
     );
+    stop.cancel();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_denial_behind_an_alias_goes_upstream_again_when_the_alias_expires() {
+    let upstream = udp_upstream(Behavior::AliasToMissing(30));
+    let (forwarder, stop) = start(vec![upstream.spec()]);
+    let peer = Arc::new(Peer::new());
+    let message = query(24, None);
+    let first = peer.ask(&forwarder, message.clone()).await;
+    assert_eq!(wire::parse_header(&first).expect("header").rcode, 3);
+    let now = Instant::now();
+    let mut out = Vec::with_capacity(65_535);
+    assert_eq!(
+        intake_at(
+            &forwarder,
+            &message,
+            "127.0.0.1:4000",
+            None,
+            now + Duration::from_secs(25),
+            &mut out
+        ),
+        Intake::Answered {
+            rcode: 3,
+            validation: None,
+        }
+    );
+    assert_eq!(
+        intake_at(
+            &forwarder,
+            &message,
+            "127.0.0.1:4000",
+            None,
+            now + Duration::from_secs(31),
+            &mut out
+        ),
+        Intake::Forward,
+        "past the CNAME's TTL the question goes upstream, not to the SOA's 3600 s"
+    );
+    assert_eq!(upstream.count(), 1);
     stop.cancel();
 }
 
