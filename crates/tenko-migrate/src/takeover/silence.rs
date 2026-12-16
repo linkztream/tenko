@@ -10,7 +10,8 @@
 //! | notice | the clock guard holds the clock | `sys.clock.held` (503) |
 //! | notice | step 1's window and reservation rules ([`check`]) | their codes |
 //! | notice | a newest push without bindings, or with none on | `migrate.takeover.no_final_push` (`unread`, `quiet`) |
-//! | notice | a budget under [`SILENCE_BUDGET_MIN`], a scope's own lease time unknown, a job's deadline before the budget's end | `migrate.takeover.budget` (`lease`, `unknown`, `job`) |
+//! | notice | a budget under [`SILENCE_BUDGET_MIN`], a scope's own lease time unknown, a job's deadline before the budget's end; a commit that could exceed the store's batch limit | `migrate.takeover.budget` (`lease`, `unknown`, `job`, `size`) |
+//! | notice | a scope or zone row changed since step 1 | `migrate.takeover.state` (`changed`) |
 //! | both | an empty window; no notice, a row not `silencing`, a deadline unset | `migrate.takeover.state` |
 //! | silence | the two newest pushes of a window mirror are no evidence | `migrate.takeover.no_final_push` |
 //! | silence | an absent lease ending after [`ABSENT_GRACE_SECS`]; a new skip in the delta | `migrate.takeover.absent`, `migrate.takeover.skips` |
@@ -27,10 +28,10 @@ use std::{
 
 use tenko_core::{
     Coded as _, CodedError, DelegationId, JobId, MirrorId, ObjectRef, RequestCtx, Revision,
-    Timestamp,
+    TableName, Timestamp,
     audit::{AuditDraft, AuditOutcome},
     clock::HELD,
-    codec::from_cbor,
+    codec::{from_cbor, to_cbor},
     dhcp::{audit::SCOPE_TAKEOVER, tables::SCOPES},
     dns::tables::ZONES,
     ipam::Stamp,
@@ -68,6 +69,12 @@ pub const ABSENT_GRACE_SECS: u64 = 60;
 
 /// The index of the job's silence step.
 const SILENCE_STEP: u16 = 3;
+
+/// What the notice counts per scope for the commit's writes it cannot read beforehand: at
+/// least twice their estimated largest size (WP14.2 T5 contract, section 4.0).
+const COMMIT_HEADROOM: usize = 8_192;
+/// The silence call's note at its largest, with its context key.
+const NOTE_TERM: usize = 4_096 + 64;
 
 /// The notice and the silence call of every run on this node, with what they keep in
 /// memory.
@@ -162,6 +169,75 @@ fn budget_refused(reason: &str, params: &[(&str, String)]) -> CodedError {
     (params.iter()).fold(error, |error, (key, value)| {
         error.with_param(*key, value.clone())
     })
+}
+
+/// The notice's refusal of a window whose commit could exceed the store's batch `limit`.
+fn too_large(
+    size: usize,
+    limit: usize,
+    scopes: usize,
+    [bindings, jobs, zones]: [usize; 3],
+) -> CodedError {
+    let detail = format!(
+        "the commit of this window would need up to {size} bytes in one write and the store \
+         takes at most {limit}. A window takes every scope of its servers, so it cannot be made \
+         smaller. The largest parts: the servers' interface bindings stored with each scope \
+         ({bindings} B), the job records with their skipped items ({jobs} B), the zones \
+         ({zones} B). Reduce those (fewer interface bindings on the DHCP servers, fewer \
+         skipped items), or this release cannot take over this window."
+    );
+    let params = [
+        ("size", size),
+        ("limit", limit),
+        ("scopes", scopes),
+        ("bindings", bindings),
+        ("jobs", jobs),
+        ("zones", zones),
+    ];
+    let error = CodedError::new(codes::TAKEOVER_BUDGET, 409, detail).with_param("reason", "size");
+    (params.iter()).fold(error, |error, (key, value)| {
+        error.with_param(*key, value.to_string())
+    })
+}
+
+/// The bytes of `member`'s rows that the commit puts or expects, as the store counts them:
+/// its job record, its scope row, and its zone preconditions with the targets its job audit
+/// names. Refused as `changed` when the scope row or a zone row of step 1 is no longer at the
+/// revision step 1 read.
+fn commit_rows(
+    view: &dyn ReadView,
+    run: DelegationId,
+    member: &Member,
+    checked: &Checked,
+) -> Result<[usize; 3], CodedError> {
+    let changed = || refused_state(&run, "changed").with_param("reason", "changed");
+    let row = |table: &TableName, key: &[u8]| {
+        let found = view.get(table, key).map_err(store)?;
+        let size =
+            table.as_str().len() + key.len() + found.as_ref().map_or(0, |row| row.value.len());
+        Ok::<_, CodedError>((size, found.map(|row| row.revision)))
+    };
+    let (job, _) = row(JOBS.name(), &JOBS.key(&member.job.id))?;
+    let (scope, revision) = row(SCOPES.name(), &SCOPES.key(&checked.scope))?;
+    if revision != Some(checked.scope_rev) {
+        return Err(changed());
+    }
+    let targets = to_cbor(&member.job.spec.targets).map_err(|error| error.to_coded_error())?;
+    let mut zones = targets.len();
+    let forward = (checked.forward.iter()).map(|(zone, _, revision)| (zone, revision));
+    for (zone, revision) in forward.chain(&checked.reverse) {
+        let key = ZONES.key(zone);
+        if view
+            .get(ZONES.name(), &key)
+            .map_err(store)?
+            .map(|row| row.revision)
+            != Some(*revision)
+        {
+            return Err(changed());
+        }
+        zones += ZONES.name().as_str().len() + key.len() + 8;
+    }
+    Ok([job, scope, zones])
 }
 
 #[allow(
@@ -516,8 +592,13 @@ impl Silence {
         let mut batch = WriteBatch::for_request(cx);
         let mut objects = Vec::new();
         let mut named = BTreeSet::new();
+        let [mut jobs, mut scopes, mut zones] = [0; 3];
         for member in &members {
             let (checked, adopted) = member.outputs()?;
+            let [job, scope, near] = commit_rows(view.as_ref(), run, member, &checked)?;
+            jobs += job;
+            scopes += scope;
+            zones += near;
             let id = TakeoverId::for_job(member.job.id);
             let sequence = |mirror: &MirrorId| adopted.sequences.get(mirror).copied().unwrap_or(0);
             let partner = match checked.mirrors.get(1) {
@@ -576,6 +657,15 @@ impl Silence {
             .with_context("state", "silencing".to_owned())
             .with_context("deadline", deadline.to_string());
         batch.audit(audit);
+        // The commit's size, before Windows is told to be silent: this batch, the rows the
+        // commit rewrites or expects as stored now, and the headroom of each scope.
+        let bindings = batch.payload_size();
+        let n = members.len();
+        let size = bindings + jobs + scopes + zones + n * COMMIT_HEADROOM + NOTE_TERM;
+        let limit = self.engine.store().max_batch_bytes();
+        if size > limit {
+            return Err(too_large(size, limit, n, [bindings, jobs, zones]));
+        }
         (self.engine)
             .set_manual_deadlines(&items(&members), deadline, cx, batch.into())
             .await

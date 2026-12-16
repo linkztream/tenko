@@ -716,10 +716,13 @@ pub mod codes {
     pub const TAKEOVER_NO_FINAL_PUSH: &str = "migrate.takeover.no_final_push";
     /// A zone the takeover would write is signed (409). Params: `zone`.
     pub const TAKEOVER_SIGNED_ZONE: &str = "migrate.takeover.signed_zone";
-    /// The silence budget is too short or unknown (409). Params: `reason`: `lease` (half the
-    /// shortest lease any server of the window can grant leaves less than 120 s; `scope`,
-    /// `lease_secs`, `budget_secs`), `unknown` (a scope's own lease time is not known;
-    /// `scope`) or `job` (a job's own deadline ends before the budget; `job`).
+    /// The silence budget is too short or unknown, or the window too large for one commit
+    /// (409). Params: `reason`: `lease` (half the shortest lease any server of the window can
+    /// grant leaves less than 120 s; `scope`, `lease_secs`, `budget_secs`), `unknown` (a
+    /// scope's own lease time is not known; `scope`), `job` (a job's own deadline ends before
+    /// the budget; `job`) or `size` (the window's commit could exceed the store's batch
+    /// limit; `size`, `limit`, `scopes`, and the bytes of the large parts `bindings`, `jobs`,
+    /// `zones`).
     pub const TAKEOVER_BUDGET: &str = "migrate.takeover.budget";
     /// Tenko does not serve a scope it took over or is taking over, and it is not proven that
     /// Windows answers it, for [`BOTH_SILENT_AFTER_SECS`](super::BOTH_SILENT_AFTER_SECS)
