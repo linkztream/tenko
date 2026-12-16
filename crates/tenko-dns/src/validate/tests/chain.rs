@@ -113,12 +113,18 @@ struct Keys {
 }
 
 impl Keys {
+    /// Two keys whose tags differ: a validator tries every key of a signature's tag, so a
+    /// shared tag (one zone in 65,536) costs checks that the walk-cost tally does not count.
     fn new(algorithm: DnssecAlgorithm) -> Self {
-        Self {
+        let mut keys = Self {
             ksk: KeyPair::generate(algorithm).expect("ksk").0,
             zsk: KeyPair::generate(algorithm).expect("zsk").0,
             algorithm,
+        };
+        while keys.tag(KeyRole::Ksk) == keys.tag(KeyRole::Zsk) {
+            keys.zsk = KeyPair::generate(algorithm).expect("zsk").0;
         }
+        keys
     }
 
     fn dnskey(&self, role: KeyRole) -> RecordData {
