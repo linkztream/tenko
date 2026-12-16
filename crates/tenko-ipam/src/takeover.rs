@@ -5,13 +5,16 @@
 //!
 //! | Rule | Reads |
 //! |---|---|
-//! | [`open_job_targeting`] | the `jobs.by_target` rows of the object, the state rows of their jobs, and the record of an open one |
+//! | [`open_job_targeting`] | the `jobs.by_state` rows of the states not final, one `jobs.by_target` point read for each, and the record of a hit |
+//! | [`open_job_targets`] | the `jobs.by_state` rows of the states not final and the record of each |
 //! | [`governing_row`] | every row of `migrate.takeovers` (never purged) |
-//! | [`scope_held`] | the two above, the prefix and the default VRF's two name rows |
+//! | [`scope_held`] | the first and the third above; for a `silencing` or `reverted` row the `jobs.by_target` row of the prefix and the row's job, then the prefix, the default VRF's two name rows and its `ipam.prefix_cidrs` row of the network |
 //!
 //! A job submitted after a writer's read and landing alone changes no row the writer expects,
 //! so the writer's commit is not refused: the known gap of a person's scope write. A start
 //! batch that rewrites each scope row of its window would close it.
+
+use std::collections::BTreeMap;
 
 use tenko_core::{
     JobId, ObjectRef, PrefixId, Revision, VrfId,
@@ -28,7 +31,10 @@ use tenko_jobs::{
 };
 use tenko_store::{KeyRange, ReadView, ReadViewExt, StoreError};
 
-use crate::tables::{PREFIXES, TENANT_NAMES, VRF_NAMES};
+use crate::tables::{PREFIX_CIDRS, PREFIXES, TENANT_NAMES, VRF_NAMES};
+
+/// The job kinds that hold: a takeover and its revert.
+const KINDS: [&str; 2] = [TAKEOVER, REVERT];
 
 /// The governing takeover row of the scope `cidr`: among the rows of `migrate.takeovers`
 /// whose `scope` is `cidr`, every `RolledBack` row ignored (a rolled-back window restored the
@@ -62,10 +68,11 @@ pub fn open_job_on(view: &dyn ReadView, prefix: PrefixId) -> Result<Option<JobId
 }
 
 /// The open job of kind `migrate.takeover` or `migrate.takeover.revert` whose targets hold
-/// `target`: the rule of [`open_job_on`] for any object, a zone included. It reads the jobs
-/// of `target` from `jobs.by_target` (written for every target at submission, never deleted)
-/// and decodes only the record of one whose state row is not final, so the record of another
-/// object's job is never read.
+/// `target`: the rule of [`open_job_on`] for any object, a zone included. It goes over the
+/// jobs not final (`jobs.by_state`), so its reads follow the open jobs of the node and not
+/// the object's history, asks `jobs.by_target` (written for every target at submission) for
+/// each, and decodes only the record of a hit, so the record of another object's job is
+/// never read.
 ///
 /// # Errors
 ///
@@ -74,33 +81,45 @@ pub fn open_job_targeting(
     view: &dyn ReadView,
     target: &ObjectRef,
 ) -> Result<Option<JobId>, StoreError> {
-    let kinds = [TAKEOVER, REVERT].map(JobKind::from_static);
-    let range = KeyRange::prefix(encode_key(target));
-    for ((_, id), (), _) in view.scan_typed(&BY_TARGET, range, usize::MAX, false)? {
-        if is_open(view, id)?
-            && let Some((job, _)) = view.get_typed(&JOBS, &id)?
-            && kinds.contains(&job.spec.kind)
-        {
-            return Ok(Some(id));
+    let kinds = KINDS.map(JobKind::from_static);
+    for state in JobState::ALL
+        .into_iter()
+        .filter(|state| !state.is_terminal())
+    {
+        let range = KeyRange::prefix(encode_key(&state));
+        for ((_, id), (), _) in view.scan_typed(&BY_STATE, range, usize::MAX, false)? {
+            if targeted(view, *target, id)?
+                && let Some((job, _)) = view.get_typed(&JOBS, &id)?
+                && kinds.contains(&job.spec.kind)
+            {
+                return Ok(Some(id));
+            }
         }
     }
     Ok(None)
 }
 
-/// Whether the job `id` has the state row of a state that is not final.
-fn is_open(view: &dyn ReadView, id: JobId) -> Result<bool, StoreError> {
-    for state in JobState::ALL
-        .into_iter()
-        .filter(|state| !state.is_terminal())
-    {
-        if view
-            .get(BY_STATE.name(), &BY_STATE.key(&(state, id)))?
-            .is_some()
-        {
-            return Ok(true);
+/// Every object an open takeover or revert job targets, with one such job: what
+/// [`open_job_targeting`] answers for each object, read once for many objects.
+///
+/// # Errors
+///
+/// The store's error.
+pub fn open_job_targets(view: &dyn ReadView) -> Result<BTreeMap<ObjectRef, JobId>, StoreError> {
+    let mut targets = BTreeMap::new();
+    for job in tenko_jobs::query::open_jobs(view, &KINDS.map(JobKind::from_static))? {
+        for target in job.spec.targets {
+            targets.entry(target).or_insert(job.id);
         }
     }
-    Ok(false)
+    Ok(targets)
+}
+
+/// Whether the job `id` was submitted with `target` among its targets.
+fn targeted(view: &dyn ReadView, target: ObjectRef, id: JobId) -> Result<bool, StoreError> {
+    Ok(view
+        .get(BY_TARGET.name(), &BY_TARGET.key(&(target, id)))?
+        .is_some())
 }
 
 /// The VRF named `default` of the tenant named `default`, when it exists: the VRF of every
@@ -120,10 +139,16 @@ pub fn default_vrf(view: &dyn ReadView) -> Result<Option<VrfId>, StoreError> {
 }
 
 /// Whether a takeover holds the scope of `prefix` (network `cidr`) against a person's
-/// write, and why: `job` while [`open_job_on`] finds a job; else, for a prefix of the
-/// [`default_vrf`] (where every takeover row lies), `silencing` or `reverted` when the
-/// [`governing_row`] is in that state; else none (a governing `Done` lets a person change a
-/// taken-over scope). Every guard of a scope write asks this and nothing else.
+/// write, and why: `job` while [`open_job_on`] finds a job; else `silencing` or `reverted`
+/// when the [`governing_row`] is in that state and is the row of this prefix; else none (a
+/// governing `Done` lets a person change a taken-over scope). Every guard of a scope write
+/// asks this and nothing else.
+///
+/// The row is of this prefix when its own job targeted the prefix (the row's network by id,
+/// asked before any name); else when the prefix is of the [`default_vrf`], where every row
+/// lies; else when no VRF is the default or the default VRF has no prefix of `cidr`, since
+/// which network the row means cannot be told after a rename; else it is the row of the
+/// default VRF's own prefix of `cidr`, and does not hold this one.
 ///
 /// # Errors
 ///
@@ -136,11 +161,23 @@ pub fn scope_held(
     if open_job_on(view, prefix)?.is_some() {
         return Ok(Some("job"));
     }
-    let vrf = view.get_typed(&PREFIXES, &prefix)?.map(|(row, _)| row.vrf);
-    if vrf.is_none() || vrf != default_vrf(view)? {
+    let Some((row, _)) = governing_row(view, cidr)? else {
         return Ok(None);
+    };
+    let Some(reason) = row_reason(row.state) else {
+        return Ok(None);
+    };
+    if targeted(view, ObjectRef::from(prefix), row.job)? {
+        return Ok(Some(reason));
     }
-    network_held(view, cidr)
+    let vrf = view.get_typed(&PREFIXES, &prefix)?.map(|(row, _)| row.vrf);
+    let Some(default) = default_vrf(view)? else {
+        return Ok(Some(reason));
+    };
+    if vrf == Some(default) || view.get_typed(&PREFIX_CIDRS, &(default, cidr))?.is_none() {
+        return Ok(Some(reason));
+    }
+    Ok(None)
 }
 
 /// The row part of [`scope_held`] for the network `cidr` of the default VRF: `silencing` or
@@ -154,11 +191,16 @@ pub fn network_held(
     view: &dyn ReadView,
     cidr: ipnet::IpNet,
 ) -> Result<Option<&'static str>, StoreError> {
-    Ok(match governing_row(view, cidr)?.map(|(row, _)| row.state) {
-        Some(TakeoverState::Silencing) => Some("silencing"),
-        Some(TakeoverState::Reverted) => Some("reverted"),
+    Ok(governing_row(view, cidr)?.and_then(|(row, _)| row_reason(row.state)))
+}
+
+/// The reason a governing row in `state` holds for: `silencing` or `reverted`, else none.
+fn row_reason(state: TakeoverState) -> Option<&'static str> {
+    match state {
+        TakeoverState::Silencing => Some("silencing"),
+        TakeoverState::Reverted => Some("reverted"),
         _ => None,
-    })
+    }
 }
 
 /// The detail of the refusal of a write to the scope of `cidr` that [`scope_held`] holds
