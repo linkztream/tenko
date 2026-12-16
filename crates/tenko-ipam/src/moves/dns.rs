@@ -98,9 +98,16 @@ fn collision(name: &DnsName, held: &[String]) -> StepError {
     ))
 }
 
+/// The error of a write with failures: the first failure, or one whose batch may have landed
+/// (the writes go on past a failure), which keeps the store's code so that the engine runs
+/// the step again or undoes it.
 fn failed(name: &DnsName, report: &DnsActuation) -> Option<StepError> {
-    let first = report.failures.first()?;
-    let code = if first.code == tenko_core::dns::codes::RECORD_ORIGIN {
+    let failure = report
+        .failures
+        .iter()
+        .find(|failure| StoreError::outcome_unknown_code(&failure.code))
+        .or(report.failures.first())?;
+    let code = if failure.code == tenko_core::dns::codes::RECORD_ORIGIN {
         codes::DNS_COLLISION
     } else {
         codes::DNS_FAILED
@@ -110,16 +117,14 @@ fn failed(name: &DnsName, report: &DnsActuation) -> Option<StepError> {
         409,
         format!(
             "the DNS records of {name} could not be written in {}: {}",
-            first.zone, first.detail
+            failure.zone, failure.detail
         ),
     )
     .with_param("name", name.to_string())
-    .with_param("zone", first.zone.clone())
-    .with_param("cause", first.code.clone());
-    // The batch may have landed: the store's code lets the engine run the step again or
-    // undo it.
-    if StoreError::outcome_unknown_code(&first.code) {
-        error.code = first.code.clone().into();
+    .with_param("zone", failure.zone.clone())
+    .with_param("cause", failure.code.clone());
+    if StoreError::outcome_unknown_code(&failure.code) {
+        error.code = failure.code.clone().into();
         error.status = 503;
     }
     Some(StepError::Coded(Box::new(error)))
