@@ -544,6 +544,49 @@ async fn the_revert_shell_checks_the_confirmation_and_answers_501() {
     missing.assert_problem(404, "migrate.takeover.not_found");
 }
 
+/// The three window calls of a session whose run a person closed, and of one whose person's
+/// account another administrator disabled, are refused without a session (401) and start
+/// nothing.
+#[tokio::test]
+async fn the_window_calls_end_with_the_run_and_with_its_persons_account() {
+    let calls = ["/takeover", "/notice", "/silence"];
+    let closed = World::new(1).await;
+    closed.open_window().await;
+    let mirror = format!("/migrate/mirrors/{}", closed.mirror);
+    (closed.person("DELETE", &mirror, None).await).assert_status(204);
+    let close = closed.person("POST", &closed.path("/close"), None).await;
+    close.assert_status(204);
+    for call in calls {
+        let reply = closed.script("POST", &closed.path(call), None).await;
+        reply.assert_problem(401, "auth.unauthenticated");
+    }
+    assert_eq!(closed.job_count().await, 0, "nothing submitted");
+
+    let disabled = World::new(1).await;
+    disabled.open_window().await;
+    let person = tenko_core::Credentials::Session(disabled.admin.clone());
+    let person = disabled.env.ctx_for(&person).await.expect("the person");
+    let other = disabled.env.add_admin("second", "a second password").await;
+    let other = RequestCtx::new(Principal::User {
+        id: other,
+        session: tenko_core::SessionId::generate(),
+        strength: tenko_core::AuthStrength::Password,
+        delegation: None,
+    });
+    let disable = tenko_auth::service::UserUpdate {
+        disabled: Some(true),
+        ..tenko_auth::service::UserUpdate::default()
+    };
+    let id = person.principal.user().expect("a user");
+    let service = &disabled.env.service;
+    (service.update_user(&other, id, &disable, None).await).expect("disabled");
+    for call in calls {
+        let reply = disabled.script("POST", &disabled.path(call), None).await;
+        reply.assert_problem(401, "auth.unauthenticated");
+    }
+    assert_eq!(disabled.job_count().await, 0, "nothing submitted");
+}
+
 /// At the bound, a window of 256 scopes starts 256 jobs, and one read of the run shows
 /// one entry per job (the read is the poller's whole cost: one view, the window's jobs, no
 /// more).

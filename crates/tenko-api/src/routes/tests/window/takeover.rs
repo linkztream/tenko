@@ -1340,7 +1340,7 @@ async fn an_output_without_causes_shows_by_code_null() {
 // The revert shell, the removed stubs and the window's replacement.
 
 /// The per-scope takeover and revert stubs are gone: a person's call is unrouted (404),
-/// the session's is unlisted, and the document no longer names them.
+/// the session's is the 404 of a path no route ever had, and the document no longer names them.
 #[tokio::test]
 async fn the_per_scope_stubs_are_gone() {
     let lab = lab().await;
@@ -1363,6 +1363,7 @@ async fn the_per_scope_stubs_are_gone() {
             (unrouted.status, unrouted.text),
             "{op}"
         );
+        removed.assert_status(404);
         let template = format!("{API_BASE}/migrate/mirrors/{{id}}/scopes/{{cidr}}/{op}");
         assert!(document["paths"].get(&template).is_none(), "{template}");
     }
