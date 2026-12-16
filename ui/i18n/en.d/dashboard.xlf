@@ -592,20 +592,24 @@
         <segment><source>Tenko does not serve the scope, and it is not proven that Windows answers it, since {silent_since}: the takeover window rolled back, and no push since shows Windows' interfaces of the scope bound again. Pushes: {evidence}.</source></segment>
       </unit>
       <unit id="dashboard.finding.health.migrate.takeover.both_silent.scope_off">
-        <notes><note category="description">A takeover finding; {silent_since} is when Tenko's side went off, {evidence} the pushes this controller holds, in English.</note></notes>
-        <segment><source>Tenko does not serve the scope, and it is not proven that Windows answers it, since {silent_since}: Tenko's scope is disabled or deleted after the takeover. Pushes: {evidence}.</source></segment>
+        <notes><note category="description">A takeover finding; {silent_since} is when the takeover committed, {evidence} the pushes this controller holds, in English.</note></notes>
+        <segment><source>Tenko does not serve the scope, and it is not proven that Windows answers it, after the takeover committed at {silent_since}: Tenko's scope is disabled or deleted. Pushes: {evidence}.</source></segment>
       </unit>
       <unit id="dashboard.finding.health.migrate.takeover.both_silent.not_serving">
-        <notes><note category="description">A takeover finding; {silent_since} is when Tenko's side went off, {evidence} the pushes this controller holds, in English.</note></notes>
-        <segment><source>Tenko does not serve the scope, and it is not proven that Windows answers it, since {silent_since}: Tenko's DHCP role does not serve the scope after the takeover. Pushes: {evidence}.</source></segment>
+        <notes><note category="description">A takeover finding; {silent_since} is when the takeover committed, {evidence} the pushes this controller holds, in English.</note></notes>
+        <segment><source>Tenko does not serve the scope, and it is not proven that Windows answers it, after the takeover committed at {silent_since}: Tenko's DHCP role does not serve the scope. Pushes: {evidence}.</source></segment>
+      </unit>
+      <unit id="dashboard.finding.health.migrate.takeover.both_silent.behind">
+        <notes><note category="description">A takeover finding with no time: Tenko's role still serves an older image of the scope; {evidence} the pushes this controller holds, in English.</note></notes>
+        <segment><source>Tenko's DHCP role has not loaded the scope's latest change, so it is not known whether Tenko serves the scope, and it is not proven that Windows answers it. Pushes: {evidence}.</source></segment>
       </unit>
       <unit id="dashboard.finding.health.migrate.takeover.both_silent.unknown">
-        <notes><note category="description">A takeover finding; {silent_since} is when Tenko's side went off, {evidence} the pushes this controller holds, in English.</note></notes>
-        <segment><source>Tenko cannot read whether it serves the scope (its record is unreadable), and it is not proven that Windows answers it, since {silent_since}. Pushes: {evidence}.</source></segment>
+        <notes><note category="description">A takeover finding; {silent_since} is when the takeover committed, {evidence} the pushes this controller holds, in English.</note></notes>
+        <segment><source>Tenko cannot read whether it serves the scope (its record is unreadable), and it is not proven that Windows answers it, after the takeover committed at {silent_since}. Pushes: {evidence}.</source></segment>
       </unit>
       <unit id="dashboard.finding.health.migrate.takeover.both_silent.reverting">
-        <notes><note category="description">A takeover finding; {silent_since} is when Tenko's side went off, {evidence} the pushes this controller holds, in English.</note></notes>
-        <segment><source>Tenko does not serve the scope, and it is not proven that Windows answers it, since {silent_since}: a revert of the scope to Windows runs. Pushes: {evidence}.</source></segment>
+        <notes><note category="description">A takeover finding; {silent_since} is when the takeover committed or the revert turned Tenko's scope off, {evidence} the pushes this controller holds, in English.</note></notes>
+        <segment><source>Tenko does not serve the scope, and it is not proven that Windows answers it, while the takeover is being reverted (counted from {silent_since}). Pushes: {evidence}.</source></segment>
       </unit>
       <unit id="dashboard.finding.health.migrate.takeover.both_silent.reverted">
         <notes><note category="description">A takeover finding; {silent_since} is when Tenko's side went off, {evidence} the pushes this controller holds, in English.</note></notes>

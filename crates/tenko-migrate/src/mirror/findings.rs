@@ -6,9 +6,10 @@
 //! its job, the scope row and the role): it says Tenko does not serve the scope and that it is
 //! not proven that Windows answers it, never that Windows is silent, since a missing push proves
 //! nothing. A push clears it only when it shows the scope's interfaces bound again, after a quiet
-//! push for an open window. `scope_active` and `not_stopped` rest on a push this controller
-//! accepted after the row's anchor; they never age, and a restart forgets them until the next
-//! push.
+//! push for an open window, and only while it is no older than the mirror's freshness limit.
+//! `scope_active` and `not_stopped` rest on a push this controller accepted after the row's
+//! anchor; they never age, and a restart forgets them until the next push. A store error fails
+//! the whole call; only a record that is absent or does not decode is judged.
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
@@ -19,7 +20,7 @@ use std::{
 use ipnet::IpNet;
 use tenko_core::{
     MirrorId, ObjectRef, TakeoverId, Timestamp,
-    clock::{passed, plausible_now},
+    clock::stands_before,
     codec::{encode_key, from_cbor},
     dhcp::tables::SCOPES,
     ir::dhcp::IrBinding,
@@ -34,7 +35,7 @@ use tenko_jobs::{
     Job, JobKind, JobState, StepState,
     tables::{BY_TARGET, JOBS},
 };
-use tenko_store::{KeyRange, ReadView, ReadViewExt};
+use tenko_store::{KeyRange, ReadView, ReadViewExt, StoreError};
 
 use super::{
     MirrorError,
@@ -87,17 +88,13 @@ pub(crate) struct Pushes {
 
 /// The class of a push: its bindings unread (or none listed), every one off, or some bound.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Class {
+pub(crate) enum Class {
     Unread,
     Quiet,
     Bound,
 }
 
-pub(crate) fn is_quiet(bindings: Option<&[IrBinding]>) -> bool {
-    class(bindings) == Class::Quiet
-}
-
-fn class(bindings: Option<&[IrBinding]>) -> Class {
+pub(crate) fn class(bindings: Option<&[IrBinding]>) -> Class {
     match bindings {
         None | Some([]) => Class::Unread,
         Some(list) if list.iter().all(|binding| !binding.bound) => Class::Quiet,
@@ -105,13 +102,14 @@ fn class(bindings: Option<&[IrBinding]>) -> Class {
     }
 }
 
-/// Tenko's side of a scope (T): the first four are "off".
+/// Tenko's side of a scope (T): all but the last two are "off".
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Tenko {
     Unknown,
-    /// With the scope row's last change, when the row exists.
-    ScopeOff(Option<Timestamp>),
+    ScopeOff,
     NotServing,
+    /// The role's image is older than the scope row's change of 120 s ago or more.
+    Behind,
     NotJudged,
     Serves,
 }
@@ -129,10 +127,10 @@ enum JobSide {
 struct Raise {
     code: &'static str,
     case: Option<&'static str>,
-    error: Option<bool>,
+    /// `both_silent` only: an error rather than a review.
+    error: bool,
     mirrors: Vec<MirrorId>,
     silent_since: Option<Timestamp>,
-    raised_at: Option<Timestamp>,
     deadline: Option<Timestamp>,
 }
 
@@ -155,13 +153,15 @@ pub(crate) struct Inputs<'a> {
     pub(crate) role: Role,
     pub(crate) started: Timestamp,
     pub(crate) now: Timestamp,
+    /// Whether the clock guard holds issuing (`plausible_now` is an error), looked at once.
+    pub(crate) held: bool,
 }
 
 /// The takeover findings of every scope's newest row.
 ///
 /// # Errors
 ///
-/// A store error of a scan; an unreadable record of a row's job is the case `unknown`.
+/// Any store error; a record that does not decode is judged (the case `unknown`).
 pub(crate) fn takeover_findings(
     inputs: &Inputs<'_>,
     takeovers: Vec<Takeover>,
@@ -203,11 +203,13 @@ pub(crate) fn takeover_findings(
                 .iter()
                 .filter_map(|id| inputs.mirrors.iter().find(|mirror| mirror.id == *id))
                 .collect();
-            let severity = raises
-                .iter()
-                .filter_map(|raise| raise.error)
-                .reduce(|a, b| a || b)
-                .map(|error| if error { "error" } else { "review" });
+            let severity = (code == TAKEOVER_BOTH_SILENT).then(|| {
+                if raises.iter().any(|raise| raise.error) {
+                    "error"
+                } else {
+                    "review"
+                }
+            });
             Finding {
                 code,
                 case,
@@ -231,7 +233,6 @@ pub(crate) fn takeover_findings(
                     })
                     .collect(),
                 silent_since: raises.iter().filter_map(|raise| raise.silent_since).min(),
-                raised_at: raises.iter().filter_map(|raise| raise.raised_at).min(),
                 deadline: raises.iter().filter_map(|raise| raise.deadline).min(),
             }
         })
@@ -242,16 +243,47 @@ fn after(at: Timestamp, secs: u64) -> Timestamp {
     at.checked_add(Duration::from_secs(secs)).unwrap_or(at)
 }
 
+/// M*(R): the row's mirror, its partner by the row and by the mirror row, that still exist.
+pub(crate) fn members(row: &Takeover, mirrors: &[Mirror]) -> Vec<MirrorId> {
+    let own = mirrors.iter().find(|mirror| mirror.id == row.mirror);
+    let mut members: Vec<MirrorId> = Vec::new();
+    for id in [
+        Some(row.mirror),
+        row.partner.as_ref().map(|partner| partner.mirror),
+        own.and_then(|mirror| mirror.partner),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if !members.contains(&id) && mirrors.iter().any(|mirror| mirror.id == id) {
+            members.push(id);
+        }
+    }
+    members
+}
+
+/// A read whose record does not decode as none inside `Ok`; every other store error stays.
+fn decoded<T>(read: Result<T, StoreError>) -> Result<Option<T>, StoreError> {
+    match read {
+        Ok(value) => Ok(Some(value)),
+        Err(StoreError::Codec(_)) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
 /// The findings one newest row raises.
 #[allow(
     clippy::too_many_lines,
     reason = "the rows of the contract, read top to bottom"
 )]
 fn judge(inputs: &Inputs<'_>, row: &Takeover) -> Result<Vec<Raise>, MirrorError> {
-    let (view, now) = (inputs.view, inputs.now);
-    let record: Option<Job> = view
-        .get_typed(&JOBS, &row.job)
-        .ok()
+    let (view, now, held) = (inputs.view, inputs.now, inputs.held);
+    // `clock::passed`, with the clock guard looked at once per call.
+    let passed = |since: Timestamp, secs: u64| {
+        held || stands_before(now, since) || now.saturating_since(since).as_secs() >= secs
+    };
+    // An absent record and one that does not decode are both `None`.
+    let record: Option<Job> = decoded(view.get_typed(&JOBS, &row.job))?
         .flatten()
         .map(|(job, _)| job);
     let checked: Option<Checked> = record
@@ -281,46 +313,35 @@ fn judge(inputs: &Inputs<'_>, row: &Takeover) -> Result<Vec<Raise>, MirrorError>
         TakeoverState::Done => row.committed_at.unwrap_or(row.at),
         TakeoverState::Reverted => row.at,
     };
+    let grace = u64::from(BOTH_SILENT_AFTER_SECS);
     let tenko = match &checked {
         None => Tenko::Unknown,
-        Some(checked) => match view.get_typed(&SCOPES, &checked.scope) {
-            Err(_) => Tenko::Unknown,
-            Ok(None) => Tenko::ScopeOff(None),
-            Ok(Some((scope, _))) if !scope.enabled => Tenko::ScopeOff(Some(scope.updated.at)),
-            Ok(Some((_, revision))) => match &inputs.role {
+        Some(checked) => match decoded(view.get_typed(&SCOPES, &checked.scope))? {
+            None => Tenko::Unknown,
+            Some(None) => Tenko::ScopeOff,
+            Some(Some((scope, _))) if !scope.enabled => Tenko::ScopeOff,
+            Some(Some((scope, revision))) => match &inputs.role {
                 Role::Absent => Tenko::NotJudged,
-                Role::Status(Some(status)) if now < after(status.started, ROLE_GRACE_SECS) => {
+                Role::Status(None) if !passed(inputs.started, ROLE_GRACE_SECS) => Tenko::NotJudged,
+                Role::Status(Some(status)) if !passed(status.started, ROLE_GRACE_SECS) => {
                     Tenko::NotJudged
                 }
-                Role::Status(Some(status)) if status.serving && status.revision >= revision => {
-                    Tenko::Serves
+                Role::Status(Some(status)) if status.serving => {
+                    // An edit is loaded within milliseconds; behind only once it is 120 s old.
+                    if status.revision < revision && passed(scope.updated.at, ROLE_GRACE_SECS) {
+                        Tenko::Behind
+                    } else {
+                        Tenko::Serves
+                    }
                 }
                 Role::Status(_) => Tenko::NotServing,
             },
         },
     };
     let off = !matches!(tenko, Tenko::Serves | Tenko::NotJudged);
-    let long = passed(
-        silence,
-        now,
-        Duration::from_secs(u64::from(BOTH_SILENT_AFTER_SECS)),
-    );
+    let long = passed(silence, grace);
 
-    // M*(R): the row's mirror, its partner by the row and by the mirror row, that still exist.
-    let own = inputs.mirrors.iter().find(|mirror| mirror.id == row.mirror);
-    let mut members: Vec<MirrorId> = Vec::new();
-    for id in [
-        Some(row.mirror),
-        row.partner.as_ref().map(|partner| partner.mirror),
-        own.and_then(|mirror| mirror.partner),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        if !members.contains(&id) && inputs.mirrors.iter().any(|mirror| mirror.id == id) {
-            members.push(id);
-        }
-    }
+    let members = members(row, inputs.mirrors);
     let none = Pushes::default();
     let pushes = |id: &MirrorId| inputs.pushes.get(id).unwrap_or(&none);
     let quiet_after_silence = |id: &MirrorId| pushes(id).last_quiet.is_some_and(|at| at > silence);
@@ -336,25 +357,36 @@ fn judge(inputs: &Inputs<'_>, row: &Takeover) -> Result<Vec<Raise>, MirrorError>
             .as_ref()
             .filter(|push| push.received > anchor)
     };
-    let bound_for =
-        |id: &MirrorId, push: &PushFact| bound_for(push, row.restore.get(id), row.scope);
+    // fresh(p, m): the comparison of `Mirror::is_stale`, not `clock::passed`, so a held clock
+    // does not end a restore while the pushes keep coming.
+    let fresh = |id: &MirrorId, push: &PushFact| {
+        inputs
+            .mirrors
+            .iter()
+            .find(|mirror| mirror.id == *id)
+            .is_some_and(|mirror| {
+                !stands_before(now, push.received)
+                    && now.saturating_since(push.received).as_secs() <= mirror.stale_after_secs()
+            })
+    };
     let restored = |id: &MirrorId| {
-        counted(id).is_some_and(|push| bound_for(id, push))
-            && (row.state != TakeoverState::Silencing || quiet_after_silence(id))
+        counted(id).is_some_and(|push| {
+            bound_for(push, row.restore.get(id), row.scope, true) && fresh(id, push)
+        }) && (row.state != TakeoverState::Silencing || quiet_after_silence(id))
     };
     let cleared = !members.is_empty() && members.iter().all(restored);
     let raise = |code, case, mirrors: Vec<MirrorId>| Raise {
         code,
         case,
-        error: None,
+        error: false,
         mirrors,
         silent_since: None,
-        raised_at: None,
         deadline: None,
     };
     let mut raises = Vec::new();
 
     if off && long && !cleared {
+        let window = row.state == TakeoverState::Silencing && job == JobSide::Waiting;
         let case = match (row.state, job) {
             (TakeoverState::Silencing, JobSide::Waiting) => Some(cases::WINDOW),
             (TakeoverState::Silencing, JobSide::RollingBack) => Some(cases::ROLLING_BACK),
@@ -365,13 +397,12 @@ fn judge(inputs: &Inputs<'_>, row: &Takeover) -> Result<Vec<Raise>, MirrorError>
             // K2: after the run closed, a scope off is the person's own.
             (TakeoverState::Done, _) if run_closed(view, row)? => None,
             (TakeoverState::Done, _) => Some(match tenko {
-                Tenko::ScopeOff(_) => cases::SCOPE_OFF,
+                Tenko::ScopeOff => cases::SCOPE_OFF,
                 Tenko::NotServing => cases::NOT_SERVING,
                 _ => cases::UNKNOWN,
             }),
         };
         if let Some(case) = case {
-            let window = case == cases::WINDOW;
             let deadline = window.then(|| {
                 record
                     .as_ref()
@@ -379,22 +410,19 @@ fn judge(inputs: &Inputs<'_>, row: &Takeover) -> Result<Vec<Raise>, MirrorError>
                     .and_then(|deadline| *deadline)
                     .unwrap_or_else(|| after(silence, SILENCE_BUDGET_MAX))
             });
-            let raised_at = match tenko {
-                Tenko::ScopeOff(Some(changed)) if case == cases::SCOPE_OFF => {
-                    Some(after(silence, u64::from(BOTH_SILENT_AFTER_SECS)).max(changed))
-                }
-                _ => None,
-            };
             raises.push(Raise {
+                // The role may still serve its older image: `behind` in place of the row's case.
+                case: Some(if tenko == Tenko::Behind {
+                    cases::BEHIND
+                } else {
+                    case
+                }),
                 // `clock::passed` reads a time ahead of now as a clock set back, so the deadline
                 // is compared as it stands; a held clock still makes it an error.
-                error: Some(
-                    deadline.is_none_or(|deadline| now >= deadline || plausible_now().is_err()),
-                ),
+                error: deadline.is_none_or(|deadline| now >= deadline || held),
                 silent_since: Some(silence),
-                raised_at,
                 deadline,
-                ..raise(TAKEOVER_BOTH_SILENT, Some(case), members.clone())
+                ..raise(TAKEOVER_BOTH_SILENT, None, members.clone())
             });
         }
     }
@@ -406,9 +434,13 @@ fn judge(inputs: &Inputs<'_>, row: &Takeover) -> Result<Vec<Raise>, MirrorError>
         ));
     }
     if tenko == Tenko::Serves {
+        // answers(m, R): "some" restore address on a relayed scope.
         let answer: Vec<MirrorId> = members
             .iter()
-            .filter(|id| counted(id).is_some_and(|push| bound_for(id, push)))
+            .filter(|id| {
+                counted(id)
+                    .is_some_and(|push| bound_for(push, row.restore.get(id), row.scope, false))
+            })
             .copied()
             .collect();
         let unread: Vec<MirrorId> = members
@@ -457,7 +489,7 @@ fn open_revert(view: &dyn ReadView, target: ObjectRef) -> Result<bool, MirrorErr
         usize::MAX,
         false,
     )? {
-        if let Ok(Some((job, _))) = view.get_typed(&JOBS, &id)
+        if let Some(Some((job, _))) = decoded(view.get_typed(&JOBS, &id))?
             && job.spec.kind == kind
             && !job.state.is_terminal()
         {
@@ -478,8 +510,8 @@ fn run_closed(view: &dyn ReadView, row: &Takeover) -> Result<bool, MirrorError> 
 }
 
 /// `bound_for(p, m, R)`: the push shows m answering the scope. `restore` is m's bindings at the
-/// notice.
-fn bound_for(push: &PushFact, restore: Option<&Vec<IrBinding>>, scope: IpNet) -> bool {
+/// notice; on a relayed scope `every` interface bound then must be bound again, or some.
+fn bound_for(push: &PushFact, restore: Option<&Vec<IrBinding>>, scope: IpNet, every: bool) -> bool {
     let Some(bindings) = push
         .bindings
         .as_deref()
@@ -506,11 +538,13 @@ fn bound_for(push: &PushFact, restore: Option<&Vec<IrBinding>>, scope: IpNet) ->
     if !inside.is_empty() {
         // One interface on the network answers it.
         inside.into_iter().any(bound)
-    } else if !restore.is_empty() {
-        // A relayed scope: every interface bound at the notice (K4).
+    } else if restore.is_empty() {
+        bindings.iter().any(|binding| binding.bound)
+    } else if every {
+        // A relayed scope (K4).
         restore.into_iter().all(bound)
     } else {
-        bindings.iter().any(|binding| binding.bound)
+        restore.into_iter().any(bound)
     }
 }
 
@@ -552,23 +586,25 @@ mod tests {
         let both = vec![inside, outside];
         // Line 2: the in-scope interface decides.
         let only_out = push(Some(vec![on([198, 51, 100, 1], false), outside]));
-        assert!(!bound_for(&only_out, Some(&both), scope));
+        assert!(!bound_for(&only_out, Some(&both), scope, true));
         let only_in = push(Some(vec![inside, on([192, 0, 2, 1], false)]));
-        assert!(bound_for(&only_in, Some(&both), scope));
-        // Line 3: no restore address in the scope: every one bound.
+        assert!(bound_for(&only_in, Some(&both), scope, true));
+        // Line 3: no restore address in the scope: every one bound, or some for `answers`.
         let relayed = vec![outside, on([192, 0, 2, 2], true)];
         let one = push(Some(vec![outside, on([192, 0, 2, 2], false)]));
-        assert!(!bound_for(&one, Some(&relayed), scope));
+        assert!(!bound_for(&one, Some(&relayed), scope, true));
+        assert!(bound_for(&one, Some(&relayed), scope, false));
         let all = push(Some(vec![outside, on([192, 0, 2, 2], true)]));
-        assert!(bound_for(&all, Some(&relayed), scope));
+        assert!(bound_for(&all, Some(&relayed), scope, true));
         // Line 4: no restore entry: any binding bound.
-        assert!(bound_for(&one, None, scope));
+        assert!(bound_for(&one, None, scope, true));
         // Line 1: an unread or quiet push is never bound for.
-        assert!(!bound_for(&push(None), None, scope));
+        assert!(!bound_for(&push(None), None, scope, false));
         assert!(!bound_for(
             &push(Some(vec![on([192, 0, 2, 1], false)])),
             None,
-            scope
+            scope,
+            false
         ));
     }
 }

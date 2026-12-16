@@ -1410,8 +1410,8 @@ async fn remove_run_scope(
 /// The health findings of the mirrored sources and the takeovers for `GET /system/status`
 /// (plan section 2.12): one warning per (code, case), naming its mirrors by name and short id
 /// (`mirrors`, since names are not unique) and by id (`ids`), and for the takeover findings
-/// `case`, `scopes`, `takeovers`, `evidence`, `severity`, `silent_since`, `raised_at` and
-/// `deadline` where they have a value.
+/// `case`, `scopes`, `takeovers`, `evidence`, `severity`, `silent_since` and `deadline` where
+/// they have a value.
 pub(crate) async fn warnings(
     mirrors: Option<Arc<MirrorService>>,
 ) -> Vec<crate::dto::system::StatusWarning> {
@@ -1429,7 +1429,8 @@ pub(crate) async fn warnings(
 }
 
 /// The English text of a finding's (code, case), with `{mirrors}`, `{silent_since}`,
-/// `{deadline}` and `{evidence}` to fill: the UI's `dashboard.finding.health.<code>.<case>`.
+/// `{deadline}` and `{evidence}` to fill: the UI's `dashboard.finding.health.<code>.<case>`,
+/// word for word for the takeover findings.
 fn finding_text(code: &str, case: Option<&str>) -> &'static str {
     use tenko_migrate::mirror::findings::cases;
     match (code, case) {
@@ -1458,7 +1459,10 @@ fn finding_text(code: &str, case: Option<&str>) -> &'static str {
             "The Windows servers {mirrors} pushed more than 600 s after the commit: their DHCP service ran then. Pushes: {evidence}."
         }
         (_, Some(cases::UNKNOWN)) => {
-            "Tenko cannot read whether it serves the scope (its record is unreadable), and it is not proven that Windows answers it, since {silent_since}. Pushes: {evidence}."
+            "Tenko cannot read whether it serves the scope (its record is unreadable), and it is not proven that Windows answers it, after the takeover committed at {silent_since}. Pushes: {evidence}."
+        }
+        (_, Some(cases::BEHIND)) => {
+            "Tenko's DHCP role has not loaded the scope's latest change, so it is not known whether Tenko serves the scope, and it is not proven that Windows answers it. Pushes: {evidence}."
         }
         (_, Some(cases::WINDOW)) => {
             "Tenko does not serve the scope, and it is not proven that Windows answers it, since {silent_since}: the takeover window is open and rolls back at {deadline} unless it is committed. Pushes: {evidence}."
@@ -1473,13 +1477,13 @@ fn finding_text(code: &str, case: Option<&str>) -> &'static str {
             "Tenko does not serve the scope, and it is not proven that Windows answers it, since {silent_since}: the takeover window rolled back, and no push since shows Windows' interfaces of the scope bound again. Pushes: {evidence}."
         }
         (_, Some(cases::SCOPE_OFF)) => {
-            "Tenko does not serve the scope, and it is not proven that Windows answers it, since {silent_since}: Tenko's scope is disabled or deleted after the takeover. Pushes: {evidence}."
+            "Tenko does not serve the scope, and it is not proven that Windows answers it, after the takeover committed at {silent_since}: Tenko's scope is disabled or deleted. Pushes: {evidence}."
         }
         (_, Some(cases::NOT_SERVING)) => {
-            "Tenko does not serve the scope, and it is not proven that Windows answers it, since {silent_since}: Tenko's DHCP role does not serve the scope after the takeover. Pushes: {evidence}."
+            "Tenko does not serve the scope, and it is not proven that Windows answers it, after the takeover committed at {silent_since}: Tenko's DHCP role does not serve the scope. Pushes: {evidence}."
         }
         (_, Some(cases::REVERTING)) => {
-            "Tenko does not serve the scope, and it is not proven that Windows answers it, since {silent_since}: a revert of the scope to Windows runs. Pushes: {evidence}."
+            "Tenko does not serve the scope, and it is not proven that Windows answers it, while the takeover is being reverted (counted from {silent_since}). Pushes: {evidence}."
         }
         _ => {
             "Tenko does not serve the scope, and it is not proven that Windows answers it, since {silent_since}: the scope was reverted to Windows, and no push since shows Windows' interfaces of the scope bound again. Pushes: {evidence}."
@@ -1487,15 +1491,17 @@ fn finding_text(code: &str, case: Option<&str>) -> &'static str {
     }
 }
 
-/// What this controller holds of a mirror's pushes, in English: the latest push with its
-/// bound and its off addresses, or that none came since the node's memory of it starts.
+/// What this controller holds of a mirror's pushes, in English and named by the mirror: the
+/// latest push with its bound and its off addresses, or that none came since the node's
+/// memory of it starts.
 fn evidence_text(evidence: &tenko_migrate::mirror::Evidence) -> String {
+    let name = &evidence.name;
     let Some(push) = &evidence.push else {
-        return format!("no push on this node since {}", evidence.since);
+        return format!("{name}: no push on this node since {}", evidence.since);
     };
-    let head = format!("push {} seq {}", push.received, push.sequence);
+    let head = format!("{name}: push {} seq {}", push.received, push.sequence);
     match push.bindings.as_deref() {
-        None | Some([]) => format!("{head}: bindings not read"),
+        None | Some([]) => format!("{head}, bindings not read"),
         Some(bindings) => {
             let list = |bound: bool| {
                 let addresses: Vec<String> = bindings
@@ -1506,31 +1512,51 @@ fn evidence_text(evidence: &tenko_migrate::mirror::Evidence) -> String {
                 if addresses.is_empty() {
                     "none".to_owned()
                 } else {
-                    addresses.join(", ")
+                    addresses.join(" ")
                 }
             };
-            format!("{head}: bound {}; off {}", list(true), list(false))
+            format!("{head}, bound {}, off {}", list(true), list(false))
         }
     }
 }
 
+/// `template` with each `{name}` replaced by its param in one pass, so that a value is never
+/// read as a placeholder; a param with no value is empty.
+fn fill(template: &str, params: &std::collections::BTreeMap<String, String>) -> String {
+    let mut out = String::with_capacity(template.len());
+    let mut rest = template;
+    while let Some((head, tail)) = rest.split_once('{') {
+        let Some((name, after)) = tail.split_once('}') else {
+            break;
+        };
+        out.push_str(head);
+        out.push_str(params.get(name).map_or("", String::as_str));
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
+
 /// A finding as a warning of the status: its English text and its params, each left out
-/// when it has no value.
+/// when it has no value; a `both_silent` with no mirror left has the evidence "none".
 fn status_warning(finding: &tenko_migrate::mirror::Finding) -> crate::dto::system::StatusWarning {
     let join = |items: Vec<String>, by: &str| Some(items.join(by)).filter(|text| !text.is_empty());
-    let names = join(
-        finding
-            .mirrors
-            .iter()
-            .map(|(id, name)| format!("{name} ({})", Mirror::short_id(*id)))
-            .collect(),
-        ", ",
-    );
-    let evidence = join(finding.evidence.iter().map(evidence_text).collect(), "; ");
+    let evidence = join(finding.evidence.iter().map(evidence_text).collect(), "; ")
+        .or_else(|| (finding.code == findings::TAKEOVER_BOTH_SILENT).then(|| "none".to_owned()));
     let params: std::collections::BTreeMap<String, String> = [
         ("case", finding.case.map(str::to_owned)),
         ("severity", finding.severity.map(str::to_owned)),
-        ("mirrors", names.clone()),
+        (
+            "mirrors",
+            join(
+                finding
+                    .mirrors
+                    .iter()
+                    .map(|(id, name)| format!("{name} ({})", Mirror::short_id(*id)))
+                    .collect(),
+                ", ",
+            ),
+        ),
         (
             "ids",
             join(
@@ -1562,20 +1588,14 @@ fn status_warning(finding: &tenko_migrate::mirror::Finding) -> crate::dto::syste
             "silent_since",
             finding.silent_since.map(|at| at.to_string()),
         ),
-        ("raised_at", finding.raised_at.map(|at| at.to_string())),
         ("deadline", finding.deadline.map(|at| at.to_string())),
     ]
     .into_iter()
     .filter_map(|(name, value)| Some((name.to_owned(), value?)))
     .collect();
-    let mut detail = finding_text(finding.code, finding.case).to_owned();
-    for name in ["mirrors", "silent_since", "deadline", "evidence"] {
-        let value = params.get(name).map_or("", String::as_str);
-        detail = detail.replace(&format!("{{{name}}}"), value);
-    }
     crate::dto::system::StatusWarning {
         code: finding.code.to_owned(),
-        detail,
+        detail: fill(finding_text(finding.code, finding.case), &params),
         params,
     }
 }

@@ -725,7 +725,7 @@ pub mod codes {
     /// Windows answers it, for [`BOTH_SILENT_AFTER_SECS`](super::BOTH_SILENT_AFTER_SECS)
     /// (the finding). Params: `case`, `severity` (`review` while a window is open before its
     /// deadline, else `error`), `mirrors`, `ids`, `count`, `scopes`, `takeovers`, `evidence`,
-    /// `silent_since`, `deadline`, `raised_at`.
+    /// `silent_since`, `deadline`.
     pub const TAKEOVER_BOTH_SILENT: &str = "migrate.takeover.both_silent";
     /// A Windows server pushed more than [`NOT_STOPPED_AFTER_SECS`](super::NOT_STOPPED_AFTER_SECS)
     /// after a takeover's commit: its DHCP service ran then (the finding). Params: `mirrors`,

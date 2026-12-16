@@ -1661,6 +1661,7 @@ export type MessageKey =
   | "dashboard.finding.health.migrate.mirror.stale"
   | "dashboard.finding.health.migrate.mirror.token_expiring"
   | "dashboard.finding.health.migrate.mirror.unbound"
+  | "dashboard.finding.health.migrate.takeover.both_silent.behind"
   | "dashboard.finding.health.migrate.takeover.both_silent.not_serving"
   | "dashboard.finding.health.migrate.takeover.both_silent.reverted"
   | "dashboard.finding.health.migrate.takeover.both_silent.reverting"
@@ -9006,6 +9007,7 @@ export interface MessageArgs {
   "dashboard.finding.health.migrate.mirror.stale": { mirrors: string | number };
   "dashboard.finding.health.migrate.mirror.token_expiring": { mirrors: string | number };
   "dashboard.finding.health.migrate.mirror.unbound": { mirrors: string | number };
+  "dashboard.finding.health.migrate.takeover.both_silent.behind": { evidence: string | number };
   "dashboard.finding.health.migrate.takeover.both_silent.not_serving": { evidence: string | number; silent_since: string | number };
   "dashboard.finding.health.migrate.takeover.both_silent.reverted": { evidence: string | number; silent_since: string | number };
   "dashboard.finding.health.migrate.takeover.both_silent.reverting": { evidence: string | number; silent_since: string | number };
@@ -12133,6 +12135,7 @@ export const messageKeys: readonly MessageKey[] = [
   "dashboard.finding.health.migrate.mirror.stale",
   "dashboard.finding.health.migrate.mirror.token_expiring",
   "dashboard.finding.health.migrate.mirror.unbound",
+  "dashboard.finding.health.migrate.takeover.both_silent.behind",
   "dashboard.finding.health.migrate.takeover.both_silent.not_serving",
   "dashboard.finding.health.migrate.takeover.both_silent.reverted",
   "dashboard.finding.health.migrate.takeover.both_silent.reverting",

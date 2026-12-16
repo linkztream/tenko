@@ -103,6 +103,8 @@ pub static PUSHES: GaugeVec = GaugeVec::new(metrics::PUSHES);
 /// `tenko_migrate_mirror_age_seconds{mirror}`, set by the metrics timer.
 pub static AGE: GaugeVec = GaugeVec::new(metrics::AGE);
 
+const _: () = assert!(findings::ALL.len() == 6, "one series per code in FINDINGS");
+
 /// `tenko_migrate_findings{code}`, one series per code of [`findings::ALL`], set by the
 /// metrics timer.
 pub static FINDINGS: GaugeVec = GaugeVec::fixed(
@@ -402,8 +404,6 @@ pub struct Finding {
     pub evidence: Vec<Evidence>,
     /// `both_silent`: the least silence start of its rows.
     pub silent_since: Option<Timestamp>,
-    /// When the condition arose, where the rows know it.
-    pub raised_at: Option<Timestamp>,
     /// `both_silent` of an open window: the least deadline of its rows.
     pub deadline: Option<Timestamp>,
 }
@@ -1390,7 +1390,7 @@ impl MirrorService {
             }
             memory.pushed = Some(now);
             memory.sequence = memory.sequence.max(Some(sequence));
-            if super::findings::is_quiet(fact.bindings.as_deref()) {
+            if super::findings::class(fact.bindings.as_deref()) == super::findings::Class::Quiet {
                 memory.last_quiet = Some(now);
             }
             memory.evidence = Some(fact);
@@ -1696,17 +1696,25 @@ impl MirrorService {
             })
             .collect();
         let rows = Self::rows(view.as_ref())?;
-        let pushes: HashMap<MirrorId, super::findings::Pushes> = self
-            .memory()
+        // Only the mirrors the rows judge: the memory holds up to 32 x 1,000 bindings.
+        let judged: BTreeSet<MirrorId> = takeovers
             .iter()
-            .map(|(id, memory)| {
-                let pushes = super::findings::Pushes {
-                    evidence: memory.evidence.clone(),
-                    last_quiet: memory.last_quiet,
-                };
-                (*id, pushes)
-            })
+            .flat_map(|row| super::findings::members(row, &rows))
             .collect();
+        let pushes: HashMap<MirrorId, super::findings::Pushes> = {
+            let memory = self.memory();
+            judged
+                .into_iter()
+                .filter_map(|id| {
+                    let held = memory.get(&id)?;
+                    let pushes = super::findings::Pushes {
+                        evidence: held.evidence.clone(),
+                        last_quiet: held.last_quiet,
+                    };
+                    Some((id, pushes))
+                })
+                .collect()
+        };
         let inputs = super::findings::Inputs {
             view: view.as_ref(),
             mirrors: &rows,
@@ -1718,6 +1726,7 @@ impl MirrorService {
             },
             started: self.started,
             now,
+            held: tenko_core::clock::plausible_now().is_err(),
         };
         let mut found = super::findings::takeover_findings(&inputs, takeovers)?;
         let mut alone: BTreeMap<&'static str, Vec<(MirrorId, String)>> = BTreeMap::new();
@@ -1763,7 +1772,6 @@ impl MirrorService {
             takeovers: Vec::new(),
             evidence: Vec::new(),
             silent_since: None,
-            raised_at: None,
             deadline: None,
         }));
         found.sort_by_key(|finding| (finding.code, finding.case));
@@ -1785,14 +1793,12 @@ impl MirrorService {
                     let of_code = found.iter().filter(|finding| finding.code == code);
                     let count = if code.starts_with("migrate.takeover.") {
                         of_code
-                            .flat_map(|finding| finding.scopes.iter().map(ToString::to_string))
+                            .flat_map(|finding| &finding.scopes)
                             .collect::<BTreeSet<_>>()
                             .len()
                     } else {
                         of_code
-                            .flat_map(|finding| {
-                                finding.mirrors.iter().map(|(id, _)| id.to_string())
-                            })
+                            .flat_map(|finding| finding.mirrors.iter().map(|(id, _)| id))
                             .collect::<BTreeSet<_>>()
                             .len()
                     };

@@ -1035,7 +1035,6 @@ impl Lab {
                 .collect(),
             evidence: vec![self.evidence(0)],
             silent_since: None,
-            raised_at: None,
             deadline: None,
         }
     }
