@@ -488,7 +488,9 @@ impl Lab {
     }
 
     async fn silence(&self) -> Result<(), CodedError> {
-        self.silence_calls().silence(&self.cx(), self.run, None).await
+        self.silence_calls()
+            .silence(&self.cx(), self.run, None)
+            .await
     }
 
     fn later(&self, secs: u64) {
@@ -1115,6 +1117,33 @@ async fn g1_not_judged_comes_before_evidence() {
     lab.committed().await;
     let error = refusal(lab.delete(0).await);
     assert_unrestored(&error, "not_judged", &lab.takeovers(), &[scope(0)]);
+}
+
+/// Row G1, the order of `reason` across rows (green on today's delete; a guard): two
+/// unrestored rows with different reasons give `not_judged` in either order. On a node
+/// without the DHCP role a committed scope that is on is not judged, and the scope a person
+/// switched off is judged `evidence` (no push restores it); the gate reads the rows by scope,
+/// so switching off scope 0, then scope 1, puts the `evidence` row first, then last.
+#[tokio::test]
+async fn g1_not_judged_wins_over_evidence_in_either_order_of_the_rows() {
+    for off in [0, 1] {
+        let lab = Lab::new(Setup {
+            scopes: 2,
+            role: false,
+            ..Setup::default()
+        })
+        .await;
+        lab.committed().await;
+        lab.disable_scope(off).await;
+        let error = refusal(lab.delete(0).await);
+        assert_unrestored(
+            &error,
+            "not_judged",
+            &lab.takeovers(),
+            &[scope(0), scope(1)],
+        );
+        assert!(lab.exists(0).await, "scope {off} off");
+    }
 }
 
 /// Row G1, its other side (green on today's delete; a guard): Tenko serving the scope, a

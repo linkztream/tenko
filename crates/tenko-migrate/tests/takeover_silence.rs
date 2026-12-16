@@ -75,6 +75,23 @@
 //! | 65 | M | `spec.timeout` from the measured adoption time | — | UNTESTABLE: not measured |
 //! | 66 | M | floor 120 s, margin 30 s | — | tested as numbers (rows 17-20); their truth waits for L10 |
 //! | 67 | M | no answer after the bindings go off | — | UNTESTABLE: lab measurement L5 |
+//!
+//! Package P0 of T5 (its frozen contract, section 4.0 and the row N1 it takes from P2b): the
+//! notice counts the bytes of the commit that follows it and refuses a window the store would
+//! refuse for its size, before Windows is told to be silent. The engine of these tests runs
+//! over [`Meter`], a store that reports a limit the test sets and records every batch.
+//!
+//! | Row | Given | Action | Expected |
+//! |---|---|---|---|
+//! | Z1 | any window | notice | the count proposes nothing: one batch, the notice's own |
+//! | Z2 | the count above the limit | notice | 409 `budget`, `reason=size`, the size, the limit and the parts; nothing written |
+//! | Z3 | the count at the limit | notice | accepted; one byte under the count it is refused |
+//! | Z4 | 256 scopes, a pair, 642 IPv6 bindings per mirror | notice | Z2's refusal (16 MiB store) |
+//! | Z5 | windows (a), (b), (c) | notice, silence | the commit's real size at most the count; the rest per scope at most half the headroom |
+//! | Z6 | a note, or none | silence | one success audit `migrate.takeover.silence` in the commit, with the note |
+//! | Z7 | every row `silencing`, the limit at 1 B | notice again | the stored answer, no count |
+//! | Z8 | a scope, takeover or zone row written after the notice | silence | refused; a scope row grown past the limit on its size first |
+//! | N1 | a scope or zone row written after step 1 | notice | 409 `reason=changed`; nothing written |
 
 // The package's refusals are coded errors, as the routes of T5 will answer them.
 #![allow(clippy::result_large_err)]
@@ -86,7 +103,7 @@ use std::{
     pin::Pin,
     sync::{
         Arc, Mutex, OnceLock, PoisonError,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -97,8 +114,8 @@ use serde::{Deserialize, Serialize};
 use tenko_auth::{settings::Profile, testing::TestEnv};
 use tenko_core::{
     AddressId, AuthStrength, CodedError, DelegationId, HostId, InterfaceId, JobId, MacAddr,
-    MirrorId, NodeId, PrefixId, Principal, RequestCtx, Revision, SessionId, SystemComponent,
-    TableName, TenantId, Timestamp, UserId, VrfId,
+    MirrorId, NodeId, ObjectRef, PrefixId, Principal, RequestCtx, Revision, SessionId,
+    SystemComponent, TableName, TenantId, Timestamp, UserId, VrfId,
     audit::AuditOutcome,
     codec::{from_cbor, to_cbor},
     dhcp::{
@@ -109,7 +126,7 @@ use tenko_core::{
     dns::{
         DnsName, Origin, Rdata, RecordData, RrSet, RrSetKey, Rtype, ScopeName, SerialPolicy,
         SoaDefaults, ZoneId, ZoneKind,
-        tables::{NAME_OWNERS, RRSETS},
+        tables::{NAME_OWNERS, RRSETS, ZONES},
     },
     ipam::{
         Address, AllocPolicy, AssignmentMode, Host, Interface, Meta, Prefix, PrefixRole, Stamp,
@@ -145,15 +162,16 @@ use tenko_jobs::{
 use tenko_migrate::{
     mirror::{MirrorService, body, service::Decoded},
     takeover::{
+        check::Checked,
         images::Writer,
-        job::{self, Params, TakeoverSteps},
+        job::{self, Adopted, Params, TakeoverSteps},
         silence::{Notice, Silence},
     },
 };
 use tenko_store::{
-    ChangeStream, Committed, DerivedIndex, KeyRange, Leadership, MemStore, ReadConsistency,
-    ReadView, ReadViewExt as _, Store, StoreError, StoreStatus, WatchFilter, WriteBatch,
-    tables::AUDIT,
+    ChangeStream, CoalescerConfig, Committed, DerivedIndex, KeyRange, Leadership, MemStore,
+    Mutation, Precondition, ReadConsistency, ReadView, ReadViewExt as _, Store, StoreError,
+    StoreStatus, WatchFilter, WriteBatch, tables::AUDIT,
 };
 
 const FIXTURE: &str = include_str!("../../tenko-core/tests/fixtures/mirror/snapshot.json");
@@ -605,11 +623,14 @@ impl Lab {
 
     /// An engine on the lab's store and clock with the takeover job's handlers over `service`.
     fn engine_on(&self, service: &Arc<MirrorService>) -> JobEngine {
-        let mut engine = JobEngine::with_clock(
-            self.store.clone(),
-            EngineConfig::default(),
-            Arc::new(self.clock.clone()),
-        );
+        self.engine_over(self.store.clone(), service)
+    }
+
+    /// An engine on `store` and the lab's clock with the takeover job's handlers over
+    /// `service`.
+    fn engine_over(&self, store: Arc<dyn Store>, service: &Arc<MirrorService>) -> JobEngine {
+        let mut engine =
+            JobEngine::with_clock(store, EngineConfig::default(), Arc::new(self.clock.clone()));
         let held = Arc::clone(service);
         let steps = Arc::new(TakeoverSteps {
             writer: self.writer.clone(),
@@ -659,7 +680,9 @@ impl Lab {
     }
 
     async fn silence(&self) -> Result<(), CodedError> {
-        self.silence_calls().silence(&self.cx(), self.run, None).await
+        self.silence_calls()
+            .silence(&self.cx(), self.run, None)
+            .await
     }
 
     fn later(&self, secs: u64) {
@@ -2736,4 +2759,707 @@ async fn an_older_binary_reads_the_new_takeover_row() {
         (id, lab.jobs[0], TakeoverState::Silencing)
     );
     assert_eq!(old.silencing_at, Some(notice.silencing_at));
+}
+
+// ---------------------------------------------------------------------------------------
+// Package P0: the notice refuses a window whose commit the store would refuse for its size.
+
+/// What the count adds per scope for the commit's other writes (`COMMIT_HEADROOM`).
+const COMMIT_HEADROOM: usize = 8_192;
+/// The note at its largest and its context key (`NOTE_TERM`).
+const NOTE_TERM: usize = 4_096 + 64;
+/// The store's error for a batch above its limit.
+const TOO_LARGE: &str = "sys.store.batch_too_large";
+
+/// The store of the P0 tests' engine: it reports the limit the test sets, records every
+/// batch proposed through it, and, once told to, refuses a batch above that limit as a store
+/// does, before the batch reaches the store.
+#[derive(Default)]
+struct Meter {
+    inner: MemStore,
+    limit: AtomicUsize,
+    enforce: AtomicBool,
+    batches: Mutex<Vec<WriteBatch>>,
+}
+
+impl Meter {
+    /// A meter over `store`'s data, reporting the default limit and refusing nothing.
+    fn over(store: &MemStore) -> Arc<Self> {
+        Arc::new(Self {
+            inner: store.clone(),
+            limit: AtomicUsize::new(CoalescerConfig::default().max_batch_bytes),
+            ..Self::default()
+        })
+    }
+
+    fn report(&self, limit: usize) {
+        self.limit.store(limit, Ordering::SeqCst);
+    }
+
+    fn enforce(&self) {
+        self.enforce.store(true, Ordering::SeqCst);
+    }
+
+    fn batches(&self) -> Vec<WriteBatch> {
+        self.batches
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// The last batch proposed with an audit of `action`.
+    fn with_audit(&self, action: &str) -> WriteBatch {
+        (self.batches().into_iter().rev())
+            .find(|batch| {
+                batch
+                    .audit
+                    .iter()
+                    .any(|draft| draft.action.as_str() == action)
+            })
+            .unwrap_or_else(|| panic!("no batch audits {action}"))
+    }
+}
+
+#[async_trait::async_trait]
+impl Store for Meter {
+    async fn propose(&self, batch: WriteBatch) -> Result<Committed, StoreError> {
+        (self.batches.lock().unwrap_or_else(PoisonError::into_inner)).push(batch.clone());
+        if self.enforce.load(Ordering::SeqCst) {
+            batch.validate(self.limit.load(Ordering::SeqCst))?;
+        }
+        self.inner.propose(batch).await
+    }
+
+    async fn read(&self, consistency: ReadConsistency) -> Result<Arc<dyn ReadView>, StoreError> {
+        self.inner.read(consistency).await
+    }
+
+    fn watch(
+        &self,
+        from: Option<Revision>,
+        filter: WatchFilter,
+    ) -> Result<ChangeStream, StoreError> {
+        self.inner.watch(from, filter)
+    }
+
+    fn register_index(&self, index: Arc<dyn DerivedIndex>) -> Result<(), StoreError> {
+        self.inner.register_index(index)
+    }
+
+    fn status(&self) -> StoreStatus {
+        self.inner.status()
+    }
+
+    fn leadership(&self) -> tokio::sync::watch::Receiver<Option<Leadership>> {
+        self.inner.leadership()
+    }
+
+    fn max_batch_bytes(&self) -> usize {
+        self.limit.load(Ordering::SeqCst)
+    }
+}
+
+/// The exact terms of the count as the notice reads them, summed over the window's jobs: B,
+/// the job records; C, the scope rows; D, one precondition per zone step 1 found; E, the
+/// targets each job audit names.
+#[derive(Debug, Default)]
+struct Terms {
+    jobs: usize,
+    scopes: usize,
+    zones: usize,
+    targets: usize,
+}
+
+impl Terms {
+    fn read(view: &dyn ReadView, jobs: &[JobId]) -> Self {
+        let mut terms = Self::default();
+        for id in jobs {
+            let key = JOBS.key(id);
+            let raw = (view.get(JOBS.name(), &key).expect("read")).expect("a job");
+            terms.jobs += JOBS.name().as_str().len() + key.len() + raw.value.len();
+            let job: Job = from_cbor(&raw.value).expect("a job");
+            let found = checked_of(&job);
+            let key = SCOPES.key(&found.scope);
+            let scope = (view.get(SCOPES.name(), &key).expect("read")).expect("a scope");
+            terms.scopes += SCOPES.name().as_str().len() + key.len() + scope.value.len();
+            let zones =
+                (found.forward.iter().map(|(zone, ..)| *zone)).chain(found.reverse.keys().copied());
+            terms.zones += zones
+                .map(|zone| ZONES.name().as_str().len() + ZONES.key(&zone).len() + 8)
+                .sum::<usize>();
+            terms.targets += to_cbor(&job.spec.targets).expect("cbor").len();
+        }
+        terms
+    }
+}
+
+/// Step 1's output of `job`.
+fn checked_of(job: &Job) -> Checked {
+    let output = job.steps[0].output.as_ref().expect("step 1's output");
+    from_cbor(&output.0).expect("step 1's output")
+}
+
+/// Step 3's output of `job`.
+fn adopted_of(job: &Job) -> Adopted {
+    let output = job.steps[2].output.as_ref().expect("step 3's output");
+    from_cbor(&output.0).expect("step 3's output")
+}
+
+/// The takeover row puts of `batch` and their preconditions, as the store counts them (A's
+/// rows, without the notice's audit or the mirror rows).
+fn takeover_rows(batch: &WriteBatch) -> usize {
+    let table = TAKEOVERS.name();
+    let puts = (batch.mutations.iter())
+        .map(|mutation| match mutation {
+            Mutation::Put {
+                table: at,
+                key,
+                value,
+            } if at == table => at.as_str().len() + key.len() + value.len(),
+            _ => 0,
+        })
+        .sum::<usize>();
+    let expected = (batch.preconditions.iter())
+        .map(|precondition| match precondition {
+            Precondition::Version { table: at, key, .. } if at == table => {
+                at.as_str().len() + key.len() + 8
+            }
+            _ => 0,
+        })
+        .sum::<usize>();
+    puts + expected
+}
+
+/// Param `key` of `error` as a number.
+#[track_caller]
+fn number(error: &CodedError, key: &str) -> usize {
+    let value = (error.params.get(key)).unwrap_or_else(|| panic!("no {key}: {error:?}"));
+    value.parse().unwrap_or_else(|_| panic!("{key}={value}"))
+}
+
+/// The size a refusal for the commit's size states (row Z2), after its code, reason, limit
+/// and scope count are checked.
+#[track_caller]
+fn counted(result: Result<Notice, CodedError>, limit: usize, scopes: usize) -> usize {
+    sized(
+        &result.expect_err("refused for the commit's size"),
+        limit,
+        scopes,
+    )
+}
+
+/// [`counted`] of a refusal already taken.
+#[track_caller]
+fn sized(error: &CodedError, limit: usize, scopes: usize) -> usize {
+    assert_eq!(
+        (
+            error.code.as_ref(),
+            error.status,
+            error.params.get("reason").map(String::as_str)
+        ),
+        (codes::TAKEOVER_BUDGET, 409, Some("size")),
+        "{error:?}"
+    );
+    assert_eq!(
+        (number(error, "limit"), number(error, "scopes")),
+        (limit, scopes)
+    );
+    let size = number(error, "size");
+    assert!(size > limit, "{error:?}");
+    size
+}
+
+/// `count` IPv6 interface bindings, every one on.
+fn v6(count: usize) -> Vec<IrBinding> {
+    (0..count)
+        .map(|i| IrBinding {
+            address: IpAddr::from([
+                0x2001_u16,
+                0xdb8,
+                0,
+                0,
+                0,
+                0,
+                1,
+                u16::try_from(i).expect("few"),
+            ]),
+            bound: true,
+        })
+        .collect()
+}
+
+/// `leases` skipped leases of scope `k`, three items each as step 3 keeps them: the
+/// address, a name of `name_len` octets and the PTR owner.
+fn skipped(k: usize, leases: usize, name_len: usize) -> Vec<String> {
+    let domain = ".example.test";
+    (0..leases)
+        .flat_map(|i| {
+            let [_, _, c, d] = u32::try_from(i).expect("few").to_be_bytes();
+            let label = format!("h{k:03}x{i:05}");
+            let name = format!("{label:-<width$}{domain}", width = name_len - domain.len());
+            [
+                format!("198.19.{c}.{d}"),
+                name,
+                format!("{d}.{c}.19.198.in-addr.arpa"),
+            ]
+        })
+        .collect()
+}
+
+impl Lab {
+    /// The package's calls over an engine on `meter`, with the takeover job's handlers.
+    fn metered(&self, meter: &Arc<Meter>) -> Silence {
+        let engine = self.engine_over(Arc::clone(meter) as Arc<dyn Store>, &self.service);
+        Silence::new(engine, Arc::clone(&self.service), self.writer.clone())
+    }
+
+    /// The run's session at its widest: a user with the longest strength name and the run's
+    /// delegation, from an IPv6 address.
+    fn session(&self) -> RequestCtx {
+        RequestCtx::new(Principal::User {
+            id: UserId::generate(),
+            session: SessionId::generate(),
+            strength: AuthStrength::PasswordTotp,
+            delegation: Some(self.run),
+        })
+        .with_source_ip(IpAddr::from([0x2001_u16, 0xdb8, 0, 0, 0, 0, 0, 0x53]))
+    }
+
+    /// One second later, a push of every mirror with `bindings`.
+    async fn push_all(&self, bindings: &[IrBinding]) {
+        self.later(1);
+        for m in 0..self.mirrors.len() {
+            self.push(m, Some(bindings.to_vec())).await;
+        }
+    }
+
+    /// Job `k`'s record with its spec and step 1's and step 3's outputs changed by `change`,
+    /// written directly (fabricated: the outputs of a larger window).
+    async fn reshape(&self, k: usize, change: impl FnOnce(&mut Job, &mut Checked, &mut Adopted)) {
+        let view = self.view().await;
+        let (mut record, _) = (view.get_typed(&JOBS, &self.jobs[k]).expect("read")).expect("job");
+        drop(view);
+        let (mut found, mut kept) = (checked_of(&record), adopted_of(&record));
+        change(&mut record, &mut found, &mut kept);
+        record.steps[0].output = Some(HexBytes(to_cbor(&found).expect("cbor").to_vec()));
+        record.steps[2].output = Some(HexBytes(to_cbor(&kept).expect("cbor").to_vec()));
+        self.write(|batch| {
+            batch.put_typed(&JOBS, &self.jobs[k], &record).expect("job");
+        })
+        .await;
+    }
+
+    /// The row a case names: scope 1's, scope 1's takeover row, the forward or the reverse
+    /// zone's.
+    fn named(&self, what: &str) -> (TableName, Bytes) {
+        match what {
+            "scope" => (SCOPES.name().clone(), SCOPES.key(&self.prefixes[1])),
+            "takeover" => (
+                TAKEOVERS.name().clone(),
+                TAKEOVERS.key(&TakeoverId::for_job(self.jobs[1])),
+            ),
+            "forward" => (ZONES.name().clone(), ZONES.key(&self.forward)),
+            _ => (ZONES.name().clone(), ZONES.key(&self.reverse)),
+        }
+    }
+
+    /// The row `what` names written again unchanged: the same bytes at a new revision.
+    async fn touch(&self, what: &str) {
+        let (table, key) = self.named(what);
+        let view = self.view().await;
+        let row = (view.get(&table, &key).expect("read")).unwrap_or_else(|| panic!("{what}"));
+        drop(view);
+        self.write(|batch| {
+            batch.put(table, key, Bytes::from(row.value.to_vec()));
+        })
+        .await;
+    }
+}
+
+/// Row Z1 (green on today's notice; a guard): the count only reads. An accepted notice
+/// proposes one batch, its own, and no other write.
+#[tokio::test]
+async fn z1_the_count_adds_no_batch_to_the_notice() {
+    let lab = Lab::new(Setup {
+        scopes: 3,
+        ..Setup::default()
+    })
+    .await;
+    let meter = Meter::over(&lab.store);
+    let calls = lab.metered(&meter);
+    calls.notice(&lab.cx(), lab.run).await.expect("noticed");
+    let batches = meter.batches();
+    assert_eq!(batches.len(), 1, "one batch");
+    assert!(
+        (batches[0].audit.iter()).any(|draft| draft.action.as_str() == TAKEOVER_NOTICE.as_str()),
+        "the notice's own batch"
+    );
+}
+
+/// Row Z2: a count above the store's limit refuses the notice with the size, the limit, the
+/// scope count and the three large parts, each exact; the size is their sum with the scope
+/// rows, the headroom of each scope and the note's term. Nothing is written and nothing is
+/// proposed, so Windows still answers. The bindings' part lies between the notice's takeover
+/// rows and its whole batch, as the accepted notice that follows shows.
+#[tokio::test]
+async fn z2_a_commit_above_the_limit_refuses_the_notice_with_its_size_and_parts() {
+    let lab = Lab::new(Setup {
+        scopes: 2,
+        paired: true,
+        ..Setup::default()
+    })
+    .await;
+    let meter = Meter::over(&lab.store);
+    let calls = lab.metered(&meter);
+    let terms = Terms::read(lab.view().await.as_ref(), &lab.jobs);
+    let before = (lab.revision().await, lab.all_audits().await);
+    meter.report(1);
+    let error = (calls.notice(&lab.cx(), lab.run).await).expect_err("refused for its size");
+    let size = sized(&error, 1, 2);
+    let (bindings, jobs, zones) = (
+        number(&error, "bindings"),
+        number(&error, "jobs"),
+        number(&error, "zones"),
+    );
+    assert_eq!(jobs, terms.jobs, "B, the job records");
+    assert_eq!(zones, terms.zones + terms.targets, "D + E, the zones");
+    assert_eq!(
+        size,
+        bindings + jobs + terms.scopes + zones + 2 * COMMIT_HEADROOM + NOTE_TERM,
+        "A + B + C + D + E + n x headroom + the note"
+    );
+    let detail = format!(
+        "the commit of this window would need up to {size} bytes in one write and the store \
+         takes at most 1. A window takes every scope of its servers, so it cannot be made \
+         smaller. The largest parts: the servers' interface bindings stored with each scope \
+         ({bindings} B), the job records with their skipped items ({jobs} B), the zones \
+         ({zones} B). Reduce those (fewer interface bindings on the DHCP servers, fewer \
+         skipped items), or this release cannot take over this window."
+    );
+    assert_eq!(error.detail, detail);
+    assert_eq!((lab.revision().await, lab.all_audits().await), before);
+    assert!(meter.batches().is_empty(), "nothing proposed");
+    assert!(lab.row_states().await.iter().all(Option::is_none));
+    assert_eq!(lab.deadlines().await, [None; 2]);
+    meter.report(CoalescerConfig::default().max_batch_bytes);
+    calls.notice(&lab.cx(), lab.run).await.expect("noticed");
+    let notice = meter.with_audit(TAKEOVER_NOTICE.as_str());
+    assert!(
+        takeover_rows(&notice) <= bindings && bindings <= notice.payload_size(),
+        "A = {bindings} B against rows {} B and the batch {} B",
+        takeover_rows(&notice),
+        notice.payload_size()
+    );
+}
+
+/// Row Z3: a count at the limit itself lets the notice go on as before the count; one byte
+/// under the count it is Z2's refusal, with the same size.
+#[tokio::test]
+async fn z3_a_count_at_the_limit_lets_the_notice_go_on() {
+    let lab = Lab::new(Setup {
+        scopes: 2,
+        ..Setup::default()
+    })
+    .await;
+    let meter = Meter::over(&lab.store);
+    let calls = lab.metered(&meter);
+    meter.report(1);
+    let size = counted(calls.notice(&lab.cx(), lab.run).await, 1, 2);
+    meter.report(size - 1);
+    let again = counted(calls.notice(&lab.cx(), lab.run).await, size - 1, 2);
+    assert_eq!(again, size, "the count does not depend on the limit");
+    assert!(lab.row_states().await.iter().all(Option::is_none));
+    meter.report(size);
+    calls
+        .notice(&lab.cx(), lab.run)
+        .await
+        .expect("at the limit");
+    assert_eq!(lab.row_states().await, [Some(TakeoverState::Silencing); 2]);
+}
+
+/// Row Z4, the measured case: 256 scopes of a failover pair, 642 IPv6 interface bindings per
+/// mirror. Before the count its notice (about 16.6 MB) was accepted and its commit (about
+/// 16.9 MB) refused after Windows went silent. Under the memory store's own limit the
+/// notice now refuses it for its size and writes nothing.
+#[tokio::test]
+async fn z4_the_measured_window_is_refused_at_the_notice() {
+    let lab = Lab::new(Setup {
+        scopes: 256,
+        paired: true,
+        ..Setup::default()
+    })
+    .await;
+    lab.push_all(&v6(642)).await;
+    let before = lab.revision().await;
+    let limit = CoalescerConfig::default().max_batch_bytes;
+    let size = counted(lab.notice().await, limit, 256);
+    println!("the measured window: count {size} B against {limit} B");
+    assert_eq!(lab.revision().await, before, "nothing written");
+}
+
+/// Row Z5's method on `lab`'s window, every mirror's newest push with `on`: the count from a
+/// refusal at 1 B, the refusal one byte under it and the notice at it; then the commit, with
+/// the largest note, timestamps with nine fraction digits and the widest session, under a
+/// store that refuses above the count. The commit's real size is at most the count, and what
+/// the count leaves to the headroom is at most half of it per scope.
+async fn measured(lab: &Lab, on: &[IrBinding]) {
+    lab.clock.advance(Duration::from_nanos(123_456_789));
+    lab.push_all(on).await;
+    let meter = Meter::over(&lab.store);
+    let calls = lab.metered(&meter);
+    let session = lab.session();
+    let now = || session.clone().at(lab.clock.now());
+    let n = lab.jobs.len();
+    let terms = Terms::read(lab.view().await.as_ref(), &lab.jobs);
+    meter.report(1);
+    let size = counted(calls.notice(&now(), lab.run).await, 1, n);
+    meter.report(size - 1);
+    let above = counted(calls.notice(&now(), lab.run).await, size - 1, n);
+    assert_eq!(above, size, "one byte under the count");
+    meter.report(size);
+    calls.notice(&now(), lab.run).await.expect("at the count");
+    let rows = takeover_rows(&meter.with_audit(TAKEOVER_NOTICE.as_str()));
+    let off: Vec<IrBinding> = (on.iter())
+        .map(|binding| IrBinding {
+            address: binding.address,
+            bound: false,
+        })
+        .collect();
+    lab.push_all(&off).await;
+    lab.push_all(&off).await;
+    meter.enforce();
+    let note = "n".repeat(4_096);
+    (calls.silence(&now(), lab.run, Some(&note)).await).expect("the commit within the count");
+    lab.assert_committed().await;
+    let real = meter.with_audit(SCOPE_TAKEOVER.as_str()).payload_size();
+    let known = rows + terms.jobs + terms.scopes + terms.zones + terms.targets + NOTE_TERM;
+    let rest = real.saturating_sub(known);
+    println!(
+        "{n} scopes: count {size} B, commit {real} B, rest {rest} B ({} B per scope)",
+        rest / n
+    );
+    assert!(
+        real <= size,
+        "the commit ({real} B) above the count ({size} B)"
+    );
+    assert!(
+        rest <= n * COMMIT_HEADROOM / 2,
+        "rest {rest} B over {n} scopes above half the headroom"
+    );
+}
+
+/// Row Z5, window (a): 64 scopes of a pair, two bindings, 512 skipped leases of three items
+/// with 40-octet names (fabricated in step 3's outputs).
+#[tokio::test]
+async fn z5_the_count_holds_the_commit_of_64_scopes_of_a_pair() {
+    let lab = Lab::new(Setup {
+        scopes: 64,
+        paired: true,
+        ..Setup::default()
+    })
+    .await;
+    for k in 0..lab.jobs.len() {
+        let items = skipped(k, 8, 40);
+        lab.reshape(k, |_, _, kept| kept.skipped.extend(items))
+            .await;
+    }
+    measured(&lab, &[binding(0, true), binding(1, true)]).await;
+}
+
+/// Row Z5, window (b): 16 scopes with 16 reverse zones each and 2,000 skipped leases of
+/// three items each (the zones created, step 1's and step 3's outputs and the targets
+/// fabricated). The scopes are the lab's /24s, not /20s: a network's encoded length does not
+/// depend on its prefix length.
+#[tokio::test]
+async fn z5_the_count_holds_the_commit_of_scopes_with_many_zones_and_skips() {
+    let lab = Lab::new(Setup {
+        scopes: 16,
+        ..Setup::default()
+    })
+    .await;
+    let zones = ZoneService::with_direct_jobs(lab.store.clone(), None, ZoneConfig::default());
+    for k in 0..lab.jobs.len() {
+        let mut reverse = BTreeMap::new();
+        for j in 0..16 {
+            let apex = format!("{}.19.198.in-addr.arpa", k * 16 + j);
+            let id = zone(&zones, &lab.cx(), &apex).await;
+            let view = lab.view().await;
+            let row = (view.get(ZONES.name(), &ZONES.key(&id)).expect("read")).expect("zone");
+            reverse.insert(id, row.revision);
+        }
+        let items = skipped(k, 2_000, 40);
+        lab.reshape(k, |record, found, kept| {
+            (record.spec.targets).extend(reverse.keys().map(|id| ObjectRef::from(*id)));
+            found.reverse.extend(reverse);
+            kept.skipped.extend(items);
+        })
+        .await;
+    }
+    measured(&lab, &[binding(0, true)]).await;
+}
+
+/// Row Z5, window (c): one scope, no forward zone, one binding.
+#[tokio::test]
+async fn z5_the_count_holds_the_commit_of_one_scope_without_a_forward_zone() {
+    let lab = Lab::new(Setup::default()).await;
+    let forward = ObjectRef::from(lab.forward);
+    lab.reshape(0, |record, found, _| {
+        found.forward = None;
+        record.spec.targets.retain(|target| *target != forward);
+    })
+    .await;
+    measured(&lab, &[binding(0, true)]).await;
+}
+
+/// Row Z6: the commit holds one success audit `migrate.takeover.silence` naming the window's
+/// scopes, with the note as its context `note`; without a note, the same audit without it.
+#[tokio::test]
+async fn z6_the_commit_audits_the_silence_with_its_note() {
+    for note in [Some("the source servers are switched off"), None] {
+        let lab = Lab::new(Setup {
+            scopes: 2,
+            ..Setup::default()
+        })
+        .await;
+        let meter = Meter::over(&lab.store);
+        let calls = lab.metered(&meter);
+        calls.notice(&lab.cx(), lab.run).await.expect("noticed");
+        lab.quiet().await;
+        lab.quiet().await;
+        calls
+            .silence(&lab.cx(), lab.run, note)
+            .await
+            .expect("committed");
+        let commit = meter.with_audit(SCOPE_TAKEOVER.as_str());
+        let audits: Vec<_> = (commit.audit.iter())
+            .filter(|draft| draft.action.as_str() == TAKEOVER_SILENCE.as_str())
+            .collect();
+        assert_eq!(audits.len(), 1, "{note:?}: {:?}", commit.audit);
+        assert!(
+            matches!(audits[0].outcome, AuditOutcome::Success),
+            "{note:?}"
+        );
+        assert_eq!(
+            audits[0].details.context.get("note").map(String::as_str),
+            note
+        );
+        assert_eq!(audits[0].objects.len(), 2, "{note:?}: the window's scopes");
+    }
+}
+
+/// Row Z7 (green on today's notice; a guard): a second notice while every row is
+/// `silencing` is not counted again: with the limit at 1 B it answers the stored values and
+/// proposes nothing.
+#[tokio::test]
+async fn z7_a_second_notice_is_not_counted_again() {
+    let lab = Lab::new(Setup {
+        scopes: 2,
+        ..Setup::default()
+    })
+    .await;
+    let meter = Meter::over(&lab.store);
+    let calls = lab.metered(&meter);
+    let first = calls.notice(&lab.cx(), lab.run).await.expect("noticed");
+    meter.report(1);
+    lab.later(5);
+    let proposed = meter.batches().len();
+    let second = (calls.notice(&lab.cx(), lab.run).await).expect("the stored values");
+    assert_eq!(second, first);
+    assert_eq!(meter.batches().len(), proposed, "nothing proposed");
+}
+
+/// Row Z8 (green on today's commit; a guard): a write between the notice and the commit of a
+/// window scope row or a zone row step 1 found refuses the commit on its precondition, so no
+/// such growth reaches a committed batch.
+#[tokio::test]
+async fn z8_a_scope_or_zone_row_written_after_the_notice_refuses_the_commit() {
+    for what in ["scope", "forward", "reverse"] {
+        written_after_the_notice(what).await;
+    }
+}
+
+/// Row Z8, the takeover row: a write of a window's takeover row between the notice and the
+/// silence call (here unchanged, at a new revision) refuses the commit as Z8's other rows do.
+#[tokio::test]
+async fn z8_a_takeover_row_written_after_the_notice_refuses_the_commit() {
+    written_after_the_notice("takeover").await;
+}
+
+/// Z8's case `what`: the row it names written after the notice, then the silence call.
+async fn written_after_the_notice(what: &str) {
+    let lab = Lab::new(Setup {
+        scopes: 2,
+        ..Setup::default()
+    })
+    .await;
+    lab.notice().await.expect("noticed");
+    lab.quiet().await;
+    lab.quiet().await;
+    lab.touch(what).await;
+    let error = (lab.silence().await)
+        .err()
+        .unwrap_or_else(|| panic!("{what}: committed"));
+    assert_eq!(
+        (
+            error.code.as_ref(),
+            error.params.get("reason").map(String::as_str)
+        ),
+        (STATE, Some("changed")),
+        "{what}"
+    );
+    lab.assert_pending().await;
+}
+
+/// Row Z8 (green on today's commit; a guard), the size first: a scope row grown after the
+/// notice past the store's limit refuses the commit for its size, which the store checks
+/// before the batch's preconditions, and the engine's error passes through unchanged.
+#[tokio::test]
+async fn z8_a_scope_row_grown_past_the_limit_refuses_the_commit_for_its_size() {
+    let lab = Lab::new(Setup::default()).await;
+    lab.notice().await.expect("noticed");
+    lab.quiet().await;
+    lab.quiet().await;
+    let view = lab.view().await;
+    let (mut scope, _) = (view.get_typed(&SCOPES, &lab.prefixes[0]).expect("read")).expect("scope");
+    drop(view);
+    scope.description = Some("d".repeat(512 * 1024));
+    lab.write(|batch| {
+        batch
+            .put_typed(&SCOPES, &lab.prefixes[0], &scope)
+            .expect("scope");
+    })
+    .await;
+    let meter = Meter::over(&lab.store);
+    meter.report(256 * 1024);
+    meter.enforce();
+    let calls = lab.metered(&meter);
+    let (code, status, _) = refusal(calls.silence(&lab.cx(), lab.run, None).await);
+    assert_eq!((code.as_str(), status), (TOO_LARGE, 413));
+    lab.assert_pending().await;
+}
+
+/// Row N1 (P2b's row to P0): a scope row, the forward zone's row or the reverse zone's row
+/// written after step 1 read it (here unchanged, at a new revision) refuses the notice with
+/// 409 `reason=changed` before Windows is told to be silent: no row, no deadline, nothing
+/// written. The cases run one after the other, each on its own window.
+#[tokio::test]
+async fn n1_a_scope_or_zone_changed_after_step_1_refuses_the_notice() {
+    for what in ["scope", "forward", "reverse"] {
+        let lab = Lab::new(Setup {
+            scopes: 2,
+            ..Setup::default()
+        })
+        .await;
+        lab.touch(what).await;
+        let before = lab.revision().await;
+        let (code, status, params) = refusal(lab.notice().await);
+        assert_eq!(
+            (status, params.get("reason").map(String::as_str)),
+            (409, Some("changed")),
+            "{what}: {code} {params:?}"
+        );
+        assert_eq!(lab.revision().await, before, "{what}: nothing written");
+        assert!(lab.row_states().await.iter().all(Option::is_none), "{what}");
+        assert_eq!(lab.deadlines().await, [None; 2], "{what}");
+    }
 }
