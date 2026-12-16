@@ -539,3 +539,53 @@ async fn a_zone_an_open_takeover_job_targets_is_adopted_once_the_job_is_final() 
         assert!(lab.state(REVERSE).await.2.is_some(), "{kind}");
     }
 }
+
+/// H21, a zone below the held one: a reverse zone whose template is a reverse zone an open
+/// takeover job targets does not take values its template has not got; once the job is
+/// final both follow.
+#[tokio::test]
+async fn a_reverse_zone_below_a_held_one_takes_only_the_values_the_held_one_has() {
+    const PARENT: &str = "0.192.in-addr.arpa";
+    let lab = lab().await;
+    lab.zone("a.example.test", "ns1.example.test").await;
+    let home = lab.zone("home.example.test", "ns2.example.test").await;
+    // Two networks of one VRF cannot nest: the /16 lies in a VRF of its own.
+    let vrf = tenko_core::VrfId::generate();
+    let input = tenko_ipam::command::VrfInput {
+        id: Some(vrf),
+        tenant: None,
+        name: "lab".to_owned(),
+        rd: None,
+        tags: std::collections::BTreeSet::new(),
+        custom: std::collections::BTreeMap::new(),
+        description: None,
+    };
+    run(&lab.ipam, vec![IpamCommand::CreateVrf(input)]).await;
+    run(
+        &lab.ipam,
+        vec![IpamCommand::CreatePrefix(prefix(Some(vrf), "192.0.0.0/16"))],
+    )
+    .await;
+    lab.network("192.0.2.0/24").await;
+    lab.actuate().await;
+    lab.actuate().await;
+    let child = lab.state(REVERSE).await;
+    assert_eq!(
+        child.3.as_ref().map(|stamp| stamp.template_name.clone()),
+        Some(name(PARENT)),
+        "the fixture: the child's template is the parent"
+    );
+    let job = lab.open_job(TAKEOVER, PARENT).await;
+    let tenant = lab.default_tenant().await;
+    run(&lab.ipam, vec![Lab::set_default_zone(&tenant, Some(home))]).await;
+    let parent = lab.state(PARENT).await;
+    let report = lab.actuate().await;
+    assert_eq!(lab.state(PARENT).await, parent, "the held zone");
+    assert_eq!(lab.state(REVERSE).await, child, "the zone below it");
+    assert_eq!(report.zones_followed, 0);
+    lab.finish_job(job).await;
+    lab.actuate().await;
+    for apex in [PARENT, REVERSE] {
+        assert_eq!(lab.servers(apex).await, ["ns2.example.test"], "{apex}");
+    }
+}

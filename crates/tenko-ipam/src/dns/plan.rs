@@ -48,6 +48,12 @@
 //! zone was chosen), a reverse zone whose SOA values and name servers still equal the
 //! copied ones follows in the same run; a zone that differs (an operator edited it) stays
 //! as it is.
+//!
+//! A reverse zone that an open takeover or revert job targets is neither adopted nor
+//! follows its template, and its template is not recorded, while the job is open: the job
+//! expects the zone row it read. A zone below it that takes its values from it takes the
+//! values the zone has. The plan lists it in [`DnsPlan::held`]; the first plan after the
+//! job is final writes what was left out.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -57,7 +63,7 @@ use std::{
 use serde::{Deserialize, Serialize};
 
 use tenko_core::{
-    AddressId, JobId, PrefixId, Revision, TenantId, VrfId,
+    AddressId, JobId, ObjectRef, PrefixId, Revision, TenantId, VrfId,
     codec::{encode_key, from_cbor},
     dns::{
         DnsName, Origin, Rdata, RecordData, RrSet, RrSetKey, Rtype, ScopeName, SerialPolicy,
@@ -336,6 +342,9 @@ pub struct DnsPlan {
     /// Templates to record without a zone change: reverse zones in step with their
     /// template.
     pub stamps: Vec<(ZoneId, ReverseTemplate)>,
+    /// Reverse zones left as they are because an open takeover or revert job targets them,
+    /// with that job.
+    pub held: BTreeMap<DnsName, JobId>,
 }
 
 impl DnsPlan {
@@ -586,6 +595,8 @@ impl World {
 fn follow_templates(
     world: &World,
     frozen: &BTreeSet<ZoneId>,
+    jobs: &BTreeMap<ObjectRef, JobId>,
+    held: &mut BTreeMap<DnsName, JobId>,
 ) -> (Vec<ZoneFollow>, Vec<(ZoneId, ReverseTemplate)>) {
     let mut follow = Vec::new();
     let mut stamps = Vec::new();
@@ -619,10 +630,17 @@ fn follow_templates(
         };
         let current_ns = sorted(&info.name_servers);
         let stamp = world.templates.get(&info.zone.id);
-        if info.zone.soa == want.soa && current_ns == want.name_servers {
-            if stamp != Some(&want) {
-                stamps.push((info.zone.id, want));
-            }
+        let in_step = info.zone.soa == want.soa && current_ns == want.name_servers;
+        if in_step && stamp == Some(&want) {
+            continue;
+        }
+        // Before its values are planned, so a zone below it takes the values it has.
+        if let Some(job) = jobs.get(&ObjectRef::from(info.zone.id)) {
+            held.insert(info.zone.name.clone(), *job);
+            continue;
+        }
+        if in_step {
+            stamps.push((info.zone.id, want));
             continue;
         }
         // A zone never recorded (kept before templates were, or adopted with other
@@ -746,6 +764,7 @@ pub(crate) fn plan_world(
         revision: view.revision(),
         ..DnsPlan::default()
     };
+    let jobs = crate::takeover::open_job_targets(view)?;
 
     // 1. Reverse zones of the managed prefixes, first owner by network.
     let owners = owners(world);
@@ -768,6 +787,10 @@ pub(crate) fn plan_world(
                                 .any(|zone| zone.name() == name)
                     });
                 if info.zone.reverse_of != Some(*prefix_id) && !taken {
+                    if let Some(job) = jobs.get(&ObjectRef::from(info.zone.id)) {
+                        out.held.insert(name.clone(), *job);
+                        continue;
+                    }
                     out.adopt.push(ZoneAdopt {
                         zone: info.zone.id,
                         name: name.clone(),
@@ -813,7 +836,7 @@ pub(crate) fn plan_world(
             });
         }
     }
-    (out.follow, out.stamps) = follow_templates(world, &frozen);
+    (out.follow, out.stamps) = follow_templates(world, &frozen, &jobs, &mut out.held);
 
     // 2. RFC 2317: the delegation and one CNAME per address in the parent, for the
     // classless zones of managed prefixes; an address in two blocks gets the most specific.

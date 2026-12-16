@@ -163,7 +163,8 @@ impl DnsActuator {
 
     /// Plans and writes: the reverse zones to create and adopt first, then, planned again
     /// over them, the reverse zones that follow their template and the RRset changes of
-    /// every zone. A failed zone is reported and the others go on. With `fence`, the RRset
+    /// every zone. A zone the plan holds for an open takeover job is logged once per run
+    /// and not reported. A failed zone is reported and the others go on. With `fence`, the RRset
     /// changes, the name servers and the templates commit only while the leader epoch is
     /// still that value; the zone creations and the zone row changes are not fenced.
     ///
@@ -188,6 +189,9 @@ impl DnsActuator {
         } else {
             first
         };
+        for (zone, job) in &planned.held {
+            tracing::info!(%zone, %job, "the DNS actuator leaves a reverse zone an open takeover job targets as it is");
+        }
         self.follow(cx, &planned, fence, &mut report).await;
         self.write(cx, &planned.batches, fence, &mut report).await;
         Ok(report)
