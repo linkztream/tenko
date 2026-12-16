@@ -485,6 +485,17 @@ fn compose_removal(
 }
 
 impl AuthService {
+    /// The rows not in force that a removal deletes with it: none below the disk's margin,
+    /// where the store lets a batch through only with a record of at most 1 KiB. They are not
+    /// in force either way and go with a removal once there is room.
+    fn dead_rows(&self, read: &GrantRead) -> Vec<usize> {
+        if *self.store.pressure().borrow() == tenko_store::Pressure::Normal {
+            read.dead()
+        } else {
+            Vec::new()
+        }
+    }
+
     /// The anchors of the object a rule names, through `view`.
     fn rule_anchors(&self, view: &dyn ReadView, rule: &ScopeRule) -> Option<Anchors> {
         self.scope.anchors_in(view, &rule_object(rule))
@@ -775,7 +786,7 @@ impl AuthService {
         }
         let tops = [target];
         let descendants = read.descendants(&tops);
-        let dead = read.dead();
+        let dead = self.dead_rows(&read);
         let subjects: BTreeSet<UserId> = tops
             .iter()
             .chain(&descendants)
@@ -1363,7 +1374,7 @@ impl AuthService {
             .map(|(at, _)| at)
             .collect();
         let descendants = read.descendants(&tops);
-        let dead = read.dead();
+        let dead = self.dead_rows(&read);
         compose_removal(
             &read,
             batch,

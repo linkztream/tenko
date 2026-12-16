@@ -8,7 +8,9 @@ use std::{fs, net::IpAddr, ops::RangeInclusive, sync::Arc, time::Duration};
 use argon2::{Algorithm, Argon2, Params, PasswordHasher, Version};
 use tenko_auth::{
     AuthError, LoginOutcome, NewSession,
-    model::{ALARMS, KNOWN_DEVICES, LOCKS, SESSIONS, USERS, UserRecord},
+    model::{
+        ALARMS, GRANTS, GrantId, GrantRecord, KNOWN_DEVICES, LOCKS, SESSIONS, USERS, UserRecord,
+    },
     password::{hash::PasswordHash, policy::normalize},
     roles::RoleName,
     service::{
@@ -680,5 +682,87 @@ async fn below_the_margin_a_refused_grant_is_not_stored_and_leaves_the_failures_
         failures + 1,
         "and is recorded"
     );
+    env.store.shutdown().await.expect("shutdown");
+}
+
+/// Below the margin a removal deletes and names no grant row that is not in force, so that
+/// its record stays within the 1 KiB the margin lets through. A revoke of a grant with three
+/// grants under it frees more than its record takes and passes, as it did before rows could
+/// be dead, also with twenty dead rows stored (from eleven on, their names made the record
+/// too large). The rows go with a removal once the room is back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn below_the_margin_a_revoke_passes_and_leaves_the_rows_not_in_force() {
+    let (env, _) = installed().await;
+    env.service.set_anchor_resolver(Arc::new(OneVrf));
+    // The administrator with a passkey's strength, which every grant write needs.
+    let admin_ctx = RequestCtx::new(Principal::User {
+        id: admin(&env).await.id,
+        session: tenko_core::SessionId::generate(),
+        strength: tenko_core::AuthStrength::Passkey,
+        delegation: None,
+    })
+    .at(env.now());
+    let subject = env.add_admin("dana", "copper meadow signal 7305").await;
+    let grant = GrantCreate {
+        subject,
+        role: RoleName::Viewer,
+        scope: ScopeRule::Vrf(VRF),
+        delegable: true,
+    };
+    let row = |parent: GrantId| GrantRecord {
+        id: GrantId::generate(),
+        subject,
+        role: RoleName::Viewer,
+        scope: ScopeRule::Vrf(VRF),
+        delegable: false,
+        granted_by: Some(subject),
+        granted_at: env.now(),
+        parent: Some(parent),
+    };
+    let held = env
+        .service
+        .create_grant(&admin_ctx, &grant)
+        .await
+        .expect("a grant");
+    let under: Vec<GrantRecord> = (0..3).map(|_| row(held.id)).collect();
+    let dead: Vec<GrantRecord> = (0..20).map(|_| row(GrantId::generate())).collect();
+    let mut batch = WriteBatch::new(Principal::system(SystemComponent::Auth), env.now());
+    for row in under.iter().chain(&dead) {
+        batch.put_typed(&GRANTS, &row.id, row).expect("encode");
+    }
+    env.store.propose(batch).await.expect("the rows");
+    let stored = async || -> Vec<GrantId> {
+        rows(&env, &GRANTS)
+            .await
+            .into_iter()
+            .map(|row| row.id)
+            .collect()
+    };
+
+    below_the_margin(&env).await;
+    let revoked = env
+        .service
+        .revoke_grant(&admin_ctx, held.id)
+        .await
+        .expect("the revoke passes below the margin");
+    assert_eq!(revoked.revoked.len(), 4);
+    let left = stored().await;
+    assert_eq!(
+        left,
+        dead.iter().map(|row| row.id).collect::<Vec<_>>(),
+        "the ended grants are deleted, and below the margin no dead row"
+    );
+
+    room(&env).await;
+    let other = env
+        .service
+        .create_grant(&admin_ctx, &grant)
+        .await
+        .expect("another grant");
+    env.service
+        .revoke_grant(&admin_ctx, other.id)
+        .await
+        .expect("a revoke with room");
+    assert!(stored().await.is_empty(), "with room the dead rows go");
     env.store.shutdown().await.expect("shutdown");
 }
