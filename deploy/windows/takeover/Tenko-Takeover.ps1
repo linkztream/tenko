@@ -124,7 +124,7 @@ $script:TkSignatureMarker = '# SIG # Begin signature block'
 $script:TkCodeContext = 'tenko-takeover-approval-v1'
 $script:TkCollectContext = 'tenko-takeover-collect-v1'
 $script:TkAlphabet = '0123456789ABCDEFGHJKMNPQRSTVWXYZ'
-$script:TkUuidPattern = '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+$script:TkUuidPattern = '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\z'
 $script:TkSessionPattern = '^tnka_[A-Za-z0-9_\-]{16,123}$'
 $script:TkTokenPattern = '^tnk[cb]?_[A-Za-z0-9_\-]{16,123}$'
 $script:TkLabelPattern = '^(?!-)[a-z0-9-]{1,63}(?<!-)$'
@@ -4246,12 +4246,12 @@ function Get-TkWindowPage {
             })
         $lines.Add("   $($cidr.PadRight(17)) $($holders -join ', ')")
     }
-    $lines.Add("Tenko runs on $node. It may serve other networks too; those are NOT part of this run.")
+    $lines.Add("Tenko runs on $node. Its other networks are NOT part of this run.")
     $lines.Add('DHCPServer "Running" does not mean that Windows serves: the bindings decide.')
     $lines.Add('A. ALWAYS FIRST: RUN THE SCRIPT AGAIN. It reads both sides, decides and acts.')
     $lines.Add("   On $admin as a Domain Admin, PowerShell as administrator, paste the")
     $lines.Add('   start line of Start-Tenko.txt; it checks and runs Tenko-Takeover.ps1.')
-    $lines.Add("   $admin lost: on another domain computer, script $version from Tenko's release page.")
+    $lines.Add("   Machine lost: another domain computer, script $version from Tenko's release page.")
     $lines.Add('   Get-FileHash Tenko-Takeover.ps1 must show this SHA-256, else do not run it:')
     $lines.Add("     $hash")
     $lines.Add("   Then: Tenko-Takeover.ps1 -TakeOver $($d.run)")
@@ -4262,7 +4262,7 @@ function Get-TkWindowPage {
     $lines.Add('   or cannot reach Tenko, or says that Tenko serves.')
     $lines.Add('   Only some clients or some networks fail: call.')
     $lines.Add('B. BY HAND: RENEW FAILS IN EVERY NETWORK AND THE SCRIPT DOES NOT HELP. Start at B1.')
-    $lines.Add("B1 Stop Tenko's DHCP: it stops for EVERY network on $node. Call first. No answer: go on")
+    $lines.Add("B1 Stop Tenko's DHCP, for EVERY network on $node. Call first. No answer: go on")
     $lines.Add("   only if renew fails in Tenko's other networks too; else change nothing, keep calling.")
     $lines.Add("   A Linux node: on $nodeHost as root (console or SSH):")
     $lines.Add('     sudo /usr/local/sbin/tenko dhcp shutdown')
@@ -4308,7 +4308,7 @@ function Save-TkRestoreValue {
             Exit-TkTakeover 2 "$($read.Why); the window's jobs are canceled and Windows serves: fix it on that server, then a person replaces the window in Tenko (the run's page) and runs the script again" -Named
         }
         $start = [string](Invoke-TkRemote -Server $server.name -Name ReadDhcpService | Select-Object -Last 1 | ForEach-Object { $_.Start })
-        if ($start -cnotmatch '^[A-Za-z]{1,32}$') { throw "$($server.name) names its DHCP Server service's start type in a form the script does not know" }
+        if ($start -cnotmatch '^[A-Za-z]{1,32}\z') { throw "$($server.name) names its DHCP Server service's start type in a form the script does not know" }
         $parsed = $null
         if (-not [System.Net.IPAddress]::TryParse([string]$server.address, [ref]$parsed) -or $parsed.ToString() -cne [string]$server.address) { throw "the recorded address of $($server.name) is not an address of its exact form" }
         if (-not $fixed) { $State.Data.values["w.bindings.$($server.name)"] = [ordered]@{ bound = $read.Bound; address = $server.address; start_type = $start } }

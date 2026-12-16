@@ -194,6 +194,17 @@ Describe 'The page of the DHCP window' {
         $b2 | Should -BeGreaterThan $proof
     }
 
+    It 'keeps its width with a node name of 15 characters, whatever machine runs the script' {
+        $state = Get-PageState
+        $state.Data.tenko.node = 'n' * 15
+        $page = @(Get-TkWindowPage -State $state -Stamp '20261216T220512Z')
+        @($page | Where-Object { $_.Length -gt 90 }) | Should -BeNullOrEmpty
+        @($page | Where-Object { $_ -match 'n{15}' }).Count | Should -Be 2
+        # The longest computer name and the longest version of a release, on the lines that hold them.
+        $machine = [System.Environment]::MachineName
+        foreach ($line in @($page | Where-Object { $_.Contains($machine) })) { $line.Replace($machine, 'm' * 15).Length | Should -BeLessOrEqual 90 }
+    }
+
     It 'puts a command that carries a long name on a line of its own' {
         $long = 'dhcp1.' + ('a' * 60) + '.' + ('b' * 40) + '.example.test'
         $page = @(Get-TkWindowPage -State (Get-PageState -FirstName $long) -Stamp '20261216T220512Z')

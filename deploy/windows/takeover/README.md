@@ -322,12 +322,12 @@ Run <run>, window <window>, script <version>
 CALL WHEN UNSURE, AND CHANGE NOTHING: <name>, phone <phone>.
 Networks, with the Windows DHCP servers that served them before the window:
    <network>    <SERVER> <the server's address on the interface that serves it>
-Tenko runs on <node>. It may serve other networks too; those are NOT part of this run.
+Tenko runs on <node>. Its other networks are NOT part of this run.
 DHCPServer "Running" does not mean that Windows serves: the bindings decide.
 A. ALWAYS FIRST: RUN THE SCRIPT AGAIN. It reads both sides, decides and acts.
    On <this machine> as a Domain Admin, PowerShell as administrator, paste the
    start line of Start-Tenko.txt; it checks and runs Tenko-Takeover.ps1.
-   <this machine> lost: on another domain computer, script <version> from Tenko's release page.
+   Machine lost: another domain computer, script <version> from Tenko's release page.
    Get-FileHash Tenko-Takeover.ps1 must show this SHA-256, else do not run it:
      <the SHA-256 of the running script>
    Then: Tenko-Takeover.ps1 -TakeOver <run>
@@ -338,7 +338,7 @@ A. ALWAYS FIRST: RUN THE SCRIPT AGAIN. It reads both sides, decides and acts.
    or cannot reach Tenko, or says that Tenko serves.
    Only some clients or some networks fail: call.
 B. BY HAND: RENEW FAILS IN EVERY NETWORK AND THE SCRIPT DOES NOT HELP. Start at B1.
-B1 Stop Tenko's DHCP: it stops for EVERY network on <node>. Call first. No answer: go on
+B1 Stop Tenko's DHCP, for EVERY network on <node>. Call first. No answer: go on
    only if renew fails in Tenko's other networks too; else change nothing, keep calling.
    A Linux node: on <node's host name> as root (console or SSH):
      sudo /usr/local/sbin/tenko dhcp shutdown
@@ -452,7 +452,7 @@ The finish leaves the role installed because removing it needs a restart of the 
 domain controller, and the script never restarts a server. Remove it when you choose, one
 server at a time, with one restart each:
 
-1. Check first: Tenko answers every scope (no scope listed as unproven); on the server
+1. Check first: Tenko answers every scope; on the server
    `Get-Service DHCPServer | Select-Object Status, StartType` reads `Stopped` and
    `Disabled`; `Get-DhcpServerInDC` does not list it; the database folder, read from the
    registry since the DHCP cmdlets need the running service:
