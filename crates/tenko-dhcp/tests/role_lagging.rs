@@ -72,12 +72,19 @@ impl Store for Failing {
     }
 
     async fn read(&self, consistency: ReadConsistency) -> Result<Arc<dyn ReadView>, StoreError> {
-        let refused = self
-            .refuse
-            .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
-                left.checked_sub(1)
-            })
-            .is_ok();
+        let mut left = self.refuse.load(Ordering::SeqCst);
+        let refused = loop {
+            let Some(next) = left.checked_sub(1) else {
+                break false;
+            };
+            match self
+                .refuse
+                .compare_exchange(left, next, Ordering::SeqCst, Ordering::SeqCst)
+            {
+                Ok(_) => break true,
+                Err(now) => left = now,
+            }
+        };
         if refused {
             return Err(StoreError::Timeout);
         }
