@@ -186,7 +186,9 @@ export function ProvisionDialog(props: {
   const start = async () => {
     setBusy(true);
     setError(null);
-    const request = buildRequest(form, [...acked()]);
+    // The fingerprint binds the start to this preview: a plan that changed since is refused.
+    const fingerprint = preview()?.fingerprint;
+    const request = { ...buildRequest(form, [...acked()]), ...(fingerprint ? { expect_fingerprint: fingerprint } : {}) };
     key = confirmKey(key, request, newIdempotencyKey);
     try {
       const result = await submitProvision(request, key.key);
@@ -197,7 +199,7 @@ export function ProvisionDialog(props: {
       });
       props.onDone(result);
     } catch (err) {
-      if (isApiError(err, "ipam.plan.stale") || isApiError(err, "ipam.plan.unacknowledged")) {
+      if (isApiError(err, "ipam.plan.stale") || isApiError(err, "ipam.plan.unacknowledged") || isApiError(err, "ipam.vlan.plan_changed")) {
         // The data changed since the preview: a new preview, which the person reads again.
         setNote(t("ipam.plan.stale"));
         await runPreview();

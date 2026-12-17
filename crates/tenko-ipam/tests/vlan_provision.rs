@@ -83,7 +83,7 @@ impl World {
         request: &VlanProvisionRequest,
         cx: &RequestCtx,
     ) -> Result<tenko_ipam::vlan::VlanProvisionSubmitted, tenko_ipam::IpamError> {
-        provision::submit(&self.service, &self.controllers, request, cx).await
+        provision::submit(&self.service, &self.controllers, request, cx, &|_| Ok(())).await
     }
 
     async fn drive(&self, job: JobId) -> tenko_jobs::Job {
@@ -122,6 +122,7 @@ fn request(vid: u16, cidr: Option<&str>) -> VlanProvisionRequest {
         network_name: None,
         dhcp_relay: vec!["192.0.2.53".parse().expect("ip")],
         acknowledge: Vec::new(),
+        expect_fingerprint: None,
     }
 }
 
@@ -659,4 +660,339 @@ async fn the_write_is_undone_when_a_later_step_fails() {
     );
     let failed = handler.compensate(&[], Some(&output), &cx).await;
     assert_eq!(failed, Err(tenko_jobs::StepError::NotCompensable));
+}
+
+/// VLAN 70 "IoT" in IPAM; the controller has a network "Cameras" on VLAN 70. The request
+/// pushes the VLAN to the controller, renaming that network, with the warning acknowledged.
+async fn overwrite_world() -> (
+    World,
+    MemoryControllers,
+    tenko_core::ConnectorId,
+    VlanProvisionRequest,
+) {
+    let controller = MemoryController::new("lab");
+    let id = controller.info.id;
+    let memory = MemoryControllers::new(vec![controller]);
+    memory.update(id, |c| {
+        c.networks
+            .push(tenko_ipam::vlan::controllers::ControllerNetwork {
+                id: "net-70".to_owned(),
+                name: "Cameras".to_owned(),
+                vlan: Some(70),
+                subnet: None,
+                management: false,
+                dhcp: None,
+            });
+    });
+    let world = World::new(Some(memory.clone()));
+    let vlan = VlanId::generate();
+    run(
+        &world.service,
+        vec![IpamCommand::CreateVlan(tenko_ipam::command::VlanInput {
+            id: Some(vlan),
+            vid: 70,
+            vni: None,
+            name: "IoT".to_owned(),
+            site: None,
+            status: None,
+            tags: BTreeSet::new(),
+            custom: std::collections::BTreeMap::new(),
+            description: None,
+        })],
+    )
+    .await;
+    let push = VlanProvisionRequest {
+        vlan: Some(vlan),
+        create: None,
+        acknowledge: vec![codes::NETWORK_CHANGES.to_owned()],
+        ..request(0, None)
+    };
+    (world, memory, id, push)
+}
+
+fn confirming(request: &VlanProvisionRequest, fingerprint: &str) -> VlanProvisionRequest {
+    VlanProvisionRequest {
+        expect_fingerprint: Some(fingerprint.to_owned()),
+        ..request.clone()
+    }
+}
+
+fn rename_on_controller(
+    memory: &MemoryControllers,
+    id: tenko_core::ConnectorId,
+    vid: u16,
+    name: &str,
+) {
+    memory.update(id, |c| {
+        if let Some(network) = c.networks.iter_mut().find(|n| n.vlan == Some(vid)) {
+            network.name = name.to_owned();
+        }
+    });
+}
+
+fn network_name(memory: &MemoryControllers, vid: u16) -> Option<String> {
+    memory.snapshot()[0]
+        .networks
+        .iter()
+        .find(|n| n.vlan == Some(vid))
+        .map(|n| n.name.clone())
+}
+
+#[tokio::test]
+async fn a_submit_runs_what_was_previewed_or_nothing() {
+    let (world, memory, id, push) = overwrite_world().await;
+    let seen = world.preview(&push).await.expect("preview");
+    assert_eq!(seen.controller.mode, ControllerMode::Automatic);
+    assert_eq!(seen.fingerprint.len(), 32, "{}", seen.fingerprint);
+
+    // Somebody repairs the network by hand after the preview.
+    rename_on_controller(&memory, id, 70, "Manual repair");
+    let refused = world
+        .submit(&confirming(&push, &seen.fingerprint), &person())
+        .await
+        .expect_err("the plan changed");
+    assert_eq!(refused.code_str(), codes::PLAN_CHANGED);
+    assert_eq!(refused.coded().status, 409);
+    assert!(!refused.coded().params.contains_key("fingerprint"));
+    let line = refused
+        .coded()
+        .errors
+        .iter()
+        .find(|e| e.field == "networks/vlan-70/name")
+        .expect("the changed line");
+    assert_eq!(line.params["path"], "networks/vlan-70/name");
+    assert_eq!(line.params["now"], "Manual repair");
+    assert_eq!(line.params["wanted"], "IoT");
+    assert!(
+        !memory
+            .calls()
+            .iter()
+            .any(|c| matches!(c, Call::Apply { .. })),
+        "nothing was written"
+    );
+    assert_eq!(network_name(&memory, 70).as_deref(), Some("Manual repair"));
+
+    // A new preview, confirmed, runs.
+    let again = world.preview(&push).await.expect("preview again");
+    assert_ne!(again.fingerprint, seen.fingerprint);
+    let submitted = world
+        .submit(&confirming(&push, &again.fingerprint), &person())
+        .await
+        .expect("submit");
+    assert_eq!(
+        world.drive(submitted.job_id).await.state,
+        JobState::Succeeded
+    );
+    assert_eq!(network_name(&memory, 70).as_deref(), Some("IoT"));
+}
+
+#[tokio::test]
+async fn an_overwrite_needs_the_fingerprint_besides_the_acknowledgment() {
+    let (world, memory, _, push) = overwrite_world().await;
+    let refused = world
+        .submit(&push, &person())
+        .await
+        .expect_err("no fingerprint");
+    assert_eq!(refused.code_str(), codes::FINGERPRINT_REQUIRED);
+    assert_eq!(refused.coded().status, 422);
+    assert!(
+        !memory
+            .calls()
+            .iter()
+            .any(|c| matches!(c, Call::Apply { .. }))
+    );
+
+    // The fingerprint does not replace the acknowledgment either.
+    let seen = world.preview(&push).await.expect("preview");
+    let unacknowledged = VlanProvisionRequest {
+        acknowledge: Vec::new(),
+        ..confirming(&push, &seen.fingerprint)
+    };
+    assert_eq!(
+        world
+            .submit(&unacknowledged, &person())
+            .await
+            .expect_err("unacknowledged")
+            .code_str(),
+        "ipam.plan.unacknowledged"
+    );
+    // The warnings and their prose are not part of the fingerprint.
+    let bare = world
+        .preview(&VlanProvisionRequest {
+            acknowledge: Vec::new(),
+            ..push.clone()
+        })
+        .await
+        .expect("preview");
+    assert_eq!(bare.fingerprint, seen.fingerprint);
+    assert_eq!(bare.unacknowledged, [codes::NETWORK_CHANGES]);
+
+    // A request that only creates needs no fingerprint.
+    let submitted = world
+        .submit(&request(71, None), &person())
+        .await
+        .expect("create without a fingerprint");
+    assert_eq!(
+        world.drive(submitted.job_id).await.state,
+        JobState::Succeeded
+    );
+}
+
+#[tokio::test]
+async fn the_fingerprint_is_stable_and_ignores_other_objects() {
+    let (world, memory, id, push) = overwrite_world().await;
+    let seen = world.preview(&push).await.expect("preview");
+    assert_eq!(
+        world.preview(&push).await.expect("again").fingerprint,
+        seen.fingerprint
+    );
+    // A create computes new identifiers every time; its fingerprint stays the same, also
+    // in another service over the same controllers (as after a restart).
+    let create = request(72, Some("198.51.100.0/24"));
+    let first = world.preview(&create).await.expect("preview");
+    let other = World::new(Some(memory.clone()));
+    let second = other.preview(&create).await.expect("preview");
+    assert_ne!(first.vlan.id, second.vlan.id);
+    assert_eq!(first.fingerprint, second.fingerprint);
+
+    // Another network on the controller and another VLAN in IPAM change nothing.
+    memory.update(id, |c| {
+        c.networks
+            .push(tenko_ipam::vlan::controllers::ControllerNetwork {
+                id: "net-73".to_owned(),
+                name: "Guests".to_owned(),
+                vlan: Some(73),
+                subnet: None,
+                management: false,
+                dhcp: None,
+            });
+    });
+    run(
+        &world.service,
+        vec![IpamCommand::CreateVlan(tenko_ipam::command::VlanInput {
+            id: None,
+            vid: 74,
+            vni: None,
+            name: "Printers".to_owned(),
+            site: None,
+            status: None,
+            tags: BTreeSet::new(),
+            custom: std::collections::BTreeMap::new(),
+            description: None,
+        })],
+    )
+    .await;
+    let submitted = world
+        .submit(&confirming(&push, &seen.fingerprint), &person())
+        .await
+        .expect("submit");
+    assert_eq!(
+        world.drive(submitted.job_id).await.state,
+        JobState::Succeeded
+    );
+}
+
+#[tokio::test]
+async fn a_change_already_made_by_hand_refuses_the_old_fingerprint() {
+    let (world, memory, id, push) = overwrite_world().await;
+    let seen = world.preview(&push).await.expect("preview");
+    rename_on_controller(&memory, id, 70, "IoT");
+    let refused = world
+        .submit(&confirming(&push, &seen.fingerprint), &person())
+        .await
+        .expect_err("the plan changed");
+    assert_eq!(refused.code_str(), codes::PLAN_CHANGED);
+    assert_eq!(refused.coded().params["mode"], "unchanged");
+    let again = world.preview(&push).await.expect("preview again");
+    assert_eq!(again.controller.mode, ControllerMode::Unchanged);
+    assert!(again.controller.diff.is_empty());
+}
+
+#[tokio::test]
+async fn a_change_of_the_vlan_in_ipam_refuses_the_old_fingerprint() {
+    let (world, _, _, push) = overwrite_world().await;
+    // The network name is fixed, so only IPAM's part of the plan changes.
+    let push = VlanProvisionRequest {
+        network_name: Some("IoT".to_owned()),
+        ..push
+    };
+    let seen = world.preview(&push).await.expect("preview");
+    run(
+        &world.service,
+        vec![IpamCommand::UpdateVlan(tenko_ipam::command::UpdateVlan {
+            id: push.vlan.expect("vlan"),
+            expected: None,
+            patch: tenko_ipam::command::VlanPatch {
+                name: Some("Things".to_owned()),
+                ..tenko_ipam::command::VlanPatch::default()
+            },
+        })],
+    )
+    .await;
+    let again = world.preview(&push).await.expect("preview again");
+    assert_eq!(again.controller.diff, seen.controller.diff);
+    let refused = world
+        .submit(&confirming(&push, &seen.fingerprint), &person())
+        .await
+        .expect_err("the VLAN was renamed");
+    assert_eq!(refused.code_str(), codes::PLAN_CHANGED);
+    assert_eq!(refused.coded().params["name"], "Things");
+}
+
+#[tokio::test]
+async fn a_network_step_that_turned_manual_refuses_and_a_new_preview_runs() {
+    let (world, memory, id, push) = overwrite_world().await;
+    let seen = world.preview(&push).await.expect("preview");
+    memory.update(id, |c| c.info.writes_enabled = false);
+    let refused = world
+        .submit(&confirming(&push, &seen.fingerprint), &person())
+        .await
+        .expect_err("the step is manual now");
+    assert_eq!(refused.code_str(), codes::PLAN_CHANGED);
+    assert_eq!(refused.coded().params["mode"], "manual");
+    let again = world.preview(&push).await.expect("preview again");
+    let confirmed = VlanProvisionRequest {
+        acknowledge: again.unacknowledged.clone(),
+        ..confirming(&push, &again.fingerprint)
+    };
+    world
+        .submit(&confirmed, &person())
+        .await
+        .expect("a manual step needs no write");
+}
+
+#[tokio::test]
+async fn a_repeated_key_answers_the_first_job_after_the_controller_changed() {
+    let (world, memory, id, push) = overwrite_world().await;
+    let seen = world.preview(&push).await.expect("preview");
+    let mut cx = person();
+    cx.idempotency = Some(tenko_core::IdempotencyKey::new("vlan-key-70").expect("key"));
+    let confirmed = confirming(&push, &seen.fingerprint);
+    let first = world.submit(&confirmed, &cx).await.expect("submit");
+    rename_on_controller(&memory, id, 70, "Manual repair");
+    let again = world.submit(&confirmed, &cx).await.expect("replay");
+    assert!(again.replayed);
+    assert_eq!(again.job_id, first.job_id);
+}
+
+#[tokio::test]
+async fn the_submit_asks_for_the_controller_it_writes_through() {
+    let (world, _, id, push) = overwrite_world().await;
+    let seen = world.preview(&push).await.expect("preview");
+    let asked = std::sync::Mutex::new(Vec::new());
+    let refuse = |info: &tenko_ipam::vlan::ControllerInfo| {
+        asked.lock().expect("lock").push(info.id);
+        Err(CodedError::new("auth.forbidden", 403, "no"))
+    };
+    let refused = provision::submit(
+        &world.service,
+        &world.controllers,
+        &confirming(&push, &seen.fingerprint),
+        &person(),
+        &refuse,
+    )
+    .await
+    .expect_err("refused");
+    assert_eq!(refused.code_str(), "auth.forbidden");
+    assert_eq!(*asked.lock().expect("lock"), [id]);
 }

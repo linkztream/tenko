@@ -42699,7 +42699,7 @@
             }
           },
           "409": {
-            "description": "A warning needs an acknowledgment (`ipam.plan.unacknowledged`), the VLAN id exists at the site (`ipam.vlan.duplicate`), the network overlaps (`ipam.prefix.overlap`), the connector is disabled (`ipam.vlan.controller_disabled`) or a guardrail refuses (`connect.guardrail.protected_vlan`)",
+            "description": "The plan changed since the confirmed preview (`ipam.vlan.plan_changed`), a warning needs an acknowledgment (`ipam.plan.unacknowledged`), the VLAN id exists at the site (`ipam.vlan.duplicate`), the network overlaps (`ipam.prefix.overlap`), the connector is disabled (`ipam.vlan.controller_disabled`) or a guardrail refuses (`connect.guardrail.protected_vlan`)",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -42709,7 +42709,7 @@
             }
           },
           "422": {
-            "description": "The idempotency key was used for another provision (`ipam.idempotency_mismatch`)",
+            "description": "The write changes a network the controller has and the request names no `expect_fingerprint` (`ipam.vlan.fingerprint_required`), or the idempotency key was used for another provision (`ipam.idempotency_mismatch`)",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -92623,6 +92623,10 @@
             "$ref": "#/components/schemas/ControllerPreview",
             "description": "The network step."
           },
+          "fingerprint": {
+            "type": "string",
+            "description": "Fingerprint of what would run: the VLAN, the network, the controller and its mode,\nthe step kinds and the diff. A submit with it as `expect_fingerprint` runs this plan\nor nothing."
+          },
           "plan": {
             "oneOf": [
               {
@@ -92711,6 +92715,13 @@
               "type": "string"
             },
             "description": "DHCP relay targets of the network (Tenko serves DHCP); the controller's DHCP is off\nwhen empty."
+          },
+          "expect_fingerprint": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The `fingerprint` of the preview the caller confirms: a submit whose plan differs\nanswers 409 `ipam.vlan.plan_changed` and starts nothing. Required when the write\nchanges a network the controller has (422 `ipam.vlan.fingerprint_required`)."
           },
           "manual": {
             "type": "boolean",

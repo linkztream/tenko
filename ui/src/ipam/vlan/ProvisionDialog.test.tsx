@@ -460,6 +460,48 @@ describe("errors", () => {
     expect(keys[1]).toBe(keys[0]);
   });
 
+  it("sends the preview's fingerprint and previews again when the plan changed since", async () => {
+    const vlan = { id: "0190d1c2-0000-7000-8000-0000000400b1", vid: 60, name: "Guests", existing: false, status: "planned" as const };
+    const info = { id: "0190d1c2-0000-7000-8000-00000c0000b1", name: CONTROLLER, plugin: "unifi", enabled: true, writes_enabled: true };
+    let previews = 0;
+    const answer = (): VlanProvisionPreview => ({
+      vlan,
+      controller: { mode: "automatic", connector: info, network: { vid: 60, name: "Guests" }, diff: [{ path: "networks/vlan-60/name", after: "Guests" }] },
+      steps: [{ kind: "l2.network", step_kind: "ipam.vlan.controller", automatic: true, text: "Network", params: { vid: "60", name: "Guests" } }],
+      base_revision: 1,
+      fingerprint: `fp-${previews}`,
+    });
+    const starts: (string | undefined)[] = [];
+    server.use(
+      http.post("/api/v1/vlans/provision", async ({ request }) => {
+        if (new URL(request.url).searchParams.get("dry_run") === "true") {
+          previews += 1;
+          return HttpResponse.json(answer());
+        }
+        starts.push(((await request.json()) as { expect_fingerprint?: string }).expect_fingerprint);
+        if (starts.length === 1) {
+          return HttpResponse.json(
+            { code: "ipam.vlan.plan_changed", status: 409, title: "Conflict", detail: "changed", params: {} },
+            { status: 409, headers: { "content-type": "application/problem+json" } },
+          );
+        }
+        const submitted: VlanProvisionSubmitted = { job_id: "0190d1c2-0000-7000-8000-0000000900b1", vlan: vlan.id, preview: answer(), replayed: false };
+        return HttpResponse.json(submitted, { status: 202 });
+      }),
+    );
+    const { done } = open();
+    const dlg = await dialog();
+    fillNew({ cidr: null });
+    await preview();
+    click("vlan-provision-confirm");
+    expect(await within(dlg).findByText("The data changed since the preview. This is a new preview.")).toBeTruthy();
+    expect(done).not.toHaveBeenCalled();
+    await waitFor(() => expect(confirm().disabled).toBe(false));
+    click("vlan-provision-confirm");
+    await waitFor(() => expect(done).toHaveBeenCalledTimes(1));
+    expect(starts).toEqual(["fp-1", "fp-2"]);
+  });
+
   it("previews again, with a note, when the data changed since the preview", async () => {
     let refused = false;
     server.use(

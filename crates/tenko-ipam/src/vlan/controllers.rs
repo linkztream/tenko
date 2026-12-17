@@ -40,6 +40,10 @@ use tenko_core::{
 };
 use utoipa::ToSchema;
 
+/// Asks whether the request may write through a controller (`Execute` on the connector);
+/// the refusal is the caller's coded error.
+pub type AuthorizeController<'a> = &'a (dyn Fn(&ControllerInfo) -> Result<(), CodedError> + Sync);
+
 /// A connector instance that can act as a network controller.
 #[allow(
     clippy::struct_excessive_bools,

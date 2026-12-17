@@ -6,7 +6,7 @@
 //! | Endpoint | Success | Errors |
 //! |---|---|---|
 //! | `POST /vlans/provision?dry_run=true` | 200 [`VlanProvisionPreview`] | 400, 403, 404, 409, 502, 503 |
-//! | `POST /vlans/provision` | 202 [`VlanProvisionSubmitted`]: one background job | 400, 403, 404, 409 `ipam.plan.unacknowledged`, 422, 502, 503 |
+//! | `POST /vlans/provision` | 202 [`VlanProvisionSubmitted`]: one background job | 400, 403, 404, 409 `ipam.vlan.plan_changed`, 409 `ipam.plan.unacknowledged`, 422 `ipam.vlan.fingerprint_required`, 502, 503 |
 //! | `GET /vlans/{id}/prefixes` | 200 page of the prefixes linked to the VLAN | 400, 403, 404 |
 //!
 //! A provision creates a VLAN (or names an existing one), optionally a network prefix for
@@ -15,9 +15,15 @@
 //! job a dry run, the write and a read-back that must show no difference), or as a manual
 //! step when no controller is configured, writes are off for it (TGL-20) or the request
 //! says `manual`. The preview shows the IPAM plan, the controller's diff and the steps; a
-//! submit computes it again (it does not take the client's copy), refuses while a warning
-//! that needs an acknowledgment is not listed in `acknowledge`, and starts the job, which
-//! then appears in `GET /jobs`. The guardrails of the connector host refuse the management
+//! submit computes it again (it does not take the client's copy) and runs what was
+//! previewed or nothing: with the preview's `fingerprint` as `expect_fingerprint` a plan
+//! that changed since answers 409 `ipam.vlan.plan_changed` with one entry per line of the
+//! plan now (`path`, `now`, `wanted`) and no fingerprint, so the caller previews again. A
+//! write that changes a network the controller has needs that fingerprint: without it the
+//! answer is 422 `ipam.vlan.fingerprint_required`, also when `ipam.vlan.network_changes`
+//! is acknowledged. A request that only creates may leave it out. The submit then refuses
+//! while a warning that needs an acknowledgment is not listed in `acknowledge`, and starts
+//! the job, which then appears in `GET /jobs`. The guardrails of the connector host refuse the management
 //! VLAN with 409 `connect.guardrail.protected_vlan`. The rules are documented in
 //! `tenko_ipam::vlan`.
 //!
@@ -37,7 +43,8 @@
 //! With an [`Authorizer`](tenko_core::Authorizer) in the state, a provision needs
 //! [`Action::Create`] on VLANs for a new VLAN or [`Action::Update`] on the named VLAN,
 //! [`Action::Create`] on prefixes when it creates one and, for a submit,
-//! [`Action::Execute`] on jobs and on the connector it names; a principal whose writes are
+//! [`Action::Execute`] on jobs, on the connector it names and on the connector the job
+//! runs through when the request names none; a principal whose writes are
 //! limited to a scope is refused (the network controller is global-only in Phase 1). The
 //! prefix list needs [`Action::Read`] on the VLAN and lists the prefixes the principal
 //! reads.
@@ -183,8 +190,8 @@ fn check(
         (status = 400, description = "Invalid request (`ipam.vlan.invalid_request`, `ipam.validation`, `sys.invalid_request`, `sys.invalid_query`)", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 403, description = "Not allowed, or writes through the connector are off (`connect.writes_disabled`)", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 404, description = "The VLAN does not exist (`ipam.not_found`) or the connector is not a network controller (`ipam.vlan.controller_unknown`)", body = ProblemDetails, content_type = "application/problem+json"),
-        (status = 409, description = "A warning needs an acknowledgment (`ipam.plan.unacknowledged`), the VLAN id exists at the site (`ipam.vlan.duplicate`), the network overlaps (`ipam.prefix.overlap`), the connector is disabled (`ipam.vlan.controller_disabled`) or a guardrail refuses (`connect.guardrail.protected_vlan`)", body = ProblemDetails, content_type = "application/problem+json"),
-        (status = 422, description = "The idempotency key was used for another provision (`ipam.idempotency_mismatch`)", body = ProblemDetails, content_type = "application/problem+json"),
+        (status = 409, description = "The plan changed since the confirmed preview (`ipam.vlan.plan_changed`), a warning needs an acknowledgment (`ipam.plan.unacknowledged`), the VLAN id exists at the site (`ipam.vlan.duplicate`), the network overlaps (`ipam.prefix.overlap`), the connector is disabled (`ipam.vlan.controller_disabled`) or a guardrail refuses (`connect.guardrail.protected_vlan`)", body = ProblemDetails, content_type = "application/problem+json"),
+        (status = 422, description = "The write changes a network the controller has and the request names no `expect_fingerprint` (`ipam.vlan.fingerprint_required`), or the idempotency key was used for another provision (`ipam.idempotency_mismatch`)", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 502, description = "The network controller did not answer (`connect.unreachable` and other `connect.*` codes)", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 503, description = "IPAM, the job engine or the network controllers are not configured (`ipam.unavailable`, `ipam.move.no_engine`, `ipam.vlan.controllers_unavailable`)", body = ProblemDetails, content_type = "application/problem+json")
     )
@@ -205,7 +212,13 @@ async fn provision_vlan(
         let preview = provision::preview(&ipam, &controllers, &request, &cx, at_least).await?;
         return Ok((StatusCode::OK, Json(preview)).into_response());
     }
-    let submitted = provision::submit(&ipam, &controllers, &request, &cx).await?;
+    // The submit takes the refusal as the `CodedError` of the controllers' port.
+    #[allow(clippy::result_large_err)]
+    let connector = |info: &tenko_ipam::vlan::ControllerInfo| {
+        authorize(&app, &cx, Action::Execute, ObjectRef::from(info.id))
+            .map_err(|error| error.coded_error().clone())
+    };
+    let submitted = provision::submit(&ipam, &controllers, &request, &cx, &connector).await?;
     Ok((StatusCode::ACCEPTED, Json(submitted)).into_response())
 }
 

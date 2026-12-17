@@ -228,3 +228,99 @@ async fn a_submit_needs_the_right_to_run_jobs() {
         .await
         .assert_problem(403, "auth.forbidden");
 }
+
+/// Allows everything but `Execute` on a connector.
+struct NoConnectors;
+
+impl Authorizer for NoConnectors {
+    fn check(
+        &self,
+        _principal: &tenko_core::Principal,
+        action: tenko_core::Action,
+        object: &tenko_core::ObjectRef,
+    ) -> Result<(), tenko_core::Denied> {
+        if action == tenko_core::Action::Execute && object.kind == tenko_core::ObjectKind::Connector
+        {
+            return Err(tenko_core::Denied {
+                action,
+                object: *object,
+                reason: tenko_core::DenyReason::MissingPermission,
+            });
+        }
+        Ok(())
+    }
+
+    fn scope(
+        &self,
+        _principal: &tenko_core::Principal,
+        _action: tenko_core::Action,
+        _kind: tenko_core::ObjectKind,
+    ) -> tenko_core::ScopeFilter {
+        tenko_core::ScopeFilter::All
+    }
+}
+
+#[tokio::test]
+async fn a_submit_needs_the_right_to_run_the_controller_it_chose() {
+    let state = AppState {
+        authorizer: Some(Arc::new(NoConnectors) as Arc<dyn Authorizer>),
+        ..AppState::default()
+    };
+    let api = Api::new(state, true);
+    // The request names no connector; the only controller is chosen.
+    api.send("POST", "/vlans/provision?dry_run=true", Some(request(30)))
+        .await
+        .assert_json(200);
+    api.send("POST", "/vlans/provision", Some(request(30)))
+        .await
+        .assert_problem(403, "auth.forbidden");
+    assert!(
+        !api.memory
+            .calls()
+            .iter()
+            .any(|c| matches!(c, tenko_ipam::vlan::memory::Call::Apply { .. }))
+    );
+}
+
+#[tokio::test]
+async fn an_overwrite_without_the_preview_fingerprint_is_refused() {
+    let api = Api::new(AppState::default(), true);
+    let id = api.memory.snapshot()[0].info.id;
+    api.memory.update(id, |c| {
+        c.networks
+            .push(tenko_ipam::vlan::controllers::ControllerNetwork {
+                id: "net-30".to_owned(),
+                name: "Cameras".to_owned(),
+                vlan: Some(30),
+                subnet: None,
+                management: false,
+                dhcp: None,
+            });
+    });
+    let mut body = request(30);
+    body["acknowledge"] = json!(["ipam.vlan.network_changes"]);
+    let preview = api
+        .send("POST", "/vlans/provision?dry_run=true", Some(body.clone()))
+        .await;
+    preview.assert_json(200);
+    let fingerprint = preview.body["fingerprint"]
+        .as_str()
+        .expect("fingerprint")
+        .to_owned();
+    let refused = api
+        .send("POST", "/vlans/provision", Some(body.clone()))
+        .await;
+    refused.assert_problem(422, "ipam.vlan.fingerprint_required");
+    api.memory.update(id, |c| {
+        c.networks.last_mut().expect("net").name = "Manual repair".to_owned()
+    });
+    body["expect_fingerprint"] = json!(fingerprint);
+    let changed = api.send("POST", "/vlans/provision", Some(body)).await;
+    changed.assert_problem(409, "ipam.vlan.plan_changed");
+    assert_eq!(
+        changed.body["errors"][0]["params"]["now"], "Manual repair",
+        "{}",
+        changed.body
+    );
+    assert!(changed.body["params"].get("fingerprint").is_none());
+}

@@ -26460,6 +26460,12 @@ export interface components {
             base_revision: number;
             /** @description The network step. */
             controller: components["schemas"]["ControllerPreview"];
+            /**
+             * @description Fingerprint of what would run: the VLAN, the network, the controller and its mode,
+             *     the step kinds and the diff. A submit with it as `expect_fingerprint` runs this plan
+             *     or nothing.
+             */
+            fingerprint?: string;
             plan?: components["schemas"]["PlanView"] | null;
             prefix?: components["schemas"]["PrefixTarget"] | null;
             /** @description The steps of the job, in order. */
@@ -26482,6 +26488,12 @@ export interface components {
              *     when empty.
              */
             dhcp_relay?: string[];
+            /**
+             * @description The `fingerprint` of the preview the caller confirms: a submit whose plan differs
+             *     answers 409 `ipam.vlan.plan_changed` and starts nothing. Required when the write
+             *     changes a network the controller has (422 `ipam.vlan.fingerprint_required`).
+             */
+            expect_fingerprint?: string | null;
             /** @description Leave the controller alone: a person creates the network. */
             manual?: boolean;
             /** @description The network name on the controller; the VLAN name when absent. */
@@ -59291,7 +59303,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
-            /** @description A warning needs an acknowledgment (`ipam.plan.unacknowledged`), the VLAN id exists at the site (`ipam.vlan.duplicate`), the network overlaps (`ipam.prefix.overlap`), the connector is disabled (`ipam.vlan.controller_disabled`) or a guardrail refuses (`connect.guardrail.protected_vlan`) */
+            /** @description The plan changed since the confirmed preview (`ipam.vlan.plan_changed`), a warning needs an acknowledgment (`ipam.plan.unacknowledged`), the VLAN id exists at the site (`ipam.vlan.duplicate`), the network overlaps (`ipam.prefix.overlap`), the connector is disabled (`ipam.vlan.controller_disabled`) or a guardrail refuses (`connect.guardrail.protected_vlan`) */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -59300,7 +59312,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
-            /** @description The idempotency key was used for another provision (`ipam.idempotency_mismatch`) */
+            /** @description The write changes a network the controller has and the request names no `expect_fingerprint` (`ipam.vlan.fingerprint_required`), or the idempotency key was used for another provision (`ipam.idempotency_mismatch`) */
             422: {
                 headers: {
                     [name: string]: unknown;

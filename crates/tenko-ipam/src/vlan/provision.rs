@@ -9,7 +9,8 @@ use std::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use tenko_core::{
-    IdempotencyKey, MessageKey, ObjectRef, PrefixId, RequestCtx, Revision, VlanId,
+    CodedError, ConnectorId, FieldError, IdempotencyKey, MessageKey, ObjectRef, PrefixId,
+    RequestCtx, Revision, SiteId, VlanId,
     audit::Digest,
     codec::{canonical_sha256, to_cbor},
     ipam::{PrefixRole, Status, Vlan},
@@ -25,7 +26,7 @@ use super::{
     ControllerPreview, MANUAL_TIMEOUT_SECS, MAX_NETWORK_NAME, MAX_RELAYS, PROVISION_JOB,
     PROVISION_TITLE, PrefixTarget, VlanProvisionPreview, VlanProvisionRequest,
     VlanProvisionSubmitted, VlanStepPreview, VlanTarget, codes,
-    controllers::{ControllerInfo, Controllers, NetworkSpec},
+    controllers::{AuthorizeController, ControllerInfo, Controllers, DiffEntry, NetworkSpec},
     steps::{self, VlanStepParams},
 };
 use crate::{
@@ -252,7 +253,7 @@ fn planned(
     } else {
         ControllerMode::Automatic
     };
-    if mode == ControllerMode::Automatic && plan.diff.iter().any(|line| line.before.is_some()) {
+    if overwrites(mode, &plan.diff) {
         warnings.push(warning(
             codes::NETWORK_CHANGES,
             format!(
@@ -281,6 +282,79 @@ fn planned(
         warnings,
         automatic,
     )
+}
+
+/// Whether the network step writes over a network the controller has.
+fn overwrites(mode: ControllerMode, diff: &[DiffEntry]) -> bool {
+    mode == ControllerMode::Automatic && diff.iter().any(|line| line.before.is_some())
+}
+
+/// What the fingerprint of a provision covers: the VLAN, the network prefix, the controller
+/// and its mode, the step kinds and the sorted diff. Generated identifiers, the time of the
+/// read, the store revision, the candidates and the prose are left out, so two
+/// computations of the same plan agree.
+#[derive(Serialize)]
+struct Fingerprinted<'a> {
+    vid: u16,
+    name: &'a str,
+    site: Option<SiteId>,
+    status: Status,
+    cidr: Option<ipnet::IpNet>,
+    connector: Option<ConnectorId>,
+    mode: ControllerMode,
+    steps: Vec<&'a str>,
+    diff: Vec<&'a DiffEntry>,
+}
+
+fn fingerprint(preview: &VlanProvisionPreview) -> IpamResult<String> {
+    let mut diff: Vec<&DiffEntry> = preview.controller.diff.iter().collect();
+    diff.sort_by(|a, b| (&a.path, &a.before, &a.after).cmp(&(&b.path, &b.before, &b.after)));
+    let value = Fingerprinted {
+        vid: preview.vlan.vid,
+        name: &preview.vlan.name,
+        site: preview.vlan.site,
+        status: preview.vlan.status,
+        cidr: preview.prefix.as_ref().map(|p| p.cidr),
+        connector: preview.controller.connector.as_ref().map(|c| c.id),
+        mode: preview.controller.mode,
+        steps: preview.steps.iter().map(|s| s.step_kind.as_str()).collect(),
+        diff,
+    };
+    let digest = canonical_sha256(&value)?;
+    Ok(to_hex(&digest[..16]))
+}
+
+/// 409 `ipam.vlan.plan_changed`: what the plan would do now, one entry per diff line with
+/// `path`, `now` and `wanted`. It carries no fingerprint, so a caller previews again.
+fn plan_changed(preview: &VlanProvisionPreview) -> IpamError {
+    let mut error = CodedError::new(
+        codes::PLAN_CHANGED,
+        409,
+        "the provision would now do something else than the confirmed preview; preview it again",
+    )
+    .with_title("The provision changed")
+    .with_param("vid", preview.vlan.vid.to_string())
+    .with_param("name", preview.vlan.name.clone())
+    .with_param(
+        "mode",
+        match preview.controller.mode {
+            ControllerMode::Automatic => "automatic",
+            ControllerMode::Unchanged => "unchanged",
+            ControllerMode::Manual => "manual",
+        },
+    );
+    for line in &preview.controller.diff {
+        let mut entry = FieldError::new(line.path.clone(), codes::PLAN_CHANGED);
+        entry.params.insert("path".to_owned(), line.path.clone());
+        if let Some(now) = &line.before {
+            entry.params.insert("now".to_owned(), now.clone());
+        }
+        if let Some(wanted) = &line.after {
+            entry.params.insert("wanted".to_owned(), wanted.clone());
+        }
+        error = error.with_field_error(entry);
+    }
+    IpamError::from_coded_error(error)
 }
 
 fn step_preview(
@@ -530,21 +604,24 @@ async fn compute(
         task: task.clone(),
         requester: None,
     };
+    let mut preview = VlanProvisionPreview {
+        prefix: prefix.as_ref().map(|input| PrefixTarget {
+            id: input.id.unwrap_or_else(PrefixId::generate),
+            cidr: input.cidr,
+            vrf: input.vrf,
+        }),
+        vlan: target,
+        plan: plan.map(|plan| plan.view()),
+        controller,
+        steps: previews,
+        warnings,
+        unacknowledged: unacknowledged.into_iter().collect(),
+        base_revision: view.revision().0,
+        fingerprint: String::new(),
+    };
+    preview.fingerprint = fingerprint(&preview)?;
     Ok(Computed {
-        preview: VlanProvisionPreview {
-            prefix: prefix.as_ref().map(|input| PrefixTarget {
-                id: input.id.unwrap_or_else(PrefixId::generate),
-                cidr: input.cidr,
-                vrf: input.vrf,
-            }),
-            vlan: target,
-            plan: plan.map(|plan| plan.view()),
-            controller,
-            steps: previews,
-            warnings,
-            unacknowledged: unacknowledged.into_iter().collect(),
-            base_revision: view.revision().0,
-        },
+        preview,
         params,
         steps,
         connector,
@@ -581,20 +658,26 @@ pub async fn preview(
         .preview)
 }
 
-/// Submits a provision: computes the preview again from a fresh view, refuses while a
-/// warning that needs an acknowledgment is not acknowledged, and starts the job. A
-/// repeated idempotency key returns the first answer with `replayed: true`; another
-/// request under the same key is 422 `ipam.idempotency_mismatch`.
+/// Submits a provision: computes the preview again from a fresh view and fresh controller
+/// reads, refuses a plan other than the confirmed preview (`expect_fingerprint`, 409
+/// `ipam.vlan.plan_changed`), refuses a write over a network the controller has without
+/// that fingerprint (422 `ipam.vlan.fingerprint_required`), refuses while a warning that
+/// needs an acknowledgment is not acknowledged, asks `authorize` for the controller the
+/// job runs through, and starts the job. A repeated idempotency key returns the first
+/// answer with `replayed: true`; another request under the same key is 422
+/// `ipam.idempotency_mismatch`.
 ///
 /// # Errors
 ///
-/// The errors of [`preview`], 409 `ipam.plan.unacknowledged`, 503 `ipam.move.no_engine`
-/// without the job engine, and the engine's errors.
+/// The errors of [`preview`], 409 `ipam.vlan.plan_changed`, 422
+/// `ipam.vlan.fingerprint_required`, 409 `ipam.plan.unacknowledged`, the refusal of
+/// `authorize`, 503 `ipam.move.no_engine` without the job engine, and the engine's errors.
 pub async fn submit(
     ipam: &IpamService,
     controllers: &Controllers,
     request: &VlanProvisionRequest,
     cx: &RequestCtx,
+    authorize: AuthorizeController<'_>,
 ) -> IpamResult<VlanProvisionSubmitted> {
     let fingerprint = Digest(canonical_sha256(request)?);
     let key = cx
@@ -609,6 +692,26 @@ pub async fn submit(
     let view = ipam.store().read(ReadConsistency::Linearizable).await?;
     let computed = compute(ipam, controllers, view.as_ref(), request, cx).await?;
     drop(view);
+    match &request.expect_fingerprint {
+        Some(expected) if *expected != computed.preview.fingerprint => {
+            return Err(plan_changed(&computed.preview));
+        }
+        None if overwrites(
+            computed.preview.controller.mode,
+            &computed.preview.controller.diff,
+        ) =>
+        {
+            return Err(IpamError::new(
+                codes::FINGERPRINT_REQUIRED,
+                422,
+                "the write changes a network the controller has; confirm a preview by sending \
+                 its `fingerprint` as `expect_fingerprint`",
+            )
+            .titled("A confirmed preview is required")
+            .field("expect_fingerprint", codes::FINGERPRINT_REQUIRED));
+        }
+        _ => {}
+    }
     if !computed.preview.unacknowledged.is_empty() {
         return Err(IpamError::new(
             ipam_codes::PLAN_UNACKNOWLEDGED,
@@ -620,6 +723,9 @@ pub async fn submit(
         )
         .titled("Warnings need an acknowledgment")
         .param("codes", computed.preview.unacknowledged.join(",")));
+    }
+    if let Some(connector) = &computed.connector {
+        authorize(connector).map_err(IpamError::from_coded_error)?;
     }
     let spec = job_spec(&computed, cx)?;
     let job_id = ipam.jobs().submit(spec, cx).await?;

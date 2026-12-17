@@ -33,8 +33,12 @@
 //! the submit answer the refusal (409 `connect.guardrail.protected_vlan`), and
 //! `manual: true` creates the VLAN in IPAM without touching the controller.
 //!
-//! The submit computes the preview again, refuses unacknowledged warnings and starts one
-//! background job. The network step plans again when it runs and fails with
+//! The submit computes the preview again and runs what was previewed or nothing: a request
+//! that names the preview's `fingerprint` as `expect_fingerprint` gets 409
+//! `ipam.vlan.plan_changed` when the plan differs, and a write that changes a network the
+//! controller has needs that fingerprint (422 `ipam.vlan.fingerprint_required`; the
+//! acknowledgment of `ipam.vlan.network_changes` does not replace it). It then refuses
+//! unacknowledged warnings and starts one background job. The network step plans again when it runs and fails with
 //! `ipam.vlan.controller_changed` when the diff is not the one the submit planned; after a
 //! failure, a timeout or a cancel the engine compensates in reverse: the write is undone
 //! with the receipt's undo steps (a person is asked when that fails), and the VLAN and
@@ -108,6 +112,11 @@ pub mod codes {
     pub const CONTROLLER_READ_ONLY: &str = "ipam.vlan.controller_read_only";
     /// Warning (needs acknowledgment): the write changes a network the controller has.
     pub const NETWORK_CHANGES: &str = "ipam.vlan.network_changes";
+    /// The plan differs from the confirmed preview (`expect_fingerprint`) (409).
+    pub const PLAN_CHANGED: &str = "ipam.vlan.plan_changed";
+    /// The write changes a network the controller has and the request names no
+    /// `expect_fingerprint` (422).
+    pub const FINGERPRINT_REQUIRED: &str = "ipam.vlan.fingerprint_required";
 }
 
 /// A VLAN the job creates.
@@ -177,6 +186,11 @@ pub struct VlanProvisionRequest {
     /// Warning codes the caller acknowledges.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub acknowledge: Vec<String>,
+    /// The `fingerprint` of the preview the caller confirms: a submit whose plan differs
+    /// answers 409 `ipam.vlan.plan_changed` and starts nothing. Required when the write
+    /// changes a network the controller has (422 `ipam.vlan.fingerprint_required`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expect_fingerprint: Option<String>,
 }
 
 /// The VLAN of a provision.
@@ -288,6 +302,11 @@ pub struct VlanProvisionPreview {
     pub unacknowledged: Vec<String>,
     /// The store revision the preview was computed at.
     pub base_revision: u64,
+    /// Fingerprint of what would run: the VLAN, the network, the controller and its mode,
+    /// the step kinds and the diff. A submit with it as `expect_fingerprint` runs this plan
+    /// or nothing.
+    #[serde(default)]
+    pub fingerprint: String,
 }
 
 /// The answer of a submitted provision.
