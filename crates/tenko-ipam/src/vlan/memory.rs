@@ -461,6 +461,10 @@ enum Undo {
         vid: u16,
         /// The network before the write; `None` when the write created it.
         before: Option<(String, String)>,
+        /// The controller's fingerprint of the network after the write; the undo refuses
+        /// when it differs. Absent from tokens of older versions.
+        #[serde(default)]
+        after: Option<String>,
     },
     /// An attachment change and the changes that undo it, in order.
     Attachment {
@@ -645,10 +649,6 @@ impl MemoryControllers {
         let before = controller
             .network(plan.spec.vid)
             .map(|n| (n.id.clone(), n.name.clone()));
-        let undo = Undo::Network {
-            vid: plan.spec.vid,
-            before: before.clone(),
-        };
         let mut undo_steps = 0;
         if !dry_run && !plan.diff.is_empty() {
             let written_name = if controller.drift_after_write {
@@ -678,6 +678,11 @@ impl MemoryControllers {
                 ));
             }
         }
+        let undo = Undo::Network {
+            vid: plan.spec.vid,
+            before,
+            after: Some(controller.fingerprint(plan.spec.vid)),
+        };
         let token = to_cbor(&undo).map_err(|error| CodedError::internal(error.to_string()))?;
         Ok(NetworkReceipt {
             connector: plan.connector,
@@ -697,8 +702,8 @@ impl MemoryControllers {
         let undo: Undo =
             from_cbor(&receipt.token.0).map_err(|error| CodedError::internal(error.to_string()))?;
         let mut state = self.lock();
-        let (vid, before) = match undo {
-            Undo::Network { vid, before } => (vid, before),
+        let (vid, before, after) = match undo {
+            Undo::Network { vid, before, after } => (vid, before, after),
             Undo::Attachment { change, undo } => {
                 return Self::revert_attachment(&mut state, receipt, &change, &undo);
             }
@@ -711,6 +716,11 @@ impl MemoryControllers {
         let controller = controller_mut(&mut state, receipt.connector)?;
         if !controller.info.writes_enabled {
             return Err(writes_disabled());
+        }
+        if after.is_some_and(|after| after != controller.fingerprint(vid)) {
+            return Err(verify_mismatch(&format!(
+                "the controller changed since the write (`networks/vlan-{vid}`); undo it by hand"
+            )));
         }
         match before {
             None => controller.networks.retain(|n| n.vlan != Some(vid)),
@@ -1091,6 +1101,44 @@ mod tests {
         assert_eq!(stale.expect_err("stale").code, "connect.verify_mismatch");
         memory.revert_network(&receipt, None).await.expect("revert");
         assert_eq!(memory.snapshot()[0].networks.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_network_revert_after_a_later_change_is_refused_as_the_connector_does() {
+        let controller = MemoryController::new("lab");
+        let id = controller.info.id;
+        let memory = MemoryControllers::new(vec![controller]);
+        let plan = memory
+            .plan_network(id, &spec(70, "IoT"), None)
+            .await
+            .expect("plan");
+        let receipt = memory
+            .apply_network(&plan, false, None)
+            .await
+            .expect("write");
+        // Someone repaired the network by hand after the write.
+        memory.update(id, |c| {
+            if let Some(network) = c.networks.iter_mut().find(|n| n.vlan == Some(70)) {
+                network.name = "Manual repair".to_owned();
+            }
+        });
+        let error = memory
+            .revert_network(&receipt, None)
+            .await
+            .expect_err("changed again");
+        assert_eq!(error.code, "connect.verify_mismatch");
+        assert!(
+            error.detail.contains("networks/vlan-70"),
+            "{}",
+            error.detail
+        );
+        assert!(
+            memory.snapshot()[0]
+                .networks
+                .iter()
+                .any(|n| n.vlan == Some(70) && n.name == "Manual repair"),
+            "the repair stays"
+        );
     }
 
     #[tokio::test]
