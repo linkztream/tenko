@@ -937,6 +937,9 @@ impl StepHandler for MoveControllerStep {
     async fn execute(&self, params: &[u8], cx: &StepContext) -> Result<StepOutcome, StepError> {
         let params = MoveStepParams::decode(params)?;
         let Some(plan) = &params.l2 else {
+            // Nothing was ever written; the requester's rights are judged first, as always.
+            let objects = moved_objects(&params);
+            crate::jobs::still_allowed(&self.guard, params.requester.as_ref(), "move", &objects)?;
             return Err(StepError::InvalidParams(
                 "the controller step carries no change".to_owned(),
             ));
