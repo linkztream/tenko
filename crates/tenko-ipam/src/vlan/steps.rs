@@ -345,7 +345,7 @@ impl StepHandler for ControllerStep {
         if plan.diff.is_empty() {
             return output(true, None);
         }
-        if plan.diff != params.expected_diff {
+        if !same_diff(&plan.diff, &params.expected_diff) {
             let lines: Vec<String> = plan
                 .diff
                 .iter()
@@ -559,9 +559,48 @@ pub fn register_steps(engine: &mut JobEngine, controllers: &Arc<Controllers>, gu
     }
 }
 
+/// Whether two diffs hold the same lines, in any order (the fingerprint sorts them too).
+fn same_diff(one: &[DiffEntry], other: &[DiffEntry]) -> bool {
+    fn sorted(diff: &[DiffEntry]) -> Vec<(&str, Option<&str>, Option<&str>)> {
+        let mut lines: Vec<_> = diff
+            .iter()
+            .map(|l| (l.path.as_str(), l.before.as_deref(), l.after.as_deref()))
+            .collect();
+        lines.sort_unstable();
+        lines
+    }
+    sorted(one) == sorted(other)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_diff_is_compared_without_regard_to_the_order_of_its_lines() {
+        let line = |path: &str, after: &str| DiffEntry {
+            path: path.to_owned(),
+            before: None,
+            after: Some(after.to_owned()),
+        };
+        let planned = vec![
+            line("networks/vlan-30/name", "IoT"),
+            line("networks/vlan-30/vlan", "30"),
+        ];
+        let reordered: Vec<DiffEntry> = planned.iter().rev().cloned().collect();
+        assert!(same_diff(&planned, &reordered));
+        assert!(!same_diff(
+            &planned,
+            &[line("networks/vlan-30/name", "IoT")]
+        ));
+        assert!(!same_diff(
+            &planned,
+            &[
+                line("networks/vlan-30/name", "Other"),
+                line("networks/vlan-30/vlan", "30")
+            ]
+        ));
+    }
 
     #[test]
     fn parameters_round_trip_through_cbor() {
