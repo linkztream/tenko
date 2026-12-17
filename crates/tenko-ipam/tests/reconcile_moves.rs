@@ -390,3 +390,121 @@ async fn a_held_clock_confirms_no_move() {
     assert_eq!(report.moves_confirmed, 1, "{report:?}");
     assert_eq!(moving.state(job).await, JobState::Succeeded);
 }
+
+/// A host without a MAC address on the interface it moves on (`eth0`, 192.0.2.71) and
+/// with `00:00:5e:00:53:0b` on its other interface waits at its observation step.
+async fn alias_waiting(moving: &Moving) -> JobId {
+    let (mut input, interface) = host("gateway", AssignmentMode::Dynamic, None);
+    let mut other = input.interfaces[0].clone();
+    other.id = Some(tenko_core::InterfaceId::generate());
+    other.name = "eth1".to_owned();
+    other.mac = Some("00:00:5e:00:53:0b".parse().expect("mac"));
+    input.interfaces.push(other);
+    let id = input.id.expect("id");
+    let mut assigned = address(None, "192.0.2.71");
+    assigned.interface = Some(interface);
+    run(
+        &moving.world.service,
+        vec![
+            IpamCommand::CreateHost(input),
+            IpamCommand::CreateAddress(assigned),
+        ],
+    )
+    .await;
+    moving.waiting(id).await
+}
+
+#[tokio::test]
+async fn the_mac_of_another_interface_of_the_same_host_confirms_a_move_without_a_mac() {
+    let moving = Moving::new().await;
+    let job = alias_waiting(&moving).await;
+    let vrf = moving.world.default_vrf().await;
+    moving
+        .world
+        .probe(
+            vrf,
+            &[("198.51.100.71", Some("00:00:5e:00:53:0b"))],
+            Timestamp::now(),
+        )
+        .await;
+    assert_eq!(moving.state(job).await, JobState::Succeeded);
+}
+
+#[tokio::test]
+async fn the_mac_of_a_decommissioned_host_confirms_a_move_without_a_mac() {
+    let moving = Moving::new().await;
+    let old = moving
+        .host("retired", "00:00:5e:00:53:0c", "192.0.2.81")
+        .await;
+    run(
+        &moving.world.service,
+        vec![IpamCommand::DecommissionHost(
+            tenko_ipam::command::DecommissionHost {
+                host: old,
+                reason: None,
+                keep_dns: false,
+                expected: None,
+            },
+        )],
+    )
+    .await;
+    let job = kiosk_waiting(&moving).await;
+    let vrf = moving.world.default_vrf().await;
+    let now = Timestamp::now();
+    moving
+        .world
+        .probe(vrf, &[("198.51.100.70", Some("00:00:5e:00:53:0c"))], now)
+        .await;
+    assert_eq!(moving.state(job).await, JobState::Succeeded);
+}
+
+#[tokio::test]
+async fn a_stopped_guest_or_a_held_clock_wakes_no_step_waiting_for_the_address() {
+    use tenko_core::clock::testing;
+    use tenko_jobs::{
+        StepOutcome,
+        testing::{Scripted, address_seen, spec, step},
+    };
+    let moving = Moving::new().await;
+    let vrf = moving.world.default_vrf().await;
+    let deadline = Timestamp::now()
+        .checked_add(std::time::Duration::from_secs(600))
+        .expect("time");
+    let wait = Scripted::new("jobs.test.wait").outcomes(vec![Ok(StepOutcome::Wait {
+        condition: address_seen(vrf, "198.51.100.99".parse().expect("ip"), None),
+        deadline,
+    })]);
+    let mut engine = moving.engine.clone();
+    engine.register(Arc::new(wait.clone()));
+    let job = moving
+        .engine
+        .submit(spec(vec![step(&wait.kind())]), &person())
+        .await
+        .expect("submit");
+    assert_eq!(moving.state(job).await, JobState::Waiting);
+    let now = Timestamp::now();
+    moving
+        .world
+        .poll(
+            vec![stopped("guest", "00:00:5e:00:53:0d", "198.51.100.99")],
+            now,
+        )
+        .await;
+    assert_eq!(
+        moving.state(job).await,
+        JobState::Waiting,
+        "a stopped guest"
+    );
+    let held = testing::hold_gap(3_600_000);
+    moving
+        .world
+        .probe(vrf, &[("198.51.100.99", None)], now)
+        .await;
+    assert_eq!(moving.state(job).await, JobState::Waiting, "a held clock");
+    drop(held);
+    moving
+        .world
+        .probe(vrf, &[("198.51.100.99", None)], now)
+        .await;
+    assert_eq!(moving.state(job).await, JobState::Succeeded);
+}

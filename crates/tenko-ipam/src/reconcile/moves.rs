@@ -3,8 +3,9 @@
 //! is a manual task, so a person can still confirm it; the reconciler confirms it as
 //! `system:reconciler` as soon as a current observation shows the new address in the
 //! target VRF, from the interface's MAC address when the interface has one, reported
-//! after the job started. Without a MAC address on the interface, a sighting from the MAC
-//! address of another interface of intent is another device and does not count. The
+//! after the job started. Without a MAC address on the interface, a sighting from a MAC
+//! address that intent gives only interfaces of other hosts in use is another device and
+//! does not count. The
 //! configured address of a stopped host is no sighting, and nothing is confirmed while
 //! the clock is held (the callers check both). A DHCP lease (the source `dhcp:<node>`, WP8.1) of the
 //! interface's MAC address confirms it where
@@ -15,7 +16,7 @@ use std::net::IpAddr;
 
 use ipnet::IpNet;
 use tenko_core::{
-    InterfaceId, JobId, MacAddr, Timestamp, VrfId, codec::from_cbor, ipam::Interface,
+    HostId, InterfaceId, JobId, MacAddr, Timestamp, VrfId, codec::from_cbor, ipam::Interface,
     observe::ObservationSource,
 };
 use tenko_jobs::{
@@ -46,14 +47,18 @@ pub(crate) struct WaitingMove {
     pub cidr: IpNet,
     /// The MAC address of the moved interface; the sighting must come from it.
     pub mac: Option<MacAddr>,
+    /// The moved host.
+    pub host: Option<HostId>,
     /// Sightings before this time do not count.
     pub since: Timestamp,
 }
 
 impl WaitingMove {
     /// Whether a sighting of `ip` in `vrf` from `mac` at `seen_at` confirms the move.
-    /// Without a MAC address of the interface, a MAC address that `intent` gives another
-    /// interface is another device; one that intent does not know may be this device's.
+    /// Without a MAC address of the interface, a MAC address that `intent` gives only
+    /// interfaces of other hosts that are not decommissioned is another device; one of
+    /// this host (an alias, another interface answering ARP), of a decommissioned host (a
+    /// rebuilt machine) or one that intent does not know may be this device's.
     pub(crate) fn confirmed_by(
         &self,
         intent: &Intent,
@@ -66,9 +71,23 @@ impl WaitingMove {
             && vrf == Some(self.vrf)
             && match self.mac {
                 Some(needed) => mac == Some(needed),
-                None => mac.is_none_or(|seen| !intent.interfaces_by_mac.contains_key(&seen)),
+                None => mac.is_none_or(|seen| !self.another_device(intent, seen)),
             }
             && seen_at >= self.since
+    }
+
+    /// Whether every interface that `intent` gives `mac` belongs to another host in use.
+    fn another_device(&self, intent: &Intent, mac: MacAddr) -> bool {
+        intent
+            .interfaces_by_mac
+            .get(&mac)
+            .is_some_and(|interfaces| {
+                interfaces.iter().all(|interface| {
+                    intent
+                        .host_of(*interface)
+                        .is_some_and(|host| Some(host.id) != self.host && !host.is_decommissioned())
+                })
+            })
     }
 
     /// Whether a report of `source` confirms the move: a sighting as
@@ -137,6 +156,7 @@ pub(crate) fn waiting_moves(view: &dyn ReadView) -> IpamResult<Vec<WaitingMove>>
             ip: params.new_ip,
             cidr: params.confirming_network(view)?,
             mac,
+            host: params.host,
             since: job.started.unwrap_or(job.created.at),
         });
     }
