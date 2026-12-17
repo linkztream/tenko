@@ -852,13 +852,15 @@ function Invoke-FakeTenko {
         # The script reads a zone from the list and never changes one: no GET or PATCH of a zone.
         '^POST /dns/' { return [ordered]@{} }
         '^GET /migrate/runs/[^/]+/skipped$' {
-            # Pages of the window's skipped items, the cursor 'c' and the index it starts at.
-            if ($query -match 'cursor=' -and $w.cursorRefusals -gt 0) { $w.cursorRefusals--; Invoke-FakeRefusal -Method $Method -Path $Path -Status 400 -Code 'sys.invalid_request' -Params ([ordered]@{ field = 'cursor' }) }
+            # Pages of the window's skipped items as the route writes them (next_cursor null on
+            # the last page; a refused cursor 400 sys.invalid_cursor without params), the cursor
+            # 'c' and the index it starts at.
+            if ($query -match 'cursor=' -and $w.cursorRefusals -gt 0) { $w.cursorRefusals--; Invoke-FakeRefusal -Method $Method -Path $Path -Status 400 -Code 'sys.invalid_cursor' }
             $code = $(if ($query -match 'code=([^&]+)') { [uri]::UnescapeDataString($Matches[1]) } else { '' })
             $at = $(if ($query -match 'cursor=c(\d+)') { [int]$Matches[1] } else { 0 })
             $items = @($w.skippedItems | Where-Object { -not $code -or $_.code -eq $code })
-            $page = [ordered]@{ items = @($items | Select-Object -Skip $at -First $w.skippedPage); next = $null; unknown = @($w.skippedItems | Where-Object { $null -eq $_.code }).Count }
-            if ($at + $w.skippedPage -lt $items.Count) { $page.next = "c$($at + $w.skippedPage)" }
+            $page = [ordered]@{ items = @($items | Select-Object -Skip $at -First $w.skippedPage); next_cursor = $null; unknown = @($w.skippedItems | Where-Object { $null -eq $_.code }).Count }
+            if ($at + $w.skippedPage -lt $items.Count) { $page.next_cursor = "c$($at + $w.skippedPage)" }
             [void]$w.calls.Add('tenko|skipped')
             return $page
         }

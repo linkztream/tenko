@@ -4135,8 +4135,9 @@ function Read-TkSkippedPage {
 
 function Get-TkOwnedOther {
     # Every item Tenko skipped because another source owns it, over all pages. A cursor Tenko
-    # refuses is read again from the first page once; a second refusal cancels the window.
-    param([hashtable]$State, [long]$Total)
+    # refuses is read again from the first page once; a second refusal cancels the window. With
+    # Count (the run view's count of the code) a list of another length cancels it too.
+    param([hashtable]$State, [long]$Total, [object]$Count = $null)
     for ($start = 1; ; $start++) {
         $items = [System.Collections.Generic.List[object]]::new()
         $cursors = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
@@ -4145,15 +4146,16 @@ function Get-TkOwnedOther {
             while ($true) {
                 $page = Read-TkSkippedPage -State $State -Query "code=migrate.skip.owned_other&limit=1000$(if ($cursor) { "&cursor=$([uri]::EscapeDataString($cursor))" })"
                 foreach ($item in @(Get-TkField $page 'items')) { $items.Add($item) }
-                $cursor = [string](Get-TkField $page 'next')
-                if ($items.Count -gt $Total -or $cursor.Length -gt 4096 -or ($cursor -and -not $cursors.Add($cursor))) {
+                $cursor = [string](Get-TkField $page 'next_cursor')
+                $short = -not $cursor -and $null -ne $Count -and $items.Count -ne $Count
+                if ($short -or $items.Count -gt $Total -or $cursor.Length -gt 4096 -or ($cursor -and -not $cursors.Add($cursor))) {
                     Invoke-TkWindowCancel -State $State -View $null
-                    Exit-TkTakeover 4 "Tenko's list of skipped items is longer than its count ($Total), or names a page twice: the window's jobs are canceled and Windows serves; a person replaces the window in Tenko before the next try" -Named
+                    Exit-TkTakeover 4 "Tenko's list of skipped items does not match its count ($(if ($null -ne $Count) { $Count } else { $Total })), or names a page twice: the window's jobs are canceled and Windows serves; a person replaces the window in Tenko before the next try" -Named
                 }
                 if (-not $cursor) { return $items.ToArray() }
             }
         } catch {
-            if ($_.Exception.Data.Contains('tk.exit') -or [int]$_.Exception.Data['tk.status'] -ne 400 -or [string](Get-TkField $_.Exception.Data['tk.params'] 'field') -cne 'cursor') { throw }
+            if ($_.Exception.Data.Contains('tk.exit') -or [int]$_.Exception.Data['tk.status'] -ne 400 -or [string]$_.Exception.Data['tk.code'] -cne 'sys.invalid_cursor') { throw }
             if ($start -ge 2) {
                 Invoke-TkWindowCancel -State $State -View $null
                 Exit-TkTakeover 2 "Tenko refused its own page of skipped items twice ($(ConvertTo-TkSafeText $_.Exception.Message)): the window's jobs are canceled and Windows serves; a person replaces the window in Tenko (the run's page), then runs the script again" -Named
@@ -4175,7 +4177,11 @@ function Confirm-TkSkipped {
     $first = Read-TkSkippedPage -State $State -Query 'limit=1000'
     $unknown = [long]0
     if ([long]::TryParse([string](Get-TkField $first 'unknown'), [ref]$unknown) -and $unknown -gt 0) { $lines += "  cause missing: $unknown items." }
-    $owned = @(Get-TkOwnedOther -State $State -Total $total)
+    # Every job waits at its silence step, so every adoption is done and no other will be:
+    # the count by code and the list read the same adoptions.
+    $count = $null
+    if ($byCode -is [System.Collections.IDictionary]) { $count = [long]0; [void][long]::TryParse([string](Get-TkField $byCode 'migrate.skip.owned_other'), [ref]$count) }
+    $owned = @(Get-TkOwnedOther -State $State -Total $total -Count $count)
     if ($owned.Count -gt 0) { $lines += 'Owned by another source, so Tenko leaves them as they are:' }
     foreach ($item in $owned) { $lines += "  $(ConvertTo-TkSafeText (Get-TkField $item 'scope')) $(ConvertTo-TkSafeText (Get-TkField $item 'item'))" }
     $message = ($lines -join "`n") + "`n" + (Get-TkSilenceText -Readings $State.Data.readings) + "`nAbort changes nothing in Windows and cancels the window's jobs in Tenko."

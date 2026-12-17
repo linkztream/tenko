@@ -465,6 +465,16 @@ Describe 'What Tenko could not adopt' {
         $script:world.wjobs[0].state | Should -Be 'canceled'
     }
 
+    It 'cancels and stops with 4 when the list is shorter than Tenko''s count by code' {
+        # Every job waits at its silence step, so every adoption is done: the count by code
+        # and the list read the same adoptions, and a shorter list drops items.
+        $script:world.skippedView = [ordered]@{ jobs_done = 1; total = 4; by_code = [ordered]@{ 'migrate.skip.owned_other' = 3; 'migrate.skip.unsupported_option' = 1 } }
+        Invoke-ToWindow | Should -Be 4
+        $script:lastError | Should -Match 'does not match its count'
+        $script:world.wjobs[0].state | Should -Be 'canceled'
+        $script:world.choiceLog | Should -BeNullOrEmpty
+    }
+
     It 'asks for a new approval when the session ended while the prompt was open, and reads on' {
         $script:ended = $false
         Mock Invoke-FakeTenko -ParameterFilter { $Path -like '*/skipped*' -and -not $script:ended } { $script:ended = $true; Invoke-FakeRefusal -Method GET -Path $Path -Status 401 -Code 'auth.unauthenticated' }

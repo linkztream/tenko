@@ -81,7 +81,9 @@ function Get-FakePlanScope {
 function Send-FakeProblem {
     # A refusal as the node writes it, read by the script's own call.
     param([string]$Method, [string]$Path, [object]$Body, [int]$Status, [string]$Code, [System.Collections.IDictionary]$Params = [ordered]@{})
-    $problem = [ordered]@{ code = $Code; detail = "injected $Code"; params = $Params }
+    $problem = [ordered]@{ code = $Code; detail = "injected $Code" }
+    # The node's serializer leaves out params without one.
+    if ($Params.Count -gt 0) { $problem.params = $Params }
     $script:world.httpReply = @{ Status = $Status; Json = $problem; Text = ''; Code = $Code; Detail = $problem.detail }
     return , (& $script:RealTkCall -Method $Method -Path $Path -Body $Body -Expect $script:world.expect -TimeoutMs $script:world.timeoutMs)
 }
@@ -185,15 +187,17 @@ function Invoke-FakeTenko {
             if (++$win.pages -gt 200) { throw 'the fake ends an endless paging' }
             if ($win.skippedUnauthorized -gt 0) { $win.skippedUnauthorized--; return (Send-FakeProblem @call -Status 401 -Code 'auth.session.expired') }
             $cursor = $(if ($query -match '(^|&)cursor=([^&]*)') { [uri]::UnescapeDataString($Matches[2]) } else { '' })
-            if ($cursor -and $win.cursorFaults -gt 0) { $win.cursorFaults--; return (Send-FakeProblem @call -Status 400 -Code 'params.invalid' -Params ([ordered]@{ field = 'cursor' })) }
+            # As the route writes it: a refused cursor 400 sys.invalid_cursor without params,
+            # next_cursor null on the last page.
+            if ($cursor -and $win.cursorFaults -gt 0) { $win.cursorFaults--; return (Send-FakeProblem @call -Status 400 -Code 'sys.invalid_cursor') }
             $all = @($win.owned)
             if ($query -notmatch '(^|&)code=') { $all = @($all) + @([ordered]@{ scope = '192.0.2.0/24'; item = 'option-249'; code = 'migrate.skip.unsupported_option' }) }
             elseif ($query -notmatch '(^|&)code=migrate\.skip\.owned_other(&|$)') { $all = @() }
             $limit = $(if ($query -match '(^|&)limit=(\d+)') { [int]$Matches[2] } else { 100 })
             $size = [math]::Min($limit, $win.pageSize)
             $at = $(if ($cursor -match '^p(\d+)$') { [int]$Matches[1] } else { 0 })
-            $page = [ordered]@{ items = @($all | Select-Object -Skip $at -First $size); next = $null; unknown = 0 }
-            if ($at + $size -lt $all.Count) { $page.next = "p$($at + $size)" }
+            $page = [ordered]@{ items = @($all | Select-Object -Skip $at -First $size); next_cursor = $null; unknown = 0 }
+            if ($at + $size -lt $all.Count) { $page.next_cursor = "p$($at + $size)" }
             return $page
         }
         '^GET /migrate/runs/[^/]+$' {
