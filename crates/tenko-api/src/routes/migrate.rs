@@ -1336,7 +1336,7 @@ pub struct TakeoverLeases {
         (status = 403, description = "The principal lacks the scope `migrate.read` or `dhcp.read` on the takeover's scope; a delegated session before the run's window (`auth.delegation.refused`, `params.reason` `condition`) or whose run is not open (`run`)", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 404, description = "No such takeover, or for a delegated session not one of its run (`migrate.takeover.not_found`)", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 409, description = "The takeover is not the scope's last one reverted with the scope switched off, or the scope is gone (`migrate.takeover.state`, `params.reason` `not_reverted`)", body = ProblemDetails, content_type = "application/problem+json"),
-        (status = 503, description = "The audit record could not be stored (`sys.store.no_quorum`, `sys.store.timeout`, ...); nothing is listed", body = ProblemDetails, content_type = "application/problem+json")
+        (status = 503, description = "The store did not answer for the audit record, and nothing is listed (`sys.store.no_quorum`, `sys.store.timeout`, `sys.store.shutting_down`, `sys.store.stopped`): if the request was a change, it may have been made; read it before you try again", body = ProblemDetails, content_type = "application/problem+json")
     )
 )]
 async fn list_takeover_leases(
@@ -1370,18 +1370,18 @@ async fn list_takeover_leases(
     let next = (items.last())
         .filter(|_| more)
         .map(|last| encode_cursor(scope, &last.addr));
+    let mut draft = AuditDraft::success(LEASE_READ, vec![takeover_object(id)])
+        .with_context("read", "takeover")
+        .with_context("takeover", id.to_string())
+        .with_context("rows", items.len().to_string());
+    for (key, value) in [
+        ("limit", limit.to_string()),
+        ("after", after.map(|at| at.to_string()).unwrap_or_default()),
+    ] {
+        draft = draft.with_context(format!("filter.{key}"), value);
+    }
     let mut batch = WriteBatch::for_request(&cx);
-    batch.audit(
-        AuditDraft::success(LEASE_READ, vec![takeover_object(id)])
-            .with_context("read", "takeover")
-            .with_context("takeover", id.to_string())
-            .with_context("rows", items.len().to_string())
-            .with_context("filter.limit", limit.to_string())
-            .with_context(
-                "filter.after",
-                after.map(|at| at.to_string()).unwrap_or_default(),
-            ),
-    );
+    batch.audit(draft);
     // Stored before the answer: a page whose read is not on record is not given.
     app.store.propose(batch).await?;
     let leases = TakeoverLeases {
