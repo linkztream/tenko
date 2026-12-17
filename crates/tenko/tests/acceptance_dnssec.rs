@@ -1,8 +1,7 @@
 //! E19 (WP6.3, DNS-12, OPS-09) through the real binary: one node with `--roles
 //! controller,dns`, a zone signed online by the signer, checked by an external validator.
 //!
-//! - The signed-in session signs the zone (ECDSAP256SHA256, NSEC), which the client's API
-//!   token may not (`tenko dns dnssec enable` and `disable` are refused); `status` shows the
+//! - `tenko dns dnssec enable` signs the zone (ECDSAP256SHA256, NSEC); `status` shows the
 //!   keys and the DS for the parent; the answers with DO carry RRSIGs, without DO none.
 //! - The validator is `delv` from the BIND 9 image, with the zone's DS as its trust anchor
 //!   (`+root`): a positive answer, NXDOMAIN, NODATA and a wildcard answer are each "fully
@@ -291,20 +290,10 @@ fn a_signed_zone_validates_with_nsec_and_nsec3_and_through_a_zsk_rollover() {
     )
     .expect(200);
 
-    // Signing on: the client's API token may not change the policy, the signed-in session may.
+    // Signing on through the client.
     node.client(&["dns", "dnssec", "enable", ZONE])
-        .assert_code(5)
-        .assert_stderr_contains("tenko dns dnssec enable: error[auth.forbidden]");
-    let mut policy = zone["dnssec"].clone();
-    policy["mode"] = json!("online");
-    let enabled = api
-        .patch(
-            &format!("/dns/zones/{zone_id}"),
-            &json!({"dnssec": policy}),
-            None,
-        )
-        .expect(200);
-    assert_eq!(enabled["dnssec"]["mode"], "online");
+        .assert_code(0)
+        .assert_stdout_contains("dnssec online");
     let status = wait_status(&api, &zone_id, |status| {
         status["signed_serial"].is_u64() && !status["ds"].as_array().is_none_or(Vec::is_empty)
     });
@@ -426,18 +415,9 @@ fn a_signed_zone_validates_with_nsec_and_nsec3_and_through_a_zsk_rollover() {
         "{audited}"
     );
 
-    // Signing off removes the signer's rows; the client's token may not turn it off either.
+    // Signing off removes the signer's rows.
     node.client(&["dns", "dnssec", "disable", ZONE])
-        .assert_code(5)
-        .assert_stderr_contains("tenko dns dnssec disable: error[auth.forbidden]");
-    let mut policy = api.get(&format!("/dns/zones/{zone_id}")).expect(200)["dnssec"].clone();
-    policy["mode"] = json!("off");
-    api.patch(
-        &format!("/dns/zones/{zone_id}"),
-        &json!({"dnssec": policy}),
-        None,
-    )
-    .expect(200);
+        .assert_code(0);
     wait_until("the signer's rows to go", || {
         let rows = api
             .get(&format!("/dns/zones/{zone_id}/records?origin=dnssec"))

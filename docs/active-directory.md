@@ -536,9 +536,11 @@ Windows clients are not validating resolvers by default, and an AD zone usually 
 
 If the Windows zones were signed, the private keys do not come over ([MIGRATION.md](MIGRATION.md) Known non-exportable data): Tenko signs with new keys, and the DS at the parent must be replaced. Remove the old DS first and wait out its TTL.
 
-To sign, turn signing on in the policy form of the DNSSEC tab of `corp.example.test` and of `_msdcs.corp.example.test` in the web UI, signed in as an administrator (the client's API token may not change a zone's signing). Then:
+To sign:
 
 ```
+tenko dns dnssec enable corp.example.test
+tenko dns dnssec enable _msdcs.corp.example.test
 tenko dns dnssec status corp.example.test
 ```
 
@@ -548,7 +550,7 @@ The controllers' updates keep working: Tenko signs every change again after it i
 
 Check: `tenko dns dnssec status` shows the keys and the DS; `dig @192.0.2.53 corp.example.test DNSKEY +dnssec` answers; with the DS at the parent, a validating resolver returns the AD flag.
 
-Way back: remove the DS at the parent first, wait its TTL, then turn signing off on the zone's DNSSEC tab. Turning signing off while the parent still holds a DS makes the zone fail validation (bogus) at validating resolvers.
+Way back: remove the DS at the parent first, wait its TTL, then `tenko dns dnssec disable corp.example.test`. Turning signing off while the parent still holds a DS makes the zone fail validation (bogus) at validating resolvers.
 
 ### Step 7. Repoint the clients and remove the forwarding rule
 
@@ -670,7 +672,7 @@ Each phase can be undone alone until the one after it has begun; the later ones 
 | DHCP switch (step 10) | The gateways relay to Tenko; the Windows scopes are inactive | Per network on the gateway: set DHCP back to the old server. On the controllers: `Set-DhcpServerv4Scope -ScopeId <id> -State Active`, and the lease time back. Renew the clients that matter; the others follow within half a lease time. Tenko keeps its leases; its scopes can be disabled so that a relay set by mistake gets no answer ([dhcp.md](dhcp.md) section 17.6). The names Tenko wrote stay in the zone with the origin `dhcp`; the Windows server's updates may change them as clients renew there, since an update of the origin `dynamic` may replace `dhcp` ([dns.md](dns.md) section 13.4) |
 | Clients repointed (step 7) | Option 6 on the scopes, static DNS settings, the controllers' lists, forwarding rules, the frozen zones on the controllers | Reverse each item in the order of its list: the frozen zones first (`-DynamicUpdate Secure`), then the controllers' lists back to their own address, the static settings, option 6 and the forwarding rules. Records registered in Tenko since are lost to the old copy: a client re-registers into the controller's zone at its next refresh or with `ipconfig /registerdns` |
 | Controllers registering in Tenko (step 5) | The controllers' DNS lists, and the records in Tenko | The controllers' own address back as the preferred server, then `nltest /dsregdns`. Nothing in the controllers' zones changed |
-| DNSSEC (step 6) | Keys, DS at the parent | Remove the DS, wait its TTL, turn signing off on the DNSSEC tab |
+| DNSSEC (step 6) | Keys, DS at the parent | Remove the DS, wait its TTL, `tenko dns dnssec disable` |
 | Kerberos account (step 3a) | A computer account in the directory; its keys in Tenko | `tenko dns kerberos delete`, then delete the computer account in the directory. The zones refuse secure updates from then on |
 | Zones and policy in Tenko (steps 2 to 4) | Only Tenko | Delete the zones in Tenko, delete the access list (and with the transfer variant, remove the transfer permission on the controllers) |
 

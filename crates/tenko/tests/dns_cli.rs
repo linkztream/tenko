@@ -542,12 +542,11 @@ fn access_lists_and_keys() {
     server.stop().assert_graceful_shutdown();
 }
 
-/// A zone's signing changes only in an interactive session: the client's API token is
-/// refused end to end, although its owner, the administrator, has `dns.keys`, and the zone
-/// keeps its policy. `confirm` posts to the zone's confirm route, which takes the token, and
-/// says why it refuses when no rollover waits for the parent.
+/// The client's API token turns a zone's signing on and off end to end, since its owner, the
+/// administrator, has `dns.keys`. `confirm` posts to the zone's confirm route, which takes
+/// the token too, and says why it refuses when no rollover waits for the parent.
 #[test]
-fn signing_needs_a_session_and_confirm_says_why_it_refuses() {
+fn signing_is_turned_on_and_off_with_a_token_and_confirm_says_why_it_refuses() {
     let mut node = Node::new();
     let mut server = node.start();
     node.setup_and_login(&server);
@@ -567,15 +566,16 @@ fn signing_needs_a_session_and_confirm_says_why_it_refuses() {
     ])
     .assert_code(0);
 
-    node.client(&["dns", "dnssec", "enable", ZONE])
-        .assert_code(5)
-        .assert_stderr_contains("tenko dns dnssec enable: error[auth.forbidden]")
-        .assert_stderr_contains("(HTTP 403)");
     node.client(&["dns", "dnssec", "enable", ZONE, "--csk"])
-        .assert_code(5)
-        .assert_stderr_contains("error[auth.forbidden]");
+        .assert_code(0)
+        .assert_stdout_contains("dnssec online");
     let zone = node.client(&["dns", "zone", "get", ZONE, "--json"]);
     zone.assert_code(0);
+    assert_eq!(zone.json()["dnssec"]["mode"], "online", "{}", zone.stdout);
+    assert_eq!(zone.json()["dnssec"]["csk"], true, "{}", zone.stdout);
+    node.client(&["dns", "dnssec", "disable", ZONE])
+        .assert_code(0);
+    let zone = node.client(&["dns", "zone", "get", ZONE, "--json"]);
     assert_eq!(zone.json()["dnssec"]["mode"], "off", "{}", zone.stdout);
 
     node.client(&[
