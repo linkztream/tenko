@@ -91,6 +91,7 @@ interface Request {
   network_name: string | null;
   dhcp_relay: string[];
   acknowledge: string[];
+  expect_fingerprint: string | null;
 }
 
 function malformed(detail: string): never {
@@ -147,7 +148,7 @@ function cidrText(value: unknown, name: string): string {
 }
 
 function readRequest(raw: Record<string, unknown>): Request {
-  const body = objectOf(raw, "body", ["acknowledge", "connector", "create", "dhcp_relay", "manual", "network_name", "prefix", "vlan"]);
+  const body = objectOf(raw, "body", ["acknowledge", "connector", "create", "dhcp_relay", "expect_fingerprint", "manual", "network_name", "prefix", "vlan"]);
   let create: NewVlan | null = null;
   if (present(body.create)) {
     const c = objectOf(body.create, "create", ["description", "name", "site", "tags", "vid", "vni"]);
@@ -185,6 +186,7 @@ function readRequest(raw: Record<string, unknown>): Request {
       return parsed ? formatIp(parsed) : malformed("`dhcp_relay` must list IP addresses");
     }),
     acknowledge: listOf(body.acknowledge, "acknowledge"),
+    expect_fingerprint: textOf(body.expect_fingerprint, "expect_fingerprint"),
   };
 }
 
@@ -223,6 +225,48 @@ function fingerprint(value: unknown): string {
     return `{${members.map(([name, member]) => `${JSON.stringify(name)}:${fingerprint(member)}`).join(",")}}`;
   }
   return JSON.stringify(value);
+}
+
+/**
+ * The fingerprint of a plan, as the server's covers it: the request without its acknowledgments
+ * and its fingerprint (the relays sorted), the VLAN, the network, the controller and its mode, the
+ * step kinds and the sorted diff. A short FNV-1a hash of the canonical form; the server's is SHA-256.
+ */
+function planPrint(
+  request: Request,
+  target: VlanTarget,
+  prefix: PrefixTarget | null,
+  controller: ControllerPreview,
+  steps: VlanStepPreview[],
+): string {
+  const { acknowledge: _ack, expect_fingerprint: _print, ...rest } = request;
+  const diff = [...(controller.diff ?? [])].map((l) => [l.path, l.before ?? null, l.after ?? null]).sort((a, b) => (fingerprint(a) < fingerprint(b) ? -1 : 1));
+  const text = fingerprint({
+    request: { ...rest, dhcp_relay: [...new Set(rest.dhcp_relay)].sort() },
+    vlan: [target.vid, target.name, target.site ?? null, target.status],
+    cidr: prefix?.cidr ?? null,
+    connector: controller.connector?.id ?? null,
+    mode: controller.mode,
+    steps: steps.map((s) => s.step_kind),
+    diff,
+  });
+  let hash = 0xcbf29ce484222325n;
+  for (const byte of new TextEncoder().encode(text)) hash = BigInt.asUintN(64, (hash ^ BigInt(byte)) * 0x100000001b3n);
+  return hash.toString(16).padStart(16, "0");
+}
+
+/** 409 `ipam.vlan.plan_changed`: one entry per line of the plan now, and no fingerprint. */
+function planChanged(preview: VlanProvisionPreview): Problem {
+  return new Problem("ipam.vlan.plan_changed", {
+    status: 409,
+    detail: "the provision would now do something else than the confirmed preview; preview it again",
+    params: { vid: String(preview.vlan.vid), name: preview.vlan.name, mode: preview.controller.mode },
+    errors: (preview.controller.diff ?? []).map((line) => ({
+      field: line.path,
+      code: "ipam.vlan.plan_changed",
+      params: { path: line.path, ...(line.before ? { now: line.before } : {}), ...(line.after ? { wanted: line.after } : {}) },
+    })),
+  });
 }
 
 // ---------------------------------------------------------------------------------
@@ -493,6 +537,7 @@ function compute(request: Request): Computed {
       ...(warnings.length > 0 ? { warnings } : {}),
       ...(unacknowledged.length > 0 ? { unacknowledged } : {}),
       base_revision: db.revision,
+      fingerprint: planPrint(request, target, prefixTarget, resolved.preview, previews),
     },
     commands,
     vlan: { id: target.id, created: create !== null },
@@ -634,6 +679,17 @@ const provision = route("post", "/api/v1/vlans/provision", async (ctx) => {
     }
   }
   const computed = compute(request);
+  const controller = computed.preview.controller;
+  if (request.expect_fingerprint !== null && request.expect_fingerprint !== computed.preview.fingerprint) {
+    throw planChanged(computed.preview);
+  }
+  if (request.expect_fingerprint === null && controller.mode === "automatic" && (controller.diff ?? []).some((l) => l.before)) {
+    throw new Problem("ipam.vlan.fingerprint_required", {
+      status: 422,
+      detail: "the write changes a network the controller has; confirm a preview by sending its `fingerprint` as `expect_fingerprint`",
+      errors: [{ field: "expect_fingerprint", code: "ipam.vlan.fingerprint_required" }],
+    });
+  }
   if (computed.preview.unacknowledged && computed.preview.unacknowledged.length > 0) {
     throw planUnacknowledged(computed.preview.unacknowledged);
   }

@@ -505,8 +505,36 @@ describe("validation", () => {
 });
 
 describe("submitting a provision", () => {
+  it("runs what was previewed or nothing, as the server does", async () => {
+    const body = { vlan: IPAM_IDS.vlan.v30, network_name: "Things", acknowledge: ["ipam.vlan.network_changes"] };
+    // An overwrite without the preview's fingerprint: 422, also when acknowledged.
+    expectProblem(await post(PROVISION, body), 422, "ipam.vlan.fingerprint_required");
+    const seen = await preview(body);
+    expect(seen.fingerprint).toMatch(/^[0-9a-f]{16}$/);
+    // The same request with its lists in another order, and without the acknowledgment, prints the same.
+    expect((await preview({ ...body, acknowledge: [] })).fingerprint).toBe(seen.fingerprint);
+    const relays = { create: { vid: 64, name: "Four" }, dhcp_relay: ["192.0.2.1", "192.0.2.2"] };
+    expect((await preview(relays)).fingerprint).toBe((await preview({ ...relays, dhcp_relay: ["192.0.2.2", "192.0.2.1"] })).fingerprint);
+    // Somebody repairs the network by hand after the preview: 409 with the line now, no fingerprint, nothing written.
+    const repaired = network(30);
+    if (repaired) repaired.name = "Manual repair";
+    const changed = expectProblem(await post(PROVISION, { ...body, expect_fingerprint: seen.fingerprint }), 409, "ipam.vlan.plan_changed");
+    expect(changed.params).toEqual({ vid: "30", name: "IoT", mode: "automatic" });
+    expect(changed.errors).toEqual([
+      { field: "networks/vlan-30/name", code: "ipam.vlan.plan_changed", params: { path: "networks/vlan-30/name", now: "Manual repair", wanted: "Things" } },
+    ]);
+    expect(network(30)?.name).toBe("Manual repair");
+    // A new preview, confirmed, runs.
+    const again = await preview(body);
+    const done = await submit({ ...body, expect_fingerprint: again.fingerprint });
+    expect((await job(done.job_id)).job.state).toBe("succeeded");
+    expect(network(30)?.name).toBe("Things");
+  });
+
   it("refuses while a warning that needs an acknowledgment is not acknowledged, and writes nothing", async () => {
-    const body = { vlan: IPAM_IDS.vlan.v30, network_name: "Things" };
+    // The overwrite is confirmed from its preview; only the acknowledgment is missing.
+    const plain = { vlan: IPAM_IDS.vlan.v30, network_name: "Things" };
+    const body = { ...plain, expect_fingerprint: (await preview(plain)).fingerprint };
     const problem = expectProblem(await post(PROVISION, body), 409, "ipam.plan.unacknowledged");
     expect(problem.params).toEqual({ codes: "ipam.vlan.network_changes" });
     expect(network(30)?.name).toBe("IoT");
@@ -610,7 +638,8 @@ describe("submitting a provision", () => {
     const same = await submit({ vlan: IPAM_IDS.vlan.v30 });
     expect((await job(same.job_id)).job.state).toBe("succeeded");
     expect(network(30)?.name).toBe("IoT");
-    const renamed = await submit({ vlan: IPAM_IDS.vlan.v30, network_name: "Things", acknowledge: ["ipam.vlan.network_changes"] });
+    const rename = { vlan: IPAM_IDS.vlan.v30, network_name: "Things", acknowledge: ["ipam.vlan.network_changes"] };
+    const renamed = await submit({ ...rename, expect_fingerprint: (await preview(rename)).fingerprint });
     expect(renamed.preview.warnings?.[0]).toMatchObject({ code: "ipam.vlan.network_changes", acknowledged: true });
     expect(network(30)).toMatchObject({ name: "Things", id: "net-iot" });
     expect(mockVlanController.networks).toHaveLength(2);
