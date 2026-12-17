@@ -547,8 +547,8 @@ impl Probation {
     /// Starts the watchdog: unless [`Probation::confirm`] runs within the deadline (time in
     /// [`Probation::pause`] not counted), it switches back, asks for a restart, and ends the
     /// process with status 12 when the graceful stop does not finish in time. Once
-    /// confirmed, it writes the confirmation every 5 s until it is on disk
-    /// ([`Probation::write_confirmation`]).
+    /// confirmed, it writes the confirmation every 5 s until it is on disk, and only over this
+    /// attempt's own `restarting` record.
     pub fn watch(&self, restart: Restart) {
         self.watch_every(restart, TICK);
     }
