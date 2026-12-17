@@ -21,7 +21,7 @@ use crate::{
     clock::{Clock, SystemClock},
     drive::{self, run_compensate, run_execute},
     machine::{Boundary, HandlerInfo, Machine, ResultOp},
-    manual::{ManualStep, RESERVED},
+    manual::{ManualStep, RESERVED, RESERVED_UNDO},
     model::{
         GroupKey, Job, JobError, JobPreview, JobSpec, JobState, StepError, StepHandler, StepKind,
         StepRecord, StepState,
@@ -859,12 +859,46 @@ impl JobEngine {
     ///
     /// Returns [`JobError::NotFound`], `jobs.step.not_found` (404) for an index outside the
     /// job, `jobs.note.too_long` (400), `jobs.step.reserved` (409) for a waiting step of a
-    /// [reserved](crate::manual::RESERVED) kind, [`JobError::InvalidTransition`] when the
-    /// step is not waiting for a person, or a store error.
+    /// [reserved](crate::manual::RESERVED) kind or an undo task of a
+    /// [reserved undo](crate::manual::RESERVED_UNDO) kind, [`JobError::InvalidTransition`]
+    /// when the step is not waiting for a person, or a store error.
     pub async fn complete_manual(
         &self,
         id: JobId,
         step: u16,
+        note: Option<String>,
+        cx: &RequestCtx,
+    ) -> Result<(), JobError> {
+        self.complete_task(id, step, None, note, cx).await
+    }
+
+    /// [`JobEngine::complete_manual`] for the own route of a
+    /// [reserved](crate::manual::RESERVED) kind: the step must be of `kind`, and its task or
+    /// undo task is completed although the generic completion refuses it. The caller has
+    /// checked the right that the kind is reserved for.
+    ///
+    /// # Errors
+    ///
+    /// As [`JobEngine::complete_manual`], and [`JobError::InvalidTransition`] for a step of
+    /// another kind or a `kind` that is not reserved.
+    pub async fn complete_reserved(
+        &self,
+        id: JobId,
+        step: u16,
+        kind: &StepKind,
+        note: Option<String>,
+        cx: &RequestCtx,
+    ) -> Result<(), JobError> {
+        self.complete_task(id, step, Some(kind), note, cx).await
+    }
+
+    /// Completes a manual task or undo task; `own` names the reserved kind the caller's own
+    /// route completes, `None` for the generic completion.
+    async fn complete_task(
+        &self,
+        id: JobId,
+        step: u16,
+        own: Option<&StepKind>,
         note: Option<String>,
         cx: &RequestCtx,
     ) -> Result<(), JobError> {
@@ -875,14 +909,30 @@ impl JobEngine {
                 .steps
                 .get(usize::from(step))
                 .ok_or_else(|| step_not_found(id, step))?;
-            // An undo task of a reserved step stays open to anyone: rollback must not hang.
-            if machine.job.state == JobState::Waiting && RESERVED.contains(&record.kind) {
-                let detail = format!("step {step} of job {id} is completed only by its own route");
-                return Err(refused(
-                    CodedError::new("jobs.step.reserved", 409, detail),
-                    id,
-                    step,
-                ));
+            let reserved = match machine.job.state {
+                JobState::Waiting => RESERVED.contains(&record.kind),
+                // An undo task of any other reserved step stays open to anyone: rollback
+                // must not hang.
+                JobState::RollingBack => RESERVED_UNDO.contains(&record.kind),
+                _ => false,
+            };
+            match own {
+                None if reserved => {
+                    let detail =
+                        format!("step {step} of job {id} is completed only by its own route");
+                    return Err(refused(
+                        CodedError::new("jobs.step.reserved", 409, detail),
+                        id,
+                        step,
+                    ));
+                }
+                Some(kind) if *kind != record.kind || !RESERVED.contains(kind) => {
+                    return Err(JobError::InvalidTransition {
+                        from: machine.job.state,
+                        action: "complete_reserved",
+                    });
+                }
+                _ => {}
             }
             if !machine.apply(&ResultOp::ManualDone { step }) {
                 return Err(JobError::InvalidTransition {

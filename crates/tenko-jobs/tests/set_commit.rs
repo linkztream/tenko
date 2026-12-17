@@ -18,8 +18,9 @@ use tenko_core::{
     clock::{HELD, testing::hold_jump},
 };
 use tenko_jobs::{
-    Clock, EngineConfig, Job, JobEngine, JobError, JobKind, JobQuery, JobState, ManualTask,
-    MockClock, SetOutcome, StagedWrite, StepOutcome, StepSpec, TAKEOVER_SILENCE, job_in_run,
+    Clock, DNSSEC_PARENT, EngineConfig, Job, JobEngine, JobError, JobKind, JobQuery, JobState,
+    ManualTask, MockClock, SetOutcome, StagedWrite, StepOutcome, StepSpec, TAKEOVER_SILENCE,
+    job_in_run,
     query::open_jobs,
     tables::{BY_STATE, BY_TARGET, JOBS, PREVIEWS},
     testing::{Scripted, TestEngine, manual, spec, step},
@@ -655,6 +656,75 @@ async fn an_undo_task_of_a_reserved_step_is_completed_generically() {
         .await
         .expect_err("not waiting");
     assert_eq!(code(&error), "jobs.step.not_waiting");
+    let job = t.engine.drive_once(a).await.expect("drive");
+    assert_eq!(job.state, JobState::Canceled);
+}
+
+/// An engine with the reserved parent step of a key rollover registered: a task whose undo
+/// message makes a rollback ask a person too.
+fn parent_engine() -> TestEngine {
+    let task = ManualTask {
+        instruction: MessageKey::from_static("dns.dnssec.parent_ds"),
+        args: BTreeMap::new(),
+        undo: Some(MessageKey::from_static("dns.dnssec.parent_ds_undo")),
+    };
+    let parent = Scripted::new("dns.dnssec.parent").outcomes(vec![Ok(StepOutcome::Manual(task))]);
+    assert_eq!(parent.kind(), DNSSEC_PARENT);
+    let mut t = TestEngine::new();
+    t.register(Arc::new(parent));
+    t
+}
+
+/// The DS at the parent is confirmed only by its own route: the generic completion refuses
+/// the waiting step and leaves the job as it was; the own route completes it.
+#[tokio::test]
+async fn the_parent_step_is_refused_by_the_generic_completion() {
+    let t = parent_engine();
+    let a = waiting(&t, vec![step(&DNSSEC_PARENT)], &t.ctx()).await;
+    let before = t.revision();
+    let error = t
+        .engine
+        .complete_manual(a, 0, None, &t.ctx())
+        .await
+        .expect_err("reserved");
+    assert_eq!(code(&error), "jobs.step.reserved");
+    assert_eq!(t.revision(), before, "nothing written");
+    assert_eq!(t.engine.job(a).await.expect("job").state, JobState::Waiting);
+    let error = t
+        .engine
+        .complete_reserved(a, 0, &TAKEOVER_SILENCE, None, &t.ctx())
+        .await
+        .expect_err("another kind");
+    assert_eq!(code(&error), "jobs.invalid_transition");
+    t.engine
+        .complete_reserved(a, 0, &DNSSEC_PARENT, Some("DS seen".to_owned()), &t.ctx())
+        .await
+        .expect("the own route");
+    let job = t.engine.drive_once(a).await.expect("drive");
+    assert_eq!(job.state, JobState::Succeeded);
+}
+
+/// Unlike the takeover's commit, the parent step's undo task is reserved too: the generic
+/// completion refuses it, the own route completes it and the rollback ends.
+#[tokio::test]
+async fn the_parent_steps_undo_task_is_reserved_too() {
+    let t = parent_engine();
+    let a = waiting(&t, vec![step(&DNSSEC_PARENT)], &t.ctx()).await;
+    t.engine.cancel(a, &t.ctx()).await.expect("cancel");
+    let job = t.engine.drive_once(a).await.expect("drive");
+    assert_eq!(job.state, JobState::RollingBack, "the undo task waits");
+    let before = t.revision();
+    let error = t
+        .engine
+        .complete_manual(a, 0, None, &t.ctx())
+        .await
+        .expect_err("reserved");
+    assert_eq!(code(&error), "jobs.step.reserved");
+    assert_eq!(t.revision(), before, "nothing written");
+    t.engine
+        .complete_reserved(a, 0, &DNSSEC_PARENT, None, &t.ctx())
+        .await
+        .expect("the own route");
     let job = t.engine.drive_once(a).await.expect("drive");
     assert_eq!(job.state, JobState::Canceled);
 }
