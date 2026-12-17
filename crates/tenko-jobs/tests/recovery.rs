@@ -83,6 +83,32 @@ async fn a_restarted_runner_rolls_back_an_interrupted_non_idempotent_step() {
     }));
 }
 
+/// A runner that restarts without the handler of a step left running (its module gone) fails
+/// the step without compensating it: the job rolls back and waits for no person.
+#[tokio::test]
+async fn a_step_left_running_without_its_handler_rolls_back_without_a_manual_task() {
+    let mut t = TestEngine::new();
+    let only = Scripted::new("jobs.test.restore").idempotent(true).gated();
+    t.register(Arc::new(only.clone()));
+    let runner = t.engine.start().expect("runner");
+    let id = t
+        .engine
+        .submit(spec(vec![step(&only.kind())]), &t.ctx())
+        .await
+        .expect("submit");
+    only.wait_started(1).await;
+    runner.abort();
+
+    let restarted = t.sibling(EngineConfig::default());
+    let _runner = restarted.engine.start().expect("restart");
+    let job = t.wait_for_state(id, JobState::RolledBack).await;
+    let StepState::Failed { error } = &job.steps[0].state else {
+        panic!("failed, not compensated: {:?}", job.steps[0].state);
+    };
+    assert_eq!(error.code, "jobs.unknown_step_kind");
+    assert_eq!(only.compensated(), 0);
+}
+
 #[tokio::test]
 async fn a_restarted_runner_keeps_waiting_jobs_and_their_deadlines() {
     let t = TestEngine::new();
