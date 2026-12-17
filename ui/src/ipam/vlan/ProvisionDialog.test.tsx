@@ -472,13 +472,18 @@ describe("errors", () => {
       fingerprint: `fp-${previews}`,
     });
     const starts: (string | undefined)[] = [];
+    let previewed: Record<string, unknown> = {};
     server.use(
       http.post("/api/v1/vlans/provision", async ({ request }) => {
         if (new URL(request.url).searchParams.get("dry_run") === "true") {
           previews += 1;
+          const { acknowledge: _ack, ...rest } = (await request.json()) as Record<string, unknown>;
+          previewed = rest;
           return HttpResponse.json(answer());
         }
-        starts.push(((await request.json()) as { expect_fingerprint?: string }).expect_fingerprint);
+        const { expect_fingerprint, acknowledge: _ack, ...rest } = (await request.json()) as Record<string, unknown> & { expect_fingerprint?: string };
+        starts.push(expect_fingerprint);
+        expect(rest).toEqual(previewed);
         if (starts.length === 1) {
           return HttpResponse.json(
             { code: "ipam.vlan.plan_changed", status: 409, title: "Conflict", detail: "changed", params: {} },
@@ -500,6 +505,56 @@ describe("errors", () => {
     click("vlan-provision-confirm");
     await waitFor(() => expect(done).toHaveBeenCalledTimes(1));
     expect(starts).toEqual(["fp-1", "fp-2"]);
+  });
+
+  it("asks for the acknowledgment again after the plan changed, so one click cannot overwrite a newer change", async () => {
+    const vlan = { id: "0190d1c2-0000-7000-8000-0000000400c1", vid: 60, name: "Guests", existing: true, status: "active" as const };
+    const info = { id: "0190d1c2-0000-7000-8000-00000c0000c1", name: CONTROLLER, plugin: "unifi", enabled: true, writes_enabled: true };
+    let previews = 0;
+    const answer = (): VlanProvisionPreview => ({
+      vlan,
+      controller: {
+        mode: "automatic",
+        connector: info,
+        network: { vid: 60, name: "Guests" },
+        diff: [{ path: "networks/vlan-60/name", before: previews === 1 ? "Cameras" : "Manual repair", after: "Guests" }],
+      },
+      steps: [{ kind: "l2.network", step_kind: "ipam.vlan.controller", automatic: true, text: "Network", params: { vid: "60", name: "Guests" } }],
+      warnings: [{ code: "ipam.vlan.network_changes", message: "Changes the network", params: { vid: "60" }, requires_ack: true, acknowledged: false }],
+      unacknowledged: ["ipam.vlan.network_changes"],
+      base_revision: 1,
+      fingerprint: `fp-${previews}`,
+    });
+    const acknowledged: string[][] = [];
+    server.use(
+      http.post("/api/v1/vlans/provision", async ({ request }) => {
+        const body = (await request.json()) as { acknowledge?: string[] };
+        if (new URL(request.url).searchParams.get("dry_run") === "true") {
+          previews += 1;
+          acknowledged.push(body.acknowledge ?? []);
+          return HttpResponse.json(answer());
+        }
+        return HttpResponse.json(
+          { code: "ipam.vlan.plan_changed", status: 409, title: "Conflict", detail: "changed", params: {} },
+          { status: 409, headers: { "content-type": "application/problem+json" } },
+        );
+      }),
+    );
+    open();
+    const dlg = await dialog();
+    fillNew({ cidr: null });
+    const prev = await preview();
+    fireEvent.click(within(prev).getByTestId("plan-ack"));
+    await waitFor(() => expect(confirm().disabled).toBe(false));
+    click("vlan-provision-confirm");
+    expect(await within(dlg).findByText("The data changed since the preview. This is a new preview.")).toBeTruthy();
+    await waitFor(() => expect(previews).toBe(2));
+    // The new preview is asked without the earlier acknowledgment, and Start waits for a new one.
+    expect(acknowledged[1]).toEqual([]);
+    await waitFor(() => expect(within(dlg).getByTestId("plan-ack")).toBeTruthy());
+    expect(confirm().disabled).toBe(true);
+    fireEvent.click(within(dlg).getByTestId("plan-ack"));
+    await waitFor(() => expect(confirm().disabled).toBe(false));
   });
 
   it("previews again, with a note, when the data changed since the preview", async () => {

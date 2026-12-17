@@ -200,7 +200,9 @@ export function ProvisionDialog(props: {
       props.onDone(result);
     } catch (err) {
       if (isApiError(err, "ipam.plan.stale") || isApiError(err, "ipam.plan.unacknowledged") || isApiError(err, "ipam.vlan.plan_changed")) {
-        // The data changed since the preview: a new preview, which the person reads again.
+        // The data changed since the preview: a new preview, which the person reads and
+        // acknowledges again; an earlier acknowledgment was given for another plan.
+        setAcked(new Set<string>());
         setNote(t("ipam.plan.stale"));
         await runPreview();
         return;
