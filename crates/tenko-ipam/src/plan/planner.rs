@@ -163,10 +163,10 @@ impl<'v> Planner<'v> {
         }
 
         let options = self.options;
-        for prefix in &options.hold {
+        for (prefix, reverted) in &options.hold {
             let cidr = (self.ws.get_typed(&PREFIXES, prefix, false)?).map(|(row, _)| row.cidr);
             if let Some(cidr) = cidr {
-                self.held_scope(*prefix, cidr, true)?;
+                self.held_scope(*prefix, cidr, *reverted)?;
             }
         }
         let mut results = Vec::with_capacity(commands.len());

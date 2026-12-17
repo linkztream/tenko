@@ -165,7 +165,7 @@ pub(super) fn write(view: &dyn ReadView, change: Change) -> Result<Write, Mirror
 pub(super) async fn apply(
     cx: &RequestCtx,
     ipam: &IpamService,
-    prefix: PrefixId,
+    hold: (PrefixId, bool),
     mut writes: Vec<Write>,
 ) -> Result<(), MirrorError> {
     writes.retain(|write| !write.commands.is_empty());
@@ -181,7 +181,7 @@ pub(super) async fn apply(
         let commands: Vec<_> = chunk.iter().flat_map(|w| w.commands.clone()).collect();
         let options = PlanOptions {
             reservation: chunk.iter().filter_map(|write| write.check).collect(),
-            hold: vec![prefix],
+            hold: vec![hold],
             ..PlanOptions::default()
         };
         ipam.execute(&commands, cx, &options).await?;
@@ -331,7 +331,7 @@ mod tests {
         reserved: &(Snapshot, IrScope),
     ) -> Result<(), crate::mirror::MirrorError> {
         let writes = writes_of(ipam, prefix, reserved).await;
-        apply(&person(), ipam, prefix, writes).await
+        apply(&person(), ipam, (prefix, true), writes).await
     }
 
     async fn hosts(ipam: &IpamService) -> Vec<String> {
@@ -388,7 +388,7 @@ mod tests {
         ipam.execute(&theirs, &person(), &PlanOptions::default())
             .await
             .expect("a person's host");
-        apply(&person(), &ipam, prefix, writes)
+        apply(&person(), &ipam, (prefix, true), writes)
             .await
             .expect_err("the third chunk fails");
         assert_eq!(
@@ -454,7 +454,7 @@ mod tests {
             .execute(&theirs, &person(), &PlanOptions::default())
             .await)
             .expect("a change");
-        apply(&script, &ipam, prefix, writes)
+        apply(&script, &ipam, (prefix, true), writes)
             .await
             .expect_err("the second host's chunk fails");
         assert_eq!(hosts(&ipam).await, ["h1"], "the first host is gone whole");
@@ -539,7 +539,7 @@ mod tests {
         .await;
         let created = writes_of(&ipam, prefix, &(snapshot, ir)).await;
         fits(&ipam, &created).await;
-        apply(&person(), &ipam, prefix, created)
+        apply(&person(), &ipam, (prefix, true), created)
             .await
             .expect("created");
 

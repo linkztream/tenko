@@ -1014,7 +1014,7 @@ async fn list_prefix_ranges(
         (status = 401, description = "No valid session or token", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 403, description = "The principal may not create ranges", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 404, description = "No such prefix (`ipam.not_found`)", body = ProblemDetails, content_type = "application/problem+json"),
-        (status = 409, description = "A conflict (`ipam.range.overlap`, `ipam.range.outside_prefix`, `ipam.range.not_in_network`, `ipam.range.covers_reservation`, `ipam.id_taken`) or a warning that needs `acknowledge` (`ipam.plan.unacknowledged`)", body = ProblemDetails, content_type = "application/problem+json"),
+        (status = 409, description = "A conflict (`ipam.range.overlap`, `ipam.range.outside_prefix`, `ipam.range.not_in_network`, `ipam.range.covers_reservation`, `ipam.id_taken`) or a warning that needs `acknowledge` (`ipam.plan.unacknowledged`). A takeover holds the DHCP scope whose pool the range is: `migrate.takeover.running`, `params.reason` (`job`: an open takeover, revert or restore job; `silencing`) and `params.scope`; nothing is written.", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 422, description = "The `Idempotency-Key` was used for another request (`ipam.idempotency_mismatch`)", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 503, description = "IPAM not configured (`ipam.unavailable`)", body = ProblemDetails, content_type = "application/problem+json")
     )
@@ -1096,7 +1096,7 @@ async fn get_range(
         (status = 401, description = "No valid session or token", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 403, description = "The principal may not change the range", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 404, description = "No such range (`ipam.not_found`)", body = ProblemDetails, content_type = "application/problem+json"),
-        (status = 409, description = "A conflict (`ipam.range.overlap`, `ipam.range.outside_prefix`, `ipam.range.covers_reservation`, `ipam.status.transition`, `ipam.object_deleted`) or a warning that needs `acknowledge` (`ipam.plan.unacknowledged`)", body = ProblemDetails, content_type = "application/problem+json"),
+        (status = 409, description = "A conflict (`ipam.range.overlap`, `ipam.range.outside_prefix`, `ipam.range.covers_reservation`, `ipam.status.transition`, `ipam.object_deleted`) or a warning that needs `acknowledge` (`ipam.plan.unacknowledged`). A takeover holds the DHCP scope whose pool the range is: `migrate.takeover.running`, `params.reason` (`job`: an open takeover, revert or restore job; `silencing`) and `params.scope`; nothing is written.", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 412, description = "`If-Match` is stale (`ipam.revision_mismatch`)", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 503, description = "IPAM not configured (`ipam.unavailable`)", body = ProblemDetails, content_type = "application/problem+json")
     )
@@ -1136,7 +1136,7 @@ async fn update_range(
         (status = 401, description = "No valid session or token", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 403, description = "The principal may not delete the range", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 404, description = "No such range (`ipam.not_found`)", body = ProblemDetails, content_type = "application/problem+json"),
-        (status = 409, description = "The range is deleted already (`ipam.object_deleted`)", body = ProblemDetails, content_type = "application/problem+json"),
+        (status = 409, description = "The range is deleted already (`ipam.object_deleted`). A takeover holds the DHCP scope whose pool the range is: `migrate.takeover.running`, `params.reason` (`job`: an open takeover, revert or restore job; `silencing`) and `params.scope`; nothing is written.", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 412, description = "`If-Match` is stale (`ipam.revision_mismatch`)", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 503, description = "IPAM not configured (`ipam.unavailable`)", body = ProblemDetails, content_type = "application/problem+json")
     )

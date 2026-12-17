@@ -1326,7 +1326,7 @@ macro_rules! collection_routes {
             responses(
                 (status = 200, description = "The restored object, or the plan of a dry run", body = WriteResponse<$entity>),
                 (status = 404, description = "No such object (`ipam.not_found`)", body = ProblemDetails, content_type = "application/problem+json"),
-                (status = 409, description = "Not deleted, or a conflict (`ipam.not_deleted`, `ipam.name_taken`, `ipam.address.duplicate`, `ipam.prefix.overlap`)", body = ProblemDetails, content_type = "application/problem+json"),
+                (status = 409, description = "Not deleted, or a conflict (`ipam.not_deleted`, `ipam.name_taken`, `ipam.address.duplicate`, `ipam.prefix.overlap`, or a DHCP pool of a scope that a takeover holds: `migrate.takeover.running`)", body = ProblemDetails, content_type = "application/problem+json"),
                 (status = 412, description = "If-Match is stale (`ipam.revision_mismatch`)", body = ProblemDetails, content_type = "application/problem+json"),
                 (status = 503, description = "IPAM not configured (`ipam.unavailable`)", body = ProblemDetails, content_type = "application/problem+json")
             )

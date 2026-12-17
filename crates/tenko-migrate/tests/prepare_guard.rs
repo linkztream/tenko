@@ -818,11 +818,11 @@ async fn a_removal_cut_by_a_start_keeps_the_scope_and_the_later_chunks() {
     assert!(lab.scope().await.is_some(), "the scope stays");
 }
 
-/// A later sitting's prepare whose only difference is a new reservation, on a held scope:
-/// refused as the rebuild is, and the reservation is not written.
+/// A later sitting's prepare whose only difference is a new reservation, while a job holds
+/// the scope: refused as the rebuild is, and the reservation is not written.
 #[tokio::test]
 async fn a_held_scope_gets_no_reservation_from_a_prepare() {
-    for hold in Hold::EVERY {
+    for hold in [Hold::Takeover, Hold::Revert] {
         let mut lab = Lab::new().await;
         lab.count = 2;
         lab.push(2, 691_200).await;
@@ -845,6 +845,43 @@ async fn a_held_scope_gets_no_reservation_from_a_prepare() {
             lab.live_reservations().await,
             1,
             "{hold:?}: no new reservation"
+        );
+    }
+}
+
+/// The same prepare of a scope whose takeover stands at `Silencing` with no open job is
+/// refused; after a revert it is written, since a new window is the way on from a revert.
+#[tokio::test]
+async fn a_reverted_scope_takes_a_prepare_s_reservation_and_a_silencing_one_does_not() {
+    for (state, written) in [
+        (TakeoverState::Silencing, false),
+        (TakeoverState::Reverted, true),
+    ] {
+        let mut lab = Lab::new().await;
+        lab.count = 2;
+        lab.push(2, 691_200).await;
+        let job = put_job(&lab.store(), lab.spec().await, JobState::Succeeded).await;
+        put_row(&lab.store(), job, state).await;
+        let (sitting, cx) = lab.later_sitting().await;
+        let result = lab
+            .service
+            .prepare(
+                &cx,
+                (&*lab.ipam, &*lab.config),
+                &sitting,
+                lab.mirror,
+                cidr(),
+            )
+            .await;
+        if written {
+            result.expect("prepared");
+        } else {
+            assert_refused_as(result, "silencing", "prepare");
+        }
+        assert_eq!(
+            lab.live_reservations().await,
+            if written { 2 } else { 1 },
+            "{state:?}"
         );
     }
 }
