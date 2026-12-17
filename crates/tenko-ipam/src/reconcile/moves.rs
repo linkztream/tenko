@@ -4,9 +4,8 @@
 //! `system:reconciler` as soon as a current observation shows the new address in the
 //! target VRF, from the interface's MAC address when the interface has one, reported
 //! after the job started. Without a MAC address on the interface, a sighting from a MAC
-//! address that intent gives only interfaces of other hosts in use is another device and
-//! does not count. The
-//! configured address of a stopped host is no sighting, and nothing is confirmed while
+//! address that intent gives an interface of another host in use may be that host's and
+//! does not count. The configured address of a stopped host is no sighting, and nothing is confirmed while
 //! the clock is held (the callers check both). A DHCP lease (the source `dhcp:<node>`, WP8.1) of the
 //! interface's MAC address confirms it where
 //! [`MoveStepParams::confirming_network`] says: at the new address for a reserved host,
@@ -55,10 +54,11 @@ pub(crate) struct WaitingMove {
 
 impl WaitingMove {
     /// Whether a sighting of `ip` in `vrf` from `mac` at `seen_at` confirms the move.
-    /// Without a MAC address of the interface, a MAC address that `intent` gives only
-    /// interfaces of other hosts that are not decommissioned is another device; one of
-    /// this host (an alias, another interface answering ARP), of a decommissioned host (a
-    /// rebuilt machine) or one that intent does not know may be this device's.
+    /// Without a MAC address of the interface, a MAC address that `intent` gives an
+    /// interface of another host that is not decommissioned may be that host's and does
+    /// not count; one only of this host (an alias, another interface answering ARP) or of
+    /// decommissioned hosts (a rebuilt machine), or one that intent does not know, may be
+    /// this device's.
     pub(crate) fn confirmed_by(
         &self,
         intent: &Intent,
@@ -76,13 +76,14 @@ impl WaitingMove {
             && seen_at >= self.since
     }
 
-    /// Whether every interface that `intent` gives `mac` belongs to another host in use.
+    /// Whether any interface that `intent` gives `mac` belongs to another host in use: the
+    /// sighting may then be that host's, and is no evidence (IPAM allows duplicate MACs).
     fn another_device(&self, intent: &Intent, mac: MacAddr) -> bool {
         intent
             .interfaces_by_mac
             .get(&mac)
             .is_some_and(|interfaces| {
-                interfaces.iter().all(|interface| {
+                interfaces.iter().any(|interface| {
                     intent
                         .host_of(*interface)
                         .is_some_and(|host| Some(host.id) != self.host && !host.is_decommissioned())

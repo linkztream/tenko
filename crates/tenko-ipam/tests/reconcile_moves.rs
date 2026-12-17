@@ -508,3 +508,55 @@ async fn a_stopped_guest_or_a_held_clock_wakes_no_step_waiting_for_the_address()
         .await;
     assert_eq!(moving.state(job).await, JobState::Succeeded);
 }
+
+#[tokio::test]
+async fn a_mac_of_this_host_that_another_host_shares_does_not_confirm_a_move_without_a_mac() {
+    let moving = Moving::new().await;
+    moving
+        .host("neighbor", "00:00:5e:00:53:0b", "192.0.2.82")
+        .await;
+    let job = alias_waiting(&moving).await;
+    let vrf = moving.world.default_vrf().await;
+    let now = Timestamp::now();
+    moving
+        .world
+        .probe(vrf, &[("198.51.100.71", Some("00:00:5e:00:53:0b"))], now)
+        .await;
+    assert_eq!(moving.state(job).await, JobState::Waiting, "not at ingest");
+    let report = moving.world.reconcile(now).await;
+    assert_eq!(report.moves_confirmed, 0, "nor in a run: {report:?}");
+}
+
+#[tokio::test]
+async fn a_mac_of_a_decommissioned_host_that_a_live_host_shares_does_not_confirm_a_move_without_a_mac()
+ {
+    let moving = Moving::new().await;
+    let old = moving
+        .host("retired", "00:00:5e:00:53:0e", "192.0.2.83")
+        .await;
+    run(
+        &moving.world.service,
+        vec![IpamCommand::DecommissionHost(
+            tenko_ipam::command::DecommissionHost {
+                host: old,
+                reason: None,
+                keep_dns: false,
+                expected: None,
+            },
+        )],
+    )
+    .await;
+    moving
+        .host("neighbor", "00:00:5e:00:53:0e", "192.0.2.84")
+        .await;
+    let job = kiosk_waiting(&moving).await;
+    let vrf = moving.world.default_vrf().await;
+    let now = Timestamp::now();
+    moving
+        .world
+        .probe(vrf, &[("198.51.100.70", Some("00:00:5e:00:53:0e"))], now)
+        .await;
+    assert_eq!(moving.state(job).await, JobState::Waiting, "not at ingest");
+    let report = moving.world.reconcile(now).await;
+    assert_eq!(report.moves_confirmed, 0, "nor in a run: {report:?}");
+}
