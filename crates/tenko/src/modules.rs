@@ -280,6 +280,8 @@ impl ModuleSwitch {
 }
 
 /// What ends an open takeover, revert or restore job, for the refusals that name such jobs.
+/// A restore job never waits for a person: its one step's compensation does nothing, and a
+/// step found running without a handler fails without one.
 pub const WAY_OUT: &str = "cancel the window while its jobs wait; a job that rolls back and \
      waits for a person ends once its manual undo steps are completed (the Jobs page, or POST \
      /api/v1/jobs/{id}/steps/{index}/complete); a restore job ends on its own";

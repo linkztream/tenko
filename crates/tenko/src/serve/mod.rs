@@ -1822,10 +1822,10 @@ async fn start(
             service
         })
     });
-    // WP14.2: the takeover job's steps, registered before any runner starts so that waiting
-    // jobs resume after a restart (a takeover job is pinned to no node: the leader's runner,
-    // started with the leader services below, runs it); without them the window's calls
-    // answer 501.
+    // WP14.2: the takeover job's steps. A takeover job is pinned to no node, so the leader's
+    // runner runs it, which starts with the leader services (`leader::spawn` below): the
+    // handlers must be registered before those start, so that waiting jobs resume after a
+    // restart. Without them the window's calls answer 501.
     let takeover = takeover_steps(
         &mut engine,
         &store_dyn,
