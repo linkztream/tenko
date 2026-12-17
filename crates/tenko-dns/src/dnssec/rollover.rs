@@ -104,11 +104,11 @@ pub struct Params {
     pub policy: Option<DnssecPolicy>,
 }
 
-fn step(kind: &'static str, params: Params) -> StepSpec {
+fn step(kind: &'static str, params: &Params) -> StepSpec {
     StepSpec {
         kind: StepKind::from_static(kind),
         params: HexBytes(
-            to_cbor(&params)
+            to_cbor(params)
                 .map(|bytes| bytes.to_vec())
                 .unwrap_or_default(),
         ),
@@ -125,15 +125,15 @@ pub fn job_spec(zone: &Zone, role: KeyRole) -> JobSpec {
         policy: Some(zone.dnssec.clone()),
     };
     let mut steps = vec![
-        step(PUBLISH_STEP, params(Phase::Publish)),
-        step(WAIT_STEP, params(Phase::AfterPublish)),
+        step(PUBLISH_STEP, &params(Phase::Publish)),
+        step(WAIT_STEP, &params(Phase::AfterPublish)),
     ];
     if keys::signs_keys(role) {
-        steps.push(step(PARENT_STEP, params(Phase::Parent)));
+        steps.push(step(PARENT_STEP, &params(Phase::Parent)));
     }
-    steps.push(step(ACTIVATE_STEP, params(Phase::Activate)));
-    steps.push(step(WAIT_STEP, params(Phase::AfterActivate)));
-    steps.push(step(RETIRE_STEP, params(Phase::Retire)));
+    steps.push(step(ACTIVATE_STEP, &params(Phase::Activate)));
+    steps.push(step(WAIT_STEP, &params(Phase::AfterActivate)));
+    steps.push(step(RETIRE_STEP, &params(Phase::Retire)));
     JobSpec {
         kind: JobKind::from_static(ROLLOVER_JOB),
         title: MessageKey::from_static(ROLLOVER_TITLE),
