@@ -13,6 +13,10 @@
 //! no background task and builds nothing in memory. A changed choice applies at the next
 //! start: a server under a service manager restarts itself at once
 //! ([`crate::upgrade::restart`]); otherwise `/system/status` says a restart is required.
+//!
+//! The steps of a DHCP takeover need both the DHCP and the DNS module: a set without either
+//! is refused while a takeover or revert job is open, and a server that starts without them
+//! while one is open says so in its log ([`open_takeovers`]).
 
 #![allow(
     clippy::result_large_err,
@@ -25,10 +29,16 @@ use futures::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use tenko_api::{routes::system::modules::ModuleService, state::AppState};
 use tenko_core::{
-    CodedError, ObjectKind, ObjectRef, RequestCtx, Timestamp,
+    CodedError, JobId, ObjectKind, ObjectRef, RequestCtx, Timestamp,
     audit::{AuditAction, AuditDetails, AuditDraft, FieldChange},
+    migrate::{
+        codes::TAKEOVER_RUNNING,
+        jobs::{REVERT, TAKEOVER},
+    },
     table::TableDef,
 };
+use tenko_jobs::{JobKind, query::open_jobs};
+use tenko_migrate::takeover::start::START_LOCK;
 use tenko_store::{ReadConsistency, ReadViewExt as _, Store, StoreError, WriteBatch};
 
 pub use tenko_api::modules::{Module, ModuleRestart, ModuleSet, ModuleSettings};
@@ -78,6 +88,27 @@ pub fn describe(running: ModuleSet, pinned: Option<ModuleSet>) -> String {
         "the installation's choice"
     };
     format!("modules {running} ({source})")
+}
+
+/// The open takeover and revert jobs, whose steps need the DHCP and the DNS module.
+///
+/// # Errors
+///
+/// The store's error.
+pub async fn open_takeovers(
+    store: &dyn Store,
+    consistency: ReadConsistency,
+) -> Result<Vec<JobId>, StoreError> {
+    let view = store.read(consistency).await?;
+    let kinds = [TAKEOVER, REVERT].map(JobKind::from_static);
+    let open = open_jobs(view.as_ref(), &kinds)?;
+    Ok(open.into_iter().map(|job| job.id).collect())
+}
+
+/// The ids of `jobs`, comma-separated.
+pub fn job_list(jobs: &[JobId]) -> String {
+    let ids: Vec<String> = jobs.iter().map(ToString::to_string).collect();
+    ids.join(",")
 }
 
 /// The module service behind `/system/modules`.
@@ -225,6 +256,20 @@ impl ModuleSwitch {
     }
 }
 
+fn takeovers_open(jobs: &[JobId]) -> CodedError {
+    CodedError::new(
+        TAKEOVER_RUNNING,
+        409,
+        format!(
+            "takeover jobs are open ({}), and their steps need the DHCP and the DNS module; \
+             cancel the window and wait until every takeover and revert job has ended",
+            job_list(jobs)
+        ),
+    )
+    .with_param("reason", "module")
+    .with_param("jobs", job_list(jobs))
+}
+
 fn store_error(error: &StoreError) -> CodedError {
     CodedError::new(
         "modules.store",
@@ -258,7 +303,19 @@ impl ModuleService for ModuleSwitch {
                 )
                 .with_param("pinned", pinned.to_string()));
             }
+            // A takeover start or revert submit on this node waits for the stored choice, and
+            // the choice waits for it: neither slips between the other's read and write.
+            let start = START_LOCK.lock().await;
+            if !(modules.contains(Module::Dhcp) && modules.contains(Module::Dns)) {
+                let open = open_takeovers(self.store.as_ref(), ReadConsistency::Linearizable)
+                    .await
+                    .map_err(|error| store_error(&error))?;
+                if !open.is_empty() {
+                    return Err(takeovers_open(&open));
+                }
+            }
             self.store_choice(ctx, modules).await?;
+            drop(start);
             if modules != self.running && self.supervised {
                 let restart = self.restart.clone();
                 let reason = format!("the modules changed to {modules}");
@@ -275,8 +332,17 @@ impl ModuleService for ModuleSwitch {
 
 #[cfg(test)]
 mod tests {
-    use tenko_core::{Principal, SystemComponent};
-    use tenko_store::MemStore;
+    use std::{
+        collections::BTreeMap,
+        sync::{Mutex, PoisonError},
+    };
+
+    use tenko_core::{MessageKey, Principal, Revision, SystemComponent};
+    use tenko_jobs::{EngineConfig, JobEngine, JobSpec, ManualStep, ManualTask};
+    use tenko_store::{
+        ChangeStream, Committed, DerivedIndex, Leadership, MemStore, StoreStatus, WatchFilter,
+    };
+    use tokio::sync::oneshot;
 
     use super::*;
 
@@ -372,5 +438,182 @@ mod tests {
         let settings = service.settings(&ctx()).await.expect("settings");
         assert!(settings.pinned);
         assert_eq!(settings.configured, pinned);
+    }
+
+    /// Fabricated: an open job of `kind` with one manual step, as a takeover start or a
+    /// revert submits one (any targets: the switch looks at the kind only).
+    async fn open_job(store: &Arc<dyn Store>, kind: &'static str) -> JobId {
+        let task = ManualTask {
+            instruction: MessageKey::from_static("migrate.test.step"),
+            args: BTreeMap::new(),
+            undo: None,
+        };
+        let spec = JobSpec {
+            kind: JobKind::from_static(kind),
+            title: MessageKey::from_static("migrate.test.title"),
+            targets: Vec::new(),
+            steps: vec![ManualStep::spec(&task, None).expect("the task encodes")],
+            timeout: Duration::from_secs(3_600),
+            group: None,
+            group_limit: None,
+            idempotency: None,
+            node: None,
+        };
+        let engine = JobEngine::new(Arc::clone(store), EngineConfig::default());
+        engine.submit(spec, &ctx()).await.expect("submitted")
+    }
+
+    fn without(module: Module) -> ModuleSet {
+        let mut set = ModuleSet::ALL;
+        set.remove(module);
+        set
+    }
+
+    #[track_caller]
+    fn assert_held(error: &CodedError, jobs: &[JobId]) {
+        assert_eq!(error.code, TAKEOVER_RUNNING);
+        assert_eq!(error.status, 409);
+        assert_eq!(
+            error.params.get("reason").map(String::as_str),
+            Some("module")
+        );
+        assert_eq!(error.params.get("jobs"), Some(&job_list(jobs)));
+    }
+
+    #[tokio::test]
+    async fn an_open_takeover_or_revert_job_keeps_dhcp_and_dns_on() {
+        for kind in [TAKEOVER, REVERT] {
+            let store: Arc<dyn Store> = Arc::new(MemStore::default());
+            let job = open_job(&store, kind).await;
+            let service = switch(Arc::clone(&store), ModuleSet::ALL, None).with_supervised(false);
+            for set in [without(Module::Dhcp), without(Module::Dns)] {
+                let error = service.set(&ctx(), set).await.expect_err(kind);
+                assert_held(&error, &[job]);
+            }
+            assert_eq!(stored(store.as_ref()).await.expect("read"), None, "{kind}");
+            // A set with both keeps the window's steps: stored.
+            let kept = service.set(&ctx(), without(Module::Ipam)).await;
+            assert_eq!(kept.expect("stored").configured, without(Module::Ipam));
+        }
+    }
+
+    #[tokio::test]
+    async fn another_kind_of_open_job_does_not_hold_the_modules() {
+        let store: Arc<dyn Store> = Arc::new(MemStore::default());
+        open_job(&store, "migrate.test.other").await;
+        let service = switch(Arc::clone(&store), ModuleSet::ALL, None).with_supervised(false);
+        let set = service.set(&ctx(), without(Module::Dns)).await;
+        assert_eq!(set.expect("stored").configured, without(Module::Dns));
+    }
+
+    /// The start first: it holds the start lock while it submits; the switch waits for it,
+    /// then sees its job and refuses.
+    #[tokio::test]
+    async fn a_switch_during_a_start_waits_for_it_and_sees_its_job() {
+        let store: Arc<dyn Store> = Arc::new(MemStore::default());
+        let service =
+            Arc::new(switch(Arc::clone(&store), ModuleSet::ALL, None).with_supervised(false));
+        let start = START_LOCK.lock().await;
+        let set = tokio::spawn({
+            let service = Arc::clone(&service);
+            async move { service.set(&ctx(), without(Module::Dns)).await }
+        });
+        // test-lint: allow sleep the subject is that the switch does not finish while the lock is held
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!set.is_finished(), "the switch waits for the start");
+        let job = open_job(&store, TAKEOVER).await;
+        drop(start);
+        let error = set.await.expect("joined").expect_err("refused");
+        assert_held(&error, &[job]);
+        assert_eq!(stored(store.as_ref()).await.expect("read"), None);
+    }
+
+    /// The store of the switch: its next proposal waits until the test lets it go.
+    struct Held {
+        inner: MemStore,
+        gate: Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
+    }
+
+    #[async_trait::async_trait]
+    impl Store for Held {
+        async fn propose(&self, batch: WriteBatch) -> Result<Committed, StoreError> {
+            let gate = self
+                .gate
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take();
+            if let Some((reached, release)) = gate {
+                let _ = reached.send(());
+                let _ = release.await;
+            }
+            self.inner.propose(batch).await
+        }
+
+        async fn read(
+            &self,
+            consistency: ReadConsistency,
+        ) -> Result<Arc<dyn tenko_store::ReadView>, StoreError> {
+            self.inner.read(consistency).await
+        }
+
+        fn watch(
+            &self,
+            from: Option<Revision>,
+            filter: WatchFilter,
+        ) -> Result<ChangeStream, StoreError> {
+            self.inner.watch(from, filter)
+        }
+
+        fn register_index(&self, index: Arc<dyn DerivedIndex>) -> Result<(), StoreError> {
+            self.inner.register_index(index)
+        }
+
+        fn status(&self) -> StoreStatus {
+            self.inner.status()
+        }
+
+        fn leadership(&self) -> tokio::sync::watch::Receiver<Option<Leadership>> {
+            self.inner.leadership()
+        }
+    }
+
+    /// The switch first: it holds the start lock until its choice is stored; a start waits
+    /// for it and submits after the choice.
+    #[tokio::test]
+    async fn a_start_during_a_switch_waits_until_the_choice_is_stored() {
+        let (reached, at_write) = oneshot::channel();
+        let (release, gate) = oneshot::channel();
+        let held = Arc::new(Held {
+            inner: MemStore::default(),
+            gate: Mutex::new(Some((reached, gate))),
+        });
+        let store: Arc<dyn Store> = held;
+        let service =
+            Arc::new(switch(Arc::clone(&store), ModuleSet::ALL, None).with_supervised(false));
+        let set = tokio::spawn({
+            let service = Arc::clone(&service);
+            async move { service.set(&ctx(), without(Module::Dns)).await }
+        });
+        at_write.await.expect("the switch writes its choice");
+        let start = tokio::spawn(async {
+            let _start = START_LOCK.lock().await;
+        });
+        // test-lint: allow sleep the subject is that the start does not finish while the lock is held
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            !start.is_finished(),
+            "the start waits for the stored choice"
+        );
+        release.send(()).expect("released");
+        let settings = set.await.expect("joined").expect("stored");
+        assert_eq!(settings.configured, without(Module::Dns));
+        tokio::time::timeout(Duration::from_secs(10), start)
+            .await
+            .expect("the start goes on")
+            .expect("joined");
+        assert_eq!(
+            stored(store.as_ref()).await.expect("read"),
+            Some(without(Module::Dns))
+        );
     }
 }

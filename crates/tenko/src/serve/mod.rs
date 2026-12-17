@@ -1787,6 +1787,53 @@ async fn start(
         }
     };
 
+    // A fence kept from an earlier run (step `cluster`) that stops the roles keeps them off.
+    // Read before the runner starts: the takeover's steps judge by the dhcp role.
+    let fenced = store.fenced().filter(|reason| fence_stops_roles(*reason));
+    let fenced_off = |role: &str, runs: bool| {
+        fenced.filter(|_| runs).map(|reason| {
+            format!(
+                "this controller stopped writing ({}), so the {role} role does not run",
+                reason.code()
+            )
+        })
+    };
+    // The local stop root wrote on this machine keeps a role off after every source of roles.
+    let local_off = crate::local_role::at_start().map_or(RoleSet::EMPTY, |stop| stop.roles);
+    // The dns role starts after the API (step `dns`); the API reaches it through the slot.
+    let dns_on = dns::runs(resolved, modules) && fenced.is_none() && !local_off.contains(Role::Dns);
+    let dns_slot = tenko_api::routes::dns::DnsNodeSlot::default();
+    // WP7.5: the dhcp role starts after the dns role (step `dhcp`), reached the same way.
+    let dhcp_on =
+        dhcp::runs(resolved, modules) && fenced.is_none() && !local_off.contains(Role::Dhcp);
+    let dhcp_slot = tenko_api::routes::dhcp::DhcpNodeSlot::default();
+    // WP14.1: the mirrored sources, part of the DHCP module like their routes. WP14.2: the
+    // takeover findings judge whether this node's role serves a scope; the slot is filled
+    // once the role runs. One service for the routes and the takeover job's steps, built
+    // before the runner starts.
+    let mirrors = dhcp_config.is_some().then(|| {
+        let service =
+            tenko_migrate::mirror::MirrorService::new(Arc::clone(&store_dyn), Arc::clone(&auth));
+        Arc::new(if dhcp_on {
+            let slot = dhcp_slot.clone();
+            service.with_role(Arc::new(move || slot.status()))
+        } else {
+            service
+        })
+    });
+    // WP14.2: the takeover job's steps, registered before the runner starts so that waiting
+    // jobs resume after a restart; without them the window's calls answer 501.
+    let takeover = takeover_steps(
+        &mut engine,
+        &store_dyn,
+        (mirrors.as_ref(), zones.as_ref()),
+        &dhcp_slot,
+        (resolved.config.dhcp.decline.hold_secs, resolved.node_id),
+    );
+    if takeover.is_none() {
+        log_open_takeovers(store_dyn.as_ref()).await;
+    }
+
     let runner = steps
         .run("jobs", async {
             // The job runner of the installation runs on the leader; every controller runs
@@ -1919,25 +1966,6 @@ async fn start(
 
     let lab_plain_http = tls.lab_plain_http;
     let https = tls.https;
-    // A fence kept from an earlier run (step `cluster`) that stops the roles keeps them off.
-    let fenced = store.fenced().filter(|reason| fence_stops_roles(*reason));
-    let fenced_off = |role: &str, runs: bool| {
-        fenced.filter(|_| runs).map(|reason| {
-            format!(
-                "this controller stopped writing ({}), so the {role} role does not run",
-                reason.code()
-            )
-        })
-    };
-    // The local stop root wrote on this machine keeps a role off after every source of roles.
-    let local_off = crate::local_role::at_start().map_or(RoleSet::EMPTY, |stop| stop.roles);
-    // The dns role starts after the API (step `dns`); the API reaches it through the slot.
-    let dns_on = dns::runs(resolved, modules) && fenced.is_none() && !local_off.contains(Role::Dns);
-    let dns_slot = tenko_api::routes::dns::DnsNodeSlot::default();
-    // WP7.5: the dhcp role starts after the dns role (step `dhcp`), reached the same way.
-    let dhcp_on =
-        dhcp::runs(resolved, modules) && fenced.is_none() && !local_off.contains(Role::Dhcp);
-    let dhcp_slot = tenko_api::routes::dhcp::DhcpNodeSlot::default();
     let metrics_stop = running.stop.subscribe();
     // U1: the findings index follows the store from the start of the API.
     let findings_stop = running.stop.subscribe();
@@ -2069,23 +2097,17 @@ async fn start(
             if let Some(config) = &dhcp_config {
                 server.extensions.insert(Arc::clone(config));
             }
-            // WP14.1: the mirrored sources, part of the DHCP module like their routes.
-            let mirrors = dhcp_config.is_some().then(|| {
-                let service = tenko_migrate::mirror::MirrorService::new(
-                    Arc::clone(&store_dyn),
-                    Arc::clone(&auth),
-                );
-                // WP14.2: the takeover findings judge whether this node's role serves a scope;
-                // the slot is filled once the role runs.
-                Arc::new(if dhcp_on {
-                    let slot = dhcp_slot.clone();
-                    service.with_role(Arc::new(move || slot.status()))
-                } else {
-                    service
-                })
-            });
             if let Some(mirrors) = &mirrors {
                 server.extensions.insert(Arc::clone(mirrors));
+                // WP14.2: the calls of a run's window, over the engine whose steps they wait on.
+                if let Some(writer) = &takeover {
+                    let calls = tenko_migrate::takeover::silence::Silence::new(
+                        engine.clone(),
+                        Arc::clone(mirrors),
+                        writer.clone(),
+                    );
+                    server.extensions.insert(Arc::new(calls));
+                }
             }
             // WP14.2: every 10 s, the sweep deletes the before-images of succeeded takeover
             // jobs; it stops with the server.
@@ -2782,6 +2804,67 @@ fn public_url(resolved: &Resolved, services: &Services, addrs: &[SocketAddr]) ->
     format!("{scheme}://{host}:{}/", addr.port())
 }
 
+/// How often the takeover's push wait and adoption look for a new push; a mirror pushes at
+/// most every 10 s.
+const TAKEOVER_POLL: Duration = Duration::from_secs(2);
+
+/// When the dhcp role in `slot` last dropped a trusted relay's packet for a link; none while
+/// the role does not run, so the takeover's check refuses a relayed scope.
+fn relay_seen(
+    slot: tenko_api::routes::dhcp::DhcpNodeSlot,
+) -> tenko_migrate::takeover::job::RelaySeen {
+    Arc::new(move |relay, link| slot.status()?.relays.seen_at(relay, link))
+}
+
+/// Registers the takeover job's steps on `engine` while the DHCP module (`mirrors`) and the
+/// DNS module (`zones`, through which the chunks write their records) run, and answers the
+/// writer the window's calls share with them; else registers nothing.
+fn takeover_steps(
+    engine: &mut JobEngine,
+    store: &Arc<dyn Store>,
+    (mirrors, zones): (
+        Option<&Arc<tenko_migrate::mirror::MirrorService>>,
+        Option<&Arc<tenko_dns::zone::ZoneService>>,
+    ),
+    slot: &tenko_api::routes::dhcp::DhcpNodeSlot,
+    (decline_hold_secs, node): (u32, tenko_core::NodeId),
+) -> Option<tenko_migrate::takeover::images::Writer> {
+    use tenko_migrate::takeover::job::{TakeoverSteps, check_with};
+    let (mirrors, zones) = mirrors.zip(zones)?;
+    let writer = tenko_migrate::takeover::images::Writer::new(Arc::clone(store), Arc::clone(zones));
+    let held = Arc::clone(mirrors);
+    let steps = Arc::new(TakeoverSteps {
+        writer: writer.clone(),
+        newest: Arc::new(move |mirror, token| held.newest(mirror, token)),
+        check: check_with(
+            Arc::clone(mirrors),
+            Arc::clone(store),
+            relay_seen(slot.clone()),
+            decline_hold_secs,
+            node,
+        ),
+        poll: TAKEOVER_POLL,
+    });
+    for handler in steps.handlers() {
+        engine.register(handler);
+    }
+    Some(writer)
+}
+
+/// The one log event of a start without the takeover's steps while takeover or revert jobs
+/// are open: the engine rolls them back without their compensation.
+async fn log_open_takeovers(store: &dyn Store) {
+    match crate::modules::open_takeovers(store, tenko_store::ReadConsistency::Local).await {
+        Ok(open) if open.is_empty() => {}
+        Ok(open) => tracing::error!(
+            jobs = %crate::modules::job_list(&open),
+            "takeover jobs are open but this node runs without the DHCP or DNS module: they \
+             roll back without their compensation"
+        ),
+        Err(error) => tracing::warn!(%error, "the open takeover jobs could not be read"),
+    }
+}
+
 /// Registers the step handlers of the IPAM module. The steps that write IPAM intent after
 /// their request check every write with `scope_guard` against the rights their requester
 /// holds when they run; their handlers cannot be built without it.
@@ -2920,6 +3003,64 @@ mod tests {
         let attempt = probation::read(&layout).expect("read").expect("record");
         assert_eq!(attempt.reason.as_deref(), Some("upgrade.not_ready"));
         assert!(!attempt.restore);
+    }
+
+    /// The takeover job's steps are registered with both the DHCP and the DNS module (the
+    /// mirror service and the zone service), and with neither alone; the window's calls get
+    /// their writer only then.
+    #[tokio::test]
+    async fn the_takeover_steps_need_the_dhcp_and_the_dns_module() {
+        use tenko_migrate::takeover::job::{ADOPT, CHECK, PUSH};
+        let env = tenko_auth::testing::TestEnv::new().await;
+        let store: Arc<dyn tenko_store::Store> = env.store.clone();
+        let mirrors = Arc::new(tenko_migrate::mirror::MirrorService::new(
+            Arc::clone(&store),
+            Arc::clone(&env.service),
+        ));
+        let zones = tenko_dns::zone::ZoneService::with_direct_jobs(
+            Arc::clone(&store),
+            None,
+            tenko_dns::zone::ZoneConfig::default(),
+        );
+        let slot = tenko_api::routes::dhcp::DhcpNodeSlot::default();
+        let ours = [CHECK, PUSH, ADOPT, tenko_jobs::TAKEOVER_SILENCE];
+        let wiring = [
+            (Some(&mirrors), Some(&zones), true),
+            (Some(&mirrors), None, false),
+            (None, Some(&zones), false),
+            (None, None, false),
+        ];
+        for (dhcp, dns, wired) in wiring {
+            let mut engine = JobEngine::new(Arc::clone(&store), EngineConfig::default());
+            let writer = takeover_steps(
+                &mut engine,
+                &store,
+                (dhcp, dns),
+                &slot,
+                (3_600, tenko_core::NodeId(1)),
+            );
+            assert_eq!(
+                writer.is_some(),
+                wired,
+                "dhcp {} dns {}",
+                dhcp.is_some(),
+                dns.is_some()
+            );
+            let kinds = engine.kinds();
+            for kind in &ours {
+                assert_eq!(kinds.contains(kind), wired, "{kind}");
+            }
+        }
+    }
+
+    /// The check reads the relays the dhcp role saw; while the role does not run there is
+    /// none, so the check refuses a relayed scope.
+    #[test]
+    fn the_check_sees_no_relay_while_the_dhcp_role_does_not_run() {
+        let seen = relay_seen(tenko_api::routes::dhcp::DhcpNodeSlot::default());
+        let relay = "192.0.2.1/32".parse().expect("a relay");
+        let link = "192.0.2.0/24".parse().expect("a link");
+        assert_eq!(seen(relay, link), None);
     }
 
     /// Every step kind the server's IPAM wiring registers is classified: a kind that

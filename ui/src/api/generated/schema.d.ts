@@ -56363,7 +56363,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
-            /** @description `modules` in tenko.toml decides (`modules.pinned`) */
+            /** @description `modules` in tenko.toml decides (`modules.pinned`); a set without the DHCP or the DNS module while a takeover or revert job is open, whose steps need both (`migrate.takeover.running`, `params.reason` `module`, `params.jobs` the open jobs) */
             409: {
                 headers: {
                     [name: string]: unknown;

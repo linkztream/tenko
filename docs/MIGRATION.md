@@ -108,7 +108,7 @@ What the push refuses, each with its code: any token but the mirror's own, and a
 
 ## Pipeline: plan, apply, verify
 
-The same three stages run for every source (MIG-03). Each stage is a job on the job engine, so its steps, status, timeouts and rollback are visible in the UI and the API (IPAM-17, API-05). The CLI will mirror the stages (`tenko migrate plan`, `apply`, `verify`; planned). Today `tenko migrate` holds the commands of the Windows takeover (`mirror`, `diff`, `prepare`, `takeover`, `revert`), whose server side answers 501 `sys.not_implemented` until it is built.
+The same three stages run for every source (MIG-03). Each stage is a job on the job engine, so its steps, status, timeouts and rollback are visible in the UI and the API (IPAM-17, API-05). The CLI will mirror the stages (`tenko migrate plan`, `apply`, `verify`; planned). Today `tenko migrate` holds the commands of the Windows takeover (`mirror`, `diff`, `prepare`, `takeover`, `revert`). The server starts, notices and commits a run's window only on a node that runs both the DHCP and the DNS module; elsewhere those calls answer 501 `sys.not_implemented`, and the revert answers 501 until it is built. Do not switch either module off, or upgrade, while a window is open: the module switch refuses while a takeover or revert job is open, and a node started without them rolls those jobs back without their compensation.
 
 | Stage | Command | What it does | Output |
 |---|---|---|---|

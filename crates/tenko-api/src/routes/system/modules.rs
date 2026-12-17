@@ -6,7 +6,7 @@
 //! | Endpoint | Who | Success | Notable errors |
 //! |---|---|---|---|
 //! | `GET /system/modules` | any signed-in principal (the UI needs it for every user) | 200 [`ModuleSettings`] | |
-//! | `PUT /system/modules` | administer the system | 200 [`ModuleSettings`] | 409 `modules.pinned` |
+//! | `PUT /system/modules` | administer the system | 200 [`ModuleSettings`] | 409 `modules.pinned`, `migrate.takeover.running` |
 //!
 //! The set applies at start: a disabled module registers no routes and starts nothing. A
 //! change is stored, audited and applied by a restart, which the server runs itself through
@@ -99,7 +99,7 @@ async fn get_modules(
         (status = 200, description = "Stored; the running and the configured modules", body = ModuleSettings),
         (status = 401, description = "Not authenticated", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 403, description = "Not allowed (`auth.forbidden`)", body = ProblemDetails, content_type = "application/problem+json"),
-        (status = 409, description = "`modules` in tenko.toml decides (`modules.pinned`)", body = ProblemDetails, content_type = "application/problem+json"),
+        (status = 409, description = "`modules` in tenko.toml decides (`modules.pinned`); a set without the DHCP or the DNS module while a takeover or revert job is open, whose steps need both (`migrate.takeover.running`, `params.reason` `module`, `params.jobs` the open jobs)", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 503, description = "No module service (`modules.unavailable`)", body = ProblemDetails, content_type = "application/problem+json")
     ),
     security(("session" = []))
