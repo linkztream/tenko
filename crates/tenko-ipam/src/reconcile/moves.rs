@@ -3,7 +3,10 @@
 //! is a manual task, so a person can still confirm it; the reconciler confirms it as
 //! `system:reconciler` as soon as a current observation shows the new address in the
 //! target VRF, from the interface's MAC address when the interface has one, reported
-//! after the job started. A DHCP lease (the source `dhcp:<node>`, WP8.1) of the
+//! after the job started. Without a MAC address on the interface, a sighting from the MAC
+//! address of another interface of intent is another device and does not count. The
+//! configured address of a stopped host is no sighting, and nothing is confirmed while
+//! the clock is held (the callers check both). A DHCP lease (the source `dhcp:<node>`, WP8.1) of the
 //! interface's MAC address confirms it where
 //! [`MoveStepParams::confirming_network`] says: at the new address for a reserved host,
 //! anywhere in the target network for a dynamic one, which gets an address of the pool.
@@ -21,6 +24,7 @@ use tenko_jobs::{
 };
 use tenko_store::{KeyRange, ReadView, ReadViewExt};
 
+use super::snapshot::Intent;
 use crate::{
     error::IpamResult,
     moves::{MOVE_JOB, MoveStepParams},
@@ -48,8 +52,11 @@ pub(crate) struct WaitingMove {
 
 impl WaitingMove {
     /// Whether a sighting of `ip` in `vrf` from `mac` at `seen_at` confirms the move.
+    /// Without a MAC address of the interface, a MAC address that `intent` gives another
+    /// interface is another device; one that intent does not know may be this device's.
     pub(crate) fn confirmed_by(
         &self,
+        intent: &Intent,
         vrf: Option<VrfId>,
         ip: IpAddr,
         mac: Option<MacAddr>,
@@ -57,7 +64,10 @@ impl WaitingMove {
     ) -> bool {
         self.ip == ip
             && vrf == Some(self.vrf)
-            && self.mac.is_none_or(|needed| mac == Some(needed))
+            && match self.mac {
+                Some(needed) => mac == Some(needed),
+                None => mac.is_none_or(|seen| !intent.interfaces_by_mac.contains_key(&seen)),
+            }
             && seen_at >= self.since
     }
 
@@ -66,13 +76,14 @@ impl WaitingMove {
     /// address in [`cidr`](Self::cidr).
     pub(crate) fn confirmed_by_source(
         &self,
+        intent: &Intent,
         source: &ObservationSource,
         vrf: Option<VrfId>,
         ip: IpAddr,
         mac: Option<MacAddr>,
         seen_at: Timestamp,
     ) -> bool {
-        if self.confirmed_by(vrf, ip, mac, seen_at) {
+        if self.confirmed_by(intent, vrf, ip, mac, seen_at) {
             return true;
         }
         matches!(source, ObservationSource::DhcpLease { .. })

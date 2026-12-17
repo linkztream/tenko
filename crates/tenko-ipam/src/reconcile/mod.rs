@@ -472,8 +472,13 @@ impl Reconciler {
         let intent = Intent::load(view.as_ref())?;
         let waiting = moves::waiting_moves(view.as_ref())?;
         drop(view);
+        // `docs/moves.md` section 5.4: no move completes while the clock is held.
+        let trusted = tenko_core::clock::trusted_now().is_ok();
         let mut confirmed = Vec::new();
         for observation in observations {
+            // A stopped host's addresses are configured, not in use.
+            let confirms = trusted
+                && !matches!(&observation.subject, Observed::Host(host) if host.is_stopped());
             for (vrf, ip, mac) in address_pairs(observation, &intent) {
                 let address = match &observation.subject {
                     Observed::Address { .. } => observation.clone(),
@@ -483,9 +488,10 @@ impl Reconciler {
                     },
                 };
                 self.ipam.jobs().on_observation(&address).await;
-                for waiting_move in &waiting {
+                for waiting_move in waiting.iter().filter(|_| confirms) {
                     if !confirmed.contains(&waiting_move.job)
                         && waiting_move.confirmed_by_source(
+                            &intent,
                             &observation.source,
                             Some(vrf),
                             ip,
@@ -1096,8 +1102,13 @@ impl Reconciler {
         Ok(())
     }
 
-    /// Confirms move jobs waiting at their observation step from the current facts.
+    /// Confirms move jobs waiting at their observation step from the current facts: none
+    /// while the clock is held (`docs/moves.md` section 5.4), and never from a dormant
+    /// claim, the configured address of a stopped host.
     async fn confirm_moves(&self, now: Timestamp) -> IpamResult<u32> {
+        if tenko_core::clock::trusted_now().is_err() {
+            return Ok(0);
+        }
         let view = self.ipam.store().read(ReadConsistency::Local).await?;
         let waiting = moves::waiting_moves(view.as_ref())?;
         if waiting.is_empty() {
@@ -1108,20 +1119,25 @@ impl Reconciler {
         drop(view);
         let mut confirmed = 0;
         for waiting_move in &waiting {
-            let hit = snapshot.seen.iter().find_map(|pair| {
-                let fact = &snapshot.facts[pair.fact];
-                pair.ip
-                    .filter(|ip| {
-                        waiting_move.confirmed_by_source(
-                            &fact.source,
-                            pair.placement.and_then(Placement::vrf),
-                            *ip,
-                            pair.mac,
-                            fact.last_seen,
-                        )
-                    })
-                    .map(|ip| (ip, fact))
-            });
+            let hit = snapshot
+                .seen
+                .iter()
+                .filter(|pair| !pair.dormant)
+                .find_map(|pair| {
+                    let fact = &snapshot.facts[pair.fact];
+                    pair.ip
+                        .filter(|ip| {
+                            waiting_move.confirmed_by_source(
+                                &snapshot.intent,
+                                &fact.source,
+                                pair.placement.and_then(Placement::vrf),
+                                *ip,
+                                pair.mac,
+                                fact.last_seen,
+                            )
+                        })
+                        .map(|ip| (ip, fact))
+                });
             if let Some((ip, fact)) = hit
                 && self
                     .confirm_move(waiting_move, ip, &fact.source, fact.last_seen)

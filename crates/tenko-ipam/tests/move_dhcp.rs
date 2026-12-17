@@ -35,6 +35,7 @@ use tenko_ipam::{
     jobs::register_steps,
     moves::{
         MoveRequest,
+        clock::MoveClock,
         dhcp::{DhcpMoves, DhcpRolePort, MoveDhcpOutput, MoveDhcpStep, Released, codes},
     },
     query,
@@ -86,6 +87,7 @@ struct Moving {
     world: reconcile_support::World,
     engine: JobEngine,
     role: Arc<FakeRole>,
+    clock: Arc<MoveClock>,
     source: PrefixId,
     target: PrefixId,
 }
@@ -114,13 +116,14 @@ impl Moving {
                 std::sync::Arc::new(tenko_ipam::scope::ScopeIndex::new()),
             ),
         );
-        engine.register(Arc::new(MoveDhcpStep::new(slot).with_wait(wait)));
+        engine.register(Arc::new(MoveDhcpStep::new(slot.clone()).with_wait(wait)));
         let service = IpamService::new(
             Arc::clone(&store),
             Arc::new(engine.clone()),
             IpamConfig::default(),
         )
         .expect("service");
+        let clock = MoveClock::new(Arc::clone(&store), Arc::clone(service.jobs()), slot);
         let world = reconcile_support::World::over(
             Arc::clone(&store),
             service,
@@ -151,6 +154,7 @@ impl Moving {
             world,
             engine,
             role,
+            clock,
             source: source_id,
             target: target_id,
         };
@@ -779,4 +783,54 @@ async fn a_reserved_ipv6_device_at_another_address_of_the_target_does_not_confir
     assert_eq!(report.moves_confirmed, 1, "{report:?}");
     let note = moving.last_note(job).await.expect("a note");
     assert!(note.starts_with("2001:db8:2::40 seen at "), "{note}");
+}
+
+#[tokio::test]
+async fn the_clock_verifies_a_host_made_reserved_during_the_move_at_the_prepared_address_only() {
+    // A dynamic camera with Tenko DHCP: the job's lease plan says dynamic.
+    let moving = Moving::new(true, Duration::from_secs(5)).await;
+    moving.role.image.store(u64::MAX / 2, Ordering::SeqCst);
+    let camera = moving
+        .host("camera", AssignmentMode::Dynamic, Some(MAC), "192.0.2.40")
+        .await;
+    let vrf = moving.address_at("192.0.2.40").await.expect("old").vrf;
+    moving.lease(vrf, moving.source, "192.0.2.40", MAC).await;
+    let job = moving.submit(camera).await;
+    moving.tick_until(job, "ipam.move.observe").await;
+    assert!(moving.address_at("198.51.100.40").await.is_some());
+    run(
+        &moving.world.service,
+        vec![IpamCommand::UpdateHost(UpdateHost {
+            id: camera,
+            expected: None,
+            patch: HostPatch {
+                mode: Some(AssignmentMode::Reserved),
+                ..HostPatch::default()
+            },
+        })],
+    )
+    .await;
+    // A pool address of the target: the host is reserved now, so the clock waits.
+    moving
+        .lease(vrf, moving.target, "198.51.100.151", MAC)
+        .await;
+    let round = moving
+        .clock
+        .tick(Timestamp::now(), None)
+        .await
+        .expect("tick");
+    assert_eq!(round.verified, 0, "{round:?}");
+    let state = moving.drive(job).await;
+    assert_eq!(state.state, JobState::Waiting, "{state:?}");
+    assert!(moving.address_at("192.0.2.40").await.is_some());
+    // The prepared address: verified.
+    moving.lease(vrf, moving.target, "198.51.100.40", MAC).await;
+    let round = moving
+        .clock
+        .tick(Timestamp::now(), None)
+        .await
+        .expect("tick");
+    assert_eq!(round.verified, 1, "{round:?}");
+    let note = moving.last_note(job).await.expect("a note");
+    assert!(note.contains("198.51.100.40"), "{note}");
 }

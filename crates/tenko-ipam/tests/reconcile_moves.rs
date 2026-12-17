@@ -260,3 +260,133 @@ async fn a_name_at_the_new_address_does_not_confirm_a_move() {
         .await;
     assert_eq!(moving.state(job).await, JobState::Succeeded);
 }
+
+/// A stopped guest at the move's new address, as an inventory source reports it.
+fn stopped(id: &str, mac: &str, ip: &str) -> tenko_core::observe::ObservedHost {
+    tenko_core::observe::ObservedHost {
+        power: Some(tenko_core::observe::PowerState::Stopped),
+        ..vm(id, None, Some(mac), &[ip])
+    }
+}
+
+#[tokio::test]
+async fn a_stopped_guest_configured_with_the_new_address_does_not_confirm_the_move() {
+    let moving = Moving::new().await;
+    let host = moving.host("vm", "00:00:5e:00:53:05", "192.0.2.60").await;
+    let job = moving.waiting(host).await;
+    let now = Timestamp::now();
+    // Its configuration names the new address, but it does not run: not at ingest.
+    moving
+        .world
+        .poll(
+            vec![stopped("vm", "00:00:5e:00:53:05", "198.51.100.60")],
+            now,
+        )
+        .await;
+    assert_eq!(moving.state(job).await, JobState::Waiting);
+    // Nor in a run.
+    let report = moving.world.reconcile(now).await;
+    assert_eq!(report.moves_confirmed, 0, "{report:?}");
+    assert_eq!(moving.state(job).await, JobState::Waiting);
+    // Running, it does.
+    moving
+        .world
+        .poll(
+            vec![vm(
+                "vm",
+                None,
+                Some("00:00:5e:00:53:05"),
+                &["198.51.100.60"],
+            )],
+            now,
+        )
+        .await;
+    assert_eq!(moving.state(job).await, JobState::Succeeded);
+}
+
+#[tokio::test]
+async fn a_stopped_guest_reported_before_the_observation_does_not_confirm_the_move_in_a_run() {
+    let moving = Moving::new().await;
+    let host = moving.host("vm", "00:00:5e:00:53:06", "192.0.2.61").await;
+    let job = moving.start(host).await;
+    let now = Timestamp::now();
+    moving
+        .world
+        .poll(
+            vec![stopped("vm", "00:00:5e:00:53:06", "198.51.100.61")],
+            now,
+        )
+        .await;
+    moving.to_observation(job).await;
+    let report = moving.world.reconcile(now).await;
+    assert_eq!(report.moves_confirmed, 0, "{report:?}");
+    assert_eq!(moving.state(job).await, JobState::Waiting);
+}
+
+/// A host without a MAC address waits at its observation step, and another host of intent
+/// has the MAC address `00:00:5e:00:53:08`.
+async fn kiosk_waiting(moving: &Moving) -> JobId {
+    moving
+        .host("printer", "00:00:5e:00:53:08", "192.0.2.80")
+        .await;
+    let (input, interface) = host("kiosk", AssignmentMode::Dynamic, None);
+    let id = input.id.expect("id");
+    let mut assigned = address(None, "192.0.2.70");
+    assigned.interface = Some(interface);
+    run(
+        &moving.world.service,
+        vec![
+            IpamCommand::CreateHost(input),
+            IpamCommand::CreateAddress(assigned),
+        ],
+    )
+    .await;
+    moving.waiting(id).await
+}
+
+#[tokio::test]
+async fn another_known_device_at_the_new_address_does_not_confirm_a_move_without_a_mac() {
+    let moving = Moving::new().await;
+    let job = kiosk_waiting(&moving).await;
+    let vrf = moving.world.default_vrf().await;
+    let now = Timestamp::now();
+    moving
+        .world
+        .probe(vrf, &[("198.51.100.70", Some("00:00:5e:00:53:08"))], now)
+        .await;
+    assert_eq!(moving.state(job).await, JobState::Waiting, "not at ingest");
+    let report = moving.world.reconcile(now).await;
+    assert_eq!(report.moves_confirmed, 0, "nor in a run: {report:?}");
+    assert_eq!(moving.state(job).await, JobState::Waiting);
+    // A MAC address that intent gives no interface may be the kiosk's own: it confirms.
+    moving
+        .world
+        .probe(vrf, &[("198.51.100.70", Some("00:00:5e:00:53:09"))], now)
+        .await;
+    assert_eq!(moving.state(job).await, JobState::Succeeded);
+}
+
+#[tokio::test]
+async fn a_held_clock_confirms_no_move() {
+    use tenko_core::clock::testing;
+    let moving = Moving::new().await;
+    let host = moving
+        .host("sensor", "00:00:5e:00:53:0a", "192.0.2.90")
+        .await;
+    let job = moving.waiting(host).await;
+    let vrf = moving.world.default_vrf().await;
+    let now = Timestamp::now();
+    let held = testing::hold_gap(3_600_000);
+    moving
+        .world
+        .probe(vrf, &[("198.51.100.90", Some("00:00:5e:00:53:0a"))], now)
+        .await;
+    assert_eq!(moving.state(job).await, JobState::Waiting, "not at ingest");
+    let report = moving.world.reconcile(now).await;
+    assert_eq!(report.moves_confirmed, 0, "nor in a run: {report:?}");
+    assert_eq!(moving.state(job).await, JobState::Waiting);
+    drop(held);
+    let report = moving.world.reconcile(now).await;
+    assert_eq!(report.moves_confirmed, 1, "{report:?}");
+    assert_eq!(moving.state(job).await, JobState::Succeeded);
+}

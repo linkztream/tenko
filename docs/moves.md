@@ -194,7 +194,7 @@ When the controller already has the change, nothing is written. A step that ran 
 
 ## 5 The observation
 
-The observation step waits until the device is seen at its new address from its own MAC address, after the job started ([reconciliation.md](reconciliation.md#7-moves)). The sighting can come from any source that reports an address with the MAC address:
+The observation step waits until the device is seen at its new address from its own MAC address, after the job started ([reconciliation.md](reconciliation.md#7-moves)). The sighting can come from any source that reports an address with the MAC address; the addresses an inventory source reports for a stopped virtual machine or container are its configuration and do not count:
 
 - the probes (ARP and neighbor tables, ICMP, SNMP; [scanning.md](scanning.md));
 - the network controller's client table, which the UniFi connector reports as `host` facts with the MAC address and the addresses of every connected client at each inventory poll ([connectors-unifi.md](connectors-unifi.md#44-the-facts-this-yields));
@@ -230,7 +230,7 @@ The leader service `ipam.moves` looks at the waiting move jobs every second. Bes
 3. **The verification window.** Once the role saw the device's DHCP message on the target scope (its rebinding through the new relay, or its DISCOVER), the deadline becomes that time plus `verify_secs` (90) when that is earlier: the device should hold its new lease within seconds.
 4. **The extension.** When the role saw a DHCP message of the device in the last `extend_window_secs` (15) before the deadline, the deadline moves by `extend_secs` (60), once per job, so the job does not roll back in the middle of the device's exchange.
 
-Every change of the deadline is a transition of the job with a note that says why (`JobEngine::set_manual_deadline`). While the clock is held (finding `sys.clock.jumped` or `sys.clock.held`) the service does nothing: no step completes, verified ones included, and no deadline is set or passes; it goes on once the clock is trusted.
+Every change of the deadline is a transition of the job with a note that says why (`JobEngine::set_manual_deadline`). While the clock is held (finding `sys.clock.jumped` or `sys.clock.held`) the service does nothing: no step completes, verified ones included, and no deadline is set or passes; it goes on once the clock is trusted. The reconciler confirms no move meanwhile either.
 
 ### 5.5 Settings
 
