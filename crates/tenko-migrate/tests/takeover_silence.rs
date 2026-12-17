@@ -536,7 +536,13 @@ struct Setup {
     leases: fn(Timestamp) -> Vec<IrLease>,
     /// The job's own timeout in place of the spec's, in seconds.
     job_secs: Option<u64>,
+    /// The node's gate: refuses with `reason` `role` while [`ROLE_OFF`] is set.
+    gated: bool,
 }
+
+/// Set while the gated node's role is stopped. A process-wide flag: each test runs in its own
+/// process under nextest.
+static ROLE_OFF: AtomicBool = AtomicBool::new(false);
 
 impl Default for Setup {
     fn default() -> Self {
@@ -546,6 +552,7 @@ impl Default for Setup {
             config: |_| {},
             leases: |_| Vec::new(),
             job_secs: None,
+            gated: false,
         }
     }
 }
@@ -597,10 +604,18 @@ impl Lab {
         let admin = env.session_ctx(&session).await.expect("a session");
         let clock = MockClock::default();
         let store = Arc::clone(&env.store);
-        let service = Arc::new(
-            MirrorService::new(store.clone(), Arc::clone(&env.service))
-                .with_clock(Arc::new(Shared(clock.clone()))),
-        );
+        let mut service = MirrorService::new(store.clone(), Arc::clone(&env.service))
+            .with_clock(Arc::new(Shared(clock.clone())));
+        if setup.gated {
+            service = service.with_start_gate(Arc::new(|_| {
+                if !ROLE_OFF.load(Ordering::SeqCst) {
+                    return Ok(());
+                }
+                let refused = CodedError::new(codes::TAKEOVER_RUNNING, 409, "the role stopped");
+                Err(refused.with_param("reason", "role"))
+            }));
+        }
+        let service = Arc::new(service);
         let run = DelegationId::generate();
         let run_ctx = RequestCtx::new(Principal::User {
             id: UserId::generate(),
@@ -2702,6 +2717,32 @@ async fn silence_before_the_notice_is_refused() {
     let (code, status, _) = refusal(lab.silence().await);
     assert_eq!((code.as_str(), status), (STATE, 409));
     assert_eq!(lab.revision().await, before);
+}
+
+/// The notice is written, then the node's role stops, then the silence call: refused with the
+/// node's reason, nothing written, and the refusal says how the source answers again if the
+/// role does not come back before the deadline. Once the role runs again the call commits.
+#[tokio::test]
+async fn a_role_stopped_after_the_notice_refuses_the_silence_call() {
+    let lab = Lab::new(Setup {
+        gated: true,
+        ..Setup::default()
+    })
+    .await;
+    let notice = lab.notice().await.expect("noticed");
+    lab.quiet_one(0).await;
+    lab.quiet_one(0).await;
+    ROLE_OFF.store(true, Ordering::SeqCst);
+    let before = lab.revision().await;
+    let error = lab.silence().await.expect_err("refused");
+    assert_eq!((error.code.as_ref(), error.status), (codes::TAKEOVER_RUNNING, 409));
+    assert_eq!(error.params.get("reason").map(String::as_str), Some("role"));
+    assert!(error.detail.contains(&notice.deadline.to_string()), "{}", error.detail);
+    assert!(error.detail.contains("turn their bindings on again"), "{}", error.detail);
+    assert_eq!(lab.revision().await, before, "nothing written");
+    ROLE_OFF.store(false, Ordering::SeqCst);
+    lab.silence().await.expect("committed");
+    lab.assert_committed().await;
 }
 
 /// Row 55: the largest window, 256 scopes, commits in one batch under the store's bound.
