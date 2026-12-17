@@ -3874,7 +3874,8 @@ export interface paths {
          * @description A queued job is canceled at once. A running or waiting job is marked: the runner stops
          *     it at the next step boundary, rolls back what ran and ends it as `canceled`; the answer
          *     shows `cancel_requested: true` until then. Canceling twice is harmless. A job that is
-         *     rolling back or finished cannot be canceled. A takeover script's delegated session (ADR
+         *     rolling back or finished cannot be canceled. Canceling a key rollover
+         *     (`dns.dnssec.rollover`) needs `dns.keys` too, as its start does. A takeover script's delegated session (ADR
          *     0038) cancels, once a person started its run's window, a takeover job of its own run only.
          */
         post: operations["cancel_job"];
@@ -46034,7 +46035,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
-            /** @description The principal may not cancel the job */
+            /** @description The principal may not cancel the job, or the job is a key rollover and the principal lacks `dns.keys` (`auth.forbidden`) */
             403: {
                 headers: {
                     [name: string]: unknown;
