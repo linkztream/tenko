@@ -1,8 +1,9 @@
 //! Who may turn a zone's signing on and off with the real authorizer: an API token acts with
 //! its effective rights, the owner's at the time of the request within the token's own
 //! grants, and passes only when they hold `dns.keys`; every refusal leaves the zone and its
-//! keys as they were. Each change is audited with the zone, the time, the identity and the
-//! token's id. Creating and deleting a DNS key still needs a session.
+//! keys as they were. Each change is audited with the zone, the time, the identity, the
+//! token's id and the policy before and after. Creating and deleting a DNS key still needs a
+//! session.
 
 use tenko_core::{
     Principal, SystemComponent,
@@ -238,17 +239,29 @@ async fn a_token_without_the_key_right_in_effect_changes_no_signing() {
 }
 
 /// The record of a zone change: the zone, the time, who acted, and `dnssec` as the field
-/// changed. It holds no mode: a reader tells on from off by the zone's state after it.
+/// changed, with the policy before and after as the API spells it: `from` and `to` are the
+/// modes.
 #[track_caller]
-fn assert_audited(record: &AuditRecord, zone: &str, principal: &Principal, secret: Option<&str>) {
+fn assert_audited(
+    record: &AuditRecord,
+    zone: &str,
+    principal: &Principal,
+    secret: Option<&str>,
+    (from, to): (&str, &str),
+) -> (Value, Value) {
     assert_eq!(record.draft.objects.len(), 1);
     assert_eq!(record.draft.objects[0].id.to_string(), zone);
     assert_eq!(&record.principal, principal);
     assert!(record.at > Timestamp::UNIX_EPOCH);
-    let fields: Vec<&str> = (record.draft.details.changes.iter())
-        .map(|change| change.field.as_str())
-        .collect();
-    assert_eq!(fields, ["dnssec"]);
+    let [change] = record.draft.details.changes.as_slice() else {
+        panic!("one change: {:?}", record.draft.details.changes);
+    };
+    assert_eq!(change.field, "dnssec");
+    let policy = |value: &Option<String>| -> Value {
+        serde_json::from_str(value.as_deref().expect("a value")).expect("the policy as JSON")
+    };
+    let (old, new) = (policy(&change.old), policy(&change.new));
+    assert_eq!((&old["mode"], &new["mode"]), (&json!(from), &json!(to)));
     let stored = serde_json::to_string(record).expect("JSON");
     if let Some(secret) = secret {
         assert!(
@@ -256,11 +269,13 @@ fn assert_audited(record: &AuditRecord, zone: &str, principal: &Principal, secre
             "the token is not stored: {stored}"
         );
     }
+    (old, new)
 }
 
 /// A token whose owner and grants hold `dns.keys` turns signing off and on, and a session
-/// does too; each change is one audit record with the zone, the time, the identity and, for
-/// the token, its id and never its secret.
+/// does too; each change is one audit record with the zone, the time, the identity, the
+/// policy before and after (on, off, or the changed field) and, for the token, its id and
+/// never its secret.
 #[tokio::test]
 async fn a_token_with_the_key_right_and_a_session_turn_signing_off_and_on() {
     let signing = Signing::new().await;
@@ -287,9 +302,22 @@ async fn a_token_with_the_key_right_and_a_session_turn_signing_off_and_on() {
         .await
         .assert_status(200);
     assert_eq!(signing.state().await.0["dnssec"]["mode"], "online");
+    // The mode stays and the policy changes: the record shows which field.
+    let (zone, _) = signing.state().await;
+    let mut policy = zone["dnssec"].clone();
+    policy["signature_validity_days"] = json!(21);
+    let path = format!("/dns/zones/{}", signing.zone);
+    (signing.call(
+        "PATCH",
+        &path,
+        Cookie(&session),
+        Some(&json!({"dnssec": policy})),
+    ))
+    .await
+    .assert_status(200);
 
     let records = signing.updates().await;
-    assert_eq!(records.len(), 4, "{records:?}");
+    assert_eq!(records.len(), 5, "{records:?}");
     let Principal::User { id: owner, .. } = records[2].principal else {
         panic!(
             "a session's change names its user: {:?}",
@@ -300,12 +328,25 @@ async fn a_token_with_the_key_right_and_a_session_turn_signing_off_and_on() {
         id: token_id.parse().expect("a token id"),
         owner,
     };
-    for record in &records[..2] {
-        assert_audited(record, &signing.zone, &token_principal, Some(&token));
+    let modes = [
+        ("online", "off"),
+        ("off", "online"),
+        ("online", "off"),
+        ("off", "online"),
+        ("online", "online"),
+    ];
+    let mut policies = Vec::new();
+    for (index, (record, modes)) in records.iter().zip(modes).enumerate() {
+        policies.push(if index < 2 {
+            assert_audited(record, &signing.zone, &token_principal, Some(&token), modes)
+        } else {
+            assert_audited(record, &signing.zone, &records[2].principal, None, modes)
+        });
     }
-    for record in &records[2..] {
-        assert_audited(record, &signing.zone, &records[2].principal, None);
-    }
+    let (old, new) = &policies[4];
+    assert_eq!(old["signature_validity_days"], 14);
+    assert_eq!(new["signature_validity_days"], 21);
+    assert_eq!(old["algorithm"], new["algorithm"]);
     assert!(records.windows(2).all(|pair| pair[0].at <= pair[1].at));
 }
 

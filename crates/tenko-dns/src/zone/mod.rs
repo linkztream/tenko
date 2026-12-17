@@ -1092,11 +1092,19 @@ impl ZoneService {
                     draft = draft.with_context("scope", scope.as_str());
                 }
                 for field in &fields {
+                    // The signing policy holds no key material; its JSON shows on, off and
+                    // the changed setting.
+                    let (old, new) = if *field == "dnssec" {
+                        let policy = |zone: &Zone| serde_json::to_string(&zone.dnssec).ok();
+                        (policy(&before), policy(&zone))
+                    } else {
+                        (None, None)
+                    };
                     draft = draft.with_change(FieldChange {
                         object: None,
                         field: (*field).to_owned(),
-                        old: None,
-                        new: None,
+                        old,
+                        new,
                     });
                 }
                 let flushed = stub_suffix(&zone).filter(|_| zone.source != before.source);
