@@ -1,0 +1,318 @@
+//! The way out of a takeover whose rollback failed: a job record `failed` while its takeover
+//! record stays `silencing`. A person's revert of such a record submits one job of kind
+//! [`RESTORE_JOB`] for the records of its window; its one step restores what their takeover
+//! jobs changed, as their own rollback would have ([`images::restore_job`]), and ends each
+//! record `rolled_back`. It changes Tenko's store only; it never decides who serves.
+//!
+//! The window of a record: the `silencing` records of its run with its `silencing_at`. The
+//! job targets every target of their jobs, or the scope's prefix alone for a job whose
+//! record is gone or does not decode, so it holds the scopes and zones while it runs. The
+//! step reads, per target prefix, the `silencing` record of the prefix's network (at most one
+//! per scope); a rerun finds the images and records left.
+
+use std::collections::BTreeMap;
+
+use ipnet::IpNet;
+use serde::{Deserialize, Serialize};
+use tenko_core::{
+    Coded as _, CodedError, JobId, MessageKey, MirrorId, ObjectKind, ObjectRef, PrefixId,
+    RequestCtx,
+    codec::to_cbor,
+    dhcp::{codes::SCOPE_NOT_FOUND, tables::SCOPES},
+    migrate::{Takeover, TakeoverId, TakeoverState, codes, tables::TAKEOVERS},
+    serde_util::HexBytes,
+};
+use tenko_dhcp::adopt::Scope;
+use tenko_ipam::{
+    tables::{PREFIX_CIDRS, PREFIXES},
+    takeover::{default_vrf, open_job_on},
+};
+use tenko_jobs::{
+    JobEngine, JobKind, JobSpec, JobState, StepContext, StepError, StepHandler, StepKind,
+    StepOutcome, StepPreview, StepSpec,
+    tables::{BY_STATE, JOBS},
+};
+use tenko_store::{KeyRange, ReadConsistency, ReadView, ReadViewExt as _, StoreError};
+
+use super::{
+    images::{self, Writer},
+    job::ADOPT_SECS,
+    start::START_LOCK,
+};
+
+/// The job kind of the restore.
+pub use tenko_core::migrate::jobs::RESTORE as RESTORE_JOB;
+
+/// The restore's only step.
+pub const RESTORE_STEP: StepKind = StepKind::from_static("migrate.takeover.restore.images");
+
+/// The timeout of the step and of the job. The rollback that failed had at least 1,200 s; a
+/// run that times out still restores what its batches carried, so a short value costs reruns,
+/// never data.
+// shortcut: the adoption's first value; the lab times a /16 restore and this follows it.
+pub const RESTORE_SECS: u64 = ADOPT_SECS;
+
+/// The label of the job and of its step (`jobs.title.<kind>`).
+const TITLE: &str = "jobs.title.migrate.takeover.restore";
+
+/// The step's parameters: none.
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct Params {}
+
+/// Submits the restore of the window of the `silencing` takeover record `id`, under the start
+/// lock, so a start or another restore sees it. None when the record is not `silencing`.
+///
+/// # Errors
+///
+/// 409 `migrate.takeover.running` (`reason=job`, `job`, `scope`) while a job of the window is
+/// not final or an open takeover, revert or restore job targets a scope of the window; 404
+/// `dhcp.scope.not_found` for a record whose job is gone and whose network has no prefix in
+/// the default VRF; a job record of the window not final that does not decode, as the
+/// store's codec error; the engine's and the store's errors.
+pub async fn submit(
+    engine: &JobEngine,
+    cx: &RequestCtx,
+    id: TakeoverId,
+) -> Result<Option<JobId>, CodedError> {
+    let _one = START_LOCK.lock().await;
+    let store = |error: StoreError| error.to_coded_error();
+    let view = (engine.store().read(ReadConsistency::Linearizable).await).map_err(store)?;
+    let Some(spec) = plan(view.as_ref(), id).map_err(|error| match error {
+        Refusal::Coded(error) => error,
+        Refusal::Store(error) => store(error),
+    })?
+    else {
+        return Ok(None);
+    };
+    drop(view);
+    // A replayed key would answer another job than this one.
+    let cx = RequestCtx {
+        idempotency: None,
+        ..cx.clone()
+    };
+    let job = engine.submit(spec, &cx).await;
+    job.map(Some).map_err(|error| error.to_coded_error())
+}
+
+enum Refusal {
+    Coded(CodedError),
+    Store(StoreError),
+}
+
+impl From<StoreError> for Refusal {
+    fn from(error: StoreError) -> Self {
+        Self::Store(error)
+    }
+}
+
+/// The spec of the restore of `id`'s window in `view`, or none when `id` is not `silencing`.
+fn plan(view: &dyn ReadView, id: TakeoverId) -> Result<Option<JobSpec>, Refusal> {
+    let Some((row, _)) = view.get_typed(&TAKEOVERS, &id)? else {
+        return Ok(None);
+    };
+    if row.state != TakeoverState::Silencing {
+        return Ok(None);
+    }
+    let rows = view.scan_typed(&TAKEOVERS, KeyRange::all(), usize::MAX, false)?;
+    let window = rows.into_iter().map(|(_, row, _)| row).filter(|other| {
+        other.state == TakeoverState::Silencing
+            && other.run == row.run
+            && other.silencing_at == row.silencing_at
+    });
+    let mut targets: Vec<ObjectRef> = Vec::new();
+    for member in window {
+        if open(view, member.job)? {
+            // Decoded as every guard decodes a hit: a record that does not decode refuses.
+            view.get_typed(&JOBS, &member.job)?;
+            return Err(Refusal::Coded(running(member.scope, member.job)));
+        }
+        let raw = view.get(JOBS.name(), &JOBS.key(&member.job))?;
+        let decoded = raw.and_then(|raw| JOBS.decode(&raw.value).ok());
+        let own = match decoded {
+            Some(job) => job.spec.targets,
+            None => vec![ObjectRef::from(
+                by_network(view, member.scope)?
+                    .ok_or_else(|| Refusal::Coded(no_prefix(member.scope)))?,
+            )],
+        };
+        for target in own {
+            if !targets.contains(&target) {
+                targets.push(target);
+            }
+        }
+    }
+    for target in targets.iter().filter(|t| t.kind == ObjectKind::Prefix) {
+        let prefix = PrefixId::from_uuid(target.id);
+        if let Some(job) = open_job_on(view, prefix)? {
+            let scope = view.get_typed(&PREFIXES, &prefix)?;
+            let scope = scope.map_or(row.scope, |(prefix, _)| prefix.cidr);
+            return Err(Refusal::Coded(running(scope, job)));
+        }
+    }
+    let params = to_cbor(&Params {}).map_err(|error| Refusal::Coded(error.to_coded_error()))?;
+    let timeout = std::time::Duration::from_secs(RESTORE_SECS);
+    Ok(Some(JobSpec {
+        kind: JobKind::from_static(RESTORE_JOB),
+        title: MessageKey::from_static(TITLE),
+        targets,
+        steps: vec![StepSpec {
+            kind: RESTORE_STEP,
+            params: HexBytes(params.to_vec()),
+            timeout: Some(timeout),
+        }],
+        timeout,
+        group: None,
+        group_limit: None,
+        idempotency: None,
+        node: None,
+    }))
+}
+
+/// Whether `job` is not final: its record is there and a `jobs.by_state` row of a state not
+/// final names it (an index read; the record is not decoded).
+fn open(view: &dyn ReadView, job: JobId) -> Result<bool, StoreError> {
+    if view.get(JOBS.name(), &JOBS.key(&job))?.is_none() {
+        return Ok(false);
+    }
+    for state in JobState::ALL.into_iter().filter(|s| !s.is_terminal()) {
+        if view
+            .get(BY_STATE.name(), &BY_STATE.key(&(state, job)))?
+            .is_some()
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// The default VRF's prefix of `cidr`, where every takeover record lies.
+fn by_network(view: &dyn ReadView, cidr: IpNet) -> Result<Option<PrefixId>, StoreError> {
+    let Some(vrf) = default_vrf(view)? else {
+        return Ok(None);
+    };
+    Ok(view
+        .get_typed(&PREFIX_CIDRS, &(vrf, cidr))?
+        .map(|(prefix, _)| prefix))
+}
+
+fn running(scope: IpNet, job: JobId) -> CodedError {
+    let detail = format!(
+        "an open job holds {scope}: its takeover cannot be restored until the job has ended"
+    );
+    CodedError::new(codes::TAKEOVER_RUNNING, 409, detail)
+        .with_param("reason", "job")
+        .with_param("job", job.to_string())
+        .with_param("scope", scope.to_string())
+}
+
+fn no_prefix(cidr: IpNet) -> CodedError {
+    CodedError::new(
+        SCOPE_NOT_FOUND,
+        404,
+        format!("{cidr} has no prefix in the default VRF: its takeover cannot be restored"),
+    )
+    .with_param("prefix", cidr.to_string())
+}
+
+/// One record the step restores: its job, Tenko's scope and the window's mirrors.
+type Member = (JobId, PrefixId, Vec<MirrorId>);
+
+/// The records the step restores, in `view`: per target prefix of `job`, the `silencing`
+/// record of the prefix's network.
+fn members(view: &dyn ReadView, job: JobId) -> Result<Vec<Member>, StepError> {
+    let (record, _) = view
+        .get_typed(&JOBS, &job)?
+        .ok_or_else(|| StepError::InvalidParams(format!("job {job} is gone")))?;
+    let silencing: Vec<Takeover> = view
+        .scan_typed(&TAKEOVERS, KeyRange::all(), usize::MAX, false)?
+        .into_iter()
+        .map(|(_, row, _)| row)
+        .filter(|row| row.state == TakeoverState::Silencing)
+        .collect();
+    let mut out = Vec::new();
+    let prefixes = (record.spec.targets.iter())
+        .filter(|target| target.kind == ObjectKind::Prefix)
+        .map(|target| PrefixId::from_uuid(target.id));
+    for prefix in prefixes {
+        let (Some((row, _)), Some(_)) = (
+            view.get_typed(&PREFIXES, &prefix)?,
+            view.get_typed(&SCOPES, &prefix)?,
+        ) else {
+            return Err(gone(view, prefix));
+        };
+        for member in silencing.iter().filter(|member| member.scope == row.cidr) {
+            let mirrors = std::iter::once(member.mirror)
+                .chain(member.partner.as_ref().map(|partner| partner.mirror))
+                .collect();
+            out.push((member.job, prefix, mirrors));
+        }
+    }
+    Ok(out)
+}
+
+/// The error of a scope whose prefix or row is gone: [`Scope::read`]'s.
+fn gone(view: &dyn ReadView, scope: PrefixId) -> StepError {
+    match Scope::read(view, scope) {
+        Err(error) => StepError::coded(&error),
+        Ok(_) => StepError::Coded(Box::new(CodedError::new(
+            SCOPE_NOT_FOUND,
+            404,
+            format!("the prefix of the DHCPv4 scope {scope} does not exist"),
+        ))),
+    }
+}
+
+/// The step's handler.
+pub struct RestoreStep {
+    /// What writes the batches: the takeover job's writer.
+    pub writer: Writer,
+}
+
+#[async_trait::async_trait]
+impl StepHandler for RestoreStep {
+    fn kind(&self) -> StepKind {
+        RESTORE_STEP
+    }
+
+    fn idempotent(&self) -> bool {
+        // A rerun finds the images and records left.
+        true
+    }
+
+    async fn preview(
+        &self,
+        _params: &[u8],
+        _view: &dyn ReadView,
+    ) -> Result<StepPreview, StepError> {
+        Ok(StepPreview {
+            summary: MessageKey::from_static(TITLE),
+            args: BTreeMap::new(),
+            changes: Vec::new(),
+            manual: None,
+            warnings: Vec::new(),
+        })
+    }
+
+    async fn execute(&self, _params: &[u8], cx: &StepContext) -> Result<StepOutcome, StepError> {
+        let view = cx.store.read(ReadConsistency::Linearizable).await?;
+        let members = members(view.as_ref(), cx.job)?;
+        drop(view);
+        let writer = &self.writer;
+        let request = cx.request.clone().at(writer.clock.now());
+        let deadline = cx.deadline.unwrap_or(request.now);
+        for (job, scope, mirrors) in members {
+            images::restore_job(writer, &request, job, scope, &mirrors, deadline).await?;
+        }
+        Ok(StepOutcome::Done { output: None })
+    }
+
+    async fn compensate(
+        &self,
+        _params: &[u8],
+        _output: Option<&[u8]>,
+        _cx: &StepContext,
+    ) -> Result<(), StepError> {
+        // What landed restores the state before the window; nothing to undo.
+        Ok(())
+    }
+}

@@ -543,6 +543,7 @@ impl StepHandler for Step {
         let writer = &self.steps.writer;
         let request = cx.request.clone().at(writer.clock.now());
         let deadline = cx.deadline.unwrap_or(request.now);
-        images::restore_job(writer, &request, cx.job, &checked, deadline).await
+        let (scope, mirrors) = (checked.scope, &checked.mirrors);
+        images::restore_job(writer, &request, cx.job, scope, mirrors, deadline).await
     }
 }

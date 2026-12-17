@@ -10,6 +10,7 @@
 //! | [`silence`] | the notices, the silence call, its delta and the commit |
 //! | [`start`] | the start of a run's window and the run's view of it |
 //! | [`revert`] | the revert and the resume |
+//! | [`restore`] | the restore of a takeover whose rollback failed |
 //! | [`sweep`] | the deletion of a succeeded job's before-images |
 //!
 //! The lease rows are planned in `tenko_dhcp::adopt`, the records in
@@ -18,6 +19,7 @@
 pub mod check;
 pub mod images;
 pub mod job;
+pub mod restore;
 pub mod revert;
 pub mod silence;
 pub mod start;

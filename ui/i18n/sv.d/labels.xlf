@@ -66,6 +66,10 @@
         <notes><note category="description">What the job kind migrate.takeover.revert is called in the jobs list, on a job page and on the dashboard.</note></notes>
         <segment><source>Revert the takeover of a DHCP scope</source><target>Återställ övertagandet av ett DHCP-omfång</target></segment>
       </unit>
+      <unit id="jobs.title.migrate.takeover.restore">
+        <notes><note category="description">What the job kind migrate.takeover.restore is called in the jobs list, on a job page and on the dashboard.</note></notes>
+        <segment><source>Restore a DHCP scope after a failed takeover</source><target>Återställ ett DHCP-omfång efter ett misslyckat övertagande</target></segment>
+      </unit>
       <unit id="jobs.title.scan.edit">
         <notes><note category="description">What the job kind scan.edit is called in the jobs list, on a job page and on the dashboard.</note></notes>
         <segment><source>Edit scan settings</source><target>Redigera skanningsinställningar</target></segment>

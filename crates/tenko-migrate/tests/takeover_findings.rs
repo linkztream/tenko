@@ -583,6 +583,9 @@ impl Lab {
         for handler in steps.handlers() {
             engine.register(handler);
         }
+        engine.register(Arc::new(tenko_migrate::takeover::restore::RestoreStep {
+            writer: self.writer.clone(),
+        }));
         engine
     }
 
@@ -1230,6 +1233,34 @@ async fn b3_a_stuck_row_stays_after_the_run_closes() {
     );
     lab.close_run().await;
     assert_eq!(lab.case(BS, Some(cases::STUCK)).await, [expected]);
+}
+
+/// The restore of a stuck row (its job's `Failed` record fabricated, as row B3): the
+/// finding's case moves from `stuck` to `rolled_back` once the restore job ended the row.
+#[tokio::test]
+async fn a_restored_stuck_row_moves_from_stuck_to_rolled_back() {
+    let lab = Lab::new(Setup::default()).await;
+    let notice = lab.notice().await.expect("noticed");
+    let waiting = lab.job_record(0).await.state;
+    fabricate_failed_job(&lab, 0).await;
+    // The state index moves with the record, as the engine's write moves it.
+    lab.write(|batch| {
+        let job = lab.jobs[0];
+        batch.delete_typed(&tenko_jobs::tables::BY_STATE, &(waiting, job));
+        (batch.put_typed(&tenko_jobs::tables::BY_STATE, &(JobState::Failed, job), &()))
+            .expect("index");
+    })
+    .await;
+    lab.at(secs(notice.silencing_at, 120));
+    assert_eq!(lab.case(BS, Some(cases::STUCK)).await.len(), 1);
+    let id = TakeoverId::for_job(lab.jobs[0]);
+    let restore = tenko_migrate::takeover::restore::submit(&lab.engine, &lab.cx(), id).await;
+    let restore = restore.expect("submitted").expect("a job");
+    let done = lab.engine.drive_once(restore).await.expect("driven");
+    assert_eq!(done.state, JobState::Succeeded, "{:?}", done.error);
+    assert_eq!(lab.row(0).await.state, TakeoverState::RolledBack);
+    assert_eq!(lab.case(BS, Some(cases::STUCK)).await, []);
+    assert_eq!(lab.case(BS, Some(cases::ROLLED_BACK)).await.len(), 1);
 }
 
 /// Row B4: a window rolled back through a real cancel: case `rolled_back`, an error from

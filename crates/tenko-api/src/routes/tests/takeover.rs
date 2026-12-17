@@ -102,6 +102,9 @@ impl World {
             engine.register(handler);
         }
         let writer = Writer::new(Arc::clone(&store), zones());
+        engine.register(Arc::new(tenko_migrate::takeover::restore::RestoreStep {
+            writer: writer.clone(),
+        }));
         let calls = Arc::new(Silence::new(engine.clone(), Arc::clone(&mirrors), writer));
         let app = (bare.clone())
             .layer(Extension(engine.clone()))
@@ -598,4 +601,236 @@ async fn a_window_of_256_scopes_starts_and_reads_256_entries() {
     let read = world.script("GET", &world.path(""), None).await;
     read.assert_status(200);
     assert_eq!(read.body["takeover"].as_array().map(Vec::len), Some(256));
+}
+
+// The restore of a takeover whose rollback failed: the route's branch for a `silencing` record.
+
+/// A fabricated takeover record of `world`'s run for scope `k` of two, in `state`, noticed at
+/// `silencing_at`, of a job whose record is not written.
+fn record(
+    world: &World,
+    k: usize,
+    state: TakeoverState,
+    silencing_at: Timestamp,
+    run: DelegationId,
+) -> Takeover {
+    let job = JobId::generate();
+    Takeover {
+        id: TakeoverId::for_job(job),
+        mirror: world.mirror,
+        scope: net(2, k).parse().expect("a network"),
+        sequence: 1,
+        state,
+        counts: TakeoverCounts::default(),
+        partner: None,
+        job,
+        at: silencing_at,
+        by: UserId::generate(),
+        run: Some(run),
+        silencing_at: Some(silencing_at),
+        restore: std::collections::BTreeMap::new(),
+        committed_at: None,
+        final_seq: std::collections::BTreeMap::new(),
+    }
+}
+
+impl World {
+    async fn put_records(&self, rows: &[&Takeover]) {
+        self.write(|batch| {
+            for row in rows {
+                batch.put_typed(&TAKEOVERS, &row.id, row).expect("encode");
+            }
+        })
+        .await;
+    }
+
+    /// The default VRF's prefix of scope `k` of two.
+    async fn prefix(&self, k: usize) -> tenko_core::ObjectRef {
+        let view = self.view().await;
+        let vrf = tenko_ipam::takeover::default_vrf(view.as_ref()).expect("read");
+        let cidr: ipnet::IpNet = net(2, k).parse().expect("a network");
+        let key = (vrf.expect("the default VRF"), cidr);
+        let found = view.get_typed(&tenko_ipam::tables::PREFIX_CIDRS, &key);
+        tenko_core::ObjectRef::from(found.expect("read").expect("a prefix").0)
+    }
+
+    /// A person's revert of `row` on `app`.
+    async fn revert_on(&self, app: &axum::Router, row: &Takeover) -> Reply {
+        let path = format!("/migrate/takeovers/{}/revert", row.id);
+        let body = json!({ "confirm": self.run.to_string() }).to_string();
+        send(
+            app,
+            from(SCRIPT, "POST", &path, Cookie(&self.admin), Some(&body)),
+        )
+        .await
+    }
+
+    /// The targets of the job a 202 names.
+    async fn targets_of(&self, reply: &Reply) -> Vec<tenko_core::ObjectRef> {
+        reply.assert_status(202);
+        let id: JobId = (reply.body["job"].as_str().expect("a job").parse()).expect("a job id");
+        let view = self.view().await;
+        let (job, _) = (view.get_typed(&JOBS, &id).expect("read")).expect("the job");
+        assert_eq!(job.spec.kind.as_str(), "migrate.takeover.restore");
+        job.spec.targets
+    }
+}
+
+/// The window's `silencing` records, their jobs' records gone: one restore job whose targets
+/// are each record's prefix of the default VRF.
+#[tokio::test]
+async fn a_silencing_record_starts_one_restore_job_for_its_window() {
+    let world = World::new(2).await;
+    let at = Timestamp::now();
+    let (a, b) = (
+        record(&world, 0, TakeoverState::Silencing, at, world.run),
+        record(&world, 1, TakeoverState::Silencing, at, world.run),
+    );
+    world.put_records(&[&a, &b]).await;
+    let mut targets = world
+        .targets_of(&world.revert_on(&world.app, &a).await)
+        .await;
+    targets.sort();
+    let mut expected = vec![world.prefix(0).await, world.prefix(1).await];
+    expected.sort();
+    assert_eq!(targets, expected);
+}
+
+/// Window 1 on scopes A and B committed and reverted; in window 2 A's record rolled back and
+/// B's stays `silencing`. Beside them, fabricated: a `silencing` record of A of the same run
+/// noticed at another time, and one of another run noticed at window 2's time. The revert of
+/// B2 restores B alone and writes no other record.
+#[tokio::test]
+async fn the_window_is_the_records_of_the_run_noticed_at_the_same_time() {
+    let world = World::new(2).await;
+    let (one, two, other) = (
+        Timestamp::now(),
+        Timestamp::now()
+            .checked_add(Duration::from_secs(600))
+            .expect("later"),
+        Timestamp::now()
+            .checked_add(Duration::from_secs(60))
+            .expect("later"),
+    );
+    let a1 = record(&world, 0, TakeoverState::Reverted, one, world.run);
+    let b1 = record(&world, 1, TakeoverState::Reverted, one, world.run);
+    let a2 = record(&world, 0, TakeoverState::RolledBack, two, world.run);
+    let b2 = record(&world, 1, TakeoverState::Silencing, two, world.run);
+    let earlier = record(&world, 0, TakeoverState::Silencing, other, world.run);
+    let another = record(
+        &world,
+        0,
+        TakeoverState::Silencing,
+        two,
+        DelegationId::generate(),
+    );
+    world
+        .put_records(&[&a1, &b1, &a2, &b2, &earlier, &another])
+        .await;
+    let before = world.view().await;
+    let reply = world.revert_on(&world.app, &b2).await;
+    assert_eq!(world.targets_of(&reply).await, [world.prefix(1).await]);
+    let after = world.view().await;
+    for row in [&a1, &b1, &a2, &earlier, &another] {
+        let read = |view: &Arc<dyn ReadView>| {
+            let row = view.get(TAKEOVERS.name(), &TAKEOVERS.key(&row.id));
+            row.expect("read").map(|row| row.revision)
+        };
+        assert_eq!(read(&before), read(&after));
+    }
+}
+
+/// A job of the window not final, or an open job of a holding kind on a scope of the window:
+/// 409 `migrate.takeover.running`, `reason=job`, the job; nothing is written.
+#[tokio::test]
+async fn an_open_job_on_the_window_refuses_the_restore_and_writes_nothing() {
+    for case in ["window job", "holding job"] {
+        let world = World::new(2).await;
+        let at = Timestamp::now();
+        let mut b = record(&world, 1, TakeoverState::Silencing, at, world.run);
+        let admin = (world
+            .env
+            .ctx_for(&tenko_core::Credentials::Session(world.admin.clone())))
+        .await
+        .expect("the administrator");
+        let open = if case == "window job" {
+            let job = world
+                .submit(tenko_core::migrate::jobs::TAKEOVER, &admin)
+                .await;
+            b.job = job;
+            b.id = TakeoverId::for_job(job);
+            job
+        } else {
+            let job = world
+                .submit(tenko_core::migrate::jobs::RESTORE, &admin)
+                .await;
+            let mut held = (world.view().await.get_typed(&JOBS, &job))
+                .expect("read")
+                .expect("the job");
+            // The job's target index row, as a submit with the prefix writes it.
+            held.0.spec.targets = vec![world.prefix(1).await];
+            let target = (held.0.spec.targets[0], job);
+            world
+                .write(|batch| {
+                    batch.put_typed(&JOBS, &job, &held.0).expect("encode");
+                    (batch.put_typed(&tenko_jobs::tables::BY_TARGET, &target, &()))
+                        .expect("encode");
+                })
+                .await;
+            job
+        };
+        world.put_records(&[&b]).await;
+        let (jobs, revision) = (world.job_count().await, world.view().await.revision());
+        let reply = world.revert_on(&world.app, &b).await;
+        reply.assert_problem(409, "migrate.takeover.running");
+        assert_eq!(reply.body["params"]["reason"], "job", "{case}");
+        assert_eq!(reply.body["params"]["job"], open.to_string(), "{case}");
+        assert_eq!(world.job_count().await, jobs, "{case}");
+        assert_eq!(world.view().await.revision(), revision, "{case}");
+    }
+}
+
+/// A job of the window not final whose record does not decode (fabricated): the codec error
+/// passes as every guard's does; nothing is written.
+#[tokio::test]
+async fn an_open_window_job_that_does_not_decode_fails_the_restore() {
+    let world = World::new(2).await;
+    let b = record(
+        &world,
+        1,
+        TakeoverState::Silencing,
+        Timestamp::now(),
+        world.run,
+    );
+    world.put_records(&[&b]).await;
+    world
+        .write(|batch| {
+            batch.put(JOBS.name().clone(), JOBS.key(&b.job), vec![0xff]);
+            let waiting = (tenko_jobs::JobState::Waiting, b.job);
+            (batch.put_typed(&tenko_jobs::tables::BY_STATE, &waiting, &())).expect("encode");
+        })
+        .await;
+    let revision = world.view().await.revision();
+    let reply = world.revert_on(&world.app, &b).await;
+    assert_eq!(reply.status, 500, "{}", reply.body);
+    assert_eq!(reply.body["code"], "sys.store.codec");
+    assert_eq!(world.view().await.revision(), revision);
+}
+
+/// Without the takeover job's steps on the node the restore answers 501 and starts nothing.
+#[tokio::test]
+async fn without_the_takeover_steps_a_silencing_record_answers_501() {
+    let world = World::new(2).await;
+    let b = record(
+        &world,
+        1,
+        TakeoverState::Silencing,
+        Timestamp::now(),
+        world.run,
+    );
+    world.put_records(&[&b]).await;
+    let jobs = world.job_count().await;
+    let reply = world.revert_on(&world.bare, &b).await;
+    reply.assert_problem(501, "sys.not_implemented");
+    assert_eq!(world.job_count().await, jobs);
 }

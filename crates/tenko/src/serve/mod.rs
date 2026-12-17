@@ -2816,7 +2816,7 @@ fn relay_seen(
     Arc::new(move |relay, link| slot.status()?.relays.seen_at(relay, link))
 }
 
-/// Registers the takeover job's steps on `engine` while the DHCP module (`mirrors`) and the
+/// Registers the takeover job's steps and the restore's on `engine` while the DHCP module (`mirrors`) and the
 /// DNS module (`zones`, through which the chunks write their records) run, and answers the
 /// writer the window's calls share with them; else registers nothing.
 fn takeover_steps(
@@ -2848,11 +2848,14 @@ fn takeover_steps(
     for handler in steps.handlers() {
         engine.register(handler);
     }
+    engine.register(Arc::new(tenko_migrate::takeover::restore::RestoreStep {
+        writer: writer.clone(),
+    }));
     Some(writer)
 }
 
-/// The one log event of a start without the takeover's steps while takeover or revert jobs
-/// are open: the engine rolls them back without their compensation.
+/// The one log event of a start without the takeover's steps while takeover, revert or
+/// restore jobs are open: the engine rolls them back without their compensation.
 async fn log_open_takeovers(store: &dyn Store) {
     match crate::modules::open_takeovers(store, tenko_store::ReadConsistency::Local).await {
         Ok(open) if open.is_empty() => {}
@@ -3023,7 +3026,8 @@ mod tests {
             tenko_dns::zone::ZoneConfig::default(),
         );
         let slot = tenko_api::routes::dhcp::DhcpNodeSlot::default();
-        let ours = [CHECK, PUSH, ADOPT, tenko_jobs::TAKEOVER_SILENCE];
+        let restore = tenko_migrate::takeover::restore::RESTORE_STEP;
+        let ours = [CHECK, PUSH, ADOPT, tenko_jobs::TAKEOVER_SILENCE, restore];
         let wiring = [
             (Some(&mirrors), Some(&zones), true),
             (Some(&mirrors), None, false),

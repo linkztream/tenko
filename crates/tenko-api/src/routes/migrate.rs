@@ -26,7 +26,7 @@
 //! | `GET /migrate/takeovers` | `migrate.read` | List takeover records |
 //! | `GET /migrate/takeovers/{id}` | `migrate.read` | Get a takeover record |
 //! | `GET /migrate/takeovers/{id}/leases` | `migrate.read` and `dhcp.read` on the scope; a delegated session its run's takeovers only | The leases of a reverted takeover's scope |
-//! | `POST /migrate/takeovers/{id}/revert` | `migrate.write` and `dhcp.write`, a person's session | Revert a takeover (not built yet) |
+//! | `POST /migrate/takeovers/{id}/revert` | `migrate.write` and `dhcp.write`, a person's session | Restore a takeover whose rollback failed; the revert of a committed one is not built yet |
 //! | `GET /migrate/runs/{id}` | `migrate.read`; a delegated session its own run only | Get a takeover run with its plan and its window's jobs |
 //! | `GET /migrate/runs/{id}/skipped` | `migrate.read`; a delegated session its own run only | What the window's adoptions skipped |
 //! | `POST /migrate/runs/{id}/takeover` | a takeover run's delegated session, after the window started | Start the window's takeover jobs |
@@ -100,6 +100,7 @@ use tenko_migrate::mirror::{
     service::{Decoded, NewMirror, blocking},
 };
 use tenko_migrate::takeover::{
+    restore,
     silence::Silence,
     start::{Adoption, Entry, Skipped, Started, adoptions, plan_start, run_view},
 };
@@ -1221,26 +1222,36 @@ pub struct RevertRequest {
     pub confirm: String,
 }
 
+/// What `POST /migrate/takeovers/{id}/revert` answers when it started a job.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct RevertAccepted {
+    /// The job (`GET /jobs/{id}` shows its progress).
+    pub job: JobId,
+}
+
 #[utoipa::path(
     post,
     path = "/migrate/takeovers/{id}/revert",
     tag = "migrate",
     operation_id = "revert_takeover",
     summary = "Revert a takeover",
-    description = "Scope: `migrate.write` and `dhcp.write` on the takeover's scope, a person's interactive session; a takeover script's delegated session is refused (`auth.delegation.refused`, `params.reason` `unlisted`). The person confirms by typing the takeover's run in `confirm`. Not built yet: a valid request answers 501.",
+    description = "Scope: `migrate.write` and `dhcp.write` on the takeover's scope, a person's interactive session; a takeover script's delegated session is refused (`auth.delegation.refused`, `params.reason` `unlisted`). The person confirms by typing the takeover's run in `confirm`. For a takeover still `silencing` whose job has ended (its rollback failed), it starts one job of kind `migrate.takeover.restore` for every `silencing` takeover of the same window (the same run and `silencing_at`): the job puts back the lease rows and records the takeover jobs changed and ends each takeover `rolled_back`, and while it runs it holds their scopes and zones as a takeover job does. If the job fails, its error says why and the takeovers stay `silencing`; a new request starts a new job, which goes on from what is left. The revert of a committed takeover is not built yet: a request for a takeover in any other state answers 501, as does a node without the takeover job's steps (the DHCP and DNS modules).",
     params(("id" = String, Path, description = "Takeover identifier (UUID)")),
     request_body(content = RevertRequest, content_type = "application/json"),
     security(("session" = [])),
     responses(
+        (status = 202, description = "The restore job was started", body = RevertAccepted),
         (status = 400, description = "The request is malformed, or `confirm` is not the takeover's run (`sys.invalid_request`, `params.field` `confirm`)", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 401, description = "No valid session", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 403, description = "The principal lacks the scope `migrate.write` or `dhcp.write` on the scope, a token was used, or a takeover script's delegated session (`auth.delegation.refused`)", body = ProblemDetails, content_type = "application/problem+json"),
-        (status = 404, description = "No such takeover (`migrate.takeover.not_found`)", body = ProblemDetails, content_type = "application/problem+json"),
-        (status = 501, description = "Not built yet (`sys.not_implemented`)", body = ProblemDetails, content_type = "application/problem+json")
+        (status = 404, description = "No such takeover (`migrate.takeover.not_found`); a takeover of the window whose job record is gone and whose network has no prefix in the default VRF (`dhcp.scope.not_found`, `params.prefix`)", body = ProblemDetails, content_type = "application/problem+json"),
+        (status = 409, description = "A job of the window has not ended, or an open takeover, revert or restore job holds a scope of the window (`migrate.takeover.running`, `params.reason` `job`, `params.job`, `params.scope`); nothing is started", body = ProblemDetails, content_type = "application/problem+json"),
+        (status = 501, description = "The revert of a takeover that is not `silencing` is not built yet, or the takeover job's steps do not run on this node (`sys.not_implemented`)", body = ProblemDetails, content_type = "application/problem+json")
     )
 )]
 async fn revert_takeover(
     State(app): State<AppState>,
+    (engine, calls): (Option<Extension<JobEngine>>, Calls),
     Ctx(cx): Ctx,
     Path(id): Path<String>,
     body: Result<ApiJson<RevertRequest>, ApiError>,
@@ -1255,7 +1266,20 @@ async fn revert_takeover(
     if row.run.map(|run| run.to_string()) != Some(body.confirm) {
         return Err(invalid("confirm", "`confirm` is not the takeover's run"));
     }
-    Err(not_implemented("POST", "/migrate/takeovers/{id}/revert"))
+    let route = ("POST", "/migrate/takeovers/{id}/revert");
+    if row.state != TakeoverState::Silencing {
+        return Err(not_implemented(route.0, route.1));
+    }
+    // The steps are registered with the calls: without them the job could not run.
+    let (Some(Extension(engine)), Some(_)) = (engine, calls) else {
+        return Err(not_implemented(route.0, route.1));
+    };
+    match restore::submit(&engine, &cx, id).await {
+        Ok(Some(job)) => Ok((StatusCode::ACCEPTED, Json(RevertAccepted { job })).into_response()),
+        // Restored meanwhile: what follows is the revert's, not built yet.
+        Ok(None) => Err(not_implemented(route.0, route.1)),
+        Err(error) => Err(ApiError::from_coded_error(error)),
+    }
 }
 
 fn no_takeover() -> ApiError {

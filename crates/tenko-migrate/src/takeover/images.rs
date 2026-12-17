@@ -20,7 +20,7 @@ use std::{
 
 use bytes::Bytes;
 use tenko_core::{
-    CodedError, JobId, ObjectRef, RequestCtx, Revision, TableName, Timestamp,
+    CodedError, JobId, MirrorId, ObjectRef, PrefixId, RequestCtx, Revision, TableName, Timestamp,
     audit::AuditDraft,
     codec::encode_key,
     dhcp::tables::{LEASES, SCOPES},
@@ -650,10 +650,10 @@ impl Shared {
     }
 }
 
-/// Restores what `job` changed (design note section 2.6), records first, then leases, one
-/// batch of up to [`CHUNK_IMAGES`] images each, each with a `migrate.takeover.restore` audit
-/// naming what it left; last, the job's takeover record, if one is still `silencing`,
-/// becomes `rolled_back`. Every image is deleted. A batch refused by another writer or by a
+/// Restores what `job` changed (design note section 2.6) in Tenko's `scope`, whose window
+/// mirrors are `mirrors`, records first, then leases, one batch of up to [`CHUNK_IMAGES`]
+/// images each, each with a `migrate.takeover.restore` audit naming what it left; last, the
+/// job's takeover record, if one is still `silencing`, becomes `rolled_back`. Every image is deleted. A batch refused by another writer or by a
 /// store briefly without a quorum is planned again from a new view until `deadline`.
 /// Idempotent: a re-run finds the images left.
 ///
@@ -665,7 +665,8 @@ pub async fn restore_job(
     writer: &Writer,
     cx: &RequestCtx,
     job: JobId,
-    checked: &Checked,
+    scope: PrefixId,
+    mirrors: &[MirrorId],
     deadline: Timestamp,
 ) -> Result<(), StepError> {
     let mut attempt = 0;
@@ -673,7 +674,8 @@ pub async fn restore_job(
         let result = async {
             let _held = writer.lock.lock().await;
             let view = writer.view().await?;
-            let Some(batch) = restore_batch(writer, cx, job, checked, view.as_ref())? else {
+            let at = (scope, mirrors);
+            let Some(batch) = restore_batch(writer, cx, job, at, view.as_ref())? else {
                 return Ok(false);
             };
             writer.store.propose(batch).await?;
@@ -694,12 +696,12 @@ fn restore_batch(
     writer: &Writer,
     cx: &RequestCtx,
     job: JobId,
-    checked: &Checked,
+    (scope, mirrors): (PrefixId, &[MirrorId]),
     view: &dyn ReadView,
 ) -> Result<Option<WriteBatch>, StepError> {
     let audited = AuditDraft::success(
         audit::TAKEOVER_RESTORE,
-        vec![ObjectRef::from(checked.scope), ObjectRef::from(job)],
+        vec![ObjectRef::from(scope), ObjectRef::from(job)],
     );
     let mut batch = WriteBatch::for_request(cx);
     let records = images(view, job, ImageKind::RrSet, CHUNK_IMAGES)?;
@@ -717,9 +719,8 @@ fn restore_batch(
             .map_err(|error| StepError::coded(&error))?;
         left.iter().map(ToString::to_string).collect()
     } else if !leases.is_empty() {
-        let mirrors: BTreeSet<_> = checked.mirrors.iter().copied().collect();
-        let mut scope =
-            Scope::read(view, checked.scope).map_err(|error| StepError::coded(&error))?;
+        let mirrors: BTreeSet<_> = mirrors.iter().copied().collect();
+        let mut scope = Scope::read(view, scope).map_err(|error| StepError::coded(&error))?;
         let (changes, left) = adopt::restore(&mut scope, job, &mirrors, &leases, cx.now)
             .map_err(|error| StepError::coded(&error))?;
         for change in changes {

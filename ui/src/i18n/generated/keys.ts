@@ -6302,6 +6302,7 @@ export type MessageKey =
   | "jobs.title.ipam.vlan.provision"
   | "jobs.title.ipam_apply"
   | "jobs.title.migrate.takeover"
+  | "jobs.title.migrate.takeover.restore"
   | "jobs.title.migrate.takeover.revert"
   | "jobs.title.move"
   | "jobs.title.scan.edit"
@@ -16796,6 +16797,7 @@ export const messageKeys: readonly MessageKey[] = [
   "jobs.title.ipam.vlan.provision",
   "jobs.title.ipam_apply",
   "jobs.title.migrate.takeover",
+  "jobs.title.migrate.takeover.restore",
   "jobs.title.migrate.takeover.revert",
   "jobs.title.move",
   "jobs.title.scan.edit",

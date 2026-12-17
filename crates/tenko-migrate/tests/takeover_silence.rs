@@ -306,6 +306,17 @@ struct Probe {
     limit: AtomicUsize,
     enforce: AtomicBool,
     batches: Mutex<Vec<WriteBatch>>,
+    /// Counts the proposals since [`Probe::stop_after`].
+    proposed: AtomicUsize,
+    stop: Mutex<Option<Stop>>,
+}
+
+/// What the probe does from the proposal after `after` on: refuses it with `refuse`, or,
+/// without one, holds it for ever after telling `held` (a process that dies before it).
+struct Stop {
+    after: usize,
+    refuse: Option<fn() -> StoreError>,
+    held: Arc<tokio::sync::Notify>,
 }
 
 impl Probe {
@@ -320,6 +331,28 @@ impl Probe {
 
     fn before_next(&self, hook: Hook) {
         *self.hook.lock().unwrap_or_else(PoisonError::into_inner) = Some(hook);
+    }
+
+    /// Lets `after` more proposals through, then refuses every later one with `refuse`, or
+    /// holds it for ever without one; the answer is told when a proposal is held.
+    fn stop_after(
+        &self,
+        after: usize,
+        refuse: Option<fn() -> StoreError>,
+    ) -> Arc<tokio::sync::Notify> {
+        let held = Arc::new(tokio::sync::Notify::new());
+        self.proposed.store(0, Ordering::SeqCst);
+        *self.stop.lock().unwrap_or_else(PoisonError::into_inner) = Some(Stop {
+            after,
+            refuse,
+            held: Arc::clone(&held),
+        });
+        held
+    }
+
+    /// Ends [`Probe::stop_after`].
+    fn go_on(&self) {
+        *self.stop.lock().unwrap_or_else(PoisonError::into_inner) = None;
     }
 
     fn report(&self, limit: usize) {
@@ -360,6 +393,22 @@ impl Store for Probe {
             .take();
         if let Some(hook) = hook {
             hook.await;
+        }
+        let n = self.proposed.fetch_add(1, Ordering::SeqCst);
+        let stop = (self
+            .stop
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref())
+        .filter(|stop| n >= stop.after)
+        .map(|stop| (stop.refuse, Arc::clone(&stop.held)));
+        match stop {
+            Some((Some(refuse), _)) => return Err(refuse()),
+            Some((None, held)) => {
+                held.notify_one();
+                std::future::pending::<()>().await;
+            }
+            None => {}
         }
         if self.limit.load(Ordering::SeqCst) != 0 {
             (self.batches.lock().unwrap_or_else(PoisonError::into_inner)).push(batch.clone());
@@ -704,6 +753,9 @@ impl Lab {
         for handler in steps.handlers() {
             engine.register(handler);
         }
+        engine.register(Arc::new(tenko_migrate::takeover::restore::RestoreStep {
+            writer: self.writer.clone(),
+        }));
         engine
     }
 
@@ -3698,3 +3750,6 @@ async fn n2_the_silence_call_refuses_a_note_too_long_in_bytes_or_hidden() {
         .expect("committed");
     lab.assert_committed().await;
 }
+
+#[path = "takeover_silence/restore.rs"]
+mod restore;

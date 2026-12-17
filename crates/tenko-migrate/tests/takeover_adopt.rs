@@ -788,7 +788,8 @@ impl Lab {
 
     async fn restore(&self, job: JobId) {
         let checked = self.checked().await;
-        restore_job(&self.writer, &self.cx(), job, &checked, deadline(60))
+        let (scope, mirrors) = (checked.scope, &checked.mirrors);
+        restore_job(&self.writer, &self.cx(), job, scope, mirrors, deadline(60))
             .await
             .expect("restored");
     }
