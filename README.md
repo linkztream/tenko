@@ -8,6 +8,9 @@ multi-site enterprise deployment. It ships as one Rust binary that runs any comb
 four roles: `controller` (API, UI, replicated store, job engine), `dns`, `dhcp`, and `probe`
 (network discovery). The web UI is a SolidJS application embedded in the binary.
 
+The [product vision](docs/VISION.md) describes how a change in IPAM should reach DNS,
+DHCP and the network equipment, from a family home to a global enterprise.
+
 New here? [`docs/QUICKSTART.md`](docs/QUICKSTART.md) goes from nothing to a running node with a first network in a few minutes.
 
 **Status:** pre-alpha. The latest release is on the [releases page](https://github.com/linkztream/tenko/releases);
