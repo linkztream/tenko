@@ -13,8 +13,10 @@
 //!   policy needs `dns.keys` in an interactive session and waits for a running rollover.
 //! - `rollover` posts `POST /dns/zones/{id}/dnssec/rollover` with the role (`zsk` by
 //!   default) and prints the job.
-//! - `confirm` posts `POST /dns/zones/{id}/dnssec/rollover/confirm` once the new DS is at
-//!   the parent (or, while the rollover rolls back, gone from it again), with `--note`.
+//! - `confirm` posts `POST /dns/zones/{id}/dnssec/rollover/confirm`, with `--note`, once the
+//!   parent has served the new DS for at least the TTL of the old DS records; while the
+//!   rollover rolls back, once the new DS is removed from the parent if the new key is not
+//!   active, or kept there if it is. It says which of the two it confirmed.
 
 use std::fmt::Write as _;
 
@@ -35,7 +37,11 @@ pub enum DnssecCommand {
     Disable(ZoneRefArgs),
     /// Start a key rollover.
     Rollover(RolloverArgs),
-    /// Confirm that the parent holds the new DS of a KSK or CSK rollover.
+    /// Confirm the DS at the parent in a KSK or CSK rollover, or its undo in a rollback.
+    ///
+    /// In the rollover, confirm once the parent has served the new DS for at least the TTL
+    /// of the old DS records. While the rollover rolls back, remove the new DS from the
+    /// parent only if the new key is not active; if it is active, keep it; then confirm.
     Confirm(ConfirmArgs),
 }
 
@@ -383,9 +389,61 @@ async fn confirm(target: &Target, args: &ConfirmArgs) -> Result<Output, Failure>
     if target.json {
         return Ok(Output::json(&answer));
     }
-    Ok(Output::text(format!(
-        "confirmed the DS at the parent of zone {}; the rollover goes on as job {}\n",
-        text(&zone, &["name"]),
-        text(&answer, &["id"]),
-    )))
+    Ok(Output::text(confirmed(text(&zone, &["name"]), &answer)))
+}
+
+/// What a confirmation did, read from the state of the job it answers: the rollover goes
+/// on, or its rollback goes on or has ended.
+fn confirmed(zone: &str, job: &Value) -> String {
+    let id = text(job, &["id"]);
+    match text(job, &["state"]) {
+        "rolling_back" => format!(
+            "confirmed the undo task at the parent of zone {zone}; the rollback goes on as job \
+             {id}\n"
+        ),
+        state @ ("rolled_back" | "canceled" | "failed") => format!(
+            "confirmed the undo task at the parent of zone {zone}; the rollback of job {id} has \
+             ended: {state}\n"
+        ),
+        _ => format!(
+            "confirmed the DS at the parent of zone {zone}; the rollover goes on as job {id}\n"
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::confirmed;
+
+    /// The line names what was confirmed: the rollover goes on, or its rollback does or has
+    /// ended.
+    #[test]
+    fn a_confirmation_says_whether_the_rollover_or_its_rollback_goes_on() {
+        let job =
+            |state: &str| json!({"id": "0192a000-0000-7000-8000-000000000001", "state": state});
+        for state in ["running", "queued", "waiting"] {
+            assert_eq!(
+                confirmed("example.test", &job(state)),
+                "confirmed the DS at the parent of zone example.test; the rollover goes on as \
+                 job 0192a000-0000-7000-8000-000000000001\n",
+                "{state}"
+            );
+        }
+        assert_eq!(
+            confirmed("example.test", &job("rolling_back")),
+            "confirmed the undo task at the parent of zone example.test; the rollback goes on \
+             as job 0192a000-0000-7000-8000-000000000001\n"
+        );
+        for state in ["rolled_back", "canceled", "failed"] {
+            assert_eq!(
+                confirmed("example.test", &job(state)),
+                format!(
+                    "confirmed the undo task at the parent of zone example.test; the rollback \
+                     of job 0192a000-0000-7000-8000-000000000001 has ended: {state}\n"
+                ),
+            );
+        }
+    }
 }
