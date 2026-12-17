@@ -17467,7 +17467,7 @@
           "dns"
         ],
         "summary": "Confirm the DS at the parent for a key rollover",
-        "description": "Scope: `dns.keys`. Completes the step `dns.dnssec.parent` of the zone's KSK or CSK rollover once the new DS is at the parent; while that rollover rolls back, it completes the step's undo task instead, once the new DS is gone from the parent again. The jobs route completes both too for a caller with `dns.keys` and refuses them to anyone else (`jobs.step.reserved`). The body is empty or `{\"note\": \"...\"}`, kept in the job's transition log and its audit record.",
+        "description": "Scope: `dns.keys`. Completes the step `dns.dnssec.parent` of the zone's KSK or CSK rollover once the parent has served the new DS for at least the TTL of the old DS records; while that rollover rolls back, it completes the step's undo task instead, once the new DS is removed from the parent if the new key is not active, or kept there if it is. The jobs route completes both too for a caller with `dns.keys` and refuses them to anyone else (`jobs.step.reserved`). The body is empty or `{\"note\": \"...\"}`, kept in the job's transition log and its audit record.",
         "operationId": "confirm_dns_parent_ds",
         "parameters": [
           {

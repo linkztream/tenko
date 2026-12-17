@@ -28,8 +28,9 @@ export function startRollover(id: string, role: KeyRole): Promise<S["DnsJobStart
 export const PARENT_STEP = "dns.dnssec.parent";
 
 /**
- * Confirms the DS at the parent (or, in a rollback, that it is gone again), with an optional note
- * for the job's log and the audit trail; needs `dns.keys`.
+ * Confirms the DS at the parent (or, in a rollback, the undo task: the new DS removed if the new
+ * key is not active, else kept), with an optional note for the job's log and the audit trail;
+ * needs `dns.keys`.
  */
 export function confirmParent(id: string, note = ""): Promise<S["JobSummary"]> {
   const path = { id };
