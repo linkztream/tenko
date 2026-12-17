@@ -10418,6 +10418,12 @@
       <unit id="ipam.move.task.l2_shared_port">
         <segment><source>Move the device to VLAN {vid} by hand: port {port} of {device} also serves {count, plural, one {# other device} other {# other devices}}, and a profile change would move them too.</source><target>Flytta enheten till VLAN {vid} för hand: port {port} på {device} betjänar också {count, plural, one {# annan enhet} other {# andra enheter}}, och en profiländring skulle flytta dem också.</target></segment>
       </unit>
+      <unit id="ipam.move.task.controller_unsure">
+        <segment><source>The controller {connector} answered {code} to the change of {path} on {device} from {before} to {after}, and it could not be put back. Check it: when it is {after}, mark this done and the move goes on; otherwise cancel the move.</source><target>Kontrollern {connector} svarade {code} på ändringen av {path} på {device} från {before} till {after}, och den kunde inte återställas. Kontrollera den: när den är {after}, markera detta som klart så fortsätter flytten; annars avbryt flytten.</target></segment>
+      </unit>
+      <unit id="ipam.move.undo.controller_unsure">
+        <segment><source>On {connector}, set {path} on {device} back to {before} if it is {after}, then mark this done.</source><target>I {connector}, sätt {path} på {device} tillbaka till {before} om den är {after}, och markera sedan detta som klart.</target></segment>
+      </unit>
       <unit id="ipam.move.task.l2_ssid">
         <segment><source>Join the device to the wireless network {ssid}, which carries VLAN {vid}; its access point {device} does not carry that VLAN.</source><target>Anslut enheten till det trådlösa nätet {ssid}, som bär VLAN {vid}; dess åtkomstpunkt {device} bär inte det VLAN:et.</target></segment>
       </unit>

@@ -28,9 +28,11 @@ use tenko_ipam::{
     vlan::{
         Controllers, DiffEntry,
         controllers::{
-            AttachmentChange, ControllerClient, ControllerDevice, ControllerDeviceKind,
-            ControllerNetwork, ControllerPortState, ControllerProfile, ControllerWlan, NudgeChange,
-            NudgeOutcome,
+            AttachmentChange, AttachmentPlan, ControllerAttachments, ControllerClient,
+            ControllerDevice, ControllerDeviceKind, ControllerInfo, ControllerNetwork,
+            ControllerPortState, ControllerProfile, ControllerTopology, ControllerWlan,
+            NetworkControllers, NetworkPlan, NetworkReceipt, NetworkSpec, NudgeChange,
+            NudgeOutcome, NudgeReport, PortFuture,
         },
         memory::{Call, CallKind, MemoryController, MemoryControllers},
     },
@@ -930,6 +932,299 @@ async fn a_revert_that_fails_leaves_a_manual_undo_task() {
     assert_eq!(job.state, JobState::RolledBack);
     assert_eq!(*step_state(&job, CONTROLLER), StepState::Compensated);
     assert_eq!(reverts(&world.memory.calls()), 1, "no second attempt");
+}
+
+/// What [`Landing`] does with the next attachment write after it applied it.
+enum Then {
+    /// Answers with this error.
+    Answer(CodedError),
+    /// Somebody changes the controller after the write; then the answer is this error.
+    Changed(CodedError, fn(&mut MemoryController)),
+    /// Never answers; the mock clock passes the step's timeout first.
+    Hang,
+}
+
+/// The in-memory controller whose next attachment write lands and then fails as `then` says,
+/// as a write does whose answer is lost or whose read-back disagrees.
+#[derive(Clone)]
+struct Landing {
+    memory: MemoryControllers,
+    clock: Arc<MockClock>,
+    then: Arc<std::sync::Mutex<Option<Then>>>,
+}
+
+impl NetworkControllers for Landing {
+    fn controllers(&self) -> PortFuture<'_, Vec<ControllerInfo>> {
+        self.memory.controllers()
+    }
+
+    fn plan_network<'a>(
+        &'a self,
+        connector: ConnectorId,
+        spec: &'a NetworkSpec,
+        on_behalf_of: Option<tenko_core::UserId>,
+    ) -> PortFuture<'a, NetworkPlan> {
+        self.memory.plan_network(connector, spec, on_behalf_of)
+    }
+
+    fn apply_network<'a>(
+        &'a self,
+        plan: &'a NetworkPlan,
+        dry_run: bool,
+        on_behalf_of: Option<tenko_core::UserId>,
+    ) -> PortFuture<'a, NetworkReceipt> {
+        self.memory.apply_network(plan, dry_run, on_behalf_of)
+    }
+
+    fn revert_network<'a>(
+        &'a self,
+        receipt: &'a NetworkReceipt,
+        on_behalf_of: Option<tenko_core::UserId>,
+    ) -> PortFuture<'a, ()> {
+        self.memory.revert_network(receipt, on_behalf_of)
+    }
+
+    fn topology(
+        &self,
+        connector: ConnectorId,
+        on_behalf_of: Option<tenko_core::UserId>,
+    ) -> PortFuture<'_, ControllerTopology> {
+        self.memory.topology(connector, on_behalf_of)
+    }
+
+    fn attachments(
+        &self,
+        connector: ConnectorId,
+        on_behalf_of: Option<tenko_core::UserId>,
+    ) -> PortFuture<'_, ControllerAttachments> {
+        self.memory.attachments(connector, on_behalf_of)
+    }
+
+    fn plan_attachment<'a>(
+        &'a self,
+        connector: ConnectorId,
+        change: &'a AttachmentChange,
+        on_behalf_of: Option<tenko_core::UserId>,
+    ) -> PortFuture<'a, AttachmentPlan> {
+        self.memory.plan_attachment(connector, change, on_behalf_of)
+    }
+
+    fn apply_attachment<'a>(
+        &'a self,
+        plan: &'a AttachmentPlan,
+        dry_run: bool,
+        on_behalf_of: Option<tenko_core::UserId>,
+    ) -> PortFuture<'a, NetworkReceipt> {
+        let then = if dry_run {
+            None
+        } else {
+            self.then.lock().expect("then").take()
+        };
+        Box::pin(async move {
+            let landed = self
+                .memory
+                .apply_attachment(plan, dry_run, on_behalf_of)
+                .await;
+            match then {
+                None => landed,
+                Some(Then::Answer(error)) => Err(error),
+                Some(Then::Changed(error, edit)) => {
+                    let id = self.memory.snapshot()[0].info.id;
+                    self.memory.update(id, edit);
+                    Err(error)
+                }
+                Some(Then::Hang) => {
+                    self.clock.advance(Duration::from_secs(
+                        moves::steps::CONTROLLER_TIMEOUT_SECS + 1,
+                    ));
+                    std::future::pending().await
+                }
+            }
+        })
+    }
+
+    fn nudge<'a>(
+        &'a self,
+        connector: ConnectorId,
+        change: &'a NudgeChange,
+        job: Option<JobId>,
+        on_behalf_of: Option<tenko_core::UserId>,
+    ) -> PortFuture<'a, NudgeReport> {
+        self.memory.nudge(connector, change, job, on_behalf_of)
+    }
+}
+
+impl World {
+    /// Puts [`Landing`] behind the slot: the next attachment write lands, then `then`.
+    fn land_then(&self, then: Then) {
+        self.slot.set(Landing {
+            memory: self.memory.clone(),
+            clock: Arc::clone(&self.clock),
+            then: Arc::new(std::sync::Mutex::new(Some(then))),
+        });
+    }
+}
+
+fn verify_mismatch() -> CodedError {
+    CodedError::new(
+        "connect.verify_mismatch",
+        409,
+        "after the write the read-back differs",
+    )
+}
+
+/// A write that fails before it lands rolls back as before, with nothing to undo.
+#[tokio::test]
+async fn a_write_refused_before_it_lands_rolls_the_move_back() {
+    let world = World::new().await;
+    let tv = world.wired(11, 2).await;
+    let submitted = world.submit(&world.request(&[tv.host])).await;
+    world
+        .memory
+        .fail_next(CallKind::AttachmentWrite, unreachable());
+    let job = world.drive(submitted.jobs[0].job_id).await;
+    assert_eq!(job.state, JobState::RolledBack);
+    assert_eq!(
+        job.error.as_ref().map(|e| e.code.as_ref()),
+        Some("connect.unreachable")
+    );
+    assert_eq!(world.port(2).profile.as_deref(), Some("prof-home"));
+    world.assert_undone(&tv).await;
+}
+
+/// A write that landed and answered with an error is read again and undone before the job
+/// says it rolled back.
+#[tokio::test]
+async fn a_write_that_landed_and_answered_an_error_is_undone_before_the_rollback() {
+    for answer in [verify_mismatch(), unreachable()] {
+        let world = World::new().await;
+        let tv = world.wired(11, 2).await;
+        let submitted = world.submit(&world.request(&[tv.host])).await;
+        let code = answer.code.to_string();
+        world.land_then(Then::Answer(answer));
+        let job = world.drive(submitted.jobs[0].job_id).await;
+        assert_eq!(job.state, JobState::RolledBack, "{code}");
+        assert_eq!(job.error.as_ref().map(|e| e.code.to_string()), Some(code));
+        let port = world.port(2);
+        assert_eq!(
+            port.profile.as_deref(),
+            Some("prof-home"),
+            "the port is put back"
+        );
+        assert_eq!(world.client(tv.mac).vlan, Some(20));
+        world.assert_undone(&tv).await;
+    }
+}
+
+/// A write that landed on a port without a profile on record cannot be put back without a
+/// receipt: the job waits for a person with the values, and a cancel leaves an undo task
+/// that names the value to put back.
+#[tokio::test]
+async fn a_write_that_landed_without_a_way_back_waits_for_a_person() {
+    let world = World::new().await;
+    let tv = world.wired(11, 8).await;
+    world.edit(|controller| port_mut(controller, 8).profile = None);
+    let submitted = world.submit(&world.request(&[tv.host])).await;
+    let job_id = submitted.jobs[0].job_id;
+    world.land_then(Then::Answer(verify_mismatch()));
+    let job = world.drive(job_id).await;
+    assert_eq!(
+        job.state,
+        JobState::Waiting,
+        "never rolled back with the change in place"
+    );
+    let task = waiting_task(&job, CONTROLLER);
+    assert_eq!(
+        task.instruction.as_str(),
+        "ipam.move.task.controller_unsure"
+    );
+    assert_eq!(
+        task.args.get("code").map(String::as_str),
+        Some("connect.verify_mismatch")
+    );
+    assert_eq!(
+        task.args.get("device").map(String::as_str),
+        Some(SWITCH_NAME)
+    );
+    assert_eq!(
+        task.args.get("after").map(String::as_str),
+        Some("IoT ports")
+    );
+    assert_eq!(world.port(8).profile.as_deref(), Some("prof-iot"));
+
+    world
+        .engine
+        .cancel(job_id, &person())
+        .await
+        .expect("cancel");
+    let job = world.drive(job_id).await;
+    assert_eq!(
+        job.state,
+        JobState::RollingBack,
+        "waits for the person's undo"
+    );
+    let undo = waiting_task(&job, CONTROLLER);
+    assert_eq!(
+        undo.instruction.as_str(),
+        "ipam.move.undo.controller_unsure"
+    );
+    assert_eq!(undo.args.get("path"), task.args.get("path"));
+    assert_eq!(undo.args.get("before").map(String::as_str), Some("-"));
+    world.assert_undone(&tv).await;
+}
+
+/// A change somebody made after the write that answered an error is never overwritten: the
+/// job waits for a person.
+#[tokio::test]
+async fn a_change_made_after_a_write_that_answered_an_error_is_left_to_a_person() {
+    let world = World::new().await;
+    let tv = world.wired(11, 2).await;
+    let submitted = world.submit(&world.request(&[tv.host])).await;
+    world.land_then(Then::Changed(unreachable(), |controller| {
+        port_mut(controller, 2).profile = Some("prof-lab".to_owned());
+    }));
+    let job = world.drive(submitted.jobs[0].job_id).await;
+    assert_eq!(job.state, JobState::Waiting);
+    assert_eq!(
+        waiting_task(&job, CONTROLLER).instruction.as_str(),
+        "ipam.move.task.controller_unsure"
+    );
+    assert_eq!(world.port(2).profile.as_deref(), Some("prof-lab"));
+}
+
+/// The engine's step timeout cuts a write off after it landed: the compensation reads the
+/// controller again and undoes the change it finds in full.
+#[tokio::test]
+async fn a_write_cut_off_by_the_step_timeout_is_undone() {
+    let world = World::new().await;
+    let tv = world.wired(11, 2).await;
+    let submitted = world.submit(&world.request(&[tv.host])).await;
+    world.land_then(Then::Hang);
+    let job = world.drive(submitted.jobs[0].job_id).await;
+    assert_eq!(job.state, JobState::RolledBack);
+    assert_eq!(
+        job.error.as_ref().map(|e| e.code.as_ref()),
+        Some("jobs.step.timeout")
+    );
+    assert_eq!(world.port(2).profile.as_deref(), Some("prof-home"));
+    world.assert_undone(&tv).await;
+}
+
+/// The same on a port without a profile on record: a person is asked.
+#[tokio::test]
+async fn a_write_cut_off_without_a_way_back_leaves_an_undo_task() {
+    let world = World::new().await;
+    let tv = world.wired(11, 8).await;
+    world.edit(|controller| port_mut(controller, 8).profile = None);
+    let submitted = world.submit(&world.request(&[tv.host])).await;
+    world.land_then(Then::Hang);
+    let job = world.drive(submitted.jobs[0].job_id).await;
+    assert_eq!(job.state, JobState::RollingBack);
+    assert_eq!(
+        waiting_task(&job, CONTROLLER).instruction.as_str(),
+        UNDO_TASK
+    );
+    assert_eq!(world.port(8).profile.as_deref(), Some("prof-iot"));
 }
 
 #[tokio::test]

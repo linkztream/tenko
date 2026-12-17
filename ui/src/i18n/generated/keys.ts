@@ -5700,6 +5700,7 @@ export type MessageKey =
   | "ipam.move.step.nudge_kick"
   | "ipam.move.step.prepare"
   | "ipam.move.step.short_lease"
+  | "ipam.move.task.controller_unsure"
   | "ipam.move.task.device"
   | "ipam.move.task.dhcp"
   | "ipam.move.task.dns"
@@ -5716,6 +5717,7 @@ export type MessageKey =
   | "ipam.move.task.observe"
   | "ipam.move.task.short_lease"
   | "ipam.move.title"
+  | "ipam.move.undo.controller_unsure"
   | "ipam.nav.addresses"
   | "ipam.nav.custom_fields"
   | "ipam.nav.hosts"
@@ -9839,6 +9841,7 @@ export interface MessageArgs {
   "ipam.move.step.nudge_kick": { connector: string | number; device: string | number; mac: string | number; reappear_secs: string | number };
   "ipam.move.step.prepare": { cidr: string | number; new_ip: string | number; old_ip: string | number };
   "ipam.move.step.short_lease": { cidr: string | number; new_ip: string | number; old_ip: string | number };
+  "ipam.move.task.controller_unsure": { after: string | number; before: string | number; code: string | number; connector: string | number; device: string | number; path: string | number };
   "ipam.move.task.device": { cidr: string | number; new_ip: string | number };
   "ipam.move.task.dhcp": { cidr: string | number; new_ip: string | number };
   "ipam.move.task.dns": { name: string | number; new_ip: string | number };
@@ -9854,6 +9857,7 @@ export interface MessageArgs {
   "ipam.move.task.l2_vlan": { vid: string | number };
   "ipam.move.task.observe": { cidr: string | number; new_ip: string | number; timeout_secs: string | number };
   "ipam.move.task.short_lease": { cidr: string | number; mac: string | number; new_ip: string | number; next_activity: Date | number; old_ip: string | number; short_secs: number };
+  "ipam.move.undo.controller_unsure": { after: string | number; before: string | number; connector: string | number; device: string | number; path: string | number };
   "ipam.next_free.address": { ip: string | number };
   "ipam.next_free.address_title": { cidr: string | number };
   "ipam.next_free.create": { cidr: string | number };
@@ -16187,6 +16191,7 @@ export const messageKeys: readonly MessageKey[] = [
   "ipam.move.step.nudge_kick",
   "ipam.move.step.prepare",
   "ipam.move.step.short_lease",
+  "ipam.move.task.controller_unsure",
   "ipam.move.task.device",
   "ipam.move.task.dhcp",
   "ipam.move.task.dns",
@@ -16203,6 +16208,7 @@ export const messageKeys: readonly MessageKey[] = [
   "ipam.move.task.observe",
   "ipam.move.task.short_lease",
   "ipam.move.title",
+  "ipam.move.undo.controller_unsure",
   "ipam.nav.addresses",
   "ipam.nav.custom_fields",
   "ipam.nav.hosts",

@@ -770,6 +770,104 @@ fn port_error(error: CodedError) -> StepError {
     StepError::Coded(Box::new(error))
 }
 
+/// What a controller write whose outcome is unknown left behind, read again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Settled {
+    /// Nothing of the change stands: it never landed, or it was undone just now.
+    Clean,
+    /// Part of the change may stand, the controller could not be read, or the change
+    /// cannot be undone without a receipt: a person decides.
+    Unknown,
+}
+
+/// Reads the controller again after a write whose answer was an error, or that the engine
+/// cut off; `before` is the diff of the change before the write. The change never landed
+/// when the controller shows `before` again. When it shows the change in full (an empty
+/// diff) it is undone with the opposite change, planned against a fresh read: the connector
+/// refuses a plan whose state changed since, so a change somebody made after ours is never
+/// overwritten. Anything else is [`Settled::Unknown`].
+async fn settle(
+    port: &dyn crate::vlan::controllers::NetworkControllers,
+    plan: &L2StepPlan,
+    before: &[DiffEntry],
+    user: Option<tenko_core::UserId>,
+) -> Settled {
+    let Ok(now) = port
+        .plan_attachment(plan.connector, &plan.change, user)
+        .await
+    else {
+        return Settled::Unknown;
+    };
+    if !before.is_empty() && now.diff == before {
+        return Settled::Clean;
+    }
+    let Some(back) = opposite(plan).filter(|_| now.diff.is_empty()) else {
+        return Settled::Unknown;
+    };
+    let Ok(undo) = port.plan_attachment(plan.connector, &back, user).await else {
+        return Settled::Unknown;
+    };
+    match port.apply_attachment(&undo, false, user).await {
+        Ok(_) => Settled::Clean,
+        Err(error) => {
+            tracing::warn!(code = %error.code, detail = %error.detail, "a controller change of a move whose answer was an error could not be undone; a person is asked");
+            Settled::Unknown
+        }
+    }
+}
+
+/// The change that puts back what the submit found, when that is known.
+// shortcut: a per-client VLAN is not put back without a receipt (the submit does not record
+// whether the client had an override before); add the previous override to the plan to undo it.
+fn opposite(plan: &L2StepPlan) -> Option<AttachmentChange> {
+    match &plan.change {
+        AttachmentChange::SetPortProfile { device, port, .. } => plan
+            .attachment
+            .profile
+            .clone()
+            .map(|profile| AttachmentChange::SetPortProfile {
+                device: device.clone(),
+                port: *port,
+                profile,
+            }),
+        AttachmentChange::SetClientVlan { .. } | AttachmentChange::ClearClientVlan { .. } => None,
+    }
+}
+
+/// The task when a controller write answered with an error and may stand: a person checks
+/// the controller and the move goes on, or cancels and puts the value back (the undo task
+/// names it).
+fn unsure_task(
+    base: &BTreeMap<String, String>,
+    plan: &L2StepPlan,
+    error: &CodedError,
+) -> ManualTask {
+    let mut args = base.clone();
+    args.insert("connector".to_owned(), plan.connector_name.clone());
+    args.insert("device".to_owned(), plan.attachment.device_name.clone());
+    args.insert("mac".to_owned(), plan.mac.to_string());
+    args.insert("code".to_owned(), error.code.to_string());
+    let line = plan.diff.first();
+    let value = |value: Option<&String>| value.cloned().unwrap_or_else(|| "-".to_owned());
+    args.insert(
+        "path".to_owned(),
+        line.map_or_else(String::new, |line| line.path.clone()),
+    );
+    args.insert(
+        "before".to_owned(),
+        value(line.and_then(|line| line.before.as_ref())),
+    );
+    args.insert(
+        "after".to_owned(),
+        value(line.and_then(|line| line.after.as_ref())),
+    );
+    ManualTask {
+        instruction: MessageKey::from_static("ipam.move.task.controller_unsure"),
+        args,
+        undo: Some(MessageKey::from_static("ipam.move.undo.controller_unsure")),
+    }
+}
+
 #[async_trait::async_trait]
 impl StepHandler for MoveControllerStep {
     fn kind(&self) -> StepKind {
@@ -834,6 +932,7 @@ impl StepHandler for MoveControllerStep {
             "move",
             &moved_objects(&params),
         )?;
+        let params_args = params.args();
         let Some(plan) = params.l2 else {
             return Err(StepError::InvalidParams(
                 "the controller step carries no change".to_owned(),
@@ -875,20 +974,23 @@ impl StepHandler for MoveControllerStep {
             port.apply_attachment(&planned, true, user)
                 .await
                 .map_err(port_error)?;
-            let receipt =
-                port.apply_attachment(&planned, false, user)
-                    .await
-                    .map_err(|mut error| {
-                        if error.code == "connect.verify_mismatch" {
-                            error.params.insert(
-                            "note".to_owned(),
-                            "the controller may hold part of the change; compare it with the plan"
-                                .to_owned(),
-                        );
-                        }
-                        port_error(error)
-                    })?;
-            output.receipt = Some(receipt);
+            match port.apply_attachment(&planned, false, user).await {
+                Ok(receipt) => output.receipt = Some(receipt),
+                // The write may have landed although its answer is an error (a verify
+                // mismatch, a timeout, a lost connection), and the engine does not undo a
+                // step that failed with its own error: the step reads the controller again
+                // and fails only when nothing of the change stands.
+                Err(error) => {
+                    return match settle(port.as_ref().as_ref(), &plan, &planned.diff, user).await {
+                        Settled::Clean => Err(port_error(error)),
+                        Settled::Unknown => Ok(StepOutcome::Manual(unsure_task(
+                            &params_args,
+                            &plan,
+                            &error,
+                        ))),
+                    };
+                }
+            }
         }
         let bytes = serde_json::to_vec(&output)
             .map_err(|error| StepError::InvalidParams(error.to_string()))?;
@@ -908,7 +1010,18 @@ impl StepHandler for MoveControllerStep {
         super::lease::clear(cx, None).await?;
         let plan = MoveStepParams::decode(params)?.l2;
         let Some(output) = output else {
-            return Ok(());
+            // Cut off while it ran (the step timeout, a cancel): a write may have started.
+            let Some(plan) = &plan else {
+                return Ok(());
+            };
+            let Some(port) = self.controllers.get() else {
+                return Err(StepError::NotCompensable);
+            };
+            let user = cx.request.principal.user();
+            return match settle(port.as_ref().as_ref(), plan, &plan.diff, user).await {
+                Settled::Clean => Ok(()),
+                Settled::Unknown => Err(StepError::NotCompensable),
+            };
         };
         let output: MoveL2Output = serde_json::from_slice(output)
             .map_err(|error| StepError::InvalidParams(error.to_string()))?;

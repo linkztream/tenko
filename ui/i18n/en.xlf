@@ -10418,6 +10418,12 @@
       <unit id="ipam.move.task.l2_shared_port">
         <segment><source>Move the device to VLAN {vid} by hand: port {port} of {device} also serves {count, plural, one {# other device} other {# other devices}}, and a profile change would move them too.</source></segment>
       </unit>
+      <unit id="ipam.move.task.controller_unsure">
+        <segment><source>The controller {connector} answered {code} to the change of {path} on {device} from {before} to {after}, and it could not be put back. Check it: when it is {after}, mark this done and the move goes on; otherwise cancel the move.</source></segment>
+      </unit>
+      <unit id="ipam.move.undo.controller_unsure">
+        <segment><source>On {connector}, set {path} on {device} back to {before} if it is {after}, then mark this done.</source></segment>
+      </unit>
       <unit id="ipam.move.task.l2_ssid">
         <segment><source>Join the device to the wireless network {ssid}, which carries VLAN {vid}; its access point {device} does not carry that VLAN.</source></segment>
       </unit>
