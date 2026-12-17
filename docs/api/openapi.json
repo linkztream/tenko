@@ -57566,7 +57566,7 @@
           },
           "from_source": {
             "type": "boolean",
-            "description": "`POST /system/updates/install` would start now."
+            "description": "`POST /system/updates/install` would be taken now. It can still be refused when it\nstarts: it checks again."
           },
           "from_source_blocked": {
             "oneOf": [
@@ -57602,7 +57602,7 @@
           },
           "upload": {
             "type": "boolean",
-            "description": "`POST /system/updates/upload` is possible."
+            "description": "`POST /system/updates/upload` would be taken now. It can still be refused when it\nstarts: it checks again."
           },
           "upload_blocked": {
             "oneOf": [

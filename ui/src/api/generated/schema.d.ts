@@ -12139,7 +12139,10 @@ export interface components {
              *     request must say about a backup.
              */
             backup: components["schemas"]["PreUpdateBackupStatus"];
-            /** @description `POST /system/updates/install` would start now. */
+            /**
+             * @description `POST /system/updates/install` would be taken now. It can still be refused when it
+             *     starts: it checks again.
+             */
             from_source: boolean;
             from_source_blocked?: components["schemas"]["InstallBlock"] | null;
             /** @description The policy of TGL-23. */
@@ -12153,7 +12156,10 @@ export interface components {
             ready_timeout_secs: number;
             /** @description Installing needs a fresh authentication (step-up). */
             step_up: boolean;
-            /** @description `POST /system/updates/upload` is possible. */
+            /**
+             * @description `POST /system/updates/upload` would be taken now. It can still be refused when it
+             *     starts: it checks again.
+             */
             upload: boolean;
             upload_blocked?: components["schemas"]["InstallBlock"] | null;
         };
