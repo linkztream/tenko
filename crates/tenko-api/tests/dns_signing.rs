@@ -16,7 +16,7 @@ use axum::{
 use serde_json::{Value, json};
 use tenko_api::state::AppState;
 use tenko_core::{
-    Action, Authorizer, Denied, DenyReason, JobId, MessageKey, ObjectKind, ObjectRef, Principal,
+    Action, AuthStrength, Authorizer, Denied, DenyReason, JobId, MessageKey, ObjectKind, ObjectRef, Principal,
     ScopeFilter, SystemComponent,
     dns::{SignState, ZoneId, tables::SIGN_STATE},
     serde_util::HexBytes,
@@ -60,6 +60,7 @@ impl Reply {
 /// asked.
 struct Rights {
     keys: bool,
+    step_up: bool,
     asked: Mutex<Vec<(Action, ObjectKind)>>,
 }
 
@@ -67,6 +68,16 @@ impl Rights {
     fn new(keys: bool) -> Arc<Self> {
         Arc::new(Self {
             keys,
+            step_up: false,
+            asked: Mutex::new(Vec::new()),
+        })
+    }
+
+    /// Every action, but those on DNSSEC and TSIG keys only after a stronger sign-in.
+    fn needing_step_up() -> Arc<Self> {
+        Arc::new(Self {
+            keys: true,
+            step_up: true,
             asked: Mutex::new(Vec::new()),
         })
     }
@@ -87,6 +98,15 @@ impl Authorizer for Rights {
                 action,
                 object: *object,
                 reason: DenyReason::MissingPermission,
+            });
+        }
+        if object.kind == ObjectKind::DnsKey && self.step_up {
+            return Err(Denied {
+                action,
+                object: *object,
+                reason: DenyReason::StepUpRequired {
+                    required: AuthStrength::Passkey,
+                },
             });
         }
         Ok(())
@@ -489,6 +509,34 @@ async fn the_jobs_route_completes_the_parent_step_only_with_the_key_right() {
         .assert_ok();
     let ended = lab.engine.drive_once(job).await.expect("drive");
     assert_eq!(ended.state, JobState::Succeeded);
+}
+
+/// A key holder who must sign in more strongly is asked for that by the jobs route, as by
+/// the confirm route, and not told that the step needs a right; the job stays as it was.
+#[tokio::test]
+async fn the_jobs_route_asks_a_key_holder_for_a_stronger_sign_in() {
+    let lab = Lab::new();
+    let administrator = lab.router(&Rights::new(true));
+    let stepping_up = lab.router(&Rights::needing_step_up());
+    let (id, _) = create(&administrator, zone_body("example.test")).await;
+    let job = lab.waiting_rollover(id.parse().expect("zone id")).await;
+    send(
+        &stepping_up,
+        "POST",
+        &format!("/jobs/{job}/steps/0/complete"),
+        None,
+    )
+    .await
+    .assert_problem(403, "auth.step_up_required");
+    send(
+        &stepping_up,
+        "POST",
+        &format!("/dns/zones/{id}/dnssec/rollover/confirm"),
+        None,
+    )
+    .await
+    .assert_problem(403, "auth.step_up_required");
+    assert_eq!(lab.job_state(job).await, JobState::Waiting);
 }
 
 /// A parent step, or its undo task, that the zone no longer names (the zone was deleted, or

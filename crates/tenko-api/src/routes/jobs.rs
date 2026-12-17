@@ -551,10 +551,18 @@ async fn complete_job_step(
         .steps
         .get(usize::from(index))
         .is_some_and(|step| step.kind == DNSSEC_PARENT);
-    if parent && may_confirm_parent(&app, &cx).is_ok() {
-        return complete_parent(&engine, id, index, request.note, &cx)
-            .await
-            .map(Json);
+    if parent {
+        // Without the right the step stays reserved below; any other denial (a stronger
+        // sign-in) is the caller's to answer.
+        match may_confirm_parent(&app, &cx) {
+            Ok(()) => {
+                return complete_parent(&engine, id, index, request.note, &cx)
+                    .await
+                    .map(Json);
+            }
+            Err(denied) if denied.reason == DenyReason::MissingPermission => {}
+            Err(denied) => return Err(denied.into()),
+        }
     }
     match engine.complete_manual(id, index, request.note, &cx).await {
         Err(JobError::Step(StepError::Coded(mut error)))
@@ -562,8 +570,8 @@ async fn complete_job_step(
         {
             error.detail = format!(
                 "step {index} of job {id} confirms the DS at the parent and needs the right \
-                 dns.keys: a person who has it completes it here, or, while the zone exists, \
-                 on the zone's DNSSEC tab or with `tenko dns dnssec confirm`"
+                 dns.keys: a person who has it completes it here; the zone's DNSSEC tab and \
+                 `tenko dns dnssec confirm` find it while the zone names this rollover"
             );
             return Err(JobError::Step(StepError::Coded(error)).into());
         }
@@ -575,12 +583,15 @@ async fn complete_job_step(
 
 /// Whether the caller may confirm the DS at the parent of a key rollover: Execute on the
 /// DNSSEC keys (`dns.keys`), which are global-only.
-pub(crate) fn may_confirm_parent(app: &AppState, cx: &RequestCtx) -> Result<(), ApiError> {
-    app.authorize(
-        &cx.principal,
-        Action::Execute,
-        &anywhere(ObjectKind::DnsKey),
-    )
+pub(crate) fn may_confirm_parent(app: &AppState, cx: &RequestCtx) -> Result<(), Denied> {
+    match &app.authorizer {
+        Some(authorizer) => authorizer.check(
+            &cx.principal,
+            Action::Execute,
+            &anywhere(ObjectKind::DnsKey),
+        ),
+        None => Ok(()),
+    }
 }
 
 /// Completes the parent step of a key rollover, or its undo task, for a caller that
