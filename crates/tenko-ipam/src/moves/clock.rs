@@ -30,7 +30,7 @@
 //! Past the deadline the engine rolls the job back. Every change of a deadline is a
 //! transition of the job with a note that says why.
 
-use std::{net::IpAddr, sync::Arc, time::Duration};
+use std::{sync::Arc, time::Duration};
 
 use tenko_core::{
     Coded, JobId, Principal, RequestCtx, SystemComponent, Timestamp,
@@ -383,8 +383,8 @@ impl MoveClock {
     }
 }
 
-/// The client's lease on the target scope of a move, given after `since`: the prepared
-/// address of a reserved host, any address of the target network otherwise.
+/// The client's lease on the target scope of a move, given after `since`, where
+/// [`MoveStepParams::confirming_network`] says a lease confirms.
 ///
 /// # Errors
 ///
@@ -400,16 +400,7 @@ pub(super) fn target_lease(
     let fits = |lease: &Lease| {
         lease.is_bound(now) && lease.client.mac() == Some(mac) && lease.cltt >= since
     };
-    if plan.reserved {
-        let IpAddr::V4(addr) = params.new_ip else {
-            return Ok(None);
-        };
-        return Ok(view
-            .get_typed(&dhcp_tables::LEASES, &(params.vrf, addr))?
-            .map(|(lease, _)| lease)
-            .filter(fits));
-    }
-    let ipnet::IpNet::V4(net) = params.cidr else {
+    let ipnet::IpNet::V4(net) = params.confirming_network(view)? else {
         return Ok(None);
     };
     let range = KeyRange {

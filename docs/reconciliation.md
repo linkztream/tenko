@@ -504,10 +504,10 @@ When the planner refuses, the proposal stays open. Its `adoption_error` holds th
 
 ## 7. Moves
 
-The device move job (IPAM-19) waits for the device to show up at its new address. Its observation step, `ipam.move.observe`, is a manual task, so a person can still confirm it. The reconciler confirms it as `system:reconciler`, with a note such as "198.51.100.10 seen at 2026-10-10T08:00:00Z by inventory:<connector id>", when an observation meets all of these conditions:
+The device move job (IPAM-19) waits for the device to show up at its new address. Its observation step, `ipam.move.observe`, is a manual task, so a person can still confirm it. The reconciler confirms it as `system:reconciler`, with a note such as "198.51.100.10 seen at 2026-10-10T08:00:00Z by inventory:<connector id>" (the address the device was seen at), when an observation meets all of these conditions:
 
 - The job is waiting at its observation step. A sighting that arrives while the job still waits for an earlier manual task, such as the layer 2 change, cannot confirm anything yet; the next run confirms it from the facts that are still current.
-- It names the move's new address in the target VRF. The VRF is the source's own, or is placed as in section 3.3. A DHCP lease fact (`dhcp:<node>`, given by the lease view) counts at any address of the target network, because a dynamic device gets an address of the pool rather than the planned one; it must come from the interface's MAC address.
+- It names the move's new address in the target VRF. The VRF is the source's own, or is placed as in section 3.3. A DHCP lease fact (`dhcp:<node>`, given by the lease view) of a `dynamic` host counts at any address of the target network, because a dynamic device gets an address of the pool rather than the planned one; it must come from the interface's MAC address. For a `reserved` host only the new address counts: the host is reserved when the submit planned it so or when it is so now ([moves.md](moves.md) section 5).
 - It comes from the MAC address of the moved interface, when the interface has one. A sighting of another device at that address does not count.
 - It was reported at or after the start of the job. A sighting from before the move does not count.
 

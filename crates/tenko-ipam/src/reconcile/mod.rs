@@ -61,6 +61,7 @@ pub mod view;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
+    net::IpAddr,
     sync::{Arc, Mutex, PoisonError},
     time::Duration,
 };
@@ -495,6 +496,7 @@ impl Reconciler {
                         confirmed.push(waiting_move.job);
                         self.confirm_move(
                             waiting_move,
+                            ip,
                             &observation.source,
                             observation.observed_at,
                         )
@@ -510,14 +512,12 @@ impl Reconciler {
     async fn confirm_move(
         &self,
         waiting: &WaitingMove,
+        ip: IpAddr,
         source: &tenko_core::observe::ObservationSource,
         seen_at: Timestamp,
     ) -> bool {
-        let note = format!(
-            "{} seen at {seen_at} by {}",
-            waiting.ip,
-            observe::source_key(source)
-        );
+        // The address seen: a dynamic device's lease is at another than the planned one.
+        let note = format!("{ip} seen at {seen_at} by {}", observe::source_key(source));
         let cx = reconciler_cx(Timestamp::now());
         match self
             .ipam
@@ -1108,26 +1108,26 @@ impl Reconciler {
         drop(view);
         let mut confirmed = 0;
         for waiting_move in &waiting {
-            let hit = snapshot.seen.iter().find(|pair| {
+            let hit = snapshot.seen.iter().find_map(|pair| {
                 let fact = &snapshot.facts[pair.fact];
-                pair.ip.is_some_and(|ip| {
-                    waiting_move.confirmed_by_source(
-                        &fact.source,
-                        pair.placement.and_then(Placement::vrf),
-                        ip,
-                        pair.mac,
-                        fact.last_seen,
-                    )
-                })
+                pair.ip
+                    .filter(|ip| {
+                        waiting_move.confirmed_by_source(
+                            &fact.source,
+                            pair.placement.and_then(Placement::vrf),
+                            *ip,
+                            pair.mac,
+                            fact.last_seen,
+                        )
+                    })
+                    .map(|ip| (ip, fact))
             });
-            if let Some(pair) = hit {
-                let fact = &snapshot.facts[pair.fact];
-                if self
-                    .confirm_move(waiting_move, &fact.source, fact.last_seen)
+            if let Some((ip, fact)) = hit
+                && self
+                    .confirm_move(waiting_move, ip, &fact.source, fact.last_seen)
                     .await
-                {
-                    confirmed += 1;
-                }
+            {
+                confirmed += 1;
             }
         }
         Ok(confirmed)

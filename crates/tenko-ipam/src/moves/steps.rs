@@ -11,7 +11,7 @@ use tenko_core::{
     AddressId, CodedError, ConnectorId, HostId, InterfaceId, MacAddr, MessageKey, ObjectKind,
     ObjectRef, PrefixId, Timestamp, VlanId, VrfId,
     codec::from_cbor,
-    ipam::{Address, Host, Status},
+    ipam::{Address, AssignmentMode, Host, Status},
     net::Fqdn,
 };
 use tenko_jobs::{
@@ -176,6 +176,32 @@ impl MoveStepParams {
             out.push(host.into());
         }
         out
+    }
+
+    /// Where a lease of the moving client confirms the move (`docs/moves.md` section 5):
+    /// the new address alone for a `reserved` host, any address of the target network
+    /// otherwise. The host is reserved when the submit planned it so or when it is so now,
+    /// because a wrong confirmation removes the old address while a missed one only waits.
+    ///
+    /// # Errors
+    ///
+    /// A store error.
+    pub(crate) fn confirming_network(
+        &self,
+        view: &dyn ReadView,
+    ) -> Result<IpNet, tenko_store::StoreError> {
+        let planned = self.lease.as_ref().is_some_and(|plan| plan.reserved);
+        let now = match self.host {
+            Some(host) if !planned => view
+                .get_typed(&HOSTS, &host)?
+                .is_some_and(|(host, _): (Host, _)| host.mode == AssignmentMode::Reserved),
+            _ => false,
+        };
+        Ok(if planned || now {
+            IpNet::from(self.new_ip)
+        } else {
+            self.cidr
+        })
     }
 
     pub(super) fn args(&self) -> BTreeMap<String, String> {

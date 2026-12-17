@@ -3,9 +3,10 @@
 //! is a manual task, so a person can still confirm it; the reconciler confirms it as
 //! `system:reconciler` as soon as a current observation shows the new address in the
 //! target VRF, from the interface's MAC address when the interface has one, reported
-//! after the job started. A DHCP lease (the source `dhcp:<node>`, WP8.1) confirms it
-//! anywhere in the target network when it comes from the interface's MAC address: a
-//! reserved device gets the new address itself, a dynamic one an address of the pool.
+//! after the job started. A DHCP lease (the source `dhcp:<node>`, WP8.1) of the
+//! interface's MAC address confirms it where
+//! [`MoveStepParams::confirming_network`] says: at the new address for a reserved host,
+//! anywhere in the target network for a dynamic one, which gets an address of the pool.
 
 use std::net::IpAddr;
 
@@ -36,7 +37,8 @@ pub(crate) struct WaitingMove {
     pub step: u16,
     pub vrf: VrfId,
     pub ip: IpAddr,
-    /// The target network, where a lease of the MAC address confirms the move.
+    /// Where a lease of the MAC address confirms the move
+    /// ([`MoveStepParams::confirming_network`]).
     pub cidr: IpNet,
     /// The MAC address of the moved interface; the sighting must come from it.
     pub mac: Option<MacAddr>,
@@ -61,7 +63,7 @@ impl WaitingMove {
 
     /// Whether a report of `source` confirms the move: a sighting as
     /// [`confirmed_by`](Self::confirmed_by) says, or a DHCP lease of the interface's MAC
-    /// address at any address of the target network.
+    /// address in [`cidr`](Self::cidr).
     pub(crate) fn confirmed_by_source(
         &self,
         source: &ObservationSource,
@@ -122,7 +124,7 @@ pub(crate) fn waiting_moves(view: &dyn ReadView) -> IpamResult<Vec<WaitingMove>>
             step,
             vrf: params.vrf,
             ip: params.new_ip,
-            cidr: params.cidr,
+            cidr: params.confirming_network(view)?,
             mac,
             since: job.started.unwrap_or(job.created.at),
         });
