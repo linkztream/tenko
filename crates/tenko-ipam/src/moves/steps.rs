@@ -8,8 +8,8 @@ use std::{collections::BTreeMap, net::IpAddr, sync::Arc};
 use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
 use tenko_core::{
-    AddressId, CodedError, ConnectorId, HostId, InterfaceId, MacAddr, MessageKey, ObjectKind,
-    ObjectRef, PrefixId, Timestamp, VlanId, VrfId,
+    AddressId, Coded as _, CodedError, ConnectorId, HostId, InterfaceId, MacAddr, MessageKey,
+    ObjectKind, ObjectRef, PrefixId, Timestamp, VlanId, VrfId,
     codec::from_cbor,
     ipam::{Address, AssignmentMode, Host, Status},
     net::Fqdn,
@@ -1048,12 +1048,29 @@ impl StepHandler for MoveControllerStep {
         // ADR 0027: the moving client goes before the L2 change is undone, so that the
         // client renews with its normal lease when it is back on its old network.
         super::lease::clear(cx, None).await?;
-        let plan = MoveStepParams::decode(params)?.l2;
+        let params = MoveStepParams::decode(params)?;
+        let args = params.args();
+        let plan = params.l2;
         let Some(output) = output else {
             // Cut off while it ran (the step timeout, an interruption): a write may have
-            // started and may still land, so no read tells that nothing stands.
+            // started and may still land, so no read tells that nothing stands. A person
+            // gets the values to put back.
             return match plan {
-                Some(_) => Err(StepError::NotCompensable),
+                Some(plan) => {
+                    let mut error = StepError::NotCompensable.to_coded_error();
+                    error.detail = "the step was cut off while it wrote to the controller; \
+                                    the write may still land"
+                        .to_owned();
+                    let task = ManualTask {
+                        instruction: MessageKey::from_static("ipam.move.undo.controller_unsure"),
+                        undo: None,
+                        ..unsure_task(&args, &plan, &error)
+                    };
+                    Err(StepError::LeftBehind {
+                        error: Box::new(error),
+                        task: Box::new(task),
+                    })
+                }
                 None => Ok(()),
             };
         };

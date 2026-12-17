@@ -1320,9 +1320,19 @@ async fn a_write_cut_off_by_the_step_timeout_is_left_to_a_person() {
         job.error.as_ref().map(|e| e.code.as_ref()),
         Some("jobs.step.timeout")
     );
+    // The undo task carries the values to put back.
+    let task = waiting_task(&job, CONTROLLER);
     assert_eq!(
-        waiting_task(&job, CONTROLLER).instruction.as_str(),
-        UNDO_TASK
+        task.instruction.as_str(),
+        "ipam.move.undo.controller_unsure"
+    );
+    assert_eq!(
+        task.args.get("before").map(String::as_str),
+        Some("Home ports")
+    );
+    assert_eq!(
+        task.args.get("after").map(String::as_str),
+        Some("IoT ports")
     );
     assert_eq!(
         world.port(2).profile.as_deref(),
@@ -1401,9 +1411,15 @@ async fn a_write_cut_off_without_a_way_back_leaves_an_undo_task() {
     world.land_then(Then::Hang);
     let job = world.drive(submitted.jobs[0].job_id).await;
     assert_eq!(job.state, JobState::RollingBack);
+    let task = waiting_task(&job, CONTROLLER);
     assert_eq!(
-        waiting_task(&job, CONTROLLER).instruction.as_str(),
-        UNDO_TASK
+        task.instruction.as_str(),
+        "ipam.move.undo.controller_unsure"
+    );
+    assert_eq!(task.args.get("before").map(String::as_str), Some("-"));
+    assert_eq!(
+        task.args.get("after").map(String::as_str),
+        Some("IoT ports")
     );
     assert_eq!(world.port(8).profile.as_deref(), Some("prof-iot"));
 }

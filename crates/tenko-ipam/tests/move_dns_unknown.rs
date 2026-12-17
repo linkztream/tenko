@@ -366,6 +366,49 @@ async fn a_move_whose_second_zone_batch_is_refused_puts_the_first_back() {
     );
 }
 
+/// The first zone batch lands, the second is refused and so is the put-back: the step fails
+/// with its own error and names each record that stands and each that should, so the job
+/// waits for a person instead of claiming it was rolled back.
+#[tokio::test]
+async fn a_move_whose_put_back_fails_names_the_records_it_left() {
+    let world = World::new().await;
+    world
+        .store
+        .script([None, Some(Answer::Refuse), Some(Answer::Refuse)]);
+    let error = world
+        .step
+        .execute(&world.params, &world.cx)
+        .await
+        .expect_err("the step fails");
+    assert!(world.store.told(), "the put-back was refused");
+    assert_ne!(world.records().await, world.before(), "a record stands");
+    let StepError::LeftBehind { error, task } = &error else {
+        panic!("an undo task: {error:?}");
+    };
+    assert_eq!(error.code, codes::DNS_FAILED, "the step's own error");
+    assert_eq!(task.instruction.as_str(), "ipam.move.undo.dns");
+    assert_eq!(task.args["name"], "nas01.example.test");
+    // The zone that took the first batch decides which record type is left.
+    let names = |text: &str, ip: &str, ptr: &str| text.contains(ip) || text.contains(ptr);
+    assert!(
+        names(
+            &task.args["stands"],
+            "192.0.2.20",
+            "20.2.0.192.in-addr.arpa"
+        ),
+        "{task:?}"
+    );
+    assert!(
+        names(
+            &task.args["should"],
+            "192.0.2.10",
+            "10.2.0.192.in-addr.arpa"
+        ),
+        "{task:?}"
+    );
+    assert!(!task.args["stands"].contains("192.0.2.10"), "{task:?}");
+}
+
 /// A name another origin holds stops the step before any write.
 #[tokio::test]
 async fn a_name_held_by_another_origin_stops_the_move_before_any_write() {

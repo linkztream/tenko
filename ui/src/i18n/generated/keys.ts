@@ -5719,6 +5719,8 @@ export type MessageKey =
   | "ipam.move.task.short_lease"
   | "ipam.move.title"
   | "ipam.move.undo.controller_unsure"
+  | "ipam.move.undo.dns"
+  | "ipam.move.undo.dns_unread"
   | "ipam.nav.addresses"
   | "ipam.nav.custom_fields"
   | "ipam.nav.hosts"
@@ -9859,6 +9861,8 @@ export interface MessageArgs {
   "ipam.move.task.observe": { cidr: string | number; new_ip: string | number; timeout_secs: string | number };
   "ipam.move.task.short_lease": { cidr: string | number; mac: string | number; new_ip: string | number; next_activity: Date | number; old_ip: string | number; short_secs: number };
   "ipam.move.undo.controller_unsure": { after: string | number; before: string | number; connector: string | number; device: string | number; path: string | number };
+  "ipam.move.undo.dns": { name: string | number; should: string | number; stands: string | number };
+  "ipam.move.undo.dns_unread": { name: string | number; new_ip: string | number; old_ip: string | number };
   "ipam.next_free.address": { ip: string | number };
   "ipam.next_free.address_title": { cidr: string | number };
   "ipam.next_free.create": { cidr: string | number };
@@ -16211,6 +16215,8 @@ export const messageKeys: readonly MessageKey[] = [
   "ipam.move.task.short_lease",
   "ipam.move.title",
   "ipam.move.undo.controller_unsure",
+  "ipam.move.undo.dns",
+  "ipam.move.undo.dns_unread",
   "ipam.nav.addresses",
   "ipam.nav.custom_fields",
   "ipam.nav.hosts",

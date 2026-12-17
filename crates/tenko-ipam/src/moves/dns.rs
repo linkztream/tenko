@@ -9,7 +9,11 @@
 //! with an unknown outcome fails the step with the store's code, so the engine runs it again
 //! or undoes it. A batch refused after another landed fails the step with its own error,
 //! which the engine does not undo, so the step puts the old records back itself before it
-//! fails. Its compensation plans again without the move, from the store whether or not the
+//! fails. When that put-back fails too, the step reads the records again and fails with its
+//! own error and an undo task (`ipam.move.undo.dns`) that names each record that stands and
+//! each that should; the job then waits for a person before it is rolled back. The step is
+//! idempotent, which that answer needs: a crash before it is stored runs the step again.
+//! Its compensation plans again without the move, from the store whether or not the
 //! step kept an output, and writes the old records back; a name another origin holds by then
 //! is left to it.
 //!
@@ -18,7 +22,7 @@
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
-use tenko_core::{CodedError, JobId, MessageKey, dns::DnsName};
+use tenko_core::{Coded as _, CodedError, JobId, MessageKey, dns::DnsName};
 use tenko_jobs::{
     ManualTask, StepContext, StepError, StepHandler, StepKind, StepOutcome, StepPreview,
 };
@@ -188,6 +192,49 @@ async fn put_back(
         })
 }
 
+/// The step's error after its put-back failed, with the undo task that names each record
+/// that stands and each that should, read again after the failure; when nothing is left,
+/// the error alone. When the records cannot be read, the task names the name.
+async fn left_behind(
+    cx: &StepContext,
+    name: &DnsName,
+    params: &MoveStepParams,
+    error: StepError,
+) -> StepError {
+    let left = match cx.store.read(ReadConsistency::Local).await {
+        Ok(view) => plan::plan(view.as_ref(), &options(params, cx.job, false))
+            .ok()
+            .map(|planned| texts(&batches_for(&planned, name))),
+        Err(_) => None,
+    };
+    let mut args = params.args();
+    args.insert("name".to_owned(), name.to_string());
+    let instruction = match left {
+        Some((stands, should)) if stands.is_empty() && should.is_empty() => return error,
+        Some((stands, should)) => {
+            let list = |records: Vec<String>| {
+                if records.is_empty() {
+                    "-".to_owned()
+                } else {
+                    records.join("; ")
+                }
+            };
+            args.insert("stands".to_owned(), list(stands));
+            args.insert("should".to_owned(), list(should));
+            "ipam.move.undo.dns"
+        }
+        None => "ipam.move.undo.dns_unread",
+    };
+    StepError::LeftBehind {
+        error: Box::new(error.to_coded_error()),
+        task: Box::new(ManualTask {
+            instruction: MessageKey::from_static(instruction),
+            args,
+            undo: None,
+        }),
+    }
+}
+
 fn options(params: &MoveStepParams, job: JobId, moved: bool) -> PlanOptions {
     PlanOptions {
         orphans: OrphanRule::Remove,
@@ -252,9 +299,10 @@ impl StepHandler for MoveDnsStep {
             // with its own error, so the step does. An unknown outcome is the engine's.
             Err((error, true)) if !matches!(&error, StepError::Coded(c) if StoreError::outcome_unknown_code(&c.code)) =>
             {
-                // A failed put-back is logged by `put_back`; the step's own error stays.
-                let _ = put_back(actuator, cx, &name, &params).await;
-                return Err(error);
+                if put_back(actuator, cx, &name, &params).await.is_ok() {
+                    return Err(error);
+                }
+                return Err(left_behind(cx, &name, &params, error).await);
             }
             Err((error, _)) => return Err(error),
         };

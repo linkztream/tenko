@@ -10427,6 +10427,12 @@
       <unit id="ipam.move.undo.controller_unsure">
         <segment><source>On {connector}, set {path} on {device} back to {before} if it is {after}, then mark this done.</source></segment>
       </unit>
+      <unit id="ipam.move.undo.dns">
+        <segment><source>The DNS records of {name} could not be put back. Remove {stands} and write {should}, then mark this done.</source></segment>
+      </unit>
+      <unit id="ipam.move.undo.dns_unread">
+        <segment><source>The DNS records of {name} could not be put back or read again. Put back the records of {name} as they were before the move from {old_ip} to {new_ip}, then mark this done.</source></segment>
+      </unit>
       <unit id="ipam.move.task.l2_ssid">
         <segment><source>Join the device to the wireless network {ssid}, which carries VLAN {vid}; its access point {device} does not carry that VLAN.</source></segment>
       </unit>

@@ -10427,6 +10427,12 @@
       <unit id="ipam.move.undo.controller_unsure">
         <segment><source>On {connector}, set {path} on {device} back to {before} if it is {after}, then mark this done.</source><target>I {connector}, sätt {path} på {device} tillbaka till {before} om den är {after}, och markera sedan detta som klart.</target></segment>
       </unit>
+      <unit id="ipam.move.undo.dns">
+        <segment><source>The DNS records of {name} could not be put back. Remove {stands} and write {should}, then mark this done.</source><target>DNS-posterna för {name} kunde inte återställas. Ta bort {stands} och skriv {should}, och markera sedan detta som klart.</target></segment>
+      </unit>
+      <unit id="ipam.move.undo.dns_unread">
+        <segment><source>The DNS records of {name} could not be put back or read again. Put back the records of {name} as they were before the move from {old_ip} to {new_ip}, then mark this done.</source><target>DNS-posterna för {name} kunde varken återställas eller läsas igen. Återställ posterna för {name} som de var före flytten från {old_ip} till {new_ip}, och markera sedan detta som klart.</target></segment>
+      </unit>
       <unit id="ipam.move.task.l2_ssid">
         <segment><source>Join the device to the wireless network {ssid}, which carries VLAN {vid}; its access point {device} does not carry that VLAN.</source><target>Anslut enheten till det trådlösa nätet {ssid}, som bär VLAN {vid}; dess åtkomstpunkt {device} bär inte det VLAN:et.</target></segment>
       </unit>
