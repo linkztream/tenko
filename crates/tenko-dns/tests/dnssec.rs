@@ -1849,12 +1849,17 @@ async fn open_job(setup: &Setup) -> (tenko_jobs::JobEngine, JobId) {
     (engine, job)
 }
 
-/// The publish step of a ZSK rollover of `zone` as job `job`, its writes through `store`.
-fn publish(setup: &Setup, zone: &Zone, job: JobId, store: Arc<dyn Store>) -> Hook {
-    let spec = rollover::job_spec(zone, KeyRole::Zsk);
-    let step = spec.steps[0].clone();
+/// The publish step of a ZSK rollover of `zone` by `signer`: its handler, its parameters
+/// and its context as job `job`, its writes through `store`.
+fn publish_step(
+    signer: &Arc<Signer>,
+    zone: &Zone,
+    job: JobId,
+    store: Arc<dyn Store>,
+) -> (Arc<dyn tenko_jobs::StepHandler>, Vec<u8>, StepContext) {
+    let step = rollover::job_spec(zone, KeyRole::Zsk).steps.remove(0);
     assert_eq!(step.kind.to_string(), rollover::PUBLISH_STEP);
-    let handler = rollover::step_handlers(&setup.signer)
+    let handler = rollover::step_handlers(signer)
         .into_iter()
         .find(|handler| handler.kind() == step.kind)
         .expect("handler");
@@ -1866,8 +1871,14 @@ fn publish(setup: &Setup, zone: &Zone, job: JobId, store: Arc<dyn Store>) -> Hoo
         store,
         deadline: None,
     };
+    (handler, step.params.0, context)
+}
+
+/// The publish step of a ZSK rollover of `zone` as job `job`, its writes through `store`.
+fn publish(setup: &Setup, zone: &Zone, job: JobId, store: Arc<dyn Store>) -> Hook {
+    let (handler, params, context) = publish_step(&setup.signer, zone, job, store);
     Box::pin(async move {
-        let outcome = handler.execute(&step.params.0, &context).await;
+        let outcome = handler.execute(&params, &context).await;
         assert!(
             matches!(outcome, Ok(StepOutcome::Done { .. })),
             "{outcome:?}"
@@ -2037,21 +2048,10 @@ async fn a_policy_change_during_a_rollovers_start_refuses_the_rollover() {
             .expect("the change lands first");
     });
     let racing = Racing::new(setup.zones.store(), "dns.sign_state", change);
-    let spec = rollover::job_spec(&zone_row(&setup, zone).await, KeyRole::Zsk);
-    let handler = rollover::step_handlers(&setup.signer)
-        .into_iter()
-        .find(|handler| handler.kind() == spec.steps[0].kind)
-        .expect("handler");
-    let context = StepContext {
-        job,
-        step: 0,
-        attempt: 1,
-        request: cx(),
-        store: racing,
-        deadline: None,
-    };
+    let (handler, params, context) =
+        publish_step(&setup.signer, &zone_row(&setup, zone).await, job, racing);
     let error = handler
-        .execute(&spec.steps[0].params.0, &context)
+        .execute(&params, &context)
         .await
         .expect_err("not online");
     match error {
@@ -2091,15 +2091,7 @@ fn queued_rollovers(
     (zones, engine)
 }
 
-async fn start_zsk(zones: &ZoneService, zone: ZoneId) -> JobId {
-    start(zones, zone, KeyRole::Zsk).await
-}
-
-/// A KSK rollover, which a drive leaves waiting for the parent and holding the zone.
-async fn start_ksk(zones: &ZoneService, zone: ZoneId) -> JobId {
-    start(zones, zone, KeyRole::Ksk).await
-}
-
+/// Starts a rollover of `role`; a drive leaves a KSK rollover waiting for the parent.
 async fn start(zones: &ZoneService, zone: ZoneId, role: KeyRole) -> JobId {
     zones
         .start_rollover(&cx(), zone, role, |zone, _| rollover::job_spec(zone, role))
@@ -2123,11 +2115,10 @@ fn published(state: &SignState) -> usize {
         .count()
 }
 
-/// Names `job` in the zone's signing state, as a job that ended without clearing its name
-/// leaves it.
-async fn leave_name(setup: &Setup, zone: ZoneId, job: JobId) {
+/// Clears the job's name from the zone's signing state, leaving its keys.
+async fn forget_name(setup: &Setup, zone: ZoneId) {
     let (mut state, revision) = state_row(setup, zone).await;
-    state.rollover_job = Some(job);
+    state.rollover_job = None;
     let mut batch = WriteBatch::new(
         tenko_core::Principal::system(SystemComponent::Dns),
         Timestamp::now(),
@@ -2135,14 +2126,6 @@ async fn leave_name(setup: &Setup, zone: ZoneId, job: JobId) {
     batch.expect_typed(&SIGN_STATE, &zone, Some(revision));
     batch.put_typed(&SIGN_STATE, &zone, &state).expect("encode");
     setup.zones.store().propose(batch).await.expect("commit");
-}
-
-/// A job that ended: queued and canceled at once.
-async fn ended_job(setup: &Setup) -> JobId {
-    let (engine, job) = open_job(setup).await;
-    engine.cancel(job, &cx()).await.expect("cancel");
-    assert!(engine.job(job).await.expect("job").state.is_terminal());
-    job
 }
 
 /// A rollover canceled while it waits in the queue never named itself in the signing state:
@@ -2158,11 +2141,11 @@ async fn a_rollover_canceled_in_the_queue_leaves_the_zone_free() {
     )
     .await;
     let (queued, engine) = queued_rollovers(&setup, Arc::clone(setup.zones.store()));
-    let first = start_ksk(&queued, zone).await;
+    let first = start(&queued, zone, KeyRole::Ksk).await;
     assert_eq!(state_row(&setup, zone).await.0.rollover_job, None);
     engine.cancel(first, &cx()).await.expect("cancel");
     assert_eq!(state_row(&setup, zone).await.0.rollover_job, None);
-    let again = start_ksk(&queued, zone).await;
+    let again = start(&queued, zone, KeyRole::Ksk).await;
     let ran = engine.drive_once(again).await.expect("drive");
     assert!(
         matches!(ran.steps[0].state, tenko_jobs::StepState::Done),
@@ -2190,7 +2173,7 @@ async fn a_policy_change_before_a_rollovers_publish_step_ends_the_rollover() {
     let mut csk = denial.clone();
     csk.csk = true;
     for change in [validity, denial, csk] {
-        let job = start_zsk(&queued, zone).await;
+        let job = start(&queued, zone, KeyRole::Zsk).await;
         setup
             .zones
             .update(
@@ -2231,7 +2214,7 @@ async fn signing_turned_off_before_a_rollovers_publish_step_ends_the_rollover() 
     )
     .await;
     let (queued, engine) = queued_rollovers(&setup, Arc::clone(setup.zones.store()));
-    let job = start_zsk(&queued, zone).await;
+    let job = start(&queued, zone, KeyRole::Zsk).await;
     setup
         .zones
         .update(&cx(), zone, signing_off(), None)
@@ -2255,7 +2238,10 @@ async fn of_two_rollovers_started_at_once_one_publishes() {
     )
     .await;
     let (queued, engine) = queued_rollovers(&setup, Arc::clone(setup.zones.store()));
-    let (first, second) = tokio::join!(start_ksk(&queued, zone), start_ksk(&queued, zone));
+    let (first, second) = tokio::join!(
+        start(&queued, zone, KeyRole::Ksk),
+        start(&queued, zone, KeyRole::Ksk)
+    );
     let ran = engine.drive_once(first).await.expect("drive");
     assert!(!ran.state.is_terminal(), "{ran:?}");
     assert_eq!(state_row(&setup, zone).await.0.rollover_job, Some(first));
@@ -2266,30 +2252,6 @@ async fn of_two_rollovers_started_at_once_one_publishes() {
     let (state, _) = state_row(&setup, zone).await;
     assert_eq!(state.rollover_job, Some(first));
     assert_eq!(published(&state), 1, "{state:?}");
-}
-
-/// The name of a rollover job that ended without clearing it holds nothing: the next
-/// rollover starts and its publish step takes the zone.
-#[tokio::test]
-async fn a_name_left_by_an_ended_job_holds_nothing_at_the_publish_step() {
-    let setup = setup();
-    let zone = new_zone(&setup).await;
-    enable(
-        &setup,
-        zone,
-        online(DnssecAlgorithm::EcdsaP256Sha256, Denial::Nsec),
-    )
-    .await;
-    let stale = ended_job(&setup).await;
-    leave_name(&setup, zone, stale).await;
-    let (queued, engine) = queued_rollovers(&setup, Arc::clone(setup.zones.store()));
-    let job = start_ksk(&queued, zone).await;
-    let ran = engine.drive_once(job).await.expect("drive");
-    assert!(
-        matches!(ran.steps[0].state, tenko_jobs::StepState::Done),
-        "{ran:?}"
-    );
-    assert_eq!(state_row(&setup, zone).await.0.rollover_job, Some(job));
 }
 
 /// A rollover job of an older version carries no policy: its publish step compares none and
@@ -2349,8 +2311,8 @@ async fn a_rollover_of_an_older_version_publishes_without_a_policy() {
     assert_eq!(state_row(&setup, zone).await.0.rollover_job, Some(job));
 }
 
-/// The ZSK of a zone with `zsk_rollover_days` that is due, and when it is.
-async fn due_zsk(setup: &Setup, zone: ZoneId) -> (u16, Timestamp) {
+/// When the ZSK of a zone with `zsk_rollover_days` of one is due.
+async fn due_zsk(setup: &Setup, zone: ZoneId) -> Timestamp {
     let (state, _) = state_row(setup, zone).await;
     let key = state
         .keys
@@ -2358,42 +2320,91 @@ async fn due_zsk(setup: &Setup, zone: ZoneId) -> (u16, Timestamp) {
         .find(|key| key.role == KeyRole::Zsk && key.state == KeyState::Active)
         .expect("zsk");
     let activated = key.activated.expect("activated");
-    (
-        key.key_tag,
-        activated
-            .checked_add(Duration::from_secs(2 * 86_400))
-            .expect("time"),
-    )
+    activated
+        .checked_add(Duration::from_secs(2 * 86_400))
+        .expect("time")
 }
 
-/// The schedule starts the ZSK rollover that is due over the name of a job that ended, and
-/// the rollover runs to its end; it starts none while the named job runs.
+/// A rollover whose undo failed ends with its name and its published key in the signing
+/// state. Neither a person nor the schedule starts another rollover, nor does another
+/// rollover's publish step take the zone: the key never becomes active and the state is
+/// unchanged. The refusal says that the named job has ended and left its key behind.
+/// Without the name, the publish step still takes no key it did not publish.
 #[tokio::test]
-async fn the_schedule_rolls_over_a_name_left_by_an_ended_job_and_not_a_running_one() {
+async fn a_rollover_whose_undo_failed_refuses_every_new_rollover() {
     let setup = setup();
     let zone = new_zone(&setup).await;
     let mut policy = online(DnssecAlgorithm::EcdsaP256Sha256, Denial::Nsec);
     policy.zsk_rollover_days = Some(1);
     enable(&setup, zone, policy).await;
-    let (old, now) = due_zsk(&setup, zone).await;
-    let (_engine, running) = open_job(&setup).await;
-    leave_name(&setup, zone, running).await;
-    let (state, revision) = state_row(&setup, zone).await;
-    rollover::schedule(&setup.signer, &zone_row(&setup, zone).await, &state, now).await;
-    assert_eq!(
-        state_row(&setup, zone).await,
-        (state, revision),
-        "a running rollover holds the zone"
+    let now = due_zsk(&setup, zone).await;
+    let (engine, failed) = open_job(&setup).await;
+    engine.cancel(failed, &cx()).await.expect("the job ends");
+    publish(
+        &setup,
+        &zone_row(&setup, zone).await,
+        failed,
+        Arc::clone(setup.zones.store()),
+    )
+    .await;
+    // The undo, by a signer without a vault, fails.
+    let zones =
+        ZoneService::with_direct_jobs(Arc::clone(setup.zones.store()), None, ZoneConfig::default());
+    let signer = Signer::new(
+        zones,
+        Arc::clone(&setup.vault) as _,
+        SignerConfig::default(),
     );
-    leave_name(&setup, zone, ended_job(&setup).await).await;
-    let (state, _) = state_row(&setup, zone).await;
+    let store = Arc::clone(setup.zones.store());
+    let (handler, params, context) =
+        publish_step(&signer, &zone_row(&setup, zone).await, failed, store);
+    let undo = handler.compensate(&params, None, &context).await;
+    assert!(undo.is_err(), "the vault does not run");
+    let (state, revision) = state_row(&setup, zone).await;
+    assert_eq!(state.rollover_job, Some(failed));
+    assert_eq!(published(&state), 1, "{state:?}");
+    let error = setup
+        .zones
+        .start_rollover(&cx(), zone, KeyRole::Zsk, |zone, _| {
+            rollover::job_spec(zone, KeyRole::Zsk)
+        })
+        .await
+        .expect_err("the zone names a rollover");
+    assert!(error.is(codes::DNSSEC_ROLLOVER_RUNNING), "{error}");
+    let refused = error.coded();
+    assert_eq!(refused.params.get("job"), Some(&failed.to_string()));
+    assert!(
+        refused.detail.contains("has ended and left its key behind"),
+        "{error}"
+    );
+    assert!(
+        !refused.detail.contains("wait") && !refused.detail.contains("cancel"),
+        "{error}"
+    );
     rollover::schedule(&setup.signer, &zone_row(&setup, zone).await, &state, now).await;
-    let (state, _) = state_row(&setup, zone).await;
-    assert_eq!(state.rollover_job, None, "{state:?}");
-    let retired = state
-        .keys
-        .iter()
-        .find(|key| key.key_tag == old)
-        .expect("old key");
-    assert_eq!(retired.state, KeyState::Removed, "{state:?}");
+    let other = rollover_step(
+        &setup,
+        zone,
+        JobId::generate(),
+        rollover::PUBLISH_STEP,
+        false,
+    )
+    .await
+    .expect_err("the zone names another job");
+    match other {
+        StepError::Coded(coded) => assert_eq!(coded.code, codes::DNSSEC_ROLLOVER_RUNNING),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(state_row(&setup, zone).await, (state, revision));
+    // A published key that no rollover names is no rerun: refused, nothing written.
+    forget_name(&setup, zone).await;
+    let before = state_row(&setup, zone).await;
+    for job in [failed, JobId::generate()] {
+        let refused = rollover_step(&setup, zone, job, rollover::PUBLISH_STEP, false).await;
+        assert!(
+            matches!(refused, Err(StepError::InvalidParams(_))),
+            "{refused:?}"
+        );
+    }
+    assert_eq!(state_row(&setup, zone).await, before);
 }

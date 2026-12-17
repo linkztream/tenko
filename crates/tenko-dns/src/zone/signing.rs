@@ -29,18 +29,23 @@ use super::{
 };
 use crate::dnssec::pass::RowChange;
 
-/// `dns.dnssec.rollover_running` (409): a key rollover of `zone` runs as `job`.
-fn rollover_running(zone: &Zone, job: tenko_core::JobId) -> ZoneError {
-    ZoneError::new(
-        codes::DNSSEC_ROLLOVER_RUNNING,
-        409,
+/// `dns.dnssec.rollover_running` (409): `zone` names the key rollover `job`, which runs or,
+/// when `ended`, ended and left its key behind.
+fn rollover_running(zone: &Zone, job: tenko_core::JobId, ended: bool) -> ZoneError {
+    let detail = if ended {
+        format!(
+            "key rollover job {job} of zone {} has ended and left its key behind",
+            zone.name
+        )
+    } else {
         format!(
             "a key rollover of zone {} runs as job {job}: wait for the job to end, or cancel it",
             zone.name
-        ),
-    )
-    .param("zone", zone.name.as_str())
-    .param("job", job.to_string())
+        )
+    };
+    ZoneError::new(codes::DNSSEC_ROLLOVER_RUNNING, 409, detail)
+        .param("zone", zone.name.as_str())
+        .param("job", job.to_string())
 }
 
 /// Refuses a change of the zone's signing policy while a rollover job is not final
@@ -57,7 +62,7 @@ pub(crate) fn refuse_running_rollover(
         return Ok(None);
     };
     if let Some(job) = ZoneService::running_rollover(view, &state)? {
-        return Err(rollover_running(zone, job));
+        return Err(rollover_running(zone, job, false));
     }
     Ok(Some(revision))
 }
@@ -188,7 +193,7 @@ impl ZoneService {
 
     /// The rollover job the signing state names, while it is not final. The publish step of
     /// a rollover names its job; a job that ended without clearing the name, or that is
-    /// gone, holds nothing.
+    /// gone, holds no policy change, but its name still refuses a new rollover.
     ///
     /// # Errors
     ///
@@ -278,8 +283,10 @@ impl ZoneService {
             {
                 return Err(not_online("the zone has no active key of this role yet"));
             }
-            if let Some(job) = Self::running_rollover(view.as_ref(), &state)? {
-                return Err(rollover_running(&zone, job));
+            // Any name refuses, also one a job left when it ended.
+            if let Some(job) = state.rollover_job {
+                let ended = Self::running_rollover(view.as_ref(), &state)?.is_none();
+                return Err(rollover_running(&zone, job, ended));
             }
             let job_spec = spec(&zone, &state);
             drop(view);

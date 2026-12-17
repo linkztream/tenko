@@ -183,7 +183,7 @@ pub async fn schedule(signer: &Signer, zone: &Zone, state: &SignState, now: Time
     let Some(days) = zone.dnssec.zsk_rollover_days else {
         return;
     };
-    if zone.dnssec.csk {
+    if zone.dnssec.csk || state.rollover_job.is_some() {
         return;
     }
     let period = Duration::from_secs(u64::from(days) * 86_400);
@@ -195,16 +195,6 @@ pub async fn schedule(signer: &Signer, zone: &Zone, state: &SignState, now: Time
         .any(|activated| now.saturating_since(activated) >= period);
     if !due {
         return;
-    }
-    // A rollover that runs holds the zone; the name a job left when it ended holds nothing.
-    if state.rollover_job.is_some() {
-        let running = match signer.zones().view(None).await {
-            Ok(view) => ZoneService::running_rollover(view.as_ref(), state),
-            Err(error) => Err(error),
-        };
-        if !matches!(running, Ok(None)) {
-            return;
-        }
     }
     let cx = crate::zone::signing::signer_ctx();
     match signer
@@ -230,27 +220,25 @@ fn coded(error: &ZoneError) -> StepError {
     StepError::coded(error)
 }
 
-/// Whether the rollover of job `cx.job` may take the zone: no other rollover that is not
-/// final holds it, it is signed online, and its policy is the one the rollover started
-/// under (`started`; none in a job of an older version). A policy change that lands before
-/// the publish step's write refuses the write too, since that write expects the zone row
-/// read with `zone`.
+/// Whether the rollover of job `cx.job` may take the zone: the signing state names no other
+/// job, also none that ended, it is signed online, and its policy is the one the rollover
+/// started under (`started`; none in a job of an older version). A policy change that
+/// lands before the publish step's write refuses the write too, since that write expects
+/// the zone row read with `zone`.
 fn takes(
-    view: &dyn ReadView,
     zone: &Zone,
     state: &SignState,
     started: Option<&DnssecPolicy>,
     cx: &StepContext,
 ) -> Result<(), StepError> {
-    let holder = ZoneService::running_rollover(view, state).map_err(|error| coded(&error))?;
-    if let Some(holder) = holder.filter(|job| *job != cx.job) {
+    if let Some(holder) = state.rollover_job.filter(|job| *job != cx.job) {
         return Err(StepError::coded(
             &ZoneError::new(
                 tenko_core::dns::codes::DNSSEC_ROLLOVER_RUNNING,
                 409,
                 format!(
-                    "another key rollover of zone {} runs as job {holder}; this one changed \
-                     nothing and ends here",
+                    "zone {} names key rollover job {holder}; this one changed nothing and \
+                     ends here",
                     zone.name
                 ),
             )
@@ -355,13 +343,17 @@ impl RolloverStep {
             let zone_revision = ZoneService::zone(view.as_ref(), zone.id)
                 .map_err(|error| coded(&error))?
                 .revision;
-            takes(view.as_ref(), &zone, &state, params.policy.as_ref(), cx)?;
+            takes(&zone, &state, params.policy.as_ref(), cx)?;
             drop(view);
             if state
                 .keys
                 .iter()
                 .any(|key| key.role == params.role && key.state == KeyState::Published)
             {
+                if state.rollover_job != Some(cx.job) {
+                    let refused = format!("zone {} has a key no rollover names", zone.name);
+                    return Err(StepError::InvalidParams(refused));
+                }
                 // A rerun after a write that landed unanswered: the key is served before Done.
                 self.signer
                     .sync(zone.id, signer::key_trigger())
