@@ -312,7 +312,7 @@ async fn an_overwrite_without_the_preview_fingerprint_is_refused() {
         .await;
     refused.assert_problem(422, "ipam.vlan.fingerprint_required");
     api.memory.update(id, |c| {
-        c.networks.last_mut().expect("net").name = "Manual repair".to_owned()
+        c.networks.last_mut().expect("net").name = "Manual repair".to_owned();
     });
     body["expect_fingerprint"] = json!(fingerprint);
     let changed = api.send("POST", "/vlans/provision", Some(body)).await;

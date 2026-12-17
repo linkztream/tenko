@@ -83,7 +83,10 @@ impl World {
         request: &VlanProvisionRequest,
         cx: &RequestCtx,
     ) -> Result<tenko_ipam::vlan::VlanProvisionSubmitted, tenko_ipam::IpamError> {
-        provision::submit(&self.service, &self.controllers, request, cx, &|_| Ok(())).await
+        // The port's refusal is a `CodedError`, as the route's is.
+        #[allow(clippy::result_large_err)]
+        let allow = |_: &tenko_ipam::vlan::ControllerInfo| Ok(());
+        provision::submit(&self.service, &self.controllers, request, cx, &allow).await
     }
 
     async fn drive(&self, job: JobId) -> tenko_jobs::Job {
@@ -725,7 +728,7 @@ fn rename_on_controller(
 ) {
     memory.update(id, |c| {
         if let Some(network) = c.networks.iter_mut().find(|n| n.vlan == Some(vid)) {
-            network.name = name.to_owned();
+            name.clone_into(&mut network.name);
         }
     });
 }
@@ -905,7 +908,7 @@ async fn a_change_already_made_by_hand_refuses_the_old_fingerprint() {
     assert_eq!(refused.coded().params["mode"], "unchanged");
     let again = world.preview(&push).await.expect("preview again");
     assert_eq!(again.controller.mode, ControllerMode::Unchanged);
-    assert!(again.controller.diff.is_empty());
+    assert_eq!(again.controller.diff, Vec::new());
 }
 
 #[tokio::test]
@@ -980,6 +983,7 @@ async fn the_submit_asks_for_the_controller_it_writes_through() {
     let (world, _, id, push) = overwrite_world().await;
     let seen = world.preview(&push).await.expect("preview");
     let asked = std::sync::Mutex::new(Vec::new());
+    #[allow(clippy::result_large_err)]
     let refuse = |info: &tenko_ipam::vlan::ControllerInfo| {
         asked.lock().expect("lock").push(info.id);
         Err(CodedError::new("auth.forbidden", 403, "no"))
