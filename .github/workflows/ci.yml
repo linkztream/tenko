@@ -1011,11 +1011,12 @@ jobs:
   # Windows only: the script runs only on a domain member under Windows, and its suites test
   # access lists, Schannel TLS and whole runs that exist only there.
   takeover-script:
-    name: Windows takeover script (${{ matrix.os }}, ${{ matrix.shell }})
+    name: Windows takeover script (${{ matrix.os }}, ${{ matrix.shell }}, ${{ matrix.suites }})
     if: github.event_name == 'push' || github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
     runs-on: ${{ matrix.os }}
-    # Measured: the same suite takes 16 to 28 minutes under Windows PowerShell 5.1 and passed
-    # 45 on a slow runner three times (every test slower by the same factor, none failing).
+    # Measured: the whole suite takes 54 to 75 minutes under Windows PowerShell 5.1 and 10 to
+    # 20 under PowerShell 7, so 5.1 runs the DHCP window's suites (Window*) in a job of their
+    # own; a suite file runs in exactly one of the two.
     timeout-minutes: 75
     strategy:
       fail-fast: false
@@ -1023,8 +1024,13 @@ jobs:
         include:
           - os: windows-latest
             shell: powershell
+            suites: window
+          - os: windows-latest
+            shell: powershell
+            suites: rest
           - os: windows-latest
             shell: pwsh
+            suites: all
     defaults:
       run:
         shell: ${{ matrix.shell }}
@@ -1061,7 +1067,11 @@ jobs:
           $ErrorActionPreference = 'Stop'
           Import-Module Pester -RequiredVersion 5.7.1
           $config = New-PesterConfiguration
-          $config.Run.Path = 'deploy/windows/takeover/tests'
+          $suites = '${{ matrix.suites }}'
+          $files = @(Get-ChildItem -Path 'deploy/windows/takeover/tests' -Filter '*.Tests.ps1' -Recurse |
+            Where-Object { $suites -eq 'all' -or ($_.Name -like 'Window*') -eq ($suites -eq 'window') })
+          if ($files.Count -eq 0) { throw "no suite file for '$suites'" }
+          $config.Run.Path = $files.FullName
           $config.Run.Exit = $true
           $config.Output.Verbosity = 'Detailed'
           Invoke-Pester -Configuration $config
