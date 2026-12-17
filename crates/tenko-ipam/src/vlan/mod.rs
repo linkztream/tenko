@@ -302,8 +302,9 @@ pub struct VlanProvisionPreview {
     pub unacknowledged: Vec<String>,
     /// The store revision the preview was computed at.
     pub base_revision: u64,
-    /// Fingerprint of what would run: the VLAN, the network, the controller and its mode,
-    /// the step kinds and the diff. A submit with it as `expect_fingerprint` runs this plan
+    /// Fingerprint of the request (without `acknowledge` and `expect_fingerprint`) and of
+    /// what would run: the VLAN, the network, the controller and its mode, the step kinds and
+    /// the diff. A submit of the same request with it as `expect_fingerprint` runs this plan
     /// or nothing.
     #[serde(default)]
     pub fingerprint: String,
