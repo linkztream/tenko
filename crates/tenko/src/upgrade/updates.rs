@@ -434,9 +434,6 @@ impl Inner {
 /// off (OPS-30).
 pub const PRERELEASES_OFF: &str = "sys.update.prereleases_off";
 
-/// The notice [`PRERELEASES_OFF`] from `updates.prereleases` and the switch; `None` for a
-/// final release or both on. Neither is turned on here: the switch is a security setting
-/// that a person changes.
 /// The audit action of a confirmed attempt, written by the new version.
 const CONFIRM_ACTION: &str = "sys.update.confirm";
 /// The audit action of a switch back, written by the previous version.
@@ -455,6 +452,9 @@ fn unaudited(attempt: &Attempt, running: &ReleaseVersion) -> Option<&'static str
     }
 }
 
+/// The notice [`PRERELEASES_OFF`] from `updates.prereleases` and the switch; `None` for a
+/// final release or both on. Neither is turned on here: the switch is a security setting
+/// that a person changes.
 fn prereleases_notice(inner: &Inner) -> Option<StatusWarning> {
     let running = &inner.env.running;
     let (turn_on, what) = match (inner.section.prereleases, inner.policy.prereleases()) {

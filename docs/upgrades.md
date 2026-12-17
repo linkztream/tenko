@@ -2048,7 +2048,9 @@ with the code `upgrade.attempt_unreadable` and the error.
 When the error is a right or a lock, give the service account its read and write rights
 back, or close the program that holds the file; nothing is lost. When the file is damaged,
 first make sure that no install job runs (the Jobs page shows no open job of kind
-`sys.update`), then stop the service, move the file aside and start the service. On Linux:
+`sys.update`) and that no DHCP takeover is open (no open job of a takeover there, and no
+takeover window that waits for its next step): while the service is stopped, this node
+answers no DHCP. Then stop the service, move the file aside and start the service. On Linux:
 
 ```sh
 systemctl stop tenko
