@@ -2153,7 +2153,12 @@ mod tests {
         assert!(on.write_confirmation(), "written");
         // The next install, before any restart: it may start once nothing is in progress.
         tenko_core::testing::wait_until_async("the install is allowed again", async || {
-            updates.status_now().await.expect("status").install.from_source_blocked
+            updates
+                .status_now()
+                .await
+                .expect("status")
+                .install
+                .from_source_blocked
                 != Some(InstallBlock::InProgress)
         })
         .await;
