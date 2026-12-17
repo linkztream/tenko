@@ -310,7 +310,7 @@ pub(super) async fn get_dns_zone(
     tag = "dns",
     operation_id = "update_dns_zone",
     summary = "Change a DNS zone",
-    description = "Scope: `dns.write`. A change of `soa` rewrites the SOA of every scope with the next serial; a new scope gets an SOA and a copy of the default scope's NS set; a removed scope loses its RRsets and journal. A TSIG key named in a new `source` or `transfer` needs `dns.keys` and must exist; a new primary's address passes the egress policy of server-side fetches. A `dnssec` that differs from the stored policy in any field needs `dns.keys` in an interactive session, as the key routes do, and is refused while a key rollover of the zone runs; a `dnssec` equal to the stored policy changes nothing and needs no more than `dns.write`.",
+    description = "Scope: `dns.write`. A change of `soa` rewrites the SOA of every scope with the next serial; a new scope gets an SOA and a copy of the default scope's NS set; a removed scope loses its RRsets and journal. A TSIG key named in a new `source` or `transfer` needs `dns.keys` and must exist; a new primary's address passes the egress policy of server-side fetches. A `dnssec` that differs from the stored policy in any field needs `dns.keys` in an interactive session, so an API token is refused (starting and confirming a key rollover accept one), and is refused while a key rollover of the zone runs; a `dnssec` equal to the stored policy changes nothing and needs no more than `dns.write`.",
     params(
         ("id" = String, Path, description = "Zone identifier (UUID)"),
         ("If-Match" = Option<String>, Header, description = "The revision the client read, as in the `ETag`; a stale revision is refused with 412")

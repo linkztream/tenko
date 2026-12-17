@@ -89,8 +89,6 @@ pub(super) async fn get_dns_zone_dnssec(
     let state = ZoneService::sign_state(view.as_ref(), id)?.map(|(state, _)| state);
     let status = match state {
         Some(state) => DnssecStatus {
-            // A job that ended holds nothing, also one canceled before it took the zone.
-            rollover_job: ZoneService::running_rollover(view.as_ref(), &state)?,
             zone: id,
             mode: zone.dnssec.mode,
             keys: state.keys.iter().map(key_item).collect(),
@@ -99,6 +97,7 @@ pub(super) async fn get_dns_zone_dnssec(
             last_signed: state.last_signed,
             expires: state.expires,
             next_resign: state.next_resign,
+            rollover_job: state.rollover_job,
             findings: health::findings(&zone, &state, Timestamp::now())
                 .into_iter()
                 .map(|finding| DnssecFinding {

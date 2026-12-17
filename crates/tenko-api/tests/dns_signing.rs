@@ -726,41 +726,21 @@ async fn the_parent_undo_task_needs_the_key_right() {
     assert_eq!(ended.state, JobState::Canceled);
 }
 
-/// The signing state shows the rollover job while it is not final; one that is gone, or that
-/// ended (also before it took the zone), is not shown.
+/// The signing state shows the rollover job it stores, also one that is gone: that name
+/// refuses a new rollover.
 #[tokio::test]
-async fn the_signing_state_shows_only_a_rollover_that_runs() {
+async fn the_signing_state_shows_the_rollover_job_it_stores() {
     let lab = Lab::new();
     let router = lab.router(&Rights::new(true));
     let (id, _) = create(&router, zone_body("example.test")).await;
     let zone: ZoneId = id.parse().expect("zone id");
     let status = format!("/dns/zones/{id}/dnssec");
-    let job = lab.waiting_rollover(zone).await;
-    let shown = send(&router, "GET", &status, None).await;
-    shown.assert_ok();
-    assert_eq!(shown.body["rollover_job"], job.to_string());
-    let cx = tenko_core::RequestCtx::system(SystemComponent::Api);
-    lab.engine.cancel(job, &cx).await.expect("cancel");
-    lab.engine.drive_once(job).await.expect("drive");
-    send(
-        &router,
-        "POST",
-        &format!("/dns/zones/{id}/dnssec/rollover/confirm"),
-        None,
-    )
-    .await
-    .assert_ok();
-    assert_eq!(
-        lab.engine.drive_once(job).await.expect("drive").state,
-        JobState::Canceled
-    );
-    let ended = send(&router, "GET", &status, None).await;
-    ended.assert_ok();
-    assert_eq!(ended.body["rollover_job"], Value::Null, "{}", ended.body);
-    lab.name_rollover(zone, Some(JobId::generate())).await;
-    let gone = send(&router, "GET", &status, None).await;
-    gone.assert_ok();
-    assert_eq!(gone.body["rollover_job"], Value::Null, "{}", gone.body);
+    for job in [lab.waiting_rollover(zone).await, JobId::generate()] {
+        lab.name_rollover(zone, Some(job)).await;
+        let shown = send(&router, "GET", &status, None).await;
+        shown.assert_ok();
+        assert_eq!(shown.body["rollover_job"], job.to_string(), "{}", shown.body);
+    }
 }
 
 /// The reserved kind is the step the rollover's job puts first in line for the parent.
