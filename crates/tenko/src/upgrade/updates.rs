@@ -1000,11 +1000,16 @@ impl Updates {
     }
 
     /// `takeover` while a takeover, revert or restore job is open: an install is refused then.
-    async fn window_block(&self) -> Result<Option<InstallBlock>, CodedError> {
+    /// Open jobs that cannot be read claim no block: the install asks again itself.
+    async fn window_block(&self) -> Option<InstallBlock> {
         let store = self.inner.store.as_ref();
-        let open = crate::modules::open_takeovers(store, ReadConsistency::Local).await;
-        let open = open.map_err(|error| store_error(&error))?;
-        Ok((!open.is_empty()).then_some(InstallBlock::Takeover))
+        match crate::modules::open_takeovers(store, ReadConsistency::Local).await {
+            Ok(open) => (!open.is_empty()).then_some(InstallBlock::Takeover),
+            Err(error) => {
+                tracing::warn!(%error, "the open takeover jobs cannot be read for the update status");
+                None
+            }
+        }
     }
 
     /// The status of `GET /system/updates`.
@@ -1017,7 +1022,7 @@ impl Updates {
         let env = &inner.env;
         let manifests = self.manifests().await?;
         let backup = self.backup_status().await;
-        let window = self.window_block().await?;
+        let window = self.window_block().await;
         let prereleases = self.prereleases();
         let offered = |release: &&Release| {
             release.version > env.running && (prereleases || !release.version.is_prerelease())
@@ -2391,6 +2396,30 @@ mod tests {
             let dir = updates.inner.layout.version_dir(&version("0.2.0"));
             assert!(!dir.expect("a name").exists(), "{kind}");
         }
+    }
+
+    /// Open jobs that cannot be read (a job row that does not decode, fabricated): the status
+    /// answers without a block, and the install refuses with the store's error.
+    #[tokio::test]
+    async fn the_status_answers_when_the_open_jobs_cannot_be_read() {
+        let (store, updates, _) = ready(UpdateInstall::Ui, aged(Some(60))).await;
+        let id = JobId::generate();
+        let mut batch = WriteBatch::for_request(&admin());
+        batch
+            .put_typed(&tenko_jobs::tables::BY_STATE, &(JobState::Queued, id), &())
+            .expect("index");
+        let key = tenko_jobs::tables::JOBS.key(&id).to_vec();
+        batch.put(tenko_jobs::tables::JOBS.name().clone(), key, vec![0xff]);
+        store.propose(batch).await.expect("written");
+        let status = updates.status_now().await.expect("the status answers");
+        assert_eq!(status.install.from_source_blocked, None);
+        assert_eq!(status.install.upload_blocked, None);
+        let error = updates
+            .install(&admin(), request("0.2.0", None))
+            .await
+            .expect_err("refused");
+        assert_eq!((error.code.as_ref(), error.status), ("update.store", 503));
+        assert!(install_audit(&store).await.is_none());
     }
 
     /// A service whose layout holds 0.1.0 (current, running) and 0.2.0, with a takeover

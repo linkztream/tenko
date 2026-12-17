@@ -129,11 +129,12 @@ pub struct InstallAbility {
     pub step_up: bool,
     /// `POST /system/updates/install` would start now.
     pub from_source: bool,
-    /// Why it would not.
+    /// Why it would not. None is no promise: the install checks again, and `takeover` is
+    /// left out while the open jobs cannot be read.
     pub from_source_blocked: Option<InstallBlock>,
     /// `POST /system/updates/upload` is possible.
     pub upload: bool,
-    /// Why it is not.
+    /// Why it is not. None is no promise, as for `from_source_blocked`.
     pub upload_blocked: Option<InstallBlock>,
     /// Containers: the command that pulls the newest image.
     pub pull_command: Option<String>,
