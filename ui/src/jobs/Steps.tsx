@@ -98,7 +98,7 @@ export function ManualStep(props: {
       <Show when={props.parent}>
         {(parent) => (
           <p class="help" data-testid="job-step-parent">
-            {t("dns.dnssec.parent_on_zone")}{" "}
+            {t(props.undo ? "dns.dnssec.parent_on_zone_undo" : "dns.dnssec.parent_on_zone")}{" "}
             <Show when={parent().zone}>
               {(zone) => (
                 <A href={dnsPaths.zone(zone(), "dnssec")} data-testid="job-step-parent-tab">

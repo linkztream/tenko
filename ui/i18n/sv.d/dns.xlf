@@ -2479,6 +2479,10 @@
         <notes><note category="description">Shown on a job's step that waits for the DS at the parent zone, above the note and the button that marks it done.</note></notes>
         <segment><source>This step needs the right to manage DNS keys. Confirm it only once the parent zone serves the new DS records.</source><target>Det här steget kräver rätten att hantera DNS-nycklar. Bekräfta det först när föräldrazonen svarar med de nya DS-posterna.</target></segment>
       </unit>
+      <unit id="dns.dnssec.parent_on_zone_undo">
+        <notes><note category="description">Shown on the undo task of that step, while the key rollover rolls back, above the note and the button that marks it done.</note></notes>
+        <segment><source>This step needs the right to manage DNS keys. Confirm it only once the new DS records are gone from the parent zone.</source><target>Det här steget kräver rätten att hantera DNS-nycklar. Bekräfta det först när de nya DS-posterna är borta från föräldrazonen.</target></segment>
+      </unit>
       <unit id="dns.dnssec.parent_open_tab">
         <notes><note category="description">Link from a job's step to the DNSSEC tab of the zone the job rolls the keys of.</note></notes>
         <segment><source>Open the DNSSEC tab of the zone</source><target>Öppna zonens DNSSEC-flik</target></segment>

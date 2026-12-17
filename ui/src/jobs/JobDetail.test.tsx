@@ -349,10 +349,23 @@ describe("a job that rolls back and needs a person to undo a step", () => {
       timeoutSecs: 3600,
       steps: [
         { kind: "dns.dnssec.publish", automatic: true },
-        { kind: "dns.dnssec.parent", automatic: false, manual: { instruction: "dns.dnssec.parent_ds", args: { zone: "example.test", ds: "" } } },
+        {
+          kind: "dns.dnssec.parent",
+          automatic: false,
+          manual: { instruction: "dns.dnssec.parent_ds", undo: "dns.dnssec.parent_ds_undo", args: { zone: "example.test", ds: "" } },
+        },
       ],
     });
   }
+
+  it("asks on the undo task of the parent step for the new DS to be gone from the parent", async () => {
+    const id = parentJob([{ kind: "zone", id: "0190a5f0-0000-7000-8000-00000000e001" }]);
+    await cancelJob(id);
+    await openJob(id);
+    const parent = within(step(1)).getByTestId("job-step-parent");
+    expect(parent.textContent).toContain("Confirm it only once the new DS records are gone from the parent zone.");
+    expect(parent.textContent).not.toContain("serves the new DS records");
+  });
 
   it("confirms the DS at the parent of a key rollover here, after asking once more, with the note in the log", async () => {
     const zone = "0190a5f0-0000-7000-8000-00000000e001";

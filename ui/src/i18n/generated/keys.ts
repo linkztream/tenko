@@ -3361,6 +3361,7 @@ export type MessageKey =
   | "dns.dnssec.parent_failed"
   | "dns.dnssec.parent_no_right"
   | "dns.dnssec.parent_on_zone"
+  | "dns.dnssec.parent_on_zone_undo"
   | "dns.dnssec.parent_open_tab"
   | "dns.dnssec.parent_undo_waiting"
   | "dns.dnssec.parent_waiting"
@@ -13875,6 +13876,7 @@ export const messageKeys: readonly MessageKey[] = [
   "dns.dnssec.parent_failed",
   "dns.dnssec.parent_no_right",
   "dns.dnssec.parent_on_zone",
+  "dns.dnssec.parent_on_zone_undo",
   "dns.dnssec.parent_open_tab",
   "dns.dnssec.parent_undo_waiting",
   "dns.dnssec.parent_waiting",
