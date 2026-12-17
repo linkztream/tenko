@@ -1211,6 +1211,35 @@ fn section_4_the_route_texts_equal_their_units() {
     }
 }
 
+/// A takeover whose rollback failed is reported `stuck` until a person reverts it: the text
+/// names the takeovers and that way out, in English and in Swedish.
+#[test]
+fn the_stuck_text_names_the_takeover_and_the_revert() {
+    use tenko_core::migrate::findings::TAKEOVER_BOTH_SILENT as BS;
+    use tenko_migrate::mirror::findings::cases;
+
+    let text = super::finding_text(BS, Some(cases::STUCK));
+    assert!(
+        text.contains("reverts the takeover ({takeovers})"),
+        "{text}"
+    );
+    let file =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../ui/i18n/sv.d/dashboard.xlf");
+    let bytes = std::fs::read(&file).unwrap_or_else(|error| panic!("{}: {error}", file.display()));
+    let key = format!("dashboard.finding.health.{BS}.{}", cases::STUCK);
+    let swedish = (crate::i18n::xliff::read(&bytes)
+        .expect("dashboard.xlf reads")
+        .units)
+        .into_iter()
+        .find(|unit| unit.id == key)
+        .and_then(|unit| unit.target)
+        .expect("the Swedish unit");
+    assert!(
+        swedish.contains("återställer övertagandet ({takeovers})"),
+        "{swedish}"
+    );
+}
+
 // ---------------------------------------------------------------------------------------
 // The delete refusal and the override (WP14.2, T4f-a2, rows G1, G3, G4, G6 and G7 over HTTP;
 // G5 is in `routes/tests/mirrors.rs`)

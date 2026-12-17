@@ -2193,7 +2193,7 @@ fn finding_text(code: &str, case: Option<&str>) -> &'static str {
             "Tenko does not serve the scope, and it is not proven that Windows answers it, since {silent_since}: the takeover window rolls back. Pushes: {evidence}."
         }
         (_, Some(cases::STUCK)) => {
-            "Tenko does not serve the scope, and it is not proven that Windows answers it, since {silent_since}: the takeover stays silencing while its job no longer waits. Pushes: {evidence}."
+            "Tenko does not serve the scope, and it is not proven that Windows answers it, since {silent_since}: the takeover's rollback failed, so it stays silencing while its job no longer waits. The way out: a Tenko administrator reverts the takeover ({takeovers}), which gives back Tenko's data from before the window. Pushes: {evidence}."
         }
         (_, Some(cases::ROLLED_BACK)) => {
             "Tenko does not serve the scope, and it is not proven that Windows answers it, since {silent_since}: the takeover window rolled back, and not every Windows server of the scope has proven since, with a recent push, that it answers again. Pushes: {evidence}."
