@@ -10,7 +10,9 @@
 //!   zone right after, and `status` shows the DS to put at the parent.
 //! - `disable` patches `dnssec.mode = off`: the signer removes the rows it wrote and keeps
 //!   the keys retired, so enabling again takes them up and the DS stays valid. Changing the
-//!   policy needs `dns.keys` in an interactive session and waits for a running rollover.
+//!   policy needs `dns.keys` in an interactive session and waits for a running rollover; the
+//!   client acts with an API token, so the server refuses `enable` and `disable` (403), and
+//!   the DNSSEC tab of the web UI changes the policy.
 //! - `rollover` posts `POST /dns/zones/{id}/dnssec/rollover` with the role (`zsk` by
 //!   default) and prints the job.
 //! - `confirm` posts `POST /dns/zones/{id}/dnssec/rollover/confirm`, with `--note`, once the
@@ -32,8 +34,14 @@ pub enum DnssecCommand {
     /// Show the signing state, the keys and the DS records of a zone.
     Status(ZoneRefArgs),
     /// Sign a zone online (or serve it as imported, already signed).
+    ///
+    /// The server refuses this to an API token, which the client uses: turn signing on on the
+    /// zone's DNSSEC tab in the web UI.
     Enable(EnableArgs),
     /// Stop signing a zone: the signer removes its rows and retires the keys.
+    ///
+    /// The server refuses this to an API token, which the client uses: turn signing off on the
+    /// zone's DNSSEC tab in the web UI.
     Disable(ZoneRefArgs),
     /// Start a key rollover.
     Rollover(RolloverArgs),
