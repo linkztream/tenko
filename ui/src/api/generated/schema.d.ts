@@ -4329,7 +4329,7 @@ export interface paths {
         put?: never;
         /**
          * Revert a takeover
-         * @description Scope: `migrate.write` and `dhcp.write` on the takeover's scope, a person's interactive session; a takeover script's delegated session is refused (`auth.delegation.refused`, `params.reason` `unlisted`). The person confirms by typing the takeover's run in `confirm`. Not built yet: a valid request answers 501.
+         * @description Scope: `migrate.write` and `dhcp.write` on the takeover's scope, a person's interactive session; a takeover script's delegated session is refused (`auth.delegation.refused`, `params.reason` `unlisted`). The person confirms by typing the takeover's run in `confirm`. For a takeover still `silencing` whose job has ended (its rollback failed), it starts one job of kind `migrate.takeover.restore` for every `silencing` takeover of the same window (the same run and `silencing_at`): the job puts back the lease rows and records the takeover jobs changed and ends each takeover `rolled_back`, and while it runs it holds their scopes and zones as a takeover job does. If the job fails, its error says why and the takeovers stay `silencing`; a new request starts a new job, which goes on from what is left. The revert of a committed takeover is not built yet: a request for a takeover in any other state answers 501, as does a node without the takeover job's steps (the DHCP and DNS modules).
          */
         post: operations["revert_takeover"];
         delete?: never;
@@ -22139,6 +22139,11 @@ export interface components {
             public_host: string;
             /** @description Addresses and networks (CIDR) of the proxies allowed to connect. */
             trusted_proxies: string[];
+        };
+        /** @description What `POST /migrate/takeovers/{id}/revert` answers when it started a job. */
+        RevertAccepted: {
+            /** @description The job (`GET /jobs/{id}` shows its progress). */
+            job: components["schemas"]["JobId"];
         };
         /** @description `POST /migrate/takeovers/{id}/revert`: the person's confirmation. */
         RevertRequest: {
@@ -47872,6 +47877,15 @@ export interface operations {
             };
         };
         responses: {
+            /** @description The restore job was started */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RevertAccepted"];
+                };
+            };
             /** @description The request is malformed, or `confirm` is not the takeover's run (`sys.invalid_request`, `params.field` `confirm`) */
             400: {
                 headers: {
@@ -47899,7 +47913,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
-            /** @description No such takeover (`migrate.takeover.not_found`) */
+            /** @description No such takeover (`migrate.takeover.not_found`); a takeover of the window whose job record is gone and whose network has no prefix in the default VRF (`dhcp.scope.not_found`, `params.prefix`) */
             404: {
                 headers: {
                     [name: string]: unknown;
@@ -47908,7 +47922,16 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
-            /** @description Not built yet (`sys.not_implemented`) */
+            /** @description A job of the window has not ended, or an open takeover, revert or restore job holds a scope of the window (`migrate.takeover.running`, `params.reason` `job`, `params.job`, `params.scope`); nothing is started */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description The revert of a takeover that is not `silencing` is not built yet, or the takeover job's steps do not run on this node (`sys.not_implemented`) */
             501: {
                 headers: {
                     [name: string]: unknown;
@@ -56363,7 +56386,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
-            /** @description `modules` in tenko.toml decides (`modules.pinned`); a set without the DHCP or the DNS module while a takeover or revert job is open, whose steps need both (`migrate.takeover.running`, `params.reason` `module`, `params.jobs` the open jobs) */
+            /** @description `modules` in tenko.toml decides (`modules.pinned`); a set without the DHCP or the DNS module while a takeover, revert or restore job is open, whose steps need both (`migrate.takeover.running`, `params.reason` `module`, `params.jobs` the open jobs) */
             409: {
                 headers: {
                     [name: string]: unknown;
