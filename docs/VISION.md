@@ -11,6 +11,10 @@ device belongs, where it actually is and why the two might differ. Tenko should
 give one consistent answer across every site, including an honest account of
 what it cannot yet verify.
 
+For every change, Tenko should always be able to show what you intended, what was
+approved, what was carried out, what was actually observed and what is still
+unknown.
+
 This document describes where Tenko is going. The [roadmap](ROADMAP.md) tracks
 what has shipped and what remains.
 
