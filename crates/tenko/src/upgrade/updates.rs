@@ -1722,6 +1722,9 @@ mod tests {
             std::process::id(),
             COUNTER.fetch_add(1, Ordering::Relaxed)
         ));
+        // A process id comes back on Windows: a directory left by an earlier test process
+        // would hand this test its attempt record.
+        let _ = std::fs::remove_dir_all(&data_dir);
         Environment {
             data_dir,
             node: NodeId(1),
