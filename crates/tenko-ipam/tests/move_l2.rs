@@ -1137,9 +1137,21 @@ impl World {
         job: JobId,
         attempt: u32,
     ) -> Result<StepOutcome, StepError> {
+        self.controller_attempt_as(slot, job, attempt, allow_all())
+            .await
+    }
+
+    /// [`Self::controller_attempt`] with the requester's rights judged by `guard`.
+    async fn controller_attempt_as(
+        &self,
+        slot: &Arc<Controllers>,
+        job: JobId,
+        attempt: u32,
+        guard: tenko_ipam::scope::ScopeGuard,
+    ) -> Result<StepOutcome, StepError> {
         let record = self.engine.job(job).await.expect("job");
         let step = step_index(&record, CONTROLLER);
-        moves::steps::MoveControllerStep::new(Arc::clone(slot), allow_all())
+        moves::steps::MoveControllerStep::new(Arc::clone(slot), guard)
             .execute(
                 &record.spec.steps[usize::from(step)].params.0,
                 &self.step_cx(job, step, attempt),
@@ -1162,6 +1174,36 @@ impl World {
 fn allow_all() -> tenko_ipam::scope::ScopeGuard {
     tenko_ipam::scope::ScopeGuard::new(
         Arc::new(tenko_core::principal::AllowAll),
+        Arc::new(tenko_ipam::scope::ScopeIndex::new()),
+    )
+}
+
+/// An authorizer whose people may change nothing: a grant revoked, an account disabled.
+struct NobodyMayWrite;
+
+impl tenko_core::Authorizer for NobodyMayWrite {
+    fn check(
+        &self,
+        _: &tenko_core::Principal,
+        _: tenko_core::Action,
+        _: &ObjectRef,
+    ) -> Result<(), tenko_core::Denied> {
+        Ok(())
+    }
+
+    fn scope(
+        &self,
+        _: &tenko_core::Principal,
+        _: tenko_core::Action,
+        _: tenko_core::ObjectKind,
+    ) -> tenko_core::ScopeFilter {
+        tenko_core::ScopeFilter::Nothing
+    }
+}
+
+fn nobody_may_write() -> tenko_ipam::scope::ScopeGuard {
+    tenko_ipam::scope::ScopeGuard::new(
+        Arc::new(NobodyMayWrite),
         Arc::new(tenko_ipam::scope::ScopeIndex::new()),
     )
 }
@@ -1434,6 +1476,34 @@ async fn a_later_attempt_that_fails_is_done_with_an_unknown_write() {
     assert!(output.unknown_write, "{output:?}");
     assert_eq!(output.cause.as_deref(), Some(moves::codes::L2_CHANGED));
     assert_eq!(world.port(2).profile.as_deref(), Some("prof-lab"));
+}
+
+/// A requester who lost the right to move the device: the first attempt fails before it
+/// writes; a later one, which may follow a write of the earlier attempt, never completes the
+/// move and leaves the undo task with the values.
+#[tokio::test]
+async fn a_later_attempt_for_a_requester_who_lost_the_right_leaves_the_undo_task() {
+    let world = World::new().await;
+    let tv = world.wired(11, 2).await;
+    let job = world.submit(&world.request(&[tv.host])).await.jobs[0].job_id;
+    let mark = world.memory.calls().len();
+
+    let first = world
+        .controller_attempt_as(&world.slot, job, 1, nobody_may_write())
+        .await;
+    assert!(
+        matches!(&first, Err(StepError::Coded(e)) if e.code == "auth.forbidden"),
+        "{first:?}"
+    );
+    let later = world
+        .controller_attempt_as(&world.slot, job, 2, nobody_may_write())
+        .await;
+    let Err(StepError::LeftBehind { error, task }) = later else {
+        panic!("an undo task: {later:?}");
+    };
+    assert_eq!(error.code, "auth.forbidden");
+    assert_unsure(&task, "auth.forbidden", "Home ports");
+    assert!(!changed_something(&world.calls_since(mark)), "nothing written");
 }
 
 /// A later attempt that finds the change made cannot know whether it wrote it; one that

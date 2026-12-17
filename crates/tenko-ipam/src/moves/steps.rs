@@ -798,6 +798,7 @@ fn left_behind(base: &BTreeMap<String, String>, plan: &L2StepPlan, error: CodedE
     args.insert("device".to_owned(), plan.attachment.device_name.clone());
     args.insert("mac".to_owned(), plan.mac.to_string());
     args.insert("code".to_owned(), error.code.to_string());
+    // The submit plans one setting per change (`l2.rs`), so the diff has one line.
     let line = plan.diff.first();
     let value = |value: Option<&String>| value.cloned().unwrap_or_else(|| "none".to_owned());
     args.insert(
@@ -828,19 +829,11 @@ impl MoveControllerStep {
     /// the write itself answered it.
     async fn change(
         &self,
-        params: &MoveStepParams,
         plan: &L2StepPlan,
         cx: &StepContext,
         output: &mut MoveL2Output,
     ) -> Result<(), (StepError, bool)> {
         let before = |error| (error, false);
-        crate::jobs::still_allowed(
-            &self.guard,
-            params.requester.as_ref(),
-            "move",
-            &moved_objects(params),
-        )
-        .map_err(before)?;
         let port = self.controllers.get().ok_or_else(|| {
             before(port_error(CodedError::new(
                 crate::vlan::codes::CONTROLLERS_UNAVAILABLE,
@@ -933,17 +926,28 @@ impl StepHandler for MoveControllerStep {
     /// A plain error only when the step knows that nothing of its write stands: the first
     /// attempt failed before the write, or the host refused the write before it called the
     /// plugin. Any other error is done with an unknown write: the observation that follows
-    /// judges the move, and a rollback asks a person. A failing step never writes back.
+    /// judges the move, and a rollback asks a person. A later attempt whose requester may no
+    /// longer make the move fails with the undo task instead. A failing step never writes back.
     async fn execute(&self, params: &[u8], cx: &StepContext) -> Result<StepOutcome, StepError> {
         let params = MoveStepParams::decode(params)?;
+        // The requester's rights come first, also for a step without a change.
+        let objects = moved_objects(&params);
+        let allowed =
+            crate::jobs::still_allowed(&self.guard, params.requester.as_ref(), "move", &objects);
         let Some(plan) = &params.l2 else {
-            // Nothing was ever written; the requester's rights are judged first, as always.
-            let objects = moved_objects(&params);
-            crate::jobs::still_allowed(&self.guard, params.requester.as_ref(), "move", &objects)?;
+            allowed?;
             return Err(StepError::InvalidParams(
                 "the controller step carries no change".to_owned(),
             ));
         };
+        if let Err(error) = allowed {
+            if cx.attempt <= 1 {
+                return Err(error);
+            }
+            // An earlier attempt may have written for a requester who may no longer move the
+            // device: the job rolls back, and a person gets the values.
+            return Err(left_behind(&params.args(), plan, error.to_coded_error()));
+        }
         let mut output = MoveL2Output {
             connector: plan.connector,
             change: plan.change.clone(),
@@ -955,7 +959,7 @@ impl StepHandler for MoveControllerStep {
             receipt: None,
             cause: None,
         };
-        if let Err((error, wrote)) = self.change(&params, plan, cx, &mut output).await {
+        if let Err((error, wrote)) = self.change(plan, cx, &mut output).await {
             let code = error.to_coded_error().code;
             if cx.attempt <= 1 && (!wrote || refused_by_host(&code)) {
                 return Err(error);
