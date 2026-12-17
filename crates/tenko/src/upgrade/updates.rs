@@ -969,6 +969,8 @@ impl Updates {
         probation::read(&self.inner.layout).ok().flatten()
     }
 
+    /// An install runs, or waits for its restart or its confirmation. A record that cannot be
+    /// read may hide one, and the probation may still be writing its confirmation into it.
     fn in_progress(&self) -> bool {
         let job = *self
             .inner
@@ -976,9 +978,9 @@ impl Updates {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         job.is_some()
-            || self
-                .attempt()
-                .is_some_and(|attempt| attempt.state == probation::State::Restarting)
+            || probation::read(&self.inner.layout).map_or(true, |attempt| {
+                attempt.is_some_and(|attempt| attempt.state == probation::State::Restarting)
+            })
     }
 
     /// The block shared by both install paths.
@@ -1969,6 +1971,70 @@ mod tests {
             own.entries > 0,
             "the running version's section lists changes"
         );
+    }
+
+    /// An attempt record that cannot be read may hide a pending update: both installs are
+    /// refused as in progress.
+    #[tokio::test]
+    async fn an_unreadable_attempt_record_is_an_install_in_progress() {
+        let store = Arc::new(MemStore::default());
+        let updates = service(&store, UpdateInstall::Ui, true);
+        fetched(&updates, manifest()).await;
+        let root = updates.inner.layout.root().to_path_buf();
+        std::fs::create_dir_all(&root).expect("root");
+        std::fs::write(root.join(probation::ATTEMPT_FILE), b"{ not json").expect("record");
+        let status = updates.status_now().await.expect("status");
+        assert_eq!(
+            (
+                status.install.from_source_blocked,
+                status.install.upload_blocked
+            ),
+            (
+                Some(InstallBlock::InProgress),
+                Some(InstallBlock::InProgress)
+            )
+        );
+    }
+
+    /// A confirmation written by the probation's own retry is audited by the next start, once.
+    #[tokio::test]
+    async fn a_confirmation_written_late_is_audited_once() {
+        let store = Arc::new(MemStore::default());
+        let updates = service(&store, UpdateInstall::Ui, true);
+        let (data, layout) = (&updates.inner.env.data_dir, &updates.inner.layout);
+        let attempt = probation::Attempt::restarting(version("0.0.9"), version("0.1.0"), None, 180);
+        probation::write(layout, &attempt).expect("record");
+        let probation::StartAction::Probation(on) =
+            probation::on_start(data, &version("0.1.0")).expect("start")
+        else {
+            panic!("probation");
+        };
+        let block = layout
+            .root()
+            .join(format!("{}.part", probation::ATTEMPT_FILE));
+        std::fs::create_dir_all(&block).expect("block");
+        assert!(on.confirm());
+        let confirms = || async {
+            let view = store.read(ReadConsistency::Local).await.expect("view");
+            view.scan_typed(
+                &tenko_store::tables::AUDIT,
+                tenko_store::KeyRange::all(),
+                100,
+                true,
+            )
+            .expect("audit")
+            .into_iter()
+            .filter(|(_, record, _)| record.draft.action.as_str() == "sys.update.confirm")
+            .count()
+        };
+        updates.report_outcome().await;
+        assert_eq!(confirms().await, 0, "not on disk yet");
+        std::fs::remove_dir_all(&block).expect("unblock");
+        assert!(on.write_confirmation(), "written");
+        for _ in 0..2 {
+            updates.report_outcome().await;
+        }
+        assert_eq!(confirms().await, 1);
     }
 
     #[tokio::test]

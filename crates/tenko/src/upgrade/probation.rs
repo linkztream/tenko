@@ -55,6 +55,12 @@ pub const ATTEMPT_FILE: &str = "attempt.json";
 /// How long the watchdog lets a graceful stop take before it ends the process.
 const HARD_EXIT_AFTER: Duration = Duration::from_secs(45);
 
+/// The watchdog's tick.
+const TICK: Duration = Duration::from_millis(250);
+
+/// Ticks between two tries of a confirmation that could not be written: 5 s.
+const RETRY_TICKS: u32 = 20;
+
 /// The schema of the record this version writes and understands.
 pub const SCHEMA: u32 = 1;
 
@@ -287,11 +293,11 @@ pub fn switch_back_before_start(
 
 /// Refuses a takeover start while this server, running `own`, waits for its restart into a
 /// version it switched to (the record), or runs on `probation` not yet confirmed: either way
-/// another version would run inside the window. A probation confirmed in memory whose record
-/// on disk does not say so yet is written again first: a restart would otherwise count as a
-/// second unconfirmed start and switch back, to the previous version and its store copy,
-/// while the window is open. The start is refused while that write fails. An unreadable
-/// record refuses too.
+/// another version would run inside the window. It also refuses while the record still says
+/// `restarting` into this version: the confirmation is not on disk yet, and a restart would
+/// count as a second unconfirmed start and switch back while the window is open. The
+/// probation writes it ([`Probation::watch`]); this only reads. An unreadable record refuses
+/// too.
 ///
 /// # Errors
 ///
@@ -308,28 +314,35 @@ pub fn refuse_takeover_start(
     let refused = |detail: String| {
         Err(CodedError::new(TAKEOVER_RUNNING, 409, detail).with_param("reason", "update"))
     };
-    if let Some(probation) = probation {
-        if probation.snapshot().state == State::Restarting {
-            return refused(
-                "this version was just installed and is not confirmed yet; call again once it \
-                 is ready"
-                    .to_owned(),
-            );
-        }
-        if let Err(error) = probation.record_settled() {
-            return refused(format!(
-                "this version is confirmed, but its update attempt record cannot be written \
-                 ({error}); until it is, a restart of the server would switch back to the \
-                 previous version and its store copy. Free or repair the disk of the data \
-                 directory, then call again; do not restart the server before that"
-            ));
-        }
+    if probation.is_some_and(|probation| probation.snapshot().state == State::Restarting) {
+        return refused(
+            "this version was just installed and is not confirmed yet; call again once it is \
+             ready"
+                .to_owned(),
+        );
     }
-    match read(&Layout::new(data_dir)) {
+    let layout = Layout::new(data_dir);
+    let path = layout.root().join(ATTEMPT_FILE);
+    match read(&layout) {
         Err(error) => refused(format!(
-            "the update attempt record cannot be read ({error}), so an update may be pending; \
-             call again once the record is readable"
+            "the update attempt record {} cannot be read ({error}), so an update may be \
+             pending; call again once the record is readable",
+            path.display()
         )),
+        Ok(Some(attempt)) if attempt.state == State::Restarting && &attempt.to == own => {
+            refused(format!(
+                "this version {own} is confirmed, but its update attempt record {} cannot be \
+                 written yet; Tenko tries again by itself every few seconds. Free space on the \
+                 disk of the data directory or make it writable again, or close the program \
+                 that holds the file open (on Windows often an editor, a backup tool or a virus \
+                 scanner). While the record cannot be written, the server does not start after \
+                 a restart; a restart after the disk is freed but before the record is written \
+                 goes back to {} and its copy of the store. So free the disk, wait until this \
+                 call succeeds, and only then restart the server",
+                path.display(),
+                attempt.from
+            ))
+        }
         Ok(Some(attempt)) if attempt.state == State::Restarting && &attempt.from == own => {
             refused(format!(
                 "the update to {} is installed and this server restarts into it; call again \
@@ -397,6 +410,8 @@ pub struct Probation {
 struct Inner {
     layout: Layout,
     attempt: Mutex<Attempt>,
+    /// When the attempt reached `restarting`: with `to`, it names the attempt on disk.
+    since: Timestamp,
     settled: AtomicBool,
     /// Set while a migration runs: the deadline does not count that time.
     paused: AtomicBool,
@@ -407,6 +422,7 @@ impl Probation {
         Self {
             inner: Arc::new(Inner {
                 layout,
+                since: attempt.at,
                 attempt: Mutex::new(attempt),
                 settled: AtomicBool::new(false),
                 paused: AtomicBool::new(false),
@@ -449,28 +465,36 @@ impl Probation {
         attempt.at = Timestamp::now();
         attempt.reason = None;
         if let Err(error) = write(&self.inner.layout, &attempt) {
-            tracing::error!(%error, "cannot record the confirmed upgrade");
+            tracing::error!(%error, "cannot record the confirmed upgrade; trying again every 5 s");
         }
         tracing::info!(from = %attempt.from, to = %attempt.to, "the upgrade is confirmed");
         true
     }
 
-    /// Writes the record again when the attempt is settled in memory and the record on disk
-    /// does not say the same: a write that failed when it was settled.
-    ///
-    /// # Errors
-    ///
-    /// The I/O error of the write.
-    pub fn record_settled(&self) -> io::Result<()> {
-        let attempt = self.attempt();
-        if attempt.state == State::Restarting {
-            return Ok(());
+    /// One try to write a confirmation that is not on disk yet, only over this attempt's
+    /// own `restarting` record. Returns `true` when nothing is left to write: written,
+    /// already on disk, switched back, or another record there, which stays as it is.
+    pub(super) fn write_confirmation(&self) -> bool {
+        let attempt = self.snapshot();
+        if attempt.state != State::Confirmed {
+            return attempt.state != State::Restarting;
         }
         let layout = &self.inner.layout;
-        if read(layout).is_ok_and(|disk| disk.is_some_and(|disk| disk.state == attempt.state)) {
-            return Ok(());
+        match read(layout) {
+            Ok(Some(disk))
+                if disk.state == State::Restarting
+                    && disk.to == attempt.to
+                    && disk.at == self.inner.since =>
+            {
+                let written = write(layout, &attempt).is_ok();
+                if written {
+                    tracing::info!(to = %attempt.to, "the confirmed upgrade is recorded");
+                }
+                written
+            }
+            Ok(_) => true,
+            Err(_) => false,
         }
-        write(layout, &attempt)
     }
 
     /// Switches back to the previous version: `current` points at it again and the record
@@ -522,18 +546,26 @@ impl Probation {
 
     /// Starts the watchdog: unless [`Probation::confirm`] runs within the deadline (time in
     /// [`Probation::pause`] not counted), it switches back, asks for a restart, and ends the
-    /// process with status 12 when the graceful stop does not finish in time.
+    /// process with status 12 when the graceful stop does not finish in time. Once
+    /// confirmed, it writes the confirmation every 5 s until it is on disk
+    /// ([`Probation::write_confirmation`]).
     pub fn watch(&self, restart: Restart) {
+        self.watch_every(restart, TICK);
+    }
+
+    fn watch_every(&self, restart: Restart, tick: Duration) {
         let probation = self.clone();
         let deadline = Duration::from_secs(self.attempt().deadline_secs);
         let spawned = std::thread::Builder::new()
             .name("tenko-probation".to_owned())
             .spawn(move || {
-                let tick = Duration::from_millis(250);
                 let mut counted = Duration::ZERO;
                 while counted < deadline {
                     std::thread::sleep(tick);
                     if probation.inner.settled.load(Ordering::SeqCst) {
+                        while !probation.write_confirmation() {
+                            std::thread::sleep(tick * RETRY_TICKS);
+                        }
                         return;
                     }
                     if !probation.inner.paused.load(Ordering::SeqCst) {
@@ -630,6 +662,16 @@ mod tests {
             refuse_takeover_start(&data, &other, None).is_ok(),
             "not this node's"
         );
+        let path = layout.root().join(ATTEMPT_FILE);
+        fs::write(&path, b"{ not json").expect("unreadable");
+        let error = refuse_takeover_start(&data, &other, None).expect_err("unreadable");
+        assert_eq!((error.code.as_ref(), error.status), (TAKEOVER_RUNNING, 409));
+        assert!(
+            error.detail.contains(&path.display().to_string()),
+            "{}",
+            error.detail
+        );
+        write(&layout, &pending).expect("record");
         assert!(probation.confirm());
         assert!(refuse_takeover_start(&data, &new, Some(&probation)).is_ok());
         for state in [State::Confirmed, State::Failed, State::RolledBack] {
@@ -649,12 +691,12 @@ mod tests {
         let _ = fs::remove_dir_all(&data);
     }
 
-    /// A confirmation whose record write failed: the start writes the record again first. While
-    /// that write fails the start is refused, names the error and sends nobody to a restart,
-    /// and nothing is written; once the disk takes it the start goes through and a restart
-    /// stays on the new version.
+    /// A confirmation whose record write failed: the start only reads, and is refused with the
+    /// full path and what to do while the record says `restarting`; the file stays as it is.
+    /// The watchdog writes the confirmation once the disk takes it, the start goes through
+    /// then, and a restart stays on the new version.
     #[test]
-    fn a_confirmation_that_was_not_written_is_written_before_a_takeover_start() {
+    fn the_watchdog_writes_a_confirmation_that_failed_and_the_start_waits_for_it() {
         let data = temp_dir("takeover-unwritten");
         let layout = installed(&data);
         let (old, new) = (version("0.1.0"), version("0.2.0"));
@@ -665,7 +707,10 @@ mod tests {
         // The aside file is a directory: the record cannot be written.
         let block = layout.root().join(format!("{ATTEMPT_FILE}.part"));
         fs::create_dir_all(&block).expect("block");
+        probation.watch_every(Restart::new(), Duration::from_millis(1));
         assert!(probation.confirm());
+        let path = layout.root().join(ATTEMPT_FILE);
+        let before = fs::read(&path).expect("bytes");
         let on_disk = || read(&layout).expect("read").expect("record").state;
         assert_eq!(on_disk(), State::Restarting, "setup: the write failed");
         let error = refuse_takeover_start(&data, &new, Some(&probation)).expect_err("refused");
@@ -674,22 +719,93 @@ mod tests {
             error.params.get("reason").map(String::as_str),
             Some("update")
         );
-        assert!(
-            error.detail.contains("Free or repair the disk"),
-            "{}",
-            error.detail
+        for words in [path.display().to_string(), "only then restart".to_owned()] {
+            assert!(error.detail.contains(&words), "{}", error.detail);
+        }
+        assert_eq!(
+            fs::read(&path).expect("bytes"),
+            before,
+            "the start wrote nothing"
         );
-        assert!(error.detail.contains("do not restart"), "{}", error.detail);
-        assert_eq!(on_disk(), State::Restarting, "nothing written");
         fs::remove_dir_all(&block).expect("unblock");
+        let waited = std::time::Instant::now();
+        while on_disk() != State::Confirmed {
+            assert!(
+                waited.elapsed() < Duration::from_secs(10),
+                "the watchdog wrote it"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
         assert!(refuse_takeover_start(&data, &new, Some(&probation)).is_ok());
-        assert_eq!(on_disk(), State::Confirmed);
         // The restart that follows keeps the new version.
         assert!(matches!(
             on_start(&data, &new).expect("restart"),
             StartAction::Normal
         ));
         assert_eq!(layout.current(), Some(new));
+        let _ = fs::remove_dir_all(&data);
+    }
+
+    /// The retry writes only over this attempt's own `restarting` record: an unreadable record
+    /// is tried again, any other record ends it and stays as it is.
+    #[test]
+    fn the_confirmation_retry_writes_over_its_own_record_only() {
+        let data = temp_dir("retry-own");
+        let layout = installed(&data);
+        let (old, new) = (version("0.1.0"), version("0.2.0"));
+        let ours = Attempt::restarting(old.clone(), new.clone(), None, 180);
+        write(&layout, &ours).expect("record");
+        let StartAction::Probation(probation) = on_start(&data, &new).expect("start") else {
+            panic!("probation");
+        };
+        let block = layout.root().join(format!("{ATTEMPT_FILE}.part"));
+        fs::create_dir_all(&block).expect("block");
+        assert!(probation.confirm());
+        let path = layout.root().join(ATTEMPT_FILE);
+        fs::write(&path, b"{ not json").expect("unreadable");
+        assert!(!probation.write_confirmation(), "unreadable: the next try");
+        fs::remove_dir_all(&block).expect("unblock");
+        let later = Timestamp(time::macros::datetime!(2030-01-01 00:00 UTC));
+        let others = [
+            Attempt {
+                at: later,
+                ..ours.clone()
+            },
+            Attempt::restarting(new.clone(), version("0.3.0"), None, 180),
+            Attempt {
+                state: State::Failed,
+                ..ours
+            },
+        ];
+        for other in others {
+            write(&layout, &other).expect("another record");
+            let before = fs::read(&path).expect("bytes");
+            assert!(probation.write_confirmation(), "{other:?}");
+            assert_eq!(fs::read(&path).expect("bytes"), before, "{other:?}");
+        }
+        let _ = fs::remove_dir_all(&data);
+    }
+
+    /// A probation confirmed in memory long ago, and a newer update from this version to
+    /// another switched since: the start reads the newer record, refuses, and leaves the file
+    /// as it is.
+    #[test]
+    fn a_takeover_start_leaves_a_newer_update_record_as_it_is() {
+        let data = temp_dir("takeover-newer");
+        let layout = installed(&data);
+        let (old, new, other) = (version("0.1.0"), version("0.2.0"), version("0.3.0"));
+        write(&layout, &Attempt::restarting(old, new.clone(), None, 180)).expect("record");
+        let StartAction::Probation(probation) = on_start(&data, &new).expect("start") else {
+            panic!("probation");
+        };
+        assert!(probation.confirm());
+        write(&layout, &Attempt::restarting(new.clone(), other, None, 180)).expect("newer");
+        let path = layout.root().join(ATTEMPT_FILE);
+        let before = fs::read(&path).expect("bytes");
+        let error = refuse_takeover_start(&data, &new, Some(&probation)).expect_err("refused");
+        assert_eq!((error.code.as_ref(), error.status), (TAKEOVER_RUNNING, 409));
+        assert!(error.detail.contains("0.3.0"), "{}", error.detail);
+        assert_eq!(fs::read(&path).expect("bytes"), before, "byte for byte");
         let _ = fs::remove_dir_all(&data);
     }
 

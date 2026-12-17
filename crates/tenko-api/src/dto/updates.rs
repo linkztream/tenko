@@ -114,7 +114,8 @@ pub enum InstallBlock {
     NoAsset,
     /// The running version is the newest one.
     UpToDate,
-    /// An install is running or waits for its restart.
+    /// An install is running or waits for its restart or its confirmation, or the attempt
+    /// record cannot be read.
     InProgress,
     /// A DHCP takeover, revert or restore job is open; an install is refused until it ends.
     Takeover,
@@ -127,12 +128,14 @@ pub struct InstallAbility {
     pub policy: InstallPolicy,
     /// Installing needs a fresh authentication (step-up).
     pub step_up: bool,
-    /// `POST /system/updates/install` would start now.
+    /// `POST /system/updates/install` would be taken now. It can still be refused when it
+    /// starts: it checks again.
     pub from_source: bool,
     /// Why it would not. None is no promise: the install checks again, and `takeover` is
     /// left out while the open jobs cannot be read.
     pub from_source_blocked: Option<InstallBlock>,
-    /// `POST /system/updates/upload` is possible.
+    /// `POST /system/updates/upload` would be taken now. It can still be refused when it
+    /// starts: it checks again.
     pub upload: bool,
     /// Why it is not. None is no promise, as for `from_source_blocked`.
     pub upload_blocked: Option<InstallBlock>,
