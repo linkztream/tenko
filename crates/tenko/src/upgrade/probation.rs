@@ -329,7 +329,12 @@ pub fn refuse_takeover_start(
              pending; call again once the record is readable",
             path.display()
         )),
-        Ok(Some(attempt)) if attempt.state == State::Restarting && &attempt.to == own => {
+        Ok(Some(attempt))
+            if attempt.state == State::Restarting
+                && &attempt.to == own
+                && probation
+                    .is_some_and(|probation| probation.snapshot().state == State::Confirmed) =>
+        {
             refused(format!(
                 "this version {own} is confirmed, but its update attempt record {} cannot be \
                  written yet; Tenko tries again by itself every few seconds. Free space on the \
@@ -341,6 +346,14 @@ pub fn refuse_takeover_start(
                  call succeeds, and only then restart the server",
                 path.display(),
                 attempt.from
+            ))
+        }
+        // Not confirmed in memory: switched back, with the record not written yet.
+        Ok(Some(attempt)) if attempt.state == State::Restarting && &attempt.to == own => {
+            refused(format!(
+                "the update to {own} is not settled in its update attempt record {}; call \
+                 again after the server has restarted",
+                path.display()
             ))
         }
         Ok(Some(attempt)) if attempt.state == State::Restarting && &attempt.from == own => {
@@ -497,6 +510,12 @@ impl Probation {
         }
     }
 
+    fn write_confirmation_every(&self, retry: Duration) {
+        while !self.write_confirmation() {
+            std::thread::sleep(retry);
+        }
+    }
+
     /// Switches back to the previous version: `current` points at it again and the record
     /// says why. Returns `false` when the attempt was already settled.
     pub fn switch_back(&self, reason: &str) -> bool {
@@ -563,9 +582,7 @@ impl Probation {
                 while counted < deadline {
                     std::thread::sleep(tick);
                     if probation.inner.settled.load(Ordering::SeqCst) {
-                        while !probation.write_confirmation() {
-                            std::thread::sleep(tick * RETRY_TICKS);
-                        }
+                        probation.write_confirmation_every(tick * RETRY_TICKS);
                         return;
                     }
                     if !probation.inner.paused.load(Ordering::SeqCst) {
@@ -573,6 +590,8 @@ impl Probation {
                     }
                 }
                 if !probation.switch_back("upgrade.not_ready") {
+                    // Confirmed after the last tick: its write may have failed too.
+                    probation.write_confirmation_every(tick * RETRY_TICKS);
                     return;
                 }
                 restart.request("the new version did not become ready in time");
@@ -738,6 +757,57 @@ mod tests {
             StartAction::Normal
         ));
         assert_eq!(layout.current(), Some(new));
+        let _ = fs::remove_dir_all(&data);
+    }
+
+    /// A confirmation that comes after the deadline's last tick but before its switch back,
+    /// and whose write failed: the watchdog still writes it.
+    #[test]
+    fn a_confirmation_at_the_deadline_is_still_written() {
+        let data = temp_dir("confirm-at-deadline");
+        let layout = installed(&data);
+        let (old, new) = (version("0.1.0"), version("0.2.0"));
+        // A deadline of zero: the watchdog goes to the switch back at once.
+        write(&layout, &Attempt::restarting(old, new.clone(), None, 0)).expect("record");
+        let StartAction::Probation(probation) = on_start(&data, &new).expect("start") else {
+            panic!("probation");
+        };
+        let block = layout.root().join(format!("{ATTEMPT_FILE}.part"));
+        fs::create_dir_all(&block).expect("block");
+        assert!(probation.confirm());
+        probation.watch_every(Restart::new(), Duration::from_millis(1));
+        fs::remove_dir_all(&block).expect("unblock");
+        tenko_core::testing::wait_until("the watchdog writes the confirmation", || {
+            read(&layout).expect("read").expect("record").state == State::Confirmed
+        });
+        assert_eq!(layout.current(), Some(new));
+        let _ = fs::remove_dir_all(&data);
+    }
+
+    /// A switch back whose record write failed: the record still says `restarting` to this
+    /// version, and the refusal of a takeover start does not call it confirmed.
+    #[test]
+    fn a_takeover_start_after_an_unwritten_switch_back_does_not_say_confirmed() {
+        let data = temp_dir("takeover-unwritten-back");
+        let layout = installed(&data);
+        let (old, new) = (version("0.1.0"), version("0.2.0"));
+        write(&layout, &Attempt::restarting(old, new.clone(), None, 180)).expect("record");
+        let StartAction::Probation(probation) = on_start(&data, &new).expect("start") else {
+            panic!("probation");
+        };
+        let block = layout.root().join(format!("{ATTEMPT_FILE}.part"));
+        fs::create_dir_all(&block).expect("block");
+        assert!(probation.switch_back("upgrade.not_ready"));
+        let error = refuse_takeover_start(&data, &new, Some(&probation)).expect_err("refused");
+        assert_eq!((error.code.as_ref(), error.status), (TAKEOVER_RUNNING, 409));
+        assert!(!error.detail.contains("confirmed"), "{}", error.detail);
+        assert!(
+            error
+                .detail
+                .contains(&layout.root().join(ATTEMPT_FILE).display().to_string()),
+            "{}",
+            error.detail
+        );
         let _ = fs::remove_dir_all(&data);
     }
 
