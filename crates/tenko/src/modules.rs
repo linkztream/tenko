@@ -694,6 +694,7 @@ mod tests {
             async move { service.set(&ctx(), without(Module::Dns)).await }
         });
         at_write.await.expect("the switch writes its choice");
+        // test-lint: allow is-err try_lock's only error is that the lock is held, which carries nothing
         assert!(
             START_LOCK.try_lock().is_err(),
             "a start waits for the choice"

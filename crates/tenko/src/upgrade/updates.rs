@@ -2480,6 +2480,7 @@ mod tests {
             .await
             .expect("the switch reads the open jobs under the lock")
             .expect("reached");
+        // test-lint: allow is-err try_lock's only error is that the lock is held, which carries nothing
         assert!(START_LOCK.try_lock().is_err(), "the switch holds the lock");
         release.send(()).expect("released");
         assert_eq!(switch.await.expect("joined"), "switched");
