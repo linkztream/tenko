@@ -10,6 +10,11 @@
 //! step reads, per target prefix, the `silencing` record of the prefix's network (at most one
 //! per scope); a rerun finds the images and records left.
 
+#![allow(
+    clippy::result_large_err,
+    reason = "the errors are the CodedError of the API, handed on to problem details as they are"
+)]
+
 use std::collections::BTreeMap;
 
 use ipnet::IpNet;

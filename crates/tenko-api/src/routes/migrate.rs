@@ -1249,6 +1249,10 @@ pub struct RevertAccepted {
         (status = 501, description = "The revert of a takeover that is not `silencing` is not built yet, or the DHCP or the DNS module is off on this node, so the takeover job's steps do not run (`sys.not_implemented`, `params.reason` `modules`)", body = ProblemDetails, content_type = "application/problem+json")
     )
 )]
+#[allow(
+    clippy::result_large_err,
+    reason = "the check's error is the CodedError of the API, handed on to problem details as it is"
+)]
 async fn revert_takeover(
     State(app): State<AppState>,
     (engine, calls): (Option<Extension<JobEngine>>, Calls),
@@ -1273,9 +1277,8 @@ async fn revert_takeover(
     // The steps are registered with the calls: without them the job could not run.
     let (Some(Extension(engine)), Some(_)) = (engine, calls) else {
         let mut off = not_implemented(route.0, route.1).coded_error().clone();
-        off.detail =
-            "the DHCP and DNS modules are off on this node: turn both on to restore the takeover"
-                .to_owned();
+        "the DHCP and DNS modules are off on this node: turn both on to restore the takeover"
+            .clone_into(&mut off.detail);
         return Err(ApiError::from_coded_error(
             off.with_param("reason", "modules"),
         ));
@@ -1286,8 +1289,8 @@ async fn revert_takeover(
         app.authorize(&cx.principal, Action::Update, &object)
             .map_err(|denied| {
                 let mut denied = denied.coded_error().clone();
-                denied.detail =
-                    "the takeover's window holds a scope outside your rights".to_owned();
+                "the takeover's window holds a scope outside your rights"
+                    .clone_into(&mut denied.detail);
                 denied
             })
     };
