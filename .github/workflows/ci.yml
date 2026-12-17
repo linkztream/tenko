@@ -652,7 +652,11 @@ jobs:
           toolchain: ${{ steps.rust-toolchain.outputs.toolchain }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Build tenko
-        run: cargo build -p tenko --locked
+        # smoke.sh offers this binary as a release. With debug info it is larger than the 512 MiB
+        # that an update downloads (MAX_ASSET_BYTES), so the debug sections go.
+        run: |
+          cargo build -p tenko --locked
+          strip --strip-debug target/debug/tenko
       - name: Install the service account, the configuration and the unit
         # The account (step 1 without the group), step 2 and step 6 of the header of
         # deploy/systemd/tenko.service. The group tenko-cli, the version layout, the command
