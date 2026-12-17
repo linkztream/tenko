@@ -99,6 +99,7 @@ fn scope(
         prefix,
         vrf: tenko_core::VrfId::generate(),
         network,
+        revision: Revision::ZERO,
         authoritative,
         restricted: false,
         server_id: None,
