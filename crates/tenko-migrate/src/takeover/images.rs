@@ -36,7 +36,7 @@ use tenko_dhcp::{
     ddns::{dhcid::dhcid, names::adopted_name, plan::DHCID},
 };
 use tenko_dns::zone::{
-    ZoneError, ZoneService,
+    ZoneService,
     adopt::{Adoption as Named, Forward, LeaseName},
 };
 use tenko_jobs::{Clock, JobError, StepContext, StepError, SystemClock, tables::JOBS};
@@ -710,15 +710,16 @@ fn restore_batch(
     } else {
         Vec::new()
     };
+    let mut gone = Vec::new();
     let left: Vec<String> = if !records.is_empty() {
         let keys = (records.iter())
             .map(|(key, ..)| RRSETS.decode_key(key).map_err(StoreError::from))
             .collect::<Result<Vec<_>, _>>()?;
-        // `stage_restore` drops the image of a zone that is gone: refuse, so the before-image
-        // stays until the zone is back. A secondary zone is there and keeps its rule.
+        // A zone deleted since took its records with it, and its id never comes back:
+        // `stage_restore` drops its images and lists their names as left; the audit names it.
         for zone in keys.iter().map(|key| key.zone).collect::<BTreeSet<_>>() {
             if view.get(ZONES.name(), &ZONES.key(&zone))?.is_none() {
-                return Err(StepError::coded(&ZoneError::zone_not_found(zone)));
+                gone.push(zone.to_string());
             }
         }
         let left = (writer.zones)
@@ -749,6 +750,11 @@ fn restore_batch(
         batch.audit(audited.with_context("state", "rolled_back".to_owned()));
         return Ok(Some(batch));
     };
-    batch.audit(audited.with_context("left", left.join(",")));
+    let audited = audited.with_context("left", left.join(","));
+    batch.audit(if gone.is_empty() {
+        audited
+    } else {
+        audited.with_context("zones_gone", gone.join(","))
+    });
     Ok(Some(batch))
 }

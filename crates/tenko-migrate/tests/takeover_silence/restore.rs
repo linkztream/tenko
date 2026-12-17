@@ -12,7 +12,8 @@
 //! | two submits at once | both | one job; the other 409 `migrate.takeover.running`, `reason=job`, the job |
 //! | a restore that succeeded | submit again; the step again | none; nothing written |
 //! | every batch refused with `NoQuorum` | drive, clock past the step's timeout | rolled back, records `silencing`; a new submit restores |
-//! | the forward zone's row deleted (fabricated) | drive, twice; the zone back, drive | rolled back with `dns.zone.not_found` naming the zone, no image deleted, records `silencing`; then restored |
+//! | a person deleted the forward or the reverse zone | drive | succeeded; the zone's images dropped, its names listed as left and the zone named in the audit, the rest restored |
+//! | a person deletes the forward zone between the read and the write | drive | the batch refused and planned again; as the row above |
 //! | the scope row deleted (fabricated) | drive | rolled back with `dhcp.scope.not_found`, the record `silencing` |
 
 use tenko_core::Coded as _;
@@ -301,36 +302,115 @@ async fn a_store_without_quorum_ends_the_step_at_its_timeout_and_a_new_job_goes_
         .await;
 }
 
-/// The forward zone's row deleted after the rollback failed (fabricated): the restore fails
-/// with `dns.zone.not_found` naming the zone, each time, and deletes no image and changes no
-/// record; once the zone's row is back, a new job restores everything.
-#[tokio::test]
-async fn a_deleted_zone_fails_the_restore_until_the_zone_is_back() {
-    let (lab, before) = failed().await;
-    let key = ZONES.key(&lab.forward).to_vec();
-    let zone = (lab.view().await.get(ZONES.name(), &key))
-        .expect("read")
-        .expect("the zone");
-    lab.delete_row(ZONES.name(), key.clone()).await;
-    let images = lab.scan(&[TAKEOVER_IMAGES.name().clone()]).await;
-    for _ in 0..2 {
-        let job = lab.restore_job().await;
-        let job = lab.engine.drive_once(job).await.expect("driven");
-        assert_eq!(job.state, JobState::RolledBack);
-        let error = job.error.as_ref().expect("an error");
-        assert_eq!(error.code.to_string(), "dns.zone.not_found");
-        assert_eq!(error.params.get("id"), Some(&lab.forward.to_string()));
-        assert_eq!(lab.scan(&[TAKEOVER_IMAGES.name().clone()]).await, images);
-        let silencing = Some(TakeoverState::Silencing);
-        assert_eq!(lab.row_states().await, [silencing; 2]);
+/// `rows` without the record sets and name owners of `zone`.
+fn without_zone(
+    rows: Vec<(String, Vec<u8>, Vec<u8>)>,
+    zone: ZoneId,
+) -> Vec<(String, Vec<u8>, Vec<u8>)> {
+    let of_zone = |table: &str, key: &[u8]| {
+        if table == RRSETS.name().as_str() {
+            RRSETS.decode_key(key).is_ok_and(|key| key.zone == zone)
+        } else if table == NAME_OWNERS.name().as_str() {
+            NAME_OWNERS
+                .decode_key(key)
+                .is_ok_and(|key| key.zone == zone)
+        } else {
+            false
+        }
+    };
+    (rows.into_iter())
+        .filter(|(table, key, _)| !of_zone(table, key))
+        .collect()
+}
+
+impl Lab {
+    /// The values of `context` in the restore audits.
+    async fn restore_context(&self, context: &str) -> Vec<String> {
+        let view = self.view().await;
+        (view.scan_typed(&AUDIT, KeyRange::all(), usize::MAX, false))
+            .expect("audit")
+            .into_iter()
+            .filter(|(_, record, _)| record.draft.action.as_str() == "migrate.takeover.restore")
+            .filter_map(|(_, record, _)| record.draft.details.context.get(context).cloned())
+            .collect()
     }
-    lab.write(|batch| {
-        batch.put(ZONES.name().clone(), key, zone.value.to_vec());
-    })
-    .await;
+
+    /// A person's delete of `zone` through the zone service, with its records and owners.
+    fn delete_zone(&self, zone: ZoneId) -> Hook {
+        let (zones, admin) = (Arc::clone(&self.writer.zones), self.admin.clone());
+        Box::pin(async move {
+            zones.delete(&admin, zone, None).await.expect("deleted");
+        })
+    }
+
+    /// After a restore that met the deleted `zone` (`what`): the job succeeded, both records
+    /// `rolled_back`, no image left, the data as before but the zone's records and owners,
+    /// none of which is left in the store; `name` listed as left and the zone named in the
+    /// audit.
+    async fn assert_restored_without(
+        &self,
+        job: JobId,
+        before: &[(String, Vec<u8>, Vec<u8>)],
+        (zone, name): (ZoneId, &str),
+        what: &str,
+    ) {
+        let done = self.job(job).await;
+        assert_eq!(done.state, JobState::Succeeded, "{what}: {:?}", done.error);
+        let rolled_back = Some(TakeoverState::RolledBack);
+        assert_eq!(self.row_states().await, [rolled_back; 2], "{what}");
+        assert_eq!(
+            self.scan(&[TAKEOVER_IMAGES.name().clone()]).await,
+            [],
+            "{what}"
+        );
+        let after = self.data().await;
+        assert_eq!(
+            without_zone(after.clone(), zone),
+            after,
+            "{what}: nothing of the zone"
+        );
+        assert_eq!(after, without_zone(before.to_vec(), zone), "{what}");
+        let left = self.restore_context("left").await;
+        assert!(
+            left.iter().any(|left| left.contains(name)),
+            "{what}: {left:?}"
+        );
+        let gone = self.restore_context("zones_gone").await;
+        assert!(gone.contains(&zone.to_string()), "{what}: {gone:?}");
+    }
+}
+
+/// A person deleted the forward or the reverse zone after the rollback failed: the images
+/// of its records are dropped and their names listed as left, the audit names the zone, the
+/// other zone's records and every lease are restored, and the job succeeds.
+#[tokio::test]
+async fn a_deleted_zone_drops_its_images_and_the_rest_is_restored() {
+    for which in ["forward", "reverse"] {
+        let (lab, before) = failed().await;
+        let (zone, name) = match which {
+            "forward" => (lab.forward, format!("pc1.{DOMAIN}")),
+            _ => (lab.reverse, format!("140.0.{REVERSE}")),
+        };
+        lab.delete_zone(zone).await;
+        let job = lab.restore_job().await;
+        lab.engine.drive_once(job).await.expect("driven");
+        lab.assert_restored_without(job, &before, (zone, &name), which)
+            .await;
+    }
+}
+
+/// A person deletes the forward zone between the restore's read and its write: the batch
+/// planned with the zone is refused, planned again without it, and no record or owner is
+/// written into the deleted zone.
+#[tokio::test]
+async fn a_zone_deleted_between_the_read_and_the_write_is_planned_again() {
+    let (lab, before) = failed().await;
     let job = lab.restore_job().await;
+    lab.probe.before_next(lab.delete_zone(lab.forward));
     lab.engine.drive_once(job).await.expect("driven");
-    lab.assert_restored(job, &before, "the zone back").await;
+    let name = format!("pc1.{DOMAIN}");
+    lab.assert_restored_without(job, &before, (lab.forward, &name), "between")
+        .await;
 }
 
 /// Scope 0's row deleted (fabricated): the step fails with the code the scope's read gives.

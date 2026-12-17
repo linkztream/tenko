@@ -1028,38 +1028,73 @@ async fn a_restore_refused_until_its_deadline_keeps_everything_for_the_next_reve
     failed.assert_restored().await;
 }
 
-/// A forward zone of the window deleted after the failure: the restore fails, the job rolls
-/// back with the step's error, Windows' record images and the `silencing` rows stay, and a
-/// second revert is accepted and fails with the same code while the zone is gone.
+/// `rows` without the record sets and name owners of `zone`.
+fn without_zone(rows: Rows, zone: ZoneId) -> Rows {
+    let of_zone = |table: &str, key: &[u8]| {
+        if table == RRSETS.name().as_str() {
+            RRSETS.decode_key(key).is_ok_and(|key| key.zone == zone)
+        } else if table == NAME_OWNERS.name().as_str() {
+            NAME_OWNERS
+                .decode_key(key)
+                .is_ok_and(|key| key.zone == zone)
+        } else {
+            false
+        }
+    };
+    (rows.into_iter())
+        .filter(|(table, key, _)| !of_zone(table, key))
+        .collect()
+}
+
+/// The values of `context` in the restore audits.
+async fn restore_context(lab: &Lab, context: &str) -> Vec<String> {
+    (lab.run.audited(TAKEOVER_RESTORE.as_str()).await.iter())
+        .filter_map(|record| record.draft.details.context.get(context).cloned())
+        .collect()
+}
+
+/// A person deleted the window's forward or reverse zone after the failure: the restore
+/// drops the images of that zone's records, lists their names as left and names the zone
+/// in its audit, gives back every lease and the other zones' records, ends every row
+/// `rolled_back` and succeeds; nothing of the deleted zone is written back.
 #[tokio::test]
-async fn a_restore_into_a_deleted_zone_fails_and_keeps_the_images() {
-    let failed = failed(&[0, 1]).await;
-    let lab = &failed.lab;
-    let zone = lab.run.zones[0].clone();
-    let deleted = (lab.run)
-        .person("DELETE", &format!("/dns/zones/{zone}"), None)
-        .await;
-    deleted.assert_status(204);
-    let images = failed.images().await;
-    let records = (images.iter())
-        .filter(|(kind, ..)| matches!(kind, ImageKind::RrSet))
-        .count();
-    assert_ne!(records, 0, "setup: record images");
-    let mut codes = Vec::new();
-    for round in 0..2 {
+async fn a_restore_after_a_zone_was_deleted_restores_the_rest_and_succeeds() {
+    let names = [format!("pc-01.{}", ZONES[0]), format!("110.{}", ZONES[2])];
+    for (index, name) in [(0, &names[0]), (2, &names[1])] {
+        let failed = failed(&[0, 1]).await;
+        let lab = &failed.lab;
+        let zone = lab.run.zones[index].clone();
+        let deleted = (lab.run)
+            .person("DELETE", &format!("/dns/zones/{zone}"), None)
+            .await;
+        deleted.assert_status(204);
+        let zone: ZoneId = zone.parse().expect("a zone id");
+        let records = (failed.images().await.into_iter())
+            .filter(|(kind, key, _)| {
+                matches!(kind, ImageKind::RrSet)
+                    && RRSETS.decode_key(key).is_ok_and(|key| key.zone == zone)
+            })
+            .count();
+        assert_ne!(records, 0, "setup: images of the zone's records");
         let id = accepted(lab, &revert(lab, failed.jobs[0]).await).await;
         let job = failed.drive(id).await;
-        assert_eq!(job.state, JobState::RolledBack, "{round}");
-        let error = job.error.expect("the step's error");
-        codes.push(error.code.to_string());
-        assert_eq!(failed.images().await, images, "{round}: images kept");
+        assert_eq!(job.state, JobState::Succeeded, "{zone}: {:?}", job.error);
+        assert_eq!(failed.images().await, Vec::new(), "{zone}: no image left");
         assert_eq!(
             failed.states().await,
-            [TakeoverState::Silencing, TakeoverState::Silencing],
-            "{round}"
+            [TakeoverState::RolledBack, TakeoverState::RolledBack],
+            "{zone}"
         );
+        let after = data(lab).await;
+        assert_eq!(after, without_zone(failed.before.clone(), zone), "{zone}");
+        let left = restore_context(lab, "left").await;
+        assert!(
+            left.iter().any(|left| left.contains(name.as_str())),
+            "{zone}: {left:?}"
+        );
+        let gone = restore_context(lab, "zones_gone").await;
+        assert!(gone.contains(&zone.to_string()), "{zone}: {gone:?}");
     }
-    assert_eq!(codes[0], codes[1], "the same error");
 }
 
 /// While Windows stays silent, the failed window is reported `stuck`; after the restore it is
