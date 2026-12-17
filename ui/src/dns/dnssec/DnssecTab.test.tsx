@@ -113,6 +113,9 @@ describe("the DNSSEC tab", () => {
     fireEvent.click(screen.getByTestId("dnssec-roll-ksk"));
     const confirm = await screen.findByTestId("dnssec-parent-confirm");
     expect(screen.getByTestId("dnssec-parent").dataset.waits).toBe("confirm");
+    expect(screen.getByTestId("dnssec-parent").textContent).toContain(
+      "then confirm when the parent has served them for at least the TTL of the old DS records.",
+    );
     const job = dnssecState().get(ZONE)?.rollover_job;
     expect(job).toBeTruthy();
     fireEvent.input(screen.getByTestId("dnssec-parent-note"), { target: { value: "DS at the registrar" } });
@@ -120,7 +123,9 @@ describe("the DNSSEC tab", () => {
     // Asked once more: nothing is sent before the second yes.
     const dialog = await screen.findByTestId("dialog-parent-ds");
     expect(dialog.textContent).toContain("Tenko has not checked the parent zone: it takes your word.");
-    expect(dialog.textContent).toContain("If the parent does not serve the new DS yet");
+    expect(dialog.textContent).toContain(
+      "If the parent has not served the new DS records for at least the TTL of the old DS records, resolvers that validate can reject the zone as bogus",
+    );
     expect(dnssecState().get(ZONE)?.rollover_job).toBe(job);
     fireEvent.click(within(dialog).getByTestId("confirm-ok"));
     await waitFor(() => expect(screen.queryByTestId("dnssec-parent")).toBeNull());

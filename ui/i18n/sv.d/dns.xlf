@@ -2453,7 +2453,7 @@
         <segment><source>Changing the signing needs the right to manage DNS keys, which administrators have.</source><target>Att ändra signeringen kräver rätten att hantera DNS-nycklar, som administratörer har.</target></segment>
       </unit>
       <unit id="dns.dnssec.parent_waiting">
-        <segment><source>The rollover waits for the new DS records at the parent zone. Put them there, wait until the parent serves them, then confirm.</source><target>Nyckelbytet väntar på de nya DS-posterna i föräldrazonen. Lägg in dem där, vänta tills föräldrazonen svarar med dem och bekräfta sedan.</target></segment>
+        <segment><source>The rollover waits for the new DS records at the parent zone. Put them there, then confirm when the parent has served them for at least the TTL of the old DS records.</source><target>Nyckelbytet väntar på de nya DS-posterna i föräldrazonen. Lägg in dem där och bekräfta när föräldern har serverat dem minst så länge som de gamla DS-posternas TTL.</target></segment>
       </unit>
       <unit id="dns.dnssec.parent_undo_waiting">
         <segment><source>The rollover rolls back. Remove the new DS records from the parent zone only if the new key is not active; if it is active, keep them. Then confirm.</source><target>Nyckelbytet rullas tillbaka. Ta bort de nya DS-posterna från föräldrazonen bara om den nya nyckeln inte är aktiv; om den är aktiv ska de vara kvar. Bekräfta sedan.</target></segment>
@@ -2477,7 +2477,7 @@
       </unit>
       <unit id="dns.dnssec.parent_on_zone">
         <notes><note category="description">Shown on a job's step that waits for the DS at the parent zone, above the note and the button that marks it done.</note></notes>
-        <segment><source>This step needs the right to manage DNS keys. Confirm it only once the parent zone serves the new DS records.</source><target>Det här steget kräver rätten att hantera DNS-nycklar. Bekräfta det först när föräldrazonen svarar med de nya DS-posterna.</target></segment>
+        <segment><source>This step needs the right to manage DNS keys. Confirm it only when the parent has served the new DS records for at least the TTL of the old DS records.</source><target>Det här steget kräver rätten att hantera DNS-nycklar. Bekräfta det först när föräldern har serverat de nya DS-posterna minst så länge som de gamla DS-posternas TTL.</target></segment>
       </unit>
       <unit id="dns.dnssec.parent_on_zone_undo">
         <notes><note category="description">Shown on the undo task of that step, while the key rollover rolls back, above the note and the button that marks it done.</note></notes>
@@ -2492,7 +2492,7 @@
         <segment><source>Does the parent zone serve the new DS?</source><target>Svarar föräldrazonen med den nya DS-posten?</target></segment>
       </unit>
       <unit id="dns.dnssec.parent_ask_body">
-        <segment><source>Tenko has not checked the parent zone: it takes your word. Next, the new key becomes the only key that signs the zone. If the parent does not serve the new DS yet, resolvers that validate will reject the zone as bogus once the old key is gone.</source><target>Tenko har inte kontrollerat föräldrazonen, utan litar på ditt besked. Sedan blir den nya nyckeln den enda som signerar zonen. Om föräldrazonen ännu inte svarar med den nya DS-posten kommer validerande resolvrar att avvisa zonen som felaktig (bogus) när den gamla nyckeln är borta.</target></segment>
+        <segment><source>Tenko has not checked the parent zone: it takes your word. Next, the new key becomes the only key that signs the zone. If the parent has not served the new DS records for at least the TTL of the old DS records, resolvers that validate can reject the zone as bogus until that time has passed.</source><target>Tenko har inte kontrollerat föräldrazonen, utan litar på ditt besked. Sedan blir den nya nyckeln den enda som signerar zonen. Om föräldern inte har serverat de nya DS-posterna minst så länge som de gamla DS-posternas TTL kan validerande resolvrar avvisa zonen som felaktig (bogus) tills den tiden har gått.</target></segment>
       </unit>
       <unit id="dns.dnssec.parent_ask_title_undo">
         <notes><note category="description">Title of the dialog that asks once more, while the rollover rolls back, whether the DS at the parent is right.</note></notes>

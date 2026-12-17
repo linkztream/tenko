@@ -366,7 +366,7 @@ describe("a job that rolls back and needs a person to undo a step", () => {
     expect(parent.textContent).toContain(
       "Remove the new DS records from the parent zone only if the new key is not active; if it is active, keep them. Then confirm.",
     );
-    expect(parent.textContent).not.toContain("serves the new DS records");
+    expect(parent.textContent).not.toContain("has served the new DS records");
   });
 
   it("confirms the DS at the parent of a key rollover here, after asking once more, with the note in the log", async () => {
@@ -374,13 +374,15 @@ describe("a job that rolls back and needs a person to undo a step", () => {
     const id = parentJob([{ kind: "zone", id: zone }]);
     await openJob(id);
     const parent = within(step(1)).getByTestId("job-step-parent");
-    expect(parent.textContent).toContain("This step needs the right to manage DNS keys.");
+    expect(parent.textContent).toContain(
+      "This step needs the right to manage DNS keys. Confirm it only when the parent has served the new DS records for at least the TTL of the old DS records.",
+    );
     expect(within(parent).getByTestId("job-step-parent-tab").getAttribute("href")).toBe(`/dns/zones/${zone}/dnssec`);
     type(note(1), "DS at the registrar.");
     fireEvent.click(within(step(1)).getByTestId("job-step-complete"));
     const dialog = await screen.findByTestId("dialog-parent-ds");
     expect(dialog.textContent).toContain("Tenko has not checked the parent zone");
-    expect(dialog.textContent).toContain("bogus");
+    expect(dialog.textContent).toContain("for at least the TTL of the old DS records");
     fireEvent.click(within(dialog).getByTestId("confirm-cancel"));
     expect(step(1).dataset.state).toBe("waiting_for_manual");
     fireEvent.click(within(step(1)).getByTestId("job-step-complete"));
