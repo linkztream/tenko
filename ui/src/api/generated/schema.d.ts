@@ -4198,6 +4198,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/migrate/runs/{id}/skipped": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List what a takeover window's adoptions skipped
+         * @description Scope: `migrate.read`. The items each finished adoption of the run's window skipped, with their skip code, for every window job whose adoption is done, all read in one view. A cursor holds the adoptions done at its page: once another adoption is done, or the window is replaced, it is refused (`sys.invalid_cursor`) and the list is read again from its first page. A run's delegated session reads its own run only, after a person started the run's window; any other id answers 404, whether or not such a run exists.
+         */
+        get: operations["list_run_skipped"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/migrate/runs/{id}/takeover": {
         parameters: {
             query?: never;
@@ -4247,7 +4267,7 @@ export interface paths {
         };
         /**
          * List takeover records
-         * @description Scope: `migrate.read`. The records of plan section 2.7, step 6, newest first, without their before-images.
+         * @description Scope: `migrate.read`. The records of plan section 2.7, step 6, newest first (by id, which is the job's). One page reads at most 4,096 records: a page that stops there holds fewer than `limit` items and a `next_cursor`. A takeover script's delegated session is refused (`auth.delegation.refused`, `params.reason` `unlisted`).
          */
         get: operations["list_takeovers"];
         put?: never;
@@ -4267,9 +4287,29 @@ export interface paths {
         };
         /**
          * Get a takeover record
-         * @description Scope: `migrate.read`. The record with the before-images of every RRset the takeover changed.
+         * @description Scope: `migrate.read`. The record, with the fields of the list. A takeover script's delegated session is refused (`auth.delegation.refused`, `params.reason` `unlisted`).
          */
         get: operations["get_takeover"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/migrate/takeovers/{id}/leases": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List the leases of a reverted takeover
+         * @description Scope: `migrate.read` and `dhcp.read` on the takeover's scope. The active leases Tenko holds in the scope of a reverted takeover, read from the store and not from the DHCP server, for the takeover script to write back to Windows. Each page is read in one consistent view that shows this takeover as the scope's last one, `reverted`, with Tenko's scope switched off; else nothing is listed. Before the revert, the ordinary lease list is the read. Audited as `dhcp.lease.read` before the page is answered. A takeover script's delegated session reads only a takeover of its own run, after a person started the run's window; any other id answers 404, whether or not such a takeover exists.
+         */
+        get: operations["list_takeover_leases"];
         put?: never;
         post?: never;
         delete?: never;
@@ -19230,26 +19270,19 @@ export interface components {
         Page_TakeoverItem: {
             /** @description The items of this page, at most `limit` of them. */
             items: {
-                /** @description The adopted addresses. */
-                adopted_leases?: string[];
-                /** @description The adopted names. */
-                adopted_names?: components["schemas"]["DnsName"][];
                 /** @description When the state was reached. */
                 at: components["schemas"]["Timestamp"];
-                /** @description The before-images of every RRset the takeover changed (only on `GET .../{id}`). */
-                before?: components["schemas"]["RrSetImage"][];
                 /** @description Who started the job. */
                 by: components["schemas"]["UserId"];
-                /** @description The counts. */
+                /** @description The counts: the adoption's at the notice, the commit's delta pass's at the commit. */
                 counts: components["schemas"]["TakeoverCounts"];
-                /** @description The names left frozen. */
-                frozen_names?: components["schemas"]["DnsName"][];
-                /** @description Identifier. */
+                /** @description Identifier (the job's id). */
                 id: components["schemas"]["TakeoverId"];
                 /** @description The job that ran it. */
                 job: components["schemas"]["JobId"];
                 /** @description The mirror. */
                 mirror: components["schemas"]["MirrorId"];
+                run?: components["schemas"]["DelegationId"] | null;
                 /**
                  * @description The scope.
                  * @example 192.0.2.0/24
@@ -19257,16 +19290,10 @@ export interface components {
                 scope: string;
                 /**
                  * Format: int64
-                 * @description The snapshot's sequence.
+                 * @description The sequence of the push the adoption adopted from.
                  */
                 sequence: number;
-                /**
-                 * @description What was skipped, with the reasons: the skipped leases and names, and the PTRs left
-                 *     beside an adopted name, which no count holds (so the list can be longer than
-                 *     `leases_skipped` and `names_skipped` together).
-                 */
-                skipped?: components["schemas"]["SkippedItem"][];
-                /** @description Where it ended. */
+                /** @description Where it stands. */
                 state: components["schemas"]["TakeoverState"];
             }[];
             /** @description Cursor of the next page; `null` on the last page. */
@@ -20974,8 +21001,6 @@ export interface components {
          * @enum {string}
          */
         RangeRole: "dhcp_pool" | "dhcp_pd_pool" | "reserved" | "infrastructure";
-        /** @description Record data in uncompressed wire form, lowercase hexadecimal */
-        Rdata: string;
         /** @description Body of `GET /health/ready` when the node serves requests. */
         Readiness: {
             /** @description Store revision the node has applied. */
@@ -22303,42 +22328,6 @@ export interface components {
             /** @description A human-readable name. */
             name: string;
         };
-        /**
-         * @description The records of one owner name and type in one scope of a zone: the unit of storage,
-         *     change and signing.
-         */
-        RrSet: {
-            key?: components["schemas"]["DnsName"] | null;
-            /** @description The owner name, at or below the zone apex. */
-            name: components["schemas"]["DnsName"];
-            /** @description Who owns the RRset (section 2.5 of the Phase 2 plan). */
-            origin: components["schemas"]["Origin"];
-            principal?: components["schemas"]["PrincipalName"] | null;
-            /** @description The data of each record in wire form, without duplicates. */
-            rdata: components["schemas"]["Rdata"][];
-            /** @description The type. */
-            rtype: components["schemas"]["Rtype"];
-            /** @description The zone scope (DNS-20). */
-            scope: components["schemas"]["ScopeName"];
-            /**
-             * Format: int32
-             * @description The TTL in seconds, 0 to 2^31 - 1.
-             */
-            ttl: number;
-            /** @description The last change. */
-            updated: components["schemas"]["Stamp"];
-            /** @description The zone. */
-            zone: components["schemas"]["ZoneId"];
-        };
-        /**
-         * @description The before-image of one RRset a takeover changed: the key and the RRset as it was, none
-         *     when the takeover created it (section 2.7, step 6). The rollback restores these.
-         */
-        RrSetImage: {
-            before?: components["schemas"]["RrSet"] | null;
-            /** @description The RRset. */
-            key: components["schemas"]["RrSetKey"];
-        };
         /** @description An RRset as the API reads and writes it: the records typed. */
         RrSetItem: {
             key?: components["schemas"]["DnsName"] | null;
@@ -22359,17 +22348,6 @@ export interface components {
             type: components["schemas"]["Rtype"];
             /** @description The last change. */
             updated: components["schemas"]["Stamp"];
-        };
-        /** @description The key of an RRset in `dns.rrsets`: zone, scope, owner name, type. */
-        RrSetKey: {
-            /** @description The owner name. */
-            name: components["schemas"]["DnsName"];
-            /** @description The type. */
-            rtype: components["schemas"]["Rtype"];
-            /** @description The zone scope (DNS-20). */
-            scope: components["schemas"]["ScopeName"];
-            /** @description The zone. */
-            zone: components["schemas"]["ZoneId"];
         };
         /** @description Record type: a mnemonic (`AAAA`) or the RFC 3597 form (`TYPE65280`) */
         Rtype: string;
@@ -23928,12 +23906,29 @@ export interface components {
             /** @description The approval's source address, the only one the session is accepted from. */
             source: string;
         };
-        /** @description One item a takeover skipped, with the reason (section 2.8). */
-        SkippedItem: {
-            /** @description The stable reason code, one of [`codes::SKIP_CODES`]. */
-            code: string;
-            /** @description The item: an address (`192.0.2.50`) or a name (`laptop.corp.example.test`). */
+        /** @description A page of `GET /migrate/runs/{id}/skipped`. */
+        SkippedPage: {
+            /** @description The items, in the window's order of jobs, then each adoption's order. */
+            items: components["schemas"]["SkippedRow"][];
+            /** @description The cursor of the next page; null on the last page. */
+            next_cursor?: string | null;
+            /** @description The items whose cause is missing, in the whole window; a `code` filter does not list them. */
+            unknown: number;
+        };
+        /** @description One item a window's adoption skipped. */
+        SkippedRow: {
+            /**
+             * @description The skip code; null when the adoption's causes are missing ("cause missing"). An item
+             *     skipped for two reasons is listed under each.
+             */
+            code?: string | null;
+            /** @description A lease's address, a name, or a PTR's owner. */
             item: string;
+            /**
+             * @description The scope.
+             * @example 192.0.2.0/24
+             */
+            scope?: string | null;
         };
         /** @description The latest accepted envelope of a mirror (`migrate.snapshots`, section 2.4). */
         Snapshot: {
@@ -24852,30 +24847,25 @@ export interface components {
         /** Format: uuid */
         TakeoverId: string;
         /**
-         * @description A takeover record (`GET /migrate/takeovers`, `GET /migrate/takeovers/{id}`), without the
-         *     before-images; `GET .../{id}` adds them.
+         * @description A takeover record (`GET /migrate/takeovers`, `GET /migrate/takeovers/{id}`): the stored
+         *     row without what only the window and the rollback use. The skipped items are listed by
+         *     `GET /migrate/runs/{run}/skipped`, the leases of a reverted takeover by
+         *     `GET .../{id}/leases`.
          */
         TakeoverItem: {
-            /** @description The adopted addresses. */
-            adopted_leases?: string[];
-            /** @description The adopted names. */
-            adopted_names?: components["schemas"]["DnsName"][];
             /** @description When the state was reached. */
             at: components["schemas"]["Timestamp"];
-            /** @description The before-images of every RRset the takeover changed (only on `GET .../{id}`). */
-            before?: components["schemas"]["RrSetImage"][];
             /** @description Who started the job. */
             by: components["schemas"]["UserId"];
-            /** @description The counts. */
+            /** @description The counts: the adoption's at the notice, the commit's delta pass's at the commit. */
             counts: components["schemas"]["TakeoverCounts"];
-            /** @description The names left frozen. */
-            frozen_names?: components["schemas"]["DnsName"][];
-            /** @description Identifier. */
+            /** @description Identifier (the job's id). */
             id: components["schemas"]["TakeoverId"];
             /** @description The job that ran it. */
             job: components["schemas"]["JobId"];
             /** @description The mirror. */
             mirror: components["schemas"]["MirrorId"];
+            run?: components["schemas"]["DelegationId"] | null;
             /**
              * @description The scope.
              * @example 192.0.2.0/24
@@ -24883,17 +24873,36 @@ export interface components {
             scope: string;
             /**
              * Format: int64
-             * @description The snapshot's sequence.
+             * @description The sequence of the push the adoption adopted from.
              */
             sequence: number;
-            /**
-             * @description What was skipped, with the reasons: the skipped leases and names, and the PTRs left
-             *     beside an adopted name, which no count holds (so the list can be longer than
-             *     `leases_skipped` and `names_skipped` together).
-             */
-            skipped?: components["schemas"]["SkippedItem"][];
-            /** @description Where it ended. */
+            /** @description Where it stands. */
             state: components["schemas"]["TakeoverState"];
+        };
+        /** @description One lease of a reverted takeover's scope. */
+        TakeoverLease: {
+            /**
+             * @description The address.
+             * @example 192.0.2.10
+             */
+            addr: string;
+            /**
+             * @description The client as `Get-DhcpServerv4Lease` shows it: the client identifier without its
+             *     first octet, else the hardware address, as lowercase hex pairs joined by `-`; null
+             *     without either.
+             */
+            client?: string | null;
+            /** @description When the lease ends. */
+            ends: components["schemas"]["Timestamp"];
+        };
+        /** @description A page of `GET /migrate/takeovers/{id}/leases`. */
+        TakeoverLeases: {
+            /** @description The leases, in address order. */
+            items: components["schemas"]["TakeoverLease"][];
+            /** @description The cursor of the next page; null on the last page. */
+            next_cursor?: string | null;
+            /** @description The leases of the scope on every page. */
+            total: number;
         };
         /**
          * @description The plan of a run, as the script sends it with the approval request.
@@ -47390,6 +47399,81 @@ export interface operations {
             };
         };
     };
+    list_run_skipped: {
+        parameters: {
+            query?: {
+                /** @description Only the items skipped with this code */
+                code?: string;
+                /** @description Page size, 1 to 1,000 (default 100) */
+                limit?: number;
+                /** @description Opaque cursor from the previous page's `next_cursor`, with the same `code` */
+                cursor?: string;
+            };
+            header?: never;
+            path: {
+                /** @description Run identifier (UUID) */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description A page of skipped items */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SkippedPage"];
+                };
+            };
+            /** @description The request is malformed (`sys.invalid_request`, `sys.invalid_query`), or the cursor is not of this run and filter, or an adoption was done since its page (`sys.invalid_cursor`) */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description No valid session or token */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description The principal lacks the scope `migrate.read`; a delegated session before the run's window (`auth.delegation.refused`, `params.reason` `condition`) or whose run is not open (`run`) */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description No such open run, or for a delegated session not its own (`migrate.run.not_found`) */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description No authentication service (`sys.not_implemented`) */
+            501: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+        };
+    };
     start_run_takeover: {
         parameters: {
             query?: never;
@@ -47602,17 +47686,8 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
-            /** @description The principal lacks the scope `migrate.read` */
+            /** @description The principal lacks the scope `migrate.read`, or a takeover script's delegated session (`auth.delegation.refused`) */
             403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/problem+json": components["schemas"]["ProblemDetails"];
-                };
-            };
-            /** @description Not built yet (`sys.not_implemented`) */
-            501: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -47661,7 +47736,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
-            /** @description The principal lacks the scope `migrate.read` */
+            /** @description The principal lacks the scope `migrate.read`, or a takeover script's delegated session (`auth.delegation.refused`) */
             403: {
                 headers: {
                     [name: string]: unknown;
@@ -47679,8 +47754,81 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
-            /** @description Not built yet (`sys.not_implemented`) */
-            501: {
+        };
+    };
+    list_takeover_leases: {
+        parameters: {
+            query?: {
+                /** @description Page size, 1 to 1,000 (default 100) */
+                limit?: number;
+                /** @description Opaque cursor from the previous page's `next_cursor` */
+                cursor?: string;
+            };
+            header?: never;
+            path: {
+                /** @description Takeover identifier (UUID) */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description A page of leases */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TakeoverLeases"];
+                };
+            };
+            /** @description The request is malformed (`sys.invalid_request`, `sys.invalid_query`), or the cursor is not of this takeover (`sys.invalid_cursor`) */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description No valid session or token */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description The principal lacks the scope `migrate.read` or `dhcp.read` on the takeover's scope; a delegated session before the run's window (`auth.delegation.refused`, `params.reason` `condition`) or whose run is not open (`run`) */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description No such takeover, or for a delegated session not one of its run (`migrate.takeover.not_found`) */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description The takeover is not the scope's last one reverted with the scope switched off, or the scope is gone (`migrate.takeover.state`, `params.reason` `not_reverted`) */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description The audit record could not be stored (`sys.store.no_quorum`, `sys.store.timeout`, ...); nothing is listed */
+            503: {
                 headers: {
                     [name: string]: unknown;
                 };

@@ -588,10 +588,99 @@ pub fn run_view(
     Ok(RunTakeover { takeover, skipped })
 }
 
-/// Per code, the number of items `adopted` skipped with it; none, with a warning, when its
-/// causes are absent or break their rule (positions ascending, inside `skipped`, each item
-/// under a code).
+/// A window job whose adoption (step index 2) is done, with its output; none when the output
+/// is absent or does not decode (a warning).
+#[derive(Debug, Clone)]
+pub struct Adoption {
+    /// The job.
+    pub job: JobId,
+    /// Its scope.
+    pub scope: Option<IpNet>,
+    /// The adoption's output.
+    pub adopted: Option<Adopted>,
+}
+
+impl Adoption {
+    /// The skipped items in the order of `skipped`, each once per code (`code` alone when
+    /// given); with no valid causes every item once without a code, none under a `code`.
+    pub fn rows(&self, code: Option<&str>) -> Vec<(&str, Option<&str>)> {
+        let Some(adopted) = &self.adopted else {
+            return Vec::new();
+        };
+        let items: Vec<&str> = adopted.skipped.iter().map(String::as_str).collect();
+        let Some(causes) = valid_causes(adopted) else {
+            return match code {
+                Some(_) => Vec::new(),
+                None => items.into_iter().map(|item| (item, None)).collect(),
+            };
+        };
+        let mut rows: Vec<(u32, &str)> = (causes.iter())
+            .filter(|(name, _)| code.is_none_or(|code| code == name.as_str()))
+            .flat_map(|(name, at)| at.iter().map(move |at| (*at, name.as_str())))
+            .collect();
+        rows.sort_by_key(|(at, _)| *at);
+        // `valid_causes` proved every position inside `skipped`.
+        (rows.into_iter())
+            .filter_map(|(at, name)| Some((*items.get(usize::try_from(at).ok()?)?, Some(name))))
+            .collect()
+    }
+
+    /// The items listed without a code: all of them when the causes are not valid. An output
+    /// that does not decode, and a job record that does not decode, count 0 here: the run's
+    /// view shows the first as `skipped.by_code` null and the second as a `takeover` entry in
+    /// the state `missing`.
+    pub fn unknown(&self) -> usize {
+        (self.adopted.as_ref())
+            .filter(|adopted| valid_causes(adopted).is_none())
+            .map_or(0, |adopted| adopted.skipped.len())
+    }
+}
+
+/// The window jobs of `record` whose adoption is done, in the window's order.
+///
+/// # Errors
+///
+/// The store's error.
+pub fn adoptions(view: &dyn ReadView, record: &RunRecord) -> Result<Vec<Adoption>, StoreError> {
+    let jobs = record
+        .window
+        .as_ref()
+        .map_or(&[][..], |window| &window.jobs);
+    let mut done = Vec::new();
+    for id in jobs {
+        let Some(job) = job_of(view, *id)? else {
+            continue;
+        };
+        let Some(step) = (job.steps.get(2)).filter(|step| step.state == StepState::Done) else {
+            continue;
+        };
+        let output = (step.output.as_ref()).map(|bytes| from_cbor::<Adopted>(&bytes.0));
+        if !matches!(output, Some(Ok(_))) {
+            tracing::warn!(job = %id, "an adoption output is absent or does not decode: causes missing");
+        }
+        done.push(Adoption {
+            job: *id,
+            scope: scope_of(&job),
+            adopted: output.and_then(Result::ok),
+        });
+    }
+    Ok(done)
+}
+
+/// Per code, the number of items `adopted` skipped with it; none when its causes are not
+/// valid ([`valid_causes`]).
 fn by_code(adopted: &Adopted) -> Option<BTreeMap<String, usize>> {
+    Some(
+        valid_causes(adopted)?
+            .iter()
+            .map(|(code, positions)| (code.clone(), positions.len()))
+            .collect(),
+    )
+}
+
+/// The causes of `adopted`; none, with a warning, when they are absent or break their rule
+/// (positions ascending, inside `skipped`, each item under a code).
+fn valid_causes(adopted: &Adopted) -> Option<&BTreeMap<String, Vec<u32>>> {
     let causes = adopted.causes.as_ref();
     let mut seen = vec![false; adopted.skipped.len()];
     let valid = causes.is_some_and(|causes| {
@@ -610,12 +699,7 @@ fn by_code(adopted: &Adopted) -> Option<BTreeMap<String, usize>> {
         );
         return None;
     }
-    Some(
-        causes?
-            .iter()
-            .map(|(code, positions)| (code.clone(), positions.len()))
-            .collect(),
-    )
+    causes
 }
 
 /// The greatest client transaction time after `after` among the `Active` lease rows of the

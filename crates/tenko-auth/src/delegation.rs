@@ -102,6 +102,9 @@ pub enum Object {
     /// 404 `migrate.mirror.not_found`. A deletion reaches only a mirror made before the
     /// session's approval, else 403 `condition`: a sitting never deletes what it made itself.
     Mirror,
+    /// A takeover record (`migrate.takeovers`) of the run's jobs (its `run` names the run),
+    /// else 404 `migrate.takeover.not_found`.
+    Takeover,
 }
 
 /// One operation of the allow-list: the method and the route template below the API base, as
@@ -130,8 +133,9 @@ pub struct Entry {
 /// transfer state, has them transferred and compared with its plan's domain controllers, reads
 /// its mirrors' snapshots, and flips its zones with its plan's values only ([`flip_in_plan`]),
 /// which writes the run's transfer list ([`run_lists`]); it starts the window's takeover jobs,
-/// sends the silencing notice and the silence call of its own run, and cancels a takeover job
-/// of its own run.
+/// sends the silencing notice and the silence call of its own run, cancels a takeover job of
+/// its own run, reads what the window's adoptions skipped, and reads the leases of its run's
+/// reverted takeovers (with the approver's right on the scope).
 pub const TAKEOVER: &[Entry] = &[
     Entry {
         method: "GET",
@@ -264,6 +268,18 @@ pub const TAKEOVER: &[Entry] = &[
         route: "/migrate/runs/{id}/silence",
         condition: Condition::AfterWindow,
         objects: &[("id", Object::Run)],
+    },
+    Entry {
+        method: "GET",
+        route: "/migrate/runs/{id}/skipped",
+        condition: Condition::AfterWindow,
+        objects: &[("id", Object::Run)],
+    },
+    Entry {
+        method: "GET",
+        route: "/migrate/takeovers/{id}/leases",
+        condition: Condition::AfterWindow,
+        objects: &[("id", Object::Takeover)],
     },
     // The handler cancels only a takeover job of the session's own run.
     Entry {
