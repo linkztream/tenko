@@ -26682,7 +26682,7 @@
             }
           },
           "409": {
-            "description": "A takeover holds the scope (`migrate.takeover.running`, `params.reason` `job` with `params.job`, `silencing` or `done`: revert first; `params.scope`); Tenko's scope is switched on (`migrate.takeover.scope_enabled`, `params.scope`); the window's binding, freshness, clock or scope rule (`migrate.run.binding`, `migrate.takeover.not_fresh`, `migrate.takeover.clock`, `migrate.takeover.scope_left`); a window job whose record is gone (`migrate.takeover.state`, `params.reason` `missing`: cancel the run's window and start it again); the window changed during the start, or three writes lost on the run's revision (`auth.conflict`)",
+            "description": "A takeover holds the scope (`migrate.takeover.running`, `params.reason` `job` with `params.job`, `silencing` or `done`: revert first; `params.scope`); this node would not run the window's steps to their end (`migrate.takeover.running` without `params.scope`: `params.reason` `module` when the installation's stored modules lack the DHCP or the DNS module, `update` while an installed update waits for its restart or its confirmation); Tenko's scope is switched on (`migrate.takeover.scope_enabled`, `params.scope`); the window's binding, freshness, clock or scope rule (`migrate.run.binding`, `migrate.takeover.not_fresh`, `migrate.takeover.clock`, `migrate.takeover.scope_left`); a window job whose record is gone (`migrate.takeover.state`, `params.reason` `missing`: cancel the run's window and start it again); the window changed during the start, or three writes lost on the run's revision (`auth.conflict`)",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -39068,7 +39068,7 @@
             }
           },
           "409": {
-            "description": "This installation cannot install from the UI now (`update.install_blocked`, parameter `reason`: an `InstallBlock`), a pre-release while pre-releases are off (`update.prerelease_off`), or a backup must be taken first (`update.backup_required`, parameters `max_age_seconds`, `age_seconds` of the newest good backup when there is one, and `skip_allowed`: `false` when the profile refused `backup: \"skip\"`)",
+            "description": "A takeover or revert job is open (`migrate.takeover.running`, parameters `reason` `update` and `jobs`): cancel the window and wait until its jobs have ended; this installation cannot install from the UI now (`update.install_blocked`, parameter `reason`: an `InstallBlock`), a pre-release while pre-releases are off (`update.prerelease_off`), or a backup must be taken first (`update.backup_required`, parameters `max_age_seconds`, `age_seconds` of the newest good backup when there is one, and `skip_allowed`: `false` when the profile refused `backup: \"skip\"`)",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -39267,7 +39267,7 @@
             }
           },
           "409": {
-            "description": "This installation cannot install now (`update.install_blocked`, parameter `reason`), a pre-release while pre-releases are off (`update.prerelease_off`), or a backup must be taken first (`update.backup_required`, as for `POST /system/updates/install`); both are answered before the body is read",
+            "description": "A takeover or revert job is open (`migrate.takeover.running`, as for `POST /system/updates/install`); this installation cannot install now (`update.install_blocked`, parameter `reason`), a pre-release while pre-releases are off (`update.prerelease_off`), or a backup must be taken first (`update.backup_required`, as for `POST /system/updates/install`); both are answered before the body is read",
             "content": {
               "application/problem+json": {
                 "schema": {
