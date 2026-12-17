@@ -470,7 +470,8 @@ Migration from mixed sources (AD-integrated, file-based, BIND, OPNsense, Proxmox
 - No attack tooling and no Responder-like functionality (CON-09).
 - No AD-backed zone storage mode (CON-11).
 - No WINS lookup (CON-12).
-- No firewall: Tenko is not one, does not act as one and does not control one, also not through a plugin.
+- No network equipment: Tenko is not a router, switch, access point controller or firewall and takes over none of their work. Through a plugin it may configure the VLANs, ports and wireless networks of such equipment (ADR 0006).
+- No firewall control: Tenko never changes a firewall or its rules, also not through a plugin.
 - No DHCPv4 failover protocol interoperability with Windows or ISC; coexistence uses split scopes (CON-05).
 - No autoscaling logic in the core (CON-06).
 - No hand-written assembler (CON-01).
