@@ -12,7 +12,7 @@
 //!   see them, so the rerun writes the rest.
 
 use tenko_core::{
-    RequestCtx, dhcp::lease::MAX_CLIENT_ID, ipam::Status, ir::dhcp::IrReservation,
+    PrefixId, RequestCtx, dhcp::lease::MAX_CLIENT_ID, ipam::Status, ir::dhcp::IrReservation,
     serde_util::HexBytes,
 };
 use tenko_ipam::{
@@ -154,8 +154,10 @@ pub(super) fn write(view: &dyn ReadView, change: Change) -> Result<Write, Mirror
     })
 }
 
-/// Applies `writes` as `cx`, deletions first, in chunks under IPAM's command limit and half of
-/// the store's batch bytes ([`cut_chunks`]); each chunk checks the reservations it makes.
+/// Applies `writes` of the scope of `prefix` as `cx`, deletions first, in chunks under IPAM's
+/// command limit and half of the store's batch bytes ([`cut_chunks`]); each chunk checks the
+/// reservations it makes, and is refused while a takeover holds the scope
+/// ([`PlanOptions::hold`]), also when the takeover started after the writes were read.
 ///
 /// # Errors
 ///
@@ -163,6 +165,7 @@ pub(super) fn write(view: &dyn ReadView, change: Change) -> Result<Write, Mirror
 pub(super) async fn apply(
     cx: &RequestCtx,
     ipam: &IpamService,
+    prefix: PrefixId,
     mut writes: Vec<Write>,
 ) -> Result<(), MirrorError> {
     writes.retain(|write| !write.commands.is_empty());
@@ -178,6 +181,7 @@ pub(super) async fn apply(
         let commands: Vec<_> = chunk.iter().flat_map(|w| w.commands.clone()).collect();
         let options = PlanOptions {
             reservation: chunk.iter().filter_map(|write| write.check).collect(),
+            hold: vec![prefix],
             ..PlanOptions::default()
         };
         ipam.execute(&commands, cx, &options).await?;
@@ -327,7 +331,7 @@ mod tests {
         reserved: &(Snapshot, IrScope),
     ) -> Result<(), crate::mirror::MirrorError> {
         let writes = writes_of(ipam, prefix, reserved).await;
-        apply(&person(), ipam, writes).await
+        apply(&person(), ipam, prefix, writes).await
     }
 
     async fn hosts(ipam: &IpamService) -> Vec<String> {
@@ -384,7 +388,7 @@ mod tests {
         ipam.execute(&theirs, &person(), &PlanOptions::default())
             .await
             .expect("a person's host");
-        apply(&person(), &ipam, writes)
+        apply(&person(), &ipam, prefix, writes)
             .await
             .expect_err("the third chunk fails");
         assert_eq!(
@@ -450,7 +454,7 @@ mod tests {
             .execute(&theirs, &person(), &PlanOptions::default())
             .await)
             .expect("a change");
-        apply(&script, &ipam, writes)
+        apply(&script, &ipam, prefix, writes)
             .await
             .expect_err("the second host's chunk fails");
         assert_eq!(hosts(&ipam).await, ["h1"], "the first host is gone whole");
@@ -535,7 +539,9 @@ mod tests {
         .await;
         let created = writes_of(&ipam, prefix, &(snapshot, ir)).await;
         fits(&ipam, &created).await;
-        apply(&person(), &ipam, created).await.expect("created");
+        apply(&person(), &ipam, prefix, created)
+            .await
+            .expect("created");
 
         let view = ipam.view(None).await.expect("a view");
         let host = only(view.as_ref(), &tables::HOSTS);

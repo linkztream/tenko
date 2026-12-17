@@ -1,7 +1,8 @@
 //! The takeover guards that need tenko-migrate (rows H1 and H12 of the takeover start
 //! contract): a job whose spec `job::spec` built holds its scope, and the removal or the
 //! rebuild of a run's scope is refused while a takeover holds it, before any of its
-//! reservations is deleted. The tests drive the real mirror service, IPAM and DHCP
+//! reservations is deleted or written, also when the start commits after the removal or the
+//! prepare judged the scope. The tests drive the real mirror service, IPAM and DHCP
 //! configuration services on the store of a test installation, with a run approved for the
 //! reference plan. Job records and takeover rows are written directly. Documentation
 //! addresses (RFC 5737), MACs (RFC 7042) and names (`example.test`).
@@ -16,8 +17,17 @@
 //! | H12 | not held, a newer snapshot | the same rebuild | accepted |
 //! | H19 | a `Reverted` or `Silencing` row of the network, no prefix of it | the first sitting's `prepare` | 409 as H10; nothing written, no prefix, range or scope |
 //! | H19 | a `Done` or `RolledBack` row, no prefix | the same prepare | accepted |
+//! | start between | a start commits between the plan and the commit of the removal's first reservation chunk | `remove` | 409 as above; no reservation deleted, the scope stays |
+//! | start between | the removal's first chunk committed before the start, the second planned before it | `remove` | 409 as above; the second reservation and the scope stay |
+//! | held | held; a newer snapshot whose only difference is a reservation | a later sitting's `prepare` | 409 as above; nothing written |
+//! | not held | the same | the same | the reservation is written |
 
-use std::{collections::BTreeMap, net::IpAddr, sync::Arc, time::Duration};
+use std::{
+    collections::BTreeMap,
+    net::IpAddr,
+    sync::{Arc, Mutex, PoisonError},
+    time::Duration,
+};
 
 use ipnet::IpNet;
 use serde_json::{Value, json};
@@ -40,7 +50,7 @@ use tenko_core::{
     },
 };
 use tenko_dhcp::config::{ConfigService, scope_held};
-use tenko_ipam::{IpamService, reserve::WINDOWS_KEY_FORMAT, tables::HOSTS};
+use tenko_ipam::{DirectJobs, IpamConfig, IpamService, reserve::WINDOWS_KEY_FORMAT, tables::HOSTS};
 use tenko_jobs::{
     Job, JobKind, JobSpec, JobState,
     tables::{BY_STATE, BY_TARGET, JOBS},
@@ -53,32 +63,44 @@ use tenko_migrate::{
     takeover::job::{self, Params},
 };
 use tenko_store::{
-    KeyRange, ReadConsistency, ReadView, ReadViewExt as _, Store, WriteBatch,
+    ChangeStream, Committed, DerivedIndex, KeyRange, Leadership, MemStore, ReadConsistency,
+    ReadView, ReadViewExt as _, Store, StoreError, StoreStatus, WatchFilter, WriteBatch,
     format::{self, StoredFormat},
 };
 
 const CIDR: &str = "192.0.2.0/24";
 /// The script's address: the only one its delegated session is accepted from.
 const SCRIPT: &str = "192.0.2.40";
-/// The reserved host the snapshot names.
+/// The reserved host every snapshot names.
 const PRINTER: &str = "printer";
+/// The reserved host a snapshot of two reservations names too.
+const SCANNER: &str = "scanner";
 
 fn cidr() -> IpNet {
     CIDR.parse().expect("cidr")
 }
 
+/// The reservations a push carries: the printer, then the scanner.
+fn reservations(count: usize) -> Vec<Value> {
+    [
+        json!({ "ip": "192.0.2.150", "client": { "mac": "00:00:5e:00:53:02" }, "name": PRINTER }),
+        json!({ "ip": "192.0.2.151", "client": { "mac": "00:00:5e:00:53:03" }, "name": SCANNER }),
+    ]
+    .into_iter()
+    .take(count)
+    .collect()
+}
+
 /// A snapshot of the plan's scope at `sequence` with the lease time `lease_secs`, one pool
-/// and one reservation.
-fn snapshot(sequence: u64, lease_secs: u64) -> tenko_core::ir::MirrorSnapshot {
+/// and the first `count` of [`reservations`].
+fn snapshot(sequence: u64, lease_secs: u64, count: usize) -> tenko_core::ir::MirrorSnapshot {
     let origin = json!({ "sheet": "Get-DhcpServerv4Scope", "column": "ScopeId=192.0.2.0" });
     let scope = json!({
         "cidr": CIDR, "name": "Office", "description": "pushed text", "active": true,
         "lease_secs": lease_secs,
         "ranges": [{ "first": "192.0.2.100", "last": "192.0.2.199" }],
         "exclusions": [],
-        "reservations": [
-            { "ip": "192.0.2.150", "client": { "mac": "00:00:5e:00:53:02" }, "name": PRINTER }
-        ],
+        "reservations": reservations(count),
         "options": [],
         "restricted": false, "delay_ms": 0, "origin": origin
     });
@@ -109,12 +131,21 @@ struct Lab {
     pusher: RequestCtx,
     run: DelegationId,
     prefix: PrefixId,
+    /// The store under IPAM and the DHCP configuration.
+    between: Arc<Between>,
+    /// The reservations each push carries.
+    count: usize,
 }
 
 impl Lab {
     /// The run, its mirror with one push, and the first sitting with its context, before
     /// the sitting prepares the scope: no prefix of the network exists yet.
     async fn pushed() -> (Self, Delegated, RequestCtx) {
+        Self::pushed_with(1).await
+    }
+
+    /// [`Lab::pushed`] with pushes of `count` reservations.
+    async fn pushed_with(count: usize) -> (Self, Delegated, RequestCtx) {
         let (env, session) = TestEnv::installed(Profile::Home).await;
         let admin = env.session_ctx(&session).await.expect("a session");
         let store: Arc<dyn Store> = env.store.clone();
@@ -154,9 +185,14 @@ impl Lab {
             id: item.mirror.token,
             owner: item.mirror.account,
         });
+        let between = Arc::new(Between {
+            inner: (*env.store).clone(),
+            armed: Mutex::new(None),
+        });
+        let writers: Arc<dyn Store> = between.clone();
         let lab = Self {
-            ipam: IpamService::with_direct_jobs(Arc::clone(&store)).expect("IPAM"),
-            config: ConfigService::with_direct_jobs(store),
+            ipam: IpamService::with_direct_jobs(Arc::clone(&writers)).expect("IPAM"),
+            config: ConfigService::with_direct_jobs(writers),
             env,
             admin,
             service,
@@ -164,6 +200,8 @@ impl Lab {
             pusher,
             run: delegated.delegation,
             prefix: PrefixId::generate(),
+            between,
+            count,
         };
         lab.push(1, 691_200).await;
         let sitting = lab.first_sitting().await;
@@ -172,7 +210,12 @@ impl Lab {
     }
 
     async fn new() -> Self {
-        let (mut lab, sitting, run_cx) = Self::pushed().await;
+        Self::new_with(1).await
+    }
+
+    /// [`Lab::new`] with pushes of `count` reservations.
+    async fn new_with(count: usize) -> Self {
+        let (mut lab, sitting, run_cx) = Self::pushed_with(count).await;
         let prepared = lab
             .prepare_first(&sitting, &run_cx)
             .await
@@ -218,7 +261,7 @@ impl Lab {
             self.env.clock.set(later.expect("time"));
         }
         self.service.admit(self.mirror).await.expect("admitted");
-        let decoded = Decoded::of(snapshot(sequence, lease_secs)).expect("decoded");
+        let decoded = Decoded::of(snapshot(sequence, lease_secs, self.count)).expect("decoded");
         self.service
             .push(&self.pusher, self.mirror, decoded, ())
             .await
@@ -281,6 +324,25 @@ impl Lab {
             .expect("read")
             .into_iter()
             .any(|(_, host, _)| host.name.as_str() == PRINTER && !host.meta.is_deleted())
+    }
+
+    /// How many of the reserved hosts the snapshots name are live.
+    async fn live_reservations(&self) -> usize {
+        let view = self.view().await;
+        view.scan_typed(&HOSTS, KeyRange::all(), usize::MAX, false)
+            .expect("read")
+            .into_iter()
+            .filter(|(_, host, _)| {
+                [PRINTER, SCANNER].contains(&host.name.as_str()) && !host.meta.is_deleted()
+            })
+            .count()
+    }
+
+    /// The scope as stored, without its revision.
+    async fn scope(&self) -> Option<tenko_core::dhcp::Scope> {
+        let view = self.view().await;
+        let found = view.get_typed(&SCOPES, &self.prefix).expect("read");
+        found.map(|(scope, _)| scope)
     }
 
     async fn held(&self) -> Option<&'static str> {
@@ -348,6 +410,14 @@ async fn set_format(store: &Arc<dyn Store>) {
 
 /// Writes a job record with `spec` in `state`, as a submission and its transitions leave it.
 async fn put_job(store: &Arc<dyn Store>, spec: JobSpec, state: JobState) -> JobId {
+    let mut batch = WriteBatch::new(Principal::system(SystemComponent::Api), Timestamp::now());
+    let id = stage_job(&mut batch, spec, state);
+    store.propose(batch).await.expect("the job");
+    id
+}
+
+/// Stages the rows of a job record with `spec` in `state`; answers its id.
+fn stage_job(batch: &mut WriteBatch, spec: JobSpec, state: JobState) -> JobId {
     let id = JobId::generate();
     let job = Job {
         id,
@@ -365,7 +435,6 @@ async fn put_job(store: &Arc<dyn Store>, spec: JobSpec, state: JobState) -> JobI
         error: None,
         finished: None,
     };
-    let mut batch = WriteBatch::new(Principal::system(SystemComponent::Api), Timestamp::now());
     batch.put_typed(&JOBS, &id, &job).expect("job");
     batch
         .put_typed(&BY_STATE, &(state, id), &())
@@ -375,7 +444,6 @@ async fn put_job(store: &Arc<dyn Store>, spec: JobSpec, state: JobState) -> JobI
             .put_typed(&BY_TARGET, &(*target, id), &())
             .expect("target");
     }
-    store.propose(batch).await.expect("the job");
     id
 }
 
@@ -632,4 +700,174 @@ async fn a_network_whose_row_is_done_or_rolled_back_is_prepared() {
         prefix.unwrap_or_else(|error| panic!("{state:?}: {error:?}"));
         assert!(anything_prepared(&lab).await.0, "{state:?}");
     }
+}
+
+// --- A write of the prepare that judged the hold before a start committed ---
+
+/// The store of IPAM and the DHCP configuration in the lab: the test store, landing an armed
+/// batch just before the `n`-th proposal after arming (a takeover start that commits between
+/// a write's plan and its commit).
+struct Between {
+    inner: MemStore,
+    armed: Mutex<Option<(usize, WriteBatch)>>,
+}
+
+impl Between {
+    fn arm(&self, nth: usize, batch: WriteBatch) {
+        *self.armed.lock().unwrap_or_else(PoisonError::into_inner) = Some((nth, batch));
+    }
+}
+
+#[async_trait::async_trait]
+impl Store for Between {
+    async fn propose(&self, batch: WriteBatch) -> Result<Committed, StoreError> {
+        let landing = {
+            let mut armed = self.armed.lock().unwrap_or_else(PoisonError::into_inner);
+            match armed.take() {
+                Some((1, other)) => Some(other),
+                Some((n, other)) => {
+                    *armed = Some((n - 1, other));
+                    None
+                }
+                None => None,
+            }
+        };
+        if let Some(other) = landing {
+            self.inner.propose(other).await.expect("the start");
+        }
+        self.inner.propose(batch).await
+    }
+
+    async fn read(&self, consistency: ReadConsistency) -> Result<Arc<dyn ReadView>, StoreError> {
+        self.inner.read(consistency).await
+    }
+
+    fn watch(
+        &self,
+        from: Option<Revision>,
+        filter: WatchFilter,
+    ) -> Result<ChangeStream, StoreError> {
+        self.inner.watch(from, filter)
+    }
+
+    fn register_index(&self, index: Arc<dyn DerivedIndex>) -> Result<(), StoreError> {
+        self.inner.register_index(index)
+    }
+
+    fn status(&self) -> StoreStatus {
+        self.inner.status()
+    }
+
+    fn leadership(&self) -> tokio::sync::watch::Receiver<Option<Leadership>> {
+        self.inner.leadership()
+    }
+}
+
+/// What a takeover start commits for the lab's scope: its queued job, as `job::spec` builds
+/// it, and the scope row written again unchanged.
+async fn start_batch(lab: &Lab) -> WriteBatch {
+    let spec = lab.spec().await;
+    let view = lab.view().await;
+    let (scope, _) = (view.get_typed(&SCOPES, &lab.prefix))
+        .expect("read")
+        .expect("the scope");
+    let mut batch = WriteBatch::new(Principal::system(SystemComponent::Api), Timestamp::now());
+    stage_job(&mut batch, spec, JobState::Queued);
+    (batch.put_typed(&SCOPES, &lab.prefix, &scope)).expect("the scope");
+    batch
+}
+
+/// A removal whose first reservation chunk was planned before a start committed: the chunk
+/// plans again and is refused, no reservation is deleted and the scope stays.
+#[tokio::test]
+async fn a_removal_planned_before_a_start_deletes_no_reservation_after_it() {
+    let lab = Lab::new().await;
+    let scope = lab.scope().await;
+    assert!(scope.is_some(), "setup: the scope");
+    lab.between.arm(1, start_batch(&lab).await);
+    assert_refused(lab.remove().await, Hold::Takeover, "remove");
+    assert!(lab.reservation().await, "the reservation stays");
+    assert_eq!(lab.scope().await, scope, "the scope stays");
+}
+
+/// A removal in two chunks, the first committed before a start and the second planned
+/// before it: the second is refused, so the scope stays with fewer reservations.
+#[tokio::test]
+async fn a_removal_cut_by_a_start_keeps_the_scope_and_the_later_chunks() {
+    let lab = Lab::new_with(2).await;
+    assert_eq!(lab.live_reservations().await, 2, "setup: two reservations");
+    let store: Arc<dyn Store> = lab.between.clone();
+    let jobs = Arc::new(DirectJobs::new(Arc::clone(&store)));
+    // One reservation's deletion per chunk.
+    let config = IpamConfig {
+        max_commands: 3,
+        ..IpamConfig::default()
+    };
+    let ipam = IpamService::new(store, jobs, config).expect("IPAM");
+    lab.between.arm(2, start_batch(&lab).await);
+    let removed = lab
+        .service
+        .remove(&lab.admin, (&*ipam, &*lab.config), (lab.run, None), cidr())
+        .await;
+    assert_refused(removed, Hold::Takeover, "remove");
+    assert_eq!(
+        lab.live_reservations().await,
+        1,
+        "the first chunk's deletion stays"
+    );
+    assert!(lab.scope().await.is_some(), "the scope stays");
+}
+
+/// A later sitting's prepare whose only difference is a new reservation, on a held scope:
+/// refused as the rebuild is, and the reservation is not written.
+#[tokio::test]
+async fn a_held_scope_gets_no_reservation_from_a_prepare() {
+    for hold in Hold::EVERY {
+        let mut lab = Lab::new().await;
+        lab.count = 2;
+        lab.push(2, 691_200).await;
+        hold.apply(&lab).await;
+        let (sitting, cx) = lab.later_sitting().await;
+        let before = lab.revision();
+        let result = lab
+            .service
+            .prepare(
+                &cx,
+                (&*lab.ipam, &*lab.config),
+                &sitting,
+                lab.mirror,
+                cidr(),
+            )
+            .await;
+        assert_refused(result, hold, "prepare");
+        assert_eq!(lab.revision(), before, "{hold:?}: nothing written");
+        assert_eq!(
+            lab.live_reservations().await,
+            1,
+            "{hold:?}: no new reservation"
+        );
+    }
+}
+
+/// The neighbor: the same prepare of a scope nothing holds writes the new reservation.
+/// Regression guard, green before the hold.
+#[tokio::test]
+async fn a_prepare_writes_a_new_reservation_of_a_scope_not_held() {
+    let mut lab = Lab::new().await;
+    lab.count = 2;
+    lab.push(2, 691_200).await;
+    let (sitting, cx) = lab.later_sitting().await;
+    let prepared = lab.service.prepare(
+        &cx,
+        (&*lab.ipam, &*lab.config),
+        &sitting,
+        lab.mirror,
+        cidr(),
+    );
+    prepared.await.expect("prepared");
+    assert_eq!(
+        lab.live_reservations().await,
+        2,
+        "the new reservation is written"
+    );
 }

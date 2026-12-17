@@ -57,6 +57,12 @@ pub struct PlanOptions {
     /// change. Not part of the API.
     #[serde(skip)]
     pub audit_as: Option<tenko_core::audit::AuditAction>,
+    /// The DHCP scopes, by prefix, a takeover must not hold while the plan applies (the
+    /// takeover's prepare): the plan reads each scope row as a precondition and refuses with
+    /// 409 `migrate.takeover.running` while [`crate::takeover::scope_held`] holds it. Not
+    /// part of the API.
+    #[serde(skip)]
+    pub hold: Vec<tenko_core::PrefixId>,
 }
 
 impl PlanOptions {

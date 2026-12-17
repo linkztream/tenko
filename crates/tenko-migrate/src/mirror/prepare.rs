@@ -217,7 +217,7 @@ async fn remove_writes(
         deletions.push(writes::write(view.as_ref(), change)?);
     }
     drop(view);
-    writes::apply(cx, ipam, deletions).await?;
+    writes::apply(cx, ipam, prefix.id, deletions).await?;
     if let Some(scope) = scope {
         config.delete_scope(cx, prefix.id, Some(scope)).await?;
     }
@@ -435,7 +435,7 @@ impl MirrorService {
         if let Some(row) = rows.find(|row| row.action == DiffAction::Decide) {
             return Err(refused(codes::TAKEOVER_DIFF, &row.item));
         }
-        writes::apply(cx, ipam, writes).await?;
+        writes::apply(cx, ipam, prefix, writes).await?;
         Ok(())
     }
 

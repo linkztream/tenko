@@ -63,7 +63,10 @@ use std::sync::Arc;
 
 use tenko_core::{
     ObjectRef, RequestCtx, Revision,
-    dhcp::{OptionOwner, OptionSet, tables::OPTION_SETS},
+    dhcp::{
+        OptionOwner, OptionSet,
+        tables::{OPTION_SETS, SCOPES},
+    },
     ipam::{Prefix, Stamp},
 };
 use tenko_ipam::jobs::{DirectJobs, JobSink};
@@ -395,6 +398,27 @@ pub fn refuse_held(
             .param("reason", reason)
             .param("scope", cidr.to_string()),
     )
+}
+
+/// [`refuse_held`] for a write of an object of the scope of `prefix` whose batch writes no
+/// scope row: it also stages the scope row's revision in this view (its absence when the
+/// prefix has no scope). A takeover's start writes the scope row again in its batch, so a
+/// write judged before the start is stale after it, plans again and is refused here.
+///
+/// # Errors
+///
+/// As [`refuse_held`].
+pub(crate) fn hold_scope(
+    view: &dyn ReadView,
+    batch: &mut WriteBatch,
+    prefix: tenko_core::PrefixId,
+) -> ConfigResult<()> {
+    refuse_held(view, prefix, false)?;
+    let revision = view
+        .get_typed(&SCOPES, &prefix)?
+        .map(|(_, revision)| revision);
+    batch.expect_typed(&SCOPES, &prefix, revision);
+    Ok(())
 }
 
 /// Stages the deletion of an owner's option set, when it has one.

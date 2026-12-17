@@ -18,6 +18,7 @@ use tenko_store::{ReadView, ReadViewExt, WriteBatch};
 
 use super::{
     ConfigError, ConfigResult, ConfigService, Planned, Written, check_expect, delete_option_set,
+    hold_scope,
     image::build,
     live_prefix,
     load::{ranges_of, scope_data},
@@ -321,10 +322,10 @@ impl ConfigService {
                     .ok_or_else(|| not_found(range))?;
                 check_expect(expect, revision)?;
                 let prefix = Self::pool_prefix(view, range).ok();
-                if let Some(prefix) = prefix {
-                    refuse_held(view, prefix, false)?;
-                }
                 let mut batch = WriteBatch::for_request(cx);
+                if let Some(prefix) = prefix {
+                    hold_scope(view, &mut batch, prefix)?;
+                }
                 batch.expect_typed(&POOLS, &range, Some(revision));
                 batch.delete_typed(&POOLS, &range);
                 delete_option_set(view, &mut batch, OptionOwner::Pool(range))?;

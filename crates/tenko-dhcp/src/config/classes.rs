@@ -24,7 +24,7 @@ use tenko_store::{KeyRange, ReadView, ReadViewExt, WriteBatch};
 
 use super::{
     ConfigError, ConfigResult, ConfigService, Planned, Written, check_expect, delete_option_set,
-    live_prefix, refuse_held,
+    hold_scope, live_prefix, refuse_held,
     scopes::{expect_classes, scope_of},
     stamp, text,
 };
@@ -636,10 +636,10 @@ impl ConfigService {
                     .get_typed(&POLICIES, &id)?
                     .ok_or_else(|| policy_not_found(id))?;
                 check_expect(expect, revision)?;
-                if let Some(prefix) = policy.scope {
-                    refuse_held(view, prefix, false)?;
-                }
                 let mut batch = WriteBatch::for_request(cx);
+                if let Some(prefix) = policy.scope {
+                    hold_scope(view, &mut batch, prefix)?;
+                }
                 batch.expect_typed(&POLICIES, &id, Some(revision));
                 batch.delete_typed(&POLICIES, &id);
                 delete_option_set(view, &mut batch, OptionOwner::Policy(id))?;

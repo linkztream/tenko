@@ -10,13 +10,13 @@
 //! and a used definition is not deleted (`dhcp.option_def.in_use`).
 
 use tenko_core::{
-    InterfaceId, ObjectKind, ObjectRef, RequestCtx, Revision,
+    InterfaceId, ObjectKind, ObjectRef, PrefixId, RequestCtx, Revision,
     audit::AuditDraft,
     dhcp::{
         CATALOG_V4, OptionData, OptionDef, OptionDefId, OptionKind, OptionLevel, OptionOwner,
         OptionSet, OptionSpace, OptionValue, SERVER_MANAGED_V4, audit, codes, kind_of,
         scope_object, server_object,
-        tables::{OPTION_DEFS, OPTION_SETS, POLICIES, SCOPES, SHARED_NETWORKS},
+        tables::{OPTION_DEFS, OPTION_SETS, POLICIES, SHARED_NETWORKS},
     },
     ipam::RangeRole,
     serde_util::HexBytes,
@@ -25,7 +25,7 @@ use tenko_ipam::tables::{INTERFACES, RANGES};
 use tenko_store::{KeyRange, ReadView, ReadViewExt, WriteBatch};
 
 use super::{
-    ConfigError, ConfigResult, ConfigService, Planned, Written, check_expect, refuse_held, stamp,
+    ConfigError, ConfigResult, ConfigService, Planned, Written, check_expect, hold_scope, stamp,
     text,
 };
 
@@ -274,10 +274,11 @@ fn owner_row(view: &dyn ReadView, owner: OptionOwner) -> ConfigResult<OwnerRow> 
             }
         }
         OptionOwner::Scope(prefix) => {
-            let (_, revision) = super::scopes::scope_of(view, prefix)?;
+            super::scopes::scope_of(view, prefix)?;
+            // The scope row's version is staged by `hold_scope`, as for every held owner.
             OwnerRow {
                 object: scope_object(prefix),
-                expect: versioned(SCOPES.name(), SCOPES.key(&prefix).to_vec(), revision),
+                expect: None,
             }
         }
         OptionOwner::Pool(range) => {
@@ -670,7 +671,10 @@ impl ConfigService {
     ) -> ConfigResult<(OptionSet, Option<Written>)> {
         self.execute(cx, |view| {
             let owner_row = owner_row(view, owner)?;
-            refuse_held_owner(view, owner)?;
+            let mut batch = WriteBatch::for_request(cx);
+            if let Some(prefix) = held_by(view, owner)? {
+                hold_scope(view, &mut batch, prefix)?;
+            }
             let current = view.get_typed(&OPTION_SETS, &owner)?;
             let revision = current
                 .as_ref()
@@ -690,7 +694,6 @@ impl ConfigService {
             {
                 return Ok(Planned::nothing(current.map_or(set, |(before, _)| before)));
             }
-            let mut batch = WriteBatch::for_request(cx);
             if let Some((table, key, revision)) = owner_row.expect {
                 batch.expect_version(table, key, Some(revision));
             }
@@ -753,10 +756,12 @@ impl ConfigService {
                     return Ok(Planned::nothing(()));
                 };
                 check_expect(expect, revision)?;
-                refuse_held_owner(view, owner)?;
+                let mut batch = WriteBatch::for_request(cx);
+                if let Some(prefix) = held_by(view, owner)? {
+                    hold_scope(view, &mut batch, prefix)?;
+                }
                 let object =
                     owner_row(view, owner).map_or_else(|_| server_object(), |row| row.object);
-                let mut batch = WriteBatch::for_request(cx);
                 batch.expect_typed(&OPTION_SETS, &owner, Some(revision));
                 batch.delete_typed(&OPTION_SETS, &owner);
                 batch.audit(
@@ -777,14 +782,16 @@ impl ConfigService {
     }
 }
 
-/// [`refuse_held`] for the option set of a scope or of a pool in it.
-fn refuse_held_owner(view: &dyn ReadView, owner: OptionOwner) -> ConfigResult<()> {
-    let prefix = match owner {
+/// The scope whose takeover hold guards the option set of `owner` ([`hold_scope`]): the
+/// scope's own, a pool's in it, or a policy's of it. None for the server, a shared network, a
+/// policy of no scope and a reservation.
+fn held_by(view: &dyn ReadView, owner: OptionOwner) -> ConfigResult<Option<PrefixId>> {
+    Ok(match owner {
         OptionOwner::Scope(prefix) => Some(prefix),
         OptionOwner::Pool(range) => view.get_typed(&RANGES, &range)?.map(|(row, _)| row.prefix),
-        _ => None,
-    };
-    prefix.map_or(Ok(()), |prefix| refuse_held(view, prefix, false))
+        OptionOwner::Policy(id) => (view.get_typed(&POLICIES, &id)?).and_then(|(row, _)| row.scope),
+        OptionOwner::Server | OptionOwner::SharedNetwork(_) | OptionOwner::Host(_) => None,
+    })
 }
 
 fn in_use(id: OptionDefId, using: &[(OptionOwner, Revision)]) -> ConfigError {

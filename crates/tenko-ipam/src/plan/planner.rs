@@ -24,7 +24,7 @@ use crate::{
     error::{IpamError, IpamResult, codes},
     history::{ChangeAction, HistoryEntry},
     object::{Entity, IpamObject},
-    tables::{CUSTOM_FIELDS, FIELD_USAGE, HISTORY, RECEIPTS, TAG_USAGE, refs_counter},
+    tables::{CUSTOM_FIELDS, FIELD_USAGE, HISTORY, PREFIXES, RECEIPTS, TAG_USAGE, refs_counter},
 };
 
 mod fields;
@@ -162,6 +162,13 @@ impl<'v> Planner<'v> {
             });
         }
 
+        let options = self.options;
+        for prefix in &options.hold {
+            let cidr = (self.ws.get_typed(&PREFIXES, prefix, false)?).map(|(row, _)| row.cidr);
+            if let Some(cidr) = cidr {
+                self.held_scope(*prefix, cidr, true)?;
+            }
+        }
         let mut results = Vec::with_capacity(commands.len());
         for command in commands {
             let result = self.command(command)?;

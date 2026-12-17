@@ -10,11 +10,13 @@
 //! | [`scope_held`] | the first and the third above; for a `silencing` or `reverted` row the `jobs.by_target` row of the prefix and the row's job, then the prefix, the default VRF's two name rows and its `ipam.prefix_cidrs` row of the network |
 //!
 //! A writer that read before a job was submitted judged the scope unheld. The start of a
-//! takeover window writes each scope row again in the batch of its job, so a writer that
-//! expects the scope row's revision is refused: a scope's update and deletion, an exclusion,
-//! a pool's settings, a scope's options set, a policy of the scope written. A write that
-//! expects other rows still lands after the start: a pool's or a policy's deletion, a pool's
-//! options set, any options cleared, the prepare's removal of reservations, a zone's own row.
+//! takeover window writes each scope row again in the batch of its job, so every writer that
+//! expects the scope row's revision is stale after it, plans again and is refused: a scope's
+//! update and deletion, an exclusion, a pool's settings and their deletion, the option set of
+//! the scope, of a pool in it or of a policy of it, set or cleared, a policy of the scope,
+//! IPAM's renumbering and its writes of a `dhcp_pool` range of the prefix, and the chunks of
+//! the takeover's prepare that write or delete reservations. A zone's own row is not written
+//! by the start: a zone write after it is judged by the window's later checks.
 
 use tenko_core::{
     JobId, ObjectRef, PrefixId, Revision, VrfId,

@@ -42,7 +42,7 @@ use crate::{
     object::{Entity, IpamObject},
     tables::{
         ADDRESS_IPS, ADDRESS_NAMES, ADDRESSES, INTERFACE_ADDRESSES, PREFIX_CIDRS, PREFIX_RANGES,
-        alloc_counter, tree_counter,
+        PREFIXES, alloc_counter, tree_counter,
     },
 };
 
@@ -525,28 +525,54 @@ impl Planner<'_> {
         Ok(())
     }
 
-    // T5: a prefix whose DHCP scope a takeover holds keeps its network (409
-    // `migrate.takeover.running`, the rule of `crate::takeover::scope_held`). Otherwise the
-    // scope row is written again unchanged in the same batch: its new revision refuses a
-    // takeover window or a scope write that judged the scope at the old network. The read is
-    // tracked, so a scope written meanwhile makes the plan stale and the new plan judges again.
-    fn renumber_dhcp_scope(&mut self, prefix: &Prefix) -> IpamResult<()> {
+    // T5: the DHCP scope of `prefix` (network `cidr`), refused with 409
+    // `migrate.takeover.running` while a takeover holds it (the rule of
+    // `crate::takeover::scope_held`; a `reverted` hold only with `reverted`); none when the
+    // prefix has no scope. The read is tracked: a takeover's start writes the scope row again,
+    // so a plan made before it is stale, and the new plan judges again.
+    pub(super) fn held_scope(
+        &mut self,
+        prefix: PrefixId,
+        cidr: IpNet,
+        reverted: bool,
+    ) -> IpamResult<Option<tenko_core::dhcp::Scope>> {
         let scopes = &tenko_core::dhcp::tables::SCOPES;
-        let Some((scope, _)) = self.ws.get_typed(scopes, &prefix.id, true)? else {
-            return Ok(());
+        let Some((scope, _)) = self.ws.get_typed(scopes, &prefix, true)? else {
+            return Ok(None);
         };
-        let held = crate::takeover::scope_held(self.ws.view(), prefix.id, prefix.cidr)?;
-        if let Some(reason) = held {
-            return Err(IpamError::new(
+        match crate::takeover::scope_held(self.ws.view(), prefix, cidr)? {
+            None => Ok(Some(scope)),
+            Some("reverted") if !reverted => Ok(Some(scope)),
+            Some(reason) => Err(IpamError::new(
                 tenko_core::migrate::codes::TAKEOVER_RUNNING,
                 409,
-                crate::takeover::held_detail(prefix.cidr, reason),
+                crate::takeover::held_detail(cidr, reason),
             )
             .titled("A takeover holds the prefix's DHCP scope")
             .param("reason", reason)
-            .param("scope", prefix.cidr));
+            .param("scope", cidr)),
         }
-        self.ws.put_typed(scopes, &prefix.id, &scope)
+    }
+
+    // T5: a prefix whose DHCP scope a takeover holds keeps its network. Otherwise the scope
+    // row is written again unchanged in the same batch: its new revision refuses a takeover
+    // window or a scope write that judged the scope at the old network.
+    fn renumber_dhcp_scope(&mut self, prefix: &Prefix) -> IpamResult<()> {
+        if let Some(scope) = self.held_scope(prefix.id, prefix.cidr, true)? {
+            let scopes = &tenko_core::dhcp::tables::SCOPES;
+            self.ws.put_typed(scopes, &prefix.id, &scope)?;
+        }
+        Ok(())
+    }
+
+    // T5: a write of a `dhcp_pool` range of `prefix` (one of `roles`, before and after) changes
+    // what the prefix's DHCP scope serves, so a takeover's hold refuses it as it refuses the
+    // pool's settings: an open job or a `silencing` row, not a `reverted` one.
+    fn hold_dhcp_pool(&mut self, prefix: &Prefix, roles: &[RangeRole]) -> IpamResult<()> {
+        if roles.contains(&RangeRole::DhcpPool) {
+            self.held_scope(prefix.id, prefix.cidr, false)?;
+        }
+        Ok(())
     }
 
     pub(super) fn delete_prefix(
@@ -750,6 +776,7 @@ impl Planner<'_> {
 
     pub(super) fn create_range(&mut self, input: &RangeInput) -> IpamResult<ObjectRef> {
         let prefix = self.load_live::<Prefix>(input.prefix, "prefix")?;
+        self.hold_dhcp_pool(&prefix, &[input.role])?;
         let id = self.claim_id::<Range>(input.id)?;
         self.ws.expect_and_bump(&alloc_counter(prefix.id))?;
         let status = input.status.unwrap_or(Status::Active);
@@ -800,6 +827,7 @@ impl Planner<'_> {
         if let Some(role) = patch.role {
             after.role = role;
         }
+        self.hold_dhcp_pool(&prefix, &[before.role, after.role])?;
         if let Some(lease_secs) = patch.lease_secs {
             after.lease_secs = lease_secs;
         }
@@ -834,6 +862,11 @@ impl Planner<'_> {
         derived: bool,
     ) -> IpamResult<ObjectRef> {
         let before = self.load_for_change::<Range>(id, expected, false)?;
+        if before.role == RangeRole::DhcpPool
+            && let Some((prefix, _)) = self.ws.get_typed(&PREFIXES, &before.prefix, false)?
+        {
+            self.hold_dhcp_pool(&prefix, &[before.role])?;
+        }
         self.ws.expect_and_bump(&alloc_counter(before.prefix))?;
         self.soft_delete(before, derived)
     }
@@ -847,6 +880,7 @@ impl Planner<'_> {
         let before = self.load_for_change::<Range>(id, expected, true)?;
         require_deleted(&before)?;
         let prefix = self.load_live::<Prefix>(before.prefix, "prefix")?;
+        self.hold_dhcp_pool(&prefix, &[before.role])?;
         self.ws.expect_and_bump(&alloc_counter(prefix.id))?;
         let mut live = before.clone();
         live.meta.deleted = None;

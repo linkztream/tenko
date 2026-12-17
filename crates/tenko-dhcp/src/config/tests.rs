@@ -1615,7 +1615,8 @@ mod takeover_guards {
     }
 
     /// A world whose scope has an exclusion, pool settings, a policy and option sets of the
-    /// scope and of the pool: something for every guarded write to change or delete.
+    /// scope, of the pool and of the policy: something for every guarded write to change or
+    /// delete.
     struct Scoped {
         world: World,
         exclusion: ExclusionId,
@@ -1623,7 +1624,11 @@ mod takeover_guards {
     }
 
     async fn scoped() -> Scoped {
-        let world = world().await;
+        scoped_in(world().await).await
+    }
+
+    /// [`scoped`] on the store of `world`.
+    async fn scoped_in(world: World) -> Scoped {
         let service = &world.service;
         service
             .create_scope(&cx(), new_scope(world.prefix))
@@ -1654,6 +1659,7 @@ mod takeover_guards {
         for owner in [
             OptionOwner::Scope(world.prefix),
             OptionOwner::Pool(world.pool),
+            OptionOwner::Policy(policy.id),
         ] {
             service
                 .set_option_set(&cx(), owner, vec![option(3)], None)
@@ -1930,16 +1936,23 @@ mod takeover_guards {
     }
 
     /// A store that, once armed, lands another write just before its next proposal: the
-    /// write a test lands between a writer's read and its commit.
+    /// write a test lands between a writer's read and its commit. It keeps every batch
+    /// proposed through it, the landed ones left out.
     #[derive(Default)]
     struct Between {
         inner: MemStore,
         next: Mutex<Option<WriteBatch>>,
+        proposed: Mutex<Vec<WriteBatch>>,
     }
 
     impl Between {
         fn arm(&self, batch: WriteBatch) {
             *self.next.lock().unwrap_or_else(PoisonError::into_inner) = Some(batch);
+        }
+
+        /// The batches proposed through the store since the last call.
+        fn take_proposed(&self) -> Vec<WriteBatch> {
+            std::mem::take(&mut self.proposed.lock().unwrap_or_else(PoisonError::into_inner))
         }
     }
 
@@ -1954,6 +1967,7 @@ mod takeover_guards {
             if let Some(other) = other {
                 self.inner.propose(other).await.expect("the other write");
             }
+            (self.proposed.lock().unwrap_or_else(PoisonError::into_inner)).push(batch.clone());
             self.inner.propose(batch).await
         }
 
@@ -1990,6 +2004,35 @@ mod takeover_guards {
     /// again; the new plan reads the job and refuses, and the scope stays as it was.
     #[tokio::test]
     async fn a_job_landing_before_a_stale_write_refuses_its_retry() {
+        let (world, between) = between_world().await;
+        world
+            .service
+            .create_scope(&cx(), new_scope(world.prefix))
+            .await
+            .expect("scope");
+        let read = view(&world.store).await;
+        let (scope, _) = read
+            .get_typed(&SCOPES, &world.prefix)
+            .expect("read")
+            .expect("the scope");
+        drop(read);
+        between.arm(start_batch(&world).await);
+        let raced = world
+            .service
+            .update_scope(&cx(), world.prefix, described("raced"), None)
+            .await;
+        assert_refused(raced, Hold::Job(TAKEOVER), "update_scope raced by a job");
+        let read = view(&world.store).await;
+        let (after, _) = read
+            .get_typed(&SCOPES, &world.prefix)
+            .expect("read")
+            .expect("the scope");
+        assert_eq!(after, scope, "the scope is unchanged");
+    }
+
+    /// The world's IPAM rows copied into a store that lands an armed write before its next
+    /// proposal, with a configuration service over it.
+    async fn between_world() -> (World, Arc<Between>) {
         let base = world().await;
         let between = Arc::new(Between::default());
         // The world's IPAM rows, copied into the wrapped store.
@@ -2018,35 +2061,304 @@ mod takeover_guards {
             pool: base.pool,
             reserved_interface: base.reserved_interface,
         };
-        world
-            .service
-            .create_scope(&cx(), new_scope(world.prefix))
-            .await
-            .expect("scope");
+        (world, between)
+    }
+
+    /// What a takeover start commits for the world's scope: its queued job and the scope
+    /// row written again unchanged.
+    async fn start_batch(world: &World) -> WriteBatch {
+        let mut batch = scope_write(world).await;
+        let job = job_record(JobId::generate(), TAKEOVER, mine(world), JobState::Queued);
+        stage_job(&mut batch, &job);
+        batch
+    }
+
+    /// A write of the world's scope row alone, unchanged: what a person's scope write does
+    /// to the row that the writes below expect.
+    async fn scope_write(world: &World) -> WriteBatch {
         let read = view(&world.store).await;
-        let (scope, _) = read
-            .get_typed(&SCOPES, &world.prefix)
+        let (scope, _) = (read.get_typed(&SCOPES, &world.prefix))
             .expect("read")
             .expect("the scope");
-        drop(read);
-        let mut other = WriteBatch::new(principal(), stamp().at);
-        other
-            .put_typed(&SCOPES, &world.prefix, &scope)
-            .expect("scope");
-        let job = job_record(JobId::generate(), TAKEOVER, mine(&world), JobState::Queued);
-        stage_job(&mut other, &job);
-        between.arm(other);
-        let raced = world
-            .service
-            .update_scope(&cx(), world.prefix, described("raced"), None)
-            .await;
-        assert_refused(raced, Hold::Job(TAKEOVER), "update_scope raced by a job");
-        let read = view(&world.store).await;
-        let (after, _) = read
-            .get_typed(&SCOPES, &world.prefix)
-            .expect("read")
-            .expect("the scope");
-        assert_eq!(after, scope, "the scope is unchanged");
+        let mut batch = WriteBatch::new(principal(), stamp().at);
+        (batch.put_typed(&SCOPES, &world.prefix, &scope)).expect("scope");
+        batch
+    }
+
+    /// The pool settings, option sets and policies as stored.
+    async fn config_rows(
+        store: &Arc<dyn Store>,
+    ) -> Vec<(tenko_store::TableName, bytes::Bytes, bytes::Bytes)> {
+        use tenko_core::dhcp::tables::{OPTION_SETS, POLICIES, POOLS};
+        let read = view(store).await;
+        let mut rows = Vec::new();
+        for table in [POOLS.name(), OPTION_SETS.name(), POLICIES.name()] {
+            let found = read.scan(table, KeyRange::all(), usize::MAX, false);
+            for (key, value) in found.expect("read") {
+                rows.push((table.clone(), key, value.value));
+            }
+        }
+        rows
+    }
+
+    /// Whether `batch` expects a version of the scope row of `prefix`.
+    fn expects_scope(batch: &WriteBatch, prefix: PrefixId) -> bool {
+        let key = SCOPES.key(&prefix);
+        batch.preconditions.iter().any(|precondition| {
+            matches!(precondition, tenko_store::Precondition::Version { table, key: found, .. }
+                if table == SCOPES.name() && found[..] == key[..])
+        })
+    }
+
+    /// A scoped world (see [`scoped`]) on a store that lands an armed write.
+    async fn raced_scoped() -> (Scoped, Arc<Between>) {
+        let (world, between) = between_world().await;
+        let scoped = scoped_in(world).await;
+        between.take_proposed();
+        (scoped, between)
+    }
+
+    /// The writes of a scope's objects that judged the hold in one view and committed in a
+    /// batch that did not expect the scope row.
+    #[derive(Debug, Clone, Copy)]
+    enum Write {
+        DeletePool,
+        SetPoolOptions,
+        DeleteScopeOptions,
+        DeletePoolOptions,
+        DeletePolicy,
+        SetPolicyOptions,
+        DeletePolicyOptions,
+    }
+
+    impl Write {
+        /// Every write, in an order in which each finds its object.
+        const EVERY: [Self; 7] = [
+            Self::DeletePool,
+            Self::SetPoolOptions,
+            Self::DeleteScopeOptions,
+            Self::DeletePoolOptions,
+            Self::SetPolicyOptions,
+            Self::DeletePolicyOptions,
+            Self::DeletePolicy,
+        ];
+
+        /// The option set the write changes, if it writes one.
+        fn owner(self, s: &Scoped) -> Option<OptionOwner> {
+            match self {
+                Self::SetPoolOptions | Self::DeletePoolOptions => {
+                    Some(OptionOwner::Pool(s.world.pool))
+                }
+                Self::DeleteScopeOptions => Some(OptionOwner::Scope(s.world.prefix)),
+                Self::SetPolicyOptions | Self::DeletePolicyOptions => {
+                    Some(OptionOwner::Policy(s.policy))
+                }
+                Self::DeletePool | Self::DeletePolicy => None,
+            }
+        }
+
+        /// The revision of the row the write names in its `If-Match`.
+        async fn own(self, s: &Scoped) -> Revision {
+            use tenko_core::dhcp::tables::{OPTION_SETS, POLICIES, POOLS};
+            let read = view(&s.world.store).await;
+            let found = match (self, self.owner(s)) {
+                (_, Some(owner)) => read
+                    .get_typed(&OPTION_SETS, &owner)
+                    .expect("read")
+                    .map(|(_, at)| at),
+                (Self::DeletePool, None) => read
+                    .get_typed(&POOLS, &s.world.pool)
+                    .expect("read")
+                    .map(|(_, at)| at),
+                _ => read
+                    .get_typed(&POLICIES, &s.policy)
+                    .expect("read")
+                    .map(|(_, at)| at),
+            };
+            found.expect("the write's own row")
+        }
+
+        async fn run(self, s: &Scoped, expect: Option<Revision>) -> Result<(), ConfigError> {
+            let service = &s.world.service;
+            let options = vec![option(3), option(6)];
+            match (self, self.owner(s)) {
+                (Self::DeletePool, _) => service
+                    .delete_pool(&cx(), s.world.pool, expect)
+                    .await
+                    .map(|_| ()),
+                (Self::DeletePolicy, _) => service
+                    .delete_policy(&cx(), s.policy, expect)
+                    .await
+                    .map(|_| ()),
+                (Self::SetPoolOptions | Self::SetPolicyOptions, Some(owner)) => service
+                    .set_option_set(&cx(), owner, options, expect)
+                    .await
+                    .map(|_| ()),
+                (_, Some(owner)) => service
+                    .delete_option_set(&cx(), owner, expect)
+                    .await
+                    .map(|_| ()),
+                (_, None) => unreachable!("every option write has an owner"),
+            }
+        }
+    }
+
+    /// Each of `writes`, on a fresh scoped world, planned before a takeover start that
+    /// commits before the write does: the write is stale, plans again, is refused as a held
+    /// scope's write is (the open job), and leaves the pool settings, option sets and
+    /// policies as they were.
+    async fn refused_after_a_start(writes: &[Write]) {
+        for write in writes {
+            let (s, between) = raced_scoped().await;
+            let before = config_rows(&s.world.store).await;
+            between.arm(start_batch(&s.world).await);
+            let what = format!("{write:?}");
+            assert_refused(write.run(&s, None).await, Hold::Job(TAKEOVER), &what);
+            assert_eq!(
+                config_rows(&s.world.store).await,
+                before,
+                "{what}: nothing changed"
+            );
+            assert_eq!(
+                between.take_proposed().len(),
+                1,
+                "{what}: one stale proposal"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_pool_deletion_planned_before_a_start_is_refused_after_it() {
+        refused_after_a_start(&[Write::DeletePool]).await;
+    }
+
+    #[tokio::test]
+    async fn a_pool_option_set_planned_before_a_start_is_refused_after_it() {
+        refused_after_a_start(&[Write::SetPoolOptions]).await;
+    }
+
+    #[tokio::test]
+    async fn clearing_scope_or_pool_options_planned_before_a_start_is_refused_after_it() {
+        refused_after_a_start(&[Write::DeleteScopeOptions, Write::DeletePoolOptions]).await;
+    }
+
+    #[tokio::test]
+    async fn a_scope_policy_deletion_planned_before_a_start_is_refused_after_it() {
+        refused_after_a_start(&[Write::DeletePolicy]).await;
+    }
+
+    #[tokio::test]
+    async fn a_scope_policy_option_set_planned_before_a_start_is_refused_after_it() {
+        refused_after_a_start(&[Write::SetPolicyOptions, Write::DeletePolicyOptions]).await;
+    }
+
+    /// The option set of a policy of a held scope is held as the policy is: set and cleared,
+    /// both refused, and nothing written.
+    #[tokio::test]
+    async fn a_held_scope_keeps_the_option_set_of_its_policy() {
+        for hold in Hold::GUARDED {
+            let s = scoped().await;
+            hold.apply(&s.world).await;
+            let before = revision(&s.world.store);
+            for write in [Write::SetPolicyOptions, Write::DeletePolicyOptions] {
+                let what = format!("{write:?}");
+                assert_refused(write.run(&s, None).await, hold, &what);
+            }
+            assert_eq!(
+                revision(&s.world.store),
+                before,
+                "{hold:?}: nothing written"
+            );
+        }
+    }
+
+    /// Without any takeover each write is accepted and does what it did, and its batch
+    /// expects the scope's row.
+    #[tokio::test]
+    async fn without_a_takeover_each_write_is_accepted_and_expects_the_scope_row() {
+        let (s, between) = raced_scoped().await;
+        for write in Write::EVERY {
+            write
+                .run(&s, None)
+                .await
+                .unwrap_or_else(|error| panic!("{write:?}: {error:?}"));
+        }
+        let proposed = between.take_proposed();
+        assert_eq!(proposed.len(), Write::EVERY.len(), "one batch each");
+        for batch in &proposed {
+            assert!(expects_scope(batch, s.world.prefix), "{batch:?}");
+        }
+        assert_eq!(
+            config_rows(&s.world.store).await,
+            Vec::new(),
+            "everything removed"
+        );
+    }
+
+    /// A person's write of the scope row, no takeover anywhere, lands between a write's plan
+    /// and its commit: the write is stale, plans again and is written.
+    #[tokio::test]
+    async fn a_scope_row_write_between_plan_and_commit_makes_a_write_plan_again() {
+        for write in Write::EVERY {
+            let (s, between) = raced_scoped().await;
+            let before = config_rows(&s.world.store).await;
+            between.arm(scope_write(&s.world).await);
+            write
+                .run(&s, None)
+                .await
+                .unwrap_or_else(|error| panic!("{write:?}: {error:?}"));
+            assert_eq!(
+                between.take_proposed().len(),
+                2,
+                "{write:?}: stale, then written"
+            );
+            assert_ne!(
+                config_rows(&s.world.store).await,
+                before,
+                "{write:?}: written"
+            );
+        }
+    }
+
+    /// An `If-Match` that names the write's own row, which the start does not change: the
+    /// write overtaken by a start is refused with 409, not 412.
+    #[tokio::test]
+    async fn an_if_match_on_the_own_row_gets_the_hold_refusal_after_a_start() {
+        for write in Write::EVERY {
+            let (s, between) = raced_scoped().await;
+            let own = write.own(&s).await;
+            between.arm(start_batch(&s.world).await);
+            let what = format!("{write:?} with If-Match");
+            assert_refused(write.run(&s, Some(own)).await, Hold::Job(TAKEOVER), &what);
+        }
+    }
+
+    /// Option sets above the scope and of a policy of no scope are not held: written beside
+    /// a held scope, without a read of the scope row in their batches.
+    #[tokio::test]
+    async fn option_sets_above_the_scope_are_written_beside_a_held_scope() {
+        let (s, between) = raced_scoped().await;
+        Hold::Job(TAKEOVER).apply(&s.world).await;
+        let service = &s.world.service;
+        let (global, _) = (service.create_policy(&cx(), policy("global", None)).await)
+            .expect("a policy of no scope");
+        for owner in [OptionOwner::Server, OptionOwner::Policy(global.id)] {
+            (service
+                .set_option_set(&cx(), owner, vec![option(3)], None)
+                .await)
+                .unwrap_or_else(|error| panic!("set {owner:?}: {error:?}"));
+            (service.delete_option_set(&cx(), owner, None).await)
+                .unwrap_or_else(|error| panic!("clear {owner:?}: {error:?}"));
+        }
+        let proposed = between.take_proposed();
+        assert_eq!(
+            proposed.len(),
+            6,
+            "the hold's job, the policy, two writes each"
+        );
+        for batch in &proposed {
+            assert!(!expects_scope(batch, s.world.prefix), "{batch:?}");
+        }
     }
 
     // --- H9, H9b: a reverted scope ---
@@ -2440,6 +2752,237 @@ mod takeover_guards {
         between.arm(other);
         assert_renumber_refused(r.renumber().await, Hold::Job(TAKEOVER));
         assert_eq!(r.place().await, (cidr(), Some(r.world.prefix)));
+    }
+
+    // --- IPAM's writes of a held scope's DHCP pools ---
+
+    fn at(last: u8) -> std::net::IpAddr {
+        std::net::Ipv4Addr::new(192, 0, 2, last).into()
+    }
+
+    fn create_range(
+        prefix: PrefixId,
+        id: tenko_core::RangeId,
+        role: tenko_core::ipam::RangeRole,
+        (first, last): (u8, u8),
+    ) -> IpamCommand {
+        IpamCommand::CreateRange(tenko_ipam::command::RangeInput {
+            id: Some(id),
+            prefix,
+            first: at(first),
+            last: at(last),
+            role,
+            status: None,
+            lease_secs: None,
+            delegated_len: None,
+            tags: std::collections::BTreeSet::new(),
+            custom: std::collections::BTreeMap::new(),
+            description: None,
+        })
+    }
+
+    fn update_range(
+        id: tenko_core::RangeId,
+        patch: tenko_ipam::command::RangePatch,
+    ) -> IpamCommand {
+        IpamCommand::UpdateRange(tenko_ipam::command::UpdateRange {
+            id,
+            expected: None,
+            patch,
+        })
+    }
+
+    fn lease_of(secs: u32) -> tenko_ipam::command::RangePatch {
+        tenko_ipam::command::RangePatch {
+            lease_secs: Some(Some(secs)),
+            ..tenko_ipam::command::RangePatch::default()
+        }
+    }
+
+    fn role_of(role: tenko_core::ipam::RangeRole) -> tenko_ipam::command::RangePatch {
+        tenko_ipam::command::RangePatch {
+            role: Some(role),
+            ..tenko_ipam::command::RangePatch::default()
+        }
+    }
+
+    fn delete_range(id: tenko_core::RangeId) -> IpamCommand {
+        IpamCommand::Delete {
+            object: id.into(),
+            expected: None,
+            cascade: false,
+        }
+    }
+
+    fn restore_range(id: tenko_core::RangeId) -> IpamCommand {
+        IpamCommand::Restore {
+            object: id.into(),
+            expected: None,
+        }
+    }
+
+    impl Renumbering {
+        /// IPAM creates a range of `role` over `.first` to `.last` of the network.
+        async fn range(
+            &self,
+            role: tenko_core::ipam::RangeRole,
+            span: (u8, u8),
+        ) -> tenko_core::RangeId {
+            let id = tenko_core::RangeId::generate();
+            self.run(&[create_range(self.world.prefix, id, role, span)])
+                .await;
+            id
+        }
+
+        async fn execute(&self, command: IpamCommand) -> Result<Applied, IpamError> {
+            (self.ipam)
+                .execute(&[command], &cx(), &PlanOptions::default())
+                .await
+        }
+
+        /// Whether the plan of `command` expects the scope row.
+        async fn plan_expects_scope(&self, command: IpamCommand) -> bool {
+            let view = view(&self.world.store).await;
+            let plan = (self.ipam)
+                .plan(view.as_ref(), &cx(), &PlanOptions::default(), &[command])
+                .expect("a plan");
+            let key = SCOPES.key(&self.world.prefix);
+            plan.preconditions.iter().any(|precondition| {
+                matches!(precondition, tenko_store::Precondition::Version { table, key: found, .. }
+                    if table == SCOPES.name() && found[..] == key[..])
+            })
+        }
+
+        async fn range_row(
+            &self,
+            id: tenko_core::RangeId,
+        ) -> Option<(tenko_core::ipam::Range, Revision)> {
+            let view = view(&self.world.store).await;
+            (view.get_typed(&tenko_ipam::tables::RANGES, &id)).expect("read")
+        }
+    }
+
+    /// IPAM's refusal of a write of a held scope's DHCP pool: 409
+    /// `migrate.takeover.running` with the reason and the scope's network, as the renumber's.
+    #[track_caller]
+    fn assert_pool_refused(result: Result<Applied, IpamError>, hold: Hold, what: &str) {
+        let error = result.expect_err(what);
+        let coded = error.coded();
+        assert_eq!(
+            (coded.code.as_ref(), coded.status),
+            (TAKEOVER_RUNNING, 409),
+            "{what} under {hold:?}: {error:?}"
+        );
+        assert_eq!(
+            coded.params.get("reason").map(String::as_str),
+            Some(hold.reason()),
+            "{what} under {hold:?}"
+        );
+        assert_eq!(
+            coded.params.get("scope").map(String::as_str),
+            Some(CIDR),
+            "{what} under {hold:?}"
+        );
+    }
+
+    /// An open job or a `Silencing` row keeps the scope's DHCP pools in IPAM: creating,
+    /// changing, deleting and restoring a pool, and a role changed to or from a pool, are
+    /// refused, and nothing is written.
+    #[tokio::test]
+    async fn a_held_scope_keeps_its_dhcp_pools_in_ipam() {
+        use tenko_core::ipam::RangeRole::{DhcpPool, Infrastructure};
+        for hold in Hold::GUARDED {
+            let r = renumbering(false, true).await;
+            let pool = r.range(DhcpPool, (100, 199)).await;
+            let gone = r.range(DhcpPool, (200, 209)).await;
+            r.run(&[delete_range(gone)]).await;
+            let infra = r.range(Infrastructure, (1, 9)).await;
+            hold.apply(&r.world).await;
+            let before = revision(&r.world.store);
+            let fresh = tenko_core::RangeId::generate();
+            for (what, command) in [
+                (
+                    "create",
+                    create_range(r.world.prefix, fresh, DhcpPool, (210, 219)),
+                ),
+                ("update", update_range(pool, lease_of(600))),
+                ("delete", delete_range(pool)),
+                ("restore", restore_range(gone)),
+                ("role to a pool", update_range(infra, role_of(DhcpPool))),
+                (
+                    "role from a pool",
+                    update_range(pool, role_of(Infrastructure)),
+                ),
+            ] {
+                assert_pool_refused(r.execute(command).await, hold, what);
+            }
+            assert_eq!(
+                revision(&r.world.store),
+                before,
+                "{hold:?}: nothing written"
+            );
+        }
+    }
+
+    /// A start lands between the plan and the commit of a pool's change: the change is
+    /// stale, plans again and is refused, and the range stays as it was.
+    #[tokio::test]
+    async fn a_pool_change_planned_before_a_start_is_refused_after_it() {
+        let between = Arc::new(Between::default());
+        let r = renumbering_on(between.clone(), false, true).await;
+        let pool = r
+            .range(tenko_core::ipam::RangeRole::DhcpPool, (100, 199))
+            .await;
+        let before = r.range_row(pool).await;
+        between.arm(start_batch(&r.world).await);
+        let result = r.execute(update_range(pool, lease_of(600))).await;
+        assert_pool_refused(result, Hold::Job(TAKEOVER), "update_range");
+        assert_eq!(r.range_row(pool).await, before, "the range is unchanged");
+    }
+
+    /// Without a takeover a pool's writes are accepted and their plans expect the scope row;
+    /// a range of another role in a held scope is written as before, and its plans read no
+    /// scope row; a `Reverted` row holds no pool, as it holds no pool's settings.
+    #[tokio::test]
+    async fn pools_nothing_holds_and_other_ranges_are_written_as_before() {
+        use tenko_core::ipam::RangeRole::{DhcpPool, Infrastructure};
+        let r = renumbering(false, true).await;
+        let fresh = tenko_core::RangeId::generate();
+        let create = create_range(r.world.prefix, fresh, DhcpPool, (100, 199));
+        assert!(
+            r.plan_expects_scope(create.clone()).await,
+            "a pool's creation"
+        );
+        r.run(&[create]).await;
+        for command in [
+            update_range(fresh, lease_of(600)),
+            delete_range(fresh),
+            restore_range(fresh),
+        ] {
+            assert!(r.plan_expects_scope(command.clone()).await, "{command:?}");
+            r.run(&[command]).await;
+        }
+        for hold in Hold::EVERY {
+            let r = renumbering(false, true).await;
+            hold.apply(&r.world).await;
+            let infra = tenko_core::RangeId::generate();
+            for command in [
+                create_range(r.world.prefix, infra, Infrastructure, (1, 9)),
+                update_range(infra, role_of(tenko_core::ipam::RangeRole::Reserved)),
+                delete_range(infra),
+                restore_range(infra),
+            ] {
+                let what = format!("{hold:?} {command:?}");
+                assert!(!r.plan_expects_scope(command.clone()).await, "{what}");
+                r.execute(command)
+                    .await
+                    .unwrap_or_else(|error| panic!("{what}: {error:?}"));
+            }
+        }
+        let r = renumbering(false, true).await;
+        let pool = r.range(DhcpPool, (100, 199)).await;
+        Hold::Reverted.apply(&r.world).await;
+        (r.execute(update_range(pool, lease_of(600))).await).expect("a pool under a revert");
     }
 
     // --- H17: the job rule decodes only the jobs of its own target ---
