@@ -728,8 +728,29 @@ mod tests {
         }
     }
 
+    /// An authorizer that lets everything through but the Read right on jobs.
+    struct NoJobReads;
+
+    impl Authorizer for NoJobReads {
+        fn check(&self, _: &Principal, action: Action, object: &ObjectRef) -> Result<(), Denied> {
+            if action == Action::Read && object.kind == ObjectKind::Job {
+                return Err(Denied {
+                    action,
+                    object: *object,
+                    reason: DenyReason::MissingPermission,
+                });
+            }
+            Ok(())
+        }
+
+        fn scope(&self, _: &Principal, _: Action, _: ObjectKind) -> ScopeFilter {
+            ScopeFilter::All
+        }
+    }
+
     /// A second move of a device whose move is open names that job and its address to a
-    /// scoped caller who may read the job, and to one who may not only that a move is open.
+    /// scoped caller who may read the job, and to one who may not (outside the scope, or
+    /// without the Read right) only that a move is open.
     #[tokio::test]
     async fn the_open_move_is_named_only_to_a_caller_who_may_read_its_job() {
         let api = Api::new().await;
@@ -758,15 +779,19 @@ mod tests {
             id: PrefixId::generate(),
             subtree: true,
         };
-        let may_not = api.reader(Arc::new(JobsThrough(elsewhere)));
-        for path in ["/moves?dry_run=true", "/moves"] {
-            let reply = may_not.post(path, None, &body).await;
-            reply.assert_problem(409, "ipam.move.in_progress");
-            assert_eq!(reply.body["params"]["job"], Value::Null, "{path}");
-            assert_eq!(reply.body["params"]["ip"], Value::Null, "{path}");
-            let detail = reply.body["detail"].as_str().expect("detail");
-            assert!(!detail.contains(job.as_str().expect("id")), "{detail}");
-            assert!(!detail.contains("192.0.2.150"), "{detail}");
+        let may_not: [Arc<dyn Authorizer>; 2] =
+            [Arc::new(JobsThrough(elsewhere)), Arc::new(NoJobReads)];
+        for authorizer in may_not {
+            let may_not = api.reader(authorizer);
+            for path in ["/moves?dry_run=true", "/moves"] {
+                let reply = may_not.post(path, None, &body).await;
+                reply.assert_problem(409, "ipam.move.in_progress");
+                assert_eq!(reply.body["params"]["job"], Value::Null, "{path}");
+                assert_eq!(reply.body["params"]["ip"], Value::Null, "{path}");
+                let detail = reply.body["detail"].as_str().expect("detail");
+                assert!(!detail.contains(job.as_str().expect("id")), "{detail}");
+                assert!(!detail.contains("192.0.2.150"), "{detail}");
+            }
         }
     }
 
