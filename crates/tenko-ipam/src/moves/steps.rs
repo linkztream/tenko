@@ -1057,10 +1057,11 @@ impl StepHandler for MoveControllerStep {
             // gets the values to put back.
             return match plan {
                 Some(plan) => {
-                    let mut error = StepError::NotCompensable.to_coded_error();
-                    error.detail = "the step was cut off while it wrote to the controller; \
-                                    the write may still land"
-                        .to_owned();
+                    let error = CodedError::new(
+                        StepError::NotCompensable.code(),
+                        409,
+                        "the step was cut off while it wrote to the controller; the write may still land",
+                    );
                     let task = ManualTask {
                         instruction: MessageKey::from_static("ipam.move.undo.controller_unsure"),
                         undo: None,
