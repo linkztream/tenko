@@ -141,6 +141,7 @@ impl World {
             prefix,
             vrf: VrfId::generate(),
             network,
+            revision: Revision::ZERO,
             authoritative: true,
             restricted: false,
             server_id: None,
