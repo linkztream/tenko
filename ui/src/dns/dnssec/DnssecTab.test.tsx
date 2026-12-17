@@ -115,9 +115,18 @@ describe("the DNSSEC tab", () => {
     expect(screen.getByTestId("dnssec-parent").dataset.waits).toBe("confirm");
     const job = dnssecState().get(ZONE)?.rollover_job;
     expect(job).toBeTruthy();
+    fireEvent.input(screen.getByTestId("dnssec-parent-note"), { target: { value: "DS at the registrar" } });
     fireEvent.click(confirm);
+    // Asked once more: nothing is sent before the second yes.
+    const dialog = await screen.findByTestId("dialog-parent-ds");
+    expect(dialog.textContent).toContain("Tenko has not checked the parent zone: it takes your word.");
+    expect(dialog.textContent).toContain("If the parent does not serve the new DS yet");
+    expect(dnssecState().get(ZONE)?.rollover_job).toBe(job);
+    fireEvent.click(within(dialog).getByTestId("confirm-ok"));
     await waitFor(() => expect(screen.queryByTestId("dnssec-parent")).toBeNull());
     expect(dnssecState().get(ZONE)?.rollover_job).toBeNull();
+    const detail = await api.get("/api/v1/jobs/{id}", { path: { id: job ?? "" } });
+    expect(detail.transitions.some((row) => row.note === "DS at the registrar")).toBe(true);
   });
 
   it("shows an operator why the signing and the confirmation are not theirs", async () => {

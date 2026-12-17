@@ -984,7 +984,7 @@ function checkNote(note: string | null): void {
   }
 }
 
-/** Step kinds that only their own route completes, their undo task included, as on the server. */
+/** Step kinds that need `dns.keys`, their undo task included, as on the server. */
 const RESERVED = new Set(["dns.dnssec.parent"]);
 
 /**
@@ -992,15 +992,16 @@ const RESERVED = new Set(["dns.dnssec.parent"]);
  * user: the job goes on, a queued job of the group starts when a slot frees up, the change
  * is announced on the `jobs` topic and audited. Fails with `jobs.not_found`,
  * `jobs.step.not_found` (404), `jobs.invalid_transition` (409) or `jobs.note.too_long`. The
- * generic completion (`own` false) refuses a reserved kind with `jobs.step.reserved` (409);
- * its own route passes `own`.
+ * completion without `dns.keys` (`keys` false) refuses a reserved kind with
+ * `jobs.step.reserved` (409).
  */
-export function completeJobStep(id: string, index: number, note: string | null, own = false): MockJobRecord {
+export function completeJobStep(id: string, index: number, note: string | null, keys = false): MockJobRecord {
   checkNote(note);
   const rec = requireJob(id);
   const kind = rec.job.steps[index]?.kind;
-  if (!own && kind && RESERVED.has(kind) && (rec.job.state === "waiting" || rec.job.state === "rolling_back")) {
-    throw new Problem("jobs.step.reserved", { status: 409, detail: `step ${index} of job ${id} is completed only by its own route`, params: { job: id, step: String(index) } });
+  if (!keys && kind && RESERVED.has(kind) && (rec.job.state === "waiting" || rec.job.state === "rolling_back")) {
+    const detail = `step ${index} of job ${id} confirms the DS at the parent and needs the right dns.keys`;
+    throw new Problem("jobs.step.reserved", { status: 409, detail, params: { job: id, step: String(index) } });
   }
   const now = Date.now();
   completeStep(rec, { now, by: principalNow() }, index, note);

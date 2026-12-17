@@ -3349,6 +3349,10 @@ export type MessageKey =
   | "dns.dnssec.mode_label"
   | "dns.dnssec.next_resign"
   | "dns.dnssec.nsec3"
+  | "dns.dnssec.parent_ask_body"
+  | "dns.dnssec.parent_ask_body_undo"
+  | "dns.dnssec.parent_ask_title"
+  | "dns.dnssec.parent_ask_title_undo"
   | "dns.dnssec.parent_confirm"
   | "dns.dnssec.parent_confirm_undo"
   | "dns.dnssec.parent_confirmed"
@@ -3357,6 +3361,7 @@ export type MessageKey =
   | "dns.dnssec.parent_failed"
   | "dns.dnssec.parent_no_right"
   | "dns.dnssec.parent_on_zone"
+  | "dns.dnssec.parent_open_tab"
   | "dns.dnssec.parent_undo_waiting"
   | "dns.dnssec.parent_waiting"
   | "dns.dnssec.policy"
@@ -13858,6 +13863,10 @@ export const messageKeys: readonly MessageKey[] = [
   "dns.dnssec.mode_label",
   "dns.dnssec.next_resign",
   "dns.dnssec.nsec3",
+  "dns.dnssec.parent_ask_body",
+  "dns.dnssec.parent_ask_body_undo",
+  "dns.dnssec.parent_ask_title",
+  "dns.dnssec.parent_ask_title_undo",
   "dns.dnssec.parent_confirm",
   "dns.dnssec.parent_confirm_undo",
   "dns.dnssec.parent_confirmed",
@@ -13866,6 +13875,7 @@ export const messageKeys: readonly MessageKey[] = [
   "dns.dnssec.parent_failed",
   "dns.dnssec.parent_no_right",
   "dns.dnssec.parent_on_zone",
+  "dns.dnssec.parent_open_tab",
   "dns.dnssec.parent_undo_waiting",
   "dns.dnssec.parent_waiting",
   "dns.dnssec.policy",

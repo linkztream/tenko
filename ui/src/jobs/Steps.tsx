@@ -1,9 +1,13 @@
 // The steps of a job, in order: what each does, its state in glyph and word, when it ran, and for
 // a step that waits for a person the task, a note and "Mark done". The list keeps one element
 // per step across refreshes (`Index`), so a note that is being typed survives a live update.
+import { A } from "@solidjs/router";
 import { createSignal, createUniqueId, Index, Match, Show, Switch } from "solid-js";
 import { MOVE_CONTROLLER_STEP, MOVE_NUDGE_STEP } from "../api/moves";
+import { mayKeys } from "../dns/access";
 import { PARENT_STEP } from "../dns/dnssec/api";
+import { ParentDialog } from "../dns/dnssec/ParentDialog";
+import { dnsPaths } from "../dns/paths";
 import type { JobDetail, ManualTask, StepRecord } from "../api/types";
 import { Icon } from "../components/Icon";
 import { toast } from "../components/toast";
@@ -45,8 +49,11 @@ export function ManualStep(props: {
   /** The job rolls back: this is a task that undoes a step. */
   undo: boolean;
   canExecute: boolean;
-  /** Completed only on its own page, with its own right: the text says where. */
-  elsewhere?: string;
+  /**
+   * The step of a key rollover that waits for the DS at the parent: it needs `dns.keys`, links
+   * to the DNSSEC tab of the zone (its id, when the job names one) and asks once more.
+   */
+  parent?: { zone: string | null };
   onDone: () => void;
 }) {
   const uid = createUniqueId();
@@ -54,7 +61,9 @@ export function ManualStep(props: {
   const [note, setNote] = createSignal("");
   const [busy, setBusy] = createSignal(false);
   const [error, setError] = createSignal<unknown>(undefined);
+  const [asking, setAsking] = createSignal(false);
   const used = () => noteBytes(note());
+  const may = () => props.canExecute && (!props.parent || mayKeys());
   const over = () => Math.max(0, used() - MAX_NOTE_BYTES);
 
   const submit = async () => {
@@ -73,6 +82,7 @@ export function ManualStep(props: {
       setError(err);
     } finally {
       setBusy(false);
+      setAsking(false);
     }
   };
 
@@ -85,58 +95,66 @@ export function ManualStep(props: {
         {taskText(props.task)}
       </p>
       <Show when={props.deadline}>{(at) => <p class="step-deadline"><Deadline at={at()} /></p>}</Show>
-      <Show when={props.elsewhere}>
-        {(text) => (
-          <p class="help" data-testid="job-step-elsewhere">
-            {text()}
+      <Show when={props.parent}>
+        {(parent) => (
+          <p class="help" data-testid="job-step-parent">
+            {t("dns.dnssec.parent_on_zone")}{" "}
+            <Show when={parent().zone}>
+              {(zone) => (
+                <A href={dnsPaths.zone(zone(), "dnssec")} data-testid="job-step-parent-tab">
+                  {t("dns.dnssec.parent_open_tab")}
+                </A>
+              )}
+            </Show>
           </p>
         )}
       </Show>
-      <Show when={!props.elsewhere}>
-        <div class="field">
-          <label for={`note-${uid}`}>{t("jobs.note.label")}</label>
-          <textarea
-            ref={area}
-            id={`note-${uid}`}
-            class="input"
-            rows={2}
-            value={note()}
-            disabled={!props.canExecute}
-            aria-invalid={over() > 0 ? "true" : undefined}
-            aria-describedby={`note-help-${uid} note-count-${uid}`}
-            data-testid="job-step-note"
-            onInput={(e) => setNote(e.currentTarget.value)}
-          />
-          <div class="note-meta">
-            <span class="help" id={`note-help-${uid}`}>
-              {t("jobs.note.help")}
-            </span>
-            <span class="help num" classList={{ bad: over() > 0 }} id={`note-count-${uid}`} data-testid="job-step-note-count">
-              {t("jobs.note.counter", { used: used(), max: MAX_NOTE_BYTES })}
-            </span>
-          </div>
-          <Show when={over() > 0}>
-            <p class="help bad field-error" role="alert" data-testid="job-step-note-over">
-              <Icon name="alert" size="sm" />
-              <span>{t("jobs.note.over", { over: over() })}</span>
-            </p>
-          </Show>
+      <div class="field">
+        <label for={`note-${uid}`}>{t("jobs.note.label")}</label>
+        <textarea
+          ref={area}
+          id={`note-${uid}`}
+          class="input"
+          rows={2}
+          value={note()}
+          disabled={!may()}
+          aria-invalid={over() > 0 ? "true" : undefined}
+          aria-describedby={`note-help-${uid} note-count-${uid}`}
+          data-testid="job-step-note"
+          onInput={(e) => setNote(e.currentTarget.value)}
+        />
+        <div class="note-meta">
+          <span class="help" id={`note-help-${uid}`}>
+            {t("jobs.note.help")}
+          </span>
+          <span class="help num" classList={{ bad: over() > 0 }} id={`note-count-${uid}`} data-testid="job-step-note-count">
+            {t("jobs.note.counter", { used: used(), max: MAX_NOTE_BYTES })}
+          </span>
         </div>
-        <div class="form-row">
-          <button
-            type="button"
-            class="btn primary"
-            data-testid="job-step-complete"
-            data-index={props.index}
-            disabled={busy() || !props.canExecute}
-            onClick={() => void submit()}
-          >
-            {t("jobs.complete.button")}
-          </button>
-          <Show when={!props.canExecute}>
-            <span class="help">{t("jobs.no_right")}</span>
-          </Show>
-        </div>
+        <Show when={over() > 0}>
+          <p class="help bad field-error" role="alert" data-testid="job-step-note-over">
+            <Icon name="alert" size="sm" />
+            <span>{t("jobs.note.over", { over: over() })}</span>
+          </p>
+        </Show>
+      </div>
+      <div class="form-row">
+        <button
+          type="button"
+          class="btn primary"
+          data-testid="job-step-complete"
+          data-index={props.index}
+          disabled={busy() || !may()}
+          onClick={() => (props.parent && over() === 0 ? setAsking(true) : void submit())}
+        >
+          {t("jobs.complete.button")}
+        </button>
+        <Show when={!may()}>
+          <span class="help">{props.canExecute ? t("dns.dnssec.parent_no_right") : t("jobs.no_right")}</span>
+        </Show>
+      </div>
+      <Show when={asking()}>
+        <ParentDialog undo={props.undo} busy={busy()} onConfirm={() => void submit()} onClose={() => setAsking(false)} />
       </Show>
       <Show when={error()}>
         {(err) => (
@@ -207,7 +225,7 @@ function StepItem(props: {
                 deadline={m().deadline}
                 undo={rollingBack()}
                 canExecute={props.canExecute}
-                elsewhere={props.step.kind === PARENT_STEP ? t("dns.dnssec.parent_on_zone") : undefined}
+                parent={props.step.kind === PARENT_STEP ? { zone: props.detail.job.spec.targets.find((o) => o.kind === "zone")?.id ?? null } : undefined}
                 onDone={props.onChanged}
               />
             )}

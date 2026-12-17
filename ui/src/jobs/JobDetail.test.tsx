@@ -6,6 +6,7 @@ import type { CodedError } from "../api/types";
 import { axeViolations } from "../app/testing/axe";
 import { renderRoute } from "../app/testing/render";
 import { alex, signInAlex } from "../auth/account/testkit";
+import { signInWithRoles } from "../auth/scope-testkit";
 import { setSessionForTest } from "../auth/session";
 import { setLocale } from "../i18n";
 import { cancelJob, resetJobDetails } from "./data";
@@ -340,23 +341,46 @@ describe("a job that rolls back and needs a person to undo a step", () => {
     expect(screen.getByText("Removed the reservation.")).toBeTruthy();
   });
 
-  it("sends a person to the zone for the DS at the parent of a key rollover, with no button here", async () => {
-    const id = createJob({
+  function parentJob(targets: { kind: "zone"; id: string }[]): string {
+    return createJob({
       kind: "dns.dnssec.rollover",
       title: "dns.job.dnssec_rollover",
-      targets: [],
+      targets,
       timeoutSecs: 3600,
       steps: [
         { kind: "dns.dnssec.publish", automatic: true },
         { kind: "dns.dnssec.parent", automatic: false, manual: { instruction: "dns.dnssec.parent_ds", args: { zone: "example.test", ds: "" } } },
       ],
     });
+  }
+
+  it("confirms the DS at the parent of a key rollover here, after asking once more, with the note in the log", async () => {
+    const zone = "0190a5f0-0000-7000-8000-00000000e001";
+    const id = parentJob([{ kind: "zone", id: zone }]);
     await openJob(id);
-    expect(within(step(1)).getByTestId("job-step-elsewhere").textContent).toBe(
-      "This step is confirmed on the DNSSEC tab of the zone, by a person with the right to manage DNS keys.",
-    );
-    expect(within(step(1)).queryByTestId("job-step-complete")).toBeNull();
-    expect(within(step(1)).queryByTestId("job-step-note")).toBeNull();
+    const parent = within(step(1)).getByTestId("job-step-parent");
+    expect(parent.textContent).toContain("This step needs the right to manage DNS keys.");
+    expect(within(parent).getByTestId("job-step-parent-tab").getAttribute("href")).toBe(`/dns/zones/${zone}/dnssec`);
+    type(note(1), "DS at the registrar.");
+    fireEvent.click(within(step(1)).getByTestId("job-step-complete"));
+    const dialog = await screen.findByTestId("dialog-parent-ds");
+    expect(dialog.textContent).toContain("Tenko has not checked the parent zone");
+    expect(dialog.textContent).toContain("bogus");
+    fireEvent.click(within(dialog).getByTestId("confirm-cancel"));
+    expect(step(1).dataset.state).toBe("waiting_for_manual");
+    fireEvent.click(within(step(1)).getByTestId("job-step-complete"));
+    fireEvent.click(within(await screen.findByTestId("dialog-parent-ds")).getByTestId("confirm-ok"));
+    await waitFor(() => expect(step(1).dataset.state).toBe("done"));
+    expect(screen.getByText("DS at the registrar.")).toBeTruthy();
+  });
+
+  it("names the right for the DS at the parent and has no link when the job names no zone", async () => {
+    await signInWithRoles(["operator"]);
+    const id = parentJob([]);
+    await openJob(id);
+    expect(within(step(1)).queryByTestId("job-step-parent-tab")).toBeNull();
+    expect((within(step(1)).getByTestId("job-step-complete") as HTMLButtonElement).disabled).toBe(true);
+    expect(within(step(1)).getByText("Only a person with the right to manage DNS keys, such as an administrator, can confirm this step.")).toBeTruthy();
   });
 
   it("cancels a waiting move at once: there is no task to undo", async () => {

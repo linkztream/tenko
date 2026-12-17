@@ -27,9 +27,14 @@ export function startRollover(id: string, role: KeyRole): Promise<S["DnsJobStart
 /** The step of a KSK or CSK rollover that waits for the new DS at the parent. */
 export const PARENT_STEP = "dns.dnssec.parent";
 
-/** Confirms the DS at the parent (or, in a rollback, that it is gone again); needs `dns.keys`. */
-export function confirmParent(id: string): Promise<S["JobSummary"]> {
-  return api.post("/api/v1/dns/zones/{id}/dnssec/rollover/confirm", { path: { id } });
+/**
+ * Confirms the DS at the parent (or, in a rollback, that it is gone again), with an optional note
+ * for the job's log and the audit trail; needs `dns.keys`.
+ */
+export function confirmParent(id: string, note = ""): Promise<S["JobSummary"]> {
+  const path = { id };
+  if (note.trim() === "") return api.post("/api/v1/dns/zones/{id}/dnssec/rollover/confirm", { path });
+  return api.post("/api/v1/dns/zones/{id}/dnssec/rollover/confirm", { path, body: { note } });
 }
 
 /** Whether the rollover job waits for a person at its parent step: `undo` while it rolls back. */

@@ -5,7 +5,7 @@ import type { JobDetail, JobState, ObjectKind } from "../types";
 import { JOB_STATES } from "../types";
 import { OBJECT_KINDS } from "./audit-store";
 import { requireSession } from "./auth";
-import { db } from "./db";
+import { db, isAdmin } from "./db";
 import { cancelJob, completeJobStep, findJob, jobStore, summarizeJob } from "./job-store";
 import { Problem, Reply, fail, fieldError, ok } from "./reply";
 import { paginate, route } from "./route";
@@ -188,7 +188,8 @@ const completeStep = route("post", "/api/v1/jobs/{id}/steps/{index}/complete", a
   const index = parseIndex(ctx.params.index);
   requireExecute(user.roles);
   const note = parseNote(await ctx.optionalBody());
-  return ok(summarizeJob(completeJobStep(id, index, note)));
+  // The parent step of a key rollover needs `dns.keys`, which the administrator holds.
+  return ok(summarizeJob(completeJobStep(id, index, note, isAdmin(user))));
 });
 
 export const jobRoutes: HttpHandler[] = [listJobs, getJob, cancel, completeStep];

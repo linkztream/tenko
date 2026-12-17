@@ -2476,8 +2476,26 @@
         <segment><source>Only a person with the right to manage DNS keys, such as an administrator, can confirm this step.</source><target>Bara den som har rätt att hantera DNS-nycklar, till exempel en administratör, kan bekräfta det här steget.</target></segment>
       </unit>
       <unit id="dns.dnssec.parent_on_zone">
-        <notes><note category="description">Shown on a job's step that waits for the DS at the parent zone, instead of the button that marks it done.</note></notes>
-        <segment><source>This step is confirmed on the DNSSEC tab of the zone, by a person with the right to manage DNS keys.</source><target>Det här steget bekräftas på zonens DNSSEC-flik, av den som har rätt att hantera DNS-nycklar.</target></segment>
+        <notes><note category="description">Shown on a job's step that waits for the DS at the parent zone, above the note and the button that marks it done.</note></notes>
+        <segment><source>This step needs the right to manage DNS keys. Confirm it only once the parent zone serves the new DS records.</source><target>Det här steget kräver rätten att hantera DNS-nycklar. Bekräfta det först när föräldrazonen svarar med de nya DS-posterna.</target></segment>
+      </unit>
+      <unit id="dns.dnssec.parent_open_tab">
+        <notes><note category="description">Link from a job's step to the DNSSEC tab of the zone the job rolls the keys of.</note></notes>
+        <segment><source>Open the DNSSEC tab of the zone</source><target>Öppna zonens DNSSEC-flik</target></segment>
+      </unit>
+      <unit id="dns.dnssec.parent_ask_title">
+        <notes><note category="description">Title of the dialog that asks once more before the DS at the parent is confirmed.</note></notes>
+        <segment><source>Does the parent zone serve the new DS?</source><target>Svarar föräldrazonen med den nya DS-posten?</target></segment>
+      </unit>
+      <unit id="dns.dnssec.parent_ask_body">
+        <segment><source>Tenko has not checked the parent zone: it takes your word. Next, the new key becomes the only key that signs the zone. If the parent does not serve the new DS yet, resolvers that validate will reject the zone as bogus once the old key is gone.</source><target>Tenko har inte kontrollerat föräldrazonen, utan litar på ditt besked. Sedan blir den nya nyckeln den enda som signerar zonen. Om föräldrazonen ännu inte svarar med den nya DS-posten kommer validerande resolvrar att avvisa zonen som felaktig (bogus) när den gamla nyckeln är borta.</target></segment>
+      </unit>
+      <unit id="dns.dnssec.parent_ask_title_undo">
+        <notes><note category="description">Title of the dialog that asks once more before the removal of the new DS from the parent is confirmed.</note></notes>
+        <segment><source>Is the new DS gone from the parent zone?</source><target>Är den nya DS-posten borta från föräldrazonen?</target></segment>
+      </unit>
+      <unit id="dns.dnssec.parent_ask_body_undo">
+        <segment><source>Tenko has not checked the parent zone: it takes your word. Next, the rollback removes the new key. If the parent serves only the new DS, resolvers that validate will reject the zone as bogus once the new key is gone.</source><target>Tenko har inte kontrollerat föräldrazonen, utan litar på ditt besked. Sedan tar tillbakarullningen bort den nya nyckeln. Om föräldrazonen bara svarar med den nya DS-posten kommer validerande resolvrar att avvisa zonen som felaktig (bogus) när den nya nyckeln är borta.</target></segment>
       </unit>
       <unit id="dns.dnssec.finding.clock_skew">
         <segment><source>The controller's clock went back</source><target>Kontrollerns klocka har gått bakåt</target></segment>
