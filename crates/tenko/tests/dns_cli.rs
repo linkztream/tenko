@@ -542,7 +542,7 @@ fn access_lists_and_keys() {
     server.stop().assert_graceful_shutdown();
 }
 
-//// A zone's signing changes only in an interactive session: the client's API token is
+/// A zone's signing changes only in an interactive session: the client's API token is
 /// refused end to end, although its owner, the administrator, has `dns.keys`, and the zone
 /// keeps its policy. `confirm` posts to the zone's confirm route, which takes the token, and
 /// says why it refuses when no rollover waits for the parent.
