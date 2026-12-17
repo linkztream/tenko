@@ -59,25 +59,32 @@ const TITLE: &str = "jobs.title.migrate.takeover.restore";
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct Params {}
 
+/// The caller's right to change a scope of the window: its prefix, or none for a record whose
+/// network has no prefix. An error refuses the restore with it.
+pub type Allowed<'a> = dyn Fn(Option<PrefixId>) -> Result<(), CodedError> + Send + Sync + 'a;
+
 /// Submits the restore of the window of the `silencing` takeover record `id`, under the start
 /// lock, so a start or another restore sees it. None when the record is not `silencing`.
+/// `allowed` judges every scope the job would target before any other answer.
 ///
 /// # Errors
 ///
-/// 409 `migrate.takeover.running` (`reason=job`, `job`, `scope`) while a job of the window is
-/// not final or an open takeover, revert or restore job targets a scope of the window; 404
-/// `dhcp.scope.not_found` for a record whose job is gone and whose network has no prefix in
-/// the default VRF; a job record of the window not final that does not decode, as the
-/// store's codec error; the engine's and the store's errors.
+/// `allowed`'s error for a scope of the window; 409 `migrate.takeover.running` (`reason=job`,
+/// `job`, `scope`) while a job of the window is not final or an open takeover, revert or
+/// restore job targets a scope of the window; 404 `dhcp.scope.not_found` for a record whose
+/// job is gone and whose network has no prefix in the default VRF; a job record of the window
+/// not final that does not decode, as the store's codec error; the engine's and the store's
+/// errors.
 pub async fn submit(
     engine: &JobEngine,
     cx: &RequestCtx,
     id: TakeoverId,
+    allowed: &Allowed<'_>,
 ) -> Result<Option<JobId>, CodedError> {
     let _one = START_LOCK.lock().await;
     let store = |error: StoreError| error.to_coded_error();
     let view = (engine.store().read(ReadConsistency::Linearizable).await).map_err(store)?;
-    let Some(spec) = plan(view.as_ref(), id).map_err(|error| match error {
+    let Some(spec) = plan(view.as_ref(), id, allowed).map_err(|error| match error {
         Refusal::Coded(error) => error,
         Refusal::Store(error) => store(error),
     })?
@@ -106,7 +113,12 @@ impl From<StoreError> for Refusal {
 }
 
 /// The spec of the restore of `id`'s window in `view`, or none when `id` is not `silencing`.
-fn plan(view: &dyn ReadView, id: TakeoverId) -> Result<Option<JobSpec>, Refusal> {
+/// Every scope it would target passes `allowed` before a refusal that names one.
+fn plan(
+    view: &dyn ReadView,
+    id: TakeoverId,
+    allowed: &Allowed<'_>,
+) -> Result<Option<JobSpec>, Refusal> {
     let Some((row, _)) = view.get_typed(&TAKEOVERS, &id)? else {
         return Ok(None);
     };
@@ -120,26 +132,40 @@ fn plan(view: &dyn ReadView, id: TakeoverId) -> Result<Option<JobSpec>, Refusal>
             && other.silencing_at == row.silencing_at
     });
     let mut targets: Vec<ObjectRef> = Vec::new();
+    // The first refusal in the window's order, answered once every scope passed `allowed`.
+    let mut refused: Option<Refusal> = None;
     for member in window {
-        if open(view, member.job)? {
+        if refused.is_none() && open(view, member.job)? {
             // Decoded as every guard decodes a hit: a record that does not decode refuses.
-            view.get_typed(&JOBS, &member.job)?;
-            return Err(Refusal::Coded(running(member.scope, member.job)));
+            refused = Some(match view.get_typed(&JOBS, &member.job) {
+                Ok(_) => Refusal::Coded(running(member.scope, member.job)),
+                Err(error) => Refusal::Store(error),
+            });
         }
+        // The record's own scope, whatever its job targets.
+        let prefix = by_network(view, member.scope)?;
+        allowed(prefix).map_err(Refusal::Coded)?;
         let raw = view.get(JOBS.name(), &JOBS.key(&member.job))?;
         let decoded = raw.and_then(|raw| JOBS.decode(&raw.value).ok());
-        let own = match decoded {
-            Some(job) => job.spec.targets,
-            None => vec![ObjectRef::from(
-                by_network(view, member.scope)?
-                    .ok_or_else(|| Refusal::Coded(no_prefix(member.scope)))?,
-            )],
+        let own = match (decoded, prefix) {
+            (Some(job), _) => job.spec.targets,
+            (None, Some(prefix)) => vec![ObjectRef::from(prefix)],
+            (None, None) => {
+                refused.get_or_insert(Refusal::Coded(no_prefix(member.scope)));
+                Vec::new()
+            }
         };
         for target in own {
             if !targets.contains(&target) {
                 targets.push(target);
             }
         }
+    }
+    for target in targets.iter().filter(|t| t.kind == ObjectKind::Prefix) {
+        allowed(Some(PrefixId::from_uuid(target.id))).map_err(Refusal::Coded)?;
+    }
+    if let Some(refused) = refused {
+        return Err(refused);
     }
     for target in targets.iter().filter(|t| t.kind == ObjectKind::Prefix) {
         let prefix = PrefixId::from_uuid(target.id);

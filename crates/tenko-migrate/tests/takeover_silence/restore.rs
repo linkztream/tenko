@@ -69,7 +69,7 @@ async fn failed() -> (Lab, Vec<(String, Vec<u8>, Vec<u8>)>) {
 impl Lab {
     async fn submit_restore(&self, k: usize) -> Result<Option<JobId>, CodedError> {
         let id = TakeoverId::for_job(self.jobs[k]);
-        restore::submit(&self.engine, &self.cx(), id).await
+        restore::submit(&self.engine, &self.cx(), id, &|_| Ok(())).await
     }
 
     /// The restore job submitted for scope 1's record.

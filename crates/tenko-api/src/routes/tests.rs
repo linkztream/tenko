@@ -361,6 +361,18 @@ async fn served_parts() -> (
     axum::Router,
     Arc<tenko_migrate::mirror::MirrorService>,
 ) {
+    served_parts_over(|authorizer| authorizer).await
+}
+
+/// As [`served_parts`], with the server's authorizer passed through `over`.
+async fn served_parts_over(
+    over: impl FnOnce(Arc<dyn tenko_core::Authorizer>) -> Arc<dyn tenko_core::Authorizer>,
+) -> (
+    TestEnv,
+    String,
+    axum::Router,
+    Arc<tenko_migrate::mirror::MirrorService>,
+) {
     use tenko_cluster::ca::{TlsMode, TlsPolicy, TlsService};
     let env = TestEnv::new().await;
     env.clock.set(Timestamp::now());
@@ -380,7 +392,7 @@ async fn served_parts() -> (
     let mut state = crate::state::AppState::new(env.store.clone());
     let authenticator: Arc<dyn tenko_core::Authenticator> = env.service.clone();
     state.auth = Some(authenticator);
-    state.authorizer = Some(env.service.authorizer());
+    state.authorizer = Some(over(env.service.authorizer()));
     let http = crate::middleware::HttpConfig {
         rate_limit: crate::middleware::RateLimitConfig {
             enabled: false,

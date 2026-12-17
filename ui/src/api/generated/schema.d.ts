@@ -4329,7 +4329,7 @@ export interface paths {
         put?: never;
         /**
          * Revert a takeover
-         * @description Scope: `migrate.write` and `dhcp.write` on the takeover's scope, a person's interactive session; a takeover script's delegated session is refused (`auth.delegation.refused`, `params.reason` `unlisted`). The person confirms by typing the takeover's run in `confirm`. For a takeover still `silencing` whose job has ended (its rollback failed), it starts one job of kind `migrate.takeover.restore` for every `silencing` takeover of the same window (the same run and `silencing_at`): the job puts back the lease rows and records the takeover jobs changed and ends each takeover `rolled_back`, and while it runs it holds their scopes and zones as a takeover job does. If the job fails, its error says why and the takeovers stay `silencing`; a new request starts a new job, which goes on from what is left. The revert of a committed takeover is not built yet: a request for a takeover in any other state answers 501, as does a node without the takeover job's steps (the DHCP and DNS modules).
+         * @description Scope: `migrate.write` and `dhcp.write` on the takeover's scope, a person's interactive session; a takeover script's delegated session is refused (`auth.delegation.refused`, `params.reason` `unlisted`). The person confirms by typing the takeover's run in `confirm`. For a takeover still `silencing` whose job has ended (its rollback failed), it starts one job of kind `migrate.takeover.restore` for every `silencing` takeover of the same window (the same run and `silencing_at`): the job puts back the lease rows and records the takeover jobs changed and ends each takeover `rolled_back`, and while it runs it holds their scopes and zones as a takeover job does. If the job fails, its error says why and the takeovers stay `silencing`; a new request starts a new job, which goes on from what is left. The person needs `dhcp.write` on the scope of every takeover of that window too; without it the request is refused with 403 and names none of the other scopes. The revert of a committed takeover is not built yet: a request for a takeover in any other state answers 501. A node with the DHCP or the DNS module off answers 501 with `params.reason` `modules`.
          */
         post: operations["revert_takeover"];
         delete?: never;
@@ -47904,7 +47904,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
-            /** @description The principal lacks the scope `migrate.write` or `dhcp.write` on the scope, a token was used, or a takeover script's delegated session (`auth.delegation.refused`) */
+            /** @description The principal lacks the scope `migrate.write`, or `dhcp.write` on the scope or on a scope of the window it restores, a token was used, or a takeover script's delegated session (`auth.delegation.refused`) */
             403: {
                 headers: {
                     [name: string]: unknown;
@@ -47931,7 +47931,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
-            /** @description The revert of a takeover that is not `silencing` is not built yet, or the takeover job's steps do not run on this node (`sys.not_implemented`) */
+            /** @description The revert of a takeover that is not `silencing` is not built yet, or the DHCP or the DNS module is off on this node, so the takeover job's steps do not run (`sys.not_implemented`, `params.reason` `modules`) */
             501: {
                 headers: {
                     [name: string]: unknown;

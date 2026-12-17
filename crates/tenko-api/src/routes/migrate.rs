@@ -1235,7 +1235,7 @@ pub struct RevertAccepted {
     tag = "migrate",
     operation_id = "revert_takeover",
     summary = "Revert a takeover",
-    description = "Scope: `migrate.write` and `dhcp.write` on the takeover's scope, a person's interactive session; a takeover script's delegated session is refused (`auth.delegation.refused`, `params.reason` `unlisted`). The person confirms by typing the takeover's run in `confirm`. For a takeover still `silencing` whose job has ended (its rollback failed), it starts one job of kind `migrate.takeover.restore` for every `silencing` takeover of the same window (the same run and `silencing_at`): the job puts back the lease rows and records the takeover jobs changed and ends each takeover `rolled_back`, and while it runs it holds their scopes and zones as a takeover job does. If the job fails, its error says why and the takeovers stay `silencing`; a new request starts a new job, which goes on from what is left. The revert of a committed takeover is not built yet: a request for a takeover in any other state answers 501, as does a node without the takeover job's steps (the DHCP and DNS modules).",
+    description = "Scope: `migrate.write` and `dhcp.write` on the takeover's scope, a person's interactive session; a takeover script's delegated session is refused (`auth.delegation.refused`, `params.reason` `unlisted`). The person confirms by typing the takeover's run in `confirm`. For a takeover still `silencing` whose job has ended (its rollback failed), it starts one job of kind `migrate.takeover.restore` for every `silencing` takeover of the same window (the same run and `silencing_at`): the job puts back the lease rows and records the takeover jobs changed and ends each takeover `rolled_back`, and while it runs it holds their scopes and zones as a takeover job does. If the job fails, its error says why and the takeovers stay `silencing`; a new request starts a new job, which goes on from what is left. The person needs `dhcp.write` on the scope of every takeover of that window too; without it the request is refused with 403 and names none of the other scopes. The revert of a committed takeover is not built yet: a request for a takeover in any other state answers 501. A node with the DHCP or the DNS module off answers 501 with `params.reason` `modules`.",
     params(("id" = String, Path, description = "Takeover identifier (UUID)")),
     request_body(content = RevertRequest, content_type = "application/json"),
     security(("session" = [])),
@@ -1243,10 +1243,10 @@ pub struct RevertAccepted {
         (status = 202, description = "The restore job was started", body = RevertAccepted),
         (status = 400, description = "The request is malformed, or `confirm` is not the takeover's run (`sys.invalid_request`, `params.field` `confirm`)", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 401, description = "No valid session", body = ProblemDetails, content_type = "application/problem+json"),
-        (status = 403, description = "The principal lacks the scope `migrate.write` or `dhcp.write` on the scope, a token was used, or a takeover script's delegated session (`auth.delegation.refused`)", body = ProblemDetails, content_type = "application/problem+json"),
+        (status = 403, description = "The principal lacks the scope `migrate.write`, or `dhcp.write` on the scope or on a scope of the window it restores, a token was used, or a takeover script's delegated session (`auth.delegation.refused`)", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 404, description = "No such takeover (`migrate.takeover.not_found`); a takeover of the window whose job record is gone and whose network has no prefix in the default VRF (`dhcp.scope.not_found`, `params.prefix`)", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 409, description = "A job of the window has not ended, or an open takeover, revert or restore job holds a scope of the window (`migrate.takeover.running`, `params.reason` `job`, `params.job`, `params.scope`); nothing is started", body = ProblemDetails, content_type = "application/problem+json"),
-        (status = 501, description = "The revert of a takeover that is not `silencing` is not built yet, or the takeover job's steps do not run on this node (`sys.not_implemented`)", body = ProblemDetails, content_type = "application/problem+json")
+        (status = 501, description = "The revert of a takeover that is not `silencing` is not built yet, or the DHCP or the DNS module is off on this node, so the takeover job's steps do not run (`sys.not_implemented`, `params.reason` `modules`)", body = ProblemDetails, content_type = "application/problem+json")
     )
 )]
 async fn revert_takeover(
@@ -1272,9 +1272,26 @@ async fn revert_takeover(
     }
     // The steps are registered with the calls: without them the job could not run.
     let (Some(Extension(engine)), Some(_)) = (engine, calls) else {
-        return Err(not_implemented(route.0, route.1));
+        let mut off = not_implemented(route.0, route.1).coded_error().clone();
+        off.detail =
+            "the DHCP and DNS modules are off on this node: turn both on to restore the takeover"
+                .to_owned();
+        return Err(ApiError::from_coded_error(
+            off.with_param("reason", "modules"),
+        ));
     };
-    match restore::submit(&engine, &cx, id).await {
+    // The window's every scope, judged as the `{id}` row's: a refusal names none of them.
+    let allowed = |prefix: Option<PrefixId>| {
+        let object = prefix.map_or(NO_SCOPE, scope_object);
+        app.authorize(&cx.principal, Action::Update, &object)
+            .map_err(|denied| {
+                let mut denied = denied.coded_error().clone();
+                denied.detail =
+                    "the takeover's window holds a scope outside your rights".to_owned();
+                denied
+            })
+    };
+    match restore::submit(&engine, &cx, id, &allowed).await {
         Ok(Some(job)) => Ok((StatusCode::ACCEPTED, Json(RevertAccepted { job })).into_response()),
         // Restored meanwhile: what follows is the revert's, not built yet.
         Ok(None) => Err(not_implemented(route.0, route.1)),
@@ -1301,6 +1318,11 @@ fn row_prefix(
         .filter(|target| target.kind == ObjectKind::Prefix)
         .map(|target| PrefixId::from_uuid(target.id)))
 }
+
+/// A scope no grant reaches, for a takeover whose network has no prefix: only a global right
+/// covers it.
+const NO_SCOPE: tenko_core::ObjectRef =
+    tenko_core::ObjectRef::new(ObjectKind::DhcpScope, uuid::Uuid::nil());
 
 /// The object of the scope's right, as a scoped grant reaches it; every scope without a prefix.
 fn scope_of_row(prefix: Option<PrefixId>) -> tenko_core::ObjectRef {

@@ -1254,7 +1254,8 @@ async fn a_restored_stuck_row_moves_from_stuck_to_rolled_back() {
     lab.at(secs(notice.silencing_at, 120));
     assert_eq!(lab.case(BS, Some(cases::STUCK)).await.len(), 1);
     let id = TakeoverId::for_job(lab.jobs[0]);
-    let restore = tenko_migrate::takeover::restore::submit(&lab.engine, &lab.cx(), id).await;
+    let restore =
+        tenko_migrate::takeover::restore::submit(&lab.engine, &lab.cx(), id, &|_| Ok(())).await;
     let restore = restore.expect("submitted").expect("a job");
     let done = lab.engine.drive_once(restore).await.expect("driven");
     assert_eq!(done.state, JobState::Succeeded, "{:?}", done.error);

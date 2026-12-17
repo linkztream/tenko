@@ -63,7 +63,15 @@ struct World {
 
 impl World {
     async fn new(n: usize) -> Self {
-        let (env, admin, bare, mirrors) = served_parts().await;
+        Self::over(n, |authorizer| authorizer).await
+    }
+
+    /// As [`World::new`], with the server's authorizer passed through `over`.
+    async fn over(
+        n: usize,
+        over: impl FnOnce(Arc<dyn tenko_core::Authorizer>) -> Arc<dyn tenko_core::Authorizer>,
+    ) -> Self {
+        let (env, admin, bare, mirrors) = served_parts_over(over).await;
         set_format(&env, WINDOWS_KEY_FORMAT).await;
         let mut plan = tenko_auth::testing::approval::plan();
         plan["scopes"] = (0..n).map(|k| json!(net(n, k))).collect();
@@ -832,5 +840,157 @@ async fn without_the_takeover_steps_a_silencing_record_answers_501() {
     let jobs = world.job_count().await;
     let reply = world.revert_on(&world.bare, &b).await;
     reply.assert_problem(501, "sys.not_implemented");
+    assert_eq!(world.job_count().await, jobs);
+}
+
+/// Fabricated: the server's authorizer, but `Update` on the objects in `denied` is out of
+/// scope, as for a person whose grant covers every other scope.
+struct Narrowed {
+    inner: Arc<dyn tenko_core::Authorizer>,
+    denied: Arc<std::sync::Mutex<Vec<tenko_core::ObjectRef>>>,
+}
+
+impl tenko_core::Authorizer for Narrowed {
+    fn check(
+        &self,
+        principal: &Principal,
+        action: tenko_core::Action,
+        object: &tenko_core::ObjectRef,
+    ) -> Result<(), tenko_core::Denied> {
+        let denied = self
+            .denied
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if action == tenko_core::Action::Update && denied.contains(object) {
+            return Err(tenko_core::Denied {
+                action,
+                object: *object,
+                reason: tenko_core::DenyReason::OutOfScope,
+            });
+        }
+        self.inner.check(principal, action, object)
+    }
+
+    fn scope(
+        &self,
+        principal: &Principal,
+        action: tenko_core::Action,
+        kind: tenko_core::ObjectKind,
+    ) -> tenko_core::ScopeFilter {
+        self.inner.scope(principal, action, kind)
+    }
+}
+
+/// A person with `dhcp.write` on scope A of the window only reverts A's record: refused 403
+/// as for a scope without rights, nothing written, and the answer names nothing of scope B,
+/// also when B's job has not ended (409 without the check) or B's network has no prefix (404
+/// without it). With the right on B as well, the same request is accepted.
+#[tokio::test]
+async fn a_person_without_the_right_on_every_scope_of_the_window_is_refused() {
+    for case in ["both silencing", "window job", "no prefix"] {
+        let denied = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let held = Arc::clone(&denied);
+        let world = World::over(2, move |inner| {
+            Arc::new(Narrowed {
+                inner,
+                denied: held,
+            })
+        })
+        .await;
+        let at = Timestamp::now();
+        let admin = (world
+            .env
+            .ctx_for(&tenko_core::Credentials::Session(world.admin.clone())))
+        .await
+        .expect("the administrator");
+        // A's job ended and targeted A's prefix, so the record's own check is A's.
+        let ended = world
+            .submit(tenko_core::migrate::jobs::TAKEOVER, &admin)
+            .await;
+        world.engine.cancel(ended, &admin).await.expect("cancel");
+        let job = world.engine.drive_once(ended).await.expect("driven");
+        assert!(job.state.is_terminal(), "setup: {:?}", job.state);
+        let mut job = (world.view().await.get_typed(&JOBS, &ended))
+            .expect("read")
+            .expect("the job")
+            .0;
+        job.spec.targets = vec![world.prefix(0).await];
+        world
+            .write(|batch| {
+                batch.put_typed(&JOBS, &ended, &job).expect("encode");
+            })
+            .await;
+        let mut a = record(&world, 0, TakeoverState::Silencing, at, world.run);
+        a.job = ended;
+        a.id = TakeoverId::for_job(ended);
+        let mut b = record(&world, 1, TakeoverState::Silencing, at, world.run);
+        match case {
+            "window job" => {
+                let open = world
+                    .submit(tenko_core::migrate::jobs::TAKEOVER, &admin)
+                    .await;
+                b.job = open;
+                b.id = TakeoverId::for_job(open);
+            }
+            "no prefix" => b.scope = "203.0.113.0/24".parse().expect("a network"),
+            _ => {}
+        }
+        world.put_records(&[&a, &b]).await;
+        let prefix_b = world.prefix(1).await;
+        let scope_b = tenko_core::ObjectRef::new(tenko_core::ObjectKind::DhcpScope, prefix_b.id);
+        // A scope without a prefix is reached by no grant: only a global right covers it.
+        let nowhere =
+            tenko_core::ObjectRef::new(tenko_core::ObjectKind::DhcpScope, uuid::Uuid::nil());
+        (denied
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner))
+        .extend([scope_b, nowhere]);
+        let (jobs, revision) = (world.job_count().await, world.view().await.revision());
+        let reply = world.revert_on(&world.app, &a).await;
+        reply.assert_problem(403, "auth.out_of_scope");
+        assert_eq!(world.job_count().await, jobs, "{case}: no job");
+        assert_eq!(
+            world.view().await.revision(),
+            revision,
+            "{case}: nothing written"
+        );
+        let text = reply.body.to_string();
+        for named in [
+            b.scope.to_string(),
+            b.job.to_string(),
+            prefix_b.id.to_string(),
+        ] {
+            assert!(!text.contains(&named), "{case}: {named} in {text}");
+        }
+        if case == "both silencing" {
+            (denied
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner))
+            .clear();
+            let reply = world.revert_on(&world.app, &a).await;
+            reply.assert_status(202);
+        }
+    }
+}
+
+/// Without the DHCP or the DNS module the restore's answer says so: 501 with
+/// `params.reason` `modules`, and nothing starts.
+#[tokio::test]
+async fn without_the_modules_the_answer_names_them() {
+    let world = World::new(2).await;
+    let b = record(
+        &world,
+        1,
+        TakeoverState::Silencing,
+        Timestamp::now(),
+        world.run,
+    );
+    world.put_records(&[&b]).await;
+    let jobs = world.job_count().await;
+    let reply = world.revert_on(&world.bare, &b).await;
+    reply.assert_problem(501, "sys.not_implemented");
+    assert_eq!(reply.body["params"]["reason"], "modules", "{}", reply.body);
+    let detail = reply.body["detail"].as_str().expect("a detail");
+    assert!(detail.contains("modules are off"), "{detail}");
     assert_eq!(world.job_count().await, jobs);
 }
