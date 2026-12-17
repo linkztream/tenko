@@ -68,8 +68,7 @@ use tenko_core::{
 };
 use tenko_ipam::scope::ScopeIndex;
 use tenko_jobs::{
-    DNSSEC_PARENT, JobDetail, JobEngine, JobError, JobKind, JobPage, JobQuery, JobState,
-    JobSummary, StepError,
+    DNSSEC_PARENT, JobDetail, JobEngine, JobKind, JobPage, JobQuery, JobState, JobSummary,
     model::GroupKey,
     query::{JobFilter, list_filtered},
 };
@@ -564,19 +563,7 @@ async fn complete_job_step(
             Err(denied) => return Err(denied.into()),
         }
     }
-    match engine.complete_manual(id, index, request.note, &cx).await {
-        Err(JobError::Step(StepError::Coded(mut error)))
-            if parent && error.code == "jobs.step.reserved" =>
-        {
-            error.detail = format!(
-                "step {index} of job {id} confirms the DS at the parent and needs the right \
-                 dns.keys: a person who has it completes it here; the zone's DNSSEC tab and \
-                 `tenko dns dnssec confirm` find it while the zone names this rollover"
-            );
-            return Err(JobError::Step(StepError::Coded(error)).into());
-        }
-        result => result?,
-    }
+    engine.complete_manual(id, index, request.note, &cx).await?;
     let job = engine.job(id).await?;
     Ok(Json(JobSummary::from(&job)))
 }
@@ -605,7 +592,7 @@ pub(crate) async fn complete_parent(
     cx: &RequestCtx,
 ) -> Result<JobSummary, ApiError> {
     engine
-        .complete_reserved(job, index, &DNSSEC_PARENT, note, cx)
+        .complete_reserved(job, index, Some(&DNSSEC_PARENT), note, cx)
         .await?;
     Ok(JobSummary::from(&engine.job(job).await?))
 }

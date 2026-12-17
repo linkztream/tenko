@@ -869,32 +869,19 @@ impl JobEngine {
         note: Option<String>,
         cx: &RequestCtx,
     ) -> Result<(), JobError> {
-        self.complete_task(id, step, None, note, cx).await
+        self.complete_reserved(id, step, None, note, cx).await
     }
 
-    /// [`JobEngine::complete_manual`] for the own route of a
-    /// [reserved](crate::manual::RESERVED) kind: the step must be of `kind`, and its task or
-    /// undo task is completed although the generic completion refuses it. The caller has
+    /// [`JobEngine::complete_manual`], and with `own` for the own route of a
+    /// [reserved](crate::manual::RESERVED) kind: the step must be of that kind, and its task
+    /// or undo task is completed although the generic completion refuses it. The caller has
     /// checked the right that the kind is reserved for.
     ///
     /// # Errors
     ///
     /// As [`JobEngine::complete_manual`], and [`JobError::InvalidTransition`] for a step of
-    /// another kind or a `kind` that is not reserved.
+    /// another kind than `own` or an `own` that is not reserved.
     pub async fn complete_reserved(
-        &self,
-        id: JobId,
-        step: u16,
-        kind: &StepKind,
-        note: Option<String>,
-        cx: &RequestCtx,
-    ) -> Result<(), JobError> {
-        self.complete_task(id, step, Some(kind), note, cx).await
-    }
-
-    /// Completes a manual task or undo task; `own` names the reserved kind the caller's own
-    /// route completes, `None` for the generic completion.
-    async fn complete_task(
         &self,
         id: JobId,
         step: u16,

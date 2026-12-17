@@ -692,12 +692,18 @@ async fn the_parent_step_is_refused_by_the_generic_completion() {
     assert_eq!(t.engine.job(a).await.expect("job").state, JobState::Waiting);
     let error = t
         .engine
-        .complete_reserved(a, 0, &TAKEOVER_SILENCE, None, &t.ctx())
+        .complete_reserved(a, 0, Some(&TAKEOVER_SILENCE), None, &t.ctx())
         .await
         .expect_err("another kind");
     assert_eq!(code(&error), "jobs.invalid_transition");
     t.engine
-        .complete_reserved(a, 0, &DNSSEC_PARENT, Some("DS seen".to_owned()), &t.ctx())
+        .complete_reserved(
+            a,
+            0,
+            Some(&DNSSEC_PARENT),
+            Some("DS seen".to_owned()),
+            &t.ctx(),
+        )
         .await
         .expect("the own route");
     let job = t.engine.drive_once(a).await.expect("drive");
@@ -722,7 +728,7 @@ async fn the_parent_steps_undo_task_is_reserved_too() {
     assert_eq!(code(&error), "jobs.step.reserved");
     assert_eq!(t.revision(), before, "nothing written");
     t.engine
-        .complete_reserved(a, 0, &DNSSEC_PARENT, None, &t.ctx())
+        .complete_reserved(a, 0, Some(&DNSSEC_PARENT), None, &t.ctx())
         .await
         .expect("the own route");
     let job = t.engine.drive_once(a).await.expect("drive");

@@ -531,8 +531,8 @@ async fn a_changed_policy_waits_for_a_running_rollover() {
     assert_eq!(reply.body["dnssec"]["mode"], "off");
 }
 
-/// The jobs route refuses the parent step without `dns.keys`, naming where it is confirmed,
-/// and leaves the job as it was; with the right it completes the step as the confirm route
+/// The jobs route refuses the parent step without `dns.keys` (`jobs.step.reserved`, as every
+/// reserved step) and leaves the job as it was; with the right it completes the step as the confirm route
 /// does.
 #[tokio::test]
 async fn the_jobs_route_completes_the_parent_step_only_with_the_key_right() {
@@ -544,10 +544,6 @@ async fn the_jobs_route_completes_the_parent_step_only_with_the_key_right() {
     let complete = format!("/jobs/{job}/steps/0/complete");
     let refused = send(&operator, "POST", &complete, None).await;
     refused.assert_problem(409, "jobs.step.reserved");
-    let detail = refused.body["detail"].as_str().expect("detail");
-    assert!(detail.contains("dns.keys"), "{detail}");
-    assert!(detail.contains("DNSSEC tab"), "{detail}");
-    assert!(detail.contains("tenko dns dnssec confirm"), "{detail}");
     assert_eq!(lab.job_state(job).await, JobState::Waiting);
     send(&administrator, "POST", &complete, None)
         .await
