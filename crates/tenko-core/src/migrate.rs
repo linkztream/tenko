@@ -750,7 +750,9 @@ pub mod codes {
     /// A job or takeover row of the window is not where the notice or the silence call
     /// needs it: every job of the run's window waiting at its silence step without a cancel,
     /// and for the silence call every row `silencing` with its deadline set (409); or the
-    /// commit met a row someone changed (`reason=changed`). Params: `id`, `state`.
+    /// commit met a row someone changed (`reason=changed`); or a lease page of a takeover row
+    /// that does not govern its scope as `reverted` with Tenko's scope switched off
+    /// (`reason=not_reverted`). Params: `id`, `state`.
     pub const TAKEOVER_STATE: &str = "migrate.takeover.state";
     /// A lease the adoption step wrote that the newest pushes no longer hold ends more than
     /// 60 s after the silence call (409). Params: `count`, `addresses`.
