@@ -64,7 +64,7 @@ shows the mode, the serial last signed, the earliest expiry, the next renewal, t
 
 `tenko dns dnssec disable example.test` turns signing off.
 
-The policy is a zone setting, so changing it needs `dns.write`; the rollover needs `dns.keys` (administrators).
+The policy decides which keys sign the zone and whether the DS at the parent still matches, so changing it is an action on the keys: a `PATCH` whose `dnssec` differs from the stored policy in any field needs `dns.keys` (administrators) in an interactive session, as the key routes do, and an API token is refused, also an administrator's. A person with `dns.write` only gets 403 `auth.forbidden` and the zone stays as it was; a `PATCH` without `dnssec`, or with the stored policy unchanged, still needs only `dns.write`. While a key rollover of the zone runs, a changed policy answers 409 `dns.dnssec.rollover_running` naming the job, also for an administrator: turning signing off would retire every key under the running job. Wait for the job or cancel it first. Creating a zone with a `dnssec` policy needs `dns.write`, as before. The rollover needs `dns.keys`.
 
 ## 3. The DS at the parent
 
@@ -84,12 +84,20 @@ starts the job `dns.dnssec.rollover` (`POST /api/v1/dns/zones/{id}/dnssec/rollov
 |---|---|---|
 | `dns.dnssec.publish` | A new ZSK is generated and published; it signs nothing yet | A new key is generated and published; it signs the DNSKEY set beside the old one, and CDS and CDNSKEY list both |
 | `dns.dnssec.wait` | The DNSKEY TTL (the zone's SOA TTL) and the propagation delay | The same |
-| `dns.dnssec.parent` | | A person puts the new DS at the parent and confirms the step under Jobs, once the parent serves it and the old DS has had its TTL |
+| `dns.dnssec.parent` | | A person puts the new DS at the parent and confirms it (below), once the parent serves it and the old DS has had its TTL |
 | `dns.dnssec.activate` | The new ZSK signs the zone (a full pass) and the old one is retired | The new key takes over; CDS and CDNSKEY list it alone |
 | `dns.dnssec.wait` | The largest TTL of the zone and the propagation delay | The same |
 | `dns.dnssec.retire` | The old ZSK leaves the DNSKEY set and the vault | The old key leaves the DNSKEY set and the vault |
 
 The propagation delay is the SOA refresh, at most an hour, when the zone has secondaries (a transfer access list or NOTIFY targets), else nothing. With the default SOA TTL of 3,600 s a ZSK rollover takes about two hours plus the largest TTL of the zone. Every step and key change is audited (`dns.dnssec.rollover`, `dns.dnssec.key_state`). Steps run again safely after a restart or a change of leader: each reads where the rollover stands and a wait sleeps only what is left. A job that fails before its new key signed removes that key again.
+
+The confirmation of the DS at the parent needs `dns.keys`, because the next step makes the new key the only one and a DS that is not at the parent then makes the zone bogus:
+
+```bash
+tenko dns dnssec confirm example.test --note "DS published at the registrar"
+```
+
+posts `POST /api/v1/dns/zones/{id}/dnssec/rollover/confirm` (the body is empty or `{"note": "..."}`; the note is kept in the job's log and its audit record) and answers the job. The confirm button of the DNSSEC tab does the same; a person without `dns.keys` sees it disabled, with the reason. The generic completion of a job step (`POST /api/v1/jobs/{id}/steps/{index}/complete`) refuses this step with 409 `jobs.step.reserved`, whoever asks. When the rollover rolls back after the confirmation, it waits for a person to remove the new DS from the parent again; that undo task is confirmed through the same route and needs `dns.keys` too. Without a rollover of the zone that waits for its parent, the route answers 409 `jobs.step.not_waiting`. A rollover that waited for its parent before an update is confirmed the same way after it. Canceling a rollover needs Execute on the job, as for every job.
 
 With `zsk_rollover_days` set, the signer starts a ZSK rollover by itself when the active ZSK has signed for that many days. KSK and CSK rollovers need the parent and are started by hand.
 
