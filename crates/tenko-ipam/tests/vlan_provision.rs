@@ -1000,3 +1000,63 @@ async fn the_submit_asks_for_the_controller_it_writes_through() {
     assert_eq!(refused.code_str(), "auth.forbidden");
     assert_eq!(*asked.lock().expect("lock"), [id]);
 }
+
+#[tokio::test]
+async fn the_fingerprint_covers_what_is_written_but_not_in_the_diff() {
+    let memory = MemoryControllers::new(vec![MemoryController::new("lab")]);
+    let world = World::new(Some(memory));
+    let base = VlanProvisionRequest {
+        dhcp_relay: vec![
+            "192.0.2.53".parse().expect("ip"),
+            "192.0.2.54".parse().expect("ip"),
+        ],
+        ..request(75, Some("198.51.100.0/24"))
+    };
+    let seen = world.preview(&base).await.expect("preview");
+    // The order of the relays has no meaning; the acknowledgments are not the plan.
+    let reordered = VlanProvisionRequest {
+        dhcp_relay: base.dhcp_relay.iter().rev().copied().collect(),
+        acknowledge: vec![codes::NETWORK_CHANGES.to_owned()],
+        ..base.clone()
+    };
+    assert_eq!(
+        world
+            .preview(&reordered)
+            .await
+            .expect("preview")
+            .fingerprint,
+        seen.fingerprint
+    );
+    let mut vni = base.clone();
+    vni.create.as_mut().expect("create").vni = Some(7_500);
+    let mut description = base.clone();
+    description.create.as_mut().expect("create").description = Some("other".to_owned());
+    let mut prefix_description = base.clone();
+    prefix_description
+        .prefix
+        .as_mut()
+        .expect("prefix")
+        .description = Some("other".to_owned());
+    let relay = VlanProvisionRequest {
+        dhcp_relay: vec!["198.51.100.9".parse().expect("ip")],
+        ..base.clone()
+    };
+    for (what, other) in [
+        ("vni", vni),
+        ("description", description),
+        ("prefix description", prefix_description),
+        ("relay", relay.clone()),
+    ] {
+        assert_ne!(
+            world.preview(&other).await.expect("preview").fingerprint,
+            seen.fingerprint,
+            "{what}"
+        );
+    }
+    // A submit of another relay with the fingerprint of the first starts nothing.
+    let refused = world
+        .submit(&confirming(&relay, &seen.fingerprint), &person())
+        .await
+        .expect_err("another relay than previewed");
+    assert_eq!(refused.code_str(), codes::PLAN_CHANGED);
+}

@@ -289,12 +289,14 @@ fn overwrites(mode: ControllerMode, diff: &[DiffEntry]) -> bool {
     mode == ControllerMode::Automatic && diff.iter().any(|line| line.before.is_some())
 }
 
-/// What the fingerprint of a provision covers: the VLAN, the network prefix, the controller
-/// and its mode, the step kinds and the sorted diff. Generated identifiers, the time of the
-/// read, the store revision, the candidates and the prose are left out, so two
-/// computations of the same plan agree.
+/// What the fingerprint of a provision covers: the request without its acknowledgments and
+/// its fingerprint (the relays sorted), the VLAN, the network prefix, the controller and its
+/// mode, the step kinds and the sorted diff. Generated identifiers, the time of the read,
+/// the store revision, the candidates and the prose are left out, so two computations of
+/// the same plan agree.
 #[derive(Serialize)]
 struct Fingerprinted<'a> {
+    request: VlanProvisionRequest,
     vid: u16,
     name: &'a str,
     site: Option<SiteId>,
@@ -306,10 +308,22 @@ struct Fingerprinted<'a> {
     diff: Vec<&'a DiffEntry>,
 }
 
-fn fingerprint(preview: &VlanProvisionPreview) -> IpamResult<String> {
+fn fingerprint(
+    preview: &VlanProvisionPreview,
+    request: &VlanProvisionRequest,
+) -> IpamResult<String> {
+    let mut request = VlanProvisionRequest {
+        acknowledge: Vec::new(),
+        expect_fingerprint: None,
+        ..request.clone()
+    };
+    // The relays are targets of one network; their order has no meaning.
+    request.dhcp_relay.sort_unstable();
+    request.dhcp_relay.dedup();
     let mut diff: Vec<&DiffEntry> = preview.controller.diff.iter().collect();
     diff.sort_by(|a, b| (&a.path, &a.before, &a.after).cmp(&(&b.path, &b.before, &b.after)));
     let value = Fingerprinted {
+        request,
         vid: preview.vlan.vid,
         name: &preview.vlan.name,
         site: preview.vlan.site,
@@ -619,7 +633,7 @@ async fn compute(
         base_revision: view.revision().0,
         fingerprint: String::new(),
     };
-    preview.fingerprint = fingerprint(&preview)?;
+    preview.fingerprint = fingerprint(&preview, request)?;
     Ok(Computed {
         preview,
         params,
