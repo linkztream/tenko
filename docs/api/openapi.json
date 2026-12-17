@@ -24701,7 +24701,7 @@
           "jobs"
         ],
         "summary": "Complete a manual step of a job",
-        "description": "The step must be waiting for a person. The optional note is kept in the transition log\nand the audit record. The job continues with its next step. The body may be empty.",
+        "description": "The step must be waiting for a person. The optional note is kept in the transition log\nand the audit record. The job continues with its next step. The body may be empty. The\nstep of a key rollover that waits for the DS at the parent (`dns.dnssec.parent`), and its\nundo task, are completed here only with `dns.keys`, as on the zone's confirm route.",
         "operationId": "complete_job_step",
         "parameters": [
           {
@@ -24794,7 +24794,7 @@
             }
           },
           "409": {
-            "description": "The step is not waiting for a person (`jobs.invalid_transition`), or its kind is completed only by its own route (`jobs.step.reserved`)",
+            "description": "The step is not waiting for a person (`jobs.invalid_transition`), or its kind is completed only by its own route or, for the parent step of a key rollover, with `dns.keys` (`jobs.step.reserved`)",
             "content": {
               "application/problem+json": {
                 "schema": {

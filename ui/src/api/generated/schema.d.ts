@@ -3896,7 +3896,9 @@ export interface paths {
         /**
          * Complete a manual step of a job
          * @description The step must be waiting for a person. The optional note is kept in the transition log
-         *     and the audit record. The job continues with its next step. The body may be empty.
+         *     and the audit record. The job continues with its next step. The body may be empty. The
+         *     step of a key rollover that waits for the DS at the parent (`dns.dnssec.parent`), and its
+         *     undo task, are completed here only with `dns.keys`, as on the zone's confirm route.
          */
         post: operations["complete_job_step"];
         delete?: never;
@@ -46125,7 +46127,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
-            /** @description The step is not waiting for a person (`jobs.invalid_transition`), or its kind is completed only by its own route (`jobs.step.reserved`) */
+            /** @description The step is not waiting for a person (`jobs.invalid_transition`), or its kind is completed only by its own route or, for the parent step of a key rollover, with `dns.keys` (`jobs.step.reserved`) */
             409: {
                 headers: {
                     [name: string]: unknown;
