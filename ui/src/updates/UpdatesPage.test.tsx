@@ -435,7 +435,7 @@ describe("when an install is not possible from here", () => {
     [
       "in_progress",
       () => (mockUpdates.attempt = { from: "0.1.0-dev", to: "0.1.1", state: "installing", at: iso(Date.now()) }),
-      "An update is already in progress.",
+      "An update is in progress, or its attempt record cannot be read: updates/attempt.json",
     ],
   ];
 

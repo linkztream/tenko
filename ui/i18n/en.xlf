@@ -7367,7 +7367,7 @@
         <segment><source>No newer release is available.</source></segment>
       </unit>
       <unit id="updates.blocked.in_progress">
-        <segment><source>An update is already in progress.</source></segment>
+        <segment><source>An update is in progress, or its attempt record cannot be read: updates/attempt.json in the data directory (by default /var/lib/tenko on Linux, C:\ProgramData\Tenko on Windows). Section 8.6 of docs/upgrades.md says how to repair the record.</source></segment>
       </unit>
       <unit id="updates.blocked.takeover">
         <segment><source>A DHCP takeover window has open jobs. Cancel the window while its jobs wait, or complete the manual undo steps of a job that waits for a person on the Jobs page, then install.</source></segment>

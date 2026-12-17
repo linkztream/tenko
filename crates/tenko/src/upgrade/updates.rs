@@ -121,6 +121,10 @@ const FIRST_CHECK_DELAY: Duration = Duration::from_secs(60);
 /// reaches the UI.
 const RESTART_DELAY: Duration = Duration::from_secs(2);
 
+/// How often the start tries again to audit the last attempt's outcome: while this version's
+/// confirmation is not on disk yet, or the audit record or its mark could not be written.
+const OUTCOME_RETRY: Duration = Duration::from_secs(5);
+
 /// The age up to which the newest good backup counts as the restore point of an install
 /// that does not answer whether to take a backup first: one hour. The one place of the
 /// limit; the UI and the client read it from the status (`install.backup.max_age_seconds`).
@@ -375,6 +379,9 @@ pub(crate) struct Inner {
     /// Held while a check runs (one at a time).
     checking: tokio::sync::Mutex<()>,
     job: Mutex<Option<JobId>>,
+    /// The `at` of the outcome whose audit record is written but not yet marked `reported`
+    /// in the attempt record: a retry of the mark writes no second audit record.
+    audited: Mutex<Option<Timestamp>>,
     changelog: Vec<Release>,
     cluster: Box<dyn Fn() -> bool + Send + Sync>,
 }
@@ -430,6 +437,19 @@ pub const PRERELEASES_OFF: &str = "sys.update.prereleases_off";
 /// The notice [`PRERELEASES_OFF`] from `updates.prereleases` and the switch; `None` for a
 /// final release or both on. Neither is turned on here: the switch is a security setting
 /// that a person changes.
+/// The audit action of an outcome that `running` still has to audit: a confirmation of it,
+/// or a switch back to it, not yet `reported`.
+fn unaudited(attempt: &Attempt, running: &ReleaseVersion) -> Option<&'static str> {
+    if attempt.reported {
+        return None;
+    }
+    match attempt.state {
+        probation::State::Confirmed if &attempt.to == running => Some("sys.update.confirm"),
+        probation::State::RolledBack if &attempt.from == running => Some("sys.update.rollback"),
+        _ => None,
+    }
+}
+
 fn prereleases_notice(inner: &Inner) -> Option<StatusWarning> {
     let running = &inner.env.running;
     let (turn_on, what) = match (inner.section.prereleases, inner.policy.prereleases()) {
@@ -535,6 +555,7 @@ impl Updates {
                 check: Mutex::new(CheckState::default()),
                 checking: tokio::sync::Mutex::new(()),
                 job: Mutex::new(None),
+                audited: Mutex::new(None),
                 changelog,
                 cluster: parts.cluster,
             }),
@@ -969,8 +990,10 @@ impl Updates {
         probation::read(&self.inner.layout).ok().flatten()
     }
 
-    /// An install runs, or waits for its restart or its confirmation. A record that cannot be
-    /// read may hide one, and the probation may still be writing its confirmation into it.
+    /// An install runs, or waits for its restart, its confirmation or the audit record of its
+    /// outcome. A record that cannot be read may hide one, and the probation may still be
+    /// writing its confirmation into it. A newer attempt would replace the record before the
+    /// outcome is audited.
     fn in_progress(&self) -> bool {
         let job = *self
             .inner
@@ -979,7 +1002,10 @@ impl Updates {
             .unwrap_or_else(PoisonError::into_inner);
         job.is_some()
             || probation::read(&self.inner.layout).map_or(true, |attempt| {
-                attempt.is_some_and(|attempt| attempt.state == probation::State::Restarting)
+                attempt.is_some_and(|attempt| {
+                    attempt.state == probation::State::Restarting
+                        || unaudited(&attempt, &self.inner.env.running).is_some()
+                })
             })
     }
 
@@ -1343,10 +1369,21 @@ impl Updates {
     }
 
     /// What the update service does at every start: follows an install job that a restart
-    /// interrupted, then audits the last attempt's outcome ([`Updates::report_outcome`]).
-    pub async fn at_start(&self) {
+    /// interrupted, then audits the last attempt's outcome ([`Updates::report_outcome`]),
+    /// every 5 s until it is done or `stop`: a confirmation that the probation writes late is
+    /// audited without a restart.
+    pub async fn at_start(&self, stop: watch::Receiver<bool>) {
+        self.at_start_every(stop, OUTCOME_RETRY).await;
+    }
+
+    async fn at_start_every(&self, mut stop: watch::Receiver<bool>, retry: Duration) {
         self.resume_install().await;
-        self.report_outcome().await;
+        while !self.report_outcome().await {
+            tokio::select! {
+                _ = stop.wait_for(|stopped| *stopped) => return,
+                () = tokio::time::sleep(retry) => {}
+            }
+        }
     }
 
     /// The job engine resumes an install job pinned to this node after a restart, but its
@@ -1385,46 +1422,63 @@ impl Updates {
 
     /// Writes the audit record of the last attempt's outcome once, from the version that
     /// runs after it (the new one when confirmed, the previous one when switched back).
-    pub async fn report_outcome(&self) {
+    /// Returns `false` while something is left to do: this version's confirmation is not on
+    /// disk yet, the record cannot be read, or the audit record or its mark could not be
+    /// written. No newer attempt replaces the record meanwhile: an install is refused while
+    /// the outcome is not marked ([`Updates::in_progress`]).
+    pub async fn report_outcome(&self) -> bool {
         let layout = &self.inner.layout;
-        let Some(mut attempt) = self.attempt() else {
-            return;
-        };
         let running = &self.inner.env.running;
-        let action = match attempt.state {
-            probation::State::Confirmed if &attempt.to == running => "sys.update.confirm",
-            probation::State::RolledBack if &attempt.from == running => "sys.update.rollback",
-            _ => return,
+        let mut attempt = match probation::read(layout) {
+            Ok(Some(attempt)) => attempt,
+            Ok(None) => return true,
+            Err(_) => return false,
         };
-        if attempt.reported {
-            return;
+        if attempt.state == probation::State::Restarting && &attempt.to == running {
+            return false;
         }
-        let mut details = AuditDetails::default();
-        details
-            .context
-            .insert("from".to_owned(), attempt.from.to_string());
-        details
-            .context
-            .insert("to".to_owned(), attempt.to.to_string());
-        if let Some(reason) = &attempt.reason {
-            details.context.insert("reason".to_owned(), reason.clone());
-        }
-        if let Some(job) = attempt.job_id {
-            details.context.insert("job".to_owned(), job.to_string());
-        }
-        let mut batch = WriteBatch::new(Principal::system(SystemComponent::Jobs), Timestamp::now());
-        batch.audit(AuditDraft {
-            details,
-            ..AuditDraft::success(AuditAction::from_static(action), Vec::new())
-        });
-        match self.inner.store.propose(batch).await {
-            Ok(_) => {
-                attempt.reported = true;
-                if let Err(error) = probation::write(layout, &attempt) {
-                    tracing::warn!(%error, "cannot mark the update outcome as reported");
-                }
+        let Some(action) = unaudited(&attempt, running) else {
+            return true;
+        };
+        let audited = *self
+            .inner
+            .audited
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if audited != Some(attempt.at) {
+            let mut details = AuditDetails::default();
+            details
+                .context
+                .insert("from".to_owned(), attempt.from.to_string());
+            details
+                .context
+                .insert("to".to_owned(), attempt.to.to_string());
+            if let Some(reason) = &attempt.reason {
+                details.context.insert("reason".to_owned(), reason.clone());
             }
-            Err(error) => tracing::warn!(%error, "cannot audit the update outcome"),
+            if let Some(job) = attempt.job_id {
+                details.context.insert("job".to_owned(), job.to_string());
+            }
+            let mut batch =
+                WriteBatch::new(Principal::system(SystemComponent::Jobs), Timestamp::now());
+            batch.audit(AuditDraft {
+                details,
+                ..AuditDraft::success(AuditAction::from_static(action), Vec::new())
+            });
+            if let Err(error) = self.inner.store.propose(batch).await {
+                tracing::warn!(%error, "cannot audit the update outcome");
+                return false;
+            }
+            *self
+                .inner
+                .audited
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = Some(attempt.at);
+        }
+        attempt.reported = true;
+        if let Err(error) = probation::write(layout, &attempt) {
+            tracing::warn!(%error, "cannot mark the update outcome as reported");
+            return false;
         }
         if attempt.state == probation::State::Confirmed {
             let removed = layout.prune(self.inner.section.keep_versions);
@@ -1432,6 +1486,7 @@ impl Updates {
                 tracing::info!(?removed, "removed old installed versions");
             }
         }
+        true
     }
 
     async fn upload_now(
@@ -1974,7 +2029,7 @@ mod tests {
     }
 
     /// An attempt record that cannot be read may hide a pending update: both installs are
-    /// refused as in progress.
+    /// refused as in progress, until the file is moved aside.
     #[tokio::test]
     async fn an_unreadable_attempt_record_is_an_install_in_progress() {
         let store = Arc::new(MemStore::default());
@@ -1994,9 +2049,22 @@ mod tests {
                 Some(InstallBlock::InProgress)
             )
         );
+        // The repair of docs/upgrades.md: the file moved aside, nothing is pending.
+        let record = root.join(probation::ATTEMPT_FILE);
+        std::fs::rename(&record, record.with_extension("json.damaged")).expect("move aside");
+        let status = updates.status_now().await.expect("status");
+        assert_ne!(
+            status.install.upload_blocked,
+            Some(InstallBlock::InProgress)
+        );
+        assert!(matches!(
+            probation::on_start(&updates.inner.env.data_dir, &version("0.1.0")).expect("start"),
+            probation::StartAction::Normal
+        ));
     }
 
-    /// A confirmation written by the probation's own retry is audited by the next start, once.
+    /// A confirmation written by the probation's own retry is audited once, also when the mark
+    /// in the record must be written again.
     #[tokio::test]
     async fn a_confirmation_written_late_is_audited_once() {
         let store = Arc::new(MemStore::default());
@@ -2014,27 +2082,98 @@ mod tests {
             .join(format!("{}.part", probation::ATTEMPT_FILE));
         std::fs::create_dir_all(&block).expect("block");
         assert!(on.confirm());
-        let confirms = || async {
-            let view = store.read(ReadConsistency::Local).await.expect("view");
-            view.scan_typed(
-                &tenko_store::tables::AUDIT,
-                tenko_store::KeyRange::all(),
-                100,
-                true,
-            )
-            .expect("audit")
-            .into_iter()
-            .filter(|(_, record, _)| record.draft.action.as_str() == "sys.update.confirm")
-            .count()
-        };
         updates.report_outcome().await;
-        assert_eq!(confirms().await, 0, "not on disk yet");
+        assert_eq!(confirm_audits(&store).await, 0, "not on disk yet");
         std::fs::remove_dir_all(&block).expect("unblock");
         assert!(on.write_confirmation(), "written");
+        // The mark cannot be written: the retries write no second audit record.
+        std::fs::create_dir_all(&block).expect("block");
         for _ in 0..2 {
-            updates.report_outcome().await;
+            assert!(!updates.report_outcome().await, "the mark is not on disk");
         }
-        assert_eq!(confirms().await, 1);
+        assert_eq!(confirm_audits(&store).await, 1);
+        std::fs::remove_dir_all(&block).expect("unblock");
+        for _ in 0..2 {
+            assert!(updates.report_outcome().await, "done");
+        }
+        assert_eq!(confirm_audits(&store).await, 1);
+        assert!(updates.attempt().expect("record").reported);
+    }
+
+    /// The `sys.update.confirm` records in the audit log.
+    async fn confirm_audits(store: &Arc<MemStore>) -> usize {
+        let view = store.read(ReadConsistency::Local).await.expect("view");
+        view.scan_typed(
+            &tenko_store::tables::AUDIT,
+            tenko_store::KeyRange::all(),
+            100,
+            true,
+        )
+        .expect("audit")
+        .into_iter()
+        .filter(|(_, record, _)| record.draft.action.as_str() == "sys.update.confirm")
+        .count()
+    }
+
+    /// A confirmation that the probation writes late is audited without a restart, before
+    /// the next install may replace the record.
+    #[tokio::test]
+    async fn a_late_confirmation_is_audited_before_the_next_install() {
+        let store = Arc::new(MemStore::default());
+        let updates = service(&store, UpdateInstall::Ui, true);
+        fetched(&updates, manifest()).await;
+        let (data, layout) = (&updates.inner.env.data_dir, &updates.inner.layout);
+        let attempt = probation::Attempt::restarting(version("0.0.9"), version("0.1.0"), None, 180);
+        probation::write(layout, &attempt).expect("record");
+        let probation::StartAction::Probation(on) =
+            probation::on_start(data, &version("0.1.0")).expect("start")
+        else {
+            panic!("probation");
+        };
+        let block = layout
+            .root()
+            .join(format!("{}.part", probation::ATTEMPT_FILE));
+        std::fs::create_dir_all(&block).expect("block");
+        assert!(on.confirm());
+        let (stop, stopped) = watch::channel(false);
+        let start = tokio::spawn({
+            let updates = updates.clone();
+            async move {
+                updates
+                    .at_start_every(stopped, Duration::from_millis(1))
+                    .await;
+            }
+        });
+        std::fs::remove_dir_all(&block).expect("unblock");
+        assert!(on.write_confirmation(), "written");
+        // The next install, before any restart: it may start once nothing is in progress.
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while updates
+                .status_now()
+                .await
+                .expect("status")
+                .install
+                .from_source_blocked
+                == Some(InstallBlock::InProgress)
+            {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("the install is allowed again");
+        let next = probation::Attempt::restarting(version("0.1.0"), version("0.2.0"), None, 180);
+        probation::write(layout, &next).expect("the next switch");
+        assert_eq!(confirm_audits(&store).await, 1);
+        tokio::time::timeout(Duration::from_secs(10), start)
+            .await
+            .expect("the start's audit ends once it is written")
+            .expect("task");
+        assert_eq!(
+            probation::read(layout).expect("read"),
+            Some(next),
+            "the next record stays"
+        );
+        drop(stop);
     }
 
     #[tokio::test]
@@ -2331,7 +2470,7 @@ mod tests {
             .cancel(job, &ctx)
             .await
             .expect("cancel");
-        updates.at_start().await;
+        updates.at_start(watch::channel(false).1).await;
         let attempt = updates.attempt().expect("record");
         assert_eq!(attempt.state, probation::State::Failed);
         assert_eq!(attempt.job_id, Some(job));
@@ -2351,7 +2490,7 @@ mod tests {
             .cancel(job, &ctx)
             .await
             .expect("cancel");
-        updates.at_start().await;
+        updates.at_start(watch::channel(false).1).await;
         assert_eq!(
             updates.attempt().map(|attempt| attempt.state),
             Some(probation::State::Failed)

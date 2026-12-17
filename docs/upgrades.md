@@ -1903,7 +1903,7 @@ for an upload, whether it would start and why not. A refused install answers 409
 | `cluster` | both | The store has more than one voter. The UI installs nothing on a cluster; upgrade the members by hand (section 7.7). |
 | `layout_missing` | both | The process does not run from `<data_dir>/updates/current`. Set the layout up (section 9). |
 | `unsupervised` | both | No service manager restarts the server after the switch. Run it under systemd or as a Windows service, or declare another supervisor with `TENKO_SUPERVISED=1` (section 9.4). |
-| `in_progress` | both | An install is running, or it waits for its restart or its confirmation, or the attempt record cannot be read (section 8.6). |
+| `in_progress` | both | An install is running, or it waits for its restart, its confirmation or the audit record of its outcome, or the attempt record cannot be read (section 8.6, which says how to repair a record that cannot be read). |
 | `upload_only` | source | TGL-23 allows uploaded files only (Hardened). |
 | `air_gapped` | source | `updates.air_gapped` is on. Upload the files (section 8.8). |
 | `not_fetched` | source | No manifest was fetched from the release source yet; an uploaded one serves uploads only (section 8.8). Check for updates, or upload the release file. |
@@ -2004,8 +2004,10 @@ retries end. Until it is written:
   version and goes back to the previous version and its copy of the store.
 
 So free the disk, wait until a takeover start or the updates page no longer reports the
-update as in progress, and only then restart. The audit record `sys.update.confirm` of
-such an attempt is written by the next start (section 8.7).
+update as in progress, and only then restart. The running server writes the audit record
+`sys.update.confirm` of such an attempt within 5 seconds after the confirmation is on disk,
+without a restart; until it is written, an install stays refused with `in_progress` (section
+8.7).
 
 The attempt record is JSON:
 
@@ -2033,8 +2035,47 @@ reads a record with a state or a schema it does not know as nothing pending and 
 warning; a record that is not JSON of this shape stops the start (exit status 4) and is never
 guessed at.
 
-An attempt in state `restarting` blocks further installs (`in_progress`) until it settles.
-The UI shows the last attempt on the page `/updates`.
+An attempt in state `restarting` blocks further installs (`in_progress`) until it settles
+and its outcome is audited. The UI shows the last attempt on the page `/updates`.
+
+**When the attempt record cannot be read.** The record cannot be read when the service account has no right to read it, when on Windows
+another program holds it open, or when it is no longer JSON of the shape above (a damaged
+disk or a hand edit). Then an install and an upload are refused with `in_progress`, and the
+updates page says that an update is in progress or that its record cannot be read. A takeover
+start is refused with the full path and the error, and the next start of `tenko serve` stops
+with the code `upgrade.attempt_unreadable` and the error.
+
+When the error is a right or a lock, give the service account its read and write rights
+back, or close the program that holds the file; nothing is lost. When the file is damaged,
+first make sure that no install job runs (the Jobs page shows no open job of kind
+`sys.update`), then stop the service, move the file aside and start the service. On Linux:
+
+```sh
+systemctl stop tenko
+mv /var/lib/tenko/updates/attempt.json /var/lib/tenko/updates/attempt.json.damaged
+systemctl start tenko
+```
+
+On Windows, in PowerShell as an administrator:
+
+```powershell
+Stop-Service tenko
+Move-Item C:\ProgramData\Tenko\updates\attempt.json C:\ProgramData\Tenko\updates\attempt.json.damaged
+Start-Service tenko
+```
+
+Without the record, the start finds nothing pending, and installs are possible again. What the
+record held is lost:
+
+- the last attempt on the updates page;
+- an audit record `sys.update.confirm` or `sys.update.rollback` that was not written yet;
+- a probation under way: the version that `current` points at runs without a watchdog and is
+  not switched back;
+- a restore that a switch back asked for: the previous version opens the store as it is. The
+  copy taken before the migration stays in `<data_dir>/upgrade-backups` (section 3.4); put it
+  back by hand if the store must return to it (section 7.6).
+
+Keep the moved file until the node runs as it should; it shows what the record said.
 
 The residual risk is a binary that passes the dry run but crashes in the service before it
 can read the attempt record, for instance because the sandbox of the service blocks a
@@ -2058,7 +2099,7 @@ Every action of an update is attributable and recorded in the audit log, which i
 | `sys.update.download` | When the fetch step of an install from the source has downloaded the release file; a download whose record cannot be written fails | `version`, `url` (the URL the manifest named), `final_url` (the URL the file came from after the redirects), `size`, `sha256` (of what arrived; the verify step compares it with the manifest), `job` |
 | `sys.upgrade.migrate` | At start, for each migration step; in a controller cluster by the leader, once every member knows the format (section 3.7) | `from`, `to`, `summary`, `binary` |
 | `cluster.member.announce` | After a start of a cluster member, when its member record changed | The version, protocol majors, Raft wire version and data formats of its binary (section 3.7) |
-| `sys.update.confirm` | Once, by the new version, when the attempt is confirmed; when the confirmation could not be written at once, by the first start after it is written (section 8.6) | `from`, `to`, `job` |
+| `sys.update.confirm` | Once, by the new version, when the attempt is confirmed; when the confirmation could not be written at once, by the same process within 5 seconds after it is written (section 8.6) | `from`, `to`, `job` |
 | `sys.update.rollback` | Once, by the previous version, after a switch back | `from`, `to`, `reason`, `job` |
 
 The install job itself is a job of kind `sys.update` whose transitions are audited with the

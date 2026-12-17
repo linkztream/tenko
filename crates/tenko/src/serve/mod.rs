@@ -922,8 +922,9 @@ async fn serve(resolved: Resolved, shutdown: Shutdown, hooks: Hooks) -> Result<(
     }
     if let Some(updates) = &services.updates {
         let updates = updates.clone();
+        let stop = running.stop.subscribe();
         running.tasks.push(tokio::spawn(async move {
-            updates.at_start().await;
+            updates.at_start(stop).await;
         }));
     }
     if let Some(ready) = ready {
