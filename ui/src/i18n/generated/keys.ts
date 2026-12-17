@@ -4788,7 +4788,9 @@ export type MessageKey =
   | "errors.ipam.vlan.controller_unknown"
   | "errors.ipam.vlan.controllers_unavailable"
   | "errors.ipam.vlan.duplicate"
+  | "errors.ipam.vlan.fingerprint_required"
   | "errors.ipam.vlan.invalid_request"
+  | "errors.ipam.vlan.plan_changed"
   | "errors.migrate.run.session_only"
   | "errors.migrate.run.site"
   | "errors.migrate.takeover.state"
@@ -15273,7 +15275,9 @@ export const messageKeys: readonly MessageKey[] = [
   "errors.ipam.vlan.controller_unknown",
   "errors.ipam.vlan.controllers_unavailable",
   "errors.ipam.vlan.duplicate",
+  "errors.ipam.vlan.fingerprint_required",
   "errors.ipam.vlan.invalid_request",
+  "errors.ipam.vlan.plan_changed",
   "errors.migrate.run.session_only",
   "errors.migrate.run.site",
   "errors.migrate.takeover.state",

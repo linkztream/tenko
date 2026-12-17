@@ -1098,6 +1098,12 @@
       <unit id="errors.ipam.vlan.controller_changed">
         <segment><source>The network controller changed after the job was started. Preview the VLAN again.</source><target>Nätverkskontrollern ändrades efter att jobbet startade. Förhandsgranska VLAN:et igen.</target></segment>
       </unit>
+      <unit id="errors.ipam.vlan.plan_changed">
+        <segment><source>The network or the VLAN changed after your preview, so nothing was written. Check the new preview and start again.</source><target>Nätverket eller VLAN:et ändrades efter din förhandsvisning, så inget skrevs. Granska den nya förhandsvisningen och starta igen.</target></segment>
+      </unit>
+      <unit id="errors.ipam.vlan.fingerprint_required">
+        <segment><source>This change overwrites a network that already exists on the controller. Preview it first, then start it from the preview.</source><target>Ändringen skriver över ett nätverk som redan finns i kontrollern. Förhandsgranska den först och starta den sedan från förhandsvisningen.</target></segment>
+      </unit>
       <unit id="errors.ipam.topology.not_found">
         <segment><source>This device is no longer in the topology.</source><target>Enheten finns inte längre i topologin.</target></segment>
       </unit>
