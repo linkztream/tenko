@@ -358,10 +358,10 @@ async fn all_pages(run: &Ready, query: &str) -> (Vec<(Value, Value, Value)>, Vec
     let (mut items, mut unknown) = (Vec::new(), Vec::new());
     let mut cursor: Option<String> = None;
     loop {
-        let mut query = query.to_owned();
-        if let Some(cursor) = &cursor {
-            query.push_str(&format!("&cursor={cursor}"));
-        }
+        let query = match &cursor {
+            Some(cursor) => format!("{query}&cursor={cursor}"),
+            None => query.to_owned(),
+        };
         let page = run.skipped(Bearer(&run.secret), &query).await;
         page.assert_status(200);
         unknown.push(page.body["unknown"].clone());
