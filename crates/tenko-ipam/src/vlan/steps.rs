@@ -274,7 +274,7 @@ pub struct ControllerStep {
 
 impl ControllerStep {
     /// The handler over the controller slot; it writes only while the requester may still
-    /// change the VLAN and the prefix of the job (`guard`).
+    /// change the VLAN and the prefix of the job and run its connector (`guard`).
     pub fn new(controllers: Arc<Controllers>, guard: ScopeGuard) -> Self {
         Self { controllers, guard }
     }
@@ -312,6 +312,17 @@ impl StepHandler for ControllerStep {
                 "the network step names no connector".to_owned(),
             ));
         };
+        // The right to run the connector, asked at the submit, holds also for a resumed step.
+        let principal =
+            crate::jobs::requester_principal(params.requester.as_ref(), "VLAN provisioning")?;
+        self.guard
+            .authorizer()
+            .check(
+                &principal,
+                tenko_core::Action::Execute,
+                &ObjectRef::from(connector),
+            )
+            .map_err(|denied| StepError::coded(&crate::IpamError::from(denied)))?;
         let Some(port) = self.controllers.get() else {
             return Err(coded(
                 codes::CONTROLLERS_UNAVAILABLE,

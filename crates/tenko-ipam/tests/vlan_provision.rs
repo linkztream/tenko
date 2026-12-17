@@ -34,6 +34,14 @@ struct World {
 
 impl World {
     fn new(controllers: Option<MemoryControllers>) -> Self {
+        Self::guarded(controllers, Arc::new(tenko_core::principal::AllowAll))
+    }
+
+    /// A world whose job steps ask `authorizer` whether the requester may still act.
+    fn guarded(
+        controllers: Option<MemoryControllers>,
+        authorizer: Arc<dyn tenko_core::Authorizer>,
+    ) -> Self {
         let store: Arc<dyn Store> = Arc::new(MemStore::default());
         let clock = Arc::new(MockClock::new(
             "2026-10-10T12:00:00Z".parse::<Timestamp>().expect("time"),
@@ -46,7 +54,7 @@ impl World {
         tenko_ipam::jobs::register_steps(
             &mut engine,
             &tenko_ipam::scope::ScopeGuard::new(
-                std::sync::Arc::new(tenko_core::principal::AllowAll),
+                Arc::clone(&authorizer),
                 std::sync::Arc::new(tenko_ipam::scope::ScopeIndex::new()),
             ),
         );
@@ -58,7 +66,7 @@ impl World {
             &mut engine,
             &slot,
             &tenko_ipam::scope::ScopeGuard::new(
-                std::sync::Arc::new(tenko_core::principal::AllowAll),
+                authorizer,
                 std::sync::Arc::new(tenko_ipam::scope::ScopeIndex::new()),
             ),
         );
@@ -1059,4 +1067,59 @@ async fn the_fingerprint_covers_what_is_written_but_not_in_the_diff() {
         .await
         .expect_err("another relay than previewed");
     assert_eq!(refused.code_str(), codes::PLAN_CHANGED);
+}
+
+/// Allows everything but `Execute` on a connector.
+struct NoConnectors;
+
+impl tenko_core::Authorizer for NoConnectors {
+    fn check(
+        &self,
+        _principal: &tenko_core::Principal,
+        action: tenko_core::Action,
+        object: &tenko_core::ObjectRef,
+    ) -> Result<(), tenko_core::Denied> {
+        if action == tenko_core::Action::Execute && object.kind == tenko_core::ObjectKind::Connector
+        {
+            return Err(tenko_core::Denied {
+                action,
+                object: *object,
+                reason: tenko_core::DenyReason::MissingPermission,
+            });
+        }
+        Ok(())
+    }
+
+    fn scope(
+        &self,
+        _principal: &tenko_core::Principal,
+        _action: tenko_core::Action,
+        _kind: tenko_core::ObjectKind,
+    ) -> tenko_core::ScopeFilter {
+        tenko_core::ScopeFilter::All
+    }
+}
+
+#[tokio::test]
+async fn the_network_step_asks_again_for_the_right_to_run_the_controller() {
+    let memory = MemoryControllers::new(vec![MemoryController::new("lab")]);
+    // The submit was allowed; by the time the step runs the right is gone.
+    let world = World::guarded(Some(memory.clone()), Arc::new(NoConnectors));
+    let submitted = world
+        .submit(&request(76, None), &person())
+        .await
+        .expect("submit");
+    let job = world.drive(submitted.job_id).await;
+    assert_eq!(job.state, JobState::RolledBack, "{:?}", job.error);
+    assert_eq!(
+        job.error.as_ref().map(|e| e.code.as_ref()),
+        Some("auth.forbidden")
+    );
+    assert!(
+        !memory
+            .calls()
+            .iter()
+            .any(|c| matches!(c, Call::Apply { dry_run: false, .. })),
+        "nothing was written"
+    );
 }
