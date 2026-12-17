@@ -262,7 +262,7 @@ async fn the_skipped_limit_is_one_to_a_thousand_and_a_hundred_by_default() {
         let reply = get(&lab, Bearer(&lab.run.secret), &path).await;
         reply.assert_problem(400, "sys.invalid_query");
         assert_eq!(
-            reply.body["params"]["field"], "limit",
+            reply.body["params"]["parameter"], "limit",
             "{limit}: {}",
             reply.text
         );
@@ -505,28 +505,15 @@ async fn own_row(lab: &Lab, k: usize, state: TakeoverState) -> TakeoverId {
     row(lab, k, state, Some(lab.run.run), Timestamp::now()).await
 }
 
-/// The fields a person reads of a row; `before` only on the single read.
-const ITEM_FIELDS: [&str; 13] = [
-    "id",
-    "mirror",
-    "scope",
-    "sequence",
-    "state",
-    "counts",
-    "adopted_leases",
-    "adopted_names",
-    "frozen_names",
-    "skipped",
-    "job",
-    "at",
-    "by",
+/// The fields a person reads of a row, on the list and the single read alike.
+const ITEM_FIELDS: [&str; 10] = [
+    "id", "mirror", "scope", "sequence", "state", "counts", "run", "job", "at", "by",
 ];
 
 /// The fields of a row a person never reads.
-const HIDDEN: [&str; 6] = [
+const HIDDEN: [&str; 5] = [
     "restore",
     "partner",
-    "run",
     "silencing_at",
     "committed_at",
     "final_seq",
@@ -596,8 +583,8 @@ async fn a_person_lists_the_takeover_rows_newest_first() {
     assert_refused(&get(&lab, session, &path).await, "unlisted");
 }
 
-/// A person reads one row with the fields of the list and `before` only when it holds
-/// before-images; an unknown row is 404.
+/// A person reads one row with the fields of the list and no `before`; an unknown row is
+/// 404.
 #[tokio::test]
 async fn a_person_reads_one_takeover_row() {
     let lab = lab().await;
@@ -609,7 +596,7 @@ async fn a_person_reads_one_takeover_row() {
     )
     .await;
     reply.assert_status(200);
-    assert_item(&reply.body, &["before"]);
+    assert_item(&reply.body, &[]);
     assert_eq!(reply.body["id"], id.to_string());
     assert_eq!(reply.body["scope"], SCOPES[0]);
     assert_eq!(reply.body["state"], "done");
@@ -921,7 +908,7 @@ async fn a_lease_cursor_of_another_row_and_a_bad_limit_are_refused() {
             let path = leases_path(row, &format!("limit={limit}"));
             let reply = get(&lab, admin, &path).await;
             reply.assert_problem(400, "sys.invalid_query");
-            assert_eq!(reply.body["params"]["field"], "limit", "{}", reply.text);
+            assert_eq!(reply.body["params"]["parameter"], "limit", "{}", reply.text);
         }
     }
     assert_eq!(lab.run.audited("dhcp.lease.read").await.len(), 1);
