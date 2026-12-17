@@ -179,6 +179,11 @@ impl Signing {
 
     /// The audit records of zone changes.
     async fn updates(&self) -> Vec<AuditRecord> {
+        self.records("dns.zone.update").await
+    }
+
+    /// The audit records of `action`, oldest first.
+    async fn records(&self, action: &str) -> Vec<AuditRecord> {
         let view = self
             .harness
             .env
@@ -189,7 +194,7 @@ impl Signing {
         let audit = view.scan_typed(&AUDIT, KeyRange::all(), usize::MAX, false);
         (audit.expect("the audit").into_iter())
             .map(|(_, record, _)| record)
-            .filter(|record| record.draft.action.as_str() == "dns.zone.update")
+            .filter(|record| record.draft.action.as_str() == action)
             .collect()
     }
 }
@@ -315,6 +320,19 @@ async fn a_token_with_the_key_right_and_a_session_turn_signing_off_and_on() {
     ))
     .await
     .assert_status(200);
+
+    // The creation with signing on is a turn-on too.
+    let created = signing.records("dns.zone.create").await;
+    let [created] = created.as_slice() else {
+        panic!("one zone was created: {created:?}");
+    };
+    let [change] = created.draft.details.changes.as_slice() else {
+        panic!("one change: {:?}", created.draft.details.changes);
+    };
+    assert_eq!((change.field.as_str(), &change.old), ("dnssec", &None));
+    let policy: Value =
+        serde_json::from_str(change.new.as_deref().expect("a value")).expect("the policy as JSON");
+    assert_eq!(policy["mode"], "online");
 
     let records = signing.updates().await;
     assert_eq!(records.len(), 5, "{records:?}");

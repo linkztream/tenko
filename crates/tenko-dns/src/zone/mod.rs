@@ -83,8 +83,8 @@ use tenko_core::{
     audit::{AuditDraft, FieldChange},
     codec::key::{encode_key, prefix_successor},
     dns::{
-        DnsName, DnssecPolicy, JournalEntry, JournalRecord, Origin, Publish, Rdata, RecordData,
-        RrSet, RrSetKey, Rtype, ScopeName, SecondarySource, SerialPolicy, SoaDefaults,
+        DnsName, DnssecMode, DnssecPolicy, JournalEntry, JournalRecord, Origin, Publish, Rdata,
+        RecordData, RrSet, RrSetKey, Rtype, ScopeName, SecondarySource, SerialPolicy, SoaDefaults,
         TransferPolicy, UpdatePolicy, Zone, ZoneId, ZoneKind, ZoneScope, audit, check_apex, codes,
         tables::{ACLS, JOURNAL, JOURNAL_BYTES, NAME_OWNERS, RRSETS, TRANSFER_STATE, ZONES},
     },
@@ -932,10 +932,19 @@ impl ZoneService {
                 for rrset in &apex_sets {
                     stage_put(&mut batch, None, rrset)?;
                 }
-                let draft = AuditDraft::success(audit::ZONE_CREATE, vec![ObjectRef::from(zone.id)])
-                    .with_source_ip(cx.source_ip)
-                    .with_context("name", zone.name.as_str())
-                    .with_context("kind", kind_name(zone.kind));
+                let mut draft =
+                    AuditDraft::success(audit::ZONE_CREATE, vec![ObjectRef::from(zone.id)])
+                        .with_source_ip(cx.source_ip)
+                        .with_context("name", zone.name.as_str())
+                        .with_context("kind", kind_name(zone.kind));
+                if zone.dnssec.mode != DnssecMode::Off {
+                    draft = draft.with_change(FieldChange {
+                        object: None,
+                        field: "dnssec".to_owned(),
+                        old: None,
+                        new: serde_json::to_string(&zone.dnssec).ok(),
+                    });
+                }
                 batch.audit(crate::forwarders::flushing(
                     draft,
                     stub_suffix(&zone).as_slice(),
