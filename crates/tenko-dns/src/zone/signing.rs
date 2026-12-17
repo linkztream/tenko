@@ -15,13 +15,12 @@ use tenko_core::{
     audit::AuditDraft,
     dns::{
         DnssecMode, JournalEntry, KeyRole, RrSet, RrSetKey, Rtype, ScopeName, SignState, Zone,
-        ZoneId, audit, codes,
-        tables::{SIGN_STATE, ZONES},
+        ZoneId, audit, codes, tables::SIGN_STATE,
     },
     ipam::Stamp,
 };
-use tenko_jobs::{JobError, JobSpec};
-use tenko_store::{ReadView, ReadViewExt, StoreError, WriteBatch};
+use tenko_jobs::JobSpec;
+use tenko_store::{ReadView, ReadViewExt, WriteBatch};
 
 use super::{
     JournalLimits, ZoneError, ZoneResult, ZoneService, journal, journal_records,
@@ -187,9 +186,9 @@ impl ZoneService {
         Ok(view.get_typed(&SIGN_STATE, &zone)?)
     }
 
-    /// The rollover job the signing state names, while it is not final. The start of a
-    /// rollover names its job in the same write that queues it; a job that ended, also one
-    /// canceled before its first step, or that is gone holds nothing.
+    /// The rollover job the signing state names, while it is not final. The publish step of
+    /// a rollover names its job; a job that ended without clearing the name, or that is
+    /// gone, holds nothing.
     ///
     /// # Errors
     ///
@@ -219,10 +218,10 @@ impl ZoneService {
 
     /// Starts a key rollover of `role` for a zone signed online
     /// (`POST /dns/zones/{id}/dnssec/rollover`): submits the job of
-    /// [`crate::dnssec::rollover`] and, in the same write, names it in the signing state and
-    /// audits the request as `dns.key.rollover`. The write expects the zone and its signing
-    /// state as read: a policy change that lands before it makes the start read again, and
-    /// one after it finds the rollover running.
+    /// [`crate::dnssec::rollover`] and audits the request as `dns.key.rollover`, naming the
+    /// job. The job's publish step names it in the signing state; until then a policy change
+    /// goes through, and the publish step refuses a zone whose policy differs from the one
+    /// read here, which the rollover's job carries.
     ///
     /// # Errors
     ///
@@ -236,16 +235,9 @@ impl ZoneService {
         role: KeyRole,
         spec: impl Fn(&Zone, &SignState) -> JobSpec,
     ) -> ZoneResult<tenko_core::JobId> {
-        // A job with a chosen id takes no idempotency key; the API replays a retried request.
-        let request = RequestCtx {
-            idempotency: None,
-            ..cx.clone()
-        };
-        let mut conflict = None;
-        for _ in 0..8 {
+        {
             let view = self.view(None).await?;
-            let row = Self::zone(view.as_ref(), id)?;
-            let zone = row.zone;
+            let zone = Self::zone(view.as_ref(), id)?.zone;
             let not_online = |reason: &str| {
                 ZoneError::new(
                     codes::DNSSEC_NOT_ONLINE,
@@ -276,7 +268,7 @@ impl ZoneService {
                     },
                 ));
             }
-            let Some((mut state, revision)) = Self::sign_state(view.as_ref(), id)? else {
+            let Some((state, _)) = Self::sign_state(view.as_ref(), id)? else {
                 return Err(not_online("the zone has no keys yet"));
             };
             if !state
@@ -291,12 +283,10 @@ impl ZoneService {
             }
             let job_spec = spec(&zone, &state);
             drop(view);
-            let job = tenko_core::JobId::generate();
-            let mut batch = WriteBatch::for_request(&request);
-            batch.expect_typed(&ZONES, &id, Some(row.revision));
-            batch.expect_typed(&SIGN_STATE, &id, Some(revision));
-            state.rollover_job = Some(job);
-            batch.put_typed(&SIGN_STATE, &id, &state)?;
+            let job = self.jobs.submit(job_spec, cx).await?;
+            // The job's first step records it in the signing state; the request is audited
+            // here, naming the job.
+            let mut batch = WriteBatch::for_request(cx);
             batch.audit(
                 AuditDraft::success(audit::KEY_ROLLOVER, vec![ObjectRef::from(id)])
                     .with_source_ip(cx.source_ip)
@@ -304,14 +294,8 @@ impl ZoneService {
                     .with_context("role", crate::dnssec::keys::role_name(role))
                     .with_context("job", job.to_string()),
             );
-            match self.jobs.submit_as(job_spec, &request, batch, job).await {
-                Ok(job) => return Ok(job),
-                Err(JobError::Store(error @ StoreError::PreconditionFailed(_))) => {
-                    conflict = Some(error);
-                }
-                Err(error) => return Err(error.into()),
-            }
+            self.store.propose(batch).await?;
+            Ok(job)
         }
-        Err(super::commit_error(conflict.unwrap_or(StoreError::Timeout)))
     }
 }

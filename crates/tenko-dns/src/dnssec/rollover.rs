@@ -25,7 +25,7 @@ use tenko_core::{
     MessageKey, ObjectRef, RequestCtx, Timestamp,
     audit::AuditDraft,
     codec::{from_cbor, to_cbor},
-    dns::{KeyRole, KeyState, SignState, Zone, ZoneId, audit, tables::SIGN_STATE},
+    dns::{DnssecPolicy, KeyRole, KeyState, SignState, Zone, ZoneId, audit, tables::SIGN_STATE},
     serde_util::HexBytes,
 };
 use tenko_jobs::{
@@ -89,7 +89,7 @@ pub enum Phase {
 }
 
 /// The parameters of a step.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Params {
     /// The zone.
     pub zone: ZoneId,
@@ -97,6 +97,11 @@ pub struct Params {
     pub role: KeyRole,
     /// The step.
     pub phase: Phase,
+    /// The zone's signing policy when the rollover started: the publish step refuses a zone
+    /// whose policy differs. None in a job of an older version, whose publish step does not
+    /// compare.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy: Option<DnssecPolicy>,
 }
 
 fn step(kind: &'static str, params: Params) -> StepSpec {
@@ -117,6 +122,7 @@ pub fn job_spec(zone: &Zone, role: KeyRole) -> JobSpec {
         zone: zone.id,
         role,
         phase,
+        policy: Some(zone.dnssec.clone()),
     };
     let mut steps = vec![
         step(PUBLISH_STEP, params(Phase::Publish)),
@@ -225,28 +231,48 @@ fn coded(error: &ZoneError) -> StepError {
 }
 
 /// Whether the rollover of job `cx.job` may take the zone: no other rollover that is not
-/// final holds it, and it is signed online. A policy change that lands before the publish
-/// step's write refuses the write too, since that write expects the zone row read with
-/// `zone`.
+/// final holds it, it is signed online, and its policy is the one the rollover started
+/// under (`started`; none in a job of an older version). A policy change that lands before
+/// the publish step's write refuses the write too, since that write expects the zone row
+/// read with `zone`.
 fn takes(
     view: &dyn ReadView,
     zone: &Zone,
     state: &SignState,
+    started: Option<&DnssecPolicy>,
     cx: &StepContext,
 ) -> Result<(), StepError> {
     let holder = ZoneService::running_rollover(view, state).map_err(|error| coded(&error))?;
-    if holder.is_some_and(|job| job != cx.job) {
-        return Err(StepError::coded(&ZoneError::new(
-            tenko_core::dns::codes::DNSSEC_ROLLOVER_RUNNING,
-            409,
-            format!("another key rollover of zone {} runs", zone.name),
-        )));
+    if let Some(holder) = holder.filter(|job| *job != cx.job) {
+        return Err(StepError::coded(
+            &ZoneError::new(
+                tenko_core::dns::codes::DNSSEC_ROLLOVER_RUNNING,
+                409,
+                format!(
+                    "another key rollover of zone {} runs as job {holder}; this one changed \
+                     nothing and ends here",
+                    zone.name
+                ),
+            )
+            .param("zone", zone.name.as_str())
+            .param("job", holder.to_string()),
+        ));
     }
     if zone.dnssec.mode != tenko_core::dns::DnssecMode::Online {
         return Err(StepError::coded(&ZoneError::new(
             tenko_core::dns::codes::DNSSEC_NOT_ONLINE,
             409,
             format!("zone {} is not signed online", zone.name),
+        )));
+    }
+    if started.is_some_and(|policy| *policy != zone.dnssec) {
+        return Err(StepError::coded(&ZoneError::zone_invalid(
+            "dnssec",
+            &format!(
+                "the signing of zone {} changed after this rollover started; it changed \
+                 nothing: start a new rollover if the zone still needs one",
+                zone.name
+            ),
         )));
     }
     Ok(())
@@ -329,7 +355,7 @@ impl RolloverStep {
             let zone_revision = ZoneService::zone(view.as_ref(), zone.id)
                 .map_err(|error| coded(&error))?
                 .revision;
-            takes(view.as_ref(), &zone, &state, cx)?;
+            takes(view.as_ref(), &zone, &state, params.policy.as_ref(), cx)?;
             drop(view);
             if state
                 .keys

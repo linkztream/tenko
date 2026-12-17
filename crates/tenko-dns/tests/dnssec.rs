@@ -81,20 +81,6 @@ impl ZoneJobs for LateJobs {
     async fn submit(&self, spec: JobSpec, cx: &RequestCtx) -> Result<JobId, JobError> {
         self.0.get().expect("runner").submit(spec, cx).await
     }
-
-    async fn submit_as(
-        &self,
-        spec: JobSpec,
-        cx: &RequestCtx,
-        writes: WriteBatch,
-        id: JobId,
-    ) -> Result<JobId, JobError> {
-        self.0
-            .get()
-            .expect("runner")
-            .submit_as(spec, cx, writes, id)
-            .await
-    }
 }
 
 struct Setup {
@@ -2085,7 +2071,7 @@ async fn a_policy_change_during_a_rollovers_start_refuses_the_rollover() {
 }
 
 /// A zone service over the setup's store whose rollovers wait in the queue of an engine that
-/// never runs them, through `store`; and the engine.
+/// runs a job only when the test drives it, through `store`; and the engine.
 fn queued_rollovers(
     setup: &Setup,
     store: Arc<dyn Store>,
@@ -2105,99 +2091,309 @@ fn queued_rollovers(
     (zones, engine)
 }
 
-/// A rollover that was started but has not taken the zone yet (its job waits in the queue)
-/// holds the policy as a running one does: a change of the combined key, the algorithm or
-/// the denial is refused with `dns.dnssec.rollover_running` naming the job.
+async fn start_zsk(zones: &ZoneService, zone: ZoneId) -> JobId {
+    start(zones, zone, KeyRole::Zsk).await
+}
+
+/// A KSK rollover, which a drive leaves waiting for the parent and holding the zone.
+async fn start_ksk(zones: &ZoneService, zone: ZoneId) -> JobId {
+    start(zones, zone, KeyRole::Ksk).await
+}
+
+async fn start(zones: &ZoneService, zone: ZoneId, role: KeyRole) -> JobId {
+    zones
+        .start_rollover(&cx(), zone, role, |zone, _| rollover::job_spec(zone, role))
+        .await
+        .expect("started")
+}
+
+/// The error the publish step of `job` failed with.
+fn publish_error(job: &Job) -> tenko_core::CodedError {
+    match &job.steps[0].state {
+        tenko_jobs::StepState::Failed { error } => error.clone(),
+        other => panic!("the publish step did not fail: {other:?}"),
+    }
+}
+
+fn published(state: &SignState) -> usize {
+    state
+        .keys
+        .iter()
+        .filter(|key| key.state == KeyState::Published)
+        .count()
+}
+
+/// Names `job` in the zone's signing state, as a job that ended without clearing its name
+/// leaves it.
+async fn leave_name(setup: &Setup, zone: ZoneId, job: JobId) {
+    let (mut state, revision) = state_row(setup, zone).await;
+    state.rollover_job = Some(job);
+    let mut batch = WriteBatch::new(
+        tenko_core::Principal::system(SystemComponent::Dns),
+        Timestamp::now(),
+    );
+    batch.expect_typed(&SIGN_STATE, &zone, Some(revision));
+    batch.put_typed(&SIGN_STATE, &zone, &state).expect("encode");
+    setup.zones.store().propose(batch).await.expect("commit");
+}
+
+/// A job that ended: queued and canceled at once.
+async fn ended_job(setup: &Setup) -> JobId {
+    let (engine, job) = open_job(setup).await;
+    engine.cancel(job, &cx()).await.expect("cancel");
+    assert!(engine.job(job).await.expect("job").state.is_terminal());
+    job
+}
+
+/// A rollover canceled while it waits in the queue never named itself in the signing state:
+/// the next rollover starts and takes the zone at its publish step.
 #[tokio::test]
-async fn a_queued_rollover_holds_the_policy() {
+async fn a_rollover_canceled_in_the_queue_leaves_the_zone_free() {
     let setup = setup();
     let zone = new_zone(&setup).await;
-    let policy = online(DnssecAlgorithm::EcdsaP256Sha256, Denial::Nsec);
+    enable(
+        &setup,
+        zone,
+        online(DnssecAlgorithm::EcdsaP256Sha256, Denial::Nsec),
+    )
+    .await;
+    let (queued, engine) = queued_rollovers(&setup, Arc::clone(setup.zones.store()));
+    let first = start_ksk(&queued, zone).await;
+    assert_eq!(state_row(&setup, zone).await.0.rollover_job, None);
+    engine.cancel(first, &cx()).await.expect("cancel");
+    assert_eq!(state_row(&setup, zone).await.0.rollover_job, None);
+    let again = start_ksk(&queued, zone).await;
+    let ran = engine.drive_once(again).await.expect("drive");
+    assert!(
+        matches!(ran.steps[0].state, tenko_jobs::StepState::Done),
+        "{ran:?}"
+    );
+    let (state, _) = state_row(&setup, zone).await;
+    assert_eq!(state.rollover_job, Some(again));
+    assert_eq!(published(&state), 1, "{state:?}");
+}
+
+/// A policy change that meets a rollover still in the queue goes through; the rollover ends
+/// at its publish step with `dns.zone.invalid`, saying to start a new one, and publishes
+/// nothing.
+#[tokio::test]
+async fn a_policy_change_before_a_rollovers_publish_step_ends_the_rollover() {
+    let setup = setup();
+    let zone = new_zone(&setup).await;
+    let mut policy = online(DnssecAlgorithm::EcdsaP256Sha256, Denial::Nsec);
     enable(&setup, zone, policy.clone()).await;
     let (queued, engine) = queued_rollovers(&setup, Arc::clone(setup.zones.store()));
-    let job = queued
-        .start_rollover(&cx(), zone, KeyRole::Zsk, |zone, _| {
-            rollover::job_spec(zone, KeyRole::Zsk)
-        })
-        .await
-        .expect("started");
-    let mut csk = policy.clone();
-    csk.csk = true;
-    let mut algorithm = policy.clone();
-    algorithm.algorithm = DnssecAlgorithm::Ed25519;
-    let mut denial = policy.clone();
+    let mut validity = policy.clone();
+    validity.signature_validity_days += 1;
+    let mut denial = validity.clone();
     denial.denial = nsec3();
-    for change in [csk, algorithm, denial, DnssecPolicy::default()] {
-        let error = setup
+    let mut csk = denial.clone();
+    csk.csk = true;
+    for change in [validity, denial, csk] {
+        let job = start_zsk(&queued, zone).await;
+        setup
             .zones
             .update(
                 &cx(),
                 zone,
                 ZoneChange {
-                    dnssec: Some(change),
+                    dnssec: Some(change.clone()),
                     ..ZoneChange::default()
                 },
                 None,
             )
             .await
-            .expect_err("the queued rollover holds the policy");
-        assert!(error.is(codes::DNSSEC_ROLLOVER_RUNNING), "{error}");
-        assert_eq!(error.coded().params.get("job"), Some(&job.to_string()));
+            .expect("a queued rollover holds nothing");
+        let ended = engine.drive_once(job).await.expect("drive");
+        assert!(ended.state.is_terminal(), "{ended:?}");
+        let error = publish_error(&ended);
+        assert_eq!(error.code, codes::ZONE_INVALID, "{error:?}");
+        assert!(error.detail.contains("start a new rollover"), "{error:?}");
+        assert_eq!(zone_row(&setup, zone).await.dnssec, change);
+        let (state, _) = state_row(&setup, zone).await;
+        assert_eq!(state.rollover_job, None);
+        assert_eq!(published(&state), 0, "{state:?}");
+        policy = change;
     }
-    assert_eq!(zone_row(&setup, zone).await.dnssec, policy);
-    assert_eq!(state_row(&setup, zone).await.0.rollover_job, Some(job));
-    // Canceled in the queue, before it took the zone: the name it left holds nothing.
-    engine.cancel(job, &cx()).await.expect("cancel");
-    let again = queued
-        .start_rollover(&cx(), zone, KeyRole::Zsk, |zone, _| {
-            rollover::job_spec(zone, KeyRole::Zsk)
-        })
-        .await
-        .expect("a canceled rollover holds nothing");
-    engine.cancel(again, &cx()).await.expect("cancel");
+    assert!(policy.csk);
+}
+
+/// Signing turned off before a queued rollover's publish step ends it with
+/// `dns.dnssec.not_online`.
+#[tokio::test]
+async fn signing_turned_off_before_a_rollovers_publish_step_ends_the_rollover() {
+    let setup = setup();
+    let zone = new_zone(&setup).await;
+    enable(
+        &setup,
+        zone,
+        online(DnssecAlgorithm::EcdsaP256Sha256, Denial::Nsec),
+    )
+    .await;
+    let (queued, engine) = queued_rollovers(&setup, Arc::clone(setup.zones.store()));
+    let job = start_zsk(&queued, zone).await;
     setup
         .zones
         .update(&cx(), zone, signing_off(), None)
         .await
-        .expect("a canceled rollover holds nothing");
+        .expect("a queued rollover holds nothing");
+    let ended = engine.drive_once(job).await.expect("drive");
+    assert_eq!(publish_error(&ended).code, codes::DNSSEC_NOT_ONLINE);
 }
 
-/// A policy change that lands between a rollover's start and the write of its job makes the
-/// start read again: a zone that now signs with a combined key refuses a ZSK rollover, no
-/// job takes the zone and the change stays.
+/// Two rollovers started at once are both queued; the first to reach its publish step takes
+/// the zone, the other ends there with `dns.dnssec.rollover_running` naming the first and
+/// publishes nothing: one new key in all.
 #[tokio::test]
-async fn a_policy_change_during_the_start_of_a_rollover_is_seen_by_the_start() {
+async fn of_two_rollovers_started_at_once_one_publishes() {
     let setup = setup();
     let zone = new_zone(&setup).await;
-    let policy = online(DnssecAlgorithm::EcdsaP256Sha256, Denial::Nsec);
-    enable(&setup, zone, policy.clone()).await;
-    let mut csk = policy.clone();
-    csk.csk = true;
-    let zones = Arc::clone(&setup.zones);
-    let changed = csk.clone();
-    let change: Hook = Box::pin(async move {
-        zones
-            .update(
-                &cx(),
-                zone,
-                ZoneChange {
-                    dnssec: Some(changed),
-                    ..ZoneChange::default()
-                },
-                None,
-            )
-            .await
-            .expect("the change lands first");
-    });
-    let racing = Racing::new(setup.zones.store(), "jobs.jobs", change);
-    let (queued, _engine) = queued_rollovers(&setup, racing as Arc<dyn Store>);
-    let error = queued
-        .start_rollover(&cx(), zone, KeyRole::Zsk, |zone, _| {
-            rollover::job_spec(zone, KeyRole::Zsk)
-        })
+    enable(
+        &setup,
+        zone,
+        online(DnssecAlgorithm::EcdsaP256Sha256, Denial::Nsec),
+    )
+    .await;
+    let (queued, engine) = queued_rollovers(&setup, Arc::clone(setup.zones.store()));
+    let (first, second) = tokio::join!(start_ksk(&queued, zone), start_ksk(&queued, zone));
+    let ran = engine.drive_once(first).await.expect("drive");
+    assert!(!ran.state.is_terminal(), "{ran:?}");
+    assert_eq!(state_row(&setup, zone).await.0.rollover_job, Some(first));
+    let ended = engine.drive_once(second).await.expect("drive");
+    let error = publish_error(&ended);
+    assert_eq!(error.code, codes::DNSSEC_ROLLOVER_RUNNING, "{error:?}");
+    assert_eq!(error.params.get("job"), Some(&first.to_string()));
+    let (state, _) = state_row(&setup, zone).await;
+    assert_eq!(state.rollover_job, Some(first));
+    assert_eq!(published(&state), 1, "{state:?}");
+}
+
+/// The name of a rollover job that ended without clearing it holds nothing: the next
+/// rollover starts and its publish step takes the zone.
+#[tokio::test]
+async fn a_name_left_by_an_ended_job_holds_nothing_at_the_publish_step() {
+    let setup = setup();
+    let zone = new_zone(&setup).await;
+    enable(
+        &setup,
+        zone,
+        online(DnssecAlgorithm::EcdsaP256Sha256, Denial::Nsec),
+    )
+    .await;
+    let stale = ended_job(&setup).await;
+    leave_name(&setup, zone, stale).await;
+    let (queued, engine) = queued_rollovers(&setup, Arc::clone(setup.zones.store()));
+    let job = start_ksk(&queued, zone).await;
+    let ran = engine.drive_once(job).await.expect("drive");
+    assert!(
+        matches!(ran.steps[0].state, tenko_jobs::StepState::Done),
+        "{ran:?}"
+    );
+    assert_eq!(state_row(&setup, zone).await.0.rollover_job, Some(job));
+}
+
+/// A rollover job of an older version carries no policy: its publish step compares none and
+/// takes the zone as before. An older version reads the parameters of a newer job and
+/// ignores the policy.
+#[tokio::test]
+async fn a_rollover_of_an_older_version_publishes_without_a_policy() {
+    #[derive(serde::Deserialize)]
+    struct Older {
+        zone: ZoneId,
+        phase: rollover::Phase,
+    }
+    let setup = setup();
+    let zone = new_zone(&setup).await;
+    enable(
+        &setup,
+        zone,
+        online(DnssecAlgorithm::EcdsaP256Sha256, Denial::Nsec),
+    )
+    .await;
+    let mut spec = rollover::job_spec(&zone_row(&setup, zone).await, KeyRole::Ksk);
+    let newer: Older = tenko_core::codec::from_cbor(&spec.steps[0].params.0).expect("decode");
+    assert_eq!((newer.zone, newer.phase), (zone, rollover::Phase::Publish));
+    for step in &mut spec.steps {
+        let mut params: rollover::Params =
+            tenko_core::codec::from_cbor(&step.params.0).expect("decode");
+        assert!(params.policy.is_some());
+        params.policy = None;
+        step.params = HexBytes(
+            tenko_core::codec::to_cbor(&params)
+                .expect("encode")
+                .to_vec(),
+        );
+    }
+    let (_, engine) = queued_rollovers(&setup, Arc::clone(setup.zones.store()));
+    let job = engine.submit(spec, &cx()).await.expect("submit");
+    let mut validity = zone_row(&setup, zone).await.dnssec;
+    validity.signature_validity_days += 1;
+    setup
+        .zones
+        .update(
+            &cx(),
+            zone,
+            ZoneChange {
+                dnssec: Some(validity),
+                ..ZoneChange::default()
+            },
+            None,
+        )
         .await
-        .expect_err("the start sees the combined key");
-    assert!(error.is(codes::ZONE_INVALID), "{error}");
-    assert_eq!(zone_row(&setup, zone).await.dnssec, csk);
-    assert_eq!(state_row(&setup, zone).await.0.rollover_job, None);
+        .expect("changed");
+    let ran = engine.drive_once(job).await.expect("drive");
+    assert!(
+        matches!(ran.steps[0].state, tenko_jobs::StepState::Done),
+        "{ran:?}"
+    );
+    assert_eq!(state_row(&setup, zone).await.0.rollover_job, Some(job));
+}
+
+/// The ZSK of a zone with `zsk_rollover_days` that is due, and when it is.
+async fn due_zsk(setup: &Setup, zone: ZoneId) -> (u16, Timestamp) {
+    let (state, _) = state_row(setup, zone).await;
+    let key = state
+        .keys
+        .iter()
+        .find(|key| key.role == KeyRole::Zsk && key.state == KeyState::Active)
+        .expect("zsk");
+    let activated = key.activated.expect("activated");
+    (
+        key.key_tag,
+        activated
+            .checked_add(Duration::from_secs(2 * 86_400))
+            .expect("time"),
+    )
+}
+
+/// The schedule starts the ZSK rollover that is due over the name of a job that ended, and
+/// the rollover runs to its end; it starts none while the named job runs.
+#[tokio::test]
+async fn the_schedule_rolls_over_a_name_left_by_an_ended_job_and_not_a_running_one() {
+    let setup = setup();
+    let zone = new_zone(&setup).await;
+    let mut policy = online(DnssecAlgorithm::EcdsaP256Sha256, Denial::Nsec);
+    policy.zsk_rollover_days = Some(1);
+    enable(&setup, zone, policy).await;
+    let (old, now) = due_zsk(&setup, zone).await;
+    let (_engine, running) = open_job(&setup).await;
+    leave_name(&setup, zone, running).await;
+    let (state, revision) = state_row(&setup, zone).await;
+    rollover::schedule(&setup.signer, &zone_row(&setup, zone).await, &state, now).await;
+    assert_eq!(
+        state_row(&setup, zone).await,
+        (state, revision),
+        "a running rollover holds the zone"
+    );
+    leave_name(&setup, zone, ended_job(&setup).await).await;
+    let (state, _) = state_row(&setup, zone).await;
+    rollover::schedule(&setup.signer, &zone_row(&setup, zone).await, &state, now).await;
+    let (state, _) = state_row(&setup, zone).await;
+    assert_eq!(state.rollover_job, None, "{state:?}");
+    let retired = state
+        .keys
+        .iter()
+        .find(|key| key.key_tag == old)
+        .expect("old key");
+    assert_eq!(retired.state, KeyState::Removed, "{state:?}");
 }
