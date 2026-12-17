@@ -542,6 +542,59 @@ fn access_lists_and_keys() {
     server.stop().assert_graceful_shutdown();
 }
 
+//// A zone's signing changes only in an interactive session: the client's API token is
+/// refused end to end, although its owner, the administrator, has `dns.keys`, and the zone
+/// keeps its policy. `confirm` posts to the zone's confirm route, which takes the token, and
+/// says why it refuses when no rollover waits for the parent.
+#[test]
+fn signing_needs_a_session_and_confirm_says_why_it_refuses() {
+    let mut node = Node::new();
+    let mut server = node.start();
+    node.setup_and_login(&server);
+    node.client(&[
+        "dns",
+        "zone",
+        "create",
+        ZONE,
+        "--kind",
+        "primary",
+        "--ns",
+        "ns1",
+        "--mname",
+        "ns1",
+        "--rname",
+        "hostmaster@example.test",
+    ])
+    .assert_code(0);
+
+    node.client(&["dns", "dnssec", "enable", ZONE])
+        .assert_code(5)
+        .assert_stderr_contains("tenko dns dnssec enable: error[auth.forbidden]")
+        .assert_stderr_contains("(HTTP 403)");
+    node.client(&["dns", "dnssec", "enable", ZONE, "--csk"])
+        .assert_code(5)
+        .assert_stderr_contains("error[auth.forbidden]");
+    let zone = node.client(&["dns", "zone", "get", ZONE, "--json"]);
+    zone.assert_code(0);
+    assert_eq!(zone.json()["dnssec"]["mode"], "off", "{}", zone.stdout);
+
+    node.client(&[
+        "dns",
+        "dnssec",
+        "confirm",
+        ZONE,
+        "--note",
+        "DS at the registrar",
+    ])
+    .assert_code(5)
+    .assert_stderr_contains(
+        "tenko dns dnssec confirm: error[jobs.step.not_waiting] no key rollover of zone \
+             example.test waits for its parent (HTTP 409)",
+    );
+
+    server.stop().assert_graceful_shutdown();
+}
+
 /// The peak resident memory of a process in bytes: `VmHWM` on Linux, the peak working set
 /// on Windows.
 fn peak_memory(pid: u32) -> Option<u64> {

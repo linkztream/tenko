@@ -18,7 +18,7 @@ use tenko_api::state::AppState;
 use tenko_core::{
     Action, AuthStrength, Authorizer, Denied, DenyReason, JobId, MessageKey, ObjectKind, ObjectRef,
     Principal, ScopeFilter, SystemComponent,
-    dns::{SignState, ZoneId, tables::SIGN_STATE},
+    dns::{DnssecAlgorithm, KeyRole, KeyState, SignState, ZoneId, tables::SIGN_STATE},
     serde_util::HexBytes,
 };
 use tenko_dns::zone::{ZoneConfig, ZoneService};
@@ -165,6 +165,7 @@ impl StepHandler for Parent {
 
 struct Lab {
     store: Arc<MemStore>,
+    vault: Arc<tenko_vault::MemVault>,
     engine: JobEngine,
     service: Arc<ZoneService>,
 }
@@ -175,7 +176,7 @@ impl Lab {
         let vault = Arc::new(tenko_vault::MemVault::with_store(Arc::clone(&store)));
         let service = ZoneService::with_direct_jobs(
             Arc::clone(&store) as Arc<dyn Store>,
-            Some(vault as Arc<dyn tenko_vault::Vault>),
+            Some(Arc::clone(&vault) as Arc<dyn tenko_vault::Vault>),
             ZoneConfig::default(),
         );
         let mut engine = JobEngine::with_clock(
@@ -186,9 +187,40 @@ impl Lab {
         engine.register(Arc::new(Parent));
         Self {
             store,
+            vault,
             engine,
             service,
         }
+    }
+
+    /// Gives `zone` an active CSK in its signing state, as the signer does when it signs.
+    async fn sign(&self, zone: ZoneId, apex: &str) {
+        let cx = tenko_core::RequestCtx::system(SystemComponent::Dns);
+        let mut batch = WriteBatch::for_request(&cx);
+        let key = tenko_dns::dnssec::keys::stage_new_key(
+            self.vault.as_ref(),
+            &mut batch,
+            &cx,
+            zone,
+            &apex.parse().expect("apex"),
+            KeyRole::Csk,
+            DnssecAlgorithm::EcdsaP256Sha256,
+            KeyState::Active,
+            &[],
+        )
+        .expect("key");
+        let state = SignState {
+            zone,
+            keys: vec![key],
+            signed_serial: None,
+            last_signed: None,
+            next_resign: None,
+            signed_revision: None,
+            expires: None,
+            rollover_job: None,
+        };
+        batch.put_typed(&SIGN_STATE, &zone, &state).expect("encode");
+        self.store.propose(batch).await.expect("commit");
     }
 
     fn router(&self, rights: &Arc<Rights>) -> Router {
@@ -339,7 +371,8 @@ async fn a_zone_without_the_key_right_is_created_with_or_without_signing() {
 }
 
 /// A changed `dnssec` without `dns.keys` is refused as the key routes refuse (403
-/// `auth.forbidden`), whichever field changes, and the zone keeps its revision and policy.
+/// `auth.forbidden`), whichever field changes, and the zone keeps its revision, its policy
+/// and its keys.
 #[tokio::test]
 async fn a_changed_policy_without_the_key_right_is_forbidden_and_writes_nothing() {
     let lab = Lab::new();
@@ -348,6 +381,16 @@ async fn a_changed_policy_without_the_key_right_is_forbidden_and_writes_nothing(
     let mut body = zone_body("example.test");
     body["dnssec"] = online();
     let (id, before) = create(&router, body).await;
+    lab.sign(id.parse().expect("zone id"), "example.test").await;
+    let signing = format!("/dns/zones/{id}/dnssec");
+    let keys = send(&router, "GET", &signing, None).await;
+    keys.assert_ok();
+    assert_eq!(
+        keys.body["keys"].as_array().map(Vec::len),
+        Some(1),
+        "{}",
+        keys.body
+    );
     let stored = before.body["dnssec"].clone();
     let mut off = stored.clone();
     off["mode"] = json!("off");
@@ -376,6 +419,8 @@ async fn a_changed_policy_without_the_key_right_is_forbidden_and_writes_nothing(
         assert_eq!(after.etag, before.etag, "the revision is unchanged");
         assert_eq!(after.body["dnssec"], stored);
         assert_eq!(after.body["description"], before.body["description"]);
+        let unchanged = send(&router, "GET", &signing, None).await;
+        assert_eq!(unchanged.body, keys.body, "the keys are unchanged");
     }
 }
 
