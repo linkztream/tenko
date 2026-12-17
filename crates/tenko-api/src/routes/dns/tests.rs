@@ -135,6 +135,14 @@ async fn keys_rollovers_and_nodes_are_checked_on_their_objects() {
         .expect("request");
     let response = router.clone().oneshot(request).await.expect("response");
     assert_eq!(response.status(), StatusCode::CONFLICT);
+    // The confirmation of the DS at the parent is checked on the DNSSEC keys too.
+    send(
+        &router,
+        "POST",
+        &format!("/dns/zones/{ZONE}/dnssec/rollover/confirm"),
+    )
+    .await
+    .assert_problem(409, "dns.module.disabled");
     // A node this server neither is nor knows: the dns role is not here.
     for (method, path) in [
         ("GET", "/nodes/1001/dns"),
@@ -152,6 +160,7 @@ async fn keys_rollovers_and_nodes_are_checked_on_their_objects() {
     assert_eq!(
         kinds,
         [
+            (Action::Execute, ObjectKind::DnsKey),
             (Action::Execute, ObjectKind::DnsKey),
             (Action::Read, ObjectKind::Node),
             (Action::Read, ObjectKind::Zone),
@@ -177,6 +186,13 @@ async fn a_malformed_path_is_refused_before_anything_else() {
     send(&router, "POST", "/dns/zones/not-a-uuid/dnssec/rollover")
         .await
         .assert_problem(400, "sys.invalid_request");
+    send(
+        &router,
+        "POST",
+        "/dns/zones/not-a-uuid/dnssec/rollover/confirm",
+    )
+    .await
+    .assert_problem(400, "sys.invalid_request");
     send(&router, "GET", "/dns/keys/bad%20name")
         .await
         .assert_problem(400, "sys.invalid_request");

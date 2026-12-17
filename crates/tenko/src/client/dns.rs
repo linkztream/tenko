@@ -142,7 +142,7 @@ pub enum DnsCommand {
         action: cache::CacheCommand,
     },
     // WP6.3: DNSSEC.
-    /// DNSSEC: status, enable, disable, rollover.
+    /// DNSSEC: status, enable, disable, rollover, confirm.
     Dnssec {
         /// The `dnssec` subcommand to run.
         #[command(subcommand)]

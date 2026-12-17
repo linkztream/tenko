@@ -1,5 +1,6 @@
-//! `tenko dns dnssec status|enable|disable|rollover` (WP6.3): the signing state of a zone,
-//! signing switched on and off through the zone's `dnssec` policy, and key rollovers.
+//! `tenko dns dnssec status|enable|disable|rollover|confirm` (WP6.3): the signing state of a
+//! zone, signing switched on and off through the zone's `dnssec` policy, key rollovers and
+//! the confirmation that the parent holds the new DS.
 //!
 //! - `status` reads `GET /dns/zones/{id}/dnssec`: the mode, the keys with their tags and
 //!   states, the DS records for the parent, the serial last signed, the earliest expiry,
@@ -8,9 +9,12 @@
 //!   `--imported`) and the algorithm, denial and timing options given; the signer signs the
 //!   zone right after, and `status` shows the DS to put at the parent.
 //! - `disable` patches `dnssec.mode = off`: the signer removes the rows it wrote and keeps
-//!   the keys retired, so enabling again takes them up and the DS stays valid.
+//!   the keys retired, so enabling again takes them up and the DS stays valid. Changing the
+//!   policy needs `dns.keys` in an interactive session and waits for a running rollover.
 //! - `rollover` posts `POST /dns/zones/{id}/dnssec/rollover` with the role (`zsk` by
 //!   default) and prints the job.
+//! - `confirm` posts `POST /dns/zones/{id}/dnssec/rollover/confirm` once the new DS is at
+//!   the parent (or, while the rollover rolls back, gone from it again), with `--note`.
 
 use std::fmt::Write as _;
 
@@ -31,6 +35,8 @@ pub enum DnssecCommand {
     Disable(ZoneRefArgs),
     /// Start a key rollover.
     Rollover(RolloverArgs),
+    /// Confirm that the parent holds the new DS of a KSK or CSK rollover.
+    Confirm(ConfirmArgs),
 }
 
 impl DnssecCommand {
@@ -40,6 +46,7 @@ impl DnssecCommand {
             Self::Status(args) | Self::Disable(args) => &args.client,
             Self::Enable(args) => &args.zone.client,
             Self::Rollover(args) => &args.zone.client,
+            Self::Confirm(args) => &args.zone.client,
         }
     }
 
@@ -50,6 +57,7 @@ impl DnssecCommand {
             Self::Enable(_) => "dns dnssec enable",
             Self::Disable(_) => "dns dnssec disable",
             Self::Rollover(_) => "dns dnssec rollover",
+            Self::Confirm(_) => "dns dnssec confirm",
         }
     }
 }
@@ -133,6 +141,17 @@ pub struct RolloverArgs {
     pub role: RoleArg,
 }
 
+/// Arguments of `tenko dns dnssec confirm`.
+#[derive(Debug, Clone, Args)]
+pub struct ConfirmArgs {
+    /// The zone and the connection.
+    #[command(flatten)]
+    pub zone: ZoneRefArgs,
+    /// What was done at the parent, kept in the job's log and the audit record.
+    #[arg(long)]
+    pub note: Option<String>,
+}
+
 /// Runs `tenko dns dnssec ...`.
 ///
 /// # Errors
@@ -144,6 +163,7 @@ pub async fn run(target: &Target, command: &DnssecCommand) -> Result<Output, Fai
         DnssecCommand::Enable(args) => enable(target, args).await,
         DnssecCommand::Disable(args) => disable(target, args).await,
         DnssecCommand::Rollover(args) => rollover(target, args).await,
+        DnssecCommand::Confirm(args) => confirm(target, args).await,
     }
 }
 
@@ -343,5 +363,29 @@ async fn rollover(target: &Target, args: &RolloverArgs) -> Result<Output, Failur
         args.role.api(),
         text(&zone, &["name"]),
         text(&zone, &["name"]),
+    )))
+}
+
+async fn confirm(target: &Target, args: &ConfirmArgs) -> Result<Output, Failure> {
+    let client = target.connect().await?;
+    let zone = resolve_zone(&client, &args.zone.zone).await?;
+    let body = match &args.note {
+        Some(note) => json!({ "note": note }),
+        None => json!({}),
+    };
+    let answer: Value = client
+        .post(
+            &format!("{}/dnssec/rollover/confirm", zone_path(&zone)),
+            &body,
+            Some(&key()),
+        )
+        .await?;
+    if target.json {
+        return Ok(Output::json(&answer));
+    }
+    Ok(Output::text(format!(
+        "confirmed the DS at the parent of zone {}; the rollover goes on as job {}\n",
+        text(&zone, &["name"]),
+        text(&answer, &["id"]),
     )))
 }

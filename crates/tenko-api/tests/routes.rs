@@ -541,6 +541,11 @@ const ENDPOINTS: &[(&str, &str, &str)] = &[
         "/dns/zones/{id}/dnssec/rollover",
         "start_dns_key_rollover",
     ),
+    (
+        "POST",
+        "/dns/zones/{id}/dnssec/rollover/confirm",
+        "confirm_dns_parent_ds",
+    ),
     ("GET", "/dns/zones/{id}/transfer", "get_dns_zone_transfer"),
     (
         "POST",

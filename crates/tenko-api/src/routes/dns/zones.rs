@@ -310,7 +310,7 @@ pub(super) async fn get_dns_zone(
     tag = "dns",
     operation_id = "update_dns_zone",
     summary = "Change a DNS zone",
-    description = "Scope: `dns.write`. A change of `soa` rewrites the SOA of every scope with the next serial; a new scope gets an SOA and a copy of the default scope's NS set; a removed scope loses its RRsets and journal. A TSIG key named in a new `source` or `transfer` needs `dns.keys` and must exist; a new primary's address passes the egress policy of server-side fetches.",
+    description = "Scope: `dns.write`. A change of `soa` rewrites the SOA of every scope with the next serial; a new scope gets an SOA and a copy of the default scope's NS set; a removed scope loses its RRsets and journal. A TSIG key named in a new `source` or `transfer` needs `dns.keys` and must exist; a new primary's address passes the egress policy of server-side fetches. A `dnssec` that differs from the stored policy in any field needs `dns.keys` in an interactive session, as the key routes do, and is refused while a key rollover of the zone runs; a `dnssec` equal to the stored policy changes nothing and needs no more than `dns.write`.",
     params(
         ("id" = String, Path, description = "Zone identifier (UUID)"),
         ("If-Match" = Option<String>, Header, description = "The revision the client read, as in the `ETag`; a stale revision is refused with 412")
@@ -320,9 +320,9 @@ pub(super) async fn get_dns_zone(
         (status = 200, description = "The changed zone", body = ZoneItem),
         (status = 400, description = "The request is malformed (`sys.invalid_request`, `sys.invalid_value`), or the settings are invalid (`dns.zone.invalid`)", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 401, description = "No valid session or token", body = ProblemDetails, content_type = "application/problem+json"),
-        (status = 403, description = "The principal lacks the scope `dns.write`, or names a TSIG key without `dns.keys`", body = ProblemDetails, content_type = "application/problem+json"),
+        (status = 403, description = "The principal lacks the scope `dns.write`, or names a TSIG key or changes `dnssec` without `dns.keys`", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 404, description = "No such zone (`dns.zone.not_found`), or a named TSIG key does not exist (`dns.key.not_found`)", body = ProblemDetails, content_type = "application/problem+json"),
-        (status = 409, description = "A view names a scope the change removes (`dns.view.in_use`, parameters `scope` and `by`), or the change would let a takeover run's domain controllers transfer the zone without TSIG, which only the run's flip does (`dns.zone.run_list`, parameter `list`)", body = ProblemDetails, content_type = "application/problem+json"),
+        (status = 409, description = "A view names a scope the change removes (`dns.view.in_use`, parameters `scope` and `by`), or the change would let a takeover run's domain controllers transfer the zone without TSIG, which only the run's flip does (`dns.zone.run_list`, parameter `list`), or a changed `dnssec` meets a key rollover that runs (`dns.dnssec.rollover_running`, parameters `zone` and `job`)", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 412, description = "The zone changed since it was read (`If-Match`, `sys.store.precondition_failed`)", body = ProblemDetails, content_type = "application/problem+json")
     )
 )]
@@ -338,7 +338,19 @@ pub(super) async fn update_dns_zone(
     let id = parse_id::<ZoneId>(&id)?;
     app.authorize(&cx.principal, Action::Update, &ObjectRef::from(id))?;
     let service = zones.get()?;
-    refuse_held_zone(service.view(None).await?.as_ref(), id, "change")?;
+    let view = service.view(None).await?;
+    refuse_held_zone(view.as_ref(), id, "change")?;
+    // The signing policy decides which keys sign the zone and that the parent's DS still
+    // matches: changing it is an action on the keys. A policy equal to the stored one is
+    // left out of the change, so it cannot undo a change written meanwhile.
+    let dnssec = match body.dnssec {
+        Some(policy) if policy != ZoneService::zone(view.as_ref(), id)?.zone.dnssec => {
+            app.authorize(&cx.principal, Action::Update, &anywhere(ObjectKind::DnsKey))?;
+            Some(policy)
+        }
+        _ => None,
+    };
+    drop(view);
     check_key_references(
         &app,
         &cx,
@@ -358,7 +370,7 @@ pub(super) async fn update_dns_zone(
                 soa: body.soa,
                 transfer: body.transfer,
                 update: body.update,
-                dnssec: body.dnssec,
+                dnssec,
                 source: body.source,
                 description: body.description,
                 reverse_of: None,

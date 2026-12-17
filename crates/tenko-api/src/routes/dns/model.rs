@@ -145,7 +145,8 @@ pub struct ZonePatch {
     /// Dynamic updates.
     #[serde(default)]
     pub update: Option<UpdatePolicy>,
-    /// Signing.
+    /// Signing, replaced whole. A value that differs from the stored policy needs
+    /// `dns.keys`.
     #[serde(default)]
     pub dnssec: Option<DnssecPolicy>,
     /// The servers of a secondary, stub or forward zone.

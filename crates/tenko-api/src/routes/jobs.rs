@@ -233,14 +233,15 @@ impl JobFilters {
     }
 }
 
-/// Body of `POST /jobs/{id}/steps/{index}/complete`. The whole body is optional.
+/// Body of `POST /jobs/{id}/steps/{index}/complete` and of the DNSSEC parent confirmation.
+/// The whole body is optional.
 #[derive(Debug, Default, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
-struct CompleteStepRequest {
+pub(crate) struct CompleteStepRequest {
     /// What was done, kept in the job's transition log and in the audit record. At most
     /// 4,096 bytes.
     #[serde(default)]
-    note: Option<String>,
+    pub(crate) note: Option<String>,
 }
 
 /// Parses a job state name (`waiting`, `rolling_back`, ...).
@@ -544,7 +545,7 @@ async fn complete_job_step(
 }
 
 /// Reads the optional body of the complete endpoint: empty, or `{ "note": ... }`.
-fn parse_complete_body(
+pub(crate) fn parse_complete_body(
     body: Result<Bytes, BytesRejection>,
 ) -> Result<CompleteStepRequest, ApiError> {
     let bad_request = |status: u16, detail: String| {

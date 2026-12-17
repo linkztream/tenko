@@ -17093,7 +17093,7 @@
           "dns"
         ],
         "summary": "Change a DNS zone",
-        "description": "Scope: `dns.write`. A change of `soa` rewrites the SOA of every scope with the next serial; a new scope gets an SOA and a copy of the default scope's NS set; a removed scope loses its RRsets and journal. A TSIG key named in a new `source` or `transfer` needs `dns.keys` and must exist; a new primary's address passes the egress policy of server-side fetches.",
+        "description": "Scope: `dns.write`. A change of `soa` rewrites the SOA of every scope with the next serial; a new scope gets an SOA and a copy of the default scope's NS set; a removed scope loses its RRsets and journal. A TSIG key named in a new `source` or `transfer` needs `dns.keys` and must exist; a new primary's address passes the egress policy of server-side fetches. A `dnssec` that differs from the stored policy in any field needs `dns.keys` in an interactive session, as the key routes do, and is refused while a key rollover of the zone runs; a `dnssec` equal to the stored policy changes nothing and needs no more than `dns.write`.",
         "operationId": "update_dns_zone",
         "parameters": [
           {
@@ -17160,7 +17160,7 @@
             }
           },
           "403": {
-            "description": "The principal lacks the scope `dns.write`, or names a TSIG key without `dns.keys`",
+            "description": "The principal lacks the scope `dns.write`, or names a TSIG key or changes `dnssec` without `dns.keys`",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -17180,7 +17180,7 @@
             }
           },
           "409": {
-            "description": "A view names a scope the change removes (`dns.view.in_use`, parameters `scope` and `by`), or the change would let a takeover run's domain controllers transfer the zone without TSIG, which only the run's flip does (`dns.zone.run_list`, parameter `list`)",
+            "description": "A view names a scope the change removes (`dns.view.in_use`, parameters `scope` and `by`), or the change would let a takeover run's domain controllers transfer the zone without TSIG, which only the run's flip does (`dns.zone.run_list`, parameter `list`), or a changed `dnssec` meets a key rollover that runs (`dns.dnssec.rollover_running`, parameters `zone` and `job`)",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -17450,6 +17450,116 @@
           },
           "409": {
             "description": "The zone is not signed online (`dns.dnssec.not_online`) or a rollover runs (`dns.dnssec.rollover_running`)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/dns/zones/{id}/dnssec/rollover/confirm": {
+      "post": {
+        "tags": [
+          "dns"
+        ],
+        "summary": "Confirm the DS at the parent for a key rollover",
+        "description": "Scope: `dns.keys`. Completes the step `dns.dnssec.parent` of the zone's KSK or CSK rollover once the new DS is at the parent; while that rollover rolls back, it completes the step's undo task instead, once the new DS is gone from the parent again. The generic completion of the jobs route refuses both (`jobs.step.reserved`). The body is empty or `{\"note\": \"...\"}`, kept in the job's transition log and its audit record.",
+        "operationId": "confirm_dns_parent_ds",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Zone identifier (UUID)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "description": "An optional note about what was done at the parent",
+          "content": {
+            "application/json": {
+              "schema": {
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/CompleteStepRequest"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The step or its undo task is done; the job after the request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/JobSummary"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The request is malformed (`sys.invalid_request`), or the note is longer than 4,096 bytes (`jobs.note.too_long`)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "No valid session or token",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The principal lacks the scope `dns.keys`",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such zone (`dns.zone.not_found`)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "No rollover of the zone waits for its parent (`jobs.step.not_waiting`), or the step stopped waiting during the request (`jobs.invalid_transition`)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "501": {
+            "description": "The job engine does not run on this node (`sys.not_implemented`)",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -48749,7 +48859,7 @@
       },
       "CompleteStepRequest": {
         "type": "object",
-        "description": "Body of `POST /jobs/{id}/steps/{index}/complete`. The whole body is optional.",
+        "description": "Body of `POST /jobs/{id}/steps/{index}/complete` and of the DNSSEC parent confirmation.\nThe whole body is optional.",
         "properties": {
           "note": {
             "type": [
@@ -95287,7 +95397,7 @@
             "oneOf": [
               {
                 "$ref": "#/components/schemas/DnssecPolicy",
-                "description": "Signing."
+                "description": "Signing, replaced whole. A value that differs from the stored policy needs\n`dns.keys`."
               },
               {
                 "type": "null"
