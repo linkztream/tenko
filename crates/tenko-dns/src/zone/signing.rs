@@ -241,7 +241,7 @@ impl ZoneService {
             idempotency: None,
             ..cx.clone()
         };
-        let mut stale = None;
+        let mut conflict = None;
         for _ in 0..8 {
             let view = self.view(None).await?;
             let row = Self::zone(view.as_ref(), id)?;
@@ -307,11 +307,11 @@ impl ZoneService {
             match self.jobs.submit_as(job_spec, &request, batch, job).await {
                 Ok(job) => return Ok(job),
                 Err(JobError::Store(error @ StoreError::PreconditionFailed(_))) => {
-                    stale = Some(error);
+                    conflict = Some(error);
                 }
                 Err(error) => return Err(error.into()),
             }
         }
-        Err(super::commit_error(stale.unwrap_or(StoreError::Timeout)))
+        Err(super::commit_error(conflict.unwrap_or(StoreError::Timeout)))
     }
 }
