@@ -388,11 +388,17 @@ fn a_dropped_push_holds_its_mirror_and_the_decode_until_its_encode_ends() {
                 release: tenko_core::clock::Release::Person,
                 until: None,
             });
+            // The one blocking thread is taken while the push starts, so its decode cannot end
+            // before the first poll returns.
+            let (start, started) = std::sync::mpsc::channel::<()>();
+            let taken = tokio::task::spawn_blocking(move || started.recv());
             let mut dropped = Box::pin(push(&harness, &first, &first_token, snapshot(1), &[]));
             assert!(
                 dropped.as_mut().now_or_never().is_none(),
                 "the push decodes"
             );
+            start.send(()).expect("let go");
+            taken.await.expect("ended").expect("heard");
             // The one blocking thread runs its work in order: the decode has ended.
             tokio::task::spawn_blocking(|| ()).await.expect("after it");
             let (free, held) = std::sync::mpsc::channel::<()>();
