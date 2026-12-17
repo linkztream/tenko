@@ -49,11 +49,7 @@
 //! one action the mirror's own token reaches; it is the only operation of the API such a
 //! token reaches (plan section 2.1, rule 2; `ad.mirror_token` of WP14.4 proves it).
 
-use std::{
-    collections::BTreeMap,
-    net::{IpAddr, Ipv4Addr},
-    sync::Arc,
-};
+use std::{collections::BTreeMap, net::Ipv4Addr, sync::Arc};
 
 use axum::{
     Extension, Json,
@@ -84,7 +80,7 @@ use tenko_core::{
     error::codes,
     ir::{MirrorSnapshot, SourceKindLabel, dhcp::IrBinding},
     migrate::{
-        LossAck, Mirror, SkippedItem, Snapshot, Takeover, TakeoverCounts, TakeoverState, findings,
+        LossAck, Mirror, Snapshot, Takeover, TakeoverCounts, TakeoverState, findings,
         mirror_object,
         plan::{PlanOperation, TakeoverPlan},
         run::{RunRecord, WindowEntry},
@@ -115,7 +111,7 @@ use super::{common::Ipam, dhcp::Configs, not_implemented, system::CaRootSource};
 use crate::{
     dto::Page,
     extract::Ctx,
-    list::{CursorScope, Filters, PageParams, encode_cursor},
+    list::{CursorScope, Filters, PageParams, encode_cursor, encode_key_cursor},
     problem::{ApiError, ProblemDetails},
     routes::auth::{ApiJson, OptionalJson},
     state::AppState,
@@ -194,47 +190,69 @@ pub struct LossAckResult {
     pub revision: tenko_core::Revision,
 }
 
-/// A takeover record (`GET /migrate/takeovers`, `GET /migrate/takeovers/{id}`), without the
-/// before-images; `GET .../{id}` adds them.
+/// A takeover record (`GET /migrate/takeovers`, `GET /migrate/takeovers/{id}`): the stored
+/// row without what only the window and the rollback use. The skipped items are listed by
+/// `GET /migrate/runs/{run}/skipped`, the leases of a reverted takeover by
+/// `GET .../{id}/leases`.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct TakeoverItem {
-    /// Identifier.
+    /// Identifier (the job's id).
     pub id: TakeoverId,
     /// The mirror.
     pub mirror: MirrorId,
     /// The scope.
     #[schema(value_type = String, example = "192.0.2.0/24")]
     pub scope: IpNet,
-    /// The snapshot's sequence.
+    /// The sequence of the push the adoption adopted from.
     pub sequence: u64,
-    /// Where it ended.
+    /// Where it stands.
     pub state: TakeoverState,
-    /// The counts.
+    /// The counts: the adoption's at the notice, the commit's delta pass's at the commit.
     pub counts: TakeoverCounts,
-    /// The adopted addresses.
-    #[serde(default)]
-    #[schema(value_type = Vec<String>)]
-    pub adopted_leases: Vec<IpAddr>,
-    /// The adopted names.
-    #[serde(default)]
-    pub adopted_names: Vec<tenko_core::dns::DnsName>,
-    /// The names left frozen.
-    #[serde(default)]
-    pub frozen_names: Vec<tenko_core::dns::DnsName>,
-    /// What was skipped, with the reasons: the skipped leases and names, and the PTRs left
-    /// beside an adopted name, which no count holds (so the list can be longer than
-    /// `leases_skipped` and `names_skipped` together).
-    #[serde(default)]
-    pub skipped: Vec<SkippedItem>,
-    /// The before-images of every RRset the takeover changed (only on `GET .../{id}`).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub before: Vec<tenko_core::migrate::RrSetImage>,
+    /// The takeover run the job belongs to; absent for a person's job outside a run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run: Option<DelegationId>,
     /// The job that ran it.
     pub job: JobId,
     /// When the state was reached.
     pub at: Timestamp,
     /// Who started the job.
     pub by: UserId,
+}
+
+impl From<Takeover> for TakeoverItem {
+    fn from(row: Takeover) -> Self {
+        // Every field is named: a new one is decided for this read before it builds.
+        let Takeover {
+            id,
+            mirror,
+            scope,
+            sequence,
+            state,
+            counts,
+            partner: _,
+            job,
+            at,
+            by,
+            run,
+            silencing_at: _,
+            restore: _,
+            committed_at: _,
+            final_seq: _,
+        } = row;
+        Self {
+            id,
+            mirror,
+            scope,
+            sequence,
+            state,
+            counts,
+            run,
+            job,
+            at,
+            by,
+        }
+    }
 }
 
 /// The filters of `GET /migrate/takeovers`.
@@ -1089,19 +1107,81 @@ async fn prepare_mirror_scope(
     tag = "migrate",
     operation_id = "list_takeovers",
     summary = "List takeover records",
-    description = "Scope: `migrate.read`. The records of plan section 2.7, step 6, newest first, without their before-images.",
+    description = "Scope: `migrate.read`. The records of plan section 2.7, step 6, newest first (by id, which is the job's). One page reads at most 4,096 records: a page that stops there holds fewer than `limit` items and a `next_cursor`. A takeover script's delegated session is refused (`auth.delegation.refused`, `params.reason` `unlisted`).",
     params(PageParams, TakeoverFilters),
     responses(
         (status = 200, description = "A page of takeovers", body = Page<TakeoverItem>),
         (status = 400, description = "The request is malformed (`sys.invalid_query`, `sys.invalid_cursor`)", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 401, description = "No valid session or token", body = ProblemDetails, content_type = "application/problem+json"),
-        (status = 403, description = "The principal lacks the scope `migrate.read`", body = ProblemDetails, content_type = "application/problem+json"),
-        (status = 501, description = "Not built yet (`sys.not_implemented`)", body = ProblemDetails, content_type = "application/problem+json")
+        (status = 403, description = "The principal lacks the scope `migrate.read`, or a takeover script's delegated session (`auth.delegation.refused`)", body = ProblemDetails, content_type = "application/problem+json")
     )
 )]
-async fn list_takeovers(State(app): State<AppState>, Ctx(cx): Ctx) -> Result<Response, ApiError> {
+async fn list_takeovers(
+    State(app): State<AppState>,
+    Ctx(cx): Ctx,
+    filters: Filters,
+) -> Result<Response, ApiError> {
     app.authorize(&cx.principal, Action::Read, &anywhere(ObjectKind::Takeover))?;
-    Err(not_implemented("GET", "/migrate/takeovers"))
+    filters.only(&["mirror", "scope"])?;
+    let mirror: Option<MirrorId> = filters.parse("mirror")?;
+    let scope = filters.cidr("scope")?;
+    let page = filters.page()?;
+    let limit = page.limit()?;
+    let cursor_scope = filters.scope("migrate.takeovers");
+    let before = page.key_cursor(cursor_scope)?;
+    let view = page.read(app.store.as_ref()).await?;
+    let revision = view.revision();
+    let (items, next) = off_thread(move || {
+        let keep = |row: &Takeover| {
+            mirror.is_none_or(|mirror| row.mirror == mirror)
+                && scope.is_none_or(|scope| row.scope == scope)
+        };
+        Ok(takeover_page(view.as_ref(), keep, before, limit)?)
+    })
+    .await?;
+    let next = next.map(|key| encode_key_cursor(cursor_scope, &key));
+    Ok(Json(Page::new(items, next, revision)).into_response())
+}
+
+/// The most records one page of `GET /migrate/takeovers` decodes, whatever its filters.
+const TAKEOVERS_SCANNED: usize = 4_096;
+
+/// Up to `limit` records that `keep`, newest first, from before the key `before`, and the key
+/// to continue before: none when the table is read to its start. Reads at most `limit + 1`
+/// records more than it skips, and never more than [`TAKEOVERS_SCANNED`].
+fn takeover_page(
+    view: &dyn tenko_store::ReadView,
+    keep: impl Fn(&Takeover) -> bool,
+    before: Option<Bytes>,
+    limit: usize,
+) -> Result<(Vec<TakeoverItem>, Option<Bytes>), tenko_store::StoreError> {
+    let (mut items, mut last, mut scanned) = (Vec::new(), before, 0);
+    loop {
+        let range = match &last {
+            Some(key) => KeyRange::all().before(key.clone()),
+            None => KeyRange::all(),
+        };
+        let step = (limit + 1 - items.len()).min(TAKEOVERS_SCANNED - scanned);
+        let rows = view.scan(TAKEOVERS.name(), range, step, true)?;
+        let exhausted = rows.len() < step;
+        for (key, versioned) in rows {
+            scanned += 1;
+            let row = TAKEOVERS.decode(&versioned.value)?;
+            if keep(&row) {
+                if items.len() == limit {
+                    return Ok((items, last));
+                }
+                items.push(TakeoverItem::from(row));
+            }
+            last = Some(key);
+        }
+        if exhausted {
+            return Ok((items, None));
+        }
+        if scanned == TAKEOVERS_SCANNED {
+            return Ok((items, last));
+        }
+    }
 }
 
 #[utoipa::path(
@@ -1110,15 +1190,14 @@ async fn list_takeovers(State(app): State<AppState>, Ctx(cx): Ctx) -> Result<Res
     tag = "migrate",
     operation_id = "get_takeover",
     summary = "Get a takeover record",
-    description = "Scope: `migrate.read`. The record with the before-images of every RRset the takeover changed.",
+    description = "Scope: `migrate.read`. The record, with the fields of the list. A takeover script's delegated session is refused (`auth.delegation.refused`, `params.reason` `unlisted`).",
     params(("id" = String, Path, description = "Takeover identifier (UUID)")),
     responses(
         (status = 200, description = "The takeover", body = TakeoverItem),
         (status = 400, description = "The request is malformed (`sys.invalid_request`)", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 401, description = "No valid session or token", body = ProblemDetails, content_type = "application/problem+json"),
-        (status = 403, description = "The principal lacks the scope `migrate.read`", body = ProblemDetails, content_type = "application/problem+json"),
-        (status = 404, description = "No such takeover (`migrate.takeover.not_found`)", body = ProblemDetails, content_type = "application/problem+json"),
-        (status = 501, description = "Not built yet (`sys.not_implemented`)", body = ProblemDetails, content_type = "application/problem+json")
+        (status = 403, description = "The principal lacks the scope `migrate.read`, or a takeover script's delegated session (`auth.delegation.refused`)", body = ProblemDetails, content_type = "application/problem+json"),
+        (status = 404, description = "No such takeover (`migrate.takeover.not_found`)", body = ProblemDetails, content_type = "application/problem+json")
     )
 )]
 async fn get_takeover(
@@ -1128,7 +1207,9 @@ async fn get_takeover(
 ) -> Result<Response, ApiError> {
     let id = parse_id::<TakeoverId>("id", &id)?;
     app.authorize(&cx.principal, Action::Read, &takeover_object(id))?;
-    Err(not_implemented("GET", "/migrate/takeovers/{id}"))
+    let view = app.store.read(ReadConsistency::Local).await?;
+    let (row, _) = view.get_typed(&TAKEOVERS, &id)?.ok_or_else(no_takeover)?;
+    Ok(Json(TakeoverItem::from(row)).into_response())
 }
 
 /// `POST /migrate/takeovers/{id}/revert`: the person's confirmation.
@@ -2313,7 +2394,7 @@ mod tests {
     async fn every_operation_checks_its_right_on_its_object_then_answers_501() {
         let (router, policy) = with_policy(true, true);
         let scope = format!("/migrate/mirrors/{MIRROR}/scopes/192.0.2.0%2F24");
-        let cases: [(&str, String, Option<&str>, Action, ObjectKind); 14] = [
+        let cases: [(&str, String, Option<&str>, Action, ObjectKind); 12] = [
             (
                 "GET",
                 "/migrate/mirrors".to_owned(),
@@ -2398,20 +2479,6 @@ mod tests {
                 Action::Create,
                 ObjectKind::Takeover,
             ),
-            (
-                "GET",
-                "/migrate/takeovers".to_owned(),
-                None,
-                Action::Read,
-                ObjectKind::Takeover,
-            ),
-            (
-                "GET",
-                format!("/migrate/takeovers/{MIRROR}"),
-                None,
-                Action::Read,
-                ObjectKind::Takeover,
-            ),
         ];
         for (method, path, body, action, kind) in cases {
             let reply = send(&router, method, &path, body).await;
@@ -2424,6 +2491,120 @@ mod tests {
                 assert_eq!(object.id.to_string(), MIRROR, "{method} {path}");
             }
         }
+    }
+
+    /// The two record reads ask `Read` on a takeover, then answer from the (empty) store.
+    #[tokio::test]
+    async fn the_record_reads_check_read_on_a_takeover_then_answer() {
+        let (router, policy) = with_policy(true, false);
+        let reply = send(&router, "GET", "/migrate/takeovers", None).await;
+        assert_eq!(reply.status.as_u16(), 200, "{:?}", reply.body);
+        let path = format!("/migrate/takeovers/{MIRROR}");
+        (send(&router, "GET", &path, None).await).assert_problem(404, "migrate.takeover.not_found");
+        let asked = policy.asked();
+        assert_eq!(asked.len(), 2);
+        for (action, object) in &asked {
+            assert_eq!(*action, Action::Read);
+            assert_eq!(object.kind, ObjectKind::Takeover);
+        }
+        assert_eq!(asked[1].1.id.to_string(), MIRROR);
+    }
+
+    /// Fabricated: `n` takeover rows, the `k`-th oldest of `mirror(k)`; the ids, newest first.
+    async fn rows(
+        store: &tenko_store::MemStore,
+        mirror: impl Fn(usize) -> tenko_core::MirrorId,
+        n: usize,
+    ) -> Vec<tenko_core::TakeoverId> {
+        use tenko_core::{
+            JobId, Principal, SystemComponent, Timestamp, UserId,
+            migrate::{Takeover, TakeoverId, TakeoverState, tables::TAKEOVERS},
+        };
+        use tenko_store::{Store as _, WriteBatch};
+        let mut batch = WriteBatch::new(Principal::system(SystemComponent::Api), Timestamp::now());
+        let mut jobs: Vec<JobId> = (0..n).map(|_| JobId::generate()).collect();
+        jobs.sort_unstable();
+        let mut ids = Vec::new();
+        for (k, job) in jobs.into_iter().enumerate() {
+            let row = Takeover {
+                id: TakeoverId::for_job(job),
+                mirror: mirror(k),
+                scope: "192.0.2.0/24".parse().expect("a network"),
+                sequence: 1,
+                state: TakeoverState::Done,
+                counts: tenko_core::migrate::TakeoverCounts::default(),
+                partner: None,
+                job,
+                at: Timestamp::now(),
+                by: UserId::generate(),
+                run: None,
+                silencing_at: None,
+                restore: std::collections::BTreeMap::new(),
+                committed_at: None,
+                final_seq: std::collections::BTreeMap::new(),
+            };
+            batch.put_typed(&TAKEOVERS, &row.id, &row).expect("encode");
+            ids.push(row.id);
+        }
+        store.propose(batch).await.expect("commit");
+        ids.sort_unstable();
+        ids.reverse();
+        ids
+    }
+
+    /// Pages of one item follow the cursor through the rows a filter keeps, newest first; a
+    /// page stops after 4,096 records with a cursor, and the next goes on from there.
+    #[tokio::test]
+    async fn a_takeover_page_reads_a_bounded_run_of_records() {
+        use tenko_core::MirrorId;
+        use tenko_store::{ReadConsistency, Store as _};
+
+        use super::{TAKEOVERS_SCANNED, takeover_page};
+        let store = tenko_store::MemStore::default();
+        let (kept, other) = (MirrorId::generate(), MirrorId::generate());
+        let ids = rows(&store, |k| if k % 2 == 0 { kept } else { other }, 5).await;
+        let view = store.read(ReadConsistency::Local).await.expect("a view");
+        let keep = |row: &tenko_core::migrate::Takeover| row.mirror == kept;
+        let (mut listed, mut before) = (Vec::new(), None);
+        for _ in 0..5 {
+            let (items, next) = takeover_page(view.as_ref(), keep, before, 1).expect("a page");
+            listed.extend(items.into_iter().map(|item| (item.id, item.mirror)));
+            before = next;
+            if before.is_none() {
+                break;
+            }
+        }
+        // Newest first, the oldest is k = 0: the kept rows are the first, third and fifth.
+        let expected = [ids[0], ids[2], ids[4]];
+        assert!(
+            listed.iter().all(|(_, mirror)| *mirror == kept),
+            "{listed:?}"
+        );
+        assert_eq!(
+            listed.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+            expected
+        );
+        assert!(before.is_none());
+
+        let store = tenko_store::MemStore::default();
+        let ids = rows(
+            &store,
+            |k| if k == 0 { kept } else { other },
+            TAKEOVERS_SCANNED + 1,
+        )
+        .await;
+        let oldest = *ids.last().expect("rows");
+        let view = store.read(ReadConsistency::Local).await.expect("a view");
+        let keep = |row: &tenko_core::migrate::Takeover| row.mirror == kept;
+        let (items, next) = takeover_page(view.as_ref(), keep, None, 100).expect("a page");
+        assert!(items.is_empty());
+        let next = next.expect("a cursor at the bound");
+        let (items, next) = takeover_page(view.as_ref(), keep, Some(next), 100).expect("a page");
+        assert_eq!(
+            items.iter().map(|item| item.id).collect::<Vec<_>>(),
+            [oldest]
+        );
+        assert!(next.is_none());
     }
 
     #[tokio::test]
