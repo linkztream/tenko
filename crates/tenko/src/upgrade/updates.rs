@@ -437,6 +437,11 @@ pub const PRERELEASES_OFF: &str = "sys.update.prereleases_off";
 /// The notice [`PRERELEASES_OFF`] from `updates.prereleases` and the switch; `None` for a
 /// final release or both on. Neither is turned on here: the switch is a security setting
 /// that a person changes.
+/// The audit action of a confirmed attempt, written by the new version.
+const CONFIRM_ACTION: &str = "sys.update.confirm";
+/// The audit action of a switch back, written by the previous version.
+const ROLLBACK_ACTION: &str = "sys.update.rollback";
+
 /// The audit action of an outcome that `running` still has to audit: a confirmation of it,
 /// or a switch back to it, not yet `reported`.
 fn unaudited(attempt: &Attempt, running: &ReleaseVersion) -> Option<&'static str> {
@@ -444,8 +449,8 @@ fn unaudited(attempt: &Attempt, running: &ReleaseVersion) -> Option<&'static str
         return None;
     }
     match attempt.state {
-        probation::State::Confirmed if &attempt.to == running => Some("sys.update.confirm"),
-        probation::State::RolledBack if &attempt.from == running => Some("sys.update.rollback"),
+        probation::State::Confirmed if &attempt.to == running => Some(CONFIRM_ACTION),
+        probation::State::RolledBack if &attempt.from == running => Some(ROLLBACK_ACTION),
         _ => None,
     }
 }
@@ -2147,20 +2152,11 @@ mod tests {
         std::fs::remove_dir_all(&block).expect("unblock");
         assert!(on.write_confirmation(), "written");
         // The next install, before any restart: it may start once nothing is in progress.
-        tokio::time::timeout(Duration::from_secs(10), async {
-            while updates
-                .status_now()
-                .await
-                .expect("status")
-                .install
-                .from_source_blocked
-                == Some(InstallBlock::InProgress)
-            {
-                tokio::time::sleep(Duration::from_millis(1)).await;
-            }
+        tenko_core::testing::wait_until_async("the install is allowed again", async || {
+            updates.status_now().await.expect("status").install.from_source_blocked
+                != Some(InstallBlock::InProgress)
         })
-        .await
-        .expect("the install is allowed again");
+        .await;
         let next = probation::Attempt::restarting(version("0.1.0"), version("0.2.0"), None, 180);
         probation::write(layout, &next).expect("the next switch");
         assert_eq!(confirm_audits(&store).await, 1);
