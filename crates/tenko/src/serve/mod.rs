@@ -2859,6 +2859,10 @@ fn takeover_steps(
 
 /// What a takeover start asks under the start lock: the stored module choice keeps the DHCP
 /// and the DNS module, and no update waits for its restart or its confirmation.
+#[allow(
+    clippy::result_large_err,
+    reason = "the error is the CodedError of the API, handed on to problem details as it is"
+)]
 fn takeover_start_gate(resolved: &Resolved) -> tenko_migrate::takeover::start::StartGate {
     let (pinned, data_dir) = (resolved.config.modules, resolved.data_dir.clone());
     Arc::new(move |view| {

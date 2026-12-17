@@ -292,6 +292,10 @@ pub fn switch_back_before_start(
 /// # Errors
 ///
 /// 409 `migrate.takeover.running` with `reason` `update`.
+#[allow(
+    clippy::result_large_err,
+    reason = "the error is the CodedError of the API, handed on to problem details as it is"
+)]
 pub fn refuse_takeover_start(data_dir: &Path, own: &ReleaseVersion) -> Result<(), CodedError> {
     let refused = |detail: String| {
         Err(CodedError::new(TAKEOVER_RUNNING, 409, detail).with_param("reason", "update"))
