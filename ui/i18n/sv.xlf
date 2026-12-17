@@ -10523,7 +10523,7 @@
         <segment><source>The network controller had this change already; nothing was written.</source><target>Nätverkskontrollern hade redan ändringen; inget skrevs.</target></segment>
       </unit>
       <unit id="jobs.l2.unknown_write">
-        <segment><source>When Tenko wrote this change, it could not tell whether the change took effect: the controller answered with an error, or an earlier attempt was interrupted. Whether the device shows up in its new network decides the move; if the move is undone, a person is asked to check the setting.</source><target>När Tenko skrev ändringen gick det inte att avgöra om den gick igenom: kontrollern svarade med ett fel, eller så avbröts ett tidigare försök. Om enheten dyker upp i sitt nya nätverk avgör flytten; om flytten ångras får en person kontrollera inställningen.</target></segment>
+        <segment><source>When Tenko tried to make this change, it could not tell whether the change took effect: the controller answered with an error, or an earlier attempt was interrupted. Whether the device shows up in its new network decides the move; if the move is undone, a person is asked to check the setting.</source><target>När Tenko försökte göra ändringen gick det inte att avgöra om den gick igenom: kontrollern svarade med ett fel, eller så avbröts ett tidigare försök. Flytten lyckas om enheten dyker upp i sitt nya nätverk; om flytten ångras får en person kontrollera inställningen.</target></segment>
       </unit>
       <unit id="jobs.l2.warnings">
         <segment><source>The network controller warned</source><target>Nätverkskontrollern varnade</target></segment>
