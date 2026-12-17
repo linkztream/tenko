@@ -1351,6 +1351,8 @@ async fn list_takeover_leases(
     let view = app.store.read(ReadConsistency::Linearizable).await?;
     let (row, _) = view.get_typed(&TAKEOVERS, &id)?.ok_or_else(no_takeover)?;
     let prefix = row_prefix(view.as_ref(), &row)?;
+    // It guards a future role or grant with `migrate.read` but not `dhcp.read` on the scope:
+    // none exists today, since only a global or unscoped `operator` or `admin` reads a takeover.
     app.authorize(&cx.principal, Action::Read, &scope_of_row(prefix))?;
     filters.only(&[])?;
     let page = filters.page()?;
@@ -1581,6 +1583,9 @@ pub struct SkippedPage {
     /// The cursor of the next page; null on the last page.
     pub next_cursor: Option<String>,
     /// The items whose cause is missing, in the whole window; a `code` filter does not list them.
+    /// An adoption output or a job record that does not decode is not counted: the run's view
+    /// (`GET /migrate/runs/{id}`) shows the first as `skipped.by_code` null and the second as
+    /// a `takeover` entry in the state `missing`.
     pub unknown: usize,
 }
 

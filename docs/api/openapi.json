@@ -86469,7 +86469,7 @@
           },
           "unknown": {
             "type": "integer",
-            "description": "The items whose cause is missing, in the whole window; a `code` filter does not list them.",
+            "description": "The items whose cause is missing, in the whole window; a `code` filter does not list them.\nAn adoption output or a job record that does not decode is not counted: the run's view\n(`GET /migrate/runs/{id}`) shows the first as `skipped.by_code` null and the second as\na `takeover` entry in the state `missing`.",
             "minimum": 0
           }
         }

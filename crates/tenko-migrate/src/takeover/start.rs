@@ -625,7 +625,10 @@ impl Adoption {
             .collect()
     }
 
-    /// The items listed without a code: all of them when the causes are not valid.
+    /// The items listed without a code: all of them when the causes are not valid. An output
+    /// that does not decode, and a job record that does not decode, count 0 here: the run's
+    /// view shows the first as `skipped.by_code` null and the second as a `takeover` entry in
+    /// the state `missing`.
     pub fn unknown(&self) -> usize {
         (self.adopted.as_ref())
             .filter(|adopted| valid_causes(adopted).is_none())
