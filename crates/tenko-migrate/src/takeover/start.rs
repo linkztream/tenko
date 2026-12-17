@@ -64,9 +64,11 @@ use crate::mirror::MirrorService;
 pub static START_LOCK: Mutex<()> = Mutex::const_new(());
 
 /// What the node says about a start before it reads the run, asked under [`START_LOCK`] in a
-/// linearizable view: an error refuses the start, and nothing is submitted. The server
-/// refuses while the stored module choice lacks the DHCP or the DNS module and while an
-/// update waits for its restart; set with [`MirrorService::with_start_gate`].
+/// linearizable view: an error refuses the start, and nothing is submitted. The notice and the
+/// silence call ask it too, before they write. The server refuses while the stored module
+/// choice lacks the DHCP or the DNS module, while an update waits for its restart or its
+/// confirmation, and while the node does not run the dhcp and the dns role; set with
+/// [`MirrorService::with_start_gate`].
 pub type StartGate = Arc<dyn Fn(&dyn ReadView) -> Result<(), CodedError> + Send + Sync>;
 
 /// How long a person has to decide between the adoption and the notice.

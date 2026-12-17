@@ -3,7 +3,8 @@
 //! calls of a run's window, so a run's delegated session starts its window (202), the steps
 //! read the pushes the mirror routes took, and a waiting job resumes after a restart. Without
 //! the DNS module the calls answer 501, and a start that finds takeover jobs open logs one
-//! error event that names them.
+//! error event that names them. A node that does not run the dhcp and the dns role refuses
+//! the start, the notice and the silence call with 409 `reason` `role`.
 //!
 //! The run is built as the takeover script and a person build it, through the API: the
 //! script's approval over the node's internal authority, its mirror of one DHCP server with
@@ -43,13 +44,34 @@ const NO_DNS: &str = "modules = [\"ipam\", \"dhcp\", \"discovery\"]";
 /// How long a job may take to reach a step.
 const STEP_TIMEOUT: Duration = Duration::from_secs(90);
 
-/// Writes the node's configuration with `top` among the top-level keys and starts it.
+/// The roles of a node that serves a window: the dhcp and the dns role beside the controller.
+const SERVING: &str = "controller,dns,dhcp";
+
+/// A node whose dns role listens on a loopback port of its own (its dhcp role has no
+/// listener and answers nothing, which the start does not ask).
+fn serving_node() -> Node {
+    let dns = tenko_core::testing::free_port().release();
+    Node::new()
+        .with_transport(Transport::InternalCa)
+        .with_config(&format!(
+            "[dns]\nlisten = [\"127.0.0.1:{dns}\"]\nworkers = 1\n"
+        ))
+}
+
+/// Writes the node's configuration with [`SERVING`] and `top` among the top-level keys and
+/// starts it.
 #[track_caller]
 fn start_with(node: &mut Node, top: &str) -> Proc {
+    start_as(node, SERVING, top)
+}
+
+/// As [`start_with`], with `roles`.
+#[track_caller]
+fn start_as(node: &mut Node, roles: &str, top: &str) -> Proc {
     node.start_by(|node| {
         let text = node.config_text().replacen(
             "roles = \"controller\"\n",
-            &format!("roles = \"controller\"\n{top}\n"),
+            &format!("roles = \"{roles}\"\n{top}\n"),
             1,
         );
         std::fs::write(node.config_path(), text).expect("write tenko.toml");
@@ -211,6 +233,19 @@ impl Run {
             .ok();
     }
 
+    /// As [`Run::push`], once the mirror's floor between two pushes has passed.
+    fn push_paced(&self, sequence: u64) {
+        let path = format!("/migrate/mirrors/{}/snapshot", self.mirror_id);
+        let body = push_body(sequence);
+        wait_until_within("a push past the floor", STEP_TIMEOUT, || {
+            let reply = self.mirror.send(Method::PUT, &path, Some(&body));
+            match reply.status {
+                429 => Err(reply.text),
+                _ => Ok(reply.ok()),
+            }
+        });
+    }
+
     /// The session's call `op` of its run, without a body.
     fn call(&self, op: &str) -> Reply {
         let path = format!("/migrate/runs/{}/{op}", self.id);
@@ -264,7 +299,7 @@ fn assert_not_implemented(reply: &Reply) {
 /// error event naming the open jobs.
 #[test]
 fn a_window_starts_with_the_dhcp_and_the_dns_module_and_not_without_dns() {
-    let mut node = Node::new().with_transport(Transport::InternalCa);
+    let mut node = serving_node();
     let mut server = start_with(&mut node, "");
     let mut person = Api::new(&node);
     let setup = person.setup(&wait_for_setup_token(&server));
@@ -324,7 +359,7 @@ fn a_window_starts_with_the_dhcp_and_the_dns_module_and_not_without_dns() {
 /// starts nothing. Back to every module, the same start is taken.
 #[test]
 fn a_start_is_refused_while_the_stored_modules_lack_dns() {
-    let mut node = Node::new().with_transport(Transport::InternalCa);
+    let mut node = serving_node();
     let mut server = start_with(&mut node, "");
     let mut person = Api::new(&node);
     let setup = person.setup(&wait_for_setup_token(&server));
@@ -364,4 +399,80 @@ fn a_node_without_dns_and_without_open_jobs_logs_no_event() {
         "{}",
         outcome.diagnostics()
     );
+}
+
+/// Writes the local stop of `roles` (one name per line) beside `tenko.toml`, as root's
+/// command does; `None` removes it.
+fn local_stop(node: &Node, roles: Option<&str>) {
+    let path = node.config_path().with_file_name("local-stop");
+    let Some(roles) = roles else {
+        std::fs::remove_file(&path).expect("remove the stop");
+        return;
+    };
+    std::fs::write(&path, roles).expect("the stop");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).expect("chmod");
+    }
+}
+
+#[track_caller]
+fn assert_refused_for_role(reply: &Reply) {
+    let problem = reply.expect(409);
+    assert_eq!(problem["code"], "migrate.takeover.running", "{problem}");
+    assert_eq!(problem["params"]["reason"], "role", "{problem}");
+}
+
+/// A node that does not run the dhcp role, or the dns role, refuses the start with 409
+/// `reason` `role` and submits nothing: roles without dhcp, and either role stopped on the
+/// machine. Once both run the start is taken; a dhcp role stopped on the machine while the
+/// window is open then refuses the notice and the silence call the same way, so no commit
+/// answers for scopes this node does not serve.
+#[test]
+fn a_node_that_does_not_run_the_dhcp_or_the_dns_role_refuses_the_window() {
+    // The first start stores the node's roles, which win over the file afterwards.
+    let mut node = serving_node();
+    let mut server = start_as(&mut node, "controller,dns", "");
+    let mut person = Api::new(&node);
+    let setup = person.setup(&wait_for_setup_token(&server));
+    let run = Run::bound(&person, root_of(&setup));
+    assert_refused_for_role(&run.call("takeover"));
+    assert_eq!(run.takeover(), Vec::<Value>::new());
+    server.stop().assert_code(0);
+
+    let mut node = serving_node();
+    let mut server = start_with(&mut node, "");
+    let mut person = Api::new(&node);
+    let setup = person.setup(&wait_for_setup_token(&server));
+    let run = Run::bound(&person, root_of(&setup));
+    server.stop().assert_code(0);
+    for stopped in ["dhcp\n", "dns\n"] {
+        local_stop(&node, Some(stopped));
+        let mut server = start_with(&mut node, "");
+        assert_refused_for_role(&run.call("takeover"));
+        assert_eq!(run.takeover(), Vec::<Value>::new(), "{stopped}");
+        server.stop().assert_code(0);
+    }
+
+    local_stop(&node, None);
+    let mut server = start_with(&mut node, "");
+    // The start reads a push this node took since it started; step index 1 waits for one
+    // after the start.
+    run.push_paced(2);
+    run.call("takeover").expect(202);
+    run.wait_for_step(1, "running");
+    run.push_paced(3);
+    run.wait_for_step(3, "waiting");
+    server.stop().assert_code(0);
+
+    local_stop(&node, Some("dhcp\n"));
+    let mut server = start_with(&mut node, "");
+    for op in ["notice", "silence"] {
+        assert_refused_for_role(&run.call(op));
+    }
+    for job in run.wait_for_step(3, "waiting") {
+        assert_eq!(job["error_code"], Value::Null, "{job}");
+    }
+    server.stop().assert_code(0);
 }

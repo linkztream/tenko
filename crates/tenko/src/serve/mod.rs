@@ -1814,7 +1814,7 @@ async fn start(
     let mirrors = dhcp_config.is_some().then(|| {
         let service =
             tenko_migrate::mirror::MirrorService::new(Arc::clone(&store_dyn), Arc::clone(&auth))
-                .with_start_gate(takeover_start_gate(resolved, probation));
+                .with_start_gate(takeover_start_gate(resolved, probation, dhcp_on && dns_on));
         Arc::new(if dhcp_on {
             let slot = dhcp_slot.clone();
             service.with_role(Arc::new(move || slot.status()))
@@ -2857,8 +2857,10 @@ fn takeover_steps(
     Some(writer)
 }
 
-/// What a takeover start asks under the start lock: the stored module choice keeps the DHCP
-/// and the DNS module, and no update waits for its restart or its confirmation.
+/// What a takeover start asks under the start lock, and the notice and the silence call
+/// before they write: the stored module choice keeps the DHCP and the DNS module, no update
+/// waits for its restart or its confirmation, and this node runs both roles (`serving`), so
+/// that it serves the window's scopes and names.
 #[allow(
     clippy::result_large_err,
     reason = "the error is the CodedError of the API, handed on to problem details as it is"
@@ -2866,6 +2868,7 @@ fn takeover_steps(
 fn takeover_start_gate(
     resolved: &Resolved,
     probation: Option<&crate::upgrade::probation::Probation>,
+    serving: bool,
 ) -> tenko_migrate::takeover::start::StartGate {
     let (pinned, data_dir) = (resolved.config.modules, resolved.data_dir.clone());
     let probation = probation.cloned();
@@ -2875,6 +2878,17 @@ fn takeover_start_gate(
             &data_dir,
             &crate::upgrade::running_version(),
             probation.as_ref(),
+        )?;
+        if serving {
+            return Ok(());
+        }
+        let detail = "this node does not run both the dhcp and the dns role (its roles lack \
+                      one, or one is stopped on this machine), so it would not serve the \
+                      window's scopes and names; run both roles on the node that answers the \
+                      window";
+        Err(
+            tenko_core::CodedError::new(tenko_core::migrate::codes::TAKEOVER_RUNNING, 409, detail)
+                .with_param("reason", "role"),
         )
     })
 }

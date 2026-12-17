@@ -541,6 +541,12 @@ impl Silence {
         }
     }
 
+    /// What the node says before the notice and the commit, as before a start: a node that
+    /// would not serve the window refuses here.
+    fn gate(&self, view: &dyn ReadView) -> Result<(), CodedError> {
+        self.service.start_gate().map_or(Ok(()), |gate| gate(view))
+    }
+
     async fn view(&self) -> Result<Arc<dyn ReadView>, CodedError> {
         let read = self.engine.store().read(ReadConsistency::Linearizable);
         read.await.map_err(store)
@@ -565,6 +571,7 @@ impl Silence {
         }
         let now = self.engine.clock().now();
         let view = self.view().await?;
+        self.gate(view.as_ref())?;
         let (record, plan, members) = window(view.as_ref(), run)?;
         if let Some(member) = members.iter().find(|member| member.waiting().is_none()) {
             return Err(member.refused("not_waiting"));
@@ -799,6 +806,7 @@ impl Silence {
         if members.iter().all(committed) {
             return Ok(());
         }
+        self.gate(view.as_ref())?;
         let mut deadlines = Vec::new();
         let mut silencing_at = None;
         let mut restore = BTreeMap::new();
