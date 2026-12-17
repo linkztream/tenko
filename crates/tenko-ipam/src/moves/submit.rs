@@ -23,7 +23,7 @@ use uuid::Uuid;
 use super::{
     JOB_TIMEOUT_SECS, MOVE_JOB, MoveItem, MoveJob, MovePreview, MoveRequest, MoveStepParams,
     MoveSubmitted, codes as move_codes, l2,
-    preview::{Computed, StepPlan, compute, finish, redact_in_progress},
+    preview::{Computed, StepPlan, compute, finish},
 };
 use crate::{
     command::{AddressInput, IpamCommand},
@@ -45,6 +45,8 @@ pub type AuthorizeController<'a> = &'a (dyn Fn(&ControllerInfo) -> Result<(), Co
 /// # Errors
 ///
 /// See [`super::preview()`]. A controller that cannot be read is a warning, not an error.
+/// 409 `ipam.move.in_progress` names the open job and the address it moves: a caller that
+/// answers someone who may not read that job passes it through [`redact_in_progress`](super::redact_in_progress).
 pub async fn preview_move(
     ipam: &IpamService,
     controllers: &Controllers,
@@ -54,8 +56,7 @@ pub async fn preview_move(
     guard: Option<&ScopeGuard>,
 ) -> IpamResult<MovePreview> {
     let view = ipam.view(at_least).await?;
-    let base = compute(view.as_ref(), cx, &ipam.config(), request)
-        .map_err(|error| redact_in_progress(error, guard, cx))?;
+    let base = compute(view.as_ref(), cx, &ipam.config(), request)?;
     drop(view);
     check_items(guard, cx, &base.target, &base.items)?;
     let plans = l2::plan(
@@ -116,7 +117,8 @@ fn check_items(
 ///
 /// The errors of the preview, 409 `ipam.move.plan_changed`, 409
 /// `ipam.plan.unacknowledged`, the refusal of `authorize`, 503 `ipam.move.no_engine`
-/// without the job engine, and the engine's errors.
+/// without the job engine, and the engine's errors; 409 `ipam.move.in_progress` as for
+/// [`preview_move`].
 #[allow(clippy::too_many_lines)] // One pass from the request to the jobs and the receipt.
 pub async fn submit_move(
     ipam: &IpamService,
@@ -137,8 +139,7 @@ pub async fn submit_move(
         return replay(receipt, fingerprint);
     }
     let view = ipam.store().read(ReadConsistency::Linearizable).await?;
-    let base = compute(view.as_ref(), cx, &ipam.config(), request)
-        .map_err(|error| redact_in_progress(error, guard, cx))?;
+    let base = compute(view.as_ref(), cx, &ipam.config(), request)?;
     let mut fences = fences(view.as_ref(), cx, &base.items)?;
     drop(view);
     check_items(guard, cx, &base.target, &base.items)?;
@@ -206,8 +207,7 @@ pub async fn submit_move(
         let job_id = match ipam.jobs().submit_with(spec, cx, fence.into()).await {
             Ok(id) => id,
             Err(JobError::Store(StoreError::PreconditionFailed(_))) => {
-                let lost = lost_race(ipam, item, &group_key).await;
-                return Err(redact_in_progress(lost, guard, cx));
+                return Err(lost_race(ipam, item, &group_key).await);
             }
             Err(error) => return Err(error.into()),
         };

@@ -44,16 +44,17 @@ use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
 };
-use tenko_core::{Action, ObjectKind, ObjectRef, Revision};
+use tenko_core::{Action, Coded as _, JobId, ObjectKind, ObjectRef, RequestCtx, Revision};
 use tenko_ipam::{
-    MovePreview, MoveRequest, MoveSubmitted,
-    moves::{MAX_OBJECTS, preview_move, submit_move},
+    IpamError, MovePreview, MoveRequest, MoveSubmitted,
+    moves::{MAX_OBJECTS, codes::IN_PROGRESS, preview_move, redact_in_progress, submit_move},
     vlan::Controllers,
 };
+use tenko_jobs::JobEngine;
 use utoipa::IntoParams;
 use utoipa_axum::{router::OpenApiRouter, routes};
 
-use super::common::{IdempotencyKeyHeader, Ipam, IpamJson, authorize, new_of};
+use super::common::{IdempotencyKeyHeader, Ipam, IpamHandle, IpamJson, authorize, new_of};
 use crate::{
     extract::Ctx,
     list::Filters,
@@ -103,9 +104,11 @@ async fn create_move(
     Ctx(cx): Ctx,
     Ipam(ipam): Ipam,
     controllers: Option<Extension<Arc<Controllers>>>,
+    engine: Option<Extension<JobEngine>>,
     filters: Filters,
     IpamJson(request): IpamJson<MoveRequest>,
 ) -> Result<Response, ApiError> {
+    let engine = engine.map(|Extension(engine)| engine);
     filters.only(&["dry_run"])?;
     let dry_run = filters.boolean("dry_run")?.unwrap_or(false);
     let at_least = filters.page()?.at_least.map(Revision);
@@ -131,9 +134,14 @@ async fn create_move(
     authorize(&app, &cx, Action::Update, ObjectRef::from(request.target))?;
     let guard = ipam.guard();
     if dry_run {
-        let preview =
-            preview_move(&ipam, &controllers, &request, &cx, at_least, guard.as_ref()).await?;
-        return Ok((StatusCode::OK, Json(preview)).into_response());
+        return match preview_move(&ipam, &controllers, &request, &cx, at_least, guard.as_ref())
+            .await
+        {
+            Ok(preview) => Ok((StatusCode::OK, Json(preview)).into_response()),
+            Err(error) => Err(tell_open_move(&app, &cx, &ipam, engine.as_ref(), error)
+                .await
+                .into()),
+        };
     }
     authorize(&app, &cx, Action::Execute, new_of(ObjectKind::Job))?;
     // The move service takes the refusal as the `CodedError` of the controllers' port.
@@ -142,7 +150,7 @@ async fn create_move(
         authorize(&app, &cx, Action::Execute, ObjectRef::from(info.id))
             .map_err(|error| error.coded_error().clone())
     };
-    let submitted = submit_move(
+    match submit_move(
         &ipam,
         &controllers,
         &request,
@@ -150,8 +158,48 @@ async fn create_move(
         &connector,
         guard.as_ref(),
     )
-    .await?;
-    Ok((StatusCode::ACCEPTED, Json(submitted)).into_response())
+    .await
+    {
+        Ok(submitted) => Ok((StatusCode::ACCEPTED, Json(submitted)).into_response()),
+        Err(error) => Err(tell_open_move(&app, &cx, &ipam, engine.as_ref(), error)
+            .await
+            .into()),
+    }
+}
+
+/// 409 `ipam.move.in_progress` names the open job and the address it moves only to a caller
+/// who may read that job, judged as `GET /jobs/{id}` judges it; without an authorizer every
+/// caller may.
+async fn tell_open_move(
+    app: &AppState,
+    cx: &RequestCtx,
+    ipam: &IpamHandle,
+    engine: Option<&JobEngine>,
+    error: IpamError,
+) -> IpamError {
+    if app.authorizer.is_none() || !error.is(IN_PROGRESS) {
+        return error;
+    }
+    let job = error
+        .to_coded_error()
+        .params
+        .get("job")
+        .and_then(|job| job.parse::<JobId>().ok());
+    let readable = match (job, engine) {
+        (Some(job), Some(engine)) => {
+            authorize(app, cx, Action::Read, ObjectRef::from(job)).is_ok()
+                && engine.detail(job, None).await.is_ok_and(|detail| {
+                    ipam.read_scope(cx, ObjectKind::Job)
+                        .admits_every_target(&detail.job.spec.targets)
+                })
+        }
+        _ => false,
+    };
+    if readable {
+        error
+    } else {
+        redact_in_progress(error)
+    }
 }
 
 #[cfg(test)]
@@ -208,6 +256,8 @@ mod tests {
         router: Router,
         service: Arc<IpamService>,
         engine: JobEngine,
+        /// The anchors index of the store, layered only for [`Api::reader`].
+        index: Arc<tenko_ipam::scope::ScopeIndex>,
         target: PrefixId,
         /// The network controllers behind the slot, when there is one.
         memory: Option<MemoryControllers>,
@@ -229,6 +279,10 @@ mod tests {
 
         async fn build(state: AppState, memory: Option<MemoryControllers>) -> Self {
             let store: Arc<dyn Store> = Arc::new(MemStore::default());
+            let index = Arc::new(tenko_ipam::scope::ScopeIndex::new());
+            store
+                .register_index(Arc::clone(&index) as _)
+                .expect("register the anchors index");
             let mut engine = JobEngine::new(Arc::clone(&store), EngineConfig::default());
             register_steps(&mut engine, &crate::routes::common::test_guard());
             let slot = memory.clone().map(Controllers::with);
@@ -252,6 +306,7 @@ mod tests {
                 router,
                 service,
                 engine,
+                index,
                 target,
                 memory,
             };
@@ -290,6 +345,27 @@ mod tests {
             ])
             .await;
             api
+        }
+
+        /// The same service and engine asked by a caller whom `authorizer` decides, with the
+        /// anchors index.
+        fn reader(&self, authorizer: Arc<dyn Authorizer>) -> Self {
+            let state = AppState {
+                authorizer: Some(authorizer),
+                ..AppState::default()
+            };
+            let router = router(state)
+                .layer(Extension(Arc::clone(&self.service)))
+                .layer(Extension(self.engine.clone()))
+                .layer(Extension(Arc::clone(&self.index)));
+            Self {
+                router,
+                service: Arc::clone(&self.service),
+                engine: self.engine.clone(),
+                index: Arc::clone(&self.index),
+                target: self.target,
+                memory: self.memory.clone(),
+            }
         }
 
         /// The in-memory network controllers of an `Api` with controllers.
@@ -631,6 +707,66 @@ mod tests {
 
         fn scope(&self, _principal: &Principal, _action: Action, _kind: ObjectKind) -> ScopeFilter {
             ScopeFilter::All
+        }
+    }
+
+    /// An authorizer that lets every check through and lets jobs be read only through
+    /// `rule`, as a scoped reader's grants do.
+    struct JobsThrough(tenko_core::ScopeRule);
+
+    impl Authorizer for JobsThrough {
+        fn check(&self, _: &Principal, _: Action, _: &ObjectRef) -> Result<(), Denied> {
+            Ok(())
+        }
+
+        fn scope(&self, _principal: &Principal, action: Action, kind: ObjectKind) -> ScopeFilter {
+            if action == Action::Read && kind == ObjectKind::Job {
+                ScopeFilter::Only(vec![self.0.clone()])
+            } else {
+                ScopeFilter::All
+            }
+        }
+    }
+
+    /// A second move of a device whose move is open names that job and its address to a
+    /// scoped caller who may read the job, and to one who may not only that a move is open.
+    #[tokio::test]
+    async fn the_open_move_is_named_only_to_a_caller_who_may_read_its_job() {
+        let api = Api::new().await;
+        let printer = api
+            .host("printer", AssignmentMode::Static, "192.0.2.150")
+            .await;
+        let body = api.body(&[printer.into()]);
+        let first = api.post("/moves", None, &body).await;
+        first.assert_json(202);
+        let job = first.body["jobs"][0]["job_id"].clone();
+        let view = api.service.view(None).await.expect("view");
+        let vrf = tenko_ipam::takeover::default_vrf(view.as_ref())
+            .expect("read")
+            .expect("the default VRF");
+        drop(view);
+
+        let may = api.reader(Arc::new(JobsThrough(tenko_core::ScopeRule::Vrf(vrf))));
+        for path in ["/moves?dry_run=true", "/moves"] {
+            let reply = may.post(path, None, &body).await;
+            reply.assert_problem(409, "ipam.move.in_progress");
+            assert_eq!(reply.body["params"]["job"], job, "{path}");
+            assert_eq!(reply.body["params"]["ip"], "192.0.2.150", "{path}");
+        }
+
+        let elsewhere = tenko_core::ScopeRule::Prefix {
+            id: PrefixId::generate(),
+            subtree: true,
+        };
+        let may_not = api.reader(Arc::new(JobsThrough(elsewhere)));
+        for path in ["/moves?dry_run=true", "/moves"] {
+            let reply = may_not.post(path, None, &body).await;
+            reply.assert_problem(409, "ipam.move.in_progress");
+            assert_eq!(reply.body["params"]["job"], Value::Null, "{path}");
+            assert_eq!(reply.body["params"]["ip"], Value::Null, "{path}");
+            let detail = reply.body["detail"].as_str().expect("detail");
+            assert!(!detail.contains(job.as_str().expect("id")), "{detail}");
+            assert!(!detail.contains("192.0.2.150"), "{detail}");
         }
     }
 

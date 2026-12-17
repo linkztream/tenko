@@ -9,7 +9,7 @@ use std::{
 
 use sha2::{Digest as _, Sha256};
 use tenko_core::{
-    Action, AddressId, InterfaceId, JobId, ObjectKind, ObjectRef, RequestCtx,
+    AddressId, InterfaceId, JobId, ObjectKind, ObjectRef, RequestCtx,
     codec::{canonical_sha256, encode_key},
     dhcp::{DhcpSettings, Lease, LeaseTimes, MovingLease, Scope, tables as dhcp_tables},
     ipam::{
@@ -43,7 +43,6 @@ use crate::{
     net::{Family, bounds, contains_ip, host_bounds, host_mask, ip_to_u128, u128_to_ip},
     plan::{PlanOptions, PlanWarning, plan},
     query,
-    scope::ScopeGuard,
     service::IpamConfig,
     tables::{ADDRESS_IPS, ADDRESSES, HOST_INTERFACES, INTERFACE_ADDRESSES, PREFIX_RANGES},
 };
@@ -847,28 +846,16 @@ pub(super) fn in_progress(object: ObjectRef, ip: IpAddr, job: JobId) -> IpamErro
     .param("job", job)
 }
 
-/// What 409 `ipam.move.in_progress` tells a caller whose reads of jobs are limited: neither
-/// the open job, which it may not read, nor the address that job moves, which may be
-/// another address on the interface.
-pub(super) fn redact_in_progress(
-    error: IpamError,
-    guard: Option<&ScopeGuard>,
-    cx: &RequestCtx,
-) -> IpamError {
-    match guard {
-        Some(guard)
-            if error.is(codes::IN_PROGRESS)
-                && !guard
-                    .authorizer()
-                    .scope(&cx.principal, Action::Read, ObjectKind::Job)
-                    .is_all() =>
-        {
-            error.redacted(
-                "this address or another address on its interface is moving already; wait until that move ends, then preview the move again",
-                &["ip", "job"],
-            )
-        }
-        _ => error,
+/// What 409 `ipam.move.in_progress` tells a caller who may not read the open job: neither
+/// that job nor the address it moves, which may be another address on the interface.
+pub fn redact_in_progress(error: IpamError) -> IpamError {
+    if error.is(codes::IN_PROGRESS) {
+        error.redacted(
+            "this address or another address on its interface is moving already; wait until that move ends, then preview the move again",
+            &["ip", "job"],
+        )
+    } else {
+        error
     }
 }
 

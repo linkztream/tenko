@@ -137,7 +137,7 @@ use tenko_core::{
 use tenko_jobs::JobEngine;
 use utoipa::ToSchema;
 
-pub use preview::preview;
+pub use preview::{preview, redact_in_progress};
 pub use steps::{
     L2StepPlan, MoveCleanupStep, MoveControllerStep, MoveIntentStep, MoveL2Output, MoveManualStep,
     MoveStepParams, move_step_handlers,

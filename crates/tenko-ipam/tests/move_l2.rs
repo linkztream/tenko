@@ -1617,53 +1617,28 @@ async fn a_retry_under_its_key_completes_a_bulk_move_cut_off_halfway() {
     assert_eq!(world.move_jobs().await, 2);
 }
 
-/// A caller whose reads of jobs are limited learns that a move is open, but neither the job
-/// nor the address it moves.
+/// The refusal names the open job and the address it moves; for a caller who may not read
+/// that job the redaction leaves the move open, but neither the job nor that address.
 #[tokio::test]
-async fn a_caller_who_may_not_read_jobs_is_not_told_the_open_job() {
-    struct NoJobs;
-    impl tenko_core::Authorizer for NoJobs {
-        fn check(
-            &self,
-            _: &tenko_core::Principal,
-            _: tenko_core::Action,
-            _: &ObjectRef,
-        ) -> Result<(), tenko_core::Denied> {
-            Ok(())
-        }
-
-        fn scope(
-            &self,
-            _: &tenko_core::Principal,
-            action: tenko_core::Action,
-            kind: tenko_core::ObjectKind,
-        ) -> tenko_core::ScopeFilter {
-            if action == tenko_core::Action::Read && kind == tenko_core::ObjectKind::Job {
-                tenko_core::ScopeFilter::Nothing
-            } else {
-                tenko_core::ScopeFilter::All
-            }
-        }
-    }
+async fn the_refusal_names_the_open_job_until_it_is_redacted() {
     let world = World::new().await;
     let tv = world.wired(11, 2).await;
     let (old, second_id) = sibling(&world, &tv).await;
     let first = world.submit(&addresses(&world, &[old.id])).await.jobs[0].job_id;
-    let guard = tenko_ipam::scope::ScopeGuard::new(
-        Arc::new(NoJobs),
-        Arc::new(tenko_ipam::scope::ScopeIndex::new()),
-    );
     let error = moves::preview_move(
         &world.service,
         &world.slot,
         &addresses(&world, &[second_id]),
         &person(),
         None,
-        Some(&guard),
+        None,
     )
     .await
     .expect_err("refused");
     let coded = tenko_core::Coded::to_coded_error(&error);
+    assert_eq!(coded.params.get("job"), Some(&first.to_string()));
+    assert_eq!(coded.params.get("ip"), Some(&tv.old_ip));
+    let coded = tenko_core::Coded::to_coded_error(&moves::redact_in_progress(error));
     assert_eq!(coded.code, moves::codes::IN_PROGRESS);
     assert_eq!(coded.params.get("id"), Some(&second_id.to_string()));
     assert_eq!(coded.params.get("job"), None);
