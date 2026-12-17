@@ -46,6 +46,7 @@ use tenko_core::{
 use tenko_store::StoreError;
 
 use crate::{
+    engine::MAX_NOTE_BYTES,
     model::{Job, JobAction, JobError, JobState, ManualTask, StepKind, StepOutcome, StepState},
     tables::{Transition, TransitionEvent},
 };
@@ -528,18 +529,16 @@ impl<'a> Machine<'a> {
     /// A step that named what it left: its task becomes its undo task, also over the
     /// compensation an unknown outcome would get.
     fn left_behind(&mut self, step: u16, error: &CodedError, task: &ManualTask) -> bool {
-        match self.state_of(step) {
-            // The undo task's row follows the rollback's: a row stored while the job still
-            // runs would read as a forward task.
-            Some(StepState::Running) => {
-                if !self.fail_running(step, error.clone()) {
-                    return false;
-                }
-            }
-            Some(StepState::Compensating) => {}
+        let compensating = match self.state_of(step) {
+            Some(StepState::Running) => false,
+            Some(StepState::Compensating) => true,
             _ => return false,
+        };
+        // The undo task's row follows the rollback's: a row stored while the job still runs
+        // would read as a forward task.
+        if !compensating && !self.fail_running(step, error.clone()) {
+            return false;
         }
-        let compensating = self.job.steps[usize::from(step)].state == StepState::Compensating;
         let task = ManualTask {
             undo: None,
             ..task.clone()
@@ -552,7 +551,11 @@ impl<'a> Machine<'a> {
             },
         );
         if compensating {
-            self.note_step(step, Some(format!("{}: {}", error.code, error.detail)));
+            // Capped as a person's note is: it goes to the log, the job's page and the audit.
+            let mut note = format!("{}: {}", error.code, error.detail);
+            let mut ends = (0..=MAX_NOTE_BYTES.min(note.len())).rev();
+            note.truncate(ends.find(|i| note.is_char_boundary(*i)).unwrap_or(0));
+            self.note_step(step, Some(note));
         }
         true
     }

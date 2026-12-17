@@ -1279,3 +1279,42 @@ async fn unknown_jobs_are_not_found() {
     assert_eq!(missing.params()["job"], id.to_string());
     assert_eq!(t.revision(), Revision::ZERO, "nothing was written");
 }
+
+/// A compensation that names what it left writes its error to the step's row in the log,
+/// capped as a person's note is and cut on a character boundary.
+#[tokio::test]
+async fn the_error_of_a_compensation_that_names_a_task_is_logged_capped() {
+    let detail = "ä".repeat(tenko_jobs::MAX_NOTE_BYTES);
+    let left = StepError::LeftBehind {
+        error: Box::new(CodedError::new(
+            "jobs.test.undo_broken",
+            502,
+            detail.clone(),
+        )),
+        task: Box::new(tenko_jobs::ManualTask {
+            instruction: tenko_core::MessageKey::from_static("jobs.test.remove_leftover"),
+            args: std::collections::BTreeMap::new(),
+            undo: None,
+        }),
+    };
+    let ran = two_steps(Scripted::new(MOVE).compensations(vec![Err(left)])).await;
+    assert_eq!(ran.job.state, JobState::RollingBack, "{:#?}", ran.job);
+
+    let rows = ran.t.transitions(ran.id).await;
+    let note = rows
+        .iter()
+        .rev()
+        .find(|row| {
+            row.step == Some(0)
+                && matches!(row.step_state, Some(StepState::WaitingForManual { .. }))
+        })
+        .and_then(|row| row.note.clone())
+        .unwrap_or_else(|| panic!("the undo task's row has a note: {rows:#?}"));
+    assert!(note.starts_with("jobs.test.undo_broken: ä"), "{note}");
+    assert!(note.len() <= tenko_jobs::MAX_NOTE_BYTES, "{}", note.len());
+    assert!(
+        note.len() > tenko_jobs::MAX_NOTE_BYTES - 2,
+        "{}",
+        note.len()
+    );
+}
