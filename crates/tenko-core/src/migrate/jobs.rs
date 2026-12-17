@@ -7,6 +7,7 @@ pub const TAKEOVER: &str = "migrate.takeover";
 pub const REVERT: &str = "migrate.takeover.revert";
 /// The job kind of the restore of a takeover whose rollback failed: it puts back what the
 /// takeover jobs of a window changed and ends their `silencing` records as `rolled_back`.
+// copy-lint: allow duplicate-code the API's contract tests declare the kind as written, apart from this home
 pub const RESTORE: &str = "migrate.takeover.restore";
 /// The kinds whose open job holds its targets: a person's write of a scope or zone that such
 /// a job targets is refused.

@@ -39,6 +39,7 @@ use tenko_store::{
 use super::*;
 
 /// The kind of the job a person's revert of such a row submits.
+// copy-lint: allow duplicate-code the contract tests name the kind as the contract writes it, not through the code they judge
 const RESTORE: &str = "migrate.takeover.restore";
 
 /// That job's one step.
