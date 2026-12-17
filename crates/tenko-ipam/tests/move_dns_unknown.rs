@@ -351,6 +351,21 @@ async fn an_unknown_outcome_after_a_refused_zone_batch_keeps_the_store_code() {
     assert!(world.store.told(), "both answers were given");
 }
 
+/// The first zone batch lands and the second is refused: the step fails with its own error,
+/// which the engine does not compensate, so the step itself puts back what landed.
+#[tokio::test]
+async fn a_move_whose_second_zone_batch_is_refused_puts_the_first_back() {
+    let world = World::new().await;
+    world.store.script([None, Some(Answer::Refuse)]);
+    assert_eq!(world.execute_code().await, codes::DNS_FAILED);
+    assert!(world.store.told(), "the refusal was given");
+    assert_eq!(
+        world.records().await,
+        world.before(),
+        "the record that landed is put back"
+    );
+}
+
 /// A name another origin holds stops the step before any write.
 #[tokio::test]
 async fn a_name_held_by_another_origin_stops_the_move_before_any_write() {

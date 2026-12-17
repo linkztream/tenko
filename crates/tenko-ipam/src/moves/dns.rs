@@ -7,9 +7,11 @@
 //! as its output (JSON of [`MoveDnsOutput`]). A name whose RRset another origin holds stops
 //! it with 409 `ipam.move.dns_collision`, and the job rolls back. A write the store answered
 //! with an unknown outcome fails the step with the store's code, so the engine runs it again
-//! or undoes it. Its compensation plans again without the move, from the store whether or
-//! not the step kept an output, and writes the old records back; a name another origin holds
-//! by then is left to it.
+//! or undoes it. A batch refused after another landed fails the step with its own error,
+//! which the engine does not undo, so the step puts the old records back itself before it
+//! fails. Its compensation plans again without the move, from the store whether or not the
+//! step kept an output, and writes the old records back; a name another origin holds by then
+//! is left to it.
 //!
 //! Otherwise it is the manual task of Slice 1: point the name to the new address.
 
@@ -132,15 +134,21 @@ fn failed(name: &DnsName, report: &DnsActuation) -> Option<StepError> {
 
 /// Plans the records of `name` with the options and writes them; the changed records. A
 /// name another origin holds stops the forward step before any write; the undo leaves it.
+/// An error says whether a batch landed before it.
 async fn apply(
     actuator: &DnsActuator,
     cx: &StepContext,
     name: &DnsName,
     options: &PlanOptions,
     undo: bool,
-) -> Result<MoveDnsOutput, StepError> {
-    let view = cx.store.read(ReadConsistency::Local).await?;
-    let planned = plan::plan(view.as_ref(), options).map_err(|error| StepError::coded(&error))?;
+) -> Result<MoveDnsOutput, (StepError, bool)> {
+    let view = cx
+        .store
+        .read(ReadConsistency::Local)
+        .await
+        .map_err(|error| (error.into(), false))?;
+    let planned =
+        plan::plan(view.as_ref(), options).map_err(|error| (StepError::coded(&error), false))?;
     drop(view);
     let held = held_for(&planned, name);
     if !held.is_empty() && undo {
@@ -148,7 +156,7 @@ async fn apply(
         return Ok(MoveDnsOutput::default());
     }
     if !held.is_empty() {
-        return Err(collision(name, &held));
+        return Err((collision(name, &held), false));
     }
     let batches = batches_for(&planned, name);
     let (removed, added) = texts(&batches);
@@ -159,9 +167,25 @@ async fn apply(
         .write(&cx.request, &batches, None, &mut report)
         .await;
     if let Some(error) = failed(name, &report) {
-        return Err(error);
+        return Err((error, report.batches > 0));
     }
     Ok(MoveDnsOutput { removed, added })
+}
+
+/// Puts the old records of `name` back: plans again without the move, from the store.
+async fn put_back(
+    actuator: &DnsActuator,
+    cx: &StepContext,
+    name: &DnsName,
+    params: &MoveStepParams,
+) -> Result<(), StepError> {
+    apply(actuator, cx, name, &options(params, cx.job, false), true)
+        .await
+        .map(drop)
+        .map_err(|(error, _)| error)
+        .inspect_err(|_| {
+            tracing::warn!(job = %cx.job, %name, "the DNS records of a move could not be put back; the reconciler restores them");
+        })
 }
 
 fn options(params: &MoveStepParams, job: JobId, moved: bool) -> PlanOptions {
@@ -221,7 +245,19 @@ impl StepHandler for MoveDnsStep {
         let Some((actuator, name)) = self.automatic(&params) else {
             return Ok(StepOutcome::Manual(Self::task(&params)));
         };
-        let output = apply(actuator, cx, &name, &options(&params, cx.job, true), false).await?;
+        let output = match apply(actuator, cx, &name, &options(&params, cx.job, true), false).await
+        {
+            Ok(output) => output,
+            // A batch landed before a refusal: the engine does not undo a step that failed
+            // with its own error, so the step does. An unknown outcome is the engine's.
+            Err((error, true)) if !matches!(&error, StepError::Coded(c) if StoreError::outcome_unknown_code(&c.code)) =>
+            {
+                // A failed put-back is logged by `put_back`; the step's own error stays.
+                let _ = put_back(actuator, cx, &name, &params).await;
+                return Err(error);
+            }
+            Err((error, _)) => return Err(error),
+        };
         let bytes = serde_json::to_vec(&output)
             .map_err(|error| StepError::InvalidParams(error.to_string()))?;
         Ok(StepOutcome::Done {
@@ -243,11 +279,6 @@ impl StepHandler for MoveDnsStep {
         };
         // Planned from the store, not from the output: a write of a failed attempt that landed
         // is put back too, and nothing is written when nothing landed.
-        apply(actuator, cx, &name, &options(&params, cx.job, false), true)
-            .await
-            .map(drop)
-            .inspect_err(|_| {
-                tracing::warn!(job = %cx.job, %name, "the DNS records of a move could not be put back; the reconciler restores them");
-            })
+        put_back(actuator, cx, &name, &params).await
     }
 }
