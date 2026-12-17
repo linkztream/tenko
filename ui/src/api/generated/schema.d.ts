@@ -2688,7 +2688,7 @@ export interface paths {
         head?: never;
         /**
          * Change a DNS zone
-         * @description Scope: `dns.write`. A change of `soa` rewrites the SOA of every scope with the next serial; a new scope gets an SOA and a copy of the default scope's NS set; a removed scope loses its RRsets and journal. A TSIG key named in a new `source` or `transfer` needs `dns.keys` and must exist; a new primary's address passes the egress policy of server-side fetches.
+         * @description Scope: `dns.write`. A change of `soa` rewrites the SOA of every scope with the next serial; a new scope gets an SOA and a copy of the default scope's NS set; a removed scope loses its RRsets and journal. A TSIG key named in a new `source` or `transfer` needs `dns.keys` and must exist; a new primary's address passes the egress policy of server-side fetches. A `dnssec` that differs from the stored policy in any field needs `dns.keys` in an interactive session, as the key routes do, and is refused while a key rollover of the zone runs; a `dnssec` equal to the stored policy changes nothing and needs no more than `dns.write`.
          */
         patch: operations["update_dns_zone"];
         trace?: never;
@@ -2747,6 +2747,26 @@ export interface paths {
          * @description Scope: `dns.keys`. Starts the job `dns.dnssec.rollover` for the role: a ZSK rolls by pre-publication (publish, wait the DNSKEY TTL, sign with the new key, wait the largest TTL, retire the old one), a KSK or CSK by double KSK with CDS and CDNSKEY (publish beside the old key, wait, a person confirms the new DS at the parent, the new key takes over, wait, retire). Audited as `dns.key.rollover`; every step as `dns.dnssec.rollover`.
          */
         post: operations["start_dns_key_rollover"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/dns/zones/{id}/dnssec/rollover/confirm": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Confirm the DS at the parent for a key rollover
+         * @description Scope: `dns.keys`. Completes the step `dns.dnssec.parent` of the zone's KSK or CSK rollover once the new DS is at the parent; while that rollover rolls back, it completes the step's undo task instead, once the new DS is gone from the parent again. The generic completion of the jobs route refuses both (`jobs.step.reserved`). The body is empty or `{"note": "..."}`, kept in the job's transition log and its audit record.
+         */
+        post: operations["confirm_dns_parent_ds"];
         delete?: never;
         options?: never;
         head?: never;
@@ -8499,7 +8519,10 @@ export interface components {
          * @enum {string}
          */
         CompareState: "equal" | "differs" | "refused" | "failed" | "not_tried";
-        /** @description Body of `POST /jobs/{id}/steps/{index}/complete`. The whole body is optional. */
+        /**
+         * @description Body of `POST /jobs/{id}/steps/{index}/complete` and of the DNSSEC parent confirmation.
+         *     The whole body is optional.
+         */
         CompleteStepRequest: {
             /**
              * @description What was done, kept in the job's transition log and in the audit record. At most
@@ -40592,7 +40615,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
-            /** @description The principal lacks the scope `dns.write`, or names a TSIG key without `dns.keys` */
+            /** @description The principal lacks the scope `dns.write`, or names a TSIG key or changes `dnssec` without `dns.keys` */
             403: {
                 headers: {
                     [name: string]: unknown;
@@ -40610,7 +40633,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
-            /** @description A view names a scope the change removes (`dns.view.in_use`, parameters `scope` and `by`), or the change would let a takeover run's domain controllers transfer the zone without TSIG, which only the run's flip does (`dns.zone.run_list`, parameter `list`) */
+            /** @description A view names a scope the change removes (`dns.view.in_use`, parameters `scope` and `by`), or the change would let a takeover run's domain controllers transfer the zone without TSIG, which only the run's flip does (`dns.zone.run_list`, parameter `list`), or a changed `dnssec` meets a key rollover that runs (`dns.dnssec.rollover_running`, parameters `zone` and `job`) */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -40829,6 +40852,88 @@ export interface operations {
             };
             /** @description The zone is not signed online (`dns.dnssec.not_online`) or a rollover runs (`dns.dnssec.rollover_running`) */
             409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+        };
+    };
+    confirm_dns_parent_ds: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Zone identifier (UUID) */
+                id: string;
+            };
+            cookie?: never;
+        };
+        /** @description An optional note about what was done at the parent */
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["CompleteStepRequest"] | null;
+            };
+        };
+        responses: {
+            /** @description The step or its undo task is done; the job after the request */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["JobSummary"];
+                };
+            };
+            /** @description The request is malformed (`sys.invalid_request`), or the note is longer than 4,096 bytes (`jobs.note.too_long`) */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description No valid session or token */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description The principal lacks the scope `dns.keys` */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description No such zone (`dns.zone.not_found`) */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description No rollover of the zone waits for its parent (`jobs.step.not_waiting`), or the step stopped waiting during the request (`jobs.invalid_transition`) */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description The job engine does not run on this node (`sys.not_implemented`) */
+            501: {
                 headers: {
                     [name: string]: unknown;
                 };

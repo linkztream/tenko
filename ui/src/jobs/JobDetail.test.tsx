@@ -340,6 +340,25 @@ describe("a job that rolls back and needs a person to undo a step", () => {
     expect(screen.getByText("Removed the reservation.")).toBeTruthy();
   });
 
+  it("sends a person to the zone for the DS at the parent of a key rollover, with no button here", async () => {
+    const id = createJob({
+      kind: "dns.dnssec.rollover",
+      title: "dns.job.dnssec_rollover",
+      targets: [],
+      timeoutSecs: 3600,
+      steps: [
+        { kind: "dns.dnssec.publish", automatic: true },
+        { kind: "dns.dnssec.parent", automatic: false, manual: { instruction: "dns.dnssec.parent_ds", args: { zone: "example.test", ds: "" } } },
+      ],
+    });
+    await openJob(id);
+    expect(within(step(1)).getByTestId("job-step-elsewhere").textContent).toBe(
+      "This step is confirmed on the DNSSEC tab of the zone, by a person with the right to manage DNS keys.",
+    );
+    expect(within(step(1)).queryByTestId("job-step-complete")).toBeNull();
+    expect(within(step(1)).queryByTestId("job-step-note")).toBeNull();
+  });
+
   it("cancels a waiting move at once: there is no task to undo", async () => {
     await openJob(MOCK_JOB_IDS.moveWaiting);
     fireEvent.click(screen.getByTestId("job-cancel"));

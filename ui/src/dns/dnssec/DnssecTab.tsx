@@ -1,11 +1,14 @@
 // The DNSSEC tab of the zone page (WP6.3, ADR 0018): the signing state of the zone, the DS
 // records to put at the parent (with a copy button), the keys with their states and dates,
 // signing switched on and off through the zone's `dnssec` policy, and the key rollover with its
-// job. The health findings of the zone (OPS-09) show as warnings. The state follows the `dns`
-// topic (the signer writes the zone's rows) and the `jobs` topic (the rollover's steps).
+// job and the confirmation of the DS at the parent. Changing the policy and confirming need
+// `dns.keys`. The health findings of the zone (OPS-09) show as warnings. The state follows the
+// `dns` topic (the signer writes the zone's rows) and the `jobs` topic (the rollover's steps).
 import { A } from "@solidjs/router";
 import { createSignal, For, Show, untrack } from "solid-js";
+import { api } from "../../api/client";
 import { createLiveQuery, latest } from "../../api/live";
+import type { JobDetail } from "../../api/types";
 import { paths } from "../../app/paths";
 import { ErrorNotice, Notice } from "../../components/Notice";
 import { toast } from "../../components/toast";
@@ -17,9 +20,11 @@ import { mayKeys, mayWriteDns } from "../access";
 import { DnsProblem, unavailable } from "../Parts";
 import {
   ALGORITHMS,
+  confirmParent,
   dsLines,
   getDnssec,
   isNsec3,
+  parentWaits,
   savePolicy,
   startRollover,
   usesCsk,
@@ -65,7 +70,8 @@ function PolicyForm(props: { zone: Zone; onSaved: (zone: Zone) => void }) {
   const [csk, setCsk] = createSignal(usesCsk(zone));
   const [busy, setBusy] = createSignal(false);
   const [error, setError] = createSignal<unknown>();
-  const readOnly = () => !mayWriteDns();
+  // The policy decides which keys sign: changing it needs `dns.keys`, not only `dns.write`.
+  const readOnly = () => !mayKeys();
   const primary = () => props.zone.kind === "primary";
 
   const save = async (event: Event) => {
@@ -112,6 +118,11 @@ function PolicyForm(props: { zone: Zone; onSaved: (zone: Zone) => void }) {
         </For>
       </fieldset>
       <p>{t(`dns.dnssec.mode_help.${mode()}`)}</p>
+      <Show when={readOnly() && mayWriteDns()}>
+        <p class="help" data-testid="dnssec-policy-no-right">
+          {t("dns.dnssec.policy_keys_only")}
+        </p>
+      </Show>
       <Show when={mode() === "online"}>
         <div class="form-row">
           <label for="dnssec-algorithm">{t("dns.dnssec.algorithm_label")}</label>
@@ -214,8 +225,46 @@ function KeysCard(props: { keys: readonly DnssecKey[] }) {
   );
 }
 
+/** The confirmation of the DS at the parent while the rollover waits for it, or for its removal. */
+function ParentConfirm(props: { zone: Zone; job: JobDetail | null; onDone: () => void }) {
+  const [busy, setBusy] = createSignal(false);
+  const waits = () => parentWaits(props.job);
+  const confirm = async () => {
+    if (busy() || !mayKeys()) return;
+    setBusy(true);
+    try {
+      await confirmParent(props.zone.id);
+      toast({ kind: "ok", title: t("dns.dnssec.parent_confirmed") });
+      props.onDone();
+    } catch (err) {
+      toast({ kind: "bad", title: t("dns.dnssec.parent_failed"), body: errorMessage(err) });
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <Show when={waits()}>
+      {(what) => (
+        <div data-testid="dnssec-parent" data-waits={what()}>
+          <p>{what() === "confirm" ? t("dns.dnssec.parent_waiting") : t("dns.dnssec.parent_undo_waiting")}</p>
+          <div class="form-row">
+            <button type="button" class="btn primary" data-testid="dnssec-parent-confirm" disabled={busy() || !mayKeys()} onClick={() => void confirm()}>
+              {what() === "confirm" ? t("dns.dnssec.parent_confirm") : t("dns.dnssec.parent_confirm_undo")}
+            </button>
+            <Show when={!mayKeys()}>
+              <span class="help" data-testid="dnssec-parent-no-right">
+                {t("dns.dnssec.parent_no_right")}
+              </span>
+            </Show>
+          </div>
+        </div>
+      )}
+    </Show>
+  );
+}
+
 /** The rollover buttons, or the rollover that runs with its job. */
-function RolloverCard(props: { zone: Zone; status: DnssecStatus; onStarted: () => void }) {
+function RolloverCard(props: { zone: Zone; status: DnssecStatus; job: JobDetail | null; onStarted: () => void }) {
   const [busy, setBusy] = createSignal(false);
   const roles = (): KeyRole[] => (usesCsk(props.zone) ? ["csk"] : ["zsk", "ksk"]);
   const start = async (role: KeyRole) => {
@@ -254,12 +303,15 @@ function RolloverCard(props: { zone: Zone; status: DnssecStatus; onStarted: () =
         }
       >
         {(job) => (
-          <p data-testid="dnssec-rollover-running">
-            {t("dns.dnssec.rollover_running")}{" "}
-            <A href={paths.job(job())} data-testid="dnssec-rollover-job">
-              {t("dns.dnssec.rollover_open_job")}
-            </A>
-          </p>
+          <>
+            <p data-testid="dnssec-rollover-running">
+              {t("dns.dnssec.rollover_running")}{" "}
+              <A href={paths.job(job())} data-testid="dnssec-rollover-job">
+                {t("dns.dnssec.rollover_open_job")}
+              </A>
+            </p>
+            <ParentConfirm zone={props.zone} job={props.job} onDone={props.onStarted} />
+          </>
         )}
       </Show>
     </section>
@@ -272,10 +324,16 @@ export function DnssecTab(props: { zone: Zone; onSaved: (zone: Zone) => void }) 
     relevant: (e) => [...e.objects, ...e.deleted].some((o) => (o.kind === "zone" && o.id === props.zone.id) || o.kind === "job"),
     fetch: async (signal) => {
       const status = await getDnssec(props.zone.id, signal);
-      return { value: status, revision: Date.now() };
+      // The rollover's job, for the step that waits for the parent; a job that cannot be read
+      // shows no confirmation.
+      const job = status.rollover_job
+        ? await api.get("/api/v1/jobs/{id}", { path: { id: status.rollover_job }, signal }).catch(() => null)
+        : null;
+      return { value: { status, job }, revision: Date.now() };
     },
   });
-  const status = () => latest(query);
+  const status = () => latest(query)?.status;
+  const job = () => latest(query)?.job ?? null;
   return (
     <div class="page-body dns-form" data-testid="dnssec-tab">
       <Show when={query.value.error && !status()}>
@@ -315,7 +373,7 @@ export function DnssecTab(props: { zone: Zone; onSaved: (zone: Zone) => void }) 
             </Show>
             <KeysCard keys={s().keys} />
             <Show when={s().mode === "online"}>
-              <RolloverCard zone={props.zone} status={s()} onStarted={() => query.refetch()} />
+              <RolloverCard zone={props.zone} status={s()} job={job()} onStarted={() => query.refetch()} />
             </Show>
           </>
         )}

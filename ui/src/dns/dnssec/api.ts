@@ -1,6 +1,6 @@
 // The DNSSEC requests of the zone page (WP6.3): the signing state of a zone, the start of a
-// key rollover, and signing switched on and off through the zone's `dnssec` policy (one PATCH
-// with the zone's revision). The DS lines are what the operator copies to the parent zone.
+// key rollover, the confirmation of the DS at the parent, and signing switched on and off
+// through the zone's `dnssec` policy (one PATCH with the zone's revision). The DS lines are what the operator copies to the parent zone.
 import { api } from "../../api/client";
 import type { components } from "../../api/generated/schema";
 import { updateZone, type Zone } from "../api";
@@ -22,6 +22,23 @@ export function getDnssec(id: string, signal?: AbortSignal): Promise<DnssecStatu
 
 export function startRollover(id: string, role: KeyRole): Promise<S["DnsJobStarted"]> {
   return api.post("/api/v1/dns/zones/{id}/dnssec/rollover", { path: { id }, body: { role } });
+}
+
+/** The step of a KSK or CSK rollover that waits for the new DS at the parent. */
+export const PARENT_STEP = "dns.dnssec.parent";
+
+/** Confirms the DS at the parent (or, in a rollback, that it is gone again); needs `dns.keys`. */
+export function confirmParent(id: string): Promise<S["JobSummary"]> {
+  return api.post("/api/v1/dns/zones/{id}/dnssec/rollover/confirm", { path: { id } });
+}
+
+/** Whether the rollover job waits for a person at its parent step: `undo` while it rolls back. */
+export function parentWaits(job: S["JobDetail"] | null | undefined): "confirm" | "undo" | null {
+  const state = job?.job.state;
+  if (state !== "waiting" && state !== "rolling_back") return null;
+  const waiting = job?.job.steps.some((step) => step.kind === PARENT_STEP && step.state.state === "waiting_for_manual");
+  if (!waiting) return null;
+  return state === "waiting" ? "confirm" : "undo";
 }
 
 /** The zone's policy with `change` applied, saved with the zone's revision. */

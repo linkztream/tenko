@@ -3349,9 +3349,18 @@ export type MessageKey =
   | "dns.dnssec.mode_label"
   | "dns.dnssec.next_resign"
   | "dns.dnssec.nsec3"
+  | "dns.dnssec.parent_confirm"
+  | "dns.dnssec.parent_confirm_undo"
+  | "dns.dnssec.parent_confirmed"
   | "dns.dnssec.parent_ds"
   | "dns.dnssec.parent_ds_undo"
+  | "dns.dnssec.parent_failed"
+  | "dns.dnssec.parent_no_right"
+  | "dns.dnssec.parent_on_zone"
+  | "dns.dnssec.parent_undo_waiting"
+  | "dns.dnssec.parent_waiting"
   | "dns.dnssec.policy"
+  | "dns.dnssec.policy_keys_only"
   | "dns.dnssec.role.csk"
   | "dns.dnssec.role.ksk"
   | "dns.dnssec.role.zsk"
@@ -13849,9 +13858,18 @@ export const messageKeys: readonly MessageKey[] = [
   "dns.dnssec.mode_label",
   "dns.dnssec.next_resign",
   "dns.dnssec.nsec3",
+  "dns.dnssec.parent_confirm",
+  "dns.dnssec.parent_confirm_undo",
+  "dns.dnssec.parent_confirmed",
   "dns.dnssec.parent_ds",
   "dns.dnssec.parent_ds_undo",
+  "dns.dnssec.parent_failed",
+  "dns.dnssec.parent_no_right",
+  "dns.dnssec.parent_on_zone",
+  "dns.dnssec.parent_undo_waiting",
+  "dns.dnssec.parent_waiting",
   "dns.dnssec.policy",
+  "dns.dnssec.policy_keys_only",
   "dns.dnssec.role.csk",
   "dns.dnssec.role.ksk",
   "dns.dnssec.role.zsk",

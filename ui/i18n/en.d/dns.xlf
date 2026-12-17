@@ -2448,6 +2448,37 @@
       <unit id="dns.dnssec.rollover_open_job">
         <segment><source>Open the job</source></segment>
       </unit>
+      <unit id="dns.dnssec.policy_keys_only">
+        <notes><note category="description">Shown under the signing form to a person who may change zones but not DNS keys.</note></notes>
+        <segment><source>Changing the signing needs the right to manage DNS keys, which administrators have.</source></segment>
+      </unit>
+      <unit id="dns.dnssec.parent_waiting">
+        <segment><source>The rollover waits for the new DS records at the parent zone. Put them there, wait until the parent serves them, then confirm.</source></segment>
+      </unit>
+      <unit id="dns.dnssec.parent_undo_waiting">
+        <segment><source>The rollover rolls back. Remove the new DS records from the parent zone, then confirm.</source></segment>
+      </unit>
+      <unit id="dns.dnssec.parent_confirm">
+        <notes><note category="description">Button that confirms the new DS records are at the parent zone.</note></notes>
+        <segment><source>Confirm the DS at the parent</source></segment>
+      </unit>
+      <unit id="dns.dnssec.parent_confirm_undo">
+        <notes><note category="description">Button that confirms the new DS records are gone from the parent zone again.</note></notes>
+        <segment><source>Confirm the DS is removed</source></segment>
+      </unit>
+      <unit id="dns.dnssec.parent_confirmed">
+        <segment><source>Confirmed</source></segment>
+      </unit>
+      <unit id="dns.dnssec.parent_failed">
+        <segment><source>The confirmation failed</source></segment>
+      </unit>
+      <unit id="dns.dnssec.parent_no_right">
+        <segment><source>Only a person with the right to manage DNS keys, such as an administrator, can confirm this step.</source></segment>
+      </unit>
+      <unit id="dns.dnssec.parent_on_zone">
+        <notes><note category="description">Shown on a job's step that waits for the DS at the parent zone, instead of the button that marks it done.</note></notes>
+        <segment><source>This step is confirmed on the DNSSEC tab of the zone, by a person with the right to manage DNS keys.</source></segment>
+      </unit>
       <unit id="dns.dnssec.finding.clock_skew">
         <segment><source>The controller's clock went back</source></segment>
       </unit>

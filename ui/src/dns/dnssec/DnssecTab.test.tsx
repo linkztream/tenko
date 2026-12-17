@@ -4,6 +4,8 @@
 // without the DNS service.
 import { fireEvent, screen, waitFor, within } from "@solidjs/testing-library";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { api } from "../../api/client";
+import { db } from "../../api/mock/db";
 import { DNS_IDS } from "../../api/mock/dns-model";
 import { dnssecState, dnsState } from "../../api/mock/routes-dns";
 import { axeViolations } from "../../app/testing/axe";
@@ -103,6 +105,37 @@ describe("the DNSSEC tab", () => {
     const link = await screen.findByTestId("dnssec-rollover-job");
     expect(link.getAttribute("href")).toBe("/jobs/0192a000-0000-7000-8000-000000000001");
     expect(screen.queryByTestId("dnssec-roll-zsk")).toBeNull();
+  });
+
+  it("waits for the DS at the parent in a KSK rollover until an administrator confirms it", async () => {
+    open();
+    await enable();
+    fireEvent.click(screen.getByTestId("dnssec-roll-ksk"));
+    const confirm = await screen.findByTestId("dnssec-parent-confirm");
+    expect(screen.getByTestId("dnssec-parent").dataset.waits).toBe("confirm");
+    const job = dnssecState().get(ZONE)?.rollover_job;
+    expect(job).toBeTruthy();
+    fireEvent.click(confirm);
+    await waitFor(() => expect(screen.queryByTestId("dnssec-parent")).toBeNull());
+    expect(dnssecState().get(ZONE)?.rollover_job).toBeNull();
+  });
+
+  it("shows an operator why the signing and the confirmation are not theirs", async () => {
+    open();
+    await enable();
+    fireEvent.click(screen.getByTestId("dnssec-roll-ksk"));
+    await screen.findByTestId("dnssec-parent-confirm");
+    // The same person loses the administrator role; the rollover stays.
+    const alex = db.users.find((u) => u.name === "alex");
+    if (alex) alex.roles = ["operator"];
+    setSessionForTest(await api.get("/api/v1/auth/session"));
+    await waitFor(() => expect((screen.getByTestId("dnssec-parent-confirm") as HTMLButtonElement).disabled).toBe(true));
+    expect(screen.getByTestId("dnssec-parent-no-right").textContent).toBe(
+      "Only a person with the right to manage DNS keys, such as an administrator, can confirm this step.",
+    );
+    expect(screen.queryByTestId("dnssec-save")).toBeNull();
+    expect((screen.getByTestId("dnssec-mode-off") as HTMLInputElement).closest("fieldset")?.disabled).toBe(true);
+    expect(screen.getByTestId("dnssec-policy-no-right").textContent).toBe("Changing the signing needs the right to manage DNS keys, which administrators have.");
   });
 
   it("unsigns the zone and keeps the keys retired", async () => {

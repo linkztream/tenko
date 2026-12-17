@@ -247,7 +247,7 @@ function deadlinePassed(step: number): CodedError {
 // ---------------------------------------------------------------------------------
 // The engine
 
-function isTerminal(state: JobState): boolean {
+export function isTerminal(state: JobState): boolean {
   return TERMINAL.includes(state);
 }
 
@@ -984,15 +984,24 @@ function checkNote(note: string | null): void {
   }
 }
 
+/** Step kinds that only their own route completes, their undo task included, as on the server. */
+const RESERVED = new Set(["dns.dnssec.parent"]);
+
 /**
  * Completes a manual step (or a manual undo task of a job that rolls back) as the signed-in
  * user: the job goes on, a queued job of the group starts when a slot frees up, the change
  * is announced on the `jobs` topic and audited. Fails with `jobs.not_found`,
- * `jobs.step.not_found` (404), `jobs.invalid_transition` (409) or `jobs.note.too_long`.
+ * `jobs.step.not_found` (404), `jobs.invalid_transition` (409) or `jobs.note.too_long`. The
+ * generic completion (`own` false) refuses a reserved kind with `jobs.step.reserved` (409);
+ * its own route passes `own`.
  */
-export function completeJobStep(id: string, index: number, note: string | null): MockJobRecord {
+export function completeJobStep(id: string, index: number, note: string | null, own = false): MockJobRecord {
   checkNote(note);
   const rec = requireJob(id);
+  const kind = rec.job.steps[index]?.kind;
+  if (!own && kind && RESERVED.has(kind) && (rec.job.state === "waiting" || rec.job.state === "rolling_back")) {
+    throw new Problem("jobs.step.reserved", { status: 409, detail: `step ${index} of job ${id} is completed only by its own route`, params: { job: id, step: String(index) } });
+  }
   const now = Date.now();
   completeStep(rec, { now, by: principalNow() }, index, note);
   const started = releaseSlot(rec, now);
