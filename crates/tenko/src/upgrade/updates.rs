@@ -76,7 +76,6 @@ use tenko_auth::settings::{Profile, UpdateInstall, UpdatePolicy};
 use tenko_core::{
     CodedError, JobId, NodeId, Principal, RequestCtx, SystemComponent, Timestamp, UserId,
     audit::{AuditAction, AuditDetails, AuditDraft},
-    migrate::codes::TAKEOVER_RUNNING,
     table::TableDef,
 };
 use tenko_jobs::{JobEngine, JobState, StepState};
@@ -131,10 +130,10 @@ pub const BACKUP_MAX_AGE_SECS: u64 = 3_600;
 /// decided about the backup before it.
 pub const INSTALL_AUDIT: &str = "sys.update.install";
 
-/// Refuses an install, or its switch, while a takeover or revert job is open: the window's
-/// notice was counted by the running binary, and the restart into another version would end
-/// the steps that wait on this node. The switch asks under the takeover start lock, so a start
-/// and a switch never slip between each other's read and write.
+/// Refuses an install, or its switch, while a takeover, revert or restore job is open: the
+/// window's notice was counted by the running binary, and the restart into another version
+/// would end the steps that wait on this node. The switch asks under the takeover start lock,
+/// so a start and a switch never slip between each other's read and write.
 ///
 /// # Errors
 ///
@@ -146,18 +145,8 @@ pub(crate) async fn refuse_in_window(store: &dyn Store) -> Result<(), CodedError
     if open.is_empty() {
         return Ok(());
     }
-    let jobs = crate::modules::job_list(&open);
-    Err(CodedError::new(
-        TAKEOVER_RUNNING,
-        409,
-        format!(
-            "takeover jobs are open ({jobs}), and an update must not start inside their window; \
-             cancel the window and wait until every takeover and revert job has ended, then \
-             install"
-        ),
-    )
-    .with_param("reason", "update")
-    .with_param("jobs", jobs))
+    let why = "an update must not start inside their window, so install after they ended";
+    Err(crate::modules::takeovers_open("update", &open, why))
 }
 
 /// What the backup service tells the update service.
@@ -1649,7 +1638,10 @@ mod tests {
     use tenko_api::dto::release::{ReleaseAsset, ReleaseManifest};
     use tenko_core::{
         AuthStrength, SessionId,
-        migrate::jobs::{REVERT, TAKEOVER},
+        migrate::{
+            codes::TAKEOVER_RUNNING,
+            jobs::{HOLDING, TAKEOVER},
+        },
     };
     use tenko_jobs::EngineConfig;
     use tenko_migrate::takeover::start::START_LOCK;
@@ -2345,14 +2337,19 @@ mod tests {
             error.params.get("jobs"),
             Some(&crate::modules::job_list(jobs))
         );
+        assert!(
+            error.detail.contains(crate::modules::WAY_OUT),
+            "{}",
+            error.detail
+        );
     }
 
-    /// While a takeover or revert job is open, an install from the source and an upload are
-    /// refused before the job, the audit record or a file exists, and before the upload's
-    /// body is read.
+    /// While a takeover, revert or restore job is open, an install from the source and an
+    /// upload are refused before the job, the audit record or a file exists, and before the
+    /// upload's body is read.
     #[tokio::test]
     async fn an_install_and_an_upload_are_refused_while_a_takeover_job_is_open() {
-        for kind in [TAKEOVER, REVERT] {
+        for kind in HOLDING {
             let (store, updates, _) = ready(UpdateInstall::Ui, aged(Some(60))).await;
             let store_dyn: Arc<dyn Store> = Arc::clone(&store) as Arc<dyn Store>;
             let job = crate::modules::testing::open_job(&store_dyn, kind).await;
@@ -2435,8 +2432,8 @@ mod tests {
             let (updates, store) = (Arc::clone(&updates), Arc::clone(&store));
             async move { switch_step(&updates, &params, &store).await }
         });
-        // test-lint: allow sleep the subject is that the switch does not finish while the lock is held
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        // One thread: the switch runs until it waits for the lock.
+        tokio::task::yield_now().await;
         assert!(!switch.is_finished(), "the switch waits for the start");
         let job = crate::modules::testing::open_job(&store, TAKEOVER).await;
         drop(start);
@@ -2468,18 +2465,14 @@ mod tests {
             .await
             .expect("the switch reads the open jobs under the lock")
             .expect("reached");
-        let data_dir = updates.inner.env.data_dir.clone();
-        let start = tokio::spawn(async move {
-            let _start = START_LOCK.lock().await;
-            probation::refuse_takeover_start(&data_dir, &version("0.1.0"))
-        });
-        // test-lint: allow sleep the subject is that the start does not finish while the lock is held
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        assert!(!start.is_finished(), "the start waits for the switch");
+        assert!(START_LOCK.try_lock().is_err(), "the switch holds the lock");
         release.send(()).expect("released");
         assert_eq!(switch.await.expect("joined"), "switched");
         assert_eq!(updates.inner.layout.current(), Some(version("0.2.0")));
-        let error = start.await.expect("joined").expect_err("refused");
+        let _start = START_LOCK.try_lock().expect("the switch let the lock go");
+        let data_dir = &updates.inner.env.data_dir;
+        let error =
+            probation::refuse_takeover_start(data_dir, &version("0.1.0")).expect_err("refused");
         assert_eq!(error.code, TAKEOVER_RUNNING);
         assert_eq!(error.status, 409);
         assert_eq!(

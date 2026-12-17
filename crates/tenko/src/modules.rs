@@ -279,18 +279,22 @@ impl ModuleSwitch {
     }
 }
 
-fn takeovers_open(jobs: &[JobId]) -> CodedError {
+/// What ends an open takeover, revert or restore job, for the refusals that name such jobs.
+pub const WAY_OUT: &str = "cancel the window while its jobs wait; a job that rolls back and \
+     waits for a person ends once its manual undo steps are completed (the Jobs page, or POST \
+     /api/v1/jobs/{id}/steps/{index}/complete); a restore job ends on its own";
+
+/// 409 `migrate.takeover.running` with `reason` while `jobs` are open: `why` they hold, and
+/// the way out.
+pub fn takeovers_open(reason: &'static str, jobs: &[JobId], why: &str) -> CodedError {
+    let list = job_list(jobs);
     CodedError::new(
         TAKEOVER_RUNNING,
         409,
-        format!(
-            "takeover jobs are open ({}), and their steps need the DHCP and the DNS module; \
-             cancel the window and wait until every takeover and revert job has ended",
-            job_list(jobs)
-        ),
+        format!("takeover jobs are open ({list}), and {why}; {WAY_OUT}"),
     )
-    .with_param("reason", "module")
-    .with_param("jobs", job_list(jobs))
+    .with_param("reason", reason)
+    .with_param("jobs", list)
 }
 
 fn store_error(error: &StoreError) -> CodedError {
@@ -334,7 +338,11 @@ impl ModuleService for ModuleSwitch {
                     .await
                     .map_err(|error| store_error(&error))?;
                 if !open.is_empty() {
-                    return Err(takeovers_open(&open));
+                    return Err(takeovers_open(
+                        "module",
+                        &open,
+                        "their steps need the DHCP and the DNS module",
+                    ));
                 }
             }
             self.store_choice(ctx, modules).await?;
@@ -361,7 +369,7 @@ pub(crate) mod testing {
         sync::{Mutex, PoisonError},
     };
 
-    use tenko_core::{MessageKey, Principal, Revision, SystemComponent, migrate::jobs::TAKEOVER};
+    use tenko_core::{MessageKey, Principal, Revision, SystemComponent};
     use tenko_jobs::{EngineConfig, JobEngine, JobSpec, ManualStep, ManualTask};
     use tenko_store::{
         ChangeStream, Committed, DerivedIndex, Leadership, MemStore, StoreStatus, WatchFilter,
@@ -472,7 +480,7 @@ pub(crate) mod testing {
 
 #[cfg(test)]
 mod tests {
-    use tenko_core::{Principal, SystemComponent};
+    use tenko_core::{Principal, SystemComponent, migrate::jobs::TAKEOVER};
     use tenko_store::MemStore;
 
     use super::{
@@ -589,6 +597,7 @@ mod tests {
             Some("module")
         );
         assert_eq!(error.params.get("jobs"), Some(&job_list(jobs)));
+        assert!(error.detail.contains(WAY_OUT), "{}", error.detail);
     }
 
     #[tokio::test]
@@ -662,8 +671,8 @@ mod tests {
             let service = Arc::clone(&service);
             async move { service.set(&ctx(), without(Module::Dns)).await }
         });
-        // test-lint: allow sleep the subject is that the switch does not finish while the lock is held
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        // One thread: the switch runs until it waits for the lock.
+        tokio::task::yield_now().await;
         assert!(!set.is_finished(), "the switch waits for the start");
         let job = open_job(&store, TAKEOVER).await;
         drop(start);
@@ -672,8 +681,8 @@ mod tests {
         assert_eq!(stored(store.as_ref()).await.expect("read"), None);
     }
 
-    /// The switch first: it holds the start lock until its choice is stored; a start waits
-    /// for it and submits after the choice.
+    /// The switch first: it holds the start lock until its choice is stored, so a start
+    /// cannot take the lock before that.
     #[tokio::test]
     async fn a_start_during_a_switch_waits_until_the_choice_is_stored() {
         let (held, at_write, release) = Held::new(false);
@@ -685,22 +694,14 @@ mod tests {
             async move { service.set(&ctx(), without(Module::Dns)).await }
         });
         at_write.await.expect("the switch writes its choice");
-        let start = tokio::spawn(async {
-            let _start = START_LOCK.lock().await;
-        });
-        // test-lint: allow sleep the subject is that the start does not finish while the lock is held
-        tokio::time::sleep(Duration::from_millis(200)).await;
         assert!(
-            !start.is_finished(),
-            "the start waits for the stored choice"
+            START_LOCK.try_lock().is_err(),
+            "a start waits for the choice"
         );
         release.send(()).expect("released");
         let settings = set.await.expect("joined").expect("stored");
         assert_eq!(settings.configured, without(Module::Dns));
-        tokio::time::timeout(Duration::from_secs(10), start)
-            .await
-            .expect("the start goes on")
-            .expect("joined");
+        drop(START_LOCK.try_lock().expect("the switch let the lock go"));
         assert_eq!(
             stored(store.as_ref()).await.expect("read"),
             Some(without(Module::Dns))
