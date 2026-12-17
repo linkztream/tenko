@@ -113,8 +113,8 @@ pub(super) async fn flip_dns_zone(
     Ok((StatusCode::OK, Json(report)).into_response())
 }
 
-/// Refuses `what` (a write of the zone's own row) while an open takeover or revert job
-/// targets the zone (rows H14 and H18): 409 `migrate.takeover.running` with `reason` `job`
+/// Refuses `what` (a write of the zone's own row) while an open takeover, revert or restore
+/// job targets the zone (rows H14 and H18): 409 `migrate.takeover.running` with `reason` `job`
 /// and `zone`, the zone's name. A record write is not refused.
 pub(super) fn refuse_held_zone(
     view: &dyn ReadView,
@@ -129,7 +129,7 @@ pub(super) fn refuse_held_zone(
         tenko_core::migrate::codes::TAKEOVER_RUNNING,
         409,
         format!(
-            "an open takeover or revert job targets the zone {name} (see that zone's job under Jobs): {what} it once the job has ended"
+            "an open takeover, revert or restore job targets the zone {name} (see that zone's job under Jobs): {what} it once the job has ended"
         ),
     )
     .with_param("reason", "job")

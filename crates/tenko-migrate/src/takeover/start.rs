@@ -78,8 +78,8 @@ pub const MAX_LOST: usize = 3;
 /// How long after the commit a lease row first counts as Tenko's own answer.
 pub const ANSWER_SECS: u64 = 60;
 
-/// Why a start may not take a scope: `job` (another open takeover or revert job holds its
-/// prefix), `silencing` or `done` (its governing row; `done`: revert first).
+/// Why a start may not take a scope: `job` (another open takeover, revert or restore job holds
+/// its prefix), `silencing` or `done` (its governing row; `done`: revert first).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Conflict {
     /// `job`, `silencing` or `done`.

@@ -281,14 +281,13 @@ async fn put_job(
     id
 }
 
-/// Row H14 of the takeover start contract: while a takeover or revert job that targets the
+/// Row H14 of the takeover start contract: while a takeover, revert or restore job that targets the
 /// zone is open, a flip to secondary is refused with `migrate.takeover.running`
 /// (`reason=job`, `zone` the zone's name) and the zone stays primary. A job of either kind targets the
 /// scope's prefix and every zone near it, so the zone is matched among its targets.
 #[tokio::test]
-async fn a_zone_of_an_open_takeover_or_revert_job_is_not_flipped_to_secondary() {
-    use tenko_core::migrate::jobs::{REVERT, TAKEOVER};
-    for kind in [TAKEOVER, REVERT] {
+async fn a_zone_of_an_open_holding_job_is_not_flipped_to_secondary() {
+    for kind in tenko_core::migrate::jobs::HOLDING {
         let (h, admin, operator, _) = harness().await;
         let id = zone(&h, &admin).await;
         let zone_id: tenko_core::dns::ZoneId = id.parse().expect("a zone id");
@@ -356,9 +355,8 @@ async fn a_zone_without_an_open_job_on_it_is_flipped_to_secondary() {
 /// the zone's own row are refused with `migrate.takeover.running` (`reason=job`, `zone` the
 /// zone's name), and nothing is written.
 #[tokio::test]
-async fn a_zone_of_an_open_takeover_or_revert_job_is_not_changed_deleted_or_reimported() {
-    use tenko_core::migrate::jobs::{REVERT, TAKEOVER};
-    for kind in [TAKEOVER, REVERT] {
+async fn a_zone_of_an_open_holding_job_is_not_changed_deleted_or_reimported() {
+    for kind in tenko_core::migrate::jobs::HOLDING {
         let (h, admin, operator, _) = harness().await;
         let id = zone(&h, &admin).await;
         let path = format!("/dns/zones/{id}");

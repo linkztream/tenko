@@ -99,7 +99,7 @@ async fn get_modules(
         (status = 200, description = "Stored; the running and the configured modules", body = ModuleSettings),
         (status = 401, description = "Not authenticated", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 403, description = "Not allowed (`auth.forbidden`)", body = ProblemDetails, content_type = "application/problem+json"),
-        (status = 409, description = "`modules` in tenko.toml decides (`modules.pinned`); a set without the DHCP or the DNS module while a takeover or revert job is open, whose steps need both (`migrate.takeover.running`, `params.reason` `module`, `params.jobs` the open jobs)", body = ProblemDetails, content_type = "application/problem+json"),
+        (status = 409, description = "`modules` in tenko.toml decides (`modules.pinned`); a set without the DHCP or the DNS module while a takeover, revert or restore job is open, whose steps need both (`migrate.takeover.running`, `params.reason` `module`, `params.jobs` the open jobs)", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 503, description = "No module service (`modules.unavailable`)", body = ProblemDetails, content_type = "application/problem+json")
     ),
     security(("session" = []))

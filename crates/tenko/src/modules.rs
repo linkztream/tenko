@@ -33,7 +33,7 @@ use tenko_core::{
     audit::{AuditAction, AuditDetails, AuditDraft, FieldChange},
     migrate::{
         codes::TAKEOVER_RUNNING,
-        jobs::{REVERT, TAKEOVER},
+        jobs::{HOLDING, TAKEOVER},
     },
     table::TableDef,
 };
@@ -90,7 +90,7 @@ pub fn describe(running: ModuleSet, pinned: Option<ModuleSet>) -> String {
     format!("modules {running} ({source})")
 }
 
-/// The open takeover and revert jobs, whose steps need the DHCP and the DNS module.
+/// The open takeover, revert and restore jobs, whose steps need the DHCP and the DNS module.
 ///
 /// # Errors
 ///
@@ -100,7 +100,7 @@ pub async fn open_takeovers(
     consistency: ReadConsistency,
 ) -> Result<Vec<JobId>, StoreError> {
     let view = store.read(consistency).await?;
-    let kinds = [TAKEOVER, REVERT].map(JobKind::from_static);
+    let kinds = HOLDING.map(JobKind::from_static);
     let open = open_jobs(view.as_ref(), &kinds)?;
     Ok(open.into_iter().map(|job| job.id).collect())
 }
@@ -481,10 +481,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_open_takeover_or_revert_job_keeps_dhcp_and_dns_on() {
-        for kind in [TAKEOVER, REVERT] {
+    async fn an_open_holding_job_keeps_dhcp_and_dns_on() {
+        for kind in HOLDING {
             let store: Arc<dyn Store> = Arc::new(MemStore::default());
             let job = open_job(&store, kind).await;
+            // The start's event without the modules lists the same jobs.
+            let listed = open_takeovers(store.as_ref(), tenko_store::ReadConsistency::Local);
+            assert_eq!(listed.await.expect("read"), [job], "{kind}");
             let service = switch(Arc::clone(&store), ModuleSet::ALL, None).with_supervised(false);
             for set in [without(Module::Dhcp), without(Module::Dns)] {
                 let error = service.set(&ctx(), set).await.expect_err(kind);

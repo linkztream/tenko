@@ -5,3 +5,9 @@
 pub const TAKEOVER: &str = "migrate.takeover";
 /// The job kind of the revert of a committed takeover.
 pub const REVERT: &str = "migrate.takeover.revert";
+/// The job kind of the restore of a takeover whose rollback failed: it puts back what the
+/// takeover jobs of a window changed and ends their `silencing` records as `rolled_back`.
+pub const RESTORE: &str = "migrate.takeover.restore";
+/// The kinds whose open job holds its targets: a person's write of a scope or zone that such
+/// a job targets is refused.
+pub const HOLDING: [&str; 3] = [TAKEOVER, REVERT, RESTORE];

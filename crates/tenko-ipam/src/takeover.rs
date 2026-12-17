@@ -1,7 +1,7 @@
 //! The hold of a DHCP takeover on a network: the one home of the rules that tell whether a
-//! takeover or its revert holds a scope or a zone against a person's write. They live here,
-//! below the DHCP configuration service, because IPAM's renumbering of a prefix asks them too;
-//! `tenko_dhcp::config` re-exports them.
+//! takeover, its revert or its restore holds a scope or a zone against a person's write. They
+//! live here, below the DHCP configuration service, because IPAM's renumbering of a prefix asks
+//! them too; `tenko_dhcp::config` re-exports them.
 //!
 //! | Rule | Reads |
 //! |---|---|
@@ -21,11 +21,7 @@
 use tenko_core::{
     JobId, ObjectRef, PrefixId, Revision, VrfId,
     codec::encode_key,
-    migrate::{
-        Takeover, TakeoverState,
-        jobs::{REVERT, TAKEOVER},
-        tables::TAKEOVERS,
-    },
+    migrate::{Takeover, TakeoverState, jobs::HOLDING, tables::TAKEOVERS},
 };
 use tenko_jobs::{
     JobKind, JobState,
@@ -55,9 +51,9 @@ pub fn governing_row(
         .map(|(_, row, revision)| (row, revision)))
 }
 
-/// The open job on the scope `prefix`: a job not final of kind `migrate.takeover` or
-/// `migrate.takeover.revert` whose targets hold `ObjectRef::from(prefix)`, matched by kind
-/// and targets only (a revert job stores no parameters).
+/// The open job on the scope `prefix`: a job not final of a kind in `HOLDING` (a takeover,
+/// revert or restore job) whose targets hold `ObjectRef::from(prefix)`, matched by kind and
+/// targets only (a revert or restore job stores no parameters).
 ///
 /// # Errors
 ///
@@ -66,10 +62,10 @@ pub fn open_job_on(view: &dyn ReadView, prefix: PrefixId) -> Result<Option<JobId
     open_job_targeting(view, &ObjectRef::from(prefix))
 }
 
-/// The open job of kind `migrate.takeover` or `migrate.takeover.revert` whose targets hold
-/// `target`: the rule of [`open_job_on`] for any object, a zone included. It goes over the
-/// jobs not final (`jobs.by_state`), so its reads follow the open jobs of the node and not
-/// the object's history, asks `jobs.by_target` (written for every target at submission) for
+/// The open job not final of a kind in `HOLDING` whose targets hold `target`: the rule of
+/// [`open_job_on`] for any object, a zone included. It goes over the jobs not final
+/// (`jobs.by_state`), so its reads follow the open jobs of the node and not the object's
+/// history, asks `jobs.by_target` (written for every target at submission) for
 /// each, and decodes only the record of a hit, so the record of another object's job is
 /// never read.
 ///
@@ -80,7 +76,7 @@ pub fn open_job_targeting(
     view: &dyn ReadView,
     target: &ObjectRef,
 ) -> Result<Option<JobId>, StoreError> {
-    let kinds = [TAKEOVER, REVERT].map(JobKind::from_static);
+    let kinds = HOLDING.map(JobKind::from_static);
     for state in JobState::ALL
         .into_iter()
         .filter(|state| !state.is_terminal())
@@ -195,11 +191,11 @@ pub fn held_detail(cidr: ipnet::IpNet, reason: &str) -> String {
         )
     } else if reason == "job" {
         format!(
-            "an open takeover or revert job of {cidr} holds it (see that network's job under Jobs): it cannot be changed while the job is open"
+            "an open takeover, revert or restore job of {cidr} holds it (see that network's job under Jobs): it cannot be changed while the job is open"
         )
     } else {
         format!(
-            "a takeover of {cidr} holds it ({reason}; see the takeover or revert job of that network under Jobs): it cannot be changed while the hold stands"
+            "a takeover of {cidr} holds it ({reason}; see the takeover, revert or restore job of that network under Jobs): it cannot be changed while the hold stands"
         )
     }
 }

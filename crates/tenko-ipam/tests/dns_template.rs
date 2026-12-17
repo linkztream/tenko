@@ -15,7 +15,7 @@ use tenko_core::{
         ZoneId, ZoneKind, codes::DEFAULT_ZONE_INVALID,
     },
     ipam::Tenant,
-    migrate::jobs::{REVERT, TAKEOVER},
+    migrate::jobs::{HOLDING, TAKEOVER},
 };
 use tenko_dns::zone::{
     NewZone, ZoneChange, ZoneConfig, ZoneService,
@@ -464,7 +464,7 @@ async fn a_template_change_under(lab: &Lab, kind: &'static str) -> tenko_core::J
 /// other reverse zone follows in the same run.
 #[tokio::test]
 async fn a_reverse_zone_an_open_takeover_job_targets_does_not_follow_its_template() {
-    for kind in [TAKEOVER, REVERT] {
+    for kind in HOLDING {
         let lab = lab().await;
         a_template_change_under(&lab, kind).await;
         let before = lab.state(REVERSE).await;
@@ -516,7 +516,7 @@ async fn a_reverse_zone_follows_its_template_once_the_job_is_final() {
 /// is created in the same run; the run after the job is final adopts it.
 #[tokio::test]
 async fn a_zone_an_open_takeover_job_targets_is_adopted_once_the_job_is_final() {
-    for kind in [TAKEOVER, REVERT] {
+    for kind in HOLDING {
         let lab = lab().await;
         lab.zone("example.test", "ns1.example.test").await;
         lab.zone(REVERSE, "ns1.example.test").await;

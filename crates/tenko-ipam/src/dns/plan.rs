@@ -343,7 +343,7 @@ pub struct DnsPlan {
     /// Templates to record without a zone change: reverse zones in step with their
     /// template.
     pub stamps: Vec<(ZoneId, ReverseTemplate)>,
-    /// Reverse zones left as they are because an open takeover or revert job targets them,
+    /// Reverse zones left as they are because an open takeover, revert or restore job targets them,
     /// with that job.
     pub held: BTreeMap<DnsName, JobId>,
 }
@@ -679,7 +679,7 @@ fn follow_templates(
     Ok((follow, stamps))
 }
 
-/// Whether an open takeover or revert job targets the zone of `info`, which the plan would
+/// Whether an open takeover, revert or restore job targets the zone of `info`, which the plan would
 /// change; such a zone goes to `held` with the job.
 fn is_held(
     view: &dyn ReadView,

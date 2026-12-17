@@ -1717,3 +1717,35 @@ async fn causes_absent_or_broken_show_the_codes_as_missing() {
         assert_eq!((skipped.total, skipped.by_code), (4, None), "case {n}");
     }
 }
+
+/// An open restore job on the scope's prefix (fabricated: a person's job with one manual
+/// step) refuses the start as any open job of the holding kinds does.
+#[tokio::test]
+async fn an_open_restore_job_on_the_scope_refuses_the_start() {
+    let world = World::new(1, 1, all).await;
+    let task = tenko_jobs::ManualTask {
+        instruction: MessageKey::from_static("migrate.test.step"),
+        args: BTreeMap::new(),
+        undo: None,
+    };
+    let spec = JobSpec {
+        kind: JobKind::from_static(tenko_core::migrate::jobs::RESTORE),
+        title: MessageKey::from_static("migrate.test.title"),
+        targets: vec![ObjectRef::from(world.prefixes[0])],
+        steps: vec![tenko_jobs::ManualStep::spec(&task, None).expect("the task encodes")],
+        timeout: Duration::from_secs(3_600),
+        group: None,
+        group_limit: None,
+        idempotency: None,
+        node: None,
+    };
+    let restore = world
+        .engine
+        .submit(spec, &world.cx())
+        .await
+        .expect("submitted");
+    let (code, params) = refusal(world.start().await);
+    assert_eq!(code, "migrate.takeover.running");
+    assert_eq!(params.get("reason").map(String::as_str), Some("job"));
+    assert_eq!(params.get("job"), Some(&restore.to_string()));
+}

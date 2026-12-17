@@ -1332,7 +1332,7 @@ mod takeover_guards {
         migrate::{
             Takeover, TakeoverCounts, TakeoverState,
             codes::TAKEOVER_RUNNING,
-            jobs::{REVERT, TAKEOVER},
+            jobs::{HOLDING, RESTORE, REVERT, TAKEOVER},
             tables::TAKEOVERS,
         },
     };
@@ -1507,10 +1507,16 @@ mod takeover_guards {
 
     impl Hold {
         /// The holds every write of rows H4-H8 refuses.
-        const GUARDED: [Self; 3] = [Self::Job(TAKEOVER), Self::Job(REVERT), Self::Silencing];
-        const EVERY: [Self; 4] = [
+        const GUARDED: [Self; 4] = [
             Self::Job(TAKEOVER),
             Self::Job(REVERT),
+            Self::Job(RESTORE),
+            Self::Silencing,
+        ];
+        const EVERY: [Self; 5] = [
+            Self::Job(TAKEOVER),
+            Self::Job(REVERT),
+            Self::Job(RESTORE),
             Self::Silencing,
             Self::Reverted,
         ];
@@ -1747,8 +1753,8 @@ mod takeover_guards {
     // --- H1: the open job ---
 
     #[tokio::test]
-    async fn an_open_takeover_or_revert_job_on_the_prefix_holds_the_scope_as_job() {
-        for kind in [TAKEOVER, REVERT] {
+    async fn an_open_takeover_revert_or_restore_job_on_the_prefix_holds_the_scope_as_job() {
+        for kind in HOLDING {
             for state in [JobState::Queued, JobState::Waiting, JobState::RollingBack] {
                 let world = world().await;
                 // A revert job stores no parameters: matched by kind and targets only.
