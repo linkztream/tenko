@@ -417,7 +417,7 @@ pub struct ImageBuilder {
     // WP8.4: the policies' option sets, compiled with them.
     policy_options: BTreeMap<tenko_core::dhcp::PolicyId, Vec<OptionValue>>,
     vendors: crate::class::vendor::Vendors,
-    stages: BTreeMap<PrefixId, Box<[(tenko_core::dhcp::OptionSpace, u16, u8)]>>,
+    stages: BTreeMap<PrefixId, crate::class::vendor::StageLevels>,
 }
 
 impl ImageBuilder {

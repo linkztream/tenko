@@ -550,6 +550,39 @@ fn option_values_follow_their_definitions() {
     };
     assert!(vendor.validate().is_ok());
     assert!(OptionSpace::new("Vendor").is_err());
+
+    let set = OptionSet {
+        owner: OptionOwner::Server,
+        values: vec![dns.clone(), dns.clone()],
+        updated: stamp(),
+    };
+    assert!(set.validate(&[]).is_err());
+    let merged = merge([
+        [
+            OptionValue::v4(6, vec![192, 0, 2, 53]),
+            OptionValue::v4(15, b"example.test".to_vec()),
+        ]
+        .as_slice(),
+        [OptionValue::v4(6, vec![198, 51, 100, 53])].as_slice(),
+    ]);
+    assert_eq!(merged.len(), 2);
+    assert_eq!(merged[0].data.0, vec![198, 51, 100, 53]);
+}
+
+#[test]
+fn a_vendor_value_that_could_never_be_sent_is_invalid() {
+    let vendor = OptionDef {
+        id: OptionDefId::generate(),
+        space: OptionSpace::new("vendor-pxe").expect("space"),
+        code: 6,
+        name: "discovery".to_owned(),
+        kind: OptionKind::Binary,
+        array: false,
+        vendor_class: Some("PXEClient".to_owned()),
+        description: None,
+        created: stamp(),
+        updated: stamp(),
+    };
     // A value of a vendor space goes out as a sub-option of option 43 to the definition's
     // vendor class: one that could never be sent is refused.
     let sub = |len: usize| OptionValue {
@@ -568,23 +601,6 @@ fn option_values_follow_their_definitions() {
         sub(1).validate([&classless]).expect_err("no class").code(),
         codes::OPTION_INVALID
     );
-
-    let set = OptionSet {
-        owner: OptionOwner::Server,
-        values: vec![dns.clone(), dns.clone()],
-        updated: stamp(),
-    };
-    assert!(set.validate(&[]).is_err());
-    let merged = merge([
-        [
-            OptionValue::v4(6, vec![192, 0, 2, 53]),
-            OptionValue::v4(15, b"example.test".to_vec()),
-        ]
-        .as_slice(),
-        [OptionValue::v4(6, vec![198, 51, 100, 53])].as_slice(),
-    ]);
-    assert_eq!(merged.len(), 2);
-    assert_eq!(merged[0].data.0, vec![198, 51, 100, 53]);
 }
 
 #[test]

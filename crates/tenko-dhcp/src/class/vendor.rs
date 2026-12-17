@@ -24,6 +24,10 @@ use tenko_core::{
     dhcp::{OptionDef, OptionSpace, OptionValue},
 };
 
+/// The rank of each raw option 43 and vendor value of a scope's merged levels: space,
+/// code, rank.
+pub type StageLevels = Box<[(OptionSpace, u16, u8)]>;
+
 /// The rank of the server's level; the shared network's is 1, the scope's 2.
 pub const SERVER: u8 = 0;
 /// The rank of the scope's level.
@@ -48,7 +52,7 @@ pub fn is_raw_43(space: &OptionSpace, code: u16) -> bool {
 
 /// The rank of each raw option 43 and vendor value that the merge of a scope's server,
 /// shared network and scope levels keeps, when it keeps both kinds; else none.
-pub fn stage_levels(levels: [&[OptionValue]; 3]) -> Option<Box<[(OptionSpace, u16, u8)]>> {
+pub fn stage_levels(levels: [&[OptionValue]; 3]) -> Option<StageLevels> {
     let mut out: Vec<(OptionSpace, u16, u8)> = Vec::new();
     for (rank, values) in (SERVER..).zip(levels) {
         for value in values
@@ -85,7 +89,7 @@ pub struct VendorCode {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Vendors {
     codes: Box<[VendorCode]>,
-    stages: BTreeMap<PrefixId, Box<[(OptionSpace, u16, u8)]>>,
+    stages: BTreeMap<PrefixId, StageLevels>,
 }
 
 impl Vendors {
@@ -111,7 +115,7 @@ impl Vendors {
     }
 
     /// Sets the levels of the scopes' merges ([`stage_levels`]).
-    pub(crate) fn set_stages(&mut self, stages: BTreeMap<PrefixId, Box<[(OptionSpace, u16, u8)]>>) {
+    pub(crate) fn set_stages(&mut self, stages: BTreeMap<PrefixId, StageLevels>) {
         self.stages = stages;
     }
 

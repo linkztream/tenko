@@ -685,14 +685,13 @@ async fn a_vendor_value_that_could_never_be_sent_is_refused_at_the_write() {
     let prefix = app.scope("192.0.2.0/24").await;
     let v6 = app.scope("2001:db8:1::/64").await;
     cisco_space(&app).await;
-    let lone = app
-        .send(
-            "POST",
-            "/dhcp/option-defs",
-            Some(json!({ "space": "lone", "code": 1, "name": "lone-1", "kind": "binary" })),
-        )
-        .await;
-    lone.assert_status(201);
+    app.send(
+        "POST",
+        "/dhcp/option-defs",
+        Some(json!({ "space": "lone", "code": 1, "name": "lone-1", "kind": "binary" })),
+    )
+    .await
+    .assert_status(201);
     let scope = format!("scope:{prefix}");
     let refused = |reply: &Reply, space: &str, code: u64| {
         reply.assert_problem(400, "dhcp.option.invalid");

@@ -481,13 +481,11 @@ pub fn build(data: &DhcpData) -> Built {
     let index = Index::new(data);
     let mut builder = ImageBuilder::new(data.revision);
     let mut served = BTreeSet::new();
-    for prefix in data.scopes.keys() {
+    for (prefix, row) in &data.scopes {
         if let Some(scope) = scope_image(data, &index, *prefix) {
             served.insert(*prefix);
             builder.scope(scope);
-            if let Some(row) = data.scopes.get(prefix) {
-                builder.scope_option_levels(*prefix, scope_levels(data, *prefix, row));
-            }
+            builder.scope_option_levels(*prefix, scope_levels(data, *prefix, row));
         } else if let Some(disabled) = disabled(data, *prefix) {
             builder.disabled(*prefix, disabled);
         }
