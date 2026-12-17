@@ -273,3 +273,6 @@ async fn list_vlan_prefixes(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod binding_tests;
