@@ -63,6 +63,7 @@ fn scope(prefix: PrefixId, vrf: VrfId, network: &str, authoritative: bool) -> Sc
         prefix,
         vrf,
         network,
+        revision: Revision::ZERO,
         authoritative,
         restricted: false,
         server_id: None,
