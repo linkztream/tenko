@@ -287,12 +287,25 @@ impl RolloverStep {
 
     async fn publish(&self, params: Params, cx: &StepContext) -> Result<StepOutcome, StepError> {
         for _ in 0..8 {
-            let (_, zone, mut state, revision) = read(&self.signer, params.zone).await?;
+            let (view, zone, mut state, revision) = read(&self.signer, params.zone).await?;
+            let zone_revision = ZoneService::zone(view.as_ref(), zone.id)
+                .map_err(|error| coded(&error))?
+                .revision;
+            drop(view);
             if state.rollover_job.is_some_and(|job| job != cx.job) {
                 return Err(StepError::coded(&ZoneError::new(
                     tenko_core::dns::codes::DNSSEC_ROLLOVER_RUNNING,
                     409,
                     format!("another key rollover of zone {} runs", zone.name),
+                )));
+            }
+            // A policy change that lands before this step's write: the rollover takes the
+            // zone only while it is signed online (the write expects the zone row read here).
+            if zone.dnssec.mode != tenko_core::dns::DnssecMode::Online {
+                return Err(StepError::coded(&ZoneError::new(
+                    tenko_core::dns::codes::DNSSEC_NOT_ONLINE,
+                    409,
+                    format!("zone {} is not signed online", zone.name),
                 )));
             }
             if state
@@ -358,6 +371,11 @@ impl RolloverStep {
             state.keys.push(key);
             state.rollover_job = Some(cx.job);
             batch.expect_typed(&SIGN_STATE, &zone.id, Some(revision));
+            batch.expect_typed(
+                &tenko_core::dns::tables::ZONES,
+                &zone.id,
+                Some(zone_revision),
+            );
             batch
                 .put_typed(&SIGN_STATE, &zone.id, &state)
                 .map_err(StepError::Store)?;

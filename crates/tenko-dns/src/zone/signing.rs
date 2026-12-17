@@ -29,6 +29,39 @@ use super::{
 };
 use crate::dnssec::pass::RowChange;
 
+/// `dns.dnssec.rollover_running` (409): a key rollover of `zone` runs as `job`.
+fn rollover_running(zone: &Zone, job: tenko_core::JobId) -> ZoneError {
+    ZoneError::new(
+        codes::DNSSEC_ROLLOVER_RUNNING,
+        409,
+        format!("a key rollover of zone {} runs as job {job}", zone.name),
+    )
+    .param("zone", zone.name.as_str())
+    .param("job", job.to_string())
+}
+
+/// Refuses a change of the zone's signing policy while the signing state names a rollover
+/// job that is not final: turning signing off retires every key and frees the rollover's
+/// hold on the zone under the running job. A job that ended or is gone holds nothing. On
+/// success, the signing state's revision (`None`: no state yet), for the write's
+/// precondition: a rollover that starts after this read makes the write stale.
+pub(crate) fn refuse_running_rollover(
+    view: &dyn ReadView,
+    zone: &Zone,
+) -> ZoneResult<Option<Revision>> {
+    let Some((state, revision)) = ZoneService::sign_state(view, zone.id)? else {
+        return Ok(None);
+    };
+    if let Some(job) = state.rollover_job
+        && view
+            .get_typed(&tenko_jobs::tables::JOBS, &job)?
+            .is_some_and(|(job, _)| !job.state.is_terminal())
+    {
+        return Err(rollover_running(zone, job));
+    }
+    Ok(Some(revision))
+}
+
 /// The request context of the signer's own writes.
 pub fn signer_ctx() -> RequestCtx {
     RequestCtx::system(SystemComponent::Dns)
@@ -224,13 +257,7 @@ impl ZoneService {
                 return Err(not_online("the zone has no active key of this role yet"));
             }
             if let Some(job) = state.rollover_job {
-                return Err(ZoneError::new(
-                    codes::DNSSEC_ROLLOVER_RUNNING,
-                    409,
-                    format!("a key rollover of zone {} runs as job {job}", zone.name),
-                )
-                .param("zone", zone.name.as_str())
-                .param("job", job.to_string()));
+                return Err(rollover_running(&zone, job));
             }
             let job_spec = spec(&zone, &state);
             drop(view);

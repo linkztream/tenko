@@ -1767,3 +1767,305 @@ async fn a_record_set_changed_before_a_failed_pass_is_signed_over_its_new_data()
         .expect("join")
         .expect("the signer stops cleanly");
 }
+
+// ---------------------------------------------------------------------------------------
+// A change of the signing policy while a rollover runs
+
+type Hook = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
+
+/// A store that runs another writer once, just before the first batch that puts a row into
+/// `table`.
+struct Racing {
+    inner: Arc<dyn Store>,
+    table: &'static str,
+    hook: Mutex<Option<Hook>>,
+}
+
+impl Racing {
+    fn new(inner: &Arc<dyn Store>, table: &'static str, hook: Hook) -> Arc<Self> {
+        Arc::new(Self {
+            inner: Arc::clone(inner),
+            table,
+            hook: Mutex::new(Some(hook)),
+        })
+    }
+}
+
+#[async_trait::async_trait]
+impl Store for Racing {
+    async fn propose(&self, batch: WriteBatch) -> Result<Committed, StoreError> {
+        let puts = batch.mutations.iter().any(|mutation| {
+            matches!(mutation, tenko_store::Mutation::Put { table, .. } if table.as_str() == self.table)
+        });
+        let hook = if puts {
+            self.hook.lock().expect("hook").take()
+        } else {
+            None
+        };
+        if let Some(hook) = hook {
+            hook.await;
+        }
+        self.inner.propose(batch).await
+    }
+
+    async fn read(&self, consistency: ReadConsistency) -> Result<Arc<dyn ReadView>, StoreError> {
+        self.inner.read(consistency).await
+    }
+
+    fn watch(
+        &self,
+        from: Option<Revision>,
+        filter: WatchFilter,
+    ) -> Result<ChangeStream, StoreError> {
+        self.inner.watch(from, filter)
+    }
+
+    fn register_index(&self, index: Arc<dyn DerivedIndex>) -> Result<(), StoreError> {
+        self.inner.register_index(index)
+    }
+
+    fn status(&self) -> StoreStatus {
+        self.inner.status()
+    }
+
+    fn leadership(&self) -> tokio::sync::watch::Receiver<Option<tenko_store::Leadership>> {
+        self.inner.leadership()
+    }
+}
+
+/// A job that is not final (queued on an engine over the zone service's store), to stand
+/// for the rollover the signing state names.
+async fn open_job(setup: &Setup) -> (tenko_jobs::JobEngine, JobId) {
+    let engine = tenko_jobs::JobEngine::new(
+        Arc::clone(setup.zones.store()),
+        tenko_jobs::EngineConfig::default(),
+    );
+    let spec = tenko_jobs::testing::spec(vec![tenko_jobs::testing::manual(
+        "jobs.test.task",
+        None,
+        None,
+    )]);
+    let job = engine.submit(spec, &cx()).await.expect("submit");
+    (engine, job)
+}
+
+/// The publish step of a ZSK rollover of `zone` as job `job`, its writes through `store`.
+fn publish(setup: &Setup, zone: &Zone, job: JobId, store: Arc<dyn Store>) -> Hook {
+    let spec = rollover::job_spec(zone, KeyRole::Zsk);
+    let step = spec.steps[0].clone();
+    assert_eq!(step.kind.to_string(), rollover::PUBLISH_STEP);
+    let handler = rollover::step_handlers(&setup.signer)
+        .into_iter()
+        .find(|handler| handler.kind() == step.kind)
+        .expect("handler");
+    let context = StepContext {
+        job,
+        step: 0,
+        attempt: 1,
+        request: cx(),
+        store,
+        deadline: None,
+    };
+    Box::pin(async move {
+        let outcome = handler.execute(&step.params.0, &context).await;
+        assert!(
+            matches!(outcome, Ok(StepOutcome::Done { .. })),
+            "{outcome:?}"
+        );
+    })
+}
+
+fn signing_off() -> ZoneChange {
+    ZoneChange {
+        dnssec: Some(DnssecPolicy::default()),
+        ..ZoneChange::default()
+    }
+}
+
+async fn state_row(setup: &Setup, zone: ZoneId) -> (SignState, Revision) {
+    ZoneService::sign_state(view(setup).await.as_ref(), zone)
+        .expect("read")
+        .expect("state")
+}
+
+/// While the signing state names a rollover job that is not final, any change of the
+/// policy is refused with `dns.dnssec.rollover_running` naming the job, and nothing is
+/// written; a change of another field goes through. A job that ended, or is gone, holds
+/// nothing.
+#[tokio::test]
+async fn a_policy_change_is_refused_while_a_rollover_runs() {
+    let setup = setup();
+    let zone = new_zone(&setup).await;
+    let policy = online(DnssecAlgorithm::EcdsaP256Sha256, Denial::Nsec);
+    enable(&setup, zone, policy.clone()).await;
+    let (engine, job) = open_job(&setup).await;
+    publish(
+        &setup,
+        &zone_row(&setup, zone).await,
+        job,
+        Arc::clone(setup.zones.store()),
+    )
+    .await;
+    let (state, revision) = state_row(&setup, zone).await;
+    assert_eq!(state.rollover_job, Some(job));
+    let before = ZoneService::zone(view(&setup).await.as_ref(), zone).expect("zone");
+    let mut validity = policy.clone();
+    validity.signature_validity_days += 1;
+    for change in [DnssecPolicy::default(), validity] {
+        let error = setup
+            .zones
+            .update(
+                &cx(),
+                zone,
+                ZoneChange {
+                    dnssec: Some(change),
+                    ..ZoneChange::default()
+                },
+                None,
+            )
+            .await
+            .expect_err("a rollover runs");
+        assert!(error.is(codes::DNSSEC_ROLLOVER_RUNNING), "{error}");
+        assert_eq!(error.coded().params.get("job"), Some(&job.to_string()));
+        let after = ZoneService::zone(view(&setup).await.as_ref(), zone).expect("zone");
+        assert_eq!(after.revision, before.revision, "the zone is unchanged");
+        assert_eq!(state_row(&setup, zone).await, (state.clone(), revision));
+    }
+    setup
+        .zones
+        .update(
+            &cx(),
+            zone,
+            ZoneChange {
+                description: Some("described".to_owned()),
+                dnssec: Some(policy),
+                ..ZoneChange::default()
+            },
+            None,
+        )
+        .await
+        .expect("the same policy and another field");
+    engine.cancel(job, &cx()).await.expect("cancel");
+    assert!(
+        engine.job(job).await.expect("job").state.is_terminal(),
+        "a queued job is canceled at once"
+    );
+    setup
+        .zones
+        .update(&cx(), zone, signing_off(), None)
+        .await
+        .expect("a final job holds nothing");
+}
+
+/// A rollover job named by the signing state but gone from the jobs holds nothing.
+#[tokio::test]
+async fn a_rollover_job_that_is_gone_holds_nothing() {
+    let setup = setup();
+    let zone = new_zone(&setup).await;
+    enable(
+        &setup,
+        zone,
+        online(DnssecAlgorithm::EcdsaP256Sha256, Denial::Nsec),
+    )
+    .await;
+    let job = JobId::generate();
+    publish(
+        &setup,
+        &zone_row(&setup, zone).await,
+        job,
+        Arc::clone(setup.zones.store()),
+    )
+    .await;
+    assert_eq!(state_row(&setup, zone).await.0.rollover_job, Some(job));
+    setup
+        .zones
+        .update(&cx(), zone, signing_off(), None)
+        .await
+        .expect("a job that is gone holds nothing");
+}
+
+/// The rollover takes the zone between a policy change's read and its write: the change is
+/// stale, plans again on the new state and is refused; the rollover keeps the zone.
+#[tokio::test]
+async fn a_rollover_that_starts_during_a_policy_change_refuses_the_change() {
+    let setup = setup();
+    let zone = new_zone(&setup).await;
+    enable(
+        &setup,
+        zone,
+        online(DnssecAlgorithm::EcdsaP256Sha256, Denial::Nsec),
+    )
+    .await;
+    let (_engine, job) = open_job(&setup).await;
+    let hook = publish(
+        &setup,
+        &zone_row(&setup, zone).await,
+        job,
+        Arc::clone(setup.zones.store()),
+    );
+    let racing = Racing::new(setup.zones.store(), "dns.zones", hook);
+    let changing =
+        ZoneService::with_direct_jobs(racing as Arc<dyn Store>, None, ZoneConfig::default());
+    let error = changing
+        .update(&cx(), zone, signing_off(), None)
+        .await
+        .expect_err("planned again and refused");
+    assert!(error.is(codes::DNSSEC_ROLLOVER_RUNNING), "{error}");
+    assert_eq!(zone_row(&setup, zone).await.dnssec.mode, DnssecMode::Online);
+    assert_eq!(state_row(&setup, zone).await.0.rollover_job, Some(job));
+}
+
+/// The other order: the policy change lands between the rollover's read and its write. The
+/// rollover's write is stale, it reads again, finds the zone no longer signed online and
+/// is refused with `dns.dnssec.not_online`; the zone is not taken and no key is published.
+#[tokio::test]
+async fn a_policy_change_during_a_rollovers_start_refuses_the_rollover() {
+    let setup = setup();
+    let zone = new_zone(&setup).await;
+    enable(
+        &setup,
+        zone,
+        online(DnssecAlgorithm::EcdsaP256Sha256, Denial::Nsec),
+    )
+    .await;
+    let (_engine, job) = open_job(&setup).await;
+    let zones = Arc::clone(&setup.zones);
+    let change: Hook = Box::pin(async move {
+        zones
+            .update(&cx(), zone, signing_off(), None)
+            .await
+            .expect("the change lands first");
+    });
+    let racing = Racing::new(setup.zones.store(), "dns.sign_state", change);
+    let spec = rollover::job_spec(&zone_row(&setup, zone).await, KeyRole::Zsk);
+    let handler = rollover::step_handlers(&setup.signer)
+        .into_iter()
+        .find(|handler| handler.kind() == spec.steps[0].kind)
+        .expect("handler");
+    let context = StepContext {
+        job,
+        step: 0,
+        attempt: 1,
+        request: cx(),
+        store: racing,
+        deadline: None,
+    };
+    let error = handler
+        .execute(&spec.steps[0].params.0, &context)
+        .await
+        .expect_err("not online");
+    match error {
+        StepError::Coded(coded) => assert_eq!(coded.code, codes::DNSSEC_NOT_ONLINE),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(zone_row(&setup, zone).await.dnssec.mode, DnssecMode::Off);
+    let (state, _) = state_row(&setup, zone).await;
+    assert_eq!(state.rollover_job, None);
+    assert!(
+        state
+            .keys
+            .iter()
+            .all(|key| key.state != KeyState::Published),
+        "{state:?}"
+    );
+}

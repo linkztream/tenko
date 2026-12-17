@@ -963,7 +963,9 @@ impl ZoneService {
     /// # Errors
     ///
     /// `dns.zone.not_found`, `dns.zone.invalid`, `dns.zone.run_list` for a change that would
-    /// start the exception, 412 when `expect` is stale, or a store or job error.
+    /// start the exception, `dns.dnssec.rollover_running` (409) for a changed `dnssec` while
+    /// a rollover job of the zone is not final, 412 when `expect` is stale, or a store or job
+    /// error. Who may change `dnssec` is the caller's check.
     #[allow(clippy::too_many_lines, reason = "one plan of a zone change")]
     pub async fn update(
         &self,
@@ -1047,8 +1049,17 @@ impl ZoneService {
                     let refused = ZoneError::new(codes::ZONE_RUN_LIST, 409, "only a takeover run's flip lets the run's domain controllers transfer the zone without TSIG: attach another access list, or keep `require_tsig` on");
                     return Err(refused.param("list", list.to_string()));
                 }
+                // Any change of the signing policy waits for a running rollover.
+                let signing = if zone.dnssec == before.dnssec {
+                    None
+                } else {
+                    Some(signing::refuse_running_rollover(view, &before)?)
+                };
                 zone.updated = stamp.clone();
                 let mut batch = WriteBatch::for_request(cx);
+                if let Some(revision) = signing {
+                    batch.expect_typed(&tenko_core::dns::tables::SIGN_STATE, &id, revision);
+                }
                 if let Some(id) = run_exception(&before).filter(|_| run_exception(&zone).is_none())
                     && let Some((list, _)) = view.get_typed(&ACLS, &id)?
                 {
