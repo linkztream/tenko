@@ -31,10 +31,7 @@ use tenko_api::{routes::system::modules::ModuleService, state::AppState};
 use tenko_core::{
     CodedError, JobId, ObjectKind, ObjectRef, RequestCtx, Timestamp,
     audit::{AuditAction, AuditDetails, AuditDraft, FieldChange},
-    migrate::{
-        codes::TAKEOVER_RUNNING,
-        jobs::{HOLDING, TAKEOVER},
-    },
+    migrate::{codes::TAKEOVER_RUNNING, jobs::HOLDING},
     table::TableDef,
 };
 use tenko_jobs::{JobKind, query::open_jobs};
@@ -337,7 +334,7 @@ mod tests {
         sync::{Mutex, PoisonError},
     };
 
-    use tenko_core::{MessageKey, Principal, Revision, SystemComponent};
+    use tenko_core::{MessageKey, Principal, Revision, SystemComponent, migrate::jobs::TAKEOVER};
     use tenko_jobs::{EngineConfig, JobEngine, JobSpec, ManualStep, ManualTask};
     use tenko_store::{
         ChangeStream, Committed, DerivedIndex, Leadership, MemStore, StoreStatus, WatchFilter,
