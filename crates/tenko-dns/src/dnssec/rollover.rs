@@ -214,6 +214,27 @@ fn coded(error: &ZoneError) -> StepError {
     StepError::coded(error)
 }
 
+/// Whether the rollover of job `cx.job` may take the zone: no other rollover holds it, and
+/// it is signed online. A policy change that lands before the publish step's write refuses
+/// the write too, since that write expects the zone row read with `zone`.
+fn takes(zone: &Zone, state: &SignState, cx: &StepContext) -> Result<(), StepError> {
+    if state.rollover_job.is_some_and(|job| job != cx.job) {
+        return Err(StepError::coded(&ZoneError::new(
+            tenko_core::dns::codes::DNSSEC_ROLLOVER_RUNNING,
+            409,
+            format!("another key rollover of zone {} runs", zone.name),
+        )));
+    }
+    if zone.dnssec.mode != tenko_core::dns::DnssecMode::Online {
+        return Err(StepError::coded(&ZoneError::new(
+            tenko_core::dns::codes::DNSSEC_NOT_ONLINE,
+            409,
+            format!("zone {} is not signed online", zone.name),
+        )));
+    }
+    Ok(())
+}
+
 /// The zone and its signing state, read now.
 async fn read(
     signer: &Signer,
@@ -292,22 +313,7 @@ impl RolloverStep {
                 .map_err(|error| coded(&error))?
                 .revision;
             drop(view);
-            if state.rollover_job.is_some_and(|job| job != cx.job) {
-                return Err(StepError::coded(&ZoneError::new(
-                    tenko_core::dns::codes::DNSSEC_ROLLOVER_RUNNING,
-                    409,
-                    format!("another key rollover of zone {} runs", zone.name),
-                )));
-            }
-            // A policy change that lands before this step's write: the rollover takes the
-            // zone only while it is signed online (the write expects the zone row read here).
-            if zone.dnssec.mode != tenko_core::dns::DnssecMode::Online {
-                return Err(StepError::coded(&ZoneError::new(
-                    tenko_core::dns::codes::DNSSEC_NOT_ONLINE,
-                    409,
-                    format!("zone {} is not signed online", zone.name),
-                )));
-            }
+            takes(&zone, &state, cx)?;
             if state
                 .keys
                 .iter()
