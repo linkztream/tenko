@@ -432,16 +432,23 @@ both halves of the question, even when it is "no new format".
 **A recorded exception: the takeover state `silencing`.** The table asks for a new format
 when a new variant of a stored enum is written. By the owner's decision the state
 `silencing` of `TakeoverState` (table `migrate.takeovers`, WP14.2) came without one. A takeover
-row holds that state only while a takeover window is open, from the silencing notice to the
+row holds that state while a takeover window is open, from the silencing notice to the
 commit or the rollback, minutes in all; a new format would make every older binary refuse
-every data directory for that. Instead, the rule is: **do not downgrade while a takeover
+every data directory for that. A takeover whose rollback failed holds it longer, for days if
+nobody acts: its job has ended `failed` and its row stays `silencing` until a person reverts
+the takeover, which starts a job of kind `migrate.takeover.restore`. Instead, the rule is: **do not downgrade while a takeover
 window is open.** A release from before the state cannot read a takeover row in the state
 `silencing`, and it cannot move the row on either, because it does not know the takeover
 job. Meanwhile every read of the takeover records fails, and with it every finding of the
 mirrored sources and of the takeovers, `migrate.mirror.scope_active` included: the scan of the takeover table
 stops at the row it cannot decode, and the system status then leaves out all mirror
 findings. The way out is to upgrade again, or to end the window (commit or roll back) before
-any downgrade. The fields that came with the state are serde defaults and need no format. The fixture tests in `crates/tenko-core/src/migrate.rs` check both halves.
+any downgrade. A stuck takeover (the finding `migrate.takeover.both_silent`, case `stuck`)
+counts as an open window: revert it and let its restore job succeed before a downgrade.
+**Do not downgrade while a restore job is open either.** A release from before the restore
+job has no handler for its step and does not count the job as a hold, so a person can change
+the scope and its zones while the takeover is half restored. Each restore batch is atomic,
+and a new revert after the upgrade goes on from the images that are left. The fields that came with the state are serde defaults and need no format. The fixture tests in `crates/tenko-core/src/migrate.rs` check both halves.
 
 ### 4.2 What a format change consists of
 
