@@ -24,6 +24,9 @@ export function startRollover(id: string, role: KeyRole): Promise<S["DnsJobStart
   return api.post("/api/v1/dns/zones/{id}/dnssec/rollover", { path: { id }, body: { role } });
 }
 
+/** The job of a key rollover; canceling it needs `dns.keys`, as starting it does. */
+export const ROLLOVER_JOB = "dns.dnssec.rollover";
+
 /** The step of a KSK or CSK rollover that waits for the new DS at the parent. */
 export const PARENT_STEP = "dns.dnssec.parent";
 

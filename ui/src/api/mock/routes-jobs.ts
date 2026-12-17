@@ -5,6 +5,7 @@ import type { JobDetail, JobState, ObjectKind } from "../types";
 import { JOB_STATES } from "../types";
 import { OBJECT_KINDS } from "./audit-store";
 import { requireSession } from "./auth";
+import { ROLLOVER_JOB } from "../../dns/dnssec/api";
 import { db, isAdmin } from "./db";
 import { cancelJob, completeJobStep, findJob, jobStore, summarizeJob } from "./job-store";
 import { Problem, Reply, fail, fieldError, ok } from "./reply";
@@ -166,6 +167,10 @@ const cancel = route("post", "/api/v1/jobs/{id}/cancel", (ctx) => {
   const { user } = requireSession();
   const id = parseJobId(ctx.params.id);
   requireExecute(user.roles);
+  // Canceling a key rollover acts on the zone's keys: `dns.keys`, which the administrator holds.
+  if (findJob(id)?.job.spec.kind === ROLLOVER_JOB && !isAdmin(user)) {
+    throw new Problem("auth.forbidden", { detail: "this needs the scope dns.keys" });
+  }
   return new Reply(202, summarizeJob(cancelJob(id)));
 });
 

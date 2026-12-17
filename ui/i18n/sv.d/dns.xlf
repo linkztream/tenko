@@ -2472,6 +2472,10 @@
       <unit id="dns.dnssec.parent_failed">
         <segment><source>The confirmation failed</source><target>Bekräftelsen misslyckades</target></segment>
       </unit>
+      <unit id="dns.dnssec.cancel_no_right">
+        <notes><note category="description">Why the button that cancels a key rollover's job is disabled.</note></notes>
+        <segment><source>Only a person with the right to manage DNS keys, such as an administrator, can cancel a key rollover.</source><target>Bara den som har rätt att hantera DNS-nycklar, till exempel en administratör, kan avbryta ett nyckelbyte.</target></segment>
+      </unit>
       <unit id="dns.dnssec.parent_no_right">
         <segment><source>Only a person with the right to manage DNS keys, such as an administrator, can confirm this step.</source><target>Bara den som har rätt att hantera DNS-nycklar, till exempel en administratör, kan bekräfta det här steget.</target></segment>
       </unit>

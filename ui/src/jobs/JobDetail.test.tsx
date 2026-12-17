@@ -400,6 +400,28 @@ describe("a job that rolls back and needs a person to undo a step", () => {
     expect(within(step(1)).getByText("Only a person with the right to manage DNS keys, such as an administrator, can confirm this step.")).toBeTruthy();
   });
 
+  it("offers the cancel of a key rollover only with the right to manage DNS keys, and names it", async () => {
+    await signInWithRoles(["operator"]);
+    const id = parentJob([]);
+    await openJob(id);
+    const refused = screen.getByTestId("job-cancel") as HTMLButtonElement;
+    expect(refused.disabled).toBe(true);
+    expect(refused.title).toBe("Only a person with the right to manage DNS keys, such as an administrator, can cancel a key rollover.");
+    await expect(cancelJob(id)).rejects.toMatchObject({ status: 403, code: "auth.forbidden" });
+  });
+
+  it("cancels a key rollover for an administrator", async () => {
+    const id = parentJob([]);
+    await openJob(id);
+    const cancel = screen.getByTestId("job-cancel") as HTMLButtonElement;
+    expect(cancel.disabled).toBe(false);
+    expect(cancel.title).toBe("");
+    fireEvent.click(cancel);
+    const dialog = await screen.findByRole("dialog", { name: "Cancel this job?" });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Cancel job" }));
+    expect(await screen.findByText(/^Cancel requested|^Job canceled/)).toBeTruthy();
+  });
+
   it("cancels a waiting move at once: there is no task to undo", async () => {
     await openJob(MOCK_JOB_IDS.moveWaiting);
     fireEvent.click(screen.getByTestId("job-cancel"));

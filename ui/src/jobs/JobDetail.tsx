@@ -19,6 +19,8 @@ import { PrincipalLabel, shortId } from "../components/Principal";
 import { toast } from "../components/toast";
 import { TimeAgo } from "../grid/cells";
 import { formatDuration, t, tx } from "../i18n";
+import { mayKeys } from "../dns/access";
+import { ROLLOVER_JOB } from "../dns/dnssec/api";
 import { canExecuteJob } from "./access";
 import { cancelJob } from "./data";
 import { canCancel, groupLabel, isFinal } from "./model";
@@ -100,6 +102,8 @@ function JobBody(props: { detail: JobDetailData; onChanged: () => void }) {
   const job = () => props.detail.job;
   const spec = () => job().spec;
   const canExecute = () => canExecuteJob({ id: job().id, targets: spec().targets });
+  // Canceling a key rollover acts on the zone's keys: it needs `dns.keys` too.
+  const keysMissing = () => spec().kind === ROLLOVER_JOB && !mayKeys();
   const done = () => job().steps.filter((s) => s.state.state === "done" || s.state.state === "skipped").length;
 
   return (
@@ -124,8 +128,8 @@ function JobBody(props: { detail: JobDetailData; onChanged: () => void }) {
               type="button"
               class="btn danger"
               data-testid="job-cancel"
-              disabled={!canExecute()}
-              title={canExecute() ? undefined : t("jobs.no_right")}
+              disabled={!canExecute() || keysMissing()}
+              title={!canExecute() ? t("jobs.no_right") : keysMissing() ? t("dns.dnssec.cancel_no_right") : undefined}
               onClick={() => setCanceling(true)}
             >
               {t("jobs.cancel.button")}

@@ -3317,6 +3317,7 @@ export type MessageKey =
   | "dns.dnssec.algorithm.ecdsa_p256_sha256"
   | "dns.dnssec.algorithm.ed25519"
   | "dns.dnssec.algorithm_label"
+  | "dns.dnssec.cancel_no_right"
   | "dns.dnssec.csk"
   | "dns.dnssec.ds"
   | "dns.dnssec.ds_copied"
@@ -13832,6 +13833,7 @@ export const messageKeys: readonly MessageKey[] = [
   "dns.dnssec.algorithm.ecdsa_p256_sha256",
   "dns.dnssec.algorithm.ed25519",
   "dns.dnssec.algorithm_label",
+  "dns.dnssec.cancel_no_right",
   "dns.dnssec.csk",
   "dns.dnssec.ds",
   "dns.dnssec.ds_copied",
