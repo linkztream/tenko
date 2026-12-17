@@ -12,7 +12,7 @@
 //! | two submits at once | both | one job; the other 409 `migrate.takeover.running`, `reason=job`, the job |
 //! | a restore that succeeded | submit again; the step again | none; nothing written |
 //! | every batch refused with `NoQuorum` | drive, clock past the step's timeout | rolled back, records `silencing`; a new submit restores |
-//! | the forward zone's row deleted (fabricated) | drive | succeeded; its names listed as left in the audit, their images dropped, the records `rolled_back` |
+//! | the forward zone's row deleted (fabricated) | drive, twice; the zone back, drive | rolled back with `dns.zone.not_found` naming the zone, no image deleted, records `silencing`; then restored |
 //! | the scope row deleted (fabricated) | drive | rolled back with `dhcp.scope.not_found`, the record `silencing` |
 
 use tenko_core::Coded as _;
@@ -301,28 +301,36 @@ async fn a_store_without_quorum_ends_the_step_at_its_timeout_and_a_new_job_goes_
         .await;
 }
 
-/// The forward zone's row deleted after the rollback failed (fabricated): its records are
-/// not put back, their images are dropped and their names listed as left in the restore's
-/// audit, as the rollback's own restore does; the rest is restored and the job succeeds.
+/// The forward zone's row deleted after the rollback failed (fabricated): the restore fails
+/// with `dns.zone.not_found` naming the zone, each time, and deletes no image and changes no
+/// record; once the zone's row is back, a new job restores everything.
 #[tokio::test]
-async fn a_deleted_zone_leaves_its_names_listed_and_the_rest_restored() {
-    let (lab, _) = failed().await;
-    lab.delete_row(ZONES.name(), ZONES.key(&lab.forward).to_vec())
-        .await;
+async fn a_deleted_zone_fails_the_restore_until_the_zone_is_back() {
+    let (lab, before) = failed().await;
+    let key = ZONES.key(&lab.forward).to_vec();
+    let zone = (lab.view().await.get(ZONES.name(), &key))
+        .expect("read")
+        .expect("the zone");
+    lab.delete_row(ZONES.name(), key.clone()).await;
+    let images = lab.scan(&[TAKEOVER_IMAGES.name().clone()]).await;
+    for _ in 0..2 {
+        let job = lab.restore_job().await;
+        let job = lab.engine.drive_once(job).await.expect("driven");
+        assert_eq!(job.state, JobState::RolledBack);
+        let error = job.error.as_ref().expect("an error");
+        assert_eq!(error.code.to_string(), "dns.zone.not_found");
+        assert_eq!(error.params.get("id"), Some(&lab.forward.to_string()));
+        assert_eq!(lab.scan(&[TAKEOVER_IMAGES.name().clone()]).await, images);
+        let silencing = Some(TakeoverState::Silencing);
+        assert_eq!(lab.row_states().await, [silencing; 2]);
+    }
+    lab.write(|batch| {
+        batch.put(ZONES.name().clone(), key, zone.value.to_vec());
+    })
+    .await;
     let job = lab.restore_job().await;
-    let job = lab.engine.drive_once(job).await.expect("driven");
-    assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
-    let rolled_back = Some(TakeoverState::RolledBack);
-    assert_eq!(lab.row_states().await, [rolled_back; 2]);
-    assert_eq!(lab.scan(&[TAKEOVER_IMAGES.name().clone()]).await, []);
-    let view = lab.view().await;
-    let left: Vec<String> = (view.scan_typed(&AUDIT, KeyRange::all(), usize::MAX, false))
-        .expect("audit")
-        .into_iter()
-        .filter_map(|(_, record, _)| record.draft.details.context.get("left").cloned())
-        .collect();
-    let name = format!("pc1.{DOMAIN}");
-    assert!(left.iter().any(|left| left.contains(&name)), "{left:?}");
+    lab.engine.drive_once(job).await.expect("driven");
+    lab.assert_restored(job, &before, "the zone back").await;
 }
 
 /// Scope 0's row deleted (fabricated): the step fails with the code the scope's read gives.

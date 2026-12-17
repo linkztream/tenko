@@ -36,7 +36,7 @@ use tenko_dhcp::{
     ddns::{dhcid::dhcid, names::adopted_name, plan::DHCID},
 };
 use tenko_dns::zone::{
-    ZoneService,
+    ZoneError, ZoneService,
     adopt::{Adoption as Named, Forward, LeaseName},
 };
 use tenko_jobs::{Clock, JobError, StepContext, StepError, SystemClock, tables::JOBS};
@@ -714,6 +714,13 @@ fn restore_batch(
         let keys = (records.iter())
             .map(|(key, ..)| RRSETS.decode_key(key).map_err(StoreError::from))
             .collect::<Result<Vec<_>, _>>()?;
+        // `stage_restore` drops the image of a zone that is gone: refuse, so the before-image
+        // stays until the zone is back. A secondary zone is there and keeps its rule.
+        for zone in keys.iter().map(|key| key.zone).collect::<BTreeSet<_>>() {
+            if view.get(ZONES.name(), &ZONES.key(&zone))?.is_none() {
+                return Err(StepError::coded(&ZoneError::zone_not_found(zone)));
+            }
+        }
         let left = (writer.zones)
             .stage_restore(view, cx, job, &keys, &mut batch)
             .map_err(|error| StepError::coded(&error))?;
