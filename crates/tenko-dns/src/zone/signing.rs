@@ -32,17 +32,12 @@ use crate::dnssec::pass::RowChange;
 /// `dns.dnssec.rollover_running` (409): `zone` names the key rollover `job`, which runs or,
 /// when `ended`, ended and left its key behind.
 fn rollover_running(zone: &Zone, job: tenko_core::JobId, ended: bool) -> ZoneError {
-    let detail = if ended {
-        format!(
-            "key rollover job {job} of zone {} has ended and left its key behind",
-            zone.name
-        )
+    let state = if ended {
+        "has ended and left its key behind"
     } else {
-        format!(
-            "a key rollover of zone {} runs as job {job}: wait for the job to end, or cancel it",
-            zone.name
-        )
+        "runs: wait for the job to end, or cancel it"
     };
+    let detail = format!("key rollover job {job} of zone {} {state}", zone.name);
     ZoneError::new(codes::DNSSEC_ROLLOVER_RUNNING, 409, detail)
         .param("zone", zone.name.as_str())
         .param("job", job.to_string())
