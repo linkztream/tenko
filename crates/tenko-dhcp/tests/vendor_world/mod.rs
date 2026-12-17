@@ -88,13 +88,12 @@ pub fn vendor(space_name: &str, code: u16, data: &[u8]) -> OptionValue {
 }
 
 fn mac_class(name: &str, k: u8) -> Class {
-    let [a, b, c, d, e, f] = mac(k);
+    let text: Vec<String> = mac(k).iter().map(|octet| format!("{octet:02x}")).collect();
     Class {
         id: ClassId::generate(),
         name: name.to_owned(),
         matches: vec![Match::Mac {
-            pattern: MacPattern::new(&format!("{a:02x}:{b:02x}:{c:02x}:{d:02x}:{e:02x}:{f:02x}"))
-                .expect("a pattern"),
+            pattern: MacPattern::new(&text.join(":")).expect("a pattern"),
         }],
         description: None,
         created: stamp(),
