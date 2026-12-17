@@ -2464,7 +2464,10 @@ mod tests {
             let (updates, store) = (Arc::clone(&updates), Arc::clone(&store));
             async move { switch_step(&updates, &params, &store).await }
         });
-        at_read.await.expect("the switch reads the open jobs");
+        tokio::time::timeout(Duration::from_secs(10), at_read)
+            .await
+            .expect("the switch reads the open jobs under the lock")
+            .expect("reached");
         let data_dir = updates.inner.env.data_dir.clone();
         let start = tokio::spawn(async move {
             let _start = START_LOCK.lock().await;
