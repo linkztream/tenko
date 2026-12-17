@@ -91,7 +91,7 @@ impl Store for Lying {
 
     async fn read(&self, consistency: ReadConsistency) -> Result<Arc<dyn ReadView>, StoreError> {
         if self.blind.load(std::sync::atomic::Ordering::SeqCst) && self.told() {
-            return Err(StoreError::Timeout);
+            return Err(StoreError::Codec("the store cannot be read".to_owned()));
         }
         self.inner.read(consistency).await
     }
@@ -540,6 +540,29 @@ async fn a_put_back_whose_records_cannot_be_read_names_the_name() {
     };
     assert_eq!(task.instruction.as_str(), "ipam.move.undo.dns_unread");
     assert_eq!(task.args["name"], "nas01.example.test");
+}
+
+/// A first attempt that cannot read the store has called no write: a plain error, and no
+/// person is asked.
+#[tokio::test]
+async fn a_first_attempt_that_cannot_read_the_store_fails_without_a_task() {
+    let world = World::new().await;
+    world
+        .store
+        .blind
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let error = world
+        .step
+        .execute(&world.params, &world.cx)
+        .await
+        .expect_err("the step fails");
+    assert!(matches!(error, StepError::Store(_)), "{error:?}");
+    assert_eq!(tenko_core::Coded::to_coded_error(&error).code, StoreError::CODEC);
+    world
+        .store
+        .blind
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(world.records().await, world.before(), "nothing was written");
 }
 
 /// In the engine: the first zone batch lands unanswered, the step runs again and the job

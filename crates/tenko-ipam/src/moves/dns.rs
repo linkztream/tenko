@@ -134,9 +134,10 @@ fn failed(name: &DnsName, report: &DnsActuation) -> Option<StepError> {
     Some(StepError::Coded(Box::new(error)))
 }
 
-/// Plans the records of `name` with the options and writes them; the changed records. A
-/// name another origin holds stops the forward step before any write (the flag of the
-/// error); the undo writes what that origin does not hold.
+/// Plans the records of `name` with the options and writes them; the changed records. The
+/// flag of an error says that no write was called: the store could not be read, the plan
+/// failed, or another origin holds the name, which stops the forward step; the undo writes
+/// what that origin does not hold.
 async fn apply(
     actuator: &DnsActuator,
     cx: &StepContext,
@@ -148,9 +149,9 @@ async fn apply(
         .store
         .read(ReadConsistency::Local)
         .await
-        .map_err(|error| (error.into(), false))?;
+        .map_err(|error| (error.into(), true))?;
     let planned =
-        plan::plan(view.as_ref(), options).map_err(|error| (StepError::coded(&error), false))?;
+        plan::plan(view.as_ref(), options).map_err(|error| (StepError::coded(&error), true))?;
     drop(view);
     let held = held_for(&planned, name);
     if !held.is_empty() && !undo {
@@ -294,7 +295,7 @@ impl StepHandler for MoveDnsStep {
         let output = match apply(actuator, cx, &name, &options(&params, cx.job, true), false).await
         {
             Ok(output) => output,
-            // A name held on the first attempt: nothing was written. An unknown outcome is
+            // The first attempt called no write: nothing was written. An unknown outcome is
             // the engine's to run again or undo.
             Err((error, true)) if cx.attempt <= 1 => return Err(error),
             Err((error, _)) if matches!(&error, StepError::Coded(c) if StoreError::outcome_unknown_code(&c.code)) =>
