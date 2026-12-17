@@ -999,6 +999,14 @@ impl Updates {
         }
     }
 
+    /// `takeover` while a takeover, revert or restore job is open: an install is refused then.
+    async fn window_block(&self) -> Result<Option<InstallBlock>, CodedError> {
+        let store = self.inner.store.as_ref();
+        let open = crate::modules::open_takeovers(store, ReadConsistency::Local).await;
+        let open = open.map_err(|error| store_error(&error))?;
+        Ok((!open.is_empty()).then_some(InstallBlock::Takeover))
+    }
+
     /// The status of `GET /system/updates`.
     ///
     /// # Errors
@@ -1009,9 +1017,7 @@ impl Updates {
         let env = &inner.env;
         let manifests = self.manifests().await?;
         let backup = self.backup_status().await;
-        let open = crate::modules::open_takeovers(inner.store.as_ref(), ReadConsistency::Local)
-            .await
-            .map_err(|error| store_error(&error))?;
+        let window = self.window_block().await?;
         let prereleases = self.prereleases();
         let offered = |release: &&Release| {
             release.version > env.running && (prereleases || !release.version.is_prerelease())
@@ -1048,9 +1054,7 @@ impl Updates {
         };
         drop(check_state);
         let newest = source_releases.first();
-        let structural = self
-            .structural_block()
-            .or_else(|| (!open.is_empty()).then_some(InstallBlock::Takeover));
+        let structural = self.structural_block().or(window);
         let from_source_blocked = structural
             .or_else(|| (!policy.install.allows_download()).then_some(InstallBlock::UploadOnly))
             .or_else(|| inner.section.air_gapped.then_some(InstallBlock::AirGapped))
