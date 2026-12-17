@@ -14,6 +14,8 @@
 //! | every batch refused with `NoQuorum` | drive, clock past the step's timeout | rolled back, records `silencing`; a new submit restores |
 //! | a person deleted the forward or the reverse zone | drive | succeeded; the zone's images dropped, its names listed as left and the zone named in the audit, the rest restored |
 //! | a person deletes the forward zone between the read and the write | drive | the batch refused and planned again; as the row above |
+//! | pc1's record sets removed (fabricated), so only its owner row would be written; the forward zone deleted between the read and the write | drive | as the row above: no owner row under the deleted zone |
+//! | the forward zone deleted and created again under its name | drive | the old zone's images dropped and named; nothing written into the new zone |
 //! | the scope row deleted (fabricated) | drive | rolled back with `dhcp.scope.not_found`, the record `silencing` |
 
 use tenko_core::Coded as _;
@@ -40,6 +42,12 @@ const WRITES: usize = 5;
 
 /// The window of two scopes whose rollback the store refused (507); the data before it.
 async fn failed() -> (Lab, Vec<(String, Vec<u8>, Vec<u8>)>) {
+    failed_with(false).await
+}
+
+/// As [`failed`]; with `owner`, pc1's name has an owner row whose hold has passed before the
+/// window, which the takeover deletes and keeps the image of.
+async fn failed_with(owner: bool) -> (Lab, Vec<(String, Vec<u8>, Vec<u8>)>) {
     let mut lab = Lab::prepare(Setup {
         scopes: 2,
         leases: |t0| {
@@ -52,6 +60,9 @@ async fn failed() -> (Lab, Vec<(String, Vec<u8>, Vec<u8>)>) {
     })
     .await;
     lab.windows(140, 2, "pc1").await;
+    if owner {
+        lab.owner_with_passed_hold("pc1").await;
+    }
     let before = lab.data().await;
     lab.start(Odd::None).await;
     let notice = lab.notice().await.expect("noticed");
@@ -67,6 +78,28 @@ async fn failed() -> (Lab, Vec<(String, Vec<u8>, Vec<u8>)>) {
 }
 
 impl Lab {
+    /// Fabricated: an owner row of `label`'s name in the forward zone whose hold has passed.
+    async fn owner_with_passed_hold(&self, label: &str) {
+        let key = tenko_core::dns::NameOwnerKey {
+            zone: self.forward,
+            scope: ScopeName::DEFAULT,
+            name: name(&format!("{label}.{DOMAIN}")),
+        };
+        let since = secs(self.clock.now(), 0);
+        let owner = tenko_core::dns::NameOwner {
+            sid: None,
+            principal: tenko_core::dns::PrincipalName::parse("pc1$@CORP.EXAMPLE.TEST")
+                .expect("a principal"),
+            since,
+            hold_until: Some(since),
+            how: tenko_core::dns::OwnerSource::Created,
+        };
+        self.write(|batch| {
+            batch.put_typed(&NAME_OWNERS, &key, &owner).expect("owner");
+        })
+        .await;
+    }
+
     async fn submit_restore(&self, k: usize) -> Result<Option<JobId>, CodedError> {
         let id = TakeoverId::for_job(self.jobs[k]);
         restore::submit(&self.engine, &self.cx(), id, &|_| Ok(())).await
@@ -411,6 +444,64 @@ async fn a_zone_deleted_between_the_read_and_the_write_is_planned_again() {
     let name = format!("pc1.{DOMAIN}");
     lab.assert_restored_without(job, &before, (lab.forward, &name), "between")
         .await;
+}
+
+/// Every record set of pc1's name removed after the rollback failed (fabricated), so they are
+/// left and only the name's owner row would be written; the forward zone is deleted between
+/// the read and the write: the batch is planned again and no owner row is written under the
+/// deleted zone.
+#[tokio::test]
+async fn a_zone_deleted_while_only_its_owner_row_is_restored_is_planned_again() {
+    let (lab, before) = failed_with(true).await;
+    let images = lab.scan(&[TAKEOVER_IMAGES.name().clone()]).await;
+    let owner_image = |(_, key, _): &(String, Vec<u8>, Vec<u8>)| {
+        TAKEOVER_IMAGES
+            .decode_key(key)
+            .is_ok_and(|(_, kind, _)| kind == tenko_core::migrate::ImageKind::Owner)
+    };
+    assert!(images.iter().any(owner_image), "setup: the owner's image");
+    let owner = name(&format!("pc1.{DOMAIN}"));
+    for rtype in [Rtype::A, DHCID] {
+        let row = RRSETS.key(&key(lab.forward, &owner, rtype)).to_vec();
+        lab.delete_row(RRSETS.name(), row).await;
+    }
+    let job = lab.restore_job().await;
+    lab.probe.before_next(lab.delete_zone(lab.forward));
+    lab.engine.drive_once(job).await.expect("driven");
+    lab.assert_restored_without(job, &before, (lab.forward, &owner.to_string()), "owner")
+        .await;
+}
+
+/// A person deleted the forward zone and created a zone of the same name again before the
+/// restore: the old zone's images are dropped and their names listed, the old zone named in
+/// the audit, and nothing is written into the new zone.
+#[tokio::test]
+async fn a_zone_created_again_under_the_same_name_gets_nothing_of_the_old_one() {
+    let (lab, before) = failed().await;
+    lab.delete_zone(lab.forward).await;
+    let new = zone(&lab.writer.zones, &lab.admin, DOMAIN).await;
+    let of_new = |rows: Vec<(String, Vec<u8>, Vec<u8>)>| {
+        let rest = without_zone(rows.clone(), new);
+        (rows.into_iter())
+            .filter(|row| !rest.contains(row))
+            .collect::<Vec<_>>()
+    };
+    let created = of_new(lab.data().await);
+    let job = lab.restore_job().await;
+    lab.engine.drive_once(job).await.expect("driven");
+    assert_eq!(of_new(lab.data().await), created, "nothing in the new zone");
+    let rest = without_zone(lab.data().await, new);
+    assert_eq!(
+        rest,
+        without_zone(before.clone(), lab.forward),
+        "the rest as before"
+    );
+    let left = lab.restore_context("left").await;
+    let pc1 = format!("pc1.{DOMAIN}");
+    assert!(left.iter().any(|left| left.contains(&pc1)), "{left:?}");
+    let gone = lab.restore_context("zones_gone").await;
+    assert!(gone.contains(&lab.forward.to_string()), "{gone:?}");
+    assert_eq!(lab.job(job).await.state, JobState::Succeeded);
 }
 
 /// Scope 0's row deleted (fabricated): the step fails with the code the scope's read gives.

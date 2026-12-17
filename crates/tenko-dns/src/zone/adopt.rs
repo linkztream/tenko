@@ -636,6 +636,9 @@ impl ZoneService {
             if !writes || !unchanged {
                 left.insert(owner.name);
             } else if let Some(bytes) = before {
+                // The zone row is expected as for a changed record set: a zone deleted
+                // before the write refuses the batch, and no owner stands under it.
+                diffs.entry(owner.zone).or_default();
                 batch.expect_version(NAME_OWNERS.name().clone(), encoded.clone(), None);
                 batch.put(NAME_OWNERS.name().clone(), encoded, bytes.0);
             }
