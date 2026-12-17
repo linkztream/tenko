@@ -4794,6 +4794,7 @@ export type MessageKey =
   | "errors.ipam.vlan.plan_changed"
   | "errors.migrate.run.session_only"
   | "errors.migrate.run.site"
+  | "errors.migrate.takeover.running"
   | "errors.migrate.takeover.state"
   | "errors.modules.conflict"
   | "errors.modules.pinned"
@@ -8595,6 +8596,7 @@ export type MessageKey =
   | "updates.blocked.not_fetched"
   | "updates.blocked.other"
   | "updates.blocked.settings_link"
+  | "updates.blocked.takeover"
   | "updates.blocked.unsupervised"
   | "updates.blocked.unsupported_platform"
   | "updates.blocked.up_to_date"
@@ -9031,7 +9033,7 @@ export interface MessageArgs {
   "dashboard.finding.health.migrate.takeover.both_silent.rolled_back": { evidence: string | number; silent_since: string | number };
   "dashboard.finding.health.migrate.takeover.both_silent.rolling_back": { evidence: string | number; silent_since: string | number };
   "dashboard.finding.health.migrate.takeover.both_silent.scope_off": { evidence: string | number; silent_since: string | number };
-  "dashboard.finding.health.migrate.takeover.both_silent.stuck": { evidence: string | number; silent_since: string | number };
+  "dashboard.finding.health.migrate.takeover.both_silent.stuck": { evidence: string | number; silent_since: string | number; takeovers: string | number };
   "dashboard.finding.health.migrate.takeover.both_silent.unknown": { evidence: string | number; silent_since: string | number };
   "dashboard.finding.health.migrate.takeover.both_silent.window": { deadline: string | number; evidence: string | number; silent_since: string | number };
   "dashboard.finding.health.migrate.takeover.not_stopped": { evidence: string | number; mirrors: string | number };
@@ -9653,6 +9655,7 @@ export interface MessageArgs {
   "errors.ipam.topology.invalid": { field: string | number };
   "errors.ipam.vlan.duplicate": { vid: string | number };
   "errors.migrate.run.site": { controller: string | number };
+  "errors.migrate.takeover.running": { reason: string };
   "errors.migrate.takeover.state": { reason: string };
   "errors.sys.clock.other_node": { node: string | number };
   "errors.vault.pin_coupling": { accounts: string | number };
@@ -15289,6 +15292,7 @@ export const messageKeys: readonly MessageKey[] = [
   "errors.ipam.vlan.plan_changed",
   "errors.migrate.run.session_only",
   "errors.migrate.run.site",
+  "errors.migrate.takeover.running",
   "errors.migrate.takeover.state",
   "errors.modules.conflict",
   "errors.modules.pinned",
@@ -19090,6 +19094,7 @@ export const messageKeys: readonly MessageKey[] = [
   "updates.blocked.not_fetched",
   "updates.blocked.other",
   "updates.blocked.settings_link",
+  "updates.blocked.takeover",
   "updates.blocked.unsupervised",
   "updates.blocked.unsupported_platform",
   "updates.blocked.up_to_date",

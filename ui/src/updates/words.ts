@@ -30,6 +30,8 @@ export function blockedText(reason: InstallBlock | string, platform?: string): s
       return t("updates.blocked.up_to_date");
     case "in_progress":
       return t("updates.blocked.in_progress");
+    case "takeover":
+      return t("updates.blocked.takeover");
     default:
       return t("updates.blocked.other", { reason });
   }

@@ -116,6 +116,8 @@ pub enum InstallBlock {
     UpToDate,
     /// An install is running or waits for its restart.
     InProgress,
+    /// A DHCP takeover, revert or restore job is open; an install is refused until it ends.
+    Takeover,
 }
 
 /// How this installation can install a new version.

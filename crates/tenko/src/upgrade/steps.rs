@@ -7,7 +7,7 @@
 //! | `sys.update.fetch` | downloads the release file for this platform from the pinned source into `<data_dir>/updates/<version>/tenko.part` (not for uploads), following redirects only inside the release prefix and to the listed redirect hosts, and audits `sys.update.download` with the requested URL, the final URL, the size and the SHA-256 of what arrived | removes the file |
 //! | `sys.update.verify` | compares size and SHA-256 with the manifest (and the signature with the feature `release-signatures`, off until API-19), then puts the file in place with its manifest entry | removes the version directory |
 //! | `sys.update.check` | asks the new binary for its version, copies the running state, and lets the new binary dry-run its migrations on the copy (`tenko upgrade check --disposable`) | nothing to undo |
-//! | `sys.update.switch` | refuses while a takeover or revert job is open; records the attempt and points `current` at the new version (`previous` at the running one) | points `current` back |
+//! | `sys.update.switch` | refuses while a takeover, revert or restore job is open; records the attempt and points `current` at the new version (`previous` at the running one) | points `current` back |
 //!
 //! When the job succeeds, the service restarts the server into the new version. Every step
 //! is audited with the job's transitions.

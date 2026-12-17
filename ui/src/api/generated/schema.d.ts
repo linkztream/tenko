@@ -12161,7 +12161,7 @@ export interface components {
          * @description Why an installation path is not available.
          * @enum {string}
          */
-        InstallBlock: "container" | "cluster" | "layout_missing" | "unsupervised" | "unsupported_platform" | "upload_only" | "air_gapped" | "not_fetched" | "no_asset" | "up_to_date" | "in_progress";
+        InstallBlock: "container" | "cluster" | "layout_missing" | "unsupervised" | "unsupported_platform" | "upload_only" | "air_gapped" | "not_fetched" | "no_asset" | "up_to_date" | "in_progress" | "takeover";
         /**
          * @description How an administrator may install a new version (TGL-23).
          * @enum {string}
@@ -47217,7 +47217,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
-            /** @description The notice's refusals, each unchanged: a job not waiting at its silence step, or a scope or zone changed since step 1 (`migrate.takeover.state`, `params.reason`); a newest push without bindings or with none on (`migrate.takeover.no_final_push`); a budget too short or unknown, or a commit that could exceed the store's batch limit (`migrate.takeover.budget`, `params.reason` `lease`, `unknown`, `job` or `size`); step 1's window and reservation rules (their codes) */
+            /** @description The notice's refusals, each unchanged: this node would not serve the window (`migrate.takeover.running`, `params.reason` `module`, `update` or `role`, as for the start); a job not waiting at its silence step, or a scope or zone changed since step 1 (`migrate.takeover.state`, `params.reason`); a newest push without bindings or with none on (`migrate.takeover.no_final_push`); a budget too short or unknown, or a commit that could exceed the store's batch limit (`migrate.takeover.budget`, `params.reason` `lease`, `unknown`, `job` or `size`); step 1's window and reservation rules (their codes) */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -47393,7 +47393,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
-            /** @description The silence call's refusals, each unchanged: no notice, a record not `silencing`, a job not waiting, or a scope, zone or record changed (`migrate.takeover.state`); the pushes are no evidence (`migrate.takeover.no_final_push`, `params.reason`); an absent lease or a new skip (`migrate.takeover.absent`, `migrate.takeover.skips`); the engine's refusals of the commit (`jobs.step.deadline_passed`, `jobs.timeout`) */
+            /** @description The silence call's refusals, each unchanged: this node would not serve the window (`migrate.takeover.running`, `params.reason` `module`, `update` or `role`, as for the start); no notice, a record not `silencing`, a job not waiting, or a scope, zone or record changed (`migrate.takeover.state`); the pushes are no evidence (`migrate.takeover.no_final_push`, `params.reason`); an absent lease or a new skip (`migrate.takeover.absent`, `migrate.takeover.skips`); the engine's refusals of the commit (`jobs.step.deadline_passed`, `jobs.timeout`) */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -47563,7 +47563,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
-            /** @description A takeover holds the scope (`migrate.takeover.running`, `params.reason` `job` with `params.job`, `silencing` or `done`: revert first; `params.scope`); Tenko's scope is switched on (`migrate.takeover.scope_enabled`, `params.scope`); the window's binding, freshness, clock or scope rule (`migrate.run.binding`, `migrate.takeover.not_fresh`, `migrate.takeover.clock`, `migrate.takeover.scope_left`); a window job whose record is gone (`migrate.takeover.state`, `params.reason` `missing`: cancel the run's window and start it again); the window changed during the start, or three writes lost on the run's revision (`auth.conflict`) */
+            /** @description A takeover holds the scope (`migrate.takeover.running`, `params.reason` `job` with `params.job`, `silencing` or `done`: revert first; `params.scope`); this node would not run the window's steps to their end (`migrate.takeover.running` without `params.scope`: `params.reason` `module` when the installation's stored modules lack the DHCP or the DNS module, `update` while an installed update waits for its restart or its confirmation, `role` while this node does not run both the dhcp and the dns role); Tenko's scope is switched on (`migrate.takeover.scope_enabled`, `params.scope`); the window's binding, freshness, clock or scope rule (`migrate.run.binding`, `migrate.takeover.not_fresh`, `migrate.takeover.clock`, `migrate.takeover.scope_left`); a window job whose record is gone (`migrate.takeover.state`, `params.reason` `missing`: cancel the run's window and start it again); the window changed during the start, or three writes lost on the run's revision (`auth.conflict`) */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -56652,7 +56652,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
-            /** @description This installation cannot install from the UI now (`update.install_blocked`, parameter `reason`: an `InstallBlock`), a pre-release while pre-releases are off (`update.prerelease_off`), or a backup must be taken first (`update.backup_required`, parameters `max_age_seconds`, `age_seconds` of the newest good backup when there is one, and `skip_allowed`: `false` when the profile refused `backup: "skip"`) */
+            /** @description A takeover, revert or restore job is open (`migrate.takeover.running`, parameters `reason` `update` and `jobs`; `GET /system/updates` says `takeover` beforehand): cancel the window while its jobs wait, or complete the manual undo steps of a job that waits for a person; this installation cannot install from the UI now (`update.install_blocked`, parameter `reason`: an `InstallBlock`), a pre-release while pre-releases are off (`update.prerelease_off`), or a backup must be taken first (`update.backup_required`, parameters `max_age_seconds`, `age_seconds` of the newest good backup when there is one, and `skip_allowed`: `false` when the profile refused `backup: "skip"`) */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -56800,7 +56800,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
-            /** @description This installation cannot install now (`update.install_blocked`, parameter `reason`), a pre-release while pre-releases are off (`update.prerelease_off`), or a backup must be taken first (`update.backup_required`, as for `POST /system/updates/install`); both are answered before the body is read */
+            /** @description A takeover, revert or restore job is open (`migrate.takeover.running`, as for `POST /system/updates/install`); this installation cannot install now (`update.install_blocked`, parameter `reason`), a pre-release while pre-releases are off (`update.prerelease_off`), or a backup must be taken first (`update.backup_required`, as for `POST /system/updates/install`); both are answered before the body is read */
             409: {
                 headers: {
                     [name: string]: unknown;

@@ -7369,6 +7369,9 @@
       <unit id="updates.blocked.in_progress">
         <segment><source>An update is already in progress.</source><target>En uppdatering pågår redan.</target></segment>
       </unit>
+      <unit id="updates.blocked.takeover">
+        <segment><source>A DHCP takeover window has open jobs. Cancel the window while its jobs wait, or complete the manual undo steps of a job that waits for a person on the Jobs page, then install.</source><target>Ett övertagandefönster för DHCP har öppna jobb. Avbryt fönstret medan dess jobb väntar, eller slutför de manuella ångrastegen för ett jobb som väntar på en person på sidan Jobb, och installera sedan.</target></segment>
+      </unit>
       <unit id="updates.blocked.other">
         <segment><source>Installing is not possible now ({reason}).</source><target>Det går inte att installera nu ({reason}).</target></segment>
       </unit>

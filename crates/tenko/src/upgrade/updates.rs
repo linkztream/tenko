@@ -1009,6 +1009,9 @@ impl Updates {
         let env = &inner.env;
         let manifests = self.manifests().await?;
         let backup = self.backup_status().await;
+        let open = crate::modules::open_takeovers(inner.store.as_ref(), ReadConsistency::Local)
+            .await
+            .map_err(|error| store_error(&error))?;
         let prereleases = self.prereleases();
         let offered = |release: &&Release| {
             release.version > env.running && (prereleases || !release.version.is_prerelease())
@@ -1045,7 +1048,9 @@ impl Updates {
         };
         drop(check_state);
         let newest = source_releases.first();
-        let structural = self.structural_block();
+        let structural = self
+            .structural_block()
+            .or_else(|| (!open.is_empty()).then_some(InstallBlock::Takeover));
         let from_source_blocked = structural
             .or_else(|| (!policy.install.allows_download()).then_some(InstallBlock::UploadOnly))
             .or_else(|| inner.section.air_gapped.then_some(InstallBlock::AirGapped))
@@ -2344,15 +2349,22 @@ mod tests {
         );
     }
 
-    /// While a takeover, revert or restore job is open, an install from the source and an
-    /// upload are refused before the job, the audit record or a file exists, and before the
-    /// upload's body is read.
+    /// While a takeover, revert or restore job is open, the status blocks both paths with
+    /// `takeover`, and an install from the source and an upload are refused before the job,
+    /// the audit record or a file exists, and before the upload's body is read.
     #[tokio::test]
     async fn an_install_and_an_upload_are_refused_while_a_takeover_job_is_open() {
         for kind in HOLDING {
             let (store, updates, _) = ready(UpdateInstall::Ui, aged(Some(60))).await;
             let store_dyn: Arc<dyn Store> = Arc::clone(&store) as Arc<dyn Store>;
+            let status = updates.status_now().await.expect("status");
+            assert_eq!(status.install.from_source_blocked, None, "setup: {kind}");
             let job = crate::modules::testing::open_job(&store_dyn, kind).await;
+            // The page says so before an install is tried.
+            let status = updates.status_now().await.expect("status");
+            let takeover = Some(InstallBlock::Takeover);
+            assert_eq!(status.install.from_source_blocked, takeover, "{kind}");
+            assert_eq!(status.install.upload_blocked, takeover, "{kind}");
             let error = updates
                 .install(&admin(), request("0.2.0", None))
                 .await

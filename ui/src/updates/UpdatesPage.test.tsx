@@ -429,6 +429,7 @@ describe("when an install is not possible from here", () => {
     ["unsupervised", () => (mockUpdates.blocked = "unsupervised"), "No service manager restarts the server after the switch."],
     ["unsupported_platform", () => (mockUpdates.blocked = "unsupported_platform"), "There is no release file for this platform (linux-x86_64)."],
     ["no_asset", () => (mockUpdates.blocked = "no_asset"), "The newest release has no file for this platform."],
+    ["takeover", () => (mockUpdates.blocked = "takeover"), "A DHCP takeover window has open jobs."],
     ["air_gapped", () => (mockUpdates.airGapped = true), "This installation is air-gapped and does not download releases."],
     ["upload_only", () => (db.settings.updates = { check: true, install: "upload_only" }), "allow installing only from an uploaded file"],
     [

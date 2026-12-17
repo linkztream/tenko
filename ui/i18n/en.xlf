@@ -7369,6 +7369,9 @@
       <unit id="updates.blocked.in_progress">
         <segment><source>An update is already in progress.</source></segment>
       </unit>
+      <unit id="updates.blocked.takeover">
+        <segment><source>A DHCP takeover window has open jobs. Cancel the window while its jobs wait, or complete the manual undo steps of a job that waits for a person on the Jobs page, then install.</source></segment>
+      </unit>
       <unit id="updates.blocked.other">
         <segment><source>Installing is not possible now ({reason}).</source></segment>
       </unit>

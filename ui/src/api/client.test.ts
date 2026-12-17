@@ -252,6 +252,15 @@ describe("problem details", () => {
     expect(errorMessage(e)).toBe("Too many attempts. Try again in 20 s.");
   });
 
+  it("says what holds a takeover refusal and the way out, by its reason", () => {
+    const held = (reason: string) => errorMessage(new ApiError({ status: 409, code: "migrate.takeover.running", title: "Conflict", detail: "", params: { reason } }));
+    expect(held("module")).toContain("complete the manual undo steps");
+    expect(held("update")).toContain("then install");
+    expect(held("role")).toContain("does not run both the DHCP and the DNS role");
+    expect(held("job")).toContain("holds this scope or zone");
+    expect(held("something_new")).toBe("A DHCP takeover holds this change. Open the run to see its jobs.");
+  });
+
   it("falls back to the English title for codes without a translation, and to generic words", async () => {
     expect(errorMessage(new ApiError({ status: 409, code: "ipam.some.new_code", title: "Server title", detail: "" }))).toBe("Server title");
     expect(errorMessage(new ApiError({ status: 503, code: "x.y", title: "", detail: "" }))).toBe(
