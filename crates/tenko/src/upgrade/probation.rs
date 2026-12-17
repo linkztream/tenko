@@ -287,9 +287,11 @@ pub fn switch_back_before_start(
 
 /// Refuses a takeover start while this server, running `own`, waits for its restart into a
 /// version it switched to (the record), or runs on `probation` not yet confirmed: either way
-/// another version would run inside the window. The probation is asked in memory, not on disk:
-/// a confirmation whose record write failed lets the window start. An unreadable record
-/// refuses too.
+/// another version would run inside the window. A probation confirmed in memory whose record
+/// on disk does not say so yet is written again first: a restart would otherwise count as a
+/// second unconfirmed start and switch back, to the previous version and its store copy,
+/// while the window is open. The start is refused while that write fails. An unreadable
+/// record refuses too.
 ///
 /// # Errors
 ///
@@ -306,12 +308,22 @@ pub fn refuse_takeover_start(
     let refused = |detail: String| {
         Err(CodedError::new(TAKEOVER_RUNNING, 409, detail).with_param("reason", "update"))
     };
-    if probation.is_some_and(|probation| probation.snapshot().state == State::Restarting) {
-        return refused(
-            "this version was just installed and is not confirmed yet; call again once it is \
-             ready"
-                .to_owned(),
-        );
+    if let Some(probation) = probation {
+        if probation.snapshot().state == State::Restarting {
+            return refused(
+                "this version was just installed and is not confirmed yet; call again once it \
+                 is ready"
+                    .to_owned(),
+            );
+        }
+        if let Err(error) = probation.record_settled() {
+            return refused(format!(
+                "this version is confirmed, but its update attempt record cannot be written \
+                 ({error}); until it is, a restart of the server would switch back to the \
+                 previous version and its store copy. Free or repair the disk of the data \
+                 directory, then call again; do not restart the server before that"
+            ));
+        }
     }
     match read(&Layout::new(data_dir)) {
         Err(error) => refused(format!(
@@ -441,6 +453,24 @@ impl Probation {
         }
         tracing::info!(from = %attempt.from, to = %attempt.to, "the upgrade is confirmed");
         true
+    }
+
+    /// Writes the record again when the attempt is settled in memory and the record on disk
+    /// does not say the same: a write that failed when it was settled.
+    ///
+    /// # Errors
+    ///
+    /// The I/O error of the write.
+    pub fn record_settled(&self) -> io::Result<()> {
+        let attempt = self.attempt();
+        if attempt.state == State::Restarting {
+            return Ok(());
+        }
+        let layout = &self.inner.layout;
+        if read(layout).is_ok_and(|disk| disk.is_some_and(|disk| disk.state == attempt.state)) {
+            return Ok(());
+        }
+        write(layout, &attempt)
     }
 
     /// Switches back to the previous version: `current` points at it again and the record
@@ -619,10 +649,12 @@ mod tests {
         let _ = fs::remove_dir_all(&data);
     }
 
-    /// A confirmation whose record write fails is a confirmation for the takeover start: the
-    /// start is taken, so nobody restarts the node to get past a refusal.
+    /// A confirmation whose record write failed: the start writes the record again first. While
+    /// that write fails the start is refused, names the error and sends nobody to a restart,
+    /// and nothing is written; once the disk takes it the start goes through and a restart
+    /// stays on the new version.
     #[test]
-    fn a_confirmation_that_cannot_be_written_lets_a_takeover_start() {
+    fn a_confirmation_that_was_not_written_is_written_before_a_takeover_start() {
         let data = temp_dir("takeover-unwritten");
         let layout = installed(&data);
         let (old, new) = (version("0.1.0"), version("0.2.0"));
@@ -631,11 +663,29 @@ mod tests {
             panic!("probation");
         };
         // The aside file is a directory: the record cannot be written.
-        fs::create_dir_all(layout.root().join(format!("{ATTEMPT_FILE}.part"))).expect("block");
+        let block = layout.root().join(format!("{ATTEMPT_FILE}.part"));
+        fs::create_dir_all(&block).expect("block");
         assert!(probation.confirm());
-        let on_disk = read(&layout).expect("read").expect("record");
-        assert_eq!(on_disk.state, State::Restarting, "setup: the write failed");
+        let on_disk = || read(&layout).expect("read").expect("record").state;
+        assert_eq!(on_disk(), State::Restarting, "setup: the write failed");
+        let error = refuse_takeover_start(&data, &new, Some(&probation)).expect_err("refused");
+        assert_eq!((error.code.as_ref(), error.status), (TAKEOVER_RUNNING, 409));
+        assert_eq!(
+            error.params.get("reason").map(String::as_str),
+            Some("update")
+        );
+        assert!(error.detail.contains("Free or repair the disk"), "{}", error.detail);
+        assert!(error.detail.contains("do not restart"), "{}", error.detail);
+        assert_eq!(on_disk(), State::Restarting, "nothing written");
+        fs::remove_dir_all(&block).expect("unblock");
         assert!(refuse_takeover_start(&data, &new, Some(&probation)).is_ok());
+        assert_eq!(on_disk(), State::Confirmed);
+        // The restart that follows keeps the new version.
+        assert!(matches!(
+            on_start(&data, &new).expect("restart"),
+            StartAction::Normal
+        ));
+        assert_eq!(layout.current(), Some(new));
         let _ = fs::remove_dir_all(&data);
     }
 
