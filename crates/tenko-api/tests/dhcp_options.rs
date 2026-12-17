@@ -368,3 +368,158 @@ async fn the_effective_options_take_the_architecture_and_the_host_name() {
         .await
         .assert_problem(400, "sys.invalid_query");
 }
+
+/// Option 43 of the OFFER the engine gives a DISCOVER through the relay 192.0.2.1 from the
+/// client with vendor class `class` that asks for option 43, on the image built from the
+/// store as the role builds it.
+async fn offered_43(app: &App, class: &[u8]) -> Option<Vec<u8>> {
+    use std::net::{Ipv4Addr, SocketAddrV4};
+    use tenko_dhcp::{
+        allocator::SingleNode,
+        guard::{DhcpProfile, Guard},
+        lease::MemLeaseTable,
+        v4::{
+            BOOTREQUEST, Message, MessageBuilder, MessageType, code,
+            engine::{
+                self, Action, Context, EngineSettings, HashedAllocator, ListenMode, OfferTable,
+                Received, Scratch,
+            },
+        },
+    };
+    let view = app.config.view(None).await.expect("a view");
+    let data = tenko_dhcp::config::load::data(view.as_ref(), false).expect("the rows");
+    let image = tenko_dhcp::config::image::build(&data).image;
+    let relay = Ipv4Addr::new(192, 0, 2, 1);
+    let mut buf = [0u8; 576];
+    let mut request = MessageBuilder::new(&mut buf, 576).expect("a builder");
+    request
+        .op(BOOTREQUEST)
+        .htype(1)
+        .hlen(6)
+        .hops(1)
+        .xid(0x5e00_5301)
+        .giaddr(relay);
+    request
+        .chaddr(&[0x00, 0x00, 0x5e, 0x00, 0x53, 0x01])
+        .expect("chaddr");
+    request.message_type(MessageType::Discover).expect("53");
+    request
+        .option(code::VENDOR_CLASS_IDENTIFIER, class)
+        .expect("60");
+    request
+        .option(code::PARAMETER_REQUEST_LIST, &[1, 3, 43])
+        .expect("55");
+    let len = request.finish().expect("finish");
+    let guard = Guard::new(DhcpProfile::Lab);
+    let (leases, offers, settings) = (
+        MemLeaseTable::default(),
+        OfferTable::with_capacity(16),
+        EngineSettings::default(),
+    );
+    let ctx = Context {
+        image: &image,
+        leases: &leases,
+        offers: &offers,
+        ownership: &SingleNode,
+        allocator: &HashedAllocator,
+        settings: &settings,
+        guard: &guard,
+        accepting: true,
+        now: "2026-12-17T12:00:00Z".parse().expect("time"),
+    };
+    let mut scratch = Scratch::new();
+    let answer = engine::handle(
+        &ctx,
+        &Received {
+            bytes: &buf[..len],
+            source: SocketAddrV4::new(relay, 67),
+            local: Ipv4Addr::new(192, 0, 2, 10),
+            mode: ListenMode::Relay,
+        },
+        &mut scratch,
+    );
+    let Action::Reply { len, .. } = answer.action else {
+        panic!("an offer, not {:?}", answer.action);
+    };
+    Message::parse(&scratch.reply[..len])
+        .expect("the offer parses")
+        .option(code::VENDOR_SPECIFIC)
+        .expect("43")
+        .map(<[u8]>::to_vec)
+}
+
+/// The codes of the vendor space `space` in an effective view.
+fn vendor_codes(body: &Value, space: &str) -> Vec<u64> {
+    body["options"]
+        .as_array()
+        .expect("options")
+        .iter()
+        .filter(|o| o["value"]["space"] == space)
+        .map(|o| o["value"]["code"].as_u64().expect("code"))
+        .collect()
+}
+
+#[tokio::test]
+async fn a_vendor_space_reaches_the_packet_of_its_vendor_class_only() {
+    let app = App::new();
+    let prefix = app.scope("192.0.2.0/24").await;
+    app.range(&prefix, "192.0.2.100", "192.0.2.199", "dhcp_pool")
+        .await;
+    for (code, kind) in [(241, "ipv4_address"), (242, "binary")] {
+        app.send(
+            "POST",
+            "/dhcp/option-defs",
+            Some(json!({ "space": "cisco-ap", "code": code, "name": format!("wlc-{code}"), "kind": kind, "array": code == 241, "vendor_class": "Cisco AP c3700" })),
+        )
+        .await
+        .assert_status(201);
+    }
+    app.send(
+        "PUT",
+        &format!("/dhcp/option-sets/scope:{prefix}"),
+        Some(json!({ "values": [
+            { "code": 3, "data": "c0000201" },
+            { "space": "cisco-ap", "code": 241, "typed": { "ipv4": { "values": ["192.0.2.40"] } } },
+            // Longer than a sub-option's length octet can say: never sent.
+            { "space": "cisco-ap", "code": 242, "data": "11".repeat(300) },
+        ] })),
+    )
+    .await
+    .assert_status(200);
+
+    let path = format!("/dhcp/scopes/{prefix}/effective-options?mac=00:00:5e:00:53:01");
+    let ap = app
+        .get(&format!("{path}&vendor_class=Cisco%20AP%20c3700"))
+        .await;
+    ap.assert_status(200);
+    assert_eq!(vendor_codes(&ap.body, "cisco-ap"), [241]);
+    assert_eq!(
+        offered_43(&app, b"Cisco AP c3700").await,
+        Some(vec![241, 4, 192, 0, 2, 40])
+    );
+    for class in ["MSFT%205.0", "Cisco%20AP"] {
+        let other = app.get(&format!("{path}&vendor_class={class}")).await;
+        other.assert_status(200);
+        assert_eq!(vendor_codes(&other.body, "cisco-ap"), Vec::<u64>::new());
+    }
+    let none = app.get(&path).await;
+    assert_eq!(vendor_codes(&none.body, "cisco-ap"), Vec::<u64>::new());
+    assert_eq!(offered_43(&app, b"MSFT 5.0").await, None);
+
+    // A raw option 43 at the server wins: the view no longer shows the space.
+    app.send(
+        "PUT",
+        "/dhcp/option-sets/server",
+        Some(json!({ "values": [{ "code": 43, "data": "01020304" }] })),
+    )
+    .await
+    .assert_status(200);
+    let ap = app
+        .get(&format!("{path}&vendor_class=Cisco%20AP%20c3700"))
+        .await;
+    assert_eq!(vendor_codes(&ap.body, "cisco-ap"), Vec::<u64>::new());
+    assert_eq!(
+        offered_43(&app, b"Cisco AP c3700").await,
+        Some(vec![1, 2, 3, 4])
+    );
+}

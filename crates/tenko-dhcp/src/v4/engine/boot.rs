@@ -25,8 +25,9 @@
 //! - option 60 echoed as `PXEClient` or `HTTPClient` (UEFI HTTP boot ignores an offer
 //!   without it; PXE uses it to tell a boot server from a plain DHCP server), unless an
 //!   option set holds option 60;
-//! - for PXE, option 43 with discovery control 8 (boot from the file of this reply, no
-//!   boot server discovery) unless an option set holds option 43;
+//! - for PXE, option 43: a raw option 43 of an option set, else the vendor space of the
+//!   client's vendor class ([`crate::class::vendor`]), else discovery control 8 (boot from
+//!   the file of this reply, no boot server discovery);
 //! - options 66, 67 and 208 to 211 when they are set, asked for or not (PXELINUX and PXE
 //!   firmware do not always list them in option 55).
 //!
@@ -143,11 +144,13 @@ pub fn header(builder: &mut MessageBuilder<'_>, levels: &assemble::Levels<'_>, f
 }
 
 /// The boot options of a reply after the asked ones: option 60, option 43 for PXE, and
-/// [`BOOT_UNASKED`]. `put` writes an option unless it was written already.
+/// [`BOOT_UNASKED`]. `vendor` is scratch space for option 43 of a vendor space; `put`
+/// writes an option unless it was written already.
 pub fn options(
     builder: &mut MessageBuilder<'_>,
     levels: &assemble::Levels<'_>,
     client: BootClient,
+    vendor: &mut [u8],
     put: &mut dyn FnMut(&mut MessageBuilder<'_>, u8, &[u8]),
 ) {
     let class = levels
@@ -155,10 +158,10 @@ pub fn options(
         .unwrap_or(client.vendor_class());
     put(builder, code::VENDOR_CLASS_IDENTIFIER, class);
     if client == BootClient::Pxe {
-        let vendor = levels
-            .lookup(code::VENDOR_SPECIFIC)
+        let data = levels
+            .vendor_specific(vendor)
             .unwrap_or(&PXE_VENDOR_DEFAULT);
-        put(builder, code::VENDOR_SPECIFIC, vendor);
+        put(builder, code::VENDOR_SPECIFIC, data);
     }
     for code in BOOT_UNASKED {
         if let Some(data) = levels.lookup(code) {
@@ -268,7 +271,7 @@ pub fn proxy(ctx: &Context<'_>, received: &Received<'_>, scratch: &mut Scratch) 
     let written = proxy_options(
         &mut builder,
         &levels,
-        client,
+        (client, &mut scratch.vendor),
         server_id,
         (&message, client_id, echo),
     );
@@ -291,7 +294,7 @@ pub fn proxy(ctx: &Context<'_>, received: &Received<'_>, scratch: &mut Scratch) 
 fn proxy_options(
     builder: &mut MessageBuilder<'_>,
     levels: &assemble::Levels<'_>,
-    client: BootClient,
+    (client, vendor): (BootClient, &mut [u8]),
     server_id: Ipv4Addr,
     (message, client_id, relay): (&Message<'_>, Option<&[u8]>, Option<RelayAgentInfo<'_>>),
 ) -> Result<(), EncodeError> {
@@ -305,7 +308,7 @@ fn proxy_options(
         // An option that does not fit is left out whole.
         let _ = builder.option(code, data);
     };
-    options(builder, levels, client, &mut put);
+    options(builder, levels, client, vendor, &mut put);
     if let Ok(Some(machine)) = message.option(MACHINE_ID) {
         put(builder, MACHINE_ID, machine);
     }

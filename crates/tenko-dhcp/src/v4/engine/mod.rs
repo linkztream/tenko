@@ -297,6 +297,8 @@ pub struct Scratch {
     pub change: PendingChange,
     /// Option 55 concatenated when it was split (RFC 3396).
     prl: [u8; 512],
+    /// Option 43 of a vendor space; no reply holds a longer one.
+    vendor: [u8; REPLY_CAPACITY],
 }
 
 impl Scratch {
@@ -306,6 +308,7 @@ impl Scratch {
             reply: [0; REPLY_CAPACITY],
             change: empty_change(),
             prl: [0; 512],
+            vendor: [0; REPLY_CAPACITY],
         })
     }
 }
@@ -1406,6 +1409,7 @@ fn reply(
             levels,
         },
         &mut scratch.prl,
+        &mut scratch.vendor,
     );
     if written.is_err() {
         return Action::Drop(DropReason::Malformed);

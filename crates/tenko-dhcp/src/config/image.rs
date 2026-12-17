@@ -26,7 +26,8 @@
 //!   different identities (a reservation by Windows' key and a MAC row of its key) are both
 //!   kept, and the lookup's order picks one per request. The check reports the collision
 //!   (IPAM-23).
-//! - **The rest.** Every filter and class by id; the enabled policies of the server and of
+//! - **The rest.** Every filter and class by id; the vendor spaces of the custom
+//!   definitions ([`crate::class::vendor`]); the enabled policies of the server and of
 //!   the scopes in the image, sorted by the builder; the clients of move jobs
 //!   (`dhcp.moving`, ADR 0027), as [`crate::moving`] serves them; apart from the scopes,
 //!   the DDNS settings and the domain option (15, or 24 for DHCPv6, merged as a scope's
@@ -537,6 +538,7 @@ pub fn build(data: &DhcpData) -> Built {
     builder
         .filters(data.filters.values().cloned().collect())
         .classes(data.classes.values().cloned().collect())
+        .option_defs(data.option_defs.values())
         .policies(
             data.policies
                 .values()

@@ -33,6 +33,7 @@
 //! admission: a reserved client always gets its address.
 
 pub mod facts;
+pub mod vendor;
 
 use std::{cell::Cell, collections::BTreeMap, net::Ipv4Addr};
 
@@ -45,6 +46,7 @@ use tenko_core::{
 };
 
 pub use self::facts::Facts;
+use self::vendor::Vendors;
 use crate::image::{PoolImage, ScopeImage};
 
 /// The most matching policies a decision keeps, in order; policies beyond them do not
@@ -236,6 +238,14 @@ impl PolicyRule {
             .find(|value| value.code == u16::from(code) && value.space.is_dhcp4())
             .map(|value| value.data.0.as_slice())
     }
+
+    /// The data of option `code` of the vendor space `space` in the policy's set.
+    pub fn option_in(&self, space: &tenko_core::dhcp::OptionSpace, code: u8) -> Option<&[u8]> {
+        self.options
+            .iter()
+            .find(|value| value.code == u16::from(code) && value.space == *space)
+            .map(|value| value.data.0.as_slice())
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -257,6 +267,8 @@ pub struct Matcher {
     scopes: BTreeMap<PrefixId, ScopeRules>,
     /// The server's enabled policies in order, by index.
     server: Box<[u32]>,
+    /// The vendor spaces by vendor class.
+    vendors: Vendors,
 }
 
 fn v4(address: std::net::IpAddr) -> Option<Ipv4Addr> {
@@ -339,7 +351,18 @@ impl Matcher {
             policies: compiled,
             scopes: map,
             server,
+            vendors: Vendors::default(),
         }
+    }
+
+    /// Sets the vendor spaces (`ImageBuilder::build`).
+    pub(crate) fn set_vendors(&mut self, vendors: Vendors) {
+        self.vendors = vendors;
+    }
+
+    /// The vendor spaces by vendor class.
+    pub fn vendors(&self) -> &Vendors {
+        &self.vendors
     }
 
     /// Whether there is nothing to match: no class and no policy.
@@ -515,6 +538,20 @@ impl<'a> Decision<'a> {
         self.matched[..self.count]
             .iter()
             .find_map(|&at| policies[at as usize].option(code))
+    }
+
+    /// The data of option `code` of the vendor space `space` from the first matching
+    /// policy whose set holds it.
+    pub fn option_in(&self, space: &tenko_core::dhcp::OptionSpace, code: u8) -> Option<&'a [u8]> {
+        let policies: &'a [PolicyRule] = &self.matcher.policies;
+        self.matched[..self.count]
+            .iter()
+            .find_map(|&at| policies[at as usize].option_in(space, code))
+    }
+
+    /// The vendor spaces of the image.
+    pub fn vendors(&self) -> &'a Vendors {
+        &self.matcher.vendors
     }
 
     fn winner(&self, at: Option<u32>) -> Option<&'a PolicyRule> {

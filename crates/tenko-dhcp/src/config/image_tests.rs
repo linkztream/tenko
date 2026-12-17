@@ -396,6 +396,7 @@ fn reference(data: &DhcpData) -> Built {
     builder
         .filters(data.filters.values().cloned().collect())
         .classes(data.classes.values().cloned().collect())
+        .option_defs(data.option_defs.values())
         .policies(
             data.policies
                 .values()

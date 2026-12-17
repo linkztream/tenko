@@ -7,6 +7,10 @@
 //! per code, as the first matching policy wins per action. Pool options depend on the
 //! address the allocator picks and are shown on the pool, not here.
 //!
+//! A value of a vendor space is shown only when the client gets it in option 43
+//! ([`crate::class::vendor`]): its vendor class is the client's, no level sets a raw option
+//! 43, it fits a sub-option, and no space before it by name sends the same code.
+//!
 //! Which classes and policies match a client is the compiled matcher of the image
 //! ([`crate::class`], WP8.4); the route asks a [`PolicyMatcher`], which is
 //! [`ImageMatcher`] (the one the DORA path uses), or [`NoMatcher`], under which no policy
@@ -14,7 +18,7 @@
 
 use tenko_core::{
     InterfaceId, PrefixId,
-    dhcp::{ClassId, OptionOwner, OptionValue, PolicyId, write_identity},
+    dhcp::{ClassId, OptionOwner, OptionSpace, OptionValue, PolicyId, write_identity},
 };
 use tenko_store::ReadView;
 
@@ -22,6 +26,7 @@ use super::{ConfigResult, ConfigService, image::build, load::scope_data, scopes:
 // WP8.4: the facts of the compiled matcher.
 use crate::class::Facts;
 use crate::image::ConfigImage;
+use crate::v4::code::VENDOR_SPECIFIC;
 
 /// What a request tells about the client, as far as the effective view asks for it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -221,12 +226,45 @@ impl ConfigService {
             let owner = OptionOwner::Host(interface);
             levels.push((owner, set(owner)));
         }
+        let mut options = merge_levels(levels);
+        sent_vendor_values(&mut options, &built.image, client);
         Ok(Effective {
             prefix,
             reservation,
             classes: found.classes,
             policies: found.policies,
-            options: merge_levels(levels),
+            options,
         })
     }
+}
+
+/// Leaves out the values of vendor spaces the client does not get in option 43.
+fn sent_vendor_values(
+    options: &mut Vec<EffectiveEntry>,
+    image: &ConfigImage,
+    client: &ClientFacts,
+) {
+    let raw = options.iter().any(|entry| {
+        entry.value.space.is_dhcp4() && entry.value.code == u16::from(VENDOR_SPECIFIC)
+    });
+    let mut sent = Vec::new();
+    if let Some(class) = client.vendor_class.as_deref().filter(|_| !raw) {
+        let value = |space: &OptionSpace, code: u8| {
+            options
+                .iter()
+                .find(|entry| entry.value.space == *space && entry.value.code == u16::from(code))
+                .map(|entry| entry.value.data.0.as_slice())
+        };
+        image
+            .matcher()
+            .vendors()
+            .each(class.as_bytes(), value, |entry, _| {
+                sent.push((entry.space.clone(), u16::from(entry.code)));
+                Some(())
+            });
+    }
+    options.retain(|entry| {
+        !entry.value.space.is_vendor()
+            || sent.contains(&(entry.value.space.clone(), entry.value.code))
+    });
 }

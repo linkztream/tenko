@@ -10,7 +10,10 @@
 //! before the routers), then every option the client lists in option 55 in the client's
 //! order, then the options the server sends unasked when they are set (routers, DNS
 //! servers, domain name, as Kea does), then option 61 echoed (RFC 6842), option 81 when
-//! the client sent one, and option 82 unchanged and last (RFC 3046). A boot client with a
+//! the client sent one, and option 82 unchanged and last (RFC 3046). Option 43 is a raw
+//! option 43 of any level, else the sub-options of the vendor spaces of the client's vendor
+//! class ([`crate::class::vendor`]), each sub-option code merged over the levels as a code
+//! is. A boot client with a
 //! boot file also gets the boot options after the unasked ones ([`super::boot`], WP8.4). Codes the server
 //! manages itself ([`SERVER_MANAGED_V4`]) never come from an option set. Room for the
 //! closing options is kept before the others are written; an option that does not fit
@@ -20,7 +23,7 @@
 
 use std::net::Ipv4Addr;
 
-use tenko_core::dhcp::{OptionValue, SERVER_MANAGED_V4};
+use tenko_core::dhcp::{OptionSpace, OptionValue, SERVER_MANAGED_V4};
 
 // WP8.3: the reply's option 81 says what DDNS does for the scope.
 use crate::ddns::flags::reply_flags;
@@ -66,6 +69,42 @@ impl<'a> Levels<'a> {
             .or_else(|| find(&self.scope.options))
     }
 
+    /// The effective value of `code` in the vendor space `space`.
+    pub fn lookup_in(&self, space: &OptionSpace, code: u8) -> Option<&'a [u8]> {
+        let find = |values: &'a [OptionValue]| {
+            values
+                .iter()
+                .find(|value| value.code == u16::from(code) && value.space == *space)
+                .map(|value| value.data.0.as_slice())
+        };
+        self.host
+            .and_then(find)
+            .or_else(|| {
+                self.decision
+                    .and_then(|decision| decision.option_in(space, code))
+            })
+            .or_else(|| self.pool.and_then(|pool| find(&pool.options)))
+            .or_else(|| find(&self.scope.options))
+    }
+
+    /// Option 43: a raw option 43 of any level, else the sub-options of the vendor spaces
+    /// of the client's vendor class, written into `buf`.
+    pub fn vendor_specific<'b>(&self, buf: &'b mut [u8]) -> Option<&'b [u8]>
+    where
+        'a: 'b,
+    {
+        if let Some(raw) = self.lookup(code::VENDOR_SPECIFIC) {
+            return Some(raw);
+        }
+        let decision = self.decision?;
+        let class = decision.facts().vendor_class?;
+        let len =
+            decision
+                .vendors()
+                .encode(class, |space, code| self.lookup_in(space, code), buf)?;
+        Some(&buf[..len])
+    }
+
     // WP8.4: the DDNS settings a policy gives the client.
     /// The DDNS settings for the client: the first matching policy's that sets them, else
     /// the scope's.
@@ -107,7 +146,7 @@ fn cost(len: usize) -> usize {
 }
 
 /// Writes the options of an OFFER or ACK after option 53. `prl` is scratch space for a
-/// split option 55.
+/// split option 55, `vendor` for option 43 of a vendor space.
 ///
 /// # Errors
 ///
@@ -116,6 +155,7 @@ pub fn options(
     builder: &mut MessageBuilder<'_>,
     reply: &Reply<'_, '_>,
     prl: &mut [u8],
+    vendor: &mut [u8],
 ) -> Result<(), EncodeError> {
     builder.server_identifier(reply.server_id)?;
     if let Some(lease) = reply.lease {
@@ -159,7 +199,12 @@ pub fn options(
         .flatten()
         .unwrap_or_default();
     for &code in asked {
-        if let Some(data) = reply.levels.lookup(code) {
+        let data = if code == code::VENDOR_SPECIFIC {
+            reply.levels.vendor_specific(vendor)
+        } else {
+            reply.levels.lookup(code)
+        };
+        if let Some(data) = data {
             put(builder, code, data);
         }
     }
@@ -170,7 +215,7 @@ pub fn options(
     }
     // WP8.4: a boot client with a boot file gets the boot options.
     if let Some((client, _)) = boot::boot_reply(&reply.levels) {
-        boot::options(builder, &reply.levels, client, &mut put);
+        boot::options(builder, &reply.levels, client, vendor, &mut put);
     }
     if let Some(id) = reply.client_id {
         builder.option(code::CLIENT_IDENTIFIER, id)?;

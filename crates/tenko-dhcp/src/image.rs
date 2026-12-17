@@ -28,8 +28,8 @@ use ipnet::{IpNet, Ipv4Net};
 use tenko_core::{
     HostId, InterfaceId, PrefixId, RangeId, Revision, VrfId,
     dhcp::{
-        Class, ClassId, DdnsPolicy, Filter, FilterVerdict, LeaseTimes, OptionValue, Policy,
-        SharedNetworkId, filter_verdict,
+        Class, ClassId, DdnsPolicy, Filter, FilterVerdict, LeaseTimes, OptionDef, OptionValue,
+        Policy, SharedNetworkId, filter_verdict,
         lease::{MAX_IDENTITY, WINDOWS_KEY_TAG, reserved_key, windows_key},
     },
 };
@@ -416,6 +416,7 @@ pub struct ImageBuilder {
     image: ConfigImage,
     // WP8.4: the policies' option sets, compiled with them.
     policy_options: BTreeMap<tenko_core::dhcp::PolicyId, Vec<OptionValue>>,
+    vendors: crate::class::vendor::Vendors,
 }
 
 impl ImageBuilder {
@@ -427,6 +428,7 @@ impl ImageBuilder {
                 ..ConfigImage::default()
             },
             policy_options: BTreeMap::new(),
+            vendors: crate::class::vendor::Vendors::default(),
         }
     }
 
@@ -527,6 +529,13 @@ impl ImageBuilder {
         self
     }
 
+    /// Sets the custom option definitions: those of a vendor space with a vendor class say
+    /// which clients get the space's values in option 43.
+    pub fn option_defs<'a>(&mut self, defs: impl IntoIterator<Item = &'a OptionDef>) -> &mut Self {
+        self.vendors = crate::class::vendor::Vendors::compile(defs);
+        self
+    }
+
     /// Sets the trusted relays.
     pub fn relays(&mut self, trust: crate::relay::RelayTrust) -> &mut Self {
         self.image.relays = trust;
@@ -548,6 +557,9 @@ impl ImageBuilder {
             &self.image.scopes,
             |id| options.get(&id).cloned().unwrap_or_default(),
         );
+        self.image
+            .matcher
+            .set_vendors(std::mem::take(&mut self.vendors));
         self.image
     }
 }

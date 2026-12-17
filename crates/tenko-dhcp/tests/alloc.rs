@@ -22,6 +22,8 @@ mod dora;
 mod engine_world;
 mod harness;
 mod support;
+// The world of the vendor spaces (option 43).
+mod vendor_world;
 
 use std::{alloc::System, hint::black_box, net::Ipv4Addr};
 
@@ -209,6 +211,8 @@ fn the_codec_and_the_dora_path_do_not_allocate() {
     conflict_section(&requests);
     // WP8.4: classes, policies, network boot and proxy DHCP.
     class_section();
+    // Option 43 of the vendor spaces, merged over the levels, and the PXE boot reply.
+    vendor_section();
     // ADR 0027: the short lease and the activity of a client a move job moves.
     moving_section();
     // WP14.2: reservations by Windows' key.
@@ -399,6 +403,54 @@ fn class_section() {
         (allocations, reallocations, bytes),
         (0, 0, 0),
         "classes, policies and network boot"
+    );
+}
+
+// The sub-options of the vendor spaces are merged over the levels and written into the
+// worker's buffer without allocating: DISCOVERs, an INFORM, a client with a policy and one with a
+// reservation, a raw option 43 and a PXE client, on the DORA path and the proxy path.
+fn vendor_section() {
+    use class_world::{Ask, ip};
+    use tenko_dhcp::v4::{
+        MessageType, code,
+        engine::{Action, Scratch},
+    };
+
+    let world = vendor_world::World::new();
+    let ap = |client: u8, class: &[u8]| Ask {
+        vendor_class: Some(class.to_vec()),
+        prl: vec![code::SUBNET_MASK, code::ROUTERS, code::VENDOR_SPECIFIC],
+        ..Ask::discover(client)
+    };
+    let requests: Vec<Vec<u8>> = vec![
+        ap(0x60, b"Cisco AP c3700").bytes(),
+        ap(0x61, b"ubnt").bytes(),
+        ap(0x71, b"ubnt").bytes(),
+        ap(0x72, b"ubnt").bytes(),
+        ap(0x73, b"ubnt").bytes(),
+        Ask {
+            kind: MessageType::Inform,
+            ciaddr: Some(ip("192.0.2.150")),
+            ..ap(0x65, b"ubnt")
+        }
+        .bytes(),
+        Ask::pxe(0x81, 7).bytes(),
+    ];
+    let mut scratch = Scratch::new();
+    let mut answered = 0;
+    let (allocations, reallocations, bytes) = measure(50, || {
+        for bytes in &requests {
+            let answer = world.run(black_box(bytes), &mut scratch);
+            answered += usize::from(matches!(answer.action, Action::Reply { .. }));
+            let answer = world.proxy(black_box(bytes), &mut scratch);
+            answered += usize::from(matches!(answer.action, Action::Reply { .. }));
+        }
+    });
+    assert!(answered > 0, "the engine answers the vendor requests");
+    assert_eq!(
+        (allocations, reallocations, bytes),
+        (0, 0, 0),
+        "vendor spaces in option 43"
     );
 }
 
