@@ -426,8 +426,9 @@ fn assert_refused_for_role(reply: &Reply) {
 
 /// A node that does not run the dhcp role, or the dns role, refuses the start with 409
 /// `reason` `role` and submits nothing: roles without dhcp, and either role stopped on the
-/// machine. Once both run the start is taken; a dhcp role stopped on the machine while the
-/// window is open then refuses the notice the same way.
+/// machine. Once both run the start and the notice are taken; a dhcp role stopped on the
+/// machine while the window is open then refuses the notice and the silence call the same way,
+/// so no commit answers for scopes this node does not serve.
 #[test]
 fn a_node_that_does_not_run_the_dhcp_or_the_dns_role_refuses_the_window() {
     // The first start stores the node's roles, which win over the file afterwards.
@@ -463,13 +464,14 @@ fn a_node_that_does_not_run_the_dhcp_or_the_dns_role_refuses_the_window() {
     run.wait_for_step(1, "running");
     run.push_paced(3);
     run.wait_for_step(3, "waiting");
+    run.call("notice").expect(200);
     server.stop().assert_code(0);
 
     local_stop(&node, Some("dhcp\n"));
     let mut server = start_with(&mut node, "");
-    // The silence call asks the same after the notice (the migrate crate's tests); before
-    // it, there is nothing to commit.
-    assert_refused_for_role(&run.call("notice"));
+    for op in ["notice", "silence"] {
+        assert_refused_for_role(&run.call(op));
+    }
     for job in run.wait_for_step(3, "waiting") {
         assert_eq!(job["error_code"], Value::Null, "{job}");
     }
