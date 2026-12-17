@@ -45,10 +45,11 @@ const RESTORE: &str = "migrate.takeover.restore";
 const RESTORE_STEP: &str = "migrate.takeover.restore.images";
 
 /// The handlers of the restore job's step over `writer`, as the server registers them with its
-/// job engine. The one place the tests meet the restore's code: none exists yet, so none is
-/// returned and the engine has no handler for the step.
-fn restore_handlers(_writer: &Writer) -> Vec<Arc<dyn StepHandler>> {
-    Vec::new()
+/// job engine. The one place the tests meet the restore's code.
+fn restore_handlers(writer: &Writer) -> Vec<Arc<dyn StepHandler>> {
+    vec![Arc::new(tenko_migrate::takeover::restore::RestoreStep {
+        writer: writer.clone(),
+    })]
 }
 
 /// A writer of the takeover's batches over `store`, on the lab's clock.
