@@ -358,12 +358,14 @@ describe("a job that rolls back and needs a person to undo a step", () => {
     });
   }
 
-  it("asks on the undo task of the parent step for the new DS to be gone from the parent", async () => {
+  it("asks on the undo task of the parent step to remove the new DS only if the new key is not active", async () => {
     const id = parentJob([{ kind: "zone", id: "0190a5f0-0000-7000-8000-00000000e001" }]);
     await cancelJob(id);
     await openJob(id);
     const parent = within(step(1)).getByTestId("job-step-parent");
-    expect(parent.textContent).toContain("Confirm it only once the new DS records are gone from the parent zone.");
+    expect(parent.textContent).toContain(
+      "Remove the new DS records from the parent zone only if the new key is not active; if it is active, keep them. Then confirm.",
+    );
     expect(parent.textContent).not.toContain("serves the new DS records");
   });
 

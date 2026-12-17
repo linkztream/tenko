@@ -2456,7 +2456,7 @@
         <segment><source>The rollover waits for the new DS records at the parent zone. Put them there, wait until the parent serves them, then confirm.</source><target>Nyckelbytet väntar på de nya DS-posterna i föräldrazonen. Lägg in dem där, vänta tills föräldrazonen svarar med dem och bekräfta sedan.</target></segment>
       </unit>
       <unit id="dns.dnssec.parent_undo_waiting">
-        <segment><source>The rollover rolls back. Remove the new DS records from the parent zone, then confirm.</source><target>Nyckelbytet rullas tillbaka. Ta bort de nya DS-posterna från föräldrazonen och bekräfta sedan.</target></segment>
+        <segment><source>The rollover rolls back. Remove the new DS records from the parent zone only if the new key is not active; if it is active, keep them. Then confirm.</source><target>Nyckelbytet rullas tillbaka. Ta bort de nya DS-posterna från föräldrazonen bara om den nya nyckeln inte är aktiv; om den är aktiv ska de vara kvar. Bekräfta sedan.</target></segment>
       </unit>
       <unit id="dns.dnssec.parent_confirm">
         <notes><note category="description">Button that confirms the new DS records are at the parent zone.</note></notes>
@@ -2481,7 +2481,7 @@
       </unit>
       <unit id="dns.dnssec.parent_on_zone_undo">
         <notes><note category="description">Shown on the undo task of that step, while the key rollover rolls back, above the note and the button that marks it done.</note></notes>
-        <segment><source>This step needs the right to manage DNS keys. Confirm it only once the new DS records are gone from the parent zone.</source><target>Det här steget kräver rätten att hantera DNS-nycklar. Bekräfta det först när de nya DS-posterna är borta från föräldrazonen.</target></segment>
+        <segment><source>This step needs the right to manage DNS keys. Remove the new DS records from the parent zone only if the new key is not active; if it is active, keep them. Then confirm.</source><target>Det här steget kräver rätten att hantera DNS-nycklar. Ta bort de nya DS-posterna från föräldrazonen bara om den nya nyckeln inte är aktiv; om den är aktiv ska de vara kvar. Bekräfta sedan.</target></segment>
       </unit>
       <unit id="dns.dnssec.parent_open_tab">
         <notes><note category="description">Link from a job's step to the DNSSEC tab of the zone the job rolls the keys of.</note></notes>
@@ -2499,7 +2499,7 @@
         <segment><source>Is the new DS gone from the parent zone?</source><target>Är den nya DS-posten borta från föräldrazonen?</target></segment>
       </unit>
       <unit id="dns.dnssec.parent_ask_body_undo">
-        <segment><source>Tenko has not checked the parent zone: it takes your word. Next, the rollback removes the new key. If the parent serves only the new DS, resolvers that validate will reject the zone as bogus once the new key is gone.</source><target>Tenko har inte kontrollerat föräldrazonen, utan litar på ditt besked. Sedan tar tillbakarullningen bort den nya nyckeln. Om föräldrazonen bara svarar med den nya DS-posten kommer validerande resolvrar att avvisa zonen som felaktig (bogus) när den nya nyckeln är borta.</target></segment>
+        <segment><source>Tenko has not checked the parent zone: it takes your word. Remove the new DS only if the new key is not active: the rollback then removes that key. If the new key is active, it stays and keeps signing the zone, so keep its DS: without it, resolvers that validate reject the zone as bogus.</source><target>Tenko har inte kontrollerat föräldrazonen, utan litar på ditt besked. Ta bort den nya DS-posten bara om den nya nyckeln inte är aktiv: då tar tillbakarullningen bort den nyckeln. Om den nya nyckeln är aktiv blir den kvar och fortsätter att signera zonen, så låt dess DS-post vara kvar: utan den avvisar validerande resolvrar zonen som felaktig (bogus).</target></segment>
       </unit>
       <unit id="dns.dnssec.finding.clock_skew">
         <segment><source>The controller's clock went back</source><target>Kontrollerns klocka har gått bakåt</target></segment>
