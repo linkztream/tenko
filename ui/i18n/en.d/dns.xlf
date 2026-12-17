@@ -2463,8 +2463,8 @@
         <segment><source>Confirm the DS at the parent</source></segment>
       </unit>
       <unit id="dns.dnssec.parent_confirm_undo">
-        <notes><note category="description">Button that confirms the new DS records are gone from the parent zone again.</note></notes>
-        <segment><source>Confirm the DS is removed</source></segment>
+        <notes><note category="description">Button that confirms the parent zone has the right DS records while the rollover rolls back: the new ones are gone, or kept if the new key is active.</note></notes>
+        <segment><source>Confirm the parent zone</source></segment>
       </unit>
       <unit id="dns.dnssec.parent_confirmed">
         <segment><source>Confirmed</source></segment>
@@ -2495,8 +2495,8 @@
         <segment><source>Tenko has not checked the parent zone: it takes your word. Next, the new key becomes the only key that signs the zone. If the parent does not serve the new DS yet, resolvers that validate will reject the zone as bogus once the old key is gone.</source></segment>
       </unit>
       <unit id="dns.dnssec.parent_ask_title_undo">
-        <notes><note category="description">Title of the dialog that asks once more before the removal of the new DS from the parent is confirmed.</note></notes>
-        <segment><source>Is the new DS gone from the parent zone?</source></segment>
+        <notes><note category="description">Title of the dialog that asks once more, while the rollover rolls back, whether the DS at the parent is right.</note></notes>
+        <segment><source>Does the parent zone have the right DS?</source></segment>
       </unit>
       <unit id="dns.dnssec.parent_ask_body_undo">
         <segment><source>Tenko has not checked the parent zone: it takes your word. Remove the new DS only if the new key is not active: the rollback then removes that key. If the new key is active, it stays and keeps signing the zone, so keep its DS: without it, resolvers that validate reject the zone as bogus.</source></segment>
