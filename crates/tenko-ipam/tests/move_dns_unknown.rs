@@ -557,7 +557,10 @@ async fn a_first_attempt_that_cannot_read_the_store_fails_without_a_task() {
         .await
         .expect_err("the step fails");
     assert!(matches!(error, StepError::Store(_)), "{error:?}");
-    assert_eq!(tenko_core::Coded::to_coded_error(&error).code, StoreError::CODEC);
+    assert_eq!(
+        tenko_core::Coded::to_coded_error(&error).code,
+        StoreError::CODEC
+    );
     world
         .store
         .blind

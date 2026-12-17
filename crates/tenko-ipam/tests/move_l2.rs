@@ -1503,7 +1503,10 @@ async fn a_later_attempt_for_a_requester_who_lost_the_right_leaves_the_undo_task
     };
     assert_eq!(error.code, "auth.forbidden");
     assert_unsure(&task, "auth.forbidden", "Home ports");
-    assert!(!changed_something(&world.calls_since(mark)), "nothing written");
+    assert!(
+        !changed_something(&world.calls_since(mark)),
+        "nothing written"
+    );
 }
 
 /// A later attempt that finds the change made cannot know whether it wrote it; one that
