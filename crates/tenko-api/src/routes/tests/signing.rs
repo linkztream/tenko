@@ -540,7 +540,7 @@ async fn a_token_whose_owner_is_disabled_acts_on_no_key() {
         .await
         .assert_problem(401, "auth.unauthenticated");
     assert_eq!(signing.state().await, before);
-    assert!(signing.updates().await.is_empty());
+    assert!(signing.updates().await.is_empty(), "nothing audited");
     assert!(!signing.cancel_requested(&rollover).await);
 }
 
