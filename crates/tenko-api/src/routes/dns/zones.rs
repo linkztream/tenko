@@ -310,7 +310,7 @@ pub(super) async fn get_dns_zone(
     tag = "dns",
     operation_id = "update_dns_zone",
     summary = "Change a DNS zone",
-    description = "Scope: `dns.write`. A change of `soa` rewrites the SOA of every scope with the next serial; a new scope gets an SOA and a copy of the default scope's NS set; a removed scope loses its RRsets and journal. A TSIG key named in a new `source` or `transfer` needs `dns.keys` and must exist; a new primary's address passes the egress policy of server-side fetches. A `dnssec` that differs from the stored policy in any field needs `dns.keys` in an interactive session, so an API token is refused (starting and confirming a key rollover accept one), and is refused while a key rollover of the zone runs; a `dnssec` equal to the stored policy changes nothing and needs no more than `dns.write`.",
+    description = "Scope: `dns.write`. A change of `soa` rewrites the SOA of every scope with the next serial; a new scope gets an SOA and a copy of the default scope's NS set; a removed scope loses its RRsets and journal. A TSIG key named in a new `source` or `transfer` needs `dns.keys` and must exist; a new primary's address passes the egress policy of server-side fetches. A `dnssec` that differs from the stored policy in any field needs `dns.keys`, which covers every zone, as starting a key rollover does, so an API token whose owner and grants hold it may turn signing on and off; it is refused while a key rollover of the zone runs; a `dnssec` equal to the stored policy changes nothing and needs no more than `dns.write`.",
     params(
         ("id" = String, Path, description = "Zone identifier (UUID)"),
         ("If-Match" = Option<String>, Header, description = "The revision the client read, as in the `ETag`; a stale revision is refused with 412")
@@ -341,11 +341,16 @@ pub(super) async fn update_dns_zone(
     let view = service.view(None).await?;
     refuse_held_zone(view.as_ref(), id, "change")?;
     // The signing policy decides which keys sign the zone and that the parent's DS still
-    // matches: changing it is an action on the keys. A policy equal to the stored one is
+    // matches: changing it runs the keys, as a rollover does, and a token may do it; creating,
+    // deleting and revealing a key stay with a session. A policy equal to the stored one is
     // left out of the change, so it cannot undo a change written meanwhile.
     let dnssec = match body.dnssec {
         Some(policy) if policy != ZoneService::zone(view.as_ref(), id)?.zone.dnssec => {
-            app.authorize(&cx.principal, Action::Update, &anywhere(ObjectKind::DnsKey))?;
+            app.authorize(
+                &cx.principal,
+                Action::Execute,
+                &anywhere(ObjectKind::DnsKey),
+            )?;
             Some(policy)
         }
         _ => None,

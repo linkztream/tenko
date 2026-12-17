@@ -412,7 +412,7 @@ async fn a_changed_policy_without_the_key_right_is_forbidden_and_writes_nothing(
             operator.asked(),
             [
                 (Action::Update, ObjectKind::Zone),
-                (Action::Update, ObjectKind::DnsKey)
+                (Action::Execute, ObjectKind::DnsKey)
             ]
         );
         let after = send(&router, "GET", &format!("/dns/zones/{id}"), None).await;
@@ -454,8 +454,8 @@ async fn an_absent_or_equal_policy_needs_no_key_right() {
     }
 }
 
-/// With `dns.keys` a changed policy is written; the right asked is the key routes' change
-/// right (`Update` on the keys), which a token never has.
+/// With `dns.keys` a changed policy is written; the right asked is the one a rollover asks
+/// (`Execute` on the keys), which a token with the right holds too.
 #[tokio::test]
 async fn a_changed_policy_with_the_key_right_is_written() {
     let lab = Lab::new();
@@ -476,7 +476,7 @@ async fn a_changed_policy_with_the_key_right_is_written() {
         administrator.asked(),
         [
             (Action::Update, ObjectKind::Zone),
-            (Action::Update, ObjectKind::DnsKey)
+            (Action::Execute, ObjectKind::DnsKey)
         ]
     );
 }

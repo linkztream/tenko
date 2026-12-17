@@ -48,15 +48,13 @@ A pass that writes anything moves the zone's serial once and journals its rows, 
 
 ## 2. Signing a zone
 
-In the web UI, the policy form of the zone's DNSSEC tab turns signing on, sets the policy and turns it off. It patches the zone's `dnssec` policy (`PATCH /api/v1/dns/zones/{id}` with `{"dnssec": {...}}`) in the signed-in session, and the signer signs the zone right after.
-
-The client has the same change:
+Through the client:
 
 ```bash
 tenko dns dnssec enable example.test
 ```
 
-`--algorithm ed25519`, `--nsec3`, `--csk`, `--validity-days`, `--resign-days` and `--zsk-rollover-days` set the policy; `--imported` serves an imported signed zone instead (section 5). The client acts with an API token, even after `tenko login`, and the server refuses a changed policy to every token (below), so `enable` and `disable` answer 403 `auth.forbidden` as `tenko dns key create` does: use the DNSSEC tab. The state:
+`--algorithm ed25519`, `--nsec3`, `--csk`, `--validity-days`, `--resign-days` and `--zsk-rollover-days` set the policy; `--imported` serves an imported signed zone instead (section 5). The command patches the zone's `dnssec` policy (`PATCH /api/v1/dns/zones/{id}` with `{"dnssec": {...}}`), and the signer signs the zone right after. The state:
 
 ```bash
 tenko dns dnssec status example.test
@@ -64,9 +62,9 @@ tenko dns dnssec status example.test
 
 shows the mode, the serial last signed, the earliest expiry, the next renewal, the keys with their tags, states and dates, the DS records for the parent and the findings of section 7 (`GET /api/v1/dns/zones/{id}/dnssec`). In the web UI the zone page has a DNSSEC tab with the same state, the DS records with a copy button, the policy form and the rollover buttons.
 
-`tenko dns dnssec disable example.test` sends `mode = off` and is refused to a token as `enable` is; the DNSSEC tab turns signing off.
+`tenko dns dnssec disable example.test` turns signing off.
 
-The policy decides which keys sign the zone and whether the DS at the parent still matches, so changing it is an action on the keys: a `PATCH` whose `dnssec` differs from the stored policy in any field needs `dns.keys` (administrators) in an interactive session, and an API token is refused, also an administrator's; starting and confirming a key rollover accept a token. A person with `dns.write` only gets 403 `auth.forbidden` and the zone stays as it was; a `PATCH` without `dnssec`, or with the stored policy unchanged, still needs only `dns.write`. While a key rollover of the zone runs, from its first step on, a changed policy answers 409 `dns.dnssec.rollover_running` naming the job, also for an administrator: turning signing off would retire every key under the running job, and another key role or algorithm would leave the rollover rolling a key the policy dropped. A job that ended holds nothing. Wait for the job or cancel it first. A change that lands while a rollover still waits in the queue goes through; the rollover then ends at its first step with `dns.zone.invalid` (`dns.dnssec.not_online` when signing was turned off) and changes nothing. Start a new rollover if the zone still needs one. Creating a zone with a `dnssec` policy needs `dns.write`, as before. The rollover needs `dns.keys`.
+The policy decides which keys sign the zone and whether the DS at the parent still matches, so changing it is an action on the keys: a `PATCH` whose `dnssec` differs from the stored policy in any field needs `dns.keys` (administrators), as starting a key rollover does. The right covers every zone: there is no `dns.keys` for one zone only. An API token passes when both its owner, at the time of the request, and its own grants hold `dns.keys`; creating, deleting and revealing a key still need an interactive session. Each change is audited as `dns.zone.update` with the zone, the field `dnssec` and who acted (for a token, its id); the record does not hold the old or new mode, so the zone's state after it tells on from off. A person with `dns.write` only gets 403 `auth.forbidden` and the zone stays as it was; a `PATCH` without `dnssec`, or with the stored policy unchanged, still needs only `dns.write`. While a key rollover of the zone runs, from its first step on, a changed policy answers 409 `dns.dnssec.rollover_running` naming the job, also for an administrator: turning signing off would retire every key under the running job, and another key role or algorithm would leave the rollover rolling a key the policy dropped. A job that ended holds nothing. Wait for the job or cancel it first. A change that lands while a rollover still waits in the queue goes through; the rollover then ends at its first step with `dns.zone.invalid` (`dns.dnssec.not_online` when signing was turned off) and changes nothing. Start a new rollover if the zone still needs one. Creating a zone with a `dnssec` policy needs `dns.write`, as before. The rollover needs `dns.keys`.
 
 ## 3. The DS at the parent
 

@@ -1499,6 +1499,7 @@ async fn a_close_names_only_its_own_runs_open_jobs_in_state_order() {
 
 mod mirrors;
 mod prepare;
+mod signing;
 mod takeover;
 mod window;
 mod zones;

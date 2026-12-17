@@ -1,0 +1,339 @@
+//! Who may turn a zone's signing on and off with the real authorizer: an API token acts with
+//! its effective rights, the owner's at the time of the request within the token's own
+//! grants, and passes only when they hold `dns.keys`; every refusal leaves the zone and its
+//! keys as they were. Each change is audited with the zone, the time, the identity and the
+//! token's id. Creating and deleting a DNS key still needs a session.
+
+use tenko_core::{
+    Principal, SystemComponent,
+    audit::AuditRecord,
+    dns::{DnssecAlgorithm, KeyRole, KeyState, SignState, ZoneId, tables::SIGN_STATE},
+};
+use tenko_dns::zone::{ZoneConfig, ZoneService};
+use tenko_store::{KeyRange, ReadConsistency, ReadViewExt as _, WriteBatch, tables::AUDIT};
+
+use super::*;
+
+const ZONE: &str = "example.test";
+/// A passphrase of the second administrator, who signs in with a password.
+const PASSPHRASE: &str = tenko_auth::testing::env::ADMIN_PASSWORD;
+const PIN: &str = "739158";
+
+/// An installation with every module, the zone service over the vault, its administrator's
+/// session and the zone [`ZONE`] signed online with an active key.
+struct Signing {
+    harness: Harness,
+    admin: String,
+    zone: String,
+}
+
+impl Signing {
+    async fn new() -> Self {
+        let env = TestEnv::new().await;
+        env.clock.set(Timestamp::now());
+        let admin = env
+            .setup(Profile::Home)
+            .await
+            .expect("setup succeeds")
+            .secret
+            .expose()
+            .to_owned();
+        let store: Arc<dyn Store> = env.store.clone();
+        let vault: Arc<dyn tenko_vault::Vault> = env.vault.clone();
+        let zones = ZoneService::with_direct_jobs(store, Some(vault), ZoneConfig::default());
+        let harness = Harness::wired(env, move |state| {
+            crate::api_with(state, ModuleSet::ALL)
+                .0
+                .layer(Extension(zones))
+        });
+        let body = json!({
+            "name": ZONE,
+            "kind": "primary",
+            "soa": {"mname": format!("ns1.{ZONE}"), "rname": format!("hostmaster.{ZONE}")},
+            "name_servers": [format!("ns1.{ZONE}")],
+            "dnssec": {"mode": "online", "algorithm": "ecdsa_p256_sha256"},
+        });
+        let created = harness
+            .call("POST", "/dns/zones", Cookie(&admin), Some(&body))
+            .await;
+        created.assert_status(201);
+        let zone = created.body["id"].as_str().expect("an id").to_owned();
+        let signing = Self {
+            harness,
+            admin,
+            zone,
+        };
+        signing.give_key().await;
+        signing
+    }
+
+    /// Gives the zone an active CSK in its signing state, as the signer does when it signs.
+    async fn give_key(&self) {
+        let env = &self.harness.env;
+        let zone: ZoneId = self.zone.parse().expect("a zone id");
+        let cx = tenko_core::RequestCtx::system(SystemComponent::Dns);
+        let mut batch = WriteBatch::for_request(&cx);
+        let key = tenko_dns::dnssec::keys::stage_new_key(
+            env.vault.as_ref(),
+            &mut batch,
+            &cx,
+            zone,
+            &ZONE.parse().expect("the apex"),
+            KeyRole::Csk,
+            DnssecAlgorithm::EcdsaP256Sha256,
+            KeyState::Active,
+            &[],
+        )
+        .expect("a key");
+        let state = SignState {
+            zone,
+            keys: vec![key],
+            signed_serial: None,
+            last_signed: None,
+            next_resign: None,
+            signed_revision: None,
+            expires: None,
+            rollover_job: None,
+        };
+        batch.put_typed(&SIGN_STATE, &zone, &state).expect("encode");
+        env.store.propose(batch).await.expect("commit");
+    }
+
+    async fn call(
+        &self,
+        method: &str,
+        path: &str,
+        as_: Credential<'_>,
+        body: Option<&Value>,
+    ) -> Reply {
+        self.harness.call(method, path, as_, body).await
+    }
+
+    /// A person with `roles`, signed in with `password`: the id and the session's secret.
+    async fn person(&self, name: &str, password: &str, roles: &[&str]) -> (String, String) {
+        let user = self
+            .harness
+            .create_user(&self.admin, name, password, roles)
+            .await;
+        let id = user["id"].as_str().expect("an id").to_owned();
+        (id, self.harness.login(name, password).await)
+    }
+
+    /// A token made in `session`, with `grants` when given: its secret and its id.
+    async fn token(&self, session: &str, grants: Option<Value>) -> (String, String) {
+        let mut body = json!({"name": "signing", "expires_in_days": 30});
+        if let Some(grants) = grants {
+            body["grants"] = grants;
+        }
+        let created = self
+            .call("POST", "/auth/tokens", Cookie(session), Some(&body))
+            .await;
+        created.assert_status(201);
+        let secret = created.body["token"].as_str().expect("the secret");
+        let id = created.body["info"]["id"].as_str().expect("the id");
+        (secret.to_owned(), id.to_owned())
+    }
+
+    /// The zone's row and its signing state (with the keys) as the administrator reads them.
+    async fn state(&self) -> (Value, Value) {
+        let zone = self
+            .call(
+                "GET",
+                &format!("/dns/zones/{}", self.zone),
+                Cookie(&self.admin),
+                None,
+            )
+            .await;
+        zone.assert_status(200);
+        let path = format!("/dns/zones/{}/dnssec", self.zone);
+        let signing = self.call("GET", &path, Cookie(&self.admin), None).await;
+        signing.assert_status(200);
+        (zone.body, signing.body)
+    }
+
+    /// Sends the stored policy with `mode`.
+    async fn set_mode(&self, as_: Credential<'_>, mode: &str) -> Reply {
+        let (zone, _) = self.state().await;
+        let mut policy = zone["dnssec"].clone();
+        policy["mode"] = json!(mode);
+        let path = format!("/dns/zones/{}", self.zone);
+        self.call("PATCH", &path, as_, Some(&json!({"dnssec": policy})))
+            .await
+    }
+
+    /// `as_` may change neither direction: each answers 403 `auth.forbidden` and the zone,
+    /// its revision and its keys stay as they were.
+    async fn assert_refused(&self, as_: Credential<'_>, who: &str) {
+        let before = self.state().await;
+        assert_eq!(before.0["dnssec"]["mode"], "online");
+        assert_eq!(before.1["keys"].as_array().map(Vec::len), Some(1));
+        for mode in ["off", "imported"] {
+            let reply = self.set_mode(as_, mode).await;
+            assert_eq!(reply.status.as_u16(), 403, "{who}, {mode}: {}", reply.text);
+            assert_eq!(reply.body["code"], "auth.forbidden", "{who}, {mode}");
+            assert_eq!(self.state().await, before, "{who}, {mode}: nothing changed");
+        }
+        assert!(self.updates().await.is_empty(), "{who}: nothing audited");
+    }
+
+    /// The audit records of zone changes.
+    async fn updates(&self) -> Vec<AuditRecord> {
+        let view = self
+            .harness
+            .env
+            .store
+            .read(ReadConsistency::Local)
+            .await
+            .expect("a view");
+        let audit = view.scan_typed(&AUDIT, KeyRange::all(), usize::MAX, false);
+        (audit.expect("the audit").into_iter())
+            .map(|(_, record, _)| record)
+            .filter(|record| record.draft.action.as_str() == "dns.zone.update")
+            .collect()
+    }
+}
+
+/// Every token whose effective rights leave out `dns.keys` is refused both directions, and
+/// nothing changes: the owner lost the right after the token was made; the token's grants
+/// leave it out while its owner, an administrator, has it; an operator's token; a token that
+/// only reads.
+#[tokio::test]
+async fn a_token_without_the_key_right_in_effect_changes_no_signing() {
+    let signing = Signing::new().await;
+
+    // An administrator's personal token, then the owner becomes an operator.
+    let (demoted, session) = signing.person("demoted", PASSPHRASE, &["admin"]).await;
+    let (lost, _) = signing.token(&session, None).await;
+    let roles = signing
+        .call(
+            "PUT",
+            &format!("/users/{demoted}/roles"),
+            Cookie(&signing.admin),
+            Some(&json!({"roles": ["operator"]})),
+        )
+        .await;
+    roles.assert_status(200);
+    signing
+        .assert_refused(Bearer(&lost), "owner lost the right")
+        .await;
+
+    // The administrator's token whose grants hold the operator role only.
+    let (narrow, _) = signing
+        .token(&signing.admin, Some(json!([{"role": "operator"}])))
+        .await;
+    signing
+        .assert_refused(Bearer(&narrow), "grants leave it out")
+        .await;
+
+    // An operator's personal token.
+    let (_, operator) = signing.person("operator", PIN, &["operator"]).await;
+    let (operator, _) = signing.token(&operator, None).await;
+    signing.assert_refused(Bearer(&operator), "operator").await;
+
+    // The administrator's token that reads only.
+    let (viewer, _) = signing
+        .token(&signing.admin, Some(json!([{"role": "viewer"}])))
+        .await;
+    signing.assert_refused(Bearer(&viewer), "read-only").await;
+}
+
+/// The record of a zone change: the zone, the time, who acted, and `dnssec` as the field
+/// changed. It holds no mode: a reader tells on from off by the zone's state after it.
+#[track_caller]
+fn assert_audited(record: &AuditRecord, zone: &str, principal: &Principal, secret: Option<&str>) {
+    assert_eq!(record.draft.objects.len(), 1);
+    assert_eq!(record.draft.objects[0].id.to_string(), zone);
+    assert_eq!(&record.principal, principal);
+    assert!(record.at > Timestamp::UNIX_EPOCH);
+    let fields: Vec<&str> = (record.draft.details.changes.iter())
+        .map(|change| change.field.as_str())
+        .collect();
+    assert_eq!(fields, ["dnssec"]);
+    let stored = serde_json::to_string(record).expect("JSON");
+    if let Some(secret) = secret {
+        assert!(
+            !stored.contains(secret),
+            "the token is not stored: {stored}"
+        );
+    }
+}
+
+/// A token whose owner and grants hold `dns.keys` turns signing off and on, and a session
+/// does too; each change is one audit record with the zone, the time, the identity and, for
+/// the token, its id and never its secret.
+#[tokio::test]
+async fn a_token_with_the_key_right_and_a_session_turn_signing_off_and_on() {
+    let signing = Signing::new().await;
+    let (token, token_id) = signing.token(&signing.admin, None).await;
+
+    signing
+        .set_mode(Bearer(&token), "off")
+        .await
+        .assert_status(200);
+    assert_eq!(signing.state().await.0["dnssec"]["mode"], "off");
+    signing
+        .set_mode(Bearer(&token), "online")
+        .await
+        .assert_status(200);
+    assert_eq!(signing.state().await.0["dnssec"]["mode"], "online");
+    let session = signing.admin.clone();
+    signing
+        .set_mode(Cookie(&session), "off")
+        .await
+        .assert_status(200);
+    assert_eq!(signing.state().await.0["dnssec"]["mode"], "off");
+    signing
+        .set_mode(Cookie(&session), "online")
+        .await
+        .assert_status(200);
+    assert_eq!(signing.state().await.0["dnssec"]["mode"], "online");
+
+    let records = signing.updates().await;
+    assert_eq!(records.len(), 4, "{records:?}");
+    let Principal::User { id: owner, .. } = records[2].principal else {
+        panic!(
+            "a session's change names its user: {:?}",
+            records[2].principal
+        );
+    };
+    let token_principal = Principal::Token {
+        id: token_id.parse().expect("a token id"),
+        owner,
+    };
+    for record in &records[..2] {
+        assert_audited(record, &signing.zone, &token_principal, Some(&token));
+    }
+    for record in &records[2..] {
+        assert_audited(record, &signing.zone, &records[2].principal, None);
+    }
+    assert!(records.windows(2).all(|pair| pair[0].at <= pair[1].at));
+}
+
+/// Creating and deleting a DNS key needs a person's session: the token of an administrator
+/// is refused both, and the key stays.
+#[tokio::test]
+async fn an_administrator_s_token_creates_and_deletes_no_dns_key() {
+    let signing = Signing::new().await;
+    let (token, _) = signing.token(&signing.admin, None).await;
+    let body = json!({"name": "transfer-key", "algorithm": "hmac-sha256"});
+    signing
+        .call("POST", "/dns/keys", Bearer(&token), Some(&body))
+        .await
+        .assert_problem(403, "auth.forbidden");
+    let listed = signing.call("GET", "/dns/keys", Bearer(&token), None).await;
+    listed.assert_status(200);
+    assert_eq!(listed.body["items"], json!([]));
+
+    signing
+        .call("POST", "/dns/keys", Cookie(&signing.admin), Some(&body))
+        .await
+        .assert_status(201);
+    signing
+        .call("DELETE", "/dns/keys/transfer-key", Bearer(&token), None)
+        .await
+        .assert_problem(403, "auth.forbidden");
+    signing
+        .call("GET", "/dns/keys/transfer-key", Bearer(&token), None)
+        .await
+        .assert_status(200);
+}
