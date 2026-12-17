@@ -1903,7 +1903,7 @@ for an upload, whether it would start and why not. A refused install answers 409
 | `cluster` | both | The store has more than one voter. The UI installs nothing on a cluster; upgrade the members by hand (section 7.7). |
 | `layout_missing` | both | The process does not run from `<data_dir>/updates/current`. Set the layout up (section 9). |
 | `unsupervised` | both | No service manager restarts the server after the switch. Run it under systemd or as a Windows service, or declare another supervisor with `TENKO_SUPERVISED=1` (section 9.4). |
-| `in_progress` | both | An install is running, or it waits for its restart or its confirmation. |
+| `in_progress` | both | An install is running, or it waits for its restart or its confirmation, or the attempt record cannot be read (section 8.6). |
 | `upload_only` | source | TGL-23 allows uploaded files only (Hardened). |
 | `air_gapped` | source | `updates.air_gapped` is on. Upload the files (section 8.8). |
 | `not_fetched` | source | No manifest was fetched from the release source yet; an uploaded one serves uploads only (section 8.8). Check for updates, or upload the release file. |
@@ -1987,6 +1987,26 @@ the new version is lost, but a version that never became ready has no data from 
 member of a controller cluster records no copy and restores none: its migration waits for
 the leader, and its store holds what the other controllers wrote meanwhile.
 
+When the confirmation cannot be written into the attempt record (a full or read-only disk,
+or on Windows a program that holds the file open, such as an editor, a backup tool or a
+virus scanner), the version stays confirmed in memory and the error is logged. The
+probation's watchdog writes the confirmation again every 5 seconds, and only while the
+record still says `restarting` for this attempt: any other record is left as it is and the
+retries end. Until it is written:
+
+- an install and an upload are refused with `in_progress` (section 8.4), as they are while
+  the record cannot be read at all;
+- a takeover start is refused with `reason` `update`, and its text names the full path of
+  the record;
+- a restart while the disk is still full or read-only does not start the server, because
+  the start cannot write the record either; a restart in the few seconds after the disk is
+  freed, before the retry wrote the record, counts as a second start of an unconfirmed
+  version and goes back to the previous version and its copy of the store.
+
+So free the disk, wait until a takeover start or the updates page no longer reports the
+update as in progress, and only then restart. The audit record `sys.update.confirm` of
+such an attempt is written by the next start (section 8.7).
+
 The attempt record is JSON:
 
 | Field | Meaning |
@@ -2038,7 +2058,7 @@ Every action of an update is attributable and recorded in the audit log, which i
 | `sys.update.download` | When the fetch step of an install from the source has downloaded the release file; a download whose record cannot be written fails | `version`, `url` (the URL the manifest named), `final_url` (the URL the file came from after the redirects), `size`, `sha256` (of what arrived; the verify step compares it with the manifest), `job` |
 | `sys.upgrade.migrate` | At start, for each migration step; in a controller cluster by the leader, once every member knows the format (section 3.7) | `from`, `to`, `summary`, `binary` |
 | `cluster.member.announce` | After a start of a cluster member, when its member record changed | The version, protocol majors, Raft wire version and data formats of its binary (section 3.7) |
-| `sys.update.confirm` | Once, by the new version, when the attempt is confirmed | `from`, `to`, `job` |
+| `sys.update.confirm` | Once, by the new version, when the attempt is confirmed; when the confirmation could not be written at once, by the first start after it is written (section 8.6) | `from`, `to`, `job` |
 | `sys.update.rollback` | Once, by the previous version, after a switch back | `from`, `to`, `reason`, `job` |
 
 The install job itself is a job of kind `sys.update` whose transitions are audited with the
