@@ -286,8 +286,10 @@ pub fn switch_back_before_start(
 }
 
 /// Refuses a takeover start while this server, running `own`, waits for its restart into a
-/// version it switched to, or runs a version just installed and not yet confirmed: either way
-/// another version would run inside the window. An unreadable record refuses too.
+/// version it switched to (the record), or runs on `probation` not yet confirmed: either way
+/// another version would run inside the window. The probation is asked in memory, not on disk:
+/// a confirmation whose record write failed lets the window start. An unreadable record
+/// refuses too.
 ///
 /// # Errors
 ///
@@ -296,27 +298,33 @@ pub fn switch_back_before_start(
     clippy::result_large_err,
     reason = "the error is the CodedError of the API, handed on to problem details as it is"
 )]
-pub fn refuse_takeover_start(data_dir: &Path, own: &ReleaseVersion) -> Result<(), CodedError> {
+pub fn refuse_takeover_start(
+    data_dir: &Path,
+    own: &ReleaseVersion,
+    probation: Option<&Probation>,
+) -> Result<(), CodedError> {
     let refused = |detail: String| {
         Err(CodedError::new(TAKEOVER_RUNNING, 409, detail).with_param("reason", "update"))
     };
+    if probation.is_some_and(|probation| probation.snapshot().state == State::Restarting) {
+        return refused(
+            "this version was just installed and is not confirmed yet; call again once it is \
+             ready"
+                .to_owned(),
+        );
+    }
     match read(&Layout::new(data_dir)) {
         Err(error) => refused(format!(
             "the update attempt record cannot be read ({error}), so an update may be pending; \
-             start the window once the record is readable"
+             call again once the record is readable"
         )),
         Ok(Some(attempt)) if attempt.state == State::Restarting && &attempt.from == own => {
             refused(format!(
-                "the update to {} is installed and this server restarts into it; start the \
-                 window after the restart",
+                "the update to {} is installed and this server restarts into it; call again \
+                 after the restart",
                 attempt.to
             ))
         }
-        Ok(Some(attempt)) if attempt.state == State::Restarting && &attempt.to == own => refused(
-            "this version was just installed and is not confirmed yet; start the window once \
-             it is ready"
-                .to_owned(),
-        ),
         Ok(_) => Ok(()),
     }
 }
@@ -563,18 +571,25 @@ mod tests {
         }
     }
 
-    /// A takeover start is refused while the record says `restarting` from or to this
-    /// version, and taken without a record, once settled, or for other versions.
+    /// A takeover start is refused while the record says `restarting` from this version, and
+    /// while this version runs on probation; taken without a record, once settled, or for
+    /// other versions.
     #[test]
     fn a_takeover_start_waits_for_a_pending_switch_and_for_the_confirmation() {
         let data = temp_dir("takeover-start");
-        let layout = Layout::new(&data);
+        let layout = installed(&data);
         let (old, new, other) = (version("0.1.0"), version("0.2.0"), version("0.3.0"));
-        assert!(refuse_takeover_start(&data, &old).is_ok(), "no record");
+        assert!(
+            refuse_takeover_start(&data, &old, None).is_ok(),
+            "no record"
+        );
         let pending = Attempt::restarting(old.clone(), new.clone(), None, 180);
         write(&layout, &pending).expect("record");
-        for own in [&old, &new] {
-            let error = refuse_takeover_start(&data, own).expect_err("refused");
+        let StartAction::Probation(probation) = on_start(&data, &new).expect("start") else {
+            panic!("probation");
+        };
+        for (own, on) in [(&old, None), (&new, Some(&probation))] {
+            let error = refuse_takeover_start(&data, own, on).expect_err("refused");
             assert_eq!((error.code.as_ref(), error.status), (TAKEOVER_RUNNING, 409));
             assert_eq!(
                 error.params.get("reason").map(String::as_str),
@@ -582,9 +597,11 @@ mod tests {
             );
         }
         assert!(
-            refuse_takeover_start(&data, &other).is_ok(),
+            refuse_takeover_start(&data, &other, None).is_ok(),
             "not this node's"
         );
+        assert!(probation.confirm());
+        assert!(refuse_takeover_start(&data, &new, Some(&probation)).is_ok());
         for state in [State::Confirmed, State::Failed, State::RolledBack] {
             write(
                 &layout,
@@ -594,9 +611,31 @@ mod tests {
                 },
             )
             .expect("record");
-            assert!(refuse_takeover_start(&data, &old).is_ok(), "{state:?}");
-            assert!(refuse_takeover_start(&data, &new).is_ok(), "{state:?}");
+            assert!(
+                refuse_takeover_start(&data, &old, None).is_ok(),
+                "{state:?}"
+            );
         }
+        let _ = fs::remove_dir_all(&data);
+    }
+
+    /// A confirmation whose record write fails is a confirmation for the takeover start: the
+    /// start is taken, so nobody restarts the node to get past a refusal.
+    #[test]
+    fn a_confirmation_that_cannot_be_written_lets_a_takeover_start() {
+        let data = temp_dir("takeover-unwritten");
+        let layout = installed(&data);
+        let (old, new) = (version("0.1.0"), version("0.2.0"));
+        write(&layout, &Attempt::restarting(old, new.clone(), None, 180)).expect("record");
+        let StartAction::Probation(probation) = on_start(&data, &new).expect("start") else {
+            panic!("probation");
+        };
+        // The aside file is a directory: the record cannot be written.
+        fs::create_dir_all(layout.root().join(format!("{ATTEMPT_FILE}.part"))).expect("block");
+        assert!(probation.confirm());
+        let on_disk = read(&layout).expect("read").expect("record");
+        assert_eq!(on_disk.state, State::Restarting, "setup: the write failed");
+        assert!(refuse_takeover_start(&data, &new, Some(&probation)).is_ok());
         let _ = fs::remove_dir_all(&data);
     }
 

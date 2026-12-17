@@ -1814,7 +1814,7 @@ async fn start(
     let mirrors = dhcp_config.is_some().then(|| {
         let service =
             tenko_migrate::mirror::MirrorService::new(Arc::clone(&store_dyn), Arc::clone(&auth))
-                .with_start_gate(takeover_start_gate(resolved));
+                .with_start_gate(takeover_start_gate(resolved, probation));
         Arc::new(if dhcp_on {
             let slot = dhcp_slot.clone();
             service.with_role(Arc::new(move || slot.status()))
@@ -2863,13 +2863,18 @@ fn takeover_steps(
     clippy::result_large_err,
     reason = "the error is the CodedError of the API, handed on to problem details as it is"
 )]
-fn takeover_start_gate(resolved: &Resolved) -> tenko_migrate::takeover::start::StartGate {
+fn takeover_start_gate(
+    resolved: &Resolved,
+    probation: Option<&crate::upgrade::probation::Probation>,
+) -> tenko_migrate::takeover::start::StartGate {
     let (pinned, data_dir) = (resolved.config.modules, resolved.data_dir.clone());
+    let probation = probation.cloned();
     Arc::new(move |view| {
         crate::modules::refuse_start(view, pinned)?;
         crate::upgrade::probation::refuse_takeover_start(
             &data_dir,
             &crate::upgrade::running_version(),
+            probation.as_ref(),
         )
     })
 }

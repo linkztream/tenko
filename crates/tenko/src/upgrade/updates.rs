@@ -2471,8 +2471,8 @@ mod tests {
         assert_eq!(updates.inner.layout.current(), Some(version("0.2.0")));
         let _start = START_LOCK.try_lock().expect("the switch let the lock go");
         let data_dir = &updates.inner.env.data_dir;
-        let error =
-            probation::refuse_takeover_start(data_dir, &version("0.1.0")).expect_err("refused");
+        let error = probation::refuse_takeover_start(data_dir, &version("0.1.0"), None)
+            .expect_err("refused");
         assert_eq!(error.code, TAKEOVER_RUNNING);
         assert_eq!(error.status, 409);
         assert_eq!(
