@@ -26,7 +26,9 @@
 //!
 //! With an [`Authorizer`](tenko_core::Authorizer) in the [`AppState`], reading one job
 //! needs [`Action::Read`] on it, canceling and completing need [`Action::Execute`], and
-//! the list is empty when the principal may read no jobs. Without an authorizer every check
+//! the list is empty when the principal may read no jobs. Canceling a key rollover, and
+//! completing its step that waits for the DS at the parent, act on the zone's keys and need
+//! `dns.keys` too. Without an authorizer every check
 //! passes (development and tests). A job anchors to its targets (IAM-01): a scoped
 //! principal lists and reads the jobs one of whose targets lies in its scope, and cancels
 //! or completes those whose targets all do.
@@ -66,9 +68,11 @@ use tenko_core::{
     Action, Coded, CodedError, Denied, DenyReason, JobId, ObjectKind, ObjectRef, RequestCtx,
     Revision, error::codes,
 };
+use tenko_dns::dnssec::rollover::ROLLOVER_JOB;
 use tenko_ipam::scope::ScopeIndex;
 use tenko_jobs::{
-    DNSSEC_PARENT, JobDetail, JobEngine, JobKind, JobPage, JobQuery, JobState, JobSummary,
+    DNSSEC_PARENT, JobDetail, JobEngine, JobError, JobKind, JobPage, JobQuery, JobState,
+    JobSummary, StepError,
     model::GroupKey,
     query::{JobFilter, list_filtered},
 };
@@ -459,7 +463,8 @@ async fn get_job(
 /// A queued job is canceled at once. A running or waiting job is marked: the runner stops
 /// it at the next step boundary, rolls back what ran and ends it as `canceled`; the answer
 /// shows `cancel_requested: true` until then. Canceling twice is harmless. A job that is
-/// rolling back or finished cannot be canceled. A takeover script's delegated session (ADR
+/// rolling back or finished cannot be canceled. Canceling a key rollover
+/// (`dns.dnssec.rollover`) needs `dns.keys` too, as its start does. A takeover script's delegated session (ADR
 /// 0038) cancels, once a person started its run's window, a takeover job of its own run only.
 #[utoipa::path(
     post,
@@ -472,7 +477,7 @@ async fn get_job(
         (status = 202, description = "The cancellation was accepted; the job after the request", body = JobSummary),
         (status = 400, description = "The identifier is malformed (`jobs.query.invalid`)", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 401, description = "No valid session or token", body = ProblemDetails, content_type = "application/problem+json"),
-        (status = 403, description = "The principal may not cancel the job", body = ProblemDetails, content_type = "application/problem+json"),
+        (status = 403, description = "The principal may not cancel the job, or the job is a key rollover and the principal lacks `dns.keys` (`auth.forbidden`)", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 404, description = "No such job (`jobs.not_found`); to a takeover script's delegated session (ADR 0038) also any job but a takeover job of its own run", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 409, description = "The job is rolling back or finished (`jobs.invalid_transition`)", body = ProblemDetails, content_type = "application/problem+json")
     )
@@ -495,6 +500,9 @@ async fn cancel_job(
         }
     }
     authorize(&app, &cx, Action::Execute, id)?;
+    if engine.job(id).await?.spec.kind.as_str() == ROLLOVER_JOB {
+        may_act_on_keys(&app, &cx)?;
+    }
     engine.cancel(id, &cx).await?;
     let job = engine.job(id).await?;
     Ok((StatusCode::ACCEPTED, Json(JobSummary::from(&job))))
@@ -553,7 +561,7 @@ async fn complete_job_step(
     if parent {
         // Without the right the step stays reserved below; any other denial (a stronger
         // sign-in) is the caller's to answer.
-        match may_confirm_parent(&app, &cx) {
+        match may_act_on_keys(&app, &cx) {
             Ok(()) => {
                 return complete_parent(&engine, id, index, request.note, &cx)
                     .await
@@ -563,14 +571,28 @@ async fn complete_job_step(
             Err(denied) => return Err(denied.into()),
         }
     }
-    engine.complete_manual(id, index, request.note, &cx).await?;
+    match engine.complete_manual(id, index, request.note, &cx).await {
+        // The engine's detail names no right; this caller lacks `dns.keys`, which the zone's
+        // confirm route needs too.
+        Err(JobError::Step(StepError::Coded(mut error)))
+            if parent && error.code == "jobs.step.reserved" =>
+        {
+            error.detail = format!(
+                "step {index} of job {id} confirms the DS at the parent and needs the right \
+                 dns.keys"
+            );
+            return Err(JobError::Step(StepError::Coded(error)).into());
+        }
+        result => result?,
+    }
     let job = engine.job(id).await?;
     Ok(Json(JobSummary::from(&job)))
 }
 
-/// Whether the caller may confirm the DS at the parent of a key rollover: Execute on the
-/// DNSSEC keys (`dns.keys`), which are global-only.
-pub(crate) fn may_confirm_parent(app: &AppState, cx: &RequestCtx) -> Result<(), Denied> {
+/// Whether the caller may act on a zone's DNSSEC keys through a key rollover's job: confirm
+/// the DS at the parent or cancel the rollover. Execute on the DNSSEC keys (`dns.keys`),
+/// which are global-only.
+pub(crate) fn may_act_on_keys(app: &AppState, cx: &RequestCtx) -> Result<(), Denied> {
     match &app.authorizer {
         Some(authorizer) => authorizer.check(
             &cx.principal,
@@ -582,7 +604,7 @@ pub(crate) fn may_confirm_parent(app: &AppState, cx: &RequestCtx) -> Result<(), 
 }
 
 /// Completes the parent step of a key rollover, or its undo task, for a caller that
-/// [may](may_confirm_parent): the engine keeps the note in the job's transition log and
+/// [may](may_act_on_keys): the engine keeps the note in the job's transition log and
 /// audits the completion as the caller's. Answers the job after the request.
 pub(crate) async fn complete_parent(
     engine: &JobEngine,

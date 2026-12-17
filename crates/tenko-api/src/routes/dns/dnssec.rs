@@ -36,7 +36,7 @@ use crate::{
     problem::{ApiError, ProblemDetails},
     routes::{
         auth::ApiJson,
-        jobs::{CompleteStepRequest, complete_parent, may_confirm_parent, parse_complete_body},
+        jobs::{CompleteStepRequest, complete_parent, may_act_on_keys, parse_complete_body},
         not_implemented,
     },
     state::AppState,
@@ -209,7 +209,7 @@ pub(super) async fn confirm_dns_parent_ds(
     body: Result<Bytes, BytesRejection>,
 ) -> Result<Json<JobSummary>, ApiError> {
     let id = parse_id::<ZoneId>(&id)?;
-    may_confirm_parent(&app, &cx)?;
+    may_act_on_keys(&app, &cx)?;
     let request = parse_complete_body(body)?;
     let service = zones.get()?;
     let Some(Extension(engine)) = engine else {
