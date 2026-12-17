@@ -780,11 +780,43 @@ enum Settled {
     Unknown,
 }
 
-/// Reads the controller again after a write whose answer was an error, or that the engine
-/// cut off; `before` is the diff of the change before the write. The change never landed
-/// when the controller shows `before` again. When it shows the change in full (an empty
-/// diff) it is undone with the opposite change, planned against a fresh read: the connector
-/// refuses a plan whose state changed since, so a change somebody made after ours is never
+/// Whether a write's error tells that none of it is still underway: a refusal before the
+/// write, or an answer after it. After a timeout or a lost connection (`connect.timeout`,
+/// `connect.unreachable`, `connect.plugin.*`, any other code) the plugin or the controller
+/// may still finish the write, and nothing bounds when: the host only stops waiting, and the
+/// plugin protocol asks a plugin to stop at its deadline but cannot make it, nor reach a
+/// request the controller already received. A read that shows the old state proves nothing
+/// then.
+fn definite(code: &str) -> bool {
+    matches!(
+        code,
+        "connect.verify_mismatch"
+            | "connect.writes_disabled"
+            | "connect.rate_limited"
+            | "connect.unauthorized"
+            | "connect.forbidden"
+            | "connect.not_found"
+            | "connect.invalid_settings"
+            | "connect.unsupported"
+    ) || code.starts_with("connect.guardrail.")
+}
+
+/// Whether `undo` is exactly the reverse of `done`: the same paths, before and after
+/// swapped.
+fn reverses(undo: &[DiffEntry], done: &[DiffEntry]) -> bool {
+    undo.len() == done.len()
+        && undo
+            .iter()
+            .zip(done)
+            .all(|(u, d)| u.path == d.path && u.before == d.after && u.after == d.before)
+}
+
+/// Reads the controller again after a write whose error is [`definite`]; `before` is the
+/// diff of the change before the write. The change never landed when the controller shows
+/// `before` again. When it shows the change in full (an empty diff) it is undone with the
+/// opposite change, but only when the plan of that change is the exact reverse of
+/// `before`, judged on the read it was planned from; the connector refuses a plan whose
+/// state changed after that read. So a change somebody made after ours is never
 /// overwritten. Anything else is [`Settled::Unknown`].
 async fn settle(
     port: &dyn crate::vlan::controllers::NetworkControllers,
@@ -807,6 +839,9 @@ async fn settle(
     let Ok(undo) = port.plan_attachment(plan.connector, &back, user).await else {
         return Settled::Unknown;
     };
+    if !reverses(&undo.diff, before) {
+        return Settled::Unknown;
+    }
     match port.apply_attachment(&undo, false, user).await {
         Ok(_) => Settled::Clean,
         Err(error) => {
@@ -976,12 +1011,17 @@ impl StepHandler for MoveControllerStep {
                 .map_err(port_error)?;
             match port.apply_attachment(&planned, false, user).await {
                 Ok(receipt) => output.receipt = Some(receipt),
-                // The write may have landed although its answer is an error (a verify
-                // mismatch, a timeout, a lost connection), and the engine does not undo a
-                // step that failed with its own error: the step reads the controller again
-                // and fails only when nothing of the change stands.
+                // The write may have landed although its answer is an error, and the engine
+                // does not undo a step that failed with its own error: after a definite
+                // answer the step reads the controller again and fails only when nothing of
+                // the change stands; after a timeout or a lost connection it cannot know.
                 Err(error) => {
-                    return match settle(port.as_ref().as_ref(), &plan, &planned.diff, user).await {
+                    let settled = if definite(&error.code) {
+                        settle(port.as_ref().as_ref(), &plan, &planned.diff, user).await
+                    } else {
+                        Settled::Unknown
+                    };
+                    return match settled {
                         Settled::Clean => Err(port_error(error)),
                         Settled::Unknown => Ok(StepOutcome::Manual(unsure_task(
                             &params_args,
@@ -1010,17 +1050,11 @@ impl StepHandler for MoveControllerStep {
         super::lease::clear(cx, None).await?;
         let plan = MoveStepParams::decode(params)?.l2;
         let Some(output) = output else {
-            // Cut off while it ran (the step timeout, a cancel): a write may have started.
-            let Some(plan) = &plan else {
-                return Ok(());
-            };
-            let Some(port) = self.controllers.get() else {
-                return Err(StepError::NotCompensable);
-            };
-            let user = cx.request.principal.user();
-            return match settle(port.as_ref().as_ref(), plan, &plan.diff, user).await {
-                Settled::Clean => Ok(()),
-                Settled::Unknown => Err(StepError::NotCompensable),
+            // Cut off while it ran (the step timeout, an interruption): a write may have
+            // started and may still land, so no read tells that nothing stands.
+            return match plan {
+                Some(_) => Err(StepError::NotCompensable),
+                None => Ok(()),
             };
         };
         let output: MoveL2Output = serde_json::from_slice(output)

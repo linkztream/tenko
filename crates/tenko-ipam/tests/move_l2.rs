@@ -449,17 +449,17 @@ impl World {
             .expect("preview")
     }
 
-    #[allow(clippy::result_large_err)] // The authorization callback answers the port's coded error.
     async fn try_submit(&self, request: &MoveRequest) -> IpamResult<MoveSubmitted> {
-        moves::submit_move(
-            &self.service,
-            &self.slot,
-            request,
-            &person(),
-            &|_| Ok(()),
-            None,
-        )
-        .await
+        self.try_submit_as(request, &person()).await
+    }
+
+    #[allow(clippy::result_large_err)] // The authorization callback answers the port's coded error.
+    async fn try_submit_as(
+        &self,
+        request: &MoveRequest,
+        cx: &tenko_core::RequestCtx,
+    ) -> IpamResult<MoveSubmitted> {
+        moves::submit_move(&self.service, &self.slot, request, cx, &|_| Ok(()), None).await
     }
 
     async fn submit(&self, request: &MoveRequest) -> MoveSubmitted {
@@ -942,6 +942,12 @@ enum Then {
     Changed(CodedError, fn(&mut MemoryController)),
     /// Never answers; the mock clock passes the step's timeout first.
     Hang,
+    /// Somebody changes the controller after the step's read that finds the change in full
+    /// and before the plan of the put-back; then the answer is this error.
+    ChangedBeforeUndo(CodedError, fn(&mut MemoryController)),
+    /// Does not land now and answers this error; [`Landing::land_late`] lands it later, as
+    /// a write does that the plugin or the controller finishes after the host gave up.
+    Late(CodedError),
 }
 
 /// The in-memory controller whose next attachment write lands and then fails as `then` says,
@@ -953,7 +959,30 @@ struct Landing {
     then: Arc<std::sync::Mutex<Option<Then>>>,
     /// Runs once before the next read of the attachments, as another request would.
     meanwhile: Arc<std::sync::Mutex<Option<Meanwhile>>>,
+    /// Plans of attachment changes to let pass, then the change to make before the next.
+    before_plan: Arc<std::sync::Mutex<Option<BeforePlan>>>,
+    /// The write that [`Then::Late`] held back.
+    late: Arc<std::sync::Mutex<Option<AttachmentPlan>>>,
 }
+
+impl Landing {
+    /// Lands the write that [`Then::Late`] held back.
+    async fn land_late(&self) {
+        let plan = self
+            .late
+            .lock()
+            .expect("late")
+            .take()
+            .expect("a late write");
+        self.memory
+            .apply_attachment(&plan, false, None)
+            .await
+            .expect("the late write lands");
+    }
+}
+
+/// How many plans of attachment changes pass before the change is made.
+type BeforePlan = (u8, fn(&mut MemoryController));
 
 /// What another request does while a submit reads the controller.
 type Meanwhile = futures::future::BoxFuture<'static, ()>;
@@ -1017,6 +1046,18 @@ impl NetworkControllers for Landing {
         change: &'a AttachmentChange,
         on_behalf_of: Option<tenko_core::UserId>,
     ) -> PortFuture<'a, AttachmentPlan> {
+        let mut armed = self.before_plan.lock().expect("before plan");
+        match armed.as_mut() {
+            Some((0, edit)) => {
+                let edit = *edit;
+                *armed = None;
+                let id = self.memory.snapshot()[0].info.id;
+                self.memory.update(id, edit);
+            }
+            Some((left, _)) => *left -= 1,
+            None => {}
+        }
+        drop(armed);
         self.memory.plan_attachment(connector, change, on_behalf_of)
     }
 
@@ -1032,13 +1073,23 @@ impl NetworkControllers for Landing {
             self.then.lock().expect("then").take()
         };
         Box::pin(async move {
+            if let Some(Then::Late(error)) = then {
+                *self.late.lock().expect("late") = Some(plan.clone());
+                return Err(error);
+            }
             let landed = self
                 .memory
                 .apply_attachment(plan, dry_run, on_behalf_of)
                 .await;
             match then {
-                None => landed,
+                None | Some(Then::Late(_)) => landed,
                 Some(Then::Answer(error)) => Err(error),
+                Some(Then::ChangedBeforeUndo(error, edit)) => {
+                    // The step's read that finds the change passes; the put-back's plan
+                    // reads the changed port.
+                    *self.before_plan.lock().expect("before plan") = Some((1, edit));
+                    Err(error)
+                }
                 Some(Then::Changed(error, edit)) => {
                     let id = self.memory.snapshot()[0].info.id;
                     self.memory.update(id, edit);
@@ -1067,17 +1118,21 @@ impl NetworkControllers for Landing {
 
 impl World {
     /// Puts [`Landing`] behind the slot: the next attachment write lands, then `then`.
-    fn land_then(&self, then: Then) {
-        self.landing(Some(then), None);
+    fn land_then(&self, then: Then) -> Landing {
+        self.landing(Some(then), None)
     }
 
-    fn landing(&self, then: Option<Then>, meanwhile: Option<Meanwhile>) {
-        self.slot.set(Landing {
+    fn landing(&self, then: Option<Then>, meanwhile: Option<Meanwhile>) -> Landing {
+        let landing = Landing {
             memory: self.memory.clone(),
             clock: Arc::clone(&self.clock),
             then: Arc::new(std::sync::Mutex::new(then)),
             meanwhile: Arc::new(std::sync::Mutex::new(meanwhile)),
-        });
+            before_plan: Arc::default(),
+            late: Arc::default(),
+        };
+        self.slot.set(landing.clone());
+        landing
     }
 
     /// Submits `request` while the next submit reads the controller, between its read of
@@ -1115,7 +1170,23 @@ fn verify_mismatch() -> CodedError {
     )
 }
 
-/// A write that fails before it lands rolls back as before, with nothing to undo.
+fn writes_disabled() -> CodedError {
+    CodedError::new(
+        "connect.writes_disabled",
+        409,
+        "writes are off for this controller",
+    )
+}
+
+fn timeout() -> CodedError {
+    CodedError::new(
+        "connect.timeout",
+        504,
+        "the call timeout passed before the call finished",
+    )
+}
+
+/// A write refused before it lands rolls back as before, with nothing to undo.
 #[tokio::test]
 async fn a_write_refused_before_it_lands_rolls_the_move_back() {
     let world = World::new().await;
@@ -1123,12 +1194,12 @@ async fn a_write_refused_before_it_lands_rolls_the_move_back() {
     let submitted = world.submit(&world.request(&[tv.host])).await;
     world
         .memory
-        .fail_next(CallKind::AttachmentWrite, unreachable());
+        .fail_next(CallKind::AttachmentWrite, writes_disabled());
     let job = world.drive(submitted.jobs[0].job_id).await;
     assert_eq!(job.state, JobState::RolledBack);
     assert_eq!(
         job.error.as_ref().map(|e| e.code.as_ref()),
-        Some("connect.unreachable")
+        Some("connect.writes_disabled")
     );
     assert_eq!(world.port(2).profile.as_deref(), Some("prof-home"));
     world.assert_undone(&tv).await;
@@ -1138,7 +1209,7 @@ async fn a_write_refused_before_it_lands_rolls_the_move_back() {
 /// says it rolled back.
 #[tokio::test]
 async fn a_write_that_landed_and_answered_an_error_is_undone_before_the_rollback() {
-    for answer in [verify_mismatch(), unreachable()] {
+    for answer in [verify_mismatch()] {
         let world = World::new().await;
         let tv = world.wired(11, 2).await;
         let submitted = world.submit(&world.request(&[tv.host])).await;
@@ -1222,7 +1293,7 @@ async fn a_change_made_after_a_write_that_answered_an_error_is_left_to_a_person(
     let world = World::new().await;
     let tv = world.wired(11, 2).await;
     let submitted = world.submit(&world.request(&[tv.host])).await;
-    world.land_then(Then::Changed(unreachable(), |controller| {
+    world.land_then(Then::Changed(verify_mismatch(), |controller| {
         port_mut(controller, 2).profile = Some("prof-lab".to_owned());
     }));
     let job = world.drive(submitted.jobs[0].job_id).await;
@@ -1234,22 +1305,90 @@ async fn a_change_made_after_a_write_that_answered_an_error_is_left_to_a_person(
     assert_eq!(world.port(2).profile.as_deref(), Some("prof-lab"));
 }
 
-/// The engine's step timeout cuts a write off after it landed: the compensation reads the
-/// controller again and undoes the change it finds in full.
+/// The engine's step timeout cuts a write off: the write may still be underway, so no read
+/// of the controller tells that nothing stands, and a person is asked to undo it even where
+/// the previous profile is known.
 #[tokio::test]
-async fn a_write_cut_off_by_the_step_timeout_is_undone() {
+async fn a_write_cut_off_by_the_step_timeout_is_left_to_a_person() {
     let world = World::new().await;
     let tv = world.wired(11, 2).await;
     let submitted = world.submit(&world.request(&[tv.host])).await;
     world.land_then(Then::Hang);
     let job = world.drive(submitted.jobs[0].job_id).await;
-    assert_eq!(job.state, JobState::RolledBack);
+    assert_eq!(job.state, JobState::RollingBack, "never rolled_back");
     assert_eq!(
         job.error.as_ref().map(|e| e.code.as_ref()),
         Some("jobs.step.timeout")
     );
-    assert_eq!(world.port(2).profile.as_deref(), Some("prof-home"));
-    world.assert_undone(&tv).await;
+    assert_eq!(
+        waiting_task(&job, CONTROLLER).instruction.as_str(),
+        UNDO_TASK
+    );
+    assert_eq!(
+        world.port(2).profile.as_deref(),
+        Some("prof-iot"),
+        "nothing is written back over a write that may still land"
+    );
+}
+
+/// A write whose answer is a timeout or a lost connection may land after the controller was
+/// read again: the job never says it rolled back, also when the read shows the old state.
+#[tokio::test]
+async fn a_write_that_lands_after_its_lost_answer_is_never_rolled_back() {
+    for answer in [timeout(), unreachable()] {
+        let world = World::new().await;
+        let tv = world.wired(11, 2).await;
+        let submitted = world.submit(&world.request(&[tv.host])).await;
+        let job_id = submitted.jobs[0].job_id;
+        let code = answer.code.to_string();
+        let landing = world.land_then(Then::Late(answer));
+        let job = world.drive(job_id).await;
+        assert_eq!(
+            world.port(2).profile.as_deref(),
+            Some("prof-home"),
+            "{code}: nothing landed yet"
+        );
+        assert_eq!(job.state, JobState::Waiting, "{code}");
+        let task = waiting_task(&job, CONTROLLER);
+        assert_eq!(
+            task.instruction.as_str(),
+            "ipam.move.task.controller_unsure"
+        );
+        assert_eq!(task.args.get("code"), Some(&code));
+        assert_eq!(
+            task.args.get("before").map(String::as_str),
+            Some("Home ports")
+        );
+        assert_eq!(
+            task.args.get("after").map(String::as_str),
+            Some("IoT ports")
+        );
+
+        landing.land_late().await;
+        assert_eq!(world.port(2).profile.as_deref(), Some("prof-iot"));
+        let job = world.drive(job_id).await;
+        assert_eq!(job.state, JobState::Waiting, "{code}: still asks a person");
+    }
+}
+
+/// The put-back is written only when its plan is the exact reverse of the move's write: a
+/// person who changed the port between the read that found the change and the plan of the
+/// put-back keeps the change.
+#[tokio::test]
+async fn a_put_back_whose_plan_is_not_the_reverse_is_left_to_a_person() {
+    let world = World::new().await;
+    let tv = world.wired(11, 2).await;
+    let submitted = world.submit(&world.request(&[tv.host])).await;
+    world.land_then(Then::ChangedBeforeUndo(verify_mismatch(), |controller| {
+        port_mut(controller, 2).profile = Some("prof-lab".to_owned());
+    }));
+    let job = world.drive(submitted.jobs[0].job_id).await;
+    assert_eq!(job.state, JobState::Waiting);
+    assert_eq!(
+        waiting_task(&job, CONTROLLER).instruction.as_str(),
+        "ipam.move.task.controller_unsure"
+    );
+    assert_eq!(world.port(2).profile.as_deref(), Some("prof-lab"));
 }
 
 /// The same on a port without a profile on record: a person is asked.
@@ -1304,37 +1443,221 @@ async fn a_second_move_while_the_first_is_open_is_refused_until_it_ends() {
     assert_eq!(world.drive(second).await.state, JobState::Waiting);
 }
 
-/// Another address on the interface of an open move is refused too: both would change the
-/// same port. A canceled job no longer holds it.
+/// A second address on the interface of `device`: 203.0.113.50.
+async fn sibling(world: &World, device: &Device) -> (Address, tenko_core::AddressId) {
+    let old = world.address_at(&device.old_ip).await.expect("old");
+    let mut second = address(None, "203.0.113.50");
+    second.interface = old.interface;
+    let second_id = second.id.expect("id");
+    run(&world.service, vec![IpamCommand::CreateAddress(second)]).await;
+    (old, second_id)
+}
+
+/// A request that moves these addresses.
+fn addresses(world: &World, ids: &[tenko_core::AddressId]) -> MoveRequest {
+    MoveRequest {
+        objects: ids.iter().map(|id| ObjectRef::from(*id)).collect(),
+        ..world.request(&[])
+    }
+}
+
+/// Another address on the interface of an open move is refused too, in the preview and in
+/// the submit, and the refusal names the address the open job moves: both would change the
+/// same port. The job does not name the interface among its targets, as no job of an older
+/// version does; its step parameters do. A canceled job no longer holds it.
 #[tokio::test]
 async fn another_address_on_the_interface_of_an_open_move_is_refused() {
     let world = World::new().await;
     let tv = world.wired(11, 2).await;
-    let interface = world
-        .address_at(&tv.old_ip)
-        .await
-        .and_then(|a| a.interface)
-        .expect("interface");
-    let mut second = address(None, "203.0.113.50");
-    second.interface = Some(interface);
-    let second_id = second.id.expect("id");
-    run(&world.service, vec![IpamCommand::CreateAddress(second)]).await;
-    let old = world.address_at(&tv.old_ip).await.expect("old");
-    let only = |id| MoveRequest {
-        objects: vec![ObjectRef::from(id)],
-        ..world.request(&[])
-    };
-    let first = world.submit(&only(old.id)).await.jobs[0].job_id;
+    let (old, second_id) = sibling(&world, &tv).await;
+    let interface = old.interface.expect("interface");
+    let first = world.submit(&addresses(&world, &[old.id])).await.jobs[0].job_id;
+    let record = world.engine.job(first).await.expect("job");
+    assert!(!record.spec.targets.contains(&ObjectRef::from(interface)));
+
+    let preview = moves::preview_move(
+        &world.service,
+        &world.slot,
+        &addresses(&world, &[second_id]),
+        &person(),
+        None,
+        None,
+    )
+    .await
+    .expect_err("the preview names the open move");
+    assert_in_progress(&preview, ObjectRef::from(second_id), first);
+    let coded = tenko_core::Coded::to_coded_error(&preview);
+    assert_eq!(coded.params.get("ip"), Some(&tv.old_ip));
+    assert!(coded.detail.contains(&tv.old_ip), "{}", coded.detail);
 
     let error = world
-        .try_submit(&only(second_id))
+        .try_submit(&addresses(&world, &[second_id]))
         .await
         .expect_err("refused");
     assert_in_progress(&error, ObjectRef::from(second_id), first);
 
     world.engine.cancel(first, &person()).await.expect("cancel");
     assert_eq!(world.drive(first).await.state, JobState::Canceled);
-    world.submit(&only(second_id)).await;
+    world.submit(&addresses(&world, &[second_id])).await;
+}
+
+/// Two submits at the same moment for two addresses on one interface: the later job loses
+/// on the interface row, and its answer names the job that won and the address it moves.
+#[tokio::test]
+async fn two_submits_for_two_addresses_on_one_interface_start_one_move() {
+    let world = World::new().await;
+    let tv = world.wired(11, 2).await;
+    let (old, second_id) = sibling(&world, &tv).await;
+    let inner = world.submit_meanwhile(&addresses(&world, &[second_id]));
+    let outer = world.try_submit(&addresses(&world, &[old.id])).await;
+    let won = inner
+        .lock()
+        .expect("answer")
+        .take()
+        .expect("the inner submit ran")
+        .expect("the inner submit started the move");
+    let error = outer.expect_err("the outer submit lost");
+    assert_in_progress(&error, ObjectRef::from(old.id), won.jobs[0].job_id);
+    let coded = tenko_core::Coded::to_coded_error(&error);
+    assert_eq!(
+        coded.params.get("ip").map(String::as_str),
+        Some("203.0.113.50")
+    );
+    assert_eq!(world.move_jobs().await, 1);
+}
+
+/// A bulk move whose later item loses on its own address, changed by somebody meanwhile,
+/// answers that the plan changed: its own earlier job on the same interface is no other
+/// move.
+#[tokio::test]
+async fn a_bulk_move_that_loses_on_an_address_never_names_its_own_job() {
+    let world = World::new().await;
+    let tv = world.wired(11, 2).await;
+    let (old, second_id) = sibling(&world, &tv).await;
+    let service = Arc::clone(&world.service);
+    world.landing(
+        None,
+        Some(Box::pin(async move {
+            run(
+                &service,
+                vec![IpamCommand::UpdateAddress(
+                    tenko_ipam::command::UpdateAddress {
+                        id: second_id,
+                        expected: None,
+                        patch: tenko_ipam::command::AddressPatch {
+                            status: Some(Status::Reserved),
+                            ..Default::default()
+                        },
+                    },
+                )],
+            )
+            .await;
+        })),
+    );
+    let error = world
+        .try_submit(&addresses(&world, &[old.id, second_id]))
+        .await
+        .expect_err("the later item lost");
+    assert_eq!(
+        error.code_str(),
+        moves::codes::PLAN_CHANGED,
+        "{:?}",
+        tenko_core::Coded::to_coded_error(&error)
+    );
+}
+
+/// A retry under the idempotency key of a bulk move cut off after its first job (no receipt
+/// written) completes the move: the request's own open job is not another move.
+#[tokio::test]
+async fn a_retry_under_its_key_completes_a_bulk_move_cut_off_halfway() {
+    let world = World::new().await;
+    let a = world.wired(21, 2).await;
+    let b = world.wired(22, 3).await;
+    let key = tenko_core::IdempotencyKey::new("move-retry-1").expect("key");
+    let cx = person().with_idempotency(key.clone());
+    // The first attempt got as far as the job of `a`.
+    let first = world
+        .try_submit_as(&world.request(&[a.host]), &cx)
+        .await
+        .expect("first");
+    let mut forget = tenko_store::WriteBatch::for_request(&cx);
+    forget.delete_typed(
+        &tenko_ipam::tables::MOVE_RECEIPTS,
+        &(cx.principal.subject(), key.as_str().to_owned()),
+    );
+    world
+        .store
+        .propose(forget)
+        .await
+        .expect("forget the receipt");
+
+    let retried = world
+        .try_submit_as(&world.request(&[a.host, b.host]), &cx)
+        .await
+        .expect("the retry completes the move");
+    assert_eq!(retried.jobs.len(), 2);
+    assert_eq!(retried.jobs[0].job_id, first.jobs[0].job_id, "replayed");
+    assert_eq!(retried.group, first.group);
+    assert_eq!(world.move_jobs().await, 2);
+}
+
+/// A caller whose reads of jobs are limited learns that a move is open, but neither the job
+/// nor the address it moves.
+#[tokio::test]
+async fn a_caller_who_may_not_read_jobs_is_not_told_the_open_job() {
+    struct NoJobs;
+    impl tenko_core::Authorizer for NoJobs {
+        fn check(
+            &self,
+            _: &tenko_core::Principal,
+            _: tenko_core::Action,
+            _: &ObjectRef,
+        ) -> Result<(), tenko_core::Denied> {
+            Ok(())
+        }
+
+        fn scope(
+            &self,
+            _: &tenko_core::Principal,
+            action: tenko_core::Action,
+            kind: tenko_core::ObjectKind,
+        ) -> tenko_core::ScopeFilter {
+            if action == tenko_core::Action::Read && kind == tenko_core::ObjectKind::Job {
+                tenko_core::ScopeFilter::Nothing
+            } else {
+                tenko_core::ScopeFilter::All
+            }
+        }
+    }
+    let world = World::new().await;
+    let tv = world.wired(11, 2).await;
+    let (old, second_id) = sibling(&world, &tv).await;
+    let first = world.submit(&addresses(&world, &[old.id])).await.jobs[0].job_id;
+    let guard = tenko_ipam::scope::ScopeGuard::new(
+        Arc::new(NoJobs),
+        Arc::new(tenko_ipam::scope::ScopeIndex::new()),
+    );
+    let error = moves::preview_move(
+        &world.service,
+        &world.slot,
+        &addresses(&world, &[second_id]),
+        &person(),
+        None,
+        Some(&guard),
+    )
+    .await
+    .expect_err("refused");
+    let coded = tenko_core::Coded::to_coded_error(&error);
+    assert_eq!(coded.code, moves::codes::IN_PROGRESS);
+    assert_eq!(coded.params.get("id"), Some(&second_id.to_string()));
+    assert_eq!(coded.params.get("job"), None);
+    assert_eq!(coded.params.get("ip"), None);
+    assert!(
+        !coded.detail.contains(&first.to_string()),
+        "{}",
+        coded.detail
+    );
+    assert!(!coded.detail.contains(&tv.old_ip), "{}", coded.detail);
 }
 
 /// In a bulk move one device with an open move refuses the whole request and names that

@@ -9,7 +9,7 @@ use std::{
 
 use sha2::{Digest as _, Sha256};
 use tenko_core::{
-    AddressId, JobId, ObjectKind, ObjectRef, RequestCtx,
+    Action, AddressId, InterfaceId, JobId, ObjectKind, ObjectRef, RequestCtx,
     codec::{canonical_sha256, encode_key},
     dhcp::{DhcpSettings, Lease, LeaseTimes, MovingLease, Scope, tables as dhcp_tables},
     ipam::{
@@ -19,10 +19,7 @@ use tenko_core::{
     net::Fqdn,
     serde_util::to_hex,
 };
-use tenko_jobs::{
-    JobKind, JobState, ManualTask,
-    tables::{BY_STATE, BY_TARGET, JOBS},
-};
+use tenko_jobs::{GroupKey, Job, JobKind, ManualTask};
 use tenko_store::{KeyRange, ReadView, ReadViewExt};
 use uuid::Uuid;
 
@@ -33,7 +30,7 @@ use super::{
     l2::{self, L2Plans},
     lease::{self, LeasePlan, is_short},
     settings::MoveSettings,
-    steps::L2StepPlan,
+    steps::{L2StepPlan, MoveStepParams},
     timing::{
         self, DeadlineInputs, LeaseClock, MoveActivitySource, MovePrepare, MoveTiming,
         migration_deadline,
@@ -46,6 +43,7 @@ use crate::{
     net::{Family, bounds, contains_ip, host_bounds, host_mask, ip_to_u128, u128_to_ip},
     plan::{PlanOptions, PlanWarning, plan},
     query,
+    scope::ScopeGuard,
     service::IpamConfig,
     tables::{ADDRESS_IPS, ADDRESSES, HOST_INTERFACES, INTERFACE_ADDRESSES, PREFIX_RANGES},
 };
@@ -194,9 +192,14 @@ pub(super) fn compute(
             }
         }
     }
-    let open = open_jobs(view)?;
+    // The request's own group: a retry under its idempotency key finds its own jobs open.
+    let own = match cx.idempotency {
+        Some(_) => Some(GroupKey::new(super::submit::group_name(cx))?),
+        None => None,
+    };
+    let open = open_moves(view, own.as_ref())?;
     for candidate in &candidates {
-        refuse_open_move(view, &open, candidate)?;
+        refuse_open_move(&open, candidate)?;
     }
 
     // Choose the new addresses; items of one move never share one.
@@ -769,54 +772,66 @@ fn expand(
     }
 }
 
-/// The jobs that are not final, from `jobs.by_state`.
-pub(super) fn open_jobs(view: &dyn ReadView) -> IpamResult<Vec<JobId>> {
-    let mut open = Vec::new();
-    for state in JobState::ALL.into_iter().filter(|s| !s.is_terminal()) {
-        let range = KeyRange::prefix(encode_key(&state));
-        for ((_, id), (), _) in view.scan_typed(&BY_STATE, range, usize::MAX, false)? {
-            open.push(id);
-        }
-    }
-    Ok(open)
+/// The move jobs that are not final, each with the parameters of its steps, except the jobs
+/// of the group `own`: the request's own jobs, which a retry under its idempotency key
+/// completes. Reads only the jobs that are not final.
+pub(super) fn open_moves(
+    view: &dyn ReadView,
+    own: Option<&GroupKey>,
+) -> IpamResult<Vec<(Job, Option<MoveStepParams>)>> {
+    let jobs = tenko_jobs::query::open_jobs(view, &[JobKind::from_static(super::MOVE_JOB)])?;
+    Ok(jobs
+        .into_iter()
+        .filter(|job| own.is_none() || job.spec.group.as_ref() != own)
+        .map(|job| {
+            let params = job
+                .spec
+                .steps
+                .first()
+                .and_then(|step| MoveStepParams::decode(&step.params.0).ok());
+            (job, params)
+        })
+        .collect())
 }
 
-/// The open move job among `open` whose targets hold `target`: `jobs.by_target` is asked
-/// first, so only the record of a hit is read.
+/// The open move of `address` or of another address on `interface`, and the address it
+/// moves. The step parameters name the interface in jobs of every version; a job whose
+/// parameters do not decode counts by its targets.
 pub(super) fn open_move(
-    view: &dyn ReadView,
-    open: &[JobId],
-    target: ObjectRef,
-) -> IpamResult<Option<JobId>> {
-    let kind = JobKind::from_static(super::MOVE_JOB);
-    for id in open {
-        if view
-            .get(BY_TARGET.name(), &BY_TARGET.key(&(target, *id)))?
-            .is_some()
-            && let Some((job, _)) = view.get_typed(&JOBS, id)?
-            && job.spec.kind == kind
-        {
-            return Ok(Some(*id));
-        }
-    }
-    Ok(None)
+    open: &[(Job, Option<MoveStepParams>)],
+    address: AddressId,
+    interface: Option<InterfaceId>,
+) -> Option<(JobId, Option<IpAddr>)> {
+    open.iter().find_map(|(job, params)| {
+        let hit = match params {
+            Some(params) => {
+                params.address == address || (interface.is_some() && params.interface == interface)
+            }
+            None => job.spec.targets.contains(&ObjectRef::from(address)),
+        };
+        hit.then(|| (job.id, params.as_ref().map(|params| params.old_ip)))
+    })
 }
 
 /// Refuses a candidate whose address or interface a move job that is not final moves:
 /// both would write the same port and the same addresses, and the later rollback of one
 /// would undo what the other confirmed. A canceled or rolled-back job is final.
-fn refuse_open_move(view: &dyn ReadView, open: &[JobId], candidate: &Candidate) -> IpamResult<()> {
-    let mut targets = vec![ObjectRef::from(candidate.address.id)];
-    targets.extend(candidate.address.interface.map(ObjectRef::from));
-    for target in targets {
-        if let Some(job) = open_move(view, open, target)? {
-            return Err(in_progress(candidate.requested, candidate.address.ip, job));
-        }
+fn refuse_open_move(
+    open: &[(Job, Option<MoveStepParams>)],
+    candidate: &Candidate,
+) -> IpamResult<()> {
+    match open_move(open, candidate.address.id, candidate.address.interface) {
+        Some((job, ip)) => Err(in_progress(
+            candidate.requested,
+            ip.unwrap_or(candidate.address.ip),
+            job,
+        )),
+        None => Ok(()),
     }
-    Ok(())
 }
 
-/// 409 `ipam.move.in_progress`: the object and the open job.
+/// 409 `ipam.move.in_progress`: the object as the request named it, the address the open
+/// job moves and that job.
 pub(super) fn in_progress(object: ObjectRef, ip: IpAddr, job: JobId) -> IpamError {
     IpamError::new(
         codes::IN_PROGRESS,
@@ -830,6 +845,31 @@ pub(super) fn in_progress(object: ObjectRef, ip: IpAddr, job: JobId) -> IpamErro
     .param("id", object.id)
     .param("ip", ip)
     .param("job", job)
+}
+
+/// What 409 `ipam.move.in_progress` tells a caller whose reads of jobs are limited: neither
+/// the open job, which it may not read, nor the address that job moves, which may be
+/// another address on the interface.
+pub(super) fn redact_in_progress(
+    error: IpamError,
+    guard: Option<&ScopeGuard>,
+    cx: &RequestCtx,
+) -> IpamError {
+    match guard {
+        Some(guard)
+            if error.is(codes::IN_PROGRESS)
+                && !guard
+                    .authorizer()
+                    .scope(&cx.principal, Action::Read, ObjectKind::Job)
+                    .is_all() =>
+        {
+            error.redacted(
+                "this address or another address on its interface is moving already; wait until that move ends, then preview the move again",
+                &["ip", "job"],
+            )
+        }
+        _ => error,
+    }
 }
 
 /// Refuses unmanaged and locked hosts.

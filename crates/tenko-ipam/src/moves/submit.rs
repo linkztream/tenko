@@ -23,7 +23,7 @@ use uuid::Uuid;
 use super::{
     JOB_TIMEOUT_SECS, MOVE_JOB, MoveItem, MoveJob, MovePreview, MoveRequest, MoveStepParams,
     MoveSubmitted, codes as move_codes, l2,
-    preview::{Computed, StepPlan, compute, finish},
+    preview::{Computed, StepPlan, compute, finish, redact_in_progress},
 };
 use crate::{
     command::{AddressInput, IpamCommand},
@@ -54,7 +54,8 @@ pub async fn preview_move(
     guard: Option<&ScopeGuard>,
 ) -> IpamResult<MovePreview> {
     let view = ipam.view(at_least).await?;
-    let base = compute(view.as_ref(), cx, &ipam.config(), request)?;
+    let base = compute(view.as_ref(), cx, &ipam.config(), request)
+        .map_err(|error| redact_in_progress(error, guard, cx))?;
     drop(view);
     check_items(guard, cx, &base.target, &base.items)?;
     let plans = l2::plan(
@@ -136,7 +137,8 @@ pub async fn submit_move(
         return replay(receipt, fingerprint);
     }
     let view = ipam.store().read(ReadConsistency::Linearizable).await?;
-    let base = compute(view.as_ref(), cx, &ipam.config(), request)?;
+    let base = compute(view.as_ref(), cx, &ipam.config(), request)
+        .map_err(|error| redact_in_progress(error, guard, cx))?;
     let mut fences = fences(view.as_ref(), cx, &base.items)?;
     drop(view);
     check_items(guard, cx, &base.target, &base.items)?;
@@ -204,7 +206,8 @@ pub async fn submit_move(
         let job_id = match ipam.jobs().submit_with(spec, cx, fence.into()).await {
             Ok(id) => id,
             Err(JobError::Store(StoreError::PreconditionFailed(_))) => {
-                return Err(lost_race(ipam, item).await);
+                let lost = lost_race(ipam, item, &group_key).await;
+                return Err(redact_in_progress(lost, guard, cx));
             }
             Err(error) => return Err(error.into()),
         };
@@ -277,9 +280,9 @@ fn fences(
 }
 
 /// Why the job of `item` lost on its fence: a move submitted meanwhile (409
-/// `ipam.move.in_progress` naming it), else a change of the address or the interface since
-/// the plan (409 `ipam.move.plan_changed`).
-async fn lost_race(ipam: &IpamService, item: &MoveItem) -> IpamError {
+/// `ipam.move.in_progress` naming it; never a job of the request's own group `own`), else a
+/// change of the address or the interface since the plan (409 `ipam.move.plan_changed`).
+async fn lost_race(ipam: &IpamService, item: &MoveItem, own: &GroupKey) -> IpamError {
     let changed = || {
         IpamError::new(
             move_codes::PLAN_CHANGED,
@@ -291,17 +294,15 @@ async fn lost_race(ipam: &IpamService, item: &MoveItem) -> IpamError {
     let Ok(view) = ipam.store().read(ReadConsistency::Linearizable).await else {
         return changed();
     };
-    let Ok(open) = super::preview::open_jobs(view.as_ref()) else {
+    let Ok(open) = super::preview::open_moves(view.as_ref(), Some(own)) else {
         return changed();
     };
-    let mut targets = vec![item.object];
-    targets.extend(item.interface.map(ObjectRef::from));
-    for target in targets {
-        if let Ok(Some(job)) = super::preview::open_move(view.as_ref(), &open, target) {
-            return super::preview::in_progress(item.requested, item.old_ip, job);
+    match super::preview::open_move(&open, AddressId::from(item.object.id), item.interface) {
+        Some((job, ip)) => {
+            super::preview::in_progress(item.requested, ip.unwrap_or(item.old_ip), job)
         }
+        None => changed(),
     }
-    changed()
 }
 
 /// The nudges of a move: the request's switch and `[dhcp.moves]` (ADR 0028).
@@ -385,7 +386,7 @@ fn replay(receipt: MoveReceipt, fingerprint: Digest) -> IpamResult<MoveSubmitted
 
 /// The group of a move: derived from the idempotency key when there is one, so a retried
 /// request lands in the same group.
-fn group_name(cx: &RequestCtx) -> String {
+pub(super) fn group_name(cx: &RequestCtx) -> String {
     let id = match &cx.idempotency {
         Some(key) => {
             let mut hasher = Sha256::new();
@@ -455,9 +456,6 @@ fn job_spec(
     if let Some(host) = item.host {
         targets.push(host.into());
     }
-    // A second move of another address on the same interface is refused while this job is
-    // open: both would change the same port.
-    targets.extend(item.interface.map(ObjectRef::from));
     targets.push(preview.target.prefix.into());
     if item.l2.automatic()
         && let Some(connector) = item.l2.connector_id()
