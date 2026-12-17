@@ -883,11 +883,12 @@ impl tenko_core::Authorizer for Narrowed {
 
 /// A person with `dhcp.write` on scope A of the window only reverts A's record: refused 403
 /// as for a scope without rights, nothing written, and the answer names nothing of scope B,
-/// also when B's job has not ended (409 without the check) or B's network has no prefix (404
-/// without it). With the right on B as well, the same request is accepted.
+/// also when B's job has not ended (409 without the check), B's network has no prefix (404
+/// without it), or B is not a record of the window but a target of A's job. With the right
+/// on B as well, the same request is accepted.
 #[tokio::test]
 async fn a_person_without_the_right_on_every_scope_of_the_window_is_refused() {
-    for case in ["both silencing", "window job", "no prefix"] {
+    for case in ["both silencing", "window job", "no prefix", "a target"] {
         let denied = Arc::new(std::sync::Mutex::new(Vec::new()));
         let held = Arc::clone(&denied);
         let world = World::over(2, move |inner| {
@@ -915,6 +916,9 @@ async fn a_person_without_the_right_on_every_scope_of_the_window_is_refused() {
             .expect("the job")
             .0;
         job.spec.targets = vec![world.prefix(0).await];
+        if case == "a target" {
+            job.spec.targets.push(world.prefix(1).await);
+        }
         world
             .write(|batch| {
                 batch.put_typed(&JOBS, &ended, &job).expect("encode");
@@ -935,7 +939,11 @@ async fn a_person_without_the_right_on_every_scope_of_the_window_is_refused() {
             "no prefix" => b.scope = "203.0.113.0/24".parse().expect("a network"),
             _ => {}
         }
-        world.put_records(&[&a, &b]).await;
+        if case == "a target" {
+            world.put_records(&[&a]).await;
+        } else {
+            world.put_records(&[&a, &b]).await;
+        }
         let prefix_b = world.prefix(1).await;
         let scope_b = tenko_core::ObjectRef::new(tenko_core::ObjectKind::DhcpScope, prefix_b.id);
         // A scope without a prefix is reached by no grant: only a global right covers it.
