@@ -728,14 +728,9 @@ mod tests {
             "the start wrote nothing"
         );
         fs::remove_dir_all(&block).expect("unblock");
-        let waited = std::time::Instant::now();
-        while on_disk() != State::Confirmed {
-            assert!(
-                waited.elapsed() < Duration::from_secs(10),
-                "the watchdog wrote it"
-            );
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        tenko_core::testing::wait_until("the watchdog writes the confirmation", || {
+            on_disk() == State::Confirmed
+        });
         assert!(refuse_takeover_start(&data, &new, Some(&probation)).is_ok());
         // The restart that follows keeps the new version.
         assert!(matches!(
