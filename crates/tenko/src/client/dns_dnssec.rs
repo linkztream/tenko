@@ -24,6 +24,8 @@ use std::fmt::Write as _;
 use clap::{Args, Subcommand, ValueEnum};
 use serde_json::{Map, Value, json};
 
+use tenko_api::client::Client;
+
 use super::{ZoneRefArgs, key, resolve_zone, revision, text, zone_path};
 use crate::client::{ClientOpts, Failure, Output, Target, table};
 
@@ -380,6 +382,7 @@ async fn confirm(target: &Target, args: &ConfirmArgs) -> Result<Output, Failure>
         Some(note) => json!({ "note": note }),
         None => json!({}),
     };
+    let undo = rolls_back(&client, &zone).await;
     let answer: Value = client
         .post(
             &format!("{}/dnssec/rollover/confirm", zone_path(&zone)),
@@ -390,24 +393,49 @@ async fn confirm(target: &Target, args: &ConfirmArgs) -> Result<Output, Failure>
     if target.json {
         return Ok(Output::json(&answer));
     }
-    Ok(Output::text(confirmed(text(&zone, &["name"]), &answer)))
+    Ok(Output::text(confirmed(
+        text(&zone, &["name"]),
+        undo,
+        &answer,
+    )))
 }
 
-/// What a confirmation did, read from the state of the job it answers: the rollover goes
-/// on, or its rollback goes on or has ended.
-fn confirmed(zone: &str, job: &Value) -> String {
+/// Whether the zone's rollover rolls back before the confirmation: then the route completes
+/// the undo task. Read before the call, since a forward confirmation whose next step fails
+/// at once answers a job that already rolls back. A read that fails counts as forward; the
+/// route decides.
+async fn rolls_back(client: &Client, zone: &Value) -> bool {
+    let Ok(signing) = client
+        .get::<Value>(&format!("{}/dnssec", zone_path(zone)))
+        .await
+    else {
+        return false;
+    };
+    let job = text(&signing, &["rollover_job"]);
+    !job.is_empty()
+        && client
+            .get::<Value>(&format!("/jobs/{job}"))
+            .await
+            .is_ok_and(|detail| text(&detail, &["job", "state"]) == "rolling_back")
+}
+
+/// What a confirmation did: with `undo`, the undo task, whose rollback goes on or has ended
+/// as the answered job's state says; otherwise the DS, and the rollover goes on.
+fn confirmed(zone: &str, undo: bool, job: &Value) -> String {
     let id = text(job, &["id"]);
+    if !undo {
+        return format!(
+            "confirmed the DS at the parent of zone {zone}; the rollover goes on as job {id}\n"
+        );
+    }
     match text(job, &["state"]) {
         "rolling_back" => format!(
             "confirmed the undo task at the parent of zone {zone}; the rollback goes on as job \
              {id}\n"
         ),
-        state @ ("rolled_back" | "canceled" | "failed") => format!(
+        state => format!(
             "confirmed the undo task at the parent of zone {zone}; the rollback of job {id} has \
              ended: {state}\n"
-        ),
-        _ => format!(
-            "confirmed the DS at the parent of zone {zone}; the rollover goes on as job {id}\n"
         ),
     }
 }
@@ -418,28 +446,35 @@ mod tests {
 
     use super::confirmed;
 
-    /// The line names what was confirmed: the rollover goes on, or its rollback does or has
-    /// ended.
+    /// The line names what was confirmed, from the state before the call: the DS, whatever
+    /// state the answered job is in (a step after it may fail at once and roll it back), or
+    /// the undo task, whose rollback goes on or has ended.
     #[test]
     fn a_confirmation_says_whether_the_rollover_or_its_rollback_goes_on() {
         let job =
             |state: &str| json!({"id": "0192a000-0000-7000-8000-000000000001", "state": state});
-        for state in ["running", "queued", "waiting"] {
+        for state in [
+            "running",
+            "queued",
+            "waiting",
+            "rolling_back",
+            "rolled_back",
+        ] {
             assert_eq!(
-                confirmed("example.test", &job(state)),
+                confirmed("example.test", false, &job(state)),
                 "confirmed the DS at the parent of zone example.test; the rollover goes on as \
                  job 0192a000-0000-7000-8000-000000000001\n",
                 "{state}"
             );
         }
         assert_eq!(
-            confirmed("example.test", &job("rolling_back")),
+            confirmed("example.test", true, &job("rolling_back")),
             "confirmed the undo task at the parent of zone example.test; the rollback goes on \
              as job 0192a000-0000-7000-8000-000000000001\n"
         );
         for state in ["rolled_back", "canceled", "failed"] {
             assert_eq!(
-                confirmed("example.test", &job(state)),
+                confirmed("example.test", true, &job(state)),
                 format!(
                     "confirmed the undo task at the parent of zone example.test; the rollback \
                      of job 0192a000-0000-7000-8000-000000000001 has ended: {state}\n"
