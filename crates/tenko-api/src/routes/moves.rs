@@ -6,7 +6,7 @@
 //! | Endpoint | Success | Errors |
 //! |---|---|---|
 //! | `POST /moves?dry_run=true` | 200 [`MovePreview`] | 400, 403, 404, 409, 422, 423 |
-//! | `POST /moves` | 202 [`MoveSubmitted`]: one job per moved address in one job group | 400, 403, 404, 409 `ipam.plan.unacknowledged` or `ipam.move.plan_changed`, 422, 423, 503 |
+//! | `POST /moves` | 202 [`MoveSubmitted`]: one job per moved address in one job group | 400, 403, 404, 409 `ipam.plan.unacknowledged`, `ipam.move.plan_changed` or `ipam.move.in_progress`, 422, 423, 503 |
 //!
 //! The preview lists per address the old and new address, whether the host part stays and
 //! why not, the DNS change, the L2 step (`l2`: a port profile on a switch port or a
@@ -92,7 +92,7 @@ struct MoveParams {
         (status = 400, description = "Invalid request (`ipam.move.invalid_request`, `sys.invalid_request`, `sys.invalid_query`)", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 403, description = "Not allowed", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 404, description = "An object or the target does not exist (`ipam.not_found`)", body = ProblemDetails, content_type = "application/problem+json"),
-        (status = 409, description = "A warning needs an acknowledgment (`ipam.plan.unacknowledged`), the plan differs from the confirmed preview (`ipam.move.plan_changed`), the target is full (`ipam.address.full`) or an object is deleted (`ipam.object_deleted`)", body = ProblemDetails, content_type = "application/problem+json"),
+        (status = 409, description = "A warning needs an acknowledgment (`ipam.plan.unacknowledged`), the plan differs from the confirmed preview (`ipam.move.plan_changed`), a move of an address or its interface is not final yet (`ipam.move.in_progress`), the target is full (`ipam.address.full`) or an object is deleted (`ipam.object_deleted`)", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 422, description = "An object cannot move (`ipam.move.unmanaged`, `ipam.move.nothing_to_move`, `ipam.move.already_in_target`, `ipam.move.family_mismatch`, `ipam.move.unsupported_object`, `ipam.move.target_not_network`), or the idempotency key was used for another move (`ipam.idempotency_mismatch`)", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 423, description = "A host is locked (`ipam.host.locked`)", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 503, description = "IPAM or the job engine is not configured (`ipam.unavailable`, `ipam.move.no_engine`)", body = ProblemDetails, content_type = "application/problem+json")

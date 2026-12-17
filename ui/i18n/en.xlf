@@ -10354,6 +10354,9 @@
       <unit id="errors.ipam.move.plan_changed">
         <segment><source>The move would now do something else than the preview you confirmed. Check the new preview and start again.</source></segment>
       </unit>
+      <unit id="errors.ipam.move.in_progress">
+        <segment><source>A move of this device has not ended yet. Wait until its job ends, or cancel it, and preview the move again.</source></segment>
+      </unit>
       <unit id="errors.ipam.move.l2_changed">
         <segment><source>The device or its switch port changed on the network controller after the move was started, so nothing was written. Preview the move again.</source></segment>
       </unit>

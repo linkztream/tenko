@@ -47979,7 +47979,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
-            /** @description A warning needs an acknowledgment (`ipam.plan.unacknowledged`), the plan differs from the confirmed preview (`ipam.move.plan_changed`), the target is full (`ipam.address.full`) or an object is deleted (`ipam.object_deleted`) */
+            /** @description A warning needs an acknowledgment (`ipam.plan.unacknowledged`), the plan differs from the confirmed preview (`ipam.move.plan_changed`), a move of an address or its interface is not final yet (`ipam.move.in_progress`), the target is full (`ipam.address.full`) or an object is deleted (`ipam.object_deleted`) */
             409: {
                 headers: {
                     [name: string]: unknown;

@@ -174,6 +174,27 @@ pub trait JobSink: Send + Sync + 'static {
         )))))
     }
 
+    /// [`submit`](Self::submit) with the caller's preconditions and writes in the same
+    /// batch as the new job: when a precondition fails, no job is created.
+    ///
+    /// # Errors
+    ///
+    /// The engine's errors, a failed precondition as [`JobError::Store`]; without an
+    /// engine, `ipam.move.no_engine` (503).
+    async fn submit_with(
+        &self,
+        spec: JobSpec,
+        cx: &RequestCtx,
+        writes: tenko_jobs::StagedWrite,
+    ) -> Result<JobId, JobError> {
+        let _ = (spec, cx, writes);
+        Err(JobError::Step(StepError::Coded(Box::new(CodedError::new(
+            crate::moves::codes::NO_ENGINE,
+            503,
+            "background jobs need the job engine, which this server does not run",
+        )))))
+    }
+
     /// Hands an observation to the jobs that wait for one (`AddressSeen`,
     /// `LeaseInPrefix`); the reconciler calls it for every address it ingests (WP2.4).
     /// Without an engine nothing waits, so nothing happens.
@@ -237,6 +258,15 @@ impl JobSink for tenko_jobs::JobEngine {
 
     async fn submit(&self, spec: JobSpec, cx: &RequestCtx) -> Result<JobId, JobError> {
         tenko_jobs::JobEngine::submit(self, spec, cx).await
+    }
+
+    async fn submit_with(
+        &self,
+        spec: JobSpec,
+        cx: &RequestCtx,
+        writes: tenko_jobs::StagedWrite,
+    ) -> Result<JobId, JobError> {
+        tenko_jobs::JobEngine::submit_with(self, spec, cx, writes).await
     }
 
     async fn on_observation(&self, observation: &tenko_core::observe::Observation) {

@@ -10,12 +10,12 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use tenko_core::{
-    CodedError, IdempotencyKey, MessageKey, ObjectRef, RequestCtx, Revision,
+    AddressId, CodedError, IdempotencyKey, MessageKey, ObjectRef, RequestCtx, Revision,
     audit::Digest,
     codec::{canonical_sha256, to_cbor},
     serde_util::{HexBytes, to_hex},
 };
-use tenko_jobs::{GroupKey, JobKind, JobSpec, StepKind, StepSpec};
+use tenko_jobs::{GroupKey, JobError, JobKind, JobSpec, StepKind, StepSpec};
 use tenko_store::{ReadConsistency, ReadViewExt, StoreError, WriteBatch};
 use utoipa::ToSchema;
 use uuid::Uuid;
@@ -30,7 +30,7 @@ use crate::{
     error::{IpamError, IpamResult, codes},
     scope::ScopeGuard,
     service::IpamService,
-    tables::MOVE_RECEIPTS,
+    tables::{ADDRESSES, INTERFACES, MOVE_RECEIPTS},
     vlan::controllers::{ControllerInfo, Controllers},
 };
 
@@ -137,6 +137,7 @@ pub async fn submit_move(
     }
     let view = ipam.store().read(ReadConsistency::Linearizable).await?;
     let base = compute(view.as_ref(), cx, &ipam.config(), request)?;
+    let mut fences = fences(view.as_ref(), cx, &base.items)?;
     drop(view);
     check_items(guard, cx, &base.target, &base.items)?;
     let plans = l2::plan(
@@ -199,7 +200,14 @@ pub async fn submit_move(
             cx,
             index,
         )?;
-        let job_id = ipam.jobs().submit(spec, cx).await?;
+        let fence = std::mem::replace(&mut fences[index], WriteBatch::for_request(cx));
+        let job_id = match ipam.jobs().submit_with(spec, cx, fence.into()).await {
+            Ok(id) => id,
+            Err(JobError::Store(StoreError::PreconditionFailed(_))) => {
+                return Err(lost_race(ipam, item).await);
+            }
+            Err(error) => return Err(error.into()),
+        };
         jobs.push(MoveJob {
             object: item.object,
             job_id,
@@ -236,6 +244,64 @@ pub async fn submit_move(
         }
     }
     Ok(submitted)
+}
+
+/// The fence of each item's job: its address row, and its interface row unless an earlier
+/// item of the move has it, expected at the revision `view` read and written again
+/// unchanged in the batch of the job. Every move job writes them, so of two submits that
+/// both found no open move of the address or the interface only the first job commits.
+fn fences(
+    view: &dyn tenko_store::ReadView,
+    cx: &RequestCtx,
+    items: &[MoveItem],
+) -> IpamResult<Vec<WriteBatch>> {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let mut batch = WriteBatch::for_request(cx);
+        let address = AddressId::from(item.object.id);
+        if let Some((row, revision)) = view.get_typed(&ADDRESSES, &address)? {
+            batch.expect_typed(&ADDRESSES, &address, Some(revision));
+            batch.put_typed(&ADDRESSES, &address, &row)?;
+        }
+        if let Some(interface) = item.interface
+            && seen.insert(interface)
+            && let Some((row, revision)) = view.get_typed(&INTERFACES, &interface)?
+        {
+            batch.expect_typed(&INTERFACES, &interface, Some(revision));
+            batch.put_typed(&INTERFACES, &interface, &row)?;
+        }
+        out.push(batch);
+    }
+    Ok(out)
+}
+
+/// Why the job of `item` lost on its fence: a move submitted meanwhile (409
+/// `ipam.move.in_progress` naming it), else a change of the address or the interface since
+/// the plan (409 `ipam.move.plan_changed`).
+async fn lost_race(ipam: &IpamService, item: &MoveItem) -> IpamError {
+    let changed = || {
+        IpamError::new(
+            move_codes::PLAN_CHANGED,
+            409,
+            "the address or its interface changed while the move was submitted; preview it again",
+        )
+        .titled("The move changed")
+    };
+    let Ok(view) = ipam.store().read(ReadConsistency::Linearizable).await else {
+        return changed();
+    };
+    let Ok(open) = super::preview::open_jobs(view.as_ref()) else {
+        return changed();
+    };
+    let mut targets = vec![item.object];
+    targets.extend(item.interface.map(ObjectRef::from));
+    for target in targets {
+        if let Ok(Some(job)) = super::preview::open_move(view.as_ref(), &open, target) {
+            return super::preview::in_progress(item.requested, item.old_ip, job);
+        }
+    }
+    changed()
 }
 
 /// The nudges of a move: the request's switch and `[dhcp.moves]` (ADR 0028).
@@ -389,6 +455,9 @@ fn job_spec(
     if let Some(host) = item.host {
         targets.push(host.into());
     }
+    // A second move of another address on the same interface is refused while this job is
+    // open: both would change the same port.
+    targets.extend(item.interface.map(ObjectRef::from));
     targets.push(preview.target.prefix.into());
     if item.l2.automatic()
         && let Some(connector) = item.l2.connector_id()

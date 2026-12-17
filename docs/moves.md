@@ -40,6 +40,8 @@ The web UI shows the L2 action in the "Network change" column, and the diff and 
 
 **What was previewed is what runs.** A submit (`POST /api/v1/moves` without `dry_run`) computes the plan again from a fresh read of the store and of the controllers; it never takes the client's copy. The fingerprint covers what would run: per item the address, the new address, the step kinds and the L2 decision with its change and diff. The identifiers of the new addresses and the read times are left out. A submit that names `expect_fingerprint` starts nothing and answers 409 `ipam.move.plan_changed` when its plan differs from the confirmed preview. The UI then shows the new preview to confirm. A submit also refuses while a warning that needs an acknowledgment is not listed in `acknowledge` (409 `ipam.plan.unacknowledged`).
 
+**One move at a time per device.** While a move job that is not final (queued, running, waiting or rolling back) moves an address, or another address on the same interface, the preview and the submit of a move that names it refuse with 409 `ipam.move.in_progress`. The error names the object as the request named it (`kind`, `id`), the address (`ip`) and the open job (`job`). Two moves of one device would write the same port, and the later rollback of one would undo what the other confirmed. In a bulk move one such device refuses the whole request, as a device that cannot move does. A job that ended (succeeded, rolled back, canceled or failed) no longer refuses. Every move job writes its address and its interface again, unchanged, in the batch that creates it. Of two submits that both found no open move, only the first job commits: the later one answers 409 `ipam.move.in_progress` naming the job that won, or 409 `ipam.move.plan_changed` when somebody changed the address or the interface meanwhile. In a bulk move that loses such a race, the jobs of the devices before the refused one are already started.
+
 ## 3 The L2 step
 
 ### 3.1 Finding the device
@@ -293,6 +295,7 @@ The jobs of one move form one job group whose limit is the move's parallelism: 4
 | `ipam.host.locked` | 423 | A host is locked |
 | `ipam.plan.unacknowledged` | 409 | A warning needs an acknowledgment (`ipam.move.dns_collision`, `ipam.move.l2_refused`, `ipam.move.controller_unavailable`, ...) |
 | `ipam.move.plan_changed` | 409 | The plan differs from the confirmed preview (`expect_fingerprint`) |
+| `ipam.move.in_progress` | 409 | A move job that is not final moves the address or another address on its interface (`job` names it) |
 | `ipam.move.l2_changed` | 409 | The job's controller step found the device or its port changed since the submit (a step error, the job rolls back) |
 | `ipam.move.dns_collision` | 409 | The automatic DNS step found the name's RRset or a PTR it needs held by another origin (a step error, the job rolls back) |
 | `ipam.move.dns_failed` | 409 | The automatic DNS step could not write (`cause` names the zone service's code; the job rolls back) |

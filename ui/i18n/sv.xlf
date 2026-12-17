@@ -10354,6 +10354,9 @@
       <unit id="errors.ipam.move.plan_changed">
         <segment><source>The move would now do something else than the preview you confirmed. Check the new preview and start again.</source><target>Flytten skulle nu göra något annat än förhandsvisningen du bekräftade. Granska den nya förhandsvisningen och starta igen.</target></segment>
       </unit>
+      <unit id="errors.ipam.move.in_progress">
+        <segment><source>A move of this device has not ended yet. Wait until its job ends, or cancel it, and preview the move again.</source><target>En flytt av den här enheten har inte avslutats än. Vänta tills dess jobb är klart, eller avbryt det, och förhandsgranska flytten igen.</target></segment>
+      </unit>
       <unit id="errors.ipam.move.l2_changed">
         <segment><source>The device or its switch port changed on the network controller after the move was started, so nothing was written. Preview the move again.</source><target>Enheten eller dess switchport ändrades i nätverkskontrollern efter att flytten startade, så inget skrevs. Förhandsgranska flytten igen.</target></segment>
       </unit>

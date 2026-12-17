@@ -4738,6 +4738,7 @@ export type MessageKey =
   | "errors.ipam.job.failed"
   | "errors.ipam.move.controller_unavailable"
   | "errors.ipam.move.host_part_taken"
+  | "errors.ipam.move.in_progress"
   | "errors.ipam.move.l2_changed"
   | "errors.ipam.move.l2_refused"
   | "errors.ipam.move.plan_changed"
@@ -15229,6 +15230,7 @@ export const messageKeys: readonly MessageKey[] = [
   "errors.ipam.job.failed",
   "errors.ipam.move.controller_unavailable",
   "errors.ipam.move.host_part_taken",
+  "errors.ipam.move.in_progress",
   "errors.ipam.move.l2_changed",
   "errors.ipam.move.l2_refused",
   "errors.ipam.move.plan_changed",

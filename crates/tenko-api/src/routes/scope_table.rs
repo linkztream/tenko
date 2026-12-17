@@ -1676,8 +1676,13 @@ async fn events_carry_nothing_from_outside_the_scope() {
 
 #[tokio::test]
 async fn a_scoped_operator_reads_its_own_move_job_even_after_its_target_is_deleted() {
-    let lab = Lab::new().await;
-    let (free_in, network_in) = (lab.id("free_in"), lab.id("network_in"));
+    let mut lab = Lab::new().await;
+    // An address of its own: the lab's move of `free_in` is still open, and a second move
+    // of an address whose move is open is refused.
+    let free_in = lab
+        .create("free_in_2", "/addresses", json!({ "ip": "192.0.2.21" }))
+        .await;
+    let network_in = lab.id("network_in");
     let submitted = lab
         .call(
             "POST",

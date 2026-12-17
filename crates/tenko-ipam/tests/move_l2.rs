@@ -951,7 +951,12 @@ struct Landing {
     memory: MemoryControllers,
     clock: Arc<MockClock>,
     then: Arc<std::sync::Mutex<Option<Then>>>,
+    /// Runs once before the next read of the attachments, as another request would.
+    meanwhile: Arc<std::sync::Mutex<Option<Meanwhile>>>,
 }
+
+/// What another request does while a submit reads the controller.
+type Meanwhile = futures::future::BoxFuture<'static, ()>;
 
 impl NetworkControllers for Landing {
     fn controllers(&self) -> PortFuture<'_, Vec<ControllerInfo>> {
@@ -997,7 +1002,13 @@ impl NetworkControllers for Landing {
         connector: ConnectorId,
         on_behalf_of: Option<tenko_core::UserId>,
     ) -> PortFuture<'_, ControllerAttachments> {
-        self.memory.attachments(connector, on_behalf_of)
+        let meanwhile = self.meanwhile.lock().expect("meanwhile").take();
+        Box::pin(async move {
+            if let Some(meanwhile) = meanwhile {
+                meanwhile.await;
+            }
+            self.memory.attachments(connector, on_behalf_of).await
+        })
     }
 
     fn plan_attachment<'a>(
@@ -1057,11 +1068,42 @@ impl NetworkControllers for Landing {
 impl World {
     /// Puts [`Landing`] behind the slot: the next attachment write lands, then `then`.
     fn land_then(&self, then: Then) {
+        self.landing(Some(then), None);
+    }
+
+    fn landing(&self, then: Option<Then>, meanwhile: Option<Meanwhile>) {
         self.slot.set(Landing {
             memory: self.memory.clone(),
             clock: Arc::clone(&self.clock),
-            then: Arc::new(std::sync::Mutex::new(Some(then))),
+            then: Arc::new(std::sync::Mutex::new(then)),
+            meanwhile: Arc::new(std::sync::Mutex::new(meanwhile)),
         });
+    }
+
+    /// Submits `request` while the next submit reads the controller, between its read of
+    /// the store and its jobs; the answer of that inner submit.
+    #[allow(clippy::result_large_err)] // The authorization callback answers the port's coded error.
+    fn submit_meanwhile(
+        &self,
+        request: &MoveRequest,
+    ) -> Arc<std::sync::Mutex<Option<IpamResult<MoveSubmitted>>>> {
+        let answer = Arc::new(std::sync::Mutex::new(None));
+        let (service, slot, request, out) = (
+            Arc::clone(&self.service),
+            Arc::clone(&self.slot),
+            request.clone(),
+            Arc::clone(&answer),
+        );
+        self.landing(
+            None,
+            Some(Box::pin(async move {
+                let submitted =
+                    moves::submit_move(&service, &slot, &request, &person(), &|_| Ok(()), None)
+                        .await;
+                *out.lock().expect("answer") = Some(submitted);
+            })),
+        );
+        answer
     }
 }
 
@@ -1225,6 +1267,110 @@ async fn a_write_cut_off_without_a_way_back_leaves_an_undo_task() {
         UNDO_TASK
     );
     assert_eq!(world.port(8).profile.as_deref(), Some("prof-iot"));
+}
+
+/// Asserts 409 `ipam.move.in_progress` naming `object` and the open `job`.
+#[track_caller]
+fn assert_in_progress(error: &tenko_ipam::IpamError, object: ObjectRef, job: JobId) {
+    let coded = tenko_core::Coded::to_coded_error(error);
+    assert_eq!(coded.code, moves::codes::IN_PROGRESS, "{coded:?}");
+    assert_eq!(coded.status, 409);
+    assert_eq!(coded.params.get("job"), Some(&job.to_string()));
+    assert_eq!(coded.params.get("id"), Some(&object.id.to_string()));
+    assert_eq!(coded.params.get("kind"), Some(&object.kind.to_string()));
+}
+
+/// A device whose move job is not final cannot move again: the preview and the submit say
+/// which job holds it. Once that job rolled back, it moves again.
+#[tokio::test]
+async fn a_second_move_while_the_first_is_open_is_refused_until_it_ends() {
+    let world = World::new().await;
+    let tv = world.wired(11, 2).await;
+    let request = world.request(&[tv.host]);
+    let first = world.submit(&request).await.jobs[0].job_id;
+    assert_eq!(world.drive(first).await.state, JobState::Waiting);
+
+    let preview = moves::preview_move(&world.service, &world.slot, &request, &person(), None, None)
+        .await
+        .expect_err("the preview names the open move");
+    assert_in_progress(&preview, ObjectRef::from(tv.host), first);
+    let submit = world.try_submit(&request).await.expect_err("refused");
+    assert_in_progress(&submit, ObjectRef::from(tv.host), first);
+    assert_eq!(world.move_jobs().await, 1, "no second job");
+
+    world.clock.advance(Duration::from_secs(301));
+    assert_eq!(world.drive(first).await.state, JobState::RolledBack);
+    let second = world.submit(&request).await.jobs[0].job_id;
+    assert_eq!(world.drive(second).await.state, JobState::Waiting);
+}
+
+/// Another address on the interface of an open move is refused too: both would change the
+/// same port. A canceled job no longer holds it.
+#[tokio::test]
+async fn another_address_on_the_interface_of_an_open_move_is_refused() {
+    let world = World::new().await;
+    let tv = world.wired(11, 2).await;
+    let interface = world
+        .address_at(&tv.old_ip)
+        .await
+        .and_then(|a| a.interface)
+        .expect("interface");
+    let mut second = address(None, "203.0.113.50");
+    second.interface = Some(interface);
+    let second_id = second.id.expect("id");
+    run(&world.service, vec![IpamCommand::CreateAddress(second)]).await;
+    let old = world.address_at(&tv.old_ip).await.expect("old");
+    let only = |id| MoveRequest {
+        objects: vec![ObjectRef::from(id)],
+        ..world.request(&[])
+    };
+    let first = world.submit(&only(old.id)).await.jobs[0].job_id;
+
+    let error = world
+        .try_submit(&only(second_id))
+        .await
+        .expect_err("refused");
+    assert_in_progress(&error, ObjectRef::from(second_id), first);
+
+    world.engine.cancel(first, &person()).await.expect("cancel");
+    assert_eq!(world.drive(first).await.state, JobState::Canceled);
+    world.submit(&only(second_id)).await;
+}
+
+/// In a bulk move one device with an open move refuses the whole request and names that
+/// device and its job, as a device that cannot move does.
+#[tokio::test]
+async fn a_bulk_move_with_one_device_whose_move_is_open_names_it() {
+    let world = World::new().await;
+    let a = world.wired(21, 2).await;
+    let b = world.wired(22, 3).await;
+    let first = world.submit(&world.request(&[b.host])).await.jobs[0].job_id;
+    let error = world
+        .try_submit(&world.request(&[a.host, b.host]))
+        .await
+        .expect_err("refused");
+    assert_in_progress(&error, ObjectRef::from(b.host), first);
+    assert_eq!(world.move_jobs().await, 1);
+}
+
+/// Two submits that both found no open move: the job of the later one loses on the address
+/// row that every move job writes again, and its answer names the job that won.
+#[tokio::test]
+async fn two_submits_at_once_start_one_move() {
+    let world = World::new().await;
+    let tv = world.wired(11, 2).await;
+    let request = world.request(&[tv.host]);
+    let inner = world.submit_meanwhile(&request);
+    let outer = world.try_submit(&request).await;
+    let won = inner
+        .lock()
+        .expect("answer")
+        .take()
+        .expect("the inner submit ran")
+        .expect("the inner submit started the move");
+    let error = outer.expect_err("the outer submit lost");
+    assert_in_progress(&error, ObjectRef::from(tv.host), won.jobs[0].job_id);
+    assert_eq!(world.move_jobs().await, 1);
 }
 
 #[tokio::test]
@@ -1461,6 +1607,12 @@ async fn the_same_plan_has_the_same_fingerprint_and_a_submit_with_it_starts_the_
     assert_ne!(first.fingerprint, "");
     assert_eq!(first.fingerprint, second.fingerprint);
 
+    // A different request has another plan (previewed before the submit: once the move is
+    // open, a request that names the device again is refused).
+    let other = world.wired(12, 3).await;
+    let both = world.preview(&world.request(&[tv.host, other.host])).await;
+    assert_ne!(both.fingerprint, first.fingerprint);
+
     let confirmed = MoveRequest {
         expect_fingerprint: Some(first.fingerprint.clone()),
         ..request.clone()
@@ -1468,11 +1620,6 @@ async fn the_same_plan_has_the_same_fingerprint_and_a_submit_with_it_starts_the_
     let submitted = world.submit(&confirmed).await;
     assert_eq!(submitted.jobs.len(), 1);
     assert_eq!(world.move_jobs().await, 1);
-
-    // A different request has another plan.
-    let other = world.wired(12, 3).await;
-    let both = world.preview(&world.request(&[tv.host, other.host])).await;
-    assert_ne!(both.fingerprint, first.fingerprint);
 }
 
 #[tokio::test]

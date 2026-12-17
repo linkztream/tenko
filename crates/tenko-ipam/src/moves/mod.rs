@@ -217,6 +217,8 @@ pub mod codes {
     pub const DNS_FAILED: &str = "ipam.move.dns_failed";
     /// The plan differs from the confirmed preview (`expect_fingerprint`) (409).
     pub const PLAN_CHANGED: &str = "ipam.move.plan_changed";
+    /// A move job that is not final moves the address or its interface already (409).
+    pub const IN_PROGRESS: &str = "ipam.move.in_progress";
     /// The L2 step found the device or its port changed since the submit (409).
     pub const L2_CHANGED: &str = "ipam.move.l2_changed";
     /// Warning (needs acknowledgment): a guardrail refuses the L2 change of a device, so a
