@@ -23912,7 +23912,12 @@ export interface components {
             items: components["schemas"]["SkippedRow"][];
             /** @description The cursor of the next page; null on the last page. */
             next_cursor?: string | null;
-            /** @description The items whose cause is missing, in the whole window; a `code` filter does not list them. */
+            /**
+             * @description The items whose cause is missing, in the whole window; a `code` filter does not list them.
+             *     An adoption output or a job record that does not decode is not counted: the run's view
+             *     (`GET /migrate/runs/{id}`) shows the first as `skipped.by_code` null and the second as
+             *     a `takeover` entry in the state `missing`.
+             */
             unknown: number;
         };
         /** @description One item a window's adoption skipped. */
@@ -26461,8 +26466,9 @@ export interface components {
             /** @description The network step. */
             controller: components["schemas"]["ControllerPreview"];
             /**
-             * @description Fingerprint of what would run: the VLAN, the network, the controller and its mode,
-             *     the step kinds and the diff. A submit with it as `expect_fingerprint` runs this plan
+             * @description Fingerprint of the request (without `acknowledge` and `expect_fingerprint`) and of
+             *     what would run: the VLAN, the network, the controller and its mode, the step kinds and
+             *     the diff. A submit of the same request with it as `expect_fingerprint` runs this plan
              *     or nothing.
              */
             fingerprint?: string;
@@ -29369,7 +29375,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
-            /** @description Not deleted, or a conflict (`ipam.not_deleted`, `ipam.name_taken`, `ipam.address.duplicate`, `ipam.prefix.overlap`) */
+            /** @description Not deleted, or a conflict (`ipam.not_deleted`, `ipam.name_taken`, `ipam.address.duplicate`, `ipam.prefix.overlap`, or a DHCP pool of a scope that a takeover holds: `migrate.takeover.running`) */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -43602,7 +43608,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
-            /** @description Not deleted, or a conflict (`ipam.not_deleted`, `ipam.name_taken`, `ipam.address.duplicate`, `ipam.prefix.overlap`) */
+            /** @description Not deleted, or a conflict (`ipam.not_deleted`, `ipam.name_taken`, `ipam.address.duplicate`, `ipam.prefix.overlap`, or a DHCP pool of a scope that a takeover holds: `migrate.takeover.running`) */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -45637,7 +45643,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
-            /** @description Not deleted, or a conflict (`ipam.not_deleted`, `ipam.name_taken`, `ipam.address.duplicate`, `ipam.prefix.overlap`) */
+            /** @description Not deleted, or a conflict (`ipam.not_deleted`, `ipam.name_taken`, `ipam.address.duplicate`, `ipam.prefix.overlap`, or a DHCP pool of a scope that a takeover holds: `migrate.takeover.running`) */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -46720,7 +46726,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
-            /** @description The scope is not ready, `detail` saying what to do: open loss entries (`migrate.takeover.losses`, `params.scope`, `params.count`), a diff row, a value of the snapshot or a change by someone else that the prepare does not take (`migrate.takeover.diff`, `params.item`), the run's scope switched on (`migrate.takeover.scope_enabled`, `params.item`); a prefix or a network not the run's at, around or inside the network (`ipam.prefix.overlap`), a scope not the run's on its prefix (`dhcp.scope.exists`), or a write the IPAM or DHCP rules refuse. A takeover holds the scope: `migrate.takeover.running`, `params.reason` (`job`: an open takeover, revert or restore job; `silencing`; `reverted`) and `params.scope`; nothing is written. */
+            /** @description The scope is not ready, `detail` saying what to do: open loss entries (`migrate.takeover.losses`, `params.scope`, `params.count`), a diff row, a value of the snapshot or a change by someone else that the prepare does not take (`migrate.takeover.diff`, `params.item`), the run's scope switched on (`migrate.takeover.scope_enabled`, `params.item`); a prefix or a network not the run's at, around or inside the network (`ipam.prefix.overlap`), a scope not the run's on its prefix (`dhcp.scope.exists`), or a write the IPAM or DHCP rules refuse. A takeover holds the scope: `migrate.takeover.running`, `params.reason` (`job`: an open takeover, revert or restore job; `silencing`; `reverted`) and `params.scope`; nothing is written, or, when a takeover starts during a rebuild, the reservations already deleted stay deleted and the scope stays. */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -47292,7 +47298,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
-            /** @description The scope is enabled, or for a delegated session someone else changed it; `params.item` names the network or the kind of object, `detail` what to do (`migrate.takeover.scope_enabled`); or an address of someone else holds the prefix (`ipam.in_use`). A takeover holds the scope: `migrate.takeover.running`, `params.reason` (`job`: an open takeover, revert or restore job; `silencing`; `reverted`) and `params.scope`; nothing is written. */
+            /** @description The scope is enabled, or for a delegated session someone else changed it; `params.item` names the network or the kind of object, `detail` what to do (`migrate.takeover.scope_enabled`); or an address of someone else holds the prefix (`ipam.in_use`). A takeover holds the scope: `migrate.takeover.running`, `params.reason` (`job`: an open takeover, revert or restore job; `silencing`; `reverted`) and `params.scope`; nothing is written, or, when a takeover starts during the removal, the reservations already deleted stay deleted and the scope stays. */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -47839,7 +47845,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
-            /** @description The audit record could not be stored (`sys.store.no_quorum`, `sys.store.timeout`, ...); nothing is listed */
+            /** @description The store did not answer for the audit record, and nothing is listed (`sys.store.no_quorum`, `sys.store.timeout`, `sys.store.shutting_down`, `sys.store.stopped`): if the request was a change, it may have been made; read it before you try again */
             503: {
                 headers: {
                     [name: string]: unknown;
@@ -51460,7 +51466,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
-            /** @description A conflict (`ipam.range.overlap`, `ipam.range.outside_prefix`, `ipam.range.not_in_network`, `ipam.range.covers_reservation`, `ipam.id_taken`) or a warning that needs `acknowledge` (`ipam.plan.unacknowledged`) */
+            /** @description A conflict (`ipam.range.overlap`, `ipam.range.outside_prefix`, `ipam.range.not_in_network`, `ipam.range.covers_reservation`, `ipam.id_taken`) or a warning that needs `acknowledge` (`ipam.plan.unacknowledged`). A takeover holds the DHCP scope whose pool the range is: `migrate.takeover.running`, `params.reason` (`job`: an open takeover, revert or restore job; `silencing`) and `params.scope`; nothing is written. */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -51533,7 +51539,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
-            /** @description Not deleted, or a conflict (`ipam.not_deleted`, `ipam.name_taken`, `ipam.address.duplicate`, `ipam.prefix.overlap`) */
+            /** @description Not deleted, or a conflict (`ipam.not_deleted`, `ipam.name_taken`, `ipam.address.duplicate`, `ipam.prefix.overlap`, or a DHCP pool of a scope that a takeover holds: `migrate.takeover.running`) */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -52744,7 +52750,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
-            /** @description The range is deleted already (`ipam.object_deleted`) */
+            /** @description The range is deleted already (`ipam.object_deleted`). A takeover holds the DHCP scope whose pool the range is: `migrate.takeover.running`, `params.reason` (`job`: an open takeover, revert or restore job; `silencing`) and `params.scope`; nothing is written. */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -52848,7 +52854,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
-            /** @description A conflict (`ipam.range.overlap`, `ipam.range.outside_prefix`, `ipam.range.covers_reservation`, `ipam.status.transition`, `ipam.object_deleted`) or a warning that needs `acknowledge` (`ipam.plan.unacknowledged`) */
+            /** @description A conflict (`ipam.range.overlap`, `ipam.range.outside_prefix`, `ipam.range.covers_reservation`, `ipam.status.transition`, `ipam.object_deleted`) or a warning that needs `acknowledge` (`ipam.plan.unacknowledged`). A takeover holds the DHCP scope whose pool the range is: `migrate.takeover.running`, `params.reason` (`job`: an open takeover, revert or restore job; `silencing`) and `params.scope`; nothing is written. */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -52978,7 +52984,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
-            /** @description Not deleted, or a conflict (`ipam.not_deleted`, `ipam.name_taken`, `ipam.address.duplicate`, `ipam.prefix.overlap`) */
+            /** @description Not deleted, or a conflict (`ipam.not_deleted`, `ipam.name_taken`, `ipam.address.duplicate`, `ipam.prefix.overlap`, or a DHCP pool of a scope that a takeover holds: `migrate.takeover.running`) */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -55656,7 +55662,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
-            /** @description Not deleted, or a conflict (`ipam.not_deleted`, `ipam.name_taken`, `ipam.address.duplicate`, `ipam.prefix.overlap`) */
+            /** @description Not deleted, or a conflict (`ipam.not_deleted`, `ipam.name_taken`, `ipam.address.duplicate`, `ipam.prefix.overlap`, or a DHCP pool of a scope that a takeover holds: `migrate.takeover.running`) */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -57495,7 +57501,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
-            /** @description Not deleted, or a conflict (`ipam.not_deleted`, `ipam.name_taken`, `ipam.address.duplicate`, `ipam.prefix.overlap`) */
+            /** @description Not deleted, or a conflict (`ipam.not_deleted`, `ipam.name_taken`, `ipam.address.duplicate`, `ipam.prefix.overlap`, or a DHCP pool of a scope that a takeover holds: `migrate.takeover.running`) */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -59763,7 +59769,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
-            /** @description Not deleted, or a conflict (`ipam.not_deleted`, `ipam.name_taken`, `ipam.address.duplicate`, `ipam.prefix.overlap`) */
+            /** @description Not deleted, or a conflict (`ipam.not_deleted`, `ipam.name_taken`, `ipam.address.duplicate`, `ipam.prefix.overlap`, or a DHCP pool of a scope that a takeover holds: `migrate.takeover.running`) */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -60374,7 +60380,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
-            /** @description Not deleted, or a conflict (`ipam.not_deleted`, `ipam.name_taken`, `ipam.address.duplicate`, `ipam.prefix.overlap`) */
+            /** @description Not deleted, or a conflict (`ipam.not_deleted`, `ipam.name_taken`, `ipam.address.duplicate`, `ipam.prefix.overlap`, or a DHCP pool of a scope that a takeover holds: `migrate.takeover.running`) */
             409: {
                 headers: {
                     [name: string]: unknown;
