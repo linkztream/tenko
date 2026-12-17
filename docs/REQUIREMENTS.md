@@ -470,6 +470,7 @@ Migration from mixed sources (AD-integrated, file-based, BIND, OPNsense, Proxmox
 - No attack tooling and no Responder-like functionality (CON-09).
 - No AD-backed zone storage mode (CON-11).
 - No WINS lookup (CON-12).
+- No firewall: Tenko is not one, does not act as one and does not control one, also not through a plugin.
 - No DHCPv4 failover protocol interoperability with Windows or ISC; coexistence uses split scopes (CON-05).
 - No autoscaling logic in the core (CON-06).
 - No hand-written assembler (CON-01).
