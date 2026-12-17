@@ -50,10 +50,12 @@ enum Answer {
 }
 
 /// A store that answers the batches writing a DNS table by its script, in order; a batch
-/// past the script, and every other batch, is applied and answered.
+/// past the script, and every other batch, is applied and answered. Once `blind` is set
+/// and the script is told, it cannot be read.
 struct Lying {
     inner: MemStore,
     script: Mutex<VecDeque<Option<Answer>>>,
+    blind: std::sync::atomic::AtomicBool,
 }
 
 impl Lying {
@@ -88,6 +90,9 @@ impl Store for Lying {
     }
 
     async fn read(&self, consistency: ReadConsistency) -> Result<Arc<dyn ReadView>, StoreError> {
+        if self.blind.load(std::sync::atomic::Ordering::SeqCst) && self.told() {
+            return Err(StoreError::Timeout);
+        }
         self.inner.read(consistency).await
     }
 
@@ -187,6 +192,7 @@ impl World {
         let store = Arc::new(Lying {
             inner: MemStore::default(),
             script: Mutex::new(VecDeque::new()),
+            blind: std::sync::atomic::AtomicBool::new(false),
         });
         let dyn_store = Arc::clone(&store) as Arc<dyn Store>;
         let ipam = IpamService::with_direct_jobs(Arc::clone(&dyn_store)).expect("ipam");
@@ -282,9 +288,18 @@ impl World {
     }
 
     async fn execute_code(&self) -> String {
+        self.execute_code_at(1).await
+    }
+
+    /// The code the step fails with as attempt `attempt`.
+    async fn execute_code_at(&self, attempt: u32) -> String {
+        let cx = StepContext {
+            attempt,
+            ..self.cx.clone()
+        };
         let error = self
             .step
-            .execute(&self.params, &self.cx)
+            .execute(&self.params, &cx)
             .await
             .expect_err("the step fails");
         let StepError::Coded(coded) = &error else {
@@ -435,7 +450,96 @@ async fn the_undo_leaves_a_record_another_origin_wrote_meanwhile() {
         .compensate(&world.params, None, &world.cx)
         .await
         .expect("the undo returns Ok");
-    assert_eq!(world.records().await, held, "the hand-written record stays");
+    let (forward, reverse) = world.records().await;
+    assert_eq!(forward, held.0, "the hand-written record stays");
+    assert_eq!(reverse, world.reverse, "the PTR of the move is put back");
+}
+
+/// The undo of a name another origin holds now, whose put-back is refused: the task names
+/// the record of the move that stands, and who holds the name.
+#[tokio::test]
+async fn an_undo_that_leaves_a_record_names_who_holds_the_name() {
+    let world = World::new().await;
+    world
+        .step
+        .execute(&world.params, &world.cx)
+        .await
+        .expect("moved");
+    world.hand_written().await;
+    world.store.script([Some(Answer::Refuse)]);
+    let undone = world.step.compensate(&world.params, None, &world.cx).await;
+    let Err(StepError::LeftBehind { task, .. }) = &undone else {
+        panic!("an undo task: {undone:?}");
+    };
+    assert_eq!(task.instruction.as_str(), "ipam.move.undo.dns");
+    assert!(
+        task.args["stands"].contains("20.2.0.192.in-addr.arpa"),
+        "{task:?}"
+    );
+    assert!(
+        task.args["held"].contains("nas01.example.test A"),
+        "{task:?}"
+    );
+}
+
+/// A later attempt: the earlier one wrote one zone and stopped before its put-back took.
+/// The later attempt plans nothing for that zone and is refused in the other; it puts back
+/// what the earlier one wrote before it fails with its own error.
+#[tokio::test]
+async fn a_later_attempt_refused_puts_back_what_an_earlier_attempt_wrote() {
+    let world = World::new().await;
+    world
+        .store
+        .script([None, Some(Answer::Refuse), Some(Answer::Refuse)]);
+    let earlier = world.step.execute(&world.params, &world.cx).await;
+    assert!(
+        matches!(earlier, Err(StepError::LeftBehind { .. })),
+        "{earlier:?}"
+    );
+    assert_ne!(world.records().await, world.before());
+
+    world.store.script([Some(Answer::Refuse)]);
+    assert_eq!(world.execute_code_at(2).await, codes::DNS_FAILED);
+    assert!(world.store.told(), "the refusal was given");
+    assert_eq!(world.records().await, world.before(), "put back");
+}
+
+/// A later attempt that finds the name held puts back what another origin does not hold
+/// and fails with the collision.
+#[tokio::test]
+async fn a_later_attempt_that_finds_the_name_held_puts_back_the_rest() {
+    let world = World::new().await;
+    world
+        .step
+        .execute(&world.params, &world.cx)
+        .await
+        .expect("moved");
+    world.hand_written().await;
+    let held = world.records().await;
+    assert_eq!(world.execute_code_at(2).await, codes::DNS_COLLISION);
+    let (forward, reverse) = world.records().await;
+    assert_eq!(forward, held.0, "the hand-written record stays");
+    assert_eq!(reverse, world.reverse, "the PTR of the move is put back");
+}
+
+/// The records cannot be read after a failed put-back: the task names the name and says
+/// so.
+#[tokio::test]
+async fn a_put_back_whose_records_cannot_be_read_names_the_name() {
+    let world = World::new().await;
+    world
+        .store
+        .script([None, Some(Answer::Refuse), Some(Answer::Refuse)]);
+    world
+        .store
+        .blind
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let error = world.step.execute(&world.params, &world.cx).await;
+    let Err(StepError::LeftBehind { task, .. }) = &error else {
+        panic!("an undo task: {error:?}");
+    };
+    assert_eq!(task.instruction.as_str(), "ipam.move.undo.dns_unread");
+    assert_eq!(task.args["name"], "nas01.example.test");
 }
 
 /// In the engine: the first zone batch lands unanswered, the step runs again and the job

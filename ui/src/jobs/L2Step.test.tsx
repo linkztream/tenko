@@ -175,13 +175,20 @@ describe("what the step did", () => {
     expect(screen.queryByTestId("job-l2-planned")).toBeNull();
   });
 
+  const UNKNOWN =
+    "Tenko cannot tell whether this change took effect: the controller answered with an error, or an earlier attempt was interrupted. The move goes on and waits to see the device in its new network; if the move is undone, a person is asked to check the setting.";
+
   it("says that an interrupted attempt may have written without a receipt", () => {
     show(stepOf({ state: "done" }, written({ diff: [], unknown_write: true, receipt: null })), undefined);
-    expect(screen.getByTestId("job-l2-unknown-write").textContent).toBe(
-      "An interrupted attempt may have written this change without keeping its receipt; a rollback asks a person.",
-    );
+    expect(screen.getByTestId("job-l2-unknown-write").textContent).toBe(UNKNOWN);
     expect(screen.queryByTestId("job-l2-diff")).toBeNull();
     expect(screen.queryByTestId("job-l2-receipt")).toBeNull();
+  });
+
+  it("names the code of the error after which the write's outcome is unknown, last", () => {
+    show(stepOf({ state: "done" }, written({ unknown_write: true, receipt: null, cause: "connect.timeout" })), undefined);
+    expect(screen.getByTestId("job-l2-unknown-write").textContent).toBe(`${UNKNOWN} connect.timeout`);
+    expect(screen.getByTestId("job-l2-diff")).toBeTruthy();
   });
 
   it("does not call a dry run a write", () => {

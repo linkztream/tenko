@@ -10421,14 +10421,11 @@
       <unit id="ipam.move.task.l2_shared_port">
         <segment><source>Move the device to VLAN {vid} by hand: port {port} of {device} also serves {count, plural, one {# other device} other {# other devices}}, and a profile change would move them too.</source><target>Flytta enheten till VLAN {vid} för hand: port {port} på {device} betjänar också {count, plural, one {# annan enhet} other {# andra enheter}}, och en profiländring skulle flytta dem också.</target></segment>
       </unit>
-      <unit id="ipam.move.task.controller_unsure">
-        <segment><source>The controller {connector} answered {code} to the change of {path} on {device} from {before} to {after}, and it could not be put back. Check it: when it is {after}, mark this done and the move goes on; otherwise cancel the move.</source><target>Kontrollern {connector} svarade {code} på ändringen av {path} på {device} från {before} till {after}, och den kunde inte återställas. Kontrollera den: när den är {after}, markera detta som klart så fortsätter flytten; annars avbryt flytten.</target></segment>
-      </unit>
       <unit id="ipam.move.undo.controller_unsure">
-        <segment><source>On {connector}, set {path} on {device} back to {before} if it is {after}, then mark this done.</source><target>I {connector}, sätt {path} på {device} tillbaka till {before} om den är {after}, och markera sedan detta som klart.</target></segment>
+        <segment><source>Tenko tried to change {path} on {device} through {connector} from {before, select, none {a setting it has no record of} other {{before}}} to {after}, and cannot tell whether the change took effect, or could not undo it. The setting may now be {after}. Open {connector}, find {device} and look at {path}: if it shows {after}, set it back to {before, select, none {what it was before the move} other {{before}}}. Then mark this task done. Code: {code}</source><target>Tenko försökte ändra {path} på {device} via {connector} från {before, select, none {en inställning som Tenko saknar uppgift om} other {{before}}} till {after}, och kan inte avgöra om ändringen gick igenom, eller kunde inte ångra den. Inställningen kan nu vara {after}. Öppna {connector}, leta upp {device} och titta på {path}: om den visar {after}, ändra tillbaka den till {before, select, none {det den var före flytten} other {{before}}}. Markera sedan uppgiften som klar. Kod: {code}</target></segment>
       </unit>
       <unit id="ipam.move.undo.dns">
-        <segment><source>The DNS records of {name} could not be put back. Remove {stands} and write {should}, then mark this done.</source><target>DNS-posterna för {name} kunde inte återställas. Ta bort {stands} och skriv {should}, och markera sedan detta som klart.</target></segment>
+        <segment><source>The DNS records of {name} could not all be put back. {held, select, none {} other {Another source now holds the name: {held}. }}{stands, select, none {} other {Remove {stands}. }}{should, select, none {} other {Add {should}. }}Then mark this task done.</source><target>DNS-posterna för {name} kunde inte alla återställas. {held, select, none {} other {En annan källa äger nu namnet: {held}. }}{stands, select, none {} other {Ta bort {stands}. }}{should, select, none {} other {Lägg till {should}. }}Markera sedan uppgiften som klar.</target></segment>
       </unit>
       <unit id="ipam.move.undo.dns_unread">
         <segment><source>The DNS records of {name} could not be put back or read again. Put back the records of {name} as they were before the move from {old_ip} to {new_ip}, then mark this done.</source><target>DNS-posterna för {name} kunde varken återställas eller läsas igen. Återställ posterna för {name} som de var före flytten från {old_ip} till {new_ip}, och markera sedan detta som klart.</target></segment>
@@ -10526,7 +10523,7 @@
         <segment><source>The network controller had this change already; nothing was written.</source><target>Nätverkskontrollern hade redan ändringen; inget skrevs.</target></segment>
       </unit>
       <unit id="jobs.l2.unknown_write">
-        <segment><source>An interrupted attempt may have written this change without keeping its receipt; a rollback asks a person.</source><target>Ett avbrutet försök kan ha skrivit ändringen utan att spara kvittot; en återställning ber en person.</target></segment>
+        <segment><source>Tenko cannot tell whether this change took effect: the controller answered with an error, or an earlier attempt was interrupted. The move goes on and waits to see the device in its new network; if the move is undone, a person is asked to check the setting.</source><target>Tenko kan inte avgöra om ändringen gick igenom: kontrollern svarade med ett fel, eller så avbröts ett tidigare försök. Flytten fortsätter och väntar på att se enheten i det nya nätverket; om flytten ångras får en person kontrollera inställningen.</target></segment>
       </unit>
       <unit id="jobs.l2.warnings">
         <segment><source>The network controller warned</source><target>Nätverkskontrollern varnade</target></segment>

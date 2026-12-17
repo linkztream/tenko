@@ -75,9 +75,11 @@ export interface MoveL2Output {
   read_at: string;
   /** The controller had the change already: nothing was written. */
   unchanged?: boolean;
-  /** An interrupted attempt may have written without a receipt: a rollback asks a person. */
+  /** Whether the write stands is unknown: the observation judges the move, a rollback asks a person. */
   unknown_write?: boolean;
   receipt?: MoveL2Receipt | null;
+  /** The code of the error after which the write's outcome is unknown. */
+  cause?: string;
 }
 
 /** Decodes hex-encoded JSON that is an object with the given members; undefined when absent or malformed. */

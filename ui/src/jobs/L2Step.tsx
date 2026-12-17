@@ -173,6 +173,7 @@ export function L2Step(props: { step: StepRecord; preview?: StepPreview | undefi
               <Show when={out().unknown_write}>
                 <Line testid="job-l2-unknown-write" icon="alert" kind="warn">
                   {t("jobs.l2.unknown_write")}
+                  <Show when={out().cause}>{(cause) => <span class="mono"> {cause()}</span>}</Show>
                 </Line>
               </Show>
               <Show when={reverted()}>

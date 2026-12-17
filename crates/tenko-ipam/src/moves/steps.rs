@@ -153,13 +153,18 @@ pub struct MoveL2Output {
     /// Whether the controller had the change already, so nothing was written.
     #[serde(default)]
     pub unchanged: bool,
-    /// Whether an interrupted earlier attempt may have written without keeping the
-    /// receipt: the rollback then asks a person.
+    /// Whether the step cannot tell if its write stands: the write answered with an error,
+    /// or an earlier attempt may have written without keeping the receipt. The observation
+    /// judges the move; a rollback asks a person.
     #[serde(default)]
     pub unknown_write: bool,
     /// The receipt of the write: its undo steps put the device back.
     #[serde(default)]
     pub receipt: Option<NetworkReceipt>,
+    /// The code of the error after which the write's outcome is unknown; absent in a job of
+    /// an earlier version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cause: Option<String>,
 }
 
 impl MoveStepParams {
@@ -770,120 +775,31 @@ fn port_error(error: CodedError) -> StepError {
     StepError::Coded(Box::new(error))
 }
 
-/// What a controller write whose outcome is unknown left behind, read again.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Settled {
-    /// Nothing of the change stands: it never landed, or it was undone just now.
-    Clean,
-    /// Part of the change may stand, the controller could not be read, or the change
-    /// cannot be undone without a receipt: a person decides.
-    Unknown,
-}
-
-/// Whether a write's error tells that none of it is still underway: a refusal before the
-/// write, or an answer after it. After a timeout or a lost connection (`connect.timeout`,
-/// `connect.unreachable`, `connect.plugin.*`, any other code) the plugin or the controller
-/// may still finish the write, and nothing bounds when: the host only stops waiting, and the
-/// plugin protocol asks a plugin to stop at its deadline but cannot make it, nor reach a
-/// request the controller already received. A read that shows the old state proves nothing
-/// then.
-fn definite(code: &str) -> bool {
+/// Whether the connector host refused a write itself, before it called the plugin: codes
+/// that no plugin can send. Every other error of a write, `connect.verify_mismatch` and
+/// `connect.timeout` included, may come after the write, which may stand.
+fn refused_by_host(code: &str) -> bool {
     matches!(
         code,
-        "connect.verify_mismatch"
-            | "connect.writes_disabled"
-            | "connect.rate_limited"
-            | "connect.unauthorized"
-            | "connect.forbidden"
-            | "connect.not_found"
-            | "connect.invalid_settings"
-            | "connect.unsupported"
+        "connect.writes_disabled"
+            | "connect.instance.disabled"
+            | "connect.plugin.unusable"
+            | "connect.vault_unavailable"
+            | "connect.audit_unavailable"
     ) || code.starts_with("connect.guardrail.")
 }
 
-/// Whether `undo` is exactly the reverse of `done`: the same paths, before and after
-/// swapped.
-fn reverses(undo: &[DiffEntry], done: &[DiffEntry]) -> bool {
-    undo.len() == done.len()
-        && undo
-            .iter()
-            .zip(done)
-            .all(|(u, d)| u.path == d.path && u.before == d.after && u.after == d.before)
-}
-
-/// Reads the controller again after a write whose error is [`definite`]; `before` is the
-/// diff of the change before the write. The change never landed when the controller shows
-/// `before` again. When it shows the change in full (an empty diff) it is undone with the
-/// opposite change, but only when the plan of that change is the exact reverse of
-/// `before`, judged on the read it was planned from; the connector refuses a plan whose
-/// state changed after that read. So a change somebody made after ours is never
-/// overwritten. Anything else is [`Settled::Unknown`].
-async fn settle(
-    port: &dyn crate::vlan::controllers::NetworkControllers,
-    plan: &L2StepPlan,
-    before: &[DiffEntry],
-    user: Option<tenko_core::UserId>,
-) -> Settled {
-    let Ok(now) = port
-        .plan_attachment(plan.connector, &plan.change, user)
-        .await
-    else {
-        return Settled::Unknown;
-    };
-    if !before.is_empty() && now.diff == before {
-        return Settled::Clean;
-    }
-    let Some(back) = opposite(plan).filter(|_| now.diff.is_empty()) else {
-        return Settled::Unknown;
-    };
-    let Ok(undo) = port.plan_attachment(plan.connector, &back, user).await else {
-        return Settled::Unknown;
-    };
-    if !reverses(&undo.diff, before) {
-        return Settled::Unknown;
-    }
-    match port.apply_attachment(&undo, false, user).await {
-        Ok(_) => Settled::Clean,
-        Err(error) => {
-            tracing::warn!(code = %error.code, detail = %error.detail, "a controller change of a move whose answer was an error could not be undone; a person is asked");
-            Settled::Unknown
-        }
-    }
-}
-
-/// The change that puts back what the submit found, when that is known.
-// shortcut: a per-client VLAN is not put back without a receipt (the submit does not record
-// whether the client had an override before); add the previous override to the plan to undo it.
-fn opposite(plan: &L2StepPlan) -> Option<AttachmentChange> {
-    match &plan.change {
-        AttachmentChange::SetPortProfile { device, port, .. } => plan
-            .attachment
-            .profile
-            .clone()
-            .map(|profile| AttachmentChange::SetPortProfile {
-                device: device.clone(),
-                port: *port,
-                profile,
-            }),
-        AttachmentChange::SetClientVlan { .. } | AttachmentChange::ClearClientVlan { .. } => None,
-    }
-}
-
-/// The task when a controller write answered with an error and may stand: a person checks
-/// the controller and the move goes on, or cancels and puts the value back (the undo task
-/// names it).
-fn unsure_task(
-    base: &BTreeMap<String, String>,
-    plan: &L2StepPlan,
-    error: &CodedError,
-) -> ManualTask {
+/// What a rollback leaves to a person when it cannot tell whether the move's change stands
+/// or cannot put it back: what Tenko tried, the value before (`none` when Tenko has no
+/// record of it), the value the move wrote, and the cause's code.
+fn left_behind(base: &BTreeMap<String, String>, plan: &L2StepPlan, error: CodedError) -> StepError {
     let mut args = base.clone();
     args.insert("connector".to_owned(), plan.connector_name.clone());
     args.insert("device".to_owned(), plan.attachment.device_name.clone());
     args.insert("mac".to_owned(), plan.mac.to_string());
     args.insert("code".to_owned(), error.code.to_string());
     let line = plan.diff.first();
-    let value = |value: Option<&String>| value.cloned().unwrap_or_else(|| "-".to_owned());
+    let value = |value: Option<&String>| value.cloned().unwrap_or_else(|| "none".to_owned());
     args.insert(
         "path".to_owned(),
         line.map_or_else(String::new, |line| line.path.clone()),
@@ -896,10 +812,65 @@ fn unsure_task(
         "after".to_owned(),
         value(line.and_then(|line| line.after.as_ref())),
     );
-    ManualTask {
-        instruction: MessageKey::from_static("ipam.move.task.controller_unsure"),
-        args,
-        undo: Some(MessageKey::from_static("ipam.move.undo.controller_unsure")),
+    StepError::LeftBehind {
+        error: Box::new(error),
+        task: Box::new(ManualTask {
+            instruction: MessageKey::from_static("ipam.move.undo.controller_unsure"),
+            args,
+            undo: None,
+        }),
+    }
+}
+
+impl MoveControllerStep {
+    /// Reads the controller, refuses a device or port changed since the submit, plans, runs
+    /// a dry run and writes, filling `output` as it goes. The flag of an error says whether
+    /// the write itself answered it.
+    async fn change(
+        &self,
+        params: &MoveStepParams,
+        plan: &L2StepPlan,
+        cx: &StepContext,
+        output: &mut MoveL2Output,
+    ) -> Result<(), (StepError, bool)> {
+        let before = |error| (error, false);
+        crate::jobs::still_allowed(
+            &self.guard,
+            params.requester.as_ref(),
+            "move",
+            &moved_objects(params),
+        )
+        .map_err(before)?;
+        let port = self.controllers.get().ok_or_else(|| {
+            before(port_error(CodedError::new(
+                crate::vlan::codes::CONTROLLERS_UNAVAILABLE,
+                503,
+                "the network controllers are not available on this server",
+            )))
+        })?;
+        let user = cx.request.principal.user();
+        let state = port.attachments(plan.connector, user).await;
+        still_as_submitted(plan, &state.map_err(|e| before(port_error(e)))?).map_err(before)?;
+        let planned = port
+            .plan_attachment(plan.connector, &plan.change, user)
+            .await
+            .map_err(|e| before(port_error(e)))?;
+        output.diff.clone_from(&planned.diff);
+        output.warnings.clone_from(&planned.warnings);
+        output.read_at = planned.read_at;
+        if planned.diff.is_empty() {
+            // The controller has the change: a person made it, or an earlier attempt of
+            // this step wrote it before it was interrupted (its receipt is lost).
+            output.unchanged = cx.attempt <= 1;
+            output.unknown_write = cx.attempt > 1;
+            return Ok(());
+        }
+        port.apply_attachment(&planned, true, user)
+            .await
+            .map_err(|e| before(port_error(e)))?;
+        let receipt = port.apply_attachment(&planned, false, user).await;
+        output.receipt = Some(receipt.map_err(|e| (port_error(e), true))?);
+        Ok(())
     }
 }
 
@@ -910,8 +881,8 @@ impl StepHandler for MoveControllerStep {
     }
 
     /// Running it again plans first: a change written before the interruption shows an
-    /// empty diff and is not written twice (the rollback then asks a person, because the
-    /// receipt of that write is lost).
+    /// empty diff and is not written twice. A later attempt never answers a plain error:
+    /// the earlier one may have written.
     fn idempotent(&self) -> bool {
         true
     }
@@ -959,78 +930,37 @@ impl StepHandler for MoveControllerStep {
         })
     }
 
+    /// A plain error only when the step knows that nothing of its write stands: the first
+    /// attempt failed before the write, or the host refused the write before it called the
+    /// plugin. Any other error is done with an unknown write: the observation that follows
+    /// judges the move, and a rollback asks a person. A failing step never writes back.
     async fn execute(&self, params: &[u8], cx: &StepContext) -> Result<StepOutcome, StepError> {
         let params = MoveStepParams::decode(params)?;
-        crate::jobs::still_allowed(
-            &self.guard,
-            params.requester.as_ref(),
-            "move",
-            &moved_objects(&params),
-        )?;
-        let params_args = params.args();
-        let Some(plan) = params.l2 else {
+        let Some(plan) = &params.l2 else {
             return Err(StepError::InvalidParams(
                 "the controller step carries no change".to_owned(),
             ));
         };
-        let Some(port) = self.controllers.get() else {
-            return Err(port_error(CodedError::new(
-                crate::vlan::codes::CONTROLLERS_UNAVAILABLE,
-                503,
-                "the network controllers are not available on this server",
-            )));
-        };
-        let user = cx.request.principal.user();
-        let state = port
-            .attachments(plan.connector, user)
-            .await
-            .map_err(port_error)?;
-        still_as_submitted(&plan, &state)?;
-        let planned = port
-            .plan_attachment(plan.connector, &plan.change, user)
-            .await
-            .map_err(port_error)?;
         let mut output = MoveL2Output {
             connector: plan.connector,
             change: plan.change.clone(),
-            diff: planned.diff.clone(),
-            warnings: planned.warnings.clone(),
-            read_at: planned.read_at,
+            diff: plan.diff.clone(),
+            warnings: Vec::new(),
+            read_at: Timestamp::now(),
             unchanged: false,
             unknown_write: false,
             receipt: None,
+            cause: None,
         };
-        if planned.diff.is_empty() {
-            // The controller has the change: a person made it, or an earlier attempt of
-            // this step wrote it before it was interrupted (its receipt is lost).
-            output.unchanged = cx.attempt <= 1;
-            output.unknown_write = cx.attempt > 1;
-        } else {
-            port.apply_attachment(&planned, true, user)
-                .await
-                .map_err(port_error)?;
-            match port.apply_attachment(&planned, false, user).await {
-                Ok(receipt) => output.receipt = Some(receipt),
-                // The write may have landed although its answer is an error, and the engine
-                // does not undo a step that failed with its own error: after a definite
-                // answer the step reads the controller again and fails only when nothing of
-                // the change stands; after a timeout or a lost connection it cannot know.
-                Err(error) => {
-                    let settled = if definite(&error.code) {
-                        settle(port.as_ref().as_ref(), &plan, &planned.diff, user).await
-                    } else {
-                        Settled::Unknown
-                    };
-                    return match settled {
-                        Settled::Clean => Err(port_error(error)),
-                        Settled::Unknown => Ok(StepOutcome::Manual(unsure_task(
-                            &params_args,
-                            &plan,
-                            &error,
-                        ))),
-                    };
-                }
+        if let Err((error, wrote)) = self.change(&params, plan, cx, &mut output).await {
+            let code = error.to_coded_error().code;
+            if cx.attempt <= 1 && (!wrote || refused_by_host(&code)) {
+                return Err(error);
             }
+            tracing::warn!(job = %cx.job, %code, attempt = cx.attempt, "a controller write of a move may stand; the observation judges the move, a rollback asks a person");
+            output.unknown_write = true;
+            output.unchanged = false;
+            output.cause = Some(code.to_string());
         }
         let bytes = serde_json::to_vec(&output)
             .map_err(|error| StepError::InvalidParams(error.to_string()))?;
@@ -1050,62 +980,53 @@ impl StepHandler for MoveControllerStep {
         super::lease::clear(cx, None).await?;
         let params = MoveStepParams::decode(params)?;
         let args = params.args();
-        let plan = params.l2;
+        let Some(plan) = &params.l2 else {
+            return Ok(());
+        };
+        let unsure = |code: &str, detail: &'static str| {
+            let mut error = CodedError::new(StepError::NotCompensable.code(), 409, detail);
+            error.code = code.to_owned().into();
+            left_behind(&args, plan, error)
+        };
+        let not_compensable = StepError::NotCompensable.code();
+        // Cut off while it ran (the step timeout, an interruption): a write may have started
+        // and may still land, so no read tells that nothing stands.
         let Some(output) = output else {
-            // Cut off while it ran (the step timeout, an interruption): a write may have
-            // started and may still land, so no read tells that nothing stands. A person
-            // gets the values to put back.
-            return match plan {
-                Some(plan) => {
-                    let error = CodedError::new(
-                        StepError::NotCompensable.code(),
-                        409,
-                        "the step was cut off while it wrote to the controller; the write may still land",
-                    );
-                    let task = ManualTask {
-                        instruction: MessageKey::from_static("ipam.move.undo.controller_unsure"),
-                        undo: None,
-                        ..unsure_task(&args, &plan, &error)
-                    };
-                    Err(StepError::LeftBehind {
-                        error: Box::new(error),
-                        task: Box::new(task),
-                    })
-                }
-                None => Ok(()),
-            };
+            return Err(unsure(
+                not_compensable,
+                "the step was cut off while it wrote to the controller; the write may still land",
+            ));
         };
         let output: MoveL2Output = serde_json::from_slice(output)
             .map_err(|error| StepError::InvalidParams(error.to_string()))?;
         if output.unknown_write {
-            return Err(StepError::NotCompensable);
+            let code = output.cause.as_deref().unwrap_or(not_compensable);
+            return Err(unsure(code, "the controller write of the move may stand"));
         }
         let Some(receipt) = output.receipt.filter(|r| !r.dry_run) else {
             return Ok(());
         };
         if receipt.undo_steps == 0 {
-            // The port had no profile on record: nothing tells what to put back.
-            return Err(StepError::NotCompensable);
+            return Err(unsure(
+                not_compensable,
+                "the port had no profile on record: nothing tells what to put back",
+            ));
         }
         let Some(port) = self.controllers.get() else {
-            return Err(StepError::NotCompensable);
+            return Err(unsure(
+                crate::vlan::codes::CONTROLLERS_UNAVAILABLE,
+                "the network controllers are not available on this server",
+            ));
         };
         port.revert_network(&receipt, cx.request.principal.user())
             .await
             .map_err(|error| {
-                tracing::warn!(
-                    job = %cx.job,
-                    code = %error.code,
-                    detail = %error.detail,
-                    "the L2 change of a move could not be undone; a person is asked"
-                );
-                StepError::NotCompensable
+                tracing::warn!(job = %cx.job, code = %error.code, detail = %error.detail, "the L2 change of a move could not be undone; a person is asked");
+                left_behind(&args, plan, error)
             })?;
         // ADR 0028: the same bounce or kick after the undo, so that the client takes its old
         // address at once.
-        if let Some(plan) = &plan {
-            super::nudge::on_rollback(&self.controllers, plan, cx).await;
-        }
+        super::nudge::on_rollback(&self.controllers, plan, cx).await;
         Ok(())
     }
 }
