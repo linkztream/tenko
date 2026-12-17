@@ -739,7 +739,12 @@ async fn the_signing_state_shows_the_rollover_job_it_stores() {
         lab.name_rollover(zone, Some(job)).await;
         let shown = send(&router, "GET", &status, None).await;
         shown.assert_ok();
-        assert_eq!(shown.body["rollover_job"], job.to_string(), "{}", shown.body);
+        assert_eq!(
+            shown.body["rollover_job"],
+            job.to_string(),
+            "{}",
+            shown.body
+        );
     }
 }
 

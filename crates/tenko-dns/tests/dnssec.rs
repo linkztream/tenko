@@ -2359,7 +2359,10 @@ async fn a_rollover_whose_undo_failed_refuses_every_new_rollover() {
     let (handler, params, context) =
         publish_step(&signer, &zone_row(&setup, zone).await, failed, store);
     let undo = handler.compensate(&params, None, &context).await;
-    assert!(undo.is_err(), "the vault does not run");
+    assert!(
+        matches!(&undo, Err(StepError::InvalidParams(text)) if text == "the vault does not run"),
+        "{undo:?}"
+    );
     let (state, revision) = state_row(&setup, zone).await;
     assert_eq!(state.rollover_job, Some(failed));
     assert_eq!(published(&state), 1, "{state:?}");
