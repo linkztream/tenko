@@ -1813,7 +1813,8 @@ async fn start(
     // before the runner starts.
     let mirrors = dhcp_config.is_some().then(|| {
         let service =
-            tenko_migrate::mirror::MirrorService::new(Arc::clone(&store_dyn), Arc::clone(&auth));
+            tenko_migrate::mirror::MirrorService::new(Arc::clone(&store_dyn), Arc::clone(&auth))
+                .with_start_gate(takeover_start_gate(resolved));
         Arc::new(if dhcp_on {
             let slot = dhcp_slot.clone();
             service.with_role(Arc::new(move || slot.status()))
@@ -1821,8 +1822,10 @@ async fn start(
             service
         })
     });
-    // WP14.2: the takeover job's steps, registered before the runner starts so that waiting
-    // jobs resume after a restart; without them the window's calls answer 501.
+    // WP14.2: the takeover job's steps, registered before any runner starts so that waiting
+    // jobs resume after a restart (a takeover job is pinned to no node: the leader's runner,
+    // started with the leader services below, runs it); without them the window's calls
+    // answer 501.
     let takeover = takeover_steps(
         &mut engine,
         &store_dyn,
@@ -2852,6 +2855,19 @@ fn takeover_steps(
         writer: writer.clone(),
     }));
     Some(writer)
+}
+
+/// What a takeover start asks under the start lock: the stored module choice keeps the DHCP
+/// and the DNS module, and no update waits for its restart or its confirmation.
+fn takeover_start_gate(resolved: &Resolved) -> tenko_migrate::takeover::start::StartGate {
+    let (pinned, data_dir) = (resolved.config.modules, resolved.data_dir.clone());
+    Arc::new(move |view| {
+        crate::modules::refuse_start(view, pinned)?;
+        crate::upgrade::probation::refuse_takeover_start(
+            &data_dir,
+            &crate::upgrade::running_version(),
+        )
+    })
 }
 
 /// The one log event of a start without the takeover's steps while takeover, revert or

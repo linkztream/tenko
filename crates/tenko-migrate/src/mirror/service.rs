@@ -514,6 +514,8 @@ pub struct MirrorService {
     reading: Arc<tokio::sync::Semaphore>,
     /// The status of this node's DHCP role; none on a node without the role.
     role: Option<RoleStatus>,
+    /// What the node says about a takeover start; none: nothing.
+    start_gate: Option<crate::takeover::start::StartGate>,
     /// When this service started, by its clock: its memory of the pushes runs from then.
     started: Timestamp,
 }
@@ -578,6 +580,7 @@ impl MirrorService {
             decoding: Arc::new(tokio::sync::Semaphore::new(1)),
             reading: Arc::new(tokio::sync::Semaphore::new(1)),
             role: None,
+            start_gate: None,
         }
     }
 
@@ -594,6 +597,17 @@ impl MirrorService {
     pub fn with_role(mut self, role: RoleStatus) -> Self {
         self.role = Some(role);
         self
+    }
+
+    /// The service whose takeover starts first ask `gate`.
+    #[must_use]
+    pub fn with_start_gate(mut self, gate: crate::takeover::start::StartGate) -> Self {
+        self.start_gate = Some(gate);
+        self
+    }
+
+    pub(crate) fn start_gate(&self) -> Option<&crate::takeover::start::StartGate> {
+        self.start_gate.as_ref()
     }
 
     pub(crate) fn now(&self) -> Timestamp {

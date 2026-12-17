@@ -319,6 +319,35 @@ fn a_window_starts_with_the_dhcp_and_the_dns_module_and_not_without_dns() {
     }
 }
 
+/// The installation's stored choice drops the DNS module while the running node still has it
+/// (no service manager, so no restart): the start is refused with the module switch's 409 and
+/// starts nothing. Back to every module, the same start is taken.
+#[test]
+fn a_start_is_refused_while_the_stored_modules_lack_dns() {
+    let mut node = Node::new().with_transport(Transport::InternalCa);
+    let mut server = start_with(&mut node, "");
+    let mut person = Api::new(&node);
+    let setup = person.setup(&wait_for_setup_token(&server));
+    let run = Run::bound(&person, root_of(&setup));
+
+    let changed = person.put(
+        "/system/modules",
+        &json!({ "modules": ["ipam", "dhcp", "discovery"] }),
+    );
+    assert_eq!(changed.ok()["restart"], "required");
+    let refused = run.call("takeover");
+    let problem = refused.expect(409);
+    assert_eq!(problem["code"], "migrate.takeover.running", "{problem}");
+    assert_eq!(problem["params"]["reason"], "module", "{problem}");
+    assert_eq!(problem["params"]["jobs"], Value::Null, "{problem}");
+    assert_eq!(run.takeover(), Vec::<Value>::new());
+
+    let all = json!({ "modules": ["ipam", "dns", "dhcp", "discovery"] });
+    assert_eq!(person.put("/system/modules", &all).ok()["restart"], "none");
+    run.call("takeover").expect(202);
+    server.stop().assert_code(0);
+}
+
 /// A node without the DNS module and without an open takeover job logs no such event.
 #[test]
 fn a_node_without_dns_and_without_open_jobs_logs_no_event() {

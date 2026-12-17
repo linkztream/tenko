@@ -22,6 +22,7 @@
 //! | 14 | the run row written before the second and the third submit | start | two lost rounds, then every scope has one job |
 //! | 15 | the run row written before the second, third and fourth submit | start | 409 `auth.conflict` after three; the first job stays listed |
 //! | 16 | any start | each submit | `START_LOCK` is held; a second run's start after the first sees its job (`job`) |
+//! | 16b | the node's start gate refuses | start | its refusal, asked under `START_LOCK`; nothing submitted |
 //! | 17 | every scope has a job, one canceled | start again | 200 (`submitted` 0), the same jobs; none started again |
 //! | 18 | a started job | read its spec | timeout = `WAIT_SECS + ADOPT_SECS + ADOPT_WINDOW_SECS + DECIDE_SECS + SILENCE_BUDGET_MAX` |
 //! | 19 | the second submit fails (no quorum) | start, start again | the store's code; then one job per scope |
@@ -705,6 +706,32 @@ async fn a_window_without_a_push_held_here_is_refused() {
     let (code, _) = refusal(plan_start(&world.engine, &cold, &world.cx(), world.run).await);
     assert_eq!(code, "migrate.takeover.not_fresh");
     assert_eq!(world.probe.proposals.load(Ordering::SeqCst), 0);
+}
+
+/// The node's gate is asked once, under `START_LOCK`, before the run is read; its refusal
+/// passes through as it is and nothing is submitted.
+#[tokio::test]
+async fn the_start_gate_is_asked_under_the_start_lock_and_its_refusal_submits_nothing() {
+    let world = World::new(1, 1, all).await;
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let noted = Arc::clone(&asked);
+    let gated = Arc::new(
+        MirrorService::new(world.store.clone(), Arc::clone(&world.env.service)).with_start_gate(
+            Arc::new(move |_| {
+                lock(&noted).push(START_LOCK.try_lock().is_err());
+                Err(
+                    CodedError::new("migrate.takeover.running", 409, "the node says no")
+                        .with_param("reason", "module"),
+                )
+            }),
+        ),
+    );
+    let (code, params) = refusal(plan_start(&world.engine, &gated, &world.cx(), world.run).await);
+    assert_eq!(code, "migrate.takeover.running");
+    assert_eq!(params.get("reason").map(String::as_str), Some("module"));
+    assert_eq!(*lock(&asked), vec![true]);
+    assert_eq!(world.probe.proposals.load(Ordering::SeqCst), 0);
+    assert!(world.window_jobs().await.is_empty());
 }
 
 /// A second run's start after the first sees the first's open job.

@@ -225,7 +225,8 @@ async fn put_update_manifest(
 /// Starts installing a version from the release source: a background job downloads the file
 /// for this platform, verifies its SHA-256 against the manifest, lets the new binary dry-run
 /// its migrations against a copy of the store and switches the `current` link; the server
-/// then restarts into the new version and switches back if it does not become ready.
+/// then restarts into the new version and switches back if it does not become ready. Refused
+/// while a DHCP takeover or revert job is open; the switch step checks again.
 #[utoipa::path(
     post,
     path = "/system/updates/install",
@@ -238,7 +239,7 @@ async fn put_update_manifest(
         (status = 400, description = "The version is not in the manifest fetched from the release source or not newer (`update.version_unknown`, `update.not_newer`), or its file is not under the pinned release prefix (`update.source_mismatch`)", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 401, description = "Not authenticated", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 403, description = "Not allowed, or a fresh authentication is needed (`auth.forbidden`, `auth.step_up_required`)", body = ProblemDetails, content_type = "application/problem+json"),
-        (status = 409, description = "This installation cannot install from the UI now (`update.install_blocked`, parameter `reason`: an `InstallBlock`), a pre-release while pre-releases are off (`update.prerelease_off`), or a backup must be taken first (`update.backup_required`, parameters `max_age_seconds`, `age_seconds` of the newest good backup when there is one, and `skip_allowed`: `false` when the profile refused `backup: \"skip\"`)", body = ProblemDetails, content_type = "application/problem+json"),
+        (status = 409, description = "A takeover or revert job is open (`migrate.takeover.running`, parameters `reason` `update` and `jobs`): cancel the window and wait until its jobs have ended; this installation cannot install from the UI now (`update.install_blocked`, parameter `reason`: an `InstallBlock`), a pre-release while pre-releases are off (`update.prerelease_off`), or a backup must be taken first (`update.backup_required`, parameters `max_age_seconds`, `age_seconds` of the newest good backup when there is one, and `skip_allowed`: `false` when the profile refused `backup: \"skip\"`)", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 422, description = "`backup: \"run\"` without a configured backup recipient (`backup.key.missing`): take the backup with a passphrase through `POST /system/backups` first", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 503, description = "No update service (`update.unavailable`)", body = ProblemDetails, content_type = "application/problem+json")
     ),
@@ -273,7 +274,7 @@ async fn install_update(
         (status = 400, description = "The file does not match the manifest (`update.checksum_mismatch`, `update.size_mismatch`), or the version is unknown (`update.version_unknown`)", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 401, description = "Not authenticated", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 403, description = "Not allowed, or a fresh authentication is needed (`auth.forbidden`, `auth.step_up_required`)", body = ProblemDetails, content_type = "application/problem+json"),
-        (status = 409, description = "This installation cannot install now (`update.install_blocked`, parameter `reason`), a pre-release while pre-releases are off (`update.prerelease_off`), or a backup must be taken first (`update.backup_required`, as for `POST /system/updates/install`); both are answered before the body is read", body = ProblemDetails, content_type = "application/problem+json"),
+        (status = 409, description = "A takeover or revert job is open (`migrate.takeover.running`, as for `POST /system/updates/install`); this installation cannot install now (`update.install_blocked`, parameter `reason`), a pre-release while pre-releases are off (`update.prerelease_off`), or a backup must be taken first (`update.backup_required`, as for `POST /system/updates/install`); both are answered before the body is read", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 422, description = "`backup=run` without a configured backup recipient (`backup.key.missing`)", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 413, description = "The file is larger than the manifest says (`update.size_mismatch`)", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 503, description = "No update service (`update.unavailable`)", body = ProblemDetails, content_type = "application/problem+json")

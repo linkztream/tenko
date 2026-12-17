@@ -1359,6 +1359,12 @@ the same on every platform:
   (OPS-02).
 - This procedure is for one node. A controller cluster is upgraded one member at a time, as
   in section 7.7.
+- Do not upgrade or downgrade while a DHCP takeover window is open (MIGRATION.md): the
+  window's notice was checked by the running version, and its jobs wait on this node. Cancel
+  the window first (`POST /api/v1/jobs/{id}/cancel` for each of its jobs, or the takeover
+  script's cancel) and wait until no job of kind `migrate.takeover` or `migrate.takeover.revert` is
+  open (`GET /api/v1/jobs`). An install from the UI refuses while one is open (section 8.4);
+  this procedure, a package and the Windows installer do not check, so the order is yours.
 
 ### 7.2 What to back up
 
@@ -1905,6 +1911,16 @@ for an upload, whether it would start and why not. A refused install answers 409
 An install or an upload of a pre-release that the rule of section 8.13 does not allow is
 refused with 409 `update.prerelease_off`.
 
+While a DHCP takeover or revert job is open, an install and an upload are refused before
+anything is written or read, with 409 `migrate.takeover.running`, the parameter `reason`
+`update` and the open jobs in `jobs`. The switch step asks again (section 8.5), so a window
+started while the job downloads fails the job instead. A security release waits as long as
+the window: until its jobs end, at most the takeover job's time limit. To install at once,
+cancel the window, wait until its jobs have ended, and install; a window can be started
+again afterwards. The other way round, a takeover start is refused with the same code and
+`reason` `update` from the switch until the restart, and while the new version is on
+probation (section 8.6), so that no window runs across two versions.
+
 ### 8.5 The install job
 
 An install is a job of kind `sys.update`, one at a time, with a limit of 60 minutes (90 with
@@ -1919,7 +1935,7 @@ audit log (section 8.7). The steps:
 | `sys.update.fetch` | Downloads the release file for this platform into `<data_dir>/updates/<version>/tenko.part`. The address must have the scheme, host and port of the source (section 8.11), and no more bytes are accepted than the manifest gives. Skipped for an uploaded file. | 30 minutes |
 | `sys.update.verify` | Compares the size and the SHA-256 of the file with the manifest (and the signature when the feature `release-signatures` is on), marks it executable, renames it to `tenko` (`tenko.exe`) and writes the manifest entry beside it as `release.json`. A mismatch removes the file. | 5 minutes |
 | `sys.update.check` | Runs the new binary and requires `tenko upgrade version` to print the version of the manifest. Then the running server copies its state from one read transaction to `<data_dir>/updates/check-<version>`, and the new binary runs `tenko upgrade check --disposable --json` on the copy, with `--config` and the running server's configuration file. A new binary that does not accept that file (exit status 3, for example a setting it renamed or removed) fails the step with `update.config_refused` (409), its message, and what to do: change the file so that both versions read it, then install again. The verdicts `current` and `migration_needed` pass; anything else, a verdict this version does not know included, fails the step with `update.check_refused` and the code and message of the report. The copy is removed. | 12 minutes |
-| `sys.update.switch` | Writes the attempt record (state `restarting`), points `previous` at the running version and `current` at the new one. | 1 minute |
+| `sys.update.switch` | Refuses while a takeover or revert job is open (section 8.4), under the lock that a takeover start holds; else writes the attempt record (state `restarting`), points `previous` at the running version and `current` at the new one. | 1 minute |
 
 A failed step fails the job, and the job engine undoes the earlier steps: the downloaded
 file and the version directory are removed, and `current` is pointed back if it had moved.
@@ -2595,6 +2611,11 @@ change uses one of the three restarts of a Windows service, section 9.3). Otherw
 `GET /api/v1/system/status` carries the warning `sys.modules.restart_required` until the
 server is restarted. When `tenko.toml` pins the set, `PUT /api/v1/system/modules` answers
 409 `modules.pinned`: change the file instead.
+
+The steps of a DHCP takeover need the DHCP and the DNS module. A set without either is
+refused while a takeover or revert job is open (409 `migrate.takeover.running`, `reason`
+`module`), and while the stored set lacks either, a takeover start is refused with the same
+code and reason, also before the restart that applies it.
 
 Modules and upgrades meet in two places. The module set is not part of the data format, and
 migrations run on the whole store whatever modules are enabled, so a module that is switched

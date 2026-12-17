@@ -41,7 +41,7 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 use tenko_api::dto::{release::ReleaseVersion, updates::AttemptState as DtoState};
-use tenko_core::{JobId, Timestamp};
+use tenko_core::{CodedError, JobId, Timestamp, migrate::codes::TAKEOVER_RUNNING};
 use tenko_store::format;
 
 use super::{
@@ -285,6 +285,38 @@ pub fn switch_back_before_start(
         .then_some(from)
 }
 
+/// Refuses a takeover start while this server, running `own`, waits for its restart into a
+/// version it switched to, or runs a version just installed and not yet confirmed: either way
+/// another version would run inside the window. An unreadable record refuses too.
+///
+/// # Errors
+///
+/// 409 `migrate.takeover.running` with `reason` `update`.
+pub fn refuse_takeover_start(data_dir: &Path, own: &ReleaseVersion) -> Result<(), CodedError> {
+    let refused = |detail: String| {
+        Err(CodedError::new(TAKEOVER_RUNNING, 409, detail).with_param("reason", "update"))
+    };
+    match read(&Layout::new(data_dir)) {
+        Err(error) => refused(format!(
+            "the update attempt record cannot be read ({error}), so an update may be pending; \
+             start the window once the record is readable"
+        )),
+        Ok(Some(attempt)) if attempt.state == State::Restarting && &attempt.from == own => {
+            refused(format!(
+                "the update to {} is installed and this server restarts into it; start the \
+                 window after the restart",
+                attempt.to
+            ))
+        }
+        Ok(Some(attempt)) if attempt.state == State::Restarting && &attempt.to == own => refused(
+            "this version was just installed and is not confirmed yet; start the window once \
+             it is ready"
+                .to_owned(),
+        ),
+        Ok(_) => Ok(()),
+    }
+}
+
 /// The data directory when the configuration file does not load: the configuration
 /// without the file (the `TENKO_*` environment and `--data-dir`), else `--data-dir` as
 /// given. The same resolution as the privilege guard's ([`crate::exec::guarded_paths`]), so
@@ -525,6 +557,43 @@ mod tests {
             at: Timestamp(time::macros::datetime!(2026-11-12 10:00 UTC)),
             ..Attempt::restarting(version("0.0.4"), version("0.0.12"), None, 180)
         }
+    }
+
+    /// A takeover start is refused while the record says `restarting` from or to this
+    /// version, and taken without a record, once settled, or for other versions.
+    #[test]
+    fn a_takeover_start_waits_for_a_pending_switch_and_for_the_confirmation() {
+        let data = temp_dir("takeover-start");
+        let layout = Layout::new(&data);
+        let (old, new, other) = (version("0.1.0"), version("0.2.0"), version("0.3.0"));
+        assert!(refuse_takeover_start(&data, &old).is_ok(), "no record");
+        let pending = Attempt::restarting(old.clone(), new.clone(), None, 180);
+        write(&layout, &pending).expect("record");
+        for own in [&old, &new] {
+            let error = refuse_takeover_start(&data, own).expect_err("refused");
+            assert_eq!((error.code.as_ref(), error.status), (TAKEOVER_RUNNING, 409));
+            assert_eq!(
+                error.params.get("reason").map(String::as_str),
+                Some("update")
+            );
+        }
+        assert!(
+            refuse_takeover_start(&data, &other).is_ok(),
+            "not this node's"
+        );
+        for state in [State::Confirmed, State::Failed, State::RolledBack] {
+            write(
+                &layout,
+                &Attempt {
+                    state,
+                    ..pending.clone()
+                },
+            )
+            .expect("record");
+            assert!(refuse_takeover_start(&data, &old).is_ok(), "{state:?}");
+            assert!(refuse_takeover_start(&data, &new).is_ok(), "{state:?}");
+        }
+        let _ = fs::remove_dir_all(&data);
     }
 
     /// The record of a released version reads as schema 1, and this version writes exactly

@@ -76,6 +76,7 @@ use tenko_auth::settings::{Profile, UpdateInstall, UpdatePolicy};
 use tenko_core::{
     CodedError, JobId, NodeId, Principal, RequestCtx, SystemComponent, Timestamp, UserId,
     audit::{AuditAction, AuditDetails, AuditDraft},
+    migrate::codes::TAKEOVER_RUNNING,
     table::TableDef,
 };
 use tenko_jobs::{JobEngine, JobState, StepState};
@@ -129,6 +130,35 @@ pub const BACKUP_MAX_AGE_SECS: u64 = 3_600;
 /// The audit action of a started install: the version, the source of the file and what was
 /// decided about the backup before it.
 pub const INSTALL_AUDIT: &str = "sys.update.install";
+
+/// Refuses an install, or its switch, while a takeover or revert job is open: the window's
+/// notice was counted by the running binary, and the restart into another version would end
+/// the steps that wait on this node. The switch asks under the takeover start lock, so a start
+/// and a switch never slip between each other's read and write.
+///
+/// # Errors
+///
+/// 409 `migrate.takeover.running` with `reason` `update` and `jobs`; the store's error.
+pub(crate) async fn refuse_in_window(store: &dyn Store) -> Result<(), CodedError> {
+    let open = crate::modules::open_takeovers(store, ReadConsistency::Linearizable)
+        .await
+        .map_err(|error| store_error(&error))?;
+    if open.is_empty() {
+        return Ok(());
+    }
+    let jobs = crate::modules::job_list(&open);
+    Err(CodedError::new(
+        TAKEOVER_RUNNING,
+        409,
+        format!(
+            "takeover jobs are open ({jobs}), and an update must not start inside their window; \
+             cancel the window and wait until every takeover and revert job has ended, then \
+             install"
+        ),
+    )
+    .with_param("reason", "update")
+    .with_param("jobs", jobs))
+}
 
 /// What the backup service tells the update service.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -1407,6 +1437,7 @@ impl Updates {
     ) -> Result<InstallStarted, CodedError> {
         let version = query.version;
         self.require_admin_policy(ctx).await?;
+        refuse_in_window(self.inner.store.as_ref()).await?;
         if let Some(block) = self.structural_block() {
             return Err(blocked(block));
         }
@@ -1510,6 +1541,7 @@ impl UpdateService for Updates {
         Box::pin(async move {
             let version = request.version;
             let policy = self.require_admin_policy(ctx).await?;
+            refuse_in_window(self.inner.store.as_ref()).await?;
             if let Some(block) = self.structural_block() {
                 return Err(blocked(block));
             }
@@ -1615,11 +1647,15 @@ mod tests {
     };
 
     use tenko_api::dto::release::{ReleaseAsset, ReleaseManifest};
-    use tenko_core::{AuthStrength, SessionId};
+    use tenko_core::{
+        AuthStrength, SessionId,
+        migrate::jobs::{REVERT, TAKEOVER},
+    };
     use tenko_jobs::EngineConfig;
+    use tenko_migrate::takeover::start::START_LOCK;
     use tenko_store::MemStore;
 
-    use super::*;
+    use super::{super::layout::CURRENT, *};
 
     struct FixedPolicy {
         policy: UpdatePolicy,
@@ -1719,7 +1755,22 @@ mod tests {
         policy: Arc<FixedPolicy>,
         cluster: bool,
     ) -> Updates {
-        let store_dyn: Arc<dyn Store> = Arc::clone(store) as Arc<dyn Store>;
+        build_on(
+            Arc::clone(store) as Arc<dyn Store>,
+            env,
+            section,
+            policy,
+            cluster,
+        )
+    }
+
+    fn build_on(
+        store_dyn: Arc<dyn Store>,
+        env: Environment,
+        section: UpdatesSection,
+        policy: Arc<FixedPolicy>,
+        cluster: bool,
+    ) -> Updates {
         let engine = JobEngine::new(Arc::clone(&store_dyn), EngineConfig::default());
         Updates::new(
             env,
@@ -2280,6 +2331,159 @@ mod tests {
             .await
             .expect_err("one at a time");
         assert_eq!(again.code, "update.install_blocked");
+    }
+
+    #[track_caller]
+    fn assert_window_open(error: &CodedError, jobs: &[JobId]) {
+        assert_eq!(error.code, TAKEOVER_RUNNING, "{error:?}");
+        assert_eq!(error.status, 409);
+        assert_eq!(
+            error.params.get("reason").map(String::as_str),
+            Some("update")
+        );
+        assert_eq!(
+            error.params.get("jobs"),
+            Some(&crate::modules::job_list(jobs))
+        );
+    }
+
+    /// While a takeover or revert job is open, an install from the source and an upload are
+    /// refused before the job, the audit record or a file exists, and before the upload's
+    /// body is read.
+    #[tokio::test]
+    async fn an_install_and_an_upload_are_refused_while_a_takeover_job_is_open() {
+        for kind in [TAKEOVER, REVERT] {
+            let (store, updates, _) = ready(UpdateInstall::Ui, aged(Some(60))).await;
+            let store_dyn: Arc<dyn Store> = Arc::clone(&store) as Arc<dyn Store>;
+            let job = crate::modules::testing::open_job(&store_dyn, kind).await;
+            let error = updates
+                .install(&admin(), request("0.2.0", None))
+                .await
+                .expect_err(kind);
+            assert_window_open(&error, &[job]);
+            let body: UploadBody = futures::stream::once(async {
+                Err(std::io::Error::other("the body must not be read"))
+            })
+            .boxed();
+            let query = UploadQuery {
+                version: version("0.2.0"),
+                backup: None,
+            };
+            let error = updates.upload(&admin(), query, body).await.expect_err(kind);
+            assert_window_open(&error, &[job]);
+            assert!(install_audit(&store).await.is_none(), "{kind}");
+            let dir = updates.inner.layout.version_dir(&version("0.2.0"));
+            assert!(!dir.expect("a name").exists(), "{kind}");
+        }
+    }
+
+    /// A service whose layout holds 0.1.0 (current, running) and 0.2.0, with a takeover
+    /// job's kind registered on nothing: the switch step's parameters to 0.2.0.
+    fn installed_pair(store: &Arc<dyn Store>) -> (Updates, Vec<u8>) {
+        let policy = FixedPolicy::new(UpdateInstall::Ui, true);
+        let updates = build_on(
+            Arc::clone(store),
+            environment("0.1.0"),
+            section(),
+            policy,
+            false,
+        );
+        let layout = &updates.inner.layout;
+        let source = updates.inner.env.data_dir.join("binary");
+        std::fs::create_dir_all(&updates.inner.env.data_dir).expect("data dir");
+        std::fs::write(&source, b"binary").expect("binary");
+        for text in ["0.1.0", "0.2.0"] {
+            layout
+                .install_binary(&version(text), &source)
+                .expect("install");
+        }
+        layout.point(CURRENT, &version("0.1.0")).expect("current");
+        let asset = &manifest().releases[0].assets[0];
+        let spec = steps::job_spec(&version("0.2.0"), asset, true, false, 180).expect("spec");
+        let params = spec.steps[3].params.0.clone();
+        (updates, params)
+    }
+
+    async fn switch_step(updates: &Updates, params: &[u8], store: &Arc<dyn Store>) -> String {
+        let cx = tenko_jobs::StepContext {
+            job: JobId::generate(),
+            step: 3,
+            attempt: 1,
+            request: admin(),
+            store: Arc::clone(store),
+            deadline: None,
+        };
+        let handler = steps::handler(steps::SWITCH, &updates.inner);
+        match handler.execute(params, &cx).await {
+            Ok(_) => "switched".to_owned(),
+            Err(tenko_jobs::StepError::Coded(error)) => {
+                serde_json::to_string(&(error.code.to_string(), error.params)).expect("json")
+            }
+            Err(other) => format!("{other:?}"),
+        }
+    }
+
+    /// The start first: it holds the start lock while it submits; the switch waits for it,
+    /// sees its job and refuses, and `current` stays.
+    #[tokio::test]
+    async fn the_switch_waits_for_a_takeover_start_and_refuses_its_job() {
+        let store: Arc<dyn Store> = Arc::new(MemStore::default());
+        let (updates, params) = installed_pair(&store);
+        let updates = Arc::new(updates);
+        let start = START_LOCK.lock().await;
+        let switch = tokio::spawn({
+            let (updates, store) = (Arc::clone(&updates), Arc::clone(&store));
+            async move { switch_step(&updates, &params, &store).await }
+        });
+        // test-lint: allow sleep the subject is that the switch does not finish while the lock is held
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!switch.is_finished(), "the switch waits for the start");
+        let job = crate::modules::testing::open_job(&store, TAKEOVER).await;
+        drop(start);
+        let outcome = switch.await.expect("joined");
+        let params = BTreeMap::from([
+            ("jobs".to_owned(), crate::modules::job_list(&[job])),
+            ("reason".to_owned(), "update".to_owned()),
+        ]);
+        let wanted = serde_json::to_string(&(TAKEOVER_RUNNING, params)).expect("json");
+        assert_eq!(outcome, wanted);
+        assert_eq!(updates.inner.layout.current(), Some(version("0.1.0")));
+        assert!(updates.attempt().is_none(), "no attempt is recorded");
+    }
+
+    /// The switch first: it holds the start lock from its read of the open jobs until its
+    /// record says `restarting`; a start that waits for the lock then is refused until the
+    /// restart, and `current` names the new version.
+    #[tokio::test]
+    async fn a_takeover_start_during_the_switch_waits_and_is_refused_after_it() {
+        let (held, at_read, release) = crate::modules::testing::Held::new(true);
+        let store: Arc<dyn Store> = held;
+        let (updates, params) = installed_pair(&store);
+        let updates = Arc::new(updates);
+        let switch = tokio::spawn({
+            let (updates, store) = (Arc::clone(&updates), Arc::clone(&store));
+            async move { switch_step(&updates, &params, &store).await }
+        });
+        at_read.await.expect("the switch reads the open jobs");
+        let data_dir = updates.inner.env.data_dir.clone();
+        let start = tokio::spawn(async move {
+            let _start = START_LOCK.lock().await;
+            probation::refuse_takeover_start(&data_dir, &version("0.1.0"))
+        });
+        // test-lint: allow sleep the subject is that the start does not finish while the lock is held
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!start.is_finished(), "the start waits for the switch");
+        release.send(()).expect("released");
+        assert_eq!(switch.await.expect("joined"), "switched");
+        assert_eq!(updates.inner.layout.current(), Some(version("0.2.0")));
+        let error = start.await.expect("joined").expect_err("refused");
+        assert_eq!(error.code, TAKEOVER_RUNNING);
+        assert_eq!(error.status, 409);
+        assert_eq!(
+            error.params.get("reason").map(String::as_str),
+            Some("update")
+        );
+        assert!(error.detail.contains("0.2.0"), "{}", error.detail);
     }
 
     /// A service on its own store with the manifest stored and `backups` set.

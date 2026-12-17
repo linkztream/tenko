@@ -36,7 +36,7 @@ use tenko_core::{
 };
 use tenko_jobs::{JobKind, query::open_jobs};
 use tenko_migrate::takeover::start::START_LOCK;
-use tenko_store::{ReadConsistency, ReadViewExt as _, Store, StoreError, WriteBatch};
+use tenko_store::{ReadConsistency, ReadView, ReadViewExt as _, Store, StoreError, WriteBatch};
 
 pub use tenko_api::modules::{Module, ModuleRestart, ModuleSet, ModuleSettings};
 
@@ -100,6 +100,32 @@ pub async fn open_takeovers(
     let kinds = HOLDING.map(JobKind::from_static);
     let open = open_jobs(view.as_ref(), &kinds)?;
     Ok(open.into_iter().map(|job| job.id).collect())
+}
+
+/// Refuses a takeover start while the installation's stored choice, under `pinned`, lacks the
+/// DHCP or the DNS module: the node would start without the window's steps at its next start.
+///
+/// # Errors
+///
+/// 409 `migrate.takeover.running` with `reason` `module`; the store's error.
+pub fn refuse_start(view: &dyn ReadView, pinned: Option<ModuleSet>) -> Result<(), CodedError> {
+    let stored = view
+        .get_typed(&TABLE, &())
+        .map_err(|error| store_error(&error))?
+        .map(|(stored, _)| stored.modules);
+    let next = effective(pinned, stored);
+    if next.contains(Module::Dhcp) && next.contains(Module::Dns) {
+        return Ok(());
+    }
+    Err(CodedError::new(
+        TAKEOVER_RUNNING,
+        409,
+        format!(
+            "the installation's modules changed to {next}, and the window's steps need the DHCP \
+             and the DNS module; choose both again before the window starts"
+        ),
+    )
+    .with_param("reason", "module"))
 }
 
 /// The ids of `jobs`, comma-separated.
@@ -327,8 +353,9 @@ impl ModuleService for ModuleSwitch {
     }
 }
 
+/// What the tests of this crate share about open takeover jobs.
 #[cfg(test)]
-mod tests {
+pub(crate) mod testing {
     use std::{
         collections::BTreeMap,
         sync::{Mutex, PoisonError},
@@ -342,6 +369,116 @@ mod tests {
     use tokio::sync::oneshot;
 
     use super::*;
+
+    /// Fabricated: an open job of `kind` with one manual step, as a takeover start or a
+    /// revert submits one (any targets: the switch looks at the kind only).
+    pub(crate) async fn open_job(store: &Arc<dyn Store>, kind: &'static str) -> JobId {
+        let task = ManualTask {
+            instruction: MessageKey::from_static("migrate.test.step"),
+            args: BTreeMap::new(),
+            undo: None,
+        };
+        let spec = JobSpec {
+            kind: JobKind::from_static(kind),
+            title: MessageKey::from_static("migrate.test.title"),
+            targets: Vec::new(),
+            steps: vec![ManualStep::spec(&task, None).expect("the task encodes")],
+            timeout: Duration::from_secs(3_600),
+            group: None,
+            group_limit: None,
+            idempotency: None,
+            node: None,
+        };
+        let engine = JobEngine::new(Arc::clone(store), EngineConfig::default());
+        let ctx = RequestCtx::new(Principal::system(SystemComponent::Api));
+        engine.submit(spec, &ctx).await.expect("submitted")
+    }
+
+    /// A store whose next proposal, or with `on_read` its next read, waits until the test
+    /// lets it go.
+    pub(crate) struct Held {
+        pub(crate) inner: MemStore,
+        pub(crate) on_read: bool,
+        pub(crate) gate: Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
+    }
+
+    impl Held {
+        /// The store, the signal that the held call is reached, and its release.
+        pub(crate) fn new(
+            on_read: bool,
+        ) -> (Arc<Self>, oneshot::Receiver<()>, oneshot::Sender<()>) {
+            let (reached, at) = oneshot::channel();
+            let (release, gate) = oneshot::channel();
+            let held = Arc::new(Self {
+                inner: MemStore::default(),
+                on_read,
+                gate: Mutex::new(Some((reached, gate))),
+            });
+            (held, at, release)
+        }
+
+        async fn wait(&self, read: bool) {
+            if read != self.on_read {
+                return;
+            }
+            let gate = self
+                .gate
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take();
+            if let Some((reached, release)) = gate {
+                let _ = reached.send(());
+                let _ = release.await;
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Store for Held {
+        async fn propose(&self, batch: WriteBatch) -> Result<Committed, StoreError> {
+            self.wait(false).await;
+            self.inner.propose(batch).await
+        }
+
+        async fn read(
+            &self,
+            consistency: ReadConsistency,
+        ) -> Result<Arc<dyn tenko_store::ReadView>, StoreError> {
+            self.wait(true).await;
+            self.inner.read(consistency).await
+        }
+
+        fn watch(
+            &self,
+            from: Option<Revision>,
+            filter: WatchFilter,
+        ) -> Result<ChangeStream, StoreError> {
+            self.inner.watch(from, filter)
+        }
+
+        fn register_index(&self, index: Arc<dyn DerivedIndex>) -> Result<(), StoreError> {
+            self.inner.register_index(index)
+        }
+
+        fn status(&self) -> StoreStatus {
+            self.inner.status()
+        }
+
+        fn leadership(&self) -> tokio::sync::watch::Receiver<Option<Leadership>> {
+            self.inner.leadership()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tenko_core::{Principal, SystemComponent};
+    use tenko_store::MemStore;
+
+    use super::{
+        testing::{Held, open_job},
+        *,
+    };
 
     fn ctx() -> RequestCtx {
         RequestCtx::new(Principal::system(SystemComponent::Api))
@@ -437,29 +574,6 @@ mod tests {
         assert_eq!(settings.configured, pinned);
     }
 
-    /// Fabricated: an open job of `kind` with one manual step, as a takeover start or a
-    /// revert submits one (any targets: the switch looks at the kind only).
-    async fn open_job(store: &Arc<dyn Store>, kind: &'static str) -> JobId {
-        let task = ManualTask {
-            instruction: MessageKey::from_static("migrate.test.step"),
-            args: BTreeMap::new(),
-            undo: None,
-        };
-        let spec = JobSpec {
-            kind: JobKind::from_static(kind),
-            title: MessageKey::from_static("migrate.test.title"),
-            targets: Vec::new(),
-            steps: vec![ManualStep::spec(&task, None).expect("the task encodes")],
-            timeout: Duration::from_secs(3_600),
-            group: None,
-            group_limit: None,
-            idempotency: None,
-            node: None,
-        };
-        let engine = JobEngine::new(Arc::clone(store), EngineConfig::default());
-        engine.submit(spec, &ctx()).await.expect("submitted")
-    }
-
     fn without(module: Module) -> ModuleSet {
         let mut set = ModuleSet::ALL;
         set.remove(module);
@@ -497,6 +611,36 @@ mod tests {
         }
     }
 
+    /// The switch first: once it stored a set without DHCP or DNS, a start is refused with the
+    /// switch's code and no `jobs`; a set pinned in `tenko.toml` with both decides instead.
+    #[tokio::test]
+    async fn a_stored_choice_without_dhcp_or_dns_refuses_a_start() {
+        for module in [Module::Dhcp, Module::Dns] {
+            let store: Arc<dyn Store> = Arc::new(MemStore::default());
+            let view = store
+                .read(ReadConsistency::Linearizable)
+                .await
+                .expect("view");
+            assert!(refuse_start(view.as_ref(), None).is_ok(), "nothing stored");
+            let service = switch(Arc::clone(&store), ModuleSet::ALL, None).with_supervised(false);
+            service.set(&ctx(), without(module)).await.expect("stored");
+            let view = store
+                .read(ReadConsistency::Linearizable)
+                .await
+                .expect("view");
+            let error = refuse_start(view.as_ref(), None).expect_err("refused");
+            assert_eq!(error.code, TAKEOVER_RUNNING);
+            assert_eq!(error.status, 409);
+            assert_eq!(
+                error.params.get("reason").map(String::as_str),
+                Some("module")
+            );
+            assert_eq!(error.params.get("jobs"), None);
+            assert!(refuse_start(view.as_ref(), Some(ModuleSet::ALL)).is_ok());
+            assert!(refuse_start(view.as_ref(), Some(without(Module::Ipam))).is_ok());
+        }
+    }
+
     #[tokio::test]
     async fn another_kind_of_open_job_does_not_hold_the_modules() {
         let store: Arc<dyn Store> = Arc::new(MemStore::default());
@@ -528,65 +672,11 @@ mod tests {
         assert_eq!(stored(store.as_ref()).await.expect("read"), None);
     }
 
-    /// The store of the switch: its next proposal waits until the test lets it go.
-    struct Held {
-        inner: MemStore,
-        gate: Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
-    }
-
-    #[async_trait::async_trait]
-    impl Store for Held {
-        async fn propose(&self, batch: WriteBatch) -> Result<Committed, StoreError> {
-            let gate = self
-                .gate
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .take();
-            if let Some((reached, release)) = gate {
-                let _ = reached.send(());
-                let _ = release.await;
-            }
-            self.inner.propose(batch).await
-        }
-
-        async fn read(
-            &self,
-            consistency: ReadConsistency,
-        ) -> Result<Arc<dyn tenko_store::ReadView>, StoreError> {
-            self.inner.read(consistency).await
-        }
-
-        fn watch(
-            &self,
-            from: Option<Revision>,
-            filter: WatchFilter,
-        ) -> Result<ChangeStream, StoreError> {
-            self.inner.watch(from, filter)
-        }
-
-        fn register_index(&self, index: Arc<dyn DerivedIndex>) -> Result<(), StoreError> {
-            self.inner.register_index(index)
-        }
-
-        fn status(&self) -> StoreStatus {
-            self.inner.status()
-        }
-
-        fn leadership(&self) -> tokio::sync::watch::Receiver<Option<Leadership>> {
-            self.inner.leadership()
-        }
-    }
-
     /// The switch first: it holds the start lock until its choice is stored; a start waits
     /// for it and submits after the choice.
     #[tokio::test]
     async fn a_start_during_a_switch_waits_until_the_choice_is_stored() {
-        let (reached, at_write) = oneshot::channel();
-        let (release, gate) = oneshot::channel();
-        let held = Arc::new(Held {
-            inner: MemStore::default(),
-            gate: Mutex::new(Some((reached, gate))),
-        });
+        let (held, at_write, release) = Held::new(false);
         let store: Arc<dyn Store> = held;
         let service =
             Arc::new(switch(Arc::clone(&store), ModuleSet::ALL, None).with_supervised(false));

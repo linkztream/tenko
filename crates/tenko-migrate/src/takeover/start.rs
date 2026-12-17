@@ -63,6 +63,12 @@ use crate::mirror::MirrorService;
 /// takeover or revert job and the module switch: two starts on this node see each other's jobs.
 pub static START_LOCK: Mutex<()> = Mutex::const_new(());
 
+/// What the node says about a start before it reads the run, asked under [`START_LOCK`] in a
+/// linearizable view: an error refuses the start, and nothing is submitted. The server
+/// refuses while the stored module choice lacks the DHCP or the DNS module and while an
+/// update waits for its restart; set with [`MirrorService::with_start_gate`].
+pub type StartGate = Arc<dyn Fn(&dyn ReadView) -> Result<(), CodedError> + Send + Sync>;
+
 /// How long a person has to decide between the adoption and the notice.
 pub const DECIDE_SECS: u64 = 900;
 
@@ -158,6 +164,9 @@ pub async fn plan_start(
     run: DelegationId,
 ) -> Result<Started, CodedError> {
     let _one = START_LOCK.lock().await;
+    if let Some(gate) = service.start_gate() {
+        gate(read(engine).await?.as_ref())?;
+    }
     // A replay of a key would answer another job than the run row names.
     let cx = RequestCtx {
         idempotency: None,
