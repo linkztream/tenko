@@ -10355,7 +10355,7 @@
         <segment><source>The move would now do something else than the preview you confirmed. Check the new preview and start again.</source></segment>
       </unit>
       <unit id="errors.ipam.move.in_progress">
-        <segment><source>A move of this device has not ended yet. Wait until its job ends, or cancel it, and preview the move again.</source></segment>
+        <segment><source>A move of this device has not ended yet. Its job may wait for a person on the jobs page. If you cannot open that job, ask somebody who can. Preview the move again when the job has ended.</source></segment>
       </unit>
       <unit id="errors.ipam.move.l2_changed">
         <segment><source>The device or its switch port changed on the network controller after the move was started, so nothing was written. Preview the move again.</source></segment>
@@ -10523,7 +10523,7 @@
         <segment><source>The network controller had this change already; nothing was written.</source></segment>
       </unit>
       <unit id="jobs.l2.unknown_write">
-        <segment><source>Tenko cannot tell whether this change took effect: the controller answered with an error, or an earlier attempt was interrupted. The move goes on and waits to see the device in its new network; if the move is undone, a person is asked to check the setting.</source></segment>
+        <segment><source>When Tenko wrote this change, it could not tell whether the change took effect: the controller answered with an error, or an earlier attempt was interrupted. Whether the device shows up in its new network decides the move; if the move is undone, a person is asked to check the setting.</source></segment>
       </unit>
       <unit id="jobs.l2.warnings">
         <segment><source>The network controller warned</source></segment>

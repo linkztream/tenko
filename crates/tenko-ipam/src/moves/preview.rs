@@ -836,7 +836,7 @@ pub(super) fn in_progress(object: ObjectRef, ip: IpAddr, job: JobId) -> IpamErro
         codes::IN_PROGRESS,
         409,
         format!(
-            "{ip} is moving already in job {job}; wait until that job ends, or cancel it, then preview the move again"
+            "{ip} is moving already in job {job}, which may wait for a person on the jobs page; wait until that job ends, or cancel it if it has not started to roll back, then preview the move again"
         ),
     )
     .titled("A move is open")
@@ -851,7 +851,7 @@ pub(super) fn in_progress(object: ObjectRef, ip: IpAddr, job: JobId) -> IpamErro
 pub fn redact_in_progress(error: IpamError) -> IpamError {
     if error.is(codes::IN_PROGRESS) {
         error.redacted(
-            "this address or another address on its interface is moving already; wait until that move ends, then preview the move again",
+            "this address or another address on its interface is moving already, and that move may wait for a person on the jobs page; ask somebody who may read its job to finish it, then preview the move again",
             &["ip", "job"],
         )
     } else {

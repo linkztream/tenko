@@ -176,7 +176,7 @@ describe("what the step did", () => {
   });
 
   const UNKNOWN =
-    "Tenko cannot tell whether this change took effect: the controller answered with an error, or an earlier attempt was interrupted. The move goes on and waits to see the device in its new network; if the move is undone, a person is asked to check the setting.";
+    "When Tenko wrote this change, it could not tell whether the change took effect: the controller answered with an error, or an earlier attempt was interrupted. Whether the device shows up in its new network decides the move; if the move is undone, a person is asked to check the setting.";
 
   it("says that an interrupted attempt may have written without a receipt", () => {
     show(stepOf({ state: "done" }, written({ diff: [], unknown_write: true, receipt: null })), undefined);
