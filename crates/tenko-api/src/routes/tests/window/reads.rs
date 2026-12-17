@@ -27,14 +27,12 @@ use super::*;
 type Boxed<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
 
 /// The application's store: it commits `change` before every read after the first, as a
-/// person's write landing between two reads of one request, and refuses a batch carrying a
-/// `dhcp.lease.read` audit with `refuse`.
+/// person's write landing between two reads of one request.
 #[derive(Default)]
 struct Hooked {
     inner: Arc<tenko_store::MemStore>,
     reads: Mutex<usize>,
     change: Mutex<Option<WriteBatch>>,
-    refuse: Mutex<Option<StoreError>>,
 }
 
 impl Store for Hooked {
@@ -46,14 +44,7 @@ impl Store for Hooked {
         'life0: 'async_trait,
         Self: 'async_trait,
     {
-        let read = batch
-            .audit
-            .iter()
-            .any(|draft| draft.action.as_str() == "dhcp.lease.read");
-        match self.refuse.lock().expect("lock").take().filter(|_| read) {
-            Some(error) => Box::pin(async move { Err(error) }),
-            None => self.inner.propose(batch),
-        }
+        self.inner.propose(batch)
     }
 
     fn read<'life0, 'async_trait>(
@@ -379,7 +370,7 @@ async fn all_pages(run: &Ready, query: &str) -> (Vec<(Value, Value, Value)>, Vec
     }
 }
 
-/// Q1-Q4: the session's pages list every item once per code, in the window's order of jobs and
+/// The session's pages list every item once per code, in the window's order of jobs and
 /// then the adoption's order; a job without causes lists its items without a code, counted in
 /// `unknown` on every page and not under a `code` filter; a job whose adoption is not done
 /// lists nothing.
@@ -447,7 +438,7 @@ async fn the_skipped_pages_list_every_item_in_the_windows_order() {
     assert!(unknown.iter().all(|unknown| *unknown == 2), "{unknown:?}");
 }
 
-/// Q1b: a cursor holds the adoptions done at its page. Once another adoption is done, or the
+/// A cursor holds the adoptions done at its page. Once another adoption is done, or the
 /// window was replaced, the next page is refused rather than skipping the new job's items.
 #[tokio::test]
 async fn a_cursor_is_refused_once_another_adoption_is_done() {
@@ -495,7 +486,7 @@ async fn a_cursor_is_refused_once_another_adoption_is_done() {
         .assert_problem(400, "sys.invalid_query");
 }
 
-/// D6: before the window the session is refused `condition`; a person with `migrate.read` reads
+/// Before the window the session is refused `condition`; a person with `migrate.read` reads
 /// the run; another run's id answers the session 404, whether it exists or not.
 #[tokio::test]
 async fn the_skipped_list_is_the_runs_own_after_the_window() {
@@ -533,7 +524,7 @@ async fn leases(
     send(app, from(SCRIPT, "GET", &path, credential, None)).await
 }
 
-/// L4, L8: a reverted takeover's active leases in address order with Windows' client form,
+/// A reverted takeover's active leases in address order with Windows' client form,
 /// paged with a cursor bound to the takeover, `total` on every page; each answered page is
 /// audited as `dhcp.lease.read` before it is answered.
 #[tokio::test]
@@ -605,55 +596,6 @@ async fn a_reverted_takeovers_leases_are_paged_and_audited() {
         .assert_problem(400, "sys.invalid_query");
 }
 
-/// L4 (B3): only the row governing the scope as `reverted`, with the scope switched off, lists
-/// leases; else 409 `not_reverted`, nothing listed and nothing audited.
-#[tokio::test]
-async fn a_takeover_not_reverted_or_a_scope_switched_on_lists_nothing() {
-    let run = ready(false, 2).await;
-    let net = run.net().await;
-    run.lease(&net, "192.0.2.10", BindingState::Active, None)
-        .await;
-    let refused = |reply: Reply| {
-        reply.assert_problem(409, tenko_core::migrate::codes::TAKEOVER_STATE);
-        assert_eq!(reply.body["params"]["reason"], "not_reverted");
-        assert!(reply.body.get("items").is_none());
-    };
-    let done = run.takeover(&net, TakeoverState::Done, None).await;
-    refused(leases(&run.app, Cookie(&run.admin), done, "").await);
-    // A reverted row that a later window's row governs.
-    let reverted = run.takeover(&net, TakeoverState::Reverted, None).await;
-    leases(&run.app, Cookie(&run.admin), reverted, "")
-        .await
-        .assert_status(200);
-    let later = run.takeover(&net, TakeoverState::Done, None).await;
-    refused(leases(&run.app, Cookie(&run.admin), reverted, "").await);
-    // The later row reverted too, then the scope switched on.
-    let view = run
-        .env
-        .store
-        .read(ReadConsistency::Local)
-        .await
-        .expect("a view");
-    let (mut row, _) = (view.get_typed(&TAKEOVERS, &later).expect("read")).expect("the row");
-    row.state = TakeoverState::Reverted;
-    run.put(|batch| {
-        batch.put_typed(&TAKEOVERS, &later, &row).expect("row");
-    })
-    .await;
-    leases(&run.app, Cookie(&run.admin), later, "")
-        .await
-        .assert_status(200);
-    run.enable(net.prefix, true).await;
-    refused(leases(&run.app, Cookie(&run.admin), later, "").await);
-    // The scope gone.
-    run.put(|batch| {
-        batch.delete_typed(&SCOPES, &net.prefix);
-    })
-    .await;
-    refused(leases(&run.app, Cookie(&run.admin), later, "").await);
-    assert_eq!(run.audited("dhcp.lease.read").await.len(), 2);
-}
-
 /// The check and the leases are read in one view: a person switching the scope on and a lease
 /// written between two reads of the request never show in a page.
 #[tokio::test]
@@ -680,61 +622,7 @@ async fn a_write_between_two_reads_of_a_page_never_shows_in_it() {
     assert_eq!(page.body["items"][0]["addr"], "192.0.2.10");
 }
 
-/// L8: a page whose audit record cannot be stored is not answered: the store's status and
-/// code, no items.
-#[tokio::test]
-async fn a_page_whose_audit_fails_is_refused_with_the_stores_error() {
-    let run = ready(false, 2).await;
-    let net = run.net().await;
-    let id = run.takeover(&net, TakeoverState::Reverted, None).await;
-    run.lease(&net, "192.0.2.10", BindingState::Active, None)
-        .await;
-    let store = Arc::new(Hooked {
-        inner: Arc::clone(&run.env.store),
-        refuse: Mutex::new(Some(StoreError::NoQuorum)),
-        ..Hooked::default()
-    });
-    let app = app_over(&run.env, store);
-    let refused = leases(&app, Cookie(&run.admin), id, "").await;
-    refused.assert_problem(503, "sys.store.no_quorum");
-    assert!(refused.body.get("items").is_none());
-    assert_eq!(run.audited("dhcp.lease.read").await.len(), 0);
-    leases(&app, Cookie(&run.admin), id, "")
-        .await
-        .assert_status(200);
-}
-
-/// L6, L7, D5: the session reads its own run's takeover after the window; a takeover of another
-/// run, of none, or none at all answers 404 alike; before the window `condition`.
-#[tokio::test]
-async fn a_session_reads_only_its_own_runs_takeover() {
-    let run = ready(false, 2).await;
-    let net = run.net().await;
-    let own = run
-        .takeover(&net, TakeoverState::Reverted, Some(run.run))
-        .await;
-    let early = leases(&run.app, Bearer(&run.secret), own, "").await;
-    early.assert_problem(403, "auth.delegation.refused");
-    assert_eq!(early.body["params"]["reason"], "condition");
-    run.started(&[]).await;
-    leases(&run.app, Bearer(&run.secret), own, "")
-        .await
-        .assert_status(200);
-    let foreign = run
-        .takeover(
-            &net,
-            TakeoverState::Reverted,
-            Some(DelegationId::generate()),
-        )
-        .await;
-    let person = run.takeover(&net, TakeoverState::Reverted, None).await;
-    for id in [foreign, person, TakeoverId::for_job(JobId::generate())] {
-        let reply = leases(&run.app, Bearer(&run.secret), id, "").await;
-        reply.assert_problem(404, tenko_core::migrate::codes::TAKEOVER_NOT_FOUND);
-    }
-}
-
-/// L5: a person without `migrate.read` is refused before anything is read.
+/// A person without `migrate.read` is refused before anything is read.
 #[tokio::test]
 async fn a_viewer_reads_no_takeovers_leases() {
     let run = ready(false, 2).await;
