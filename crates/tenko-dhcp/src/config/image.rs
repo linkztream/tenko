@@ -27,7 +27,8 @@
 //!   kept, and the lookup's order picks one per request. The check reports the collision
 //!   (IPAM-23).
 //! - **The rest.** Every filter and class by id; the vendor spaces of the custom
-//!   definitions ([`crate::class::vendor`]); the enabled policies of the server and of
+//!   definitions and, for a scope whose merged options hold a raw option 43 and a vendor
+//!   value, the levels they came from ([`crate::class::vendor`]); the enabled policies of the server and of
 //!   the scopes in the image, sorted by the builder; the clients of move jobs
 //!   (`dhcp.moving`, ADR 0027), as [`crate::moving`] serves them; apart from the scopes,
 //!   the DDNS settings and the domain option (15, or 24 for DHCPv6, merged as a scope's
@@ -224,16 +225,26 @@ fn scope_image(data: &DhcpData, index: &Index<'_>, prefix: PrefixId) -> Option<S
     })
 }
 
+/// The option sets a scope's options merge: the server's, its shared network's (none
+/// without one) and its own.
+pub(crate) fn scope_levels<'a>(
+    data: &'a DhcpData,
+    prefix: PrefixId,
+    scope: &Scope,
+) -> [&'a [OptionValue]; 3] {
+    let shared = scope.shared_network.map_or(&[][..], |network| {
+        values(data, OptionOwner::SharedNetwork(network))
+    });
+    [
+        values(data, OptionOwner::Server),
+        shared,
+        values(data, OptionOwner::Scope(prefix)),
+    ]
+}
+
 /// A scope's options: the server's, its shared network's and its own, merged per code.
 fn scope_options(data: &DhcpData, prefix: PrefixId, scope: &Scope) -> Vec<OptionValue> {
-    let shared = scope
-        .shared_network
-        .map(|network| values(data, OptionOwner::SharedNetwork(network)));
-    merge(
-        std::iter::once(values(data, OptionOwner::Server))
-            .chain(shared)
-            .chain([values(data, OptionOwner::Scope(prefix))]),
-    )
+    merge(scope_levels(data, prefix, scope))
 }
 
 // WP14.2 T4w: the DDNS worker keeps a disabled scope's names until their leases end.
@@ -474,6 +485,9 @@ pub fn build(data: &DhcpData) -> Built {
         if let Some(scope) = scope_image(data, &index, *prefix) {
             served.insert(*prefix);
             builder.scope(scope);
+            if let Some(row) = data.scopes.get(prefix) {
+                builder.scope_option_levels(*prefix, scope_levels(data, *prefix, row));
+            }
         } else if let Some(disabled) = disabled(data, *prefix) {
             builder.disabled(*prefix, disabled);
         }

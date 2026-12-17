@@ -8,8 +8,11 @@
 //! address the allocator picks and are shown on the pool, not here.
 //!
 //! A value of a vendor space is shown only when the client gets it in option 43
-//! ([`crate::class::vendor`]): its vendor class is the client's, no level sets a raw option
-//! 43, it fits a sub-option, and no space before it by name sends the same code.
+//! ([`crate::class::vendor`]): its vendor class is the client's, it fits a sub-option, no
+//! space before it by name sends the same code, and no raw option 43 of the same or a more
+//! specific level replaces the space; a raw option 43 that a vendor space of a more
+//! specific level replaces is not shown. A pool's raw option 43 or vendor value can change
+//! this and, as every pool option, is shown on the pool.
 //!
 //! Which classes and policies match a client is the compiled matcher of the image
 //! ([`crate::class`], WP8.4); the route asks a [`PolicyMatcher`], which is
@@ -25,8 +28,8 @@ use tenko_store::ReadView;
 use super::{ConfigResult, ConfigService, image::build, load::scope_data, scopes::scope_not_found};
 // WP8.4: the facts of the compiled matcher.
 use crate::class::Facts;
+use crate::class::vendor;
 use crate::image::ConfigImage;
-use crate::v4::code::VENDOR_SPECIFIC;
 
 /// What a request tells about the client, as far as the effective view asks for it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -238,33 +241,53 @@ impl ConfigService {
     }
 }
 
-/// Leaves out the values of vendor spaces the client does not get in option 43.
+/// Leaves out what the client does not get of option 43: the values of vendor spaces it
+/// gets none of, or a raw option 43 a vendor space of a more specific level replaces
+/// ([`crate::class::vendor`]).
 fn sent_vendor_values(
     options: &mut Vec<EffectiveEntry>,
     image: &ConfigImage,
     client: &ClientFacts,
 ) {
-    let raw = options.iter().any(|entry| {
-        entry.value.space.is_dhcp4() && entry.value.code == u16::from(VENDOR_SPECIFIC)
-    });
-    let mut sent = Vec::new();
-    if let Some(class) = client.vendor_class.as_deref().filter(|_| !raw) {
+    let vendors = image.matcher().vendors();
+    let rank = |entry: &EffectiveEntry| match entry.owner {
+        OptionOwner::Server => vendor::SERVER,
+        OptionOwner::SharedNetwork(_) => vendor::SCOPE - 1,
+        OptionOwner::Scope(_) => vendor::SCOPE,
+        OptionOwner::Pool(_) => vendor::POOL,
+        OptionOwner::Policy(_) => vendor::POLICY,
+        OptionOwner::Host(_) => vendor::HOST,
+    };
+    let raw = options
+        .iter()
+        .find(|entry| vendor::is_raw_43(&entry.value.space, entry.value.code))
+        .map(rank);
+    let (mut sent, mut top) = (Vec::new(), None);
+    if let Some(class) = client.vendor_class.as_deref() {
         let value = |space: &OptionSpace, code: u8| {
             options
                 .iter()
                 .find(|entry| entry.value.space == *space && entry.value.code == u16::from(code))
-                .map(|entry| entry.value.data.0.as_slice())
+                .map(|entry| (entry.value.data.0.as_slice(), rank(entry)))
         };
-        image
-            .matcher()
-            .vendors()
-            .each(class.as_bytes(), value, |entry, _| {
-                sent.push((entry.space.clone(), u16::from(entry.code)));
-                Some(())
-            });
+        vendors.each(class.as_bytes(), value, |entry, _, rank| {
+            sent.push((entry.space.clone(), u16::from(entry.code)));
+            top = top.max(Some(rank));
+            Some(())
+        });
     }
+    let raw_wins = match (raw, top) {
+        (Some(raw), Some(top)) => vendor::raw_wins(raw, top),
+        (_, None) => true,
+        (None, Some(_)) => false,
+    };
     options.retain(|entry| {
-        !entry.value.space.is_vendor()
-            || sent.contains(&(entry.value.space.clone(), entry.value.code))
+        if vendor::is_raw_43(&entry.value.space, entry.value.code) {
+            raw_wins
+        } else if entry.value.space.is_vendor() {
+            !raw_wins && sent.contains(&(entry.value.space.clone(), entry.value.code))
+        } else {
+            true
+        }
     });
 }

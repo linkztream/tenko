@@ -677,12 +677,16 @@ impl OptionValue {
         }
     }
 
-    /// Checks the value against the type of its code.
+    /// Checks the value against the type of its code. A value of a vendor space must be one
+    /// a server can send: a sub-option of option 43 (RFC 2132 section 8.4) for the vendor
+    /// class of its definition, so the definition names a class and the value fits one
+    /// length octet.
     ///
     /// # Errors
     ///
     /// `dhcp.option.code_reserved` for a code the server manages, `dhcp.option.unknown`
-    /// for a code without definition, `dhcp.option.invalid` when the data does not fit.
+    /// for a code without definition, `dhcp.option.invalid` when the data does not fit or
+    /// the value of a vendor space could never be sent.
     pub fn validate<'a>(
         &self,
         defs: impl IntoIterator<Item = &'a OptionDef>,
@@ -698,16 +702,7 @@ impl OptionValue {
                 "the server sets this option itself",
             ));
         }
-        let Some((kind, array)) = kind_of(&self.space, self.code, defs) else {
-            return Err(DhcpError::new(
-                codes::OPTION_UNKNOWN,
-                400,
-                format!("option {} {} has no definition", self.space, self.code),
-            )
-            .with_param("space", self.space.as_str())
-            .with_param("code", self.code.to_string()));
-        };
-        kind.check(array, &self.data.0).map_err(|reason| {
+        let invalid = |reason: &str| {
             DhcpError::new(
                 codes::OPTION_INVALID,
                 400,
@@ -716,7 +711,35 @@ impl OptionValue {
             .with_param("space", self.space.as_str())
             .with_param("code", self.code.to_string())
             .with_param("reason", reason)
-        })
+        };
+        let found = if self.space.is_vendor() {
+            let def = defs
+                .into_iter()
+                .find(|def| def.space == self.space && def.code == self.code);
+            if def.is_some_and(|def| def.vendor_class.is_none()) {
+                return Err(invalid(
+                    "the definition names no vendor class, so no client would get the value",
+                ));
+            }
+            if def.is_some() && self.data.0.len() > usize::from(u8::MAX) {
+                return Err(invalid(
+                    "a sub-option of option 43 holds at most 255 octets",
+                ));
+            }
+            def.map(|def| (def.kind, def.array))
+        } else {
+            kind_of(&self.space, self.code, defs)
+        };
+        let Some((kind, array)) = found else {
+            return Err(DhcpError::new(
+                codes::OPTION_UNKNOWN,
+                400,
+                format!("option {} {} has no definition", self.space, self.code),
+            )
+            .with_param("space", self.space.as_str())
+            .with_param("code", self.code.to_string()));
+        };
+        kind.check(array, &self.data.0).map_err(invalid)
     }
 
     /// The typed view of the data.

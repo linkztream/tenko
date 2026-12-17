@@ -114,10 +114,22 @@ fn the_levels_merge_per_sub_option_code() {
 }
 
 #[test]
-fn a_raw_option_43_wins_over_the_vendor_space() {
+fn the_more_specific_level_wins_between_a_raw_option_43_and_a_vendor_space() {
     let world = World::new();
+    // The policy's raw option 43 is more specific than the scope's vendor values.
     assert_eq!(
         option_43(&world, &ask(0x73, b"ubnt")).1,
+        Some(RAW_43.to_vec())
+    );
+    // The reservation's vendor value is more specific than the policy's raw option 43: the
+    // client gets the space, merged per code with the scope's.
+    assert_eq!(
+        option_43(&world, &ask(0x74, b"ubnt")).1,
+        Some(vec![1, 4, 192, 0, 2, 41, 2, 1, 0xcc])
+    );
+    // A client of another class gets the raw option.
+    assert_eq!(
+        option_43(&world, &ask(0x74, b"MSFT 5.0")).1,
         Some(RAW_43.to_vec())
     );
 }

@@ -8,6 +8,12 @@
 //! itself are refused (`dhcp.option.code_reserved`); a code without a definition is
 //! `dhcp.option.unknown`. A definition's type does not change while an option set uses it,
 //! and a used definition is not deleted (`dhcp.option_def.in_use`).
+//!
+//! A value of a vendor space must be one a server can send (`docs/dhcp.md` section 4.1):
+//! its definition names a vendor class, it fits a sub-option, and its owner is no DHCPv6
+//! scope or pool; two spaces do not send the same code to one vendor class, and a used
+//! definition keeps its class. A stored value that breaks these reads as it is, and its set
+//! is refused on the next save with the value's space and code.
 
 use tenko_core::{
     InterfaceId, ObjectKind, ObjectRef, PrefixId, RequestCtx, Revision,
@@ -21,7 +27,7 @@ use tenko_core::{
     ipam::RangeRole,
     serde_util::HexBytes,
 };
-use tenko_ipam::tables::{INTERFACES, RANGES};
+use tenko_ipam::tables::{INTERFACES, PREFIXES, RANGES};
 use tenko_store::{KeyRange, ReadView, ReadViewExt, WriteBatch};
 
 use super::{
@@ -221,6 +227,18 @@ fn sets_using(
 
 fn check_unique(view: &dyn ReadView, def: &OptionDef) -> ConfigResult<()> {
     for other in defs(view)? {
+        if other.id != def.id
+            && other.space != def.space
+            && other.code == def.code
+            && def.vendor_class.is_some()
+            && other.vendor_class == def.vendor_class
+        {
+            return Err(ConfigError::invalid(
+                codes::OPTION_INVALID,
+                "vendor_class",
+                "another vendor space sends this code to this vendor class",
+            ));
+        }
         if other.id == def.id || other.space != def.space {
             continue;
         }
@@ -527,7 +545,11 @@ impl ConfigService {
             }
             check_unique(view, &after)?;
             let mut batch = WriteBatch::for_request(cx);
-            if after.kind != before.kind || after.array != before.array {
+            // A value of a space without a vendor class would never be sent.
+            if after.kind != before.kind
+                || after.array != before.array
+                || (after.vendor_class.is_none() && before.vendor_class.is_some())
+            {
                 let using = sets_using(view, &before.space, before.code)?;
                 if !using.is_empty() {
                     return Err(in_use(id, &using));
@@ -687,6 +709,7 @@ impl ConfigService {
                 updated: stamp(cx),
             };
             set.validate(&defs)?;
+            refuse_vendor_on_v6(view, owner, &set.values)?;
             if current
                 .as_ref()
                 .is_some_and(|(before, _)| before.values == set.values)
@@ -792,6 +815,38 @@ fn held_by(view: &dyn ReadView, owner: OptionOwner) -> ConfigResult<Option<Prefi
         OptionOwner::Policy(id) => (view.get_typed(&POLICIES, &id)?).and_then(|(row, _)| row.scope),
         OptionOwner::Server | OptionOwner::SharedNetwork(_) | OptionOwner::Host(_) => None,
     })
+}
+
+/// Refuses a value of a vendor space for a DHCPv6 scope or pool, which sends none.
+fn refuse_vendor_on_v6(
+    view: &dyn ReadView,
+    owner: OptionOwner,
+    values: &[OptionValue],
+) -> ConfigResult<()> {
+    let Some(value) = values.iter().find(|value| value.space.is_vendor()) else {
+        return Ok(());
+    };
+    let v6 = match owner {
+        OptionOwner::Scope(prefix) => view
+            .get_typed(&PREFIXES, &prefix)?
+            .is_some_and(|(row, _)| row.cidr.addr().is_ipv6()),
+        OptionOwner::Pool(range) => view
+            .get_typed(&RANGES, &range)?
+            .is_some_and(|(row, _)| row.first.is_ipv6()),
+        _ => false,
+    };
+    if !v6 {
+        return Ok(());
+    }
+    let reason = "DHCPv6 sends no vendor space";
+    Err(ConfigError::new(
+        codes::OPTION_INVALID,
+        400,
+        format!("option {} {}: {reason}", value.space, value.code),
+    )
+    .param("space", value.space.as_str())
+    .param("code", value.code.to_string())
+    .param("reason", reason))
 }
 
 fn in_use(id: OptionDefId, using: &[(OptionOwner, Revision)]) -> ConfigError {

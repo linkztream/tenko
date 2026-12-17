@@ -550,6 +550,24 @@ fn option_values_follow_their_definitions() {
     };
     assert!(vendor.validate().is_ok());
     assert!(OptionSpace::new("Vendor").is_err());
+    // A value of a vendor space goes out as a sub-option of option 43 to the definition's
+    // vendor class: one that could never be sent is refused.
+    let sub = |len: usize| OptionValue {
+        space: vendor.space.clone(),
+        code: 6,
+        data: HexBytes(vec![8; len]),
+    };
+    assert!(sub(255).validate([&vendor]).is_ok());
+    let long = sub(256).validate([&vendor]).expect_err("too long");
+    assert_eq!(long.code(), codes::OPTION_INVALID);
+    let classless = OptionDef {
+        vendor_class: None,
+        ..vendor.clone()
+    };
+    assert_eq!(
+        sub(1).validate([&classless]).expect_err("no class").code(),
+        codes::OPTION_INVALID
+    );
 
     let set = OptionSet {
         owner: OptionOwner::Server,

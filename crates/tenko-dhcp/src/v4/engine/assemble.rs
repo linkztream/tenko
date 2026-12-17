@@ -10,10 +10,10 @@
 //! before the routers), then every option the client lists in option 55 in the client's
 //! order, then the options the server sends unasked when they are set (routers, DNS
 //! servers, domain name, as Kea does), then option 61 echoed (RFC 6842), option 81 when
-//! the client sent one, and option 82 unchanged and last (RFC 3046). Option 43 is a raw
-//! option 43 of any level, else the sub-options of the vendor spaces of the client's vendor
-//! class ([`crate::class::vendor`]), each sub-option code merged over the levels as a code
-//! is. A boot client with a
+//! the client sent one, and option 82 unchanged and last (RFC 3046). Option 43 is the
+//! sub-options of the vendor spaces of the client's vendor class ([`crate::class::vendor`]),
+//! each sub-option code merged over the levels as a code is, or a raw option 43: the one of
+//! the more specific level, the raw option at the same level. A boot client with a
 //! boot file also gets the boot options after the unasked ones ([`super::boot`], WP8.4). Codes the server
 //! manages itself ([`SERVER_MANAGED_V4`]) never come from an option set. Room for the
 //! closing options is kept before the others are written; an option that does not fit
@@ -29,7 +29,7 @@ use tenko_core::dhcp::{OptionSpace, OptionValue, SERVER_MANAGED_V4};
 use crate::ddns::flags::reply_flags;
 // WP8.4: the policies and the boot options.
 use super::boot;
-use crate::class::Decision;
+use crate::class::{Decision, vendor};
 use crate::{
     image::{PoolImage, ScopeImage},
     v4::{EncodeError, Message, MessageBuilder, RelayAgentInfo, code},
@@ -69,40 +69,66 @@ impl<'a> Levels<'a> {
             .or_else(|| find(&self.scope.options))
     }
 
-    /// The effective value of `code` in the vendor space `space`.
-    pub fn lookup_in(&self, space: &OptionSpace, code: u8) -> Option<&'a [u8]> {
+    /// The effective value of `code` in `space` (`dhcp4` when none) and the rank of its
+    /// level ([`vendor`]): the stage of a scope's merged levels is the level the image
+    /// kept for it, else the scope's.
+    fn ranked(&self, space: Option<&OptionSpace>, code: u16) -> Option<(&'a [u8], u8)> {
+        let held = |value: &OptionValue| {
+            value.code == code
+                && space.map_or(value.space.is_dhcp4(), |space| value.space == *space)
+        };
         let find = |values: &'a [OptionValue]| {
             values
                 .iter()
-                .find(|value| value.code == u16::from(code) && value.space == *space)
+                .find(|value| held(value))
                 .map(|value| value.data.0.as_slice())
         };
-        self.host
-            .and_then(find)
-            .or_else(|| {
-                self.decision
-                    .and_then(|decision| decision.option_in(space, code))
-            })
-            .or_else(|| self.pool.and_then(|pool| find(&pool.options)))
-            .or_else(|| find(&self.scope.options))
+        if let Some(data) = self.host.and_then(find) {
+            return Some((data, vendor::HOST));
+        }
+        let code8 = u8::try_from(code).ok()?;
+        if let Some(data) = self.decision.and_then(|decision| match space {
+            Some(space) => decision.option_in(space, code8),
+            None => decision.option(code8),
+        }) {
+            return Some((data, vendor::POLICY));
+        }
+        if let Some(data) = self.pool.and_then(|pool| find(&pool.options)) {
+            return Some((data, vendor::POOL));
+        }
+        let data = find(&self.scope.options)?;
+        let rank = self.decision.map_or(vendor::SCOPE, |decision| {
+            decision
+                .vendors()
+                .stage_rank(self.scope.prefix, space, code)
+        });
+        Some((data, rank))
     }
 
-    /// Option 43: a raw option 43 of any level, else the sub-options of the vendor spaces
-    /// of the client's vendor class, written into `buf`.
+    /// Option 43: the sub-options of the vendor spaces of the client's vendor class,
+    /// written into `buf`, or a raw option 43; of the two, the one of the more specific
+    /// level, and the raw option at the same level ([`vendor::raw_wins`]).
     pub fn vendor_specific<'b>(&self, buf: &'b mut [u8]) -> Option<&'b [u8]>
     where
         'a: 'b,
     {
-        if let Some(raw) = self.lookup(code::VENDOR_SPECIFIC) {
-            return Some(raw);
+        let raw = || self.ranked(None, u16::from(code::VENDOR_SPECIFIC));
+        let Some(decision) = self.decision else {
+            return raw().map(|(data, _)| data);
+        };
+        let vendors = decision.vendors();
+        let encoded = decision.facts().vendor_class.and_then(|class| {
+            vendors.encode(
+                class,
+                |space, code| self.ranked(Some(space), u16::from(code)),
+                buf,
+            )
+        });
+        match (raw(), encoded) {
+            (Some((data, rank)), Some((_, top))) if vendor::raw_wins(rank, top) => Some(data),
+            (_, Some((len, _))) => Some(&buf[..len]),
+            (raw, None) => raw.map(|(data, _)| data),
         }
-        let decision = self.decision?;
-        let class = decision.facts().vendor_class?;
-        let len =
-            decision
-                .vendors()
-                .encode(class, |space, code| self.lookup_in(space, code), buf)?;
-        Some(&buf[..len])
     }
 
     // WP8.4: the DDNS settings a policy gives the client.

@@ -327,6 +327,7 @@ fn reference(data: &DhcpData) -> Built {
         if let Some(image) = reference_scope(data, *id, scope) {
             served.insert(*id);
             builder.scope(image);
+            builder.scope_option_levels(*id, super::image::scope_levels(data, *id, scope));
         } else if let Some(disabled) = reference_disabled(data, *id, scope) {
             builder.disabled(*id, disabled);
         }

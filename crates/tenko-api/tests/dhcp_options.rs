@@ -3,7 +3,7 @@
 
 mod dhcp_support;
 
-use dhcp_support::{App, MISSING};
+use dhcp_support::{App, MISSING, Reply};
 use serde_json::{Value, json};
 
 #[tokio::test]
@@ -480,8 +480,6 @@ async fn a_vendor_space_reaches_the_packet_of_its_vendor_class_only() {
         Some(json!({ "values": [
             { "code": 3, "data": "c0000201" },
             { "space": "cisco-ap", "code": 241, "typed": { "ipv4": { "values": ["192.0.2.40"] } } },
-            // Longer than a sub-option's length octet can say: never sent.
-            { "space": "cisco-ap", "code": 242, "data": "11".repeat(300) },
         ] })),
     )
     .await
@@ -506,7 +504,8 @@ async fn a_vendor_space_reaches_the_packet_of_its_vendor_class_only() {
     assert_eq!(vendor_codes(&none.body, "cisco-ap"), Vec::<u64>::new());
     assert_eq!(offered_43(&app, b"MSFT 5.0").await, None);
 
-    // A raw option 43 at the server wins: the view no longer shows the space.
+    // A raw option 43 at the server is less specific than the scope's space: the access
+    // point keeps the space, another client gets the raw option.
     app.send(
         "PUT",
         "/dhcp/option-sets/server",
@@ -517,9 +516,321 @@ async fn a_vendor_space_reaches_the_packet_of_its_vendor_class_only() {
     let ap = app
         .get(&format!("{path}&vendor_class=Cisco%20AP%20c3700"))
         .await;
-    assert_eq!(vendor_codes(&ap.body, "cisco-ap"), Vec::<u64>::new());
+    assert_eq!(vendor_codes(&ap.body, "cisco-ap"), [241]);
     assert_eq!(
         offered_43(&app, b"Cisco AP c3700").await,
-        Some(vec![1, 2, 3, 4])
+        Some(vec![241, 4, 192, 0, 2, 40])
     );
+    assert_eq!(offered_43(&app, b"MSFT 5.0").await, Some(vec![1, 2, 3, 4]));
+}
+
+/// Defines `cisco-ap` codes 241 (addresses) and 242 (binary) for `Cisco AP c3700`.
+async fn cisco_space(app: &App) {
+    for (code, kind) in [(241, "ipv4_address"), (242, "binary")] {
+        app.send(
+            "POST",
+            "/dhcp/option-defs",
+            Some(json!({ "space": "cisco-ap", "code": code, "name": format!("wlc-{code}"), "kind": kind, "array": code == 241, "vendor_class": "Cisco AP c3700" })),
+        )
+        .await
+        .assert_status(201);
+    }
+}
+
+async fn put_set(app: &App, owner: &str, values: Value) -> Reply {
+    app.send(
+        "PUT",
+        &format!("/dhcp/option-sets/{owner}"),
+        Some(json!({ "values": values })),
+    )
+    .await
+}
+
+/// The owner levels of option 43 and of the `cisco-ap` codes in the effective view of an
+/// access point.
+async fn view_43(app: &App, prefix: &str) -> Vec<(String, u64, String)> {
+    let path = format!(
+        "/dhcp/scopes/{prefix}/effective-options?mac=00:00:5e:00:53:01&vendor_class=Cisco%20AP%20c3700"
+    );
+    let view = app.get(&path).await;
+    view.assert_status(200);
+    view.body["options"]
+        .as_array()
+        .expect("options")
+        .iter()
+        .filter(|o| o["value"]["space"] == "cisco-ap" || o["value"]["code"] == 43)
+        .map(|o| {
+            (
+                o["value"]["space"].as_str().expect("space").to_owned(),
+                o["value"]["code"].as_u64().expect("code"),
+                o["level"].as_str().expect("level").to_owned(),
+            )
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn the_more_specific_level_wins_between_a_raw_option_43_and_a_vendor_space() {
+    let app = App::new();
+    let link = app
+        .send(
+            "POST",
+            "/dhcp/shared-networks",
+            Some(json!({ "name": "office-link" })),
+        )
+        .await;
+    link.assert_status(201);
+    let link = link.text("id");
+    let prefix = app.prefix("192.0.2.0/24").await;
+    app.send(
+        "POST",
+        "/dhcp/scopes",
+        Some(json!({ "prefix": prefix, "shared_network": link })),
+    )
+    .await
+    .assert_status(201);
+    let pool = app
+        .range(&prefix, "192.0.2.100", "192.0.2.199", "dhcp_pool")
+        .await;
+    cisco_space(&app).await;
+    let at = |code: u64, level: &str| ("cisco-ap".to_owned(), code, level.to_owned());
+    let raw = |level: &str| ("dhcp4".to_owned(), 43, level.to_owned());
+
+    // The server's raw option 43 and the shared network's vendor space: the shared network
+    // is more specific. A client of another vendor class gets the raw option.
+    put_set(&app, "server", json!([{ "code": 43, "data": "01020304" }]))
+        .await
+        .assert_status(200);
+    put_set(
+        &app,
+        &format!("shared_network:{link}"),
+        json!([{ "space": "cisco-ap", "code": 241, "data": "c0000228" }]),
+    )
+    .await
+    .assert_status(200);
+    assert_eq!(
+        offered_43(&app, b"Cisco AP c3700").await,
+        Some(vec![241, 4, 192, 0, 2, 40])
+    );
+    assert_eq!(offered_43(&app, b"MSFT 5.0").await, Some(vec![1, 2, 3, 4]));
+    assert_eq!(view_43(&app, &prefix).await, [at(241, "shared_network")]);
+
+    // The scope's raw option 43 is more specific than the shared network's space, and at
+    // the scope's own level a raw option 43 wins over the scope's vendor value.
+    put_set(
+        &app,
+        &format!("scope:{prefix}"),
+        json!([
+            { "code": 43, "data": "0506" },
+            { "space": "cisco-ap", "code": 242, "data": "22" },
+        ]),
+    )
+    .await
+    .assert_status(200);
+    assert_eq!(offered_43(&app, b"Cisco AP c3700").await, Some(vec![5, 6]));
+    assert_eq!(view_43(&app, &prefix).await, [raw("scope")]);
+
+    // The pool's vendor value is more specific than the scope's raw option: the client
+    // gets the space, merged per code. The view leaves pools out, as for every option.
+    put_set(
+        &app,
+        &format!("pool:{pool}"),
+        json!([{ "space": "cisco-ap", "code": 241, "data": "c0000229" }]),
+    )
+    .await
+    .assert_status(200);
+    assert_eq!(
+        offered_43(&app, b"Cisco AP c3700").await,
+        Some(vec![241, 4, 192, 0, 2, 41, 242, 1, 0x22])
+    );
+    assert_eq!(view_43(&app, &prefix).await, [raw("scope")]);
+
+    // A raw option 43 on the pool wins at the pool's level.
+    put_set(
+        &app,
+        &format!("pool:{pool}"),
+        json!([
+            { "space": "cisco-ap", "code": 241, "data": "c0000229" },
+            { "code": 43, "data": "09" },
+        ]),
+    )
+    .await
+    .assert_status(200);
+    assert_eq!(offered_43(&app, b"Cisco AP c3700").await, Some(vec![9]));
+
+    // Without the scope's raw option, the view shows the vendor values the client gets.
+    put_set(
+        &app,
+        &format!("scope:{prefix}"),
+        json!([{ "space": "cisco-ap", "code": 242, "data": "22" }]),
+    )
+    .await
+    .assert_status(200);
+    put_set(&app, &format!("pool:{pool}"), json!([]))
+        .await
+        .assert_status(200);
+    assert_eq!(
+        view_43(&app, &prefix).await,
+        [at(241, "shared_network"), at(242, "scope")]
+    );
+    assert_eq!(
+        offered_43(&app, b"Cisco AP c3700").await,
+        Some(vec![241, 4, 192, 0, 2, 40, 242, 1, 0x22])
+    );
+}
+
+#[tokio::test]
+async fn a_vendor_value_that_could_never_be_sent_is_refused_at_the_write() {
+    let app = App::new();
+    let prefix = app.scope("192.0.2.0/24").await;
+    let v6 = app.scope("2001:db8:1::/64").await;
+    cisco_space(&app).await;
+    let lone = app
+        .send(
+            "POST",
+            "/dhcp/option-defs",
+            Some(json!({ "space": "lone", "code": 1, "name": "lone-1", "kind": "binary" })),
+        )
+        .await;
+    lone.assert_status(201);
+    let scope = format!("scope:{prefix}");
+    let refused = |reply: &Reply, space: &str, code: u64| {
+        reply.assert_problem(400, "dhcp.option.invalid");
+        assert_eq!(reply.body["params"]["space"], space, "{:?}", reply.body);
+        assert_eq!(reply.body["params"]["code"], code.to_string());
+    };
+    // Longer than the length octet of a sub-option.
+    let long = put_set(
+        &app,
+        &scope,
+        json!([{ "space": "cisco-ap", "code": 242, "data": "11".repeat(256) }]),
+    )
+    .await;
+    refused(&long, "cisco-ap", 242);
+    put_set(
+        &app,
+        &scope,
+        json!([{ "space": "cisco-ap", "code": 242, "data": "11".repeat(255) }]),
+    )
+    .await
+    .assert_status(200);
+    // A space whose definition names no vendor class.
+    refused(
+        &put_set(
+            &app,
+            &scope,
+            json!([{ "space": "lone", "code": 1, "data": "01" }]),
+        )
+        .await,
+        "lone",
+        1,
+    );
+    // A DHCPv6 scope sends no vendor space.
+    refused(
+        &put_set(
+            &app,
+            &format!("scope:{v6}"),
+            json!([{ "space": "cisco-ap", "code": 242, "data": "11" }]),
+        )
+        .await,
+        "cisco-ap",
+        242,
+    );
+    // A second space that would send code 241 to the same vendor class.
+    let twin = app
+        .send(
+            "POST",
+            "/dhcp/option-defs",
+            Some(json!({ "space": "cisco-twin", "code": 241, "name": "twin", "kind": "binary", "vendor_class": "Cisco AP c3700" })),
+        )
+        .await;
+    twin.assert_problem(400, "dhcp.option.invalid");
+    assert_eq!(twin.body["params"]["field"], "vendor_class");
+    let other = app
+        .send(
+            "POST",
+            "/dhcp/option-defs",
+            Some(json!({ "space": "cisco-twin", "code": 241, "name": "twin", "kind": "binary", "vendor_class": "Cisco AP c9100" })),
+        )
+        .await;
+    other.assert_status(201);
+    app.send(
+        "PATCH",
+        &format!("/dhcp/option-defs/{}", other.text("id")),
+        Some(json!({ "vendor_class": "Cisco AP c3700" })),
+    )
+    .await
+    .assert_problem(400, "dhcp.option.invalid");
+    // The class of a definition a set uses is not taken away.
+    let defs = app.get("/dhcp/option-defs").await.items();
+    let used = defs
+        .iter()
+        .find(|def| def["space"] == "cisco-ap" && def["code"] == 242)
+        .expect("242");
+    app.send(
+        "PATCH",
+        &format!("/dhcp/option-defs/{}", used["id"].as_str().expect("id")),
+        Some(json!({ "vendor_class": "" })),
+    )
+    .await
+    .assert_problem(409, "dhcp.option_def.in_use");
+}
+
+#[tokio::test]
+async fn a_stored_value_that_cannot_be_sent_reads_and_its_set_says_which_on_save() {
+    use tenko_core::{
+        Principal, SystemComponent, Timestamp,
+        dhcp::{OptionOwner, OptionSet, OptionSpace, OptionValue, tables},
+        ipam::Stamp,
+        serde_util::HexBytes,
+    };
+    use tenko_store::{Store, WriteBatch};
+
+    let app = App::new();
+    let prefix = app.scope("192.0.2.0/24").await;
+    cisco_space(&app).await;
+    let owner = OptionOwner::Scope(prefix.parse().expect("prefix"));
+    let now = Timestamp::now();
+    let set = OptionSet {
+        owner,
+        values: vec![
+            OptionValue::v4(3, vec![192, 0, 2, 1]),
+            OptionValue {
+                space: OptionSpace::new("cisco-ap").expect("space"),
+                code: 242,
+                data: HexBytes(vec![0x11; 300]),
+            },
+        ],
+        updated: Stamp::new(now, Principal::system(SystemComponent::Dhcp)),
+    };
+    let mut batch = WriteBatch::new(Principal::system(SystemComponent::Dhcp), now);
+    batch
+        .put_typed(&tables::OPTION_SETS, &owner, &set)
+        .expect("set");
+    app.store.propose(batch).await.expect("rows");
+
+    let path = format!("scope:{prefix}");
+    let read = app.get(&format!("/dhcp/option-sets/{path}")).await;
+    read.assert_status(200);
+    // Saved back in wire form, as read.
+    let values: Vec<Value> = read.body["values"]
+        .as_array()
+        .expect("values")
+        .iter()
+        .map(|value| json!({ "space": value["space"], "code": value["code"], "data": value["data"] }))
+        .collect();
+    assert_eq!(values.len(), 2);
+    let values = json!(values);
+    let saved = put_set(&app, &path, values.clone()).await;
+    saved.assert_problem(400, "dhcp.option.invalid");
+    assert_eq!(saved.body["params"]["space"], "cisco-ap");
+    assert_eq!(saved.body["params"]["code"], "242");
+    let kept: Vec<Value> = values
+        .as_array()
+        .expect("values")
+        .iter()
+        .filter(|value| value["space"] != "cisco-ap")
+        .cloned()
+        .collect();
+    put_set(&app, &path, json!(kept)).await.assert_status(200);
 }

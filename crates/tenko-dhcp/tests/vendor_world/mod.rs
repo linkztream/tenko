@@ -15,10 +15,10 @@
 //! | `pxe-site` | 1 (binary) | `PXEClient:Arch:00007:UNDI:002001` | `47` |
 //! | `orphan` | 1 (binary) | none | `01` |
 //!
-//! Policies, in order: client :71 gets `unifi` 1 = 192.0.2.42; client :73 gets a raw
-//! option 43 `01 04 c0 00 02 63`; a client of vendor class prefix `PXEClient` gets the boot
-//! file `undionly.kpxe`. Client :72 has a reservation of 192.0.2.20 (by MAC) whose set
-//! holds `unifi` 2 = `bb`. Documentation addresses (RFC 5737) and MACs (RFC 7042) only.
+//! Policies, in order: client :71 gets `unifi` 1 = 192.0.2.42; clients :73 and :74 get a
+//! raw option 43 `01 04 c0 00 02 63`; a client of vendor class prefix `PXEClient` gets the
+//! boot file `undionly.kpxe`. Client :72 has a reservation of 192.0.2.20 (by MAC) whose
+//! set holds `unifi` 2 = `bb`, client :74 one of 192.0.2.21 with `unifi` 2 = `cc`. Documentation addresses (RFC 5737) and MACs (RFC 7042) only.
 
 #![allow(dead_code, reason = "each test binary uses a part of the world")]
 
@@ -87,14 +87,17 @@ pub fn vendor(space_name: &str, code: u16, data: &[u8]) -> OptionValue {
     }
 }
 
-fn mac_class(name: &str, k: u8) -> Class {
-    let text: Vec<String> = mac(k).iter().map(|octet| format!("{octet:02x}")).collect();
+fn mac_class(name: &str, clients: &[u8]) -> Class {
+    let pattern = |k: u8| {
+        let text: Vec<String> = mac(k).iter().map(|octet| format!("{octet:02x}")).collect();
+        Match::Mac {
+            pattern: MacPattern::new(&text.join(":")).expect("a pattern"),
+        }
+    };
     Class {
         id: ClassId::generate(),
         name: name.to_owned(),
-        matches: vec![Match::Mac {
-            pattern: MacPattern::new(&text.join(":")).expect("a pattern"),
-        }],
+        matches: clients.iter().map(|&k| pattern(k)).collect(),
         description: None,
         created: stamp(),
         updated: stamp(),
@@ -164,13 +167,13 @@ impl World {
             classes: Vec::new(),
             ddns: DdnsPolicy::default(),
         });
-        let (merge, raw) = (mac_class("merge", 0x71), mac_class("raw", 0x73));
+        let (merge, raw) = (mac_class("merge", &[0x71]), mac_class("raw", &[0x73, 0x74]));
         let pxe = Class {
             matches: vec![Match::VendorClass {
                 value: "PXEClient".to_owned(),
                 prefix: true,
             }],
-            ..mac_class("pxe", 0)
+            ..mac_class("pxe", &[0])
         };
         let policies = vec![
             policy(prefix, 1, merge.id),
@@ -189,20 +192,22 @@ impl World {
                 b"undionly.kpxe".to_vec(),
             )],
         );
-        let mut hardware = vec![0, 1];
-        hardware.extend(mac(0x72));
-        assert!(
-            builder
-                .reservation(ReservationImage {
-                    scope: prefix,
-                    addr: ip("192.0.2.20"),
-                    host: HostId::generate(),
-                    interface: InterfaceId::generate(),
-                    identity: hardware,
-                    options: vec![vendor("unifi", 2, &[0xbb])],
-                })
-                .is_none()
-        );
+        for (k, addr, sub) in [(0x72, "192.0.2.20", 0xbb), (0x74, "192.0.2.21", 0xcc)] {
+            let mut hardware = vec![0, 1];
+            hardware.extend(mac(k));
+            assert!(
+                builder
+                    .reservation(ReservationImage {
+                        scope: prefix,
+                        addr: ip(addr),
+                        host: HostId::generate(),
+                        interface: InterfaceId::generate(),
+                        identity: hardware,
+                        options: vec![vendor("unifi", 2, &[sub])],
+                    })
+                    .is_none()
+            );
+        }
         let class = Some("Cisco AP c3700");
         builder
             .option_defs(&[

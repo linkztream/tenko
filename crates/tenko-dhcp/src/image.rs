@@ -417,6 +417,7 @@ pub struct ImageBuilder {
     // WP8.4: the policies' option sets, compiled with them.
     policy_options: BTreeMap<tenko_core::dhcp::PolicyId, Vec<OptionValue>>,
     vendors: crate::class::vendor::Vendors,
+    stages: BTreeMap<PrefixId, Box<[(tenko_core::dhcp::OptionSpace, u16, u8)]>>,
 }
 
 impl ImageBuilder {
@@ -429,6 +430,7 @@ impl ImageBuilder {
             },
             policy_options: BTreeMap::new(),
             vendors: crate::class::vendor::Vendors::default(),
+            stages: BTreeMap::new(),
         }
     }
 
@@ -536,6 +538,20 @@ impl ImageBuilder {
         self
     }
 
+    /// Records the levels a scope's options were merged from (the server's, its shared
+    /// network's, its own), where a raw option 43 and a vendor value meet in them: the
+    /// more specific level wins between them ([`crate::class::vendor`]).
+    pub fn scope_option_levels(
+        &mut self,
+        prefix: PrefixId,
+        levels: [&[OptionValue]; 3],
+    ) -> &mut Self {
+        if let Some(stage) = crate::class::vendor::stage_levels(levels) {
+            self.stages.insert(prefix, stage);
+        }
+        self
+    }
+
     /// Sets the trusted relays.
     pub fn relays(&mut self, trust: crate::relay::RelayTrust) -> &mut Self {
         self.image.relays = trust;
@@ -557,9 +573,9 @@ impl ImageBuilder {
             &self.image.scopes,
             |id| options.get(&id).cloned().unwrap_or_default(),
         );
-        self.image
-            .matcher
-            .set_vendors(std::mem::take(&mut self.vendors));
+        let mut vendors = std::mem::take(&mut self.vendors);
+        vendors.set_stages(std::mem::take(&mut self.stages));
+        self.image.matcher.set_vendors(vendors);
         self.image
     }
 }
