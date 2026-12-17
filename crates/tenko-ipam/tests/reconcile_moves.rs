@@ -397,7 +397,7 @@ async fn alias_waiting(moving: &Moving) -> JobId {
     let (mut input, interface) = host("gateway", AssignmentMode::Dynamic, None);
     let mut other = input.interfaces[0].clone();
     other.id = Some(tenko_core::InterfaceId::generate());
-    other.name = "eth1".to_owned();
+    "eth1".clone_into(&mut other.name);
     other.mac = Some("00:00:5e:00:53:0b".parse().expect("mac"));
     input.interfaces.push(other);
     let id = input.id.expect("id");
