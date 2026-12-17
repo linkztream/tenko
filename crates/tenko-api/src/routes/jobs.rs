@@ -61,13 +61,15 @@ use serde::{
     Deserialize,
     de::{IntoDeserializer, value::StrDeserializer},
 };
+use tenko_auth::authz::anywhere;
 use tenko_core::{
     Action, Coded, CodedError, Denied, DenyReason, JobId, ObjectKind, ObjectRef, RequestCtx,
     Revision, error::codes,
 };
 use tenko_ipam::scope::ScopeIndex;
 use tenko_jobs::{
-    JobDetail, JobEngine, JobKind, JobPage, JobQuery, JobState, JobSummary,
+    DNSSEC_PARENT, JobDetail, JobEngine, JobError, JobKind, JobPage, JobQuery, JobState,
+    JobSummary, StepError,
     model::GroupKey,
     query::{JobFilter, list_filtered},
 };
@@ -502,7 +504,9 @@ async fn cancel_job(
 /// Marks a manual step as done.
 ///
 /// The step must be waiting for a person. The optional note is kept in the transition log
-/// and the audit record. The job continues with its next step. The body may be empty.
+/// and the audit record. The job continues with its next step. The body may be empty. The
+/// step of a key rollover that waits for the DS at the parent (`dns.dnssec.parent`), and its
+/// undo task, are completed here only with `dns.keys`, as on the zone's confirm route.
 #[utoipa::path(
     post,
     path = "/jobs/{id}/steps/{index}/complete",
@@ -524,7 +528,7 @@ async fn cancel_job(
         (status = 401, description = "No valid session or token", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 403, description = "The principal may not complete steps of the job", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 404, description = "No such job or step (`jobs.not_found`, `jobs.step.not_found`)", body = ProblemDetails, content_type = "application/problem+json"),
-        (status = 409, description = "The step is not waiting for a person (`jobs.invalid_transition`), or its kind is completed only by its own route (`jobs.step.reserved`)", body = ProblemDetails, content_type = "application/problem+json")
+        (status = 409, description = "The step is not waiting for a person (`jobs.invalid_transition`), or its kind is completed only by its own route or, for the parent step of a key rollover, with `dns.keys` (`jobs.step.reserved`)", body = ProblemDetails, content_type = "application/problem+json")
     )
 )]
 async fn complete_job_step(
@@ -539,9 +543,60 @@ async fn complete_job_step(
     let index = parse_index(&index)?;
     authorize(&app, &cx, Action::Execute, id)?;
     let request = parse_complete_body(body)?;
-    engine.complete_manual(id, index, request.note, &cx).await?;
+    // The parent step of a key rollover, and its undo task, need `dns.keys` as on the zone's
+    // confirm route; here they are found also when the zone no longer names the job.
+    let parent = engine
+        .job(id)
+        .await?
+        .steps
+        .get(usize::from(index))
+        .is_some_and(|step| step.kind == DNSSEC_PARENT);
+    if parent && may_confirm_parent(&app, &cx).is_ok() {
+        return complete_parent(&engine, id, index, request.note, &cx)
+            .await
+            .map(Json);
+    }
+    match engine.complete_manual(id, index, request.note, &cx).await {
+        Err(JobError::Step(StepError::Coded(mut error)))
+            if parent && error.code == "jobs.step.reserved" =>
+        {
+            error.detail = format!(
+                "step {index} of job {id} confirms the DS at the parent and needs the right \
+                 dns.keys: a person who has it completes it here, or, while the zone exists, \
+                 on the zone's DNSSEC tab or with `tenko dns dnssec confirm`"
+            );
+            return Err(JobError::Step(StepError::Coded(error)).into());
+        }
+        result => result?,
+    }
     let job = engine.job(id).await?;
     Ok(Json(JobSummary::from(&job)))
+}
+
+/// Whether the caller may confirm the DS at the parent of a key rollover: Execute on the
+/// DNSSEC keys (`dns.keys`), which are global-only.
+pub(crate) fn may_confirm_parent(app: &AppState, cx: &RequestCtx) -> Result<(), ApiError> {
+    app.authorize(
+        &cx.principal,
+        Action::Execute,
+        &anywhere(ObjectKind::DnsKey),
+    )
+}
+
+/// Completes the parent step of a key rollover, or its undo task, for a caller that
+/// [may](may_confirm_parent): the engine keeps the note in the job's transition log and
+/// audits the completion as the caller's. Answers the job after the request.
+pub(crate) async fn complete_parent(
+    engine: &JobEngine,
+    job: JobId,
+    index: u16,
+    note: Option<String>,
+    cx: &RequestCtx,
+) -> Result<JobSummary, ApiError> {
+    engine
+        .complete_reserved(job, index, &DNSSEC_PARENT, note, cx)
+        .await?;
+    Ok(JobSummary::from(&engine.job(job).await?))
 }
 
 /// Reads the optional body of the complete endpoint: empty, or `{ "note": ... }`.

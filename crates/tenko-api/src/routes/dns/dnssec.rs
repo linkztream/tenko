@@ -36,7 +36,7 @@ use crate::{
     problem::{ApiError, ProblemDetails},
     routes::{
         auth::ApiJson,
-        jobs::{CompleteStepRequest, parse_complete_body},
+        jobs::{CompleteStepRequest, complete_parent, may_confirm_parent, parse_complete_body},
         not_implemented,
     },
     state::AppState,
@@ -89,6 +89,8 @@ pub(super) async fn get_dns_zone_dnssec(
     let state = ZoneService::sign_state(view.as_ref(), id)?.map(|(state, _)| state);
     let status = match state {
         Some(state) => DnssecStatus {
+            // A job that ended holds nothing, also one canceled before it took the zone.
+            rollover_job: ZoneService::running_rollover(view.as_ref(), &state)?,
             zone: id,
             mode: zone.dnssec.mode,
             keys: state.keys.iter().map(key_item).collect(),
@@ -97,7 +99,6 @@ pub(super) async fn get_dns_zone_dnssec(
             last_signed: state.last_signed,
             expires: state.expires,
             next_resign: state.next_resign,
-            rollover_job: state.rollover_job,
             findings: health::findings(&zone, &state, Timestamp::now())
                 .into_iter()
                 .map(|finding| DnssecFinding {
@@ -207,11 +208,7 @@ pub(super) async fn confirm_dns_parent_ds(
     body: Result<Bytes, BytesRejection>,
 ) -> Result<Json<JobSummary>, ApiError> {
     let id = parse_id::<ZoneId>(&id)?;
-    app.authorize(
-        &cx.principal,
-        Action::Execute,
-        &anywhere(ObjectKind::DnsKey),
-    )?;
+    may_confirm_parent(&app, &cx)?;
     let request = parse_complete_body(body)?;
     let service = zones.get()?;
     let Some(Extension(engine)) = engine else {
@@ -253,9 +250,7 @@ pub(super) async fn confirm_dns_parent_ds(
             .with_param("zone", zone.name.as_str()),
         ));
     };
-    engine
-        .complete_reserved(job, index, &DNSSEC_PARENT, request.note, &cx)
-        .await?;
-    let job = engine.job(job).await?;
-    Ok(Json(JobSummary::from(&job)))
+    complete_parent(&engine, job, index, request.note, &cx)
+        .await
+        .map(Json)
 }
