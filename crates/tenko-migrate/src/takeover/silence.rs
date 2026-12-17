@@ -827,7 +827,10 @@ impl Silence {
         let since = silencing_at.ok_or_else(|| refused_state(&run, "no_notice"))?;
         // After the notice the source is silent: the refusal says what keeps it from staying so.
         self.gate(view.as_ref()).map_err(|error| {
-            let until = deadlines.iter().min().map_or_else(String::new, ToString::to_string);
+            let until = deadlines
+                .iter()
+                .min()
+                .map_or_else(String::new, ToString::to_string);
             let detail = format!(
                 "{}. The notice made the source's DHCP servers silent: if this cannot be put \
                  right before the window's deadline ({until}), the window rolls back, and the \

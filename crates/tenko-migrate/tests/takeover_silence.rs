@@ -2735,10 +2735,21 @@ async fn a_role_stopped_after_the_notice_refuses_the_silence_call() {
     ROLE_OFF.store(true, Ordering::SeqCst);
     let before = lab.revision().await;
     let error = lab.silence().await.expect_err("refused");
-    assert_eq!((error.code.as_ref(), error.status), (codes::TAKEOVER_RUNNING, 409));
+    assert_eq!(
+        (error.code.as_ref(), error.status),
+        (codes::TAKEOVER_RUNNING, 409)
+    );
     assert_eq!(error.params.get("reason").map(String::as_str), Some("role"));
-    assert!(error.detail.contains(&notice.deadline.to_string()), "{}", error.detail);
-    assert!(error.detail.contains("turn their bindings on again"), "{}", error.detail);
+    assert!(
+        error.detail.contains(&notice.deadline.to_string()),
+        "{}",
+        error.detail
+    );
+    assert!(
+        error.detail.contains("turn their bindings on again"),
+        "{}",
+        error.detail
+    );
     assert_eq!(lab.revision().await, before, "nothing written");
     ROLE_OFF.store(false, Ordering::SeqCst);
     lab.silence().await.expect("committed");

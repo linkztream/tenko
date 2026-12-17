@@ -674,7 +674,11 @@ mod tests {
             error.params.get("reason").map(String::as_str),
             Some("update")
         );
-        assert!(error.detail.contains("Free or repair the disk"), "{}", error.detail);
+        assert!(
+            error.detail.contains("Free or repair the disk"),
+            "{}",
+            error.detail
+        );
         assert!(error.detail.contains("do not restart"), "{}", error.detail);
         assert_eq!(on_disk(), State::Restarting, "nothing written");
         fs::remove_dir_all(&block).expect("unblock");

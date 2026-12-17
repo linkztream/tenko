@@ -57572,7 +57572,7 @@
             "oneOf": [
               {
                 "$ref": "#/components/schemas/InstallBlock",
-                "description": "Why it would not."
+                "description": "Why it would not. None is no promise: the install checks again, and `takeover` is\nleft out while the open jobs cannot be read."
               },
               {
                 "type": "null"
@@ -57608,7 +57608,7 @@
             "oneOf": [
               {
                 "$ref": "#/components/schemas/InstallBlock",
-                "description": "Why it is not."
+                "description": "Why it is not. None is no promise, as for `from_source_blocked`."
               },
               {
                 "type": "null"
