@@ -731,7 +731,7 @@ async fn the_start_gate_is_asked_under_the_start_lock_and_its_refusal_submits_no
     assert_eq!(params.get("reason").map(String::as_str), Some("module"));
     assert_eq!(*lock(&asked), vec![true]);
     assert_eq!(world.probe.proposals.load(Ordering::SeqCst), 0);
-    assert!(world.window_jobs().await.is_empty());
+    assert_eq!(world.window_jobs().await, Vec::<JobId>::new());
 }
 
 /// A second run's start after the first sees the first's open job.
