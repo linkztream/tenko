@@ -133,6 +133,21 @@ pub trait ZoneJobs: Send + Sync + 'static {
     ///
     /// The engine's errors.
     async fn submit(&self, spec: JobSpec, cx: &RequestCtx) -> Result<JobId, JobError>;
+
+    /// Accepts a background job as `id` with the preconditions, writes and audit records of
+    /// `writes` in the same batch, so that they can name the job; a failed precondition
+    /// creates no job.
+    ///
+    /// # Errors
+    ///
+    /// The engine's errors; a failed precondition as [`JobError::Store`].
+    async fn submit_as(
+        &self,
+        spec: JobSpec,
+        cx: &RequestCtx,
+        writes: WriteBatch,
+        id: JobId,
+    ) -> Result<JobId, JobError>;
 }
 
 #[async_trait::async_trait]
@@ -143,6 +158,16 @@ impl ZoneJobs for tenko_jobs::JobEngine {
 
     async fn submit(&self, spec: JobSpec, cx: &RequestCtx) -> Result<JobId, JobError> {
         tenko_jobs::JobEngine::submit(self, spec, cx).await
+    }
+
+    async fn submit_as(
+        &self,
+        spec: JobSpec,
+        cx: &RequestCtx,
+        writes: WriteBatch,
+        id: JobId,
+    ) -> Result<JobId, JobError> {
+        tenko_jobs::JobEngine::submit_with_id(self, spec, cx, writes.into(), id).await
     }
 }
 
@@ -319,8 +344,7 @@ impl DirectJobs {
             .cloned()
     }
 
-    async fn run(&self, spec: JobSpec, cx: &RequestCtx) -> Result<Job, JobError> {
-        let id = JobId::generate();
+    async fn run(&self, spec: JobSpec, cx: &RequestCtx, id: JobId) -> Result<Job, JobError> {
         let mut job = Job {
             id,
             spec: spec.clone(),
@@ -399,12 +423,26 @@ impl DirectJobs {
 #[async_trait::async_trait]
 impl ZoneJobs for DirectJobs {
     async fn run_inline(&self, spec: JobSpec, cx: &RequestCtx) -> Result<Job, JobError> {
-        self.run(spec, cx).await
+        self.run(spec, cx, JobId::generate()).await
     }
 
     async fn submit(&self, spec: JobSpec, cx: &RequestCtx) -> Result<JobId, JobError> {
-        let job = self.run(spec, cx).await?;
-        let id = job.id;
+        self.submit_as(spec, cx, WriteBatch::for_request(cx), JobId::generate())
+            .await
+    }
+
+    /// Commits `writes` first, then runs the job to its end as `id`.
+    async fn submit_as(
+        &self,
+        spec: JobSpec,
+        cx: &RequestCtx,
+        writes: WriteBatch,
+        id: JobId,
+    ) -> Result<JobId, JobError> {
+        if !writes.mutations.is_empty() || !writes.audit.is_empty() {
+            self.store.propose(writes).await?;
+        }
+        let job = self.run(spec, cx, id).await?;
         self.finished
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)

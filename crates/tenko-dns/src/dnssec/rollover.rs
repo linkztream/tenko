@@ -177,7 +177,7 @@ pub async fn schedule(signer: &Signer, zone: &Zone, state: &SignState, now: Time
     let Some(days) = zone.dnssec.zsk_rollover_days else {
         return;
     };
-    if zone.dnssec.csk || state.rollover_job.is_some() {
+    if zone.dnssec.csk {
         return;
     }
     let period = Duration::from_secs(u64::from(days) * 86_400);
@@ -189,6 +189,16 @@ pub async fn schedule(signer: &Signer, zone: &Zone, state: &SignState, now: Time
         .any(|activated| now.saturating_since(activated) >= period);
     if !due {
         return;
+    }
+    // A rollover that runs holds the zone; the name a job left when it ended holds nothing.
+    if state.rollover_job.is_some() {
+        let running = match signer.zones().view(None).await {
+            Ok(view) => ZoneService::running_rollover(view.as_ref(), state),
+            Err(error) => Err(error),
+        };
+        if !matches!(running, Ok(None)) {
+            return;
+        }
     }
     let cx = crate::zone::signing::signer_ctx();
     match signer
@@ -214,11 +224,18 @@ fn coded(error: &ZoneError) -> StepError {
     StepError::coded(error)
 }
 
-/// Whether the rollover of job `cx.job` may take the zone: no other rollover holds it, and
-/// it is signed online. A policy change that lands before the publish step's write refuses
-/// the write too, since that write expects the zone row read with `zone`.
-fn takes(zone: &Zone, state: &SignState, cx: &StepContext) -> Result<(), StepError> {
-    if state.rollover_job.is_some_and(|job| job != cx.job) {
+/// Whether the rollover of job `cx.job` may take the zone: no other rollover that is not
+/// final holds it, and it is signed online. A policy change that lands before the publish
+/// step's write refuses the write too, since that write expects the zone row read with
+/// `zone`.
+fn takes(
+    view: &dyn ReadView,
+    zone: &Zone,
+    state: &SignState,
+    cx: &StepContext,
+) -> Result<(), StepError> {
+    let holder = ZoneService::running_rollover(view, state).map_err(|error| coded(&error))?;
+    if holder.is_some_and(|job| job != cx.job) {
         return Err(StepError::coded(&ZoneError::new(
             tenko_core::dns::codes::DNSSEC_ROLLOVER_RUNNING,
             409,
@@ -312,8 +329,8 @@ impl RolloverStep {
             let zone_revision = ZoneService::zone(view.as_ref(), zone.id)
                 .map_err(|error| coded(&error))?
                 .revision;
+            takes(view.as_ref(), &zone, &state, cx)?;
             drop(view);
-            takes(&zone, &state, cx)?;
             if state
                 .keys
                 .iter()

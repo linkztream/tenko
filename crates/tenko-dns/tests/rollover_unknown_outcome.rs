@@ -37,7 +37,7 @@ use tenko_jobs::{
     StepKind, StepOutcome, StepPreview,
 };
 use tenko_store::{
-    KeyRange, ReadView, ReadViewExt as _, Store, StoreError,
+    KeyRange, ReadView, ReadViewExt as _, Store, StoreError, WriteBatch,
     raft::{RaftStore, RaftStoreConfig},
     test_hooks::HOLD_APPLY,
 };
@@ -67,6 +67,20 @@ impl ZoneJobs for LateEngine {
 
     async fn submit(&self, spec: JobSpec, cx: &RequestCtx) -> Result<JobId, JobError> {
         self.0.get().expect("engine").submit(spec, cx).await
+    }
+
+    async fn submit_as(
+        &self,
+        spec: JobSpec,
+        cx: &RequestCtx,
+        writes: WriteBatch,
+        id: JobId,
+    ) -> Result<JobId, JobError> {
+        self.0
+            .get()
+            .expect("engine")
+            .submit_as(spec, cx, writes, id)
+            .await
     }
 }
 

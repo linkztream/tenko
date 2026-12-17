@@ -15,12 +15,13 @@ use tenko_core::{
     audit::AuditDraft,
     dns::{
         DnssecMode, JournalEntry, KeyRole, RrSet, RrSetKey, Rtype, ScopeName, SignState, Zone,
-        ZoneId, audit, codes, tables::SIGN_STATE,
+        ZoneId, audit, codes,
+        tables::{SIGN_STATE, ZONES},
     },
     ipam::Stamp,
 };
-use tenko_jobs::JobSpec;
-use tenko_store::{ReadView, ReadViewExt, WriteBatch};
+use tenko_jobs::{JobError, JobSpec};
+use tenko_store::{ReadView, ReadViewExt, StoreError, WriteBatch};
 
 use super::{
     JournalLimits, ZoneError, ZoneResult, ZoneService, journal, journal_records,
@@ -34,17 +35,21 @@ fn rollover_running(zone: &Zone, job: tenko_core::JobId) -> ZoneError {
     ZoneError::new(
         codes::DNSSEC_ROLLOVER_RUNNING,
         409,
-        format!("a key rollover of zone {} runs as job {job}", zone.name),
+        format!(
+            "a key rollover of zone {} runs as job {job}: wait for the job to end, or cancel it",
+            zone.name
+        ),
     )
     .param("zone", zone.name.as_str())
     .param("job", job.to_string())
 }
 
-/// Refuses a change of the zone's signing policy while the signing state names a rollover
-/// job that is not final: turning signing off retires every key and frees the rollover's
-/// hold on the zone under the running job. A job that ended or is gone holds nothing. On
-/// success, the signing state's revision (`None`: no state yet), for the write's
-/// precondition: a rollover that starts after this read makes the write stale.
+/// Refuses a change of the zone's signing policy while a rollover job is not final
+/// ([`ZoneService::running_rollover`]): turning signing off retires every key and frees the
+/// rollover's hold on the zone under the running job, and another key role or algorithm
+/// would leave the rollover rolling a key the policy dropped. On success, the signing
+/// state's revision (`None`: no state yet), for the write's precondition: a rollover that
+/// starts after this read makes the write stale.
 pub(crate) fn refuse_running_rollover(
     view: &dyn ReadView,
     zone: &Zone,
@@ -52,11 +57,7 @@ pub(crate) fn refuse_running_rollover(
     let Some((state, revision)) = ZoneService::sign_state(view, zone.id)? else {
         return Ok(None);
     };
-    if let Some(job) = state.rollover_job
-        && view
-            .get_typed(&tenko_jobs::tables::JOBS, &job)?
-            .is_some_and(|(job, _)| !job.state.is_terminal())
-    {
+    if let Some(job) = ZoneService::running_rollover(view, &state)? {
         return Err(rollover_running(zone, job));
     }
     Ok(Some(revision))
@@ -186,6 +187,26 @@ impl ZoneService {
         Ok(view.get_typed(&SIGN_STATE, &zone)?)
     }
 
+    /// The rollover job the signing state names, while it is not final. The start of a
+    /// rollover names its job in the same write that queues it; a job that ended, also one
+    /// canceled before its first step, or that is gone holds nothing.
+    ///
+    /// # Errors
+    ///
+    /// The store's error.
+    pub fn running_rollover(
+        view: &dyn ReadView,
+        state: &SignState,
+    ) -> ZoneResult<Option<tenko_core::JobId>> {
+        let Some(job) = state.rollover_job else {
+            return Ok(None);
+        };
+        let open = view
+            .get_typed(&tenko_jobs::tables::JOBS, &job)?
+            .is_some_and(|(job, _)| !job.state.is_terminal());
+        Ok(open.then_some(job))
+    }
+
     /// The journal limits the signer appends with.
     pub fn journal_limits(&self) -> JournalLimits {
         self.config.journal
@@ -198,8 +219,10 @@ impl ZoneService {
 
     /// Starts a key rollover of `role` for a zone signed online
     /// (`POST /dns/zones/{id}/dnssec/rollover`): submits the job of
-    /// [`crate::dnssec::rollover`], records it in the signing state and audits the request
-    /// as `dns.key.rollover`.
+    /// [`crate::dnssec::rollover`] and, in the same write, names it in the signing state and
+    /// audits the request as `dns.key.rollover`. The write expects the zone and its signing
+    /// state as read: a policy change that lands before it makes the start read again, and
+    /// one after it finds the rollover running.
     ///
     /// # Errors
     ///
@@ -213,9 +236,16 @@ impl ZoneService {
         role: KeyRole,
         spec: impl Fn(&Zone, &SignState) -> JobSpec,
     ) -> ZoneResult<tenko_core::JobId> {
-        {
+        // A job with a chosen id takes no idempotency key; the API replays a retried request.
+        let request = RequestCtx {
+            idempotency: None,
+            ..cx.clone()
+        };
+        let mut stale = None;
+        for _ in 0..8 {
             let view = self.view(None).await?;
-            let zone = Self::zone(view.as_ref(), id)?.zone;
+            let row = Self::zone(view.as_ref(), id)?;
+            let zone = row.zone;
             let not_online = |reason: &str| {
                 ZoneError::new(
                     codes::DNSSEC_NOT_ONLINE,
@@ -246,7 +276,7 @@ impl ZoneService {
                     },
                 ));
             }
-            let Some((state, _)) = Self::sign_state(view.as_ref(), id)? else {
+            let Some((mut state, revision)) = Self::sign_state(view.as_ref(), id)? else {
                 return Err(not_online("the zone has no keys yet"));
             };
             if !state
@@ -256,15 +286,17 @@ impl ZoneService {
             {
                 return Err(not_online("the zone has no active key of this role yet"));
             }
-            if let Some(job) = state.rollover_job {
+            if let Some(job) = Self::running_rollover(view.as_ref(), &state)? {
                 return Err(rollover_running(&zone, job));
             }
             let job_spec = spec(&zone, &state);
             drop(view);
-            let job = self.jobs.submit(job_spec, cx).await?;
-            // The job's first step records it in the signing state; the request is audited
-            // here, naming the job.
-            let mut batch = WriteBatch::for_request(cx);
+            let job = tenko_core::JobId::generate();
+            let mut batch = WriteBatch::for_request(&request);
+            batch.expect_typed(&ZONES, &id, Some(row.revision));
+            batch.expect_typed(&SIGN_STATE, &id, Some(revision));
+            state.rollover_job = Some(job);
+            batch.put_typed(&SIGN_STATE, &id, &state)?;
             batch.audit(
                 AuditDraft::success(audit::KEY_ROLLOVER, vec![ObjectRef::from(id)])
                     .with_source_ip(cx.source_ip)
@@ -272,8 +304,14 @@ impl ZoneService {
                     .with_context("role", crate::dnssec::keys::role_name(role))
                     .with_context("job", job.to_string()),
             );
-            self.store.propose(batch).await?;
-            Ok(job)
+            match self.jobs.submit_as(job_spec, &request, batch, job).await {
+                Ok(job) => return Ok(job),
+                Err(JobError::Store(error @ StoreError::PreconditionFailed(_))) => {
+                    stale = Some(error);
+                }
+                Err(error) => return Err(error.into()),
+            }
         }
+        Err(super::commit_error(stale.unwrap_or(StoreError::Timeout)))
     }
 }

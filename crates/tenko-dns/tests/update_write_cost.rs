@@ -292,6 +292,20 @@ impl ZoneJobs for LateJobs {
     async fn submit(&self, spec: JobSpec, cx: &RequestCtx) -> Result<JobId, JobError> {
         self.0.get().expect("runner").submit(spec, cx).await
     }
+
+    async fn submit_as(
+        &self,
+        spec: JobSpec,
+        cx: &RequestCtx,
+        writes: WriteBatch,
+        id: JobId,
+    ) -> Result<JobId, JobError> {
+        self.0
+            .get()
+            .expect("runner")
+            .submit_as(spec, cx, writes, id)
+            .await
+    }
 }
 
 struct Refusals;
