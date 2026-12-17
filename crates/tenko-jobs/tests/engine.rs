@@ -486,6 +486,68 @@ async fn steps_that_cannot_be_compensated_become_manual_undo_tasks() {
     );
 }
 
+fn left_behind(code: &'static str) -> StepError {
+    StepError::LeftBehind {
+        error: Box::new(CodedError::new(code, 502, code)),
+        task: Box::new(tenko_jobs::ManualTask {
+            instruction: MessageKey::from_static("jobs.test.put_back"),
+            args: [("record".to_owned(), "www".to_owned())].into(),
+            undo: None,
+        }),
+    }
+}
+
+#[tokio::test]
+async fn a_step_that_names_what_it_left_is_undone_by_a_person() {
+    let a = Scripted::new("jobs.test.a");
+    let b = Scripted::new("jobs.test.b").compensations(vec![Err(left_behind("jobs.test.stuck"))]);
+    let fail = Scripted::new("jobs.test.fail").outcomes(vec![Err(left_behind("jobs.test.broken"))]);
+    let t = engine_with(&[&a, &b, &fail]);
+    let _runner = t.engine.start().expect("runner");
+    let id = t
+        .engine
+        .submit(
+            spec(vec![step(&a.kind()), step(&b.kind()), step(&fail.kind())]),
+            &t.ctx(),
+        )
+        .await
+        .expect("submit");
+    let job = t
+        .wait_for(id, |job| job.steps[0].state == StepState::Compensated)
+        .await;
+    assert_eq!(job.state, JobState::RollingBack);
+    assert_eq!(
+        job.error.as_ref().map(|e| e.code.as_ref()),
+        Some("jobs.test.broken")
+    );
+    for index in [1, 2] {
+        let StepState::WaitingForManual { task, .. } = &job.steps[index].state else {
+            panic!("undo task expected: {:?}", job.steps[index].state);
+        };
+        assert_eq!(task.instruction.as_str(), "jobs.test.put_back");
+        assert_eq!(task.args["record"], "www");
+    }
+    assert_eq!(fail.compensated(), 0);
+    let rows = t.transitions(id).await;
+    assert!(rows.iter().any(|row| {
+        row.note
+            .as_deref()
+            .is_some_and(|n| n.starts_with("jobs.test.stuck"))
+    }));
+    t.engine
+        .cancel(id, &t.ctx())
+        .await
+        .expect_err("no cancel during a rollback");
+    for index in [1, 2] {
+        t.engine
+            .complete_manual(id, index, None, &t.ctx())
+            .await
+            .expect("undo done");
+    }
+    let job = t.wait_for_state(id, JobState::RolledBack).await;
+    assert_eq!(job.steps[2].state, StepState::Compensated);
+}
+
 #[tokio::test]
 async fn a_completed_manual_task_with_an_undo_message_becomes_that_undo_task() {
     let fail = Scripted::new("jobs.test.fail").outcomes(vec![Err(coded("jobs.test.broken", 500))]);

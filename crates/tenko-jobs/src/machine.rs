@@ -31,6 +31,10 @@
 //!   or becomes a manual undo task when a step below it is compensated already. A step completed as a manual task whose task names an `undo`
 //!   message becomes a manual undo task with that message; a handler that answers
 //!   `NotCompensable` turns its step into a generic manual undo task (`jobs.undo.step`).
+//!   A step that names what it left (`StepError::LeftBehind`) gets that task as its undo
+//!   task instead: from `execute` the step fails, the job rolls back with the step's error,
+//!   and the undo task waits, even when the error is an unknown outcome; from `compensate`
+//!   the task replaces the generic one and the error goes to the step's row in the log.
 //!   Undo tasks do not block the compensation of earlier steps; the rollback ends when the
 //!   last undo task is completed. A failed compensation ends the job in `failed`.
 
@@ -151,6 +155,18 @@ pub enum ResultOp {
         step: u16,
         /// The new deadline.
         deadline: Timestamp,
+    },
+    /// The step left something in place and named it ([`StepError::LeftBehind`](crate::StepError::LeftBehind)):
+    /// from `execute` (the step is running) it fails and the job rolls back; from
+    /// `compensate` (the step is compensating) the undo stops. Either way the task becomes
+    /// the step's undo task.
+    LeftBehind {
+        /// The step.
+        step: u16,
+        /// The handler's error.
+        error: CodedError,
+        /// What a person must put back.
+        task: ManualTask,
     },
     /// `compensate` succeeded.
     Compensated {
@@ -344,6 +360,7 @@ impl<'a> Machine<'a> {
             ResultOp::Executed { step, outcome } => self.executed(*step, outcome),
             ResultOp::ExecFailed { step, error } => self.fail_running(*step, error.clone()),
             ResultOp::TimedOut { step } => self.fail_running(*step, step_timeout(*step)),
+            ResultOp::LeftBehind { step, error, task } => self.left_behind(*step, error, task),
             ResultOp::Retry { step } => {
                 if !matches!(self.state_of(*step), Some(S::Running)) {
                     return false;
@@ -505,6 +522,38 @@ impl<'a> Machine<'a> {
             },
         );
         self.roll_back(error, JobAction::RollBack);
+        true
+    }
+
+    /// A step that named what it left: its task becomes its undo task, also over the
+    /// compensation an unknown outcome would get.
+    fn left_behind(&mut self, step: u16, error: &CodedError, task: &ManualTask) -> bool {
+        match self.state_of(step) {
+            // The undo task's row follows the rollback's: a row stored while the job still
+            // runs would read as a forward task.
+            Some(StepState::Running) => {
+                if !self.fail_running(step, error.clone()) {
+                    return false;
+                }
+            }
+            Some(StepState::Compensating) => {}
+            _ => return false,
+        }
+        let compensating = self.job.steps[usize::from(step)].state == StepState::Compensating;
+        let task = ManualTask {
+            undo: None,
+            ..task.clone()
+        };
+        self.set_step(
+            step,
+            StepState::WaitingForManual {
+                task,
+                deadline: None,
+            },
+        );
+        if compensating {
+            self.note_step(step, Some(format!("{}: {}", error.code, error.detail)));
+        }
         true
     }
 
@@ -965,6 +1014,126 @@ mod tests {
         StepState::Failed {
             error: CodedError::new("sys.store.timeout", 503, "store operation timed out"),
         }
+    }
+
+    /// A task for what a failed step left, with an `undo` the engine must drop.
+    fn put_back() -> ManualTask {
+        ManualTask {
+            instruction: MessageKey::from_static("jobs.test.put_back"),
+            args: BTreeMap::from([("record".to_owned(), "www".to_owned())]),
+            undo: Some(MessageKey::from_static("jobs.test.never")),
+        }
+    }
+
+    fn left_behind(code: &'static str) -> ResultOp {
+        ResultOp::LeftBehind {
+            step: 0,
+            error: CodedError::new(code, 502, "the put-back failed"),
+            task: put_back(),
+        }
+    }
+
+    /// Applies `op` to `job` and advances: whether it applied, the boundary, the job, the rows.
+    fn cycle(job: Job, op: &ResultOp) -> (bool, Boundary, Job, Vec<Transition>) {
+        let handlers = |_: &StepKind| Some(HandlerInfo { idempotent: true });
+        let tasks = BTreeMap::new();
+        let mut machine = Machine::new(
+            job,
+            at(1),
+            None,
+            Principal::system(SystemComponent::Jobs),
+            None,
+            &handlers,
+            &tasks,
+        );
+        let applied = machine.apply(op);
+        let boundary = machine.advance();
+        (applied, boundary, machine.job, machine.rows)
+    }
+
+    fn undo_task_of(job: &Job) -> Option<&ManualTask> {
+        match &job.steps[0].state {
+            StepState::WaitingForManual {
+                task,
+                deadline: None,
+            } => Some(task),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn a_failed_step_that_names_what_it_left_waits_for_its_undo_task() {
+        let job = job_in(JobState::Running, StepState::Running);
+        let (applied, boundary, job, rows) = cycle(job, &left_behind("jobs.test.broken"));
+        assert!(applied);
+        assert_eq!(boundary, Boundary::Park { deadline: None });
+        assert_eq!(job.state, JobState::RollingBack);
+        assert_eq!(code(&job), Some("jobs.test.broken"));
+        let task = undo_task_of(&job).expect("undo task");
+        assert_eq!(task.instruction.as_str(), "jobs.test.put_back");
+        assert_eq!(task.args["record"], "www");
+        assert_eq!(task.undo, None, "the task is the undo task");
+        // The failure is in the log; the undo task comes after the rollback.
+        let failed = rows
+            .iter()
+            .position(|row| matches!(row.step_state, Some(StepState::Failed { .. })));
+        let rollback = rows
+            .iter()
+            .position(|row| row.action == Some(JobAction::RollBack));
+        let undo = rows
+            .iter()
+            .position(|row| matches!(row.step_state, Some(StepState::WaitingForManual { .. })));
+        assert!(
+            failed.is_some() && failed < rollback && rollback < undo,
+            "{rows:?}"
+        );
+        assert!(crate::persist::forward_manual_tasks(&rows).is_empty());
+        // Completing the task ends the rollback.
+        let (applied, boundary, job, _) = cycle(job, &ResultOp::ManualDone { step: 0 });
+        assert!(applied);
+        assert_eq!(boundary, Boundary::Terminal);
+        assert_eq!(job.state, JobState::RolledBack);
+        assert_eq!(job.steps[0].state, StepState::Compensated);
+        assert_eq!(code(&job), Some("jobs.test.broken"));
+    }
+
+    #[test]
+    fn a_named_task_wins_over_compensating_an_unknown_outcome() {
+        let job = job_in(JobState::Running, StepState::Running);
+        let (applied, boundary, job, _) = cycle(job, &left_behind("sys.store.timeout"));
+        assert!(applied);
+        assert_eq!(boundary, Boundary::Park { deadline: None });
+        assert_eq!(code(&job), Some("sys.store.timeout"));
+        assert!(undo_task_of(&job).is_some(), "{:?}", job.steps[0].state);
+    }
+
+    #[test]
+    fn a_compensation_that_names_what_it_left_makes_that_the_undo_task() {
+        let mut job = job_in(JobState::RollingBack, StepState::Compensating);
+        job.error = Some(CodedError::new(
+            "jobs.test.later",
+            500,
+            "a later step failed",
+        ));
+        let (applied, boundary, job, rows) = cycle(job, &left_behind("jobs.test.undo_broken"));
+        assert!(applied);
+        assert_eq!(boundary, Boundary::Park { deadline: None });
+        assert_eq!(code(&job), Some("jobs.test.later"), "not the job's error");
+        let task = undo_task_of(&job).expect("undo task");
+        assert_eq!(task.instruction.as_str(), "jobs.test.put_back");
+        assert_eq!(task.undo, None);
+        let note = rows.iter().find_map(|row| row.note.as_deref());
+        assert!(
+            note.is_some_and(|note| note.contains("jobs.test.undo_broken")),
+            "{rows:?}"
+        );
+    }
+
+    #[test]
+    fn a_left_behind_answer_that_no_longer_fits_is_dropped() {
+        let job = job_in(JobState::Running, StepState::Pending);
+        let (applied, _, _, _) = cycle(job, &left_behind("jobs.test.broken"));
+        assert!(!applied);
     }
 
     #[test]

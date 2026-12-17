@@ -599,15 +599,17 @@ pub trait StepHandler: Send + Sync + 'static {
     ///
     /// # Errors
     ///
-    /// Returns [`StepError`]; the job then rolls back.
+    /// Returns [`StepError`]; the job then rolls back. [`StepError::LeftBehind`] says what
+    /// the failed step left in place; a handler that returns it must be idempotent, since a
+    /// crash before the failure is stored runs the step again.
     async fn execute(&self, params: &[u8], cx: &StepContext) -> Result<StepOutcome, StepError>;
 
     /// Undoes a finished step, given its output.
     ///
     /// # Errors
     ///
-    /// Returns [`StepError::NotCompensable`] to turn the undo into a manual task, or
-    /// another error to fail the job.
+    /// Returns [`StepError::NotCompensable`] to turn the undo into a manual task,
+    /// [`StepError::LeftBehind`] to name that task, or another error to fail the job.
     async fn compensate(
         &self,
         params: &[u8],
@@ -634,6 +636,17 @@ pub enum StepError {
     /// The step cannot be undone automatically; the engine creates a manual undo task.
     #[error("step cannot be compensated automatically")]
     NotCompensable,
+    /// The step failed (from `execute`) or cannot be undone (from `compensate`) and left
+    /// something in place: `task` tells a person what, and becomes the step's undo task (its
+    /// own `undo` is ignored). From `execute`, `error` is the job's error; from
+    /// `compensate`, it goes to the job's log.
+    #[error("{error}")]
+    LeftBehind {
+        /// What went wrong.
+        error: Box<CodedError>,
+        /// What a person must put back.
+        task: Box<ManualTask>,
+    },
 }
 
 impl StepError {
@@ -648,7 +661,7 @@ impl Coded for StepError {
         match self {
             StepError::InvalidParams(_) => "jobs.step.invalid_params",
             // A captured error keeps its own code; see `to_coded_error`.
-            StepError::Coded(_) => "jobs.step.failed",
+            StepError::Coded(_) | StepError::LeftBehind { .. } => "jobs.step.failed",
             StepError::Store(error) => error.code(),
             StepError::Timeout => "jobs.step.timeout",
             StepError::NotCompensable => "jobs.step.not_compensable",
@@ -658,7 +671,7 @@ impl Coded for StepError {
     fn http_status(&self) -> u16 {
         match self {
             StepError::InvalidParams(_) => 400,
-            StepError::Coded(error) => error.status,
+            StepError::Coded(error) | StepError::LeftBehind { error, .. } => error.status,
             StepError::Store(error) => error.http_status(),
             StepError::Timeout => 504,
             StepError::NotCompensable => 409,
@@ -674,7 +687,7 @@ impl Coded for StepError {
 
     fn to_coded_error(&self) -> CodedError {
         match self {
-            StepError::Coded(error) => (**error).clone(),
+            StepError::Coded(error) | StepError::LeftBehind { error, .. } => (**error).clone(),
             other => CodedError {
                 code: other.code().into(),
                 status: other.http_status(),

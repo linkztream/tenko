@@ -617,6 +617,14 @@ async fn execute_step(
             (ResultOp::TimedOut { step }, StagedWrite::default())
         }
         Some((Ok(Ok(outcome)), writes)) => (ResultOp::Executed { step, outcome }, writes),
+        Some((Ok(Err(StepError::LeftBehind { error, task })), _)) => (
+            ResultOp::LeftBehind {
+                step,
+                error: *error,
+                task: *task,
+            },
+            StagedWrite::default(),
+        ),
         Some((Ok(Err(error)), _)) => (
             ResultOp::ExecFailed {
                 step,
@@ -682,6 +690,14 @@ pub(crate) async fn run_compensate(
         Some((Ok(Err(StepError::NotCompensable)), _)) => {
             (ResultOp::NotCompensable { step }, StagedWrite::default())
         }
+        Some((Ok(Err(StepError::LeftBehind { error, task })), _)) => (
+            ResultOp::LeftBehind {
+                step,
+                error: *error,
+                task: *task,
+            },
+            StagedWrite::default(),
+        ),
         None => (
             ResultOp::CompensationFailed {
                 step,
