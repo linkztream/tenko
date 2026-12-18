@@ -606,6 +606,7 @@ impl Fixture {
                     },
                 ],
                 None,
+                true,
             )
             .await
             .expect("the scope's options");

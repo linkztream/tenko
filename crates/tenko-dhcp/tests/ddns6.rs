@@ -1127,7 +1127,7 @@ async fn disabled_scopes_of_both_families_keep_names_by_their_domain_option_and_
             typed: None,
         };
         lab.config
-            .set_option_set(&cx(), owner, vec![input], None)
+            .set_option_set(&cx(), owner, vec![input], None, true)
             .await
             .expect("the domain option");
     }

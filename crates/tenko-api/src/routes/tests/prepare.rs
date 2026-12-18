@@ -448,7 +448,8 @@ async fn a_run_prepares_its_plan_scope_switched_off() {
         .await;
     let made = config.create_scope(&person, new_scope(theirs));
     made.await.expect("a person's scope");
-    let server = config.set_option_set(&person, OptionOwner::Server, vec![dns_option()], None);
+    let server =
+        config.set_option_set(&person, OptionOwner::Server, vec![dns_option()], None, true);
     server.await.expect("a person's server options");
     let before = others(run.view().await.as_ref(), run.id);
 
@@ -1269,6 +1270,7 @@ async fn touch(run: &Run, prefix: PrefixId, how: &str) {
                 OptionOwner::Scope(prefix),
                 vec![dns_option()],
                 None,
+                true,
             );
             set.await.expect("a person's options");
         }
@@ -1928,7 +1930,13 @@ async fn a_persons_option_set_on_a_run_interface_keeps_the_reservation() {
     run.reserved_scope().await;
     let eth0 = run.host("a").await.expect("a host").1[0].0.id;
     let (config, person) = (run.config(), run.person().await);
-    let set = config.set_option_set(&person, OptionOwner::Host(eth0), vec![dns_option()], None);
+    let set = config.set_option_set(
+        &person,
+        OptionOwner::Host(eth0),
+        vec![dns_option()],
+        None,
+        true,
+    );
     set.await.expect("a person's options");
     run.new_pool(3).await;
     let before = run.revision();
@@ -1943,7 +1951,13 @@ async fn a_persons_option_set_on_a_run_interface_keeps_the_reservation() {
     prefix_of(&run.prepare().await);
     let eth0 = run.host("a").await.expect("a host").1[0].0.id;
     let (config, person) = (run.config(), run.person().await);
-    let set = config.set_option_set(&person, OptionOwner::Host(eth0), vec![dns_option()], None);
+    let set = config.set_option_set(
+        &person,
+        OptionOwner::Host(eth0),
+        vec![dns_option()],
+        None,
+        true,
+    );
     set.await.expect("a person's options");
     run.sit_again().await;
     run.reserve(3, json!([])).await;
@@ -2359,7 +2373,13 @@ async fn a_move_with_a_persons_attachment_on_the_run_interface_is_a_decide_row_a
     run.reserved_scope().await;
     let eth0 = run.host("a").await.expect("a host").1[0].0.id;
     let (config, person) = (run.config(), run.person().await);
-    let set = config.set_option_set(&person, OptionOwner::Host(eth0), vec![dns_option()], None);
+    let set = config.set_option_set(
+        &person,
+        OptionOwner::Host(eth0),
+        vec![dns_option()],
+        None,
+        true,
+    );
     set.await.expect("a person's options");
     let moved = json!([
         reservation("192.0.2.20", 1, Some("a")),

@@ -27,8 +27,8 @@ use tenko_store::ReadView;
 
 use super::{
     Configs, OptionCatalogItem, OptionCatalogParams, OptionDefCreate, OptionDefItem,
-    OptionDefPatch, OptionSetFilter, OptionSetItem, OptionSetPut, OptionValueItem, owner_object,
-    page_of, parse_id, parse_owner, with_etag,
+    OptionDefPatch, OptionSetFilter, OptionSetItem, OptionSetPut, OptionValueItem, everywhere,
+    owner_object, page_of, parse_id, parse_owner, with_etag,
 };
 use crate::{
     dto::Page,
@@ -555,7 +555,7 @@ pub(super) async fn get_dhcp_option_set(
         (status = 200, description = "The option set", body = OptionSetItem),
         (status = 400, description = "The request is malformed (`sys.invalid_request`, `sys.invalid_value`), a value does not fit its type or appears twice (`dhcp.option.invalid`), or a code has no definition (`dhcp.option.unknown`)", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 401, description = "No valid session or token", body = ProblemDetails, content_type = "application/problem+json"),
-        (status = 403, description = "The principal lacks the scope `dhcp.write`", body = ProblemDetails, content_type = "application/problem+json"),
+        (status = 403, description = "The principal lacks the scope `dhcp.write` (`auth.forbidden`, `auth.out_of_scope`). A principal whose `dhcp.write` does not reach every network gets `auth.out_of_scope` for a change of option 15 (DHCPv4) or 24 (DHCPv6) of a scope's own set, which names the zone of its DDNS names; nothing is written", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 404, description = "The owner does not exist (`dhcp.scope.not_found`, `dhcp.shared_network.not_found`, `dhcp.pool.not_found`, `dhcp.policy.not_found`, `ipam.not_found`)", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 409, description = "A code the server sets itself (`dhcp.option.code_reserved`), or the DHCP module is off (`dhcp.module.disabled`). A takeover holds the scope: `migrate.takeover.running`, `params.reason` (`job`: an open takeover, revert or restore job; `silencing`; `reverted`) and `params.scope`; nothing is written.", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 412, description = "The set changed since it was read (`If-Match`)", body = ProblemDetails, content_type = "application/problem+json")
@@ -590,7 +590,9 @@ pub(super) async fn set_dhcp_option_set(
             typed: value.typed,
         })
         .collect();
-    let (_, written) = service.set_option_set(&cx, owner, inputs, expect).await?;
+    let (_, written) = service
+        .set_option_set(&cx, owner, inputs, expect, everywhere(&app, &cx.principal))
+        .await?;
     let view = service
         .view(written.map(|written| written.revision))
         .await?;
@@ -615,7 +617,7 @@ pub(super) async fn set_dhcp_option_set(
         (status = 204, description = "The option set is empty"),
         (status = 400, description = "The request is malformed (`sys.invalid_request`)", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 401, description = "No valid session or token", body = ProblemDetails, content_type = "application/problem+json"),
-        (status = 403, description = "The principal lacks the scope `dhcp.write`", body = ProblemDetails, content_type = "application/problem+json"),
+        (status = 403, description = "The principal lacks the scope `dhcp.write` (`auth.forbidden`, `auth.out_of_scope`). A principal whose `dhcp.write` does not reach every network gets `auth.out_of_scope` for a change of option 15 (DHCPv4) or 24 (DHCPv6) of a scope's own set, which names the zone of its DDNS names; nothing is written", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 404, description = "The owner does not exist", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 409, description = "The DHCP module is off (`dhcp.module.disabled`). A takeover holds the scope: `migrate.takeover.running`, `params.reason` (`job`: an open takeover, revert or restore job; `silencing`; `reverted`) and `params.scope`; nothing is written.", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 412, description = "The set changed since it was read (`If-Match`)", body = ProblemDetails, content_type = "application/problem+json")
@@ -637,6 +639,8 @@ pub(super) async fn delete_dhcp_option_set(
         authorize_owner(&app, &cx.principal, Action::Update, view.as_ref(), owner)?;
     }
     drop(view);
-    service.delete_option_set(&cx, owner, expect).await?;
+    service
+        .delete_option_set(&cx, owner, expect, everywhere(&app, &cx.principal))
+        .await?;
     Ok(StatusCode::NO_CONTENT.into_response())
 }

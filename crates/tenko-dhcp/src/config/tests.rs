@@ -378,7 +378,7 @@ async fn deleting_a_scope_takes_its_exclusions_pool_settings_policies_and_option
         OptionOwner::Policy(policy.id),
     ] {
         service
-            .set_option_set(&cx(), owner, vec![dns.clone()], None)
+            .set_option_set(&cx(), owner, vec![dns.clone()], None, true)
             .await
             .expect("options");
     }
@@ -413,6 +413,10 @@ async fn deleting_a_scope_takes_its_exclusions_pool_settings_policies_and_option
 }
 
 #[tokio::test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "one write of each refusal, read top to bottom"
+)]
 async fn option_values_are_typed_and_checked_against_their_definition() {
     let world = world().await;
     let service = &world.service;
@@ -429,12 +433,19 @@ async fn option_values_are_typed_and_checked_against_their_definition() {
             OptionOwner::Server,
             vec![raw(51, vec![0, 0, 1, 0])],
             None,
+            true,
         )
         .await
         .expect_err("managed");
     assert!(error.is(codes::OPTION_CODE_RESERVED), "{error:?}");
     let error = service
-        .set_option_set(&cx(), OptionOwner::Server, vec![raw(230, vec![1])], None)
+        .set_option_set(
+            &cx(),
+            OptionOwner::Server,
+            vec![raw(230, vec![1])],
+            None,
+            true,
+        )
         .await
         .expect_err("unknown");
     assert!(error.is(codes::OPTION_UNKNOWN), "{error:?}");
@@ -464,7 +475,13 @@ async fn option_values_are_typed_and_checked_against_their_definition() {
     assert!(error.is(codes::OPTION_DEF_EXISTS), "{error:?}");
     // Wire data of the wrong length is invalid; typed data is encoded.
     let error = service
-        .set_option_set(&cx(), OptionOwner::Server, vec![raw(230, vec![1])], None)
+        .set_option_set(
+            &cx(),
+            OptionOwner::Server,
+            vec![raw(230, vec![1])],
+            None,
+            true,
+        )
         .await
         .expect_err("short");
     assert!(error.is(codes::OPTION_INVALID), "{error:?}");
@@ -479,6 +496,7 @@ async fn option_values_are_typed_and_checked_against_their_definition() {
                 typed: Some(OptionData::Unsigned(vec![513])),
             }],
             None,
+            true,
         )
         .await
         .expect("typed");
@@ -503,7 +521,7 @@ async fn option_values_are_typed_and_checked_against_their_definition() {
         .expect_err("in use");
     assert!(error.is(codes::OPTION_DEF_IN_USE), "{error:?}");
     service
-        .delete_option_set(&cx(), OptionOwner::Server, None)
+        .delete_option_set(&cx(), OptionOwner::Server, None, true)
         .await
         .expect("clear");
     service
@@ -715,6 +733,7 @@ async fn a_reserved_client_gets_its_host_options_over_the_scope_and_server() {
             OptionOwner::Server,
             vec![typed(6, 53), typed(42, 123)],
             None,
+            true,
         )
         .await
         .expect("server");
@@ -724,6 +743,7 @@ async fn a_reserved_client_gets_its_host_options_over_the_scope_and_server() {
             OptionOwner::Scope(world.prefix),
             vec![typed(3, 1), typed(6, 54)],
             None,
+            true,
         )
         .await
         .expect("scope");
@@ -733,6 +753,7 @@ async fn a_reserved_client_gets_its_host_options_over_the_scope_and_server() {
             OptionOwner::Host(world.reserved_interface),
             vec![typed(6, 55)],
             None,
+            true,
         )
         .await
         .expect("host");
@@ -880,6 +901,7 @@ async fn the_effective_view_shows_the_policies_a_client_matches() {
             OptionOwner::Scope(world.prefix),
             vec![text(67, "undionly.kpxe")],
             None,
+            true,
         )
         .await
         .expect("scope options");
@@ -889,6 +911,7 @@ async fn the_effective_view_shows_the_policies_a_client_matches() {
             OptionOwner::Policy(policy.id),
             vec![text(67, "ipxe.efi")],
             None,
+            true,
         )
         .await
         .expect("policy options");
@@ -1671,7 +1694,7 @@ mod takeover_guards {
             OptionOwner::Policy(policy.id),
         ] {
             service
-                .set_option_set(&cx(), owner, vec![option(3)], None)
+                .set_option_set(&cx(), owner, vec![option(3)], None, true)
                 .await
                 .expect("options");
         }
@@ -1725,7 +1748,9 @@ mod takeover_guards {
             ("set_option_set pool", OptionOwner::Pool(pool)),
         ] {
             let inputs = vec![option(3), option(6)];
-            let result = service.set_option_set(&cx(), owner, inputs, None).await;
+            let result = service
+                .set_option_set(&cx(), owner, inputs, None, true)
+                .await;
             check(result.map(|_| ()), what);
         }
         let result = service
@@ -1746,7 +1771,7 @@ mod takeover_guards {
             ("delete_option_set scope", OptionOwner::Scope(prefix)),
             ("delete_option_set pool", OptionOwner::Pool(pool)),
         ] {
-            let result = service.delete_option_set(&cx(), owner, None).await;
+            let result = service.delete_option_set(&cx(), owner, None, true).await;
             check(result.map(|_| ()), what);
         }
         let result = service.delete_pool(&cx(), pool, None).await;
@@ -2202,11 +2227,11 @@ mod takeover_guards {
                     .await
                     .map(|_| ()),
                 (Self::SetPoolOptions | Self::SetPolicyOptions, Some(owner)) => service
-                    .set_option_set(&cx(), owner, options, expect)
+                    .set_option_set(&cx(), owner, options, expect, true)
                     .await
                     .map(|_| ()),
                 (_, Some(owner)) => service
-                    .delete_option_set(&cx(), owner, expect)
+                    .delete_option_set(&cx(), owner, expect, true)
                     .await
                     .map(|_| ()),
                 (_, None) => unreachable!("every option write has an owner"),
@@ -2355,10 +2380,10 @@ mod takeover_guards {
             .expect("a policy of no scope");
         for owner in [OptionOwner::Server, OptionOwner::Policy(global.id)] {
             (service
-                .set_option_set(&cx(), owner, vec![option(3)], None)
+                .set_option_set(&cx(), owner, vec![option(3)], None, true)
                 .await)
                 .unwrap_or_else(|error| panic!("set {owner:?}: {error:?}"));
-            (service.delete_option_set(&cx(), owner, None).await)
+            (service.delete_option_set(&cx(), owner, None, true).await)
                 .unwrap_or_else(|error| panic!("clear {owner:?}: {error:?}"));
         }
         let proposed = between.take_proposed();

@@ -248,7 +248,7 @@ async fn world() -> World {
         OptionOwner::Policy(policy.id),
     ] {
         (config
-            .set_option_set(&cx(), owner, vec![option(3)], None)
+            .set_option_set(&cx(), owner, vec![option(3)], None, true)
             .await)
             .expect("options");
     }
@@ -424,15 +424,18 @@ impl Write {
             Self::SetPoolOptions => {
                 let owner = OptionOwner::Pool(world.pool);
                 let inputs = vec![option(3), option(6)];
-                (config.set_option_set(&cx(), owner, inputs, expect).await).map(drop)
+                (config
+                    .set_option_set(&cx(), owner, inputs, expect, true)
+                    .await)
+                    .map(drop)
             }
             Self::ClearScopeOptions => {
                 let owner = OptionOwner::Scope(world.prefix);
-                (config.delete_option_set(&cx(), owner, expect).await).map(drop)
+                (config.delete_option_set(&cx(), owner, expect, true).await).map(drop)
             }
             Self::ClearPoolOptions => {
                 let owner = OptionOwner::Pool(world.pool);
-                (config.delete_option_set(&cx(), owner, expect).await).map(drop)
+                (config.delete_option_set(&cx(), owner, expect, true).await).map(drop)
             }
             Self::DeletePolicy => {
                 (config.delete_policy(&cx(), world.policy, expect).await).map(drop)
@@ -585,10 +588,13 @@ async fn a_held_scope_s_policy_option_set_is_neither_set_nor_cleared() {
     let inputs = vec![option(3), option(6)];
     let set = world
         .config
-        .set_option_set(&cx(), owner, inputs, None)
+        .set_option_set(&cx(), owner, inputs, None, true)
         .await;
     assert_held(set.map(drop), "set_option_set policy");
-    let cleared = world.config.delete_option_set(&cx(), owner, None).await;
+    let cleared = world
+        .config
+        .delete_option_set(&cx(), owner, None, true)
+        .await;
     assert_held(cleared.map(drop), "delete_option_set policy");
     assert_eq!(world.rows().await, rows, "nothing changed");
 }
@@ -614,7 +620,7 @@ async fn option_sets_above_or_beside_a_held_scope_expect_no_scope_row() {
         world.racing.before(world.start_batch().await);
         let before = world.racing.proposals();
         let set = config
-            .set_option_set(&cx(), owner, vec![option(3)], None)
+            .set_option_set(&cx(), owner, vec![option(3)], None, true)
             .await;
         assert_accepted(set.map(drop), &format!("set {owner:?}"));
         assert_eq!(
@@ -624,7 +630,7 @@ async fn option_sets_above_or_beside_a_held_scope_expect_no_scope_row() {
         );
         world.racing.before(world.start_batch().await);
         let before = world.racing.proposals();
-        let cleared = config.delete_option_set(&cx(), owner, None).await;
+        let cleared = config.delete_option_set(&cx(), owner, None, true).await;
         assert_accepted(cleared.map(drop), &format!("clear {owner:?}"));
         assert_eq!(
             world.racing.proposals() - before,

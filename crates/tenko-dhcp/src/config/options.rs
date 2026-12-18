@@ -16,7 +16,7 @@
 //! is refused on the next save with the value's space and code.
 
 use tenko_core::{
-    InterfaceId, ObjectKind, ObjectRef, PrefixId, RequestCtx, Revision,
+    Action, InterfaceId, ObjectKind, ObjectRef, PrefixId, RequestCtx, Revision,
     audit::AuditDraft,
     dhcp::{
         CATALOG_V4, OptionData, OptionDef, OptionDefId, OptionKind, OptionLevel, OptionOwner,
@@ -677,12 +677,15 @@ impl ConfigService {
         Ok(owner_row(view, owner)?.object)
     }
 
-    /// Replaces the options of an owner; no values removes the set.
+    /// Replaces the options of an owner; no values removes the set. `everywhere`: the
+    /// caller holds the DHCP right over every network; a caller without it keeps the DDNS
+    /// domain of a scope (option 15, or 24 for DHCPv6) as it is.
     ///
     /// # Errors
     ///
     /// The not-found code of the owner's kind, `dhcp.option.invalid`,
-    /// `dhcp.option.unknown`, `dhcp.option.code_reserved`, 412 when `expect` is stale, or a
+    /// `dhcp.option.unknown`, `dhcp.option.code_reserved`, 412 when `expect` is stale, 403
+    /// `auth.out_of_scope` for a change of a scope's domain without `everywhere`, or a
     /// store or job error.
     pub async fn set_option_set(
         &self,
@@ -690,6 +693,7 @@ impl ConfigService {
         owner: OptionOwner,
         inputs: Vec<OptionInput>,
         expect: Option<Revision>,
+        everywhere: bool,
     ) -> ConfigResult<(OptionSet, Option<Written>)> {
         self.execute(cx, |view| {
             let owner_row = owner_row(view, owner)?;
@@ -708,6 +712,8 @@ impl ConfigService {
                 values: values_of(&inputs, &defs)?,
                 updated: stamp(cx),
             };
+            let before = current.as_ref().map_or(&[][..], |(set, _)| &set.values[..]);
+            refuse_domain_change(everywhere, owner, before, &set.values)?;
             set.validate(&defs)?;
             refuse_vendor_on_v6(view, owner, &set.values)?;
             if current
@@ -759,21 +765,23 @@ impl ConfigService {
         .await
     }
 
-    /// Clears the options of an owner.
+    /// Clears the options of an owner. `everywhere`: as for
+    /// [`ConfigService::set_option_set`].
     ///
     /// # Errors
     ///
-    /// 412 when `expect` is stale, or a store or job error; an owner without a set is no
-    /// error.
+    /// 412 when `expect` is stale, 403 `auth.out_of_scope` for a scope's domain without
+    /// `everywhere`, or a store or job error; an owner without a set is no error.
     pub async fn delete_option_set(
         &self,
         cx: &RequestCtx,
         owner: OptionOwner,
         expect: Option<Revision>,
+        everywhere: bool,
     ) -> ConfigResult<Option<Written>> {
         let ((), written) = self
             .execute(cx, |view| {
-                let Some((_, revision)) = view.get_typed(&OPTION_SETS, &owner)? else {
+                let Some((before, revision)) = view.get_typed(&OPTION_SETS, &owner)? else {
                     owner_row(view, owner)?;
                     check_expect(expect, Revision::ZERO)?;
                     return Ok(Planned::nothing(()));
@@ -783,6 +791,7 @@ impl ConfigService {
                 if let Some(prefix) = held_by(view, owner)? {
                     hold_scope(view, &mut batch, prefix)?;
                 }
+                refuse_domain_change(everywhere, owner, &before.values, &[])?;
                 let object =
                     owner_row(view, owner).map_or_else(|_| server_object(), |row| row.object);
                 batch.expect_typed(&OPTION_SETS, &owner, Some(revision));
@@ -803,6 +812,33 @@ impl ConfigService {
             .await?;
         Ok(written)
     }
+}
+
+/// Refuses, for a caller without the DHCP right over every network, a change of the options
+/// a scope's DDNS zone is taken from: 15 (DHCPv4) and 24 (DHCPv6) of the scope's own set.
+fn refuse_domain_change(
+    everywhere: bool,
+    owner: OptionOwner,
+    before: &[OptionValue],
+    after: &[OptionValue],
+) -> ConfigResult<()> {
+    let domain = |values: &[OptionValue]| -> Vec<OptionValue> {
+        values
+            .iter()
+            .filter(|v| {
+                (v.space.is_dhcp4() && v.code == 15) || (v.space.is_dhcp6() && v.code == 24)
+            })
+            .cloned()
+            .collect()
+    };
+    if everywhere || !matches!(owner, OptionOwner::Scope(_)) || domain(before) == domain(after) {
+        return Ok(());
+    }
+    Err(
+        ConfigError::new("auth.out_of_scope", 403, super::scopes::NEEDS_EVERYWHERE)
+            .param("action", Action::Update.as_str())
+            .param("kind", ObjectKind::DhcpScope.as_str()),
+    )
 }
 
 /// The scope whose takeover hold guards the option set of `owner` ([`hold_scope`]): the

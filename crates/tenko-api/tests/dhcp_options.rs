@@ -3,7 +3,7 @@
 
 mod dhcp_support;
 
-use dhcp_support::{App, MISSING, Reply};
+use dhcp_support::{App, MISSING, Reply, send};
 use serde_json::{Value, json};
 
 #[tokio::test]
@@ -832,4 +832,86 @@ async fn a_stored_value_that_cannot_be_sent_reads_and_its_set_says_which_on_save
         .cloned()
         .collect();
     put_set(&app, &path, json!(kept)).await.assert_status(200);
+}
+
+#[tokio::test]
+async fn a_principal_limited_to_some_networks_keeps_the_ddns_domain_of_a_scope() {
+    let app = App::new();
+    let limited = app.limited();
+    let v4 = app.scope("192.0.2.0/24").await;
+    let v6 = app.scope("2001:db8:1::/64").await;
+    let path4 = format!("/dhcp/option-sets/scope:{v4}");
+    let path6 = format!("/dhcp/option-sets/scope:{v6}");
+    let router = json!({ "code": 3, "typed": { "ipv4": { "values": ["192.0.2.1"] } } });
+    let domain = |name: &str| json!({ "code": 15, "typed": { "text": name } });
+    let search = json!({ "code": 119, "typed": { "names": ["example.test"] } });
+    let refused = |reply: &Reply| {
+        reply.assert_problem(403, "auth.out_of_scope");
+        assert_eq!(reply.body["params"]["action"], "update", "{}", reply.body);
+        assert_eq!(reply.body["params"]["kind"], "dhcp_scope", "{}", reply.body);
+    };
+    // Adding option 15 is refused; the router and the search list (119) pass.
+    let put = |values: Value| Some(json!({ "values": values }));
+    refused(
+        &send(
+            &limited,
+            "PUT",
+            &path4,
+            put(json!([router, domain("example.test")])),
+            &[],
+        )
+        .await,
+    );
+    send(&limited, "PUT", &path4, put(json!([router, search])), &[])
+        .await
+        .assert_status(200);
+    // An administrator sets the domain; sent back unchanged it passes, changed or dropped not.
+    app.send("PUT", &path4, put(json!([router, domain("example.test")])))
+        .await
+        .assert_status(200);
+    send(
+        &limited,
+        "PUT",
+        &path4,
+        put(json!([router, search, domain("example.test")])),
+        &[],
+    )
+    .await
+    .assert_status(200);
+    refused(
+        &send(
+            &limited,
+            "PUT",
+            &path4,
+            put(json!([router, domain("other.test")])),
+            &[],
+        )
+        .await,
+    );
+    refused(&send(&limited, "PUT", &path4, put(json!([router])), &[]).await);
+    refused(&send(&limited, "DELETE", &path4, None, &[]).await);
+    let kept = app.get(&path4).await;
+    assert!(
+        kept.body["values"]
+            .as_array()
+            .expect("values")
+            .iter()
+            .any(|value| value["code"] == 15),
+        "{}",
+        kept.body
+    );
+    // Option 24 of a DHCPv6 scope is the domain there.
+    let list = json!({ "space": "dhcp6", "code": 24, "typed": { "names": ["example.net"] } });
+    refused(&send(&limited, "PUT", &path6, put(json!([list])), &[]).await);
+    app.send("PUT", &path6, put(json!([list])))
+        .await
+        .assert_status(200);
+    refused(&send(&limited, "DELETE", &path6, None, &[]).await);
+    // A set without the domain is cleared.
+    app.send("PUT", &path4, put(json!([router])))
+        .await
+        .assert_status(200);
+    send(&limited, "DELETE", &path4, None, &[])
+        .await
+        .assert_status(204);
 }
