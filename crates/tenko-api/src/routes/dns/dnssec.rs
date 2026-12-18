@@ -25,7 +25,9 @@ use tenko_dns::{
     dnssec::{crypto, health, keys, rollover},
     zone::ZoneService,
 };
-use tenko_jobs::{DNSSEC_PARENT, JobEngine, JobError, JobState, JobSummary, StepState};
+use tenko_jobs::{
+    DNSSEC_PARENT, JobEngine, JobError, JobKind, JobQuery, JobState, JobSummary, StepState,
+};
 
 use super::{
     DnsJobStarted, DnssecFinding, DnssecKeyItem, DnssecStatus, RolloverRequest, Zones, parse_id,
@@ -223,24 +225,38 @@ pub(super) async fn confirm_dns_parent_ds(
     let rollover =
         ZoneService::sign_state(view.as_ref(), id)?.and_then(|(state, _)| state.rollover_job);
     drop(view);
+    // The rollover the zone names first; then its rollovers that roll back, newest first:
+    // the undo of the publish step already cleared the name while the parent's undo waits.
+    let rolling_back = engine
+        .list(&JobQuery {
+            states: vec![JobState::RollingBack],
+            kinds: vec![JobKind::from_static(rollover::ROLLOVER_JOB)],
+            target: Some(ObjectRef::from(id)),
+            ..JobQuery::default()
+        })
+        .await?;
+    let candidates = rollover
+        .into_iter()
+        .chain(rolling_back.items.into_iter().map(|job| job.id));
     // The job and its waiting parent step; the engine checks both again when it writes.
-    let job = match rollover {
-        Some(job) => match engine.job(job).await {
-            Ok(job) => Some(job),
-            Err(JobError::NotFound(_)) => None,
+    let mut waiting = None;
+    for candidate in candidates {
+        let job = match engine.job(candidate).await {
+            Ok(job) => job,
+            Err(JobError::NotFound(_)) => continue,
             Err(error) => return Err(error.into()),
-        },
-        None => None,
-    };
-    let waiting = job
-        .filter(|job| matches!(job.state, JobState::Waiting | JobState::RollingBack))
-        .and_then(|job| {
-            let index = job.steps.iter().position(|step| {
-                step.kind == DNSSEC_PARENT
-                    && matches!(step.state, StepState::WaitingForManual { .. })
-            })?;
-            Some((job.id, u16::try_from(index).ok()?))
+        };
+        if !matches!(job.state, JobState::Waiting | JobState::RollingBack) {
+            continue;
+        }
+        let index = job.steps.iter().position(|step| {
+            step.kind == DNSSEC_PARENT && matches!(step.state, StepState::WaitingForManual { .. })
         });
+        if let Some(index) = index.and_then(|index| u16::try_from(index).ok()) {
+            waiting = Some((job.id, index));
+            break;
+        }
+    }
     let Some((job, index)) = waiting else {
         return Err(ApiError::from_coded_error(
             CodedError::new(

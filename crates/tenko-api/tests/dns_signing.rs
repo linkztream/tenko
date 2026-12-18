@@ -193,6 +193,47 @@ impl Lab {
         }
     }
 
+    /// A lab whose rollovers run the real rollover steps over the real signer, through an
+    /// engine the test drives.
+    fn rolling() -> Self {
+        let store = Arc::new(MemStore::default());
+        let vault = Arc::new(tenko_vault::MemVault::with_store(Arc::clone(&store)));
+        let signing = ZoneService::with_direct_jobs(
+            Arc::clone(&store) as Arc<dyn Store>,
+            Some(Arc::clone(&vault) as Arc<dyn tenko_vault::Vault>),
+            ZoneConfig::default(),
+        );
+        let signer = tenko_dns::dnssec::Signer::new(
+            signing,
+            Arc::clone(&vault) as Arc<dyn tenko_vault::Vault>,
+            tenko_dns::dnssec::SignerConfig::default(),
+        );
+        let mut engine = JobEngine::new(
+            Arc::clone(&store) as Arc<dyn Store>,
+            EngineConfig::default(),
+        );
+        let staging = Arc::new(tenko_dns::zone::ImportStaging::default());
+        for handler in tenko_dns::dnssec::rollover::step_handlers(&signer)
+            .into_iter()
+            .chain(tenko_dns::zone::step_handlers(&staging))
+        {
+            engine.register(handler);
+        }
+        let service = ZoneService::new(
+            Arc::clone(&store) as Arc<dyn Store>,
+            Arc::new(engine.clone()) as Arc<dyn tenko_dns::zone::ZoneJobs>,
+            Some(Arc::clone(&vault) as Arc<dyn tenko_vault::Vault>),
+            staging,
+            ZoneConfig::default(),
+        );
+        Self {
+            store,
+            vault,
+            engine,
+            service,
+        }
+    }
+
     /// Gives `zone` an active CSK in its signing state, as the signer does when it signs.
     async fn sign(&self, zone: ZoneId, apex: &str) {
         let cx = tenko_core::RequestCtx::system(SystemComponent::Dns);
@@ -767,6 +808,71 @@ async fn the_parent_undo_task_needs_the_key_right() {
     send(&router, "POST", &confirm, None).await.assert_ok();
     let ended = lab.engine.drive_once(job).await.expect("drive");
     assert_eq!(ended.state, JobState::Canceled);
+}
+
+/// A real CSK rollover canceled while it waits for the DS at the parent rolls back: its undo
+/// of the publish step frees the zone, and the undo task of the parent step waits. The confirm
+/// route refuses it without `dns.keys` (403) and with the right completes that undo task, and
+/// the rollback ends.
+#[tokio::test]
+async fn the_confirm_route_completes_the_undo_task_of_a_real_rollover_that_rolls_back() {
+    let lab = Lab::rolling();
+    let administrator = lab.router(&Rights::new(true));
+    let operator = lab.router(&Rights::new(false));
+    let mut body = zone_body("example.test");
+    body["soa"]["ttl"] = json!(1);
+    body["soa"]["minimum"] = json!(1);
+    body["dnssec"] = json!({"mode": "online", "algorithm": "ecdsa_p256_sha256", "csk": true});
+    let (id, _) = create(&administrator, body).await;
+    lab.sign(id.parse().expect("zone id"), "example.test").await;
+    let started = send(
+        &administrator,
+        "POST",
+        &format!("/dns/zones/{id}/dnssec/rollover"),
+        Some(json!({"role": "csk"})),
+    )
+    .await;
+    assert_eq!(started.status, StatusCode::ACCEPTED, "{}", started.body);
+    let job: JobId = started.body["job_id"]
+        .as_str()
+        .expect("job id")
+        .parse()
+        .expect("a job id");
+    let waiting = lab.engine.drive_once(job).await.expect("drive");
+    assert_eq!(waiting.state, JobState::Waiting, "{waiting:?}");
+    let cx = tenko_core::RequestCtx::system(SystemComponent::Api);
+    lab.engine.cancel(job, &cx).await.expect("cancel");
+    let rolling = lab.engine.drive_once(job).await.expect("drive");
+    assert_eq!(rolling.state, JobState::RollingBack, "{rolling:?}");
+    let status = send(
+        &administrator,
+        "GET",
+        &format!("/dns/zones/{id}/dnssec"),
+        None,
+    )
+    .await;
+    status.assert_ok();
+    assert_eq!(status.body["rollover_job"], Value::Null, "{}", status.body);
+
+    let confirm = format!("/dns/zones/{id}/dnssec/rollover/confirm");
+    send(&operator, "POST", &confirm, None)
+        .await
+        .assert_problem(403, "auth.forbidden");
+    assert_eq!(lab.job_state(job).await, JobState::RollingBack);
+    let reply = send(
+        &administrator,
+        "POST",
+        &confirm,
+        Some(json!({"note": "the new DS is gone from the parent"})),
+    )
+    .await;
+    reply.assert_ok();
+    assert_eq!(reply.body["id"], job.to_string());
+    let ended = lab.engine.drive_once(job).await.expect("drive");
+    assert_eq!(ended.state, JobState::Canceled, "{ended:?}");
+    send(&administrator, "POST", &confirm, None)
+        .await
+        .assert_problem(409, "jobs.step.not_waiting");
 }
 
 /// The signing state shows the rollover job it stores, also one that is gone: that name
