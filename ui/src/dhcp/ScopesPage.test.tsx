@@ -10,7 +10,7 @@ import { dhcpState } from "../api/mock/routes-dhcp";
 import { axeViolations } from "../app/testing/axe";
 import { renderRoute } from "../app/testing/render";
 import { signInAlex } from "../auth/account/testkit";
-import { signInWithRoles } from "../auth/scope-testkit";
+import { signInScopedOperator, signInWithRoles } from "../auth/scope-testkit";
 import { setSessionForTest } from "../auth/session";
 import { setLocale } from "../i18n";
 import ScopesPage from "./ScopesPage";
@@ -171,6 +171,15 @@ describe("who sees what", () => {
     await loaded("dhcp-scopes");
     expect(screen.queryByTestId("dhcp-scope-create")).toBeNull();
     expect(await rowActions(row("dhcp-scopes", "192.0.2.0/24"))).toEqual(["open"]);
+  });
+
+  // Only a principal with the DHCP right over every network switches a scope on, and a scope
+  // is created switched on: an operator through grants on some networks is offered no create.
+  it("offers an operator whose grants cover some networks only no create", async () => {
+    await signInScopedOperator();
+    open();
+    await screen.findByTestId("page-dhcp-scopes");
+    expect(screen.queryByTestId("dhcp-scope-create")).toBeNull();
   });
 
   it("offers an operator both", async () => {
