@@ -2474,3 +2474,6 @@ async fn a6_without_another_scope_serving_scope_off_stays() {
         assert_eq!(lab.case(SA, Some(cases::TWO_ANSWER)).await, [], "{other}");
     }
 }
+
+#[path = "takeover_findings/answer_set.rs"]
+mod answer_set;

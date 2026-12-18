@@ -1509,3 +1509,31 @@ async fn g7_a_token_is_refused_on_both_routes() {
         .await
         .assert_status(200);
 }
+
+/// The case `overlap` of `both_silent`: Tenko's own scope is off and another Tenko scope, in
+/// some VRF, answers addresses of the scope. The text says so without naming that scope: its
+/// only placeholders are the finding's own fields.
+#[test]
+fn the_overlap_case_says_another_scope_answers_without_naming_it() {
+    use tenko_core::migrate::findings::TAKEOVER_BOTH_SILENT as BS;
+
+    let text = super::finding_text(BS, Some("overlap"));
+    assert!(
+        text.starts_with(
+            "Tenko's own scope is off and another Tenko scope, in some VRF, answers addresses of \
+             the scope; it is not proven that Windows answers it"
+        ),
+        "{text}"
+    );
+    let own = [
+        "silent_since",
+        "evidence",
+        "mirrors",
+        "takeovers",
+        "deadline",
+    ];
+    for placeholder in text.split('{').skip(1) {
+        let name = placeholder.split('}').next().unwrap_or_default();
+        assert!(own.contains(&name), "{{{name}}}: {text}");
+    }
+}

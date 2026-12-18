@@ -908,3 +908,6 @@ async fn a_prepare_writes_a_new_reservation_of_a_scope_not_held() {
         "the new reservation is written"
     );
 }
+
+#[path = "prepare_guard/answer_set.rs"]
+mod answer_set;

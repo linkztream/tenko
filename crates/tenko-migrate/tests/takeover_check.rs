@@ -1237,3 +1237,6 @@ async fn step_1_refuses_an_older_raw_row_a_person_changed() {
     let (code, _) = refused(lab.check().await);
     assert_eq!(code, codes::TAKEOVER_DIFF);
 }
+
+#[path = "takeover_check/answer_set.rs"]
+mod answer_set;

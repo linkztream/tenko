@@ -1847,3 +1847,6 @@ async fn an_open_restore_job_on_the_scope_refuses_the_start() {
     assert_eq!(params.get("reason").map(String::as_str), Some("job"));
     assert_eq!(params.get("job"), Some(&restore.to_string()));
 }
+
+#[path = "takeover_start/answer_set.rs"]
+mod answer_set;

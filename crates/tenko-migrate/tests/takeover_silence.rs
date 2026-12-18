@@ -3891,3 +3891,6 @@ async fn a_scope_of_another_vrf_at_or_inside_the_network_refuses_the_commit() {
         lab.assert_pending().await;
     }
 }
+
+#[path = "takeover_silence/answer_set.rs"]
+mod answer_set;
