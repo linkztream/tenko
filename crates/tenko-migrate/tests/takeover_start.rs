@@ -850,7 +850,7 @@ async fn a_scope_of_another_vrf_answering_the_network_refuses_the_start() {
             );
         }
         assert!(
-            error.detail.contains("GET /prefixes?within="),
+            error.detail.contains("GET /api/v1/dhcp/scopes "),
             "{}",
             error.detail
         );

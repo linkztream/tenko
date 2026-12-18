@@ -597,7 +597,7 @@
       </unit>
       <unit id="dashboard.finding.health.migrate.takeover.both_silent.overlap">
         <notes><note category="description">A takeover finding; {silent_since} is when the takeover committed, {evidence} the pushes this controller holds, in English.</note></notes>
-        <segment><source>Tenko's own scope is off and another Tenko scope, in some VRF, answers addresses of the scope after the takeover committed at {silent_since}; it is not proven that Windows answers it. GET /prefixes?within=&lt;the scope's network&gt; without `vrf` lists the networks at or inside it in every VRF; a scope around it is among the networks that hold it. Pushes: {evidence}.</source></segment>
+        <segment><source>Tenko's own scope is off and another Tenko scope, in some VRF, answers addresses of the scope; it is not proven that Windows answers it since the takeover committed at {silent_since}. GET /api/v1/dhcp/scopes lists the scopes you may read by network in every VRF, those at, around and inside the scope's network among them. Pushes: {evidence}.</source></segment>
       </unit>
       <unit id="dashboard.finding.health.migrate.takeover.both_silent.scope_off">
         <notes><note category="description">A takeover finding; {silent_since} is when the takeover committed, {evidence} the pushes this controller holds, in English.</note></notes>

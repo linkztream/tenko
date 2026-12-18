@@ -2202,7 +2202,7 @@ fn finding_text(code: &str, case: Option<&str>) -> &'static str {
             "Tenko does not serve the scope, and it is not proven that Windows answers it, since {silent_since}: the takeover window rolled back, and not every Windows server of the scope has proven since, with a recent push, that it answers again. Pushes: {evidence}."
         }
         (_, Some(cases::OVERLAP)) => {
-            "Tenko's own scope is off and another Tenko scope, in some VRF, answers addresses of the scope after the takeover committed at {silent_since}; it is not proven that Windows answers it. GET /prefixes?within=<the scope's network> without `vrf` lists the networks at or inside it in every VRF; a scope around it is among the networks that hold it. Pushes: {evidence}."
+            "Tenko's own scope is off and another Tenko scope, in some VRF, answers addresses of the scope; it is not proven that Windows answers it since the takeover committed at {silent_since}. GET /api/v1/dhcp/scopes lists the scopes you may read by network in every VRF, those at, around and inside the scope's network among them. Pushes: {evidence}."
         }
         (_, Some(cases::SCOPE_OFF)) => {
             "Tenko does not serve the scope, and it is not proven that Windows answers it, after the takeover committed at {silent_since}: Tenko's scope is disabled or deleted. Pushes: {evidence}."

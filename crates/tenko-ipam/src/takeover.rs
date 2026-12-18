@@ -99,10 +99,10 @@ pub fn answering(
 }
 
 /// The detail of the refusal of a takeover step of `network` that [`answering`] stops. It
-/// names no other scope: the caller may not see it, and finds it by the search.
+/// names no other scope: the caller may not see it, and finds it in the scope list.
 pub fn answered_detail(network: IpNet) -> String {
     format!(
-        "another Tenko scope, in some VRF, answers addresses of {network}: GET /prefixes?within={network} without `vrf` lists the networks at or inside {network} in every VRF; a scope around {network} is among the networks that hold {network}; switch it off, then run the takeover"
+        "another Tenko scope, in some VRF, answers addresses of {network}: GET /api/v1/dhcp/scopes lists the scopes you may read by network in every VRF, those at, around and inside {network} among them; switch that scope off, then run the takeover"
     )
 }
 
