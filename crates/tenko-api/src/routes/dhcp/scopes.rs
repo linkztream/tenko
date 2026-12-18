@@ -123,7 +123,7 @@ pub(super) async fn list_dhcp_scopes(
         (status = 401, description = "No valid session or token", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 403, description = "The principal lacks the scope `dhcp.write`", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 404, description = "No such prefix (`ipam.not_found`), shared network (`dhcp.shared_network.not_found`) or class (`dhcp.class.not_found`)", body = ProblemDetails, content_type = "application/problem+json"),
-        (status = 409, description = "The prefix has a scope already (`dhcp.scope.exists`), the prefix is a supernet, not a network a scope can serve (`dhcp.scope.not_network`), or the DHCP module is off (`dhcp.module.disabled`). A takeover holds the scope: `migrate.takeover.running`, `params.reason` (`job`: an open takeover, revert or restore job; `silencing`; `reverted`) and `params.scope`; nothing is written.", body = ProblemDetails, content_type = "application/problem+json")
+        (status = 409, description = "The prefix has a scope already (`dhcp.scope.exists`), the prefix is a supernet, not a network a scope can serve (`dhcp.scope.not_network`), or the DHCP module is off (`dhcp.module.disabled`). A takeover holds the scope: `migrate.takeover.running`, `params.reason` (`job`: an open takeover, revert or restore job; `silencing`; `reverted`) and `params.scope`; nothing is written. An open takeover, revert or restore job of a network that overlaps the scope's network, in any VRF, refuses switching the scope on: `migrate.takeover.running`, `params.reason` `job`, `params.scope` the scope's network; nothing is written.", body = ProblemDetails, content_type = "application/problem+json")
     )
 )]
 pub(super) async fn create_dhcp_scope(
@@ -220,7 +220,7 @@ pub(super) async fn get_dhcp_scope(
         (status = 401, description = "No valid session or token", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 403, description = "The principal lacks the scope `dhcp.write`", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 404, description = "No scope serves the prefix (`dhcp.scope.not_found`) or no such shared network (`dhcp.shared_network.not_found`) or no such class (`dhcp.class.not_found`)", body = ProblemDetails, content_type = "application/problem+json"),
-        (status = 409, description = "The DHCP module is off (`dhcp.module.disabled`). A takeover holds the scope: `migrate.takeover.running`, `params.reason` (`job`: an open takeover, revert or restore job; `silencing`; `reverted`) and `params.scope`; nothing is written.", body = ProblemDetails, content_type = "application/problem+json"),
+        (status = 409, description = "The DHCP module is off (`dhcp.module.disabled`). A takeover holds the scope: `migrate.takeover.running`, `params.reason` (`job`: an open takeover, revert or restore job; `silencing`; `reverted`) and `params.scope`; nothing is written. An open takeover, revert or restore job of a network that overlaps the scope's network, in any VRF, refuses switching the scope on: `migrate.takeover.running`, `params.reason` `job`, `params.scope` the scope's network; nothing is written.", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 412, description = "The scope changed since it was read (`If-Match`)", body = ProblemDetails, content_type = "application/problem+json")
     )
 )]

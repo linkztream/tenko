@@ -347,8 +347,8 @@ impl Planner<'_> {
         self.ws.expect(&tree_counter(vrf))?;
         let role = patch.role.unwrap_or(before.role);
         let moved = patch.cidr.is_some_and(|cidr| cidr != before.cidr);
-        if moved {
-            self.renumber_dhcp_scope(&before)?;
+        if let Some(cidr) = patch.cidr.filter(|_| moved) {
+            self.renumber_dhcp_scope(&before, cidr)?;
         }
         let descendants = if let Some(cidr) = patch.cidr.filter(|cidr| *cidr != before.cidr) {
             let descendants = self.move_prefix(&before, cidr, role)?;
@@ -556,9 +556,22 @@ impl Planner<'_> {
 
     // T5: a prefix whose DHCP scope a takeover holds keeps its network. Otherwise the scope
     // row is written again unchanged in the same batch: its new revision refuses a takeover
-    // window or a scope write that judged the scope at the old network.
-    fn renumber_dhcp_scope(&mut self, prefix: &Prefix) -> IpamResult<()> {
+    // window or a scope write that judged the scope at the old network. A scope switched on
+    // does not move to `to` while an open takeover, revert or restore job targets a network
+    // that overlaps `to` (any VRF): there it would answer addresses of that network.
+    fn renumber_dhcp_scope(&mut self, prefix: &Prefix, to: IpNet) -> IpamResult<()> {
         if let Some(scope) = self.held_scope(prefix.id, prefix.cidr, true)? {
+            if scope.enabled && crate::takeover::open_job_overlapping(self.ws.view(), to)?.is_some()
+            {
+                return Err(IpamError::new(
+                    tenko_core::migrate::codes::TAKEOVER_RUNNING,
+                    409,
+                    crate::takeover::overlap_detail(to),
+                )
+                .titled("A takeover holds the prefix's DHCP scope")
+                .param("reason", "job")
+                .param("scope", to));
+            }
             let scopes = &tenko_core::dhcp::tables::SCOPES;
             self.ws.put_typed(scopes, &prefix.id, &scope)?;
         }

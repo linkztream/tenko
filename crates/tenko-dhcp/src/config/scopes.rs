@@ -25,7 +25,7 @@ use super::{
     image::build,
     live_prefix,
     load::{address_range, ranges_of, scope_data},
-    refuse_held, stamp, text,
+    refuse_held, refuse_overlapping, stamp, text,
 };
 use crate::image::ScopeImage;
 
@@ -435,6 +435,9 @@ impl ConfigService {
                 )
                 .param("prefix", prefix.cidr.to_string()));
             }
+            if new.enabled.unwrap_or(true) {
+                refuse_overlapping(view, prefix.cidr)?;
+            }
             let settings = Self::settings(view)?.settings;
             let now = stamp(cx);
             let scope = Scope {
@@ -508,6 +511,9 @@ impl ConfigService {
             let (cidr_row, prefix_revision) = live_prefix(view, prefix)?;
             let on = change.enabled == Some(true) || change.authoritative == Some(true);
             refuse_held(view, prefix, on)?;
+            if !before.enabled && change.enabled == Some(true) {
+                refuse_overlapping(view, cidr_row.cidr)?;
+            }
             let mut after = before.clone();
             if let Some(enabled) = change.enabled {
                 after.enabled = enabled;

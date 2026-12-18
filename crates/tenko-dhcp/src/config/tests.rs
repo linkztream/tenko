@@ -3469,6 +3469,158 @@ mod takeover_guards {
             }
         }
     }
+
+    // --- A7: switching on a scope that overlaps the network of an open job ---
+
+    /// The id of the default VRF's prefix of `cidr` on the store of `r`.
+    async fn default_prefix(r: &Renumbering, cidr: IpNet) -> PrefixId {
+        let view = view(&r.world.store).await;
+        let default = tenko_ipam::takeover::default_vrf(view.as_ref())
+            .expect("read")
+            .expect("the default VRF");
+        let found = view.get_typed(&PREFIX_CIDRS, &(default, cidr));
+        found.expect("read").expect("the prefix").0
+    }
+
+    /// The refusal of a switch-on at `scope`: 409 `migrate.takeover.running`, `reason` `job`,
+    /// `scope` the network written.
+    #[track_caller]
+    fn assert_overlap(coded: &tenko_core::CodedError, scope: &str, what: &str) {
+        assert_eq!(
+            (coded.code.as_ref(), coded.status),
+            (TAKEOVER_RUNNING, 409),
+            "{what}: {coded:?}"
+        );
+        let reason = coded.params.get("reason").map(String::as_str);
+        let written = coded.params.get("scope").map(String::as_str);
+        assert_eq!((reason, written), (Some("job"), Some(scope)), "{what}");
+        assert_eq!(coded.params.len(), 2, "{what}: {:?}", coded.params);
+    }
+
+    /// A7: an open job of each holding kind on the default VRF's prefix of `CIDR`; the prefix
+    /// of `CIDR` in another VRF gets no scope switched on, and its scope is not switched from
+    /// off to on; nothing written. A scope created off, a change that leaves an off scope off,
+    /// a change of a scope already on, and every write once the job is final: accepted.
+    #[tokio::test]
+    async fn a_switch_on_over_the_network_of_an_open_job_is_refused() {
+        for kind in HOLDING {
+            let store = store();
+            let held = renumbering_on(Arc::clone(&store), false, false).await;
+            let job = put_job(&store, kind, mine(&held.world), JobState::Waiting).await;
+            let r = renumbering_on(store, true, false).await;
+            let service = &r.world.service;
+            let before = revision(&r.world.store);
+            for enabled in [None, Some(true)] {
+                let new = NewScope {
+                    enabled,
+                    ..new_scope(r.world.prefix)
+                };
+                let error = service.create_scope(&cx(), new).await.expect_err(kind);
+                assert_overlap(error.coded(), CIDR, &format!("{kind} create {enabled:?}"));
+            }
+            assert_eq!(revision(&r.world.store), before, "{kind}: nothing written");
+            let off = NewScope {
+                enabled: Some(false),
+                ..new_scope(r.world.prefix)
+            };
+            service.create_scope(&cx(), off).await.expect("created off");
+            let on = || ScopeChange {
+                enabled: Some(true),
+                ..ScopeChange::default()
+            };
+            let before = revision(&r.world.store);
+            let error = service
+                .update_scope(&cx(), r.world.prefix, on(), None)
+                .await;
+            assert_overlap(error.expect_err(kind).coded(), CIDR, kind);
+            assert_eq!(revision(&r.world.store), before, "{kind}: nothing written");
+            let changed = described("still off");
+            (service
+                .update_scope(&cx(), r.world.prefix, changed, None)
+                .await)
+                .expect("off");
+            set_job(&r.world.store, job, JobState::Succeeded).await;
+            (service
+                .update_scope(&cx(), r.world.prefix, on(), None)
+                .await)
+                .expect("final");
+            let job = put_job(&r.world.store, kind, mine(&held.world), JobState::Waiting).await;
+            let again = ScopeChange {
+                description: Some("on".to_owned()),
+                ..on()
+            };
+            (service
+                .update_scope(&cx(), r.world.prefix, again, None)
+                .await)
+                .expect("on");
+            set_job(&r.world.store, job, JobState::Succeeded).await;
+        }
+    }
+
+    /// H17 for A7: an open job of another object whose record does not decode stops no
+    /// switch-on, also beside a job prefix of the same network.
+    #[tokio::test]
+    async fn an_undecodable_open_job_of_another_object_stops_no_switch_on() {
+        let store = store();
+        let held = renumbering_on(Arc::clone(&store), false, false).await;
+        let id = JobId::generate();
+        let mut batch = WriteBatch::new(principal(), stamp().at);
+        batch.put(JOBS.name().clone(), JOBS.key(&id), &b"\xffnot a job"[..]);
+        let state = (JobState::Waiting, id);
+        batch.put_typed(&BY_STATE, &state, &()).expect("state");
+        let elsewhere = (ObjectRef::from(PrefixId::generate()), id);
+        batch
+            .put_typed(&BY_TARGET, &elsewhere, &())
+            .expect("target");
+        store.propose(batch).await.expect("the record");
+        let r = renumbering_on(store, true, false).await;
+        drop(held);
+        let created = r
+            .world
+            .service
+            .create_scope(&cx(), new_scope(r.world.prefix))
+            .await;
+        accepted(created.map(|_| ()), "create_scope on");
+    }
+
+    /// A7, IPAM: a prefix of another VRF whose scope is on is not moved to a network that
+    /// overlaps an open job's network (judged at the target, not at the old network), and
+    /// nothing is written; a move elsewhere, or with the scope off, is accepted.
+    #[tokio::test]
+    async fn a_scope_on_does_not_move_over_the_network_of_an_open_job() {
+        let store = store();
+        let r = renumbering_on(Arc::clone(&store), true, true).await;
+        r.network_in_default_vrf(other()).await;
+        let target = default_prefix(&r, other()).await;
+        put_job(
+            &store,
+            TAKEOVER,
+            vec![ObjectRef::from(target)],
+            JobState::Waiting,
+        )
+        .await;
+        let inner: IpNet = "198.51.100.128/25".parse().expect("cidr");
+        let before = revision(&store);
+        let moved = |cidr| PrefixPatch {
+            cidr: Some(cidr),
+            ..PrefixPatch::default()
+        };
+        let error = r
+            .update(moved(inner))
+            .await
+            .expect_err("over the job's network");
+        assert_overlap(error.coded(), "198.51.100.128/25", "move");
+        assert_eq!(revision(&store), before, "nothing written");
+        assert_eq!(
+            r.place().await,
+            (cidr(), Some(r.world.prefix)),
+            "the prefix stays"
+        );
+        let away: IpNet = "203.0.113.0/24".parse().expect("cidr");
+        r.update(moved(away)).await.expect("elsewhere");
+        r.switch_off().await;
+        r.update(moved(inner)).await.expect("the scope off");
+    }
 }
 
 // --- The networks Tenko answers, in every VRF (the shared question of the takeover steps) ---

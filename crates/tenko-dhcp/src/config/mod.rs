@@ -400,6 +400,26 @@ pub fn refuse_held(
     )
 }
 
+/// Refuses switching on a scope of the network `cidr` (any VRF) while an open takeover,
+/// revert or restore job targets a network that overlaps it, which the scope would answer
+/// addresses of: 409 `migrate.takeover.running`, `reason` `job`, `scope` `cidr`. Asked only
+/// when a scope goes from off to on.
+///
+/// # Errors
+///
+/// `migrate.takeover.running`, or the store's error.
+pub fn refuse_overlapping(view: &dyn ReadView, cidr: ipnet::IpNet) -> ConfigResult<()> {
+    if tenko_ipam::takeover::open_job_overlapping(view, cidr)?.is_none() {
+        return Ok(());
+    }
+    let detail = tenko_ipam::takeover::overlap_detail(cidr);
+    Err(
+        ConfigError::new(tenko_core::migrate::codes::TAKEOVER_RUNNING, 409, detail)
+            .param("reason", "job")
+            .param("scope", cidr.to_string()),
+    )
+}
+
 /// [`refuse_held`] for a write of an object of the scope of `prefix` whose batch writes no
 /// scope row: it also stages the scope row's revision in this view (its absence when the
 /// prefix has no scope). A takeover's start writes the scope row again in its batch, so a

@@ -36487,7 +36487,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
-            /** @description The prefix has a scope already (`dhcp.scope.exists`), the prefix is a supernet, not a network a scope can serve (`dhcp.scope.not_network`), or the DHCP module is off (`dhcp.module.disabled`). A takeover holds the scope: `migrate.takeover.running`, `params.reason` (`job`: an open takeover, revert or restore job; `silencing`; `reverted`) and `params.scope`; nothing is written. */
+            /** @description The prefix has a scope already (`dhcp.scope.exists`), the prefix is a supernet, not a network a scope can serve (`dhcp.scope.not_network`), or the DHCP module is off (`dhcp.module.disabled`). A takeover holds the scope: `migrate.takeover.running`, `params.reason` (`job`: an open takeover, revert or restore job; `silencing`; `reverted`) and `params.scope`; nothing is written. An open takeover, revert or restore job of a network that overlaps the scope's network, in any VRF, refuses switching the scope on: `migrate.takeover.running`, `params.reason` `job`, `params.scope` the scope's network; nothing is written. */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -36708,7 +36708,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
-            /** @description The DHCP module is off (`dhcp.module.disabled`). A takeover holds the scope: `migrate.takeover.running`, `params.reason` (`job`: an open takeover, revert or restore job; `silencing`; `reverted`) and `params.scope`; nothing is written. */
+            /** @description The DHCP module is off (`dhcp.module.disabled`). A takeover holds the scope: `migrate.takeover.running`, `params.reason` (`job`: an open takeover, revert or restore job; `silencing`; `reverted`) and `params.scope`; nothing is written. An open takeover, revert or restore job of a network that overlaps the scope's network, in any VRF, refuses switching the scope on: `migrate.takeover.running`, `params.reason` `job`, `params.scope` the scope's network; nothing is written. */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -50697,7 +50697,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
-            /** @description A conflict (`ipam.prefix.overlap`, `ipam.prefix.resize_orphans`, `ipam.prefix.has_children`, `ipam.prefix.has_ranges`, `ipam.status.transition`, `ipam.object_deleted`) or a warning that needs `acknowledge` (`ipam.plan.unacknowledged`) */
+            /** @description A conflict (`ipam.prefix.overlap`, `ipam.prefix.resize_orphans`, `ipam.prefix.has_children`, `ipam.prefix.has_ranges`, `ipam.status.transition`, `ipam.object_deleted`) or a warning that needs `acknowledge` (`ipam.plan.unacknowledged`). An open takeover, revert or restore job of a network that overlaps the new network, in any VRF, refuses moving a prefix whose DHCP scope is on there: `migrate.takeover.running`, `params.reason` `job`, `params.scope` the new network; nothing is written */
             409: {
                 headers: {
                     [name: string]: unknown;

@@ -7,6 +7,7 @@
 //! |---|---|
 //! | [`open_job_targeting`] | the `jobs.by_state` rows of the states not final, one `jobs.by_target` point read for each, and the record of a hit |
 //! | [`served`], [`others`], [`inside`] | every row of `dhcp.scopes`, and the prefix of each one switched on |
+//! | [`open_job_overlapping`] | every row of `ipam.prefix_cidrs`, and the reads of [`open_job_on`] for each prefix that overlaps |
 //! | [`governing_row`] | every row of `migrate.takeovers` (never purged) |
 //! | [`scope_held`] | the first and the third above; for a `silencing` or `reverted` row the `jobs.by_target` row of the prefix and the row's job, then the prefix, the default VRF's two name rows and its `ipam.prefix_cidrs` row of the network |
 //!
@@ -170,6 +171,35 @@ pub fn open_job_targeting(
         }
     }
     Ok(None)
+}
+
+/// The open job of [`open_job_on`] on a prefix, of any VRF, whose network equals `cidr`,
+/// holds it or lies inside it: a scope switched on at `cidr` would answer addresses of that
+/// job's network. It asks [`open_job_on`] for each such prefix, so the record of a job of
+/// another object is never read (its reads follow the prefixes of the node and their jobs).
+///
+/// # Errors
+///
+/// The store's error.
+pub fn open_job_overlapping(view: &dyn ReadView, cidr: IpNet) -> Result<Option<JobId>, StoreError> {
+    for ((_, network), prefix, _) in
+        view.scan_typed(&PREFIX_CIDRS, KeyRange::all(), usize::MAX, false)?
+    {
+        if (network.contains(&cidr) || cidr.contains(&network))
+            && let Some(job) = open_job_on(view, prefix)?
+        {
+            return Ok(Some(job));
+        }
+    }
+    Ok(None)
+}
+
+/// The detail of the refusal of a switch-on at `cidr` that [`open_job_overlapping`] finds.
+/// It names no other network: the caller may not see it.
+pub fn overlap_detail(cidr: IpNet) -> String {
+    format!(
+        "an open takeover, revert or restore job of a network that overlaps {cidr} holds it: switch the scope on once that job has ended"
+    )
 }
 
 /// Whether the job `id` was submitted with `target` among its targets.

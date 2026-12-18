@@ -672,7 +672,7 @@ async fn get_prefix(
         (status = 401, description = "No valid session or token", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 403, description = "The principal may not change the prefix", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 404, description = "No such prefix (`ipam.not_found`)", body = ProblemDetails, content_type = "application/problem+json"),
-        (status = 409, description = "A conflict (`ipam.prefix.overlap`, `ipam.prefix.resize_orphans`, `ipam.prefix.has_children`, `ipam.prefix.has_ranges`, `ipam.status.transition`, `ipam.object_deleted`) or a warning that needs `acknowledge` (`ipam.plan.unacknowledged`)", body = ProblemDetails, content_type = "application/problem+json"),
+        (status = 409, description = "A conflict (`ipam.prefix.overlap`, `ipam.prefix.resize_orphans`, `ipam.prefix.has_children`, `ipam.prefix.has_ranges`, `ipam.status.transition`, `ipam.object_deleted`) or a warning that needs `acknowledge` (`ipam.plan.unacknowledged`). An open takeover, revert or restore job of a network that overlaps the new network, in any VRF, refuses moving a prefix whose DHCP scope is on there: `migrate.takeover.running`, `params.reason` `job`, `params.scope` the new network; nothing is written", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 412, description = "`If-Match` is stale (`ipam.revision_mismatch`)", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 503, description = "IPAM not configured (`ipam.unavailable`)", body = ProblemDetails, content_type = "application/problem+json")
     )
