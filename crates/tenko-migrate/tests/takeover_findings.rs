@@ -2475,5 +2475,31 @@ async fn a6_without_another_scope_serving_scope_off_stays() {
     }
 }
 
+/// With the job record gone (no checked state), the run's own scope, on, is not another
+/// scope: no `two_answer` from it with an interface bound; a scope of another VRF inside
+/// the network still raises it.
+#[tokio::test]
+async fn without_the_checked_state_the_own_scope_is_not_another() {
+    for other in [false, true] {
+        let lab = Lab::new(Setup::default()).await;
+        let committed = lab.committed().await;
+        lab.at(secs(committed, 300));
+        let id = lab.jobs[0];
+        lab.write(|batch| {
+            batch.delete_typed(&JOBS, &id);
+        })
+        .await;
+        if other {
+            another_scope_inside(&lab).await;
+        }
+        lab.push(0, Some(vec![binding(0, true)])).await;
+        assert_eq!(
+            lab.case(SA, Some(cases::TWO_ANSWER)).await.len(),
+            usize::from(other),
+            "{other}"
+        );
+    }
+}
+
 #[path = "takeover_findings/answer_set.rs"]
 mod answer_set;

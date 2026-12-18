@@ -31,6 +31,7 @@ use tenko_core::{
     },
 };
 use tenko_dhcp::role::DhcpStatus;
+use tenko_ipam::tables::PREFIX_CIDRS;
 use tenko_jobs::{
     Job, JobKind, JobState, StepState,
     tables::{BY_TARGET, JOBS},
@@ -235,7 +236,7 @@ pub(crate) fn takeover_findings(
     let served = if takeovers.is_empty() {
         Vec::new()
     } else {
-        // A scope row that does not decode is judged where it is read, so here it sets no flag.
+        // One undecodable scope row empties the whole list, so it sets no flag for any row.
         decoded(tenko_ipam::takeover::served(inputs.view))?.unwrap_or_default()
     };
     for (row, ()) in newest(takeovers.into_iter().map(|row| (row, ()))) {
@@ -314,6 +315,24 @@ pub(crate) fn members(row: &Takeover, mirrors: &[Mirror]) -> Vec<MirrorId> {
         }
     }
     members
+}
+
+/// The run's own scope: the checked one, else the default VRF's prefix of the row's network,
+/// where every takeover row lies; none when neither can be read.
+fn own_scope(
+    view: &dyn ReadView,
+    row: &Takeover,
+    checked: Option<&Checked>,
+) -> Result<Option<PrefixId>, StoreError> {
+    if let Some(checked) = checked {
+        return Ok(Some(checked.scope));
+    }
+    let Some(vrf) = decoded(tenko_ipam::takeover::default_vrf(view))?.flatten() else {
+        return Ok(None);
+    };
+    Ok(decoded(view.get_typed(&PREFIX_CIDRS, &(vrf, row.scope)))?
+        .flatten()
+        .map(|(prefix, _)| prefix))
 }
 
 /// A read whose record does not decode as none inside `Ok`; every other store error stays.
@@ -402,7 +421,7 @@ fn judge(
         && !tenko_ipam::takeover::answering(
             served,
             row.scope,
-            checked.as_ref().map(|c| c.scope),
+            own_scope(view, row, checked.as_ref())?,
             true,
         )
         .is_empty();
@@ -479,7 +498,7 @@ fn judge(
             // K2: after the run closed, a scope off is the person's own.
             (TakeoverState::Done, _) if run_closed(view, row)? => None,
             (TakeoverState::Done, _) => Some(match tenko {
-                Tenko::ScopeOff | Tenko::NotServing if others_serve => cases::OVERLAP,
+                Tenko::ScopeOff if others_serve => cases::OVERLAP,
                 Tenko::ScopeOff => cases::SCOPE_OFF,
                 Tenko::NotServing => cases::NOT_SERVING,
                 _ => cases::UNKNOWN,
