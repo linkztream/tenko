@@ -568,7 +568,7 @@ impl Planner<'_> {
                     409,
                     crate::takeover::overlap_detail(to),
                 )
-                .titled("A takeover holds the prefix's DHCP scope")
+                .titled("A takeover holds a network that overlaps the prefix's new network")
                 .param("reason", "job")
                 .param("scope", to));
             }

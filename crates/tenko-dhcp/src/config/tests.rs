@@ -3610,6 +3610,10 @@ mod takeover_guards {
             .await
             .expect_err("over the job's network");
         assert_overlap(error.coded(), "198.51.100.128/25", "move");
+        assert_eq!(
+            error.coded().title,
+            "A takeover holds a network that overlaps the prefix's new network"
+        );
         assert_eq!(revision(&store), before, "nothing written");
         assert_eq!(
             r.place().await,
