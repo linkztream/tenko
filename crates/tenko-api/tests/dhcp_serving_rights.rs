@@ -308,8 +308,8 @@ impl Lab {
         );
         let after = self.call("GET", watched, self.admin(), None).await;
         assert_eq!(
-            (after.status, &after.body),
-            (before.status, &before.body),
+            (after.status, stored(&after.body)),
+            (before.status, stored(&before.body)),
             "{method} {path}: the refused write changed {watched}"
         );
         let written: Vec<String> = self.audit_actions().await[audit..]
@@ -344,6 +344,18 @@ impl Lab {
     }
 }
 
+/// What a read shows of stored state: an option set that does not exist (`revision` 0) is
+/// answered with `updated` stamped at the time of the read, so that member is left out.
+fn stored(body: &Value) -> Value {
+    let mut out = body.clone();
+    if out["revision"] == 0
+        && let Some(object) = out.as_object_mut()
+    {
+        object.remove("updated");
+    }
+    out
+}
+
 /// A copy of `value` with `member` set.
 fn with(value: &Value, member: &str, set: Value) -> Value {
     let mut out = value.clone();
@@ -356,6 +368,7 @@ fn with(value: &Value, member: &str, set: Value) -> Value {
 #[tokio::test]
 async fn a_limited_operator_cannot_create_a_scope_that_serves() {
     let lab = Lab::new().await;
+    let audit_before = lab.audit_len().await;
     let path = Lab::scope_path(&lab.v4);
     lab.refused(
         "POST",
@@ -376,7 +389,7 @@ async fn a_limited_operator_cannot_create_a_scope_that_serves() {
     lab.scope(&lab.v4)
         .await
         .assert_problem(404, "dhcp.scope.not_found");
-    let audit = lab.audit_actions().await;
+    let audit = lab.audit_actions().await.split_off(audit_before);
     assert!(
         !audit.iter().any(|action| action == "dhcp.scope.create"),
         "{audit:?}"
