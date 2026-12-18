@@ -196,12 +196,12 @@ jobs:
       # The fuzz rows need a nightly toolchain and cargo-fuzz; the deterministic rows do not.
       - name: Rust nightly and cargo-fuzz
         if: contains(inputs.rows, 'fuzz')
-        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: nightly
       - name: Install cargo-fuzz
         if: contains(inputs.rows, 'fuzz')
-        uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2.90.3
+        uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
         with:
           tool: cargo-fuzz
 
