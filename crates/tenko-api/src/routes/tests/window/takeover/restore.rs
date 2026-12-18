@@ -556,7 +556,7 @@ async fn change_scope(lab: &Lab, k: usize) -> Result<(), (String, Option<String>
     };
     let person = lab.person_ctx().await;
     match config
-        .update_scope(&person, lab.prefixes[k], change, None)
+        .update_scope(&person, lab.prefixes[k], change, None, true)
         .await
     {
         Ok(_) => Ok(()),
