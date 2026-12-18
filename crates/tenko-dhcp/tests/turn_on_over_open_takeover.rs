@@ -15,6 +15,7 @@
 //! | the same | create it off; change a scope on already (on again, its description) | accepted |
 //! | a network beside the job's | create on; off to on | accepted |
 //! | no job; the job final | create on; off to on | accepted |
+//! | the same, a caller without the DHCP right over every network | create on; off to on | 403 `auth.out_of_scope`, never the 409: the rights refusal comes first and tells nothing of the job; nothing written |
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -208,7 +209,9 @@ impl World {
 
     async fn update(&self, change: ScopeChange) -> Result<(), ConfigError> {
         let cx = cx();
-        let updated = self.config.update_scope(&cx, self.other, change, None);
+        let updated = self
+            .config
+            .update_scope(&cx, self.other, change, None, true);
         updated.await.map(drop)
     }
 }
@@ -333,4 +336,46 @@ async fn turn_ons_pass_beside_the_job_s_network_without_a_job_or_after_it() {
         let now = switched.scope().await.map(|(on, _)| on);
         assert_eq!(now, Some(true), "{what}");
     }
+}
+
+/// A caller without the DHCP right over every network is refused for the switch-on itself
+/// (403 `auth.out_of_scope`) before the job is looked at, so the answer does not tell it
+/// whether a job is open on the network.
+#[tokio::test]
+async fn a_limited_caller_learns_nothing_of_the_job_from_a_switch_on() {
+    for cidr in OVERLAPPING {
+        for job in [None, Some(JobState::Waiting)] {
+            let what = format!("{cidr} {job:?}");
+            let world = world(cidr).await;
+            if let Some(state) = job {
+                world.job(TAKEOVER, state).await;
+            }
+            let before = world.revision();
+            let new = new_scope(world.other, None);
+            let created = world.config.create_scope_with(&cx(), new, &[], false).await;
+            assert_out_of_scope(created.map(drop), &format!("{what}: create on"));
+            assert_eq!(world.revision(), before, "{what}: nothing written");
+
+            assert_accepted(world.create(Some(false)).await, &format!("{what}: off"));
+            let (scope, before) = (world.scope().await, world.revision());
+            let cx = cx();
+            let updated = world
+                .config
+                .update_scope(&cx, world.other, on(), None, false);
+            assert_out_of_scope(updated.await.map(drop), &format!("{what}: off to on"));
+            assert_eq!(world.scope().await, scope, "{what}: the scope unchanged");
+            assert_eq!(world.revision(), before, "{what}: nothing written");
+        }
+    }
+}
+
+#[track_caller]
+fn assert_out_of_scope(result: Result<(), ConfigError>, what: &str) {
+    let error = result.expect_err(what);
+    let coded: &CodedError = error.coded();
+    assert_eq!(
+        (coded.code.as_ref(), coded.status),
+        ("auth.out_of_scope", 403),
+        "{what}: {coded:?}"
+    );
 }

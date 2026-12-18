@@ -269,6 +269,17 @@ fn may_read_scope(app: &AppState, principal: &Principal, prefix: tenko_core::Pre
         .is_ok()
 }
 
+/// Whether the caller holds the DHCP right over every network, as the lease release asks
+/// it: only such a caller makes a scope serve or changes what selects it, since the server
+/// picks a scope by address alone. Without an authorizer every caller does.
+fn everywhere(app: &AppState, principal: &Principal) -> bool {
+    app.authorizer.as_ref().is_none_or(|authorizer| {
+        authorizer
+            .scope(principal, Action::Update, ObjectKind::DhcpScope)
+            .is_all()
+    })
+}
+
 /// One page of `items`, already sorted by `position`, after the cursor of `page`.
 fn page_of<T, P>(
     items: Vec<T>,

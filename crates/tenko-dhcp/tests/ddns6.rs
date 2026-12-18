@@ -670,6 +670,7 @@ async fn an_expiry_removes_the_names_and_a_client_may_write_its_own_aaaa_record(
                 ..ScopeChange::default()
             },
             None,
+            true,
         )
         .await
         .expect("scope");
@@ -1073,7 +1074,7 @@ async fn a_steady_flow_of_both_families_writes_one_set_a_spacing_to_each_zone() 
 /// Changes the scope with `prefix` as an operator does.
 async fn change_scope(lab: &Lab, prefix: PrefixId, change: ScopeChange) {
     lab.config
-        .update_scope(&cx(), prefix, change, None)
+        .update_scope(&cx(), prefix, change, None, true)
         .await
         .expect("scope");
 }

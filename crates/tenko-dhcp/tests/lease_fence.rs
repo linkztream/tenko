@@ -152,6 +152,7 @@ async fn describe(config: &ConfigService, scope: PrefixId, text: &str) -> Revisi
                 ..ScopeChange::default()
             },
             None,
+            true,
         )
         .await
         .expect("an edit");
@@ -169,6 +170,7 @@ async fn disable(config: &ConfigService, scope: PrefixId) -> Revision {
                 ..ScopeChange::default()
             },
             None,
+            true,
         )
         .await
         .expect("a disable");

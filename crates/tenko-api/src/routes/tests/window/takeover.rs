@@ -557,7 +557,7 @@ impl Lab {
             ..ScopeChange::default()
         };
         let person = self.person_ctx().await;
-        let updated = config.update_scope(&person, self.prefixes[k], change, None);
+        let updated = config.update_scope(&person, self.prefixes[k], change, None, true);
         updated.await.expect("switched");
     }
 }

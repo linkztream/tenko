@@ -595,3 +595,221 @@ async fn pages_follow_the_cursor() {
         ]
     );
 }
+
+/// The refusal of a write that needs the DHCP right over every network: the house's 403
+/// with its parameters and the detail that names what needs it.
+#[track_caller]
+fn assert_needs_everywhere(reply: &dhcp_support::Reply, action: &str) {
+    reply.assert_problem(403, "auth.out_of_scope");
+    assert_eq!(reply.body["params"]["action"], action, "{}", reply.body);
+    assert_eq!(reply.body["params"]["kind"], "dhcp_scope", "{}", reply.body);
+    assert!(
+        reply
+            .text("detail")
+            .contains("need the DHCP right over all networks"),
+        "{}",
+        reply.body
+    );
+}
+
+#[tokio::test]
+async fn a_principal_limited_to_some_networks_creates_a_scope_switched_off_only() {
+    let app = App::new();
+    let limited = app.limited();
+    let prefix = app.prefix("192.0.2.0/24").await;
+    let ddns = app.get("/dhcp/settings").await.body["ddns"].clone();
+    let mut zone = ddns.clone();
+    zone["forward_zone"] = json!(MISSING);
+    let mut conflict = ddns.clone();
+    conflict["conflict"] = json!("replace");
+    let mut names = ddns.clone();
+    names["enabled"] = json!(true);
+    let refused = [
+        json!({ "prefix": prefix }),
+        json!({ "prefix": prefix, "enabled": true }),
+        // An unknown shared network is refused alike: the answer tells nothing of it.
+        json!({ "prefix": prefix, "enabled": false, "shared_network": MISSING }),
+        json!({ "prefix": prefix, "enabled": false, "v6": { "interface_id": "ge-0/0/1" } }),
+        json!({ "prefix": prefix, "enabled": false, "ddns": zone }),
+        json!({ "prefix": prefix, "enabled": false, "ddns": conflict }),
+        json!({ "prefix": prefix, "enabled": false, "ddns": names }),
+    ];
+    for body in refused {
+        let reply = send(&limited, "POST", "/dhcp/scopes", Some(body.clone()), &[]).await;
+        assert_needs_everywhere(&reply, "create");
+    }
+    app.get(&format!("/dhcp/scopes/{prefix}"))
+        .await
+        .assert_problem(404, "dhcp.scope.not_found");
+    assert!(app.audit_actions().await.is_empty(), "nothing written");
+
+    // Switched off, with the server's DDNS settings given or left out, it is created.
+    let created = send(
+        &limited,
+        "POST",
+        "/dhcp/scopes",
+        Some(json!({ "prefix": prefix, "enabled": false, "ddns": ddns })),
+        &[],
+    )
+    .await;
+    created.assert_status(201);
+    assert_eq!(created.body["enabled"], false);
+    let other = app.prefix("198.51.100.0/24").await;
+    send(
+        &limited,
+        "POST",
+        "/dhcp/scopes",
+        Some(json!({ "prefix": other, "enabled": false, "description": "lab" })),
+        &[],
+    )
+    .await
+    .assert_status(201);
+    // A principal over every network creates it switched on.
+    let third = app.prefix("203.0.113.0/24").await;
+    app.send("POST", "/dhcp/scopes", Some(json!({ "prefix": third })))
+        .await
+        .assert_status(201);
+}
+
+#[tokio::test]
+async fn a_principal_limited_to_some_networks_changes_neither_what_serves_nor_what_selects() {
+    let app = App::new();
+    let limited = app.limited();
+    let network = app
+        .send(
+            "POST",
+            "/dhcp/shared-networks",
+            Some(json!({ "name": "office-link" })),
+        )
+        .await;
+    network.assert_status(201);
+    let network = network.text("id");
+    let prefix = app.prefix("192.0.2.0/24").await;
+    let path = format!("/dhcp/scopes/{prefix}");
+    app.send(
+        "POST",
+        "/dhcp/scopes",
+        Some(json!({ "prefix": prefix, "enabled": false })),
+    )
+    .await
+    .assert_status(201);
+    let ddns = app.get(&path).await.body["ddns"].clone();
+    let with = |member: &str, value: Value| {
+        let mut ddns = ddns.clone();
+        ddns[member] = value;
+        json!({ "ddns": ddns })
+    };
+    let before = app.get(&path).await.body;
+    let refused = [
+        json!({ "enabled": true }),
+        json!({ "shared_network": network }),
+        json!({ "shared_network": MISSING }),
+        json!({ "v6": { "interface_id": "ge-0/0/1" } }),
+        with("forward_zone", json!(MISSING)),
+        with("conflict", json!("replace")),
+        with("enabled", json!(true)),
+    ];
+    for body in &refused {
+        let reply = send(&limited, "PATCH", &path, Some(body.clone()), &[]).await;
+        assert_needs_everywhere(&reply, "update");
+    }
+    assert_eq!(app.get(&path).await.body, before, "nothing written");
+
+    // The same values, PTRs off, the TTL, the description and the lease pass.
+    for body in [
+        json!({ "enabled": false }),
+        with("enabled", json!(false)),
+        with("ttl", json!(300)),
+        with("reverse", json!(false)),
+        json!({ "description": "office", "lease": {"default_secs": 600, "min_secs": 300, "max_secs": 900} }),
+    ] {
+        send(&limited, "PATCH", &path, Some(body), &[])
+            .await
+            .assert_status(200);
+    }
+    // PTRs back on are refused.
+    let mut ptr = app.get(&path).await.body["ddns"].clone();
+    ptr["reverse"] = json!(true);
+    let reply = send(&limited, "PATCH", &path, Some(json!({ "ddns": ptr })), &[]).await;
+    assert_needs_everywhere(&reply, "update");
+
+    // An administrator switches the scope and its names on; the limited principal sends
+    // the whole object back unchanged, and switches both off.
+    let mut on = app.get(&path).await.body["ddns"].clone();
+    on["enabled"] = json!(true);
+    app.send(
+        "PATCH",
+        &path,
+        Some(json!({ "enabled": true, "ddns": on, "shared_network": network })),
+    )
+    .await
+    .assert_status(200);
+    let scope = app.get(&path).await.body;
+    send(
+        &limited,
+        "PATCH",
+        &path,
+        Some(json!({ "enabled": true, "ddns": scope["ddns"], "shared_network": network })),
+        &[],
+    )
+    .await
+    .assert_status(200);
+    let mut off = scope["ddns"].clone();
+    off["enabled"] = json!(false);
+    send(
+        &limited,
+        "PATCH",
+        &path,
+        Some(json!({ "enabled": false, "ddns": off })),
+        &[],
+    )
+    .await
+    .assert_status(200);
+    // Leaving the shared network is refused as joining it is.
+    let reply = send(
+        &limited,
+        "PATCH",
+        &path,
+        Some(json!({ "shared_network": "00000000-0000-0000-0000-000000000000" })),
+        &[],
+    )
+    .await;
+    assert_needs_everywhere(&reply, "update");
+    // Deleting its scope stays open.
+    send(&limited, "DELETE", &path, None, &[])
+        .await
+        .assert_status(204);
+}
+
+#[tokio::test]
+async fn a_principal_limited_to_some_networks_keeps_the_interface_id_of_a_dhcpv6_scope() {
+    let app = App::new();
+    let limited = app.limited();
+    let prefix = app.prefix("2001:db8:1::/64").await;
+    let path = format!("/dhcp/scopes/{prefix}");
+    app.send(
+        "POST",
+        "/dhcp/scopes",
+        Some(json!({ "prefix": prefix, "v6": { "interface_id": "ge-0/0/1" } })),
+    )
+    .await
+    .assert_status(201);
+    for body in [
+        json!({ "v6": { "interface_id": "ge-0/0/2" } }),
+        json!({ "v6": {} }),
+        json!({ "clear_v6": true }),
+    ] {
+        let reply = send(&limited, "PATCH", &path, Some(body), &[]).await;
+        assert_needs_everywhere(&reply, "update");
+    }
+    let kept = send(
+        &limited,
+        "PATCH",
+        &path,
+        Some(json!({ "v6": { "interface_id": "ge-0/0/1", "rapid_commit": false } })),
+        &[],
+    )
+    .await;
+    kept.assert_status(200);
+    assert_eq!(kept.body["v6"]["rapid_commit"], false);
+}

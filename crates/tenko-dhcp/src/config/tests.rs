@@ -212,7 +212,7 @@ async fn a_scope_and_its_exclusions_are_written_in_one_batch() {
     let outside = [ranges[0], (ip("192.0.2.250"), ip("198.51.100.1"))];
     let error = world
         .service
-        .create_scope_with(&cx(), new_scope(world.prefix), &outside)
+        .create_scope_with(&cx(), new_scope(world.prefix), &outside, true)
         .await
         .expect_err("outside the prefix");
     assert!(error.is(codes::EXCLUSION_INVALID), "{error:?}");
@@ -224,7 +224,7 @@ async fn a_scope_and_its_exclusions_are_written_in_one_batch() {
     );
     let (_, written) = world
         .service
-        .create_scope_with(&cx(), new_scope(world.prefix), &ranges)
+        .create_scope_with(&cx(), new_scope(world.prefix), &ranges, true)
         .await
         .expect("created");
     let view = world
@@ -550,6 +550,7 @@ async fn a_class_in_use_stays_and_names_are_unique() {
                 ..ScopeChange::default()
             },
             None,
+            true,
         )
         .await
         .expect("drop the class");
@@ -625,13 +626,14 @@ async fn a_stale_if_match_is_answered_with_412() {
             world.prefix,
             change.clone(),
             Some(Revision(written.revision.0 + 99)),
+            true,
         )
         .await
         .expect_err("stale");
     assert_eq!(error.coded().status, 412);
     world
         .service
-        .update_scope(&cx(), world.prefix, change, Some(written.revision))
+        .update_scope(&cx(), world.prefix, change, Some(written.revision), true)
         .await
         .expect("current");
 }
@@ -1015,6 +1017,7 @@ async fn hardened_refuses_replace_at_the_write() {
                 ..ScopeChange::default()
             },
             None,
+            true,
         )
         .await
         .expect_err("replace under Hardened");
@@ -1702,7 +1705,9 @@ mod takeover_guards {
                 },
             ),
         ] {
-            let result = service.update_scope(&cx(), prefix, change, None).await;
+            let result = service
+                .update_scope(&cx(), prefix, change, None, true)
+                .await;
             check(result.map(|_| ()), what);
         }
         let result = service
@@ -2025,7 +2030,7 @@ mod takeover_guards {
         between.arm(start_batch(&world).await);
         let raced = world
             .service
-            .update_scope(&cx(), world.prefix, described("raced"), None)
+            .update_scope(&cx(), world.prefix, described("raced"), None, true)
             .await;
         assert_refused(raced, Hold::Job(TAKEOVER), "update_scope raced by a job");
         let read = view(&world.store).await;
@@ -2394,7 +2399,7 @@ mod takeover_guards {
             };
             s.world
                 .service
-                .update_scope(&cx(), s.world.prefix, off, None)
+                .update_scope(&cx(), s.world.prefix, off, None, true)
                 .await
                 .expect("switched off, as a revert leaves it");
             Hold::Reverted.apply(&s.world).await;
@@ -2403,7 +2408,7 @@ mod takeover_guards {
             let result = s
                 .world
                 .service
-                .update_scope(&cx(), s.world.prefix, change, None)
+                .update_scope(&cx(), s.world.prefix, change, None, true)
                 .await;
             assert_refused(result, Hold::Reverted, &what);
             assert_eq!(revision(&s.world.store), before, "nothing written");
@@ -2423,7 +2428,7 @@ mod takeover_guards {
         };
         s.world
             .service
-            .update_scope(&cx(), s.world.prefix, change, None)
+            .update_scope(&cx(), s.world.prefix, change, None, true)
             .await
             .expect("neither set true");
     }
@@ -2719,7 +2724,7 @@ mod takeover_guards {
         );
         // A person's write with the old revision in `If-Match`.
         let stale = (r.world.service)
-            .update_scope(&cx(), r.world.prefix, described("stale"), Some(old))
+            .update_scope(&cx(), r.world.prefix, described("stale"), Some(old), true)
             .await;
         assert_eq!(stale.expect_err("stale").coded().status, 412);
         assert_eq!(r.scope().await, Some((scope, new)), "nothing written");
@@ -3031,7 +3036,8 @@ mod takeover_guards {
             row_of_another_prefix(&r.world, hold).await;
             assert_eq!(held(&r.world).await, None, "{hold:?}");
             let service = &r.world.service;
-            let update = (service.update_scope(&cx(), r.world.prefix, described("x"), None)).await;
+            let update =
+                (service.update_scope(&cx(), r.world.prefix, described("x"), None, true)).await;
             accepted(update.map(|_| ()), &format!("{hold:?} update_scope"));
             let deleted = service.delete_scope(&cx(), r.world.prefix, None).await;
             accepted(deleted.map(|_| ()), &format!("{hold:?} delete_scope"));
@@ -3047,7 +3053,8 @@ mod takeover_guards {
             Hold::Job(kind).apply(&r.world).await;
             assert_eq!(held(&r.world).await, Some("job"), "{kind}");
             let service = &r.world.service;
-            let update = (service.update_scope(&cx(), r.world.prefix, described("x"), None)).await;
+            let update =
+                (service.update_scope(&cx(), r.world.prefix, described("x"), None, true)).await;
             assert_refused(update, Hold::Job(kind), "update_scope");
         }
     }
@@ -3099,7 +3106,7 @@ mod takeover_guards {
                 ..ScopeChange::default()
             };
             (self.world.service)
-                .update_scope(&cx(), self.world.prefix, off, None)
+                .update_scope(&cx(), self.world.prefix, off, None, true)
                 .await
                 .expect("switched off");
         }
@@ -3113,7 +3120,7 @@ mod takeover_guards {
             let before = revision(&self.world.store);
             if hold == Hold::Silencing {
                 let update = service
-                    .update_scope(&cx(), self.world.prefix, described("x"), None)
+                    .update_scope(&cx(), self.world.prefix, described("x"), None, true)
                     .await;
                 assert_refused(update, hold, &format!("{what}: update_scope"));
             }
@@ -3122,7 +3129,7 @@ mod takeover_guards {
                 ..ScopeChange::default()
             };
             let enabled = service
-                .update_scope(&cx(), self.world.prefix, on, None)
+                .update_scope(&cx(), self.world.prefix, on, None, true)
                 .await;
             assert_refused(enabled, hold, &format!("{what}: enabled"));
             assert_renumber_refused(self.renumber().await, hold);
@@ -3530,18 +3537,18 @@ mod takeover_guards {
             };
             let before = revision(&r.world.store);
             let error = service
-                .update_scope(&cx(), r.world.prefix, on(), None)
+                .update_scope(&cx(), r.world.prefix, on(), None, true)
                 .await;
             assert_overlap(error.expect_err(kind).coded(), CIDR, kind);
             assert_eq!(revision(&r.world.store), before, "{kind}: nothing written");
             let changed = described("still off");
             (service
-                .update_scope(&cx(), r.world.prefix, changed, None)
+                .update_scope(&cx(), r.world.prefix, changed, None, true)
                 .await)
                 .expect("off");
             set_job(&r.world.store, job, JobState::Succeeded).await;
             (service
-                .update_scope(&cx(), r.world.prefix, on(), None)
+                .update_scope(&cx(), r.world.prefix, on(), None, true)
                 .await)
                 .expect("final");
             let job = put_job(&r.world.store, kind, mine(&held.world), JobState::Waiting).await;
@@ -3550,7 +3557,7 @@ mod takeover_guards {
                 ..on()
             };
             (service
-                .update_scope(&cx(), r.world.prefix, again, None)
+                .update_scope(&cx(), r.world.prefix, again, None, true)
                 .await)
                 .expect("on");
             set_job(&r.world.store, job, JobState::Succeeded).await;

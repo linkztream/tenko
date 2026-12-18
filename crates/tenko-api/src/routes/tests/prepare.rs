@@ -330,7 +330,7 @@ impl Run {
     async fn person_changes(&self, prefix: PrefixId, change: ScopeChange) {
         let person = self.person().await;
         let config = self.config();
-        let changed = config.update_scope(&person, prefix, change, None);
+        let changed = config.update_scope(&person, prefix, change, None, true);
         changed.await.expect("a person's change");
     }
 
@@ -1238,7 +1238,7 @@ async fn a_rerun_after_a_failure_between_the_batches_completes_the_scope() {
     let prefix = prefix_of(&run.prepare().await);
     assert_ne!(prefix, crashed);
     let exclusions = [(ip("192.0.2.100"), ip("192.0.2.109"))];
-    let late = config.create_scope_with(&own, new_scope(crashed), &exclusions);
+    let late = config.create_scope_with(&own, new_scope(crashed), &exclusions, true);
     let late = late.await.expect_err("the first prepare's second batch");
     assert!(late.is("ipam.not_found"), "{late:?}");
     let expected = r#"Some(691200) ["192.0.2.100-192.0.2.149"] ["192.0.2.100-192.0.2.109"]"#;

@@ -958,7 +958,7 @@ async fn a_stale_enable_after_the_start_is_refused() {
         ..ScopeChange::default()
     };
     let refused = config
-        .update_scope(&world.admin, world.prefixes[0], enable, None)
+        .update_scope(&world.admin, world.prefixes[0], enable, None, true)
         .await
         .expect_err("refused");
     assert_eq!(refused.coded().code, "migrate.takeover.running");

@@ -409,7 +409,10 @@ impl MirrorService {
             description: None,
             v6: None,
         };
-        config.create_scope_with(cx, scope, &exclusions).await?;
+        // Preparing a takeover needs a global administrator, who holds every network.
+        config
+            .create_scope_with(cx, scope, &exclusions, true)
+            .await?;
         self.reserve(cx, ipam, &snapshot, &ir, prefix).await?;
         Ok(ScopePrepared { prefix })
     }

@@ -13,6 +13,9 @@ use axum::{
 };
 use serde_json::{Value, json};
 use tenko_api::state::AppState;
+use tenko_core::{
+    Action, Authorizer, Denied, ObjectKind, ObjectRef, Principal, ScopeFilter, ScopeRule,
+};
 use tenko_dhcp::config::ConfigService;
 use tenko_ipam::IpamService;
 use tenko_store::{KeyRange, MemStore, ReadConsistency, ReadViewExt, Store};
@@ -96,6 +99,19 @@ impl App {
             store,
             config,
         }
+    }
+
+    /// The routes over the same services for a principal whose every check passes and
+    /// whose DHCP right does not reach every network.
+    pub fn limited(&self) -> Router {
+        let mut state = AppState::default();
+        state.authorizer = Some(Arc::new(DhcpLimited));
+        let ipam =
+            IpamService::with_direct_jobs(Arc::clone(&self.store) as Arc<dyn Store>).expect("IPAM");
+        tenko_api::api(state)
+            .0
+            .layer(axum::Extension(ipam))
+            .layer(axum::Extension(Arc::clone(&self.config)))
     }
 
     /// The router without the configuration service.
@@ -194,6 +210,27 @@ impl App {
         .map(|(_, record, _)| record.draft.action.as_str().to_owned())
         .filter(|action| action.starts_with("dhcp."))
         .collect()
+    }
+}
+
+/// An authorizer that passes every check and reaches every kind everywhere, except the
+/// DHCP scopes: those only through a prefix grant.
+pub struct DhcpLimited;
+
+impl Authorizer for DhcpLimited {
+    fn check(&self, _: &Principal, _: Action, _: &ObjectRef) -> Result<(), Denied> {
+        Ok(())
+    }
+
+    fn scope(&self, _: &Principal, _: Action, kind: ObjectKind) -> ScopeFilter {
+        if kind == ObjectKind::DhcpScope {
+            ScopeFilter::Only(vec![ScopeRule::Prefix {
+                id: MISSING.parse().expect("prefix id"),
+                subtree: true,
+            }])
+        } else {
+            ScopeFilter::All
+        }
     }
 }
 

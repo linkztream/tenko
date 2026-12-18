@@ -36469,7 +36469,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
-            /** @description The principal lacks the scope `dhcp.write` */
+            /** @description The principal lacks the scope `dhcp.write` (`auth.forbidden`, `auth.out_of_scope`). A principal whose `dhcp.write` does not reach every network gets `auth.out_of_scope` for a scope with `enabled` absent or true, in a shared network, with an Interface-Id, or with a DDNS zone, conflict rule or switched-on DDNS or PTRs other than the server's default; checked before the body is validated, nothing is written */
             403: {
                 headers: {
                     [name: string]: unknown;
@@ -36690,7 +36690,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
-            /** @description The principal lacks the scope `dhcp.write` */
+            /** @description The principal lacks the scope `dhcp.write` (`auth.forbidden`, `auth.out_of_scope`). A principal whose `dhcp.write` does not reach every network gets `auth.out_of_scope` for a change that switches the scope, its DDNS or its PTRs on, or changes its shared network, Interface-Id, DDNS zone or conflict rule; the same value passes. Checked before the body is validated, nothing is written */
             403: {
                 headers: {
                     [name: string]: unknown;

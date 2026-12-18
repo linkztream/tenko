@@ -929,6 +929,7 @@ async fn a_zone_lost_to_contention_does_not_fail_the_other_zones_of_its_batch() 
                 ..ScopeChange::default()
             },
             None,
+            true,
         )
         .await
         .expect("scope");
@@ -1230,6 +1231,7 @@ async fn a_forward_name_refused_inside_the_write_takes_its_ptr_along() {
                 ..ScopeChange::default()
             },
             None,
+            true,
         )
         .await
         .expect("scope");
@@ -2030,6 +2032,7 @@ async fn replace_moves_a_name_and_a_client_may_write_its_own_a_record() {
                 ..ScopeChange::default()
             },
             None,
+            true,
         )
         .await
         .expect("scope");
@@ -2152,6 +2155,7 @@ async fn the_policys_ddns_settings_decide_over_the_scopes() {
                 ..ScopeChange::default()
             },
             None,
+            true,
         )
         .await
         .expect("scope");
@@ -2186,7 +2190,7 @@ async fn unnamed(lab: &Lab, host: &str, last: u8) -> bool {
 
 async fn change_scope(lab: &Lab, change: ScopeChange) {
     lab.config
-        .update_scope(&cx(), lab.scope, change, None)
+        .update_scope(&cx(), lab.scope, change, None, true)
         .await
         .expect("scope");
 }
@@ -2584,6 +2588,7 @@ async fn a_name_below_a_child_zone_is_written_and_removed_in_the_forward_zone_on
                 ..ScopeChange::default()
             },
             None,
+            true,
         )
         .await
         .expect("scope");
@@ -2716,6 +2721,7 @@ async fn refuse_foreign_refuses_a_name_below_a_child_zone_of_another_kind() {
                 ..ScopeChange::default()
             },
             None,
+            true,
         )
         .await
         .expect("scope");
@@ -3231,6 +3237,7 @@ async fn a_claim_that_fails_leaves_the_last_holders_entry_to_its_removal() {
                 ..ScopeChange::default()
             },
             None,
+            true,
         )
         .await
         .expect("scope");

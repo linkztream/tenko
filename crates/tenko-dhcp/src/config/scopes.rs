@@ -7,7 +7,7 @@ use std::{
 };
 
 use tenko_core::{
-    PrefixId, RequestCtx, Revision, Timestamp,
+    Action, ObjectKind, PrefixId, RequestCtx, Revision, Timestamp,
     audit::AuditDraft,
     codec::key::encode_key,
     dhcp::{
@@ -134,6 +134,39 @@ pub(crate) fn scope_not_found(prefix: PrefixId) -> ConfigError {
         format!("prefix {prefix} has no DHCP scope"),
     )
     .param("prefix", prefix.to_string())
+}
+
+/// The detail of the refusal of a write that only a caller with the DHCP right over every
+/// network may make: the server picks a scope by address alone, whatever VRF the caller's
+/// grants cover, and writes its DDNS names into the zone the scope names.
+pub(crate) const NEEDS_EVERYWHERE: &str = "switching a scope or its DDNS on, its shared \
+     network, Interface-Id, DDNS zone or conflict rule, options 15/24, and resizing its \
+     network need the DHCP right over all networks";
+
+/// Refuses, for a caller without the DHCP right over every network, a change from `before`
+/// to `after` that switches the scope or its DDNS on, or changes what selects the scope or
+/// where its names go; the same value passes. Checked before validation and lookups, so the
+/// refusal tells nothing of other objects.
+fn refuse_limited(
+    everywhere: bool,
+    action: Action,
+    before: &Scope,
+    after: &Scope,
+) -> ConfigResult<()> {
+    let interface_id = |scope: &Scope| scope.v6.as_ref().and_then(|v6| v6.interface_id.clone());
+    let changed = (after.enabled && !before.enabled)
+        || after.shared_network != before.shared_network
+        || interface_id(after) != interface_id(before)
+        || after.ddns.forward_zone != before.ddns.forward_zone
+        || after.ddns.conflict != before.ddns.conflict
+        || (after.ddns.enabled && !before.ddns.enabled)
+        || (after.ddns.reverse && !before.ddns.reverse);
+    if everywhere || !changed {
+        return Ok(());
+    }
+    Err(ConfigError::new("auth.out_of_scope", 403, NEEDS_EVERYWHERE)
+        .param("action", action.as_str())
+        .param("kind", ObjectKind::DhcpScope.as_str()))
 }
 
 /// The scope of a prefix with its revision.
@@ -407,22 +440,26 @@ impl ConfigService {
         cx: &RequestCtx,
         new: NewScope,
     ) -> ConfigResult<(Scope, Written)> {
-        self.create_scope_with(cx, new, &[]).await
+        self.create_scope_with(cx, new, &[], true).await
     }
 
     /// Creates the scope of a prefix with its exclusion ranges (`first`, `last`) in one
     /// batch: the checks and audit records of [`ConfigService::create_scope`] and of
     /// [`ConfigService::create_exclusion`] for each range, so that the scope never exists
-    /// without them.
+    /// without them. `everywhere`: the caller holds the DHCP right over every network; a
+    /// caller without it creates a scope switched off, outside a shared network, with no
+    /// Interface-Id and with the server's DDNS zone, conflict rule and switches.
     ///
     /// # Errors
     ///
-    /// The codes of [`ConfigService::create_scope`] and `dhcp.exclusion.invalid`.
+    /// The codes of [`ConfigService::create_scope`], `dhcp.exclusion.invalid`, and 403
+    /// `auth.out_of_scope` for a scope only a caller `everywhere` may create.
     pub async fn create_scope_with(
         &self,
         cx: &RequestCtx,
         new: NewScope,
         exclusions: &[(IpAddr, IpAddr)],
+        everywhere: bool,
     ) -> ConfigResult<(Scope, Written)> {
         self.execute_write(cx, |view| {
             let (prefix, prefix_revision) = live_prefix(view, new.prefix)?;
@@ -435,9 +472,6 @@ impl ConfigService {
                 )
                 .param("prefix", prefix.cidr.to_string()));
             }
-            if new.enabled.unwrap_or(true) {
-                refuse_overlapping(view, prefix.cidr)?;
-            }
             let settings = Self::settings(view)?.settings;
             let now = stamp(cx);
             let scope = Scope {
@@ -446,7 +480,7 @@ impl ConfigService {
                 lease: new.lease,
                 authoritative: new.authoritative,
                 server_id: new.server_id,
-                ddns: new.ddns.clone().unwrap_or(settings.ddns),
+                ddns: new.ddns.clone().unwrap_or_else(|| settings.ddns.clone()),
                 shared_network: new.shared_network,
                 restricted: new.restricted,
                 classes: new.classes.clone(),
@@ -456,6 +490,18 @@ impl ConfigService {
                 created: now.clone(),
                 updated: now,
             };
+            let default = Scope {
+                enabled: false,
+                ddns: settings.ddns,
+                shared_network: None,
+                v6: None,
+                ..scope.clone()
+            };
+            refuse_limited(everywhere, Action::Create, &default, &scope)?;
+            // After the rights refusal: a limited caller learns nothing of another network's job.
+            if scope.enabled {
+                refuse_overlapping(view, prefix.cidr)?;
+            }
             scope.validate(&prefix)?;
             // Slice 8 follow-ups: no `replace` under Hardened, the server's default included.
             self.refuse_replace(view, Some(&scope.ddns), "ddns")?;
@@ -492,18 +538,21 @@ impl ConfigService {
         .await
     }
 
-    /// Changes a scope; with `expect`, only the row at that revision.
+    /// Changes a scope; with `expect`, only the row at that revision. `everywhere`: as for
+    /// [`ConfigService::create_scope_with`].
     ///
     /// # Errors
     ///
     /// `dhcp.scope.not_found`, the validation codes of [`ConfigService::create_scope`],
-    /// 412 when `expect` is stale, or a store or job error.
+    /// 412 when `expect` is stale, 403 `auth.out_of_scope` for a change only a caller
+    /// `everywhere` may make, or a store or job error.
     pub async fn update_scope(
         &self,
         cx: &RequestCtx,
         prefix: PrefixId,
         change: ScopeChange,
         expect: Option<Revision>,
+        everywhere: bool,
     ) -> ConfigResult<(Scope, Option<Written>)> {
         self.execute(cx, |view| {
             let (before, revision) = scope_of(view, prefix)?;
@@ -511,9 +560,6 @@ impl ConfigService {
             let (cidr_row, prefix_revision) = live_prefix(view, prefix)?;
             let on = change.enabled == Some(true) || change.authoritative == Some(true);
             refuse_held(view, prefix, on)?;
-            if !before.enabled && change.enabled == Some(true) {
-                refuse_overlapping(view, cidr_row.cidr)?;
-            }
             let mut after = before.clone();
             if let Some(enabled) = change.enabled {
                 after.enabled = enabled;
@@ -531,8 +577,6 @@ impl ConfigService {
                 after.server_id = Some(server_id);
             }
             if let Some(ddns) = &change.ddns {
-                // Slice 8 follow-ups: no `replace` under Hardened.
-                self.refuse_replace(view, Some(ddns), "ddns")?;
                 after.ddns.clone_from(ddns);
             }
             if let Some(network) = change.shared_network {
@@ -550,6 +594,15 @@ impl ConfigService {
             // WP9.1: the DHCPv6 settings.
             if let Some(v6) = &change.v6 {
                 after.v6.clone_from(v6);
+            }
+            refuse_limited(everywhere, Action::Update, &before, &after)?;
+            // After the rights refusal, as in `create_scope_with`.
+            if !before.enabled && after.enabled {
+                refuse_overlapping(view, cidr_row.cidr)?;
+            }
+            if let Some(ddns) = &change.ddns {
+                // Slice 8 follow-ups: no `replace` under Hardened.
+                self.refuse_replace(view, Some(ddns), "ddns")?;
             }
             after.validate(&cidr_row)?;
             if after == before {

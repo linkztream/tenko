@@ -511,6 +511,7 @@ impl Lab {
                     ..ScopeChange::default()
                 },
                 None,
+                true,
             )
             .await
             .expect("commit");
