@@ -321,6 +321,7 @@ impl Drainer {
         if let Some(scope) = &self.scope {
             return scope.check_plan(authorizer.as_ref(), principal, plan);
         }
+        ScopeIndex::check_dhcp_scopes(authorizer.as_ref(), principal, plan)?;
         for change in &plan.changes {
             let action = match change.action {
                 ChangeAction::Create => Action::Create,

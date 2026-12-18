@@ -30,7 +30,10 @@ use super::{
 };
 use crate::{
     IpamCommand, IpamService, PlanOptions,
-    command::{AddressInput, AddressPatch, PrefixInput, TenantInput, UpdateAddress, VrfInput},
+    command::{
+        AddressInput, AddressPatch, PrefixInput, PrefixPatch, TenantInput, UpdateAddress,
+        UpdatePrefix, VrfInput,
+    },
     history::HistoryEntry,
     query,
     tables::ADDRESSES,
@@ -626,6 +629,106 @@ async fn lost_rights_turn_the_item_into_a_conflict_and_apply_nothing() {
         "only the conflict record was written"
     );
     assert!(world.queue.is_empty().expect("empty"));
+}
+
+/// An authorizer that allows every check and reaches every kind, the DHCP scopes on some
+/// networks only.
+struct DhcpLimited;
+
+impl Authorizer for DhcpLimited {
+    fn check(
+        &self,
+        _principal: &Principal,
+        _action: Action,
+        _object: &ObjectRef,
+    ) -> Result<(), Denied> {
+        Ok(())
+    }
+
+    fn scope(&self, _principal: &Principal, _action: Action, kind: ObjectKind) -> ScopeFilter {
+        if kind == ObjectKind::DhcpScope {
+            ScopeFilter::Only(Vec::new())
+        } else {
+            ScopeFilter::All
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_drain_without_the_anchors_index_refuses_resizing_a_prefix_with_a_dhcp_scope() {
+    let world = World::new().await;
+    let prefix = tenko_core::PrefixId::generate();
+    world
+        .run(vec![IpamCommand::CreatePrefix(PrefixInput {
+            id: Some(prefix),
+            vrf: Some(world.vrf),
+            cidr: "198.51.100.0/24".parse().expect("cidr"),
+            role: Some(PrefixRole::Network),
+            status: None,
+            vlan: None,
+            site: None,
+            alarm: None,
+            alloc: None,
+            tags: BTreeSet::new(),
+            custom: BTreeMap::new(),
+            description: None,
+        })])
+        .await;
+    let stamp =
+        tenko_core::ipam::Stamp::new(Timestamp::now(), Principal::system(SystemComponent::Api));
+    let mut batch = WriteBatch::new(Principal::system(SystemComponent::Api), Timestamp::now());
+    batch
+        .put_typed(
+            &tenko_core::dhcp::tables::SCOPES,
+            &prefix,
+            &tenko_core::dhcp::Scope {
+                prefix,
+                enabled: true,
+                lease: None,
+                authoritative: None,
+                server_id: None,
+                ddns: tenko_core::dhcp::DdnsPolicy::default(),
+                shared_network: None,
+                restricted: false,
+                classes: Vec::new(),
+                description: None,
+                v6: None,
+                created: stamp.clone(),
+                updated: stamp,
+            },
+        )
+        .expect("scope");
+    world.gate.propose(batch).await.expect("commit");
+    let resize = IpamCommand::UpdatePrefix(UpdatePrefix {
+        id: prefix,
+        expected: None,
+        patch: PrefixPatch {
+            cidr: Some("198.51.100.0/25".parse().expect("cidr")),
+            ..PrefixPatch::default()
+        },
+    });
+    let item = world.item(1, SummaryAction::Update, vec![resize]).await;
+    world.queue.add(&item).expect("add");
+    let report = world
+        .drainer(Some(Arc::new(DhcpLimited)))
+        .drain()
+        .await
+        .expect("drain");
+    assert_eq!(report.conflicts, vec![item.id]);
+    assert_eq!(report.applied, no_ids());
+    let (change, _) = world.record(item.id).await.expect("record");
+    assert_eq!(change.conflict.expect("conflict").code, "auth.out_of_scope");
+    let (row, _) = world
+        .view()
+        .await
+        .get_typed(&crate::tables::PREFIXES, &prefix)
+        .expect("read")
+        .expect("prefix");
+    assert_eq!(
+        row.cidr.to_string(),
+        "198.51.100.0/24",
+        "nothing was written"
+    );
 }
 
 #[tokio::test]

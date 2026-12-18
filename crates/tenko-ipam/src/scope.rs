@@ -53,8 +53,8 @@ use tenko_core::{
     UserId, VlanId, VrfId,
 };
 use tenko_store::{
-    AnchorResolver, ChangeSet, DerivedIndex, IndexImage, KeyRange, ReadConsistency, ReadView,
-    ReadViewExt, StoreError, WatchFilter, downcast_image,
+    AnchorResolver, ChangeSet, DerivedIndex, IndexImage, KeyRange, Mutation, ReadConsistency,
+    ReadView, ReadViewExt, StoreError, WatchFilter, downcast_image,
 };
 
 use crate::{
@@ -1051,7 +1051,8 @@ impl ScopeIndex {
     /// Checks every change of a plan for `principal` (IAM-01): where the authorizer's
     /// scope for the change's action and kind is narrower than everything, the object must
     /// lie inside it before and after the change ([`AnchorMode::All`]), and an interface or
-    /// an address needs the right to change its host before and after as well.
+    /// an address needs the right to change its host before and after as well. A plan that
+    /// writes a DHCP scope row needs the DHCP right over every network.
     ///
     /// # Errors
     ///
@@ -1177,7 +1178,41 @@ impl ScopeIndex {
                 }
             }
         }
-        Ok(())
+        Self::check_dhcp_scopes(authorizer, principal, plan)
+    }
+
+    /// Refuses a plan that writes a DHCP scope row (a prefix with a scope resized) unless
+    /// the principal holds the DHCP right over every network: the server picks a scope by
+    /// its network alone, so a resized one may take clients of networks outside the grants.
+    pub(crate) fn check_dhcp_scopes(
+        authorizer: &dyn Authorizer,
+        principal: &Principal,
+        plan: &IpamPlan,
+    ) -> Result<(), Denied> {
+        let scopes = &tenko_core::dhcp::tables::SCOPES;
+        let Some(key) = plan.mutations.iter().find_map(|mutation| match mutation {
+            Mutation::Put { table, key, .. } | Mutation::Delete { table, key }
+                if table == scopes.name() =>
+            {
+                Some(key)
+            }
+            _ => None,
+        }) else {
+            return Ok(());
+        };
+        if authorizer
+            .scope(principal, Action::Update, ObjectKind::DhcpScope)
+            .is_all()
+        {
+            return Ok(());
+        }
+        Err(Denied {
+            action: Action::Update,
+            object: scopes
+                .decode_key(key)
+                .map_or_else(|_| new_object(ObjectKind::Prefix), ObjectRef::from),
+            reason: DenyReason::OutOfScope,
+        })
     }
 
     /// Whether `principal` reaches every IPAM kind for creates, changes and deletes
@@ -3105,6 +3140,55 @@ mod tests {
     }
 
     // ----- check_plan -----------------------------------------------------------------------
+
+    /// Writes a disabled DHCP scope on `prefix`, as the DHCP configuration does.
+    async fn put_dhcp_scope(store: &dyn Store, prefix: PrefixId) {
+        let stamp = Stamp::new(at(), Principal::system(SystemComponent::Api));
+        let scope = tenko_core::dhcp::Scope {
+            prefix,
+            enabled: false,
+            lease: None,
+            authoritative: None,
+            server_id: None,
+            ddns: tenko_core::dhcp::DdnsPolicy::default(),
+            shared_network: None,
+            restricted: false,
+            classes: Vec::new(),
+            description: None,
+            v6: None,
+            created: stamp.clone(),
+            updated: stamp,
+        };
+        let mut batch = tenko_store::WriteBatch::new(Principal::system(SystemComponent::Api), at());
+        batch
+            .put_typed(&tenko_core::dhcp::tables::SCOPES, &prefix, &scope)
+            .expect("scope");
+        store.propose(batch).await.expect("commit");
+    }
+
+    #[tokio::test]
+    async fn resizing_a_prefix_with_a_dhcp_scope_needs_the_dhcp_right_over_every_network() {
+        let world = World::new().await;
+        put_dhcp_scope(&world.store, world.p1).await;
+        let limited = FakeAuthorizer::uniform(ScopeFilter::All).with(
+            None,
+            ObjectKind::DhcpScope,
+            ScopeFilter::Only(vec![rule(world.p1)]),
+        );
+        let plan = world.plan(vec![resize(world.p1, "192.0.2.0/25")]).await;
+        let refused = denied(world.check(&limited, &plan));
+        assert_eq!(refused.reason, DenyReason::OutOfScope);
+        assert_eq!(refused.action, Action::Update);
+        assert_eq!(refused.object, ObjectRef::from(world.p1));
+        world
+            .check(&FakeAuthorizer::uniform(ScopeFilter::All), &plan)
+            .expect("everywhere");
+        // A prefix without a scope, and a change that keeps the network, pass.
+        let plan = world.plan(vec![resize(world.p2, "198.51.100.0/25")]).await;
+        world.check(&limited, &plan).expect("no scope");
+        let plan = world.plan(vec![resize(world.p1, "192.0.2.0/24")]).await;
+        world.check(&limited, &plan).expect("same network");
+    }
 
     #[tokio::test]
     async fn a_plan_creating_an_address_inside_the_scope_passes_and_one_beside_it_is_refused() {
