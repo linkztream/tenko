@@ -6,8 +6,8 @@
 //! | Rule | Reads |
 //! |---|---|
 //! | [`open_job_targeting`] | the `jobs.by_state` rows of the states not final, one `jobs.by_target` point read for each, and the record of a hit |
-//! | [`served`], [`others`], [`inside`] | every row of `dhcp.scopes`, and the prefix of each one switched on |
-//! | [`open_job_overlapping`] | every row of `ipam.prefix_cidrs`, and the reads of [`open_job_on`] for each prefix that overlaps |
+//! | [`served`] | every row of `dhcp.scopes`, and the prefix of each one switched on |
+//! | [`open_job_overlapping`] | the `jobs.by_state` rows of the states not final; only when one is there, every row of `ipam.prefix_cidrs`, a `jobs.by_target` point read for each open job and each prefix that overlaps, and the record of a hit |
 //! | [`governing_row`] | every row of `migrate.takeovers` (never purged) |
 //! | [`scope_held`] | the first and the third above; for a `silencing` or `reverted` row the `jobs.by_target` row of the prefix and the row's job, then the prefix, the default VRF's two name rows and its `ipam.prefix_cidrs` row of the network |
 //!
@@ -79,53 +79,11 @@ pub fn served(view: &dyn ReadView) -> Result<Vec<(PrefixId, IpNet)>, StoreError>
     Ok(served)
 }
 
-/// The [`served`] scopes other than `own` whose network equals `network`, holds it or lies
-/// inside it: each answers addresses of `network`, so Tenko is not silent for it.
-///
-/// # Errors
-///
-/// The store's error.
-pub fn others(
-    view: &dyn ReadView,
-    network: IpNet,
-    own: Option<PrefixId>,
-) -> Result<Vec<PrefixId>, StoreError> {
-    answering(view, network, own, true)
-}
-
-/// The [`served`] scopes other than `own` whose network equals `network` or lies inside it:
-/// each wins addresses of `network` over a scope of `network` itself.
-///
-/// # Errors
-///
-/// The store's error.
-pub fn inside(
-    view: &dyn ReadView,
-    network: IpNet,
-    own: Option<PrefixId>,
-) -> Result<Vec<PrefixId>, StoreError> {
-    answering(view, network, own, false)
-}
-
-fn answering(
-    view: &dyn ReadView,
-    network: IpNet,
-    own: Option<PrefixId>,
-    around: bool,
-) -> Result<Vec<PrefixId>, StoreError> {
-    Ok(answering_in(&served(view)?, network, own, around))
-}
-
-/// [`others`] over the scopes `served` answers, read once for many networks.
-pub fn others_in(
-    served: &[(PrefixId, IpNet)],
-    network: IpNet,
-    own: Option<PrefixId>,
-) -> Vec<PrefixId> {
-    answering_in(served, network, own, true)
-}
-
-fn answering_in(
+/// The `served` scopes other than `own` whose network equals `network` or lies inside it,
+/// and with `around` also those that hold it: each answers addresses of `network`, so Tenko
+/// is not silent for it; without `around`, each wins addresses of `network` over a scope of
+/// `network` itself. Read `served` once for many networks.
+pub fn answering(
     served: &[(PrefixId, IpNet)],
     network: IpNet,
     own: Option<PrefixId>,
@@ -140,8 +98,8 @@ fn answering_in(
         .collect()
 }
 
-/// The detail of the refusal of a takeover step of `network` that [`others`] or [`inside`]
-/// stops. It names no other scope: the caller may not see it, and finds it by the search.
+/// The detail of the refusal of a takeover step of `network` that [`answering`] stops. It
+/// names no other scope: the caller may not see it, and finds it by the search.
 pub fn answered_detail(network: IpNet) -> String {
     format!(
         "another Tenko scope, in some VRF, answers addresses of {network}: GET /prefixes?within={network} without `vrf` lists the networks at or inside {network} in every VRF; a scope around {network} is among the networks that hold {network}; switch it off, then run the takeover"
@@ -173,40 +131,61 @@ pub fn open_job_targeting(
     view: &dyn ReadView,
     target: &ObjectRef,
 ) -> Result<Option<JobId>, StoreError> {
-    let kinds = HOLDING.map(JobKind::from_static);
+    for id in open_jobs(view)? {
+        if targeted(view, *target, id)? && holding(view, id)? {
+            return Ok(Some(id));
+        }
+    }
+    Ok(None)
+}
+
+/// The jobs not final, by state then id, from `jobs.by_state` alone: no record is decoded.
+fn open_jobs(view: &dyn ReadView) -> Result<Vec<JobId>, StoreError> {
+    let mut open = Vec::new();
     for state in JobState::ALL
         .into_iter()
         .filter(|state| !state.is_terminal())
     {
         let range = KeyRange::prefix(encode_key(&state));
         for ((_, id), (), _) in view.scan_typed(&BY_STATE, range, usize::MAX, false)? {
-            if targeted(view, *target, id)?
-                && let Some((job, _)) = view.get_typed(&JOBS, &id)?
-                && kinds.contains(&job.spec.kind)
-            {
-                return Ok(Some(id));
-            }
+            open.push(id);
         }
     }
-    Ok(None)
+    Ok(open)
+}
+
+/// Whether the job `id` is of a kind in `HOLDING`: its record is decoded, so ask it only of a
+/// job that targets the object asked about.
+fn holding(view: &dyn ReadView, id: JobId) -> Result<bool, StoreError> {
+    Ok(view
+        .get_typed(&JOBS, &id)?
+        .is_some_and(|(job, _)| HOLDING.map(JobKind::from_static).contains(&job.spec.kind)))
 }
 
 /// The open job of [`open_job_on`] on a prefix, of any VRF, whose network equals `cidr`,
 /// holds it or lies inside it: a scope switched on at `cidr` would answer addresses of that
-/// job's network. It asks [`open_job_on`] for each such prefix, so the record of a job of
-/// another object is never read (its reads follow the prefixes of the node and their jobs).
+/// job's network. The open jobs are read first, so with none open no prefix is read; else
+/// each prefix that overlaps is asked against each open job by `jobs.by_target`, and only
+/// the record of a hit is decoded, so the record of a job of another object is never read.
 ///
 /// # Errors
 ///
 /// The store's error.
 pub fn open_job_overlapping(view: &dyn ReadView, cidr: IpNet) -> Result<Option<JobId>, StoreError> {
+    let open = open_jobs(view)?;
+    if open.is_empty() {
+        return Ok(None);
+    }
     for ((_, network), prefix, _) in
         view.scan_typed(&PREFIX_CIDRS, KeyRange::all(), usize::MAX, false)?
     {
-        if (network.contains(&cidr) || cidr.contains(&network))
-            && let Some(job) = open_job_on(view, prefix)?
-        {
-            return Ok(Some(job));
+        if !(network.contains(&cidr) || cidr.contains(&network)) {
+            continue;
+        }
+        for id in &open {
+            if targeted(view, ObjectRef::from(prefix), *id)? && holding(view, *id)? {
+                return Ok(Some(*id));
+            }
         }
     }
     Ok(None)
@@ -323,5 +302,102 @@ pub fn held_detail(cidr: ipnet::IpNet, reason: &str) -> String {
         format!(
             "a takeover of {cidr} holds it ({reason}; see the takeover, revert or restore job of that network under Jobs): it cannot be changed while the hold stands"
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex, PoisonError};
+
+    use tenko_core::{Principal, SystemComponent, TableName, VrfId};
+    use tenko_store::{CounterKey, MemStore, ReadConsistency, Store, Versioned, WriteBatch};
+
+    use super::*;
+
+    /// A view that records the tables read through it.
+    struct Recorded {
+        inner: Arc<dyn ReadView>,
+        tables: Mutex<Vec<TableName>>,
+    }
+
+    impl Recorded {
+        fn read(&self, table: &TableName) -> bool {
+            self.tables
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .contains(table)
+        }
+
+        fn note(&self, table: &TableName) {
+            self.tables
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(table.clone());
+        }
+    }
+
+    impl ReadView for Recorded {
+        fn revision(&self) -> Revision {
+            self.inner.revision()
+        }
+
+        fn get(&self, table: &TableName, key: &[u8]) -> Result<Option<Versioned>, StoreError> {
+            self.note(table);
+            self.inner.get(table, key)
+        }
+
+        fn scan(
+            &self,
+            table: &TableName,
+            range: KeyRange,
+            limit: usize,
+            reverse: bool,
+        ) -> Result<Vec<(bytes::Bytes, Versioned)>, StoreError> {
+            self.note(table);
+            self.inner.scan(table, range, limit, reverse)
+        }
+
+        fn counter(&self, counter: &CounterKey) -> Result<u64, StoreError> {
+            self.inner.counter(counter)
+        }
+    }
+
+    async fn recorded(store: &MemStore) -> Recorded {
+        Recorded {
+            inner: store.read(ReadConsistency::Local).await.expect("view"),
+            tables: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// A switch-on with no open job reads no prefix: the open jobs are asked first. With one
+    /// open (its record absent, so it holds nothing) the prefixes are read, which shows the
+    /// record above is the one that tells.
+    #[tokio::test]
+    async fn a_switch_on_with_no_open_job_reads_no_prefix() {
+        let store = MemStore::default();
+        let principal = Principal::system(SystemComponent::Api);
+        let at = "2026-12-01T12:00:00Z".parse().expect("time");
+        let network: IpNet = "192.0.2.0/24".parse().expect("cidr");
+        let mut batch = WriteBatch::new(principal.clone(), at);
+        batch
+            .put_typed(
+                &PREFIX_CIDRS,
+                &(VrfId::generate(), network),
+                &PrefixId::generate(),
+            )
+            .expect("cidr row");
+        store.propose(batch).await.expect("seed");
+        let view = recorded(&store).await;
+        assert_eq!(open_job_overlapping(&view, network).expect("asked"), None);
+        assert!(!view.read(PREFIX_CIDRS.name()), "no prefix read");
+
+        let mut batch = WriteBatch::new(principal, at);
+        batch
+            .put_typed(&BY_STATE, &(JobState::Waiting, JobId::generate()), &())
+            .expect("state row");
+        store.propose(batch).await.expect("an open job");
+        let view = recorded(&store).await;
+        assert_eq!(open_job_overlapping(&view, network).expect("asked"), None);
+        assert!(view.read(PREFIX_CIDRS.name()), "the prefixes read");
     }
 }

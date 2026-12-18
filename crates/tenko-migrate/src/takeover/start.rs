@@ -744,9 +744,13 @@ fn refuse_answered(
 ) -> Result<(), CodedError> {
     let detail = if enabled {
         format!("Tenko's scope {cidr} is switched on: switch it off to take it over")
-    } else if !(tenko_ipam::takeover::others(view, cidr, Some(prefix)))
-        .map_err(|error| error.to_coded_error())?
-        .is_empty()
+    } else if !tenko_ipam::takeover::answering(
+        &tenko_ipam::takeover::served(view).map_err(|error| error.to_coded_error())?,
+        cidr,
+        Some(prefix),
+        true,
+    )
+    .is_empty()
     {
         tenko_ipam::takeover::answered_detail(cidr)
     } else {

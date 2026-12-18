@@ -3639,13 +3639,31 @@ mod answer_set {
         dhcp::{DdnsPolicy, Scope, tables::SCOPES},
         ipam::{Prefix, PrefixRole},
     };
-    use tenko_ipam::takeover::{inside, others, served};
-    use tenko_store::{ReadConsistency, ReadView, Store, WriteBatch};
+    use tenko_ipam::takeover::{answering, served};
+    use tenko_store::{ReadConsistency, ReadView, Store, StoreError, WriteBatch};
 
     use super::super::{
         image, load,
         testkit::{Ipam, meta, prefix, principal, stamp, store},
     };
+
+    /// The scopes that answer addresses of `n`: equal, inside or around.
+    fn others(
+        view: &dyn ReadView,
+        n: IpNet,
+        own: Option<PrefixId>,
+    ) -> Result<Vec<PrefixId>, StoreError> {
+        Ok(answering(&served(view)?, n, own, true))
+    }
+
+    /// The scopes that win addresses of `n` over a scope of `n`: equal or inside.
+    fn inside(
+        view: &dyn ReadView,
+        n: IpNet,
+        own: Option<PrefixId>,
+    ) -> Result<Vec<PrefixId>, StoreError> {
+        Ok(answering(&served(view)?, n, own, false))
+    }
 
     fn scope(prefix: PrefixId, enabled: bool) -> Scope {
         Scope {

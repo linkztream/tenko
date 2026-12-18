@@ -399,8 +399,13 @@ fn judge(
     let off = !matches!(tenko, Tenko::Serves | Tenko::NotJudged);
     // Another Tenko scope, in any VRF, answers addresses of the scope while the role serves.
     let others_serve = matches!(&inputs.role, Role::Status(Some(status)) if status.serving)
-        && !tenko_ipam::takeover::others_in(served, row.scope, checked.as_ref().map(|c| c.scope))
-            .is_empty();
+        && !tenko_ipam::takeover::answering(
+            served,
+            row.scope,
+            checked.as_ref().map(|c| c.scope),
+            true,
+        )
+        .is_empty();
     let long = passed(silence, grace);
 
     let members = members(row, inputs.mirrors);

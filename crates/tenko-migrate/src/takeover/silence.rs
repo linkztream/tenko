@@ -842,11 +842,11 @@ impl Silence {
         })?;
         // Before any write: after the batch a scope at or inside a network would still win
         // addresses of it (a scope around it would not).
+        let served = tenko_ipam::takeover::served(view.as_ref()).map_err(store)?;
         for member in &members {
             let (checked, _) = member.outputs()?;
             let scope = member.params.scope;
-            if !(tenko_ipam::takeover::inside(view.as_ref(), scope, Some(checked.scope)))
-                .map_err(store)?
+            if !tenko_ipam::takeover::answering(&served, scope, Some(checked.scope), false)
                 .is_empty()
             {
                 let detail = format!("{run}: {}", tenko_ipam::takeover::answered_detail(scope));
