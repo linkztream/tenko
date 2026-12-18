@@ -599,6 +599,67 @@ async fn a_scope_switched_on_or_authoritative_is_refused() {
     assert_eq!(refused(lab.check().await).0, codes::TAKEOVER_SCOPE_ENABLED);
 }
 
+/// A scope of another VRF switched on around, at or inside the network answers its
+/// addresses: refused as Tenko's own scope switched on, `item` the network, the other
+/// network named nowhere; off, the check passes.
+#[tokio::test]
+async fn a_scope_of_another_vrf_answering_the_network_is_refused() {
+    for other in ["192.0.2.0/23", SCOPE, "192.0.2.0/25"] {
+        let lab = Lab::new().await;
+        let id = PrefixId::generate();
+        let stamp = Stamp::new(lab.env.now(), lab.principal());
+        let prefix = Prefix {
+            id,
+            vrf: VrfId::generate(),
+            cidr: other.parse().expect("cidr"),
+            role: PrefixRole::Network,
+            status: Status::Active,
+            vlan: None,
+            site: None,
+            alarm: None,
+            alloc: AllocPolicy::Lowest,
+            dns_reverse: None,
+            meta: Meta::new(stamp.clone()),
+        };
+        let scope = |enabled| Scope {
+            prefix: id,
+            enabled,
+            lease: None,
+            authoritative: Some(false),
+            server_id: None,
+            ddns: DdnsPolicy::default(),
+            shared_network: None,
+            restricted: false,
+            classes: Vec::new(),
+            description: None,
+            v6: None,
+            created: stamp.clone(),
+            updated: stamp.clone(),
+        };
+        lab.write(|batch| {
+            batch.put_typed(&PREFIXES, &id, &prefix).expect("prefix");
+            batch.put_typed(&SCOPES, &id, &scope(true)).expect("scope");
+        })
+        .await;
+        let error = lab.check().await.expect_err(other);
+        assert_eq!(
+            error.code.as_ref(),
+            codes::TAKEOVER_SCOPE_ENABLED,
+            "{other}"
+        );
+        assert_eq!(error.params.get("item").map(String::as_str), Some(SCOPE));
+        assert_eq!(error.params.len(), 1, "{other}: {:?}", error.params);
+        if other != SCOPE {
+            assert!(!error.detail.contains(other), "{}", error.detail);
+        }
+        lab.write(|batch| {
+            batch.put_typed(&SCOPES, &id, &scope(false)).expect("scope");
+        })
+        .await;
+        lab.check().await.expect(other);
+    }
+}
+
 #[tokio::test]
 async fn an_open_loss_of_the_scope_is_refused() {
     let lab = Lab::new().await;

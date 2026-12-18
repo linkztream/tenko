@@ -840,6 +840,23 @@ impl Silence {
             );
             CodedError { detail, ..error }
         })?;
+        // Before any write: after the batch a scope at or inside a network would still win
+        // addresses of it (a scope around it would not).
+        for member in &members {
+            let (checked, _) = member.outputs()?;
+            let scope = member.params.scope;
+            if !(tenko_ipam::takeover::inside(view.as_ref(), scope, Some(checked.scope)))
+                .map_err(store)?
+                .is_empty()
+            {
+                let detail = format!("{run}: {}", tenko_ipam::takeover::answered_detail(scope));
+                return Err(CodedError::new(codes::TAKEOVER_STATE, 409, detail)
+                    .with_param("id", run.to_string())
+                    .with_param("state", "changed")
+                    .with_param("reason", "changed")
+                    .with_param("scope", scope.to_string()));
+            }
+        }
 
         // The evidence: the two newest pushes of every window mirror.
         let mut newest = BTreeMap::new();

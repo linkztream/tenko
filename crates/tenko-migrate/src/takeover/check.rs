@@ -245,6 +245,11 @@ fn checked(view: &dyn ReadView, input: &CheckInput<'_>) -> Result<Checked, Mirro
         let (code, item) = (codes::TAKEOVER_SCOPE_ENABLED, cidr.to_string());
         return Err(MirrorError::Takeover { code, item });
     }
+    if !tenko_ipam::takeover::others(view, input.scope, Some(prefix))?.is_empty() {
+        let detail = tenko_ipam::takeover::answered_detail(input.scope);
+        let refusal = ConfigError::new(codes::TAKEOVER_SCOPE_ENABLED, 409, detail);
+        return Err(refusal.param("item", cidr.to_string()).into());
+    }
     if let Some(item) = scope_item(scope.authoritative, cidr) {
         return Err(diff_item(item));
     }

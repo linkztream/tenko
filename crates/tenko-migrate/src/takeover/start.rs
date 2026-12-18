@@ -338,12 +338,7 @@ fn precheck(
                 None => error,
             });
         }
-        if row.enabled {
-            let detail =
-                format!("Tenko's scope {cidr} is switched on: switch it off to take it over");
-            return Err(CodedError::new(codes::TAKEOVER_SCOPE_ENABLED, 409, detail)
-                .with_param("scope", cidr.to_string()));
-        }
+        refuse_answered(view, (prefix, cidr), row.enabled)?;
         let params = Params {
             run: record.id,
             mirror,
@@ -738,4 +733,25 @@ fn answered_at(
         })
         .map(|lease| lease.cltt)
         .max())
+}
+
+/// Refuses the start of `cidr` while a Tenko scope answers addresses of it: its own scope
+/// `prefix` switched on (`enabled`), or another scope of any VRF at, around or inside it.
+fn refuse_answered(
+    view: &dyn ReadView,
+    (prefix, cidr): (PrefixId, IpNet),
+    enabled: bool,
+) -> Result<(), CodedError> {
+    let detail = if enabled {
+        format!("Tenko's scope {cidr} is switched on: switch it off to take it over")
+    } else if !(tenko_ipam::takeover::others(view, cidr, Some(prefix)))
+        .map_err(|error| error.to_coded_error())?
+        .is_empty()
+    {
+        tenko_ipam::takeover::answered_detail(cidr)
+    } else {
+        return Ok(());
+    };
+    Err(CodedError::new(codes::TAKEOVER_SCOPE_ENABLED, 409, detail)
+        .with_param("scope", cidr.to_string()))
 }

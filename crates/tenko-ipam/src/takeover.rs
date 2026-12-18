@@ -6,6 +6,7 @@
 //! | Rule | Reads |
 //! |---|---|
 //! | [`open_job_targeting`] | the `jobs.by_state` rows of the states not final, one `jobs.by_target` point read for each, and the record of a hit |
+//! | [`served`], [`others`], [`inside`] | every row of `dhcp.scopes`, and the prefix of each one switched on |
 //! | [`governing_row`] | every row of `migrate.takeovers` (never purged) |
 //! | [`scope_held`] | the first and the third above; for a `silencing` or `reverted` row the `jobs.by_target` row of the prefix and the row's job, then the prefix, the default VRF's two name rows and its `ipam.prefix_cidrs` row of the network |
 //!
@@ -18,9 +19,12 @@
 //! the takeover's prepare that write or delete reservations. A zone's own row is not written
 //! by the start: a zone write after it is judged by the window's later checks.
 
+use ipnet::IpNet;
 use tenko_core::{
     JobId, ObjectRef, PrefixId, Revision, VrfId,
     codec::encode_key,
+    dhcp::tables::SCOPES,
+    ipam::PrefixRole,
     migrate::{Takeover, TakeoverState, jobs::HOLDING, tables::TAKEOVERS},
 };
 use tenko_jobs::{
@@ -49,6 +53,80 @@ pub fn governing_row(
         .filter(|(_, row, _)| row.scope == cidr && row.state != TakeoverState::RolledBack)
         .max_by_key(|(_, _, revision)| *revision)
         .map(|(_, row, revision)| (row, revision)))
+}
+
+/// The DHCPv4 scopes the server answers, in every VRF, as (prefix, network): each
+/// `dhcp.scopes` row switched on whose prefix is live, a network and of IPv4, the gate of
+/// the scopes of the DHCP image. The server picks a scope by address alone, so a scope of
+/// any VRF answers the addresses of its network.
+///
+/// # Errors
+///
+/// The store's error.
+pub fn served(view: &dyn ReadView) -> Result<Vec<(PrefixId, IpNet)>, StoreError> {
+    let mut served = Vec::new();
+    for (prefix, scope, _) in view.scan_typed(&SCOPES, KeyRange::all(), usize::MAX, false)? {
+        if scope.enabled
+            && let Some((row, _)) = view.get_typed(&PREFIXES, &prefix)?
+            && !row.meta.is_deleted()
+            && row.role == PrefixRole::Network
+            && matches!(row.cidr, IpNet::V4(_))
+        {
+            served.push((prefix, row.cidr));
+        }
+    }
+    Ok(served)
+}
+
+/// The [`served`] scopes other than `own` whose network equals `network`, holds it or lies
+/// inside it: each answers addresses of `network`, so Tenko is not silent for it.
+///
+/// # Errors
+///
+/// The store's error.
+pub fn others(
+    view: &dyn ReadView,
+    network: IpNet,
+    own: Option<PrefixId>,
+) -> Result<Vec<PrefixId>, StoreError> {
+    answering(view, network, own, true)
+}
+
+/// The [`served`] scopes other than `own` whose network equals `network` or lies inside it:
+/// each wins addresses of `network` over a scope of `network` itself.
+///
+/// # Errors
+///
+/// The store's error.
+pub fn inside(
+    view: &dyn ReadView,
+    network: IpNet,
+    own: Option<PrefixId>,
+) -> Result<Vec<PrefixId>, StoreError> {
+    answering(view, network, own, false)
+}
+
+fn answering(
+    view: &dyn ReadView,
+    network: IpNet,
+    own: Option<PrefixId>,
+    around: bool,
+) -> Result<Vec<PrefixId>, StoreError> {
+    Ok(served(view)?
+        .into_iter()
+        .filter(|(prefix, cidr)| {
+            Some(*prefix) != own && (network.contains(cidr) || (around && cidr.contains(&network)))
+        })
+        .map(|(prefix, _)| prefix)
+        .collect())
+}
+
+/// The detail of the refusal of a takeover step of `network` that [`others`] or [`inside`]
+/// stops. It names no other scope: the caller may not see it, and finds it by the search.
+pub fn answered_detail(network: IpNet) -> String {
+    format!(
+        "another Tenko scope, in some VRF, answers addresses of {network}: GET /prefixes?within={network} without `vrf` lists the networks at or inside {network} in every VRF; a scope around {network} is among the networks that hold {network}; switch it off, then run the takeover"
+    )
 }
 
 /// The open job on the scope `prefix`: a job not final of a kind in `HOLDING` (a takeover,

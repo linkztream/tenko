@@ -511,3 +511,100 @@ async fn a_reservation_only_prepare_of_a_held_scope_writes_nothing() {
     assert_eq!(lab.revision(), before, "nothing written");
     assert_eq!(lab.reserved().await, RESERVED, "no reservation written");
 }
+
+/// Row A1, A4 of the prepare: a scope of another VRF switched on at, around or inside the
+/// run's network answers its addresses: a later sitting's prepare (the delegated session) is
+/// refused `migrate.takeover.scope_enabled`, `item` the network, and the body names no other
+/// network, VRF or prefix; nothing written. The same scope off: the prepare goes through.
+#[tokio::test]
+async fn a_scope_of_another_vrf_answering_the_network_refuses_the_prepare() {
+    use tenko_core::{
+        VrfId,
+        dhcp::{DdnsPolicy, Scope},
+        ipam::{AllocPolicy, Meta, Prefix, PrefixRole, Stamp, Status},
+    };
+    for other in ["192.0.2.0/23", CIDR, "192.0.2.128/25"] {
+        let lab = Lab::new().await;
+        let (id, vrf) = (PrefixId::generate(), VrfId::generate());
+        let stamp = Stamp::new(lab.env.now(), lab.admin.principal.clone());
+        let prefix = Prefix {
+            id,
+            vrf,
+            cidr: other.parse().expect("cidr"),
+            role: PrefixRole::Network,
+            status: Status::Active,
+            vlan: None,
+            site: None,
+            alarm: None,
+            alloc: AllocPolicy::Lowest,
+            dns_reverse: None,
+            meta: Meta::new(stamp.clone()),
+        };
+        let scope = |enabled| Scope {
+            prefix: id,
+            enabled,
+            lease: None,
+            authoritative: Some(false),
+            server_id: None,
+            ddns: DdnsPolicy::default(),
+            shared_network: None,
+            restricted: false,
+            classes: Vec::new(),
+            description: None,
+            v6: None,
+            created: stamp.clone(),
+            updated: stamp.clone(),
+        };
+        let write = |enabled| {
+            let mut batch = WriteBatch::for_request(&lab.admin);
+            batch
+                .put_typed(&tenko_ipam::tables::PREFIXES, &id, &prefix)
+                .expect("prefix");
+            batch
+                .put_typed(&SCOPES, &id, &scope(enabled))
+                .expect("scope");
+            batch
+        };
+        lab.env.store.propose(write(true)).await.expect("on");
+        lab.push(2, RESERVED + 1).await;
+        let (sitting, cx) = lab.later_sitting().await;
+        let before = lab.revision();
+        let prepare = || {
+            lab.service.prepare(
+                &cx,
+                (&*lab.ipam, &*lab.config),
+                &sitting,
+                lab.mirror,
+                cidr(),
+            )
+        };
+        let error = prepare().await.map(drop).expect_err(other).to_coded_error();
+        assert_eq!(
+            (error.code.as_ref(), error.status),
+            ("migrate.takeover.scope_enabled", 409),
+            "{other}: {error:?}"
+        );
+        assert_eq!(error.params.get("item").map(String::as_str), Some(CIDR));
+        assert_eq!(error.params.len(), 1, "{other}: {:?}", error.params);
+        let body = format!("{} {:?}", error.detail, error.params);
+        for named in [id.to_string(), vrf.to_string()] {
+            assert!(!body.contains(&named), "{other}: {body}");
+        }
+        if other != CIDR {
+            assert!(!body.contains(other), "{other}: {body}");
+        }
+        assert_eq!(lab.revision(), before, "{other}: nothing written");
+        assert_eq!(
+            lab.reserved().await,
+            RESERVED,
+            "{other}: no reservation written"
+        );
+        lab.env.store.propose(write(false)).await.expect("off");
+        prepare().await.expect(other);
+        assert_eq!(
+            lab.reserved().await,
+            RESERVED + 1,
+            "{other}: prepared once off"
+        );
+    }
+}

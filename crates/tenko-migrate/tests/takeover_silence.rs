@@ -3805,3 +3805,89 @@ async fn n2_the_silence_call_refuses_a_note_too_long_in_bytes_or_hidden() {
 
 #[path = "takeover_silence/restore.rs"]
 mod restore;
+
+/// Row A1c: a scope of another VRF switched on after the notice, at scope 0's network or
+/// inside it, would still win addresses of it after the commit: the commit is refused,
+/// `reason=changed`, scope 0 named, the other network named nowhere, nothing written. One
+/// around scope 0 loses every address of it to scope 0 once on: the commit goes through.
+#[tokio::test]
+async fn a_scope_of_another_vrf_at_or_inside_the_network_refuses_the_commit() {
+    let n = net(0);
+    let around = Ipv4Net::new(n.network(), 23).expect("net");
+    let inner = Ipv4Net::new(Ipv4Addr::new(198, 18, 0, 128), 25).expect("net");
+    for (other, refused) in [(n, true), (inner, true), (around, false)] {
+        let lab = Lab::new(Setup::default()).await;
+        lab.notice().await.expect("noticed");
+        lab.quiet().await;
+        lab.quiet().await;
+        let id = PrefixId::generate();
+        let stamp = Stamp::new(lab.clock.now(), lab.admin.principal.clone());
+        let prefix = Prefix {
+            id,
+            vrf: VrfId::generate(),
+            cidr: other.into(),
+            role: PrefixRole::Network,
+            status: Status::Active,
+            vlan: None,
+            site: None,
+            alarm: None,
+            alloc: AllocPolicy::Lowest,
+            dns_reverse: None,
+            meta: Meta::new(stamp.clone()),
+        };
+        let scope = Scope {
+            prefix: id,
+            enabled: true,
+            lease: None,
+            authoritative: Some(false),
+            server_id: None,
+            ddns: DdnsPolicy::default(),
+            shared_network: None,
+            restricted: false,
+            classes: Vec::new(),
+            description: None,
+            v6: None,
+            created: stamp.clone(),
+            updated: stamp,
+        };
+        lab.write(|batch| {
+            batch.put_typed(&PREFIXES, &id, &prefix).expect("prefix");
+            batch.put_typed(&SCOPES, &id, &scope).expect("scope");
+        })
+        .await;
+        let before = lab.revision().await;
+        let result = lab.silence().await;
+        if !refused {
+            result.expect("a scope around commits");
+            lab.assert_committed().await;
+            continue;
+        }
+        let error = result.expect_err("refused");
+        assert_eq!(
+            (
+                error.code.as_ref(),
+                error.status,
+                error.params.get("state").map(String::as_str),
+                error.params.get("reason").map(String::as_str),
+                error.params.get("scope"),
+            ),
+            (
+                STATE,
+                409,
+                Some("changed"),
+                Some("changed"),
+                Some(&n.to_string())
+            ),
+            "{other}: {error:?}"
+        );
+        if other != n {
+            assert!(
+                !error.detail.contains(&other.to_string()),
+                "{}",
+                error.detail
+            );
+        }
+        assert_eq!(lab.revision().await, before, "{other}: nothing written");
+        lab.assert_pending().await;
+    }
+}

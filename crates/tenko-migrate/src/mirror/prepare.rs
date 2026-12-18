@@ -308,7 +308,14 @@ impl MirrorService {
         }
 
         // A prefix at the network that the run did not create is IPAM's overlap, below.
-        if let Some((prefix, revision, scope)) = found(view.as_ref(), cidr, sitting.id)? {
+        let found = found(view.as_ref(), cidr, sitting.id)?;
+        let own = found.as_ref().map(|(prefix, ..)| prefix.id);
+        if !tenko_ipam::takeover::others(view.as_ref(), cidr, own)?.is_empty() {
+            let detail = tenko_ipam::takeover::answered_detail(cidr);
+            let refusal = ConfigError::new(codes::TAKEOVER_SCOPE_ENABLED, 409, detail);
+            return Err(refusal.param("item", cidr.to_string()).into());
+        }
+        if let Some((prefix, revision, scope)) = found {
             if let Some((scope, _)) = &scope {
                 if scope.created.by.delegation() != Some(sitting.id) {
                     return Err(ConfigError::new(

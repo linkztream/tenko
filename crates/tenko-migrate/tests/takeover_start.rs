@@ -811,6 +811,77 @@ async fn a_missing_or_enabled_tenko_scope_is_refused() {
     assert_eq!(world.probe.proposals.load(Ordering::SeqCst), 0);
 }
 
+/// Row 8b: a scope of another VRF switched on at, around or inside scope 0 answers its
+/// addresses: the start is refused as for Tenko's own scope, naming no other network; the
+/// same scope off, or its prefix deleted, refuses nothing.
+#[tokio::test]
+async fn a_scope_of_another_vrf_answering_the_network_refuses_the_start() {
+    let n = net(0);
+    let around = Ipv4Net::new(n.network(), 23).expect("net");
+    let inner = Ipv4Net::new(Ipv4Addr::new(198, 18, 0, 128), 25).expect("net");
+    for other in [around, n, inner] {
+        let world = World::new(1, 1, all).await;
+        let stamp = Stamp::new(world.clock.now(), world.admin.principal.clone());
+        let id = PrefixId::generate();
+        let row = prefix(id, VrfId::generate(), other, &stamp);
+        let on = Scope {
+            enabled: true,
+            ..scope(id, &stamp)
+        };
+        world
+            .write(|batch| {
+                batch.put_typed(&PREFIXES, &id, &row).expect("prefix");
+                batch.put_typed(&SCOPES, &id, &on).expect("scope");
+            })
+            .await;
+        let error = world.start().await.expect_err("on");
+        assert_eq!(
+            error.code.as_ref(),
+            "migrate.takeover.scope_enabled",
+            "{other}"
+        );
+        assert_eq!(error.params.get("scope"), Some(&n.to_string()), "{other}");
+        assert_eq!(error.params.len(), 1, "{other}: {:?}", error.params);
+        if other != n {
+            assert!(
+                !error.detail.contains(&other.to_string()),
+                "{}",
+                error.detail
+            );
+        }
+        assert!(
+            error.detail.contains("GET /prefixes?within="),
+            "{}",
+            error.detail
+        );
+        assert_eq!(world.probe.proposals.load(Ordering::SeqCst), 0, "{other}");
+        // Off, then on with its prefix deleted: not served.
+        world
+            .write(|batch| {
+                batch
+                    .put_typed(&SCOPES, &id, &scope(id, &stamp))
+                    .expect("scope");
+            })
+            .await;
+        let mut gone = row.clone();
+        gone.meta.deleted = Some(stamp.clone());
+        let world2 = World::new(1, 1, all).await;
+        world2
+            .write(|batch| {
+                batch.put_typed(&PREFIXES, &id, &gone).expect("prefix");
+                batch.put_typed(&SCOPES, &id, &on).expect("scope");
+            })
+            .await;
+        for (what, w) in [("off", &world), ("deleted", &world2)] {
+            let started = w
+                .start()
+                .await
+                .unwrap_or_else(|e| panic!("{other} {what}: {e:?}"));
+            assert_eq!(started.submitted, 1, "{other} {what}");
+        }
+    }
+}
+
 /// The request's idempotency key does not reach the submits.
 #[tokio::test]
 async fn a_start_with_an_idempotency_key_writes_no_idempotency_row() {

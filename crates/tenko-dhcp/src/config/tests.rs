@@ -3470,3 +3470,173 @@ mod takeover_guards {
         }
     }
 }
+
+// --- The networks Tenko answers, in every VRF (the shared question of the takeover steps) ---
+//
+// | Row | Given | Action | Expected |
+// |---|---|---|---|
+// | Q1 | two VRFs: scopes on and off, a deleted prefix, a supernet, an IPv6 network | `served` | the scopes of the image `build` makes, no other |
+// | Q2 | a /24 = N, a /25 inside and a /23 around N on, in another VRF than N's own scope | `others`, `inside` | `others` all three, `inside` the /24 and the /25; never N's own |
+// | Q3 | the same scopes off, their prefixes deleted, or IPv6 | `others` | none |
+mod answer_set {
+    use std::{collections::BTreeSet, sync::Arc};
+
+    use ipnet::IpNet;
+    use tenko_core::{
+        PrefixId, VrfId,
+        dhcp::{DdnsPolicy, Scope, tables::SCOPES},
+        ipam::{Prefix, PrefixRole},
+    };
+    use tenko_ipam::takeover::{inside, others, served};
+    use tenko_store::{ReadConsistency, ReadView, Store, WriteBatch};
+
+    use super::super::{
+        image, load,
+        testkit::{Ipam, meta, prefix, principal, stamp, store},
+    };
+
+    fn scope(prefix: PrefixId, enabled: bool) -> Scope {
+        Scope {
+            prefix,
+            enabled,
+            lease: None,
+            authoritative: None,
+            server_id: None,
+            ddns: DdnsPolicy::default(),
+            shared_network: None,
+            restricted: false,
+            classes: Vec::new(),
+            description: None,
+            v6: None,
+            created: stamp(),
+            updated: stamp(),
+        }
+    }
+
+    /// Writes each prefix and, beside it, its scope on or off.
+    async fn seed(store: &Arc<dyn Store>, rows: &[(&Prefix, bool)]) {
+        let prefixes = rows.iter().map(|(prefix, _)| (*prefix).clone()).collect();
+        Ipam {
+            prefixes,
+            ..Ipam::default()
+        }
+        .write(store)
+        .await;
+        let mut batch = WriteBatch::new(principal(), stamp().at);
+        for (prefix, enabled) in rows {
+            let row = scope(prefix.id, *enabled);
+            batch.put_typed(&SCOPES, &prefix.id, &row).expect("scope");
+        }
+        store.propose(batch).await.expect("the scopes");
+    }
+
+    async fn view(store: &Arc<dyn Store>) -> Arc<dyn ReadView> {
+        store.read(ReadConsistency::Local).await.expect("view")
+    }
+
+    fn net(text: &str) -> IpNet {
+        text.parse().expect("cidr")
+    }
+
+    fn set(ids: Vec<PrefixId>) -> BTreeSet<PrefixId> {
+        ids.into_iter().collect()
+    }
+
+    /// Q1: the question's gate is the image's.
+    #[tokio::test]
+    async fn served_is_the_set_of_scopes_the_image_holds() {
+        let store = store();
+        let (a, b) = (VrfId::generate(), VrfId::generate());
+        let own = prefix(a, "192.0.2.0/24", PrefixRole::Network);
+        let inner = prefix(b, "192.0.2.0/25", PrefixRole::Network);
+        let off = prefix(b, "192.0.2.0/23", PrefixRole::Network);
+        let mut deleted = prefix(a, "198.51.100.0/24", PrefixRole::Network);
+        deleted.meta = meta(true);
+        let supernet = prefix(b, "203.0.113.0/24", PrefixRole::Supernet);
+        let v6 = prefix(b, "2001:db8::/64", PrefixRole::Network);
+        let rows = [
+            (&own, true),
+            (&inner, true),
+            (&off, false),
+            (&deleted, true),
+            (&supernet, true),
+            (&v6, true),
+        ];
+        seed(&store, &rows).await;
+        let view = view(&store).await;
+        let data = load::data(view.as_ref(), false).expect("data");
+        let built = image::build(&data);
+        let imaged: BTreeSet<PrefixId> = built.image.scopes().iter().map(|s| s.prefix).collect();
+        let asked = served(view.as_ref()).expect("served");
+        let asked_ids: BTreeSet<PrefixId> = asked.iter().map(|(id, _)| *id).collect();
+        assert_eq!(asked_ids, imaged, "the question is the image's gate");
+        assert_eq!(asked_ids, set(vec![own.id, inner.id]), "the fixture");
+        assert!(
+            asked.iter().all(|(id, cidr)| {
+                built
+                    .image
+                    .scopes()
+                    .iter()
+                    .any(|s| s.prefix == *id && IpNet::V4(s.network) == *cidr)
+            }),
+            "each network is the image's: {asked:?}"
+        );
+    }
+
+    /// Q2, Q3.
+    #[tokio::test]
+    async fn others_and_inside_take_every_vrf_and_leave_out_the_own_scope() {
+        let store = store();
+        let (a, b) = (VrfId::generate(), VrfId::generate());
+        let own = prefix(a, "192.0.2.0/24", PrefixRole::Network);
+        let equal = prefix(b, "192.0.2.0/24", PrefixRole::Network);
+        let inner = prefix(b, "192.0.2.128/25", PrefixRole::Network);
+        let around = prefix(VrfId::generate(), "192.0.2.0/23", PrefixRole::Network);
+        let beside = prefix(b, "198.51.100.0/24", PrefixRole::Network);
+        seed(
+            &store,
+            &[
+                (&own, true),
+                (&equal, true),
+                (&inner, true),
+                (&around, true),
+                (&beside, true),
+            ],
+        )
+        .await;
+        let n = net("192.0.2.0/24");
+        let read = view(&store).await;
+        assert_eq!(
+            set(others(read.as_ref(), n, Some(own.id)).expect("others")),
+            set(vec![equal.id, inner.id, around.id])
+        );
+        assert_eq!(
+            set(inside(read.as_ref(), n, Some(own.id)).expect("inside")),
+            set(vec![equal.id, inner.id])
+        );
+        assert_eq!(
+            set(others(read.as_ref(), n, None).expect("others")),
+            set(vec![own.id, equal.id, inner.id, around.id]),
+            "no own scope"
+        );
+        // Q3: off, deleted, IPv6.
+        let store = super::super::testkit::store();
+        let mut gone = prefix(b, "192.0.2.0/25", PrefixRole::Network);
+        gone.meta = meta(true);
+        let v6 = prefix(b, "2001:db8::/64", PrefixRole::Network);
+        seed(
+            &store,
+            &[(&own, false), (&equal, false), (&gone, true), (&v6, true)],
+        )
+        .await;
+        let read = view(&store).await;
+        let none: Vec<PrefixId> = Vec::new();
+        assert_eq!(
+            others(read.as_ref(), n, Some(own.id)).expect("others"),
+            none
+        );
+        let v6net = net("2001:db8::/48");
+        let found = others(read.as_ref(), v6net, None).expect("others");
+        assert_eq!(found, none, "IPv4 only");
+    }
+}
