@@ -62,6 +62,9 @@ pub mod cases {
     pub const UNKNOWN: &str = "unknown";
     /// `both_silent`: Tenko's DHCP role has not loaded the scope's latest change.
     pub const BEHIND: &str = "behind";
+    /// `both_silent`: after the commit, Tenko's own scope is off and another Tenko scope, in
+    /// some VRF, answers addresses of the scope.
+    pub const OVERLAP: &str = "overlap";
     /// `both_silent`: a revert of the scope runs.
     pub const REVERTING: &str = "reverting";
     /// `both_silent`: the scope was reverted.
@@ -214,7 +217,8 @@ pub(crate) fn newest<T>(rows: impl IntoIterator<Item = (Takeover, T)>) -> Vec<(T
 ///
 /// Any store error.
 pub(crate) fn gate(inputs: &Inputs<'_>, row: &Takeover) -> Result<Gate, MirrorError> {
-    judge(inputs, row).map(|(_, gate)| gate)
+    // The gate reads no other scope: `others_serve` changes findings only.
+    judge(inputs, row, &[]).map(|(_, gate)| gate)
 }
 
 /// The takeover findings of every scope's newest row.
@@ -227,8 +231,15 @@ pub(crate) fn takeover_findings(
     takeovers: Vec<Takeover>,
 ) -> Result<Vec<Finding>, MirrorError> {
     let mut found: BTreeMap<(&'static str, Option<&'static str>), Collected> = BTreeMap::new();
+    // Read only when a row is judged, so an installation without takeovers reads as before.
+    let served = if takeovers.is_empty() {
+        Vec::new()
+    } else {
+        // A scope row that does not decode is judged where it is read, so here it sets no flag.
+        decoded(tenko_ipam::takeover::served(inputs.view))?.unwrap_or_default()
+    };
     for (row, ()) in newest(takeovers.into_iter().map(|row| (row, ()))) {
-        for raise in judge(inputs, &row)?.0 {
+        for raise in judge(inputs, &row, &served)?.0 {
             let entry = found.entry((raise.code, raise.case)).or_default();
             entry.1.insert(row.scope);
             entry.2.insert(row.id);
@@ -319,7 +330,11 @@ fn decoded<T>(read: Result<T, StoreError>) -> Result<Option<T>, StoreError> {
     clippy::too_many_lines,
     reason = "the rows of the contract, read top to bottom"
 )]
-fn judge(inputs: &Inputs<'_>, row: &Takeover) -> Result<(Vec<Raise>, Gate), MirrorError> {
+fn judge(
+    inputs: &Inputs<'_>,
+    row: &Takeover,
+    served: &[(PrefixId, IpNet)],
+) -> Result<(Vec<Raise>, Gate), MirrorError> {
     let (view, now, held) = (inputs.view, inputs.now, inputs.held);
     // `clock::passed`, with the clock guard looked at once per call.
     let passed = |since: Timestamp, secs: u64| {
@@ -382,6 +397,10 @@ fn judge(inputs: &Inputs<'_>, row: &Takeover) -> Result<(Vec<Raise>, Gate), Mirr
         },
     };
     let off = !matches!(tenko, Tenko::Serves | Tenko::NotJudged);
+    // Another Tenko scope, in any VRF, answers addresses of the scope while the role serves.
+    let others_serve = matches!(&inputs.role, Role::Status(Some(status)) if status.serving)
+        && !tenko_ipam::takeover::others_in(served, row.scope, checked.as_ref().map(|c| c.scope))
+            .is_empty();
     let long = passed(silence, grace);
 
     let members = members(row, inputs.mirrors);
@@ -455,6 +474,7 @@ fn judge(inputs: &Inputs<'_>, row: &Takeover) -> Result<(Vec<Raise>, Gate), Mirr
             // K2: after the run closed, a scope off is the person's own.
             (TakeoverState::Done, _) if run_closed(view, row)? => None,
             (TakeoverState::Done, _) => Some(match tenko {
+                Tenko::ScopeOff | Tenko::NotServing if others_serve => cases::OVERLAP,
                 Tenko::ScopeOff => cases::SCOPE_OFF,
                 Tenko::NotServing => cases::NOT_SERVING,
                 _ => cases::UNKNOWN,
@@ -503,7 +523,7 @@ fn judge(inputs: &Inputs<'_>, row: &Takeover) -> Result<(Vec<Raise>, Gate), Mirr
             members.clone(),
         ));
     }
-    if tenko == Tenko::Serves {
+    if tenko == Tenko::Serves || others_serve {
         // answers(m, R): "some" restore address on a relayed scope.
         let answer: Vec<MirrorId> = members
             .iter()
@@ -523,7 +543,7 @@ fn judge(inputs: &Inputs<'_>, row: &Takeover) -> Result<(Vec<Raise>, Gate), Mirr
         if !answer.is_empty() {
             raises.push(raise(MIRROR_SCOPE_ACTIVE, Some(cases::TWO_ANSWER), answer));
         }
-        if !unread.is_empty() {
+        if !unread.is_empty() && tenko == Tenko::Serves {
             raises.push(raise(MIRROR_SCOPE_ACTIVE, Some(cases::UNREAD), unread));
         }
     }

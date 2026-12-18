@@ -1168,7 +1168,7 @@ fn section_4_the_texts_of_b5_b6_behind_and_unknown() {
 }
 
 /// Section 4: each English text of the route equals its unit in `ui/i18n/en.d/dashboard.xlf`,
-/// one per (code, case), 14 keys.
+/// one per (code, case), 15 keys.
 #[test]
 fn section_4_the_route_texts_equal_their_units() {
     use tenko_core::migrate::findings::{
@@ -1182,6 +1182,7 @@ fn section_4_the_route_texts_equal_their_units() {
         cases::STUCK,
         cases::ROLLED_BACK,
         cases::SCOPE_OFF,
+        cases::OVERLAP,
         cases::NOT_SERVING,
         cases::BEHIND,
         cases::UNKNOWN,
@@ -1197,7 +1198,7 @@ fn section_4_the_route_texts_equal_their_units() {
             .map(|case| (SA, Some(case))),
     );
     keys.push((NS, None));
-    assert_eq!(keys.len(), 14);
+    assert_eq!(keys.len(), 15);
     for (code, case) in keys {
         let key = match case {
             Some(case) => format!("dashboard.finding.health.{code}.{case}"),

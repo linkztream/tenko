@@ -595,6 +595,10 @@
         <notes><note category="description">A takeover finding; {silent_since} is when Tenko's side went off, {evidence} the pushes this controller holds, in English.</note></notes>
         <segment><source>Tenko does not serve the scope, and it is not proven that Windows answers it, since {silent_since}: the takeover window rolled back, and not every Windows server of the scope has proven since, with a recent push, that it answers again. Pushes: {evidence}.</source></segment>
       </unit>
+      <unit id="dashboard.finding.health.migrate.takeover.both_silent.overlap">
+        <notes><note category="description">A takeover finding; {silent_since} is when the takeover committed, {evidence} the pushes this controller holds, in English.</note></notes>
+        <segment><source>Tenko's own scope is off and another Tenko scope, in some VRF, answers addresses of the scope after the takeover committed at {silent_since}; it is not proven that Windows answers it. GET /prefixes?within=&lt;the scope's network&gt; without `vrf` lists the networks at or inside it in every VRF; a scope around it is among the networks that hold it. Pushes: {evidence}.</source></segment>
+      </unit>
       <unit id="dashboard.finding.health.migrate.takeover.both_silent.scope_off">
         <notes><note category="description">A takeover finding; {silent_since} is when the takeover committed, {evidence} the pushes this controller holds, in English.</note></notes>
         <segment><source>Tenko does not serve the scope, and it is not proven that Windows answers it, after the takeover committed at {silent_since}: Tenko's scope is disabled or deleted. Pushes: {evidence}.</source></segment>

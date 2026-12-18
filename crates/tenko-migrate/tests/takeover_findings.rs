@@ -2379,3 +2379,98 @@ async fn f8_a_failed_revert_read_fails_the_call() {
     )
     .await;
 }
+
+/// A scope of another VRF switched on inside scope 0's network.
+async fn another_scope_inside(lab: &Lab) {
+    let id = PrefixId::generate();
+    let stamp = Stamp::new(lab.clock.now(), lab.admin.principal.clone());
+    let n = net(0);
+    let prefix = Prefix {
+        id,
+        vrf: VrfId::generate(),
+        cidr: Ipv4Net::new(n.network(), 25).expect("net").into(),
+        role: PrefixRole::Network,
+        status: Status::Active,
+        vlan: None,
+        site: None,
+        alarm: None,
+        alloc: AllocPolicy::Lowest,
+        dns_reverse: None,
+        meta: Meta::new(stamp.clone()),
+    };
+    let scope = Scope {
+        prefix: id,
+        enabled: true,
+        lease: None,
+        authoritative: Some(false),
+        server_id: None,
+        ddns: DdnsPolicy::default(),
+        shared_network: None,
+        restricted: false,
+        classes: Vec::new(),
+        description: None,
+        v6: None,
+        created: stamp.clone(),
+        updated: stamp,
+    };
+    lab.write(|batch| {
+        batch.put_typed(&PREFIXES, &id, &prefix).expect("prefix");
+        batch.put_typed(&SCOPES, &id, &scope).expect("scope");
+    })
+    .await;
+}
+
+/// Row A5: committed, Tenko's own scope off, a scope of another VRF on inside the network,
+/// the role serving: `both_silent` case `overlap` in place of `scope_off`, an error from the
+/// commit; with an interface bound, `two_answer` too.
+#[tokio::test]
+async fn a5_another_scope_answering_turns_scope_off_into_overlap_and_two_answer() {
+    let lab = Lab::new(Setup::default()).await;
+    let committed = lab.committed().await;
+    lab.at(secs(committed, 300));
+    lab.disable_scope(0).await;
+    another_scope_inside(&lab).await;
+    assert_eq!(
+        lab.case(BS, Some(cases::OVERLAP)).await,
+        [Finding {
+            severity: Some("error"),
+            silent_since: Some(committed),
+            ..lab.expected(BS, Some(cases::OVERLAP))
+        }]
+    );
+    assert_eq!(lab.case(BS, Some(cases::SCOPE_OFF)).await, []);
+    assert_eq!(lab.code(SA).await, []);
+    lab.push(0, Some(vec![binding(0, true)])).await;
+    assert_eq!(
+        lab.case(SA, Some(cases::TWO_ANSWER)).await,
+        [lab.expected(SA, Some(cases::TWO_ANSWER))]
+    );
+}
+
+/// Row A6, and the flag's "while the role serves": no other scope, or the role not
+/// serving: `scope_off` as before, and no `two_answer` with an interface bound.
+#[tokio::test]
+async fn a6_without_another_scope_serving_scope_off_stays() {
+    for other in [false, true] {
+        let lab = Lab::new(Setup::default()).await;
+        let committed = lab.committed().await;
+        lab.at(secs(committed, 300));
+        lab.disable_scope(0).await;
+        if other {
+            another_scope_inside(&lab).await;
+            lab.set_role(Some(status(
+                false,
+                Revision(u64::MAX),
+                Timestamp::UNIX_EPOCH,
+            )));
+        }
+        assert_eq!(
+            lab.case(BS, Some(cases::SCOPE_OFF)).await.len(),
+            1,
+            "{other}"
+        );
+        assert_eq!(lab.case(BS, Some(cases::OVERLAP)).await, [], "{other}");
+        lab.push(0, Some(vec![binding(0, true)])).await;
+        assert_eq!(lab.case(SA, Some(cases::TWO_ANSWER)).await, [], "{other}");
+    }
+}

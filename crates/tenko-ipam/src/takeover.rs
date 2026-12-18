@@ -113,13 +113,31 @@ fn answering(
     own: Option<PrefixId>,
     around: bool,
 ) -> Result<Vec<PrefixId>, StoreError> {
-    Ok(served(view)?
-        .into_iter()
+    Ok(answering_in(&served(view)?, network, own, around))
+}
+
+/// [`others`] over the scopes `served` answers, read once for many networks.
+pub fn others_in(
+    served: &[(PrefixId, IpNet)],
+    network: IpNet,
+    own: Option<PrefixId>,
+) -> Vec<PrefixId> {
+    answering_in(served, network, own, true)
+}
+
+fn answering_in(
+    served: &[(PrefixId, IpNet)],
+    network: IpNet,
+    own: Option<PrefixId>,
+    around: bool,
+) -> Vec<PrefixId> {
+    served
+        .iter()
         .filter(|(prefix, cidr)| {
             Some(*prefix) != own && (network.contains(cidr) || (around && cidr.contains(&network)))
         })
-        .map(|(prefix, _)| prefix)
-        .collect())
+        .map(|(prefix, _)| *prefix)
+        .collect()
 }
 
 /// The detail of the refusal of a takeover step of `network` that [`others`] or [`inside`]
