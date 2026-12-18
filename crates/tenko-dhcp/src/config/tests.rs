@@ -161,16 +161,23 @@ fn lease(
 #[tokio::test]
 async fn a_scope_serves_a_network_once_and_not_a_supernet() {
     let world = world().await;
+    // A caller without the DHCP right over every network creates no scope that serves.
+    let error = world
+        .service
+        .create_scope(&cx(), new_scope(world.prefix), false)
+        .await
+        .expect_err("limited");
+    assert!(error.is("auth.out_of_scope"), "{error:?}");
     let (scope, written) = world
         .service
-        .create_scope(&cx(), new_scope(world.prefix))
+        .create_scope(&cx(), new_scope(world.prefix), true)
         .await
         .expect("create");
     assert!(scope.enabled);
     assert!(written.revision > Revision::ZERO);
     let error = world
         .service
-        .create_scope(&cx(), new_scope(world.prefix))
+        .create_scope(&cx(), new_scope(world.prefix), true)
         .await
         .expect_err("twice");
     assert!(error.is(codes::SCOPE_EXISTS), "{error:?}");
@@ -188,13 +195,13 @@ async fn a_scope_serves_a_network_once_and_not_a_supernet() {
     .await;
     let error = world
         .service
-        .create_scope(&cx(), new_scope(supernet.id))
+        .create_scope(&cx(), new_scope(supernet.id), true)
         .await
         .expect_err("supernet");
     assert!(error.is(codes::SCOPE_NOT_NETWORK), "{error:?}");
     let error = world
         .service
-        .create_scope(&cx(), new_scope(PrefixId::generate()))
+        .create_scope(&cx(), new_scope(PrefixId::generate()), true)
         .await
         .expect_err("missing");
     assert!(error.is("ipam.not_found"), "{error:?}");
@@ -288,7 +295,7 @@ async fn ipam_refuses_to_delete_a_prefix_a_scope_serves() {
     .await
     .expect("prefix");
     service
-        .create_scope(&cx(), new_scope(id))
+        .create_scope(&cx(), new_scope(id), true)
         .await
         .expect("scope");
     let delete = IpamCommand::Delete {
@@ -321,7 +328,7 @@ async fn deleting_a_scope_takes_its_exclusions_pool_settings_policies_and_option
     let world = world().await;
     let service = &world.service;
     service
-        .create_scope(&cx(), new_scope(world.prefix))
+        .create_scope(&cx(), new_scope(world.prefix), true)
         .await
         .expect("scope");
     let (exclusion, _) = service
@@ -549,7 +556,10 @@ async fn a_class_in_use_stays_and_names_are_unique() {
     assert!(error.is(codes::CLASS_INVALID), "{error:?}");
     let mut scope = new_scope(world.prefix);
     scope.classes = vec![class.id];
-    service.create_scope(&cx(), scope).await.expect("scope");
+    service
+        .create_scope(&cx(), scope, true)
+        .await
+        .expect("scope");
     let error = service
         .delete_class(&cx(), class.id, None)
         .await
@@ -594,7 +604,7 @@ async fn a_policy_range_outside_its_scope_is_refused() {
     let world = world().await;
     world
         .service
-        .create_scope(&cx(), new_scope(world.prefix))
+        .create_scope(&cx(), new_scope(world.prefix), true)
         .await
         .expect("scope");
     let error = world
@@ -630,7 +640,7 @@ async fn a_stale_if_match_is_answered_with_412() {
     let world = world().await;
     let (_, written) = world
         .service
-        .create_scope(&cx(), new_scope(world.prefix))
+        .create_scope(&cx(), new_scope(world.prefix), true)
         .await
         .expect("scope");
     let change = ScopeChange {
@@ -661,7 +671,7 @@ async fn the_utilization_counts_dynamic_reserved_leased_and_abandoned_addresses(
     let world = world().await;
     world
         .service
-        .create_scope(&cx(), new_scope(world.prefix))
+        .create_scope(&cx(), new_scope(world.prefix), true)
         .await
         .expect("scope");
     world
@@ -716,7 +726,7 @@ async fn a_reserved_client_gets_its_host_options_over_the_scope_and_server() {
     let world = world().await;
     let service = &world.service;
     service
-        .create_scope(&cx(), new_scope(world.prefix))
+        .create_scope(&cx(), new_scope(world.prefix), true)
         .await
         .expect("scope");
     let typed = |code: u16, last: u8| OptionInput {
@@ -807,7 +817,7 @@ async fn effective_options_find_a_marked_reservation() {
     let world = world().await;
     world
         .service
-        .create_scope(&cx(), new_scope(world.prefix))
+        .create_scope(&cx(), new_scope(world.prefix), true)
         .await
         .expect("scope");
     let view = world
@@ -859,7 +869,7 @@ async fn the_effective_view_shows_the_policies_a_client_matches() {
     let world = world().await;
     let service = &world.service;
     service
-        .create_scope(&cx(), new_scope(world.prefix))
+        .create_scope(&cx(), new_scope(world.prefix), true)
         .await
         .expect("scope");
     let (class, _) = service
@@ -1005,6 +1015,7 @@ async fn hardened_refuses_replace_at_the_write() {
                 ddns: Some(replace.clone()),
                 ..new_scope(world.prefix)
             },
+            true,
         )
         .await
         .expect_err("replace under Hardened");
@@ -1027,6 +1038,7 @@ async fn hardened_refuses_replace_at_the_write() {
                 ddns: Some(protect.clone()),
                 ..new_scope(world.prefix)
             },
+            true,
         )
         .await
         .expect("protect");
@@ -1098,6 +1110,7 @@ async fn hardened_refuses_replace_at_the_write() {
                 ddns: Some(replace),
                 ..new_scope(home.prefix)
             },
+            true,
         )
         .await
         .expect("replace under Home");
@@ -1663,7 +1676,7 @@ mod takeover_guards {
     async fn scoped_in(world: World) -> Scoped {
         let service = &world.service;
         service
-            .create_scope(&cx(), new_scope(world.prefix))
+            .create_scope(&cx(), new_scope(world.prefix), true)
             .await
             .expect("scope");
         let (exclusion, _) = service
@@ -2043,7 +2056,7 @@ mod takeover_guards {
         let (world, between) = between_world().await;
         world
             .service
-            .create_scope(&cx(), new_scope(world.prefix))
+            .create_scope(&cx(), new_scope(world.prefix), true)
             .await
             .expect("scope");
         let read = view(&world.store).await;
@@ -2471,7 +2484,7 @@ mod takeover_guards {
                     enabled,
                     ..new_scope(world.prefix)
                 };
-                let result = world.service.create_scope(&cx(), new).await;
+                let result = world.service.create_scope(&cx(), new, true).await;
                 assert_refused(result, hold, &format!("create_scope enabled {enabled:?}"));
                 assert_eq!(revision(&world.store), before, "{hold:?}: nothing written");
             }
@@ -2484,7 +2497,7 @@ mod takeover_guards {
         let world = world().await;
         world
             .service
-            .create_scope(&cx(), new_scope(world.prefix))
+            .create_scope(&cx(), new_scope(world.prefix), true)
             .await
             .expect("not held");
         for hold in Hold::GUARDED {
@@ -2493,7 +2506,7 @@ mod takeover_guards {
             hold.release(&world, job).await;
             let result = world
                 .service
-                .create_scope(&cx(), new_scope(world.prefix))
+                .create_scope(&cx(), new_scope(world.prefix), true)
                 .await;
             accepted(result.map(|_| ()), &format!("{hold:?} released"));
         }
@@ -2599,7 +2612,7 @@ mod takeover_guards {
             .expect("the prefix");
         let service = ConfigService::with_direct_jobs(Arc::clone(&store));
         if scoped {
-            (service.create_scope(&cx(), new_scope(prefix)).await).expect("the scope");
+            (service.create_scope(&cx(), new_scope(prefix), true).await).expect("the scope");
         }
         let world = World {
             store,
@@ -3547,7 +3560,10 @@ mod takeover_guards {
                     enabled,
                     ..new_scope(r.world.prefix)
                 };
-                let error = service.create_scope(&cx(), new).await.expect_err(kind);
+                let error = service
+                    .create_scope(&cx(), new, true)
+                    .await
+                    .expect_err(kind);
                 assert_overlap(error.coded(), CIDR, &format!("{kind} create {enabled:?}"));
             }
             assert_eq!(revision(&r.world.store), before, "{kind}: nothing written");
@@ -3555,7 +3571,10 @@ mod takeover_guards {
                 enabled: Some(false),
                 ..new_scope(r.world.prefix)
             };
-            service.create_scope(&cx(), off).await.expect("created off");
+            service
+                .create_scope(&cx(), off, true)
+                .await
+                .expect("created off");
             let on = || ScopeChange {
                 enabled: Some(true),
                 ..ScopeChange::default()
@@ -3610,7 +3629,7 @@ mod takeover_guards {
         let created = r
             .world
             .service
-            .create_scope(&cx(), new_scope(r.world.prefix))
+            .create_scope(&cx(), new_scope(r.world.prefix), true)
             .await;
         accepted(created.map(|_| ()), "create_scope on");
     }

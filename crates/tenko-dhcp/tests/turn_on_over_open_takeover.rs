@@ -144,7 +144,7 @@ async fn world(cidr: &str) -> World {
         .await)
         .expect("the other network");
     (config
-        .create_scope(&cx(), new_scope(own, Some(false)))
+        .create_scope(&cx(), new_scope(own, Some(false)), true)
         .await)
         .expect("the job's scope");
     World {
@@ -204,7 +204,7 @@ impl World {
 
     async fn create(&self, enabled: Option<bool>) -> Result<(), ConfigError> {
         let new = new_scope(self.other, enabled);
-        self.config.create_scope(&cx(), new).await.map(drop)
+        self.config.create_scope(&cx(), new, true).await.map(drop)
     }
 
     async fn update(&self, change: ScopeChange) -> Result<(), ConfigError> {

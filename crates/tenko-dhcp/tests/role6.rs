@@ -277,6 +277,7 @@ async fn network(
                 classes: Vec::new(),
                 description: None,
             },
+            true,
         )
         .await
         .expect("scope");

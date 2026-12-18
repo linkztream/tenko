@@ -134,6 +134,7 @@ async fn create_scope(config: &ConfigService, prefix: PrefixId) -> Revision {
                 classes: Vec::new(),
                 description: None,
             },
+            true,
         )
         .await
         .expect("scope")

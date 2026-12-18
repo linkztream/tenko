@@ -446,7 +446,7 @@ async fn a_run_prepares_its_plan_scope_switched_off() {
     let theirs = run
         .person_prefix("198.51.100.0/24", PrefixRole::Network)
         .await;
-    let made = config.create_scope(&person, new_scope(theirs));
+    let made = config.create_scope(&person, new_scope(theirs), true);
     made.await.expect("a person's scope");
     let server =
         config.set_option_set(&person, OptionOwner::Server, vec![dns_option()], None, true);
@@ -1160,7 +1160,7 @@ async fn a_prepare_never_takes_or_overlaps_what_a_person_made() {
         .await
         .expect("deleted");
     config
-        .create_scope(&person, new_scope(prefix))
+        .create_scope(&person, new_scope(prefix), true)
         .await
         .expect("theirs");
     let before = run.revision();

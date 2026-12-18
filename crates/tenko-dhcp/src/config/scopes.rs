@@ -428,19 +428,22 @@ impl ConfigService {
         .ok_or_else(|| scope_not_found(prefix))
     }
 
-    /// Creates the scope of a prefix.
+    /// Creates the scope of a prefix. `everywhere`: as for
+    /// [`ConfigService::create_scope_with`].
     ///
     /// # Errors
     ///
     /// `ipam.not_found` for a missing prefix, `dhcp.scope.exists`, `dhcp.scope.not_network`,
     /// `dhcp.scope.invalid`, `dhcp.lease_times.invalid`, `dhcp.ddns.invalid`,
-    /// `dhcp.shared_network.not_found`, `dhcp.class.not_found`, or a store or job error.
+    /// `dhcp.shared_network.not_found`, `dhcp.class.not_found`, 403 `auth.out_of_scope` for
+    /// a scope only a caller `everywhere` may create, or a store or job error.
     pub async fn create_scope(
         &self,
         cx: &RequestCtx,
         new: NewScope,
+        everywhere: bool,
     ) -> ConfigResult<(Scope, Written)> {
-        self.create_scope_with(cx, new, &[], true).await
+        self.create_scope_with(cx, new, &[], everywhere).await
     }
 
     /// Creates the scope of a prefix with its exclusion ranges (`first`, `last`) in one

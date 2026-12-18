@@ -250,11 +250,11 @@ async fn lab_spaced(spacing: Duration) -> Lab {
     .await;
     let scope4 = network(&store, vrf, "192.0.2.0/24", ("192.0.2.100", "192.0.2.199")).await;
     config
-        .create_scope(&cx(), new_scope(scope6, true, ids[0]))
+        .create_scope(&cx(), new_scope(scope6, true, ids[0]), true)
         .await
         .expect("the DHCPv6 scope");
     config
-        .create_scope(&cx(), new_scope(scope4, false, ids[0]))
+        .create_scope(&cx(), new_scope(scope4, false, ids[0]), true)
         .await
         .expect("the DHCPv4 scope");
     let profile = Arc::new(Mutex::new(DdnsProfile::HOME));

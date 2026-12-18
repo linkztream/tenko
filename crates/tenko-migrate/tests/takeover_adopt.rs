@@ -323,6 +323,7 @@ impl Lab {
                     description: None,
                     v6: None,
                 },
+                true,
             )
             .await
             .expect("scope");

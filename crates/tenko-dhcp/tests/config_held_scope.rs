@@ -232,7 +232,7 @@ async fn world() -> World {
         description: None,
         v6: None,
     };
-    (config.create_scope(&cx(), scope).await).expect("the scope");
+    (config.create_scope(&cx(), scope, true).await).expect("the scope");
     let change = PoolChange {
         classes: Vec::new(),
         lease: Some(LeaseTimes::fixed(600)),

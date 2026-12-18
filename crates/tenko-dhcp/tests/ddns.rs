@@ -249,6 +249,7 @@ async fn lab_with(
                 classes: Vec::new(),
                 description: None,
             },
+            true,
         )
         .await
         .expect("scope");
