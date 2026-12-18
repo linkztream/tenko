@@ -18,7 +18,7 @@ use axum::{
 };
 use tenko_auth::authz::anywhere;
 use tenko_core::{
-    Action, CodedError, ObjectKind, ObjectRef, Timestamp,
+    Action, CodedError, JobId, ObjectKind, ObjectRef, Timestamp,
     dns::{DnssecKeyMeta, RecordData, ZoneId},
 };
 use tenko_dns::{
@@ -182,7 +182,11 @@ pub(super) async fn start_dns_key_rollover(
                    or CSK rollover once the parent has served the new DS for at least the TTL of \
                    the old DS records; while that rollover rolls back, it completes the step's \
                    undo task instead, once the new DS is removed from the parent if the new key \
-                   is not active, or kept there if it is. The jobs route completes both too for a caller \
+                   is not active, or kept there if it is. When more than one job of the zone \
+                   waits for its parent (a rollover started while an earlier one's undo task \
+                   waits), it completes none and answers 409 naming the jobs: complete the one \
+                   meant with `POST /api/v1/jobs/{id}/steps/{index}/complete`. \
+                   The jobs route completes both too for a caller \
                    with `dns.keys` and refuses them to anyone else (`jobs.step.reserved`). \
                    The body is empty or `{\"note\": \"...\"}`, \
                    kept in the job's transition log and its audit record.",
@@ -198,7 +202,7 @@ pub(super) async fn start_dns_key_rollover(
         (status = 401, description = "No valid session or token", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 403, description = "The principal lacks the scope `dns.keys`", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 404, description = "No such zone (`dns.zone.not_found`)", body = ProblemDetails, content_type = "application/problem+json"),
-        (status = 409, description = "No rollover of the zone waits for its parent (`jobs.step.not_waiting`), or the step stopped waiting during the request (`jobs.invalid_transition`)", body = ProblemDetails, content_type = "application/problem+json"),
+        (status = 409, description = "No rollover of the zone waits for its parent (`jobs.step.not_waiting`), more than one job of the zone waits for it (`dns.dnssec.rollover_running`, `params.jobs` the jobs; nothing is completed), or the step stopped waiting during the request (`jobs.invalid_transition`)", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 501, description = "The job engine does not run on this node (`sys.not_implemented`)", body = ProblemDetails, content_type = "application/problem+json")
     )
 )]
@@ -238,9 +242,13 @@ pub(super) async fn confirm_dns_parent_ds(
     let candidates = rollover
         .into_iter()
         .chain(rolling_back.items.into_iter().map(|job| job.id));
-    // The job and its waiting parent step; the engine checks both again when it writes.
-    let mut waiting = None;
+    // The jobs and their waiting parent steps; the engine checks both again when it writes.
+    let mut waiting: Vec<(JobId, u16)> = Vec::new();
     for candidate in candidates {
+        // The named rollover is listed again while its publish step is not undone yet.
+        if waiting.iter().any(|(job, _)| *job == candidate) {
+            continue;
+        }
         let job = match engine.job(candidate).await {
             Ok(job) => job,
             Err(JobError::NotFound(_)) => continue,
@@ -253,19 +261,46 @@ pub(super) async fn confirm_dns_parent_ds(
             step.kind == DNSSEC_PARENT && matches!(step.state, StepState::WaitingForManual { .. })
         });
         if let Some(index) = index.and_then(|index| u16::try_from(index).ok()) {
-            waiting = Some((job.id, index));
-            break;
+            waiting.push((job.id, index));
         }
     }
-    let Some((job, index)) = waiting else {
-        return Err(ApiError::from_coded_error(
-            CodedError::new(
-                "jobs.step.not_waiting",
-                409,
-                format!("no key rollover of zone {} waits for its parent", zone.name),
-            )
-            .with_param("zone", zone.name.as_str()),
-        ));
+    let (job, index) = match waiting.as_slice() {
+        [] => {
+            return Err(ApiError::from_coded_error(
+                CodedError::new(
+                    "jobs.step.not_waiting",
+                    409,
+                    format!("no key rollover of zone {} waits for its parent", zone.name),
+                )
+                .with_param("zone", zone.name.as_str()),
+            ));
+        }
+        [one] => *one,
+        // A rollover started while an earlier one's undo waits: a confirm cannot tell which
+        // DS change at the parent it is for, so the person completes the one meant by its job.
+        many => {
+            let routes: Vec<String> = many
+                .iter()
+                .map(|(job, index)| format!("POST {API_BASE}/jobs/{job}/steps/{index}/complete"))
+                .collect();
+            let jobs: Vec<String> = many.iter().map(|(job, _)| job.to_string()).collect();
+            return Err(ApiError::from_coded_error(
+                CodedError::new(
+                    tenko_core::dns::codes::DNSSEC_ROLLOVER_RUNNING,
+                    409,
+                    format!(
+                        "{} key rollover jobs of zone {} wait for its parent: {}; complete the \
+                         one meant through the jobs route: {}",
+                        many.len(),
+                        zone.name,
+                        jobs.join(", "),
+                        routes.join(", ")
+                    ),
+                )
+                .with_param("zone", zone.name.as_str())
+                .with_param("jobs", jobs.join(",")),
+            ));
+        }
     };
     complete_parent(&engine, job, index, request.note, &cx)
         .await

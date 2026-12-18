@@ -2764,7 +2764,7 @@ export interface paths {
         put?: never;
         /**
          * Confirm the DS at the parent for a key rollover
-         * @description Scope: `dns.keys`. Completes the step `dns.dnssec.parent` of the zone's KSK or CSK rollover once the parent has served the new DS for at least the TTL of the old DS records; while that rollover rolls back, it completes the step's undo task instead, once the new DS is removed from the parent if the new key is not active, or kept there if it is. The jobs route completes both too for a caller with `dns.keys` and refuses them to anyone else (`jobs.step.reserved`). The body is empty or `{"note": "..."}`, kept in the job's transition log and its audit record.
+         * @description Scope: `dns.keys`. Completes the step `dns.dnssec.parent` of the zone's KSK or CSK rollover once the parent has served the new DS for at least the TTL of the old DS records; while that rollover rolls back, it completes the step's undo task instead, once the new DS is removed from the parent if the new key is not active, or kept there if it is. When more than one job of the zone waits for its parent (a rollover started while an earlier one's undo task waits), it completes none and answers 409 naming the jobs: complete the one meant with `POST /api/v1/jobs/{id}/steps/{index}/complete`. The jobs route completes both too for a caller with `dns.keys` and refuses them to anyone else (`jobs.step.reserved`). The body is empty or `{"note": "..."}`, kept in the job's transition log and its audit record.
          */
         post: operations["confirm_dns_parent_ds"];
         delete?: never;
@@ -40926,7 +40926,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
-            /** @description No rollover of the zone waits for its parent (`jobs.step.not_waiting`), or the step stopped waiting during the request (`jobs.invalid_transition`) */
+            /** @description No rollover of the zone waits for its parent (`jobs.step.not_waiting`), more than one job of the zone waits for it (`dns.dnssec.rollover_running`, `params.jobs` the jobs; nothing is completed), or the step stopped waiting during the request (`jobs.invalid_transition`) */
             409: {
                 headers: {
                     [name: string]: unknown;

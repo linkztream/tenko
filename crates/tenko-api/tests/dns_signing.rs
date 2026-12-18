@@ -875,6 +875,122 @@ async fn the_confirm_route_completes_the_undo_task_of_a_real_rollover_that_rolls
         .assert_problem(409, "jobs.step.not_waiting");
 }
 
+/// Starts a real CSK rollover of zone `id` through the router and drives it to the parent step.
+async fn waiting_csk_rollover(lab: &Lab, router: &Router, id: &str) -> JobId {
+    let started = send(
+        router,
+        "POST",
+        &format!("/dns/zones/{id}/dnssec/rollover"),
+        Some(json!({"role": "csk"})),
+    )
+    .await;
+    assert_eq!(started.status, StatusCode::ACCEPTED, "{}", started.body);
+    let job: JobId = started.body["job_id"]
+        .as_str()
+        .expect("job id")
+        .parse()
+        .expect("a job id");
+    let waiting = lab.engine.drive_once(job).await.expect("drive");
+    assert_eq!(waiting.state, JobState::Waiting, "{waiting:?}");
+    job
+}
+
+/// Cancels `job` and drives it until its parent undo task waits.
+async fn rolling_back(lab: &Lab, job: JobId) {
+    let cx = tenko_core::RequestCtx::system(SystemComponent::Api);
+    lab.engine.cancel(job, &cx).await.expect("cancel");
+    let rolling = lab.engine.drive_once(job).await.expect("drive");
+    assert_eq!(rolling.state, JobState::RollingBack, "{rolling:?}");
+}
+
+/// The undo of a rollover's publish step frees the zone while the undo task of its parent step
+/// waits, so a second rollover starts. With two of the zone's jobs waiting for the parent (the
+/// named rollover and one that rolls back, then two that roll back) the confirm route completes
+/// neither: 409 `dns.dnssec.rollover_running` naming both jobs and the jobs route; a principal
+/// without `dns.keys` gets 403 and no job id. Once one is completed through the jobs route the
+/// confirm route completes the other. A rollover of another zone that rolls back stays as it
+/// was throughout.
+#[tokio::test]
+async fn the_confirm_route_refuses_to_choose_between_two_waiting_rollovers() {
+    let lab = Lab::rolling();
+    let administrator = lab.router(&Rights::new(true));
+    let operator = lab.router(&Rights::new(false));
+    let mut zones = Vec::new();
+    for apex in ["example.test", "other.example.test"] {
+        let mut body = zone_body(apex);
+        body["soa"]["ttl"] = json!(1);
+        body["soa"]["minimum"] = json!(1);
+        body["dnssec"] = json!({"mode": "online", "algorithm": "ecdsa_p256_sha256", "csk": true});
+        let (id, _) = create(&administrator, body).await;
+        lab.sign(id.parse().expect("zone id"), apex).await;
+        zones.push(id);
+    }
+    let (id, other) = (zones[0].clone(), zones[1].clone());
+    let elsewhere = waiting_csk_rollover(&lab, &administrator, &other).await;
+    rolling_back(&lab, elsewhere).await;
+
+    let first = waiting_csk_rollover(&lab, &administrator, &id).await;
+    rolling_back(&lab, first).await;
+    // The zone names no rollover now, so a second one starts while the first one's undo waits.
+    let second = waiting_csk_rollover(&lab, &administrator, &id).await;
+
+    let confirm = format!("/dns/zones/{id}/dnssec/rollover/confirm");
+    for named in [true, false] {
+        if !named {
+            rolling_back(&lab, second).await;
+        }
+        let refused = send(&operator, "POST", &confirm, None).await;
+        refused.assert_problem(403, "auth.forbidden");
+        let text = refused.body.to_string();
+        assert!(
+            !text.contains(&first.to_string()) && !text.contains(&second.to_string()),
+            "{text}"
+        );
+        let reply = send(&administrator, "POST", &confirm, None).await;
+        reply.assert_problem(409, "dns.dnssec.rollover_running");
+        let detail = reply.body["detail"].as_str().expect("detail");
+        for job in [first, second] {
+            assert!(detail.contains(&job.to_string()), "{detail}");
+        }
+        assert!(detail.contains("/jobs/"), "{detail}");
+        assert_eq!(lab.job_state(first).await, JobState::RollingBack);
+        let second_state = if named {
+            JobState::Waiting
+        } else {
+            JobState::RollingBack
+        };
+        assert_eq!(lab.job_state(second).await, second_state);
+        assert_eq!(lab.job_state(elsewhere).await, JobState::RollingBack);
+    }
+
+    // The parent step is the third: publish, wait, parent.
+    send(
+        &administrator,
+        "POST",
+        &format!("/jobs/{first}/steps/2/complete"),
+        None,
+    )
+    .await
+    .assert_ok();
+    let ended = lab.engine.drive_once(first).await.expect("drive");
+    assert_eq!(ended.state, JobState::Canceled, "{ended:?}");
+    let reply = send(&administrator, "POST", &confirm, None).await;
+    reply.assert_ok();
+    assert_eq!(reply.body["id"], second.to_string());
+    let ended = lab.engine.drive_once(second).await.expect("drive");
+    assert_eq!(ended.state, JobState::Canceled, "{ended:?}");
+    assert_eq!(lab.job_state(elsewhere).await, JobState::RollingBack);
+    let reply = send(
+        &administrator,
+        "POST",
+        &format!("/dns/zones/{other}/dnssec/rollover/confirm"),
+        None,
+    )
+    .await;
+    reply.assert_ok();
+    assert_eq!(reply.body["id"], elsewhere.to_string());
+}
+
 /// The signing state shows the rollover job it stores, also one that is gone: that name
 /// refuses a new rollover.
 #[tokio::test]
