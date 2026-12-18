@@ -563,9 +563,10 @@ systemctl daemon-reload && systemctl enable --now tenko
 ```
 
 **What the service may execute.** Every path the service can write is mounted noexec for it
-(`NoExecPaths=`), so nothing the `tenko` account writes there (the store, the logs, `/tmp`,
-the rest of the data directory) can be executed by the service, even by an attacker who
-controls the account. The rest of the system is read-only for the service
+(`NoExecPaths=`), so the service does not execute a file the `tenko` account writes there
+(the store, the logs, `/tmp`, the rest of the data directory). This keeps a stray file from
+running as a program. It does not stop an attacker who controls the account, who can write
+the two executable directories below. The rest of the system is read-only for the service
 (`ProtectSystem=strict`) and stays executable: the system programs the service starts (`ip` and `ping` for the probe role, `systemd-creds`
 for the key providers that seal, the interpreter of an installed plugin). Two directories of
 the data directory are the exceptions (`ExecPaths=`):
@@ -575,7 +576,7 @@ the data directory are the exceptions (`ExecPaths=`):
 | `/var/lib/tenko` (the data directory) | the service | no |
 | `/var/log/tenko`, `/tmp`, `/var/tmp` (private to the service) | the service | no (`/dev/shm`, `/run` and `/proc` are noexec already) |
 | `/var/lib/tenko/updates` | the service (the update layout, [../docs/upgrades.md](../docs/upgrades.md) section 9) | yes: `current`, which `ExecStart=` runs, and the new version that an update's dry run starts from `updates/<version>/` |
-| `/var/lib/tenko/plugins` | an administrator ([../docs/plugins.md](../docs/plugins.md) section 10) | yes: installed plugins. This row goes when plugins run in a unit of their own ([../docs/adr/0032-plugins-as-processes.md](../docs/adr/0032-plugins-as-processes.md)) |
+| `/var/lib/tenko/plugins` | an administrator, as the service account ([../docs/plugins.md](../docs/plugins.md) section 10) | yes: installed plugins. This row goes when plugins run in a unit of their own ([../docs/adr/0032-plugins-as-processes.md](../docs/adr/0032-plugins-as-processes.md)) |
 
 The two exceptions start with `-`, because the layout and the plugin directory may not exist
 yet. With `--data-dir`, the installer's drop-in `data-dir.conf` adds that directory to
@@ -585,6 +586,13 @@ temporary directories keep exec, and an exception for `/usr` makes `/usr` writab
 `systemd/check-hardening.sh` asserts both lists, that every path a drop-in makes writable is
 noexec, and the unit's other settings that keep the account in its place (`User=tenko`, no
 `+` or `!` command prefix, `ReadWritePaths=`, `PrivateIPC=yes`), besides the exposure score.
+
+**Plugins.** A plugin is trusted like Tenko itself. Install only plugins whose source you
+trust: Tenko does not sign or check them. An installed plugin runs as the `tenko` account,
+with no sandbox of its own. The protocol hands it only the secrets of its own connector, per
+call, but the plugin can read and write what the account can, the store and the key that
+protects the vault included. Copy a plugin in as the account, never as root
+([../docs/plugins.md](../docs/plugins.md) section 10).
 
 **The memory cap.** `install.sh` writes the drop-in `tenko.service.d/memory.conf` with
 `MemoryMax=` and `MemoryHigh=` for the roles the machine is prepared for, so that a process

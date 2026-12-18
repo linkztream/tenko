@@ -682,7 +682,7 @@ Within major version 1 every change is additive. New fields take new numbers. No
 
 ## 7. Secrets
 
-A plugin never reads Tenko's vault. The rules:
+The protocol never hands Tenko's vault to a plugin: the host gives a plugin the secrets of its own connector instance, per call, and nothing else. This is a rule of the protocol, not a wall around the plugin. A plugin runs as Tenko's own account and can read what that account can read, the store and the key that protects the vault included (section 12). The rules:
 
 - **Declared purposes only.** The manifest lists the purposes a plugin may receive (`secrets`, section 5). The host injects nothing else.
 - **The host resolves and injects.** An instance's settings do not hold secrets; the operator stores them in the vault and the instance refers to them. The host resolves the references and puts the values into the `CallContext` of each call that needs them (`Check`, `Poll`, `HandleWebhook`, `Topology`, `Plan`, `Apply`, `Revert`, `Read`). `Ping` and `Shutdown` carry no context and no secrets. The host wipes the values after the call.
@@ -704,7 +704,7 @@ A plugin logs to standard error, one event per line. The host forwards standard 
 
 ## 9. Supervision
 
-The host supervises every running plugin. A plugin failure is a status of the connector instance; it never reaches the API or the data plane. Every change of that status, and of the remote health that `Check` reports, is announced as an event of the `connectors` topic that names the instance (`kind` `connect.health`, no revision), so the web UI follows it without a reload.
+The host supervises every running plugin. A crash, a hang or a failed start of a plugin is a status of the connector instance; the host does not pass it on to the API or the data plane. The host sets no limit of its own on a plugin's memory or processor time: a plugin shares the limits of Tenko's service (section 12). Every change of that status, and of the remote health that `Check` reports, is announced as an event of the `connectors` topic that names the instance (`kind` `connect.health`, no revision), so the web UI follows it without a reload.
 
 | Policy | Default |
 |---|---|
@@ -751,7 +751,19 @@ There are two kinds of plugins.
   bin/printer-inventory
 ```
 
-The directory holds `plugin.json` and every file the entry names. The host validates the manifest and the entry before every start (section 5): the files exist, stay inside the directory and, on Unix, the executable has an execute bit. There is no installer yet: an operator copies the directory from a source they trust. Installing signed packages from a plugin hub (`tenko plugin install <name>`) is a Phase 5 item (CONN-21).
+The directory holds `plugin.json` and every file the entry names. The host validates the manifest and the entry before every start (section 5): the files exist, stay inside the directory and, on Unix, the executable has an execute bit. There is no installer yet: an operator copies the directory from a source they trust. Installing signed packages from a plugin hub (`tenko plugin install <name>`) is a Phase 5 item (CONN-21). A plugin is trusted like Tenko itself (section 12): Tenko does not sign or check it.
+
+The copy is made as the service account, never as root. The plugin directory lies inside the data directory, which the account can write, and root must not write there or follow a link there ([ADR 0023](adr/0023-no-root-after-installation.md), I2). On a node installed by `deploy/install.sh`, as root:
+
+```
+d="$(mktemp -d)" && chmod 0711 "$d"
+cp -R printer-inventory "$d/" && chmod -R u=rwX,go=rX "$d/printer-inventory"
+setsid -w runuser -u tenko -- mkdir -p /var/lib/tenko/plugins </dev/null
+setsid -w runuser -u tenko -- cp -R "$d/printer-inventory" /var/lib/tenko/plugins/ </dev/null
+rm -rf "$d"
+```
+
+Root writes only its own temporary directory; the account reads the copy there and writes the plugin directory. To replace a plugin, first remove its old directory the same way, as the account (`setsid -w runuser -u tenko -- rm -rf /var/lib/tenko/plugins/printer-inventory </dev/null`). With another data directory, use its `plugins` directory. On Windows, writing into the data directory as the service account by hand is not built yet, and an elevated prompt must not write there ([upgrades.md](upgrades.md) section 9.7): an installed plugin waits for the installer there. The bundled plugins need no copy.
 
 `tenko plugin list` shows the bundled plugins and the installed ones with a summary of each manifest. It takes `--config <file>` (or `TENKO_CONFIG`) and `--data-dir <path>` to find the installed plugins, `--plugins-dir <path>` to name the plugin directory directly, and `--json` to print JSON instead of a table. Operators create connector instances in the web UI or through the REST API: they pick a plugin, fill in the form that the UI generates from the settings schema, and refer to vault entries for the secrets.
 
@@ -801,13 +813,15 @@ The checks that reach the remote system are `check` and `capability.<name>`. Wit
 
 ## 12. Security expectations
 
-Plugins run with Tenko's identity on the host. A plugin can read the files that Tenko's account can read, and it reaches every network that the host reaches. This is recorded as risk R16 in the [Phase 1 execution plan](plans/phase-1-execution.md). The expectations are these.
+A plugin is trusted like Tenko itself. Install only plugins whose source you trust: Tenko does not sign or check them.
+
+Plugins run with Tenko's identity on the host. A plugin runs as Tenko's own operating-system account, with no sandbox of its own, and it reaches every network that the host reaches. It can read and write what that account can, the store and the key that protects the vault included, so the secrets of every connector are within its reach, not only those the host hands it. This is recorded as risk R16 in the [Phase 1 execution plan](plans/phase-1-execution.md). The expectations are these.
 
 **What a plugin author owes the operator:**
 
 - Install and publish plugins from trusted sources only.
 - Contact only the network targets the manifest declares. Add a target to the manifest before you add a connection to the code.
-- Keep nothing on disk but temporary files, and remove them. Persistent state belongs to Tenko; carry it in cursors. Under the shipped systemd unit every path the service can write is mounted `noexec` except the update layout and `<data_dir>/plugins`, so a plugin cannot execute a file it wrote elsewhere, in `/tmp` for example.
+- Keep nothing on disk but temporary files, and remove them. Persistent state belongs to Tenko; carry it in cursors. Under the shipped systemd unit every path the service can write is mounted `noexec` except the update layout and `<data_dir>/plugins`, so the service does not execute a file written elsewhere, in `/tmp` for example. This keeps a stray file from running as a program; it does not contain a plugin, which runs as the same account and can write the two executable directories.
 - Never weaken TLS verification silently. If you offer a setting to turn certificate verification off, make it explicit, default to verifying, and say in the `Check` detail when it is off. Honor the certificate locations the host passes (`SSL_CERT_FILE`, `SSL_CERT_DIR`).
 - Never put secrets in settings, logs, status messages or answers (section 7).
 - Treat everything the remote system returns as untrusted input: bound sizes, tolerate missing and unexpected members, and do not pass it to a shell, a file path or a query unescaped.
@@ -824,6 +838,7 @@ Plugins run with Tenko's identity on the host. A plugin can read the files that 
 **What the host does not enforce today:**
 
 - Network targets are declarations shown to the operator. The host does not block other connections.
+- No limit per plugin on memory, processor time or open files. A plugin shares the limits of Tenko's service, such as the memory cap of the systemd unit.
 - There is no sandbox. The plugin process has the operating system rights of the Tenko account.
 - Plugins are not signed. Trust comes from where the operator got the directory.
 
