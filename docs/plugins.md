@@ -757,13 +757,13 @@ The copy is made as the service account, never as root. The plugin directory lie
 
 ```
 d="$(mktemp -d)" && chmod 0711 "$d"
-cp -R printer-inventory "$d/" && chmod -R u=rwX,go=rX "$d/printer-inventory"
+cp -R /path/to/printer-inventory "$d/" && chmod -R u=rwX,go=rX "$d/printer-inventory"
 setsid -w runuser -u tenko -- mkdir -p /var/lib/tenko/plugins </dev/null
 setsid -w runuser -u tenko -- cp -R "$d/printer-inventory" /var/lib/tenko/plugins/ </dev/null
 rm -rf "$d"
 ```
 
-Root writes only its own temporary directory; the account reads the copy there and writes the plugin directory. To replace a plugin, first remove its old directory the same way, as the account (`setsid -w runuser -u tenko -- rm -rf /var/lib/tenko/plugins/printer-inventory </dev/null`). With another data directory, use its `plugins` directory. On Windows, writing into the data directory as the service account by hand is not built yet, and an elevated prompt must not write there ([upgrades.md](upgrades.md) section 9.7): an installed plugin waits for the installer there. The bundled plugins need no copy.
+Root writes only its own temporary directory; the account reads the copy there and writes the plugin directory. Restart the service once (`systemctl restart tenko`) after the first plugin is installed: the unit lets the service execute files in the plugin directory only when that directory existed at the start of the service. The copy is readable by every local user, so keep secrets out of the plugin directory; a connector's secrets belong in Tenko (section 7). To replace a plugin, first remove its old directory the same way, as the account (`setsid -w runuser -u tenko -- rm -rf /var/lib/tenko/plugins/printer-inventory </dev/null`). With another data directory, use its `plugins` directory. On Windows, writing into the data directory as the service account by hand is not built yet, and an elevated prompt must not write there ([upgrades.md](upgrades.md) section 9.7): an installed plugin waits for the installer there. The bundled plugins need no copy.
 
 `tenko plugin list` shows the bundled plugins and the installed ones with a summary of each manifest. It takes `--config <file>` (or `TENKO_CONFIG`) and `--data-dir <path>` to find the installed plugins, `--plugins-dir <path>` to name the plugin directory directly, and `--json` to print JSON instead of a table. Operators create connector instances in the web UI or through the REST API: they pick a plugin, fill in the form that the UI generates from the settings schema, and refer to vault entries for the secrets.
 
