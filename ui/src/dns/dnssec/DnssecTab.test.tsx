@@ -4,9 +4,10 @@
 // without the DNS service.
 import { fireEvent, render, screen, waitFor, within } from "@solidjs/testing-library";
 import { createSignal } from "solid-js";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { api } from "../../api/client";
-import { db } from "../../api/mock/db";
+import { EventStream, events } from "../../api/events";
+import { db, subscribeEvents } from "../../api/mock/db";
 import { DNS_IDS } from "../../api/mock/dns-model";
 import { dnssecState, dnsState } from "../../api/mock/routes-dns";
 import type { JobDetail } from "../../api/types";
@@ -64,6 +65,41 @@ function confirmPart(loaded: JobDetail) {
   const [job, setJob] = createSignal<JobDetail | null>(loaded);
   render(() => <ParentConfirm job={job()} onDone={() => undefined} />);
   return { job, setJob };
+}
+
+/**
+ * Delivers the mock API's events to the views as production does: the tab's stream is a real
+ * EventStream over a stand-in EventSource that carries each event with its revision, so a view
+ * gets only the events after the revision it read at. Stopped when the test ends.
+ */
+function streamMockEvents() {
+  let listeners = new Map<string, ((event: Event) => void)[]>();
+  class Source {
+    onopen: ((event: Event) => void) | null = null;
+    onerror: ((event: Event) => void) | null = null;
+    constructor() {
+      listeners = new Map();
+    }
+    addEventListener(type: string, fn: (event: Event) => void) {
+      listeners.set(type, [...(listeners.get(type) ?? []), fn]);
+    }
+    close() {
+      return undefined;
+    }
+  }
+  const stream = new EventStream({ createEventSource: () => new Source() as unknown as EventSource, sessionActs: () => Promise.resolve(true) });
+  vi.spyOn(events, "subscribe").mockImplementation((topic, handler, since) => stream.subscribe(topic, handler, since));
+  vi.spyOn(events, "onReset").mockImplementation((topic, handler) => stream.onReset(topic, handler));
+  vi.spyOn(events, "resumeFrom").mockImplementation((revision) => stream.resumeFrom(revision));
+  stream.start();
+  const stop = subscribeEvents((mock) => {
+    const event = new MessageEvent(mock.topic, { data: JSON.stringify(mock.data), lastEventId: mock.id === null ? "" : String(mock.id) });
+    for (const fn of listeners.get(mock.topic) ?? []) fn(event);
+  });
+  onTestFinished(() => {
+    stop();
+    stream.stop();
+  });
 }
 
 describe("the DNSSEC tab", () => {
@@ -168,6 +204,24 @@ describe("the DNSSEC tab", () => {
     expect(post.mock.calls.map(([path, init]) => [path, (init as { path?: unknown }).path])).toEqual([
       ["/api/v1/jobs/{id}/steps/{index}/complete", { id: job, index: 2 }],
     ]);
+  });
+
+  it("reloads on a stream event and sends nothing when the shown rollover was canceled elsewhere", async () => {
+    streamMockEvents();
+    open();
+    await enable();
+    fireEvent.click(screen.getByTestId("dnssec-roll-ksk"));
+    fireEvent.click(await screen.findByTestId("dnssec-parent-confirm"));
+    const dialog = await screen.findByTestId("dialog-parent-ds");
+    const job = dnssecState().get(ZONE)?.rollover_job ?? "";
+    // Someone else cancels the rollover: the tab learns of it only from the `jobs` event.
+    await api.post("/api/v1/jobs/{id}/cancel", { path: { id: job } });
+    await waitFor(() => expect(screen.getByTestId("dnssec-parent").dataset.waits).toBe("undo"));
+    const post = vi.spyOn(api, "post");
+    fireEvent.click(within(dialog).getByTestId("confirm-ok"));
+    await waitFor(() => expect(screen.queryByTestId("dialog-parent-ds")).toBeNull());
+    expect(post).not.toHaveBeenCalled();
+    expect((await api.get("/api/v1/jobs/{id}", { path: { id: job } })).job.state).toBe("rolling_back");
   });
 
   it("sends nothing when the loaded job is another rollover by the time the person confirms", async () => {

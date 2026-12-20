@@ -374,7 +374,8 @@ export function DnssecTab(props: { zone: Zone; onSaved: (zone: Zone) => void }) 
       const job = status.rollover_job
         ? await api.get("/api/v1/jobs/{id}", { path: { id: status.rollover_job }, signal }).catch(() => null)
         : null;
-      return { value: { status, job }, revision: Date.now() };
+      // No revision: the two reads have no common one, so every relevant event reloads.
+      return { value: { status, job } };
     },
   });
   const status = () => latest(query)?.status;
