@@ -3354,6 +3354,7 @@ export type MessageKey =
   | "dns.dnssec.parent_ask_body_undo"
   | "dns.dnssec.parent_ask_title"
   | "dns.dnssec.parent_ask_title_undo"
+  | "dns.dnssec.parent_changed"
   | "dns.dnssec.parent_confirm"
   | "dns.dnssec.parent_confirm_undo"
   | "dns.dnssec.parent_confirmed"
@@ -13870,6 +13871,7 @@ export const messageKeys: readonly MessageKey[] = [
   "dns.dnssec.parent_ask_body_undo",
   "dns.dnssec.parent_ask_title",
   "dns.dnssec.parent_ask_title_undo",
+  "dns.dnssec.parent_changed",
   "dns.dnssec.parent_confirm",
   "dns.dnssec.parent_confirm_undo",
   "dns.dnssec.parent_confirmed",

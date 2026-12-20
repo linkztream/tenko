@@ -5,7 +5,7 @@
 // `dns.keys`. The health findings of the zone (OPS-09) show as warnings. The state follows the
 // `dns` topic (the signer writes the zone's rows) and the `jobs` topic (the rollover's steps).
 import { A } from "@solidjs/router";
-import { createSignal, For, Show, untrack } from "solid-js";
+import { createEffect, createSignal, For, Show, untrack } from "solid-js";
 import { api } from "../../api/client";
 import { createLiveQuery, latest } from "../../api/live";
 import type { JobDetail } from "../../api/types";
@@ -240,12 +240,17 @@ export function ParentConfirm(props: { job: JobDetail | null; onDone: () => void
   const [asked, setAsked] = createSignal<ParentTask | null>(null);
   const [note, setNote] = createSignal("");
   const task = () => parentTask(props.job);
+  // A dialog whose task went away is gone: it must not come back by itself with another task.
+  createEffect(() => {
+    if (task() === null) setAsked(null);
+  });
   const over = () => noteBytes(note()) > MAX_NOTE_BYTES;
   const confirm = async () => {
     const bound = asked();
     if (busy() || !mayKeys() || bound === null) return;
     if (!sameTask(bound, task())) {
       setAsked(null);
+      toast({ kind: "info", title: t("dns.dnssec.parent_changed") });
       return;
     }
     setBusy(true);

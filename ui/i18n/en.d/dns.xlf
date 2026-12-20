@@ -2472,6 +2472,10 @@
       <unit id="dns.dnssec.parent_failed">
         <segment><source>The confirmation failed</source></segment>
       </unit>
+      <unit id="dns.dnssec.parent_changed">
+        <notes><note category="description">Toast when the confirm dialog of the DS at the parent closes without sending, because the job or its waiting step changed while the dialog was open.</note></notes>
+        <segment><source>The task changed before you confirmed. Look at the job again.</source></segment>
+      </unit>
       <unit id="dns.dnssec.cancel_no_right">
         <notes><note category="description">Why the button that cancels a key rollover's job is disabled.</note></notes>
         <segment><source>Only a person with the right to manage DNS keys, such as an administrator, can cancel a key rollover.</source></segment>

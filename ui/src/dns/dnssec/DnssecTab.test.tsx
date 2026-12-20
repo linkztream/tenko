@@ -16,6 +16,7 @@ import { renderRoute } from "../../app/testing/render";
 import { signInAlex } from "../../auth/account/testkit";
 import { signInWithRoles } from "../../auth/scope-testkit";
 import { setSessionForTest } from "../../auth/session";
+import { Toasts } from "../../components/toast";
 import { setLocale } from "../../i18n";
 import { dnsNotBuilt } from "../testkit";
 import ZonePage from "../ZonePage";
@@ -23,6 +24,8 @@ import { dsLines, savePolicy, startRollover } from "./api";
 import { ParentConfirm } from "./DnssecTab";
 
 const ZONE = DNS_IDS.zone.example;
+/** The toast that tells why the dialog closed without sending. */
+const CHANGED = "The task changed before you confirmed. Look at the job again.";
 
 beforeEach(async () => {
   await signInAlex();
@@ -60,10 +63,15 @@ async function waitingKskRollover(): Promise<JobDetail> {
   return detail;
 }
 
-/** The tab's confirmation of the parent step over a loaded job the test changes. */
+/** The tab's confirmation of the parent step over a loaded job the test changes, with the toasts. */
 function confirmPart(loaded: JobDetail) {
   const [job, setJob] = createSignal<JobDetail | null>(loaded);
-  render(() => <ParentConfirm job={job()} onDone={() => undefined} />);
+  render(() => (
+    <>
+      <ParentConfirm job={job()} onDone={() => undefined} />
+      <Toasts />
+    </>
+  ));
   return { job, setJob };
 }
 
@@ -239,9 +247,25 @@ describe("the DNSSEC tab", () => {
     fireEvent.click(within(dialog).getByTestId("confirm-ok"));
     await waitFor(() => expect(screen.queryByTestId("dialog-parent-ds")).toBeNull());
     expect(post).not.toHaveBeenCalled();
+    expect(await screen.findByText(CHANGED)).toBeTruthy();
     for (const detail of [first, job()]) {
       expect((await api.get("/api/v1/jobs/{id}", { path: { id: detail?.job.id ?? "" } })).job.state).toBe("waiting");
     }
+  });
+
+  it("does not reopen a dialog whose task went away when another task comes", async () => {
+    const first = await waitingKskRollover();
+    const { setJob } = confirmPart(first);
+    fireEvent.click(await screen.findByTestId("dnssec-parent-confirm"));
+    await screen.findByTestId("dialog-parent-ds");
+    // The zone no longer names the job; later a second rollover waits at its parent.
+    setJob(null);
+    await waitFor(() => expect(screen.queryByTestId("dialog-parent-ds")).toBeNull());
+    const entry = dnssecState().get(ZONE);
+    if (entry) entry.rollover_job = null;
+    setJob(await waitingKskRollover());
+    await screen.findByTestId("dnssec-parent-confirm");
+    expect(screen.queryByTestId("dialog-parent-ds")).toBeNull();
   });
 
   it("sends nothing when the loaded rollover rolls back by the time the person confirms", async () => {
@@ -258,6 +282,7 @@ describe("the DNSSEC tab", () => {
     fireEvent.click(within(dialog).getByTestId("confirm-ok"));
     await waitFor(() => expect(screen.queryByTestId("dialog-parent-ds")).toBeNull());
     expect(post).not.toHaveBeenCalled();
+    expect(await screen.findByText(CHANGED)).toBeTruthy();
     expect((await api.get("/api/v1/jobs/{id}", { path: { id: shown.job.id } })).job.state).toBe("rolling_back");
   });
 
