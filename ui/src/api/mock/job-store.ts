@@ -1000,7 +1000,7 @@ export function completeJobStep(id: string, index: number, note: string | null, 
   const rec = requireJob(id);
   const kind = rec.job.steps[index]?.kind;
   if (!keys && kind && RESERVED.has(kind) && (rec.job.state === "waiting" || rec.job.state === "rolling_back")) {
-    const detail = `step ${index} of job ${id} is completed only by its own route`;
+    const detail = `step ${index} of job ${id} confirms the DS at the parent and needs the right dns.keys`;
     throw new Problem("jobs.step.reserved", { status: 409, detail, params: { job: id, step: String(index) } });
   }
   const now = Date.now();

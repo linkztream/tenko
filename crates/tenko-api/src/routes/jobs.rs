@@ -238,15 +238,15 @@ impl JobFilters {
     }
 }
 
-/// Body of `POST /jobs/{id}/steps/{index}/complete` and of the DNSSEC parent confirmation.
+/// Body of `POST /jobs/{id}/steps/{index}/complete`.
 /// The whole body is optional.
 #[derive(Debug, Default, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct CompleteStepRequest {
+struct CompleteStepRequest {
     /// What was done, kept in the job's transition log and in the audit record. At most
     /// 4,096 bytes.
     #[serde(default)]
-    pub(crate) note: Option<String>,
+    note: Option<String>,
 }
 
 /// Parses a job state name (`waiting`, `rolling_back`, ...).
@@ -533,7 +533,7 @@ async fn cancel_job(
         (status = 200, description = "The step is done; the job after the request", body = JobSummary),
         (status = 400, description = "A parameter or the body is malformed (`jobs.query.invalid`, `sys.invalid_request`) or the note is longer than 4,096 bytes (`jobs.note.too_long`)", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 401, description = "No valid session or token", body = ProblemDetails, content_type = "application/problem+json"),
-        (status = 403, description = "The principal may not complete steps of the job", body = ProblemDetails, content_type = "application/problem+json"),
+        (status = 403, description = "The principal may not complete steps of the job (`auth.forbidden`), or the step is the parent step of a key rollover or its undo task and the key holder must sign in more strongly (`auth.step_up_required`)", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 404, description = "No such job or step (`jobs.not_found`, `jobs.step.not_found`)", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 409, description = "The step is not waiting for a person (`jobs.invalid_transition`), or its kind is completed only by its own route or, for the parent step of a key rollover, with `dns.keys` (`jobs.step.reserved`)", body = ProblemDetails, content_type = "application/problem+json")
     )

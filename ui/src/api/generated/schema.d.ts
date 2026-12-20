@@ -8503,7 +8503,7 @@ export interface components {
          */
         CompareState: "equal" | "differs" | "refused" | "failed" | "not_tried";
         /**
-         * @description Body of `POST /jobs/{id}/steps/{index}/complete` and of the DNSSEC parent confirmation.
+         * @description Body of `POST /jobs/{id}/steps/{index}/complete`.
          *     The whole body is optional.
          */
         CompleteStepRequest: {
@@ -46008,7 +46008,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
-            /** @description The principal may not complete steps of the job */
+            /** @description The principal may not complete steps of the job (`auth.forbidden`), or the step is the parent step of a key rollover or its undo task and the key holder must sign in more strongly (`auth.step_up_required`) */
             403: {
                 headers: {
                     [name: string]: unknown;

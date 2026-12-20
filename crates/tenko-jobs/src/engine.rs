@@ -872,10 +872,11 @@ impl JobEngine {
         self.complete_reserved(id, step, None, note, cx).await
     }
 
-    /// [`JobEngine::complete_manual`], and with `own` for the own route of a
-    /// [reserved](crate::manual::RESERVED) kind: the step must be of that kind, and its task
-    /// or undo task is completed although the generic completion refuses it. The caller has
-    /// checked the right that the kind is reserved for.
+    /// [`JobEngine::complete_manual`], and with `own` for a caller that completes a
+    /// [reserved](crate::manual::RESERVED) kind (the takeover's silence route, or the jobs
+    /// route for the parent step of a key rollover): the step must be of that kind, and its
+    /// task or undo task is completed although the generic completion refuses it. The caller
+    /// has checked the right that the kind is reserved for.
     ///
     /// # Errors
     ///

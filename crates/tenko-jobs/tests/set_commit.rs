@@ -675,8 +675,9 @@ fn parent_engine() -> TestEngine {
     t
 }
 
-/// The DS at the parent is confirmed only by its own route: the generic completion refuses
-/// the waiting step and leaves the job as it was; the own route completes it.
+/// The DS at the parent is confirmed only through the reserved completion, which the jobs
+/// route calls for a caller with `dns.keys`: the generic completion refuses the waiting step
+/// and leaves the job as it was; the reserved completion of its own kind completes it.
 #[tokio::test]
 async fn the_parent_step_is_refused_by_the_generic_completion() {
     let t = parent_engine();
@@ -705,13 +706,13 @@ async fn the_parent_step_is_refused_by_the_generic_completion() {
             &t.ctx(),
         )
         .await
-        .expect("the own route");
+        .expect("the reserved completion");
     let job = t.engine.drive_once(a).await.expect("drive");
     assert_eq!(job.state, JobState::Succeeded);
 }
 
 /// Unlike the takeover's commit, the parent step's undo task is reserved too: the generic
-/// completion refuses it, the own route completes it and the rollback ends.
+/// completion refuses it, the reserved completion completes it and the rollback ends.
 #[tokio::test]
 async fn the_parent_steps_undo_task_is_reserved_too() {
     let t = parent_engine();
@@ -730,7 +731,7 @@ async fn the_parent_steps_undo_task_is_reserved_too() {
     t.engine
         .complete_reserved(a, 0, Some(&DNSSEC_PARENT), None, &t.ctx())
         .await
-        .expect("the own route");
+        .expect("the reserved completion");
     let job = t.engine.drive_once(a).await.expect("drive");
     assert_eq!(job.state, JobState::Canceled);
 }

@@ -24664,7 +24664,7 @@
             }
           },
           "403": {
-            "description": "The principal may not complete steps of the job",
+            "description": "The principal may not complete steps of the job (`auth.forbidden`), or the step is the parent step of a key rollover or its undo task and the key holder must sign in more strongly (`auth.step_up_required`)",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -48749,7 +48749,7 @@
       },
       "CompleteStepRequest": {
         "type": "object",
-        "description": "Body of `POST /jobs/{id}/steps/{index}/complete` and of the DNSSEC parent confirmation.\nThe whole body is optional.",
+        "description": "Body of `POST /jobs/{id}/steps/{index}/complete`.\nThe whole body is optional.",
         "properties": {
           "note": {
             "type": [
