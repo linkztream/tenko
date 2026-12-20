@@ -58,6 +58,13 @@ behavior is never left in place.
    refusal names the object, the right or fact that is wrong, and the command that fixes it,
    and leaves a way through for the person who does it right. `docs/refusals.md` lists every
    refusal with its code, object and fix; a change that adds or changes one updates it.
+8. **A confirmation is bound to what was reviewed.** An administrator's confirmation names
+   the operation and the state the administrator reviewed. Tenko checks both in the same
+   atomic write as the effect and refuses when either no longer holds, saying what changed,
+   so that the person reviews again; a confirmation is never applied to another operation
+   or state. The state is the facts the decision rests on, named for each operation, not the
+   whole revision of the object, which harmless changes also move. The audit record names
+   the operation and the state that were confirmed.
 
 ## Conventions
 
