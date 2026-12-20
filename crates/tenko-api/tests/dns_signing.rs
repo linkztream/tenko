@@ -635,6 +635,57 @@ async fn the_jobs_route_asks_a_key_holder_for_a_stronger_sign_in() {
     assert_eq!(lab.job_state(job).await, JobState::Waiting);
 }
 
+/// The store's revision: a refusal that writes nothing leaves it as it was.
+async fn store_revision(lab: &Lab) -> tenko_core::Revision {
+    lab.store
+        .read(ReadConsistency::Local)
+        .await
+        .expect("view")
+        .revision()
+}
+
+/// The undo task of the parent step asks a key holder for a stronger sign-in as the forward
+/// step does: 403 `auth.step_up_required`, the rollback still waits and nothing is written.
+#[tokio::test]
+async fn the_parent_undo_task_asks_a_key_holder_for_a_stronger_sign_in() {
+    let lab = Lab::new();
+    let administrator = lab.router(&Rights::new(true));
+    let stepping_up = lab.router(&Rights::needing_step_up());
+    let (id, _) = create(&administrator, zone_body("example.test")).await;
+    let job = lab.waiting_rollover(id.parse().expect("zone id")).await;
+    rolling_back(&lab, job).await;
+    let before = store_revision(&lab).await;
+    send(
+        &stepping_up,
+        "POST",
+        &format!("/jobs/{job}/steps/0/complete"),
+        None,
+    )
+    .await
+    .assert_problem(403, "auth.step_up_required");
+    assert_eq!(lab.job_state(job).await, JobState::RollingBack);
+    assert_eq!(store_revision(&lab).await, before, "nothing written");
+}
+
+/// The cancel of a key rollover asks a key holder for a stronger sign-in: 403
+/// `auth.step_up_required`, no cancellation is requested and nothing is written.
+#[tokio::test]
+async fn canceling_a_rollover_asks_a_key_holder_for_a_stronger_sign_in() {
+    let lab = Lab::new();
+    let administrator = lab.router(&Rights::new(true));
+    let stepping_up = lab.router(&Rights::needing_step_up());
+    let (id, _) = create(&administrator, zone_body("example.test")).await;
+    let job = lab.waiting_rollover(id.parse().expect("zone id")).await;
+    let before = store_revision(&lab).await;
+    send(&stepping_up, "POST", &format!("/jobs/{job}/cancel"), None)
+        .await
+        .assert_problem(403, "auth.step_up_required");
+    let after = lab.engine.job(job).await.expect("job");
+    assert!(after.cancel_requested.is_none(), "{after:?}");
+    assert_eq!(after.state, JobState::Waiting);
+    assert_eq!(store_revision(&lab).await, before, "nothing written");
+}
+
 /// A parent step, or its undo task, that the zone no longer names (the zone was deleted, or
 /// an older version cleared the signing state's job) is completed through the jobs route by a
 /// person with `dns.keys`, with the note in the job's log and its audit record; without the
