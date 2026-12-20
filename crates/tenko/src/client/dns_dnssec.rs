@@ -1,6 +1,5 @@
-//! `tenko dns dnssec status|enable|disable|rollover|confirm` (WP6.3): the signing state of a
-//! zone, signing switched on and off through the zone's `dnssec` policy, key rollovers and
-//! the confirmation that the parent holds the new DS.
+//! `tenko dns dnssec status|enable|disable|rollover` (WP6.3): the signing state of a zone,
+//! signing switched on and off through the zone's `dnssec` policy, and key rollovers.
 //!
 //! - `status` reads `GET /dns/zones/{id}/dnssec`: the mode, the keys with their tags and
 //!   states, the DS records for the parent, the serial last signed, the earliest expiry,
@@ -14,17 +13,11 @@
 //!   waits for a running rollover.
 //! - `rollover` posts `POST /dns/zones/{id}/dnssec/rollover` with the role (`zsk` by
 //!   default) and prints the job.
-//! - `confirm` posts `POST /dns/zones/{id}/dnssec/rollover/confirm`, with `--note`, once the
-//!   parent has served the new DS for at least the TTL of the old DS records; while the
-//!   rollover rolls back, once the new DS is removed from the parent if the new key is not
-//!   active, or kept there if it is. It says which of the two it confirmed.
 
 use std::fmt::Write as _;
 
 use clap::{Args, Subcommand, ValueEnum};
 use serde_json::{Map, Value, json};
-
-use tenko_api::client::Client;
 
 use super::{ZoneRefArgs, key, resolve_zone, revision, text, zone_path};
 use crate::client::{ClientOpts, Failure, Output, Target, table};
@@ -40,12 +33,6 @@ pub enum DnssecCommand {
     Disable(ZoneRefArgs),
     /// Start a key rollover.
     Rollover(RolloverArgs),
-    /// Confirm the DS at the parent in a KSK or CSK rollover, or its undo in a rollback.
-    ///
-    /// In the rollover, confirm once the parent has served the new DS for at least the TTL
-    /// of the old DS records. While the rollover rolls back, remove the new DS from the
-    /// parent only if the new key is not active; if it is active, keep it; then confirm.
-    Confirm(ConfirmArgs),
 }
 
 impl DnssecCommand {
@@ -55,7 +42,6 @@ impl DnssecCommand {
             Self::Status(args) | Self::Disable(args) => &args.client,
             Self::Enable(args) => &args.zone.client,
             Self::Rollover(args) => &args.zone.client,
-            Self::Confirm(args) => &args.zone.client,
         }
     }
 
@@ -66,7 +52,6 @@ impl DnssecCommand {
             Self::Enable(_) => "dns dnssec enable",
             Self::Disable(_) => "dns dnssec disable",
             Self::Rollover(_) => "dns dnssec rollover",
-            Self::Confirm(_) => "dns dnssec confirm",
         }
     }
 }
@@ -150,17 +135,6 @@ pub struct RolloverArgs {
     pub role: RoleArg,
 }
 
-/// Arguments of `tenko dns dnssec confirm`.
-#[derive(Debug, Clone, Args)]
-pub struct ConfirmArgs {
-    /// The zone and the connection.
-    #[command(flatten)]
-    pub zone: ZoneRefArgs,
-    /// What was done at the parent, kept in the job's log and the audit record.
-    #[arg(long)]
-    pub note: Option<String>,
-}
-
 /// Runs `tenko dns dnssec ...`.
 ///
 /// # Errors
@@ -172,7 +146,6 @@ pub async fn run(target: &Target, command: &DnssecCommand) -> Result<Output, Fai
         DnssecCommand::Enable(args) => enable(target, args).await,
         DnssecCommand::Disable(args) => disable(target, args).await,
         DnssecCommand::Rollover(args) => rollover(target, args).await,
-        DnssecCommand::Confirm(args) => confirm(target, args).await,
     }
 }
 
@@ -373,113 +346,4 @@ async fn rollover(target: &Target, args: &RolloverArgs) -> Result<Output, Failur
         text(&zone, &["name"]),
         text(&zone, &["name"]),
     )))
-}
-
-async fn confirm(target: &Target, args: &ConfirmArgs) -> Result<Output, Failure> {
-    let client = target.connect().await?;
-    let zone = resolve_zone(&client, &args.zone.zone).await?;
-    let body = match &args.note {
-        Some(note) => json!({ "note": note }),
-        None => json!({}),
-    };
-    let undo = rolls_back(&client, &zone).await;
-    let answer: Value = client
-        .post(
-            &format!("{}/dnssec/rollover/confirm", zone_path(&zone)),
-            &body,
-            Some(&key()),
-        )
-        .await?;
-    if target.json {
-        return Ok(Output::json(&answer));
-    }
-    Ok(Output::text(confirmed(
-        text(&zone, &["name"]),
-        undo,
-        &answer,
-    )))
-}
-
-/// Whether the zone's rollover rolls back before the confirmation: then the route completes
-/// the undo task. Read before the call, since a forward confirmation whose next step fails
-/// at once answers a job that already rolls back. A read that fails counts as forward; the
-/// route decides.
-async fn rolls_back(client: &Client, zone: &Value) -> bool {
-    let Ok(signing) = client
-        .get::<Value>(&format!("{}/dnssec", zone_path(zone)))
-        .await
-    else {
-        return false;
-    };
-    let job = text(&signing, &["rollover_job"]);
-    !job.is_empty()
-        && client
-            .get::<Value>(&format!("/jobs/{job}"))
-            .await
-            .is_ok_and(|detail| text(&detail, &["job", "state"]) == "rolling_back")
-}
-
-/// What a confirmation did: with `undo`, the undo task, whose rollback goes on or has ended
-/// as the answered job's state says; otherwise the DS, and the rollover goes on.
-fn confirmed(zone: &str, undo: bool, job: &Value) -> String {
-    let id = text(job, &["id"]);
-    if !undo {
-        return format!(
-            "confirmed the DS at the parent of zone {zone}; the rollover goes on as job {id}\n"
-        );
-    }
-    match text(job, &["state"]) {
-        "rolling_back" => format!(
-            "confirmed the undo task at the parent of zone {zone}; the rollback goes on as job \
-             {id}\n"
-        ),
-        state => format!(
-            "confirmed the undo task at the parent of zone {zone}; the rollback of job {id} has \
-             ended: {state}\n"
-        ),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use serde_json::json;
-
-    use super::confirmed;
-
-    /// The line names what was confirmed, from the state before the call: the DS, whatever
-    /// state the answered job is in (a step after it may fail at once and roll it back), or
-    /// the undo task, whose rollback goes on or has ended.
-    #[test]
-    fn a_confirmation_says_whether_the_rollover_or_its_rollback_goes_on() {
-        let job =
-            |state: &str| json!({"id": "0192a000-0000-7000-8000-000000000001", "state": state});
-        for state in [
-            "running",
-            "queued",
-            "waiting",
-            "rolling_back",
-            "rolled_back",
-        ] {
-            assert_eq!(
-                confirmed("example.test", false, &job(state)),
-                "confirmed the DS at the parent of zone example.test; the rollover goes on as \
-                 job 0192a000-0000-7000-8000-000000000001\n",
-                "{state}"
-            );
-        }
-        assert_eq!(
-            confirmed("example.test", true, &job("rolling_back")),
-            "confirmed the undo task at the parent of zone example.test; the rollback goes on \
-             as job 0192a000-0000-7000-8000-000000000001\n"
-        );
-        for state in ["rolled_back", "canceled", "failed"] {
-            assert_eq!(
-                confirmed("example.test", true, &job(state)),
-                format!(
-                    "confirmed the undo task at the parent of zone example.test; the rollback \
-                     of job 0192a000-0000-7000-8000-000000000001 has ended: {state}\n"
-                ),
-            );
-        }
-    }
 }

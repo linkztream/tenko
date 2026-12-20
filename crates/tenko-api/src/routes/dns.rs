@@ -36,7 +36,6 @@
 //! | `GET /dns/zones/{id}/records/export` | `dns.read` | Export a zone as a zone file |
 //! | `GET /dns/zones/{id}/dnssec` | `dns.read` | Get the signing state and keys of a zone |
 //! | `POST /dns/zones/{id}/dnssec/rollover` | `dns.keys` | Start a DNSSEC key rollover |
-//! | `POST /dns/zones/{id}/dnssec/rollover/confirm` | `dns.keys` | Confirm the DS at the parent for a key rollover |
 //! | `GET /dns/zones/{id}/transfer` | `dns.read` | Get the transfer state of a zone |
 //! | `POST /dns/zones/{id}/transfer` | `dns.write` | Transfer a secondary zone now |
 //! | `POST /dns/zones/{id}/flip` | `dns.write`, a session | Flip a zone between secondary and primary in place |
@@ -296,7 +295,6 @@ fn zone_routes() -> OpenApiRouter<AppState> {
         // WP6.3: the DNSSEC routes.
         .routes(routes!(dnssec::get_dns_zone_dnssec))
         .routes(routes!(dnssec::start_dns_key_rollover))
-        .routes(routes!(dnssec::confirm_dns_parent_ds))
         // WP6.1: the transfer state and a refresh now.
         .routes(routes!(
             transfer::get_dns_zone_transfer,

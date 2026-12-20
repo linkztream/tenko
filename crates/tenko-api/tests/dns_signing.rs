@@ -1,6 +1,6 @@
 //! Who may change a zone's signing through the router: a changed `dnssec` policy needs
-//! `dns.keys`, and the DS at the parent of a key rollover is confirmed only by the zone's
-//! confirm route, which needs `dns.keys` too.
+//! `dns.keys`, and the DS at the parent of a key rollover, and its undo task, are completed
+//! through the jobs route by the job and the step only by a principal with `dns.keys` too.
 
 use std::{
     collections::BTreeMap,
@@ -61,6 +61,7 @@ impl Reply {
 struct Rights {
     keys: bool,
     step_up: bool,
+    jobs: bool,
     asked: Mutex<Vec<(Action, ObjectKind)>>,
 }
 
@@ -69,6 +70,7 @@ impl Rights {
         Arc::new(Self {
             keys,
             step_up: false,
+            jobs: true,
             asked: Mutex::new(Vec::new()),
         })
     }
@@ -78,6 +80,17 @@ impl Rights {
         Arc::new(Self {
             keys: true,
             step_up: true,
+            jobs: true,
+            asked: Mutex::new(Vec::new()),
+        })
+    }
+
+    /// Every action but `Execute` on jobs: one who reads jobs and acts on no job.
+    fn without_jobs(keys: bool) -> Arc<Self> {
+        Arc::new(Self {
+            keys,
+            step_up: false,
+            jobs: false,
             asked: Mutex::new(Vec::new()),
         })
     }
@@ -93,6 +106,13 @@ impl Authorizer for Rights {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .push((action, object.kind));
+        if object.kind == ObjectKind::Job && action == Action::Execute && !self.jobs {
+            return Err(Denied {
+                action,
+                object: *object,
+                reason: DenyReason::MissingPermission,
+            });
+        }
         if object.kind == ObjectKind::DnsKey && !self.keys {
             return Err(Denied {
                 action,
@@ -554,7 +574,7 @@ async fn a_changed_policy_waits_for_a_running_rollover() {
     send(
         &router,
         "POST",
-        &format!("/dns/zones/{id}/dnssec/rollover/confirm"),
+        &format!("/jobs/{job}/steps/0/complete"),
         None,
     )
     .await
@@ -573,8 +593,8 @@ async fn a_changed_policy_waits_for_a_running_rollover() {
 }
 
 /// The jobs route refuses the parent step without `dns.keys` (`jobs.step.reserved`, as every
-/// reserved step, with a detail that names the right) and leaves the job as it was; with the right it completes the step as the confirm route
-/// does.
+/// reserved step, with a detail that names the right) and leaves the job as it was; with the
+/// right it completes the step and the rollover goes on.
 #[tokio::test]
 async fn the_jobs_route_completes_the_parent_step_only_with_the_key_right() {
     let lab = Lab::new();
@@ -595,8 +615,8 @@ async fn the_jobs_route_completes_the_parent_step_only_with_the_key_right() {
     assert_eq!(ended.state, JobState::Succeeded);
 }
 
-/// A key holder who must sign in more strongly is asked for that by the jobs route, as by
-/// the confirm route, and not told that the step needs a right; the job stays as it was.
+/// A key holder who must sign in more strongly is asked for that by the jobs route, and not
+/// told that the step needs a right; the job stays as it was.
 #[tokio::test]
 async fn the_jobs_route_asks_a_key_holder_for_a_stronger_sign_in() {
     let lab = Lab::new();
@@ -608,14 +628,6 @@ async fn the_jobs_route_asks_a_key_holder_for_a_stronger_sign_in() {
         &stepping_up,
         "POST",
         &format!("/jobs/{job}/steps/0/complete"),
-        None,
-    )
-    .await
-    .assert_problem(403, "auth.step_up_required");
-    send(
-        &stepping_up,
-        "POST",
-        &format!("/dns/zones/{id}/dnssec/rollover/confirm"),
         None,
     )
     .await
@@ -697,27 +709,29 @@ async fn the_jobs_route_completes_a_parent_step_the_zone_no_longer_names() {
     }
 }
 
-/// The confirm route needs `dns.keys`; with it the step is done and the job goes on, with
-/// the note in the job's transitions and its audit record.
+/// The jobs route needs `dns.keys` for the parent step: without it 409 `jobs.step.reserved`
+/// after the right was asked; with it the step is done and the job goes on, with the note in
+/// the job's transitions and its audit record.
 #[tokio::test]
-async fn the_confirm_route_needs_the_key_right_and_completes_the_step() {
+async fn the_jobs_route_needs_the_key_right_and_completes_the_step() {
     let lab = Lab::new();
     let operator = Rights::new(false);
     let router = lab.router(&operator);
     let (id, _) = create(&router, zone_body("example.test")).await;
     let job = lab.waiting_rollover(id.parse().expect("zone id")).await;
-    let confirm = format!("/dns/zones/{id}/dnssec/rollover/confirm");
+    let complete = format!("/jobs/{job}/steps/0/complete");
     let note = json!({"note": "the DS is at the parent"});
-    send(&router, "POST", &confirm, Some(note.clone()))
+    operator.asked();
+    send(&router, "POST", &complete, Some(note.clone()))
         .await
-        .assert_problem(403, "auth.forbidden");
+        .assert_problem(409, "jobs.step.reserved");
     assert_eq!(
         operator.asked().last(),
         Some(&(Action::Execute, ObjectKind::DnsKey))
     );
     assert_eq!(lab.job_state(job).await, JobState::Waiting);
     let router = lab.router(&Rights::new(true));
-    let reply = send(&router, "POST", &confirm, Some(note)).await;
+    let reply = send(&router, "POST", &complete, Some(note)).await;
     reply.assert_ok();
     assert_eq!(reply.body["id"], job.to_string());
     assert_eq!(reply.body["steps_done"], 1);
@@ -742,45 +756,137 @@ async fn the_confirm_route_needs_the_key_right_and_completes_the_step() {
     assert_eq!(ended.state, JobState::Succeeded);
 }
 
-/// Without a rollover that waits for the parent the confirm route answers 409
-/// `jobs.step.not_waiting` and writes nothing: no rollover named, a job that is gone, a job
-/// already past the step.
-#[tokio::test]
-async fn the_confirm_route_without_a_waiting_rollover_is_refused() {
-    let lab = Lab::new();
-    let router = lab.router(&Rights::new(true));
-    let (id, _) = create(&router, zone_body("example.test")).await;
-    let zone: ZoneId = id.parse().expect("zone id");
-    let confirm = format!("/dns/zones/{id}/dnssec/rollover/confirm");
-    let revision = || async {
-        lab.store
-            .read(ReadConsistency::Local)
-            .await
-            .expect("view")
-            .revision()
+/// A step that waits for a person through `jobs.manual`.
+fn manual_step() -> StepSpec {
+    let task = ManualTask {
+        instruction: MessageKey::from_static("jobs.manual"),
+        args: BTreeMap::new(),
+        undo: None,
     };
-    let before = revision().await;
-    send(&router, "POST", &confirm, None)
-        .await
-        .assert_problem(409, "jobs.step.not_waiting");
-    assert_eq!(revision().await, before, "nothing written");
-    lab.name_rollover(zone, Some(JobId::generate())).await;
-    let before = revision().await;
-    send(&router, "POST", &confirm, None)
-        .await
-        .assert_problem(409, "jobs.step.not_waiting");
-    assert_eq!(revision().await, before, "nothing written");
-    lab.waiting_rollover(zone).await;
-    send(&router, "POST", &confirm, None).await.assert_ok();
-    let done = revision().await;
-    send(&router, "POST", &confirm, None)
-        .await
-        .assert_problem(409, "jobs.step.not_waiting");
-    assert_eq!(revision().await, done, "nothing written");
+    tenko_jobs::ManualStep::spec(&task, None).expect("the task encodes")
 }
 
-/// The undo task of the parent step, in a rollback, is reserved too: the jobs route refuses
-/// it, the confirm route without `dns.keys` is forbidden, with it the rollback ends.
+/// The parent step of a key rollover.
+fn parent_step() -> StepSpec {
+    StepSpec {
+        kind: DNSSEC_PARENT,
+        params: HexBytes(Vec::new()),
+        timeout: None,
+    }
+}
+
+/// A rollover job of `zone` with `steps`, driven until it waits at its first step.
+async fn waiting_job(lab: &Lab, zone: ZoneId, steps: Vec<StepSpec>) -> JobId {
+    let spec = JobSpec {
+        kind: JobKind::from_static("dns.dnssec.rollover"),
+        title: MessageKey::from_static("dns.job.dnssec_rollover"),
+        targets: vec![ObjectRef::from(zone)],
+        steps,
+        timeout: Duration::from_secs(90 * 86_400),
+        group: None,
+        group_limit: None,
+        idempotency: None,
+        node: None,
+    };
+    let cx = tenko_core::RequestCtx::system(SystemComponent::Dns);
+    let job = lab.engine.submit(spec, &cx).await.expect("submit");
+    let ran = lab.engine.drive_once(job).await.expect("drive");
+    assert_eq!(ran.state, JobState::Waiting);
+    job
+}
+
+/// A named job or step that does not wait for a person, through the jobs route (C3): without
+/// Execute on the job 403 first; an unknown job 404 `jobs.not_found`; an index outside the job
+/// 404 `jobs.step.not_found`; with `dns.keys` 409 `jobs.invalid_transition` for a parent step
+/// not yet reached or done and for a job that ended; without it 409 `jobs.step.reserved`,
+/// naming the right, for the parent step of a waiting job whatever the step's state, and
+/// `jobs.invalid_transition` for a job that ended. No refusal writes anything.
+#[tokio::test]
+async fn the_jobs_route_answers_a_step_that_does_not_wait_by_the_right() {
+    let lab = Lab::new();
+    let administrator = lab.router(&Rights::new(true));
+    let operator = lab.router(&Rights::new(false));
+    let (id, _) = create(&administrator, zone_body("example.test")).await;
+    let zone: ZoneId = id.parse().expect("zone id");
+    let refused = |router: &Router, path: String, status: u16, code: &'static str| {
+        let router = router.clone();
+        let store = Arc::clone(&lab.store);
+        async move {
+            let revision = || async {
+                store
+                    .read(ReadConsistency::Local)
+                    .await
+                    .expect("view")
+                    .revision()
+            };
+            let before = revision().await;
+            let reply = send(&router, "POST", &path, None).await;
+            reply.assert_problem(status, code);
+            assert_eq!(revision().await, before, "{path}: nothing written");
+            reply
+        }
+    };
+    let reserved = |reply: Reply| {
+        let detail = reply.body["detail"].as_str().expect("detail").to_owned();
+        assert!(detail.contains("dns.keys"), "{detail}");
+    };
+
+    // The parent step is not reached yet: the job waits at a step before it.
+    let job = waiting_job(&lab, zone, vec![manual_step(), parent_step()]).await;
+    let parent = format!("/jobs/{job}/steps/1/complete");
+    for keys in [true, false] {
+        let bystander = lab.router(&Rights::without_jobs(keys));
+        refused(&bystander, parent.clone(), 403, "auth.forbidden").await;
+    }
+    for router in [&administrator, &operator] {
+        let missing = JobId::generate();
+        let unknown = format!("/jobs/{missing}/steps/0/complete");
+        refused(router, unknown, 404, "jobs.not_found").await;
+        let outside = format!("/jobs/{job}/steps/2/complete");
+        refused(router, outside, 404, "jobs.step.not_found").await;
+    }
+    refused(
+        &administrator,
+        parent.clone(),
+        409,
+        "jobs.invalid_transition",
+    )
+    .await;
+    reserved(refused(&operator, parent, 409, "jobs.step.reserved").await);
+
+    // The parent step is done and the job waits at a later step.
+    let job = waiting_job(&lab, zone, vec![parent_step(), manual_step()]).await;
+    let parent = format!("/jobs/{job}/steps/0/complete");
+    send(&administrator, "POST", &parent, None)
+        .await
+        .assert_ok();
+    let waiting = lab.engine.drive_once(job).await.expect("drive");
+    assert_eq!(waiting.state, JobState::Waiting);
+    refused(
+        &administrator,
+        parent.clone(),
+        409,
+        "jobs.invalid_transition",
+    )
+    .await;
+    reserved(refused(&operator, parent, 409, "jobs.step.reserved").await);
+
+    // The job ended.
+    let job = lab.waiting_rollover(zone).await;
+    let parent = format!("/jobs/{job}/steps/0/complete");
+    send(&administrator, "POST", &parent, None)
+        .await
+        .assert_ok();
+    let ended = lab.engine.drive_once(job).await.expect("drive");
+    assert_eq!(ended.state, JobState::Succeeded);
+    for router in [&administrator, &operator] {
+        refused(router, parent.clone(), 409, "jobs.invalid_transition").await;
+    }
+}
+
+/// The undo task of the parent step, in a rollback, is reserved too: the jobs route refuses it
+/// without `dns.keys` and leaves the rollback waiting; with the right it completes it and the
+/// rollback ends.
 #[tokio::test]
 async fn the_parent_undo_task_needs_the_key_right() {
     let lab = Lab::new();
@@ -791,31 +897,34 @@ async fn the_parent_undo_task_needs_the_key_right() {
     lab.engine.cancel(job, &cx).await.expect("cancel");
     let rolling = lab.engine.drive_once(job).await.expect("drive");
     assert_eq!(rolling.state, JobState::RollingBack);
-    let confirm = format!("/dns/zones/{id}/dnssec/rollover/confirm");
-    send(
-        &router,
-        "POST",
-        &format!("/jobs/{job}/steps/0/complete"),
-        None,
-    )
-    .await
-    .assert_problem(409, "jobs.step.reserved");
-    send(&router, "POST", &confirm, None)
+    let complete = format!("/jobs/{job}/steps/0/complete");
+    send(&router, "POST", &complete, None)
         .await
-        .assert_problem(403, "auth.forbidden");
+        .assert_problem(409, "jobs.step.reserved");
     assert_eq!(lab.job_state(job).await, JobState::RollingBack);
     let router = lab.router(&Rights::new(true));
-    send(&router, "POST", &confirm, None).await.assert_ok();
+    send(&router, "POST", &complete, None).await.assert_ok();
     let ended = lab.engine.drive_once(job).await.expect("drive");
     assert_eq!(ended.state, JobState::Canceled);
 }
 
+/// The index of `job`'s parent step, taken from its steps by kind.
+async fn parent_index(lab: &Lab, job: JobId) -> usize {
+    let job = lab.engine.job(job).await.expect("job");
+    job.steps
+        .iter()
+        .position(|step| step.kind == DNSSEC_PARENT)
+        .expect("a parent step")
+}
+
 /// A real CSK rollover canceled while it waits for the DS at the parent rolls back: its undo
-/// of the publish step frees the zone, and the undo task of the parent step waits. The confirm
-/// route refuses it without `dns.keys` (403) and with the right completes that undo task, and
-/// the rollback ends.
+/// of the publish step frees the zone, and the undo task of the parent step waits (C5). The
+/// jobs route, by the job and the parent step's index, refuses it without `dns.keys` (409
+/// `jobs.step.reserved`) and leaves the job as it was; with the right it completes that undo
+/// task with the note in the job's transitions and its audit record, and the rollback ends
+/// `Canceled`. A step that is not manual (the publish step, done) is refused to both.
 #[tokio::test]
-async fn the_confirm_route_completes_the_undo_task_of_a_real_rollover_that_rolls_back() {
+async fn the_jobs_route_completes_the_undo_task_of_a_real_rollover_that_rolls_back() {
     let lab = Lab::rolling();
     let administrator = lab.router(&Rights::new(true));
     let operator = lab.router(&Rights::new(false));
@@ -825,25 +934,19 @@ async fn the_confirm_route_completes_the_undo_task_of_a_real_rollover_that_rolls
     body["dnssec"] = json!({"mode": "online", "algorithm": "ecdsa_p256_sha256", "csk": true});
     let (id, _) = create(&administrator, body).await;
     lab.sign(id.parse().expect("zone id"), "example.test").await;
-    let started = send(
-        &administrator,
-        "POST",
-        &format!("/dns/zones/{id}/dnssec/rollover"),
-        Some(json!({"role": "csk"})),
-    )
-    .await;
-    assert_eq!(started.status, StatusCode::ACCEPTED, "{}", started.body);
-    let job: JobId = started.body["job_id"]
-        .as_str()
-        .expect("job id")
-        .parse()
-        .expect("a job id");
-    let waiting = lab.engine.drive_once(job).await.expect("drive");
-    assert_eq!(waiting.state, JobState::Waiting, "{waiting:?}");
-    let cx = tenko_core::RequestCtx::system(SystemComponent::Api);
-    lab.engine.cancel(job, &cx).await.expect("cancel");
-    let rolling = lab.engine.drive_once(job).await.expect("drive");
-    assert_eq!(rolling.state, JobState::RollingBack, "{rolling:?}");
+    let job = waiting_csk_rollover(&lab, &administrator, &id).await;
+    let index = parent_index(&lab, job).await;
+    for router in [&administrator, &operator] {
+        send(
+            router,
+            "POST",
+            &format!("/jobs/{job}/steps/0/complete"),
+            None,
+        )
+        .await
+        .assert_problem(409, "jobs.invalid_transition");
+    }
+    rolling_back(&lab, job).await;
     let status = send(
         &administrator,
         "GET",
@@ -854,25 +957,49 @@ async fn the_confirm_route_completes_the_undo_task_of_a_real_rollover_that_rolls
     status.assert_ok();
     assert_eq!(status.body["rollover_job"], Value::Null, "{}", status.body);
 
-    let confirm = format!("/dns/zones/{id}/dnssec/rollover/confirm");
-    send(&operator, "POST", &confirm, None)
+    let complete = format!("/jobs/{job}/steps/{index}/complete");
+    let before = send(&administrator, "GET", &format!("/jobs/{job}"), None).await;
+    before.assert_ok();
+    send(&operator, "POST", &complete, None)
         .await
-        .assert_problem(403, "auth.forbidden");
-    assert_eq!(lab.job_state(job).await, JobState::RollingBack);
+        .assert_problem(409, "jobs.step.reserved");
+    let after = send(&administrator, "GET", &format!("/jobs/{job}"), None).await;
+    // The detail's own `revision` is the store's at the read; the job and its log are compared.
+    for part in ["job", "transitions"] {
+        assert_eq!(after.body[part], before.body[part], "the job is unchanged");
+    }
+    let note = "the new DS is gone from the parent";
     let reply = send(
         &administrator,
         "POST",
-        &confirm,
-        Some(json!({"note": "the new DS is gone from the parent"})),
+        &complete,
+        Some(json!({"note": note})),
     )
     .await;
     reply.assert_ok();
     assert_eq!(reply.body["id"], job.to_string());
     let ended = lab.engine.drive_once(job).await.expect("drive");
     assert_eq!(ended.state, JobState::Canceled, "{ended:?}");
-    send(&administrator, "POST", &confirm, None)
+    let detail = send(&administrator, "GET", &format!("/jobs/{job}"), None).await;
+    assert!(
+        detail.body["transitions"]
+            .as_array()
+            .expect("transitions")
+            .iter()
+            .any(|row| row["note"].as_str() == Some(note)),
+        "{}",
+        detail.body
+    );
+    assert!(
+        lab.job_audits(job)
+            .await
+            .iter()
+            .any(|context| context.get("note").map(String::as_str) == Some(note)),
+        "the note is audited"
+    );
+    send(&administrator, "POST", &complete, None)
         .await
-        .assert_problem(409, "jobs.step.not_waiting");
+        .assert_problem(409, "jobs.invalid_transition");
 }
 
 /// Starts a real CSK rollover of zone `id` through the router and drives it to the parent step.
@@ -903,15 +1030,20 @@ async fn rolling_back(lab: &Lab, job: JobId) {
     assert_eq!(rolling.state, JobState::RollingBack, "{rolling:?}");
 }
 
+/// The state of the step at `index` of `job`, as the job's page shows it.
+async fn step_state(router: &Router, job: JobId, index: usize) -> Value {
+    let detail = send(router, "GET", &format!("/jobs/{job}"), None).await;
+    detail.assert_ok();
+    detail.body["job"]["steps"][index]["state"]["state"].clone()
+}
+
 /// The undo of a rollover's publish step frees the zone while the undo task of its parent step
-/// waits, so a second rollover starts. With two of the zone's jobs waiting for the parent (the
-/// named rollover and one that rolls back, then two that roll back) the confirm route completes
-/// neither: 409 `dns.dnssec.rollover_running` naming both jobs and the jobs route; a principal
-/// without `dns.keys` gets 403 and no job id. Once one is completed through the jobs route the
-/// confirm route completes the other. A rollover of another zone that rolls back stays as it
-/// was throughout.
+/// waits, so a second rollover starts and two of the zone's jobs wait for the parent at once.
+/// The jobs route completes the one named by its job and step and leaves the other as it was:
+/// a confirmation meant for one job cannot complete another. Without `dns.keys` both are
+/// refused. A rollover of another zone that rolls back stays as it was throughout.
 #[tokio::test]
-async fn the_confirm_route_refuses_to_choose_between_two_waiting_rollovers() {
+async fn completing_one_of_two_waiting_rollovers_leaves_the_other() {
     let lab = Lab::rolling();
     let administrator = lab.router(&Rights::new(true));
     let operator = lab.router(&Rights::new(false));
@@ -933,62 +1065,72 @@ async fn the_confirm_route_refuses_to_choose_between_two_waiting_rollovers() {
     rolling_back(&lab, first).await;
     // The zone names no rollover now, so a second one starts while the first one's undo waits.
     let second = waiting_csk_rollover(&lab, &administrator, &id).await;
+    let (one, two) = (
+        parent_index(&lab, first).await,
+        parent_index(&lab, second).await,
+    );
+    let waits = json!("waiting_for_manual");
 
-    let confirm = format!("/dns/zones/{id}/dnssec/rollover/confirm");
-    for named in [true, false] {
-        if !named {
-            rolling_back(&lab, second).await;
-        }
-        let refused = send(&operator, "POST", &confirm, None).await;
-        refused.assert_problem(403, "auth.forbidden");
-        let text = refused.body.to_string();
-        assert!(
-            !text.contains(&first.to_string()) && !text.contains(&second.to_string()),
-            "{text}"
-        );
-        let reply = send(&administrator, "POST", &confirm, None).await;
-        reply.assert_problem(409, "dns.dnssec.rollover_running");
-        let detail = reply.body["detail"].as_str().expect("detail");
-        for job in [first, second] {
-            assert!(detail.contains(&job.to_string()), "{detail}");
-        }
-        assert!(detail.contains("/jobs/"), "{detail}");
-        assert_eq!(lab.job_state(first).await, JobState::RollingBack);
-        let second_state = if named {
-            JobState::Waiting
-        } else {
-            JobState::RollingBack
-        };
-        assert_eq!(lab.job_state(second).await, second_state);
-        assert_eq!(lab.job_state(elsewhere).await, JobState::RollingBack);
+    for (job, index) in [(first, one), (second, two)] {
+        send(
+            &operator,
+            "POST",
+            &format!("/jobs/{job}/steps/{index}/complete"),
+            None,
+        )
+        .await
+        .assert_problem(409, "jobs.step.reserved");
     }
+    assert_eq!(lab.job_state(first).await, JobState::RollingBack);
+    assert_eq!(lab.job_state(second).await, JobState::Waiting);
 
-    // The parent step is the third: publish, wait, parent.
-    send(
-        &administrator,
-        "POST",
-        &format!("/jobs/{first}/steps/2/complete"),
-        None,
-    )
-    .await
-    .assert_ok();
-    let ended = lab.engine.drive_once(first).await.expect("drive");
-    assert_eq!(ended.state, JobState::Canceled, "{ended:?}");
-    let reply = send(&administrator, "POST", &confirm, None).await;
-    reply.assert_ok();
-    assert_eq!(reply.body["id"], second.to_string());
-    let ended = lab.engine.drive_once(second).await.expect("drive");
-    assert_eq!(ended.state, JobState::Canceled, "{ended:?}");
-    assert_eq!(lab.job_state(elsewhere).await, JobState::RollingBack);
+    // The first job's undo task, by its job and step: the second job is not touched.
+    let before = send(&administrator, "GET", &format!("/jobs/{second}"), None).await;
     let reply = send(
         &administrator,
         "POST",
-        &format!("/dns/zones/{other}/dnssec/rollover/confirm"),
+        &format!("/jobs/{first}/steps/{one}/complete"),
         None,
     )
     .await;
     reply.assert_ok();
-    assert_eq!(reply.body["id"], elsewhere.to_string());
+    assert_eq!(reply.body["id"], first.to_string());
+    let ended = lab.engine.drive_once(first).await.expect("drive");
+    assert_eq!(ended.state, JobState::Canceled, "{ended:?}");
+    let after = send(&administrator, "GET", &format!("/jobs/{second}"), None).await;
+    for part in ["job", "transitions"] {
+        assert_eq!(
+            after.body[part], before.body[part],
+            "the second job is unchanged"
+        );
+    }
+    assert_eq!(step_state(&administrator, second, two).await, waits);
+
+    // The second job's step, by its job and step: the first job stays ended.
+    let reply = send(
+        &administrator,
+        "POST",
+        &format!("/jobs/{second}/steps/{two}/complete"),
+        None,
+    )
+    .await;
+    reply.assert_ok();
+    assert_eq!(reply.body["id"], second.to_string());
+    assert_ne!(step_state(&administrator, second, two).await, waits);
+    assert_eq!(lab.job_state(first).await, JobState::Canceled);
+
+    assert_eq!(lab.job_state(elsewhere).await, JobState::RollingBack);
+    let index = parent_index(&lab, elsewhere).await;
+    send(
+        &administrator,
+        "POST",
+        &format!("/jobs/{elsewhere}/steps/{index}/complete"),
+        None,
+    )
+    .await
+    .assert_ok();
+    let ended = lab.engine.drive_once(elsewhere).await.expect("drive");
+    assert_eq!(ended.state, JobState::Canceled, "{ended:?}");
 }
 
 /// The signing state shows the rollover job it stores, also one that is gone: that name

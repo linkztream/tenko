@@ -543,10 +543,10 @@ fn access_lists_and_keys() {
 }
 
 /// The client's API token turns a zone's signing on and off end to end, since its owner, the
-/// administrator, has `dns.keys`. `confirm` posts to the zone's confirm route, which takes
-/// the token too, and says why it refuses when no rollover waits for the parent.
+/// administrator, has `dns.keys`. The command line has no confirm command: the DS at the parent
+/// is confirmed on the job page or through the jobs route.
 #[test]
-fn signing_is_turned_on_and_off_with_a_token_and_confirm_says_why_it_refuses() {
+fn signing_is_turned_on_and_off_with_a_token_and_there_is_no_confirm_command() {
     let mut node = Node::new();
     let mut server = node.start();
     node.setup_and_login(&server);
@@ -578,19 +578,8 @@ fn signing_is_turned_on_and_off_with_a_token_and_confirm_says_why_it_refuses() {
     let zone = node.client(&["dns", "zone", "get", ZONE, "--json"]);
     assert_eq!(zone.json()["dnssec"]["mode"], "off", "{}", zone.stdout);
 
-    node.client(&[
-        "dns",
-        "dnssec",
-        "confirm",
-        ZONE,
-        "--note",
-        "DS at the registrar",
-    ])
-    .assert_code(5)
-    .assert_stderr_contains(
-        "tenko dns dnssec confirm: error[jobs.step.not_waiting] no key rollover of zone \
-             example.test waits for its parent (HTTP 409)",
-    );
+    node.client(&["dns", "dnssec", "confirm", ZONE])
+        .assert_code(2);
 
     server.stop().assert_graceful_shutdown();
 }

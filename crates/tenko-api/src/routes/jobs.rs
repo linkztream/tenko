@@ -513,7 +513,7 @@ async fn cancel_job(
 /// The step must be waiting for a person. The optional note is kept in the transition log
 /// and the audit record. The job continues with its next step. The body may be empty. The
 /// step of a key rollover that waits for the DS at the parent (`dns.dnssec.parent`), and its
-/// undo task, are completed here only with `dns.keys`, as on the zone's confirm route.
+/// undo task, are completed here, and only with `dns.keys`.
 #[utoipa::path(
     post,
     path = "/jobs/{id}/steps/{index}/complete",
@@ -550,8 +550,8 @@ async fn complete_job_step(
     let index = parse_index(&index)?;
     authorize(&app, &cx, Action::Execute, id)?;
     let request = parse_complete_body(body)?;
-    // The parent step of a key rollover, and its undo task, need `dns.keys` as on the zone's
-    // confirm route; here they are found also when the zone no longer names the job.
+    // The parent step of a key rollover, and its undo task, need `dns.keys`; they are found
+    // by the job and the step named, also when the zone no longer names the job.
     let parent = engine
         .job(id)
         .await?
@@ -572,8 +572,7 @@ async fn complete_job_step(
         }
     }
     match engine.complete_manual(id, index, request.note, &cx).await {
-        // The engine's detail names no right; this caller lacks `dns.keys`, which the zone's
-        // confirm route needs too.
+        // The engine's detail names no right; this caller lacks `dns.keys`.
         Err(JobError::Step(StepError::Coded(mut error)))
             if parent && error.code == "jobs.step.reserved" =>
         {
@@ -592,7 +591,7 @@ async fn complete_job_step(
 /// Whether the caller may act on a zone's DNSSEC keys through a key rollover's job: confirm
 /// the DS at the parent or cancel the rollover. Execute on the DNSSEC keys (`dns.keys`),
 /// which are global-only.
-pub(crate) fn may_act_on_keys(app: &AppState, cx: &RequestCtx) -> Result<(), Denied> {
+fn may_act_on_keys(app: &AppState, cx: &RequestCtx) -> Result<(), Denied> {
     match &app.authorizer {
         Some(authorizer) => authorizer.check(
             &cx.principal,
@@ -606,7 +605,7 @@ pub(crate) fn may_act_on_keys(app: &AppState, cx: &RequestCtx) -> Result<(), Den
 /// Completes the parent step of a key rollover, or its undo task, for a caller that
 /// [may](may_act_on_keys): the engine keeps the note in the job's transition log and
 /// audits the completion as the caller's. Answers the job after the request.
-pub(crate) async fn complete_parent(
+async fn complete_parent(
     engine: &JobEngine,
     job: JobId,
     index: u16,
@@ -620,7 +619,7 @@ pub(crate) async fn complete_parent(
 }
 
 /// Reads the optional body of the complete endpoint: empty, or `{ "note": ... }`.
-pub(crate) fn parse_complete_body(
+fn parse_complete_body(
     body: Result<Bytes, BytesRejection>,
 ) -> Result<CompleteStepRequest, ApiError> {
     let bad_request = |status: u16, detail: String| {

@@ -23,10 +23,10 @@ pub const MANUAL: StepKind = StepKind::from_static("jobs.manual");
 
 /// Step kinds that wait for a person but are completed only by their own route, which checks
 /// what the generic completion cannot (the DHCP takeover's commit) or needs a right that
-/// Execute on the job does not give (the DS at the parent needs `dns.keys`). The generic
-/// completion refuses them with `jobs.step.reserved`. The set commit reads "reserved and
-/// done" as "a set committed it" for a job's last step only, which only the takeover's
-/// commit is.
+/// Execute on the job does not give (the DS at the parent needs `dns.keys`: the jobs route
+/// completes it for a caller with that right). The generic completion refuses them with
+/// `jobs.step.reserved`. The set commit reads "reserved and done" as "a set committed it" for
+/// a job's last step only, which only the takeover's commit is.
 pub const RESERVED: [StepKind; 2] = [TAKEOVER_SILENCE, DNSSEC_PARENT];
 
 /// Reserved kinds whose undo task, in a rollback, is reserved to their own route too. The
@@ -37,7 +37,7 @@ pub const RESERVED_UNDO: [StepKind; 1] = [DNSSEC_PARENT];
 pub const TAKEOVER_SILENCE: StepKind = StepKind::from_static("migrate.takeover.silence");
 
 /// The step of a key rollover that waits for the new DS at the parent, completed (and its
-/// undo task too) only by the zone's confirm route, which needs `dns.keys`.
+/// undo task too) through the jobs route only by a caller with `dns.keys`.
 pub const DNSSEC_PARENT: StepKind = StepKind::from_static("dns.dnssec.parent");
 
 /// The handler of `jobs.manual`, registered in every engine.

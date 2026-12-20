@@ -3,7 +3,8 @@
 //! grants, and passes only when they hold `dns.keys`; every refusal leaves the zone and its
 //! keys as they were. Each change is audited with the zone, the time, the identity, the
 //! token's id and the policy before and after. Creating and deleting a DNS key still needs a
-//! session. Canceling a key rollover acts on the zone's keys and needs `dns.keys` too.
+//! session. Canceling a key rollover acts on the zone's keys and needs `dns.keys` too, and so
+//! does completing its parent step through the jobs route; the zone's confirm route is gone.
 
 use tenko_core::{
     Principal, SystemComponent,
@@ -11,7 +12,10 @@ use tenko_core::{
     dns::{DnssecAlgorithm, KeyRole, KeyState, SignState, ZoneId, tables::SIGN_STATE},
 };
 use tenko_dns::zone::{ZoneConfig, ZoneService};
-use tenko_jobs::{EngineConfig, JobEngine, JobKind, JobSpec, JobState, ManualStep, ManualTask};
+use tenko_jobs::{
+    DNSSEC_PARENT, EngineConfig, JobEngine, JobKind, JobSpec, JobState, ManualStep, ManualTask,
+    StepContext, StepError, StepHandler, StepKind, StepOutcome, StepPreview, StepSpec,
+};
 use tenko_store::{KeyRange, ReadConsistency, ReadViewExt as _, WriteBatch, tables::AUDIT};
 
 use super::*;
@@ -20,6 +24,54 @@ const ZONE: &str = "example.test";
 /// A passphrase of the second administrator, who signs in with a password.
 const PASSPHRASE: &str = tenko_auth::testing::env::ADMIN_PASSWORD;
 const PIN: &str = "739158";
+
+/// The parent step of a key rollover as the rollover's handler answers it: a task for a
+/// person whose undo asks a person too.
+struct Parent;
+
+#[async_trait::async_trait]
+impl StepHandler for Parent {
+    fn kind(&self) -> StepKind {
+        DNSSEC_PARENT
+    }
+
+    fn idempotent(&self) -> bool {
+        true
+    }
+
+    async fn preview(
+        &self,
+        _: &[u8],
+        _: &dyn tenko_store::ReadView,
+    ) -> Result<StepPreview, StepError> {
+        Ok(StepPreview {
+            summary: tenko_core::MessageKey::from_static("dns.dnssec.parent_ds"),
+            args: std::collections::BTreeMap::new(),
+            changes: Vec::new(),
+            manual: None,
+            warnings: Vec::new(),
+        })
+    }
+
+    async fn execute(&self, _: &[u8], _: &StepContext) -> Result<StepOutcome, StepError> {
+        Ok(StepOutcome::Manual(ManualTask {
+            instruction: tenko_core::MessageKey::from_static("dns.dnssec.parent_ds"),
+            args: std::collections::BTreeMap::new(),
+            undo: Some(tenko_core::MessageKey::from_static(
+                "dns.dnssec.parent_ds_undo",
+            )),
+        }))
+    }
+
+    async fn compensate(
+        &self,
+        _: &[u8],
+        _: Option<&[u8]>,
+        _: &StepContext,
+    ) -> Result<(), StepError> {
+        Ok(())
+    }
+}
 
 /// An installation with every module, the zone service over the vault, its administrator's
 /// session and the zone [`ZONE`] signed online with an active key.
@@ -43,7 +95,8 @@ impl Signing {
             .to_owned();
         let store: Arc<dyn Store> = env.store.clone();
         let vault: Arc<dyn tenko_vault::Vault> = env.vault.clone();
-        let engine = JobEngine::new(Arc::clone(&store), EngineConfig::default());
+        let mut engine = JobEngine::new(Arc::clone(&store), EngineConfig::default());
+        engine.register(Arc::new(Parent));
         let zones = ZoneService::with_direct_jobs(store, Some(vault), ZoneConfig::default());
         let jobs = engine.clone();
         let harness = Harness::wired(env, move |state| {
@@ -191,13 +244,30 @@ impl Signing {
             args: std::collections::BTreeMap::new(),
             undo: None,
         };
+        let step = ManualStep::spec(&task, None).expect("the task encodes");
+        self.waiting_at(kind, step).await
+    }
+
+    /// A key rollover of the zone whose one step, the parent step, waits for the DS at the
+    /// parent.
+    async fn waiting_parent(&self) -> String {
+        let step = StepSpec {
+            kind: DNSSEC_PARENT,
+            params: tenko_core::serde_util::HexBytes(Vec::new()),
+            timeout: None,
+        };
+        self.waiting_at("dns.dnssec.rollover", step).await
+    }
+
+    /// A job of `kind` on the zone whose one step, `step`, waits for a person.
+    async fn waiting_at(&self, kind: &'static str, step: StepSpec) -> String {
         let spec = JobSpec {
             kind: JobKind::from_static(kind),
             title: tenko_core::MessageKey::from_static("dns.job.dnssec_rollover"),
             targets: vec![tenko_core::ObjectRef::from(
                 self.zone.parse::<ZoneId>().expect("a zone id"),
             )],
-            steps: vec![ManualStep::spec(&task, None).expect("the task encodes")],
+            steps: vec![step],
             timeout: Duration::from_secs(3_600),
             group: None,
             group_limit: None,
@@ -501,11 +571,12 @@ async fn canceling_a_key_rollover_needs_the_key_right() {
 }
 
 /// A token whose owner is disabled is refused as unauthenticated (401) everywhere the key right
-/// is asked: the signing change, the confirm route and the rollover's cancel; nothing changes.
+/// is asked: the signing change, the completion of the parent step through the jobs route and
+/// the rollover's cancel; nothing changes.
 #[tokio::test]
 async fn a_token_whose_owner_is_disabled_acts_on_no_key() {
     let signing = Signing::new().await;
-    let rollover = signing.waiting("dns.dnssec.rollover").await;
+    let rollover = signing.waiting_parent().await;
     let (owner, session) = signing.person("disabled", PASSPHRASE, &["admin"]).await;
     let (token, _) = signing.token(&session, None).await;
     signing
@@ -525,9 +596,9 @@ async fn a_token_whose_owner_is_disabled_acts_on_no_key() {
             .await
             .assert_problem(401, "auth.unauthenticated");
     }
-    let confirm = format!("/dns/zones/{}/dnssec/rollover/confirm", signing.zone);
+    let complete = format!("/jobs/{rollover}/steps/0/complete");
     signing
-        .call("POST", &confirm, Bearer(&token), None)
+        .call("POST", &complete, Bearer(&token), None)
         .await
         .assert_problem(401, "auth.unauthenticated");
     signing
@@ -544,26 +615,44 @@ async fn a_token_whose_owner_is_disabled_acts_on_no_key() {
     assert!(!signing.cancel_requested(&rollover).await);
 }
 
-/// The confirm route asks a token for `dns.keys` before it looks for a rollover: tokens without
-/// the right in effect get 403 `auth.forbidden`; a token with it passes the check and learns
-/// that no rollover of the zone waits for its parent.
+/// The jobs route asks a token for `dns.keys` on a key rollover's parent step: tokens without
+/// the right in effect get 409 `jobs.step.reserved`, whose detail names the right, and the job
+/// waits as it did; a token with it completes the step.
 #[tokio::test]
-async fn the_confirm_route_asks_a_token_for_the_key_right() {
+async fn the_jobs_route_asks_a_token_for_the_key_right_on_the_parent_step() {
     let signing = Signing::new().await;
-    let confirm = format!("/dns/zones/{}/dnssec/rollover/confirm", signing.zone);
+    let rollover = signing.waiting_parent().await;
+    let complete = format!("/jobs/{rollover}/steps/0/complete");
     let (_, operator) = signing.person("operator", PIN, &["operator"]).await;
     let (operator, _) = signing.token(&operator, None).await;
     let (narrow, _) = signing
         .token(&signing.admin, Some(json!([{"role": "operator"}])))
         .await;
     for (who, token) in [("operator", &operator), ("grants leave it out", &narrow)] {
-        let reply = signing.call("POST", &confirm, Bearer(token), None).await;
-        assert_eq!(reply.status.as_u16(), 403, "{who}: {}", reply.text);
-        assert_eq!(reply.body["code"], "auth.forbidden", "{who}");
+        let reply = signing.call("POST", &complete, Bearer(token), None).await;
+        assert_eq!(reply.status.as_u16(), 409, "{who}: {}", reply.text);
+        assert_eq!(reply.body["code"], "jobs.step.reserved", "{who}");
+        let detail = reply.body["detail"].as_str().expect("a detail");
+        assert!(detail.contains("dns.keys"), "{who}: {detail}");
+        assert!(!signing.cancel_requested(&rollover).await, "{who}");
     }
     let (token, _) = signing.token(&signing.admin, None).await;
-    signing
-        .call("POST", &confirm, Bearer(&token), None)
-        .await
-        .assert_problem(409, "jobs.step.not_waiting");
+    let reply = signing.call("POST", &complete, Bearer(&token), None).await;
+    reply.assert_status(200);
+    assert_eq!(reply.body["id"], rollover);
+    assert_eq!(reply.body["steps_done"], 1);
+}
+
+/// The zone's confirm route is gone: the served router answers it 404 `sys.route_not_found`,
+/// for an administrator too, as any path without a route.
+#[tokio::test]
+async fn the_zone_s_confirm_route_is_not_served() {
+    let (_, admin, app) = served().await;
+    let path = "/dns/zones/0190d1c2-0000-7000-8000-00000000ffff/dnssec/rollover/confirm";
+    for body in [None, Some(r#"{"note": "DS at the parent"}"#)] {
+        let request = from("192.0.2.20", "POST", path, Cookie(&admin), body);
+        send(&app, request)
+            .await
+            .assert_problem(404, "sys.route_not_found");
+    }
 }
