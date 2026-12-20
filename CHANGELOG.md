@@ -4,6 +4,8 @@ All notable changes to Tenko DDI are recorded here, one section per release, in 
 
 ## [Unreleased]
 
+## [0.0.13] - 2026-12-22
+
 ### Added
 
 - `GET /api/v1/migrate/runs/{id}/skipped` lists what the adoptions of a takeover run's window skipped: one item per address or name and skip code (`scope`, `item`, `code`), in the window's order of jobs, 1 to 1,000 per page (`limit`, default 100), filtered by `code` if given. An adoption recorded without its causes lists its items with `code` null, and `unknown` counts them on every page; a `code` filter does not list them. An adoption output or a job record that does not decode is not counted: the run's view shows the first as `skipped.by_code` null and the second as a job in the state `missing`. A page's cursor is refused with 400 `sys.invalid_cursor` once another adoption of the window is done or the window is replaced: read again from the first page. A person needs `migrate.read`; the run's delegated session reads its own run after the window started.
