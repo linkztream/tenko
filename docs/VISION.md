@@ -98,6 +98,19 @@ can verify. Tenko should explain any manual steps before the user commits to a
 change. If only part of a change succeeds, the user needs to know what took
 effect, what remains uncertain and how to recover.
 
+## Recovery when Tenko is broken
+
+The administrator of a host should be able to bring Tenko on it back to a known,
+working state when Tenko itself is broken. That has to work without the API, a
+sign-in, a trusted clock or a controller, because any of those may be the part
+that failed.
+
+The way back is a command. It says what is wrong, what it will do and what that
+may cost, and it asks before it acts. Nobody should need to know Tenko's files
+to recover it. Recovery gives a person no right they did not already hold on
+that host, it leaves a record of what was done, and it never needs Tenko to hold
+more rights over the operating system than it has in normal service.
+
 ## How we judge a design
 
 Usability starts with how much work a person has to do to make a correct change.
