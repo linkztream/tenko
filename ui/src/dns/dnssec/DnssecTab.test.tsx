@@ -253,6 +253,21 @@ describe("the DNSSEC tab", () => {
     }
   });
 
+  it("closes the dialog and sends nothing when the loaded job's parent step is done", async () => {
+    const shown = await waitingKskRollover();
+    const { setJob } = confirmPart(shown);
+    fireEvent.click(await screen.findByTestId("dnssec-parent-confirm"));
+    await screen.findByTestId("dialog-parent-ds");
+    // Someone else confirms the step; the tab loads the job with the step done.
+    await api.post("/api/v1/jobs/{id}/steps/{index}/complete", { path: { id: shown.job.id, index: 2 } });
+    const post = vi.spyOn(api, "post");
+    const done = await api.get("/api/v1/jobs/{id}", { path: { id: shown.job.id } });
+    expect(done.job.steps[2]?.state.state).toBe("done");
+    setJob(done);
+    await waitFor(() => expect(screen.queryByTestId("dialog-parent-ds")).toBeNull());
+    expect(post).not.toHaveBeenCalled();
+  });
+
   it("does not reopen a dialog whose task went away when another task comes", async () => {
     const first = await waitingKskRollover();
     const { setJob } = confirmPart(first);
