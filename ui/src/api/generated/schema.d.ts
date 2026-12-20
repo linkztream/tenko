@@ -2753,26 +2753,6 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/v1/dns/zones/{id}/dnssec/rollover/confirm": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /**
-         * Confirm the DS at the parent for a key rollover
-         * @description Scope: `dns.keys`. Completes the step `dns.dnssec.parent` of the zone's KSK or CSK rollover once the parent has served the new DS for at least the TTL of the old DS records; while that rollover rolls back, it completes the step's undo task instead, once the new DS is removed from the parent if the new key is not active, or kept there if it is. When more than one job of the zone waits for its parent (a rollover started while an earlier one's undo task waits), it completes none and answers 409 naming the jobs: complete the one meant with `POST /api/v1/jobs/{id}/steps/{index}/complete`. The jobs route completes both too for a caller with `dns.keys` and refuses them to anyone else (`jobs.step.reserved`). The body is empty or `{"note": "..."}`, kept in the job's transition log and its audit record.
-         */
-        post: operations["confirm_dns_parent_ds"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
     "/api/v1/dns/zones/{id}/flip": {
         parameters: {
             query?: never;
@@ -3899,7 +3879,7 @@ export interface paths {
          * @description The step must be waiting for a person. The optional note is kept in the transition log
          *     and the audit record. The job continues with its next step. The body may be empty. The
          *     step of a key rollover that waits for the DS at the parent (`dns.dnssec.parent`), and its
-         *     undo task, are completed here only with `dns.keys`, as on the zone's confirm route.
+         *     undo task, are completed here, and only with `dns.keys`.
          */
         post: operations["complete_job_step"];
         delete?: never;
@@ -40855,88 +40835,6 @@ export interface operations {
             };
             /** @description The zone is not signed online (`dns.dnssec.not_online`) or a rollover runs (`dns.dnssec.rollover_running`) */
             409: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/problem+json": components["schemas"]["ProblemDetails"];
-                };
-            };
-        };
-    };
-    confirm_dns_parent_ds: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                /** @description Zone identifier (UUID) */
-                id: string;
-            };
-            cookie?: never;
-        };
-        /** @description An optional note about what was done at the parent */
-        requestBody?: {
-            content: {
-                "application/json": components["schemas"]["CompleteStepRequest"] | null;
-            };
-        };
-        responses: {
-            /** @description The step or its undo task is done; the job after the request */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["JobSummary"];
-                };
-            };
-            /** @description The request is malformed (`sys.invalid_request`), or the note is longer than 4,096 bytes (`jobs.note.too_long`) */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/problem+json": components["schemas"]["ProblemDetails"];
-                };
-            };
-            /** @description No valid session or token */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/problem+json": components["schemas"]["ProblemDetails"];
-                };
-            };
-            /** @description The principal lacks the scope `dns.keys` */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/problem+json": components["schemas"]["ProblemDetails"];
-                };
-            };
-            /** @description No such zone (`dns.zone.not_found`) */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/problem+json": components["schemas"]["ProblemDetails"];
-                };
-            };
-            /** @description No rollover of the zone waits for its parent (`jobs.step.not_waiting`), more than one job of the zone waits for it (`dns.dnssec.rollover_running`, `params.jobs` the jobs; nothing is completed), or the step stopped waiting during the request (`jobs.invalid_transition`) */
-            409: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/problem+json": components["schemas"]["ProblemDetails"];
-                };
-            };
-            /** @description The job engine does not run on this node (`sys.not_implemented`) */
-            501: {
                 headers: {
                     [name: string]: unknown;
                 };
