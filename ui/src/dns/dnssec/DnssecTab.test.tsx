@@ -2,12 +2,14 @@
 // DS records for the parent with the copy button, the keys with their states, the rollover with
 // its job, the gating of the controls, signing switched off, and the notice of a server
 // without the DNS service.
-import { fireEvent, screen, waitFor, within } from "@solidjs/testing-library";
+import { fireEvent, render, screen, waitFor, within } from "@solidjs/testing-library";
+import { createSignal } from "solid-js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { api } from "../../api/client";
 import { db } from "../../api/mock/db";
 import { DNS_IDS } from "../../api/mock/dns-model";
 import { dnssecState, dnsState } from "../../api/mock/routes-dns";
+import type { JobDetail } from "../../api/types";
 import { axeViolations } from "../../app/testing/axe";
 import { renderRoute } from "../../app/testing/render";
 import { signInAlex } from "../../auth/account/testkit";
@@ -16,7 +18,8 @@ import { setSessionForTest } from "../../auth/session";
 import { setLocale } from "../../i18n";
 import { dnsNotBuilt } from "../testkit";
 import ZonePage from "../ZonePage";
-import { dsLines } from "./api";
+import { dsLines, savePolicy, startRollover } from "./api";
+import { ParentConfirm } from "./DnssecTab";
 
 const ZONE = DNS_IDS.zone.example;
 
@@ -45,6 +48,23 @@ async function enable(options: { csk?: boolean; nsec3?: boolean } = {}) {
 }
 
 const zone = () => dnsState().zones.find((z) => z.id === ZONE);
+
+/** A KSK rollover of the zone, signed online first, whose job waits at its parent step, as loaded. */
+async function waitingKskRollover(): Promise<JobDetail> {
+  const stored = await api.get("/api/v1/dns/zones/{id}", { path: { id: ZONE } });
+  if (stored.dnssec?.mode !== "online") await savePolicy(stored, { mode: "online" });
+  const { job_id } = await startRollover(ZONE, "ksk");
+  const detail = await api.get("/api/v1/jobs/{id}", { path: { id: job_id } });
+  expect(detail.job.state).toBe("waiting");
+  return detail;
+}
+
+/** The tab's confirmation of the parent step over a loaded job the test changes. */
+function confirmPart(loaded: JobDetail) {
+  const [job, setJob] = createSignal<JobDetail | null>(loaded);
+  render(() => <ParentConfirm job={job()} onDone={() => undefined} />);
+  return { job, setJob };
+}
 
 describe("the DNSSEC tab", () => {
   it("shows an unsigned zone and signs it through the policy", async () => {
@@ -132,6 +152,59 @@ describe("the DNSSEC tab", () => {
     expect(dnssecState().get(ZONE)?.rollover_job).toBeNull();
     const detail = await api.get("/api/v1/jobs/{id}", { path: { id: job ?? "" } });
     expect(detail.transitions.some((row) => row.note === "DS at the registrar")).toBe(true);
+  });
+
+  it("confirms through the jobs route the job and the step it showed when the dialog opened", async () => {
+    open();
+    await enable();
+    fireEvent.click(screen.getByTestId("dnssec-roll-ksk"));
+    fireEvent.click(await screen.findByTestId("dnssec-parent-confirm"));
+    const dialog = await screen.findByTestId("dialog-parent-ds");
+    const job = dnssecState().get(ZONE)?.rollover_job ?? "";
+    const post = vi.spyOn(api, "post");
+    fireEvent.click(within(dialog).getByTestId("confirm-ok"));
+    await waitFor(() => expect(screen.queryByTestId("dnssec-parent")).toBeNull());
+    // Publish, wait, parent: the parent step is the third.
+    expect(post.mock.calls.map(([path, init]) => [path, (init as { path?: unknown }).path])).toEqual([
+      ["/api/v1/jobs/{id}/steps/{index}/complete", { id: job, index: 2 }],
+    ]);
+  });
+
+  it("sends nothing when the loaded job is another rollover by the time the person confirms", async () => {
+    const first = await waitingKskRollover();
+    const { job, setJob } = confirmPart(first);
+    fireEvent.click(await screen.findByTestId("dnssec-parent-confirm"));
+    const dialog = await screen.findByTestId("dialog-parent-ds");
+    // The zone no longer names the first job and a second rollover waits at its parent: the tab loads it.
+    const entry = dnssecState().get(ZONE);
+    if (entry) entry.rollover_job = null;
+    const second = await waitingKskRollover();
+    setJob(second);
+    expect(screen.getByTestId("dnssec-parent").dataset.waits).toBe("confirm");
+    const post = vi.spyOn(api, "post");
+    fireEvent.click(within(dialog).getByTestId("confirm-ok"));
+    await waitFor(() => expect(screen.queryByTestId("dialog-parent-ds")).toBeNull());
+    expect(post).not.toHaveBeenCalled();
+    for (const detail of [first, job()]) {
+      expect((await api.get("/api/v1/jobs/{id}", { path: { id: detail?.job.id ?? "" } })).job.state).toBe("waiting");
+    }
+  });
+
+  it("sends nothing when the loaded rollover rolls back by the time the person confirms", async () => {
+    const shown = await waitingKskRollover();
+    const { setJob } = confirmPart(shown);
+    fireEvent.click(await screen.findByTestId("dnssec-parent-confirm"));
+    const dialog = await screen.findByTestId("dialog-parent-ds");
+    await api.post("/api/v1/jobs/{id}/cancel", { path: { id: shown.job.id } });
+    setJob(await api.get("/api/v1/jobs/{id}", { path: { id: shown.job.id } }));
+    expect(screen.getByTestId("dnssec-parent").dataset.waits).toBe("undo");
+    // The open question stays the one the person was asked.
+    expect(dialog.textContent).toContain("Does the parent zone serve the new DS?");
+    const post = vi.spyOn(api, "post");
+    fireEvent.click(within(dialog).getByTestId("confirm-ok"));
+    await waitFor(() => expect(screen.queryByTestId("dialog-parent-ds")).toBeNull());
+    expect(post).not.toHaveBeenCalled();
+    expect((await api.get("/api/v1/jobs/{id}", { path: { id: shown.job.id } })).job.state).toBe("rolling_back");
   });
 
   it("shows an operator why the signing and the confirmation are not theirs", async () => {

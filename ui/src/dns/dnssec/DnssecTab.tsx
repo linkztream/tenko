@@ -17,18 +17,20 @@ import { errorMessage } from "../../api/problem";
 import { copyValue } from "../../secrets/clipboard";
 import type { Zone } from "../api";
 import { mayKeys, mayWriteDns } from "../access";
+import { completeStep } from "../../jobs/data";
 import { MAX_NOTE_BYTES, noteBytes } from "../../jobs/model";
 import { DnsProblem, unavailable } from "../Parts";
 import {
   ALGORITHMS,
-  confirmParent,
   dsLines,
   getDnssec,
   isNsec3,
-  parentWaits,
+  parentTask,
+  sameTask,
   savePolicy,
   startRollover,
   usesCsk,
+  type ParentTask,
   type DnssecAlgorithm,
   type DnssecKey,
   type DnssecPolicy,
@@ -229,19 +231,26 @@ function KeysCard(props: { keys: readonly DnssecKey[] }) {
 
 /**
  * The confirmation of the DS at the parent while the rollover waits for it, or for its removal: an
- * optional note, and a question asked once more before anything is sent.
+ * optional note, and a question asked once more before anything is sent. The question is bound to
+ * the job, the step and the direction loaded when it opens; when the loaded job no longer waits
+ * there in that direction at the second yes, it closes and nothing is sent.
  */
-function ParentConfirm(props: { zone: Zone; job: JobDetail | null; onDone: () => void }) {
+export function ParentConfirm(props: { job: JobDetail | null; onDone: () => void }) {
   const [busy, setBusy] = createSignal(false);
-  const [asking, setAsking] = createSignal(false);
+  const [asked, setAsked] = createSignal<ParentTask | null>(null);
   const [note, setNote] = createSignal("");
-  const waits = () => parentWaits(props.job);
+  const task = () => parentTask(props.job);
   const over = () => noteBytes(note()) > MAX_NOTE_BYTES;
   const confirm = async () => {
-    if (busy() || !mayKeys()) return;
+    const bound = asked();
+    if (busy() || !mayKeys() || bound === null) return;
+    if (!sameTask(bound, task())) {
+      setAsked(null);
+      return;
+    }
     setBusy(true);
     try {
-      await confirmParent(props.zone.id, note());
+      await completeStep(bound.job, bound.index, note());
       toast({ kind: "ok", title: t("dns.dnssec.parent_confirmed") });
       setNote("");
       props.onDone();
@@ -249,14 +258,14 @@ function ParentConfirm(props: { zone: Zone; job: JobDetail | null; onDone: () =>
       toast({ kind: "bad", title: t("dns.dnssec.parent_failed"), body: errorMessage(err) });
     } finally {
       setBusy(false);
-      setAsking(false);
+      setAsked(null);
     }
   };
   return (
-    <Show when={waits()}>
-      {(what) => (
-        <div data-testid="dnssec-parent" data-waits={what()}>
-          <p>{what() === "confirm" ? t("dns.dnssec.parent_waiting") : t("dns.dnssec.parent_undo_waiting")}</p>
+    <Show when={task()}>
+      {(shown) => (
+        <div data-testid="dnssec-parent" data-waits={shown().direction}>
+          <p>{shown().direction === "confirm" ? t("dns.dnssec.parent_waiting") : t("dns.dnssec.parent_undo_waiting")}</p>
           <div class="field">
             <label for="dnssec-parent-note">{t("jobs.note.label")}</label>
             <textarea
@@ -280,9 +289,9 @@ function ParentConfirm(props: { zone: Zone; job: JobDetail | null; onDone: () =>
               class="btn primary"
               data-testid="dnssec-parent-confirm"
               disabled={busy() || !mayKeys() || over()}
-              onClick={() => setAsking(true)}
+              onClick={() => setAsked(task())}
             >
-              {what() === "confirm" ? t("dns.dnssec.parent_confirm") : t("dns.dnssec.parent_confirm_undo")}
+              {shown().direction === "confirm" ? t("dns.dnssec.parent_confirm") : t("dns.dnssec.parent_confirm_undo")}
             </button>
             <Show when={!mayKeys()}>
               <span class="help" data-testid="dnssec-parent-no-right">
@@ -290,8 +299,8 @@ function ParentConfirm(props: { zone: Zone; job: JobDetail | null; onDone: () =>
               </span>
             </Show>
           </div>
-          <Show when={asking()}>
-            <ParentDialog undo={what() === "undo"} busy={busy()} onConfirm={() => void confirm()} onClose={() => setAsking(false)} />
+          <Show when={asked()}>
+            {(bound) => <ParentDialog undo={bound().direction === "undo"} busy={busy()} onConfirm={() => void confirm()} onClose={() => setAsked(null)} />}
           </Show>
         </div>
       )}
@@ -346,7 +355,7 @@ function RolloverCard(props: { zone: Zone; status: DnssecStatus; job: JobDetail 
                 {t("dns.dnssec.rollover_open_job")}
               </A>
             </p>
-            <ParentConfirm zone={props.zone} job={props.job} onDone={props.onStarted} />
+            <ParentConfirm job={props.job} onDone={props.onStarted} />
           </>
         )}
       </Show>

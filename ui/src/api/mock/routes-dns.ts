@@ -78,7 +78,7 @@ import { DnsCacheFailure, flushCache, listCache, seedDnsCache, type DnsCacheStat
 // WP10.1: the recursive resolver of the node.
 import { flushInfra, listInfra, primeNow, recursionStatus, RecursionFailure, seedRecursion, type RecursionState } from "./dns-recursion-model";
 // WP10.1: end.
-import { completeJobStep, createJob, findJob, isTerminal, summarizeJob } from "./job-store";
+import { createJob, findJob, isTerminal } from "./job-store";
 import { created, noContent, notImplemented, ok, Problem, Reply } from "./reply";
 import { mswPath, paginate, route, wholePage } from "./route";
 import { mockUpdates } from "./routes-updates";
@@ -897,9 +897,16 @@ function syncDnssec(zone: { id: string; soa_serial: number; dnssec?: components[
   dnssecZones.set(zone.id, entry);
 }
 
+/** A rollover job that has ended frees the zone, as its retire step or its undo does on the server. */
+function settle(entry: MockDnssec | undefined): void {
+  const rec = entry?.rollover_job ? findJob(entry.rollover_job) : undefined;
+  if (entry && rec && isTerminal(rec.job.state)) entry.rollover_job = null;
+}
+
 function dnssecStatus(id: string): DnssecStatusItem {
   const zone = findZone(state, id);
   const entry = dnssecZones.get(id);
+  settle(entry);
   const mode = zone.dnssec?.mode ?? "off";
   const keys = entry?.keys ?? [];
   const day = 86_400_000;
@@ -942,6 +949,7 @@ const dnssec = [
       const zone = findZone(state, ctx.params.id);
       const role = body.role ?? "zsk";
       const entry = dnssecZones.get(zone.id);
+      settle(entry);
       if (zone.dnssec?.mode !== "online" || !entry) {
         throw new Problem("dns.dnssec.not_online", { status: 409, params: { zone: zone.name, mode: zone.dnssec?.mode ?? "off" }, detail: `zone ${zone.name}: the zone is not signed online` });
       }
@@ -977,22 +985,6 @@ const dnssec = [
       if (role !== "zsk") entry.rollover_job = jobId;
       write("dns.key.rollover", [zoneRef(zone.id)], "dns.zone.changed", ["dns.sign_state", "dns.rrsets"], { zone: zone.name, role, job: jobId });
       return new Reply(202, { job_id: jobId }, { Location: `/api/v1/jobs/${jobId}` }) as never;
-    });
-  }),
-  route("post", "/api/v1/dns/zones/{id}/dnssec/rollover/confirm", async (ctx) => {
-    const body = ((await ctx.optionalBody()) ?? {}) as { note?: string | null };
-    return guard("dns.keys", () => {
-      const zone = findZone(state, ctx.params.id);
-      const entry = dnssecZones.get(zone.id);
-      const rec = entry?.rollover_job ? findJob(entry.rollover_job) : undefined;
-      const waiting = rec && (rec.job.state === "waiting" || rec.job.state === "rolling_back");
-      const index = waiting ? rec.job.steps.findIndex((step) => step.kind === "dns.dnssec.parent" && step.state.state === "waiting_for_manual") : -1;
-      if (!rec || !entry || index < 0) {
-        throw new Problem("jobs.step.not_waiting", { status: 409, params: { zone: zone.name }, detail: `no key rollover of zone ${zone.name} waits for its parent` });
-      }
-      completeJobStep(rec.job.id, index, body.note ?? null, true);
-      if (isTerminal(rec.job.state)) entry.rollover_job = null;
-      return ok(summarizeJob(rec)) as never;
     });
   }),
 ];

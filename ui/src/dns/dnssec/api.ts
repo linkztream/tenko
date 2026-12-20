@@ -1,5 +1,5 @@
 // The DNSSEC requests of the zone page (WP6.3): the signing state of a zone, the start of a
-// key rollover, the confirmation of the DS at the parent, and signing switched on and off
+// key rollover, the parent task of a rollover job, and signing switched on and off
 // through the zone's `dnssec` policy (one PATCH with the zone's revision). The DS lines are what the operator copies to the parent zone.
 import { api } from "../../api/client";
 import type { components } from "../../api/generated/schema";
@@ -31,23 +31,28 @@ export const ROLLOVER_JOB = "dns.dnssec.rollover";
 export const PARENT_STEP = "dns.dnssec.parent";
 
 /**
- * Confirms the DS at the parent (or, in a rollback, the undo task: the new DS removed if the new
- * key is not active, else kept), with an optional note for the job's log and the audit trail;
- * needs `dns.keys`.
+ * The task of a rollover job that waits for a person at its parent step: the job, the index of
+ * the step and the direction, `undo` while the job rolls back. The tab confirms exactly this
+ * task through the jobs route (`completeStep`), which needs `dns.keys`.
  */
-export function confirmParent(id: string, note = ""): Promise<S["JobSummary"]> {
-  const path = { id };
-  if (note.trim() === "") return api.post("/api/v1/dns/zones/{id}/dnssec/rollover/confirm", { path });
-  return api.post("/api/v1/dns/zones/{id}/dnssec/rollover/confirm", { path, body: { note } });
+export interface ParentTask {
+  job: string;
+  index: number;
+  direction: "confirm" | "undo";
 }
 
-/** Whether the rollover job waits for a person at its parent step: `undo` while it rolls back. */
-export function parentWaits(job: S["JobDetail"] | null | undefined): "confirm" | "undo" | null {
+/** The parent task the job waits for, or null. */
+export function parentTask(job: S["JobDetail"] | null | undefined): ParentTask | null {
   const state = job?.job.state;
-  if (state !== "waiting" && state !== "rolling_back") return null;
-  const waiting = job?.job.steps.some((step) => step.kind === PARENT_STEP && step.state.state === "waiting_for_manual");
-  if (!waiting) return null;
-  return state === "waiting" ? "confirm" : "undo";
+  if (!job || (state !== "waiting" && state !== "rolling_back")) return null;
+  const step = job.job.steps.find((s) => s.kind === PARENT_STEP && s.state.state === "waiting_for_manual");
+  if (!step) return null;
+  return { job: job.job.id, index: step.index, direction: state === "waiting" ? "confirm" : "undo" };
+}
+
+/** Whether two parent tasks are the same job, step and direction. */
+export function sameTask(a: ParentTask | null, b: ParentTask | null): boolean {
+  return a !== null && b !== null && a.job === b.job && a.index === b.index && a.direction === b.direction;
 }
 
 /** The zone's policy with `change` applied, saved with the zone's revision. */
