@@ -45933,7 +45933,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
-            /** @description The principal may not cancel the job, or the job is a key rollover and the principal lacks `dns.keys` (`auth.forbidden`) */
+            /** @description The principal may not cancel the job, or the job is a key rollover and the principal lacks `dns.keys` (`auth.forbidden`) or holds it and must sign in more strongly (`auth.step_up_required`) */
             403: {
                 headers: {
                     [name: string]: unknown;

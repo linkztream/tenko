@@ -477,7 +477,7 @@ async fn get_job(
         (status = 202, description = "The cancellation was accepted; the job after the request", body = JobSummary),
         (status = 400, description = "The identifier is malformed (`jobs.query.invalid`)", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 401, description = "No valid session or token", body = ProblemDetails, content_type = "application/problem+json"),
-        (status = 403, description = "The principal may not cancel the job, or the job is a key rollover and the principal lacks `dns.keys` (`auth.forbidden`)", body = ProblemDetails, content_type = "application/problem+json"),
+        (status = 403, description = "The principal may not cancel the job, or the job is a key rollover and the principal lacks `dns.keys` (`auth.forbidden`) or holds it and must sign in more strongly (`auth.step_up_required`)", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 404, description = "No such job (`jobs.not_found`); to a takeover script's delegated session (ADR 0038) also any job but a takeover job of its own run", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 409, description = "The job is rolling back or finished (`jobs.invalid_transition`)", body = ProblemDetails, content_type = "application/problem+json")
     )
