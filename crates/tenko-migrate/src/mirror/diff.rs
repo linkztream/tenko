@@ -30,8 +30,8 @@ use ipnet::IpNet;
 use tenko_core::{
     MirrorId, PrefixId,
     dhcp::{
-        DhcpSettings, Filter, FilterKind, MacPattern, OptionData, OptionDef, OptionOwner,
-        OptionValue, SERVER_MANAGED_V4,
+        DhcpSettings, Filter, FilterKind, MacPattern, OptionData, OptionDef, OptionKind,
+        OptionOwner, OptionValue, SERVER_MANAGED_V4,
         tables::{FILTERS, OPTION_SETS, SCOPES},
     },
     ipam::RangeRole,
@@ -186,6 +186,61 @@ fn options(
                 .values(None, shown(ours)),
             );
         }
+    }
+}
+
+/// What a client gets of each code from the source and from Tenko: the plain options of the
+/// levels added so far, a later level's value replacing an earlier one's.
+#[derive(Clone, Default)]
+struct Answers<'a> {
+    source: BTreeMap<u16, &'a [String]>,
+    tenko: BTreeMap<u16, &'a OptionValue>,
+}
+
+impl<'a> Answers<'a> {
+    fn level(mut self, source: &'a [IrOption], tenko: &'a [OptionValue]) -> Self {
+        let plain = (source.iter()).filter(|o| o.vendor_class.is_none() && o.user_class.is_none());
+        self.source
+            .extend(plain.map(|option| (option.code, &option.values[..])));
+        let tenko = tenko.iter().filter(|value| value.space.is_dhcp4());
+        self.tenko.extend(tenko.map(|value| (value.code, value)));
+        self
+    }
+
+    /// Whether the client gets another value of `code` from Tenko, or from one side alone.
+    /// Two values Tenko cannot compare do not count (`octets`: the codes the source defines as
+    /// octets): their row never goes away, so a person could not get past the refusal.
+    /// shortcut: the text Windows writes for a byte or binary option is not measured; once it
+    /// is, compare the octets here and in [`same`].
+    fn differ(&self, code: u16, defs: &[OptionDef], octets: &BTreeSet<u16>) -> bool {
+        let (Some(source), Some(ours)) = (self.source.get(&code), self.tenko.get(&code)) else {
+            return self.source.contains_key(&code) || self.tenko.contains_key(&code);
+        };
+        let comparable = match describe(ours, defs).1 {
+            Some(OptionData::Binary(_) | OptionData::Routes(_)) => false,
+            Some(OptionData::Unsigned(_) | OptionData::Signed(_) | OptionData::Bool(_)) => source
+                .iter()
+                .all(|value| value.trim().parse::<i64>().is_ok()),
+            _ => !octets.contains(&code),
+        };
+        comparable && texts(ours, defs).is_none_or(|(ours, names)| !same(source, &ours, names))
+    }
+
+    /// The items of the option rows of `rows` that are no decision (a decision is refused as
+    /// one) and whose code the client gets otherwise from Tenko.
+    fn unlike(&self, rows: &[DiffRow], defs: &[OptionDef], octets: &BTreeSet<u16>) -> Vec<String> {
+        rows.iter()
+            .filter(|row| row.kind == DiffKind::Option && row.action != DiffAction::Decide)
+            .filter(|row| {
+                let code = row
+                    .item
+                    .rsplit(':')
+                    .next()
+                    .and_then(|code| code.parse().ok());
+                code.is_none_or(|code| self.differ(code, defs, octets))
+            })
+            .map(|row| row.item.clone())
+            .collect()
     }
 }
 
@@ -461,36 +516,52 @@ pub fn diff(
         }
     }
 
+    let shared = tenko_scope.and_then(|scope| scope.shared_network);
+    let server_set = set_of(view, Some(OptionOwner::Server))?;
+    let shared_set = set_of(view, shared.map(OptionOwner::SharedNetwork))?;
+    let scope_set = set_of(view, prefix.map(OptionOwner::Scope))?;
+    let server_options = &snapshot.envelope.dhcp.server_options;
     options(
         &mut rows,
         "server",
-        &snapshot.envelope.dhcp.server_options,
-        &set_of(view, Some(OptionOwner::Server))?,
+        server_options,
+        &server_set,
         &defs,
         true,
     );
-    options(
-        &mut rows,
-        "scope",
-        &ir.options,
-        &set_of(view, prefix.map(OptionOwner::Scope))?,
-        &defs,
-        false,
-    );
+    options(&mut rows, "scope", &ir.options, &scope_set, &defs, false);
+    let octets: BTreeSet<u16> = (snapshot.envelope.dhcp.option_defs.iter())
+        .filter(|def| def.vendor_class.is_none())
+        .filter(|def| matches!(def.kind, OptionKind::U8 | OptionKind::Binary))
+        .map(|def| def.code)
+        .collect();
+    let answers = Answers::default()
+        .level(server_options, &server_set)
+        .level(&[], &shared_set)
+        .level(&ir.options, &scope_set);
+    let mut unlike = answers.unlike(&rows, &defs, &octets);
 
     // Reservations (`super::reservations`), each compared with the options of the interface
     // that holds it.
     for planned in super::reservations::planned(view, snapshot, ir, &data)? {
         rows.extend(planned.row);
         if let Some(reservation) = planned.index.map(|index| &ir.reservations[index]) {
+            let (from, set) = (
+                rows.len(),
+                set_of(view, planned.interface.map(OptionOwner::Host))?,
+            );
             options(
                 &mut rows,
                 &reservation.ip.to_string(),
                 &reservation.options,
-                &set_of(view, planned.interface.map(OptionOwner::Host))?,
+                &set,
                 &defs,
                 false,
             );
+            if rows.len() > from {
+                let answers = answers.clone().level(&reservation.options, &set);
+                unlike.extend(answers.unlike(&rows[from..], &defs, &octets));
+            }
         }
     }
 
@@ -518,6 +589,10 @@ pub fn diff(
             rows.push(
                 row(DiffKind::Ddns, "ddns", action).values(Some(text(mirror)), tenko.map(text)),
             );
+            // With the source's updates off, the names Tenko alone would write are no loss.
+            if mirror.enabled {
+                unlike.push("ddns".to_owned());
+            }
         }
     }
 
@@ -532,6 +607,13 @@ pub fn diff(
         snapshot,
         &tenko_filters,
         tenko_scope.map(|scope| scope.restricted),
+    );
+    // An allow entry decides nothing for a scope that is not restricted.
+    unlike.extend(
+        (rows.iter())
+            .filter(|row| row.kind == DiffKind::Filter && row.action != DiffAction::Decide)
+            .filter(|row| ir.restricted || !row.item.starts_with("allow "))
+            .map(|row| row.item.clone()),
     );
     if let Some((_, theirs)) = &partner {
         partner_rows(&mut rows, snapshot, ir, theirs.as_ref());
@@ -551,5 +633,6 @@ pub fn diff(
         partner: partner.map(|(id, _)| id),
         rows,
         losses_open,
+        unlike,
     })
 }

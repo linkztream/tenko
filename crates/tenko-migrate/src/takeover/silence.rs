@@ -8,7 +8,7 @@
 //! |---|---|---|
 //! | both | a window job not waiting at its silence step, canceled, of another kind or run | `migrate.takeover.state` |
 //! | notice | the clock guard holds the clock | `sys.clock.held` (503) |
-//! | notice | step 1's window and reservation rules ([`check`]) | their codes |
+//! | notice | step 1's window, diff and zone rules ([`check`]) | their codes |
 //! | notice | a newest push without bindings, or with none on | `migrate.takeover.no_final_push` (`unread`, `quiet`) |
 //! | notice | a budget under [`SILENCE_BUDGET_MIN`], a scope's own lease time unknown, a job's deadline before the budget's end; a commit that could exceed the store's batch limit | `migrate.takeover.budget` (`lease`, `unknown`, `job`, `size`) |
 //! | notice | a scope or zone row changed since step 1, also while the notice runs | `migrate.takeover.state` (`changed`, `scope` or `zone`) |
@@ -616,7 +616,7 @@ impl Silence {
             return Err(member.refused("row"));
         }
 
-        // Step 1's window and reservation rules again, on what the node holds now.
+        // Step 1's window and diff rules again, on what the node holds now.
         let reading = self
             .service
             .reading()
@@ -628,17 +628,24 @@ impl Silence {
             record.clone(),
             plan.clone(),
         );
+        // A job without step 1's output is refused below, before anything is written.
         let scopes: Vec<_> = (members.iter())
-            .map(|member| (member.params.mirror, member.params.scope))
+            .map(|member| {
+                let checked = member.outputs().ok().map(|(checked, _)| checked);
+                (member.params.mirror, member.params.scope, checked)
+            })
             .collect();
         let ids_all = ids.clone();
         // Off the runtime's threads: each diff decodes its stored snapshot.
         let rechecked = tokio::task::spawn_blocking(move || {
             let _reading = reading;
             let (service, view, record, plan) = work;
-            for (mirror, scope) in scopes {
+            for (mirror, scope, checked) in scopes {
                 let (diff, _) = service.diff_in(view.as_ref(), mirror, scope)?;
-                check::reservations(&diff)?;
+                check::agreed(&diff)?;
+                if let Some(checked) = checked {
+                    check::names(view.as_ref(), checked.scope, checked.reverse.keys())?;
+                }
             }
             check::window(view.as_ref(), &service, (&record, &plan), &ids_all)
         })
