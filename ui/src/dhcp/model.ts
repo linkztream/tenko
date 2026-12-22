@@ -95,10 +95,11 @@ export function validDhcpName(name: string): boolean {
   return /^[a-z0-9-]{1,64}$/.test(name);
 }
 
-/** Octets as the user typed them (`c0ff`, `c0:ff`, `0xc0ff`) to lowercase hexadecimal; null unless 1 to `max` whole octets. */
+/** Octets as the user typed them (`c0ff`, `c0:ff`, `0xc0ff`) to lowercase hexadecimal; null unless 1 to `max` octets, none of them cut by a separator: `1 2` is not 12. */
 export function parseHex(text: string, max = 255): string | null {
-  const s = text.trim().replace(/^0x/i, "").replace(/[\s:.-]/g, "");
-  if (s === "" || s.length % 2 !== 0 || s.length > max * 2 || !/^[0-9a-f]+$/i.test(s)) return null;
+  const groups = text.trim().replace(/^0x/i, "").split(/[\s:.-]/);
+  const s = groups.join("");
+  if (s === "" || groups.some((g) => g.length % 2 !== 0) || s.length > max * 2 || !/^[0-9a-f]+$/i.test(s)) return null;
   return s.toLowerCase();
 }
 

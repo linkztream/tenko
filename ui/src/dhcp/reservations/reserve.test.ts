@@ -1,5 +1,6 @@
 // The pure part of the reserve dialog: the prefill, the checks, the request and the sentences.
 import { describe, expect, it } from "vitest";
+import { CUT_OCTETS } from "../testkit";
 import {
   draftProblems,
   identity,
@@ -75,6 +76,10 @@ describe("the checks", () => {
     expect(draftProblems(draft({ clientId: "xyz" }), ctx()).client_id).toBe("dhcp.reserve.check.client_id");
     expect(draftProblems(draft({ host: "new", newHost: "living room" }), ctx()).host_name).toBe("dhcp.reserve.check.host_name");
     expect(draftProblems(draft({ ip: "nope" }), ctx({ address: undefined })).ip).toBe("dhcp.reserve.check.ip");
+  });
+
+  it.each(CUT_OCTETS)("refuses the client identifier %j, where a separator stands inside an octet", (clientId) => {
+    expect(draftProblems(draft({ clientId }), ctx())).toEqual({ client_id: "dhcp.reserve.check.client_id" });
   });
 
   it("keys the reservation by the client identifier when there is one", () => {

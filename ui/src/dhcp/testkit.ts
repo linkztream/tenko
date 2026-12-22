@@ -7,6 +7,13 @@ import { dhcpStubs } from "../api/mock/routes-dhcp";
 
 export { cell, loaded, recordWrites, row, rowAction, rowActions, rows, type SentRequest } from "../dns/testkit";
 
+/**
+ * Texts in hexadecimal with a separator inside an octet, which no field takes: single digits, an
+ * IPv4 address, a MAC address without all or some of its leading zeros, three digits per group, a
+ * cut octet.
+ */
+export const CUT_OCTETS = ["1 2", "0x1 2", "0:1:2:3:4:5", "0-1-2-3", "192.0.2.1", "0:0:5e:0:53:1", "00:0:5e:0:53:01", "001.122.334.455", "c0f f00"] as const;
+
 export interface SentWrite {
   url: string;
   method: string;

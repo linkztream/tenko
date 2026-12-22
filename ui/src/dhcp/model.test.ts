@@ -38,6 +38,7 @@ import {
   validDhcpName,
   type OptionShape,
 } from "./model";
+import { CUT_OCTETS } from "./testkit";
 import type { Match, Policy, Term } from "./types";
 import { actionWords, conditionWords, ddnsWords, kindWords, leaseWords, matchesWords, matchWords, poolCountWords } from "./words";
 
@@ -112,6 +113,20 @@ describe("names, hexadecimal values and MAC patterns", () => {
     expect(parseHex("")).toBeNull();
     expect(parseHex("00".repeat(256))).toBeNull();
     expect(parseHex("00".repeat(255))).not.toBeNull();
+  });
+
+  it.each([...CUT_OCTETS, "c0f\nf00"])("refuses %j, where a separator stands inside an octet", (text) => {
+    expect(parseHex(text)).toBeNull();
+    for (const kind of ["client_id", "circuit_id", "remote_id"] as const) expect(matchOfDraft({ ...emptyMatch(kind), value: text })).toEqual({ ok: false, problem: "hex" });
+  });
+
+  it.each([
+    ["c0ff.ee00", "c0ffee00"],
+    ["00005e-005301", "00005e005301"],
+    ["c0 ff\n ee:00:", "c0ffee00"],
+    ["c0.00.02.01", "c0000201"],
+  ])("reads %j, where every group has whole octets", (text, octets) => {
+    expect(parseHex(text)).toBe(octets);
   });
 
   it("writes a MAC pattern in its stored form: six positions, lowercase, colons", () => {

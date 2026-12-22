@@ -12,6 +12,7 @@ import { setSessionForTest } from "../auth/session";
 import { setLocale } from "../i18n";
 import { createClass, createPolicy, putOptionSet } from "./api";
 import ScopePage from "./ScopePage";
+import { CUT_OCTETS } from "./testkit";
 
 beforeEach(async () => {
   await signInAlex();
@@ -131,6 +132,17 @@ describe("the facts of the client", () => {
     type("field-architecture-value", "70000");
     show();
     await waitFor(() => expect(screen.getAllByTestId("field-error").map((e) => e.dataset.field).sort()).toEqual(["architecture-menu", "client_id", "mac"]));
+    expect(queries(spy)).toHaveLength(0);
+  });
+
+  it.each(CUT_OCTETS)("does not ask for the client identifier %j, where a separator stands inside an octet", async (text) => {
+    const spy = vi.spyOn(globalThis, "fetch");
+    open();
+    await screen.findByTestId("field-mac");
+    type("field-mac", "00:00:5e:00:53:01");
+    type("field-client_id", text);
+    show();
+    await waitFor(() => expect(screen.getAllByTestId("field-error").map((e) => e.dataset.field)).toEqual(["client_id"]));
     expect(queries(spy)).toHaveLength(0);
   });
 

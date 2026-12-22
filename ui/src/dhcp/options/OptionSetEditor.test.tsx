@@ -17,7 +17,7 @@ import { Toasts } from "../../components/toast";
 import { signInAlex } from "../../auth/account/testkit";
 import { setSessionForTest } from "../../auth/session";
 import { setLocale } from "../../i18n";
-import { recordIfMatch } from "../testkit";
+import { CUT_OCTETS, recordIfMatch } from "../testkit";
 import type { OptionKind } from "../types";
 import { OptionSetEditor } from "./OptionSetEditor";
 
@@ -227,6 +227,19 @@ describe("the option set editor", () => {
     type("dhcp4:200", "zz");
     fireEvent.click(screen.getByTestId("optset-save"));
     expect((await screen.findByTestId("optset-row-error")).textContent).toBe("Enter the value in hexadecimal, such as c0ff.");
+  });
+
+  it.each(CUT_OCTETS)("refuses the octets %j, where a separator stands inside one, with and without a known type", async (text) => {
+    const writes = recordIfMatch();
+    mount();
+    await loaded();
+    add("dhcp4|43");
+    type("dhcp4:43", text);
+    addCode("200");
+    type("dhcp4:200", text);
+    fireEvent.click(screen.getByTestId("optset-save"));
+    await waitFor(() => expect(screen.getAllByTestId("optset-row-error").map((e) => e.dataset.key)).toEqual(["dhcp4:43", "dhcp4:200"]));
+    expect(writes()).toHaveLength(0);
   });
 
   it("shows the refusal of the server under the row of its code and keeps what was typed", async () => {
