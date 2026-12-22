@@ -93,6 +93,8 @@
 //! | Z8 | a scope, takeover or zone row written after the notice | silence | refused; a scope row grown past the limit on its size first |
 //! | N1 | a scope or zone row written after step 1, or while the notice runs | notice | 409 `state`, `reason=changed`, the scope or zone named; nothing written |
 //! | N2 | a note over `MAX_NOTE_BYTES` bytes, or with a hidden character | silence | 400 before any read |
+//! | N3 | a server option of Windows that Tenko gave at step 1 and lacks now | notice | 409 `migrate.takeover.diff` naming `server:6`; nothing written; every job waits |
+//! | N4 | the profile goes to Standard after step 1, under which a zone that says nothing takes no DHCP updates | notice | 409 `migrate.takeover.zone`, the forward zone, or the reverse zone when no forward zone is named; nothing written; back under Home it is accepted |
 
 // The package's refusals are coded errors, as the routes of T5 will answer them.
 #![allow(clippy::result_large_err)]
@@ -120,9 +122,9 @@ use tenko_core::{
     audit::AuditOutcome,
     codec::{from_cbor, to_cbor},
     dhcp::{
-        ClientKey, DdnsPolicy, Join, Scope,
+        ClientKey, DdnsPolicy, Join, OptionOwner, OptionSet, OptionValue, Scope,
         audit::SCOPE_TAKEOVER,
-        tables::{LEASES, LEASES_BY_CLIENT, SCOPES},
+        tables::{LEASES, LEASES_BY_CLIENT, OPTION_SETS, SCOPES},
     },
     dns::{
         DnsName, Origin, Rdata, RecordData, RrSet, RrSetKey, Rtype, ScopeName, SerialPolicy,
@@ -137,7 +139,7 @@ use tenko_core::{
         MirrorSnapshot, SourceLocation,
         dhcp::{
             DhcpIr, IrBinding, IrClientId, IrFailover, IrFailoverMode, IrLease, IrLeaseState,
-            IrPolicy, IrRange, IrReservation,
+            IrOption, IrPolicy, IrRange, IrReservation,
         },
     },
     migrate::{
@@ -922,7 +924,11 @@ impl Lab {
                 lease: None,
                 authoritative: Some(false),
                 server_id: None,
-                ddns: DdnsPolicy::default(),
+                // As the prepare writes it: the fixture's Windows scope updates DNS.
+                ddns: DdnsPolicy {
+                    enabled: true,
+                    ..DdnsPolicy::default()
+                },
                 shared_network: None,
                 restricted: false,
                 classes: Vec::new(),
@@ -1600,6 +1606,110 @@ async fn the_notice_reruns_the_reservation_rule() {
             .all(|state| *state == JobState::Waiting)
     );
     assert_eq!(lab.deadlines().await, [None; 3]);
+}
+
+impl Lab {
+    /// Tenko's server options.
+    async fn server_options(&self, values: Vec<OptionValue>) {
+        let owner = OptionOwner::Server;
+        let updated = Stamp::new(self.clock.now(), self.admin.principal.clone());
+        let set = OptionSet {
+            owner,
+            values,
+            updated,
+        };
+        self.write(|batch| {
+            batch.put_typed(&OPTION_SETS, &owner, &set).expect("set");
+        })
+        .await;
+    }
+
+    async fn profile(&self, profile: Profile) {
+        let view = self.view().await;
+        let settings = view.get_typed(&tenko_auth::model::SETTINGS, &());
+        let (mut settings, _) = settings.expect("read").expect("settings");
+        settings.profile = profile;
+        self.write(|batch| {
+            batch
+                .put_typed(&tenko_auth::model::SETTINGS, &(), &settings)
+                .expect("settings");
+        })
+        .await;
+    }
+
+    /// The notice refused with `code`: its params, after a look that nothing was written and
+    /// every job still waits.
+    async fn unnoticed(&self, code: &str) -> BTreeMap<String, String> {
+        let before = self.revision().await;
+        let (found, status, params) = refusal(self.notice().await);
+        assert_eq!((found.as_str(), status), (code, 409));
+        assert_eq!(self.revision().await, before, "nothing written");
+        assert!(self.row_states().await.iter().all(Option::is_none));
+        let jobs = self.job_states().await;
+        assert!(jobs.iter().all(|state| *state == JobState::Waiting));
+        params
+    }
+}
+
+fn server_option(code: u16, value: &str) -> IrOption {
+    IrOption {
+        code,
+        vendor_class: None,
+        user_class: None,
+        values: vec![value.to_owned()],
+        origin: SourceLocation::default(),
+    }
+}
+
+/// Row N3: the notice runs step 1's rule for the options and the filters again. Nothing holds
+/// Tenko's server options during a window, so a person can take one away after step 1.
+#[tokio::test]
+async fn the_notice_reruns_the_rule_for_the_options() {
+    let mut lab = Lab::prepare(Setup {
+        scopes: 2,
+        config: |dhcp| dhcp.server_options = vec![server_option(6, "192.0.2.53")],
+        ..Setup::default()
+    })
+    .await;
+    let given = vec![OptionValue::v4(6, vec![192, 0, 2, 53])];
+    lab.server_options(given.clone()).await;
+    lab.start(Odd::None).await;
+    lab.server_options(Vec::new()).await;
+    let params = lab.unnoticed(codes::TAKEOVER_DIFF).await;
+    assert_eq!(params["item"], "server:6");
+    lab.server_options(given).await;
+    lab.notice().await.expect("noticed");
+}
+
+/// Row N4: the notice runs step 1's rule for the zones again. The profile decides for a zone
+/// that says nothing, and changing it moves no zone's revision, which the notice compares.
+#[tokio::test]
+async fn the_notice_reruns_the_rule_for_the_zones() {
+    let named: fn(&mut DhcpIr) = |dhcp| dhcp.server_options = vec![server_option(15, DOMAIN)];
+    let unnamed: fn(&mut DhcpIr) = |_| {};
+    for (config, given, zone) in [
+        (
+            named,
+            vec![OptionValue::v4(15, DOMAIN.as_bytes().to_vec())],
+            DOMAIN,
+        ),
+        (unnamed, Vec::new(), REVERSE),
+    ] {
+        let mut lab = Lab::prepare(Setup {
+            scopes: 2,
+            config,
+            ..Setup::default()
+        })
+        .await;
+        lab.server_options(given).await;
+        lab.start(Odd::None).await;
+        lab.profile(Profile::Standard).await;
+        let params = lab.unnoticed(codes::TAKEOVER_ZONE).await;
+        let refused = (params["zone"].as_str(), params["reason"].as_str());
+        assert_eq!(refused, (zone, "no_dhcp_updates"));
+        lab.profile(Profile::Home).await;
+        lab.notice().await.expect("noticed");
+    }
 }
 
 // ---------------------------------------------------------------------------------------

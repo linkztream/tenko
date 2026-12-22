@@ -334,6 +334,24 @@ impl Run {
         changed.await.expect("a person's change");
     }
 
+    /// A person sets the snapshot's one option, the router, on Tenko's scope: the prepare
+    /// writes no option, and step 1 refuses the scope without it.
+    async fn person_sets_the_router(&self) {
+        let scopes = (self.view().await)
+            .scan_typed(&SCOPES, KeyRange::all(), usize::MAX, false)
+            .expect("read");
+        let router = OptionInput {
+            space: OptionSpace::dhcp4(),
+            code: 3,
+            data: Some(vec![192, 0, 2, 1]),
+            typed: None,
+        };
+        let owner = OptionOwner::Scope(scopes[0].0);
+        let (person, config) = (self.person().await, self.config());
+        let set = config.set_option_set(&person, owner, vec![router], None, true);
+        set.await.expect("a person's option");
+    }
+
     /// The rows of the five kinds the prepare writes that the mirror's diff still shows.
     async fn written_rows(&self) -> Vec<String> {
         let path = format!("/migrate/mirrors/{}/scopes/{CIDR}/diff", self.mirror);
@@ -3619,6 +3637,7 @@ async fn case_5_in_a_kept_cell_followed_by_unbinding_the_other_address_keeps_the
     );
     assert_eq!(after, before, "the person's objects keep their data");
     assert_eq!(run.reservation_rows().await, []);
+    run.person_sets_the_router().await;
     assert_eq!(
         step_1_code(&run).await,
         tenko_core::migrate::codes::RUN_BINDING

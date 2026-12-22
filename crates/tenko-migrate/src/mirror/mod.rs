@@ -285,6 +285,10 @@ pub struct ScopeDiff {
     pub rows: Vec<DiffRow>,
     /// How many loss entries of the scope are not acknowledged.
     pub losses_open: u32,
+    /// The items of the option, filter and DDNS rows under which Tenko would answer or name a
+    /// client otherwise than the source does, which a takeover refuses; not sent.
+    #[serde(skip)]
+    pub(crate) unlike: Vec<String>,
 }
 
 /// The answer of a prepare: Tenko's scope of the network, switched off.

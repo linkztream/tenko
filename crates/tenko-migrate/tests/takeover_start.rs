@@ -546,7 +546,10 @@ fn scope(id: PrefixId, stamp: &Stamp) -> Scope {
         lease: None,
         authoritative: Some(false),
         server_id: None,
-        ddns: DdnsPolicy::default(),
+        ddns: DdnsPolicy {
+            enabled: true,
+            ..DdnsPolicy::default()
+        },
         shared_network: None,
         restricted: false,
         classes: Vec::new(),

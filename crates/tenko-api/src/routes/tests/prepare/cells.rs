@@ -292,8 +292,12 @@ async fn step_1_blocks(run: &Run, label: &str) {
     assert_eq!(step_1(run).await, expected, "{label}: step 1");
 }
 
-/// Step 1 passes every check of the diff.
+/// Step 1 refuses the scope for the one option nobody has set, and passes every check of the
+/// diff once a person sets it.
 async fn step_1_passes(run: &Run, label: &str) {
+    let router = (codes::TAKEOVER_DIFF.to_owned(), "scope:3".to_owned());
+    assert_eq!(step_1(run).await, router, "{label}: step 1");
+    run.person_sets_the_router().await;
     let (code, item) = step_1(run).await;
     assert_eq!(code, codes::RUN_BINDING, "{label}: step 1 ({item})");
 }

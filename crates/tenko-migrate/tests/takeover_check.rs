@@ -15,8 +15,9 @@ use tenko_core::{
     NodeId, PrefixId, Principal, RequestCtx, Revision, SessionId, TenantId, Timestamp, UserId,
     VrfId,
     dhcp::{
-        DdnsPolicy, DhcpSettings, OptionOwner, OptionSet, OptionValue, Scope, TrustedRelay,
-        tables::{OPTION_SETS, SCOPES, SETTINGS},
+        DdnsPolicy, DhcpSettings, Filter, FilterId, FilterKind, MacPattern, OptionKind,
+        OptionOwner, OptionSet, OptionValue, Scope, SharedNetworkId, TrustedRelay,
+        tables::{FILTERS, OPTION_SETS, SCOPES, SETTINGS},
     },
     dns::{
         DnsName, DnssecMode, DnssecPolicy, Origin, Rdata, RecordData, RrSet, RrSetKey, Rtype,
@@ -30,7 +31,7 @@ use tenko_core::{
     },
     ir::{
         MirrorSnapshot, SourceKindLabel, SourceLocation,
-        dhcp::{IrBinding, IrClientId, IrOption, IrReservation},
+        dhcp::{IrBinding, IrClientId, IrFilter, IrOption, IrOptionDef, IrReservation},
     },
     migrate::{
         codes,
@@ -279,7 +280,11 @@ impl Lab {
             lease: None,
             authoritative: Some(false),
             server_id: None,
-            ddns: DdnsPolicy::default(),
+            // As the prepare writes it: the fixture's Windows scope updates DNS.
+            ddns: DdnsPolicy {
+                enabled: true,
+                ..DdnsPolicy::default()
+            },
             shared_network: None,
             restricted: false,
             classes: Vec::new(),
@@ -1053,8 +1058,8 @@ fn reserving(reserved: &[(u8, u8)]) -> impl FnOnce(&mut MirrorSnapshot) {
 
 /// D2: step 1 refuses while a reservation row is to create or update (the prepare has not
 /// written it, and Windows' silence would leave the client without its address) or is a
-/// decision, naming the addresses; a reservation to remove and an option to create do not
-/// block.
+/// decision, naming the addresses; a reservation to remove does not block, an option to
+/// create does.
 #[tokio::test]
 async fn takeover_refuses_an_unwritten_reservation_row() {
     let refused_at = |result| {
@@ -1115,26 +1120,23 @@ async fn takeover_refuses_an_unwritten_reservation_row() {
         40,
     )
     .await;
+    assert_eq!(
+        lab.rows().await,
+        [("192.0.2.40".to_owned(), DiffAction::Remove)]
+    );
+    lab.check().await.expect("ready");
     lab.push(2, |snapshot| {
-        snapshot.dhcp.scopes[0].options.push(IrOption {
-            code: 6,
-            vendor_class: None,
-            user_class: None,
-            values: vec!["192.0.2.53".to_owned()],
-            origin: SourceLocation::default(),
-        });
+        snapshot.dhcp.scopes[0]
+            .options
+            .push(option(6, &["192.0.2.53"]));
     })
     .await;
     let rows = lab.rows().await;
     assert!(
-        rows.contains(&("192.0.2.40".to_owned(), DiffAction::Remove)),
-        "{rows:?}"
-    );
-    assert!(
         rows.contains(&("scope:6".to_owned(), DiffAction::Create)),
         "{rows:?}"
     );
-    lab.check().await.expect("ready");
+    assert_eq!(refused_at(lab.check().await), diff("scope:6"));
 }
 
 /// The refusal of unwritten reservations says to prepare again
@@ -1240,3 +1242,454 @@ async fn step_1_refuses_an_older_raw_row_a_person_changed() {
 
 #[path = "takeover_check/answer_set.rs"]
 mod answer_set;
+
+// ---------------------------------------------------------------------------------------
+// The rows under which Tenko would answer or name a client otherwise than Windows did.
+
+/// A plain option of the source, its values in the exporter's text.
+fn option(code: u16, values: &[&str]) -> IrOption {
+    IrOption {
+        code,
+        vendor_class: None,
+        user_class: None,
+        values: values.iter().map(|value| (*value).to_owned()).collect(),
+        origin: SourceLocation::default(),
+    }
+}
+
+/// `(code, k)` on Windows and in Tenko: an address option of the one address `192.0.2.<k>`.
+type Given = &'static [(u8, u8)];
+
+fn windows(given: Given) -> Vec<IrOption> {
+    (given.iter())
+        .map(|(code, k)| option((*code).into(), &[&format!("192.0.2.{k}")]))
+        .collect()
+}
+
+fn tenko(given: Given) -> Vec<OptionValue> {
+    (given.iter())
+        .map(|(code, k)| OptionValue::v4(*code, vec![192, 0, 2, *k]))
+        .collect()
+}
+
+fn mac_pattern(k: u8) -> MacPattern {
+    MacPattern::exact([0, 0, 0x5e, 0, 0x53, k])
+}
+
+/// The code of a refusal and its `item`; none when the scope is ready.
+fn verdict(result: Result<Checked, CodedError>) -> Option<(String, String)> {
+    let error = result.err()?;
+    Some((
+        error.code.to_string(),
+        error.params.get("item").cloned().unwrap_or_default(),
+    ))
+}
+
+fn differs(item: &str) -> (String, String) {
+    (codes::TAKEOVER_DIFF.to_owned(), item.to_owned())
+}
+
+impl Lab {
+    /// Tenko's option set of `owner`.
+    async fn set(&self, owner: OptionOwner, values: Vec<OptionValue>) {
+        let set = OptionSet {
+            owner,
+            values,
+            updated: Stamp::new(self.env.now(), self.admin.principal.clone()),
+        };
+        self.write(|batch| {
+            batch.put_typed(&OPTION_SETS, &owner, &set).expect("set");
+        })
+        .await;
+    }
+
+    async fn filter(&self, kind: FilterKind, k: u8) {
+        let stamp = Stamp::new(self.env.now(), self.admin.principal.clone());
+        let filter = Filter {
+            id: FilterId::generate(),
+            mac: mac_pattern(k),
+            kind,
+            note: None,
+            created: stamp.clone(),
+            updated: stamp,
+        };
+        self.write(|batch| {
+            batch
+                .put_typed(&FILTERS, &filter.id, &filter)
+                .expect("filter");
+        })
+        .await;
+    }
+
+    async fn profile(&self, profile: Profile) {
+        let view = self.view().await;
+        let settings = view.get_typed(&tenko_auth::model::SETTINGS, &());
+        let (mut settings, _) = settings.expect("read").expect("settings");
+        settings.profile = profile;
+        self.write(|batch| {
+            batch
+                .put_typed(&tenko_auth::model::SETTINGS, &(), &settings)
+                .expect("settings");
+        })
+        .await;
+    }
+
+    /// The zone at `apex` changed by `change`.
+    async fn change_zone(&self, apex: &str, change: impl FnOnce(&mut Zone)) {
+        let (_, mut zone, _) = self.zone_named(apex).await;
+        change(&mut zone);
+        self.put_zone(zone).await;
+    }
+}
+
+/// Step 1 compares what a client gets of each code, the most specific level winning on both
+/// sides: a code Tenko lacks, gives with another value or gives alone is refused by the names
+/// of its rows, and rows that cancel out are not.
+#[tokio::test]
+async fn an_option_tenko_would_give_otherwise_is_refused_by_its_rows() {
+    // The options of Windows' server and scope, and of Tenko's; the rows refused.
+    let cases: [(&str, [Given; 4], Option<&str>); 10] = [
+        ("equal", [&[(6, 5)], &[(3, 1)], &[(6, 5)], &[(3, 1)]], None),
+        ("no gateway", [&[], &[(3, 1)], &[], &[]], Some("scope:3")),
+        (
+            "another gateway",
+            [&[], &[(3, 1)], &[], &[(3, 2)]],
+            Some("scope:3"),
+        ),
+        (
+            "the server's DNS server",
+            [&[(6, 5)], &[], &[], &[]],
+            Some("server:6"),
+        ),
+        (
+            "the server's value, set on Tenko's scope",
+            [&[(6, 5)], &[], &[], &[(6, 5)]],
+            None,
+        ),
+        (
+            "another value on Tenko's scope",
+            [&[(6, 5)], &[], &[], &[(6, 7)]],
+            Some("server:6,scope:6"),
+        ),
+        (
+            "a server's value both scopes replace",
+            [&[(6, 5)], &[(6, 8)], &[], &[(6, 8)]],
+            None,
+        ),
+        (
+            "the scope's value, set on Tenko's server",
+            [&[], &[(6, 8)], &[(6, 8)], &[]],
+            None,
+        ),
+        (
+            "an option of Tenko's scope alone",
+            [&[], &[], &[], &[(42, 9)]],
+            Some("scope:42"),
+        ),
+        // Tenko's own server options stay (plan section 2.5): no row.
+        (
+            "an option of Tenko's server alone",
+            [&[], &[], &[(42, 9)], &[]],
+            None,
+        ),
+    ];
+    for (case, [server, scope, ours, ours_scope], refused) in cases {
+        let lab = Lab::new().await;
+        lab.push(2, |snapshot| {
+            snapshot.dhcp.server_options = windows(server);
+            snapshot.dhcp.scopes[0].options = windows(scope);
+        })
+        .await;
+        lab.set(OptionOwner::Server, tenko(ours)).await;
+        lab.set(OptionOwner::Scope(lab.scope), tenko(ours_scope))
+            .await;
+        assert_eq!(verdict(lab.check().await), refused.map(differs), "{case}");
+    }
+
+    // A client of the scope gets its shared network's options too.
+    let lab = Lab::new().await;
+    lab.push(2, |snapshot| {
+        snapshot.dhcp.scopes[0].options = windows(&[(6, 5)]);
+    })
+    .await;
+    let network = SharedNetworkId::generate();
+    lab.put_scope(|scope| scope.shared_network = Some(network))
+        .await;
+    assert_eq!(verdict(lab.check().await), Some(differs("scope:6")));
+    lab.set(OptionOwner::SharedNetwork(network), tenko(&[(6, 5)]))
+        .await;
+    assert_eq!(verdict(lab.check().await), None);
+}
+
+/// A reservation's option is compared for its own client, and setting it on the interface
+/// that holds the reservation is the way past the refusal.
+#[tokio::test]
+async fn a_reservations_option_is_compared_for_its_own_client() {
+    let lab = Lab::new().await;
+    let person = lab.admin.principal.clone();
+    let eth0 = (lab.host_at(person, AssignmentMode::Reserved, (1, None), 10)).await;
+    lab.push(2, |snapshot| {
+        reserving(&[(10, 1)])(snapshot);
+        snapshot.dhcp.scopes[0].options = windows(&[(3, 1)]);
+        snapshot.dhcp.scopes[0].reservations[0].options = windows(&[(3, 254)]);
+    })
+    .await;
+    lab.set(OptionOwner::Scope(lab.scope), tenko(&[(3, 1)]))
+        .await;
+    assert_eq!(verdict(lab.check().await), Some(differs("192.0.2.10:3")));
+    let host = OptionOwner::Host(eth0);
+    lab.set(host, tenko(&[(3, 254)])).await;
+    assert_eq!(verdict(lab.check().await), None);
+    // One that Tenko alone gives that client.
+    lab.set(host, tenko(&[(3, 254), (42, 9)])).await;
+    assert_eq!(verdict(lab.check().await), Some(differs("192.0.2.10:42")));
+}
+
+/// A value whose text on Windows is octets never reads equal to Tenko's, so its row stays
+/// when Tenko's value is right: Tenko lacking the code is refused, a value a person set is
+/// not, or nothing Tenko offers would let the takeover start.
+#[tokio::test]
+async fn an_option_windows_writes_as_octets_is_refused_only_while_tenko_lacks_it() {
+    for (code, values, ours) in [
+        (43, &["0x01", "0x02"][..], vec![1, 2]),
+        (46, &["0x8"], vec![8]),
+        // A definition of the operator's own on Windows, of an address in Tenko's catalog.
+        (150, &["0xC0", "0x00", "0x02", "0x07"], vec![192, 0, 2, 7]),
+    ] {
+        let lab = Lab::new().await;
+        lab.push(2, |snapshot| {
+            snapshot.dhcp.scopes[0].options = vec![option(code.into(), values)];
+            snapshot.dhcp.option_defs.push(IrOptionDef {
+                code: 150,
+                name: "tftp".to_owned(),
+                kind: OptionKind::U8,
+                array: true,
+                vendor_class: None,
+                description: None,
+                origin: SourceLocation::default(),
+            });
+        })
+        .await;
+        let row = format!("scope:{code}");
+        assert_eq!(verdict(lab.check().await), Some(differs(&row)));
+        lab.set(
+            OptionOwner::Scope(lab.scope),
+            vec![OptionValue::v4(code, ours)],
+        )
+        .await;
+        assert_eq!(lab.rows().await, [(row, DiffAction::Update)]);
+        assert_eq!(verdict(lab.check().await), None, "{code}");
+    }
+    // A number Windows writes in decimal is compared.
+    let lab = Lab::new().await;
+    lab.push(2, |snapshot| {
+        snapshot.dhcp.scopes[0].options = vec![option(46, &["8"])];
+    })
+    .await;
+    let scope = OptionOwner::Scope(lab.scope);
+    lab.set(scope, vec![OptionValue::v4(46, vec![4])]).await;
+    assert_eq!(verdict(lab.check().await), Some(differs("scope:46")));
+}
+
+/// The MAC filters that change who is served are refused: a scope restricted on one side
+/// alone, an entry to deny, and an entry to allow of a restricted scope. An allow entry
+/// decides nothing for a scope that is not restricted.
+#[tokio::test]
+async fn a_filter_row_that_changes_who_is_served_is_refused() {
+    let filter = |kind, k| IrFilter {
+        mac: mac_pattern(k),
+        kind,
+        description: None,
+        origin: SourceLocation::default(),
+    };
+    let lab = Lab::new().await;
+    lab.push(2, |snapshot| {
+        snapshot.dhcp.scopes[0].restricted = true;
+        snapshot.dhcp.filters.push(filter(FilterKind::Allow, 0x20));
+    })
+    .await;
+    let entry = "allow 00:00:5e:00:53:20";
+    assert_eq!(
+        verdict(lab.check().await),
+        Some(differs(&format!("restricted,{entry}")))
+    );
+    lab.put_scope(|scope| scope.restricted = true).await;
+    assert_eq!(verdict(lab.check().await), Some(differs(entry)));
+    lab.filter(FilterKind::Allow, 0x20).await;
+    assert_eq!(verdict(lab.check().await), None);
+
+    let lab = Lab::new().await;
+    lab.push(2, |snapshot| {
+        let filters = &mut snapshot.dhcp.filters;
+        filters.push(filter(FilterKind::Allow, 0x20));
+        filters.push(filter(FilterKind::Deny, 0x21));
+    })
+    .await;
+    assert_eq!(
+        verdict(lab.check().await),
+        Some(differs("deny 00:00:5e:00:53:21"))
+    );
+    lab.filter(FilterKind::Deny, 0x21).await;
+    assert_eq!(verdict(lab.check().await), None);
+    // Tenko's scope serves fewer clients than Windows did.
+    lab.put_scope(|scope| scope.restricted = true).await;
+    assert_eq!(verdict(lab.check().await), Some(differs("restricted")));
+}
+
+/// A difference between the partners is a row to decide, and step 1 refuses it by its name.
+#[tokio::test]
+async fn a_row_of_the_partner_is_refused() {
+    let lab = Lab::new().await;
+    let (partner, pusher) = lab.create("dhcp2").await;
+    lab.push_as(partner, &pusher, 1, |snapshot| {
+        snapshot.dhcp.scopes[0].options = windows(&[(6, 6)]);
+    })
+    .await;
+    let pair = MirrorPatch {
+        partner: Some(Some(partner)),
+        ..MirrorPatch::default()
+    };
+    let paired = lab.service.update(&lab.admin, lab.mirror, pair).await;
+    paired.expect("paired");
+    let mut run = lab.run().await;
+    lab.bind(&mut run, partner, "dhcp2.corp.example.test").await;
+    assert_eq!(
+        verdict(lab.check_with(&run, &plan(), None).await),
+        Some(differs("scope:6"))
+    );
+}
+
+/// Windows writes the names of the scope's clients, and Tenko would write none, no PTR or
+/// not every client's: refused as `ddns`. Names Tenko alone would write are no loss.
+#[tokio::test]
+async fn dns_updates_of_windows_that_tenko_would_not_make_are_refused() {
+    let lab = Lab::new().await;
+    let off: [fn(&mut DdnsPolicy); 3] = [
+        |ddns| ddns.enabled = false,
+        |ddns| ddns.reverse = false,
+        |ddns| ddns.legacy_clients = false,
+    ];
+    for off in off {
+        lab.put_scope(|scope| off(&mut scope.ddns)).await;
+        assert_eq!(verdict(lab.check().await), Some(differs("ddns")));
+    }
+    lab.put_scope(|_| {}).await;
+    assert_eq!(verdict(lab.check().await), None);
+
+    let lab = Lab::new().await;
+    lab.push(2, |snapshot| {
+        let ddns = snapshot.dhcp.scopes[0].ddns.as_mut();
+        ddns.expect("the fixture's").enabled = false;
+    })
+    .await;
+    assert_eq!(verdict(lab.check().await), None);
+}
+
+/// A network Tenko has no scope of is refused as that, not as a scope that differs.
+#[tokio::test]
+async fn a_scope_tenko_lacks_is_refused_as_missing() {
+    let lab = Lab::new().await;
+    lab.write(|batch| {
+        batch.delete_typed(&SCOPES, &lab.scope);
+    })
+    .await;
+    let refused = verdict(lab.check().await).expect("refused");
+    assert_eq!(refused.0, "dhcp.scope.not_found");
+}
+
+/// Each zone the scope's names go to takes DHCP updates, under the profile when the zone does
+/// not say: the forward zone of the scope's domain option or DDNS settings, and the zone that
+/// answers its PTRs, which must be a primary zone.
+#[tokio::test]
+async fn a_zone_the_scopes_names_go_to_must_take_dhcp_updates() {
+    const FORWARD: &str = "corp.example.test";
+    const REVERSE: &str = "2.0.192.in-addr.arpa";
+    let zone = |result: Result<Checked, CodedError>| {
+        let error = result.err()?;
+        assert_eq!(error.code, codes::TAKEOVER_ZONE, "{}", error.detail);
+        Some((error.params["zone"].clone(), error.params["reason"].clone()))
+    };
+    let refuses = |apex: &str, reason: &str| Some((apex.to_owned(), reason.to_owned()));
+    let lab = Lab::new().await;
+    lab.push(2, |snapshot| {
+        snapshot.dhcp.scopes[0].options = vec![option(15, &[FORWARD])];
+    })
+    .await;
+    let domain = OptionValue::v4(15, FORWARD.as_bytes().to_vec());
+    lab.set(OptionOwner::Scope(lab.scope), vec![domain]).await;
+    assert_eq!(
+        zone(lab.check().await),
+        None,
+        "Home allows what says nothing"
+    );
+
+    let says = |dhcp| move |zone: &mut Zone| zone.update.dhcp = dhcp;
+    lab.change_zone(FORWARD, says(Some(false))).await;
+    assert_eq!(zone(lab.check().await), refuses(FORWARD, "no_dhcp_updates"));
+    lab.change_zone(FORWARD, says(None)).await;
+    lab.change_zone(REVERSE, says(Some(false))).await;
+    assert_eq!(zone(lab.check().await), refuses(REVERSE, "no_dhcp_updates"));
+    lab.change_zone(REVERSE, says(None)).await;
+
+    for profile in [Profile::Standard, Profile::Hardened] {
+        lab.profile(profile).await;
+        assert_eq!(
+            zone(lab.check().await),
+            refuses(FORWARD, "no_dhcp_updates"),
+            "{profile:?}"
+        );
+    }
+    lab.change_zone(FORWARD, says(Some(true))).await;
+    assert_eq!(zone(lab.check().await), refuses(REVERSE, "no_dhcp_updates"));
+    lab.change_zone(REVERSE, says(Some(true))).await;
+    assert_eq!(zone(lab.check().await), None);
+
+    // The zone the scope's own settings name goes before the domain option's.
+    let other = lab.put_zone(lab.zone("other.example.test", false)).await;
+    lab.put_scope(|scope| scope.ddns.forward_zone = Some(other))
+        .await;
+    assert_eq!(
+        zone(lab.check().await),
+        refuses("other.example.test", "no_dhcp_updates")
+    );
+    lab.put_scope(|_| {}).await;
+
+    lab.change_zone(REVERSE, |zone| zone.kind = ZoneKind::Secondary)
+        .await;
+    assert_eq!(zone(lab.check().await), refuses(REVERSE, "not_primary"));
+
+    // No PTR goes to that zone, then no name anywhere: it does not matter.
+    let off: [fn(&mut DdnsPolicy); 2] = [|ddns| ddns.reverse = false, |ddns| ddns.enabled = false];
+    for (sequence, off) in (3..).zip(off) {
+        lab.push(sequence, |snapshot| {
+            snapshot.dhcp.scopes[0].options = vec![option(15, &[FORWARD])];
+            off(snapshot.dhcp.scopes[0]
+                .ddns
+                .as_mut()
+                .expect("the fixture's"));
+        })
+        .await;
+        lab.put_scope(|scope| off(&mut scope.ddns)).await;
+        assert_eq!(zone(lab.check().await), None);
+    }
+}
+
+/// The refusal names each row, at most twenty, and says where a person sets them.
+#[tokio::test]
+async fn the_refusal_of_a_difference_names_its_rows_and_what_to_do() {
+    let lab = Lab::new().await;
+    lab.push(2, |snapshot| {
+        snapshot.dhcp.scopes[0].options = (160..=181).map(|code| option(code, &["a"])).collect();
+    })
+    .await;
+    let error = lab.check().await.expect_err("refused");
+    let first: Vec<String> = (160..180).map(|code| format!("scope:{code}")).collect();
+    assert_eq!(error.params["item"], first.join(","));
+    assert_eq!(error.params["count"], "22");
+    assert!(error.detail.contains(&first.join(", ")), "{}", error.detail);
+    assert!(
+        error.detail.contains("Set each in Tenko"),
+        "{}",
+        error.detail
+    );
+}
