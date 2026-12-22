@@ -1047,6 +1047,8 @@ proxy_port = 4011
 
 ## 17. The home cut-over
 
+**The procedure in this section is being rewritten. Do not deactivate the old server's scope while clients still renew with it, as step 1 of section 17.3 asks: a Windows server refuses their next renewal, and they drop their addresses at once.**
+
 The procedure of exit criterion E23 (WP8.7, decisions P3-Q5 and P3-Q18) and of check E80a of the Windows takeover: the reference home network runs DHCPv4 through one Tenko node for all four of its networks. For E23 and so for the Phase 3 exit, one network without clients that depend on Active Directory (an IoT network) is enough (the owner's decision of 2026-11-20); the four networks are the cut-over of the takeover, E80a of [windows-takeover-plan.md](plans/windows-takeover-plan.md). The gateway relays each network to the node's address, giaddr (and option 82 where the gateway adds it) selects the scope, the clients keep their addresses across the switch, options 6 and 42 reach them, and the rollback is one setting per network on the gateway with the old server's scopes activated again (DHCP-01, DHCP-02, DHCP-04, DHCP-15). Until the gateway relays to the node, nothing in the network changes; the old DHCP server stays installed with its scopes deactivated until the cut-over has held for a while.
 
 Every name and address below is a placeholder. Put in your own:
@@ -1080,13 +1082,13 @@ Each row is done and checked before the relay changes, in this order.
 
 ### 17.2 What the clients do
 
-A client with a reservation gets its reserved address from the first answer. A dynamic client asks for the address it had: renewing, it asks the old server by unicast and gets no answer (its scope is deactivated); rebinding, it broadcasts, the gateway relays, and Tenko grants the address when it is free in its pool; a client that restarts (INIT-REBOOT) and gets no answer goes back to DISCOVER with its old address as the requested one and is offered it when it is free. Tenko holds no leases of the old server, so with equal pools a client keeps its address unless another client took it in between; the verification rows check a few. A client of a network whose relay is not set yet gets no answer at all and keeps its address until its lease runs out, which is why the old lease time was shortened and why the relay is switched network by network.
+A client with a reservation gets its reserved address from the first answer. A dynamic client asks for the address it had: renewing, it asks the old server by unicast, and a Windows server whose scope is deactivated refuses it with a DHCPNAK, so the client drops its address and its default route at once, although its lease has time left, and starts over with DISCOVER (measured on Windows Server 2025 with a Windows 11 client on the server's own network, [windows-takeover-plan.md](plans/windows-takeover-plan.md) section 2.17); rebinding, it broadcasts, the gateway relays, and Tenko grants the address when it is free in its pool; a client that restarts (INIT-REBOOT) and gets no answer goes back to DISCOVER with its old address as the requested one and is offered it when it is free. Tenko holds no leases of the old server, so with equal pools a client keeps its address unless another client took it in between; the verification rows check a few. A client of a network whose scope is deactivated and whose relay is not set yet is refused in the same way at its next renewal, and then has no address until the relay is set.
 
 ### 17.3 The switch
 
 For each network, one at a time, the node's own network last:
 
-1. Deactivate the old server's scope of the network: `Set-DhcpServerv4Scope -ScopeId 192.0.2.0 -State InActive` (on Windows; elsewhere the scope's on/off setting). The old server must never answer on a network the gateway relays to the node: two servers answering give clients conflicting offers.
+1. (Not while clients still renew with it: see the head of section 17.) Deactivate the old server's scope of the network: `Set-DhcpServerv4Scope -ScopeId 192.0.2.0 -State InActive` (on Windows; elsewhere the scope's on/off setting). The old server must never answer on a network the gateway relays to the node: two servers answering give clients conflicting offers.
 2. On the gateway, set the network's DHCP to relay with the server `192.0.2.10`. The gateway then relays each network's requests to the node, giaddr naming the gateway's address in that network (`192.0.2.1` for `192.0.2.0/26`); where the gateway adds option 82, its circuit-id and remote-id go on the lease row. The node's own network is relayed too, so the node never answers a broadcast (section 2.5 of the plan, R56).
 3. Check from one client of the network (section 17.4); then go on with the next network.
 
