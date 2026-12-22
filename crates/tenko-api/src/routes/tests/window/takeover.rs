@@ -1642,5 +1642,6 @@ impl Ready {
     }
 }
 
+mod audited;
 mod reads;
 mod restore;

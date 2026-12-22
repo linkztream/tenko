@@ -20,8 +20,8 @@ use std::collections::BTreeMap;
 use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
 use tenko_core::{
-    Coded as _, CodedError, JobId, MessageKey, MirrorId, ObjectKind, ObjectRef, PrefixId,
-    RequestCtx,
+    Coded as _, CodedError, DelegationId, JobId, MessageKey, MirrorId, ObjectKind, ObjectRef,
+    PrefixId, RequestCtx,
     codec::to_cbor,
     dhcp::{codes::SCOPE_NOT_FOUND, tables::SCOPES},
     migrate::{Takeover, TakeoverId, TakeoverState, codes, tables::TAKEOVERS},
@@ -245,8 +245,8 @@ fn no_prefix(cidr: IpNet) -> CodedError {
     .with_param("prefix", cidr.to_string())
 }
 
-/// One record the step restores: its job, Tenko's scope and the window's mirrors.
-type Member = (JobId, PrefixId, Vec<MirrorId>);
+/// One record the step restores: its job and run, Tenko's scope and the window's mirrors.
+type Member = ((JobId, Option<DelegationId>), PrefixId, Vec<MirrorId>);
 
 /// The records the step restores, in `view`: per target prefix of `job`, the `silencing`
 /// record of the prefix's network.
@@ -275,7 +275,7 @@ fn members(view: &dyn ReadView, job: JobId) -> Result<Vec<Member>, StepError> {
             let mirrors = std::iter::once(member.mirror)
                 .chain(member.partner.as_ref().map(|partner| partner.mirror))
                 .collect();
-            out.push((member.job, prefix, mirrors));
+            out.push(((member.job, member.run), prefix, mirrors));
         }
     }
     Ok(out)

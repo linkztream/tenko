@@ -454,7 +454,7 @@ impl Step {
         let pass = images::adopt_pass(
             writer,
             (&request, Some(cx)),
-            cx.job,
+            (cx.job, params.run),
             &checked,
             pushes,
             (&fence, deadline),
@@ -531,7 +531,7 @@ impl StepHandler for Step {
 
     async fn compensate(
         &self,
-        _params: &[u8],
+        params: &[u8],
         output: Option<&[u8]>,
         cx: &StepContext,
     ) -> Result<(), StepError> {
@@ -539,11 +539,12 @@ impl StepHandler for Step {
         let (true, Some(output)) = (self.kind == CHECK, output) else {
             return Ok(());
         };
-        let checked: Checked = decode(output)?;
+        let (checked, params): (Checked, Params) = (decode(output)?, decode(params)?);
         let writer = &self.steps.writer;
         let request = cx.request.clone().at(writer.clock.now());
         let deadline = cx.deadline.unwrap_or(request.now);
         let (scope, mirrors) = (checked.scope, &checked.mirrors);
-        images::restore_job(writer, &request, cx.job, scope, mirrors, deadline).await
+        let job = (cx.job, Some(params.run));
+        images::restore_job(writer, &request, job, scope, mirrors, deadline).await
     }
 }

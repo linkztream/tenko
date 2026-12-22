@@ -418,7 +418,7 @@ async fn rolled_back_audits(lab: &Lab, job: JobId) -> usize {
 }
 
 /// The person's revert of the row of `job`, confirmed with the run.
-async fn revert(lab: &Lab, job: JobId) -> Reply {
+pub(super) async fn revert(lab: &Lab, job: JobId) -> Reply {
     let body = json!({ "confirm": lab.run.run }).to_string();
     let path = format!("/migrate/takeovers/{}/revert", TakeoverId::for_job(job));
     lab.run.person("POST", &path, Some(&body)).await
@@ -444,17 +444,17 @@ async fn accepted(lab: &Lab, reply: &Reply) -> JobId {
 /// A takeover window that failed: its jobs adopted Windows' leases and names, the rows went
 /// `silencing` with the notice, and the jobs `fail` named, canceled by a person, ended
 /// `failed` because the store refused their compensation.
-struct Failed {
-    lab: Lab,
+pub(super) struct Failed {
+    pub(super) lab: Lab,
     /// The window's jobs, in plan order.
-    jobs: Vec<JobId>,
+    pub(super) jobs: Vec<JobId>,
     /// The data before the window started.
     before: Rows,
     /// The silencing rows' time.
     silencing_at: Timestamp,
 }
 
-async fn failed(fail: &[usize]) -> Failed {
+pub(super) async fn failed(fail: &[usize]) -> Failed {
     let lab = lab().await;
     wire(&lab);
     windows_records(&lab).await;

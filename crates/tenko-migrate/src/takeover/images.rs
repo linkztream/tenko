@@ -20,7 +20,8 @@ use std::{
 
 use bytes::Bytes;
 use tenko_core::{
-    CodedError, JobId, MirrorId, ObjectRef, PrefixId, RequestCtx, Revision, TableName, Timestamp,
+    CodedError, DelegationId, JobId, MirrorId, ObjectRef, PrefixId, RequestCtx, Revision,
+    TableName, Timestamp,
     audit::AuditDraft,
     codec::encode_key,
     dhcp::tables::{LEASES, SCOPES},
@@ -207,7 +208,8 @@ fn windows_dhcid(view: &dyn ReadView, key: &RrSetKey) -> Result<Option<Vec<u8>>,
 }
 
 /// Adopts `pushes` (the newest push of each of the scope's window mirrors) for `job` in
-/// chunks of [`Writer::chunk`] leases in address order (design note section 2.3.3).
+/// chunks of [`Writer::chunk`] leases in address order (design note section 2.3.3), each with
+/// a `migrate.takeover.adopt` audit naming `run`.
 /// [`adopt::plan`] runs once; each chunk's addresses are fixed before the names are
 /// adopted. Every chunk expects `checked`'s rows and `fence`'s job records at their
 /// revisions; `step` adds the runner's leader fence when a job step proposes. A refused
@@ -220,12 +222,12 @@ fn windows_dhcid(view: &dyn ReadView, key: &RrSetKey) -> Result<Option<Vec<u8>>,
 pub async fn adopt_pass(
     writer: &Writer,
     (cx, step): (&RequestCtx, Option<&StepContext>),
-    job: JobId,
+    (job, run): (JobId, DelegationId),
     checked: &Checked,
     pushes: Vec<Snapshot>,
     fence: (&[(JobId, Revision)], Timestamp),
 ) -> Result<Pass, StepError> {
-    prepare(writer, cx, job, checked, pushes)
+    prepare(writer, cx, (job, run), checked, pushes)
         .await?
         .apply(step, fence)
         .await
@@ -245,7 +247,7 @@ pub struct Prepared {
 pub async fn prepare(
     writer: &Writer,
     cx: &RequestCtx,
-    job: JobId,
+    (job, run): (JobId, DelegationId),
     checked: &Checked,
     pushes: Vec<Snapshot>,
 ) -> Result<Prepared, StepError> {
@@ -255,6 +257,7 @@ pub async fn prepare(
         writer: writer.clone(),
         cx: cx.clone(),
         job,
+        run,
         checked: checked.clone(),
         pushes,
     });
@@ -428,6 +431,7 @@ struct Shared {
     writer: Writer,
     cx: RequestCtx,
     job: JobId,
+    run: DelegationId,
     checked: Checked,
     pushes: Vec<Snapshot>,
     own: BTreeSet<Ipv4Addr>,
@@ -544,6 +548,7 @@ impl Shared {
                 ObjectRef::from(self.job),
             ],
         )
+        .with_context("run", self.run.to_string())
     }
 
     /// Adds a lease change to `batch` with the image of each row it writes.
@@ -652,10 +657,11 @@ impl Shared {
 
 /// Restores what `job` changed (design note section 2.6) in Tenko's `scope`, whose window
 /// mirrors are `mirrors`, records first, then leases, one batch of up to [`CHUNK_IMAGES`]
-/// images each, each with a `migrate.takeover.restore` audit naming what it left; last, the
-/// job's takeover record, if one is still `silencing`, becomes `rolled_back`. Every image is deleted. A batch refused by another writer or by a
-/// store briefly without a quorum is planned again from a new view until `deadline`.
-/// Idempotent: a re-run finds the images left.
+/// images each, each with a `migrate.takeover.restore` audit naming what it left and `run`
+/// (none only for a takeover record without one: a job outside a run); last, the job's
+/// takeover record, if one is still `silencing`, becomes `rolled_back`. Every image is
+/// deleted. A batch refused by another writer or by a store briefly without a quorum is
+/// planned again from a new view until `deadline`. Idempotent: a re-run finds the images left.
 ///
 /// # Errors
 ///
@@ -664,7 +670,7 @@ impl Shared {
 pub async fn restore_job(
     writer: &Writer,
     cx: &RequestCtx,
-    job: JobId,
+    (job, run): (JobId, Option<DelegationId>),
     scope: PrefixId,
     mirrors: &[MirrorId],
     deadline: Timestamp,
@@ -675,7 +681,7 @@ pub async fn restore_job(
             let _held = writer.lock.lock().await;
             let view = writer.view().await?;
             let at = (scope, mirrors);
-            let Some(batch) = restore_batch(writer, cx, job, at, view.as_ref())? else {
+            let Some(batch) = restore_batch(writer, cx, (job, run), at, view.as_ref())? else {
                 return Ok(false);
             };
             writer.store.propose(batch).await?;
@@ -695,14 +701,17 @@ pub async fn restore_job(
 fn restore_batch(
     writer: &Writer,
     cx: &RequestCtx,
-    job: JobId,
+    (job, run): (JobId, Option<DelegationId>),
     (scope, mirrors): (PrefixId, &[MirrorId]),
     view: &dyn ReadView,
 ) -> Result<Option<WriteBatch>, StepError> {
-    let audited = AuditDraft::success(
+    let mut audited = AuditDraft::success(
         audit::TAKEOVER_RESTORE,
         vec![ObjectRef::from(scope), ObjectRef::from(job)],
     );
+    if let Some(run) = run {
+        audited = audited.with_context("run", run.to_string());
+    }
     let mut batch = WriteBatch::for_request(cx);
     let records = images(view, job, ImageKind::RrSet, CHUNK_IMAGES)?;
     let leases = if records.is_empty() {

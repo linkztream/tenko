@@ -381,7 +381,8 @@ impl AuthService {
         Ok(sessions)
     }
 
-    /// `DELETE /auth/sessions/{id}`: ends one of the user's sessions.
+    /// `DELETE /auth/sessions/{id}`: ends one of the user's sessions. The audit of a takeover
+    /// run's sitting names the run.
     ///
     /// # Errors
     ///
@@ -398,11 +399,15 @@ impl AuthService {
             .ok_or(AuthError::NotFound { kind: "session" })?;
         let mut batch = WriteBatch::for_request(ctx);
         Self::stage_revoke(&mut batch, std::slice::from_ref(&found));
-        batch.audit(Self::audit(
+        let mut audited = Self::audit(
             actions::SESSION_REVOKE,
             vec![ObjectRef::from(user), ObjectRef::from(id)],
             ctx,
-        ));
+        );
+        if let Some(sitting) = &found.1.delegation {
+            audited = audited.with_context("run", sitting.id.to_string());
+        }
+        batch.audit(audited);
         self.commit(batch).await?;
         Ok(())
     }

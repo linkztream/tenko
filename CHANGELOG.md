@@ -4,6 +4,10 @@ All notable changes to Tenko DDI are recorded here, one section per release, in 
 
 ## [Unreleased]
 
+### Changed
+
+- Three audit records of a Windows takeover name the takeover run in their context `run`: `migrate.takeover.adopt` and `migrate.takeover.restore`, which the takeover's and the restore's jobs write, and `auth.session.revoke` when a person ends a session of the takeover script with `DELETE /api/v1/auth/sessions/{id}`. Records written before this version stay as they are.
+
 ## [0.0.13] - 2026-12-22
 
 ### Added

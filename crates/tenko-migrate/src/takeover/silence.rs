@@ -912,7 +912,8 @@ impl Silence {
                 .collect::<Result<Vec<_>, _>>()?;
             let pushes = snapshots(view.as_ref(), &checked.mirrors, held)
                 .map_err(|error| error.to_coded_error())?;
-            let prepared = images::prepare(&self.writer, &request, member.job.id, &checked, pushes)
+            let job = (member.job.id, run);
+            let prepared = images::prepare(&self.writer, &request, job, &checked, pushes)
                 .await
                 .map_err(|error| error.to_coded_error())?;
             planned.push((prepared, checked, adopted));

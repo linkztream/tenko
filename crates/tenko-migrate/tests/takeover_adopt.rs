@@ -780,7 +780,7 @@ impl Lab {
         adopt_pass(
             &self.writer,
             (&cx, None),
-            job,
+            (job, tenko_core::DelegationId::generate()),
             &checked,
             pushes.to_vec(),
             fence,
@@ -791,6 +791,7 @@ impl Lab {
     async fn restore(&self, job: JobId) {
         let checked = self.checked().await;
         let (scope, mirrors) = (checked.scope, &checked.mirrors);
+        let job = (job, Some(tenko_core::DelegationId::generate()));
         restore_job(&self.writer, &self.cx(), job, scope, mirrors, deadline(60))
             .await
             .expect("restored");
@@ -1514,7 +1515,7 @@ async fn cancel_between_chunks_fences_late_chunk() {
     let error = adopt_pass(
         &lab.writer,
         (&cx, None),
-        job,
+        (job, tenko_core::DelegationId::generate()),
         &checked,
         push.to_vec(),
         (&fence, deadline(60)),
