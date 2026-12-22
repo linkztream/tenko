@@ -561,7 +561,7 @@ impl Window {
         self.lab.run.audited(SCOPE_REVERT).await.len()
     }
 
-    /// Never both: a row `reverted` lets the script turn Windows on, so its scope is off.
+    /// Never both: Windows serves the scope of a row `reverted`, so Tenko's scope is off.
     async fn assert_never_both(&self) {
         for (k, (state, on)) in (self.states().await.into_iter())
             .zip(self.enabled().await)

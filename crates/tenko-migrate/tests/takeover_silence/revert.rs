@@ -573,7 +573,8 @@ async fn a_scope_of_the_window_on_again_before_the_close_leaves_the_record_done(
         let error = done.error.expect("the step's error");
         let refused = (&*error.code, params(&error, "reason"));
         assert_eq!(refused, (STATE, Some("window".to_owned())), "{what}");
-        let cause = "switched on while the revert ran: revert again";
+        let cause = "switched on while the revert ran: send the revert again only when Windows \
+                     serves every scope of the window";
         assert!(error.detail.ends_with(cause), "{what}: {}", error.detail);
         assert_eq!(done.steps[2].attempts, 1 + u32::from(commit), "{what}");
         let states = lab.row_states().await;
@@ -967,6 +968,9 @@ async fn a_window_with_no_mirror_left_is_refused_and_one_mirror_of_a_pair_is_eno
         params(&refused, "scope"),
         Some(lab.takeover(0).await.0.scope.to_string())
     );
+    let order = "prepare every Windows server while Tenko serves, then make Tenko silent, \
+                 then turn Windows on";
+    assert!(refused.detail.contains(order), "{}", refused.detail);
     assert_eq!(lab.data().await, before, "nothing written");
 
     let lab = committed_with(Setup {

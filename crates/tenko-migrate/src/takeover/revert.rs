@@ -1,5 +1,5 @@
-//! The revert of a committed takeover window: Tenko's scopes of the window switched off, so
-//! that the source's servers can serve them again. A person's revert of a `done` takeover
+//! The revert of a committed takeover window: Tenko's scopes of the window switched off and
+//! kept off, sent when the source's servers serve them. A person's revert of a `done` takeover
 //! record submits one job of kind [`REVERT_JOB`] for every record of its window (the same run
 //! and `silencing_at`); it targets every target of their takeover jobs, so it holds the scopes
 //! and zones while it runs.
@@ -371,8 +371,10 @@ fn no_mirror(scope: IpNet) -> CodedError {
     state(
         "no_mirror",
         &format!(
-            "Tenko no longer knows the Windows server of {scope}: its mirrors are deleted. Go \
-             back by hand as the takeover's document says, Windows first"
+            "Tenko no longer knows the Windows server of {scope}: its mirrors are deleted, so its \
+             takeover cannot be reverted. Go back by hand as the takeover's document says: \
+             prepare every Windows server while Tenko serves, then make Tenko silent, then turn \
+             Windows on, and close the run in place of the revert"
         ),
     )
     .with_param("scope", scope.to_string())
@@ -419,7 +421,8 @@ fn not_one() -> CodedError {
         "window",
         "the takeover's records are not one committed window: a record of it is not the newest \
          of its scope, not done, or of another run or window; or a scope of the window was \
-         switched on while the revert ran: revert again",
+         switched on while the revert ran: send the revert again only when Windows serves every \
+         scope of the window",
     )
 }
 
@@ -612,7 +615,7 @@ impl StepHandler for Step {
     }
 
     fn all_or_nothing(&self) -> bool {
-        // A record `reverted` lets the source serve again: only with the job's success.
+        // A record `reverted` keeps Tenko's scope off: only with the job's success.
         self.kind == CLOSE
     }
 

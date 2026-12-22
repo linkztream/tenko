@@ -259,6 +259,7 @@ describe("problem details", () => {
     expect(held("role")).toContain("does not run both the DHCP and the DNS role");
     expect(held("role")).toContain("no IPv4 listener that gives addresses");
     expect(held("job")).toContain("holds this scope or zone");
+    expect(held("done")).toBe("An earlier takeover of this network is committed. Go back by hand as the takeover document says; the revert is its last step.");
     expect(held("something_new")).toBe("A DHCP takeover holds this change. Open the run to see its jobs.");
   });
 
@@ -266,7 +267,9 @@ describe("problem details", () => {
     const refused = (code: string, params: Record<string, string>) => errorMessage(new ApiError({ status: 409, code, title: "Conflict", detail: "", params }));
     const gone = refused("migrate.takeover.state", { reason: "no_mirror", scope: "192.0.2.0/24" });
     expect(gone).toContain("no longer knows the Windows server of the scope 192.0.2.0/24");
-    expect(gone).toContain("Go back by hand");
+    expect(gone).toContain("Go back by hand as the takeover document says: prepare every Windows server while Tenko serves, then make Tenko silent, then turn Windows on");
+    const again = refused("migrate.takeover.state", { reason: "window" });
+    expect(again).toContain("send the revert again only when Windows serves every scope of the window");
     // The takeover's own steps name the network in `item`, the revert in `scope`.
     for (const name of ["scope", "item"]) {
       const answered = refused("migrate.takeover.scope_enabled", { [name]: "192.0.2.0/24" });

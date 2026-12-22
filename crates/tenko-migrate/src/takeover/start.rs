@@ -89,7 +89,8 @@ pub const MAX_LOST: usize = 3;
 pub const ANSWER_SECS: u64 = 60;
 
 /// Why a start may not take a scope: `job` (another open takeover, revert or restore job holds
-/// its prefix), `silencing` or `done` (its governing row; `done`: revert first).
+/// its prefix), `silencing` or `done` (its governing row; `done`: an earlier takeover is
+/// committed, and its revert is the last step of the way back by hand).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Conflict {
     /// `job`, `silencing` or `done`.

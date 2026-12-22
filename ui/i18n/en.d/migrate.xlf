@@ -441,8 +441,8 @@
         <segment><source>Wait until Tenko's DHCP server stops answering for these scopes</source></segment>
       </unit>
       <unit id="jobs.step.migrate_takeover_revert_close">
-        <notes><note category="description">What the last step of the revert of a takeover does, on the job page: after it the takeover script turns the Windows DHCP server on again.</note></notes>
-        <segment><source>Mark the takeovers reverted, so that the Windows DHCP server can serve these scopes again</source></segment>
+        <notes><note category="description">What the last step of the revert of a takeover does, on the job page: from it on Tenko refuses to switch these scopes on or to delete them.</note></notes>
+        <segment><source>Mark the takeovers reverted, so that Tenko does not serve these scopes beside the Windows DHCP server</source></segment>
       </unit>
     </group>
   </file>

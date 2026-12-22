@@ -13,7 +13,7 @@ use tenko_api::state::AppState;
 use tenko_auth::authz;
 use tenko_core::{
     Action, Authorizer, Denied, DenyReason, NodeId, ObjectKind, ObjectRef, PrefixId, Principal,
-    ScopeFilter, ScopeRule, SystemComponent, Timestamp, VrfId,
+    Revision, ScopeFilter, ScopeRule, SystemComponent, Timestamp, VrfId,
     dhcp::{
         BindingState, ClientKey, DdnsState, HistoryRow, Lease, Lease6, Lease6Event, Lease6Kind,
         LeaseEvent, LeaseEventKind, tables,
@@ -273,6 +273,29 @@ async fn the_lease_list_holds_both_families_with_their_correlation() {
         .get("/dhcp/leases/2001:db8:1::999")
         .await
         .assert_problem(404, "dhcp.lease.not_found");
+    world.role.stop().await;
+}
+
+/// A scope switched off keeps its leases in the list: whoever goes back from a takeover by
+/// hand reads there what Tenko granted, since the takeover's own list
+/// (`GET /migrate/takeovers/{id}/leases`) answers only once it is reverted.
+#[tokio::test]
+async fn a_scope_switched_off_keeps_its_leases_in_the_list() {
+    let world = world().await;
+    let scope = format!("/dhcp/scopes/{}", world.v4);
+    let off = (world.app).send("PATCH", &scope, Some(json!({ "enabled": false })));
+    off.await.assert_status(200);
+    let scope = world.app.get(&scope).await;
+    assert_eq!(scope.body["enabled"], false);
+    let written: Revision = serde_json::from_value(scope.body["revision"].clone()).expect("one");
+    wait_until_async("the role to take the scope's change in", async || {
+        (world.role.node().status().revision >= written).then_some(())
+    })
+    .await;
+    let path = format!("/dhcp/leases?scope={}&state=active", world.v4);
+    let listed = world.get(&path).await;
+    listed.assert_status(200);
+    assert_eq!(addrs(&listed), ["192.0.2.100"]);
     world.role.stop().await;
 }
 

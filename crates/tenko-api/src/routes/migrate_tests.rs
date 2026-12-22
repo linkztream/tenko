@@ -1147,10 +1147,12 @@ fn section_4_the_texts_of_b5_b6_behind_and_unknown() {
     let failed = super::finding_text(BS, Some(cases::REVERT_FAILED));
     for part in [
         "Tenko does not serve the scope, or cannot read whether it does,",
-        "after the takeover committed at {silent_since}: a revert failed.",
-        "Run the revert again. If it is refused because no mirror is left, choose one server:",
-        "go back by hand as the takeover document says, then delete this scope in Tenko",
-        "keep Windows stopped and make Tenko serve the scope",
+        "after the takeover committed at {silent_since}: a revert failed or was canceled. Choose \
+         one server.",
+        "Windows: go back by hand as the takeover document says, and send the revert again only \
+         when Windows serves every scope of the window;",
+        "if it is refused because no mirror is left, close the run, then delete this scope in Tenko.",
+        "Tenko: keep every Windows server of the scope silent and make Tenko serve the scope",
     ] {
         assert!(failed.contains(part), "{failed}");
     }
@@ -1178,7 +1180,7 @@ fn section_4_the_texts_of_b5_b6_behind_and_unknown() {
 }
 
 /// A failed revert's finding groups scopes, so one with a mirror left and one without share
-/// it: its text names both ways out, a new revert and the choice of one server.
+/// it: its text names both ways out, Windows with the revert sent last, and Tenko.
 #[test]
 fn a_failed_revert_grouping_a_scope_with_a_mirror_and_one_without_names_both_ways_out() {
     use tenko_core::migrate::findings::TAKEOVER_BOTH_SILENT as BS;
@@ -1200,10 +1202,12 @@ fn a_failed_revert_grouping_a_scope_with_a_mirror_and_one_without_names_both_way
     };
     let warning = super::status_warning(&finding);
     for part in [
-        "Run the revert again.",
-        "If it is refused because no mirror is left, choose one server:",
-        "go back by hand as the takeover document says, then delete this scope in Tenko",
-        "keep Windows stopped and make Tenko serve the scope: switch it on",
+        "Choose one server.",
+        "Windows: go back by hand as the takeover document says, and send the revert again only \
+         when Windows serves every scope of the window;",
+        "if it is refused because no mirror is left, close the run, then delete this scope in Tenko.",
+        "Tenko: keep every Windows server of the scope silent and make Tenko serve the scope: \
+         switch it on",
     ] {
         assert!(warning.detail.contains(part), "{}", warning.detail);
     }

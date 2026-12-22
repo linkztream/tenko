@@ -74,8 +74,8 @@ pub const BOTH_SILENT_AFTER_SECS: u32 = 120;
 /// [`findings::TAKEOVER_NOT_STOPPED`], in seconds.
 pub const NOT_STOPPED_AFTER_SECS: u32 = 600;
 
-/// How long the takeover waits for a push that shows the source's scope inactive, in
-/// seconds (section 2.7, step 2).
+/// How long the takeover waits for a push of each mirror that is newer than its start and
+/// carries the configuration the window bound, in seconds (section 2.7, step 2).
 pub const WAIT_SECS: u32 = 600;
 
 /// The takeover writes lease rows in batches of this size (section 2.7, step 4).
@@ -652,8 +652,8 @@ pub mod codes {
     pub const TAKEOVER_ZONE: &str = "migrate.takeover.zone";
     /// The scope has unacknowledged loss entries (409). Params: `scope`, `count`.
     pub const TAKEOVER_LOSSES: &str = "migrate.takeover.losses";
-    /// No push showed the source's scope inactive within the wait (409). Params: `scope`,
-    /// `waited`.
+    /// No push of each mirror that is newer than the start and carries the configuration the
+    /// window bound came within the wait (409). Params: `scope`, `waited`.
     pub const TAKEOVER_WAIT_TIMEOUT: &str = "migrate.takeover.wait_timeout";
     /// Tenko's scope is enabled, or another Tenko scope answers the network, so a prepare or a
     /// takeover cannot run, or someone else changed the scope, so a run's session does not
