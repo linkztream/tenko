@@ -407,6 +407,38 @@ describe("the option set editor", () => {
     await waitFor(() => expect(serverSet()?.values[2]?.data).toBe("000a"));
   });
 
+  it.each(["at first", "after a discard", "after a save"] as const)("reads the set again on request when the read %s fails, and saves nothing before", async (when) => {
+    const fail = () =>
+      server.use(
+        http.get("/api/v1/dhcp/option-sets/:owner", () =>
+          HttpResponse.json({ type: "about:blank", status: 503, code: "sys.store.no_quorum", title: "Unavailable", detail: "no", params: {} }, { status: 503, headers: { "content-type": "application/problem+json" } }),
+        ),
+      );
+    if (when === "at first") fail();
+    const writes = recordIfMatch();
+    mount();
+    if (when !== "at first") {
+      await loaded();
+      type("dhcp4:15", "typed.example.test");
+      fail();
+      fireEvent.click(screen.getByTestId(when === "after a save" ? "optset-save" : "optset-revert"));
+    }
+    expect((await screen.findByTestId("error-notice")).dataset.code).toBe("sys.store.no_quorum");
+    // Another session writes the set meanwhile: the rows and the revision are those of the read that succeeds.
+    const revision = serverSet()!.revision + 3;
+    Object.assign(serverSet()!, { revision, values: [{ space: "dhcp4", code: 15, data: "6162" }] });
+    server.resetHandlers();
+    const retry = screen.getByTestId("optset-retry") as HTMLButtonElement;
+    fireEvent.click(retry);
+    expect([retry.disabled, screen.queryByTestId("optset-save")]).toEqual([true, null]);
+    await loaded();
+    expect([rowsOf().length, valueOf("dhcp4:15"), screen.queryByTestId("error-notice"), screen.queryByTestId("optset-retry")]).toEqual([1, "ab", null, null]);
+    type("dhcp4:15", "cd");
+    fireEvent.click(screen.getByTestId("optset-save"));
+    await waitFor(() => expect(serverSet()?.values.map((v) => v.data)).toEqual(["6364"]));
+    expect(writes().at(-1)?.ifMatch).toBe(`"${revision}"`);
+  });
+
   it("shows a set without options at revision 0 as empty", async () => {
     mount({ owner: `shared_network:${DHCP_IDS.sharedNetwork}` });
     expect(await screen.findByText("No options are set at this level.")).toBeTruthy();

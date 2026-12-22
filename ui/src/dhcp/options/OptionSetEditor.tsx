@@ -225,6 +225,11 @@ export function OptionSetEditor(props: {
   return (
     <div class="dhcp-optset" data-testid={props.testid ?? "optset-editor"} data-owner={props.owner}>
       <ErrorNotice error={failed()} />
+      <Show when={set.error}>
+        <button type="button" class="btn sm" disabled={set.loading} data-testid="optset-retry" onClick={() => void refetch()}>
+          {t("common.action.retry")}
+        </button>
+      </Show>
       <Show when={latest(set) && shapes.ready()} fallback={<Show when={!failed()}><p class="muted">{t("common.loading")}</p></Show>}>
         <Show when={rows().length > 0} fallback={<p class="muted" data-testid="optset-empty">{t("dhcp.optset.empty")}</p>}>
           <div class="table-wrap">
