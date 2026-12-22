@@ -316,16 +316,17 @@ step_self_test() {
   node_tests_passed $? || fail self-test
   # Node counts no skipped case when a whole suite is skipped, and a file without tests as one
   # passed test, so the lines are read. Green takes the suite "the gate script" passed with cases
-  # in it (a nested suite is an ok line too, only its type tells it from a case), and the counts
-  # at the end of the output: lost output cannot hide a skip.
+  # in it (a nested suite is an ok line too, only its type tells it from a case), and the three
+  # counts of zero at the end of the output. So a lost line cannot hide the mark of a case
+  # or of this suite; it can hide the mark of another suite, also of one nested in this one.
   awk -v from="$STEP_START" '
     NR < from { next }
     /^ *(not )?ok .* # (SKIP|TODO)/ { print; bad = 1 }
     /^# Subtest: / { cases = 0 }
     /^ +type: .test./ { cases++ }
     /^ok [0-9]+ - the gate script\r?$/ { ran = cases }
-    /^# fail 0\r?$/ { whole = 1 }
-    END { exit !(ran && whole && !bad) }' "$LOG" >&3 ||
+    /^# (fail|skipped|todo) 0\r?$/ { zero[$2] = 1 }
+    END { exit !(ran && zero["fail"] && zero["skipped"] && zero["todo"] && !bad) }' "$LOG" >&3 ||
     fail "self-test (a case was skipped or marked as todo, or the stub gates did not run to their end)"
 }
 

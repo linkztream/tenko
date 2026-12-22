@@ -347,8 +347,8 @@ describe("the apply step", skipWithoutGit, () => {
 
 // gate.sh runs against a clone whose base holds stand-ins for the project's scripts, with stub
 // cargo, npm, npx, wsl, wslpath and df on PATH. Every stub call is logged; STUB_FAIL fails the call whose
-// command line holds it, STUB_DO runs in the call whose command line holds STUB_AT, STUB_CUT
-// loses the output of wsl from the first line that matches it on, with exit status 0, and
+// command line holds it, STUB_DO runs in the call whose command line holds STUB_AT, STUB_CUT is
+// the sed address of the lines that the output of wsl loses, with exit status 0, and
 // STUB_WSL_NODE is what `node --version` prints in wsl.
 const gateScript = path.join(here, "gate", "gate.sh");
 const bashAvailable = spawnSync("bash", ["--version"], { encoding: "utf8" }).status === 0;
@@ -370,7 +370,7 @@ if [[ $cmd == "wsl "* ]]; then
   shift 3
   raw=""
   for a in "$@"; do [ "$a" = -lc ] && a=-c; a=\${a//\\\\/\\\\\\\\}; a=\${a//\\"/\\\\\\"}; raw+=" \\"$a\\""; done
-  [ -z "\${STUB_CUT:-}" ] || raw+=" | sed '/$STUB_CUT/,\\\$d'"
+  [ -z "\${STUB_CUT:-}" ] || raw+=" | sed '$STUB_CUT d'"
   exec bash -c "$raw"
 fi
 if [[ $cmd == "wslpath "* ]]; then echo "$2"; exit 0; fi
@@ -707,7 +707,8 @@ describe("the gate script", linuxOnly, () => {
     ["the suite is not declared", { STUB_SELF_TEST: "gone" }, notRun, /^ok 1 - the gate script on this platform$/m],
     ["the suite has no case", { STUB_SELF_TEST: "empty" }, notRun, /^ok 2 - the gate script$/m],
     ["the suite has a nested suite without a case", { STUB_SELF_TEST: "nested" }, notRun, /^ {6}type: 'suite'$/m],
-    ["the end of its output is lost", { STUB_CUT: "^# tests" }, notRun, /^ok 2 - the gate script$/m],
+    ["the end of its output is lost", { STUB_CUT: "/^# tests/,$" }, notRun, /^ok 2 - the gate script$/m],
+    ["only the line of a skipped case is lost", { STUB_SELF_TEST: "skip-one", STUB_CUT: "/# SKIP/" }, notRun, /^(?![\s\S]*# SKIP)[\s\S]*\n# skipped 1\n/],
   ])) {
     test(`the self-test in the WSL checkout stops the gate when ${what}`, () => {
       const { commits, run } = gateFixture();
