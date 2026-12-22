@@ -17,18 +17,24 @@ it runs and what a red step means.
 
 The tests are `scripts/gate.test.mjs` (`node --test "scripts/*.test.mjs"`): the Node parts,
 and `gate.sh` itself run against a temporary repository with stub `cargo`, `npm`, `npx` and
-`wsl`. Only a real run proves the checks themselves.
+`wsl`. Only a real run proves the checks themselves. These stub gates run on Linux, in the
+step `self-test` and in CI: Git Bash now and then stalls or loses a pipe when it starts a
+process, and 14 of about 3300 recorded stub gates on Windows went red without a defect in
+`gate.sh`. Windows runs only the suite "the gate script on this platform", for what Linux cannot
+show: a whole gate on paths with a drive letter, a red step from a pipe of Git Bash, the refusal
+outside the worktree, and a drive that does not exist.
 
 ## Requirements
 
-The gate runs on Windows in Git Bash, with WSL for the Linux clippy:
+The gate runs on Windows in Git Bash, with WSL for the Linux clippy and the gate's self-test:
 
 - `git`, `node` (22), `npm`, `cargo` with `cargo-nextest` and `cargo-deny`, and `wsl` on
   `PATH`;
 - a git worktree of your clone used by the gate alone (`git worktree add <dir>`), so that the
   branches a spec names are visible there, with `npm ci` and the Playwright browsers
   installed in its `ui/`;
-- a clone of the repository inside the WSL distribution, with Rust installed there;
+- a clone of the repository inside the WSL distribution, with Rust and `node` (22) installed
+  there, on the `PATH` of a login shell (`bash -lc`);
 - `gh`, signed in, for `watch-ci.sh`.
 
 ## Configuration
@@ -46,7 +52,7 @@ the names of all missing ones.
 | `TENKO_GATE_TARGET_DIR` | yes | Cargo target directory of the OpenAPI generation and the clippy run. |
 | `TENKO_GATE_TESTS_TARGET_DIR` | yes | Cargo target directory of nextest and of the server build the end-to-end tests drive. |
 | `TENKO_GATE_FUZZ_TARGET_DIR` | yes | Cargo target directory of the fuzz package's check. |
-| `TENKO_GATE_WSL_DISTRO` | yes | The WSL distribution of the Linux clippy (`wsl -d <name>`). |
+| `TENKO_GATE_WSL_DISTRO` | yes | The WSL distribution of the Linux clippy and the self-test (`wsl -d <name>`). |
 | `TENKO_GATE_WSL_CHECKOUT` | yes | The clone inside that distribution, as its shell writes it (`'~/tenko'`, quoted). |
 | `TENKO_GATE_TEST_THREADS` | no, 6 | Test threads of the full nextest run. |
 | `TENKO_GATE_BUILD_JOBS` | no, 6 | `CARGO_BUILD_JOBS` of every cargo command. |
@@ -160,7 +166,8 @@ its Unreleased section names a work package (`WP` and a digit).
 | `clippy-linux` | clippy (linux, wsl) | the same clippy (without `--all-features`) on the merge commit in the WSL clone, checked out with `-f` and cleaned first; the step fails when that clone is not at the merge commit afterwards | No warning in the Linux-only code. |
 | `nextest` | nextest | `cargo nextest run --workspace --all-features --locked --no-fail-fast` | Every Rust test passes (see Reruns), and no fewer run than in the last green gate. |
 | `cluster` | cargo test, one process per test binary | what the CI cluster job runs (a script test fails when the two differ): `cargo test --locked` of `tenko-store`'s `conformance_mem` and `conformance_raft`, of `-p tenko-cluster --tests`, and of `tenko`'s `node_cluster` and `cluster_smoke*` | The cluster's tests pass with the tests of one binary in one process. |
-| `trace` | trace check, script tests | `requirement-trace.mjs --check` for phases 1 to 4, `node --test "scripts/*.test.mjs"` | The committed traces are current and the scripts' tests pass. |
+| `self-test` | self-test of the gate (linux, wsl) | `node --test scripts/gate.test.mjs` in the WSL clone, on the merge commit as `clippy-linux` does it | `gate.sh` goes red and green where it must; the step fails when a case is skipped, because nothing else in the gate runs it. |
+| `trace` | trace check, script tests | `requirement-trace.mjs --check` for phases 1 to 4, `node --test "scripts/*.test.mjs"` | The committed traces are current and the scripts' tests pass (of `gate.test.mjs`, what runs on Windows). |
 | `changelog` | changelog | `changelog.mjs validate`, `changelog.mjs check --base <recorded base> --head HEAD` | The changelog parses, and a product change comes with an entry or `Changelog: none`. |
 | `deny` | deny | `cargo deny check` | Advisories, bans, licenses and sources pass `deny.toml`. |
 | `fuzz` | fuzz check | `cargo check --locked` in `fuzz/` | The fuzz targets still build against the changed crates. |
@@ -256,9 +263,15 @@ count for that run; the result records the floor and where it came from.
   the fetch started. The gate's fetch in the WSL clone therefore runs with
   `-c gc.auto=0 -c maintenance.auto=false`. Run the gate again with `--continue-from
   clippy-linux`; if it repeats, the log names the command.
+- **`clippy-linux` or `self-test` red with "WSL runs no command in the distribution"**: WSL did
+  not start, or `TENKO_GATE_WSL_DISTRO` names no distribution (`wsl -l -v` lists them). The log
+  holds the message of `wsl`.
+- **`self-test` red**: a real red; the causes below belong to Git Bash. `node: command not
+  found` in the log means that the distribution has no Node (see Requirements).
 - **`trace` red at `script-tests`**: the terminal shows every failed case of the script tests
-  with its message, and the log holds their whole output. `scripts/gate.test.mjs` runs stub
-  gates; it clears the `TENKO_GATE_*` and `STUB_*` variables of the gate around it before each.
+  with its message, and the log holds their whole output. On Windows `scripts/gate.test.mjs` runs
+  four stub gates; it clears the `TENKO_GATE_*` and `STUB_*` variables of the gate around it
+  before each.
   Continue with `--continue-from trace` only when the named failed case is a stub gate, its log
   holds `Bad file descriptor`, and its red step is the one that runs that pipe: Git Bash can
   lose a pipe's descriptor in a forked subshell now and then. The second accepted cause: the
@@ -267,8 +280,8 @@ count for that run; the result records the floor and where it came from.
   Any other failed case or message is a real red. The test's `wsl` stub runs the WSL command line in Git Bash, so the test suite
   is more exposed to that fault than a real gate's WSL step; `gate.sh`'s own `2>&1 |` pipes in
   Git Bash can only give a false red from it, never a false green.
-- **A stub gate run in `scripts/gate.test.mjs` is slow**: one run takes 7 to 21 s under the
-  whole script suite, and took 304 s once beside two cargo builds. A run is stopped after
+- **A stub gate run in `scripts/gate.test.mjs` is slow**: on Windows one run takes 7 to 21 s
+  under the whole script suite, and took 304 s once beside two cargo builds. A run is stopped after
   1000 s and then fails with the end of the gate's log.
 
 ## `watch-ci.sh`

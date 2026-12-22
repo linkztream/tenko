@@ -1,7 +1,7 @@
 // Tests of the gate's Node parts (scripts/gate/): the changelog conflict merge on conflicts git
 // itself writes, the spec file, the conflict rules, the commit messages, and the apply step
 // against throw-away git repositories, and gate.sh itself with stub commands. Run with
-// `node --test "scripts/*.test.mjs"`.
+// `node --test "scripts/*.test.mjs"`; Windows skips most cases of gate.sh (linuxOnly below).
 
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
@@ -343,6 +343,11 @@ describe("the apply step", skipWithoutGit, () => {
 const gateScript = path.join(here, "gate", "gate.sh");
 const bashAvailable = spawnSync("bash", ["--version"], { encoding: "utf8" }).status === 0;
 const skipWithoutBash = { skip: gitAvailable && bashAvailable ? false : "git or bash is not available" };
+// Git Bash's fork stalls for minutes or loses a pipe now and then, and a stub gate forks hundreds
+// of times. Windows runs the suite "the gate script on this platform" only; Linux runs every case.
+const linuxOnly = {
+  skip: skipWithoutBash.skip || (process.platform === "win32" && "runs on Linux: the gate's step self-test; runner: ci.yml#changelog"),
+};
 const STUB = `#!/usr/bin/env bash
 cmd="$(basename "$0") $*"
 echo "$cmd" >> "$STUB_LOG"
@@ -350,6 +355,7 @@ echo "$cmd" >> "$STUB_LOG"
 # Windows command line quotes it, and expanded by a default shell before the bash it names runs
 # it. -lc becomes -c so that a login profile keeps the stubs on PATH.
 if [[ $cmd == "wsl "* ]]; then
+  [ -z "\${STUB_NO_WSL:-}" ] || { echo "stub: no such distribution"; exit 255; }
   shift 3
   raw=""
   for a in "$@"; do [ "$a" = -lc ] && a=-c; a=\${a//\\\\/\\\\\\\\}; a=\${a//\\"/\\\\\\"}; raw+=" \\"$a\\""; done
@@ -402,6 +408,9 @@ function gateFixture(/** @type {Record<string, string>} */ extra = {}) {
     "docs/plans/phase-1-trace.md": "x\n",
     "fuzz/README.md": "x\n",
     "scripts/ok.test.mjs": 'import { test } from "node:test";\ntest("ok", () => {});\n',
+    // The self-test the stub gate runs in its "WSL" clone, skipped as a whole suite like the real one.
+    "scripts/gate.test.mjs":
+      'import assert from "node:assert/strict";\nimport { describe, test } from "node:test";\nconst mode = process.env.STUB_SELF_TEST;\ntest("a node part", () => {});\ndescribe("stub gates", { skip: mode === "skip" }, () => test("one", () => assert.notEqual(mode, "fail", "the planted failure")));\n',
   };
   for (const s of ["scripts/spelling", "scripts/test-lint", "scripts/copy-lint", "scripts/requirement-trace", "scripts/changelog", "ui/scripts/api-types", "ui/scripts/i18n"]) {
     base[`${s}.mjs`] = NODE_STUB;
@@ -474,13 +483,42 @@ function assertRedAt(r, step) {
   assert.match(r.result, new RegExp(`\\nGATE_RED ${step}: [^\\n]*\\n$`), seen);
 }
 
-describe("the gate script", skipWithoutBash, () => {
+// What a Linux run cannot show: the drive letters in every path, Git Bash's own pipes and tools, and
+// the root of a drive. One whole gate and three that stop early.
+describe("the gate script on this platform", skipWithoutBash, () => {
+  test("a gate is green, red when the first command of a pipe fails, and refused outside its worktree", () => {
+    const { clone, commits, run } = gateFixture();
+    const green = run(commits);
+    assert.equal(green.status, 0, green.stdout + green.stderr);
+    assert.match(green.stdout, /^GATE_GREEN$/m);
+    assertRedAt(run(["--continue-from", "clippy"], { STUB_FAIL: "cargo clippy" }), "clippy");
+    // The incident: a launcher without its `cd`, started in another checkout of the same branch.
+    const other = tempDir();
+    git(other, "clone", "-q", clone, "."); // checks out merge-test, the clone's branch
+    assert.equal(git(other, "rev-parse", "HEAD"), git(clone, "rev-parse", "HEAD"));
+    const script = path.join(tempDir(), "gate.sh");
+    writeFileSync(script, readFileSync(gateScript, "utf8").replace(/^cd "\$WT" \|\| die .*$/m, ""));
+    const r = run(["--continue-from", "spelling"], {}, { script, cwd: other });
+    assert.equal(r.status, 1, r.stdout);
+    assert.doesNotMatch(r.stdout, /GATE_GREEN/);
+    assert.match(r.stdout, /guard: the gate runs in .*, not in its worktree/);
+  });
+
+  test("a target directory on a drive that does not exist is refused", () => {
+    const { run } = gateFixture();
+    const nowhere = run(["--continue-from", "clippy"], { TENKO_GATE_TESTS_TARGET_DIR: "Q:/no-such-drive/verify-tests" });
+    assert.equal(nowhere.status, 2);
+    assert.match(nowhere.stderr, /cannot measure the free space of Q:\/no-such-drive\/verify-tests: no directory of its path exists/);
+  });
+});
+
+describe("the gate script", linuxOnly, () => {
   test("a green run picks the commits, may add a regeneration commit and lists every step as passed", () => {
     const { clone, commits, run } = gateFixture();
     const r = run(commits, { STUB_OPENAPI: "changed" });
     assert.equal(r.status, 0, r.stdout + r.stderr);
     assert.match(r.stdout, /^GATE_GREEN$/m);
-    assert.equal(STEPS.length, 17);
+    assert.equal(STEPS.length, 18);
     for (const id of STEPS) assert.match(r.result, new RegExp(`^step ${id} pass$`, "m"));
     assert.match(r.result, /^tests-nextest Summary \[ {3}1\.000s\] 10 tests run: 10 passed, 0 skipped$/m);
     assert.match(r.result, /^tests-ui Tests {2}5 passed \(5\)$/m);
@@ -530,21 +568,6 @@ describe("the gate script", skipWithoutBash, () => {
       assert.doesNotMatch(r.calls, /cargo clippy/);
     });
   }
-
-  test("the guard refuses a gate that runs outside its worktree", () => {
-    const { clone, commits, run } = gateFixture();
-    assert.equal(run(commits).status, 0);
-    // The incident: a launcher without its `cd`, started in another checkout of the same branch.
-    const other = tempDir();
-    git(other, "clone", "-q", clone, "."); // checks out merge-test, the clone's branch
-    assert.equal(git(other, "rev-parse", "HEAD"), git(clone, "rev-parse", "HEAD"));
-    const script = path.join(tempDir(), "gate.sh");
-    writeFileSync(script, readFileSync(gateScript, "utf8").replace(/^cd "\$WT" \|\| die .*$/m, ""));
-    const r = run(["--continue-from", "spelling"], {}, { script, cwd: other });
-    assert.equal(r.status, 1, r.stdout);
-    assert.doesNotMatch(r.stdout, /GATE_GREEN/);
-    assert.match(r.stdout, /guard: the gate runs in .*, not in its worktree/);
-  });
 
   test("--continue-from skips the earlier steps and is green on the same HEAD", () => {
     const { commits, run } = gateFixture();
@@ -650,15 +673,44 @@ describe("the gate script", skipWithoutBash, () => {
     assert.match(r.result, /the WSL checkout is at \w+, not \w+/);
   });
 
+  for (const [mode, reason, shown] of /** @type {[string, RegExp, RegExp][]} */ ([
+    ["fail", /\nGATE_RED self-test: self-test\n$/, /not ok 1 - one\n[\s\S]*the planted failure/],
+    ["skip", /\nGATE_RED self-test: self-test \(it skipped cases\)\n$/, /^ok 2 - stub gates # SKIP$/m],
+  ])) {
+    test(`the self-test in the WSL checkout stops the gate: ${mode}`, () => {
+      const { commits, run } = gateFixture();
+      const r = run(commits, { STUB_SELF_TEST: mode });
+      assertRedAt(r, "self-test");
+      assert.match(r.result, reason);
+      assert.match(r.stdout, shown);
+    });
+  }
+
+  test("a WSL that does not answer fails each step that needs it, and says so", () => {
+    const { commits, run } = gateFixture();
+    const down = { STUB_NO_WSL: "1" };
+    for (const [args, step] of /** @type {[string[], string][]} */ ([[commits, "clippy-linux"], [["--continue-from", "self-test"], "self-test"]])) {
+      const r = run(args, down);
+      assertRedAt(r, step);
+      assert.match(r.result, /\(WSL runs no command in the distribution stub\)\n$/);
+    }
+  });
+
+  test("a dry run prints the command lines of the WSL steps and runs nothing", () => {
+    const { commits, linuxCheckout, run } = gateFixture();
+    const r = run([...commits, "--dry-run"]);
+    assert.equal(r.status, 0, r.stderr);
+    assert.ok(r.stdout.includes(`wsl -d "stub" -- bash -lc "set -o pipefail; cd ${fwd(linuxCheckout)} && git `), r.stdout);
+    assert.match(r.stdout, /in_wsl "node --test --test-reporter=tap scripts\/gate\.test\.mjs"/);
+    assert.equal(r.calls, "");
+  });
+
   test("the free space is checked by default and parsed from df", () => {
     const { out, run } = gateFixture();
     const target = `${out}/not-yet/verify-tests`;
     const low = run(["--continue-from", "clippy"], { STUB_DF: "   84G", TENKO_GATE_TESTS_TARGET_DIR: target });
     assert.equal(low.status, 2);
     assert.ok(low.stderr.includes(`the drive of ${target} has 84 GB free, TENKO_GATE_MIN_FREE_GB asks for 150`), low.stderr);
-    const nowhere = run(["--continue-from", "clippy"], { TENKO_GATE_TESTS_TARGET_DIR: "Q:/no-such-drive/verify-tests" });
-    assert.equal(nowhere.status, 2);
-    assert.match(nowhere.stderr, /cannot measure the free space of Q:\/no-such-drive\/verify-tests: no directory of its path exists/);
     assert.match(low.calls, /^df -BG --output=avail /m);
     const off = run(["--continue-from", "clippy"], { STUB_DF: "   84G", TENKO_GATE_MIN_FREE_GB: "0" });
     assert.doesNotMatch(off.stderr, /GB free/);

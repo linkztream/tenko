@@ -15,7 +15,7 @@ set -u
 shopt -u patsub_replacement 2>/dev/null # a & in a configured value stays a & in --dry-run
 GATE_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
 
-IDS=(apply regenerate spelling test-lint ui ui-build fmt clippy clippy-linux nextest cluster trace changelog deny fuzz build e2e)
+IDS=(apply regenerate spelling test-lint ui ui-build fmt clippy clippy-linux nextest cluster self-test trace changelog deny fuzz build e2e)
 TITLES=(
   "apply"
   "regenerate: openapi, ui types, i18n, traces"
@@ -28,6 +28,7 @@ TITLES=(
   "clippy (linux, wsl)"
   "nextest"
   "cargo test, one process per test binary (as the CI cluster job)"
+  "self-test of the gate (linux, wsl)"
   "trace check, script tests"
   "changelog"
   "deny"
@@ -234,17 +235,26 @@ step_clippy() {
   [ "${PIPESTATUS[0]}" = 0 ] || fail clippy
 }
 
-# The checkout inside WSL fetches merge-<name> from this repository's git directory.
+# Runs a command line in the checkout inside WSL, at merge-<name>, which that checkout fetches from
+# this repository's git directory. Returns the command's failure; the step fails here when WSL
+# does not answer and when the checkout is not at the merge commit afterwards.
 # pipefail carries a failure out: wsl.exe hands the command line to a shell that expands it
 # once more, so a `${PIPESTATUS[0]}` in it is empty before the pipeline has run.
-step_clippy_linux() {
-  local sha common linted
+in_wsl() { # <command line>
+  local sha common at
+  local -x WSL_UTF8=1 # wsl.exe writes its own messages in UTF-16 otherwise
   sha=$(git rev-parse HEAD)
   common=$(git rev-parse --path-format=absolute --git-common-dir)
-  (wsl -d "$DISTRO" -- bash -lc "set -o pipefail; cd $WSL_CHECKOUT && git -c gc.auto=0 -c maintenance.auto=false fetch -q \"\$(wslpath -u '$common')\" merge-$NAME && git checkout -q -f --detach $sha && git clean -fdq && TENKO_UI_STUB=1 CARGO_INCREMENTAL=0 cargo clippy --workspace --all-targets --locked -- -D warnings 2>&1 | { grep -vE '^\s*(Compiling|Checking)' || true; } | tail -20" 2>&1 |
-    grep -v "Failed to translate"; exit "${PIPESTATUS[0]}") || fail clippy-linux
-  linted=$(wsl -d "$DISTRO" -- bash -lc "cd $WSL_CHECKOUT && git rev-parse HEAD" | tr -d '\r')
-  [ "$linted" = "$sha" ] || fail "clippy-linux (the WSL checkout is at ${linted:-an unknown commit}, not $sha)"
+  wsl -d "$DISTRO" -- true || fail "$CURRENT (WSL runs no command in the distribution $DISTRO)"
+  (wsl -d "$DISTRO" -- bash -lc "set -o pipefail; cd $WSL_CHECKOUT && git -c gc.auto=0 -c maintenance.auto=false fetch -q \"\$(wslpath -u '$common')\" merge-$NAME && git checkout -q -f --detach $sha && git clean -fdq && $1" 2>&1 |
+    grep -v "Failed to translate"; exit "${PIPESTATUS[0]}") || return
+  at=$(wsl -d "$DISTRO" -- bash -lc "cd $WSL_CHECKOUT && git rev-parse HEAD" | tr -d '\r')
+  [ "$at" = "$sha" ] || fail "$CURRENT (the WSL checkout is at ${at:-an unknown commit}, not $sha)"
+}
+
+step_clippy_linux() {
+  in_wsl "TENKO_UI_STUB=1 CARGO_INCREMENTAL=0 cargo clippy --workspace --all-targets --locked -- -D warnings 2>&1 | { grep -vE '^\s*(Compiling|Checking)' || true; } | tail -20" ||
+    fail clippy-linux
 }
 
 # Every test runs; the tests that fail in the full run run again alone, on one thread. One that
@@ -287,20 +297,35 @@ step_cluster() {
   [ "${PIPESTATUS[0]}" = 0 ] || fail "cargo test in one process"
 }
 
+# After `node --test`: its whole output is in the log; the terminal gets the counts and, on a
+# failure, every failed case at any depth with its diagnostic block.
+node_tests_passed() { # <the exit status>
+  tail -n +"$STEP_START" "$LOG" | grep -E "^# (pass|fail) " >&3
+  [ "$1" = 0 ] && return 0
+  echo "--- the failed script tests:" >&3
+  tail -n +"$STEP_START" "$LOG" | awk '/^ *not ok /{p=1} p; p && /^ *\.\.\.$/{p=0}' | head -200 >&3
+  return 1
+}
+
+# The stub gates of scripts/gate.test.mjs run on Linux: in Git Bash a fork stalls or loses a
+# pipe now and then. On Windows the trace step runs only the cases that need Windows, so a case
+# skipped here would run nowhere.
+step_self_test() {
+  in_wsl "node --test --test-reporter=tap scripts/gate.test.mjs"
+  node_tests_passed $? || fail self-test
+  # Node counts no skipped case when a whole suite is skipped, so the lines are read. One process
+  # that must see passed cases too: a lost pipe cannot look like a run without a skip.
+  awk -v from="$STEP_START" 'NR < from { next } /^ *ok .* # SKIP/ { print; skip = 1 } /^# pass [1-9]/ { ran = 1 } END { exit !(ran && !skip) }' "$LOG" >&3 ||
+    fail "self-test (it skipped cases)"
+}
+
 step_trace() {
   node scripts/requirement-trace.mjs --check || fail trace1
   node scripts/requirement-trace.mjs --phase 2 --check || fail trace2
   node scripts/requirement-trace.mjs --phase 3 --check || fail trace3
   node scripts/requirement-trace.mjs --phase 4 --check || fail trace4
-  # The whole output goes to the log; the terminal gets the counts and, on a failure, every
-  # failed case at any depth with its diagnostic block.
   node --test "scripts/*.test.mjs" 2>&1
-  local rc=$?
-  tail -n +"$STEP_START" "$LOG" | grep -E "^# (pass|fail) " >&3
-  [ "$rc" = 0 ] && return 0
-  echo "--- the failed script tests:" >&3
-  tail -n +"$STEP_START" "$LOG" | awk '/^ *not ok /{p=1} p; p && /^ *\.\.\.$/{p=0}' | head -200 >&3
-  fail script-tests
+  node_tests_passed $? || fail script-tests
 }
 
 step_changelog() {
@@ -407,10 +432,19 @@ fi
 export CARGO_BUILD_JOBS=$JOBS CARGO_PROFILE_DEV_DEBUG=line-tables-only CARGO_INCREMENTAL=0
 export TENKO_DNSSEC_DOCKER=false TENKO_UI_STUB=1
 
+# A function's definition with the configuration filled in.
+filled() {
+  local body v
+  body=$(declare -f "$1")
+  for v in T_MAIN T_TESTS T_FUZZ P NAME THREADS DISTRO WSL_CHECKOUT BASE; do body=${body//\$$v/${!v}}; done
+  echo "$body"
+}
 if [ -n "$DRY" ]; then
   echo "cd $WT"
   echo "export CARGO_BUILD_JOBS=$JOBS CARGO_PROFILE_DEV_DEBUG=line-tables-only CARGO_INCREMENTAL=0"
   echo "export TENKO_DNSSEC_DOCKER=false TENKO_UI_STUB=1"
+  echo
+  filled in_wsl
   for ((i = START; i < ${#IDS[@]}; i++)); do
     echo
     echo "=== ${TITLES[$i]} ==="
@@ -418,9 +452,7 @@ if [ -n "$DRY" ]; then
       node "$GATE_DIR/apply.mjs" "$NAME" "$SPEC" --dry-run || exit 2
       continue
     fi
-    body=$(declare -f "step_${IDS[$i]//-/_}" | sed '1,2d;$d')
-    for v in T_MAIN T_TESTS T_FUZZ P NAME THREADS DISTRO WSL_CHECKOUT BASE; do body=${body//\$$v/${!v}}; done
-    echo "$body"
+    filled "step_${IDS[$i]//-/_}" | sed '1,2d;$d'
   done
   exit 0
 fi
