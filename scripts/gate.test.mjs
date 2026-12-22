@@ -339,7 +339,8 @@ describe("the apply step", skipWithoutGit, () => {
 
 // gate.sh runs against a clone whose base holds stand-ins for the project's scripts, with stub
 // cargo, npm, npx, wsl, wslpath and df on PATH. Every stub call is logged; STUB_FAIL fails the call whose
-// command line holds it, and STUB_DO runs in the call whose command line holds STUB_AT.
+// command line holds it, STUB_DO runs in the call whose command line holds STUB_AT, and STUB_CUT
+// loses the output of wsl from the first line that matches it on, with exit status 0.
 const gateScript = path.join(here, "gate", "gate.sh");
 const bashAvailable = spawnSync("bash", ["--version"], { encoding: "utf8" }).status === 0;
 const skipWithoutBash = { skip: gitAvailable && bashAvailable ? false : "git or bash is not available" };
@@ -359,6 +360,7 @@ if [[ $cmd == "wsl "* ]]; then
   shift 3
   raw=""
   for a in "$@"; do [ "$a" = -lc ] && a=-c; a=\${a//\\\\/\\\\\\\\}; a=\${a//\\"/\\\\\\"}; raw+=" \\"$a\\""; done
+  [ -z "\${STUB_CUT:-}" ] || raw+=" | sed '/$STUB_CUT/,\\\$d'"
   exec bash -c "$raw"
 fi
 if [[ $cmd == "wslpath "* ]]; then echo "$2"; exit 0; fi
@@ -408,9 +410,9 @@ function gateFixture(/** @type {Record<string, string>} */ extra = {}) {
     "docs/plans/phase-1-trace.md": "x\n",
     "fuzz/README.md": "x\n",
     "scripts/ok.test.mjs": 'import { test } from "node:test";\ntest("ok", () => {});\n',
-    // The self-test the stub gate runs in its "WSL" clone, skipped as a whole suite like the real one.
+    // The self-test the stub gate runs in its "WSL" clone, with the suite name step_self_test asks for.
     "scripts/gate.test.mjs":
-      'import assert from "node:assert/strict";\nimport { describe, test } from "node:test";\nconst mode = process.env.STUB_SELF_TEST;\ntest("a node part", () => {});\ndescribe("stub gates", { skip: mode === "skip" }, () => test("one", () => assert.notEqual(mode, "fail", "the planted failure")));\n',
+      'import assert from "node:assert/strict";\nimport { describe, test } from "node:test";\nconst mode = process.env.STUB_SELF_TEST;\ndescribe("the gate script on this platform", () => test("one", () => {}));\nif (mode !== "gone") describe("the gate script", { skip: mode === "skip" }, () => {\n  if (mode !== "empty") test("one", { todo: mode === "todo" }, () => assert.ok(!["fail", "todo"].includes(mode), "the planted failure"));\n});\n',
   };
   for (const s of ["scripts/spelling", "scripts/test-lint", "scripts/copy-lint", "scripts/requirement-trace", "scripts/changelog", "ui/scripts/api-types", "ui/scripts/i18n"]) {
     base[`${s}.mjs`] = NODE_STUB;
@@ -488,7 +490,8 @@ function assertRedAt(r, step) {
 describe("the gate script on this platform", skipWithoutBash, () => {
   test("a gate is green, red when the first command of a pipe fails, and refused outside its worktree", () => {
     const { clone, commits, run } = gateFixture();
-    const green = run(commits);
+    // With a regeneration commit: Git Bash must pass its pathspecs, `:(glob)` and `:(exclude,glob)`, unchanged.
+    const green = run(commits, { STUB_OPENAPI: "changed" });
     assert.equal(green.status, 0, green.stdout + green.stderr);
     assert.match(green.stdout, /^GATE_GREEN$/m);
     assertRedAt(run(["--continue-from", "clippy"], { STUB_FAIL: "cargo clippy" }), "clippy");
@@ -512,6 +515,7 @@ describe("the gate script on this platform", skipWithoutBash, () => {
   });
 });
 
+// The gate's step self-test asks for this suite by its name.
 describe("the gate script", linuxOnly, () => {
   test("a green run picks the commits, may add a regeneration commit and lists every step as passed", () => {
     const { clone, commits, run } = gateFixture();
@@ -673,13 +677,18 @@ describe("the gate script", linuxOnly, () => {
     assert.match(r.result, /the WSL checkout is at \w+, not \w+/);
   });
 
-  for (const [mode, reason, shown] of /** @type {[string, RegExp, RegExp][]} */ ([
-    ["fail", /\nGATE_RED self-test: self-test\n$/, /not ok 1 - one\n[\s\S]*the planted failure/],
-    ["skip", /\nGATE_RED self-test: self-test \(it skipped cases\)\n$/, /^ok 2 - stub gates # SKIP$/m],
+  const notRun = /\nGATE_RED self-test: self-test \(a case was skipped, or the stub gates did not run to their end\)\n$/;
+  for (const [what, env, reason, shown] of /** @type {[string, Record<string, string>, RegExp, RegExp][]} */ ([
+    ["a case fails", { STUB_SELF_TEST: "fail" }, /\nGATE_RED self-test: self-test\n$/, /not ok 1 - one\n[\s\S]*the planted failure/],
+    ["the suite is skipped", { STUB_SELF_TEST: "skip" }, notRun, /^ok 2 - the gate script # SKIP$/m],
+    ["a failed case is marked as todo", { STUB_SELF_TEST: "todo" }, notRun, /^ {4}not ok 1 - one # TODO$/m],
+    ["the suite is not declared", { STUB_SELF_TEST: "gone" }, notRun, /^ok 1 - the gate script on this platform$/m],
+    ["the suite has no case", { STUB_SELF_TEST: "empty" }, notRun, /^ok 2 - the gate script$/m],
+    ["the end of its output is lost", { STUB_CUT: "^# tests" }, notRun, /^ok 2 - the gate script$/m],
   ])) {
-    test(`the self-test in the WSL checkout stops the gate: ${mode}`, () => {
+    test(`the self-test in the WSL checkout stops the gate when ${what}`, () => {
       const { commits, run } = gateFixture();
-      const r = run(commits, { STUB_SELF_TEST: mode });
+      const r = run(commits, env);
       assertRedAt(r, "self-test");
       assert.match(r.result, reason);
       assert.match(r.stdout, shown);

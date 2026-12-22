@@ -21,8 +21,8 @@ and `gate.sh` itself run against a temporary repository with stub `cargo`, `npm`
 step `self-test` and in CI: Git Bash now and then stalls or loses a pipe when it starts a
 process, and 14 of about 3300 recorded stub gates on Windows went red without a defect in
 `gate.sh`. Windows runs only the suite "the gate script on this platform", for what Linux cannot
-show: a whole gate on paths with a drive letter, a red step from a pipe of Git Bash, the refusal
-outside the worktree, and a drive that does not exist.
+show: a whole gate with a regeneration commit on paths with a drive letter, a red step from a
+pipe of Git Bash, the refusal outside the worktree, and a drive that does not exist.
 
 ## Requirements
 
@@ -86,7 +86,9 @@ at its end with their names. `--dry-run` needs the configuration but runs nothin
 the git commands of the apply step and the commands of every later step with the
 configuration filled in.
 
-There is no other launcher: a generated or copied script loses the guards below.
+There is no other launcher: a generated or copied script loses the guards below. A gate that
+merges a change of `gate.sh` itself must be started from that change's own `gate.sh`: the steps
+are those of the script you start, so a step the change adds would otherwise never run.
 
 ### The guards
 
@@ -166,7 +168,7 @@ its Unreleased section names a work package (`WP` and a digit).
 | `clippy-linux` | clippy (linux, wsl) | the same clippy (without `--all-features`) on the merge commit in the WSL clone, checked out with `-f` and cleaned first; the step fails when that clone is not at the merge commit afterwards | No warning in the Linux-only code. |
 | `nextest` | nextest | `cargo nextest run --workspace --all-features --locked --no-fail-fast` | Every Rust test passes (see Reruns), and no fewer run than in the last green gate. |
 | `cluster` | cargo test, one process per test binary | what the CI cluster job runs (a script test fails when the two differ): `cargo test --locked` of `tenko-store`'s `conformance_mem` and `conformance_raft`, of `-p tenko-cluster --tests`, and of `tenko`'s `node_cluster` and `cluster_smoke*` | The cluster's tests pass with the tests of one binary in one process. |
-| `self-test` | self-test of the gate (linux, wsl) | `node --test scripts/gate.test.mjs` in the WSL clone, on the merge commit as `clippy-linux` does it | `gate.sh` goes red and green where it must; the step fails when a case is skipped, because nothing else in the gate runs it. |
+| `self-test` | self-test of the gate (linux, wsl) | `node --test scripts/gate.test.mjs` in the WSL clone, on the merge commit as `clippy-linux` does it | `gate.sh` goes red and green where it must; the step fails when a case is skipped or the suite "the gate script" did not run to its end, because nothing else in the gate runs it. |
 | `trace` | trace check, script tests | `requirement-trace.mjs --check` for phases 1 to 4, `node --test "scripts/*.test.mjs"` | The committed traces are current and the scripts' tests pass (of `gate.test.mjs`, what runs on Windows). |
 | `changelog` | changelog | `changelog.mjs validate`, `changelog.mjs check --base <recorded base> --head HEAD` | The changelog parses, and a product change comes with an entry or `Changelog: none`. |
 | `deny` | deny | `cargo deny check` | Advisories, bans, licenses and sources pass `deny.toml`. |
@@ -256,18 +258,22 @@ count for that run; the result records the floor and where it came from.
   holds a file outside the generated paths (`GENERATED` in `gate.sh`: the OpenAPI document,
   `ui/src/api/generated/`, `ui/src/i18n/generated/`, `docs/plans/phase-*-trace.md`), or HEAD
   changed while the step ran. Find what wrote that file; the gate never commits it.
-- **`clippy-linux` red without a clippy warning in the log**: a git command in the WSL clone
-  failed. The step's output and the stderr of the HEAD check after it are in the log. One
-  such failure was seen once under heavy load and not again; the likely causes are Windows
-  holding a lock on a file just written in the clone's `.git`, or an automatic `git gc` that
-  the fetch started. The gate's fetch in the WSL clone therefore runs with
-  `-c gc.auto=0 -c maintenance.auto=false`. Run the gate again with `--continue-from
-  clippy-linux`; if it repeats, the log names the command.
+- **`clippy-linux` red without a clippy warning in the log, or `self-test` red without a failed
+  or skipped case**: a git command in the WSL clone failed. The step's output and the stderr of
+  the HEAD check after it are in the log. One such failure was seen once under heavy load and
+  not again; the likely causes are Windows holding a lock on a file just written in the clone's
+  `.git`, or an automatic `git gc` that the fetch started. The gate's fetch in the WSL clone
+  therefore runs with `-c gc.auto=0 -c maintenance.auto=false`. Run the gate again with
+  `--continue-from` and the step; if it repeats, the log names the command.
 - **`clippy-linux` or `self-test` red with "WSL runs no command in the distribution"**: WSL did
   not start, or `TENKO_GATE_WSL_DISTRO` names no distribution (`wsl -l -v` lists them). The log
   holds the message of `wsl`.
-- **`self-test` red**: a real red; the causes below belong to Git Bash. `node: command not
-  found` in the log means that the distribution has no Node (see Requirements).
+- **`self-test` red**: with a failed (`not ok`) or skipped (`# SKIP`) case in the log the red is
+  real. Without one, treat it as the entry for `clippy-linux` says and continue with
+  `--continue-from self-test`: the output of `wsl` still passes a pipe of Git Bash, which can
+  lose it. One that repeats is real: `node: command not found` in the log means that the
+  distribution has no Node (see Requirements), and `the stub gates did not run to their end`
+  that `gate.test.mjs` lacks the suite "the gate script" or its cases.
 - **`trace` red at `script-tests`**: the terminal shows every failed case of the script tests
   with its message, and the log holds their whole output. On Windows `scripts/gate.test.mjs` runs
   four stub gates; it clears the `TENKO_GATE_*` and `STUB_*` variables of the gate around it

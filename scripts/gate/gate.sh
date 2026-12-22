@@ -248,7 +248,7 @@ in_wsl() { # <command line>
   wsl -d "$DISTRO" -- true || fail "$CURRENT (WSL runs no command in the distribution $DISTRO)"
   (wsl -d "$DISTRO" -- bash -lc "set -o pipefail; cd $WSL_CHECKOUT && git -c gc.auto=0 -c maintenance.auto=false fetch -q \"\$(wslpath -u '$common')\" merge-$NAME && git checkout -q -f --detach $sha && git clean -fdq && $1" 2>&1 |
     grep -v "Failed to translate"; exit "${PIPESTATUS[0]}") || return
-  at=$(wsl -d "$DISTRO" -- bash -lc "cd $WSL_CHECKOUT && git rev-parse HEAD" | tr -d '\r')
+  at=$(wsl -d "$DISTRO" -- bash -lc "cd $WSL_CHECKOUT && git rev-parse HEAD") at=${at//$'\r'/}
   [ "$at" = "$sha" ] || fail "$CURRENT (the WSL checkout is at ${at:-an unknown commit}, not $sha)"
 }
 
@@ -313,10 +313,18 @@ node_tests_passed() { # <the exit status>
 step_self_test() {
   in_wsl "node --test --test-reporter=tap scripts/gate.test.mjs"
   node_tests_passed $? || fail self-test
-  # Node counts no skipped case when a whole suite is skipped, so the lines are read. One process
-  # that must see passed cases too: a lost pipe cannot look like a run without a skip.
-  awk -v from="$STEP_START" 'NR < from { next } /^ *ok .* # SKIP/ { print; skip = 1 } /^# pass [1-9]/ { ran = 1 } END { exit !(ran && !skip) }' "$LOG" >&3 ||
-    fail "self-test (it skipped cases)"
+  # Node counts no skipped case when a whole suite is skipped, and a file without tests as one
+  # passed test, so the lines are read. Green takes the suite "the gate script" passed with cases
+  # in it, and the counts at the end of the output: lost output cannot hide a skip.
+  awk -v from="$STEP_START" '
+    NR < from { next }
+    /^ *(not )?ok .* # (SKIP|TODO)/ { print; bad = 1 }
+    /^# Subtest: / { cases = 0 }
+    /^    ok [0-9]/ { cases++ }
+    /^ok [0-9]+ - the gate script\r?$/ { ran = cases }
+    /^# fail 0\r?$/ { whole = 1 }
+    END { exit !(ran && whole && !bad) }' "$LOG" >&3 ||
+    fail "self-test (a case was skipped, or the stub gates did not run to their end)"
 }
 
 step_trace() {
