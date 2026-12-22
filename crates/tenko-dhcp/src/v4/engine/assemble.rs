@@ -17,9 +17,9 @@
 //! boot file also gets the boot options after the unasked ones ([`super::boot`], WP8.4). Codes the server
 //! manages itself ([`SERVER_MANAGED_V4`]) never come from an option set. Room for the
 //! closing options is kept before the others are written; an option that does not fit
-//! within the client's size is left out whole, never cut. A value above 255 octets is
-//! split into consecutive instances by the builder (RFC 3396). Option overload into `file`
-//! and `sname` stays off: the scope image has no switch for it yet.
+//! within the client's size is left out whole, never cut, and noted ([`Writer`]). A value
+//! above 255 octets is split into consecutive instances by the builder (RFC 3396). Option
+//! overload into `file` and `sname` stays off: the scope image has no switch for it yet.
 
 use std::net::Ipv4Addr;
 
@@ -32,6 +32,7 @@ use super::boot;
 use crate::class::{Decision, vendor};
 use crate::{
     image::{PoolImage, ScopeImage},
+    left_out::CodeList,
     v4::{EncodeError, Message, MessageBuilder, RelayAgentInfo, code},
 };
 
@@ -107,14 +108,16 @@ impl<'a> Levels<'a> {
 
     /// Option 43: the sub-options of the vendor spaces of the client's vendor class,
     /// written into `buf`, or a raw option 43; of the two, the one of the more specific
-    /// level, and the raw option at the same level ([`vendor::raw_wins`]).
-    pub fn vendor_specific<'b>(&self, buf: &'b mut [u8]) -> Option<&'b [u8]>
+    /// level, and the raw option at the same level ([`vendor::raw_wins`]). True beside it
+    /// when the sub-options are the client's but longer than any reply; the raw option then
+    /// goes out in their place.
+    pub fn vendor_specific<'b>(&self, buf: &'b mut [u8]) -> (Option<&'b [u8]>, bool)
     where
         'a: 'b,
     {
         let raw = || self.ranked(None, u16::from(code::VENDOR_SPECIFIC));
         let Some(decision) = self.decision else {
-            return raw().map(|(data, _)| data);
+            return (raw().map(|(data, _)| data), false);
         };
         let vendors = decision.vendors();
         let encoded = decision.facts().vendor_class.and_then(|class| {
@@ -125,9 +128,11 @@ impl<'a> Levels<'a> {
             )
         });
         match (raw(), encoded) {
-            (Some((data, rank)), Some((_, top))) if vendor::raw_wins(rank, top) => Some(data),
-            (_, Some((len, _))) => Some(&buf[..len]),
-            (raw, None) => raw.map(|(data, _)| data),
+            (Some((data, rank)), Some((_, top))) if vendor::raw_wins(rank, top) => {
+                (Some(data), false)
+            }
+            (_, Some((Some(len), _))) => (Some(&buf[..len]), false),
+            (raw, encoded) => (raw.map(|(data, _)| data), encoded.is_some()),
         }
     }
 
@@ -171,8 +176,63 @@ fn cost(len: usize) -> usize {
     len + 2 * len.div_ceil(255).max(1)
 }
 
+/// The codes a DHCPv4 reply left out.
+pub type LeftOut4 = CodeList<256>;
+
+/// Writes the options of a reply whole and once each, and notes those without room.
+pub struct Writer<'l> {
+    done: [bool; 256],
+    /// Room kept for the options that close the reply.
+    tail: usize,
+    left_out: &'l mut LeftOut4,
+}
+
+impl<'l> Writer<'l> {
+    /// The writer of one reply, which empties `left_out`.
+    pub fn new(tail: usize, left_out: &'l mut LeftOut4) -> Self {
+        left_out.clear();
+        Self {
+            done: [false; 256],
+            tail,
+            left_out,
+        }
+    }
+
+    /// Writes an option unless `code` had its turn, or notes that it has no room.
+    pub fn put(&mut self, builder: &mut MessageBuilder<'_>, code: u8, data: &[u8]) {
+        if self.done[usize::from(code)] {
+            return;
+        }
+        self.done[usize::from(code)] = true;
+        if builder.len() + cost(data.len()) + self.tail > builder.limit()
+            || builder.option(code, data).is_err()
+        {
+            self.left_out.add(code.into());
+        }
+    }
+
+    /// Writes option 43 ([`Levels::vendor_specific`], `buf` its scratch space), or `default`
+    /// when no level gives one.
+    pub fn put_vendor_specific(
+        &mut self,
+        builder: &mut MessageBuilder<'_>,
+        levels: &Levels<'_>,
+        buf: &mut [u8],
+        default: Option<&[u8]>,
+    ) {
+        let (data, too_long) = levels.vendor_specific(buf);
+        if too_long {
+            self.left_out.add(code::VENDOR_SPECIFIC.into());
+        }
+        if let Some(data) = data.or(default) {
+            self.put(builder, code::VENDOR_SPECIFIC, data);
+        }
+    }
+}
+
 /// Writes the options of an OFFER or ACK after option 53. `prl` is scratch space for a
-/// split option 55, `vendor` for option 43 of a vendor space.
+/// split option 55, `vendor` for option 43 of a vendor space; `left_out` gets the codes
+/// without room.
 ///
 /// # Errors
 ///
@@ -182,6 +242,7 @@ pub fn options(
     reply: &Reply<'_, '_>,
     prl: &mut [u8],
     vendor: &mut [u8],
+    left_out: &mut LeftOut4,
 ) -> Result<(), EncodeError> {
     builder.server_identifier(reply.server_id)?;
     if let Some(lease) = reply.lease {
@@ -201,23 +262,13 @@ pub fn options(
     if let Some(info) = reply.relay {
         tail += cost(info.as_bytes().len());
     }
-    let mut done = [false; 256];
+    let mut writer = Writer::new(tail, left_out);
     for managed in SERVER_MANAGED_V4 {
-        done[usize::from(managed)] = true;
+        writer.done[usize::from(managed)] = true;
     }
-    let mut put = |builder: &mut MessageBuilder<'_>, code: u8, data: &[u8]| {
-        if done[usize::from(code)] {
-            return;
-        }
-        done[usize::from(code)] = true;
-        if builder.len() + cost(data.len()) + tail <= builder.limit() {
-            // Only `NoRoom` can come back here, and the option is left out whole.
-            let _ = builder.option(code, data);
-        }
-    };
     let mask = reply.levels.scope.network.netmask().octets();
     let mask = reply.levels.lookup(code::SUBNET_MASK).unwrap_or(&mask);
-    put(builder, code::SUBNET_MASK, mask);
+    writer.put(builder, code::SUBNET_MASK, mask);
     let asked = reply
         .message
         .option_data(code::PARAMETER_REQUEST_LIST, prl)
@@ -225,23 +276,20 @@ pub fn options(
         .flatten()
         .unwrap_or_default();
     for &code in asked {
-        let data = if code == code::VENDOR_SPECIFIC {
-            reply.levels.vendor_specific(vendor)
-        } else {
-            reply.levels.lookup(code)
-        };
-        if let Some(data) = data {
-            put(builder, code, data);
+        if code == code::VENDOR_SPECIFIC {
+            writer.put_vendor_specific(builder, &reply.levels, vendor, None);
+        } else if let Some(data) = reply.levels.lookup(code) {
+            writer.put(builder, code, data);
         }
     }
     for code in UNASKED {
         if let Some(data) = reply.levels.lookup(code) {
-            put(builder, code, data);
+            writer.put(builder, code, data);
         }
     }
     // WP8.4: a boot client with a boot file gets the boot options.
     if let Some((client, _)) = boot::boot_reply(&reply.levels) {
-        boot::options(builder, &reply.levels, client, vendor, &mut put);
+        boot::options(builder, &reply.levels, client, vendor, &mut writer);
     }
     if let Some(id) = reply.client_id {
         builder.option(code::CLIENT_IDENTIFIER, id)?;

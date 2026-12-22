@@ -103,8 +103,15 @@ pub const RENEWALS_CACHED: Desc = Desc::counter(
     "DHCP renewals answered from the stored lease without a commit",
 );
 
+/// Options a full OFFER, ACK, ADVERTISE or REPLY left out, by family (`v4`, `v6`).
+pub const OPTIONS_LEFT_OUT: Desc = Desc::counter(
+    "tenko_dhcp_options_left_out",
+    "Options left out of DHCP replies that had no room for them",
+)
+.labels(&["family"]);
+
 /// Every family of the role, for registration and the contracts document.
-pub const ALL: [&Desc; 16] = [
+pub const ALL: [&Desc; 17] = [
     &PACKETS,
     &EXCHANGE_DURATION,
     &COMMIT_DURATION,
@@ -121,6 +128,7 @@ pub const ALL: [&Desc; 16] = [
     &LIMITED,
     &RENEWALS_CACHED,
     &DDNS_OLDEST,
+    &OPTIONS_LEFT_OUT,
 ];
 
 #[cfg(test)]

@@ -43,6 +43,8 @@
 
 use std::net::Ipv4Addr;
 
+use tenko_ipam::net::Family;
+
 use super::{
     Action, Answer, Context, Destination, DropReason, IgnoreReason, Received, Scratch, assemble,
     select,
@@ -144,28 +146,24 @@ pub fn header(builder: &mut MessageBuilder<'_>, levels: &assemble::Levels<'_>, f
 }
 
 /// The boot options of a reply after the asked ones: option 60, option 43 for PXE, and
-/// [`BOOT_UNASKED`]. `vendor` is scratch space for option 43 of a vendor space; `put`
-/// writes an option unless it was written already.
+/// [`BOOT_UNASKED`]. `vendor` is scratch space for option 43 of a vendor space.
 pub fn options(
     builder: &mut MessageBuilder<'_>,
     levels: &assemble::Levels<'_>,
     client: BootClient,
     vendor: &mut [u8],
-    put: &mut dyn FnMut(&mut MessageBuilder<'_>, u8, &[u8]),
+    writer: &mut assemble::Writer<'_>,
 ) {
     let class = levels
         .lookup(code::VENDOR_CLASS_IDENTIFIER)
         .unwrap_or(client.vendor_class());
-    put(builder, code::VENDOR_CLASS_IDENTIFIER, class);
+    writer.put(builder, code::VENDOR_CLASS_IDENTIFIER, class);
     if client == BootClient::Pxe {
-        let data = levels
-            .vendor_specific(vendor)
-            .unwrap_or(&PXE_VENDOR_DEFAULT);
-        put(builder, code::VENDOR_SPECIFIC, data);
+        writer.put_vendor_specific(builder, levels, vendor, Some(&PXE_VENDOR_DEFAULT));
     }
     for code in BOOT_UNASKED {
         if let Some(data) = levels.lookup(code) {
-            put(builder, code, data);
+            writer.put(builder, code, data);
         }
     }
 }
@@ -274,10 +272,13 @@ pub fn proxy(ctx: &Context<'_>, received: &Received<'_>, scratch: &mut Scratch) 
         (client, &mut scratch.vendor),
         server_id,
         (&message, client_id, echo),
+        &mut scratch.left_out,
     );
     let (Ok(()), Ok(len)) = (written, builder.finish()) else {
         return answer(request, Action::Drop(DropReason::Malformed));
     };
+    ctx.guard
+        .left_out(Family::V4, scope.prefix, &scratch.left_out, ctx.now);
     let dest = proxy_destination(ctx, &message, kind, received);
     Answer {
         request,
@@ -290,27 +291,21 @@ pub fn proxy(ctx: &Context<'_>, received: &Received<'_>, scratch: &mut Scratch) 
     }
 }
 
-/// The options of a proxy reply: 54, the boot options, 97 and 61 echoed, 82 last.
+/// The options of a proxy reply: 54, the boot options, 97 and 61 echoed, 82 last. No room is
+/// kept for 61 and 82; `left_out` gets the codes of the others without room.
 fn proxy_options(
     builder: &mut MessageBuilder<'_>,
     levels: &assemble::Levels<'_>,
     (client, vendor): (BootClient, &mut [u8]),
     server_id: Ipv4Addr,
     (message, client_id, relay): (&Message<'_>, Option<&[u8]>, Option<RelayAgentInfo<'_>>),
+    left_out: &mut assemble::LeftOut4,
 ) -> Result<(), EncodeError> {
     builder.server_identifier(server_id)?;
-    let mut done = [false; 256];
-    let mut put = |builder: &mut MessageBuilder<'_>, code: u8, data: &[u8]| {
-        if done[usize::from(code)] {
-            return;
-        }
-        done[usize::from(code)] = true;
-        // An option that does not fit is left out whole.
-        let _ = builder.option(code, data);
-    };
-    options(builder, levels, client, vendor, &mut put);
+    let mut writer = assemble::Writer::new(0, left_out);
+    options(builder, levels, client, vendor, &mut writer);
     if let Ok(Some(machine)) = message.option(MACHINE_ID) {
-        put(builder, MACHINE_ID, machine);
+        writer.put(builder, MACHINE_ID, machine);
     }
     if let Some(id) = client_id {
         builder.option(code::CLIENT_IDENTIFIER, id)?;

@@ -272,16 +272,26 @@ pub struct LimitReport {
     pub refusals: Vec<(Refusal, Option<ipnet::IpNet>)>,
     /// Refusals not kept.
     pub unlogged: u64,
+    /// The options full replies left out, whether or not a limit refused anything.
+    pub left_out: crate::left_out::LeftOutReport,
 }
 
-/// The refusals a health row names; the rest are counted.
-const NAMED: usize = 5;
+/// The entries of a log a health row names; the rest are counted.
+pub(crate) const NAMED: usize = 5;
 
 impl LimitReport {
-    /// The health row [`REFUSED`] while a limit refused clients.
+    /// The health rows: [`REFUSED`] while a limit refused clients, and the one of the options
+    /// replies left out ([`crate::left_out::FINDING`]).
     pub fn warnings(&self) -> Vec<crate::relay::RelayWarning> {
+        self.refused()
+            .into_iter()
+            .chain(self.left_out.warning())
+            .collect()
+    }
+
+    fn refused(&self) -> Option<crate::relay::RelayWarning> {
         if self.refusals.is_empty() {
-            return Vec::new();
+            return None;
         }
         let named: Vec<String> = self
             .refusals
@@ -362,7 +372,7 @@ impl LimitReport {
                 .collect::<Vec<_>>()
                 .join(", "),
         );
-        vec![crate::relay::RelayWarning {
+        Some(crate::relay::RelayWarning {
             code: REFUSED,
             detail: format!(
                 "limits per client or per scope refused requests: {}{more}; raise or turn off \
@@ -370,8 +380,29 @@ impl LimitReport {
                 named.join("; ")
             ),
             params,
-        }]
+        })
     }
+}
+
+/// The entry of a full log that a new one replaces: one not counted for an hour first, then
+/// one counted once, else none. `seen` gives an entry's count and its last time.
+pub(crate) fn gives_way<T>(
+    entries: &mut [T],
+    now: Timestamp,
+    seen: impl Fn(&T) -> (u64, Timestamp),
+) -> Option<&mut T> {
+    let rank = |entry: &T| {
+        let (count, last) = seen(entry);
+        let fresh = now.saturating_since(last) < Duration::from_secs(3_600);
+        (fresh, count, last)
+    };
+    entries
+        .iter_mut()
+        .min_by_key(|entry| rank(entry))
+        .filter(|entry| {
+            let (fresh, count, _) = rank(entry);
+            !fresh || count == 1
+        })
 }
 
 /// The refusals of one node.
@@ -427,15 +458,8 @@ impl LimitLog {
             entries.push(entry());
             return;
         }
-        // Full: an entry not refused for an hour gives way first, then one refused once.
         self.unlogged.fetch_add(1, Ordering::Relaxed);
-        let stale =
-            |entry: &Refusal| now.saturating_since(entry.last) >= Duration::from_secs(3_600);
-        if let Some(weakest) = entries
-            .iter_mut()
-            .min_by_key(|entry| (!stale(entry), entry.count, entry.last))
-            && (stale(weakest) || weakest.count == 1)
-        {
+        if let Some(weakest) = gives_way(&mut entries, now, |entry| (entry.count, entry.last)) {
             *weakest = entry();
         }
     }
@@ -753,6 +777,7 @@ mod tests {
                 .map(|entry| (entry, Some(network)))
                 .collect(),
             unlogged,
+            ..LimitReport::default()
         };
         let rows = report.warnings();
         assert_eq!(rows.len(), 1);
@@ -810,6 +835,7 @@ mod tests {
                 .map(|entry| (entry, Some(network)))
                 .collect(),
             unlogged,
+            ..LimitReport::default()
         }
         .warnings();
         assert_eq!(rows[0].code, REFUSED);

@@ -64,6 +64,8 @@ pub mod role;
 pub mod store_feed;
 // WP14.2: a DHCP takeover's lease rows from a mirrored push.
 pub mod adopt;
+// The options a full reply leaves out: the metric, the log and the health row.
+pub mod left_out;
 
 /// Name of this crate as declared in its manifest.
 pub const CRATE_NAME: &str = "tenko-dhcp";

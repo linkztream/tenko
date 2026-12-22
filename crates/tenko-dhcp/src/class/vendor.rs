@@ -170,27 +170,29 @@ impl Vendors {
     }
 
     /// Writes the sub-options of `class` (code, length, value) into `buf` and gives their
-    /// length and the most specific rank among them; none when there are none, or when they
-    /// do not fit `buf`, which is as long as the longest reply, so that option 43 is left
-    /// out whole as any option without room.
+    /// length and the most specific rank among them; none when there are none. The length is
+    /// none when they do not fit `buf`, which is as long as the longest reply, so that option
+    /// 43 is left out whole as any option without room.
     pub fn encode<'v>(
         &self,
         class: &[u8],
         value: impl Fn(&OptionSpace, u8) -> Option<(&'v [u8], u8)>,
         buf: &mut [u8],
-    ) -> Option<(usize, u8)> {
-        let (mut len, mut top) = (0, SERVER);
+    ) -> Option<(Option<usize>, u8)> {
+        let (mut len, mut top) = (Some(0), None);
         self.each(class, value, |entry, data, rank| {
-            let end = len + 2 + data.len();
-            let out = buf.get_mut(len..end)?;
-            out[0] = entry.code;
-            out[1] = u8::try_from(data.len()).ok()?;
-            out[2..].copy_from_slice(data);
-            len = end;
-            top = top.max(rank);
+            top = top.max(Some(rank));
+            len = len.and_then(|start| {
+                let end = start + 2 + data.len();
+                let out = buf.get_mut(start..end)?;
+                out[0] = entry.code;
+                out[1] = u8::try_from(data.len()).ok()?;
+                out[2..].copy_from_slice(data);
+                Some(end)
+            });
             Some(())
-        })?;
-        (len > 0).then_some((len, top))
+        });
+        top.map(|top| (len, top))
     }
 }
 
@@ -239,27 +241,31 @@ mod tests {
         let mut buf = [0u8; 64];
         let len = vendors.encode(b"ubnt", value, &mut buf);
         // Code 2 is too long for a sub-option and left out.
-        assert_eq!(len, Some((3, SCOPE)));
+        assert_eq!(len, Some((Some(3), SCOPE)));
         assert_eq!(&buf[..3], &[1, 1, 0xaa]);
         // Without alpha's code 1, zeta's goes out.
         let only_zeta =
             |space: &OptionSpace, code: u8| value(space, code).filter(|_| space.as_str() == "zeta");
         let len = vendors.encode(b"ubnt", only_zeta, &mut buf);
-        assert_eq!(len, Some((3, HOST)));
+        assert_eq!(len, Some((Some(3), HOST)));
         assert_eq!(&buf[..3], &[1, 1, 0xbb]);
         assert_eq!(vendors.encode(b"ubn", value, &mut buf), None);
         assert_eq!(vendors.encode(b"ubntx", value, &mut buf), None);
     }
 
     #[test]
-    fn sub_options_that_do_not_fit_the_buffer_give_none() {
+    fn sub_options_that_do_not_fit_the_buffer_give_no_length() {
         let vendors = Vendors::compile(&[def("acme", 1, Some("ACME"))]);
         let value = |_: &OptionSpace, _: u8| Some((&[0x11; 10][..], POOL));
-        assert_eq!(vendors.encode(b"ACME", value, &mut [0u8; 11]), None);
+        assert_eq!(
+            vendors.encode(b"ACME", value, &mut [0u8; 11]),
+            Some((None, POOL))
+        );
         assert_eq!(
             vendors.encode(b"ACME", value, &mut [0u8; 12]),
-            Some((12, POOL))
+            Some((Some(12), POOL))
         );
+        assert_eq!(vendors.encode(b"OTHER", value, &mut [0u8; 11]), None);
         assert!(Vendors::compile(&[def("acme", 1, None)]).is_empty());
     }
 

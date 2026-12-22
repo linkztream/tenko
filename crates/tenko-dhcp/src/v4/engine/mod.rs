@@ -82,6 +82,7 @@ use tenko_core::{
         write_identity,
     },
 };
+use tenko_ipam::net::Family;
 
 // WP9.1: the DHCPv6 engine hashes as this one does.
 pub(crate) use self::hash::{mix as hash_mix, of_bytes as hash_of_bytes};
@@ -299,6 +300,8 @@ pub struct Scratch {
     prl: [u8; 512],
     /// Option 43 of a vendor space; no reply holds a longer one.
     vendor: [u8; REPLY_CAPACITY],
+    /// The options the reply left out.
+    left_out: assemble::LeftOut4,
 }
 
 impl Scratch {
@@ -309,6 +312,7 @@ impl Scratch {
             change: empty_change(),
             prl: [0; 512],
             vendor: [0; REPLY_CAPACITY],
+            left_out: assemble::LeftOut4::new(),
         })
     }
 }
@@ -1410,6 +1414,7 @@ fn reply(
         },
         &mut scratch.prl,
         &mut scratch.vendor,
+        &mut scratch.left_out,
     );
     if written.is_err() {
         return Action::Drop(DropReason::Malformed);
@@ -1417,6 +1422,8 @@ fn reply(
     let Ok(len) = builder.finish() else {
         return Action::Drop(DropReason::Malformed);
     };
+    ctx.guard
+        .left_out(Family::V4, levels.scope.prefix, &scratch.left_out, ctx.now);
     Action::Reply {
         kind,
         len,

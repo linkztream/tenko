@@ -38,7 +38,7 @@ use tenko_dhcp::{
     probe::{ConflictProbe, NoProbe, ProbeOutcome},
     server::{DhcpServer, Listen, ServerConfig, SocketLayout},
     store::{LeaseStore, MemLeaseStore},
-    v4::{Message, MessageType, engine::ListenMode},
+    v4::{Message, MessageType, code, engine::ListenMode},
 };
 
 const LOOPBACK: Ipv4Addr = Ipv4Addr::LOCALHOST;
@@ -390,6 +390,38 @@ fn an_answer_marks_the_address_and_the_next_one_is_offered() {
             .iter()
             .any(|report| report.kind == ReportKind::Conflict && report.addr == squatted)
     );
+    lab.server.stop();
+}
+
+#[test]
+fn an_offer_built_again_counts_the_options_it_leaves_out_again() {
+    // The first address answers, so the server builds two offers and the client gets one.
+    let fake = Fake::new(|_, call| {
+        if call == 0 {
+            Answer::InUse(Duration::ZERO, Some(SQUATTER))
+        } else {
+            Answer::Clear(Duration::from_millis(5))
+        }
+    });
+    let mut guard = None;
+    let lab = lab_with(
+        Some(fake.clone()),
+        |_| {},
+        |config| guard = Some(Arc::clone(&config.guard)),
+    );
+    // The routes of the scope need more than the 548 octets of a client without option 57.
+    let mut discover = relayed(MessageType::Discover, 0x32);
+    discover.prl = vec![1, code::CLASSLESS_STATIC_ROUTES];
+    let (offer, _) = lab.exchange(&discover).expect("an offer");
+    assert_eq!(offer.message_type().expect("53"), Some(MessageType::Offer));
+    assert_eq!(fake.calls().len(), 2);
+    let rows = guard.expect("the guard").limit_report(None).warnings();
+    let row = rows
+        .iter()
+        .find(|row| row.code == "dhcp.options.left_out")
+        .expect("the health row");
+    assert!(row.detail.contains("option 121 in "), "{row:?}");
+    assert!(row.detail.contains(" (2 time(s), "), "{row:?}");
     lab.server.stop();
 }
 

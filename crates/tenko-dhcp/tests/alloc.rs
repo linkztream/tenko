@@ -217,6 +217,76 @@ fn the_codec_and_the_dora_path_do_not_allocate() {
     moving_section();
     // WP14.2: reservations by Windows' key.
     windows_key_section();
+    // The options a full reply leaves out, their metric and their log.
+    left_out_section();
+}
+
+// Forty options without room: the reply that leaves out the first one, the log filling up and
+// then full, and the renewal do not allocate.
+fn left_out_section() {
+    use engine_world::{Ask, World, at, ip};
+    use tenko_core::dhcp::OptionValue;
+    use tenko_dhcp::{
+        image::ImageBuilder,
+        v4::engine::{Action, Scratch},
+    };
+
+    let mut world = World::new();
+    let codes: Vec<u8> = (160..200).collect();
+    let mut builder = ImageBuilder::new(world.image.revision());
+    for held in world.image.scopes() {
+        let mut held = held.clone();
+        held.options = codes
+            .iter()
+            .map(|&code| OptionValue::v4(code, vec![0; 300]))
+            .collect();
+        builder.scope(held);
+    }
+    builder
+        .limits(world.image.limits().clone())
+        .relays(world.image.relay_trust().clone());
+    world.image = builder.build();
+    let warm_up = Ask::new(MessageType::Discover, 0x30);
+    let discover = Ask {
+        prl: codes.clone(),
+        ..warm_up.clone()
+    };
+    let renew = Ask {
+        giaddr: None,
+        ciaddr: Some(ip("192.0.2.110")),
+        prl: codes,
+        ..Ask::new(MessageType::Request, 0x10)
+    };
+    let (warm_up, discover, renew) = (warm_up.bytes(), discover.bytes(), renew.bytes());
+    let mut scratch = Scratch::new();
+    let mut answered = 0;
+    let mut run = |bytes: &[u8], secs| {
+        let answer = world.run(black_box(bytes), at(secs), &mut scratch);
+        answered += usize::from(!matches!(answer.action, Action::Drop(_)));
+    };
+    run(&warm_up, 0);
+    run(&renew, 0);
+    let region = Region::new(GLOBAL);
+    for secs in 0..50 {
+        run(&discover, secs);
+        run(&renew, secs);
+    }
+    let stats = region.change();
+    assert_eq!(answered, 102, "the engine answers every request");
+    assert_eq!(
+        (
+            stats.allocations,
+            stats.reallocations,
+            stats.bytes_allocated
+        ),
+        (0, 0, 0),
+        "the options a full reply leaves out"
+    );
+    let rows = world.guard.limit_report(None).warnings();
+    assert!(
+        rows.iter().any(|row| row.code == "dhcp.options.left_out"),
+        "{rows:?}"
+    );
 }
 
 // WP14.2: with a reservation by Windows' key in the image (so the lookup by that key runs

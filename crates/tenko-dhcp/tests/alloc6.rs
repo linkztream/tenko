@@ -18,6 +18,10 @@ use engine6_world::{
     relayed, reservation,
 };
 use stats_alloc::{INSTRUMENTED_SYSTEM, Region, StatsAlloc};
+use tenko_core::{
+    dhcp::{OptionSpace, OptionValue},
+    serde_util::HexBytes,
+};
 use tenko_dhcp::{
     store::Ticket,
     v6::{
@@ -175,5 +179,55 @@ fn the_dhcpv6_path_allocates_nothing_from_the_parse_to_the_hand_off() {
         (allocations, reallocations, bytes),
         (0, 0, 0),
         "the REPLY path or the hand-off allocated"
+    );
+    the_options_left_out_allocate_nothing();
+}
+
+// More codes than a reply and the log hold, from the first option left out on: the guard, made
+// when the role starts, holds the room for the log and the metric.
+fn the_options_left_out_allocate_nothing() {
+    let codes = 2_001..2_401u16;
+    let mut full = World6::with(|first, _, _| {
+        first.options = codes
+            .clone()
+            .map(|code| OptionValue {
+                space: OptionSpace::dhcp6(),
+                code,
+                data: HexBytes(vec![0; 16]),
+            })
+            .collect();
+    });
+    let asked: Vec<u8> = codes.flat_map(u16::to_be_bytes).collect();
+    let plain = relay1(&message(MessageType::Solicit, 10, |b| {
+        client_options(b, &duid_ll(mac(0x53)));
+        ia_na(b, 1, None);
+    }));
+    let solicit = relay1(&message(MessageType::Solicit, 11, |b| {
+        b.option(code::CLIENTID, &duid_ll(mac(0x53))).expect("cid");
+        b.option(code::ELAPSED_TIME, &[0, 0]).expect("elapsed");
+        b.option(code::ORO, &asked).expect("oro");
+        ia_na(b, 1, None);
+    }));
+    let answer = full.handle(&plain);
+    assert!(matches!(answer.action, Action6::Reply { .. }), "{answer:?}");
+    let region = Region::new(GLOBAL);
+    for _ in 0..50 {
+        let answer = full.handle(black_box(&solicit));
+        assert!(matches!(answer.action, Action6::Reply { .. }), "{answer:?}");
+    }
+    let stats = region.change();
+    assert_eq!(
+        (
+            stats.allocations,
+            stats.reallocations,
+            stats.bytes_allocated
+        ),
+        (0, 0, 0),
+        "the options a full reply leaves out"
+    );
+    let rows = full.guard.limit_report(None).warnings();
+    assert!(
+        rows.iter().any(|row| row.code == "dhcp.options.left_out"),
+        "{rows:?}"
     );
 }

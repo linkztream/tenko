@@ -1,7 +1,8 @@
 //! The protections of one node that both engines read on every request: the security
 //! profile in force, which decides what an unset setting means, the relay log
 //! ([`crate::relay`]), and the limits per client and per scope with their log, the offer
-//! buckets and the conflict budget ([`crate::limits`]).
+//! buckets and the conflict budget ([`crate::limits`]). It also holds the log of the options
+//! full replies left out ([`crate::left_out`]).
 //!
 //! The profile is the installation's (`sys.settings`); the process follows it while it
 //! runs ([`Guard::set_profile`]). Reading it is one relaxed load.
@@ -12,9 +13,11 @@ use std::{
 };
 
 use tenko_core::Timestamp;
+use tenko_ipam::net::Family;
 
 use crate::{
     image::ConfigImage,
+    left_out::{CodeList, LeftOutLog, LeftOutReport},
     limits::{ConflictBudget, Limit, LimitLog, Limits, OfferRate},
     relay::{RelayLog, RelayReport},
 };
@@ -65,6 +68,7 @@ pub struct Guard {
     profile: AtomicU8,
     relays: RelayLog,
     limits: LimitLog,
+    left_out: LeftOutLog,
     offers: OfferRate,
     conflicts: ConflictBudget,
     /// The DECLINE limit of DHCPv6, with the values of the DHCPv4 server's
@@ -92,6 +96,7 @@ impl Guard {
             profile: AtomicU8::new(profile.to_u8()),
             relays: RelayLog::new(),
             limits: LimitLog::default(),
+            left_out: LeftOutLog::default(),
             offers: OfferRate::default(),
             conflicts: ConflictBudget::default(),
             declines6: std::sync::OnceLock::new(),
@@ -243,6 +248,19 @@ impl Guard {
             .refuse(limit, client, scope, (cap, held), relay, now);
     }
 
+    /// Counts and logs the options a reply of `scope` left out ([`crate::left_out`]).
+    pub fn left_out<const N: usize>(
+        &self,
+        family: Family,
+        scope: tenko_core::PrefixId,
+        codes: &CodeList<N>,
+        now: Timestamp,
+    ) {
+        if codes.total() > 0 {
+            self.left_out.note(family, scope, codes, now);
+        }
+    }
+
     /// The conflict budget.
     pub fn conflicts(&self) -> &ConflictBudget {
         &self.conflicts
@@ -250,27 +268,38 @@ impl Guard {
 
     /// What the node reports about its limits under `image`.
     pub fn limit_report(&self, image: Option<&ConfigImage>) -> crate::limits::LimitReport {
+        let network_of = |prefix| {
+            image.and_then(|image| {
+                image
+                    .scope(prefix)
+                    .map(|scope| ipnet::IpNet::V4(scope.network))
+                    .or_else(|| {
+                        image
+                            .v6()
+                            .scope(prefix)
+                            .map(|scope| ipnet::IpNet::V6(scope.network))
+                    })
+            })
+        };
         let (entries, unlogged) = self.limits.report();
+        let (left_out, not_kept) = self.left_out.report();
         crate::limits::LimitReport {
             limits: image.map(|image| self.limits(image)),
             refusals: entries
                 .into_iter()
                 .map(|entry| {
-                    let network = image.and_then(|image| {
-                        image
-                            .scope(entry.scope)
-                            .map(|scope| ipnet::IpNet::V4(scope.network))
-                            .or_else(|| {
-                                image
-                                    .v6()
-                                    .scope(entry.scope)
-                                    .map(|scope| ipnet::IpNet::V6(scope.network))
-                            })
-                    });
+                    let network = network_of(entry.scope);
                     (entry, network)
                 })
                 .collect(),
             unlogged,
+            left_out: LeftOutReport {
+                options: left_out
+                    .into_iter()
+                    .map(|entry| (entry, network_of(entry.scope)))
+                    .collect(),
+                unlogged: not_kept,
+            },
         }
     }
 

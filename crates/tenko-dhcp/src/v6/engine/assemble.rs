@@ -15,8 +15,8 @@
 //!   and not asked for (as the DHCPv4 engine sends options 6 and 15), from the most
 //!   specific level that holds the code: the reservation, the pool, then the scope (which
 //!   holds the shared network's and the server's already merged).
-//! - **The size.** An option that does not fit is left out whole; the identifiers, the
-//!   `IA_NA`s and the statuses come first, so what is left out is a configuration option.
+//! - **The size.** An option that does not fit is left out whole and noted; the identifiers,
+//!   the `IA_NA`s and the statuses come first, so what is left out is a configuration option.
 //!
 //! Option 56 holds addresses in the option set; it is written as one
 //! `NTP_SUBOPTION_SRV_ADDR` per address (RFC 5908 section 4.1).
@@ -25,7 +25,9 @@ use std::net::Ipv6Addr;
 
 use tenko_core::dhcp::{Lease6Kind, OptionValue, SERVER_MANAGED_V6};
 
+use super::REPLY_CAPACITY6;
 use crate::{
+    left_out::CodeList,
     v4::WireName,
     v6::{
         EncodeError, MessageBuilder, MessageType, OptionRequest, RelayChain, code,
@@ -154,12 +156,30 @@ pub struct Reply6<'r> {
 /// Codes sent although the client did not ask for them, when set.
 const UNASKED: [u16; 2] = [code::DNS_SERVERS, code::DOMAIN_LIST];
 
-/// Writes `reply` into `buf` within `limit` octets; its length.
+/// The most options a reply holds: none is smaller than its code and length.
+const MAX_OPTIONS: usize = REPLY_CAPACITY6 / 4;
+
+/// The codes of a reply's configuration options, for one reply at a time.
+#[derive(Debug, Clone, Default)]
+pub struct Codes {
+    /// The codes that had their turn, so that none is written twice.
+    handled: CodeList<MAX_OPTIONS>,
+    /// The codes the reply left out.
+    pub left_out: CodeList<MAX_OPTIONS>,
+}
+
+/// Writes `reply` into `buf` within `limit` octets, and what it left out into `codes`; its
+/// length.
 ///
 /// # Errors
 ///
 /// [`EncodeError`] when not even the relays, the identifiers and the IAs fit.
-pub fn write(buf: &mut [u8], limit: usize, reply: &Reply6<'_>) -> Result<usize, EncodeError> {
+pub fn write(
+    buf: &mut [u8],
+    limit: usize,
+    reply: &Reply6<'_>,
+    codes: &mut Codes,
+) -> Result<usize, EncodeError> {
     let mut builder = MessageBuilder::new(buf, limit)?;
     let mut marks = [None; crate::v6::MAX_RELAY_DEPTH];
     for (depth, relay) in reply.chain.relays().enumerate() {
@@ -231,7 +251,7 @@ pub fn write(buf: &mut [u8], limit: usize, reply: &Reply6<'_>) -> Result<usize, 
         // A name too long for the room left is no reason to fail the reply.
         let _ = builder.client_fqdn(flags, name);
     }
-    write_options(&mut builder, reply);
+    write_options(&mut builder, reply, codes);
     for mark in marks.iter().rev().flatten() {
         builder.end(*mark)?;
     }
@@ -239,24 +259,27 @@ pub fn write(buf: &mut [u8], limit: usize, reply: &Reply6<'_>) -> Result<usize, 
 }
 
 /// The configuration options: the asked-for ones in the client's order, then the unasked
-/// DNS options; each code once, none the server manages.
-fn write_options(builder: &mut MessageBuilder<'_>, reply: &Reply6<'_>) {
-    let mut written = [0u16; 64];
-    let mut count = 0;
+/// DNS options; each code once, none the server manages. Past [`MAX_OPTIONS`] codes every
+/// further one is left out, so that none is written twice.
+fn write_options(builder: &mut MessageBuilder<'_>, reply: &Reply6<'_>, codes: &mut Codes) {
+    let Codes { handled, left_out } = codes;
+    handled.clear();
+    left_out.clear();
     let asked = reply.oro.into_iter().flat_map(OptionRequest::codes);
     for code in asked.chain(UNASKED) {
-        if SERVER_MANAGED_V6.contains(&code) || written[..count].contains(&code) {
+        if SERVER_MANAGED_V6.contains(&code) || handled.codes().contains(&code) {
             continue;
         }
         let Some(value) = reply.levels.value(code) else {
             continue;
         };
-        if count < written.len() {
-            written[count] = code;
-            count += 1;
+        if handled.is_full() {
+            left_out.add(code);
+            continue;
         }
+        handled.push(code);
         let data = value.data.0.as_slice();
-        if code == code::NTP_SERVER {
+        let written = if code == code::NTP_SERVER {
             let mut servers = [Ipv6Addr::UNSPECIFIED; 16];
             let mut n = 0;
             for chunk in data.as_chunks::<16>().0.iter().take(servers.len()) {
@@ -264,11 +287,13 @@ fn write_options(builder: &mut MessageBuilder<'_>, reply: &Reply6<'_>) {
                 n += 1;
             }
             let mut encoded = [0u8; 16 * 20];
-            if let Ok(len) = encode_ntp_servers(&servers[..n], &mut encoded) {
-                let _ = builder.option(code, &encoded[..len]);
-            }
+            encode_ntp_servers(&servers[..n], &mut encoded)
+                .is_ok_and(|len| builder.option(code, &encoded[..len]).is_ok())
         } else {
-            let _ = builder.option(code, data);
+            builder.option(code, data).is_ok()
+        };
+        if !written {
+            left_out.add(code);
         }
     }
 }

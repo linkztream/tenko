@@ -57,6 +57,7 @@ use tenko_core::{
     Timestamp,
     dhcp::{BindingState, FilterVerdict, Lease6Kind, LeaseEventKind, lease::MAX_IDENTITY6},
 };
+use tenko_ipam::net::Family;
 
 use self::{
     alloc::{Client, Source},
@@ -230,6 +231,8 @@ pub struct Scratch6 {
     pub reply: [u8; REPLY_CAPACITY6],
     /// The lease change of [`Action6::CommitThenReply`].
     pub change: PendingChange6,
+    /// The codes of the reply's configuration options.
+    codes: assemble::Codes,
 }
 
 impl Scratch6 {
@@ -238,6 +241,7 @@ impl Scratch6 {
         Box::new(Self {
             reply: [0; REPLY_CAPACITY6],
             change: PendingChange6::new(&[0, 0, 0], Timestamp::now()),
+            codes: assemble::Codes::default(),
         })
     }
 }
@@ -775,13 +779,21 @@ fn reply(
             oro: inbound.message.option_request().ok().flatten(),
             levels,
         },
+        &mut scratch.codes,
     );
     match written {
-        Ok(len) => Action6::Reply {
-            kind,
-            len,
-            dest: destination(inbound, received, ctx.settings),
-        },
+        Ok(len) => {
+            if let Some(scope) = levels.scope {
+                let left_out = &scratch.codes.left_out;
+                ctx.guard
+                    .left_out(Family::V6, scope.prefix, left_out, ctx.now);
+            }
+            Action6::Reply {
+                kind,
+                len,
+                dest: destination(inbound, received, ctx.settings),
+            }
+        }
         Err(_) => Action6::Drop(DropReason::Malformed),
     }
 }
