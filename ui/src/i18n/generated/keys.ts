@@ -494,7 +494,6 @@ export type MessageKey =
   | "audit.action.dhcp.scope.create"
   | "audit.action.dhcp.scope.delete"
   | "audit.action.dhcp.scope.prepare"
-  | "audit.action.dhcp.scope.resume"
   | "audit.action.dhcp.scope.revert"
   | "audit.action.dhcp.scope.takeover"
   | "audit.action.dhcp.scope.update"
@@ -1665,6 +1664,7 @@ export type MessageKey =
   | "dashboard.finding.health.migrate.takeover.both_silent.behind"
   | "dashboard.finding.health.migrate.takeover.both_silent.not_serving"
   | "dashboard.finding.health.migrate.takeover.both_silent.overlap"
+  | "dashboard.finding.health.migrate.takeover.both_silent.revert_failed"
   | "dashboard.finding.health.migrate.takeover.both_silent.reverted"
   | "dashboard.finding.health.migrate.takeover.both_silent.reverting"
   | "dashboard.finding.health.migrate.takeover.both_silent.rolled_back"
@@ -4813,6 +4813,7 @@ export type MessageKey =
   | "errors.migrate.run.session_only"
   | "errors.migrate.run.site"
   | "errors.migrate.takeover.running"
+  | "errors.migrate.takeover.scope_enabled"
   | "errors.migrate.takeover.state"
   | "errors.modules.conflict"
   | "errors.modules.pinned"
@@ -6243,6 +6244,9 @@ export type MessageKey =
   | "jobs.step.ipam_apply"
   | "jobs.step.ipam_intent"
   | "jobs.step.l2_move"
+  | "jobs.step.migrate_takeover_revert_applied"
+  | "jobs.step.migrate_takeover_revert_close"
+  | "jobs.step.migrate_takeover_revert_disable"
   | "jobs.step.observe"
   | "jobs.step.sys_update_backup"
   | "jobs.step.sys_update_check"
@@ -9047,6 +9051,7 @@ export interface MessageArgs {
   "dashboard.finding.health.migrate.takeover.both_silent.behind": { evidence: string | number };
   "dashboard.finding.health.migrate.takeover.both_silent.not_serving": { evidence: string | number; silent_since: string | number };
   "dashboard.finding.health.migrate.takeover.both_silent.overlap": { evidence: string | number; silent_since: string | number };
+  "dashboard.finding.health.migrate.takeover.both_silent.revert_failed": { evidence: string | number; silent_since: string | number };
   "dashboard.finding.health.migrate.takeover.both_silent.reverted": { evidence: string | number; silent_since: string | number };
   "dashboard.finding.health.migrate.takeover.both_silent.reverting": { evidence: string | number; silent_since: string | number };
   "dashboard.finding.health.migrate.takeover.both_silent.rolled_back": { evidence: string | number; silent_since: string | number };
@@ -9675,7 +9680,7 @@ export interface MessageArgs {
   "errors.ipam.vlan.duplicate": { vid: string | number };
   "errors.migrate.run.site": { controller: string | number };
   "errors.migrate.takeover.running": { reason: string };
-  "errors.migrate.takeover.state": { reason: string };
+  "errors.migrate.takeover.state": { reason: string; scope: string | number };
   "errors.sys.clock.other_node": { node: string | number };
   "errors.vault.pin_coupling": { accounts: string | number };
   "errors.vault.reveal.rate_limited": { retry_after: string | number };
@@ -11011,7 +11016,6 @@ export const messageKeys: readonly MessageKey[] = [
   "audit.action.dhcp.scope.create",
   "audit.action.dhcp.scope.delete",
   "audit.action.dhcp.scope.prepare",
-  "audit.action.dhcp.scope.resume",
   "audit.action.dhcp.scope.revert",
   "audit.action.dhcp.scope.takeover",
   "audit.action.dhcp.scope.update",
@@ -12182,6 +12186,7 @@ export const messageKeys: readonly MessageKey[] = [
   "dashboard.finding.health.migrate.takeover.both_silent.behind",
   "dashboard.finding.health.migrate.takeover.both_silent.not_serving",
   "dashboard.finding.health.migrate.takeover.both_silent.overlap",
+  "dashboard.finding.health.migrate.takeover.both_silent.revert_failed",
   "dashboard.finding.health.migrate.takeover.both_silent.reverted",
   "dashboard.finding.health.migrate.takeover.both_silent.reverting",
   "dashboard.finding.health.migrate.takeover.both_silent.rolled_back",
@@ -15330,6 +15335,7 @@ export const messageKeys: readonly MessageKey[] = [
   "errors.migrate.run.session_only",
   "errors.migrate.run.site",
   "errors.migrate.takeover.running",
+  "errors.migrate.takeover.scope_enabled",
   "errors.migrate.takeover.state",
   "errors.modules.conflict",
   "errors.modules.pinned",
@@ -16760,6 +16766,9 @@ export const messageKeys: readonly MessageKey[] = [
   "jobs.step.ipam_apply",
   "jobs.step.ipam_intent",
   "jobs.step.l2_move",
+  "jobs.step.migrate_takeover_revert_applied",
+  "jobs.step.migrate_takeover_revert_close",
+  "jobs.step.migrate_takeover_revert_disable",
   "jobs.step.observe",
   "jobs.step.sys_update_backup",
   "jobs.step.sys_update_check",

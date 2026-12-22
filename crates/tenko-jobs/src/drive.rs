@@ -29,7 +29,13 @@
 //! (`StoreError::outcome_unknown_code`) runs again while it is idempotent, at most
 //! `EngineConfig::stage_retries` times over its stored attempts; otherwise it fails and is
 //! compensated. A result dropped because the job moved on drops its staged writes: the
-//! commit that moved it applied them. Transient store errors are retried, then the runner backs off
+//! commit that moved it applied them. So does the result of an all-or-nothing step that
+//! meets a stored cancel, a passed job deadline or the runner's stop at its commit
+//! ([`StepHandler::all_or_nothing`](crate::StepHandler::all_or_nothing),
+//! [`Machine::too_late`]): every commit expects the job record it loaded, and a cancel writes
+//! that record, so the result cannot land after it; a stopping runner commits without a next
+//! decision, so the result would leave the job open behind it, and the next start runs the
+//! step again. Transient store errors are retried, then the runner backs off
 //! and looks at the job later; a step whose result could not be written then counts as
 //! interrupted.
 
@@ -361,10 +367,15 @@ async fn decide(
     if claims {
         machine.claim();
     }
+    if stopping {
+        machine.stop();
+    }
     for (op, note) in &pending.results {
+        let late = matches!(op, ResultOp::Executed { step, .. } if machine.too_late(*step));
         if !machine.apply(op) {
-            tracing::warn!(job = %id, ?op, "a step result no longer fits the job and is dropped");
-            // Its staged writes go with it: a commit that landed unanswered applied them.
+            log_dropped(id, op, late);
+            // Its staged writes go with it: a commit that landed unanswered applied them, or
+            // the step is all or nothing and came too late.
             pending.staged = StagedWrite::default();
         } else if let (ResultOp::Retry { step }, Some(_)) = (op, note) {
             machine.note_step(*step, note.clone());
@@ -387,6 +398,16 @@ async fn decide(
         claims,
         now,
     })
+}
+
+/// Logs a dropped result: an all-or-nothing step's late answer is ordinary (a cancel, the
+/// deadline, a stop); any other drop means another runner moved the job on.
+fn log_dropped(id: JobId, op: &ResultOp, late: bool) {
+    if late {
+        tracing::info!(job = %id, ?op, "an all-or-nothing step answered too late: it counts as not finished");
+    } else {
+        tracing::warn!(job = %id, ?op, "a step result no longer fits the job and is dropped");
+    }
 }
 
 /// Commits a decided cycle with the pending staged writes.

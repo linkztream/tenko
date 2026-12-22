@@ -309,6 +309,21 @@ struct Probe {
     /// Counts the proposals since [`Probe::stop_after`].
     proposed: AtomicUsize,
     stop: Mutex<Option<Stop>>,
+    /// The error the next proposal answers after it landed: an outcome the proposer cannot
+    /// know.
+    landed: Mutex<Option<fn() -> StoreError>>,
+    /// The next proposal is handed to the store and held there: see [`Probe::hold_next`].
+    late: Mutex<Option<Late>>,
+    /// Held by a held proposal: every later one waits behind it, in log order.
+    log: Arc<tokio::sync::Mutex<()>>,
+}
+
+/// A proposal held in the store: told when held, applied on `release`, then told `landed`.
+#[derive(Clone, Default)]
+struct Late {
+    held: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
+    landed: Arc<tokio::sync::Notify>,
 }
 
 /// What the probe does from the proposal after `after` on: refuses it with `refuse`, or,
@@ -348,6 +363,20 @@ impl Probe {
             held: Arc::clone(&held),
         });
         held
+    }
+
+    /// The next proposal lands, then answers `error`.
+    fn land_then(&self, error: fn() -> StoreError) {
+        *self.landed.lock().unwrap_or_else(PoisonError::into_inner) = Some(error);
+    }
+
+    /// The next proposal is held in the store until [`Late::release`] and then applied, also
+    /// when its proposer has stopped waiting for it, and every later proposal after it: a
+    /// replicated log applies its entries in order.
+    fn hold_next(&self) -> Late {
+        let late = Late::default();
+        *self.late.lock().unwrap_or_else(PoisonError::into_inner) = Some(late.clone());
+        late
     }
 
     /// Ends [`Probe::stop_after`].
@@ -416,7 +445,27 @@ impl Store for Probe {
         if self.enforce.load(Ordering::SeqCst) {
             batch.validate(self.max_batch_bytes())?;
         }
-        self.inner.propose(batch).await
+        let late = (self.late.lock().unwrap_or_else(PoisonError::into_inner)).take();
+        if let Some(late) = late {
+            let (inner, entry) = (self.inner.clone(), Arc::clone(&self.log).lock_owned().await);
+            return tokio::spawn(async move {
+                let _entry = entry;
+                late.held.notify_one();
+                late.release.notified().await;
+                let committed = inner.propose(batch).await;
+                late.landed.notify_one();
+                committed
+            })
+            .await
+            .expect("the held proposal");
+        }
+        drop(self.log.lock().await);
+        let landed = (self.landed.lock().unwrap_or_else(PoisonError::into_inner)).take();
+        let committed = self.inner.propose(batch).await;
+        match landed {
+            Some(error) => Err(error()),
+            None => committed,
+        }
     }
 
     async fn read(&self, consistency: ReadConsistency) -> Result<Arc<dyn ReadView>, StoreError> {
@@ -771,6 +820,14 @@ impl Lab {
         engine.register(Arc::new(tenko_migrate::takeover::restore::RestoreStep {
             writer: self.writer.clone(),
         }));
+        let revert = Arc::new(tenko_migrate::takeover::revert::RevertSteps {
+            writer: self.writer.clone(),
+            role: None,
+            poll: Duration::from_millis(10),
+        });
+        for handler in revert.handlers() {
+            engine.register(handler);
+        }
         engine
     }
 
@@ -3894,3 +3951,9 @@ async fn a_scope_of_another_vrf_at_or_inside_the_network_refuses_the_commit() {
 
 #[path = "takeover_silence/answer_set.rs"]
 mod answer_set;
+
+#[path = "takeover_silence/revert.rs"]
+mod revert;
+
+#[path = "takeover_silence/revert_independent.rs"]
+mod revert_independent;

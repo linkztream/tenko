@@ -410,28 +410,115 @@ each zone's export of phase 2 (`tenko-backup-<zone>.dns`).
 
 ### Going back by hand
 
-This manual path has not been rehearsed in the lab. It follows the order of the script's own
-reverse of the DHCP window, so that a network is never without a DHCP server. For each DHCP
-server:
+The steps were measured one by one, once each, on a member server with a new DHCP Server role;
+the authorization, the restart and the bindings also on both servers of a failover pair. The
+whole order has not been rehearsed. A Windows server with every binding off answers
+nobody, authorized or not, so everything that can be refused, the restart of its service
+included, is done while Tenko still serves. The bindings alone then turn Windows on. No server
+answers from Tenko's silence until then, so keep that time short. For each DHCP server:
 
-1. Start the service while the server is still unauthorized, where it serves nobody but its
-   cmdlets answer: `Set-Service DHCPServer -StartupType Automatic; Start-Service DHCPServer`.
-2. What needs the running service: conflict detection on
+1. Where the service is stopped (the DHCP window stops it, not only the finish): read
+   `Get-DhcpServerInDC` on every controller. A server that is still listed would answer beside
+   Tenko once it runs, so remove it first:
+   `Remove-DhcpServerInDC -DnsName <server> -IPAddress <address>`, then
+   `repadmin /syncall /AdeP`, until no controller lists it. The cmdlet warns that it cannot
+   start the server's authorization check, since the service is stopped. Only then start the
+   service: `Set-Service DHCPServer -StartupType Automatic; Start-Service DHCPServer`.
+   Unauthorized, it serves nobody, but its cmdlets answer.
+2. Its bindings off. The interfaces that served before the window are under `bound` in
+   `restore-<run>-<window>.json`, in `Tenko\takeover` below the server's Program Files folder;
+   without that file, note those that `Get-DhcpServerv4Binding` shows as True. Then
+   `Set-DhcpServerv4Binding -InterfaceAlias '<interface>' -BindingState $false` for each
+   interface that is True, and check that `Get-DhcpServerv4Binding` shows none. A list with one
+   unknown name is refused whole and changes nothing.
+3. What needs the running service: conflict detection on
    (`Set-DhcpServerSetting -ConflictDetectionAttempts 1`), since the database holds what the
    server had at the DHCP window and Tenko has given out addresses since; and, where the
    script created the DNS credential user `tenko-dhcp-dns`, which the finish deleted while
    the server's stored DNS credential still names it, another credential with
    `Set-DhcpServerDnsCredential`.
-3. The authorization: `Add-DhcpServerInDC -DnsName <server> -IPAddress <address>`, then
-   `repadmin /syncall /AdeP`, until `Get-DhcpServerInDC` lists the server on every
-   controller. What is known: the server serves after the restart below. Whether and when a
-   running server finds its authorization on its own is not measured, so keep the time from
-   here to Tenko's silence short; conflict detection limits what two answering servers do.
+4. The authorization: where `Get-DhcpServerInDC` does not list the server on a controller,
+   `Add-DhcpServerInDC -DnsName <server> -IPAddress <address>`, then
+   `repadmin /syncall /AdeP`, until every controller lists it. "Access is denied" means that
+   your account may not write the `NetServices` container of the directory: nothing changed
+   and Tenko still serves, so stop here until an account that may does it. Then, with the
+   bindings still off, `Restart-Service DHCPServer`, and read `Get-DhcpServerv4Binding` again:
+   it must still show none, else go back to step 2.
+   Neither `IsAuthorized` of `Get-DhcpServerSetting` nor the System log proves the
+   authorization while the bindings are off: the first can read True on an unauthorized server,
+   and the restart logs neither event 1044 nor 1046.
 
-Then make Tenko silent: disable each of the scopes in Tenko (the scope's own setting; the
-takeover itself cannot be reverted once the finish has deleted the mirrors). Then on each
-server `Restart-Service DHCPServer`, and check that the System log shows event 1044
-(authorized) after the restart, not 1046.
+When every server is through step 4, make Tenko silent, in one of two ways:
+
+- With the mirrors deleted, as the finish leaves them, the takeover cannot be reverted:
+  disable each of the scopes in Tenko (the scope's own setting) and check that each of them is
+  off. Check with `GET /api/v1/dhcp/scopes`, which lists the scopes your account may read, that
+  no other scope that is on, in any VRF, has a network at, around or inside one of these
+  networks, and switch it off too: Tenko would answer from it beside Windows. Its clients
+  outside these networks then get no answer from Tenko, so see first who serves them. Then
+  check that Tenko's DHCP server has taken the changes in: `GET /api/v1/nodes/{id}/dhcp` of the
+  node that serves them shows a `revision` at or above the `revision` that
+  `GET /api/v1/dhcp/scopes/{prefix}` now shows for each of these scopes, also one that was off
+  already, and for any other you switched off, and, for a scope that was deleted in Tenko, the
+  `revision` of its record `dhcp.scope.delete` in `GET /api/v1/audit`. Until then it may still
+  answer from the old setting. The warning `dhcp.role.lagging` of `GET /api/v1/system/status`
+  says so only after more than 60 s, so its absence proves nothing before that. If the
+  `revision` does not catch up, restart Tenko's service on that node and check again. A node
+  whose `serving` is false answers nobody, whatever its `revision`.
+- While the mirrors are left, a person can revert the takeover instead, in an interactive
+  session: `POST /api/v1/migrate/takeovers/{id}/revert` with the run in `confirm` and `done`
+  in `expect_state`. Send it only now, after steps 1 to 4 on every server: its job switches
+  the scopes off in its first step. Wait until the job has succeeded and each takeover of the
+  window is `reverted`; the job itself waits until Tenko's DHCP server has taken the change in
+  for each scope that still exists in Tenko; for one that was deleted there, make the
+  `revision` check above. Once the takeovers are `reverted`, Tenko refuses to switch these
+  scopes on again or to delete them (409 `migrate.takeover.running`, `params.reason`
+  `reverted`), so only a Windows server can end the silence. A new window of the same run can
+  take the networks over while that run is open. This version refuses them to a new run, so
+  Tenko cannot serve them again once the run is closed.
+
+Then for each DHCP server:
+
+5. Its bindings on: `Set-DhcpServerv4Binding -InterfaceAlias '<interface>' -BindingState $true`
+   for each interface of step 2. Then read the System log of the minute that follows:
+   - Event 1044: the server serves. After the restart of step 4 it comes within a second.
+   - Event 1046, or neither event: it is not proven that the server serves. Turn its bindings
+     off again, check that `Get-DhcpServerv4Binding` shows none, and do step 4 again, with its
+     restart, before this step.
+
+   In a failover pair, a server whose service runs with its bindings off keeps its share of
+   the clients: in load balance its partner answers them only after they have tried for some
+   seconds, so the scope is served in part until both servers log 1044. Hot standby is not
+   measured.
+
+The proof at the end is a client in each scope: `ipconfig /renew` works, and `ipconfig /all`
+names a Windows server of the scope.
+
+When no Windows server of a scope serves, switch the scope on again in Tenko, and any other
+you switched off for it, but only after every binding of its servers reads False. After a
+revert in Tenko that succeeded this is refused: find out why Windows does not serve. A server
+whose authorization is removed goes on serving until its service restarts, so removing it does
+not make a server silent; the bindings do.
+
+After a revert in Tenko that failed or was canceled, some scopes of the window can be off and
+others on: a revert refused at its first step, or canceled before that step wrote, leaves them
+on, and a scope that was switched on while the revert ran stays on. A server that is through
+step 4 does not go through steps 1 to 4 again.
+
+- While a server is not through step 4: check that every binding of the scopes' servers reads
+  False or that the service is stopped, then switch each scope of the window on again in
+  Tenko, so that Tenko serves while you do steps 1 to 4.
+- When every server is through step 4: run the revert again while the mirrors are left, or
+  disable each scope in Tenko as above. Make the `revision` check above for every scope of the
+  window before step 5, whatever you did: unless the job's second step succeeded, Tenko's DHCP
+  server may still answer from the old setting.
+
+Check that each server serves as step 5 says, and that a client of each scope gets an address.
+Then, unless a revert has succeeded after all, delete each of these scopes in Tenko
+(`DELETE /api/v1/dhcp/scopes/{prefix}`, audited as `dhcp.scope.delete`). The deletion records that Windows serves the network: while no mirror of
+the scope is left, it is what ends the error of the failed revert. It deletes the scope's
+exclusions, its options, the settings of its pools and its policies. The network's prefix, its
+ranges, its addresses and reservations, and the lease records stay in Tenko.
 
 DNS goes back as ADR 0034 decides, from the controllers' current secondary copies of Tenko's
 zones, not from the exports of phase 2, which are older than the parallel period. On the PDC
@@ -558,7 +645,10 @@ node's own release.
   server whose DHCP Server service runs while it is not authorized, which the reverse of the
   DHCP window relies on; and that a running unauthorized server keeps serving nobody until
   its restart.
-- That event 1044 is logged within a minute of the restart of an authorized server.
+- That event 1044 is logged within a minute of the restart of an authorized server that has
+  an interface bound. With every binding off, a restart logs neither 1044 nor 1046, and a
+  binding turned on after it logs 1044 within a second (measured). A service that was not
+  restarted logs neither when its bindings go off and on again, and serves (measured).
 - That Windows PowerShell 5.1 hands the callback the certificates the server presented
   (`ChainPolicy.ExtraStore`). Where that list is empty on 5.1 the script refuses the
   connection with a sentence that says so; only PowerShell 7 takes the chain the platform

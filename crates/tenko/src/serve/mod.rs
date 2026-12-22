@@ -1816,11 +1816,9 @@ async fn start(
         let service =
             tenko_migrate::mirror::MirrorService::new(Arc::clone(&store_dyn), Arc::clone(&auth))
                 .with_start_gate(takeover_start_gate(resolved, probation, dhcp_on && dns_on));
-        Arc::new(if dhcp_on {
-            let slot = dhcp_slot.clone();
-            service.with_role(Arc::new(move || slot.status()))
-        } else {
-            service
+        Arc::new(match role_status(&dhcp_slot, dhcp_on) {
+            Some(role) => service.with_role(role),
+            None => service,
         })
     });
     // WP14.2: the takeover job's steps. A takeover job is pinned to no node, so the leader's
@@ -1831,7 +1829,7 @@ async fn start(
         &mut engine,
         &store_dyn,
         (mirrors.as_ref(), zones.as_ref()),
-        &dhcp_slot,
+        (&dhcp_slot, dhcp_on),
         (resolved.config.dhcp.decline.hold_secs, resolved.node_id),
     );
     if takeover.is_none() {
@@ -2820,9 +2818,21 @@ fn relay_seen(
     Arc::new(move |relay, link| slot.status()?.relays.seen_at(relay, link))
 }
 
-/// Registers the takeover job's steps and the restore's on `engine` while the DHCP module (`mirrors`) and the
-/// DNS module (`zones`, through which the chunks write their records) run, and answers the
-/// writer the window's calls share with them; else registers nothing.
+/// How the takeover findings and the revert read the dhcp role in `slot`: none while the role
+/// is kept off on this node (`dhcp_on` false), so that neither waits for a role that never
+/// comes.
+fn role_status(
+    slot: &tenko_api::routes::dhcp::DhcpNodeSlot,
+    dhcp_on: bool,
+) -> Option<tenko_migrate::mirror::RoleStatus> {
+    let slot = slot.clone();
+    dhcp_on.then(|| Arc::new(move || slot.status()) as tenko_migrate::mirror::RoleStatus)
+}
+
+/// Registers the takeover job's steps, the restore's and the revert's on `engine` while the
+/// DHCP module (`mirrors`) and the DNS module (`zones`, through which the chunks write their
+/// records) run, and answers the writer the window's calls share with them; else registers
+/// nothing. `dhcp_on`: this node's dhcp role runs, or is to.
 fn takeover_steps(
     engine: &mut JobEngine,
     store: &Arc<dyn Store>,
@@ -2830,7 +2840,7 @@ fn takeover_steps(
         Option<&Arc<tenko_migrate::mirror::MirrorService>>,
         Option<&Arc<tenko_dns::zone::ZoneService>>,
     ),
-    slot: &tenko_api::routes::dhcp::DhcpNodeSlot,
+    (slot, dhcp_on): (&tenko_api::routes::dhcp::DhcpNodeSlot, bool),
     (decline_hold_secs, node): (u32, tenko_core::NodeId),
 ) -> Option<tenko_migrate::takeover::images::Writer> {
     use tenko_migrate::takeover::job::{TakeoverSteps, check_with};
@@ -2855,6 +2865,14 @@ fn takeover_steps(
     engine.register(Arc::new(tenko_migrate::takeover::restore::RestoreStep {
         writer: writer.clone(),
     }));
+    let revert = Arc::new(tenko_migrate::takeover::revert::RevertSteps {
+        writer: writer.clone(),
+        role: role_status(slot, dhcp_on),
+        poll: TAKEOVER_POLL,
+    });
+    for handler in revert.handlers() {
+        engine.register(handler);
+    }
     Some(writer)
 }
 
@@ -3053,7 +3071,10 @@ mod tests {
     /// their writer only then.
     #[tokio::test]
     async fn the_takeover_steps_need_the_dhcp_and_the_dns_module() {
-        use tenko_migrate::takeover::job::{ADOPT, CHECK, PUSH};
+        use tenko_migrate::takeover::{
+            job::{ADOPT, CHECK, PUSH},
+            revert::{APPLIED, CLOSE, DISABLE},
+        };
         let env = tenko_auth::testing::TestEnv::new().await;
         let store: Arc<dyn tenko_store::Store> = env.store.clone();
         let mirrors = Arc::new(tenko_migrate::mirror::MirrorService::new(
@@ -3067,7 +3088,16 @@ mod tests {
         );
         let slot = tenko_api::routes::dhcp::DhcpNodeSlot::default();
         let restore = tenko_migrate::takeover::restore::RESTORE_STEP;
-        let ours = [CHECK, PUSH, ADOPT, tenko_jobs::TAKEOVER_SILENCE, restore];
+        let ours = [
+            CHECK,
+            PUSH,
+            ADOPT,
+            tenko_jobs::TAKEOVER_SILENCE,
+            restore,
+            DISABLE,
+            APPLIED,
+            CLOSE,
+        ];
         let wiring = [
             (Some(&mirrors), Some(&zones), true),
             (Some(&mirrors), None, false),
@@ -3080,7 +3110,7 @@ mod tests {
                 &mut engine,
                 &store,
                 (dhcp, dns),
-                &slot,
+                (&slot, true),
                 (3_600, tenko_core::NodeId(1)),
             );
             assert_eq!(
@@ -3095,6 +3125,113 @@ mod tests {
                 assert_eq!(kinds.contains(kind), wired, "{kind}");
             }
         }
+    }
+
+    /// A committed window reverted on a node whose dhcp role is kept off (stopped on this
+    /// machine, not among the node's roles, or fenced): the role never reports, so step 2 does
+    /// not wait for it and the job succeeds. A role that is to run and has not reported yet is
+    /// still asked, so step 2 waits for it. The window is fabricated: one scope without its row.
+    #[tokio::test]
+    async fn a_revert_ends_on_a_node_whose_dhcp_role_is_kept_off() {
+        use tenko_core::{
+            DelegationId, ObjectRef, PrefixId, Timestamp, UserId, VrfId,
+            ipam::{AllocPolicy, Meta, Prefix, PrefixRole, Stamp, Status},
+            migrate::{Takeover, TakeoverCounts, TakeoverId, TakeoverState, tables::TAKEOVERS},
+        };
+        use tenko_jobs::{JobState, tables::JOBS};
+        use tenko_migrate::{mirror::service::NewMirror, takeover::revert};
+        use tenko_store::{ReadConsistency, ReadViewExt as _, WriteBatch};
+
+        let profile = tenko_auth::settings::Profile::Home;
+        let (env, session) = tenko_auth::testing::TestEnv::installed(profile).await;
+        let admin = env.session_ctx(&session).await.expect("a session");
+        let store: Arc<dyn tenko_store::Store> = env.store.clone();
+        let mirrors = Arc::new(tenko_migrate::mirror::MirrorService::new(
+            Arc::clone(&store),
+            Arc::clone(&env.service),
+        ));
+        let zones = tenko_dns::zone::ZoneService::with_direct_jobs(
+            Arc::clone(&store),
+            None,
+            tenko_dns::zone::ZoneConfig::default(),
+        );
+        let new = NewMirror {
+            name: "dhcp1".to_owned(),
+            kind: tenko_core::ir::SourceKindLabel::new("windows-dhcp").expect("label"),
+            interval_secs: None,
+            token: tenko_auth::service::MirrorTokenTerms {
+                expires_in_days: Some(30),
+                source_prefixes: Vec::new(),
+            },
+        };
+        let (mirror, _) = mirrors.create(&admin, new).await.expect("the mirror");
+        let prefix = Prefix {
+            id: PrefixId::generate(),
+            vrf: VrfId::generate(),
+            cidr: "192.0.2.0/24".parse().expect("a network"),
+            role: PrefixRole::Network,
+            status: Status::Active,
+            vlan: None,
+            site: None,
+            alarm: None,
+            alloc: AllocPolicy::Lowest,
+            dns_reverse: None,
+            meta: Meta::new(Stamp::new(admin.now, admin.principal.clone())),
+        };
+        let kind = tenko_core::migrate::jobs::TAKEOVER;
+        let id = crate::modules::testing::open_job(&store, kind).await;
+        let view = store.read(ReadConsistency::Local).await.expect("a view");
+        let (mut job, _) = (view.get_typed(&JOBS, &id).expect("read")).expect("the job");
+        job.spec.targets = vec![ObjectRef::from(prefix.id)];
+        let at = Timestamp::now();
+        let row = Takeover {
+            id: TakeoverId::for_job(id),
+            mirror: mirror.mirror.id,
+            scope: prefix.cidr,
+            sequence: 1,
+            state: TakeoverState::Done,
+            counts: TakeoverCounts::default(),
+            partner: None,
+            job: id,
+            at,
+            by: UserId::generate(),
+            run: Some(DelegationId::generate()),
+            silencing_at: Some(at),
+            restore: std::collections::BTreeMap::new(),
+            committed_at: Some(at),
+            final_seq: std::collections::BTreeMap::new(),
+        };
+        let mut batch = WriteBatch::for_request(&admin);
+        (batch.put_typed(&tenko_ipam::tables::PREFIXES, &prefix.id, &prefix)).expect("encode");
+        batch.put_typed(&JOBS, &id, &job).expect("encode");
+        batch.put_typed(&TAKEOVERS, &row.id, &row).expect("encode");
+        store.propose(batch).await.expect("the window");
+
+        let slot = tenko_api::routes::dhcp::DhcpNodeSlot::default();
+        let mut engine = JobEngine::new(Arc::clone(&store), EngineConfig::default());
+        takeover_steps(
+            &mut engine,
+            &store,
+            (Some(&mirrors), Some(&zones)),
+            (&slot, false),
+            (3_600, tenko_core::NodeId(1)),
+        )
+        .expect("wired");
+        #[allow(
+            clippy::result_large_err,
+            reason = "the authorization callback answers the port's coded error"
+        )]
+        let revert = revert::submit(&engine, &admin, row.id, &|_| Ok(())).await;
+        let driven = engine.drive_once(revert.expect("submitted"));
+        let done = tokio::time::timeout(tenko_core::testing::WAIT_LIMIT, driven)
+            .await
+            .expect("step 2 waits for no role")
+            .expect("driven");
+        assert_eq!(done.state, JobState::Succeeded, "{:?}", done.error);
+
+        assert!(role_status(&slot, false).is_none());
+        let starting = role_status(&slot, true).expect("a role that is to run");
+        assert!(starting().is_none(), "it has not reported yet");
     }
 
     /// The check reads the relays the dhcp role saw; while the role does not run there is

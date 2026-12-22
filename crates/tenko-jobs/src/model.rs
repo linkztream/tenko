@@ -588,6 +588,17 @@ pub trait StepHandler: Send + Sync + 'static {
     /// Whether the step may run again after a crash interrupted it.
     fn idempotent(&self) -> bool;
 
+    /// Whether the step is all or nothing: its result, and its staged writes, are dropped when
+    /// a cancel was stored or the job's deadline passed before the engine commits them, and
+    /// the step is compensated as if the process had ended before the commit; and when the
+    /// runner stops before that commit, so the step counts as interrupted at the next start:
+    /// it runs again when it is [idempotent](Self::idempotent), else the job rolls back. By
+    /// default a late result is kept and the job then rolls back. An inline job refuses such a
+    /// step (`jobs.spec.inline_all_or_nothing`): its write commits with the caller's request.
+    fn all_or_nothing(&self) -> bool {
+        false
+    }
+
     /// Describes what the step would do, without side effects.
     ///
     /// # Errors

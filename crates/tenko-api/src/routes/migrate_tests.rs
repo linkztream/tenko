@@ -1144,6 +1144,16 @@ fn section_4_the_texts_of_b5_b6_behind_and_unknown() {
         reverting.contains("while the takeover is being reverted (counted from {silent_since})"),
         "{reverting}"
     );
+    let failed = super::finding_text(BS, Some(cases::REVERT_FAILED));
+    for part in [
+        "Tenko does not serve the scope, or cannot read whether it does,",
+        "after the takeover committed at {silent_since}: a revert failed.",
+        "Run the revert again. If it is refused because no mirror is left, choose one server:",
+        "go back by hand as the takeover document says, then delete this scope in Tenko",
+        "keep Windows stopped and make Tenko serve the scope",
+    ] {
+        assert!(failed.contains(part), "{failed}");
+    }
     let behind = super::finding_text(BS, Some(cases::BEHIND));
     assert!(
         behind.starts_with(
@@ -1167,8 +1177,44 @@ fn section_4_the_texts_of_b5_b6_behind_and_unknown() {
     );
 }
 
+/// A failed revert's finding groups scopes, so one with a mirror left and one without share
+/// it: its text names both ways out, a new revert and the choice of one server.
+#[test]
+fn a_failed_revert_grouping_a_scope_with_a_mirror_and_one_without_names_both_ways_out() {
+    use tenko_core::migrate::findings::TAKEOVER_BOTH_SILENT as BS;
+    use tenko_migrate::mirror::findings::cases;
+
+    let finding = tenko_migrate::mirror::Finding {
+        code: BS,
+        case: Some(cases::REVERT_FAILED),
+        severity: Some("error"),
+        mirrors: vec![(tenko_core::MirrorId::generate(), "dhcp1".to_owned())],
+        scopes: vec![
+            "192.0.2.0/24".parse().expect("a scope"),
+            "198.51.100.0/24".parse().expect("a scope"),
+        ],
+        takeovers: Vec::new(),
+        evidence: Vec::new(),
+        silent_since: None,
+        deadline: None,
+    };
+    let warning = super::status_warning(&finding);
+    for part in [
+        "Run the revert again.",
+        "If it is refused because no mirror is left, choose one server:",
+        "go back by hand as the takeover document says, then delete this scope in Tenko",
+        "keep Windows stopped and make Tenko serve the scope: switch it on",
+    ] {
+        assert!(warning.detail.contains(part), "{}", warning.detail);
+    }
+    assert_eq!(
+        warning.params.get("case").map(String::as_str),
+        Some("revert_failed")
+    );
+}
+
 /// Section 4: each English text of the route equals its unit in `ui/i18n/en.d/dashboard.xlf`,
-/// one per (code, case), 15 keys.
+/// one per (code, case), 16 keys.
 #[test]
 fn section_4_the_route_texts_equal_their_units() {
     use tenko_core::migrate::findings::{
@@ -1188,6 +1234,7 @@ fn section_4_the_route_texts_equal_their_units() {
         cases::UNKNOWN,
         cases::REVERTING,
         cases::REVERTED,
+        cases::REVERT_FAILED,
     ]
     .into_iter()
     .map(|case| (BS, Some(case)))
@@ -1198,7 +1245,7 @@ fn section_4_the_route_texts_equal_their_units() {
             .map(|case| (SA, Some(case))),
     );
     keys.push((NS, None));
-    assert_eq!(keys.len(), 15);
+    assert_eq!(keys.len(), 16);
     for (code, case) in keys {
         let key = match case {
             Some(case) => format!("dashboard.finding.health.{code}.{case}"),

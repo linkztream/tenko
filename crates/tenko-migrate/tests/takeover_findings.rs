@@ -1555,6 +1555,220 @@ async fn b6_reverting_while_a_revert_is_open() {
     assert_eq!(lab.case(BS, Some(cases::SCOPE_OFF)).await, []);
 }
 
+/// Fabricated: a revert job of scope 0 that ended `end` now, with its state index, as
+/// a revert that failed leaves it.
+async fn fabricate_failed_revert(lab: &Lab, end: JobState) {
+    let id = fabricate_revert(lab).await;
+    let mut job = lab.engine.job(id).await.expect("job");
+    let open = job.state;
+    job.state = end;
+    job.finished = Some(lab.clock.now());
+    lab.write(|batch| {
+        batch.delete_typed(&tenko_jobs::tables::BY_STATE, &(open, id));
+        (batch.put_typed(&tenko_jobs::tables::BY_STATE, &(end, id), &())).expect("index");
+        batch.put_typed(&JOBS, &id, &job).expect("job");
+    })
+    .await;
+}
+
+/// A committed window whose scope 0 a revert that ended `end` one second after the commit
+/// left off; the commit's time.
+async fn failed_revert_lab(end: JobState) -> (Lab, Timestamp) {
+    let lab = Lab::new(Setup::default()).await;
+    let committed = lab.committed().await;
+    lab.at(secs(committed, 1));
+    lab.disable_scope(0).await;
+    fabricate_failed_revert(&lab, end).await;
+    (lab, committed)
+}
+
+/// The case `revert_failed`, fabricated (the revert job's end written directly): a revert that rolled back or
+/// was canceled after the commit, Tenko's scope off: case `revert_failed`, an error at once
+/// (no 120 s), with the run open or closed and with a mirror or none, in place of
+/// `scope_off`; still there an hour later.
+#[tokio::test]
+async fn revert_failed_a_failed_revert_with_the_scope_off_is_shown_at_once() {
+    for end in [JobState::RolledBack, JobState::Canceled] {
+        for closed in [false, true] {
+            for gone in [false, true] {
+                let what = format!("{end:?}, run closed {closed}, mirror gone {gone}");
+                let (lab, committed) = failed_revert_lab(end).await;
+                if closed {
+                    lab.close_run().await;
+                }
+                if gone {
+                    fabricate_mirror_gone(&lab, 0).await;
+                }
+                for later in [0, 3_600] {
+                    lab.at(secs(committed, 1 + later));
+                    let found = lab.code(BS).await;
+                    assert_eq!(found.len(), 1, "{what}, {later} s: {found:?}");
+                    assert_eq!(found[0].case, Some(cases::REVERT_FAILED), "{what}");
+                    assert_eq!(found[0].severity, Some("error"), "{what}");
+                    assert_eq!(found[0].silent_since, Some(committed), "{what}");
+                }
+            }
+        }
+    }
+}
+
+/// The case `revert_failed`: a revert refused at its first step leaves Tenko serving: no
+/// finding.
+#[tokio::test]
+async fn revert_failed_not_while_tenko_serves() {
+    let lab = Lab::new(Setup::default()).await;
+    let committed = lab.committed().await;
+    lab.at(secs(committed, 1));
+    fabricate_failed_revert(&lab, JobState::RolledBack).await;
+    lab.at(secs(committed, 300));
+    assert_eq!(lab.code(BS).await, []);
+}
+
+/// Fabricated: beside a failed revert, an open job on the scope whose record does not decode.
+/// Whether a revert is open cannot be told, so the scope is judged as without the failed one
+/// (`scope_off` after its 120 s), and the call answers the other findings too.
+#[tokio::test]
+async fn an_open_job_with_an_unreadable_record_does_not_fail_the_call() {
+    let (lab, committed) = failed_revert_lab(JobState::RolledBack).await;
+    let id = fabricate_revert(&lab).await;
+    lab.write(|batch| {
+        batch.put(
+            JOBS.name().clone(),
+            JOBS.key(&id),
+            Bytes::from_static(&[0xff, 0x00]),
+        );
+    })
+    .await;
+    lab.at(secs(committed, 120));
+    let found = lab.code(BS).await;
+    let cases: Vec<_> = found.iter().map(|finding| finding.case).collect();
+    assert_eq!(cases, [Some(cases::SCOPE_OFF)], "{found:?}");
+}
+
+/// The case `revert_failed` ends when Tenko serves the scope again, when every mirror proves Windows answers
+/// it (cleared(R)), when a newer row governs the scope (fabricated), and when a new revert
+/// opens (then `reverting`).
+#[tokio::test]
+async fn revert_failed_ends_for_each_listed_reason() {
+    let (lab, _) = failed_revert_lab(JobState::RolledBack).await;
+    let (mut row, _) = lab.scope_row(0).await;
+    row.enabled = true;
+    let prefix = lab.prefixes[0];
+    lab.write(|batch| {
+        batch.put_typed(&SCOPES, &prefix, &row).expect("scope");
+    })
+    .await;
+    assert_eq!(
+        lab.case(BS, Some(cases::REVERT_FAILED)).await,
+        [],
+        "T serves"
+    );
+
+    let (lab, _) = failed_revert_lab(JobState::RolledBack).await;
+    lab.restored().await;
+    assert_eq!(
+        lab.case(BS, Some(cases::REVERT_FAILED)).await,
+        [],
+        "cleared"
+    );
+
+    let (lab, committed) = failed_revert_lab(JobState::Canceled).await;
+    let mut newer = lab.row(0).await;
+    let job = JobId::generate();
+    newer.id = TakeoverId::for_job(job);
+    newer.job = job;
+    newer.silencing_at = Some(secs(committed, 10));
+    lab.put_row(&newer).await;
+    assert_eq!(
+        lab.case(BS, Some(cases::REVERT_FAILED)).await,
+        [],
+        "a newer row"
+    );
+
+    let (lab, committed) = failed_revert_lab(JobState::Canceled).await;
+    fabricate_revert(&lab).await;
+    assert_eq!(lab.code(BS).await, [], "a new revert, within its 120 s");
+    lab.at(secs(committed, 120));
+    assert_eq!(
+        lab.case(BS, Some(cases::REVERTING)).await.len(),
+        1,
+        "reverting"
+    );
+}
+
+/// Fabricated: Tenko's scope `k` deleted, as a person's delete leaves its row.
+async fn delete_scope(lab: &Lab, k: usize) {
+    let prefix = lab.prefixes[k];
+    lab.write(|batch| {
+        batch.delete_typed(&SCOPES, &prefix);
+    })
+    .await;
+}
+
+/// The case `revert_failed` with no mirror left ends when a person deletes Tenko's scope,
+/// and only then: a scope that is only off, or one deleted while a mirror is left, keeps it.
+#[tokio::test]
+async fn revert_failed_with_no_mirror_ends_when_the_scope_is_deleted() {
+    for (gone, deleted, stays) in [
+        (true, true, false),
+        (true, false, true),
+        (false, true, true),
+    ] {
+        let what = format!("mirror gone {gone}, scope deleted {deleted}");
+        let (lab, committed) = failed_revert_lab(JobState::RolledBack).await;
+        if gone {
+            fabricate_mirror_gone(&lab, 0).await;
+        }
+        if deleted {
+            delete_scope(&lab, 0).await;
+        }
+        lab.at(secs(committed, 3_600));
+        let found = lab.code(BS).await;
+        if stays {
+            assert_eq!(found.len(), 1, "{what}: {found:?}");
+            assert_eq!(found[0].case, Some(cases::REVERT_FAILED), "{what}");
+        } else {
+            assert_eq!(found, [], "{what}");
+        }
+    }
+}
+
+/// The case `revert_failed` counts every revert job of the scope: one that failed after the
+/// commit is enough beside others; a revert that ended at or before the commit (of an
+/// earlier window) is not one.
+#[tokio::test]
+async fn revert_failed_judges_every_revert_job_of_the_scope() {
+    for ends in [
+        vec![JobState::Failed],
+        vec![JobState::Canceled, JobState::Failed],
+    ] {
+        let lab = Lab::new(Setup::default()).await;
+        let committed = lab.committed().await;
+        lab.disable_scope(0).await;
+        for (n, end) in ends.iter().enumerate() {
+            lab.at(secs(committed, 1 + u64::try_from(n).expect("small")));
+            fabricate_failed_revert(&lab, *end).await;
+        }
+        let case = lab.code(BS).await.first().and_then(|found| found.case);
+        assert_eq!(case, Some(cases::REVERT_FAILED), "{ends:?}");
+    }
+    // A revert of an earlier window: it ended at the commit, not after it.
+    let lab = Lab::new(Setup::default()).await;
+    let committed = lab.committed().await;
+    lab.at(committed);
+    fabricate_failed_revert(&lab, JobState::RolledBack).await;
+    lab.at(secs(committed, 1));
+    lab.disable_scope(0).await;
+    lab.at(secs(committed, 3_600));
+    let found = lab.code(BS).await;
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(
+        found[0].case,
+        Some(cases::SCOPE_OFF),
+        "an earlier window's revert"
+    );
+}
+
 /// Row B7, fabricated (the row written `reverted` directly): case `reverted`, an error from
 /// its `at` + 120 s.
 #[tokio::test]
@@ -2489,8 +2703,8 @@ async fn f8_a_failed_revert_read_fails_the_call() {
     .await;
 }
 
-/// A scope of another VRF switched on inside scope 0's network.
-async fn another_scope_inside(lab: &Lab) {
+/// A scope of another VRF switched on inside scope 0's network; its prefix.
+async fn another_scope_inside(lab: &Lab) -> PrefixId {
     let id = PrefixId::generate();
     let stamp = Stamp::new(lab.clock.now(), lab.admin.principal.clone());
     let n = net(0);
@@ -2527,6 +2741,58 @@ async fn another_scope_inside(lab: &Lab) {
         batch.put_typed(&SCOPES, &id, &scope).expect("scope");
     })
     .await;
+    id
+}
+
+/// A failed revert while another scope answers the network: `overlap`, an error at once, in
+/// place of `revert_failed`, also with the run closed and with no mirror and no scope left.
+/// When the role stops or the other scope is switched off, the state is judged as before.
+#[tokio::test]
+async fn revert_failed_gives_way_to_overlap_while_another_scope_answers() {
+    for (closed, gone) in [(false, false), (true, false), (false, true)] {
+        let what = format!("run closed {closed}, mirror and scope gone {gone}");
+        let (lab, committed) = failed_revert_lab(JobState::RolledBack).await;
+        if closed {
+            lab.close_run().await;
+        }
+        if gone {
+            fabricate_mirror_gone(&lab, 0).await;
+            delete_scope(&lab, 0).await;
+        }
+        let other = another_scope_inside(&lab).await;
+        let found = lab.code(BS).await;
+        assert_eq!(found.len(), 1, "{what}: {found:?}");
+        assert_eq!(found[0].case, Some(cases::OVERLAP), "{what}");
+        assert_eq!(found[0].severity, Some("error"), "{what}");
+        assert_eq!(found[0].silent_since, Some(committed), "{what}");
+
+        // With no mirror and no scope left, nothing but the other scope is left to show.
+        let before = (!gone).then_some(Some(cases::REVERT_FAILED));
+        let stopped = status(false, Revision(u64::MAX), Timestamp::UNIX_EPOCH);
+        lab.set_role(Some(stopped));
+        let case = lab.code(BS).await.first().map(|found| found.case);
+        assert_eq!(case, before, "{what}: the role stopped");
+        lab.set_role(Some(serving()));
+        let (mut scope, _) = (lab.view().await.get_typed(&SCOPES, &other))
+            .expect("read")
+            .expect("the other scope");
+        scope.enabled = false;
+        lab.write(|batch| {
+            batch.put_typed(&SCOPES, &other, &scope).expect("scope");
+        })
+        .await;
+        let case = lab.code(BS).await.first().map(|found| found.case);
+        assert_eq!(case, before, "{what}: the other scope off");
+    }
+
+    // No failed revert and the run closed: the scope off is the person's own.
+    let lab = Lab::new(Setup::default()).await;
+    let committed = lab.committed().await;
+    lab.at(secs(committed, 300));
+    lab.disable_scope(0).await;
+    lab.close_run().await;
+    another_scope_inside(&lab).await;
+    assert_eq!(lab.code(BS).await, []);
 }
 
 /// Row A5: committed, Tenko's own scope off, a scope of another VRF on inside the network,

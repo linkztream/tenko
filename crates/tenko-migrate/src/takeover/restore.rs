@@ -21,7 +21,7 @@ use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
 use tenko_core::{
     Coded as _, CodedError, DelegationId, JobId, MessageKey, MirrorId, ObjectKind, ObjectRef,
-    PrefixId, RequestCtx,
+    PrefixId, RequestCtx, Revision,
     codec::to_cbor,
     dhcp::{codes::SCOPE_NOT_FOUND, tables::SCOPES},
     migrate::{Takeover, TakeoverId, TakeoverState, codes, tables::TAKEOVERS},
@@ -33,11 +33,11 @@ use tenko_ipam::{
     takeover::{default_vrf, open_job_on},
 };
 use tenko_jobs::{
-    JobEngine, JobKind, JobSpec, JobState, StepContext, StepError, StepHandler, StepKind,
+    JobEngine, JobError, JobKind, JobSpec, JobState, StepContext, StepError, StepHandler, StepKind,
     StepOutcome, StepPreview, StepSpec,
     tables::{BY_STATE, JOBS},
 };
-use tenko_store::{KeyRange, ReadConsistency, ReadView, ReadViewExt as _, StoreError};
+use tenko_store::{KeyRange, ReadConsistency, ReadView, ReadViewExt as _, StoreError, WriteBatch};
 
 use super::{
     images::{self, Writer},
@@ -69,7 +69,8 @@ struct Params {}
 pub type Allowed<'a> = dyn Fn(Option<PrefixId>) -> Result<(), CodedError> + Send + Sync + 'a;
 
 /// Submits the restore of the window of the `silencing` takeover record `id`, under the start
-/// lock, so a start or another restore sees it. None when the record is not `silencing`.
+/// lock, so a start or another restore sees it. None when the record is not `silencing`, or
+/// changed before the job was written.
 /// `allowed` judges every scope the job would target before any other answer.
 ///
 /// # Errors
@@ -89,24 +90,39 @@ pub async fn submit(
     let _one = START_LOCK.lock().await;
     let store = |error: StoreError| error.to_coded_error();
     let view = (engine.store().read(ReadConsistency::Linearizable).await).map_err(store)?;
-    let Some(spec) = plan(view.as_ref(), id, allowed).map_err(|error| match error {
-        Refusal::Coded(error) => error,
-        Refusal::Store(error) => store(error),
-    })?
-    else {
+    let Some((spec, revision)) = plan(view.as_ref(), id, allowed).map_err(CodedError::from)? else {
         return Ok(None);
     };
     drop(view);
+    submit_at(engine, cx, spec, id, revision).await
+}
+
+/// Submits `spec` for the takeover record `id` as read at `revision`: the job's own batch
+/// expects the record there. None, and no job, when the record changed since.
+pub(super) async fn submit_at(
+    engine: &JobEngine,
+    cx: &RequestCtx,
+    spec: JobSpec,
+    id: TakeoverId,
+    revision: Revision,
+) -> Result<Option<JobId>, CodedError> {
     // A replayed key would answer another job than this one.
     let cx = RequestCtx {
         idempotency: None,
         ..cx.clone()
     };
-    let job = engine.submit(spec, &cx).await;
-    job.map(Some).map_err(|error| error.to_coded_error())
+    let mut fence = WriteBatch::for_request(&cx);
+    fence.expect_typed(&TAKEOVERS, &id, Some(revision));
+    match engine.submit_with(spec, &cx, fence.into()).await {
+        Ok(job) => Ok(Some(job)),
+        Err(JobError::Store(StoreError::PreconditionFailed(_))) => Ok(None),
+        Err(error) => Err(error.to_coded_error()),
+    }
 }
 
-enum Refusal {
+/// A refusal of the restore or the revert, or a step's failure: the API's coded error, or the
+/// store's.
+pub(super) enum Refusal {
     Coded(CodedError),
     Store(StoreError),
 }
@@ -117,14 +133,33 @@ impl From<StoreError> for Refusal {
     }
 }
 
-/// The spec of the restore of `id`'s window in `view`, or none when `id` is not `silencing`.
+impl From<Refusal> for CodedError {
+    fn from(refusal: Refusal) -> Self {
+        match refusal {
+            Refusal::Coded(error) => error,
+            Refusal::Store(error) => error.to_coded_error(),
+        }
+    }
+}
+
+impl From<Refusal> for StepError {
+    fn from(refusal: Refusal) -> Self {
+        match refusal {
+            Refusal::Coded(error) => Self::Coded(Box::new(error)),
+            Refusal::Store(error) => Self::Store(error),
+        }
+    }
+}
+
+/// The spec of the restore of `id`'s window in `view` and the revision of the record `id`, or
+/// none when it is not `silencing`.
 /// Every scope it would target passes `allowed` before a refusal that names one.
 fn plan(
     view: &dyn ReadView,
     id: TakeoverId,
     allowed: &Allowed<'_>,
-) -> Result<Option<JobSpec>, Refusal> {
-    let Some((row, _)) = view.get_typed(&TAKEOVERS, &id)? else {
+) -> Result<Option<(JobSpec, Revision)>, Refusal> {
+    let Some((row, revision)) = view.get_typed(&TAKEOVERS, &id)? else {
         return Ok(None);
     };
     if row.state != TakeoverState::Silencing {
@@ -182,7 +217,7 @@ fn plan(
     }
     let params = to_cbor(&Params {}).map_err(|error| Refusal::Coded(error.to_coded_error()))?;
     let timeout = std::time::Duration::from_secs(RESTORE_SECS);
-    Ok(Some(JobSpec {
+    let spec = JobSpec {
         kind: JobKind::from_static(RESTORE_JOB),
         title: MessageKey::from_static(TITLE),
         targets,
@@ -196,7 +231,8 @@ fn plan(
         group_limit: None,
         idempotency: None,
         node: None,
-    }))
+    };
+    Ok(Some((spec, revision)))
 }
 
 /// Whether `job` is not final: its record is there and a `jobs.by_state` row of a state not

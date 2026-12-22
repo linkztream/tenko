@@ -46,6 +46,22 @@ fn net(n: usize, k: usize) -> String {
     }
 }
 
+/// Registers the restore's step and the revert's steps over `writer`, the revert's on a node
+/// without a DHCP role.
+fn way_out_steps(engine: &mut JobEngine, writer: &Writer) {
+    engine.register(Arc::new(tenko_migrate::takeover::restore::RestoreStep {
+        writer: writer.clone(),
+    }));
+    let revert = Arc::new(tenko_migrate::takeover::revert::RevertSteps {
+        writer: writer.clone(),
+        role: None,
+        poll: Duration::from_millis(10),
+    });
+    for handler in revert.handlers() {
+        engine.register(handler);
+    }
+}
+
 /// A run of `n` plan scopes whose mirror pushed them, each prepared by its session, with no
 /// window yet: `app` serves the takeover job's steps and the calls, `bare` is the served router
 /// as it is without them.
@@ -110,9 +126,7 @@ impl World {
             engine.register(handler);
         }
         let writer = Writer::new(Arc::clone(&store), zones());
-        engine.register(Arc::new(tenko_migrate::takeover::restore::RestoreStep {
-            writer: writer.clone(),
-        }));
+        way_out_steps(&mut engine, &writer);
         let calls = Arc::new(Silence::new(engine.clone(), Arc::clone(&mirrors), writer));
         let app = (bare.clone())
             .layer(Extension(engine.clone()))
@@ -508,10 +522,11 @@ async fn the_session_prepares_before_the_window_only() {
 }
 
 /// The session does not reach the revert; a person's confirmation that is not the
-/// record's run is refused 400 `confirm`; a valid one answers 501 until the revert is built; no
-/// record answers 404.
+/// record's run is refused 400 `confirm`; a valid one of a `done` record that was never
+/// noticed, so of no window, answers 409 `migrate.takeover.state`, `reason=window`; no record
+/// answers 404.
 #[tokio::test]
-async fn the_revert_shell_checks_the_confirmation_and_answers_501() {
+async fn the_revert_checks_the_confirmation_and_refuses_a_record_of_no_window() {
     let world = World::new(1).await;
     let job = JobId::generate();
     let row = Takeover {
@@ -537,7 +552,7 @@ async fn the_revert_shell_checks_the_confirmation_and_answers_501() {
         })
         .await;
     let path = format!("/migrate/takeovers/{}/revert", row.id);
-    let confirm = |text: &str| json!({ "confirm": text }).to_string();
+    let confirm = |text: &str| json!({ "confirm": text, "expect_state": "done" }).to_string();
     let run = world.run.to_string();
     assert_refused(
         &world.script("POST", &path, Some(&confirm(&run))).await,
@@ -548,8 +563,25 @@ async fn the_revert_shell_checks_the_confirmation_and_answers_501() {
         .await;
     wrong.assert_problem(400, "sys.invalid_request");
     assert_eq!(wrong.body["params"]["field"], "confirm");
-    (world.person("POST", &path, Some(&confirm(&run))).await)
-        .assert_problem(501, "sys.not_implemented");
+    // The confirmation is judged before the state, and the state is required.
+    let both = json!({ "confirm": "another run", "expect_state": "silencing" }).to_string();
+    let wrong = world.person("POST", &path, Some(&both)).await;
+    wrong.assert_problem(400, "sys.invalid_request");
+    assert_eq!(wrong.body["params"]["field"], "confirm");
+    let without = json!({ "confirm": run }).to_string();
+    let wrong = world.person("POST", &path, Some(&without)).await;
+    wrong.assert_problem(400, "sys.invalid_request");
+    assert_eq!(wrong.body["params"]["field"], "expect_state");
+    let other = json!({ "confirm": run, "expect_state": "reverted" }).to_string();
+    let wrong = world.person("POST", &path, Some(&other)).await;
+    wrong.assert_problem(400, "sys.invalid_request");
+    let refused = world.person("POST", &path, Some(&confirm(&run))).await;
+    refused.assert_problem(409, TAKEOVER_STATE);
+    assert_eq!(
+        refused.body["params"]["reason"], "window",
+        "{}",
+        refused.body
+    );
     let none = format!("/migrate/takeovers/{}/revert", JobId::generate());
     let missing = world.person("POST", &none, Some(&confirm(&run))).await;
     missing.assert_problem(404, "migrate.takeover.not_found");
@@ -662,10 +694,21 @@ impl World {
         tenko_core::ObjectRef::from(found.expect("read").expect("a prefix").0)
     }
 
-    /// A person's revert of `row` on `app`.
+    /// A person's revert of `row` on `app`, the state reviewed the one of `row`, or `done`
+    /// for a takeover that ended.
     async fn revert_on(&self, app: &axum::Router, row: &Takeover) -> Reply {
+        let reviewed = match row.state {
+            TakeoverState::Silencing => "silencing",
+            _ => "done",
+        };
+        self.revert_as(app, row, reviewed).await
+    }
+
+    /// A person's revert of `row` on `app` with `expect_state` `reviewed`.
+    async fn revert_as(&self, app: &axum::Router, row: &Takeover, reviewed: &str) -> Reply {
         let path = format!("/migrate/takeovers/{}/revert", row.id);
-        let body = json!({ "confirm": self.run.to_string() }).to_string();
+        let body = json!({ "confirm": self.run.to_string(), "expect_state": reviewed });
+        let body = body.to_string();
         send(
             app,
             from(SCRIPT, "POST", &path, Cookie(&self.admin), Some(&body)),
@@ -981,24 +1024,333 @@ async fn a_person_without_the_right_on_every_scope_of_the_window_is_refused() {
     }
 }
 
-/// Without the DHCP or the DNS module the restore's answer says so: 501 with
-/// `params.reason` `modules`, and nothing starts.
+/// Without the DHCP or the DNS module the answer to a restore or a revert says so: 501 with
+/// `params.reason` `modules`. A takeover that is over answers as it does with them: turning
+/// them on would revert nothing. Nothing starts.
 #[tokio::test]
 async fn without_the_modules_the_answer_names_them() {
     let world = World::new(2).await;
-    let b = record(
-        &world,
-        1,
-        TakeoverState::Silencing,
-        Timestamp::now(),
-        world.run,
-    );
-    world.put_records(&[&b]).await;
     let jobs = world.job_count().await;
-    let reply = world.revert_on(&world.bare, &b).await;
-    reply.assert_problem(501, "sys.not_implemented");
-    assert_eq!(reply.body["params"]["reason"], "modules", "{}", reply.body);
-    let detail = reply.body["detail"].as_str().expect("a detail");
-    assert!(detail.contains("modules are off"), "{detail}");
+    for state in [
+        TakeoverState::Silencing,
+        TakeoverState::Done,
+        TakeoverState::RolledBack,
+        TakeoverState::Reverted,
+    ] {
+        let b = record(&world, 1, state, Timestamp::now(), world.run);
+        world.put_records(&[&b]).await;
+        let reply = world.revert_on(&world.bare, &b).await;
+        let reason = if matches!(state, TakeoverState::Silencing | TakeoverState::Done) {
+            reply.assert_problem(501, "sys.not_implemented");
+            let detail = reply.body["detail"].as_str().expect("a detail");
+            assert!(detail.contains("modules are off"), "{detail}");
+            "modules"
+        } else {
+            reply.assert_problem(409, "migrate.takeover.state");
+            state.as_str()
+        };
+        assert_eq!(reply.body["params"]["reason"], reason, "{}", reply.body);
+    }
     assert_eq!(world.job_count().await, jobs);
+}
+
+impl World {
+    /// A takeover job of scope `k` of two that ended, targeting its prefix: the job of a
+    /// fabricated record.
+    async fn ended(&self, k: usize) -> JobId {
+        let admin = (self.env)
+            .ctx_for(&tenko_core::Credentials::Session(self.admin.clone()))
+            .await
+            .expect("the administrator");
+        let id = self
+            .submit(tenko_core::migrate::jobs::TAKEOVER, &admin)
+            .await;
+        self.engine.cancel(id, &admin).await.expect("cancel");
+        let job = self.engine.drive_once(id).await.expect("driven");
+        assert!(job.state.is_terminal(), "setup: {:?}", job.state);
+        let (mut job, _) = (self.view().await.get_typed(&JOBS, &id))
+            .expect("read")
+            .expect("the job");
+        job.spec.targets = vec![self.prefix(k).await];
+        self.write(|batch| {
+            batch.put_typed(&JOBS, &id, &job).expect("encode");
+        })
+        .await;
+        id
+    }
+
+    /// The fabricated records of a window of two scopes in `state`, each of an ended job.
+    async fn window_in(&self, state: TakeoverState) -> [Takeover; 2] {
+        let at = Timestamp::now();
+        let mut rows = [0, 1].map(|k| record(self, k, state, at, self.run));
+        for (k, row) in rows.iter_mut().enumerate() {
+            row.job = self.ended(k).await;
+            row.id = TakeoverId::for_job(row.job);
+        }
+        self.put_records(&[&rows[0], &rows[1]]).await;
+        rows
+    }
+
+    async fn state_of(&self, row: &Takeover) -> TakeoverState {
+        let found = self.view().await.get_typed(&TAKEOVERS, &row.id);
+        found.expect("read").expect("the record").0.state
+    }
+}
+
+/// A request whose `expect_state` is the other state starts nothing: 409
+/// `migrate.takeover.state`, `reason=moved`, `row_state` the state that holds. A record that
+/// ended answers so whatever was reviewed.
+#[tokio::test]
+async fn a_request_decided_on_another_state_starts_nothing() {
+    for (state, reviewed, reason, row_state) in [
+        (TakeoverState::Done, "silencing", "moved", Some("done")),
+        (TakeoverState::Silencing, "done", "moved", Some("silencing")),
+        (TakeoverState::Reverted, "silencing", "reverted", None),
+        (TakeoverState::Reverted, "done", "reverted", None),
+        (TakeoverState::RolledBack, "silencing", "rolled_back", None),
+        (TakeoverState::RolledBack, "done", "rolled_back", None),
+    ] {
+        let what = format!("{state:?} reviewed as {reviewed}");
+        let world = World::new(2).await;
+        let [a, _] = world.window_in(state).await;
+        let (jobs, revision) = (world.job_count().await, world.view().await.revision());
+        let reply = world.revert_as(&world.app, &a, reviewed).await;
+        reply.assert_problem(409, TAKEOVER_STATE);
+        let params = &reply.body["params"];
+        assert_eq!(params["reason"], reason, "{what}: {}", reply.body);
+        assert_eq!(params["row_state"].as_str(), row_state, "{what}");
+        assert_eq!(world.job_count().await, jobs, "{what}: no job");
+        assert_eq!(world.view().await.revision(), revision, "{what}");
+    }
+}
+
+/// The revert of a `done` record starts one revert job for its window, whose targets are
+/// every target of the window's jobs; driven, it marks the window `reverted`. A second
+/// request answers 409 `migrate.takeover.state`, `reason=reverted`, and starts nothing.
+#[tokio::test]
+async fn a_done_record_starts_one_revert_job_for_its_window() {
+    let world = World::new(2).await;
+    let [a, b] = world.window_in(TakeoverState::Done).await;
+    let reply = world.revert_on(&world.app, &a).await;
+    reply.assert_status(202);
+    let id: JobId = (reply.body["job"].as_str().expect("a job").parse()).expect("a job id");
+    let job = world.engine.drive_once(id).await.expect("driven");
+    assert_eq!(job.spec.kind.as_str(), "migrate.takeover.revert");
+    assert_eq!(
+        job.spec.targets,
+        [world.prefix(0).await, world.prefix(1).await]
+    );
+    assert_eq!(
+        job.state,
+        tenko_jobs::JobState::Succeeded,
+        "{:?}",
+        job.error
+    );
+    for row in [&a, &b] {
+        assert_eq!(world.state_of(row).await, TakeoverState::Reverted);
+    }
+    let jobs = world.job_count().await;
+    let reply = world.revert_on(&world.app, &b).await;
+    reply.assert_problem(409, TAKEOVER_STATE);
+    assert_eq!(reply.body["params"]["reason"], "reverted", "{}", reply.body);
+    assert_eq!(world.job_count().await, jobs, "no job");
+}
+
+/// A person with `dhcp.write` on scope A only reverts A's `done` record: 403 as for a scope
+/// without rights, nothing written, nothing of scope B named, also when B's prefix was renumbered
+/// or an open job holds B; with the right on B the clean window's request is accepted, and the
+/// other two answer their 409.
+#[tokio::test]
+async fn a_revert_needs_the_right_on_every_scope_of_the_window() {
+    for case in ["clean", "renumbered", "held"] {
+        let denied = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let held = Arc::clone(&denied);
+        let world = World::over(2, move |inner| {
+            Arc::new(Narrowed {
+                inner,
+                denied: held,
+            })
+        })
+        .await;
+        let [a, b] = world.window_in(TakeoverState::Done).await;
+        let prefix_b = world.prefix(1).await;
+        let scope_b = tenko_core::ObjectRef::new(tenko_core::ObjectKind::DhcpScope, prefix_b.id);
+        (denied
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner))
+        .push(scope_b);
+        let mut named = vec![
+            b.scope.to_string(),
+            b.job.to_string(),
+            prefix_b.id.to_string(),
+        ];
+        match case {
+            "renumbered" => world.renumber(prefix_b).await,
+            "held" => named.push(world.hold(prefix_b).await.to_string()),
+            _ => {}
+        }
+        let (jobs, revision) = (world.job_count().await, world.view().await.revision());
+        // Without the right on the record's own scope the state reviewed is not judged.
+        let own = world.revert_as(&world.app, &b, "silencing").await;
+        own.assert_problem(403, "auth.out_of_scope");
+        let reply = world.revert_on(&world.app, &a).await;
+        reply.assert_problem(403, "auth.out_of_scope");
+        assert_eq!(world.job_count().await, jobs, "{case}: no job");
+        assert_eq!(
+            world.view().await.revision(),
+            revision,
+            "{case}: nothing written"
+        );
+        let text = reply.body.to_string();
+        for named in &named {
+            assert!(!text.contains(named), "{case}: {named} in {text}");
+        }
+        // The control: without the denial the same window answers as it is.
+        (denied
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner))
+        .clear();
+        let reply = world.revert_on(&world.app, &a).await;
+        match case {
+            "renumbered" => {
+                reply.assert_problem(409, TAKEOVER_STATE);
+                assert_eq!(
+                    reply.body["params"]["reason"], "renumbered",
+                    "{}",
+                    reply.body
+                );
+            }
+            "held" => {
+                reply.assert_problem(409, "migrate.takeover.running");
+                assert_eq!(reply.body["params"]["reason"], "job", "{}", reply.body);
+            }
+            _ => {
+                reply.assert_status(202);
+            }
+        }
+    }
+}
+
+impl World {
+    /// Fabricated: `prefix` moved to `203.0.113.0/24` while its takeover is `done`.
+    async fn renumber(&self, prefix: tenko_core::ObjectRef) {
+        use tenko_ipam::tables::{PREFIX_CIDRS, PREFIXES};
+        let id = tenko_core::PrefixId::from_uuid(prefix.id);
+        let (mut row, _) = (self.view().await.get_typed(&PREFIXES, &id))
+            .expect("read")
+            .expect("the prefix");
+        let old = row.cidr;
+        row.cidr = "203.0.113.0/24".parse().expect("a network");
+        self.write(|batch| {
+            batch.put_typed(&PREFIXES, &id, &row).expect("encode");
+            batch.delete_typed(&PREFIX_CIDRS, &(row.vrf, old));
+            (batch.put_typed(&PREFIX_CIDRS, &(row.vrf, row.cidr), &id)).expect("encode");
+        })
+        .await;
+    }
+
+    /// Fabricated: an open restore job that targets `prefix`, with its target index row.
+    async fn hold(&self, prefix: tenko_core::ObjectRef) -> JobId {
+        let admin = (self.env)
+            .ctx_for(&tenko_core::Credentials::Session(self.admin.clone()))
+            .await
+            .expect("the administrator");
+        let job = self
+            .submit(tenko_core::migrate::jobs::RESTORE, &admin)
+            .await;
+        let (mut open, _) = (self.view().await.get_typed(&JOBS, &job))
+            .expect("read")
+            .expect("the job");
+        open.spec.targets = vec![prefix];
+        self.write(|batch| {
+            batch.put_typed(&JOBS, &job, &open).expect("encode");
+            let target = (prefix, job);
+            (batch.put_typed(&tenko_jobs::tables::BY_TARGET, &target, &())).expect("encode");
+        })
+        .await;
+        job
+    }
+}
+
+/// Fabricated: the server's authorizer, telling when the route has judged the record's own
+/// scope, after its read of the record and before the start lock.
+struct Told {
+    inner: Arc<dyn tenko_core::Authorizer>,
+    judged: Arc<tokio::sync::Notify>,
+}
+
+impl tenko_core::Authorizer for Told {
+    fn check(
+        &self,
+        principal: &Principal,
+        action: tenko_core::Action,
+        object: &tenko_core::ObjectRef,
+    ) -> Result<(), tenko_core::Denied> {
+        if object.kind == tenko_core::ObjectKind::DhcpScope {
+            self.judged.notify_one();
+        }
+        self.inner.check(principal, action, object)
+    }
+
+    fn scope(
+        &self,
+        principal: &Principal,
+        action: tenko_core::Action,
+        kind: tenko_core::ObjectKind,
+    ) -> tenko_core::ScopeFilter {
+        self.inner.scope(principal, action, kind)
+    }
+}
+
+/// A request that read the record `silencing`, whose window commits before the request gets
+/// the start lock: 409 `migrate.takeover.state`, `reason=moved`; whose window rolls back: as the
+/// revert of a rolled back takeover, `reason=rolled_back`; whose window is reverted by then:
+/// `reason=reverted`. No job starts.
+#[tokio::test]
+async fn a_request_decided_on_a_silencing_record_never_reverts_the_committed_window() {
+    for (now, reason) in [
+        (TakeoverState::Done, "moved"),
+        (TakeoverState::RolledBack, "rolled_back"),
+        (TakeoverState::Reverted, "reverted"),
+    ] {
+        decided_on_silencing(now, reason).await;
+    }
+}
+
+/// [`a_request_decided_on_a_silencing_record_never_reverts_the_committed_window`]: the window
+/// moves to `now` while the request waits for the start lock.
+async fn decided_on_silencing(now: TakeoverState, reason: &str) {
+    let judged = Arc::new(tokio::sync::Notify::new());
+    let told = Arc::clone(&judged);
+    let world = World::over(2, move |inner| {
+        Arc::new(Told {
+            inner,
+            judged: told,
+        })
+    })
+    .await;
+    let rows = world.window_in(TakeoverState::Silencing).await;
+    let world = Arc::new(world);
+    let start = tenko_migrate::takeover::start::START_LOCK.lock().await;
+    // The setup judged no scope: the permit awaited below is the request's.
+    assert!(!std::pin::pin!(judged.notified()).enable());
+    let request = tokio::spawn({
+        let (world, row) = (Arc::clone(&world), rows[0].clone());
+        async move { world.revert_on(&world.app, &row).await }
+    });
+    judged.notified().await;
+    // The window commits or rolls back while the request waits for the lock.
+    let mut moved = rows.clone();
+    for row in &mut moved {
+        row.state = now;
+    }
+    world.put_records(&[&moved[0], &moved[1]]).await;
+    let jobs = world.job_count().await;
+    drop(start);
+    let reply = request.await.expect("joined");
+    reply.assert_problem(409, TAKEOVER_STATE);
+    assert_eq!(reply.body["params"]["reason"], reason, "{}", reply.body);
+    let row_state = (now == TakeoverState::Done).then_some("done");
+    assert_eq!(reply.body["params"]["row_state"].as_str(), row_state);
+    assert_eq!(world.job_count().await, jobs, "{reason}: no job");
 }

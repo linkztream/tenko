@@ -247,7 +247,7 @@ fn checked(view: &dyn ReadView, input: &CheckInput<'_>) -> Result<Checked, Mirro
     }
     let served = tenko_ipam::takeover::served(view)?;
     if !tenko_ipam::takeover::answering(&served, input.scope, Some(prefix), true).is_empty() {
-        let detail = tenko_ipam::takeover::answered_detail(input.scope);
+        let detail = tenko_ipam::takeover::answered_detail(input.scope, "run the takeover");
         let refusal = ConfigError::new(codes::TAKEOVER_SCOPE_ENABLED, 409, detail);
         return Err(refusal.param("item", cidr.to_string()).into());
     }

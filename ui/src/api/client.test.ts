@@ -261,6 +261,18 @@ describe("problem details", () => {
     expect(held("something_new")).toBe("A DHCP takeover holds this change. Open the run to see its jobs.");
   });
 
+  it("says why a takeover's revert is refused with no mirror left, or while another scope answers", () => {
+    const refused = (code: string, params: Record<string, string>) => errorMessage(new ApiError({ status: 409, code, title: "Conflict", detail: "", params }));
+    const gone = refused("migrate.takeover.state", { reason: "no_mirror", scope: "192.0.2.0/24" });
+    expect(gone).toContain("no longer knows the Windows server of the scope 192.0.2.0/24");
+    expect(gone).toContain("Go back by hand");
+    // The takeover's own steps name the network in `item`, the revert in `scope`.
+    for (const name of ["scope", "item"]) {
+      const answered = refused("migrate.takeover.scope_enabled", { [name]: "192.0.2.0/24" });
+      expect(answered).toContain("leave the network's own scope as it is");
+    }
+  });
+
   it("falls back to the English title for codes without a translation, and to generic words", async () => {
     expect(errorMessage(new ApiError({ status: 409, code: "ipam.some.new_code", title: "Server title", detail: "" }))).toBe("Server title");
     expect(errorMessage(new ApiError({ status: 503, code: "x.y", title: "", detail: "" }))).toBe(

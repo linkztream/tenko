@@ -655,8 +655,10 @@ pub mod codes {
     /// No push showed the source's scope inactive within the wait (409). Params: `scope`,
     /// `waited`.
     pub const TAKEOVER_WAIT_TIMEOUT: &str = "migrate.takeover.wait_timeout";
-    /// Tenko's scope is enabled, so a prepare or a takeover cannot run, or someone else
-    /// changed it, so a run's session does not remove it (409). Params: `item`.
+    /// Tenko's scope is enabled, or another Tenko scope answers the network, so a prepare or a
+    /// takeover cannot run, or someone else changed the scope, so a run's session does not
+    /// remove it (409). Params: `item`. Another Tenko scope answers a network of a committed
+    /// window, so its revert cannot run (409). Params: `scope`.
     pub const TAKEOVER_SCOPE_ENABLED: &str = "migrate.takeover.scope_enabled";
     /// A takeover holds the object, so a person's change or a start is refused (409). Params:
     /// `reason` (`job`: an open takeover, revert or restore job targets it; `silencing`,

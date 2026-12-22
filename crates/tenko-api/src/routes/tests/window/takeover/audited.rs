@@ -9,13 +9,17 @@ use std::collections::BTreeSet;
 
 use tenko_core::{
     DelegationId,
-    audit::{AuditDraft, AuditRecord},
+    audit::{AuditAction, AuditDraft, AuditRecord},
     dhcp::audit::SCOPE_REVERT,
-    migrate::{audit, jobs::RESTORE},
+    migrate::{
+        audit,
+        jobs::{RESTORE, TAKEOVER},
+    },
 };
 
 use super::{
     restore::{Failed, failed, revert},
+    revert::{submitted, wire},
     *,
 };
 
@@ -48,8 +52,9 @@ async fn adopted(lab: &Lab) -> Vec<JobId> {
     jobs
 }
 
-/// A run to its commit.
-async fn committed() -> Lab {
+/// A run to its commit. A person starts the revert of its window and cancels it before its
+/// first step, then reverts the window.
+async fn reverted() -> Lab {
     let lab = lab().await;
     let jobs = adopted(&lab).await;
     lab.script_op("notice", None).await.assert_status(200);
@@ -57,10 +62,19 @@ async fn committed() -> Lab {
     push_lease(&lab, false).await;
     let silence = lab.script_op("silence", Some("{}")).await;
     silence.assert_status(200);
-    // The revert of a committed window is not built. Once it answers 202, drive its job here:
-    // its records are records of the run, and the walk below judges them.
-    let reply = revert(&lab, jobs[0]).await;
-    reply.assert_problem(501, "sys.not_implemented");
+
+    wire(&lab);
+    for end in [JobState::Canceled, JobState::Succeeded] {
+        let reply = revert(&lab, jobs[0]).await;
+        let id = submitted(&lab, &reply).await;
+        if end == JobState::Canceled {
+            let cancel = format!("/jobs/{id}/cancel");
+            let cancel = lab.run.person("POST", &cancel, None).await;
+            cancel.assert_status(202);
+        }
+        let job = lab.engine.drive_once(id).await.expect("driven");
+        assert_eq!(job.state, end, "{:?}", job.error);
+    }
     lab
 }
 
@@ -158,6 +172,7 @@ fn excepted(lab: &Lab, record: &AuditRecord) -> bool {
         let id: tenko_core::MirrorId = lab.run.mirrors[0].0.parse().expect("an id");
         objects.contains(&ObjectRef::from(id))
     };
+    let kind = details.context.get("kind").map(String::as_str);
     match action.as_str() {
         // The mirror's own token: they name the mirror, whose create record names the run.
         "migrate.mirror.push" | "migrate.mirror.update" | "migrate.mirror.refuse" => {
@@ -165,11 +180,12 @@ fn excepted(lab: &Lab, record: &AuditRecord) -> bool {
         }
         // A person's acknowledgment names the mirror too.
         "migrate.mirror.losses_ack" => of_mirror(),
-        // The job engine's own records of a restore job, which a person submits outside the
-        // run's session: they name that job and its targets, and no record ties it to the run
-        // (`migrate.takeover.restore` names the run and the window's job).
-        "jobs.job.submit" | "jobs.job.start" | "jobs.job.complete" => {
-            details.context.get("kind").map(String::as_str) == Some(RESTORE)
+        // The job engine's own records of a restore or revert job, which a person submits
+        // outside the run's session: they name that job and its targets, and no record ties it
+        // to the run (`migrate.takeover.restore` names the run and the window's job,
+        // `dhcp.scope.revert` the run and the scope).
+        engine if engine.starts_with("jobs.job.") || engine.starts_with("jobs.step.") => {
+            matches!(kind, Some(RESTORE | REVERT))
         }
         // A script's request for a sitting, before a person ties it to the run: nobody's yet.
         "auth.approval.request" => record.principal.user().is_none(),
@@ -216,15 +232,21 @@ async fn a_personal_token_starts_no_takeover_notice_or_silence() {
     silence.assert_status(200);
 }
 
-/// C24: every record after a run's create names the run, over a run to the commit, one that
-/// rolled back, lost its sitting and was closed, and one restored after a failed rollback.
+/// C24: every record after a run's create names the run, over a run committed and then
+/// reverted, after a first revert was canceled, one that rolled back, lost its sitting and was
+/// closed, and one restored after a failed rollback.
 #[tokio::test]
 async fn every_audited_action_of_a_run_names_the_run() {
     // Each run with the records it is there for, written by another than the run's session.
     let runs = [
         (
-            committed().await,
-            &["migrate.run.window", "migrate.takeover.adopt"][..],
+            reverted().await,
+            &[
+                "migrate.run.window",
+                "migrate.takeover.adopt",
+                "dhcp.scope.revert",
+                "jobs.job.cancel",
+            ][..],
         ),
         (
             rolled_back().await,
@@ -248,14 +270,25 @@ async fn every_audited_action_of_a_run_names_the_run() {
     }
     assert_eq!(left_out, BTreeSet::new(), "records without the run");
 
-    // The walk judges a record it was not told of. Fabricated: a scope's revert by a job.
+    // The walk judges a record that leaves the run out. Fabricated: a scope's revert by a job,
+    // a record of the revert job that is not one of the engine's own, and an engine record of
+    // the window's own job.
+    let unknown = AuditAction::from_static("jobs.other.start");
+    let engine = AuditAction::from_static("jobs.job.fail");
     let lab = &runs[0].0;
     let mut batch = WriteBatch::new(Principal::system(SystemComponent::Jobs), Timestamp::now());
     let scope = ObjectRef::from(lab.prefixes[0]);
     batch.audit(AuditDraft::success(SCOPE_REVERT, vec![scope]));
+    batch.audit(AuditDraft::success(unknown.clone(), vec![scope]).with_context("kind", REVERT));
+    let window = AuditDraft::success(engine.clone(), vec![scope]);
+    batch.audit(window.with_context("kind", TAKEOVER));
     lab.run.env.store.propose(batch).await.expect("commit");
     assert_eq!(
         unnamed(lab).await,
-        BTreeSet::from([SCOPE_REVERT.to_string()])
+        BTreeSet::from([
+            SCOPE_REVERT.to_string(),
+            engine.to_string(),
+            unknown.to_string()
+        ])
     );
 }

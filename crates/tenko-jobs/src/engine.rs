@@ -132,6 +132,7 @@ impl Inner {
 
     pub fn handler_info(&self, kind: &StepKind) -> Option<HandlerInfo> {
         self.handler(kind).map(|handler| HandlerInfo {
+            all_or_nothing: handler.all_or_nothing(),
             idempotent: handler.idempotent(),
         })
     }
@@ -688,8 +689,9 @@ impl JobEngine {
     ///
     /// # Errors
     ///
-    /// Returns `jobs.spec.inline_one_step` (400) for a spec without exactly one step, the
-    /// step's error as [`JobError::Step`], or [`JobError::Store`].
+    /// Returns `jobs.spec.inline_one_step` (400) for a spec without exactly one step,
+    /// `jobs.spec.inline_all_or_nothing` (400) for a step that is all or nothing, the step's
+    /// error as [`JobError::Step`], or [`JobError::Store`].
     pub async fn run_inline(&self, spec: JobSpec, cx: &RequestCtx) -> Result<Job, JobError> {
         self.validate(&spec)?;
         if spec.steps.len() != 1 {
@@ -697,6 +699,16 @@ impl JobEngine {
                 "jobs.spec.inline_one_step",
                 400,
                 "an inline job has exactly one step",
+            ));
+        }
+        // Its write would commit with the request, also after the job's deadline.
+        if (spec.steps.iter()).any(|step| {
+            (self.inner.handler_info(&step.kind)).is_some_and(|info| info.all_or_nothing)
+        }) {
+            return Err(invalid(
+                "jobs.spec.inline_all_or_nothing",
+                400,
+                "an inline job's step cannot be all or nothing",
             ));
         }
         let key = idempotency_key(&spec, cx);

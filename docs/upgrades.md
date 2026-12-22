@@ -448,7 +448,17 @@ counts as an open window: revert it and let its restore job succeed before a dow
 **Do not downgrade while a restore job is open either.** A release from before the restore
 job has no handler for its step and does not count the job as a hold, so a person can change
 the scope and its zones while the takeover is half restored. Each restore batch is atomic,
-and a new revert after the upgrade goes on from the images that are left. The fields that came with the state are serde defaults and need no format. The fixture tests in `crates/tenko-core/src/migrate.rs` check both halves.
+and a new revert after the upgrade goes on from the images that are left.
+**Nor while a revert job is open** (kind `migrate.takeover.revert`): let it end, or cancel it,
+first. A release from before the revert has no handler for its steps, so the job fails there.
+When its first step was done, the scopes are off, and the undo waits for a person on the Jobs
+page; until then the job holds the scopes. **After a revert that failed or was canceled** and
+left the scopes off, revert again until it succeeds, or switch the scopes on while every
+binding of their Windows servers is off, before a downgrade: an older release does not know
+the case `revert_failed`, and once the run is closed it raises no finding for a scope that no
+server answers. Nothing is needed when Windows serves the network, the scopes are deleted in
+Tenko and the run is closed. The fields that came with the state are serde defaults and need no
+format. The fixture tests in `crates/tenko-core/src/migrate.rs` check both halves.
 
 ### 4.2 What a format change consists of
 
@@ -1368,6 +1378,7 @@ the same on every platform:
   nothing then: complete its manual undo steps on the Jobs page, or with
   `POST /api/v1/jobs/{id}/steps/{index}/complete`. An install from the UI refuses while one is open (section 8.4);
   this procedure, a package and the Windows installer do not check, so the order is yours.
+  After a revert that failed or was canceled, do what section 4.1 says before a downgrade.
 
 ### 7.2 What to back up
 

@@ -16,7 +16,7 @@
 use std::collections::BTreeMap;
 
 use tenko_core::{
-    Credentials, JobId, ObjectRef, PrefixId, RequestCtx, UserId,
+    Authorizer, Credentials, JobId, ObjectRef, PrefixId, RequestCtx, UserId,
     migrate::{
         Takeover, TakeoverCounts, TakeoverId, TakeoverState,
         jobs::{REVERT, TAKEOVER},
@@ -151,9 +151,29 @@ struct Served {
     silence: Option<Arc<Silence>>,
 }
 
+/// Puts a test's own part around the server's.
+type Wrap<T> = Box<dyn FnOnce(Arc<T>) -> Arc<T>>;
+
+/// What a test puts between the served router and its authorizer, and between its job engine
+/// and the store; by default nothing.
+struct Seams {
+    authorizer: Wrap<dyn Authorizer>,
+    jobs: Wrap<dyn Store>,
+}
+
+impl Default for Seams {
+    fn default() -> Self {
+        Self {
+            authorizer: Box::new(|inner| inner),
+            jobs: Box::new(|inner| inner),
+        }
+    }
+}
+
 /// The served router of [`served`], with the zone service, the mirror service on `clock`, the
-/// job engine (with the takeover's handlers when wired) and, when wired, the silence calls.
-async fn served_with(wiring: Wiring, clock: &MockClock) -> Served {
+/// job engine (with the takeover's handlers when wired) and, when wired, the silence calls,
+/// its authorizer and the engine's store through `seams`.
+async fn served_with(wiring: Wiring, clock: &MockClock, seams: Seams) -> Served {
     use tenko_cluster::ca::{TlsMode, TlsPolicy, TlsService};
     let env = TestEnv::new().await;
     env.clock.set(Timestamp::now());
@@ -168,7 +188,7 @@ async fn served_with(wiring: Wiring, clock: &MockClock) -> Served {
     );
     let zones = ZoneService::with_direct_jobs(Arc::clone(&store), None, ZoneConfig::default());
     let mut engine = JobEngine::with_clock(
-        Arc::clone(&store),
+        (seams.jobs)(Arc::clone(&store)),
         EngineConfig::default(),
         Arc::new(clock.clone()),
     );
@@ -195,7 +215,7 @@ async fn served_with(wiring: Wiring, clock: &MockClock) -> Served {
     let mut state = crate::state::AppState::new(env.store.clone());
     let authenticator: Arc<dyn tenko_core::Authenticator> = env.service.clone();
     state.auth = Some(authenticator);
-    state.authorizer = Some(env.service.authorizer());
+    state.authorizer = Some((seams.authorizer)(env.service.authorizer()));
     let http = crate::middleware::HttpConfig {
         rate_limit: crate::middleware::RateLimitConfig {
             enabled: false,
@@ -236,6 +256,16 @@ async fn served_with(wiring: Wiring, clock: &MockClock) -> Served {
 /// The window of a run whose plan `edit` changed, its server wired by `wiring`, built to
 /// `stage`.
 async fn lab_with(wiring: Wiring, stage: Stage, edit: impl FnOnce(&mut Value)) -> Lab {
+    lab_over(wiring, stage, Seams::default(), edit).await
+}
+
+/// [`lab_with`], its server built through `seams`.
+async fn lab_over(
+    wiring: Wiring,
+    stage: Stage,
+    seams: Seams,
+    edit: impl FnOnce(&mut Value),
+) -> Lab {
     let clock = MockClock::new(Timestamp::now());
     let Served {
         env,
@@ -244,7 +274,7 @@ async fn lab_with(wiring: Wiring, stage: Stage, edit: impl FnOnce(&mut Value)) -
         engine,
         service,
         silence,
-    } = served_with(wiring, &clock).await;
+    } = served_with(wiring, &clock, seams).await;
     let mut plan = tenko_auth::testing::approval::plan();
     (plan["dhcp_servers"].as_array_mut().expect("servers")).truncate(1);
     plan["scopes"] = json!(SCOPES);
@@ -1381,7 +1411,7 @@ async fn done_row(lab: &Lab) -> TakeoverId {
 async fn a_session_cannot_revert() {
     let lab = lab().await;
     let id = done_row(&lab).await;
-    let body = json!({ "confirm": lab.run.run }).to_string();
+    let body = json!({ "confirm": lab.run.run, "expect_state": "done" }).to_string();
     let reply = (lab.run.script(
         "POST",
         &format!("/migrate/takeovers/{id}/revert"),
@@ -1421,7 +1451,7 @@ async fn a_viewer_cannot_revert() {
     .await;
     signed.assert_status(200);
     let viewer = signed.session_secret();
-    let body = json!({ "confirm": lab.run.run }).to_string();
+    let body = json!({ "confirm": lab.run.run, "expect_state": "done" }).to_string();
     let path = format!("/migrate/takeovers/{id}/revert");
     let reply = send(
         &lab.run.app,
@@ -1438,9 +1468,9 @@ async fn a_revert_confirmed_with_anything_but_the_rows_run_is_refused() {
     let id = done_row(&lab).await;
     let path = format!("/migrate/takeovers/{id}/revert");
     for body in [
-        json!({ "confirm": tenko_core::DelegationId::generate() }),
-        json!({ "confirm": "" }),
-        json!({}),
+        json!({ "confirm": tenko_core::DelegationId::generate(), "expect_state": "done" }),
+        json!({ "confirm": "", "expect_state": "done" }),
+        json!({ "expect_state": "done" }),
     ] {
         let reply = lab.run.person("POST", &path, Some(&body.to_string())).await;
         reply.assert_problem(400, "sys.invalid_request");
@@ -1448,16 +1478,18 @@ async fn a_revert_confirmed_with_anything_but_the_rows_run_is_refused() {
     }
 }
 
-/// A valid revert answers 501 until the revert is built, and writes nothing.
+/// A valid revert of a `done` row that was never noticed, so of no window, is refused 409
+/// `migrate.takeover.state`, `reason=window`, and writes nothing.
 #[tokio::test]
-async fn a_valid_revert_answers_501_and_writes_nothing() {
+async fn a_valid_revert_of_a_row_of_no_window_is_refused_and_writes_nothing() {
     let lab = lab().await;
     let id = done_row(&lab).await;
     let revision = lab.run.env.store.status().revision;
-    let body = json!({ "confirm": lab.run.run }).to_string();
+    let body = json!({ "confirm": lab.run.run, "expect_state": "done" }).to_string();
     let path = format!("/migrate/takeovers/{id}/revert");
     let reply = lab.run.person("POST", &path, Some(&body)).await;
-    reply.assert_problem(501, "sys.not_implemented");
+    reply.assert_problem(409, "migrate.takeover.state");
+    assert_eq!(reply.body["params"]["reason"], "window", "{}", reply.text);
     assert_eq!(lab.run.env.store.status().revision, revision);
 }
 
@@ -1645,3 +1677,4 @@ impl Ready {
 mod audited;
 mod reads;
 mod restore;
+mod revert;

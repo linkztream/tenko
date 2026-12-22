@@ -10,6 +10,7 @@
 //! | the store refuses (507, storage) the restore's write k, k = 0..4 | drive, then submit again and drive | the job rolled back with the store's code, a record not reached still `silencing`; the second job restores the rest |
 //! | the process dies just before write k (= just after write k-1), and after the last | restart, drive | the step runs again; every batch once, each record `rolled_back` once, data as before |
 //! | two submits at once | both | one job; the other 409 `migrate.takeover.running`, `reason=job`, the job |
+//! | the record written between the submit's read and its batch | submit; submit again | no job; one job |
 //! | a restore that succeeded | submit again; the step again | none; nothing written |
 //! | every batch refused with `NoQuorum` | drive, clock past the step's timeout | rolled back, records `silencing`; a new submit restores |
 //! | a person deleted the forward or the reverse zone | drive | succeeded; the zone's images dropped, its names listed as left and the zone named in the audit, the rest restored |
@@ -298,6 +299,34 @@ async fn of_two_submits_at_once_one_starts_the_job_and_the_other_is_refused() {
         Some("job")
     );
     assert_eq!(refused.params.get("job"), Some(&job.to_string()));
+}
+
+/// The record written (fabricated: as it is) between the submit's read and the job's batch: the
+/// batch is refused and no job starts; the next submit starts one.
+#[tokio::test]
+async fn a_record_written_before_the_jobs_batch_starts_no_restore() {
+    let (lab, _) = failed().await;
+    let engine = lab.engine_over(Arc::clone(&lab.probe) as Arc<dyn Store>, &lab.service);
+    let id = TakeoverId::for_job(lab.jobs[1]);
+    let (row, _) = (lab.view().await.get_typed(&TAKEOVERS, &id))
+        .expect("read")
+        .expect("the record");
+    let jobs = lab.scan(std::slice::from_ref(JOBS.name())).await;
+    let mut batch = WriteBatch::for_request(&lab.cx());
+    batch.put_typed(&TAKEOVERS, &id, &row).expect("encode");
+    let store = lab.store.clone();
+    lab.probe.before_next(Box::pin(async move {
+        store.propose(batch).await.expect("another write");
+    }));
+    let refused = restore::submit(&engine, &lab.cx(), id, &|_| Ok(())).await;
+    assert_eq!(refused.expect("answered"), None);
+    assert_eq!(
+        lab.scan(std::slice::from_ref(JOBS.name())).await,
+        jobs,
+        "no job"
+    );
+    let started = restore::submit(&engine, &lab.cx(), id, &|_| Ok(())).await;
+    assert!(started.expect("submitted").is_some());
 }
 
 #[tokio::test]

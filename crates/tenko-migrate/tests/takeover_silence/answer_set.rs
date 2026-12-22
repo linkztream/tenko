@@ -11,7 +11,7 @@
 //! | the /24 or /25 with the scope off, or the network deleted; a DHCPv6 network on; a network beside it on; none | silence | committed |
 
 #[path = "../other_vrf/mod.rs"]
-mod other_vrf;
+pub(super) mod other_vrf;
 
 use other_vrf::{Other, Seed, V6, assert_refusal, disjoint, overlapping, stage};
 
@@ -27,7 +27,7 @@ async fn noticed() -> Lab {
 }
 
 impl Lab {
-    async fn put_other(&self, cidr: IpNet, seed: Seed) -> Other {
+    pub(super) async fn put_other(&self, cidr: IpNet, seed: Seed) -> Other {
         let stamp = Stamp::new(self.clock.now(), self.admin.principal.clone());
         let mut batch = WriteBatch::for_request(&self.admin);
         let other = stage(&mut batch, cidr, seed, &stamp);

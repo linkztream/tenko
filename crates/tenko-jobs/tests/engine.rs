@@ -308,6 +308,23 @@ async fn inline_jobs_have_exactly_one_step() {
     );
 }
 
+/// An all-or-nothing step's write would commit with the request after the job's deadline.
+#[tokio::test]
+async fn an_inline_job_refuses_an_all_or_nothing_step() {
+    let whole = Scripted::new("jobs.test.whole").all_or_nothing(true);
+    let t = engine_with(&[&whole]);
+    let error = t
+        .engine
+        .run_inline(spec(vec![step(&whole.kind())]), &t.ctx())
+        .await
+        .expect_err("all or nothing");
+    assert_eq!(
+        tenko_core::Coded::to_coded_error(&error).code,
+        "jobs.spec.inline_all_or_nothing"
+    );
+    assert_eq!(whole.executions(), 0, "the step never ran");
+}
+
 #[tokio::test]
 async fn an_inline_replay_returns_the_first_job() {
     let write = Scripted::new("jobs.test.write").staging(host_write);

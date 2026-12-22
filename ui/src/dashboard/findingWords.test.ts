@@ -208,6 +208,13 @@ describe("findingEvidence", () => {
     expect(findingEvidence(gone).text).toMatch(/^Tenko does not serve the scope, and it is not proven that Windows answers it/);
     expect(findingEvidence(gone).text).toContain("after the takeover committed at 2026-10-09T12:00:00Z");
     expect(findingEvidence(gone).text).toMatch(/ none\.$/);
+    // One text whether a mirror is left or not: a finding groups scopes, so it names both ways out.
+    const text = (rest: string) =>
+      `Tenko does not serve the scope, or cannot read whether it does, and it is not proven that Windows answers it, after the takeover committed at 2026-10-09T12:00:00Z: a revert failed. Run the revert again. If it is refused because no mirror is left, choose one server: either go back by hand as the takeover document says, then delete this scope in Tenko, or keep Windows stopped and make Tenko serve the scope: switch it on, with Tenko's DHCP role running and a relay or direct entry of [dhcp] listen with an IPv4 address listening on this node. Pushes: ${rest}.`;
+    const failed = finding({ kind: "health", source: "health", code: "migrate.takeover.both_silent", params: { case: "revert_failed", silent_since: "2026-10-09T12:00:00Z", mirrors: "dhcp1 (0a792b05)", evidence } });
+    expect(findingEvidence(failed).text).toBe(text(evidence));
+    const stranded = finding({ kind: "health", source: "health", code: "migrate.takeover.both_silent", params: { case: "revert_failed", silent_since: "2026-10-09T12:00:00Z", evidence: "none" } });
+    expect(findingEvidence(stranded).text).toBe(text("none"));
     const behind = finding({ kind: "health", source: "health", code: "migrate.takeover.both_silent", params: { case: "behind", silent_since: "2026-10-09T11:00:00Z", evidence } });
     expect(findingEvidence(behind).text).toMatch(
       /^Tenko's DHCP role has not loaded the scope's latest change, so it is not known whether Tenko serves the scope, and it is not proven that Windows answers it/,

@@ -215,6 +215,8 @@ pub enum Boundary {
 pub struct HandlerInfo {
     /// [`StepHandler::idempotent`](crate::StepHandler::idempotent).
     pub idempotent: bool,
+    /// [`StepHandler::all_or_nothing`](crate::StepHandler::all_or_nothing).
+    pub all_or_nothing: bool,
 }
 
 /// One cycle's view of a job: the job being changed and the transition rows produced.
@@ -231,6 +233,8 @@ pub struct Machine<'a> {
     request: Option<RequestId>,
     handlers: &'a (dyn Fn(&StepKind) -> Option<HandlerInfo> + Sync),
     manual_tasks: &'a BTreeMap<u16, ManualTask>,
+    /// The runner stops after this cycle: [`stop`](Self::stop).
+    stopping: bool,
 }
 
 impl<'a> Machine<'a> {
@@ -258,7 +262,24 @@ impl<'a> Machine<'a> {
             request,
             handlers,
             manual_tasks,
+            stopping: false,
         }
+    }
+
+    /// Marks this cycle as the runner's last: it commits without a next decision, so the job
+    /// stays open behind any result it applies.
+    pub(crate) fn stop(&mut self) {
+        self.stopping = true;
+    }
+
+    /// Whether `step` is all or nothing and its result can no longer be committed with the
+    /// step's end: a cancel was stored, the job's deadline passed, or the runner stops. Such
+    /// a result is dropped and the step counts as not finished.
+    pub(crate) fn too_late(&self, step: u16) -> bool {
+        (self.job.cancel_requested.is_some() || self.deadline_passed() || self.stopping)
+            && (self.job.steps.get(usize::from(step)))
+                .and_then(|record| (self.handlers)(&record.kind))
+                .is_some_and(|info| info.all_or_nothing)
     }
 
     fn row(&self, event: TransitionEvent) -> Transition {
@@ -464,6 +485,9 @@ impl<'a> Machine<'a> {
         {
             return false;
         }
+        if self.too_late(step) {
+            return false;
+        }
         match outcome {
             StepOutcome::Done { output } => {
                 self.job.steps[usize::from(step)].output =
@@ -580,6 +604,14 @@ impl<'a> Machine<'a> {
     /// When the job times out: the first step's start plus the job timeout.
     pub fn job_deadline(&self) -> Option<Timestamp> {
         self.job.deadline()
+    }
+
+    /// Whether the job's deadline has passed, on a trusted clock.
+    fn deadline_passed(&self) -> bool {
+        self.trusted
+            && self
+                .job_deadline()
+                .is_some_and(|deadline| self.now >= deadline)
     }
 
     /// Whether a deadline may pass in this cycle: the clock guard's answer.
@@ -708,11 +740,7 @@ impl<'a> Machine<'a> {
             self.roll_back(canceled(), JobAction::Cancel);
             return None;
         }
-        if self.trusted
-            && self
-                .job_deadline()
-                .is_some_and(|deadline| self.now >= deadline)
-        {
+        if self.deadline_passed() {
             let error = JobError::Timeout.to_coded_error();
             self.abort_current(&error);
             self.roll_back(error, JobAction::RollBack);
@@ -734,13 +762,17 @@ impl<'a> Machine<'a> {
             StepState::Running => {
                 let kind = self.job.steps[index].kind.clone();
                 match (self.handlers)(&kind) {
-                    Some(HandlerInfo { idempotent: true }) => {
+                    Some(HandlerInfo {
+                        idempotent: true, ..
+                    }) => {
                         let record = &mut self.job.steps[index];
                         record.attempts = record.attempts.saturating_add(1);
                         self.set_step(step, StepState::Running);
                         Some(Boundary::Execute { step })
                     }
-                    Some(HandlerInfo { idempotent: false }) => {
+                    Some(HandlerInfo {
+                        idempotent: false, ..
+                    }) => {
                         let error = interrupted(step);
                         self.set_step(
                             step,
@@ -984,7 +1016,12 @@ mod tests {
 
     /// Advances `job` at `now`: the boundary, the deadline of an `execute` there, the job.
     fn advance(job: Job, now: Timestamp) -> (Boundary, Option<Timestamp>, Job) {
-        let handlers = |_: &StepKind| Some(HandlerInfo { idempotent: true });
+        let handlers = |_: &StepKind| {
+            Some(HandlerInfo {
+                idempotent: true,
+                all_or_nothing: false,
+            })
+        };
         let tasks = BTreeMap::new();
         let mut machine = Machine::new(
             job,
@@ -1038,7 +1075,12 @@ mod tests {
 
     /// Applies `op` to `job` and advances: whether it applied, the boundary, the job, the rows.
     fn cycle(job: Job, op: &ResultOp) -> (bool, Boundary, Job, Vec<Transition>) {
-        let handlers = |_: &StepKind| Some(HandlerInfo { idempotent: true });
+        let handlers = |_: &StepKind| {
+            Some(HandlerInfo {
+                idempotent: true,
+                all_or_nothing: false,
+            })
+        };
         let tasks = BTreeMap::new();
         let mut machine = Machine::new(
             job,
@@ -1176,6 +1218,75 @@ mod tests {
         let (boundary, _, job) = advance(job_in(JobState::Running, StepState::Pending), at(3600));
         assert_eq!(boundary, Boundary::Compensate { step: 0 });
         assert_eq!(code(&job), Some(JOB_TIMEOUT));
+    }
+
+    #[test]
+    fn a_result_after_a_cancel_or_the_job_deadline_is_dropped_only_for_an_all_or_nothing_step() {
+        let done = ResultOp::Executed {
+            step: 0,
+            outcome: StepOutcome::Done { output: None },
+        };
+        let mut canceled = job_in(JobState::Running, StepState::Running);
+        canceled.cancel_requested =
+            Some(Stamp::new(at(1), Principal::system(SystemComponent::Jobs)));
+        let cases = [
+            (canceled, at(1), CANCELED),
+            (
+                job_in(JobState::Running, StepState::Running),
+                at(3600),
+                JOB_TIMEOUT,
+            ),
+        ];
+        for (job, now, error) in cases {
+            for all_or_nothing in [true, false] {
+                let handlers = move |_: &StepKind| {
+                    Some(HandlerInfo {
+                        idempotent: true,
+                        all_or_nothing,
+                    })
+                };
+                let tasks = BTreeMap::new();
+                let by = Principal::system(SystemComponent::Jobs);
+                let mut machine = Machine::new(job.clone(), now, None, by, None, &handlers, &tasks);
+                assert_eq!(machine.apply(&done), !all_or_nothing, "{error}");
+                let expected = if all_or_nothing {
+                    StepState::Running
+                } else {
+                    StepState::Done
+                };
+                assert_eq!(machine.job.steps[0].state, expected, "{error}");
+                assert_eq!(machine.advance(), Boundary::Compensate { step: 0 });
+                assert_eq!(code(&machine.job), Some(error));
+            }
+        }
+        // In time, the result counts.
+        let handlers = |_: &StepKind| {
+            Some(HandlerInfo {
+                idempotent: true,
+                all_or_nothing: true,
+            })
+        };
+        let tasks = BTreeMap::new();
+        let by = Principal::system(SystemComponent::Jobs);
+        let job = job_in(JobState::Running, StepState::Running);
+        // A stopping runner drops it: the step stays running, to run again at the next start.
+        let mut machine = Machine::new(
+            job.clone(),
+            at(1),
+            None,
+            by.clone(),
+            None,
+            &handlers,
+            &tasks,
+        );
+        machine.stop();
+        assert!(!machine.apply(&done));
+        assert_eq!(machine.job.steps[0].state, StepState::Running);
+        assert_eq!(machine.job.state, JobState::Running);
+        let mut machine = Machine::new(job, at(1), None, by, None, &handlers, &tasks);
+        assert!(machine.apply(&done));
+        assert_eq!(machine.advance(), Boundary::Terminal);
+        assert_eq!(machine.job.state, JobState::Succeeded);
     }
 
     #[test]

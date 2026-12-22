@@ -260,6 +260,7 @@ type WriteFn = fn(&StepContext) -> StagedWrite;
 struct Script {
     kind: StepKind,
     idempotent: bool,
+    all_or_nothing: bool,
     outcomes: Vec<Result<StepOutcome, StepError>>,
     compensations: Vec<Result<(), StepError>>,
     preview_error: Option<StepError>,
@@ -335,6 +336,7 @@ impl Scripted {
             script: Script {
                 kind: StepKind::from_static(kind),
                 idempotent: false,
+                all_or_nothing: false,
                 outcomes: Vec::new(),
                 compensations: Vec::new(),
                 preview_error: None,
@@ -354,6 +356,13 @@ impl Scripted {
     #[must_use]
     pub fn idempotent(mut self, idempotent: bool) -> Self {
         self.script.idempotent = idempotent;
+        self
+    }
+
+    /// Sets [`StepHandler::all_or_nothing`].
+    #[must_use]
+    pub fn all_or_nothing(mut self, all_or_nothing: bool) -> Self {
+        self.script.all_or_nothing = all_or_nothing;
         self
     }
 
@@ -466,6 +475,10 @@ impl StepHandler for Scripted {
 
     fn idempotent(&self) -> bool {
         self.script.idempotent
+    }
+
+    fn all_or_nothing(&self) -> bool {
+        self.script.all_or_nothing
     }
 
     async fn preview(

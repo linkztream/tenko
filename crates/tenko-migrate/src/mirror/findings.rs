@@ -34,7 +34,7 @@ use tenko_dhcp::role::DhcpStatus;
 use tenko_ipam::tables::PREFIX_CIDRS;
 use tenko_jobs::{
     Job, JobKind, JobState, StepState,
-    tables::{BY_TARGET, JOBS},
+    tables::{BY_STATE, BY_TARGET, JOBS},
 };
 use tenko_store::{KeyRange, ReadView, ReadViewExt, StoreError};
 
@@ -71,6 +71,9 @@ pub mod cases {
     pub const REVERTING: &str = "reverting";
     /// `both_silent`: the scope was reverted.
     pub const REVERTED: &str = "reverted";
+    /// `both_silent`: a revert of the scope failed, rolled back or was canceled after the
+    /// commit, while Tenko does not serve the scope or cannot read whether it does.
+    pub const REVERT_FAILED: &str = "revert_failed";
     /// `scope_active`: Tenko serves and a Windows server has an interface of the scope bound.
     pub const TWO_ANSWER: &str = "two_answer";
     /// `scope_active`: Tenko serves and a Windows server runs whose bindings were not read.
@@ -399,9 +402,15 @@ fn judge(
         TakeoverState::Reverted => row.at,
     };
     let grace = u64::from(BOTH_SILENT_AFTER_SECS);
-    let tenko = match &checked {
+    let scope_row = match &checked {
+        None => None,
+        Some(checked) => Some(decoded(view.get_typed(&SCOPES, &checked.scope))?),
+    };
+    // A person deleted Tenko's scope: Tenko cannot answer it.
+    let absent = matches!(scope_row, Some(Some(None)));
+    let tenko = match scope_row {
         None => Tenko::Unknown,
-        Some(checked) => match decoded(view.get_typed(&SCOPES, &checked.scope))? {
+        Some(scope_row) => match scope_row {
             None => Tenko::Unknown,
             Some(None) => Tenko::ScopeOff,
             Some(Some((scope, _))) if !scope.enabled => Tenko::ScopeOff,
@@ -434,6 +443,16 @@ fn judge(
         )
         .is_empty();
     let long = passed(silence, grace);
+    // A failed revert of a committed row with Tenko off: shown at once, also after the run
+    // closed and with no mirror left, since nothing else shows it; with no mirror left, the
+    // scope's deletion ends it (below).
+    let failed = off
+        && row.state == TakeoverState::Done
+        && !reverting
+        && match &checked {
+            Some(checked) => revert_failed(view, checked.scope, row)?,
+            None => false,
+        };
 
     let members = members(row, inputs.mirrors);
     let none = Pushes::default();
@@ -494,7 +513,7 @@ fn judge(
     };
     let mut raises = Vec::new();
 
-    if off && long && !cleared {
+    if off && (long || failed) && !cleared {
         let window = row.state == TakeoverState::Silencing && job == JobSide::Waiting;
         let case = match (row.state, job) {
             (TakeoverState::Silencing, JobSide::Waiting) => Some(cases::WINDOW),
@@ -503,6 +522,16 @@ fn judge(
             (TakeoverState::RolledBack, _) => Some(cases::ROLLED_BACK),
             (TakeoverState::Reverted, _) => Some(cases::REVERTED),
             (TakeoverState::Done, _) if reverting => Some(cases::REVERTING),
+            // While another scope answers, a new revert is refused and switching the own
+            // scope on would add a second one: the other scope comes first, also after the run
+            // closed and with no mirror left.
+            (TakeoverState::Done, _) if failed && tenko == Tenko::ScopeOff && others_serve => {
+                Some(cases::OVERLAP)
+            }
+            // With no mirror left a new revert is refused: a person who deleted the scope
+            // chose Windows, and Tenko cannot answer it.
+            (TakeoverState::Done, _) if failed && absent && members.is_empty() => None,
+            (TakeoverState::Done, _) if failed => Some(cases::REVERT_FAILED),
             // K2: after the run closed, a scope off is the person's own.
             (TakeoverState::Done, _) if run_closed(view, row)? => None,
             (TakeoverState::Done, _) => Some(match tenko {
@@ -602,18 +631,59 @@ fn silence_step(job: &Job) -> Option<&Option<Timestamp>> {
     }
 }
 
-/// Whether a non-final revert job names `target`.
+/// Whether a non-final revert job names `target`. As `tenko_ipam::takeover::open_job_on`, it
+/// goes over the jobs not final, so its reads follow the node's open jobs and not the
+/// object's history, and decodes only the record of a job that names `target`.
 fn open_revert(view: &dyn ReadView, target: ObjectRef) -> Result<bool, MirrorError> {
     let kind = JobKind::from_static(REVERT_JOB);
+    for state in JobState::ALL
+        .into_iter()
+        .filter(|state| !state.is_terminal())
+    {
+        let range = KeyRange::prefix(encode_key(&state));
+        for ((_, id), (), _) in view.scan_typed(&BY_STATE, range, usize::MAX, false)? {
+            if view
+                .get(BY_TARGET.name(), &BY_TARGET.key(&(target, id)))?
+                .is_some()
+                && let Some(Some((job, _))) = decoded(view.get_typed(&JOBS, &id))?
+                && job.spec.kind == kind
+            {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Whether a revert job holding `scope` rolled back, was canceled or failed after `row` was
+/// committed, while no takeover, revert or restore job holds the scope. Any such job answers
+/// as the newest would: a revert that succeeded after the commit left the row `Reverted`, not
+/// `Done`. An open job on the scope whose record does not decode counts as holding it. It
+/// reads the scope's whole job history, so it is asked only for a committed row whose scope
+/// Tenko does not serve.
+fn revert_failed(
+    view: &dyn ReadView,
+    scope: PrefixId,
+    row: &Takeover,
+) -> Result<bool, MirrorError> {
+    let Some(None) = decoded(tenko_ipam::takeover::open_job_on(view, scope))? else {
+        return Ok(false);
+    };
+    let kind = JobKind::from_static(REVERT_JOB);
+    let committed = row.committed_at.unwrap_or(row.at);
     for ((_, id), (), _) in view.scan_typed(
         &BY_TARGET,
-        KeyRange::prefix(encode_key(&target)),
+        KeyRange::prefix(encode_key(&ObjectRef::from(scope))),
         usize::MAX,
         false,
     )? {
         if let Some(Some((job, _))) = decoded(view.get_typed(&JOBS, &id))?
             && job.spec.kind == kind
-            && !job.state.is_terminal()
+            && matches!(
+                job.state,
+                JobState::RolledBack | JobState::Canceled | JobState::Failed
+            )
+            && job.finished.is_some_and(|at| at > committed)
         {
             return Ok(true);
         }

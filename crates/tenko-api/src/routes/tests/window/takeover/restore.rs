@@ -54,7 +54,7 @@ fn restore_handlers(writer: &Writer) -> Vec<Arc<dyn StepHandler>> {
 }
 
 /// A writer of the takeover's batches over `store`, on the lab's clock.
-fn writer_over(lab: &Lab, store: Arc<dyn Store>) -> Writer {
+pub(super) fn writer_over(lab: &Lab, store: Arc<dyn Store>) -> Writer {
     let zones = ZoneService::with_direct_jobs(Arc::clone(&store), None, ZoneConfig::default());
     let mut writer = Writer::new(store, zones);
     writer.clock = Arc::new(lab.clock.clone());
@@ -234,7 +234,7 @@ const LEASED: [(usize, &str, &str, &str); 3] = [
 /// Fabricated, as Windows' updates and the zones' transfer left them before the window: the
 /// A and DHCID of each leased name in the plan's domain, and the PTR of each lease the plan's
 /// reverse zone holds.
-async fn windows_records(lab: &Lab) {
+pub(super) async fn windows_records(lab: &Lab) {
     use tenko_core::{
         dhcp::ClientKey,
         dns::{DnsName, Origin, Rdata, RecordData, RrSet, ScopeName},
@@ -293,14 +293,25 @@ async fn windows_records(lab: &Lab) {
 }
 
 /// The mirror's next push, as [`Lab::push`] makes it, with Windows' leases in it.
-async fn push_leases(lab: &Lab, bound: bool) {
+pub(super) async fn push_leases(lab: &Lab, bound: bool) {
+    push_leases_ending(lab, bound, |at| {
+        at.checked_add(Duration::from_secs(691_200))
+            .expect("a time")
+    })
+    .await;
+}
+
+/// [`push_leases`] with every lease ending at `ends` of the push's time.
+pub(super) async fn push_leases_ending(
+    lab: &Lab,
+    bound: bool,
+    ends: impl FnOnce(Timestamp) -> Timestamp,
+) {
     lab.clock.advance(Duration::from_secs(30));
     let sequence = 1 + (lab.sequence).fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     let at = lab.clock.now();
     let mut body: Value = serde_json::from_str(&push_body(sequence, at, bound)).expect("JSON");
-    let ends = at
-        .checked_add(Duration::from_secs(691_200))
-        .expect("a time");
+    let ends = ends(at);
     body["dhcp"]["leases"] = LEASED
         .iter()
         .map(|(k, ip, mac, name)| {
@@ -315,9 +326,9 @@ async fn push_leases(lab: &Lab, bound: bool) {
 }
 
 /// A table's rows as bytes: table, key, value.
-type Rows = Vec<(String, Vec<u8>, Vec<u8>)>;
+pub(super) type Rows = Vec<(String, Vec<u8>, Vec<u8>)>;
 
-async fn scan(lab: &Lab, tables: &[TableName]) -> Rows {
+pub(super) async fn scan(lab: &Lab, tables: &[TableName]) -> Rows {
     let view = lab.run.view().await;
     (tables.iter())
         .flat_map(|table| {
@@ -331,7 +342,7 @@ async fn scan(lab: &Lab, tables: &[TableName]) -> Rows {
 
 /// What the window changes in Tenko's DHCP and DNS data: the leases, their client index, the
 /// record sets but the zones' SOA (whose serial every change steps) and the name owners.
-async fn data(lab: &Lab) -> Rows {
+pub(super) async fn data(lab: &Lab) -> Rows {
     let tables = [
         LEASES.name().clone(),
         LEASES_BY_CLIENT.name().clone(),
@@ -368,12 +379,12 @@ async fn images(lab: &Lab, job: JobId) -> Vec<(ImageKind, Vec<u8>, TakeoverImage
 }
 
 /// How many job records the store holds, readable or not.
-async fn job_count(lab: &Lab) -> usize {
+pub(super) async fn job_count(lab: &Lab) -> usize {
     scan(lab, std::slice::from_ref(JOBS.name())).await.len()
 }
 
 /// The record of `job`.
-async fn record(lab: &Lab, job: JobId) -> tenko_jobs::Job {
+pub(super) async fn record(lab: &Lab, job: JobId) -> tenko_jobs::Job {
     let view = lab.run.view().await;
     (view.get_typed(&JOBS, &job).expect("read"))
         .expect("the job")
@@ -381,7 +392,7 @@ async fn record(lab: &Lab, job: JobId) -> tenko_jobs::Job {
 }
 
 /// The takeover row of `job`, with its bytes.
-async fn row(lab: &Lab, job: JobId) -> (Takeover, Vec<u8>) {
+pub(super) async fn row(lab: &Lab, job: JobId) -> (Takeover, Vec<u8>) {
     let view = lab.run.view().await;
     let id = TakeoverId::for_job(job);
     let (row, _) = (view.get_typed(&TAKEOVERS, &id).expect("read")).expect("the row");
@@ -395,7 +406,7 @@ async fn row(lab: &Lab, job: JobId) -> (Takeover, Vec<u8>) {
 }
 
 /// Every restore job's record.
-async fn restore_jobs(lab: &Lab) -> Vec<tenko_jobs::Job> {
+pub(super) async fn restore_jobs(lab: &Lab) -> Vec<tenko_jobs::Job> {
     (lab.jobs().await.into_iter())
         .filter(|job| job.spec.kind.as_str() == RESTORE)
         .collect()
@@ -417,15 +428,20 @@ async fn rolled_back_audits(lab: &Lab, job: JobId) -> usize {
         .count()
 }
 
-/// The person's revert of the row of `job`, confirmed with the run.
+/// The person's revert of the row of `job`, confirmed with the run and the state the person
+/// reads now; for a row that is over, which answers alike for both, `done`.
 pub(super) async fn revert(lab: &Lab, job: JobId) -> Reply {
-    let body = json!({ "confirm": lab.run.run }).to_string();
+    let state = match row(lab, job).await.0.state {
+        TakeoverState::Silencing => "silencing",
+        _ => "done",
+    };
+    let body = json!({ "confirm": lab.run.run, "expect_state": state }).to_string();
     let path = format!("/migrate/takeovers/{}/revert", TakeoverId::for_job(job));
     lab.run.person("POST", &path, Some(&body)).await
 }
 
 /// The restore job a revert answered 202 with, checked against its record.
-async fn accepted(lab: &Lab, reply: &Reply) -> JobId {
+pub(super) async fn accepted(lab: &Lab, reply: &Reply) -> JobId {
     reply.assert_status(202);
     let id = reply.body["job"]
         .as_str()
@@ -455,7 +471,11 @@ pub(super) struct Failed {
 }
 
 pub(super) async fn failed(fail: &[usize]) -> Failed {
-    let lab = lab().await;
+    failed_on(lab().await, fail).await
+}
+
+/// [`failed`] on `lab`.
+pub(super) async fn failed_on(lab: Lab, fail: &[usize]) -> Failed {
     wire(&lab);
     windows_records(&lab).await;
     let before = data(&lab).await;
@@ -540,14 +560,14 @@ impl Failed {
 }
 
 /// Whether the plan scope `k` is held against a person's change, and why.
-async fn held(lab: &Lab, k: usize) -> Option<&'static str> {
+pub(super) async fn held(lab: &Lab, k: usize) -> Option<&'static str> {
     let view = lab.run.view().await;
     let cidr = SCOPES[k].parse().expect("a network");
     tenko_ipam::takeover::scope_held(view.as_ref(), lab.prefixes[k], cidr).expect("read")
 }
 
 /// A person's change of the plan scope `k` (it stays off): its refusal's code and reason.
-async fn change_scope(lab: &Lab, k: usize) -> Result<(), (String, Option<String>)> {
+pub(super) async fn change_scope(lab: &Lab, k: usize) -> Result<(), (String, Option<String>)> {
     use tenko_dhcp::config::scopes::ScopeChange;
     let config = dhcp_config(lab.run.env.store.clone());
     let change = ScopeChange {
@@ -639,12 +659,15 @@ async fn a_silencing_rows_revert_keeps_the_session_and_confirmation_checks() {
         "/migrate/takeovers/{}/revert",
         TakeoverId::for_job(failed.jobs[0])
     );
-    let body = json!({ "confirm": lab.run.run }).to_string();
+    let body = json!({ "confirm": lab.run.run, "expect_state": "silencing" }).to_string();
     assert_refused(
         &lab.run.script("POST", &path, Some(&body)).await,
         "unlisted",
     );
-    let wrong = json!({ "confirm": tenko_core::DelegationId::generate() }).to_string();
+    let wrong = json!({
+        "confirm": tenko_core::DelegationId::generate(), "expect_state": "silencing"
+    })
+    .to_string();
     let reply = lab.run.person("POST", &path, Some(&wrong)).await;
     reply.assert_problem(400, "sys.invalid_request");
     assert_eq!(reply.body["params"]["field"], "confirm");
