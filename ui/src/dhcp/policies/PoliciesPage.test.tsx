@@ -159,6 +159,19 @@ describe("the policies", () => {
     await waitFor(() => expect(within(row("dhcp-policies", "pxe-boot")).getByTestId("policy-enabled").dataset.key).toBe("off"));
   });
 
+  it.each(["", " "])("puts a policy after the others of its scope when its order is emptied to %j, as the help says", async (blank) => {
+    const pxe = dhcpState().policies[0]!;
+    dhcpState().policies.push({ ...pxe, id: "0190d1c2-0000-7000-8000-00000000e1f1", name: "everywhere", scope: undefined, order: 40 }, { ...pxe, id: "0190d1c2-0000-7000-8000-00000000e1f2", name: "second", order: 7 });
+    open();
+    await loaded("dhcp-policies");
+    await rowAction(row("dhcp-policies", "pxe-boot"), "edit");
+    const dialog = await screen.findByTestId("dialog-policy-form");
+    fireEvent.input(within(dialog).getByTestId("field-order"), { target: { value: blank } });
+    fireEvent.click(within(dialog).getByTestId("form-submit"));
+    await waitFor(() => expect(rows("dhcp-policies").map((r) => r.dataset.key)).toEqual(["second", "pxe-boot", "everywhere"]));
+    expect(dhcpState().policies[0]!.order).toBe(8);
+  });
+
   it("deletes a policy after the confirmation", async () => {
     open();
     await loaded("dhcp-policies");

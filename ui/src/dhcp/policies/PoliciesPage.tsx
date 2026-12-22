@@ -98,6 +98,12 @@ function TermEditor(props: { index: number; value: TermDraft; classes: readonly 
   );
 }
 
+/** The place after the other policies of the same scope. The server gives it to a new policy without an order; a change must name it. */
+async function lastPlace(item: Policy): Promise<number> {
+  const others = (await listPolicies()).items.filter((p) => p.id !== item.id && (p.scope ?? "") === (item.scope ?? ""));
+  return Math.max(-1, ...others.map((p) => p.order)) + 1;
+}
+
 function PolicyDialog(props: {
   item?: Policy;
   scopes: readonly Scope[];
@@ -196,7 +202,7 @@ function PolicyDialog(props: {
       const condition = { join: join(), terms: built };
       const text = description().trim();
       if (item) {
-        await updatePolicy(item, { name: name().trim(), order: Number(order() || item.order), enabled: enabled(), condition, action, description: text });
+        await updatePolicy(item, { name: name().trim(), order: order().trim() === "" ? await lastPlace(item) : Number(order()), enabled: enabled(), condition, action, description: text });
         toast({ kind: "ok", title: t("dhcp.policy.saved", { name: name().trim() }) });
         props.onDone();
       } else {
