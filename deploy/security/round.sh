@@ -2,8 +2,9 @@
 # The lab round `security` (layer 2 of docs/plans/security-audit-plan.md): it installs the
 # node under test from the binary given, as a user installs it, completes first-run setup
 # through the API under the Standard profile, then runs the row groups net, tls and unit of
-# section 4.2 against it, the fuzz group (deploy/security/fuzz.sh) and, last, the web group
-# (deploy/security/web.sh), and packs the evidence into a bundle.
+# section 4.2 against it, the fuzz group (deploy/security/fuzz.sh), the web group
+# (deploy/security/web.sh) and, last, the Active Directory group (deploy/security/ad.sh), and
+# packs the evidence into a bundle.
 #
 # Run by hand on any Linux host with systemd and Docker, as root:
 #   sudo BINARY=<path to the tenko binary> bash deploy/security/round.sh
@@ -15,12 +16,15 @@
 #                                                                     # targets run (default: this checkout)
 #   sudo BINARY=<path> PLANT=listener bash deploy/security/round.sh   # DoH on 443, a planted
 #                                                                     # extra listener
+#   sudo BINARY=<path> ROWS="ad" bash deploy/security/round.sh        # the ad rows only; with
+#                                                                     # PLANT=ad each must fail
 #
 # Settings (environment):
 #   BINARY    the tenko binary under test (required)
 #   ROWS      the groups or rows to run, space separated; empty: every row of this script
 #   PLANT     "listener": the node also serves DoH on 443, which net.tcp and net.listeners
-#             must report (the plan's SA3 deliberate-failure run)
+#             must report (the plan's SA3 deliberate-failure run). "ad": every ad row
+#             must fail, each for its own reason (deploy/security/ad.sh)
 #   BUNDLE    the tar.gz the evidence is packed into (default: a file in a temporary dir;
 #             the workflow sets it so the job can encrypt and upload it)
 #   KEEP      1: leave the node installed and the work directory in place (hand tests)
@@ -111,6 +115,8 @@ cleanup() {
     ((status != 0)) || status=1
     round_finish_early "$status"
   fi
+  # Only when the ad group ran: another round must not touch links it did not make.
+  if declare -F ad_wanted >/dev/null && ad_wanted; then ad_net_down; fi
   if [[ "$keep" != 1 ]]; then
     SEC_OUT="$EVIDENCE/scan" SEC_IN="$WORK/in" \
       docker compose -f "$here/compose.yml" down --remove-orphans >/dev/null 2>&1 || true
@@ -662,20 +668,22 @@ main() {
 
   # SA4: the web rows, after the other groups. web.sh is sourced like fuzz.sh; it creates
   # the scanners' viewer session and token at its start and revokes them at its end.
-  local web=0
   # shellcheck source=deploy/security/web.sh
   . "$here/web.sh"
-  if web_wanted; then
-    web=1
-    run_web_rows
-  fi
+  if web_wanted; then run_web_rows; fi
+
+  # WP14.4: the Active Directory rows, last, since they restart the node with every module.
+  # shellcheck source=deploy/security/ad.sh
+  . "$here/ad.sh"
+  if ad_wanted; then run_ad_rows; fi
 
   echo
   rows_tally
   # The node's journal goes into the bundle (not the public log).
   journalctl -u tenko --no-pager >"$EVIDENCE/node/journal.txt" 2>&1 || true
-  # The scan secrets are masked once more, now that the journal is in the bundle too.
-  ((web == 0)) || web_mask_evidence
+  # The secrets of the web and the ad rows are masked, now that the journal is in the bundle
+  # too (nothing to do when neither ran).
+  web_mask_evidence
 
   bundle_pack "$BUNDLE"
   round_packed=1

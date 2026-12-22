@@ -67,6 +67,9 @@ const ROW_SEVERITY = {
   "web.unauth": "High",
   "web.ui_baseline": "Medium",
   "web.api_baseline": "Medium",
+  "ad.update_unlisted": "High",
+  "ad.xfr_disallowed": "High",
+  "ad.mirror_token": "High",
 };
 
 /** The severities of the report, and the names scanners use for them. */

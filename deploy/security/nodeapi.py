@@ -14,6 +14,7 @@ the session it keeps in a state file.
     nodeapi.py --state S unauth --public rules/public-operations.txt --out unauth.jsonl         --findings unauth-findings.json --document-out openapi.served.json
     nodeapi.py --state S scan-access --dir DIR
     nodeapi.py --state S scan-revoke --dir DIR
+    nodeapi.py --state S --source 192.0.2.30 token-walk --token-file F --public rules/public-operations.txt --out walk.jsonl
 
 The connection goes to --connect while TLS and the Origin name the host of --url, so the
 certificate is checked for the configured host name. The state file holds the session
@@ -35,6 +36,13 @@ The web rows (deploy/security/web.sh) use three more commands:
   private work directory and never the bundle; the identifiers go to standard output.
 - `scan-revoke` revokes the token, ends the session, deletes the account and the secret
   files, and checks that the token is refused afterwards.
+
+The Active Directory rows (deploy/security/ad.sh) use `token-walk`: the same walk with a
+mirror's token, which every operation but the public ones and the mirror's own push must
+refuse with 403 `auth.forbidden`. A 401 fails it: the token was not accepted, so the
+operation was not tested. It skips an operation as public only when the list and the served
+document both say so, prints how many it skipped, and fails when it walked too few
+(WALK_FLOOR). `--source` is the address the requests come from.
 """
 
 import argparse
@@ -71,17 +79,33 @@ NOT_SERVED = {(404, "sys.route_not_found"), (405, "sys.method_not_allowed")}
 # a burst of 100), so the walk measures authentication and not the rate limiter.
 UNAUTH_RATE = 15
 
+# The one operation a mirror's token reaches (ADR 0033): token-walk leaves it out.
+MIRROR_PUSH = ("PUT", "/api/v1/migrate/mirrors/{id}/snapshot")
+
+# token-walk fails unless it walked more operations than this, so that a short document or a
+# long public list cannot pass; the floor of the in-process test of the same rule
+# (crates/tenko-api/src/routes/tests.rs).
+WALK_FLOOR = 400
+
+# What an operation answers a mirror's token when it is not 403 `auth.forbidden`, each with
+# its reason.
+TOKEN_ANSWERS = {
+    # It reads no token: only the certificate of a connection to the integration listener.
+    ("POST", "/api/v1/integrations/certificate/renew"): (403, "integration.certificate.required"),
+}
+
 
 class Node(http.client.HTTPSConnection):
-    """An HTTPS connection to `connect` that speaks TLS and HTTP for `host`."""
+    """An HTTPS connection to `connect`, from the address `source` when one is given, that
+    speaks TLS and HTTP for `host`."""
 
-    def __init__(self, host, port, connect, context, timeout=30):
-        super().__init__(host, port, context=context, timeout=timeout)
+    def __init__(self, host, port, connect, context, timeout=30, source=None):
+        super().__init__(host, port, context=context, timeout=timeout, source_address=source and (source, 0))
         self._connect_to = connect
         self._ctx = context
 
     def connect(self):
-        raw = socket.create_connection((self._connect_to, self.port), self.timeout)
+        raw = socket.create_connection((self._connect_to, self.port), self.timeout, self.source_address)
         self.sock = self._ctx.wrap_socket(raw, server_hostname=self.host)
 
 
@@ -118,6 +142,7 @@ class Client:
     def __init__(self, state_path):
         self.state_path = state_path
         self.state = load_state(state_path)
+        self.source = None
 
     def configure(self, url, connect, ca):
         if url:
@@ -140,7 +165,7 @@ class Client:
         that many bytes (an event stream or a large answer is never waited for)."""
         url = urllib.parse.urlsplit(self.state["url"])
         ctx = ssl.create_default_context(cafile=self.state["ca"])
-        conn = Node(url.hostname, url.port or 443, self.state["connect"], ctx, timeout=timeout)
+        conn = Node(url.hostname, url.port or 443, self.state["connect"], ctx, timeout=timeout, source=self.source)
         try:
             conn.request(method, full_path, body=data, headers=headers)
             reply = conn.getresponse()
@@ -388,18 +413,7 @@ class Client:
         else:
             fail(f"GET /openapi.json: HTTP {reply.status}")
 
-        default_security = doc.get("security", [])
-        operations = []
-        for path, item in sorted(doc.get("paths", {}).items()):
-            shared = item.get("parameters", [])
-            for method in HTTP_METHODS:
-                op = item.get(method)
-                if op is None:
-                    continue
-                security = op.get("security", default_security)
-                declared_public = not security or any(not requirement for requirement in security)
-                operations.append((method.upper(), path, op, shared, declared_public))
-
+        operations = document_operations(doc)
         findings, problems = [], []
         in_document = {(method, path) for method, path, *_ in operations}
         declared = {(method, path) for method, path, _, _, is_public in operations if is_public}
@@ -429,23 +443,7 @@ class Client:
                     counts["public"] += 1
                     continue
                 target, headers, data = unauth_request(doc, method, path, op, shared)
-                status, code = None, None
-                for _attempt in range(6):
-                    time.sleep(1 / UNAUTH_RATE)
-                    try:
-                        reply, raw = self.send(method, target, dict(headers), data, timeout=10, max_body=65536)
-                    except (OSError, http.client.HTTPException) as error:
-                        status, code = None, f"no answer: {error.__class__.__name__}"
-                        break
-                    status = reply.status
-                    try:
-                        code = json.loads(raw).get("code") if raw else None
-                    except (ValueError, AttributeError):
-                        code = None
-                    if status != 429:
-                        break
-                    retry = reply.getheader("Retry-After", "1") or "1"
-                    time.sleep(min(max(int(retry) if retry.isdigit() else 1, 1), 30))
+                status, code = self.walk_request(method, target, headers, data)
                 if status in (401, 403):
                     verdict = "refused"
                 elif (status, code) in NOT_SERVED:
@@ -466,6 +464,57 @@ class Client:
             f"{counts['refused']} refused with 401 or 403, {counts['not served']} not served (a module the node "
             f"was installed without), {counts['answered']} answered"
         )
+        for problem in problems:
+            print(f"FAIL {problem}")
+        return not problems
+
+    def walk_request(self, method, target, headers, data):
+        """One request of a walk, sent again after a 429: its status and code (no status and
+        the error's name without an answer)."""
+        status, code = None, None
+        for _attempt in range(6):
+            time.sleep(1 / UNAUTH_RATE)
+            try:
+                reply, raw = self.send(method, target, dict(headers), data, timeout=10, max_body=65536)
+            except (OSError, http.client.HTTPException) as error:
+                return None, f"no answer: {error.__class__.__name__}"
+            status = reply.status
+            try:
+                code = json.loads(raw).get("code") if raw else None
+            except (ValueError, AttributeError):
+                code = None
+            if status != 429:
+                break
+            retry = reply.getheader("Retry-After", "1") or "1"
+            time.sleep(min(max(int(retry) if retry.isdigit() else 1, 1), 30))
+        return status, code
+
+    def token_walk(self, token, public_path, out_path):
+        """The walk of ad.mirror_token. Returns True when it passes."""
+        public = load_public(public_path)
+        reply, raw = self.send("GET", API + "/openapi.json", {"Accept": "application/json"})
+        if reply.status != 200:
+            fail(f"GET /openapi.json: HTTP {reply.status}")
+        doc = json.loads(raw)
+        walked, skipped, problems = 0, 0, []
+        with open(out_path, "w", encoding="utf-8") as out:
+            for method, path, op, shared, is_public in document_operations(doc):
+                key = (method, path)
+                if key == MIRROR_PUSH or (is_public and key in public and "setup-only" not in public[key]):
+                    skipped += 1
+                    continue
+                target, headers, data = unauth_request(doc, method, path, op, shared)
+                headers["Authorization"] = f"Bearer {token}"
+                answer = self.walk_request(method, target, headers, data)
+                refused = answer == TOKEN_ANSWERS.get(key, (403, "auth.forbidden"))
+                walked += 1
+                if not refused:
+                    problems.append(f"{method} {path} answered {answer[0]} ({answer[1] or 'no code'})")
+                record = {"method": method, "path": path, "request": target, "status": answer[0], "code": answer[1], "refused": refused}
+                out.write(json.dumps(record) + "\n")
+        print(f"{walked} operations walked, {skipped} skipped as public or the push, {len(problems)} did not refuse it")
+        if walked <= WALK_FLOOR:
+            problems.insert(0, f"only {walked} operations walked, more than {WALK_FLOOR} expected")
         for problem in problems:
             print(f"FAIL {problem}")
         return not problems
@@ -504,6 +553,23 @@ def load_public(path):
                 sys.exit(2)
             entries[(parts[0].upper(), parts[1])] = flags
     return entries
+
+
+def document_operations(doc):
+    """Every operation of the document: the method, the path, the operation, the parameters
+    its path shares, and whether the document declares it public."""
+    default_security = doc.get("security", [])
+    operations = []
+    for path, item in sorted(doc.get("paths", {}).items()):
+        shared = item.get("parameters", [])
+        for method in HTTP_METHODS:
+            op = item.get(method)
+            if op is None:
+                continue
+            security = op.get("security", default_security)
+            declared_public = not security or any(not requirement for requirement in security)
+            operations.append((method.upper(), path, op, shared, declared_public))
+    return operations
 
 
 def unauth_finding(rule, key, title):
@@ -588,6 +654,7 @@ def main():
     ap.add_argument("--url")
     ap.add_argument("--connect")
     ap.add_argument("--ca")
+    ap.add_argument("--source", help="the address the requests come from")
     sub = ap.add_subparsers(dest="cmd", required=True)
     s = sub.add_parser("setup")
     s.add_argument("--token-file", required=True)
@@ -601,6 +668,10 @@ def main():
     u.add_argument("--findings", required=True)
     u.add_argument("--document-out", required=True)
     u.add_argument("--fallback")
+    w = sub.add_parser("token-walk")
+    w.add_argument("--token-file", required=True)
+    w.add_argument("--public", required=True)
+    w.add_argument("--out", required=True)
     for name in ("scan-access", "scan-revoke"):
         p = sub.add_parser(name)
         p.add_argument("--dir", required=True)
@@ -617,6 +688,7 @@ def main():
 
     client = Client(args.state)
     client.configure(args.url, args.connect, args.ca)
+    client.source = args.source
     if args.cmd == "setup":
         with open(args.token_file, encoding="utf-8") as f:
             token = f.read().strip()
@@ -626,6 +698,10 @@ def main():
     elif args.cmd == "unauth":
         ok = client.unauth(args.public, args.out, args.findings, args.document_out, args.fallback)
         sys.exit(0 if ok else 1)
+    elif args.cmd == "token-walk":
+        with open(args.token_file, encoding="utf-8") as f:
+            token = f.read().strip()
+        sys.exit(0 if client.token_walk(token, args.public, args.out) else 1)
     elif args.cmd == "scan-access":
         print(json.dumps(client.scan_access(args.dir, args.user)))
     elif args.cmd == "scan-revoke":

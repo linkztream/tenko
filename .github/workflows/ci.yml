@@ -916,7 +916,9 @@ jobs:
         # The lab round `security` (deploy/security/, SA3 to SA5 of
         # docs/plans/security-audit-plan.md): run.sh above runs bash -n and the pinned
         # shellcheck over its shell scripts.
-        run: python3 -m py_compile deploy/security/nodeapi.py deploy/security/dnswire.py
+        run: |
+          python3 -m py_compile deploy/security/nodeapi.py deploy/security/dnswire.py deploy/security/adkit.py
+          python3 -I deploy/security/adkit.py --self-test
       - name: The Windows takeover package builds with pwsh on Linux
         # release.yml builds the package on Ubuntu with this command; the takeover-script
         # job runs on Windows only, so this step catches a Linux-only break before a tag.

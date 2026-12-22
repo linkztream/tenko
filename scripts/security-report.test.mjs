@@ -163,6 +163,13 @@ describe("findingsFromRows", () => {
     assert.equal(findings[0].severity, "Medium");
     assert.deepEqual(findings[0].evidence, ["rows/net.cluster_port.log", "node/ss-all.txt"]);
   });
+  test("a failed row of the Active Directory group is a finding rated High", () => {
+    const failed = ["ad.update_unlisted", "ad.xfr_disallowed", "ad.mirror_token"].map((row) => ({ row, state: "FAIL", findings: [] }));
+    assert.deepEqual(
+      findingsFromRows(failed).map((f) => [f.fingerprint, f.severity, f.blocking]),
+      failed.map(({ row }) => [`row:${row}`, "High", true]),
+    );
+  });
   test("the entries of the web rows become findings by tool, rule and normalized location", () => {
     const findings = findingsFromRows(RECORDED_ROWS);
     const fingerprints = findings.map((f) => f.fingerprint).sort();

@@ -25,9 +25,9 @@ Settings (environment):
 
 | Variable | Meaning |
 |---|---|
-| `BINARY` | The `tenko` binary under test (required). |
+| `BINARY` | The `tenko` binary under test (required). Root must own the file and the directory that holds it, and nobody else may write either: `tenko` refuses to run as root otherwise (`exec.unsafe_owner`), and every `ad` row fails. Keep it under directories that only root can write. `sudo install -D -m 0755 -o root -g root <file> /opt/tenko-under-test/<file name>` makes such a copy, as the workflow does. |
 | `ROWS` | The groups or rows to run, space separated (`"net tls"`, `"net.tcp unit"`); empty: every row of `round.sh`. |
-| `PLANT` | `listener`: the node also serves DNS over HTTPS on port 443, a listener `net.tcp` and `net.listeners` must report. This is the plan's deliberate-failure run (SA3): the planted extra listener cannot be a metrics listener on `0.0.0.0`, because the configuration accepts the metrics listener only on loopback, so DoH on 443 stands in for it. |
+| `PLANT` | `listener`: the node also serves DNS over HTTPS on port 443, a listener `net.tcp` and `net.listeners` must report. This is the plan's deliberate-failure run (SA3): the planted extra listener cannot be a metrics listener on `0.0.0.0`, because the configuration accepts the metrics listener only on loopback, so DoH on 443 stands in for it. `ad`: every row of the ad group must fail, each for its own reason (below). |
 | `BUNDLE` | The `tar.gz` the evidence is packed into (default: a temporary file; the workflow sets it and encrypts it). |
 | `KEEP` | `1`: leave the node installed and the work directory in place for hand tests. |
 | `SOURCE` | A checkout of the source the binary was built from, for a binary built from another commit than the checkout that holds these scripts; the fuzz rows run that source's fuzz targets and seeds. Default: this checkout. The workflow sets it on a dispatch to the tag's tree. |
@@ -67,6 +67,9 @@ disclosed through the report (section 4.6 of the plan).
 | `web.unauth` | `nodeapi.py` | yes | Every operation of the OpenAPI document the node serves that `rules/public-operations.txt` does not name (and each `setup-only` entry of it) answers 401 or 403 without a session or a token, with a placeholder for each path parameter; the operations the document declares public are exactly the list. An operation of a module the node was installed without is not served (404 `sys.route_not_found`) and passes. |
 | `web.ui_baseline` | ZAP (`zap-baseline.py`) | no, reports | The ZAP baseline scan of the web interface: a one-minute spider from the start page and the passive rules, signed in as an account with the role `viewer`, with `rules/zap-baseline.tsv`; an alert of a `FAIL` rule fails the row, every alert of a `WARN` rule is a finding of the report. |
 | `web.api_baseline` | ZAP (`zap-api-scan.py -S`) | no, reports | The ZAP API scan in safe mode (the import of the node's OpenAPI document and the passive rules, no active scan) with a scoped token of the role `viewer`, the same rule file. |
+| `ad.update_unlisted` | `adkit.py` | yes | An unsigned dynamic update from an address that is not on the zone's update list is refused over UDP and TCP (REFUSED), writes nothing and is audited. Control: the same update from the listed address is applied, served and audited. |
+| `ad.xfr_disallowed` | `adkit.py` | yes | AXFR and IXFR to an address that is not on the zone's transfer list are refused, audited and counted; AXFR over UDP is refused to the listed address too. Control: the listed address gets the whole zone over TCP. |
+| `ad.mirror_token` | `adkit.py`, `nodeapi.py` | yes | A mirror's token gets 403 `auth.forbidden` on every operation of the served OpenAPI document that is not public, except its own push; its push to another mirror, from another address, with a repeated sequence, over 8 MiB or with an invalid lease is refused with its documented code, and plain HTTP is not served. Control: its own valid push answers 200. |
 
 "Blocks" is SA-Q1 (b) of the plan: a failing blocking row stops the release; the two ZAP rows
 are listed in `SEC_REPORTING_ROWS` (`lib.sh`) and report until their rule file has been
@@ -76,7 +79,7 @@ added by a later package.
 
 ### The web rows
 
-`web.sh` runs last, after the other groups. At its start `nodeapi.py scan-access` creates what
+`web.sh` runs after the groups above it. At its start `nodeapi.py scan-access` creates what
 the scanners use, through the API as the round's administrator: an account with the global
 role `viewer` and a session of it for `web.ui_baseline`, and a scoped token of the
 administrator with one grant of the role `viewer` for `web.api_baseline` (ADR 0015: `viewer`
@@ -121,6 +124,36 @@ answers, 200, for the API's reads in `zap-api.json`, rather than 401 throughout)
 answers the API scan's import met from the per-address limit (20 per second, a burst of 100);
 `node/web-revoke.json` with `token_revoked` and `token_refused_after` true; and
 `node/web-masking.txt` with no file removed.
+
+### The Active Directory rows
+
+`ad.sh` runs last: it sets every module in the node's `tenko.toml` and restarts it once, since
+an operation of a module that is off answers 404 and not 403. Its clients are network
+namespaces on a bridge of their own, `192.0.2.0/24` with the node at `.53`, so every request
+has a real source address: `ad-trusted` holds the addresses the lists and the mirror name,
+`ad-rogue` holds `.98` and `.99`. The group removes the namespaces and the bridge at its start
+and when the round ends, `KEEP=1` included.
+
+Each refusal has its control in the same row, so a node that refuses everything fails, and no
+answer is never a refusal. In the walk of `ad.mirror_token` a 401 fails: the token was not
+accepted, so the operation was not tested. The one operation with another answer is
+`POST /integrations/certificate/renew`, which reads a client certificate and no token
+(`TOKEN_ANSWERS` in `nodeapi.py`). The walk skips the mirror's own push and the operations that
+both `rules/public-operations.txt` and the served document call public; its summary line says how
+many it walked and how many it skipped, and 400 walked or fewer fail. `scan/ad.mirror_token.jsonl`
+in the bundle holds every operation walked with its answer.
+
+The rows are trusted after a planted round and a normal one with the same binary, each on its
+own install:
+
+```sh
+sudo BINARY=<path> ROWS="ad" PLANT=ad SEC_PUBLIC_REASONS=1 bash deploy/security/round.sh
+sudo BINARY=<path> ROWS="ad" SEC_PUBLIC_REASONS=1 bash deploy/security/round.sh
+```
+
+With `PLANT=ad`, `.99` is on the update list, `.98` is on the transfer list and the walk runs
+with a viewer's token. All three rows must print `FAIL` with that cause in the reason, and the
+walk's file must hold `GET /api/v1/system/modules` with 200.
 
 ## The rule files
 

@@ -160,6 +160,16 @@ One `PASS`, `FAIL` or `SKIP` line per row, as in the DNS lab (`row <name> <descr
 | `fuzz.targets` | No in-process target crashes in a fixed budget | Every target of `cargo fuzz list` for 120 s, four at a time, on the release commit, starting from `fuzz/seeds/` and the corpus the previous run left in the Actions cache; a crash fails the row and its input goes into the bundle |
 | `fuzz.dns_wire` | The running node survives malformed DNS on the wire | For 10 minutes, a mutator (`deploy/security/dnswire.py`, Python standard library only) sends mutations of the DNS seeds over UDP and TCP to port 53 of the installed node at a bounded rate, while a probe asks a known name once a second: every probe is answered within 1 s, the unit never restarts (`NRestarts=0`), the journal shows no panic, and resident memory at the end is within 20 percent of the start |
 
+**The Active Directory surface (`ad.*`, WP14.4 of [windows-takeover-plan.md](windows-takeover-plan.md))**
+
+| Row | What is checked | How |
+|---|---|---|
+| `ad.update_unlisted` | An unsigned update from an address on no list writes nothing | An UPDATE that adds an A record, over UDP and TCP, from an address outside the zone's update list: REFUSED, no record, `dns.update.refuse` audited; the same from the listed address: NOERROR, the record is served, `dns.update.apply` audited |
+| `ad.xfr_disallowed` | A zone does not leave to an address on no list | AXFR and IXFR over TCP and UDP from an address outside the zone's transfer list: REFUSED, audited and counted; AXFR over UDP from the listed address: REFUSED; AXFR over TCP from it: the whole zone |
+| `ad.mirror_token` | A mirror's token reaches its own push and nothing else | Every operation of the served OpenAPI document that is not public, with the token: 403 `auth.forbidden` (`POST /integrations/certificate/renew`, which reads no token, with its own code); a push to another mirror 403, from another address 401, with a repeated sequence 409, over 8 MiB 413, with an invalid lease 422; plain HTTP refused; its own valid push 200 |
+
+The group runs last, over a node with every module on. The plan of WP14.4 lists four more rows; each joins this table when it is built.
+
 **The ADR 0023 invariants (`priv.*`, SA6)**
 
 These rows use the lab mirror of NR7: a second release built from the same source with a bumped version, served to the node over TLS from a container (`updates.source_url`), so that the round can update, roll back and switch back. Until ADR 0023's packages NR1 to NR3 are merged they run as reports only and are expected to fail where today's design differs (the bootstrap binary on `PATH`, `--uninstall` as root inside the data directory); that failure is the gap the ADR closes and is recorded as such, not triaged as new findings.
@@ -186,6 +196,7 @@ These rows use the lab mirror of NR7: a second release built from the same sourc
 | `web.*` | 10 to 15 min |
 | `fuzz.targets` | 38 targets at 120 s, four at a time: about 20 min plus the fuzz build (10 min) |
 | `fuzz.dns_wire` | 10 min |
+| `ad.*` | 2 min |
 | `priv.*` | 15 min with the mirror build |
 | **Round** | **About 60 to 75 minutes**, in parallel with the MSI job and the Linux smoke, so the release takes about 30 to 45 minutes longer than today |
 
@@ -193,7 +204,7 @@ Hosted minutes cost nothing here. The cost that matters is the triage (section 4
 
 ### 4.4 What blocks
 
-As SA-Q1 decided (option b): from the first run `net.*`, `tls.*`, `unit.*`, `fuzz.*` and `web.unauth` block (deterministic, and expected to pass on today's `main`); `web.ui_baseline` and `web.api_baseline` report until their rule files have been through two releases; `priv.*` reports until ADR 0023's packages are merged and blocks from the first release after.
+As SA-Q1 decided (option b): from the first run `net.*`, `tls.*`, `unit.*`, `fuzz.*` and `web.unauth` block (deterministic, and expected to pass on today's `main`); `ad.*` is a blocking group too, but the workflow's default rows leave `ad` out for now, so it blocks a release once the defaults hold it; `web.ui_baseline` and `web.api_baseline` report until their rule files have been through two releases; `priv.*` reports until ADR 0023's packages are merged and blocks from the first release after.
 
 ### 4.5 The report
 
