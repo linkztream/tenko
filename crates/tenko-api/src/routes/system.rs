@@ -1039,7 +1039,7 @@ impl StatusSources {
 
 /// The status document with every part the server binary provides: what
 /// `GET /system/status` answers, and what `GET /system/diagnostics` reads its findings
-/// from.
+/// from. Its callers add the findings of the mirrored sources ([`super::migrate::warnings`]).
 #[allow(
     clippy::too_many_arguments,
     clippy::too_many_lines,

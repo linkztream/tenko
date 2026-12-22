@@ -391,13 +391,17 @@ async fn system_diagnostics(
     connectors: Option<Extension<Arc<tenko_connect::host::ConnectorHost>>>,
     tail: Option<Extension<Arc<LogTail>>>,
     auth: Option<Extension<Arc<tenko_auth::AuthService>>>,
+    mirrors: Option<Extension<Arc<tenko_migrate::mirror::MirrorService>>>,
     Ctx(ctx): Ctx,
 ) -> Result<Json<SystemDiagnostics>, ApiError> {
     state.authorize(&ctx.principal, Action::Read, &super::system_object())?;
-    let status = super::assemble(
+    let mut status = super::assemble(
         auth, &state, ctx.now, running, leader, backup, format, dns, zones, dhcp, ipam, connectors,
     )
     .await;
+    status
+        .warnings
+        .extend(crate::routes::migrate::warnings(mirrors.map(|Extension(m)| m)).await);
     let view = state.store.read(ReadConsistency::Local).await?;
     let profile = view
         .get_typed(&tenko_auth::model::SETTINGS, &())?

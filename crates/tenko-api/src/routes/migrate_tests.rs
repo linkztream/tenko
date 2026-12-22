@@ -1118,6 +1118,29 @@ async fn u4_only_a_failed_read_raises_the_unread_finding() {
     assert_eq!(warning_severity(&found[0]), FindingSeverity::Error);
 }
 
+/// The document of a bug report lists the module's findings of the status, each with its code
+/// and severity only: no mirror, scope or evidence leaves the node.
+#[tokio::test]
+async fn the_diagnostics_list_the_findings_of_the_status_by_code_and_severity() {
+    let (harness, admin) = harness().await;
+    raise_two_alarms(&harness, &admin).await;
+    let listed = async || {
+        let reply = harness
+            .call("GET", "/system/diagnostics", Cookie(&admin), None)
+            .await;
+        reply.assert_status(200);
+        ours_and_others(&reply.body["findings"]).0
+    };
+
+    let stale = json!({ "code": "migrate.mirror.stale", "severity": "warning" });
+    let silent = json!({ "code": "migrate.takeover.both_silent", "severity": "error" });
+    assert_eq!(listed().await, [stale, silent]);
+
+    break_the_findings(&harness).await;
+    let unread = json!({ "code": "migrate.findings.unread", "severity": "error" });
+    assert_eq!(listed().await, [unread]);
+}
+
 /// Row O5: no warning carries `raised_at`, also when Tenko's scope was disabled long after
 /// the commit; `silent_since` is the commit.
 #[tokio::test]
