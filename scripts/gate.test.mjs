@@ -8,7 +8,7 @@ import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { after, describe, test } from "node:test";
+import { after, afterEach, describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
 
 import { parseChangelog } from "./changelog.mjs";
@@ -20,10 +20,18 @@ const applyScript = path.join(here, "gate", "apply.mjs");
 const gitAvailable = spawnSync("git", ["--version"], { encoding: "utf8" }).status === 0;
 const skipWithoutGit = { skip: gitAvailable ? false : "git is not available" };
 
-/** @type {string[]} */
+/** @type {string[]} the running case's folders */
 const tempDirs = [];
-after(() => tempDirs.forEach((d) => rmSync(d, { recursive: true, force: true })));
-// A run that was stopped skips `after`; sweep such leftovers. Errors are ignored: another run may hold one.
+/** @type {string[]} */
+const passedDirs = [];
+after(() => passedDirs.forEach((d) => rmSync(d, { recursive: true, force: true })));
+// A failed case keeps its folders, with the whole log of its stub gates, and names them.
+afterEach((t) => {
+  const dirs = tempDirs.splice(0);
+  if (/** @type {import("node:test").TestContext} */ (t).passed) passedDirs.push(...dirs);
+  else console.log(`the failed case "${t.name}" keeps its folders: ${dirs.join(" ")}`);
+});
+// Sweeps the folders of failed cases and of a run that was stopped. Errors are ignored: another run may hold one.
 for (const d of readdirSync(os.tmpdir())) {
   if (d.startsWith("tenko-gate-test-")) {
     try {
@@ -339,8 +347,9 @@ describe("the apply step", skipWithoutGit, () => {
 
 // gate.sh runs against a clone whose base holds stand-ins for the project's scripts, with stub
 // cargo, npm, npx, wsl, wslpath and df on PATH. Every stub call is logged; STUB_FAIL fails the call whose
-// command line holds it, STUB_DO runs in the call whose command line holds STUB_AT, and STUB_CUT
-// loses the output of wsl from the first line that matches it on, with exit status 0.
+// command line holds it, STUB_DO runs in the call whose command line holds STUB_AT, STUB_CUT
+// loses the output of wsl from the first line that matches it on, with exit status 0, and
+// STUB_WSL_NODE is what `node --version` prints in wsl.
 const gateScript = path.join(here, "gate", "gate.sh");
 const bashAvailable = spawnSync("bash", ["--version"], { encoding: "utf8" }).status === 0;
 const skipWithoutBash = { skip: gitAvailable && bashAvailable ? false : "git or bash is not available" };
@@ -356,6 +365,7 @@ echo "$cmd" >> "$STUB_LOG"
 # Windows command line quotes it, and expanded by a default shell before the bash it names runs
 # it. -lc becomes -c so that a login profile keeps the stubs on PATH.
 if [[ $cmd == "wsl "* ]]; then
+  if [ -n "\${STUB_WSL_NODE:-}" ] && [[ $cmd == *"node --version" ]]; then echo "$STUB_WSL_NODE"; exit 0; fi
   [ -z "\${STUB_NO_WSL:-}" ] || { echo "stub: no such distribution"; exit 255; }
   shift 3
   raw=""
@@ -385,6 +395,8 @@ case $cmd in
   "df "*) printf 'Avail\\n%s\\n' "\${STUB_DF:- 500G}" ;;
 esac
 `;
+const ciYml = readFileSync(path.join(here, "..", ".github", "workflows", "ci.yml"), "utf8");
+const ciNode = Number(/node-version: (\d+)/.exec(ciYml)?.[1]);
 const NODE_STUB = `const call = process.argv.slice(1).join(" ").replaceAll("\\\\", "/");
 if (process.env.STUB_FAIL && call.includes(process.env.STUB_FAIL)) { console.log("stub failure"); process.exit(1); }
 `;
@@ -412,7 +424,7 @@ function gateFixture(/** @type {Record<string, string>} */ extra = {}) {
     "scripts/ok.test.mjs": 'import { test } from "node:test";\ntest("ok", () => {});\n',
     // The self-test the stub gate runs in its "WSL" clone, with the suite name step_self_test asks for.
     "scripts/gate.test.mjs":
-      'import assert from "node:assert/strict";\nimport { describe, test } from "node:test";\nconst mode = process.env.STUB_SELF_TEST;\ndescribe("the gate script on this platform", () => test("one", () => {}));\nif (mode !== "gone") describe("the gate script", { skip: mode === "skip" }, () => {\n  if (mode !== "empty") test("one", { todo: mode === "todo" }, () => assert.ok(!["fail", "todo"].includes(mode), "the planted failure"));\n});\n',
+      'import assert from "node:assert/strict";\nimport { describe, test } from "node:test";\nconst mode = process.env.STUB_SELF_TEST;\ndescribe("the gate script on this platform", () => test("one", () => {}));\nif (mode !== "gone") describe("the gate script", { skip: mode === "skip" }, () => {\n  if (mode !== "empty") describe("in", () => {\n    if (mode !== "nested") test("one", { skip: mode === "skip-one", todo: /todo/.test(mode) }, () => assert.ok(!["fail", "todo"].includes(mode), "the planted failure"));\n  });\n});\n',
   };
   for (const s of ["scripts/spelling", "scripts/test-lint", "scripts/copy-lint", "scripts/requirement-trace", "scripts/changelog", "ui/scripts/api-types", "ui/scripts/i18n"]) {
     base[`${s}.mjs`] = NODE_STUB;
@@ -500,7 +512,7 @@ describe("the gate script on this platform", skipWithoutBash, () => {
     git(other, "clone", "-q", clone, "."); // checks out merge-test, the clone's branch
     assert.equal(git(other, "rev-parse", "HEAD"), git(clone, "rev-parse", "HEAD"));
     const script = path.join(tempDir(), "gate.sh");
-    writeFileSync(script, readFileSync(gateScript, "utf8").replace(/^cd "\$WT" \|\| die .*$/m, ""));
+    writeFileSync(script, readFileSync(gateScript, "utf8").replace(/^cd "\$WT" \|\| die .*$/m, "").replace(/^GATE_DIR=.*$/m, `GATE_DIR="${fwd(path.dirname(gateScript))}"`));
     const r = run(["--continue-from", "spelling"], {}, { script, cwd: other });
     assert.equal(r.status, 1, r.stdout);
     assert.doesNotMatch(r.stdout, /GATE_GREEN/);
@@ -519,7 +531,8 @@ describe("the gate script on this platform", skipWithoutBash, () => {
 describe("the gate script", linuxOnly, () => {
   test("a green run picks the commits, may add a regeneration commit and lists every step as passed", () => {
     const { clone, commits, run } = gateFixture();
-    const r = run(commits, { STUB_OPENAPI: "changed" });
+    // The skipped case is in the output of an earlier step, which the self-test does not read.
+    const r = run(commits, { STUB_OPENAPI: "changed", STUB_AT: "cargo fmt", STUB_DO: "echo 'ok 1 - x # SKIP'" });
     assert.equal(r.status, 0, r.stdout + r.stderr);
     assert.match(r.stdout, /^GATE_GREEN$/m);
     assert.equal(STEPS.length, 18);
@@ -627,20 +640,22 @@ describe("the gate script", linuxOnly, () => {
 
   test("counts carried by --continue-from meet the floor, and only a full run sets it", () => {
     const { commits, out, run } = gateFixture();
-    assert.equal(run(commits).status, 0);
+    const first = run(commits);
+    assert.equal(first.status, 0, first.stdout + first.stderr);
     const lowered = { STUB_TESTS: "9", TENKO_GATE_MIN_TESTS: "9" };
     assertRedAt(run(commits, { ...lowered, STUB_FAIL: "cargo test --locked -p tenko-store" }), "cluster");
     const r = run(["--continue-from", "cluster"]);
     assert.equal(r.status, 1, r.stdout);
     assert.match(r.result, /\nGATE_RED done: nextest ran 9 tests, fewer than the floor of 10 [^\n]*\n$/);
-    assert.equal(run(["--continue-from", "cluster"], lowered).status, 0);
+    const passed = run(["--continue-from", "cluster"], lowered);
+    assert.equal(passed.status, 0, passed.stdout + passed.stderr);
     assert.match(readFileSync(`${out}/gate-last-green.txt`, "utf8"), /10 tests run/);
   });
 
   test("the cluster step runs what the CI cluster job runs", () => {
     const tests = (/** @type {string} */ text) => [...text.matchAll(/cargo test --locked (-p [^\n;&]+?)\s*(?:&&|;|$)/gm)].map((m) => m[1]);
     const gate = /^step_cluster\(\) \{\n[\s\S]*?\n\}/m.exec(readFileSync(gateScript, "utf8"));
-    const ci = /- name: Cluster tests\n[\s\S]*?(?=\n\s*- name:|\n\n)/.exec(readFileSync(path.join(here, "..", ".github", "workflows", "ci.yml"), "utf8"));
+    const ci = /- name: Cluster tests\n[\s\S]*?(?=\n\s*- name:|\n\n)/.exec(ciYml);
     assert.ok(gate && ci, "the gate's step_cluster or CI's Cluster tests step is gone");
     assert.deepEqual(tests(gate[0]), tests(ci[0]));
     assert.equal(tests(ci[0]).length, 3);
@@ -672,18 +687,26 @@ describe("the gate script", linuxOnly, () => {
     assert.equal(green.status, 0, green.stdout);
     assert.equal(git(linuxCheckout, "rev-parse", "HEAD"), git(clone, "rev-parse", "HEAD"));
     assert.equal(git(linuxCheckout, "status", "--porcelain"), "");
-    const r = run(commits, { STUB_AT: "cargo clippy --workspace --all-targets --locked", STUB_DO: "git checkout -q --detach HEAD~1" });
-    assertRedAt(r, "clippy-linux");
-    assert.match(r.result, /the WSL checkout is at \w+, not \w+/);
+    for (const [act, message] of /** @type {[string, RegExp][]} */ ([
+      ["git checkout -q --detach HEAD~1", /the WSL checkout is at [0-9a-f]{40}, not \w+; wsl ended with status 0\)/],
+      ["rm .git/HEAD", /the WSL checkout is at an unknown commit, not \w+; wsl ended with status 128\)/],
+    ])) {
+      const r = run(commits, { STUB_AT: "cargo clippy --workspace --all-targets --locked", STUB_DO: act });
+      assertRedAt(r, "clippy-linux");
+      assert.match(r.result, message);
+    }
   });
 
-  const notRun = /\nGATE_RED self-test: self-test \(a case was skipped, or the stub gates did not run to their end\)\n$/;
+  const notRun = /\nGATE_RED self-test: self-test \(a case was skipped or marked as todo, or the stub gates did not run to their end\)\n$/;
   for (const [what, env, reason, shown] of /** @type {[string, Record<string, string>, RegExp, RegExp][]} */ ([
     ["a case fails", { STUB_SELF_TEST: "fail" }, /\nGATE_RED self-test: self-test\n$/, /not ok 1 - one\n[\s\S]*the planted failure/],
     ["the suite is skipped", { STUB_SELF_TEST: "skip" }, notRun, /^ok 2 - the gate script # SKIP$/m],
-    ["a failed case is marked as todo", { STUB_SELF_TEST: "todo" }, notRun, /^ {4}not ok 1 - one # TODO$/m],
+    ["one case is skipped", { STUB_SELF_TEST: "skip-one" }, notRun, /^ {8}ok 1 - one # SKIP$/m],
+    ["a failed case is marked as todo", { STUB_SELF_TEST: "todo" }, notRun, /^ {8}not ok 1 - one # TODO$/m],
+    ["a passed case is marked as todo", { STUB_SELF_TEST: "todo-passed" }, notRun, /^ {8}ok 1 - one # TODO$/m],
     ["the suite is not declared", { STUB_SELF_TEST: "gone" }, notRun, /^ok 1 - the gate script on this platform$/m],
     ["the suite has no case", { STUB_SELF_TEST: "empty" }, notRun, /^ok 2 - the gate script$/m],
+    ["the suite has a nested suite without a case", { STUB_SELF_TEST: "nested" }, notRun, /^ {6}type: 'suite'$/m],
     ["the end of its output is lost", { STUB_CUT: "^# tests" }, notRun, /^ok 2 - the gate script$/m],
   ])) {
     test(`the self-test in the WSL checkout stops the gate when ${what}`, () => {
@@ -697,13 +720,27 @@ describe("the gate script", linuxOnly, () => {
 
   test("a WSL that does not answer fails each step that needs it, and says so", () => {
     const { commits, run } = gateFixture();
-    const down = { STUB_NO_WSL: "1" };
+    const down = { STUB_NO_WSL: "1", STUB_WSL_NODE: `v${ciNode}.0.0` }; // it answered at the start
     for (const [args, step] of /** @type {[string[], string][]} */ ([[commits, "clippy-linux"], [["--continue-from", "self-test"], "self-test"]])) {
       const r = run(args, down);
       assertRedAt(r, step);
       assert.match(r.result, /\(WSL runs no command in the distribution stub\)\n$/);
     }
   });
+
+  for (const [what, env, seen] of /** @type {[string, Record<string, string>, string][]} */ ([
+    ["no Node", { STUB_WSL_NODE: "bash: line 1: node: command not found" }, "bash: line 1: node: command not found"],
+    ["an older Node than CI", { STUB_WSL_NODE: `v${ciNode - 1}.99.0` }, `v${ciNode - 1}.99.0`],
+    ["no answer", { STUB_NO_WSL: "1" }, "stub: no such distribution"],
+  ])) {
+    test(`a WSL distribution with ${what} is refused before the first step`, () => {
+      const { commits, run } = gateFixture();
+      const r = run(commits, env);
+      assert.equal(r.status, 2, r.stdout + r.stderr);
+      assert.ok(r.stderr.includes(`the distribution stub needs Node ${ciNode} or later on the PATH of a login shell; node --version there: ${seen}`), r.stderr);
+      assert.equal(r.stdout + r.result, "");
+    });
+  }
 
   test("a dry run prints the command lines of the WSL steps and runs nothing", () => {
     const { commits, linuxCheckout, run } = gateFixture();
@@ -754,7 +791,8 @@ describe("the gate script", linuxOnly, () => {
 
   test("fewer tests than the last green gate fail it, unless a lower floor is set and recorded", () => {
     const { commits, out, run } = gateFixture();
-    assert.equal(run(commits).status, 0);
+    const first = run(commits);
+    assert.equal(first.status, 0, first.stdout + first.stderr);
     assert.match(readFileSync(`${out}/gate-last-green.txt`, "utf8"), /10 tests run/);
     const fewer = run(commits, { STUB_TESTS: "9" });
     assertRedAt(fewer, "nextest");

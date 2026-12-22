@@ -241,15 +241,16 @@ step_clippy() {
 # pipefail carries a failure out: wsl.exe hands the command line to a shell that expands it
 # once more, so a `${PIPESTATUS[0]}` in it is empty before the pipeline has run.
 in_wsl() { # <command line>
-  local sha common at
+  local sha common at rc
   local -x WSL_UTF8=1 # wsl.exe writes its own messages in UTF-16 otherwise
   sha=$(git rev-parse HEAD)
   common=$(git rev-parse --path-format=absolute --git-common-dir)
   wsl -d "$DISTRO" -- true || fail "$CURRENT (WSL runs no command in the distribution $DISTRO)"
   (wsl -d "$DISTRO" -- bash -lc "set -o pipefail; cd $WSL_CHECKOUT && git -c gc.auto=0 -c maintenance.auto=false fetch -q \"\$(wslpath -u '$common')\" merge-$NAME && git checkout -q -f --detach $sha && git clean -fdq && $1" 2>&1 |
     grep -v "Failed to translate"; exit "${PIPESTATUS[0]}") || return
-  at=$(wsl -d "$DISTRO" -- bash -lc "cd $WSL_CHECKOUT && git rev-parse HEAD") at=${at//$'\r'/}
-  [ "$at" = "$sha" ] || fail "$CURRENT (the WSL checkout is at ${at:-an unknown commit}, not $sha)"
+  at=$(wsl -d "$DISTRO" -- bash -lc "cd $WSL_CHECKOUT && git rev-parse HEAD")
+  rc=$? at=${at//$'\r'/}
+  [ "$at" = "$sha" ] || fail "$CURRENT (the WSL checkout is at ${at:-an unknown commit}, not $sha; wsl ended with status $rc)"
 }
 
 step_clippy_linux() {
@@ -315,16 +316,17 @@ step_self_test() {
   node_tests_passed $? || fail self-test
   # Node counts no skipped case when a whole suite is skipped, and a file without tests as one
   # passed test, so the lines are read. Green takes the suite "the gate script" passed with cases
-  # in it, and the counts at the end of the output: lost output cannot hide a skip.
+  # in it (a nested suite is an ok line too, only its type tells it from a case), and the counts
+  # at the end of the output: lost output cannot hide a skip.
   awk -v from="$STEP_START" '
     NR < from { next }
     /^ *(not )?ok .* # (SKIP|TODO)/ { print; bad = 1 }
     /^# Subtest: / { cases = 0 }
-    /^    ok [0-9]/ { cases++ }
+    /^ +type: .test./ { cases++ }
     /^ok [0-9]+ - the gate script\r?$/ { ran = cases }
     /^# fail 0\r?$/ { whole = 1 }
     END { exit !(ran && whole && !bad) }' "$LOG" >&3 ||
-    fail "self-test (a case was skipped, or the stub gates did not run to their end)"
+    fail "self-test (a case was skipped or marked as todo, or the stub gates did not run to their end)"
 }
 
 step_trace() {
@@ -471,6 +473,12 @@ done
 for sub in nextest deny; do
   cargo "$sub" --version > /dev/null 2>&1 || die "cargo $sub is not installed"
 done
+# The step self-test needs Node in the distribution, half an hour into a run.
+ci_node=$(sed -nE 's/^ *node-version: ([0-9]+).*/\1/p' "$GATE_DIR/../../.github/workflows/ci.yml" | sort -n | tail -1)
+[ -n "$ci_node" ] || die "cannot read the Node version of CI in .github/workflows/ci.yml"
+wsl_node=$(WSL_UTF8=1 wsl -d "$DISTRO" -- bash -lc "node --version" 2>&1 | grep -v "Failed to translate")
+[[ $wsl_node =~ (^|$'\n')v([0-9]+)\. && ${BASH_REMATCH[2]} -ge $ci_node ]] ||
+  die "the distribution $DISTRO needs Node $ci_node or later on the PATH of a login shell; node --version there: ${wsl_node:-no output}"
 git -C "$WT" rev-parse --is-inside-work-tree > /dev/null 2>&1 || die "TENKO_GATE_WORKTREE is not a git worktree: $WT"
 WT_REAL=$(cd "$WT" && pwd -P)
 case "$GATE_DIR/" in

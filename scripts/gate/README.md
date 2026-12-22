@@ -122,7 +122,8 @@ gate batch: RED at step apply (conflict in crates/tenko-dns/src/lib.rs (0a1b2c3d
 
 Exit codes: 0 green, 1 a step failed or a guard refused, 2 bad usage or configuration. Before the first step the
 gate checks the configuration (required variables present, paths absolute) and that `git`,
-`node`, `npm`, `npx`, `cargo`, `cargo nextest`, `cargo deny` and `wsl` are there. The commits
+`node`, `npm`, `npx`, `cargo`, `cargo nextest`, `cargo deny` and `wsl` are there, and that the
+WSL distribution has Node, at least the major version that `ci.yml` uses. The commits
 on the merge branch carry the git identity configured for the gate's worktree.
 
 ### The spec file
@@ -168,7 +169,7 @@ its Unreleased section names a work package (`WP` and a digit).
 | `clippy-linux` | clippy (linux, wsl) | the same clippy (without `--all-features`) on the merge commit in the WSL clone, checked out with `-f` and cleaned first; the step fails when that clone is not at the merge commit afterwards | No warning in the Linux-only code. |
 | `nextest` | nextest | `cargo nextest run --workspace --all-features --locked --no-fail-fast` | Every Rust test passes (see Reruns), and no fewer run than in the last green gate. |
 | `cluster` | cargo test, one process per test binary | what the CI cluster job runs (a script test fails when the two differ): `cargo test --locked` of `tenko-store`'s `conformance_mem` and `conformance_raft`, of `-p tenko-cluster --tests`, and of `tenko`'s `node_cluster` and `cluster_smoke*` | The cluster's tests pass with the tests of one binary in one process. |
-| `self-test` | self-test of the gate (linux, wsl) | `node --test scripts/gate.test.mjs` in the WSL clone, on the merge commit as `clippy-linux` does it | `gate.sh` goes red and green where it must; the step fails when a case is skipped or the suite "the gate script" did not run to its end, because nothing else in the gate runs it. |
+| `self-test` | self-test of the gate (linux, wsl) | `node --test scripts/gate.test.mjs` in the WSL clone, on the merge commit as `clippy-linux` does it | `gate.sh` goes red and green where it must; the step fails when a case is skipped or marked as todo, or when the suite "the gate script" did not run to its end, because nothing else in the gate runs it. |
 | `trace` | trace check, script tests | `requirement-trace.mjs --check` for phases 1 to 4, `node --test "scripts/*.test.mjs"` | The committed traces are current and the scripts' tests pass (of `gate.test.mjs`, what runs on Windows). |
 | `changelog` | changelog | `changelog.mjs validate`, `changelog.mjs check --base <recorded base> --head HEAD` | The changelog parses, and a product change comes with an entry or `Changelog: none`. |
 | `deny` | deny | `cargo deny check` | Advisories, bans, licenses and sources pass `deny.toml`. |
@@ -258,34 +259,47 @@ count for that run; the result records the floor and where it came from.
   holds a file outside the generated paths (`GENERATED` in `gate.sh`: the OpenAPI document,
   `ui/src/api/generated/`, `ui/src/i18n/generated/`, `docs/plans/phase-*-trace.md`), or HEAD
   changed while the step ran. Find what wrote that file; the gate never commits it.
-- **`clippy-linux` red without a clippy warning in the log, or `self-test` red without a failed
-  or skipped case**: a git command in the WSL clone failed. The step's output and the stderr of
-  the HEAD check after it are in the log. One such failure was seen once under heavy load and
-  not again; the likely causes are Windows holding a lock on a file just written in the clone's
-  `.git`, or an automatic `git gc` that the fetch started. The gate's fetch in the WSL clone
-  therefore runs with `-c gc.auto=0 -c maintenance.auto=false`. Run the gate again with
-  `--continue-from` and the step; if it repeats, the log names the command.
+- **`clippy-linux` red without a clippy warning in the log**: a git command in the WSL clone
+  failed. The step's output and the stderr of the HEAD check after it are in the log, and the
+  reason names the exit status of `wsl` in that check. One such failure was seen once under
+  heavy load and not again; the likely causes are Windows holding a lock on a file just written
+  in the clone's `.git`, or an automatic `git gc` that the fetch started. The gate's fetch in the
+  WSL clone therefore runs with `-c gc.auto=0 -c maintenance.auto=false`. Run the gate again
+  with `--continue-from clippy-linux`; if it repeats, the log names the command.
 - **`clippy-linux` or `self-test` red with "WSL runs no command in the distribution"**: WSL did
   not start, or `TENKO_GATE_WSL_DISTRO` names no distribution (`wsl -l -v` lists them). The log
-  holds the message of `wsl`.
-- **`self-test` red**: with a failed (`not ok`) or skipped (`# SKIP`) case in the log the red is
-  real. Without one, treat it as the entry for `clippy-linux` says and continue with
-  `--continue-from self-test`: the output of `wsl` still passes a pipe of Git Bash, which can
-  lose it. One that repeats is real: `node: command not found` in the log means that the
-  distribution has no Node (see Requirements), and `the stub gates did not run to their end`
-  that `gate.test.mjs` lacks the suite "the gate script" or its cases.
+  holds the message of `wsl`. Before the first step the same fault ends the gate with exit
+  code 2 and "needs Node", with what the distribution answered.
+- **`self-test` red**: with a case in the log that failed (`not ok`), was skipped (`# SKIP`) or is
+  marked as todo (`# TODO`, also when it passed) the red is real. Without one, a git command in
+  the WSL clone failed, or the output of `wsl` was lost in the pipe of Git Bash it passes, or
+  `gate.test.mjs` lacks the suite "the gate script" or its cases. Run the step again with
+  `--continue-from self-test`; one that repeats is real.
 - **`trace` red at `script-tests`**: the terminal shows every failed case of the script tests
   with its message, and the log holds their whole output. On Windows `scripts/gate.test.mjs` runs
   four stub gates; it clears the `TENKO_GATE_*` and `STUB_*` variables of the gate around it
-  before each.
-  Continue with `--continue-from trace` only when the named failed case is a stub gate, its log
-  holds `Bad file descriptor`, and its red step is the one that runs that pipe: Git Bash can
-  lose a pipe's descriptor in a forked subshell now and then. The second accepted cause: the
-  failed case is a stub gate, it ended with `ETIMEDOUT`, and its log holds `WFSO timed out` or
-  `fork: retry` (a Git Bash fork stalled about 300 s); run the step again on a quiet machine.
-  Any other failed case or message is a real red. The test's `wsl` stub runs the WSL command line in Git Bash, so the test suite
-  is more exposed to that fault than a real gate's WSL step; `gate.sh`'s own `2>&1 |` pipes in
-  Git Bash can only give a false red from it, never a false green.
+  before each. Git Bash now and then stalls or loses a pipe when it starts a process. These are
+  the signs in the kept logs of stub gates that went red without a defect in `gate.sh`:
+  - `Bad file descriptor`, and its red step is the one that runs that pipe;
+  - it ended with `ETIMEDOUT`, and its log holds `WFSO timed out` or `fork: retry` (a fork
+    stalled about 300 s);
+  - it is red at a WSL step with `the WSL checkout is at an unknown commit`;
+  - it is red at `ui` with `no test count in its output`;
+  - the `git clone` of its fixture failed (`failed to create directory`, `hardlink cannot be
+    checked`).
+
+  A sign is no proof: a defect in `gate.sh` or in the test can print the same. To tell, run the
+  same step again with `--continue-from trace` and nothing else on the machine. Of ten such
+  reruns on the same HEAD, nine passed the step and one was red with another sign. Red again,
+  or a failed case without one of these signs, is a real red until its cause is known.
+
+  The test's `wsl` stub runs the WSL command line in Git Bash, so the test suite is more exposed
+  to that fault than a real gate's WSL step; `gate.sh`'s own `2>&1 |` pipes in Git Bash can only
+  give a false red from it, never a false green.
+- **A failed case of `scripts/gate.test.mjs` does not say why**: it keeps its temporary folders,
+  and the log names them (`keeps its folders`). One of them holds the whole log of the stub gate
+  (`gate-test*.log`) and the calls of the stubs (`stub.log`); for the step `self-test` they are
+  in the WSL distribution. A run of the tests a day later removes them.
 - **A stub gate run in `scripts/gate.test.mjs` is slow**: on Windows one run takes 7 to 21 s
   under the whole script suite, and took 304 s once beside two cargo builds. A run is stopped after
   1000 s and then fails with the end of the gate's log.
