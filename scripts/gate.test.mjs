@@ -348,9 +348,10 @@ describe("the apply step", skipWithoutGit, () => {
 // gate.sh runs against a clone whose base holds stand-ins for the project's scripts, with stub
 // cargo, npm, npx, wsl, wslpath and df on PATH. Every stub call is logged; STUB_FAIL fails the call whose
 // command line holds it, STUB_DO runs in the call whose command line holds STUB_AT, STUB_TWO_FAILS
-// is the name of the second of two failed Rust tests, STUB_CUT is a sed script that ends in the
-// address of the lines that the output of wsl (with exit status 0) and of that failed nextest run
-// loses, and STUB_WSL_NODE is what `node --version` prints in wsl.
+// is the name of the second of two failed Rust tests, STUB_STATUS the word nextest gives it and
+// STUB_RUN how many tests ran, STUB_CUT is a sed script that ends in the address of the lines that
+// the output of wsl (with exit status 0) and of that failed nextest run loses, and STUB_WSL_NODE is
+// what `node --version` prints in wsl.
 const gateScript = path.join(here, "gate", "gate.sh");
 const bashAvailable = spawnSync("bash", ["--version"], { encoding: "utf8" }).status === 0;
 const skipWithoutBash = { skip: gitAvailable && bashAvailable ? false : "git or bash is not available" };
@@ -386,8 +387,8 @@ case $cmd in
   "cargo nextest run "*)
     if [ -n "\${STUB_TWO_FAILS:-}" ]; then
       # As nextest 0.9.148 does: a timeout is counted apart, and each failed test is printed twice.
-      one="        FAIL [   0.010s] ( 3/10) tenko-dns tests::one" two="     TIMEOUT [   0.010s] ( 7/10) tenko-ipam $STUB_TWO_FAILS"
-      printf '%s\\n' "$one" "$two" "     Summary [   1.000s] 10 tests run: 8 passed, 1 failed, 1 timed out, 0 skipped" "$one" "$two" | sed "\${STUB_CUT:-/^$/} d"
+      one="        FAIL [   0.010s] ( 3/10) tenko-dns tests::one" two="     \${STUB_STATUS:-TIMEOUT} [   0.010s] ( 7/10) tenko-ipam $STUB_TWO_FAILS"
+      printf '%s\\n' "$one" "$two" "     Summary [   1.000s] \${STUB_RUN:-10} tests run: 8 passed, 1 failed, 1 timed out, 0 skipped" "$one" "$two" | sed "\${STUB_CUT:-/^$/} d"
       exit 1
     fi
     echo "     Summary [   1.000s] \${STUB_TESTS:-10} tests run: \${STUB_TESTS:-10} passed, 0 skipped" ;;
@@ -427,7 +428,7 @@ function gateFixture(/** @type {Record<string, string>} */ extra = {}) {
     "scripts/ok.test.mjs": 'import { test } from "node:test";\ntest("ok", () => {});\n',
     // The self-test the stub gate runs in its "WSL" clone, with the suite name step_self_test asks for.
     "scripts/gate.test.mjs":
-      'import assert from "node:assert/strict";\nimport { describe, test } from "node:test";\nconst mode = process.env.STUB_SELF_TEST;\ndescribe("the gate script on this platform", { skip: mode === "skip-other" }, () => test("one", () => {}));\nif (mode !== "gone") describe("the gate script", { skip: mode === "skip" }, () => {\n  if (mode !== "empty") describe("in", () => {\n    if (mode !== "nested") test("one", { skip: mode === "skip-one", todo: /todo/.test(mode) }, () => assert.ok(!["fail", "todo"].includes(mode), "the planted failure"));\n  });\n});\n',
+      'import assert from "node:assert/strict";\nimport { describe, test } from "node:test";\nconst mode = process.env.STUB_SELF_TEST;\ndescribe("the gate script on this platform", { skip: mode === "skip-other", todo: mode === "throw-other" }, () => { if (mode === "throw-other") throw new Error("the planted failure"); test("one", () => {}); });\nif (mode !== "gone") describe("the gate script", { skip: mode === "skip" }, () => {\n  if (mode !== "empty") describe("in", () => {\n    if (mode !== "nested") test("one", { skip: mode === "skip-one", todo: /todo/.test(mode) }, () => assert.ok(!["fail", "todo"].includes(mode), "the planted failure"));\n  });\n});\n',
   };
   for (const s of ["scripts/spelling", "scripts/test-lint", "scripts/copy-lint", "scripts/requirement-trace", "scripts/changelog", "ui/scripts/api-types", "ui/scripts/i18n"]) {
     base[`${s}.mjs`] = NODE_STUB;
@@ -632,14 +633,24 @@ describe("the gate script", linuxOnly, () => {
     for (const binary of ["tenko-dns", "tenko-ipam"]) assert.match(r.stdout, new RegExp(`nextest ${binary} tests::one: passed alone`));
   });
 
-  for (const [what, cut, reason] of /** @type {[string, string, RegExp][]} */ ([
-    ["names fewer failed tests than its summary counts", "/tests::two/", /nextest \(the summary counts 2 tests that did not pass, the output names 1\)/],
-    ["has a summary that is cut at the count of passed tests", "/Summary/s/ passed.*//;/^$/", /nextest \(the summary counts an unknown number of tests that did not pass, the output names 2\)/],
-    ["has no summary", "/Summary/", /nextest \(no test count in its output\)/],
+  test("nextest runs a test again alone whatever word it gives the failure", () => {
+    const { commits, run } = gateFixture();
+    for (const status of ["FAIL + LEAK", "XFAIL", "LEAK-FAIL", "SIGSEGV", "ABORT"]) {
+      const r = run(commits, { STUB_TWO_FAILS: "tests::two", STUB_STATUS: status });
+      assert.equal(r.status, 0, status + r.stdout + r.log);
+      assert.match(r.stdout, /nextest tenko-ipam tests::two: passed alone/);
+    }
+  });
+
+  for (const [what, env, reason] of /** @type {[string, Record<string, string>, RegExp][]} */ ([
+    ["names fewer failed tests than its summary counts", { STUB_CUT: "/tests::two/" }, /nextest \(the summary counts 2 tests that did not pass, the output names 1\)/],
+    ["has a summary that is cut at the count of passed tests", { STUB_CUT: "/Summary/s/ passed.*//;/^$/" }, /nextest \(the summary counts an unknown number of tests that did not pass, the output names 2\)/],
+    ["has no summary", { STUB_CUT: "/Summary/" }, /nextest \(no test count in its output\)/],
+    ["says that the run was interrupted", { STUB_RUN: "10/20" }, /nextest \(the summary counts 12 tests that did not pass, the output names 2\)/],
   ])) {
     test(`a failed nextest run whose output ${what} fails the step`, () => {
       const { commits, run } = gateFixture();
-      const r = run(commits, { STUB_TWO_FAILS: "tests::two", STUB_CUT: cut });
+      const r = run(commits, { STUB_TWO_FAILS: "tests::two", ...env });
       assertRedAt(r, "nextest");
       assert.match(r.result, reason);
       assert.doesNotMatch(r.calls, /^cargo nextest run .* -E /m);
@@ -727,6 +738,7 @@ describe("the gate script", linuxOnly, () => {
     ["the suite is skipped", { STUB_SELF_TEST: "skip" }, notRun, /^ok 2 - the gate script # SKIP$/m],
     ["one case is skipped", { STUB_SELF_TEST: "skip-one" }, notRun, /^ {8}ok 1 - one # SKIP$/m],
     ["another suite is skipped", { STUB_SELF_TEST: "skip-other" }, notRun, /^ok 1 - the gate script on this platform # SKIP$/m],
+    ["another suite is marked as todo", { STUB_SELF_TEST: "throw-other" }, notRun, /^not ok 1 - the gate script on this platform # TODO$/m],
     ["a failed case is marked as todo", { STUB_SELF_TEST: "todo" }, notRun, /^ {8}not ok 1 - one # TODO$/m],
     ["a passed case is marked as todo", { STUB_SELF_TEST: "todo-passed" }, notRun, /^ {8}ok 1 - one # TODO$/m],
     ["the suite is not declared", { STUB_SELF_TEST: "gone" }, notRun, /^ok 1 - the gate script on this platform$/m],

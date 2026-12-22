@@ -155,7 +155,7 @@ guard() {
   [ -z "$CHECK_HEAD" ] || [ "$(git rev-parse HEAD)" = "$CHECK_HEAD" ] || fail "guard: HEAD moved from $CHECK_HEAD during the gate"
 }
 # The final statuses of a nextest test that did not pass.
-NOT_PASSED='FAIL|TIMEOUT|LEAK-FAIL|SIG[A-Z]+|ABORT'
+NOT_PASSED='FAIL|FAIL \+ LEAK|XFAIL|TIMEOUT|LEAK-FAIL|SIG[A-Z]+|ABORT'
 
 # ---------------------------------------------------------------------------------------------
 # The steps, in order. Each runs in the gate's worktree on merge-<name>.
