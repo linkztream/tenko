@@ -3,8 +3,12 @@
 // a flag), the typed data it sends, a code without a known type as hexadecimal, removing a row, the
 // refusals under the row they name or at the top, and the read-only view.
 import { fireEvent, render, screen, waitFor, within } from "@solidjs/testing-library";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { http, HttpResponse } from "msw";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { events, type ApiEvent } from "../../api/events";
+import { db } from "../../api/mock/db";
 import { DHCP_IDS } from "../../api/mock/dhcp-model";
+import { server } from "../../api/mock/node";
 import { dhcpState } from "../../api/mock/routes-dhcp";
 import { axeViolations } from "../../app/testing/axe";
 import { IconSprite } from "../../components/Icon";
@@ -184,6 +188,28 @@ describe("the option set editor", () => {
     await waitFor(() => expect(rowsOf()).toHaveLength(2));
   });
 
+  it("keeps what is being typed when the server announces a change, such as a lease", async () => {
+    const subscribe = vi.spyOn(events, "subscribe");
+    let reads = 0;
+    server.events.on("request:start", ({ request }) => void (reads += new URL(request.url).pathname.endsWith("/option-defs") ? 1 : 0));
+    try {
+      mount();
+      await loaded();
+      type("dhcp4:15", "typed.example.test");
+      const before = reads;
+      const revision = db.revision + 100_000;
+      const event: ApiEvent = { topic: "dhcp", type: "dhcp", objects: [], deleted: [], revision, data: { tables: ["dhcp.leases"], revision } };
+      for (const [topic, handler] of subscribe.mock.calls) if (topic === "dhcp") handler(event);
+      // The definitions are read again; a change of theirs shows in the list of codes, which is the sign that the answer arrived.
+      dhcpState().optionDefs[0]!.name = "renamed-code";
+      await waitFor(() => expect(reads).toBeGreaterThan(before));
+      await waitFor(() => expect(screen.getByTestId("optset-add").textContent).toContain("renamed-code"));
+      expect((within(rowOf("dhcp4:15")).getByTestId("optset-value") as HTMLInputElement).value).toBe("typed.example.test");
+    } finally {
+      server.events.removeAllListeners();
+    }
+  });
+
   it("shows a set without options at revision 0 as empty", async () => {
     mount({ owner: `shared_network:${DHCP_IDS.sharedNetwork}` });
     expect(await screen.findByText("No options are set at this level.")).toBeTruthy();
@@ -196,6 +222,18 @@ describe("the option set editor", () => {
     expect(screen.queryByTestId("optset-add")).toBeNull();
     expect(screen.queryByTestId("optset-remove")).toBeNull();
     expect((within(rowOf("dhcp4:15")).getByTestId("optset-value") as HTMLInputElement).readOnly).toBe(true);
+  });
+
+  it.each(["option-sets/:owner", "option-catalog"])("shows a refused read of %s and nothing to edit", async (route) => {
+    server.use(
+      http.get(`/api/v1/dhcp/${route}`, () =>
+        HttpResponse.json({ type: "about:blank", status: 403, code: "auth.forbidden", title: "Forbidden", detail: "no", params: {} }, { status: 403, headers: { "content-type": "application/problem+json" } }),
+      ),
+    );
+    mount();
+    expect((await screen.findByTestId("error-notice")).dataset.code).toBe("auth.forbidden");
+    expect(screen.queryByTestId("optset-save")).toBeNull();
+    expect(screen.queryByText("Loading…")).toBeNull();
   });
 
   it("speaks Swedish", async () => {

@@ -8,7 +8,7 @@
 // saved with `PUT /dhcp/option-sets/{owner}` and the revision read. The errors of the server show
 // under the row they name (`params.code`) or at the top.
 import { createEffect, createMemo, createResource, createSignal, For, Match, on, Show, Switch, untrack } from "solid-js";
-import { createLiveQuery } from "../../api/live";
+import { createLiveQuery, latest } from "../../api/live";
 import { ApiError, errorMessage } from "../../api/problem";
 import { Icon } from "../../components/Icon";
 import { ErrorNotice } from "../../components/Notice";
@@ -52,6 +52,7 @@ function offered(mode: EditorSpace, space: string): boolean {
 /** The shape of every option the editor can type (the catalog of both spaces and the custom definitions) and the codes it offers in `mode`. */
 function createShapes(mode: () => EditorSpace) {
   const [catalog] = createResource(() => listCatalog());
+  const entries = () => latest(catalog) ?? [];
   // The definitions follow the configuration: a code defined meanwhile is offered at once.
   const defsQuery = createLiveQuery({
     topics: ["dhcp"],
@@ -63,22 +64,24 @@ function createShapes(mode: () => EditorSpace) {
   const defs = () => defsQuery.latest() ?? [];
   const known = createMemo(() => {
     const map = new Map<string, Known>();
-    for (const c of catalog.latest ?? []) map.set(keyOf(c.space, c.code), { kind: c.kind, array: c.array, name: c.name });
+    for (const c of entries()) map.set(keyOf(c.space, c.code), { kind: c.kind, array: c.array, name: c.name });
     for (const d of defs()) map.set(keyOf(d.space, d.code), { kind: d.kind, array: d.array ?? false, name: d.name });
     return map;
   });
-  const managed = createMemo(() => new Set((catalog.latest ?? []).filter((c) => c.server_managed).map((c) => keyOf(c.space, c.code))));
+  const managed = createMemo(() => new Set(entries().filter((c) => c.server_managed).map((c) => keyOf(c.space, c.code))));
   const choices = createMemo(() => {
     const out: { space: string; code: number; name: string }[] = [];
-    for (const c of catalog.latest ?? []) if (!c.server_managed && offered(mode(), c.space)) out.push({ space: c.space, code: c.code, name: c.name });
+    for (const c of entries()) if (!c.server_managed && offered(mode(), c.space)) out.push({ space: c.space, code: c.code, name: c.name });
     for (const d of defs()) if (offered(mode(), d.space)) out.push({ space: d.space, code: d.code, name: d.name });
     return out.sort((a, b) => (a.space === b.space ? a.code - b.code : a.space < b.space ? -1 : 1));
   });
+  // A memo: a lease event reads the definitions again, and the rows must not follow each answer.
+  const ready = createMemo(() => catalog.state === "ready" && defsQuery.latest() !== undefined);
   return {
     known,
     managed,
     choices,
-    ready: () => catalog.state === "ready" && defsQuery.latest() !== undefined,
+    ready,
     error: () => catalog.error ?? defsQuery.value.error,
     reload: () => defsQuery.refetch(),
   };
@@ -132,7 +135,7 @@ export function OptionSetEditor(props: {
 
   // The rows follow the set the server holds, once the types are known.
   createEffect(() => {
-    const current = set.latest;
+    const current = latest(set);
     if (!current || !shapes.ready()) return;
     // The types are read without a dependency: a definition that arrives later does not discard what is being typed.
     const known = untrack(shapes.known);
@@ -143,6 +146,7 @@ export function OptionSetEditor(props: {
 
   const available = createMemo(() => shapes.choices().filter((c) => !rows().some((r) => r.key === keyOf(c.space, c.code))));
   const editable = () => props.canWrite && !busy();
+  const failed = () => set.error ?? shapes.error();
 
   const remove = (key: string) => setRows((list) => list.filter((r) => r.key !== key));
   const add = (space: string, code: number) => {
@@ -170,7 +174,7 @@ export function OptionSetEditor(props: {
   };
 
   const save = async () => {
-    const current = set.latest;
+    const current = latest(set);
     if (!current || busy()) return;
     const problems: Record<string, string> = {};
     const values: OptionValueInput[] = [];
@@ -213,8 +217,8 @@ export function OptionSetEditor(props: {
 
   return (
     <div class="dhcp-optset" data-testid={props.testid ?? "optset-editor"} data-owner={props.owner}>
-      <ErrorNotice error={set.error ?? shapes.error()} />
-      <Show when={set.latest && shapes.ready()} fallback={<p class="muted">{t("common.loading")}</p>}>
+      <ErrorNotice error={failed()} />
+      <Show when={latest(set) && shapes.ready()} fallback={<Show when={!failed()}><p class="muted">{t("common.loading")}</p></Show>}>
         <Show when={rows().length > 0} fallback={<p class="muted" data-testid="optset-empty">{t("dhcp.optset.empty")}</p>}>
           <div class="table-wrap">
             <table class="plain">
