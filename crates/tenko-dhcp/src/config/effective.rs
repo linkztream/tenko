@@ -273,7 +273,6 @@ fn sent_vendor_values(
         vendors.each(class.as_bytes(), value, |entry, _, rank| {
             sent.push((entry.space.clone(), u16::from(entry.code)));
             top = top.max(Some(rank));
-            Some(())
         });
     }
     let raw_wins = match (raw, top) {

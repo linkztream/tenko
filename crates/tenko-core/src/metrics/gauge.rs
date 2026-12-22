@@ -78,7 +78,7 @@ impl GaugeVec {
         }
     }
 
-    /// A family with these series, sealed at its first use or registration.
+    /// A family with these series, sealed at its first use ([`super::CounterVec::fixed`]).
     ///
     /// # Panics
     ///
@@ -315,7 +315,7 @@ impl Collect for GaugeVec {
     }
 }
 
-/// A gauge of one series, sealed at its first use or registration.
+/// A gauge of one series, sealed at its first use ([`super::CounterVec::fixed`]).
 #[derive(Debug)]
 pub struct Gauge(GaugeVec);
 

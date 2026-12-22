@@ -147,13 +147,13 @@ impl Vendors {
 
     /// Calls `f` with each code a client of `class` is sent, its value and its level's
     /// rank, in the order of the reply; `value` gives the effective value of a space's code
-    /// and its rank. Stops when `f` gives `None`, and gives that.
+    /// and its rank.
     pub fn each<'v>(
         &self,
         class: &[u8],
         value: impl Fn(&OptionSpace, u8) -> Option<(&'v [u8], u8)>,
-        mut f: impl FnMut(&VendorCode, &'v [u8], u8) -> Option<()>,
-    ) -> Option<()> {
+        mut f: impl FnMut(&VendorCode, &'v [u8], u8),
+    ) {
         let mut seen = [0u64; 4];
         for entry in self.of(class) {
             let Some((data, rank)) = value(&entry.space, entry.code) else {
@@ -164,9 +164,8 @@ impl Vendors {
                 continue;
             }
             seen[word] |= bit;
-            f(entry, data, rank)?;
+            f(entry, data, rank);
         }
-        Some(())
     }
 
     /// Writes the sub-options of `class` (code, length, value) into `buf` and gives their
@@ -190,7 +189,6 @@ impl Vendors {
                 out[2..].copy_from_slice(data);
                 Some(end)
             });
-            Some(())
         });
         top.map(|top| (len, top))
     }

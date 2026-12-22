@@ -25,7 +25,7 @@ use crate::{
     limits::{MAX_LOGGED, NAMED, gives_way},
     metrics as families,
     relay::RelayWarning,
-    v4::DEFAULT_MAX_LEN,
+    v4::{DEFAULT_MAX_LEN, code},
 };
 
 /// The health row once a reply left an option out.
@@ -236,13 +236,24 @@ impl LeftOutReport {
             .map(|(entry, _)| entry.code.to_string())
             .collect();
         let scopes: Vec<String> = named.iter().map(scope_text).collect();
+        let option_43 = named.iter().any(|(entry, network)| {
+            entry.code == u16::from(code::VENDOR_SPECIFIC)
+                && matches!(network, Some(ipnet::IpNet::V4(_)))
+        });
+        let vendor = if option_43 {
+            " Option 43 can stand for the values of a vendor space, and a less specific option \
+             43 may have gone out in their place."
+        } else {
+            ""
+        };
         Some(RelayWarning {
             code: FINDING,
             detail: format!(
                 "replies had no room for every option and left these out: {}; a DHCPv4 client \
                  accepts {DEFAULT_MAX_LEN} octets unless it sends option 57: shorten or remove \
-                 this option or another one at a level the scope uses. A repaired option stays \
-                 here until the role restarts; that its last time no longer moves is the sign",
+                 this option or another one at a level the scope uses.{vendor} A repaired option \
+                 stays here until the role restarts; that its last time no longer moves is the \
+                 sign",
                 parts.join("; ")
             ),
             params: BTreeMap::from([
@@ -314,6 +325,29 @@ mod tests {
         assert!(row.detail.contains("2 the log did not keep"), "{row:?}");
         assert_eq!(row.params["left_out"], "2");
         assert_eq!(LeftOutReport::default().warning(), None);
+    }
+
+    #[test]
+    fn only_a_dhcpv4_option_43_says_that_it_can_stand_for_a_vendor_space() {
+        let says = |code, network: &str| {
+            let entry = LeftOut {
+                scope: PrefixId::generate(),
+                code,
+                count: 1,
+                first: at(0),
+                last: at(0),
+            };
+            let report = LeftOutReport {
+                options: vec![(entry, Some(network.parse().expect("a network")))],
+                unlogged: 0,
+            };
+            let row = report.warning().expect("a row");
+            row.detail
+                .contains("a less specific option 43 may have gone out")
+        };
+        assert!(says(43, "192.0.2.0/24"));
+        assert!(!says(43, "2001:db8:1::/64"));
+        assert!(!says(128, "192.0.2.0/24"));
     }
 
     #[test]

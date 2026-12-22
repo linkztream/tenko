@@ -69,7 +69,7 @@ impl HistogramVec {
         }
     }
 
-    /// A family with these series, sealed at its first use or registration.
+    /// A family with these series, sealed at its first use ([`super::CounterVec::fixed`]).
     ///
     /// # Panics
     ///
@@ -263,7 +263,7 @@ impl Collect for HistogramVec {
     }
 }
 
-/// A histogram of one series, sealed at its first use or registration.
+/// A histogram of one series, sealed at its first use ([`super::CounterVec::fixed`]).
 #[derive(Debug)]
 pub struct Histogram(HistogramVec);
 

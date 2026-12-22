@@ -44,8 +44,10 @@ impl CounterVec {
         }
     }
 
-    /// A family with these series (one row of label values each), sealed at its first use
-    /// or registration.
+    /// A family with these series (one row of label values each), sealed at its first use: an
+    /// update, a read, or the first [`super::Registry::snapshot`] once it is registered.
+    /// Registration does not seal it. Sealing allocates, so a family of a path that must not
+    /// allocate is used once when the path starts (`add(0, 0)`).
     ///
     /// # Panics
     ///
@@ -186,7 +188,7 @@ impl Collect for CounterVec {
     }
 }
 
-/// A counter of one series, sealed at its first use or registration.
+/// A counter of one series, sealed at its first use ([`CounterVec::fixed`]).
 #[derive(Debug)]
 pub struct Counter(CounterVec);
 

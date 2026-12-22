@@ -246,26 +246,27 @@ fn left_out_section() {
         .limits(world.image.limits().clone())
         .relays(world.image.relay_trust().clone());
     world.image = builder.build();
-    let warm_up = Ask::new(MessageType::Discover, 0x30);
-    let discover = Ask {
-        prl: codes.clone(),
-        ..warm_up.clone()
-    };
-    let renew = Ask {
+    // The warm-up asks for none of the forty, so the first one is left out in the region.
+    let warm_discover = Ask::new(MessageType::Discover, 0x30);
+    let warm_renew = Ask {
         giaddr: None,
         ciaddr: Some(ip("192.0.2.110")),
-        prl: codes,
         ..Ask::new(MessageType::Request, 0x10)
     };
-    let (warm_up, discover, renew) = (warm_up.bytes(), discover.bytes(), renew.bytes());
+    let warm_up = [warm_discover.bytes(), warm_renew.bytes()];
+    let [discover, renew] = [warm_discover, warm_renew].map(|ask| {
+        let prl = codes.clone();
+        Ask { prl, ..ask }.bytes()
+    });
     let mut scratch = Scratch::new();
     let mut answered = 0;
     let mut run = |bytes: &[u8], secs| {
         let answer = world.run(black_box(bytes), at(secs), &mut scratch);
         answered += usize::from(!matches!(answer.action, Action::Drop(_)));
     };
-    run(&warm_up, 0);
-    run(&renew, 0);
+    for bytes in &warm_up {
+        run(bytes, 0);
+    }
     let region = Region::new(GLOBAL);
     for secs in 0..50 {
         run(&discover, secs);

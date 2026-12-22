@@ -240,6 +240,40 @@ fn a_client_without_option_57_leaves_274_octets_for_the_configured_options() {
     }
 }
 
+// L1: the room kept for the options that close the reply. Options 61, 81 and 82 of this
+// client cost 9, 21 and 8 of the 274 octets, so 234 octets of data fit before them.
+#[test]
+fn a_configured_option_does_not_take_the_room_of_options_61_81_and_82() {
+    let _one = alone();
+    let ask = Ask {
+        with_id: true,
+        relay: Some(vec![1, 4, 0, 0, 0, 7]),
+        ..discover(0x30, &[128])
+    };
+    let mut request = ask.bytes();
+    // Option 81 after option 53: its name in wire form (flag E).
+    let fqdn = [&[81, 19, 4, 0, 0][..], b"\x01h\x07example\x04test\0"].concat();
+    request.splice(243..243, fqdn);
+    for (len, left_out) in [(234, 0), (235, 1)] {
+        let world = world_of(&[v4(128, len)]);
+        let mut scratch = Scratch::new();
+        let count = added("v4", || {
+            let answer = world.run(&request, t0(), &mut scratch);
+            let (kind, codes) = read(&answer, &scratch);
+            assert_eq!(kind, MessageType::Offer);
+            let mut expected = vec![53, 54, 51, 58, 59, 1, 128, 61, 81, 82];
+            expected.retain(|&code| code != 128 || left_out == 0);
+            assert_eq!(codes, expected, "{len}");
+            if let Action::Reply { len, .. } = answer.action
+                && left_out == 0
+            {
+                assert_eq!(len, 548, "the reply is full to its last octet");
+            }
+        });
+        assert_eq!(count, left_out, "{len}");
+    }
+}
+
 // L1 for DHCPv6, with its exception: option 56 holds the first 16 servers.
 #[test]
 fn a_dhcpv6_option_without_room_is_left_out_whole_and_the_next_one_is_written() {
@@ -583,8 +617,12 @@ fn an_option_43_longer_than_any_reply_counts_once_whatever_goes_out_in_its_place
             configure(&mut world, scope, pool, defs);
             let counted = added("v4", || assert_eq!(option_43(&world, &ask), sent));
             assert_eq!(counted, count);
-            let named = row(&world.guard, &world.image)
-                .is_some_and(|row| row.detail.contains("option 43 in 192.0.2.0/24 (1 time(s)"));
+            let named = row(&world.guard, &world.image).is_some_and(|row| {
+                row.detail.contains("option 43 in 192.0.2.0/24 (1 time(s)")
+                    && row
+                        .detail
+                        .contains("Option 43 can stand for the values of a vendor space")
+            });
             assert_eq!(named, count == 1);
         };
     // Nothing else holds option 43.

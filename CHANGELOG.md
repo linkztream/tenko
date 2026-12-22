@@ -6,7 +6,7 @@ All notable changes to Tenko DDI are recorded here, one section per release, in 
 
 ### Added
 
-- A DHCP reply without room for every configured option says what it left out. The metric `tenko_dhcp_options_left_out_total{family}` counts each option an OFFER, an ACK, an ADVERTISE or a REPLY leaves out, and the warning `dhcp.options.left_out` in `GET /api/v1/system/status` names up to five of them: the scope, the code, how often, and the first and last time. A DHCPv4 client accepts 548 octets unless it sends option 57; shorten or remove the option or another one at a level the scope uses. A repaired option stays in the warning until the DHCP role restarts, with a last time that no longer moves.
+- A DHCP reply without room for every configured option says what it left out. The metric `tenko_dhcp_options_left_out_total{family}` counts each option an OFFER, an ACK, an ADVERTISE or a REPLY leaves out, and the warning `dhcp.options.left_out` in `GET /api/v1/system/status` names up to five of them: the scope, the code, how often, and the first and last time. A DHCPv4 client accepts 548 octets unless it sends option 57; shorten or remove the option or another one at a level the scope uses. For DHCPv4 option 43 the warning adds that it can stand for the values of a vendor space, and that a less specific option 43 may have gone out in their place. A repaired option stays in the warning until the DHCP role restarts, with a last time that no longer moves.
 
 ### Changed
 
