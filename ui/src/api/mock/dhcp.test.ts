@@ -347,8 +347,9 @@ describe("the catalog and the definitions", () => {
   });
 
   it("defines a code, refuses a catalog code and a second definition, and keeps a used one", () => {
-    const def = createOptionDef(state, ctx, { code: 240, name: "site-name", kind: "string" });
-    expect([def.space, def.used_by]).toEqual(["dhcp4", 0]);
+    const def = createOptionDef(state, ctx, { code: 240, name: "site-name", kind: "string", vendor_class: " MSFT ", description: " " });
+    // The server cuts the outer spaces of these texts itself, and an empty one is none.
+    expect([def.space, def.used_by, def.vendor_class, def.description]).toEqual(["dhcp4", 0, "MSFT", undefined]);
     expect(failure(() => createOptionDef(state, ctx, { code: 6, name: "other", kind: "string" })).code).toBe("dhcp.option.code_reserved");
     expect(failure(() => createOptionDef(state, ctx, { code: 54, name: "other", kind: "string" })).code).toBe("dhcp.option.code_reserved");
     expect(failure(() => createOptionDef(state, ctx, { code: 240, name: "again", kind: "string" })).code).toBe("dhcp.option_def.exists");
@@ -388,6 +389,14 @@ describe("option data in wire form", () => {
     expect(encodeData("ipv4_address", false, { ipv4: { values: ["192.0.2.1", "192.0.2.2"] } })).toHaveProperty("reason");
     expect(encodeData("string", false, { unsigned: [1] })).toHaveProperty("reason");
     expect(decodeData("u16", false, "010203")).toHaveProperty("reason");
+    for (const text of ["", "a\0"]) expect(encodeData("string", false, { text })).toHaveProperty("reason");
+    for (const hex of ["", "6100", "ff"]) expect(decodeData("string", false, hex)).toHaveProperty("reason");
+  });
+
+  it("reads octets as the server does: a byte order mark stays, a name is lowercase, a route has no host bits", () => {
+    expect(decodeData("string", false, "efbbbf61")).toEqual({ data: { text: "\ufeffa" } });
+    expect(decodeData("fqdn", false, "034c414200")).toEqual({ data: { names: ["lab"] } });
+    expect(decodeData("classless_routes", false, "14cb007fc0000201")).toEqual({ data: { routes: [{ destination: "203.0.112.0/20", router: "192.0.2.1" }] } });
   });
 });
 

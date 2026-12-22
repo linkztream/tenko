@@ -601,6 +601,10 @@
       <unit id="dhcp.optset.raw">
         <segment><source>(no known type, hexadecimal)</source></segment>
       </unit>
+      <unit id="dhcp.optset.raw_typed">
+        <notes><note category="description">Shown after the name of an option whose stored value its type cannot show, such as a text that ends with a line break. The value field then holds hexadecimal digits.</note></notes>
+        <segment><source>(in hexadecimal; to edit it as its type, remove the row and add the option again)</source></segment>
+      </unit>
       <unit id="dhcp.optset.value_of">
         <segment><source>Value of {name}</source></segment>
       </unit>
@@ -703,8 +707,9 @@
       <unit id="dhcp.optset.check.count">
         <segment><source>This option takes one value.</source></segment>
       </unit>
-      <unit id="dhcp.optset.check.raw_hex">
-        <segment><source>Enter the value in hexadecimal, such as c0ff.</source></segment>
+      <unit id="dhcp.optset.check.unseen">
+        <notes><note category="description">Shown under a text field whose text has an outer space, another kind of white space, or a character without a shape, such as a zero-width space.</note></notes>
+        <segment><source>The text starts or ends with a space, or holds a character that does not show. Remove it.</source></segment>
       </unit>
       <unit id="dhcp.optset.check.code">
         <segment><source>Enter a code from 1 to 254.</source></segment>
@@ -952,6 +957,10 @@
       </unit>
       <unit id="dhcp.match.prefix">
         <segment><source>Starts with</source></segment>
+      </unit>
+      <unit id="dhcp.match.unseen">
+        <notes><note category="description">Shown under the text of a match before it is saved, when the text has an outer space, another kind of white space, or a character without a shape.</note></notes>
+        <segment><source>The text starts or ends with a space, or holds a character that does not show. It is saved as it is.</source></segment>
       </unit>
       <unit id="dhcp.match.kind.vendor_class">
         <segment><source>Vendor class</source></segment>

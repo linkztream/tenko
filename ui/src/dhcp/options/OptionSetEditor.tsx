@@ -1,13 +1,12 @@
 // The editor of one option set (the options of the server, of a scope, and of any other owner the
 // later packages add): one row per option with its code, its name and a value input by the type
 // of the option. Codes come from the catalog and the custom definitions (the codes the server sets
-// itself are not offered); a code without a known type is edited as hexadecimal. The codes on
-// offer are those of one option space: `dhcp4` by default, `dhcp6` for the set of a DHCPv6 scope
-// (WP9.4), or both (the set of the server); the rows already in the set show whatever their space.
-// The whole set is
-// saved with `PUT /dhcp/option-sets/{owner}` and the revision read; a value nobody edited goes
-// back as the octets the server gave. The errors of the server show
-// under the row they name (`params.code`, or its place in `params.field`) or at the top.
+// itself are not offered); a code without a known type, and a value its type cannot show, are edited
+// as hexadecimal. The codes on offer are those of one option space: `dhcp4` by default, `dhcp6` for
+// the set of a DHCPv6 scope (WP9.4), or both (the set of the server); the rows already in the set
+// show whatever their space. The whole set is saved with `PUT /dhcp/option-sets/{owner}` and the
+// revision read; a value nobody edited goes back as the octets the server gave. The errors of the
+// server show under the row they name (`params.code`, or its place in `params.field`) or at the top.
 import { createEffect, createMemo, createResource, createSignal, For, Match, on, Show, Switch, untrack } from "solid-js";
 import { createLiveQuery, latest } from "../../api/live";
 import { ApiError, errorMessage } from "../../api/problem";
@@ -16,27 +15,22 @@ import { ErrorNotice } from "../../components/Notice";
 import { toast } from "../../components/toast";
 import { t } from "../../i18n";
 import { getOptionSet, listCatalog, listOptionDefs, putOptionSet } from "../api";
-import { dataText, parseHex, parseOptionText, type OptionShape, type ValueProblem } from "../model";
-import type { OptionDef, OptionKind, OptionValueInput, OptionValueItem } from "../types";
+import { fieldOf, valueOf, type OptionField, type OptionShape, type SentValue } from "../model";
+import type { OptionDef, OptionKind } from "../types";
 import { kindWords } from "../words";
 
-interface Row {
+/** A field and what is typed in it. Its type stays when the definition changes: the text keeps its meaning. */
+interface Row extends OptionField {
   /** `space:code`. */
   key: string;
-  space: string;
-  code: number;
-  /** The type the text is read by, or undefined for octets in hexadecimal. It stays when the definition changes: the text keeps its meaning. */
-  shape: OptionShape | undefined;
   /** The value as typed; a signal of its own, so typing does not rebuild the row. */
   text: () => string;
   setText: (text: string) => void;
-  /** The octets the server holds, while the text is still the one it gave for them: the text does not say every octet (a line break, capitals in a name). */
-  stored: () => string | undefined;
 }
 
-function makeRow(space: string, code: number, shape: OptionShape | undefined, text: string, data?: string): Row {
+function makeRow(field: OptionField, text = field.shown ?? ""): Row {
   const [get, set] = createSignal(text);
-  return { key: keyOf(space, code), space, code, shape, text: get, setText: set, stored: () => (get() === text ? data : undefined) };
+  return { ...field, key: keyOf(field.space, field.code), text: get, setText: set };
 }
 
 interface Known extends OptionShape {
@@ -93,18 +87,6 @@ function createShapes(mode: () => EditorSpace) {
   };
 }
 
-function rowOf(item: OptionValueItem, known: ReadonlyMap<string, Known>): Row {
-  const shape = known.get(keyOf(item.space, item.code));
-  // Stored data that does not fit its type comes without a typed value.
-  if (!shape || item.typed === undefined || item.typed === null) return makeRow(item.space, item.code, undefined, item.data, item.data);
-  return makeRow(item.space, item.code, shape, dataText(item.typed), item.data);
-}
-
-/** The word for a problem with the value of an option. */
-function valueMessage(problem: ValueProblem | "raw_hex"): string {
-  return t(`dhcp.optset.check.${problem}`);
-}
-
 const LISTED: ReadonlySet<OptionKind> = new Set(["ipv4_address", "ipv6_address", "ipv6_prefix", "fqdn"]);
 
 /** Whether the value of an option is typed in a text area: routes, octets and lists of addresses or names. */
@@ -146,7 +128,7 @@ export function OptionSetEditor(props: {
     if (!current || !shapes.ready()) return;
     // The types are read without a dependency: a definition that arrives later does not discard what is being typed.
     const known = untrack(shapes.known);
-    setRows(current.values.map((v) => rowOf(v, known)));
+    setRows(current.values.map((v) => makeRow(fieldOf(v, known.get(keyOf(v.space, v.code))))));
     setErrors({});
     setTop(undefined);
   });
@@ -160,7 +142,7 @@ export function OptionSetEditor(props: {
     const key = keyOf(space, code);
     if (rows().some((r) => r.key === key)) return;
     const shape = shapes.known().get(key);
-    setRows((list) => [...list, makeRow(space, code, shape, shape?.kind === "bool" && !shape.array ? "true" : "")]);
+    setRows((list) => [...list, makeRow({ space, code, shape }, shape?.kind === "bool" && !shape.array ? "true" : "")]);
   };
   const addCode = () => {
     const text = codeText().trim();
@@ -184,20 +166,11 @@ export function OptionSetEditor(props: {
     const current = latest(set);
     if (!current || busy()) return;
     const problems: Record<string, string> = {};
-    const values: OptionValueInput[] = [];
+    const values: SentValue[] = [];
     for (const row of rows()) {
-      const space = row.space === "dhcp4" ? {} : { space: row.space };
-      const stored = row.stored();
-      if (stored !== undefined) values.push({ ...space, code: row.code, data: stored });
-      else if (row.shape) {
-        const parsed = parseOptionText(row.shape, row.text());
-        if (parsed.ok) values.push({ ...space, code: row.code, typed: parsed.data });
-        else problems[row.key] = valueMessage(parsed.problem);
-      } else {
-        const hex = parseHex(row.text(), 4096);
-        if (hex === null) problems[row.key] = valueMessage("raw_hex");
-        else values.push({ ...space, code: row.code, data: hex });
-      }
+      const read = valueOf(row, row.text());
+      if (read.ok) values.push(read.value);
+      else problems[row.key] = t(`dhcp.optset.check.${read.problem}`);
     }
     setErrors(problems);
     setTop(undefined);
@@ -220,6 +193,8 @@ export function OptionSetEditor(props: {
     }
   };
 
+  /** What the row is read by: its type, or octets with the way to the type when the option has one. */
+  const kind = ({ key, shape }: Row) => (shape ? kindWords(shape.kind, shape.array) : t(shapes.known().has(key) ? "dhcp.optset.raw_typed" : "dhcp.optset.raw"));
   const label = (row: Row) => shapes.known().get(row.key)?.name ?? t("dhcp.optset.unknown", { code: row.code });
 
   return (
@@ -268,7 +243,7 @@ export function OptionSetEditor(props: {
                           </td>
                           <td>
                             <span class="mono">{label(row)}</span>
-                            <span class="muted"> {shape ? kindWords(shape.kind, shape.array) : t("dhcp.optset.raw")}</span>
+                            <span class="muted"> {kind(row)}</span>
                           </td>
                           <td class="dhcp-optset-value">
                             <Switch

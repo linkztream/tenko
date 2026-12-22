@@ -171,11 +171,10 @@ function str(value: unknown): string | undefined {
   return typeof value === "string" ? value : undefined;
 }
 
-/** `null` when absent, the empty string clears; otherwise the text. */
+/** The text without its outer spaces, which the server cuts; `null` when that leaves none, which clears. */
 function describe(value: unknown): string | null | undefined {
-  if (value === undefined) return undefined;
-  if (value === null || value === "") return null;
-  return typeof value === "string" ? value : undefined;
+  if (value === null) return null;
+  return typeof value === "string" ? value.trim() || null : undefined;
 }
 
 // ---------------------------------------------------------------------------------
@@ -1075,6 +1074,7 @@ export function encodeData(kind: OptionKind, array: boolean, data: OptionData): 
   }
   if ("text" in data) {
     if (kind !== "string") return bad("the data does not match the type of the option");
+    if (data.text === "" || data.text.includes("\0")) return bad("text must have characters and no NUL");
     return { hex: hexOf([...new TextEncoder().encode(data.text)]) };
   }
   if ("names" in data) {
@@ -1152,8 +1152,10 @@ export function decodeData(kind: OptionKind, array: boolean, hex: string): { dat
       return parts && parts.length > 0 && parts.every((p) => p[0] === 0 || p[0] === 1) ? { data: { bool: parts.map((p) => p[0] === 1) } } : bad("a boolean is 0 or 1");
     }
     case "string": {
+      if (bytes.length === 0 || bytes.includes(0)) return bad("text must have characters and no NUL");
       try {
-        return { data: { text: new TextDecoder("utf-8", { fatal: true }).decode(Uint8Array.from(bytes)) } };
+        // The server keeps a byte order mark, which a decoder drops by default.
+        return { data: { text: new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(Uint8Array.from(bytes)) } };
       } catch {
         return bad("text must be UTF-8");
       }
@@ -1171,7 +1173,7 @@ export function decodeData(kind: OptionKind, array: boolean, hex: string): { dat
           labels.push(new TextDecoder().decode(Uint8Array.from(bytes.slice(at, at + len))));
           at += len;
         }
-        names.push(labels.join("."));
+        names.push(labels.join(".").toLowerCase());
       }
       return names.length > 0 ? { data: { names } } : bad("a name is required");
     }
@@ -1183,8 +1185,9 @@ export function decodeData(kind: OptionKind, array: boolean, hex: string): { dat
         const significant = Math.ceil(width / 8);
         const dest = [...bytes.slice(at + 1, at + 1 + significant), 0, 0, 0, 0].slice(0, 4);
         const router = bytes.slice(at + 1 + significant, at + 5 + significant);
-        if (width > 32 || router.length !== 4) return bad("a route is cut short");
-        routes.push({ destination: `${dest.join(".")}/${width}`, router: router.join(".") });
+        const destination = parseCidr(`${dest.join(".")}/${width}`, { strict: false });
+        if (!destination || router.length !== 4) return bad("a route is cut short");
+        routes.push({ destination: formatCidr(destination), router: router.join(".") });
         at += 5 + significant;
       }
       return { data: { routes } };

@@ -16,9 +16,9 @@ import { mayWriteDhcp } from "../access";
 import { getOptionSet, listClasses, listPolicies, putOptionSet, type DhcpClass, type OptionSet, type Policy, type Scope } from "../api";
 import { dhcpPaths } from "../paths";
 import { conditionWords } from "../words";
-import { AddBootDialog } from "./AddBootDialog";
+import { AddBootDialog, problemMessage } from "./AddBootDialog";
 import { listPolicySets } from "./api";
-import { BOOT_FIELDS, bootPolicies, buildSet, draftOfSet, EMPTY_DRAFT, fieldOfCode, type BootDraft, type BootField, type BootProblem } from "./model";
+import { BOOT_FIELDS, bootPolicies, buildSet, draftOfSet, EMPTY_DRAFT, fieldOfCode, type BootDraft, type BootField } from "./model";
 import "./boot.css";
 
 /** The part of an element id and a test id that names a field: `field-boot-pxelinux-config`. */
@@ -30,10 +30,6 @@ const FIELD_ID: Readonly<Record<BootField, string>> = {
   pxe_prefix: "boot-pxelinux-prefix",
   pxe_reboot: "boot-pxelinux-reboot",
 };
-
-function problemMessage(problem: BootProblem): string {
-  return problem === "long" ? t("dhcp.boot.check.long") : t(`dhcp.optset.check.${problem}`);
-}
 
 /** The field an option error of the server names, by the code and space it reports. */
 function fieldOfError(err: unknown): BootField | undefined {

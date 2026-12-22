@@ -5,7 +5,7 @@
 import { createSignal, For, Index, Show } from "solid-js";
 import { Icon } from "../../components/Icon";
 import { t } from "../../i18n";
-import { ARCHITECTURES, emptyMatch, hasPrefix, MATCH_KINDS, type MatchDraft, type MatchKind, type MatchProblem } from "../model";
+import { ARCHITECTURES, emptyMatch, hasPrefix, isTextMatch, MATCH_KINDS, unseen, type MatchDraft, type MatchKind, type MatchProblem } from "../model";
 import "../policies/policies.css";
 
 /** The translated message of a local check of a match. */
@@ -92,6 +92,9 @@ export function MatchRow(props: {
   /** The accessible name of the row ("Match 2"). */
   label: string;
 }) {
+  // Said before the save: a space nobody sees makes a match that holds for other clients, or for none.
+  const note = () => isTextMatch(props.value.kind) && unseen(props.value.value);
+  const describedby = () => [props.error ? `dhcp-f-${props.id}-error` : "", note() ? `dhcp-f-${props.id}-note` : ""].filter((id) => id !== "").join(" ") || undefined;
   return (
     <div class="dhcp-match" role="group" aria-label={props.label} data-testid="match-row" data-kind={props.value.kind}>
       <select
@@ -116,7 +119,7 @@ export function MatchRow(props: {
             disabled={props.disabled}
             spellcheck={false}
             aria-invalid={props.error ? "true" : undefined}
-            aria-describedby={props.error ? `dhcp-f-${props.id}-error` : undefined}
+            aria-describedby={describedby()}
             data-testid="match-value"
             onInput={(e) => props.onChange({ ...props.value, value: e.currentTarget.value })}
           />
@@ -131,7 +134,7 @@ export function MatchRow(props: {
           emptyLabel={t("dhcp.arch.empty")}
           disabled={props.disabled}
           invalid={props.error !== undefined}
-          describedby={props.error ? `dhcp-f-${props.id}-error` : undefined}
+          describedby={describedby()}
         />
       </Show>
       <Show when={hasPrefix(props.value.kind)}>
@@ -154,6 +157,11 @@ export function MatchRow(props: {
       <Show when={props.error}>
         <span class="help bad dhcp-match-error" id={`dhcp-f-${props.id}-error`} data-testid="field-error" data-field={props.id}>
           {props.error}
+        </span>
+      </Show>
+      <Show when={note()}>
+        <span class="help dhcp-match-error" id={`dhcp-f-${props.id}-note`} data-testid="match-unseen">
+          {t("dhcp.match.unseen")}
         </span>
       </Show>
     </div>

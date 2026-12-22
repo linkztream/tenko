@@ -10,6 +10,8 @@ import type {
   Match,
   OptionData,
   OptionKind,
+  OptionValueInput,
+  OptionValueItem,
   Policy,
   Term,
 } from "./types";
@@ -95,6 +97,11 @@ export function validDhcpName(name: string): boolean {
   return /^[a-z0-9-]{1,64}$/.test(name);
 }
 
+/** Whether a text holds something a field does not show: an outer space, other white space than the plain space, a control or format character. */
+export function unseen(text: string): boolean {
+  return /^ | $|[^\S ]|[\p{Cc}\p{Cf}]/u.test(text);
+}
+
 /**
  * Octets as the user typed them (`c0ff`, `c0:ff`, `0xc0ff`) to lowercase hexadecimal; null unless
  * 1 to `max` octets in groups of whole ones: `1 2` is not 12, and `fe80::` leaves octets out. An IP
@@ -140,7 +147,7 @@ export interface OptionShape {
   array: boolean;
 }
 
-export type ValueProblem = "empty" | "ipv4" | "ipv6" | "prefix" | "number" | "range" | "bool" | "name" | "route" | "hex" | "count";
+export type ValueProblem = "empty" | "ipv4" | "ipv6" | "prefix" | "number" | "range" | "bool" | "name" | "route" | "hex" | "count" | "unseen";
 
 const LIST_SEPARATORS = /[\s,;]+/;
 
@@ -170,8 +177,8 @@ export function parseOptionText(shape: OptionShape, text: string): { ok: true; d
   const fail = (problem: ValueProblem) => ({ ok: false as const, problem });
   if (kind === "empty") return done("empty");
   if (kind === "string") {
-    const value = text.replace(/[\r\n]+/g, " ").trim();
-    return value === "" ? fail("empty") : done({ text: value });
+    if (text.trim() === "") return fail("empty");
+    return unseen(text) ? fail("unseen") : done({ text });
   }
   if (kind === "binary") {
     const hex = parseHex(text, 4096);
@@ -276,6 +283,50 @@ export function kindOfData(data: OptionData): OptionKind {
   return "binary";
 }
 
+// The rule of every field of an option value: it sends the stored octets while its text is the one
+// they were shown as, else exactly what the text says, else nothing.
+declare const sent: unique symbol;
+/** One value of an option set in a request. Only `valueOf` and `keptValue` make one, so that no page sends what its field does not show. */
+export type SentValue = OptionValueInput & { readonly [sent]: true };
+
+/** The field of one option value. */
+export interface OptionField {
+  space: string;
+  code: number;
+  /** The type its text is read by; undefined for octets in hexadecimal. */
+  shape?: OptionShape | undefined;
+  /** The octets the server holds, and the text the field shows for them. */
+  data?: string;
+  shown?: string;
+}
+
+const input = ({ space, code }: { space: string; code: number }, value: Pick<OptionValueInput, "data" | "typed">) =>
+  ({ ...(space === "dhcp4" ? {} : { space }), code, ...value }) as SentValue;
+
+/** The field of a stored value: by its type when the type takes the text back, else its octets. They show what the text would hide, such as an outer space or a line break. */
+export function fieldOf(item: OptionValueItem, shape: OptionShape | undefined): OptionField {
+  const { space, code, data, typed } = item;
+  const shown = typed === undefined || typed === null ? undefined : dataText(typed);
+  if (!shape || shown === undefined || !parseOptionText(shape, shown).ok) return { space, code, data, shown: data };
+  return { space, code, shape, data, shown };
+}
+
+/** What a field sends for its text: the stored octets while the text is the one it showed for them, else what the text says, else what is wrong with it. */
+export function valueOf(field: OptionField, text: string): { ok: true; value: SentValue } | { ok: false; problem: ValueProblem } {
+  if (field.data !== undefined && text === field.shown) return { ok: true, value: input(field, { data: field.data }) };
+  if (!field.shape) {
+    const data = parseHex(text, 4096);
+    return data === null ? { ok: false, problem: "hex" } : { ok: true, value: input(field, { data }) };
+  }
+  const read = parseOptionText(field.shape, text);
+  return read.ok ? { ok: true, value: input(field, { typed: read.data }) } : read;
+}
+
+/** A stored value as the server has it. */
+export function keptValue(item: OptionValueItem): SentValue {
+  return input(item, { data: item.data });
+}
+
 // ---------------------------------------------------------------------------------
 // Matches and terms
 
@@ -299,6 +350,11 @@ export function architectureOfText(text: string): number | null {
 /** Kinds whose value can be an exact text or a prefix. */
 export function hasPrefix(kind: MatchKind): boolean {
   return kind === "vendor_class" || kind === "host_name";
+}
+
+/** Kinds whose value is a text, which is stored exactly as typed; the others ignore outer spaces. */
+export function isTextMatch(kind: MatchKind): boolean {
+  return hasPrefix(kind) || kind === "user_class";
 }
 
 /** A match as the editor holds it: its kind, the value as typed and the prefix flag. */
@@ -338,7 +394,7 @@ export type MatchProblem = "empty" | "long" | "mac" | "hex" | "number";
 
 /** The match a draft stands for, or what is wrong with it. */
 export function matchOfDraft(draft: MatchDraft): { ok: true; match: Match } | { ok: false; problem: MatchProblem } {
-  const text = draft.value.trim();
+  const text = isTextMatch(draft.kind) ? draft.value : draft.value.trim();
   const done = (match: Match) => ({ ok: true as const, match });
   if (text === "") return { ok: false, problem: "empty" };
   switch (draft.kind) {

@@ -12,7 +12,7 @@ import { setSessionForTest } from "../auth/session";
 import { setLocale } from "../i18n";
 import { createClass, createPolicy, putOptionSet } from "./api";
 import ScopePage from "./ScopePage";
-import { CUT_OCTETS } from "./testkit";
+import { CUT_OCTETS, givenValues } from "./testkit";
 
 beforeEach(async () => {
   await signInAlex();
@@ -37,10 +37,10 @@ function queries(spy: { mock: { calls: readonly (readonly unknown[])[] } }): URL
 async function bootPolicy() {
   const uefi = await createClass({ name: "uefi-x64", matches: [{ architecture: { code: 7 } }] });
   const policy = await createPolicy({ name: "uefi-boot", scope: DHCP_IDS.lan, order: 0, condition: { join: "and", terms: [{ class: uefi.id }] } });
-  await putOptionSet({ path: `policy:${policy.id}`, revision: 0 }, [
+  await putOptionSet({ path: `policy:${policy.id}`, revision: 0 }, givenValues(
     { space: "dhcp4", code: 15, typed: { text: "uefi.example.test" } },
     { space: "dhcp4", code: 67, typed: { text: "uefi.efi" } },
-  ]);
+  ));
   return { uefi, policy };
 }
 

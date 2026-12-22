@@ -4,6 +4,7 @@
 // deletion sends `If-Match` with the revision of the object read; the lists are read whole.
 import { api } from "../api/client";
 import { fetchAll } from "../api/paginate";
+import type { SentValue } from "./model";
 import type {
   CatalogEntry,
   ClassCreate,
@@ -19,7 +20,6 @@ import type {
   OptionDefCreate,
   OptionDefPatch,
   OptionSet,
-  OptionValueInput,
   Policy,
   PolicyCreate,
   PolicyPatch,
@@ -204,7 +204,7 @@ export async function listPolicyOptionSets(signal?: AbortSignal): Promise<Option
 }
 
 /** Replaces the whole set of an owner. */
-export function putOptionSet(set: Pick<OptionSet, "path" | "revision">, values: readonly OptionValueInput[]): Promise<OptionSet> {
+export function putOptionSet(set: Pick<OptionSet, "path" | "revision">, values: readonly SentValue[]): Promise<OptionSet> {
   return api.put("/api/v1/dhcp/option-sets/{owner}", { path: { owner: set.path }, body: { values: [...values] }, ifMatch: set.revision });
 }
 

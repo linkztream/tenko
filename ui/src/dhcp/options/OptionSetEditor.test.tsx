@@ -167,7 +167,7 @@ describe("the option set editor", () => {
 
   it.each([
     { what: "keeps the octets of a name that is typed again as it was", kind: "fqdn", sent: { code: 230, data: STORED.fqdn } },
-    { what: "stores what the field shows when a text with a line break is typed again", kind: "string", sent: { code: 230, typed: { text: "a" } } },
+    { what: "stores what the field shows when a text with a line break is typed again, which is its octets", kind: "string", sent: { code: 230, data: STORED.string } },
   ] as const)("$what", async ({ kind, sent }) => {
     dhcpState().optionDefs[0]!.kind = kind;
     serverSet()!.values.push({ space: "dhcp4", code: 230, data: STORED[kind] });
@@ -180,6 +180,23 @@ describe("the option set editor", () => {
     fireEvent.click(screen.getByTestId("optset-save"));
     await screen.findByText("Options saved");
     expect((writes()[0]?.body as { values: unknown[] }).values[2]).toEqual(sent);
+  });
+
+  it("shows a text with a line break as octets, and says how it is edited as text", async () => {
+    dhcpState().optionDefs[0]!.kind = "string";
+    serverSet()!.values.push({ space: "dhcp4", code: 230, data: STORED.string });
+    const writes = recordIfMatch();
+    mount();
+    await loaded();
+    expect(valueOf("dhcp4:230")).toBe(STORED.string);
+    expect(rowOf("dhcp4:230").textContent).toContain("(in hexadecimal; to edit it as its type, remove the row and add the option again)");
+    fireEvent.click(within(rowOf("dhcp4:230")).getByTestId("optset-remove"));
+    add("dhcp4|230");
+    expect(rowOf("dhcp4:230").textContent).toContain("Text");
+    type("dhcp4:230", "a");
+    fireEvent.click(screen.getByTestId("optset-save"));
+    await screen.findByText("Options saved");
+    expect((writes()[0]?.body as { values: unknown[] }).values[2]).toEqual({ code: 230, typed: { text: "a" } });
   });
 
   it("writes a stored value anew when its row is removed and added again", async () => {
@@ -226,7 +243,7 @@ describe("the option set editor", () => {
     expect(raw.textContent).toContain("no known type");
     type("dhcp4:200", "zz");
     fireEvent.click(screen.getByTestId("optset-save"));
-    expect((await screen.findByTestId("optset-row-error")).textContent).toBe("Enter the value in hexadecimal, such as c0ff.");
+    expect((await screen.findByTestId("optset-row-error")).textContent).toBe("Enter whole octets in hexadecimal, such as c0ff.");
   });
 
   it.each(CUT_OCTETS)("refuses %j, an address or cut octets, with and without a known type", async (text) => {

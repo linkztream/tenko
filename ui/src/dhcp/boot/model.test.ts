@@ -4,8 +4,8 @@ import {
   BOOT_KINDS,
   bootFileOf,
   bootPolicies,
+  bootValue,
   buildSet,
-  checkBootFile,
   draftOfSet,
   EMPTY_DRAFT,
   fieldOfCode,
@@ -84,6 +84,16 @@ describe("building the set to send", () => {
     expect(buildSet([], EMPTY_DRAFT)).toEqual({ ok: true, changed: false, values: [] });
   });
 
+  it("keeps an option without a text while its empty field stays blank", () => {
+    const odd = item(67, "ff");
+    expect(buildSet([odd], { ...draftOfSet([odd]), file: " " })).toEqual({ ok: true, changed: false, values: [{ code: 67, data: "ff" }] });
+  });
+
+  it("takes out an option of one space when its field is emptied", () => {
+    const space = item(67, "20", { text: " " });
+    expect(buildSet([space], { ...draftOfSet([space]), file: "" })).toEqual({ ok: true, changed: true, values: [] });
+  });
+
   it("refuses addresses, numbers and texts the options cannot hold", () => {
     const built = buildSet([], { ...EMPTY_DRAFT, next_server: "192.0.2.300", pxe_reboot: "-1", file: "x".repeat(256), tftp_name: "ok" });
     expect(built).toEqual({ ok: false, errors: { next_server: "ipv4", pxe_reboot: "number", file: "long" } });
@@ -134,9 +144,9 @@ describe("the client types", () => {
   });
 
   it("checks the boot file", () => {
-    expect(checkBootFile("   ")).toBe("empty");
-    expect(checkBootFile("http://boot.example.test/boot.ipxe")).toBeNull();
-    expect(checkBootFile("a".repeat(256))).toBe("long");
+    expect(bootValue("file", "   ")).toEqual({ ok: false, problem: "empty" });
+    expect(bootValue("file", "http://boot.example.test/boot.ipxe")).toEqual({ ok: true, value: { code: 67, typed: { text: "http://boot.example.test/boot.ipxe" } } });
+    expect(bootValue("file", "a".repeat(256))).toEqual({ ok: false, problem: "long" });
   });
 });
 

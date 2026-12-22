@@ -12,7 +12,12 @@ import { toast } from "../../components/toast";
 import { t } from "../../i18n";
 import { createClass, createPolicy, putOptionSet, type DhcpClass, type Policy, type Scope } from "../api";
 import { matchesWords } from "../words";
-import { BOOT_CODE, BOOT_KINDS, checkBootFile, ipxeOrder, ipxeTies, kindMatches, kindName, sameMatches, uniqueName, type BootKind } from "./model";
+import { BOOT_CODE, BOOT_KINDS, bootValue, ipxeOrder, ipxeTies, kindMatches, kindName, sameMatches, uniqueName, type BootKind, type BootProblem } from "./model";
+
+/** The words for what is wrong with a boot option. */
+export function problemMessage(problem: BootProblem): string {
+  return problem === "long" ? t("dhcp.boot.check.long") : t(`dhcp.optset.check.${problem}`);
+}
 
 /** The words for a client type. */
 function kindWord(kind: BootKind): string {
@@ -58,9 +63,9 @@ export function AddBootDialog(props: {
   const submit = async (event: Event) => {
     event.preventDefault();
     if (busy()) return;
-    const problem = checkBootFile(file());
-    setFileError(problem === null ? undefined : problem === "empty" ? t("dhcp.boot.check.file_empty") : t("dhcp.boot.check.long"));
-    if (problem !== null) return;
+    const boot = bootValue("file", file());
+    setFileError(boot.ok ? undefined : boot.problem === "empty" ? t("dhcp.boot.check.file_empty") : problemMessage(boot.problem));
+    if (!boot.ok) return;
     setBusy(true);
     setError(undefined);
     setFailed(false);
@@ -87,7 +92,7 @@ export function AddBootDialog(props: {
         });
         setMadePolicy(policy);
       }
-      await putOptionSet({ path: `policy:${policy.id}`, revision: 0 }, [{ code: BOOT_CODE.file, typed: { text: file().trim() } }]);
+      await putOptionSet({ path: `policy:${policy.id}`, revision: 0 }, [boot.value]);
       toast({ kind: "ok", title: t("dhcp.boot.add_done", { name: policy.name }) });
       props.onDone();
     } catch (err) {

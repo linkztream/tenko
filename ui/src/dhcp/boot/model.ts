@@ -3,8 +3,8 @@
 // option set, the client types of the "add a boot file" dialog with the matches of their classes,
 // the policies of a scope that set a boot file, and the order of the iPXE chain policy. No DOM, no
 // i18n: problems are short codes the views translate.
-import { dataText, draftOfMatch, parseOptionText, type ValueProblem } from "../model";
-import type { Match, OptionSet, OptionValueInput, OptionValueItem, Policy } from "../types";
+import { dataText, draftOfMatch, keptValue, valueOf, type OptionShape, type SentValue, type ValueProblem } from "../model";
+import type { Match, OptionSet, OptionValueItem, Policy } from "../types";
 
 const SPACE = "dhcp4";
 
@@ -24,6 +24,17 @@ export const BOOT_CODE: Readonly<Record<BootField, number>> = {
   pxe_config: 209,
   pxe_prefix: 210,
   pxe_reboot: 211,
+};
+
+const TEXT: OptionShape = { kind: "string", array: false };
+/** The type of each field, which the catalog gives its option. */
+const SHAPE: Readonly<Record<BootField, OptionShape>> = {
+  next_server: { kind: "ipv4_address", array: true },
+  tftp_name: TEXT,
+  file: TEXT,
+  pxe_config: TEXT,
+  pxe_prefix: TEXT,
+  pxe_reboot: { kind: "u32", array: false },
 };
 
 /** The field of an option code of the `dhcp4` space, or undefined when the code is not a boot option. */
@@ -56,29 +67,14 @@ function octets(text: string): number {
   return new TextEncoder().encode(text).length;
 }
 
-function parseField(field: BootField, text: string): { ok: true; input: OptionValueInput } | { ok: false; problem: BootProblem } {
-  const code = BOOT_CODE[field];
-  if (field === "next_server") {
-    const parsed = parseOptionText({ kind: "ipv4_address", array: true }, text);
-    return parsed.ok ? { ok: true, input: { code, typed: parsed.data } } : parsed;
-  }
-  if (field === "pxe_reboot") {
-    const parsed = parseOptionText({ kind: "u32", array: false }, text);
-    return parsed.ok ? { ok: true, input: { code, typed: parsed.data } } : parsed;
-  }
-  const parsed = parseOptionText({ kind: "string", array: false }, text);
-  if (!parsed.ok) return parsed;
-  if (octets(text.trim()) > MAX_TEXT_OCTETS) return { ok: false, problem: "long" };
-  return { ok: true, input: { code, typed: parsed.data } };
-}
-
-/** A value as the server has it, sent back unchanged. */
-function kept(item: OptionValueItem): OptionValueInput {
-  return { ...(item.space === SPACE ? {} : { space: item.space }), code: item.code, data: item.data };
+/** The value a field sends for its text, or what is wrong with it. */
+export function bootValue(field: BootField, text: string): { ok: true; value: SentValue } | { ok: false; problem: BootProblem } {
+  const read = valueOf({ space: SPACE, code: BOOT_CODE[field], shape: SHAPE[field] }, text);
+  return read.ok && SHAPE[field] === TEXT && octets(text) > MAX_TEXT_OCTETS ? { ok: false, problem: "long" } : read;
 }
 
 export type BuildResult =
-  | { ok: true; values: OptionValueInput[]; changed: boolean }
+  | { ok: true; values: SentValue[]; changed: boolean }
   | { ok: false; errors: Partial<Record<BootField, BootProblem>> };
 
 /**
@@ -89,20 +85,21 @@ export type BuildResult =
  */
 export function buildSet(current: readonly OptionValueItem[], draft: Readonly<BootDraft>): BuildResult {
   const original = draftOfSet(current);
-  const same = (f: BootField) => draft[f].trim() === original[f].trim();
+  // A field that shows nothing (no option, or octets that are no text) stays as it is while it is blank.
+  const same = (f: BootField) => draft[f] === original[f] || (original[f] === "" && draft[f].trim() === "");
   const errors: Partial<Record<BootField, BootProblem>> = {};
-  const fresh: OptionValueInput[] = [];
+  const fresh: SentValue[] = [];
   for (const field of BOOT_FIELDS) {
     if (same(field) || draft[field].trim() === "") continue;
-    const parsed = parseField(field, draft[field]);
-    if (parsed.ok) fresh.push(parsed.input);
-    else errors[field] = parsed.problem;
+    const read = bootValue(field, draft[field]);
+    if (read.ok) fresh.push(read.value);
+    else errors[field] = read.problem;
   }
   if (Object.keys(errors).length > 0) return { ok: false, errors };
-  const values: OptionValueInput[] = [];
+  const values: SentValue[] = [];
   for (const item of current) {
     const field = item.space === SPACE ? fieldOfCode(item.code) : undefined;
-    if (field === undefined || same(field)) values.push(kept(item));
+    if (field === undefined || same(field)) values.push(keptValue(item));
   }
   values.push(...fresh);
   return { ok: true, values, changed: BOOT_FIELDS.some((f) => !same(f)) };
@@ -175,13 +172,6 @@ export function ipxeOrder(orders: readonly number[]): number {
 /** Whether the iPXE policy would not come strictly before the policies already in the scope. */
 export function ipxeTies(orders: readonly number[]): boolean {
   return orders.length > 0 && Math.min(...orders) <= 0;
-}
-
-/** The boot file in the dialog: a TFTP path or a URL, 1 to 255 octets. */
-export function checkBootFile(text: string): "empty" | "long" | null {
-  const value = text.trim();
-  if (value === "") return "empty";
-  return octets(value) > MAX_TEXT_OCTETS ? "long" : null;
 }
 
 // ---------------------------------------------------------------------------------

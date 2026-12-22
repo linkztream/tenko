@@ -223,7 +223,7 @@ describe("the DHCP step of the wizard", () => {
     const scope = added[0]!;
     expect(scope.lease).toMatchObject({ default_secs: 172_800, min_secs: 3600, max_secs: 604_800 });
     const options = state.optionSets.get(`scope:${scope.prefix}`)?.values ?? [];
-    expect(options.map((o) => o.code)).toEqual([3, 6]);
+    expect(options.map((o) => [o.code, o.data])).toEqual([[3, "c0000201"], [6, "c000020d"]]);
     expect(screen.getByTestId("setup-dhcp-scope-link").getAttribute("href")).toContain(`/dhcp/scopes/${scope.prefix}`);
   });
 

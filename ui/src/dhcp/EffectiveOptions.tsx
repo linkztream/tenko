@@ -56,10 +56,10 @@ export function EffectiveView(props: { scope: Scope; /** Changes when the option
         await getEffectiveOptions(props.scope.prefix, {
           mac: address,
           clientId: id ?? undefined,
-          vendorClass: vendorClass().trim() || undefined,
-          userClass: userClass().trim() || undefined,
+          vendorClass: vendorClass(),
+          userClass: userClass(),
           architecture: code ?? undefined,
-          hostName: hostName().trim() || undefined,
+          hostName: hostName(),
         }),
       );
     } catch (err) {

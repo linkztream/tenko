@@ -17,7 +17,7 @@ import { setSessionForTest } from "../../auth/session";
 import { setLocale } from "../../i18n";
 import { createClass, createPolicy, putOptionSet } from "../api";
 import ScopePage from "../ScopePage";
-import { recordIfMatch } from "../testkit";
+import { givenValues, recordIfMatch } from "../testkit";
 
 beforeEach(async () => {
   await signInAlex();
@@ -49,7 +49,7 @@ async function bootPolicy(name: string, file: string, options: { order?: number;
     condition: { join: "or", terms: [{ class: DHCP_IDS.class }] },
     action: {},
   });
-  await putOptionSet({ path: `policy:${policy.id}`, revision: 0 }, [{ code: 67, typed: { text: file } }]);
+  await putOptionSet({ path: `policy:${policy.id}`, revision: 0 }, givenValues({ code: 67, typed: { text: file } }));
   return policy;
 }
 
@@ -92,11 +92,11 @@ describe("the boot form", () => {
   });
 
   it("takes an option out when its field is emptied, and leaves the others alone", async () => {
-    await putOptionSet({ path: SCOPE_SET, revision: scopeSet()?.revision ?? 0 }, [
+    await putOptionSet({ path: SCOPE_SET, revision: scopeSet()?.revision ?? 0 }, givenValues(
       { code: 3, typed: { ipv4: { values: ["192.0.2.1"] } } },
       { code: 67, typed: { text: "undionly.kpxe" } },
       { code: 150, typed: { ipv4: { values: ["192.0.2.10"] } } },
-    ]);
+    ));
     const writes = recordIfMatch();
     open();
     await ready();
@@ -156,10 +156,10 @@ describe("the boot form", () => {
   });
 
   it("says where the value comes from while a field is empty", async () => {
-    await putOptionSet({ path: "server", revision: dhcpState().optionSets.get("server")?.revision ?? 0 }, [
+    await putOptionSet({ path: "server", revision: dhcpState().optionSets.get("server")?.revision ?? 0 }, givenValues(
       { code: 6, typed: { ipv4: { values: ["192.0.2.53"] } } },
       { code: 67, typed: { text: "pxelinux.0" } },
-    ]);
+    ));
     open();
     await ready();
     const inherited = await screen.findAllByTestId("boot-inherited");

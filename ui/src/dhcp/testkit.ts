@@ -4,6 +4,11 @@ import { http, HttpResponse } from "msw";
 import { vi } from "vitest";
 import { server } from "../api/mock/node";
 import { dhcpStubs } from "../api/mock/routes-dhcp";
+import type { SentValue } from "./model";
+import type { OptionValueInput } from "./types";
+
+/** Values a test gives the server itself, without the field that a page has to send them from. */
+export const givenValues = (...values: OptionValueInput[]) => values as SentValue[];
 
 export { cell, loaded, recordWrites, row, rowAction, rowActions, rows, type SentRequest } from "../dns/testkit";
 

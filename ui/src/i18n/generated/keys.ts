@@ -2236,6 +2236,7 @@ export type MessageKey =
   | "dhcp.match.remote_id"
   | "dhcp.match.remove"
   | "dhcp.match.row"
+  | "dhcp.match.unseen"
   | "dhcp.match.user_class"
   | "dhcp.match.value_label"
   | "dhcp.match.vendor_class"
@@ -2289,8 +2290,8 @@ export type MessageKey =
   | "dhcp.optset.check.number"
   | "dhcp.optset.check.prefix"
   | "dhcp.optset.check.range"
-  | "dhcp.optset.check.raw_hex"
   | "dhcp.optset.check.route"
+  | "dhcp.optset.check.unseen"
   | "dhcp.optset.col.actions"
   | "dhcp.optset.col.code"
   | "dhcp.optset.col.name"
@@ -2312,6 +2313,7 @@ export type MessageKey =
   | "dhcp.optset.kind.u8"
   | "dhcp.optset.kind_list"
   | "dhcp.optset.raw"
+  | "dhcp.optset.raw_typed"
   | "dhcp.optset.remove"
   | "dhcp.optset.revert"
   | "dhcp.optset.routes_help"
@@ -12766,6 +12768,7 @@ export const messageKeys: readonly MessageKey[] = [
   "dhcp.match.remote_id",
   "dhcp.match.remove",
   "dhcp.match.row",
+  "dhcp.match.unseen",
   "dhcp.match.user_class",
   "dhcp.match.value_label",
   "dhcp.match.vendor_class",
@@ -12819,8 +12822,8 @@ export const messageKeys: readonly MessageKey[] = [
   "dhcp.optset.check.number",
   "dhcp.optset.check.prefix",
   "dhcp.optset.check.range",
-  "dhcp.optset.check.raw_hex",
   "dhcp.optset.check.route",
+  "dhcp.optset.check.unseen",
   "dhcp.optset.col.actions",
   "dhcp.optset.col.code",
   "dhcp.optset.col.name",
@@ -12842,6 +12845,7 @@ export const messageKeys: readonly MessageKey[] = [
   "dhcp.optset.kind.u8",
   "dhcp.optset.kind_list",
   "dhcp.optset.raw",
+  "dhcp.optset.raw_typed",
   "dhcp.optset.remove",
   "dhcp.optset.revert",
   "dhcp.optset.routes_help",

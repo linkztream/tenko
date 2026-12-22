@@ -16,7 +16,7 @@ import { formatNumber, t } from "../../i18n";
 import { mayWriteDhcp } from "../access";
 import { createOptionDef, deleteOptionDef, listCatalog, listOptionDefs, type CatalogEntry, type OptionDef, type OptionKind } from "../api";
 import { DhcpNav } from "../DhcpNav";
-import { validDhcpName } from "../model";
+import { unseen, validDhcpName } from "../model";
 import { Check, describedBy, DhcpProblem, errorFor, Field, fieldErrors, hasField, unavailable } from "../Parts";
 import { OPTION_KINDS } from "../types";
 import { kindWords } from "../words";
@@ -46,6 +46,7 @@ function DefineDialog(props: { onClose: () => void; onDone: () => void }) {
     if (!/^\d+$/.test(code().trim()) || n < 1 || n > 254) e.code = t("dhcp.check.def_code");
     if (!validDhcpName(name().trim())) e.name = t("dhcp.check.name");
     if (!/^[a-z0-9][a-z0-9_.-]{0,63}$/i.test(space().trim())) e.space = t("dhcp.check.space");
+    if (unseen(vendor())) e.vendor_class = t("dhcp.optset.check.unseen");
     setErrors(e);
     if (Object.keys(e).length > 0) return;
     setBusy(true);
@@ -57,7 +58,7 @@ function DefineDialog(props: { onClose: () => void; onDone: () => void }) {
         name: name().trim(),
         kind: kind(),
         ...(array() ? { array: true } : {}),
-        ...(vendor().trim() !== "" ? { vendor_class: vendor().trim() } : {}),
+        ...(vendor() !== "" ? { vendor_class: vendor() } : {}),
         ...(description().trim() !== "" ? { description: description().trim() } : {}),
       });
       toast({ kind: "ok", title: t("dhcp.def.created", { name: name().trim() }) });
@@ -131,8 +132,17 @@ function DefineDialog(props: { onClose: () => void; onDone: () => void }) {
           </Field>
           <Check id="array" label={t("dhcp.def.field.array")} checked={array()} disabled={!REPEATING.has(kind())} onChange={setArray} />
         </div>
-        <Field id="vendor_class" label={t("dhcp.def.field.vendor_class")} help={t("dhcp.def.field.vendor_class_help")}>
-          <input id="dhcp-f-vendor_class" class="input mono" value={vendor()} spellcheck={false} data-testid="field-vendor_class" onInput={(ev) => setVendor(ev.currentTarget.value)} />
+        <Field id="vendor_class" label={t("dhcp.def.field.vendor_class")} error={errorFor(errors(), "vendor_class")} help={t("dhcp.def.field.vendor_class_help")}>
+          <input
+            id="dhcp-f-vendor_class"
+            class="input mono"
+            value={vendor()}
+            spellcheck={false}
+            aria-invalid={errors().vendor_class ? "true" : undefined}
+            aria-describedby={describedBy("vendor_class", errors().vendor_class, "help")}
+            data-testid="field-vendor_class"
+            onInput={(ev) => setVendor(ev.currentTarget.value)}
+          />
         </Field>
         <Field id="description" label={t("dhcp.field.description")}>
           <input id="dhcp-f-description" class="input" value={description()} data-testid="field-description" onInput={(ev) => setDescription(ev.currentTarget.value)} />

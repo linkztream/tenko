@@ -8,6 +8,7 @@ import { api } from "../api/client";
 import { fetchAll } from "../api/paginate";
 import type { NetworkFacts, Profile } from "../api/types";
 import { createScope, getOptionSet, putOptionSet } from "../dhcp/api";
+import { valueOf, type SentValue } from "../dhcp/model";
 import type { Prefix } from "../dhcp/types";
 import { compareIp, containsIp, formatCidr, formatIp, lastOf, parseCidr, parseIp, sizeOf, type Cidr, type Ip } from "../ipam/ip";
 
@@ -235,6 +236,13 @@ export function restrictedByDefault(profile: Profile): boolean {
   return profile === "hardened";
 }
 
+/** An option of IPv4 addresses that the plan has checked. */
+function addresses(code: number, values: readonly string[]): SentValue {
+  const read = valueOf({ space: "dhcp4", code, shape: { kind: "ipv4_address", array: true } }, values.join(", "));
+  if (!read.ok) throw new Error(`option ${code}: ${read.problem}`);
+  return read.value;
+}
+
 /**
  * Writes the scope of the plan with the new session: the IPAM network (found or created), the
  * pool as an IPAM range of role `dhcp_pool`, the scope with the lease time, and the scope's
@@ -270,10 +278,7 @@ export async function saveDhcpScope(plan: DhcpPlan): Promise<DhcpOutcome> {
   }
   try {
     const set = await getOptionSet(`scope:${prefixId}`);
-    await putOptionSet(set, [
-      { code: 3, typed: { ipv4: { values: [plan.router] } } },
-      { code: 6, typed: { ipv4: { values: [...plan.dns] } } },
-    ]);
+    await putOptionSet(set, [addresses(3, [plan.router]), addresses(6, plan.dns)]);
   } catch (error) {
     return { status: "failed", step: "options", error, prefix: prefixId };
   }

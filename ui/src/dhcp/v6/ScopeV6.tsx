@@ -8,7 +8,7 @@ import { toast } from "../../components/toast";
 import { formatDuration, formatNumber, t } from "../../i18n";
 import { mayWriteDhcp } from "../access";
 import { getSettings, updateScope, type Scope, type Scope6Settings } from "../api";
-import { defaultPreferred, MAX_INTERFACE_ID, preferredOfText } from "../model";
+import { defaultPreferred, MAX_INTERFACE_ID, preferredOfText, unseen } from "../model";
 import { Check, describedBy, errorFor, Field, fieldErrors, hasField } from "../Parts";
 
 const SERVER_VALID_SECS = 86_400;
@@ -51,12 +51,13 @@ export function ScopeV6Tab(props: { scope: Scope; onSaved: (scope: Scope) => voi
     const e: Record<string, string> = {};
     const parsed = preferredOfText(preferred(), validSecs());
     if (!parsed.ok) e.preferred = t(`dhcp.v6.check.preferred_${parsed.problem}`, { valid: formatNumber(validSecs()) });
-    const id = interfaceId().trim();
+    const now = draftOf(scope.v6);
+    const id = interfaceId();
     if (id.length > MAX_INTERFACE_ID) e.interface_id = t("dhcp.v6.check.interface_id", { max: MAX_INTERFACE_ID });
+    else if (id !== now.interfaceId && unseen(id)) e.interface_id = t("dhcp.optset.check.unseen");
     setErrors(e);
     setError(undefined);
     if (!parsed.ok || Object.keys(e).length > 0) return;
-    const now = draftOf(scope.v6);
     if ((parsed.secs === null ? "" : String(parsed.secs)) === now.preferred && rapid() === now.rapid && id === now.interfaceId) {
       toast({ kind: "info", title: t("dhcp.scope.unchanged") });
       return;
