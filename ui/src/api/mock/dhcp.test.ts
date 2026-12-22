@@ -409,14 +409,16 @@ describe("option sets", () => {
     expect(getOptionSet(state, ctx, `pool:${POOL}`).values).toEqual([]);
   });
 
-  it("names the code a refusal is about", () => {
+  it("names the code a refusal is about, or the place of a typed value of another type", () => {
     const rev0 = (path: string) => state.optionSets.get(path)?.revision ?? 0;
     const reserved = failure(() => putOptionSet(state, ctx, "server", { values: [{ code: 51, typed: { unsigned: [1] } }] }, rev0("server")));
     expect([reserved.code, reserved.status, reserved.params.code]).toEqual(["dhcp.option.code_reserved", 409, "51"]);
     const unknown = failure(() => putOptionSet(state, ctx, "server", { values: [{ code: 200, data: "00" }] }, rev0("server")));
     expect([unknown.code, unknown.params.code]).toEqual(["dhcp.option.unknown", "200"]);
-    const bad = failure(() => putOptionSet(state, ctx, "server", { values: [{ code: 26, typed: { unsigned: [70_000] } }] }, rev0("server")));
-    expect([bad.code, bad.params.code]).toEqual(["dhcp.option.invalid", "26"]);
+    const typed = failure(() => putOptionSet(state, ctx, "server", { values: [{ code: 15, typed: { text: "a" } }, { code: 26, typed: { unsigned: [70_000] } }] }, rev0("server")));
+    expect([typed.code, typed.params]).toEqual(["dhcp.option.invalid", { field: "values[1]", reason: "a number is out of range" }]);
+    const wire = failure(() => putOptionSet(state, ctx, "server", { values: [{ code: 26, data: "01" }] }, rev0("server")));
+    expect([wire.code, wire.params.code]).toEqual(["dhcp.option.invalid", "26"]);
     const twice = failure(() => putOptionSet(state, ctx, "server", { values: [{ code: 15, typed: { text: "a" } }, { code: 15, typed: { text: "b" } }] }, rev0("server")));
     expect(twice.code).toBe("dhcp.option.invalid");
     expect(failure(() => putOptionSet(state, ctx, "server", { values: [] }, 1)).status).toBe(412);

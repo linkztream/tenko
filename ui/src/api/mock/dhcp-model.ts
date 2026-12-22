@@ -1292,7 +1292,7 @@ export function putOptionSet(state: DhcpState, ctx: DhcpContext, path: string, b
   if (!Array.isArray(input)) return invalid("dhcp.option.invalid", "values", "a list of options is required");
   if (input.length > 256) return invalid("dhcp.option.invalid", "values", "at most 256 options per set");
   const values: OptionSetRow["values"] = [];
-  for (const raw of input as OptionValueInput[]) {
+  for (const [index, raw] of (input as OptionValueInput[]).entries()) {
     const space = typeof raw.space === "string" && raw.space !== "" ? raw.space : "dhcp4";
     const code = raw.code;
     const where = { space, code: String(code) };
@@ -1307,7 +1307,8 @@ export function putOptionSet(state: DhcpState, ctx: DhcpContext, path: string, b
     let hex: string;
     if (raw.typed !== undefined && raw.typed !== null) {
       const encoded = encodeData(shape.kind, shape.array, raw.typed);
-      if ("reason" in encoded) return fail(400, "dhcp.option.invalid", { ...where, reason: encoded.reason }, `option ${space} ${code}: ${encoded.reason}`);
+      // The server names the place in the list here, and not the code (`values_of` in config/options.rs).
+      if ("reason" in encoded) return invalid("dhcp.option.invalid", `values[${index}]`, encoded.reason);
       hex = encoded.hex;
     } else {
       const parsed = typeof raw.data === "string" ? (raw.data === "" ? "" : parseHex(raw.data, 4096)) : null;

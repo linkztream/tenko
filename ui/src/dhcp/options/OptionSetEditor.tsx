@@ -7,7 +7,7 @@
 // The whole set is
 // saved with `PUT /dhcp/option-sets/{owner}` and the revision read; a value nobody edited goes
 // back as the octets the server gave. The errors of the server show
-// under the row they name (`params.code`) or at the top.
+// under the row they name (`params.code`, or its place in `params.field`) or at the top.
 import { createEffect, createMemo, createResource, createSignal, For, Match, on, Show, Switch, untrack } from "solid-js";
 import { createLiveQuery, latest } from "../../api/live";
 import { ApiError, errorMessage } from "../../api/problem";
@@ -209,9 +209,11 @@ export function OptionSetEditor(props: {
       await refetch();
       props.onSaved?.();
     } catch (err) {
-      const code = err instanceof ApiError ? err.params.code : undefined;
-      const space = err instanceof ApiError ? (err.params.space ?? "dhcp4") : "dhcp4";
-      if (code && rows().some((r) => r.key === keyOf(space, Number(code)))) setErrors({ [keyOf(space, Number(code))]: errorMessage(err) });
+      // The server names a value by its code, or by its place among the values: one per row, in their order.
+      const { code, space = "dhcp4", field = "" } = err instanceof ApiError ? err.params : {};
+      const place = /^values\[(\d+)\]$/.exec(field)?.[1];
+      const row = rows().find((r, i) => (code ? r.key === keyOf(space, Number(code)) : String(i) === place));
+      if (row) setErrors({ [row.key]: errorMessage(err) });
       else setTop(err);
     } finally {
       setBusy(false);
