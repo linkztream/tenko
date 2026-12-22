@@ -18,6 +18,7 @@ import { signInAlex } from "../../auth/account/testkit";
 import { setSessionForTest } from "../../auth/session";
 import { setLocale } from "../../i18n";
 import { recordIfMatch } from "../testkit";
+import type { OptionKind } from "../types";
 import { OptionSetEditor } from "./OptionSetEditor";
 
 beforeEach(async () => {
@@ -108,8 +109,8 @@ describe("the option set editor", () => {
     await waitFor(() => expect(serverSet()?.values).toHaveLength(9));
     const sent = writes().find((w) => w.method === "PUT");
     expect((sent?.body as { values: unknown[] }).values).toEqual([
-      { code: 6, typed: { ipv4: { values: ["192.0.2.53"] } } },
-      { code: 15, typed: { text: "example.test" } },
+      { code: 6, data: "c0000235" },
+      { code: 15, data: "6578616d706c652e74657374" },
       { code: 3, typed: { ipv4: { values: ["192.0.2.1"] } } },
       { code: 19, typed: { bool: [false] } },
       { code: 2, typed: { signed: -3600 } },
@@ -121,6 +122,77 @@ describe("the option set editor", () => {
     // Read back, the routes and the octets show the way they were typed.
     await waitFor(() => expect((within(rowOf("dhcp4:121")).getByTestId("optset-value") as HTMLTextAreaElement).value).toBe("203.0.113.0/24 via 192.0.2.1"));
     expect(serverSet()?.values.find((v) => v.code === 43)?.data).toBe("c0ff");
+  });
+
+  // Octets the server takes for each type. The text of the field does not say all of them: a line
+  // break, capitals in a name, the bits of a route after its width, a value without octets.
+  const STORED: Readonly<Record<OptionKind, string>> = {
+    ipv4_address: "c0000235",
+    ipv6_address: "20010db8000000000000000000000053",
+    ipv6_prefix: "3020010db8001200000000000000000000",
+    u8: "40",
+    u16: "05dc",
+    u32: "ffffffff",
+    i32: "fffff1f0",
+    bool: "00",
+    string: "610a",
+    fqdn: "034c414200",
+    classless_routes: "14cb007fc0000201",
+    binary: "",
+    empty: "",
+  };
+
+  it("sends a stored value of every type back as its octets when another row is edited", async () => {
+    const kinds = Object.entries(STORED) as [OptionKind, string][];
+    const def = dhcpState().optionDefs[0]!;
+    dhcpState().optionDefs = kinds.map(([kind], i) => ({ ...def, id: `def-${kind}`, code: 231 + i, name: `site-${kind}`, kind, array: false }));
+    serverSet()!.values.push(...kinds.map(([, data], i) => ({ space: "dhcp4", code: 231 + i, data })));
+    const shown = () => rowsOf().slice(2).map((row) => [row.textContent, (within(row).queryByTestId("optset-value") as HTMLInputElement | null)?.value]);
+    const writes = recordIfMatch();
+    mount();
+    await loaded();
+    const before = shown();
+    type("dhcp4:15", "edited.example.test");
+    fireEvent.click(screen.getByTestId("optset-save"));
+    await screen.findByText("Options saved");
+    expect((writes()[0]?.body as { values: unknown[] }).values).toEqual([
+      { code: 6, data: "c0000235" },
+      { code: 15, typed: { text: "edited.example.test" } },
+      ...kinds.map(([, data], i) => ({ code: 231 + i, data })),
+    ]);
+    // Read again, the octets have their type: every row shows as before the save.
+    await waitFor(() => expect((screen.getByTestId("optset-save") as HTMLButtonElement).disabled).toBe(false));
+    expect(shown()).toEqual(before);
+  });
+
+  it.each([
+    { what: "keeps the octets of a name that is typed again as it was", kind: "fqdn", sent: { code: 230, data: STORED.fqdn } },
+    { what: "stores what the field shows when a text with a line break is typed again", kind: "string", sent: { code: 230, typed: { text: "a" } } },
+  ] as const)("$what", async ({ kind, sent }) => {
+    dhcpState().optionDefs[0]!.kind = kind;
+    serverSet()!.values.push({ space: "dhcp4", code: 230, data: STORED[kind] });
+    const writes = recordIfMatch();
+    mount();
+    await loaded();
+    const text = valueOf("dhcp4:230");
+    type("dhcp4:230", "other");
+    type("dhcp4:230", text);
+    fireEvent.click(screen.getByTestId("optset-save"));
+    await screen.findByText("Options saved");
+    expect((writes()[0]?.body as { values: unknown[] }).values[2]).toEqual(sent);
+  });
+
+  it("writes a stored value anew when its row is removed and added again", async () => {
+    dhcpState().optionDefs[0]!.kind = "fqdn";
+    serverSet()!.values.push({ space: "dhcp4", code: 230, data: STORED.fqdn });
+    mount();
+    await loaded();
+    const text = valueOf("dhcp4:230");
+    fireEvent.click(within(rowOf("dhcp4:230")).getByTestId("optset-remove"));
+    add("dhcp4|230");
+    type("dhcp4:230", text);
+    fireEvent.click(screen.getByTestId("optset-save"));
+    await waitFor(() => expect(serverSet()?.values[2]?.data).toBe("036c616200"));
   });
 
   it("names what is wrong with a value under its row and sends nothing", async () => {
@@ -283,19 +355,19 @@ describe("the option set editor", () => {
     expect(serverSet()?.values).toEqual(before);
   });
 
-  it("saves the octets of a stored value that does not fit its type as octets", async () => {
-    // One octet for a number of two: the server gives the data and no typed value.
-    serverSet()!.values.push({ space: "dhcp4", code: 230, data: "10" });
+  // One octet, or none, for a number of two: the server gives the data and no typed value.
+  it.each(["10", ""])("saves the stored octets \"%s\" that do not fit their type as octets", async (data) => {
+    serverSet()!.values.push({ space: "dhcp4", code: 230, data });
     const writes = recordIfMatch();
     mount();
     await loaded();
     const words = rowOf("dhcp4:230").textContent;
     fireEvent.click(screen.getByTestId("optset-save"));
     await waitFor(() => expect(writes()).toHaveLength(1));
-    expect((writes()[0]?.body as { values: unknown[] }).values[2]).toEqual({ code: 230, data: "10" });
+    expect((writes()[0]?.body as { values: unknown[] }).values[2]).toEqual({ code: 230, data });
     expect(words).toContain("hexadecimal");
     expect((await screen.findByTestId("optset-row-error")).dataset.key).toBe("dhcp4:230");
-    expect(serverSet()?.values[2]?.data).toBe("10");
+    expect(serverSet()?.values[2]?.data).toBe(data);
   });
 
   it("keeps the rows and says so when a later read of the definitions fails", async () => {
@@ -395,8 +467,8 @@ describe("the option space of the editor", () => {
     await waitFor(() => expect(dhcpState().optionSets.get(lan6)?.values.map((v) => v.code)).toEqual([23, 24, 32, 64]));
     expect(writes().find((w) => w.method === "PUT")?.body).toEqual({
       values: [
-        { space: "dhcp6", code: 23, typed: { ipv6: { values: ["2001:db8:0:10::53"] } } },
-        { space: "dhcp6", code: 24, typed: { names: ["example.net"] } },
+        { space: "dhcp6", code: 23, data: "20010db8000000100000000000000053" },
+        { space: "dhcp6", code: 24, data: "076578616d706c65036e657400" },
         { space: "dhcp6", code: 32, typed: { unsigned: [3600] } },
         { space: "dhcp6", code: 64, typed: { names: ["aftr.example.net"] } },
       ],

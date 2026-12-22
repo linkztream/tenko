@@ -245,6 +245,29 @@ describe("the policies", () => {
     expect((writes().find((w) => w.method === "PATCH")?.body as { action: object }).action).toEqual({});
   });
 
+  it("sends an option of the policy that nobody edited back as its stored octets", async () => {
+    const path = `policy:${dhcpState().policies[0]!.id}`;
+    dhcpState().optionSets.set(path, {
+      path,
+      values: [
+        { space: "dhcp4", code: 66, data: "746674700a" },
+        { space: "dhcp4", code: 67, data: "612e656669" },
+      ],
+      updated: dhcpState().policies[0]!.updated,
+      revision: 1,
+    });
+    const writes = recordIfMatch();
+    open();
+    await loaded("dhcp-policies");
+    await rowAction(row("dhcp-policies", "pxe-boot"), "edit");
+    const editor = await screen.findByTestId("policy-optset");
+    const file = await waitFor(() => within(editor).getAllByTestId("optset-row").find((r) => r.dataset.key === "dhcp4:67") as HTMLElement);
+    fireEvent.input(within(file).getByTestId("optset-value"), { target: { value: "b.efi" } });
+    fireEvent.click(within(editor).getByTestId("optset-save"));
+    await waitFor(() => expect(dhcpState().optionSets.get(path)?.revision).toBeGreaterThan(1));
+    expect(writes()[0]?.body).toEqual({ values: [{ code: 66, data: "746674700a" }, { code: 67, typed: { text: "b.efi" } }] });
+  });
+
   it("checks the TTL of the DDNS action and shows the refusal of the server under it", async () => {
     const writes = recordIfMatch();
     open();

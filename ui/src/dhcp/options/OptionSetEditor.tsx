@@ -5,7 +5,8 @@
 // offer are those of one option space: `dhcp4` by default, `dhcp6` for the set of a DHCPv6 scope
 // (WP9.4), or both (the set of the server); the rows already in the set show whatever their space.
 // The whole set is
-// saved with `PUT /dhcp/option-sets/{owner}` and the revision read. The errors of the server show
+// saved with `PUT /dhcp/option-sets/{owner}` and the revision read; a value nobody edited goes
+// back as the octets the server gave. The errors of the server show
 // under the row they name (`params.code`) or at the top.
 import { createEffect, createMemo, createResource, createSignal, For, Match, on, Show, Switch, untrack } from "solid-js";
 import { createLiveQuery, latest } from "../../api/live";
@@ -29,11 +30,13 @@ interface Row {
   /** The value as typed; a signal of its own, so typing does not rebuild the row. */
   text: () => string;
   setText: (text: string) => void;
+  /** The octets the server holds, while the text is still the one it gave for them: the text does not say every octet (a line break, capitals in a name). */
+  stored: () => string | undefined;
 }
 
-function makeRow(space: string, code: number, shape: OptionShape | undefined, text: string): Row {
+function makeRow(space: string, code: number, shape: OptionShape | undefined, text: string, data?: string): Row {
   const [get, set] = createSignal(text);
-  return { key: keyOf(space, code), space, code, shape, text: get, setText: set };
+  return { key: keyOf(space, code), space, code, shape, text: get, setText: set, stored: () => (get() === text ? data : undefined) };
 }
 
 interface Known extends OptionShape {
@@ -93,8 +96,8 @@ function createShapes(mode: () => EditorSpace) {
 function rowOf(item: OptionValueItem, known: ReadonlyMap<string, Known>): Row {
   const shape = known.get(keyOf(item.space, item.code));
   // Stored data that does not fit its type comes without a typed value.
-  if (!shape || item.typed === undefined || item.typed === null) return makeRow(item.space, item.code, undefined, item.data);
-  return makeRow(item.space, item.code, shape, dataText(item.typed));
+  if (!shape || item.typed === undefined || item.typed === null) return makeRow(item.space, item.code, undefined, item.data, item.data);
+  return makeRow(item.space, item.code, shape, dataText(item.typed), item.data);
 }
 
 /** The word for a problem with the value of an option. */
@@ -184,7 +187,9 @@ export function OptionSetEditor(props: {
     const values: OptionValueInput[] = [];
     for (const row of rows()) {
       const space = row.space === "dhcp4" ? {} : { space: row.space };
-      if (row.shape) {
+      const stored = row.stored();
+      if (stored !== undefined) values.push({ ...space, code: row.code, data: stored });
+      else if (row.shape) {
         const parsed = parseOptionText(row.shape, row.text());
         if (parsed.ok) values.push({ ...space, code: row.code, typed: parsed.data });
         else problems[row.key] = valueMessage(parsed.problem);

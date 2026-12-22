@@ -307,7 +307,7 @@ describe("the options tab", () => {
     const sent = writes().find((w) => w.method === "PUT");
     expect(sent?.body).toEqual({
       values: [
-        { code: 3, typed: { ipv4: { values: ["192.0.2.1"] } } },
+        { code: 3, data: "c0000201" },
         { code: 6, typed: { ipv4: { values: ["192.0.2.53", "192.0.2.54"] } } },
         { code: 26, typed: { unsigned: [1500] } },
       ],

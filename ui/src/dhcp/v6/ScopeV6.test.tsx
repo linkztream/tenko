@@ -307,8 +307,8 @@ describe("the options tab of a DHCPv6 scope", () => {
     await waitFor(() => expect(dhcpState().optionSets.get(`scope:${DHCP_IDS.lanV6}`)?.values.map((v) => v.code)).toEqual([23, 24, 31, 32]));
     expect(writes().find((w) => w.method === "PUT")?.body).toEqual({
       values: [
-        { space: "dhcp6", code: 23, typed: { ipv6: { values: ["2001:db8:0:10::53"] } } },
-        { space: "dhcp6", code: 24, typed: { names: ["example.net"] } },
+        { space: "dhcp6", code: 23, data: "20010db8000000100000000000000053" },
+        { space: "dhcp6", code: 24, data: "076578616d706c65036e657400" },
         { space: "dhcp6", code: 31, typed: { ipv6: { values: ["2001:db8:0:10::123"] } } },
         { space: "dhcp6", code: 32, typed: { unsigned: [86_400] } },
       ],

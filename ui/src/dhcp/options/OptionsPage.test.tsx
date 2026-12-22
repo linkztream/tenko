@@ -68,8 +68,8 @@ describe("the options page", () => {
     await waitFor(() => expect(dhcpState().optionSets.get("server")?.values.map((v) => `${v.space}:${v.code}`)).toEqual(["dhcp4:6", "dhcp4:15", "dhcp6:23"]));
     expect(writes().find((w) => w.method === "PUT")?.body).toEqual({
       values: [
-        { code: 6, typed: { ipv4: { values: ["192.0.2.53"] } } },
-        { code: 15, typed: { text: "example.test" } },
+        { code: 6, data: "c0000235" },
+        { code: 15, data: "6578616d706c652e74657374" },
         { space: "dhcp6", code: 23, typed: { ipv6: { values: ["2001:db8::53"] } } },
       ],
     });
