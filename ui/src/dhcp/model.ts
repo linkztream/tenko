@@ -95,12 +95,19 @@ export function validDhcpName(name: string): boolean {
   return /^[a-z0-9-]{1,64}$/.test(name);
 }
 
-/** Octets as the user typed them (`c0ff`, `c0:ff`, `0xc0ff`) to lowercase hexadecimal; null unless 1 to `max` octets, none of them cut by a separator: `1 2` is not 12. */
+/**
+ * Octets as the user typed them (`c0ff`, `c0:ff`, `0xc0ff`) to lowercase hexadecimal; null unless
+ * 1 to `max` octets in groups of whole ones: `1 2` is not 12, and `fe80::` leaves octets out. An IP
+ * address is not octets, also when its groups could be read as some: `10.20.30.40` is not 10203040.
+ */
 export function parseHex(text: string, max = 255): string | null {
-  const groups = text.trim().replace(/^0x/i, "").split(/[\s:.-]/);
-  const s = groups.join("");
-  if (s === "" || groups.some((g) => g.length % 2 !== 0) || s.length > max * 2 || !/^[0-9a-f]+$/i.test(s)) return null;
-  return s.toLowerCase();
+  const body = text.trim().replace(/[:.-]$/, "");
+  const groups = body.replace(/^0x/i, "").split(/\s+|[:.-]/);
+  const ip = parseIp(body);
+  // Eight groups of two digits, or of four, are an IPv6 address too, but they say every octet they are read as.
+  if (ip && (ip.version === 4 || groups.some((g) => g.length !== groups[0]?.length))) return null;
+  const s = groups.join("").toLowerCase();
+  return s.length <= max * 2 && groups.every((g) => /^([0-9a-f]{2})+$/i.test(g)) ? s : null;
 }
 
 /** A MAC pattern in its stored form (lowercase, colons, six positions), or null: six hexadecimal octets, `*` for any octet, or a prefix ending in `*`. */

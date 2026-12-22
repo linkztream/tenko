@@ -78,7 +78,7 @@ describe("the checks", () => {
     expect(draftProblems(draft({ ip: "nope" }), ctx({ address: undefined })).ip).toBe("dhcp.reserve.check.ip");
   });
 
-  it.each(CUT_OCTETS)("refuses the client identifier %j, where a separator stands inside an octet", (clientId) => {
+  it.each(CUT_OCTETS)("refuses the client identifier %j, an address or cut octets", (clientId) => {
     expect(draftProblems(draft({ clientId }), ctx())).toEqual({ client_id: "dhcp.reserve.check.client_id" });
   });
 

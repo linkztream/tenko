@@ -229,7 +229,7 @@ describe("the option set editor", () => {
     expect((await screen.findByTestId("optset-row-error")).textContent).toBe("Enter the value in hexadecimal, such as c0ff.");
   });
 
-  it.each(CUT_OCTETS)("refuses the octets %j, where a separator stands inside one, with and without a known type", async (text) => {
+  it.each(CUT_OCTETS)("refuses %j, an address or cut octets, with and without a known type", async (text) => {
     const writes = recordIfMatch();
     mount();
     await loaded();

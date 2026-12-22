@@ -8,6 +8,7 @@ import { fetchAll } from "../api/paginate";
 import type { AssignmentMode, CustomValue, Host, HostInput, HostPatch, Interface, InterfacePatch, Site, Tenant } from "../api/types";
 import { ASSIGNMENT_MODES } from "../api/types";
 import { Dialog } from "../components/Dialog";
+import { parseHex } from "../dhcp/model";
 import { t } from "../i18n";
 import { CustomFieldsEditor, customPatch, TagsInput } from "../ipam/fields/CustomFieldsEditor";
 import { writeQuery } from "../ipam/plan/describe";
@@ -20,17 +21,18 @@ const MAC_EXAMPLE = "00:00:5e:00:53:01";
 
 /** `00-00-5E-00-53-01`, `0000.5e00.5301` or `00005e005301` as `00:00:5e:00:53:01`; null when not a MAC. */
 export function normalizeMac(text: string): string | null {
-  const hex = text.trim().replace(/[-:.\s]/g, "").toLowerCase();
-  if (!/^[0-9a-f]{12}$/.test(hex)) return null;
-  return hex.match(/.{2}/g)!.join(":");
+  const hex = parseHex(text, 6);
+  return hex?.length === 12 ? hex.match(/.{2}/g)!.join(":") : null;
 }
 
 /** A DUID as lowercase hexadecimal (separators dropped); null when it is not one (2 to 130 bytes). */
 export function normalizeDuid(text: string): string | null {
-  const hex = text.trim().replace(/[-:.\s]/g, "").toLowerCase();
-  if (!/^[0-9a-f]+$/.test(hex) || hex.length % 2 !== 0 || hex.length < 4 || hex.length > 260) return null;
-  return hex;
+  const hex = parseHex(text, 130);
+  return hex !== null && hex.length >= 4 ? hex : null;
 }
+
+/** A client identifier as lowercase hexadecimal; null when it is not octets. */
+const clientIdOf = (text: string) => parseHex(text, 4096);
 
 function sameList(a: readonly string[] | null | undefined, b: readonly string[] | null | undefined): boolean {
   return JSON.stringify(a ?? []) === JSON.stringify(b ?? []);
@@ -283,7 +285,7 @@ export function InterfaceForm(props: { host: Host; iface?: Interface; onDone: ()
     if (!name().trim()) e.name = t("hosts.form.iface_name_required");
     if (mac().trim() && !normalizeMac(mac())) e.mac = t("hosts.form.mac_invalid");
     if (duid().trim() && !normalizeDuid(duid())) e.duid = t("hosts.form.duid_invalid");
-    if (clientId().trim() && !/^[0-9a-f]+$/i.test(clientId().replace(/[-:.\s]/g, ""))) e.client_id = t("hosts.form.hex_invalid");
+    if (clientId().trim() && !clientIdOf(clientId())) e.client_id = t("hosts.form.hex_invalid");
     setErrors(e);
     return Object.keys(e).length === 0;
   };
@@ -291,7 +293,7 @@ export function InterfaceForm(props: { host: Host; iface?: Interface; onDone: ()
   const send = (o: SendOptions) => {
     const m = normalizeMac(mac());
     const d = normalizeDuid(duid());
-    const c = clientId().trim() ? clientId().replace(/[-:.\s]/g, "").toLowerCase() : null;
+    const c = clientIdOf(clientId());
     if (!iface) {
       return api.post("/api/v1/hosts/{id}/interfaces", {
         path: { id: props.host.id },

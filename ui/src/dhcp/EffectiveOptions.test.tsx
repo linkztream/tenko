@@ -135,7 +135,7 @@ describe("the facts of the client", () => {
     expect(queries(spy)).toHaveLength(0);
   });
 
-  it.each(CUT_OCTETS)("does not ask for the client identifier %j, where a separator stands inside an octet", async (text) => {
+  it.each(CUT_OCTETS)("does not ask for the client identifier %j, an address or cut octets", async (text) => {
     const spy = vi.spyOn(globalThis, "fetch");
     open();
     await screen.findByTestId("field-mac");

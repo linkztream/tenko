@@ -115,7 +115,7 @@ describe("names, hexadecimal values and MAC patterns", () => {
     expect(parseHex("00".repeat(255))).not.toBeNull();
   });
 
-  it.each([...CUT_OCTETS, "c0f\nf00"])("refuses %j, where a separator stands inside an octet", (text) => {
+  it.each([...CUT_OCTETS, "c0f\nf00"])("refuses %j, an address or cut octets", (text) => {
     expect(parseHex(text)).toBeNull();
     for (const kind of ["client_id", "circuit_id", "remote_id"] as const) expect(matchOfDraft({ ...emptyMatch(kind), value: text })).toEqual({ ok: false, problem: "hex" });
   });
@@ -125,6 +125,9 @@ describe("names, hexadecimal values and MAC patterns", () => {
     ["00005e-005301", "00005e005301"],
     ["c0 ff\n ee:00:", "c0ffee00"],
     ["c0.00.02.01", "c0000201"],
+    ["10.20.30.40.50", "1020304050"],
+    ["00:00:5e:00:53:01:00:02", "00005e0053010002"],
+    ["2001:0db8:0010:0020:0030:0040:0050:0060", "20010db8001000200030004000500060"],
   ])("reads %j, where every group has whole octets", (text, octets) => {
     expect(parseHex(text)).toBe(octets);
   });
