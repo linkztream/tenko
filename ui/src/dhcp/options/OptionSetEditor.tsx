@@ -16,7 +16,7 @@ import { toast } from "../../components/toast";
 import { t } from "../../i18n";
 import { getOptionSet, listCatalog, listOptionDefs, putOptionSet } from "../api";
 import { dataText, parseHex, parseOptionText, type OptionShape, type ValueProblem } from "../model";
-import type { OptionKind, OptionValueInput, OptionValueItem } from "../types";
+import type { OptionDef, OptionKind, OptionValueInput, OptionValueItem } from "../types";
 import { kindWords } from "../words";
 
 interface Row {
@@ -24,14 +24,16 @@ interface Row {
   key: string;
   space: string;
   code: number;
+  /** The type the text is read by, or undefined for octets in hexadecimal. It stays when the definition changes: the text keeps its meaning. */
+  shape: OptionShape | undefined;
   /** The value as typed; a signal of its own, so typing does not rebuild the row. */
   text: () => string;
   setText: (text: string) => void;
 }
 
-function makeRow(space: string, code: number, text: string): Row {
+function makeRow(space: string, code: number, shape: OptionShape | undefined, text: string): Row {
   const [get, set] = createSignal(text);
-  return { key: keyOf(space, code), space, code, text: get, setText: set };
+  return { key: keyOf(space, code), space, code, shape, text: get, setText: set };
 }
 
 interface Known extends OptionShape {
@@ -61,22 +63,23 @@ function createShapes(mode: () => EditorSpace) {
       return { value: page.items, revision: page.revision };
     },
   });
-  const defs = () => defsQuery.latest() ?? [];
+  // The last good answer: a later read that fails takes nothing away from the rows being typed.
+  const defs = createMemo<readonly OptionDef[] | undefined>((last) => defsQuery.latest() ?? last);
   const known = createMemo(() => {
     const map = new Map<string, Known>();
     for (const c of entries()) map.set(keyOf(c.space, c.code), { kind: c.kind, array: c.array, name: c.name });
-    for (const d of defs()) map.set(keyOf(d.space, d.code), { kind: d.kind, array: d.array ?? false, name: d.name });
+    for (const d of defs() ?? []) map.set(keyOf(d.space, d.code), { kind: d.kind, array: d.array ?? false, name: d.name });
     return map;
   });
   const managed = createMemo(() => new Set(entries().filter((c) => c.server_managed).map((c) => keyOf(c.space, c.code))));
   const choices = createMemo(() => {
     const out: { space: string; code: number; name: string }[] = [];
     for (const c of entries()) if (!c.server_managed && offered(mode(), c.space)) out.push({ space: c.space, code: c.code, name: c.name });
-    for (const d of defs()) if (offered(mode(), d.space)) out.push({ space: d.space, code: d.code, name: d.name });
+    for (const d of defs() ?? []) if (offered(mode(), d.space)) out.push({ space: d.space, code: d.code, name: d.name });
     return out.sort((a, b) => (a.space === b.space ? a.code - b.code : a.space < b.space ? -1 : 1));
   });
   // A memo: a lease event reads the definitions again, and the rows must not follow each answer.
-  const ready = createMemo(() => catalog.state === "ready" && defsQuery.latest() !== undefined);
+  const ready = createMemo(() => catalog.state === "ready" && defs() !== undefined);
   return {
     known,
     managed,
@@ -89,8 +92,9 @@ function createShapes(mode: () => EditorSpace) {
 
 function rowOf(item: OptionValueItem, known: ReadonlyMap<string, Known>): Row {
   const shape = known.get(keyOf(item.space, item.code));
-  const text = shape && item.typed !== undefined && item.typed !== null ? dataText(item.typed) : item.data;
-  return makeRow(item.space, item.code, text);
+  // Stored data that does not fit its type comes without a typed value.
+  if (!shape || item.typed === undefined || item.typed === null) return makeRow(item.space, item.code, undefined, item.data);
+  return makeRow(item.space, item.code, shape, dataText(item.typed));
 }
 
 /** The word for a problem with the value of an option. */
@@ -101,7 +105,7 @@ function valueMessage(problem: ValueProblem | "raw_hex"): string {
 const LISTED: ReadonlySet<OptionKind> = new Set(["ipv4_address", "ipv6_address", "ipv6_prefix", "fqdn"]);
 
 /** Whether the value of an option is typed in a text area: routes, octets and lists of addresses or names. */
-function multiline(shape: Known | undefined): boolean {
+function multiline(shape: OptionShape | undefined): boolean {
   return !!shape && (shape.kind === "classless_routes" || shape.kind === "binary" || (shape.array && LISTED.has(shape.kind)));
 }
 
@@ -153,7 +157,7 @@ export function OptionSetEditor(props: {
     const key = keyOf(space, code);
     if (rows().some((r) => r.key === key)) return;
     const shape = shapes.known().get(key);
-    setRows((list) => [...list, makeRow(space, code, shape?.kind === "bool" && !shape.array ? "true" : "")]);
+    setRows((list) => [...list, makeRow(space, code, shape, shape?.kind === "bool" && !shape.array ? "true" : "")]);
   };
   const addCode = () => {
     const text = codeText().trim();
@@ -179,10 +183,9 @@ export function OptionSetEditor(props: {
     const problems: Record<string, string> = {};
     const values: OptionValueInput[] = [];
     for (const row of rows()) {
-      const shape = shapes.known().get(row.key);
       const space = row.space === "dhcp4" ? {} : { space: row.space };
-      if (shape) {
-        const parsed = parseOptionText(shape, row.text());
+      if (row.shape) {
+        const parsed = parseOptionText(row.shape, row.text());
         if (parsed.ok) values.push({ ...space, code: row.code, typed: parsed.data });
         else problems[row.key] = valueMessage(parsed.problem);
       } else {
@@ -210,10 +213,7 @@ export function OptionSetEditor(props: {
     }
   };
 
-  const label = (row: Row) => {
-    const shape = shapes.known().get(row.key);
-    return shape?.name ?? t("dhcp.optset.unknown", { code: row.code });
-  };
+  const label = (row: Row) => shapes.known().get(row.key)?.name ?? t("dhcp.optset.unknown", { code: row.code });
 
   return (
     <div class="dhcp-optset" data-testid={props.testid ?? "optset-editor"} data-owner={props.owner}>
@@ -236,7 +236,7 @@ export function OptionSetEditor(props: {
               <tbody>
                 <For each={rows()}>
                   {(row) => {
-                    const shape = () => shapes.known().get(row.key);
+                    const { shape } = row;
                     const error = () => errors()[row.key];
                     const common = () => ({
                       id: `dhcp-f-optset-${row.key}`,
@@ -256,10 +256,7 @@ export function OptionSetEditor(props: {
                           </td>
                           <td>
                             <span class="mono">{label(row)}</span>
-                            <Show when={shape()}>{(s) => <span class="muted"> {kindWords(s().kind, s().array)}</span>}</Show>
-                            <Show when={!shape()}>
-                              <span class="muted"> {t("dhcp.optset.raw")}</span>
-                            </Show>
+                            <span class="muted"> {shape ? kindWords(shape.kind, shape.array) : t("dhcp.optset.raw")}</span>
                           </td>
                           <td class="dhcp-optset-value">
                             <Switch
@@ -275,10 +272,10 @@ export function OptionSetEditor(props: {
                                 />
                               }
                             >
-                              <Match when={shape()?.kind === "empty"}>
+                              <Match when={shape?.kind === "empty"}>
                                 <span class="muted" data-testid="optset-flag">{t("dhcp.optset.flag")}</span>
                               </Match>
-                              <Match when={shape()?.kind === "bool" && !shape()?.array}>
+                              <Match when={shape?.kind === "bool" && !shape?.array}>
                                 <select
                                   {...common()}
                                   class="select"
@@ -291,11 +288,11 @@ export function OptionSetEditor(props: {
                                   <option value="false">{t("common.no")}</option>
                                 </select>
                               </Match>
-                              <Match when={multiline(shape())}>
+                              <Match when={multiline(shape)}>
                                 <textarea
                                   {...common()}
                                   class="input mono"
-                                  rows={shape()?.kind === "classless_routes" ? 3 : 2}
+                                  rows={shape?.kind === "classless_routes" ? 3 : 2}
                                   value={row.text()}
                                   readOnly={!editable()}
                                   spellcheck={false}
@@ -304,7 +301,7 @@ export function OptionSetEditor(props: {
                                 />
                               </Match>
                             </Switch>
-                            <Show when={shape()?.kind === "classless_routes"}>
+                            <Show when={shape?.kind === "classless_routes"}>
                               <span class="help">{t("dhcp.optset.routes_help")}</span>
                             </Show>
                           </td>

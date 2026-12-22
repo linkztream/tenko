@@ -9,6 +9,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { DHCP_IDS } from "../../api/mock/dhcp-model";
 import { IPAM_IDS, ipamState } from "../../api/mock/ipam/api";
 import { server } from "../../api/mock/node";
+import { dhcpState } from "../../api/mock/routes-dhcp";
 import { axeViolations } from "../../app/testing/axe";
 import { renderRoute } from "../../app/testing/render";
 import { signInAlex } from "../../auth/account/testkit";
@@ -222,15 +223,6 @@ describe("the options of a pool of a DHCPv6 scope", () => {
     { what: "a delegation pool", scope: DHCP_IDS.pdV6, grid: "dhcp-pd-pools", key: POOL_KEY, range: DHCP_IDS.pdV6Pool, help: /a prefix from this pool and no address/ },
     { what: "an address pool", scope: DHCP_IDS.lanV6, grid: "dhcp-pools", key: LAN_POOL, range: DHCP_IDS.lanV6Pool, help: /an address from this pool/ },
   ];
-  // The mock's option sets know no delegation pool as an owner, the server's do: the test answers for the owner asked.
-  beforeEach(() => {
-    const empty = { owner: { pool: DHCP_IDS.pdV6Pool }, path: `pool:${DHCP_IDS.pdV6Pool}`, level: "pool", values: [], updated: { at: "2025-01-01T00:00:00Z", by: { kind: "system", component: "api" } }, revision: 0 };
-    const mine = (owner: unknown) => decodeURIComponent(String(owner)) === empty.path;
-    server.use(
-      http.get("/api/v1/dhcp/option-sets/:owner", ({ params }) => (mine(params.owner) ? HttpResponse.json(empty) : undefined)),
-      http.put("/api/v1/dhcp/option-sets/:owner", ({ params }) => (mine(params.owner) ? HttpResponse.json(empty) : undefined)),
-    );
-  });
 
   it.each(pools)("edits those of $what with the DHCPv6 codes", async ({ scope, grid, key, range, help }) => {
     const writes = recordIfMatch();
@@ -245,11 +237,14 @@ describe("the options of a pool of a DHCPv6 scope", () => {
     expect(codes).toContain("dhcp6|23");
     expect(codes.filter((v) => !v.startsWith("dhcp6|"))).toEqual([]);
     fireEvent.change(add, { target: { value: "dhcp6|23" } });
-    fireEvent.input(within(dialog).getByTestId("optset-value"), { target: { value: "2001:db8::53" } });
+    fireEvent.input(within(dialog).getByTestId("optset-value"), { target: { value: "2001:DB8::53" } });
     fireEvent.click(within(dialog).getByTestId("optset-save"));
     await waitFor(() => expect(writes()).toHaveLength(1));
     expect(decodeURIComponent(writes()[0]!.url)).toMatch(new RegExp(`/dhcp/option-sets/pool:${range}$`));
     expect(writes()[0]?.body).toEqual({ values: [{ space: "dhcp6", code: 23, typed: { ipv6: { values: ["2001:db8::53"] } } }] });
+    // The set is stored for the pool and read back: the address shows as the server writes it.
+    await waitFor(() => expect(dhcpState().optionSets.get(`pool:${range}`)?.values.map((v) => v.code)).toEqual([23]));
+    await waitFor(() => expect((within(dialog).getByTestId("optset-value") as HTMLTextAreaElement).value).toBe("2001:db8::53"));
   });
 
   it("gives a viewer those of a delegation pool to read and no save", async () => {

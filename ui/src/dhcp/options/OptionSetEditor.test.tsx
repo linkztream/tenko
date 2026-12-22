@@ -1,7 +1,8 @@
 // The option set editor on its own, on the option set of the server: a value input by the type of
 // each option (a list of addresses, a number, true or false, text, names, classless routes, octets,
 // a flag), the typed data it sends, a code without a known type as hexadecimal, removing a row, the
-// refusals under the row they name or at the top, and the read-only view.
+// refusals under the row they name or at the top, the read-only view, and what is being typed while
+// the definitions change or cannot be read.
 import { fireEvent, render, screen, waitFor, within } from "@solidjs/testing-library";
 import { http, HttpResponse } from "msw";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -45,6 +46,21 @@ const loaded = () => waitFor(() => expect(screen.getAllByTestId("optset-row").le
 const add = (value: string) => fireEvent.change(screen.getByTestId("optset-add"), { target: { value } });
 const type = (key: string, text: string) => fireEvent.input(within(rowOf(key)).getByTestId("optset-value"), { target: { value: text } });
 const serverSet = () => dhcpState().optionSets.get("server");
+const addCode = (code: string) => {
+  fireEvent.input(screen.getByTestId("optset-add-code"), { target: { value: code } });
+  fireEvent.click(screen.getByTestId("optset-add-code-go"));
+};
+const valueOf = (key: string) => (within(rowOf(key)).getByTestId("optset-value") as HTMLInputElement).value;
+
+/** Watches the subscriptions of what is mounted after it; the function it returns announces a DHCP change to them, such as a lease. */
+function dhcpChanges(): () => void {
+  const subscribe = vi.spyOn(events, "subscribe");
+  return () => {
+    const revision = db.revision + 100_000;
+    const event: ApiEvent = { topic: "dhcp", type: "dhcp", objects: [], deleted: [], revision, data: { tables: ["dhcp.leases"], revision } };
+    for (const [topic, handler] of subscribe.mock.calls) if (topic === "dhcp") handler(event);
+  };
+}
 
 describe("the option set editor", () => {
   it("shows the options of the set with their names and types, and is accessible", async () => {
@@ -189,7 +205,7 @@ describe("the option set editor", () => {
   });
 
   it("keeps what is being typed when the server announces a change, such as a lease", async () => {
-    const subscribe = vi.spyOn(events, "subscribe");
+    const announce = dhcpChanges();
     let reads = 0;
     server.events.on("request:start", ({ request }) => void (reads += new URL(request.url).pathname.endsWith("/option-defs") ? 1 : 0));
     try {
@@ -197,9 +213,7 @@ describe("the option set editor", () => {
       await loaded();
       type("dhcp4:15", "typed.example.test");
       const before = reads;
-      const revision = db.revision + 100_000;
-      const event: ApiEvent = { topic: "dhcp", type: "dhcp", objects: [], deleted: [], revision, data: { tables: ["dhcp.leases"], revision } };
-      for (const [topic, handler] of subscribe.mock.calls) if (topic === "dhcp") handler(event);
+      announce();
       // The definitions are read again; a change of theirs shows in the list of codes, which is the sign that the answer arrived.
       dhcpState().optionDefs[0]!.name = "renamed-code";
       await waitFor(() => expect(reads).toBeGreaterThan(before));
@@ -208,6 +222,104 @@ describe("the option set editor", () => {
     } finally {
       server.events.removeAllListeners();
     }
+  });
+
+  // `text` is what the octets read as under the new type.
+  it.each([
+    { kind: "u8", typed: "10", text: "16" },
+    { kind: "u16", typed: "0190", text: "400" },
+    { kind: "string", typed: "3130", text: "10" },
+  ] as const)("saves the octets typed for a code that is defined as $kind meanwhile", async ({ kind, typed, text }) => {
+    const announce = dhcpChanges();
+    const writes = recordIfMatch();
+    mount();
+    await loaded();
+    addCode("200");
+    type("dhcp4:200", typed);
+    fireEvent.click(screen.getByTestId("optset-save"));
+    expect((await screen.findByTestId("optset-row-error")).textContent).toBe("This code has no definition. Define the option first.");
+
+    dhcpState().optionDefs.push({ ...dhcpState().optionDefs[0]!, id: "def-200", code: 200, name: "site-octets", kind, array: false });
+    announce();
+    await waitFor(() => expect(rowOf("dhcp4:200").textContent).toContain("site-octets"));
+    const words = rowOf("dhcp4:200").textContent;
+    fireEvent.click(screen.getByTestId("optset-save"));
+    await waitFor(() => expect(serverSet()?.values).toHaveLength(3));
+    expect(serverSet()?.values[2]?.data).toBe(typed);
+    expect((writes()[1]?.body as { values: unknown[] }).values[2]).toEqual({ code: 200, data: typed });
+    expect(words).toContain("hexadecimal");
+    // Read back, the row has the type of the definition.
+    await waitFor(() => expect(valueOf("dhcp4:200")).toBe(text));
+    expect(rowOf("dhcp4:200").textContent).not.toContain("hexadecimal");
+  });
+
+  const invalid = "An option or an option definition is not valid.";
+  it.each([
+    { from: "added", to: "binary", refusal: invalid },
+    { from: "added", to: "string", refusal: invalid },
+    { from: "added", to: "deleted", refusal: "This code has no definition. Define the option first." },
+    { from: "read with the page", to: "binary", refusal: invalid },
+  ] as const)("sends the number of a row $from as a number when its definition becomes $to meanwhile, and the server refuses it", async ({ from, to, refusal }) => {
+    const announce = dhcpChanges();
+    const writes = recordIfMatch();
+    if (from !== "added") serverSet()!.values.push({ space: "dhcp4", code: 230, data: "0004" });
+    const before = structuredClone(serverSet()?.values);
+    mount();
+    await loaded();
+    if (from === "added") add("dhcp4|230");
+    type("dhcp4:230", "10");
+    if (to === "deleted") dhcpState().optionDefs.splice(0, 1);
+    else Object.assign(dhcpState().optionDefs[0]!, { kind: to, name: "renamed-code" });
+    announce();
+    await waitFor(() => expect(rowOf("dhcp4:230").textContent).toContain(to === "deleted" ? "Option 230" : "renamed-code"));
+    const words = rowOf("dhcp4:230").textContent;
+    fireEvent.click(screen.getByTestId("optset-save"));
+    await waitFor(() => expect(writes()).toHaveLength(1));
+    expect((writes()[0]?.body as { values: unknown[] }).values[2]).toEqual({ code: 230, typed: { unsigned: [10] } });
+    expect(words).toContain("Number (0 to 65535)");
+    const error = await screen.findByTestId("optset-row-error");
+    expect([error.dataset.key, error.textContent]).toEqual(["dhcp4:230", refusal]);
+    expect(valueOf("dhcp4:230")).toBe("10");
+    expect(serverSet()?.values).toEqual(before);
+  });
+
+  it("saves the octets of a stored value that does not fit its type as octets", async () => {
+    // One octet for a number of two: the server gives the data and no typed value.
+    serverSet()!.values.push({ space: "dhcp4", code: 230, data: "10" });
+    const writes = recordIfMatch();
+    mount();
+    await loaded();
+    const words = rowOf("dhcp4:230").textContent;
+    fireEvent.click(screen.getByTestId("optset-save"));
+    await waitFor(() => expect(writes()).toHaveLength(1));
+    expect((writes()[0]?.body as { values: unknown[] }).values[2]).toEqual({ code: 230, data: "10" });
+    expect(words).toContain("hexadecimal");
+    expect((await screen.findByTestId("optset-row-error")).dataset.key).toBe("dhcp4:230");
+    expect(serverSet()?.values[2]?.data).toBe("10");
+  });
+
+  it("keeps the rows and says so when a later read of the definitions fails", async () => {
+    const announce = dhcpChanges();
+    mount();
+    await loaded();
+    add("dhcp4|230");
+    type("dhcp4:230", "10");
+    server.use(
+      http.get("/api/v1/dhcp/option-defs", () =>
+        HttpResponse.json({ type: "about:blank", status: 503, code: "sys.store.no_quorum", title: "Unavailable", detail: "no", params: {} }, { status: 503, headers: { "content-type": "application/problem+json" } }),
+      ),
+    );
+    announce();
+    expect((await screen.findByTestId("error-notice")).dataset.code).toBe("sys.store.no_quorum");
+    expect(valueOf("dhcp4:230")).toBe("10");
+    expect(rowOf("dhcp4:230").textContent).toContain("site-code");
+    // The next read succeeds: the notice goes, the row stays and is saved.
+    server.resetHandlers();
+    announce();
+    await waitFor(() => expect(screen.queryByTestId("error-notice")).toBeNull());
+    expect(valueOf("dhcp4:230")).toBe("10");
+    fireEvent.click(screen.getByTestId("optset-save"));
+    await waitFor(() => expect(serverSet()?.values[2]?.data).toBe("000a"));
   });
 
   it("shows a set without options at revision 0 as empty", async () => {
@@ -224,7 +336,7 @@ describe("the option set editor", () => {
     expect((within(rowOf("dhcp4:15")).getByTestId("optset-value") as HTMLInputElement).readOnly).toBe(true);
   });
 
-  it.each(["option-sets/:owner", "option-catalog"])("shows a refused read of %s and nothing to edit", async (route) => {
+  it.each(["option-sets/:owner", "option-catalog", "option-defs"])("shows a refused read of %s and nothing to edit", async (route) => {
     server.use(
       http.get(`/api/v1/dhcp/${route}`, () =>
         HttpResponse.json({ type: "about:blank", status: 403, code: "auth.forbidden", title: "Forbidden", detail: "no", params: {} }, { status: 403, headers: { "content-type": "application/problem+json" } }),

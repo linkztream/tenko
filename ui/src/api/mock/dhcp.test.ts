@@ -263,6 +263,18 @@ describe("scopes", () => {
     expect(state.classes).toHaveLength(1);
   });
 
+  it("knows a delegation pool as an owner of options, and deletes them with its scope", () => {
+    const owner = `pool:${PD_POOL}`;
+    putOptionSet(state, ctx, owner, { values: [{ space: "dhcp6", code: 23, typed: { ipv6: { values: ["2001:db8::53"] } } }] }, 0);
+    expect(getOptionSet(state, ctx, owner).values.map((v) => v.typed)).toEqual([{ ipv6: { values: ["2001:db8::53"] } }]);
+    for (const range of ["range-reserved", "range-unknown"]) {
+      const refused = failure(() => getOptionSet(state, ctx, `pool:${range}`));
+      expect([refused.status, refused.code, refused.params]).toEqual([404, "dhcp.pool.not_found", { range }]);
+    }
+    deleteScope(state, ctx, DHCP_IDS.pdV6, "*");
+    expect(state.optionSets.has(owner)).toBe(false);
+  });
+
   it("counts the pool without the exclusions in the utilization", () => {
     const u = utilization(state, ctx, DHCP_IDS.lan);
     // 100 addresses, the exclusion 192.0.2.150 to 159 is not inside the pool 100 to 199 as a whole: it takes 10.

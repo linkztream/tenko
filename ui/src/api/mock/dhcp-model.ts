@@ -453,7 +453,7 @@ export function deleteScope(state: DhcpState, ctx: DhcpContext, prefix: string, 
   const shown = view(state, ctx, row);
   state.scopes = state.scopes.filter((s) => s !== row);
   state.exclusions = state.exclusions.filter((e) => e.scope !== prefix);
-  const ranges = new Set(ctx.ipam.pools(prefix).map((p) => p.id));
+  const ranges = new Set([...ctx.ipam.pools(prefix), ...ctx.ipam.pdPools(prefix)].map((p) => p.id));
   state.pools = state.pools.filter((p) => !ranges.has(p.range));
   for (const range of ranges) state.optionSets.delete(`pool:${range}`);
   for (const policy of state.policies.filter((p) => p.scope === prefix)) state.optionSets.delete(`policy:${policy.id}`);
@@ -1234,7 +1234,7 @@ function checkOwner(state: DhcpState, ctx: DhcpContext, path: string): string {
       findScopeRow(state, id);
       return path;
     case "pool":
-      poolRange(state, ctx, id);
+      findPool(state, ctx, id);
       return path;
     case "policy":
       if (!state.policies.some((p) => p.id === id)) fail(404, "dhcp.policy.not_found", { id });

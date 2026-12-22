@@ -628,6 +628,7 @@ describe("the options of a reservation", () => {
     const writes = recordIfMatch();
     const dialog = await openOptions([stamped()], [addr(V4)]);
     fireEvent.change(within(dialog).getByTestId("optset-add"), { target: { value: "dhcp4|3" } });
+    fireEvent.input(within(dialog).getByTestId("optset-value"), { target: { value: "192.0.2.1" } });
     fireEvent.keyDown(dialog, { key: "Escape" });
     await waitFor(() => expect(screen.queryByTestId("dialog-options")).toBeNull());
     expect(writes()).toHaveLength(0);
