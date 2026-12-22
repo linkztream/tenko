@@ -295,8 +295,11 @@ count for that run; the result records the floor and where it came from.
   or a failed case without one of these signs, is a real red until its cause is known.
 
   The test's `wsl` stub runs the WSL command line in Git Bash, so the test suite is more exposed
-  to that fault than a real gate's WSL step; `gate.sh`'s own `2>&1 |` pipes in Git Bash can only
-  give a false red from it, never a false green.
+  to that fault than a real gate's WSL step. In a real gate, a line that `gate.sh`'s own pipe
+  loses can still hide two faults of the step `self-test`, which is then green: the `# SKIP`
+  line of a suite beside or inside "the gate script", because Node counts no skipped case for
+  a skipped suite; and the line `# Subtest: the gate script` when that suite has no case,
+  because the cases of the suite before it then count as its own.
 - **A failed case of `scripts/gate.test.mjs` does not say why**: it keeps its temporary folders,
   and the log names them (`keeps its folders`). One of them holds the whole log of the stub gate
   (`gate-test*.log`) and the calls of the stubs (`stub.log`); for the step `self-test` they are
