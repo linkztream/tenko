@@ -605,7 +605,7 @@
       </unit>
       <unit id="dashboard.finding.health.migrate.takeover.both_silent.not_serving">
         <notes><note category="description">A takeover finding; {silent_since} is when the takeover committed, {evidence} the pushes this controller holds, in English.</note></notes>
-        <segment><source>Tenko does not serve the scope, and it is not proven that Windows answers it, after the takeover committed at {silent_since}: Tenko's DHCP role does not serve the scope. Pushes: {evidence}.</source><target>Tenko delar inte ut omfånget, och det är inte bevisat att Windows svarar på det, efter att övertagandet bekräftades {silent_since}: Tenkos DHCP-roll delar inte ut omfånget. Sändningar: {evidence}.</target></segment>
+        <segment><source>Tenko does not serve the scope, and it is not proven that Windows answers it, after the takeover committed at {silent_since}: Tenko's DHCP role does not serve the scope. The role has stopped, or no relay or direct entry of [dhcp] listen with an IPv4 address is listening on this node. Pushes: {evidence}.</source><target>Tenko delar inte ut omfånget, och det är inte bevisat att Windows svarar på det, efter att övertagandet bekräftades {silent_since}: Tenkos DHCP-roll delar inte ut omfånget. Rollen har stoppat, eller så lyssnar ingen relay- eller direct-post i [dhcp] listen med en IPv4-adress på den här noden. Sändningar: {evidence}.</target></segment>
       </unit>
       <unit id="dashboard.finding.health.migrate.takeover.both_silent.behind">
         <notes><note category="description">A takeover finding with no time: Tenko's role still serves an older image of the scope; {evidence} the pushes this controller holds, in English.</note></notes>

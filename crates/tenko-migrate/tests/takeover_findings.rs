@@ -9,7 +9,8 @@
 //! The tests drive the real store, the real job engine with the takeover job's own step
 //! handlers, the real notice, silence call and rollback, the real mirror service with its
 //! pushes, and one mock clock: the rows are written the way production writes them. The DHCP
-//! role is a test `DhcpStatus` the test sets. Where the writer of a state is not built yet,
+//! role is a test `DhcpStatus` the test sets; which listeners serve a scope is tested on the
+//! report of the real role. Where the writer of a state is not built yet,
 //! a helper named `fabricate_*` writes it directly, and the test's doc line says so: a
 //! `Failed` job of a `silencing` row (B3), a deleted or corrupt job record (B5 `unknown`), a
 //! revert job (B6, N2: T4d is not built), a `reverted` row (B7), rows of two windows (O6), a
@@ -28,7 +29,7 @@
 
 use std::{
     collections::BTreeMap,
-    net::{IpAddr, Ipv4Addr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddrV4, SocketAddrV6},
     sync::{
         Arc, Mutex, OnceLock, PoisonError,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -60,7 +61,13 @@ use tenko_core::{
     },
     serde_util::HexBytes,
 };
-use tenko_dhcp::role::DhcpStatus;
+use tenko_dhcp::{
+    lease::CommitSettings,
+    role::{DhcpNode as _, DhcpStatus, Role, RoleSettings},
+    server::{Listen, ListenerInfo, ServerConfig},
+    v4::engine::ListenMode,
+    v6::server::{Listen6, Server6Config},
+};
 use tenko_dns::zone::{NewZone, ZoneConfig, ZoneService};
 use tenko_ipam::tables::{PREFIX_CIDRS, PREFIXES, TENANT_NAMES, VRF_NAMES};
 use tenko_jobs::{
@@ -170,7 +177,17 @@ fn status(serving: bool, revision: Revision, started: Timestamp) -> DhcpStatus {
         derived: None,
         probe: false,
         probe_expected: false,
-        listeners: Vec::new(),
+        listeners: if serving {
+            vec![ListenerInfo {
+                address: SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 10), 67),
+                mode: ListenMode::Direct,
+                interface: None,
+                workers: 1,
+                link_layer: false,
+            }]
+        } else {
+            Vec::new()
+        },
         scopes: 1,
         leases: none,
         last_commit: None,
@@ -1368,6 +1385,98 @@ async fn b5_not_serving_after_the_commit() {
     );
     lab.set_role(Some(status(true, scope_rev, Timestamp::UNIX_EPOCH)));
     assert_eq!(lab.code(BS).await, [], "the image of the scope row serves");
+}
+
+/// What the real DHCP role on the lab's store reports, started long ago, with a DHCPv4
+/// listener that leases (`v4`), a DHCPv6 one (`v6`) and a proxy DHCP one (`proxy`), each on
+/// loopback; and what it reports once stopped.
+async fn role_reports(lab: &Lab, v4: bool, v6: bool, proxy: bool) -> (DhcpStatus, DhcpStatus) {
+    let loopback = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0);
+    let listen = Listen {
+        address: loopback,
+        mode: ListenMode::Relay,
+        interface: None,
+    };
+    let listen6 = Listen6 {
+        address: SocketAddrV6::new(Ipv6Addr::LOCALHOST, 0, 0, 0),
+        mode: ListenMode::Relay,
+        interface: None,
+    };
+    let settings = RoleSettings {
+        server: ServerConfig {
+            listen: v4.then_some(listen).into_iter().collect(),
+            proxy: proxy.then_some(loopback).into_iter().collect(),
+            workers: 1,
+            ..ServerConfig::default()
+        },
+        commit: CommitSettings::default(),
+        probe: false,
+        probe_expected: false,
+        server6: Server6Config {
+            listen: v6.then_some(listen6).into_iter().collect(),
+            workers: 1,
+            ..Server6Config::default()
+        },
+    };
+    let role = Role::start(lab.store.clone(), NodeId(1), settings)
+        .await
+        .expect("the role starts");
+    let node = role.node();
+    let report = || DhcpStatus {
+        started: Timestamp::UNIX_EPOCH,
+        ..node.status()
+    };
+    let running = report();
+    role.stop().await;
+    (running, report())
+}
+
+/// Row B5, and the flag's "while the role serves": a takeover's scope is DHCPv4, so only a
+/// DHCPv4 listener that leases serves it. A role with DHCPv6 listeners reports `serving` and
+/// a proxy DHCP listener answers boot clients, but neither gives a client of the scope an
+/// address: case `not_serving`, and with the own scope off another scope answers nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn b5_only_a_dhcpv4_listener_that_leases_serves_the_scope() {
+    for (what, (v4, v6, proxy), serving) in [
+        ("DHCPv6 only", (false, true, false), true),
+        ("a proxy only", (false, false, true), false),
+        ("DHCPv6 and a proxy", (false, true, true), true),
+        ("no listener", (false, false, false), false),
+        ("a leasing one beside a proxy", (true, false, true), true),
+        ("a leasing one", (true, false, false), true),
+    ] {
+        let lab = Lab::new(Setup::default()).await;
+        let committed = lab.committed().await;
+        lab.at(secs(committed, 120));
+        let (running, stopped) = role_reports(&lab, v4, v6, proxy).await;
+        assert_eq!(running.serving, serving, "{what}: the public field");
+        let silent = Finding {
+            severity: Some("error"),
+            silent_since: Some(committed),
+            ..lab.expected(BS, Some(cases::NOT_SERVING))
+        };
+        lab.set_role(Some(stopped));
+        assert_eq!(
+            lab.code(BS).await,
+            std::slice::from_ref(&silent),
+            "{what}, stopped"
+        );
+        lab.set_role(Some(running));
+        let expected = if v4 { Vec::new() } else { vec![silent] };
+        assert_eq!(lab.code(BS).await, expected, "{what}");
+
+        lab.disable_scope(0).await;
+        another_scope_inside(&lab).await;
+        let case = if v4 { cases::OVERLAP } else { cases::SCOPE_OFF };
+        let found: Vec<_> = (lab.code(BS).await.iter()).map(|f| f.case).collect();
+        assert_eq!(found, [Some(case)], "{what}, another scope on");
+        lab.push(0, Some(vec![binding(0, true)])).await;
+        assert_eq!(
+            lab.case(SA, Some(cases::TWO_ANSWER)).await.len(),
+            usize::from(v4),
+            "{what}, Windows' interface bound"
+        );
+    }
 }
 
 /// Row B5, fabricated (the job record deleted, made unreadable, or its step-1 output made

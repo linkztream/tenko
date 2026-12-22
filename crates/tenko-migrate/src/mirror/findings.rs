@@ -57,7 +57,8 @@ pub mod cases {
     pub const ROLLED_BACK: &str = "rolled_back";
     /// `both_silent`: after the commit, Tenko's scope is absent or disabled.
     pub const SCOPE_OFF: &str = "scope_off";
-    /// `both_silent`: after the commit, the DHCP role does not serve the scope.
+    /// `both_silent`: after the commit, the DHCP role does not serve the scope: it reports
+    /// nothing, or it has no DHCPv4 listener that leases.
     pub const NOT_SERVING: &str = "not_serving";
     /// `both_silent`: the takeover's job record cannot be read.
     pub const UNKNOWN: &str = "unknown";
@@ -344,6 +345,13 @@ fn decoded<T>(read: Result<T, StoreError>) -> Result<Option<T>, StoreError> {
     }
 }
 
+/// Whether the role answers a takeover's scope, which is DHCPv4: `listeners` holds its relay
+/// and direct DHCPv4 listeners, none once it stopped. Not `serving`, which DHCPv6 listeners
+/// alone make true; a proxy DHCP listener (`proxies`) gives boot information and no address.
+fn leases_v4(status: &DhcpStatus) -> bool {
+    !status.listeners.is_empty()
+}
+
 /// The findings one newest row raises, and the delete gate's reading of it.
 #[allow(
     clippy::too_many_lines,
@@ -403,7 +411,7 @@ fn judge(
                 Role::Status(Some(status)) if !passed(status.started, ROLE_GRACE_SECS) => {
                     Tenko::NotJudged
                 }
-                Role::Status(Some(status)) if status.serving => {
+                Role::Status(Some(status)) if leases_v4(status) => {
                     // An edit is loaded within milliseconds; behind only once it is 120 s old.
                     if status.revision < revision && passed(scope.updated.at, ROLE_GRACE_SECS) {
                         Tenko::Behind
@@ -417,7 +425,7 @@ fn judge(
     };
     let off = !matches!(tenko, Tenko::Serves | Tenko::NotJudged);
     // Another Tenko scope, in any VRF, answers addresses of the scope while the role serves.
-    let others_serve = matches!(&inputs.role, Role::Status(Some(status)) if status.serving)
+    let others_serve = matches!(&inputs.role, Role::Status(Some(status)) if leases_v4(status))
         && !tenko_ipam::takeover::answering(
             served,
             row.scope,

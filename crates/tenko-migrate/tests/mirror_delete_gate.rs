@@ -27,7 +27,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     future::Future,
-    net::{IpAddr, Ipv4Addr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddrV4, SocketAddrV6},
     pin::Pin,
     sync::{
         Arc, Mutex, OnceLock, PoisonError,
@@ -60,7 +60,9 @@ use tenko_core::{
         tables::{MIRRORS, RUN_PLANS, RUNS, TAKEOVERS},
     },
 };
-use tenko_dhcp::role::DhcpStatus;
+use tenko_dhcp::{
+    role::DhcpStatus, server::ListenerInfo, v4::engine::ListenMode, v6::server::Listener6Info,
+};
 use tenko_dns::zone::{NewZone, ZoneConfig, ZoneService};
 use tenko_ipam::tables::{PREFIX_CIDRS, PREFIXES, TENANT_NAMES, VRF_NAMES};
 use tenko_jobs::{
@@ -147,7 +149,17 @@ fn status(serving: bool) -> DhcpStatus {
         derived: None,
         probe: false,
         probe_expected: false,
-        listeners: Vec::new(),
+        listeners: if serving {
+            vec![ListenerInfo {
+                address: SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 10), 67),
+                mode: ListenMode::Direct,
+                interface: None,
+                workers: 1,
+                link_layer: false,
+            }]
+        } else {
+            Vec::new()
+        },
         scopes: 1,
         leases: none,
         last_commit: None,
@@ -164,6 +176,21 @@ fn status(serving: bool) -> DhcpStatus {
         relays: tenko_dhcp::relay::RelayReport::default(),
         limits: tenko_dhcp::limits::LimitReport::default(),
         lagging: None,
+    }
+}
+
+/// The report of a role with a DHCPv6 listener alone: `serving`, and no DHCPv4 client gets
+/// an address.
+fn dhcpv6_only() -> DhcpStatus {
+    DhcpStatus {
+        listeners: Vec::new(),
+        listeners6: vec![Listener6Info {
+            address: SocketAddrV6::new(Ipv6Addr::LOCALHOST, 547, 0, 0),
+            mode: ListenMode::Relay,
+            interface: None,
+            workers: 1,
+        }],
+        ..status(true)
     }
 }
 
@@ -1000,10 +1027,17 @@ async fn g1_the_plain_delete_refuses_a_mirror_an_open_window_needs() {
 
 /// Row G1: every state with Tenko's side off and no restoring push refuses the plain delete
 /// with `reason=evidence`: a rolled-back window, a stuck row (fabricated: its job `Failed`), a
-/// committed row whose scope a person disabled, and one the role does not serve.
+/// committed row whose scope a person disabled, and one the role does not serve, also while
+/// it answers DHCPv6. The override with a reason deletes the mirror in each.
 #[tokio::test]
 async fn g1_every_unrestored_state_refuses_the_plain_delete() {
-    for state in ["rolled_back", "stuck", "scope_off", "not_serving"] {
+    for state in [
+        "rolled_back",
+        "stuck",
+        "scope_off",
+        "not_serving",
+        "dhcpv6_only",
+    ] {
         let lab = Lab::new(Setup::default()).await;
         match state {
             "rolled_back" => {
@@ -1017,6 +1051,10 @@ async fn g1_every_unrestored_state_refuses_the_plain_delete() {
                 lab.committed().await;
                 lab.disable_scope(0).await;
             }
+            "dhcpv6_only" => {
+                lab.committed().await;
+                lab.set_role(Some(dhcpv6_only()));
+            }
             _ => {
                 lab.committed().await;
                 lab.set_role(Some(status(false)));
@@ -1026,6 +1064,8 @@ async fn g1_every_unrestored_state_refuses_the_plain_delete() {
         assert_eq!(error.code, UNRESTORED, "{state}: {error:?}");
         assert_unrestored(&error, "evidence", &lab.takeovers(), &[scope(0)]);
         assert!(lab.exists(0).await, "{state}");
+        lab.overriding(0, "retired").await.expect("overridden");
+        assert!(!lab.exists(0).await, "{state}, overridden");
     }
 }
 

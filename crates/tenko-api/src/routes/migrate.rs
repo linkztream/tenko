@@ -2208,7 +2208,7 @@ fn finding_text(code: &str, case: Option<&str>) -> &'static str {
             "Tenko does not serve the scope, and it is not proven that Windows answers it, after the takeover committed at {silent_since}: Tenko's scope is disabled or deleted. Pushes: {evidence}."
         }
         (_, Some(cases::NOT_SERVING)) => {
-            "Tenko does not serve the scope, and it is not proven that Windows answers it, after the takeover committed at {silent_since}: Tenko's DHCP role does not serve the scope. Pushes: {evidence}."
+            "Tenko does not serve the scope, and it is not proven that Windows answers it, after the takeover committed at {silent_since}: Tenko's DHCP role does not serve the scope. The role has stopped, or no relay or direct entry of [dhcp] listen with an IPv4 address is listening on this node. Pushes: {evidence}."
         }
         (_, Some(cases::REVERTING)) => {
             "Tenko does not serve the scope, and it is not proven that Windows answers it, while the takeover is being reverted (counted from {silent_since}). Pushes: {evidence}."

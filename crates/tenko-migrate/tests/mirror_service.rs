@@ -5,6 +5,7 @@
 //! source prefixes, and a snapshot at every bound. Time comes from the environment's clock.
 
 use std::{
+    net::{Ipv4Addr, SocketAddrV4},
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -31,7 +32,7 @@ use tenko_core::{
     metrics::{Registry, encode},
     migrate::{MAX_MIRRORS, Snapshot, Takeover, TakeoverState, losses, tables},
 };
-use tenko_dhcp::role::DhcpStatus;
+use tenko_dhcp::{role::DhcpStatus, server::ListenerInfo, v4::engine::ListenMode};
 use tenko_migrate::{
     mirror::{
         DiffAction, MirrorError, MirrorPatch, MirrorService, RoleStatus, body,
@@ -151,7 +152,13 @@ fn serving_role() -> DhcpStatus {
         derived: None,
         probe: false,
         probe_expected: false,
-        listeners: Vec::new(),
+        listeners: vec![ListenerInfo {
+            address: SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 10), 67),
+            mode: ListenMode::Direct,
+            interface: None,
+            workers: 1,
+            link_layer: false,
+        }],
         scopes: 1,
         leases: none,
         last_commit: None,

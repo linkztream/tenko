@@ -8,6 +8,10 @@ All notable changes to Tenko DDI are recorded here, one section per release, in 
 
 - Three audit records of a Windows takeover name the takeover run in their context `run`: `migrate.takeover.adopt` and `migrate.takeover.restore`, which the takeover's and the restore's jobs write, and `auth.session.revoke` when a person ends a session of the takeover script with `DELETE /api/v1/auth/sessions/{id}`. Records written before this version stay as they are.
 
+### Fixed
+
+- After a DHCP takeover, a node whose DHCP role has no DHCPv4 listener that leases no longer counts as serving the scope. The takeover findings read the role's `serving`, which is true with DHCPv6 listeners alone, so a committed takeover raised nothing while no client got an address. Now only a `relay` or `direct` entry of `[dhcp] listen` with an IPv4 address counts, not a DHCPv6 or a proxy DHCP listener. On a node with DHCPv6 listeners and no such entry, `migrate.takeover.both_silent` is now raised with the case `not_serving` 120 s after the commit while the takeover's run is open, `migrate.mirror.scope_active` no longer says that Tenko serves the scope, and `DELETE /api/v1/migrate/mirrors/{id}` refuses with 409 `migrate.mirror.unrestored` where it deleted the mirror before; the delete with a reason (`POST /api/v1/migrate/mirrors/{id}/delete`) works as before. The text of the case names what to look at in `[dhcp] listen`. The field `serving` of `GET /api/v1/nodes/{id}/dhcp` is unchanged.
+
 ## [0.0.13] - 2026-12-22
 
 ### Added
