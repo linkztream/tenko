@@ -245,6 +245,8 @@ The `dhcp` role ([dhcp.md](dhcp.md)), registered when the role starts:
 
 The health of the role is in `GET /api/v1/nodes/{id}/dhcp` and in the warnings of `GET /api/v1/system/status` ([dhcp.md](dhcp.md) section 10.6), among them `dhcp.role.lagging`: the role decides on rows the store has left, because a change it has not applied waited more than 60 s or the lease fence refused a scope's leases decided on an old row of it within the last 600 s. Scopes changed since then lease nothing new; read the log for the dhcp role's lines and restart the service.
 
+**The findings of a Windows takeover.** The gauge `tenko_migrate_findings{code}` counts, per finding code, the mirrored sources (`migrate.mirror.*`) or the scopes (`migrate.takeover.*`) that have the finding ([MIGRATION.md](MIGRATION.md), "Windows DHCP"). While a node cannot read these findings, the gauge keeps the values of the last good read and no series says so. The warnings of `GET /api/v1/system/status` then carry the one error `migrate.findings.unread` in place of all of them: none is judged, so one that is gone may still stand. An alert on this gauge must therefore also watch the status for that code.
+
 Every controller reports its own values: in a cluster, scrape each controller. The Raft lag of every member and the leader services in state `running` come from the leader.
 
 ## 5. Scraping with Prometheus

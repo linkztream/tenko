@@ -558,9 +558,11 @@ refuses it (`params.reason` `reverted`): do parts A and C at once, since only Wi
   them. A refused request changed nothing, and a job that fails leaves the scopes off: remove
   what the error names, or after `jobs.step.timeout` make the `revision` check, and send it
   again; Windows serves meanwhile. The error `migrate.takeover.both_silent` ends when a recent
-  push of every mirror shows the bindings on, so leave the exporters until then. A new window of
-  the same run can take the networks over again; this version refuses them to a new run, so
-  close the run only when Tenko is not to serve them again.
+  push of every mirror shows the bindings on, so leave the exporters until then. If it is gone
+  while the error `migrate.findings.unread` is shown, do not take it as ended: Tenko could not
+  read its findings. A new window of the same run can take the networks over again; this
+  version refuses them to a new run, so close the run only when Tenko is not to serve them
+  again.
 - When a scope of the window has no mirror left the takeover cannot be reverted, and nothing in
   Tenko refuses to switch the scopes on beside Windows. Delete the mirrors that remain. A person
   closes the run (`POST /api/v1/migrate/runs/{id}/close`, in a session signed in within five
