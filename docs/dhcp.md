@@ -1047,7 +1047,7 @@ proxy_port = 4011
 
 ## 17. The home cut-over
 
-**The procedure in this section is being rewritten. Do not deactivate the old server's scope while clients still renew with it, as step 1 of section 17.3 asks: a Windows server refuses their next renewal, and they drop their addresses at once.**
+**Do not switch a network by this section now: the procedure is being rewritten. Step 1 of section 17.3 deactivates the old server's scope, and a Windows server then refuses the next renewal of each client, which drops its address at once. Do not leave step 1 out and set the relay either: both servers then give out the same addresses, and two devices can get one address.**
 
 The procedure of exit criterion E23 (WP8.7, decisions P3-Q5 and P3-Q18) and of check E80a of the Windows takeover: the reference home network runs DHCPv4 through one Tenko node for all four of its networks. For E23 and so for the Phase 3 exit, one network without clients that depend on Active Directory (an IoT network) is enough (the owner's decision of 2026-11-20); the four networks are the cut-over of the takeover, E80a of [windows-takeover-plan.md](plans/windows-takeover-plan.md). The gateway relays each network to the node's address, giaddr (and option 82 where the gateway adds it) selects the scope, the clients keep their addresses across the switch, options 6 and 42 reach them, and the rollback is one setting per network on the gateway with the old server's scopes activated again (DHCP-01, DHCP-02, DHCP-04, DHCP-15). Until the gateway relays to the node, nothing in the network changes; the old DHCP server stays installed with its scopes deactivated until the cut-over has held for a while.
 
@@ -1088,7 +1088,7 @@ A client with a reservation gets its reserved address from the first answer. A d
 
 For each network, one at a time, the node's own network last:
 
-1. (Not while clients still renew with it: see the head of section 17.) Deactivate the old server's scope of the network: `Set-DhcpServerv4Scope -ScopeId 192.0.2.0 -State InActive` (on Windows; elsewhere the scope's on/off setting). The old server must never answer on a network the gateway relays to the node: two servers answering give clients conflicting offers.
+1. (Do not do steps 1 and 2 now: see the head of section 17.) Deactivate the old server's scope of the network: `Set-DhcpServerv4Scope -ScopeId 192.0.2.0 -State InActive` (on Windows; elsewhere the scope's on/off setting). The old server must never answer on a network the gateway relays to the node: two servers answering give clients conflicting offers.
 2. On the gateway, set the network's DHCP to relay with the server `192.0.2.10`. The gateway then relays each network's requests to the node, giaddr naming the gateway's address in that network (`192.0.2.1` for `192.0.2.0/26`); where the gateway adds option 82, its circuit-id and remote-id go on the lease row. The node's own network is relayed too, so the node never answers a broadcast (section 2.5 of the plan, R56).
 3. Check from one client of the network (section 17.4); then go on with the next network.
 
