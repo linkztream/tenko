@@ -424,7 +424,7 @@ function gateFixture(/** @type {Record<string, string>} */ extra = {}) {
     "scripts/ok.test.mjs": 'import { test } from "node:test";\ntest("ok", () => {});\n',
     // The self-test the stub gate runs in its "WSL" clone, with the suite name step_self_test asks for.
     "scripts/gate.test.mjs":
-      'import assert from "node:assert/strict";\nimport { describe, test } from "node:test";\nconst mode = process.env.STUB_SELF_TEST;\ndescribe("the gate script on this platform", () => test("one", () => {}));\nif (mode !== "gone") describe("the gate script", { skip: mode === "skip" }, () => {\n  if (mode !== "empty") describe("in", () => {\n    if (mode !== "nested") test("one", { skip: mode === "skip-one", todo: /todo/.test(mode) }, () => assert.ok(!["fail", "todo"].includes(mode), "the planted failure"));\n  });\n});\n',
+      'import assert from "node:assert/strict";\nimport { describe, test } from "node:test";\nconst mode = process.env.STUB_SELF_TEST;\ndescribe("the gate script on this platform", { skip: mode === "skip-other" }, () => test("one", () => {}));\nif (mode !== "gone") describe("the gate script", { skip: mode === "skip" }, () => {\n  if (mode !== "empty") describe("in", () => {\n    if (mode !== "nested") test("one", { skip: mode === "skip-one", todo: /todo/.test(mode) }, () => assert.ok(!["fail", "todo"].includes(mode), "the planted failure"));\n  });\n});\n',
   };
   for (const s of ["scripts/spelling", "scripts/test-lint", "scripts/copy-lint", "scripts/requirement-trace", "scripts/changelog", "ui/scripts/api-types", "ui/scripts/i18n"]) {
     base[`${s}.mjs`] = NODE_STUB;
@@ -702,6 +702,7 @@ describe("the gate script", linuxOnly, () => {
     ["a case fails", { STUB_SELF_TEST: "fail" }, /\nGATE_RED self-test: self-test\n$/, /not ok 1 - one\n[\s\S]*the planted failure/],
     ["the suite is skipped", { STUB_SELF_TEST: "skip" }, notRun, /^ok 2 - the gate script # SKIP$/m],
     ["one case is skipped", { STUB_SELF_TEST: "skip-one" }, notRun, /^ {8}ok 1 - one # SKIP$/m],
+    ["another suite is skipped", { STUB_SELF_TEST: "skip-other" }, notRun, /^ok 1 - the gate script on this platform # SKIP$/m],
     ["a failed case is marked as todo", { STUB_SELF_TEST: "todo" }, notRun, /^ {8}not ok 1 - one # TODO$/m],
     ["a passed case is marked as todo", { STUB_SELF_TEST: "todo-passed" }, notRun, /^ {8}ok 1 - one # TODO$/m],
     ["the suite is not declared", { STUB_SELF_TEST: "gone" }, notRun, /^ok 1 - the gate script on this platform$/m],
@@ -709,6 +710,7 @@ describe("the gate script", linuxOnly, () => {
     ["the suite has a nested suite without a case", { STUB_SELF_TEST: "nested" }, notRun, /^ {6}type: 'suite'$/m],
     ["the end of its output is lost", { STUB_CUT: "/^# tests/,$" }, notRun, /^ok 2 - the gate script$/m],
     ["only the line of a skipped case is lost", { STUB_SELF_TEST: "skip-one", STUB_CUT: "/# SKIP/" }, notRun, /^(?![\s\S]*# SKIP)[\s\S]*\n# skipped 1\n/],
+    ["only the line of a todo case is lost", { STUB_SELF_TEST: "todo-passed", STUB_CUT: "/# TODO/" }, notRun, /^(?![\s\S]*# TODO)[\s\S]*\n# todo 1\n/],
   ])) {
     test(`the self-test in the WSL checkout stops the gate when ${what}`, () => {
       const { commits, run } = gateFixture();
