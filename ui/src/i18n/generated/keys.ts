@@ -1654,6 +1654,7 @@ export type MessageKey =
   | "dashboard.finding.health.dns.recursion.forwarders_unused"
   | "dashboard.finding.health.integration.certificate_expiring"
   | "dashboard.finding.health.integration.tls12_allowed"
+  | "dashboard.finding.health.migrate.findings.unread"
   | "dashboard.finding.health.migrate.mirror.scope_active"
   | "dashboard.finding.health.migrate.mirror.scope_active.two_answer"
   | "dashboard.finding.health.migrate.mirror.scope_active.unread"
@@ -12187,6 +12188,7 @@ export const messageKeys: readonly MessageKey[] = [
   "dashboard.finding.health.dns.recursion.forwarders_unused",
   "dashboard.finding.health.integration.certificate_expiring",
   "dashboard.finding.health.integration.tls12_allowed",
+  "dashboard.finding.health.migrate.findings.unread",
   "dashboard.finding.health.migrate.mirror.scope_active",
   "dashboard.finding.health.migrate.mirror.scope_active.two_answer",
   "dashboard.finding.health.migrate.mirror.scope_active.unread",

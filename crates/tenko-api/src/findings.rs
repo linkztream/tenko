@@ -197,6 +197,15 @@ impl FindingsService {
             .is_none_or(|at| at.elapsed() >= HEALTH_TTL)
     }
 
+    /// Makes the health conditions as old as [`HEALTH_TTL`], so that a test does not wait.
+    #[cfg(test)]
+    pub(crate) fn age_health(&self) {
+        *self
+            .health_at
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Instant::now().checked_sub(HEALTH_TTL);
+    }
+
     /// Sets the health conditions from the warnings of the status at `now`, and publishes a
     /// `findings` event when they changed.
     pub fn set_health(&self, warnings: &[StatusWarning], now: Timestamp) {

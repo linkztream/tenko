@@ -2180,7 +2180,8 @@ async fn silence_run_window(
 /// (plan section 2.12): one warning per (code, case), naming its mirrors by name and short id
 /// (`mirrors`, since names are not unique) and by id (`ids`), and for the takeover findings
 /// `case`, `scopes`, `takeovers`, `evidence`, `severity`, `silent_since` and `deadline` where
-/// they have a value.
+/// they have a value. When they cannot be read, the one warning `migrate.findings.unread`:
+/// after an empty list the findings index drops every one of them as resolved.
 pub(crate) async fn warnings(
     mirrors: Option<Arc<MirrorService>>,
 ) -> Vec<crate::dto::system::StatusWarning> {
@@ -2191,7 +2192,11 @@ pub(crate) async fn warnings(
         Ok(found) => found,
         Err(error) => {
             tracing::warn!(%error, "the findings of the mirrored sources could not be read");
-            return Vec::new();
+            return vec![crate::dto::system::StatusWarning {
+                code: tenko_core::migrate::codes::FINDINGS_UNREAD.to_owned(),
+                detail: "Tenko could not read its findings about the mirrored Windows servers and the takeovers. Alarms may be missing here. The node's log says why.".to_owned(),
+                params: BTreeMap::new(),
+            }];
         }
     };
     found.iter().map(status_warning).collect()

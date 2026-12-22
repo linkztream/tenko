@@ -961,6 +961,163 @@ fn fill(template: &str, params: &serde_json::Value) -> String {
     out
 }
 
+// The findings that cannot be read (`migrate.findings.unread`, rows U1 to U4)
+
+/// An alarm of each kind: `both_silent` for a takeover of `dc1`, and `dc2` stale.
+async fn raise_two_alarms(harness: &Harness, admin: &str) {
+    let (id, _) = mirror(harness, admin, "dc1").await;
+    let (stale, token) = mirror(harness, admin, "dc2").await;
+    push(harness, &stale, &token, snapshot(1), &[])
+        .await
+        .assert_status(200);
+    let committed = harness.env.clock.now();
+    let id = id.parse().expect("a mirror id");
+    put_committed_takeover(harness, id, None, committed, committed).await;
+    later(harness, 200);
+}
+
+/// Writes a takeover row that does not decode, so that every read of the findings fails.
+async fn break_the_findings(harness: &Harness) -> tenko_core::TakeoverId {
+    use tenko_core::{TakeoverId, codec::encode_key, migrate::tables::TAKEOVERS};
+
+    let id = TakeoverId::for_job(tenko_core::JobId::generate());
+    let mut batch = tenko_store::WriteBatch::for_request(&tenko_core::RequestCtx::system(
+        tenko_core::SystemComponent::Api,
+    ));
+    batch.put(TAKEOVERS.name().clone(), encode_key(&id), vec![0xFF_u8]);
+    harness.env.store.propose(batch).await.expect("written");
+    id
+}
+
+/// Removes the row of [`break_the_findings`].
+async fn repair_the_findings(harness: &Harness, id: tenko_core::TakeoverId) {
+    let mut batch = tenko_store::WriteBatch::for_request(&tenko_core::RequestCtx::system(
+        tenko_core::SystemComponent::Api,
+    ));
+    batch.delete_typed(&tenko_core::migrate::tables::TAKEOVERS, &id);
+    harness.env.store.propose(batch).await.expect("written");
+}
+
+/// The items of a list, those of this module apart from the others.
+fn ours_and_others(list: &serde_json::Value) -> (Vec<serde_json::Value>, Vec<serde_json::Value>) {
+    list.as_array()
+        .expect("a list")
+        .iter()
+        .cloned()
+        .partition(|item| {
+            item["code"]
+                .as_str()
+                .is_some_and(|code| code.starts_with("migrate."))
+        })
+}
+
+/// The codes of `items`, sorted.
+fn codes_of(items: &[serde_json::Value]) -> Vec<&str> {
+    let mut codes: Vec<&str> = items
+        .iter()
+        .map(|item| item["code"].as_str().expect("a code"))
+        .collect();
+    codes.sort_unstable();
+    codes
+}
+
+/// Rows U1 to U3 in the status and in the findings index the server runs. While a row does not
+/// decode, both hold one warning without params in place of the module's alarms, to act on in
+/// the index, which drops the alarms it held; the warnings of other sources stay as they were.
+/// The next good read has the alarms again, in the index at the first findings request after
+/// the health conditions aged.
+#[tokio::test]
+async fn u1_u3_a_failed_read_is_one_alarm_in_the_status_and_the_index_until_the_next_good_read() {
+    use crate::{dto::system::StatusWarning, findings::FindingsService};
+
+    let (plain, admin) = harness().await;
+    raise_two_alarms(&plain, &admin).await;
+    let env = plain.env;
+    let mirrors = Arc::new(
+        MirrorService::new(env.store.clone(), Arc::clone(&env.service))
+            .with_clock(env.clock.clone()),
+    );
+    let index = FindingsService::new(
+        env.store.clone(),
+        tenko_ipam::findings::FindingsConfig::default(),
+        false,
+        AppState::new(env.store.clone()).events().clone(),
+    );
+    let (_stop, stopped) = tokio::sync::watch::channel(false);
+    index.spawn(stopped);
+    let served = Arc::clone(&index);
+    let harness = Harness::wired(env, move |state| {
+        state.set_notice(StatusWarning {
+            code: "sys.test.other".to_owned(),
+            detail: "a warning of another source".to_owned(),
+            params: std::collections::BTreeMap::new(),
+        });
+        crate::api_with(state, ModuleSet::ALL)
+            .0
+            .layer(Extension(mirrors))
+            .layer(Extension(served))
+    });
+    let get = async |path: &str, list: &str| {
+        let reply = harness.call("GET", path, Cookie(&admin), None).await;
+        reply.assert_status(200);
+        ours_and_others(&reply.body[list])
+    };
+    let status = async || get("/system/status", "warnings").await;
+    let listed = async || {
+        index.age_health();
+        get("/findings?source=health", "items").await
+    };
+    let alarms = ["migrate.mirror.stale", "migrate.takeover.both_silent"];
+
+    let (raised, others) = status().await;
+    assert_eq!(codes_of(&raised), alarms);
+    assert!(codes_of(&others).contains(&"sys.test.other"), "{others:?}");
+    let (held, held_others) = listed().await;
+    assert_eq!(codes_of(&held), alarms);
+    assert!(codes_of(&held_others).contains(&"sys.test.other"));
+
+    let row = break_the_findings(&harness).await;
+    let text = dashboard_unit("dashboard.finding.health.migrate.findings.unread");
+    let (held, during) = listed().await;
+    assert_eq!(codes_of(&held), ["migrate.findings.unread"]);
+    assert_eq!(held[0]["severity"], "act", "{}", held[0]);
+    assert_eq!(held[0]["summary"], text, "{}", held[0]);
+    assert_eq!(during, held_others, "the findings of other sources");
+    let unread = json!({ "code": "migrate.findings.unread", "detail": text });
+    assert_eq!(status().await, (vec![unread], others.clone()));
+
+    repair_the_findings(&harness, row).await;
+    let (held, _) = listed().await;
+    assert_eq!(codes_of(&held), alarms);
+    assert_eq!(status().await, (raised, others));
+}
+
+/// Rows U1, U2 and U4 on the list itself: a store that fails gives the one warning, an error;
+/// no mirror service, and a good read that finds nothing, give none.
+#[tokio::test]
+async fn u4_only_a_failed_read_raises_the_unread_finding() {
+    use crate::{dto::system::FindingSeverity, routes::system::diagnostics::warning_severity};
+
+    let (harness, _) = harness().await;
+    let over = |store: tenko_store::MemStore| {
+        Some(Arc::new(MirrorService::new(
+            Arc::new(store),
+            Arc::clone(&harness.env.service),
+        )))
+    };
+    assert_eq!(super::warnings(None).await, []);
+    assert_eq!(
+        super::warnings(over(tenko_store::MemStore::default())).await,
+        []
+    );
+    let failing = tenko_store::MemStore::default();
+    failing.shutdown();
+    let found = super::warnings(over(failing)).await;
+    let codes: Vec<&str> = found.iter().map(|warning| warning.code.as_str()).collect();
+    assert_eq!(codes, ["migrate.findings.unread"]);
+    assert_eq!(warning_severity(&found[0]), FindingSeverity::Error);
+}
+
 /// Row O5: no warning carries `raised_at`, also when Tenko's scope was disabled long after
 /// the commit; `silent_since` is the commit.
 #[tokio::test]

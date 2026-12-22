@@ -231,6 +231,17 @@ describe("findingEvidence", () => {
     expect(findingEvidence(newer).text).toBe("the server's one-line summary");
   });
 
+  it("says in both languages that the takeover findings could not be read", async () => {
+    const unread = finding({ kind: "health", source: "health", code: "migrate.findings.unread" });
+    expect(findingEvidence(unread).text).toBe(
+      "Tenko could not read its findings about the mirrored Windows servers and the takeovers. Alarms may be missing here. The node's log says why.",
+    );
+    await setLocale("sv");
+    expect(findingEvidence(unread).text).toBe(
+      "Tenko kunde inte läsa sina larm om de speglade Windows-servrarna och övertagandena. Larm kan saknas här. Nodens logg säger varför.",
+    );
+  });
+
   it("falls back to the summary for a health code the page has no words for", () => {
     const unknown = finding({ kind: "health", source: "health", code: "sys.unheard.of", params: { detail: "x" } });
     expect(findingEvidence(unknown)).toEqual({ text: "the server's one-line summary", mono: false });

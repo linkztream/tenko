@@ -563,6 +563,10 @@
       <unit id="dashboard.hidden.admin">
         <segment><source>DNS, DHCP and system metrics (for administrators)</source><target>DNS-, DHCP- och systemmätvärden (för administratörer)</target></segment>
       </unit>
+      <unit id="dashboard.finding.health.migrate.findings.unread">
+        <notes><note category="description">The findings about the mirrored sources and the takeovers could not be read; the text stands where they would.</note></notes>
+        <segment><source>Tenko could not read its findings about the mirrored Windows servers and the takeovers. Alarms may be missing here. The node's log says why.</source><target>Tenko kunde inte läsa sina larm om de speglade Windows-servrarna och övertagandena. Larm kan saknas här. Nodens logg säger varför.</target></segment>
+      </unit>
       <unit id="dashboard.finding.health.migrate.mirror.stale">
         <notes><note category="description">Mirrored sources without a push for three intervals; {mirrors} lists their names.</note></notes>
         <segment><source>No push for three intervals from the mirrored sources {mirrors}. Check the scheduled task on the DHCP server.</source><target>Ingen sändning på tre intervall från de speglade källorna {mirrors}. Kontrollera den schemalagda aktiviteten på DHCP-servern.</target></segment>

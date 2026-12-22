@@ -100,6 +100,9 @@ const ERRORS: &[&str] = &[
     tenko_auth::service::TOKEN_REVOKED,
     // WP14.1: a Windows server answers or may answer a scope Tenko took over.
     tenko_core::migrate::findings::MIRROR_SCOPE_ACTIVE,
+    // The findings of the mirrored sources and the takeovers could not be read: an error
+    // among them may be hidden.
+    tenko_core::migrate::codes::FINDINGS_UNREAD,
     // WP13.3: the self-test findings of the Kerberos account under which secure updates
     // fail (identity plan section 3.10); clock skew above 60 s and a failed rotation stay
     // warnings, since updates still work.

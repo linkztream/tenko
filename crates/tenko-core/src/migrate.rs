@@ -749,6 +749,9 @@ pub mod codes {
     /// after a takeover's commit: its DHCP service ran then (the finding). Params: `mirrors`,
     /// `ids`, `count`, `scopes`, `takeovers`, `evidence`.
     pub const TAKEOVER_NOT_STOPPED: &str = "migrate.takeover.not_stopped";
+    /// The findings of the mirrored sources and the takeovers could not be read, so an alarm
+    /// among them may be missing (the finding, an error). No params.
+    pub const FINDINGS_UNREAD: &str = "migrate.findings.unread";
     /// A relayed scope's relay agents sent Tenko no packet for it lately, so its clients
     /// would not reach Tenko after the takeover: the gateway's relay is not pointed at Tenko
     /// yet (409). Params: `scope`, `relays`.
@@ -779,7 +782,7 @@ pub mod codes {
     pub const MIRROR_UNRESTORED: &str = "migrate.mirror.unrestored";
 
     /// Every code of the module, for the contracts document and its test.
-    pub const ALL: [&str; 49] = [
+    pub const ALL: [&str; 50] = [
         MIRROR_NOT_FOUND,
         MIRROR_EXISTS,
         MIRROR_INVALID_SETTINGS,
@@ -823,6 +826,7 @@ pub mod codes {
         TAKEOVER_BUDGET,
         TAKEOVER_BOTH_SILENT,
         TAKEOVER_NOT_STOPPED,
+        FINDINGS_UNREAD,
         TAKEOVER_RELAY,
         TAKEOVER_CLOCK,
         TAKEOVER_STATE,
@@ -1155,7 +1159,8 @@ pub mod findings {
     /// with no revert open: its DHCP service ran then (a warning).
     pub const TAKEOVER_NOT_STOPPED: &str = super::codes::TAKEOVER_NOT_STOPPED;
 
-    /// Every finding.
+    /// Every finding that counts scopes or mirrors:
+    /// [`FINDINGS_UNREAD`](super::codes::FINDINGS_UNREAD) says that none could be read.
     pub const ALL: [&str; 6] = [
         MIRROR_STALE,
         MIRROR_SCOPE_ACTIVE,
@@ -1287,6 +1292,9 @@ mod tests {
         for finding in findings::ALL {
             assert!(is_valid_name(finding), "{finding}");
         }
+        // It counts no scope and no mirror, so it has no series of the findings gauge.
+        assert!(codes::ALL.contains(&codes::FINDINGS_UNREAD));
+        assert!(!findings::ALL.contains(&codes::FINDINGS_UNREAD));
         assert!(is_valid_name("migrate.mirror.push"));
         assert_eq!(TOPIC, "migrate");
         for kind in OBJECT_KINDS {
