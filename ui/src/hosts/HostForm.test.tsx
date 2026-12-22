@@ -7,7 +7,7 @@ import { renderRoute } from "../app/testing/render";
 import { signInAlex } from "../auth/account/testkit";
 import { CUT_OCTETS } from "../dhcp/testkit";
 import { applied, confirmPlan, recordWrites, submitForm, typeInto } from "../ipam/testkit";
-import { HostForm, InterfaceForm, normalizeMac } from "./HostForm";
+import { HostForm, InterfaceForm, normalizeDuid, normalizeMac } from "./HostForm";
 
 /** A seeded host by name, as the mock holds it now. */
 function host(name: string): Host {
@@ -107,6 +107,11 @@ describe("the identifiers of an interface", () => {
 
   it.each(["00:00:5E:00:53:01", "00-00-5e-00-53-01", "0000.5e00.5301", "00005e005301"])("reads the MAC address %s", (text) => {
     expect(normalizeMac(text)).toBe("00:00:5e:00:53:01");
+  });
+
+  it("asks for the six octets of a MAC address and the 2 to 130 of a DUID", () => {
+    expect(["00:00:5e", "00:00:5e:00:53", "00:00:5e:00:53:01:02"].map(normalizeMac)).toEqual([null, null, null]);
+    expect([1, 2, 130, 131].map((n) => normalizeDuid("ab".repeat(n))?.length)).toEqual([undefined, 4, 260, undefined]);
   });
 
   it("stores them in one form, whatever separates their octets", async () => {
