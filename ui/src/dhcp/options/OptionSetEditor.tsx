@@ -50,7 +50,7 @@ function offered(mode: EditorSpace, space: string): boolean {
 
 /** The shape of every option the editor can type (the catalog of both spaces and the custom definitions) and the codes it offers in `mode`. */
 function createShapes(mode: () => EditorSpace) {
-  const [catalog] = createResource(() => listCatalog());
+  const [catalog, { refetch: readCatalog }] = createResource(() => listCatalog());
   const entries = () => latest(catalog) ?? [];
   // The definitions follow the configuration: a code defined meanwhile is offered at once.
   const defsQuery = createLiveQuery({
@@ -82,7 +82,10 @@ function createShapes(mode: () => EditorSpace) {
     managed,
     choices,
     ready,
-    error: () => catalog.error ?? defsQuery.value.error,
+    reads: [
+      { of: catalog, again: () => void readCatalog() },
+      { of: defsQuery.value, again: defsQuery.refetch },
+    ],
     reload: () => defsQuery.refetch(),
   };
 }
@@ -135,7 +138,8 @@ export function OptionSetEditor(props: {
 
   const available = createMemo(() => shapes.choices().filter((c) => !rows().some((r) => r.key === keyOf(c.space, c.code))));
   const editable = () => props.canWrite && !busy();
-  const failed = () => set.error ?? shapes.error();
+  /** The reads that failed: the retry button reads these again and no others. */
+  const failed = () => [{ of: set, again: () => void refetch() }, ...shapes.reads].filter((read) => read.of.error);
 
   const remove = (key: string) => setRows((list) => list.filter((r) => r.key !== key));
   const add = (space: string, code: number) => {
@@ -199,13 +203,13 @@ export function OptionSetEditor(props: {
 
   return (
     <div class="dhcp-optset" data-testid={props.testid ?? "optset-editor"} data-owner={props.owner}>
-      <ErrorNotice error={failed()} />
-      <Show when={set.error}>
-        <button type="button" class="btn sm" disabled={set.loading} data-testid="optset-retry" onClick={() => void refetch()}>
+      <ErrorNotice error={failed()[0]?.of.error} />
+      <Show when={failed().length > 0}>
+        <button type="button" class="btn sm" disabled={failed().some((read) => read.of.loading)} data-testid="optset-retry" onClick={() => failed().forEach((read) => read.again())}>
           {t("common.action.retry")}
         </button>
       </Show>
-      <Show when={latest(set) && shapes.ready()} fallback={<Show when={!failed()}><p class="muted">{t("common.loading")}</p></Show>}>
+      <Show when={latest(set) && shapes.ready()} fallback={<Show when={failed().length === 0}><p class="muted">{t("common.loading")}</p></Show>}>
         <Show when={rows().length > 0} fallback={<p class="muted" data-testid="optset-empty">{t("dhcp.optset.empty")}</p>}>
           <div class="table-wrap">
             <table class="plain">

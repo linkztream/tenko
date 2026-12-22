@@ -456,6 +456,22 @@ describe("the option set editor", () => {
     expect(writes().at(-1)?.ifMatch).toBe(`"${revision}"`);
   });
 
+  it.each(["option-sets/:owner", "option-catalog", "option-defs"])("reads %s again on request after its read failed, and nothing else", async (route) => {
+    server.use(
+      http.get(`/api/v1/dhcp/${route}`, () =>
+        HttpResponse.json({ type: "about:blank", status: 503, code: "sys.store.no_quorum", title: "Unavailable", detail: "no", params: {} }, { status: 503, headers: { "content-type": "application/problem+json" } }),
+      ),
+    );
+    mount();
+    await screen.findByTestId("error-notice");
+    server.resetHandlers();
+    const reads = vi.spyOn(globalThis, "fetch");
+    fireEvent.click(screen.getByTestId("optset-retry"));
+    await loaded();
+    expect([screen.queryByTestId("error-notice"), screen.queryByTestId("optset-retry")]).toEqual([null, null]);
+    expect(reads.mock.calls.map(([url]) => new URL(String(url), "http://localhost").pathname)).toEqual([`/api/v1/dhcp/${route.replace(":owner", "server")}`]);
+  });
+
   it("shows a set without options at revision 0 as empty", async () => {
     mount({ owner: `shared_network:${DHCP_IDS.sharedNetwork}` });
     expect(await screen.findByText("No options are set at this level.")).toBeTruthy();
