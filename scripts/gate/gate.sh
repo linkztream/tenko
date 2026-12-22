@@ -261,7 +261,7 @@ step_clippy_linux() {
 # Every test runs; the tests that fail in the full run run again alone, on one thread. One that
 # passes alone is named in the result, one that fails alone too fails the step.
 step_nextest() {
-  local out="$P-nextest.txt" alone="$P-nextest-alone.txt" rc names filter status test
+  local out="$P-nextest.txt" alone="$P-nextest-alone.txt" rc failed filter="" named=0 counted="" status test
   CARGO_TARGET_DIR="$T_TESTS" cargo nextest run --workspace --all-features --locked --test-threads "$THREADS" --no-fail-fast 2>&1 |
     grep -v "^\s*Compiling\|^\s*Checking\|^\s*Blocking\|^\s*Finished\|^\s*PASS\|^\s*SLOW" > "$out"
   rc=${PIPESTATUS[0]}
@@ -272,9 +272,19 @@ step_nextest() {
   INFO[tests-nextest]=$(grep -m1 -E '^\s*Summary' "$out" | sed -E 's/^\s+//')
   check_floor nextest TENKO_GATE_MIN_TESTS
   [ "$rc" = 0 ] && return 0
-  names=$(grep -E "^\s*($NOT_PASSED) \[" "$out" | sed -E "s/^\s*($NOT_PASSED) \[[^]]*\] \([^)]*\) \S+ //" | sort -u)
-  [ -n "$names" ] || fail "nextest (no failed test named in $out)"
-  filter=$(printf '%s\n' "$names" | sed -E 's/^(.*)$/test(=\1)/' | paste -sd'|' -)
+  # Each failed test once, with its binary: nextest prints it twice, and two binaries can hold a
+  # test of the same name.
+  failed=$(sed -nE "s/^\s*($NOT_PASSED) \[[^]]*\] \([^)]*\) //p" "$out" | sort -u)
+  [ -n "$failed" ] || fail "nextest (no failed test named in $out)"
+  while read -r _ test; do
+    filter+="${filter:+|}test(=$test)" named=$((named + 1))
+  done <<< "$failed"
+  # A failed test the list missed would never be rerun: the summary's count must be covered. That
+  # is every test it does not count as passed; it counts failed, timed out and not started apart.
+  [[ ${INFO[tests-nextest]} =~ ([0-9]+)\ tests?\ run:\ ([0-9]+)\ passed ]] &&
+    counted=$((BASH_REMATCH[1] - BASH_REMATCH[2]))
+  [ -n "$counted" ] && [ "$counted" -le "$named" ] ||
+    fail "nextest (the summary counts ${counted:-an unknown number of} tests that did not pass, the output names $named)"
   tell "nextest failed in the full run; the failed tests alone, one thread:"
   CARGO_TARGET_DIR="$T_TESTS" cargo nextest run --workspace --all-features --locked --test-threads 1 --no-fail-fast --no-tests=fail -E "$filter" 2>&1 |
     grep -E "^\s*(Summary|PASS|$NOT_PASSED) \[" > "$alone"

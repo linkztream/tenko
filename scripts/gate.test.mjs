@@ -347,9 +347,10 @@ describe("the apply step", skipWithoutGit, () => {
 
 // gate.sh runs against a clone whose base holds stand-ins for the project's scripts, with stub
 // cargo, npm, npx, wsl, wslpath and df on PATH. Every stub call is logged; STUB_FAIL fails the call whose
-// command line holds it, STUB_DO runs in the call whose command line holds STUB_AT, STUB_CUT is
-// the sed address of the lines that the output of wsl loses, with exit status 0, and
-// STUB_WSL_NODE is what `node --version` prints in wsl.
+// command line holds it, STUB_DO runs in the call whose command line holds STUB_AT, STUB_TWO_FAILS
+// is the name of the second of two failed Rust tests, STUB_CUT is a sed script that ends in the
+// address of the lines that the output of wsl (with exit status 0) and of that failed nextest run
+// loses, and STUB_WSL_NODE is what `node --version` prints in wsl.
 const gateScript = path.join(here, "gate", "gate.sh");
 const bashAvailable = spawnSync("bash", ["--version"], { encoding: "utf8" }).status === 0;
 const skipWithoutBash = { skip: gitAvailable && bashAvailable ? false : "git or bash is not available" };
@@ -380,12 +381,14 @@ case $cmd in
   "cargo run "*) echo "\${STUB_OPENAPI:-base}" ;;
   "cargo nextest run "*" -E "*)
     status=PASS; [ -z "\${STUB_ALONE_FAILS:-}" ] || status=FAIL
-    printf '        %s [   0.010s] (1/2) tenko-dns tests::one\\n        %s [   0.010s] (2/2) tenko-ipam tests::two\\n' "$status" "$status"
+    printf '        %s [   0.010s] (1/2) tenko-dns tests::one\\n        %s [   0.010s] (2/2) tenko-ipam %s\\n' "$status" "$status" "\${STUB_TWO_FAILS:-}"
     [ "$status" = PASS ] || exit 1 ;;
   "cargo nextest run "*)
     if [ -n "\${STUB_TWO_FAILS:-}" ]; then
-      printf '        FAIL [   0.010s] (3/10) tenko-dns tests::one\\n        FAIL [   0.010s] (7/10) tenko-ipam tests::two\\n'
-      echo "     Summary [   1.000s] 10 tests run: 8 passed, 2 failed, 0 skipped"; exit 1
+      # As nextest 0.9.148 does: a timeout is counted apart, and each failed test is printed twice.
+      one="        FAIL [   0.010s] ( 3/10) tenko-dns tests::one" two="     TIMEOUT [   0.010s] ( 7/10) tenko-ipam $STUB_TWO_FAILS"
+      printf '%s\\n' "$one" "$two" "     Summary [   1.000s] 10 tests run: 8 passed, 1 failed, 1 timed out, 0 skipped" "$one" "$two" | sed "\${STUB_CUT:-/^$/} d"
+      exit 1
     fi
     echo "     Summary [   1.000s] \${STUB_TESTS:-10} tests run: \${STUB_TESTS:-10} passed, 0 skipped" ;;
   "npm run -s test")
@@ -611,16 +614,37 @@ describe("the gate script", linuxOnly, () => {
 
   test("nextest runs every test, and every test that failed is run again alone", () => {
     const { commits, run } = gateFixture();
-    const r = run(commits, { STUB_TWO_FAILS: "1" });
+    const r = run(commits, { STUB_TWO_FAILS: "tests::two" });
     assert.equal(r.status, 0, r.stdout + r.log);
     assert.match(r.calls, /^cargo nextest run .*--no-fail-fast(?!.* -E )/m);
     assert.match(r.calls, /^cargo nextest run .*--test-threads 1 .* -E test\(=tests::one\)\|test\(=tests::two\)$/m);
     assert.match(r.stdout, /nextest tenko-dns tests::one: passed alone/);
     assert.match(r.stdout, /nextest tenko-ipam tests::two: passed alone/);
-    const alone = run(commits, { STUB_TWO_FAILS: "1", STUB_ALONE_FAILS: "1" });
+    const alone = run(commits, { STUB_TWO_FAILS: "tests::two", STUB_ALONE_FAILS: "1" });
     assertRedAt(alone, "nextest");
     assert.match(alone.result, /nextest \(also alone\)/);
   });
+
+  test("two test binaries that fail a test of the same name are both run again alone", () => {
+    const { commits, run } = gateFixture();
+    const r = run(commits, { STUB_TWO_FAILS: "tests::one" });
+    assert.equal(r.status, 0, r.stdout + r.log);
+    for (const binary of ["tenko-dns", "tenko-ipam"]) assert.match(r.stdout, new RegExp(`nextest ${binary} tests::one: passed alone`));
+  });
+
+  for (const [what, cut, reason] of /** @type {[string, string, RegExp][]} */ ([
+    ["names fewer failed tests than its summary counts", "/tests::two/", /nextest \(the summary counts 2 tests that did not pass, the output names 1\)/],
+    ["has a summary that is cut at the count of passed tests", "/Summary/s/ passed.*//;/^$/", /nextest \(the summary counts an unknown number of tests that did not pass, the output names 2\)/],
+    ["has no summary", "/Summary/", /nextest \(no test count in its output\)/],
+  ])) {
+    test(`a failed nextest run whose output ${what} fails the step`, () => {
+      const { commits, run } = gateFixture();
+      const r = run(commits, { STUB_TWO_FAILS: "tests::two", STUB_CUT: cut });
+      assertRedAt(r, "nextest");
+      assert.match(r.result, reason);
+      assert.doesNotMatch(r.calls, /^cargo nextest run .* -E /m);
+    });
+  }
 
   test("a change to HEAD during the regeneration fails it", () => {
     const { commits, run } = gateFixture();

@@ -192,7 +192,8 @@ run again alone to tell load from a defect:
   counts more failed files than the output names.
 - `nextest`: every test that did not pass (failed, timed out, leaked a process or ended on a
   signal) again, together on one thread (`--test-threads 1`, a filter of their names,
-  `--no-tests=fail` so that a filter that matches nothing fails).
+  `--no-tests=fail` so that a filter that matches nothing fails). A summary that counts more
+  tests that did not pass than the output names fails the step at once.
 
 When every rerun passes, the step is green, and the result names each test that passed only
 alone above the last line. When one fails alone too, the step is red. The names are kept in
