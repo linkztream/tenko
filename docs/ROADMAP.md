@@ -49,7 +49,6 @@ The released versions and what each carried are in [CHANGELOG.md](../CHANGELOG.m
 
 | Version | After | Carries |
 |---|---|---|
-| 0.0.12 | The first run of the reworked release workflow | Secure dynamic updates with GSS-TSIG and the Kerberos account, the owners of names, the dashboard's two-day history, trusted DHCP relays, the fixes of the security audit, data format 6 with the contracts of the Windows takeover and of Slice 13, the exporter of the Windows DHCP mirror; the rehearsal for 0.1.0 |
 | 0.1.0 | The Phase 3 exit (WP9.5) and the Kerberos line of Slice 13 (WP13.0 to WP13.4), with E44 run in the owner's Windows lab | DHCP complete and measured on one node; secure dynamic updates with GSS-TSIG from Windows clients and domain controllers, verified against Windows: the release line the Windows takeover runs on |
 | 0.1.x | The remaining packages of Slice 14 and the first packages of directory sign-in (WP13.5, WP13.6) | The mirror of a Windows DHCP server, the takeover of a scope and the flip of a zone; sign-in with OIDC and LDAP as they land |
 | 0.2.0 | Slice 13 complete | Directory sign-in with OIDC, LDAP and Kerberos |
