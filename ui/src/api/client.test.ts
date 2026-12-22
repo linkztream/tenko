@@ -257,6 +257,7 @@ describe("problem details", () => {
     expect(held("module")).toContain("complete the manual undo steps");
     expect(held("update")).toContain("then install");
     expect(held("role")).toContain("does not run both the DHCP and the DNS role");
+    expect(held("role")).toContain("no IPv4 listener that gives addresses");
     expect(held("job")).toContain("holds this scope or zone");
     expect(held("something_new")).toBe("A DHCP takeover holds this change. Open the run to see its jobs.");
   });

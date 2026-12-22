@@ -63,12 +63,14 @@ use crate::mirror::MirrorService;
 /// takeover or revert job and the module switch: two starts on this node see each other's jobs.
 pub static START_LOCK: Mutex<()> = Mutex::const_new(());
 
-/// What the node says about a start before it reads the run, asked under [`START_LOCK`] in a
-/// linearizable view: an error refuses the start, and nothing is submitted. The notice and the
-/// silence call ask it too, before they write. The server refuses while the stored module
+/// What the node says about a start, asked once under [`START_LOCK`], in the linearizable view
+/// that shows a scope left to start: an error refuses the start, and nothing is submitted. A
+/// start with nothing to start does not ask. The notice and the silence call ask it too,
+/// before they write. The server refuses while the stored module
 /// choice lacks the DHCP or the DNS module, while an update waits for its restart or its
-/// confirmation, and while the node does not run the dhcp and the dns role; set with
-/// [`MirrorService::with_start_gate`].
+/// confirmation, and while the node does not run the dhcp and the dns role or its dhcp role
+/// gives no DHCPv4 address ([`leases_v4`](tenko_dhcp::role::DhcpStatus::leases_v4), read at
+/// each call); set with [`MirrorService::with_start_gate`].
 pub type StartGate = Arc<dyn Fn(&dyn ReadView) -> Result<(), CodedError> + Send + Sync>;
 
 /// How long a person has to decide between the adoption and the notice.
@@ -166,9 +168,6 @@ pub async fn plan_start(
     run: DelegationId,
 ) -> Result<Started, CodedError> {
     let _one = START_LOCK.lock().await;
-    if let Some(gate) = service.start_gate() {
-        gate(read(engine).await?.as_ref())?;
-    }
     // A replay of a key would answer another job than the run row names.
     let cx = RequestCtx {
         idempotency: None,
@@ -188,6 +187,12 @@ pub async fn plan_start(
         if rest.is_empty() {
             let submitted = own.len();
             return Ok(Started { jobs, submitted });
+        }
+        // Once per start: a later round finishes what the gate let in.
+        if lost == 0
+            && let Some(gate) = service.start_gate()
+        {
+            gate(view.as_ref())?;
         }
         let reading = (service.reading().await).map_err(|error| error.to_coded_error())?;
         let work = (Arc::clone(service), Arc::clone(&view), record.clone(), plan);

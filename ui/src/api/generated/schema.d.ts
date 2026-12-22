@@ -47531,7 +47531,7 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Every plan scope had a window job: nothing was started; the window's jobs */
+            /** @description Every plan scope had a window job, or the plan has no scope: nothing was started, and no refusal of this node (`migrate.takeover.running` without `params.scope`) is given; the window's jobs */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -47585,7 +47585,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
-            /** @description A takeover holds the scope (`migrate.takeover.running`, `params.reason` `job` with `params.job`, `silencing` or `done`: revert first; `params.scope`); this node would not run the window's steps to their end (`migrate.takeover.running` without `params.scope`: `params.reason` `module` when the installation's stored modules lack the DHCP or the DNS module, `update` while an installed update waits for its restart or its confirmation, `role` while this node does not run both the dhcp and the dns role); Tenko's scope is switched on, or another Tenko scope of any VRF is switched on at, around or inside the network, which `detail` does not name (`migrate.takeover.scope_enabled`, `params.scope`); the window's binding, freshness, clock or scope rule (`migrate.run.binding`, `migrate.takeover.not_fresh`, `migrate.takeover.clock`, `migrate.takeover.scope_left`); a window job whose record is gone (`migrate.takeover.state`, `params.reason` `missing`: cancel the run's window and start it again); the window changed during the start, or three writes lost on the run's revision (`auth.conflict`) */
+            /** @description A takeover holds the scope (`migrate.takeover.running`, `params.reason` `job` with `params.job`, `silencing` or `done`: revert first; `params.scope`); this node would not run the window's steps to their end (`migrate.takeover.running` without `params.scope`: `params.reason` `module` when the installation's stored modules lack the DHCP or the DNS module, `update` while an installed update waits for its restart or its confirmation, `role` while this node does not run both the dhcp and the dns role, while its dhcp role has no IPv4 `relay` or `direct` listener, so that it gives no DHCPv4 address, or while that role is still starting; the notice and the silence call ask the same); Tenko's scope is switched on, or another Tenko scope of any VRF is switched on at, around or inside the network, which `detail` does not name (`migrate.takeover.scope_enabled`, `params.scope`); the window's binding, freshness, clock or scope rule (`migrate.run.binding`, `migrate.takeover.not_fresh`, `migrate.takeover.clock`, `migrate.takeover.scope_left`); a window job whose record is gone (`migrate.takeover.state`, `params.reason` `missing`: cancel the run's window and start it again); the window changed during the start, or three writes lost on the run's revision (`auth.conflict`) */
             409: {
                 headers: {
                     [name: string]: unknown;

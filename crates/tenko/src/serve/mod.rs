@@ -1815,7 +1815,12 @@ async fn start(
     let mirrors = dhcp_config.is_some().then(|| {
         let service =
             tenko_migrate::mirror::MirrorService::new(Arc::clone(&store_dyn), Arc::clone(&auth))
-                .with_start_gate(takeover_start_gate(resolved, probation, dhcp_on && dns_on));
+                .with_start_gate(takeover_start_gate(
+                    resolved,
+                    probation,
+                    role_status(&dhcp_slot, dhcp_on),
+                    dns_on,
+                ));
         Arc::new(match role_status(&dhcp_slot, dhcp_on) {
             Some(role) => service.with_role(role),
             None => service,
@@ -2818,9 +2823,9 @@ fn relay_seen(
     Arc::new(move |relay, link| slot.status()?.relays.seen_at(relay, link))
 }
 
-/// How the takeover findings and the revert read the dhcp role in `slot`: none while the role
-/// is kept off on this node (`dhcp_on` false), so that neither waits for a role that never
-/// comes.
+/// How the takeover findings, the revert and the start gate read the dhcp role in `slot`: none
+/// while the role is kept off on this node (`dhcp_on` false), so that none of them waits for a
+/// role that never comes; an empty slot under `dhcp_on` is a role that is still starting.
 fn role_status(
     slot: &tenko_api::routes::dhcp::DhcpNodeSlot,
     dhcp_on: bool,
@@ -2878,8 +2883,9 @@ fn takeover_steps(
 
 /// What a takeover start asks under the start lock, and the notice and the silence call
 /// before they write: the stored module choice keeps the DHCP and the DNS module, no update
-/// waits for its restart or its confirmation, and this node runs both roles (`serving`), so
-/// that it serves the window's scopes and names.
+/// waits for its restart or its confirmation, and this node serves the window's scopes and
+/// names: it runs both roles (`dns_on`; `role` is none while the dhcp role is kept off) and
+/// the dhcp role's report, read at each call, lists a DHCPv4 listener that leases.
 #[allow(
     clippy::result_large_err,
     reason = "the error is the CodedError of the API, handed on to problem details as it is"
@@ -2887,10 +2893,12 @@ fn takeover_steps(
 fn takeover_start_gate(
     resolved: &Resolved,
     probation: Option<&crate::upgrade::probation::Probation>,
-    serving: bool,
+    role: Option<tenko_migrate::mirror::RoleStatus>,
+    dns_on: bool,
 ) -> tenko_migrate::takeover::start::StartGate {
     let (pinned, data_dir) = (resolved.config.modules, resolved.data_dir.clone());
     let probation = probation.cloned();
+    let role = role.filter(|_| dns_on);
     Arc::new(move |view| {
         crate::modules::refuse_start(view, pinned)?;
         crate::upgrade::probation::refuse_takeover_start(
@@ -2898,13 +2906,24 @@ fn takeover_start_gate(
             &crate::upgrade::running_version(),
             probation.as_ref(),
         )?;
-        if serving {
-            return Ok(());
-        }
-        let detail = "this node does not run both the dhcp and the dns role (its roles lack \
-                      one, or one is stopped on this machine), so it would not serve the \
-                      window's scopes and names; run both roles on the node that answers the \
-                      window";
+        let detail = match role.as_ref().map(|report| report()) {
+            Some(Some(status)) if status.leases_v4() => return Ok(()),
+            None => {
+                "this node does not run both the dhcp and the dns role (its roles lack \
+                 one, or one is stopped on this machine), so it would not serve the \
+                 window's scopes and names; run both roles on the node that answers the \
+                 window"
+            }
+            Some(None) => {
+                "the dhcp role of this node is still starting; try again in a few seconds"
+            }
+            Some(Some(_)) => {
+                "the dhcp role of this node gives no DHCPv4 address: it has no IPv4 `relay` \
+                 or `direct` entry in `[dhcp] listen` (DHCPv6 and proxy DHCP listeners do \
+                 not count), or it was stopped. Correct that on the node that answers the \
+                 window and restart it"
+            }
+        };
         Err(
             tenko_core::CodedError::new(tenko_core::migrate::codes::TAKEOVER_RUNNING, 409, detail)
                 .with_param("reason", "role"),
@@ -2953,6 +2972,17 @@ mod tests {
         probation::{self, Attempt},
     };
     use tenko_api::dto::release::ReleaseVersion;
+
+    /// The default configuration over the data directory `data`.
+    fn resolved_in(data: &std::path::Path) -> Resolved {
+        load(&ServeArgs {
+            config: None,
+            data_dir: Some(data.to_path_buf()),
+            roles: None,
+            stop_on_eof: false,
+        })
+        .expect("configuration")
+    }
 
     /// This version, just installed over 0.0.4 in `data`: its first start is on probation.
     fn just_installed(data: &std::path::Path) -> (Layout, ReleaseVersion, ReleaseVersion) {
@@ -3029,13 +3059,7 @@ mod tests {
         let store_dir = data.path().join("store");
         std::fs::create_dir_all(&store_dir).expect("store");
         std::fs::write(store_dir.join("log.redb"), b"old log").expect("log");
-        let resolved = load(&ServeArgs {
-            config: None,
-            data_dir: Some(data.path().to_path_buf()),
-            roles: None,
-            stop_on_eof: false,
-        })
-        .expect("configuration");
+        let resolved = resolved_in(data.path());
         resolved
             .kek
             .load_with(KekInit::CreateIfMissing, &resolved.kek_options)
@@ -3232,6 +3256,134 @@ mod tests {
         assert!(role_status(&slot, false).is_none());
         let starting = role_status(&slot, true).expect("a role that is to run");
         assert!(starting().is_none(), "it has not reported yet");
+    }
+
+    /// A real dhcp role over `store` with the listeners of the `[dhcp]` table `section`.
+    async fn dhcp_role(store: &Arc<dyn Store>, section: &str) -> tenko_dhcp::role::Role {
+        let section: crate::config::DhcpSection = toml::from_str(section).expect("a section");
+        let node = tenko_core::NodeId(1);
+        let settings = tenko_dhcp::role::RoleSettings {
+            server: dhcp::server_config(&section, node),
+            commit: tenko_dhcp::lease::CommitSettings::default(),
+            probe: false,
+            probe_expected: false,
+            server6: dhcp::server6_config(&section, node),
+        };
+        tenko_dhcp::role::Role::start(Arc::clone(store), node, settings)
+            .await
+            .expect("the role starts")
+    }
+
+    /// The detail with which `gate` refuses for the node's roles.
+    #[track_caller]
+    fn refused_for_role(
+        gate: &tenko_migrate::takeover::start::StartGate,
+        view: &dyn tenko_store::ReadView,
+    ) -> String {
+        let error = gate(view).expect_err("refused");
+        let running = tenko_core::migrate::codes::TAKEOVER_RUNNING;
+        assert_eq!((error.code.as_ref(), error.status), (running, 409));
+        let reason = error.params.get("reason").map(String::as_str);
+        assert_eq!(reason, Some("role"));
+        error.detail
+    }
+
+    /// One start gate, built before the role runs, reads the role at each call: it refuses
+    /// while the role starts, passes once it leases DHCPv4 and refuses again when the role is
+    /// stopped in place. A node without one of the roles is told so, not to wait.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_start_gate_reads_the_dhcp_role_at_each_call() {
+        let data = tempfile::tempdir().expect("dir");
+        let resolved = resolved_in(data.path());
+        let store: Arc<dyn Store> = tenko_auth::testing::TestEnv::new().await.store.clone();
+        let read = store.read(tenko_store::ReadConsistency::Local).await;
+        let view = read.expect("a view");
+        let slot = tenko_api::routes::dhcp::DhcpNodeSlot::default();
+
+        for (dhcp_on, dns_on) in [(false, true), (true, false), (false, false)] {
+            let off = takeover_start_gate(&resolved, None, role_status(&slot, dhcp_on), dns_on);
+            let detail = refused_for_role(&off, view.as_ref());
+            assert!(detail.contains("does not run both"), "{detail}");
+        }
+
+        let gate = takeover_start_gate(&resolved, None, role_status(&slot, true), true);
+        let detail = refused_for_role(&gate, view.as_ref());
+        assert!(detail.contains("still starting"), "{detail}");
+
+        let role = dhcp_role(&store, "listen = [\"127.0.0.1\"]\nport = 0\nworkers = 1").await;
+        slot.set(role.node());
+        gate(view.as_ref()).expect("the role leases DHCPv4");
+
+        role.stop().await;
+        let detail = refused_for_role(&gate, view.as_ref());
+        assert!(detail.contains("gives no DHCPv4 address"), "{detail}");
+    }
+
+    /// Only an IPv4 entry of `[dhcp] listen` opens the start gate: DHCPv6 listeners make the
+    /// role `serving` and a proxy DHCP listener answers boot clients, but neither gives a
+    /// client of a takeover's scope an address.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_start_gate_asks_for_a_dhcpv4_listener_that_leases() {
+        let data = tempfile::tempdir().expect("dir");
+        let resolved = resolved_in(data.path());
+        let store: Arc<dyn Store> = tenko_auth::testing::TestEnv::new().await.store.clone();
+        let read = store.read(tenko_store::ReadConsistency::Local).await;
+        let view = read.expect("a view");
+        // The DHCPv4, DHCPv6 and proxy DHCP listeners the role must report for each table.
+        for (section, listeners) in [
+            ("workers = 1", (0, 0, 0)),
+            ("listen = [\"::1\"]\nworkers = 1\n[v6]\nport = 0", (0, 1, 0)),
+            (
+                "proxy = [\"127.0.0.1\"]\nproxy_port = 0\nworkers = 1",
+                (0, 0, 1),
+            ),
+            ("listen = [\"127.0.0.1\"]\nport = 0\nworkers = 1", (1, 0, 0)),
+        ] {
+            let role = dhcp_role(&store, section).await;
+            let report = tenko_dhcp::role::DhcpNode::status(role.node().as_ref());
+            let (v4, v6, proxies) = (report.listeners, report.listeners6, report.proxies);
+            assert_eq!((v4.len(), v6.len(), proxies.len()), listeners, "{section}");
+            let slot = tenko_api::routes::dhcp::DhcpNodeSlot::default();
+            slot.set(role.node());
+            let gate = takeover_start_gate(&resolved, None, role_status(&slot, true), true);
+            if listeners.0 > 0 {
+                gate(view.as_ref()).expect(section);
+            } else {
+                let detail = refused_for_role(&gate, view.as_ref());
+                assert!(
+                    detail.contains("gives no DHCPv4 address"),
+                    "{section}: {detail}"
+                );
+            }
+            role.stop().await;
+        }
+    }
+
+    /// The start gate's order: the module choice, the installed update, then the roles. All
+    /// three refuse at first, and each is lifted in turn.
+    #[tokio::test]
+    async fn the_start_gate_judges_the_modules_then_the_update_then_the_roles() {
+        let data = tempfile::tempdir().expect("dir");
+        just_installed(data.path());
+        let mut resolved = resolved_in(data.path());
+        let store: Arc<dyn Store> = tenko_auth::testing::TestEnv::new().await.store.clone();
+        let read = store.read(tenko_store::ReadConsistency::Local).await;
+        let view = read.expect("a view");
+        let slot = tenko_api::routes::dhcp::DhcpNodeSlot::default();
+        let reason = |resolved: &Resolved| {
+            let gate = takeover_start_gate(resolved, None, role_status(&slot, true), true);
+            let error = gate(view.as_ref()).expect_err("refused");
+            assert_eq!(error.code, tenko_core::migrate::codes::TAKEOVER_RUNNING);
+            error.params["reason"].clone()
+        };
+        let dhcp_alone = crate::modules::ModuleSet::only(crate::modules::Module::Dhcp);
+        resolved.config.modules = Some(dhcp_alone);
+        assert_eq!(reason(&resolved), "module");
+        resolved.config.modules = None;
+        assert_eq!(reason(&resolved), "update");
+        std::fs::remove_file(data.path().join("updates").join(probation::ATTEMPT_FILE))
+            .expect("remove the record");
+        assert_eq!(reason(&resolved), "role");
     }
 
     /// The check reads the relays the dhcp role saw; while the role does not run there is

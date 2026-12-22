@@ -3,8 +3,9 @@
 //! calls of a run's window, so a run's delegated session starts its window (202), the steps
 //! read the pushes the mirror routes took, and a waiting job resumes after a restart. Without
 //! the DNS module the calls answer 501, and a start that finds takeover jobs open logs one
-//! error event that names them. A node that does not run the dhcp and the dns role refuses
-//! the start, the notice and the silence call with 409 `reason` `role`.
+//! error event that names them. A node that does not run the dhcp and the dns role, or whose
+//! dhcp role has no DHCPv4 listener that leases, refuses the start, the notice and the
+//! silence call with 409 `reason` `role`.
 //!
 //! The run is built as the takeover script and a person build it, through the API: the
 //! script's approval over the node's internal authority, its mirror of one DHCP server with
@@ -47,15 +48,38 @@ const STEP_TIMEOUT: Duration = Duration::from_secs(90);
 /// The roles of a node that serves a window: the dhcp and the dns role beside the controller.
 const SERVING: &str = "controller,dns,dhcp";
 
-/// A node whose dns role listens on a loopback port of its own (its dhcp role has no
-/// listener and answers nothing, which the start does not ask).
+/// A node that can serve a window: its dns role and a DHCPv4 relay listener of its dhcp
+/// role, each on a loopback port of its own.
 fn serving_node() -> Node {
+    dns_node().with_config(&relay_listener())
+}
+
+/// A node whose dns role listens on a loopback port of its own and whose dhcp role has the
+/// listeners of the `[dhcp]` table a start passes as `top`, or none.
+fn dns_node() -> Node {
     let dns = tenko_core::testing::free_port().release();
     Node::new()
         .with_transport(Transport::InternalCa)
         .with_config(&format!(
             "[dns]\nlisten = [\"127.0.0.1:{dns}\"]\nworkers = 1\n"
         ))
+}
+
+/// A `[dhcp]` table with one DHCPv4 relay listener on a loopback port of its own.
+fn relay_listener() -> String {
+    let port = tenko_core::testing::free_port().release();
+    format!(
+        "[dhcp]\nlisten = [{{ address = \"127.0.0.1\", mode = \"relay\" }}]\nport = {port}\nworkers = 1\n"
+    )
+}
+
+/// A `[dhcp]` table with one DHCPv6 relay listener on a loopback port of its own and no
+/// DHCPv4 one: the role reports that it serves, and gives no DHCPv4 address.
+fn dhcpv6_listener() -> String {
+    let port = tenko_core::testing::free_port().release();
+    format!(
+        "[dhcp]\nlisten = [{{ address = \"::1\", mode = \"relay\" }}]\nworkers = 1\n[dhcp.v6]\nport = {port}\n"
+    )
 }
 
 /// Writes the node's configuration with [`SERVING`] and `top` among the top-level keys and
@@ -93,8 +117,9 @@ fn source_scope(cidr: &str) -> Value {
     })
 }
 
-/// The mirror's push at `sequence`, taken now, its one interface bound.
-fn push_body(sequence: u64) -> Value {
+/// The mirror's push at `sequence`, taken now, its one interface bound or, once Windows is
+/// silent, not.
+fn push_body(sequence: u64, bound: bool) -> Value {
     json!({
         "format": 1, "sequence": sequence, "taken_at": Timestamp::now(),
         "source": {
@@ -105,7 +130,7 @@ fn push_body(sequence: u64) -> Value {
             "server_options": [], "option_defs": [], "classes": [],
             "scopes": SCOPES.map(source_scope),
             "superscopes": [], "policies": [], "filters": [], "failover": [], "leases": [],
-            "bindings": [{ "address": "192.0.2.21", "bound": true }]
+            "bindings": [{ "address": "192.0.2.21", "bound": bound }]
         },
         "losses": { "entries": [] }
     })
@@ -133,52 +158,72 @@ struct Run {
     mirror_id: String,
 }
 
+/// The script asks for `plan`, the person approves it with the code over `root` (the SHA-256
+/// of the node's internal authority's root) and the script collects its session: the session
+/// and its run.
+fn approved(person: &Api, root: [u8; 32], plan: &Value) -> (Bearer, String) {
+    let script = Script::default();
+    let body = script.request_for(plan);
+    let anonymous = person.anonymous();
+    let ticket = anonymous.send(
+        Method::POST,
+        "/auth/approvals",
+        Some(("application/json", body.clone().into_bytes())),
+        &[],
+    );
+    let ticket: ApprovalTicket = serde_json::from_value(ticket.expect(201)).expect("a ticket");
+    let key = URL_SAFE_NO_PAD.decode(script.key()).expect("the key");
+    let code = tenko_auth::approval::code(
+        "corp.example.test",
+        &root,
+        &Sha256::digest(body.as_bytes()).into(),
+        &key,
+        ticket.id,
+    );
+    let path = format!("/auth/approvals/{}/approve", ticket.id);
+    person.post_unkeyed(&path, &json!({ "code": code })).ok();
+    let path = format!("/auth/approvals/{}/collect", ticket.id);
+    let collect = script.collect(&ticket).into_bytes();
+    let session = anonymous.send(
+        Method::POST,
+        &path,
+        Some(("application/json", collect)),
+        &[],
+    );
+    let session = session.ok();
+    let script = Bearer {
+        api: person.anonymous(),
+        secret: session["secret"].as_str().expect("a secret").to_owned(),
+    };
+    let id = session["delegation"].as_str().expect("a run").to_owned();
+    (script, id)
+}
+
+/// The run's session creates the plan's zones ([`ZONES`]), which the window's binding asks for.
+fn create_zones(script: &Bearer) {
+    for name in ZONES {
+        let zone = json!({
+            "name": name, "kind": "secondary", "catalog": false,
+            "soa": { "mname": "tenko.corp.example.test", "rname": "hostmaster.corp.example.test" },
+            "source": { "primaries": [{ "address": "192.0.2.11" }] }
+        });
+        script
+            .send(Method::POST, "/dns/zones", Some(&zone))
+            .expect(201);
+    }
+}
+
 impl Run {
-    /// The script asks, the person approves with the code over `root` (the SHA-256 of the
-    /// node's internal authority's root), the script collects its session; then its mirror,
-    /// one push, the plan's zones, the prepare of both scopes, and the person's binding of
-    /// the window.
+    /// The script's approved session ([`approved`] with `root`), then its mirror, one push, the
+    /// plan's zones, the prepare of both scopes, and the person's binding of the window.
     fn bound(person: &Api, root: [u8; 32]) -> Self {
-        let script = Script::default();
         let mut plan = tenko_auth::testing::approval::plan();
         (plan["dhcp_servers"].as_array_mut().expect("servers")).truncate(1);
         plan["scopes"] = json!(SCOPES);
         plan["zones"] = json!(ZONES);
         // The node listens on loopback only: the mirror host pushes from there.
         plan["mirror_host"]["address"] = json!("127.0.0.1");
-        let body = script.request_for(&plan);
-        let anonymous = person.anonymous();
-        let ticket = anonymous.send(
-            Method::POST,
-            "/auth/approvals",
-            Some(("application/json", body.clone().into_bytes())),
-            &[],
-        );
-        let ticket: ApprovalTicket = serde_json::from_value(ticket.expect(201)).expect("a ticket");
-        let key = URL_SAFE_NO_PAD.decode(script.key()).expect("the key");
-        let code = tenko_auth::approval::code(
-            "corp.example.test",
-            &root,
-            &Sha256::digest(body.as_bytes()).into(),
-            &key,
-            ticket.id,
-        );
-        let path = format!("/auth/approvals/{}/approve", ticket.id);
-        person.post_unkeyed(&path, &json!({ "code": code })).ok();
-        let path = format!("/auth/approvals/{}/collect", ticket.id);
-        let collect = script.collect(&ticket).into_bytes();
-        let session = anonymous.send(
-            Method::POST,
-            &path,
-            Some(("application/json", collect)),
-            &[],
-        );
-        let session = session.ok();
-        let script = Bearer {
-            api: person.anonymous(),
-            secret: session["secret"].as_str().expect("a secret").to_owned(),
-        };
-        let id = session["delegation"].as_str().expect("a run").to_owned();
+        let (script, id) = approved(person, root, &plan);
         let created = script.send(
             Method::POST,
             "/migrate/mirrors",
@@ -198,16 +243,7 @@ impl Run {
             mirror_id: created["mirror"]["id"].as_str().expect("an id").to_owned(),
         };
         run.push(1);
-        for name in ZONES {
-            let zone = json!({
-                "name": name, "kind": "secondary", "catalog": false,
-                "soa": { "mname": "tenko.corp.example.test", "rname": "hostmaster.corp.example.test" },
-                "source": { "primaries": [{ "address": "192.0.2.11" }] }
-            });
-            run.script
-                .send(Method::POST, "/dns/zones", Some(&zone))
-                .expect(201);
-        }
+        create_zones(&run.script);
         for scope in SCOPES {
             let path = format!(
                 "/migrate/mirrors/{}/scopes/{}/prepare",
@@ -229,14 +265,19 @@ impl Run {
     fn push(&self, sequence: u64) {
         let path = format!("/migrate/mirrors/{}/snapshot", self.mirror_id);
         self.mirror
-            .send(Method::PUT, &path, Some(&push_body(sequence)))
+            .send(Method::PUT, &path, Some(&push_body(sequence, true)))
             .ok();
     }
 
     /// As [`Run::push`], once the mirror's floor between two pushes has passed.
     fn push_paced(&self, sequence: u64) {
+        self.push_paced_as(sequence, true);
+    }
+
+    /// As [`Run::push_paced`], with the source's interface bound or not.
+    fn push_paced_as(&self, sequence: u64, bound: bool) {
         let path = format!("/migrate/mirrors/{}/snapshot", self.mirror_id);
-        let body = push_body(sequence);
+        let body = push_body(sequence, bound);
         wait_until_within("a push past the floor", STEP_TIMEOUT, || {
             let reply = self.mirror.send(Method::PUT, &path, Some(&body));
             match reply.status {
@@ -437,7 +478,10 @@ fn a_node_that_does_not_run_the_dhcp_or_the_dns_role_refuses_the_window() {
     let mut person = Api::new(&node);
     let setup = person.setup(&wait_for_setup_token(&server));
     let run = Run::bound(&person, root_of(&setup));
-    assert_refused_for_role(&run.call("takeover"));
+    assert_refused_because(
+        &run.call("takeover"),
+        "this node does not run both the dhcp and the dns role",
+    );
     assert_eq!(run.takeover(), Vec::<Value>::new());
     server.stop().assert_code(0);
 
@@ -475,5 +519,171 @@ fn a_node_that_does_not_run_the_dhcp_or_the_dns_role_refuses_the_window() {
     for job in run.wait_for_step(3, "waiting") {
         assert_eq!(job["error_code"], Value::Null, "{job}");
     }
+    server.stop().assert_code(0);
+}
+
+/// A fragment of the refusal of a node whose dhcp role has no DHCPv4 listener that leases,
+/// was stopped in place included.
+const NO_DHCPV4: &str =
+    "the dhcp role of this node gives no DHCPv4 address: it has no IPv4 `relay` or `direct` entry";
+
+/// As [`assert_refused_for_role`], and the detail holds `why`.
+#[track_caller]
+fn assert_refused_because(reply: &Reply, why: &str) {
+    assert_refused_for_role(reply);
+    let detail = reply.json()["detail"].as_str().unwrap_or("").to_owned();
+    assert!(detail.contains(why), "{why:?} is not in {detail:?}");
+}
+
+/// The items of the first page of a list.
+fn listed(person: &Api, path: &str) -> Vec<Value> {
+    let page = person.get(path).ok();
+    page["items"].as_array().expect("items").clone()
+}
+
+/// The takeover records and the audit records of takeovers, both of which a refusal leaves
+/// as they are.
+fn written(person: &Api) -> [Vec<Value>; 2] {
+    ["/migrate/takeovers", "/audit?action=migrate."].map(|path| listed(person, path))
+}
+
+/// Asserts that the refused call `op` moves no store revision. The node writes on its own
+/// too, about every 10 s, so the call is sent until it lands between two equal revisions,
+/// which a call that writes never does.
+#[track_caller]
+fn assert_moves_no_revision(person: &Api, run: &Run, op: &str) {
+    let revision = || person.get("/migrate/takeovers").ok()["revision"].clone();
+    for _ in 0..20 {
+        let before = revision();
+        assert_refused_because(&run.call(op), NO_DHCPV4);
+        if revision() == before {
+            return;
+        }
+    }
+    panic!("a refused {op} moved the store revision each time");
+}
+
+/// The `field` of each window job in the run's view.
+fn each(jobs: &[Value], field: &str) -> Vec<Value> {
+    jobs.iter().map(|job| job[field].clone()).collect()
+}
+
+/// A dhcp role that listens for DHCPv6 only runs and reports that it serves, and gives no
+/// client of a window's scope an address: the start, the notice and the silence call are
+/// refused on such a node, each before it writes anything, and each is taken once the node
+/// has its DHCPv4 listener. The silence call is refused although Windows is proven silent, so
+/// that nothing but the gate stands between it and a commit nobody would answer for.
+#[test]
+fn a_node_that_leases_no_dhcpv4_refuses_the_start_the_notice_and_the_silence_call() {
+    let (relay, dhcpv6) = (relay_listener(), dhcpv6_listener());
+    let mut node = dns_node();
+    let mut server = start_with(&mut node, &dhcpv6);
+    let mut person = Api::new(&node);
+    let setup = person.setup(&wait_for_setup_token(&server));
+    let run = Run::bound(&person, root_of(&setup));
+    let node_id = person.get("/system/status").ok()["node"]["id"].clone();
+    let role = person.get(&format!("/nodes/{node_id}/dhcp")).ok();
+    assert_eq!(role["serving"], true, "{role}");
+    assert_refused_because(&run.call("takeover"), NO_DHCPV4);
+    assert_eq!(run.takeover(), Vec::<Value>::new());
+    assert_eq!(listed(&person, "/migrate/takeovers"), Vec::<Value>::new());
+    server.stop().assert_code(0);
+
+    // With the listener the same start is taken, and the jobs reach the silence step.
+    let mut server = start_with(&mut node, &relay);
+    run.push_paced(2);
+    run.call("takeover").expect(202);
+    run.wait_for_step(1, "running");
+    run.push_paced(3);
+    run.wait_for_step(3, "waiting");
+    server.stop().assert_code(0);
+
+    // The first notice, refused: no record, and every job still waits.
+    let mut server = start_with(&mut node, &dhcpv6);
+    run.push_paced(4);
+    assert_refused_because(&run.call("notice"), NO_DHCPV4);
+    assert_eq!(listed(&person, "/migrate/takeovers"), Vec::<Value>::new());
+    let jobs = run.wait_for_step(3, "waiting");
+    assert_eq!(each(&jobs, "row_state"), [Value::Null, Value::Null]);
+    server.stop().assert_code(0);
+
+    let mut server = start_with(&mut node, &relay);
+    run.push_paced(5);
+    run.call("notice").expect(200);
+    server.stop().assert_code(0);
+
+    // After the notice Windows is silent, which two pushes prove.
+    let mut server = start_with(&mut node, &dhcpv6);
+    run.push_paced_as(6, false);
+    run.push_paced_as(7, false);
+    let before = written(&person);
+    assert_eq!(each(&before[0], "state"), ["silencing", "silencing"]);
+    for op in ["notice", "silence"] {
+        assert_refused_because(&run.call(op), NO_DHCPV4);
+        assert_eq!(written(&person), before, "a refused {op} writes nothing");
+        assert_moves_no_revision(&person, &run, op);
+    }
+    let jobs = run.wait_for_step(3, "waiting");
+    assert_eq!(each(&jobs, "row_state"), ["silencing", "silencing"]);
+    assert_eq!(each(&jobs, "scope_enabled"), [false, false]);
+    assert_eq!(each(&jobs, "error_code"), [Value::Null, Value::Null]);
+    server.stop().assert_code(0);
+
+    // The listener is back: the same call commits the window.
+    let mut server = start_with(&mut node, &relay);
+    run.push_paced_as(8, false);
+    run.push_paced_as(9, false);
+    run.call("silence").expect(200);
+    let jobs = run.takeover();
+    assert_eq!(each(&jobs, "row_state"), ["done", "done"]);
+    assert_eq!(each(&jobs, "scope_enabled"), [true, true]);
+    server.stop().assert_code(0);
+}
+
+/// A plan without a DHCP scope has nothing that this node must serve: its start is answered,
+/// with no job, on a node without a DHCPv4 listener, where a start with a scope is refused.
+#[test]
+fn a_start_without_a_scope_is_answered_on_a_node_that_leases_no_dhcpv4() {
+    let mut node = dns_node();
+    let mut server = start_with(&mut node, "");
+    let mut person = Api::new(&node);
+    let setup = person.setup(&wait_for_setup_token(&server));
+    let mut plan = tenko_auth::testing::approval::plan();
+    plan["dhcp_servers"] = json!([]);
+    plan["scopes"] = json!([]);
+    plan["zones"] = json!(ZONES);
+    let (script, run) = approved(&person, root_of(&setup), &plan);
+    create_zones(&script);
+    let path = format!("/migrate/runs/{run}/window");
+    (person.post_unkeyed(&path, &json!({ "mirrors": [] }))).expect(204);
+
+    let started = script.send(Method::POST, &format!("/migrate/runs/{run}/takeover"), None);
+    assert_eq!(started.expect(200), json!({ "jobs": [] }));
+    server.stop().assert_code(0);
+}
+
+/// The stored modules are asked before the roles: a node without any DHCP listener whose
+/// stored choice drops the DNS module is told of the module, and of the listener only once
+/// the modules are back.
+#[test]
+fn the_stored_modules_refuse_a_start_before_the_dhcp_listener_does() {
+    let mut node = dns_node();
+    let mut server = start_with(&mut node, "");
+    let mut person = Api::new(&node);
+    let setup = person.setup(&wait_for_setup_token(&server));
+    let run = Run::bound(&person, root_of(&setup));
+    let choose = |modules: Value| {
+        (person.put("/system/modules", &json!({ "modules": modules }))).ok()["restart"].clone()
+    };
+
+    assert_eq!(choose(json!(["ipam", "dhcp", "discovery"])), "required");
+    let problem = run.call("takeover").expect(409);
+    assert_eq!(problem["code"], "migrate.takeover.running", "{problem}");
+    assert_eq!(problem["params"]["reason"], "module", "{problem}");
+    assert_eq!(run.takeover(), Vec::<Value>::new());
+
+    assert_eq!(choose(json!(["ipam", "dns", "dhcp", "discovery"])), "none");
+    assert_refused_because(&run.call("takeover"), NO_DHCPV4);
+    assert_eq!(run.takeover(), Vec::<Value>::new());
     server.stop().assert_code(0);
 }

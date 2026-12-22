@@ -183,6 +183,15 @@ pub struct DhcpStatus {
     pub lagging: Option<Lagging>,
 }
 
+impl DhcpStatus {
+    /// Whether the role gives DHCPv4 addresses: `listeners` holds its relay and direct
+    /// DHCPv4 listeners, none once it stopped. Not `serving`, which DHCPv6 listeners alone
+    /// make true; a proxy DHCP listener (`proxies`) gives boot information and no address.
+    pub fn leases_v4(&self) -> bool {
+        !self.listeners.is_empty()
+    }
+}
+
 /// Why the role decides on an image the store has left ([`DhcpStatus::lagging`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Lagging {

@@ -348,13 +348,6 @@ fn decoded<T>(read: Result<T, StoreError>) -> Result<Option<T>, StoreError> {
     }
 }
 
-/// Whether the role answers a takeover's scope, which is DHCPv4: `listeners` holds its relay
-/// and direct DHCPv4 listeners, none once it stopped. Not `serving`, which DHCPv6 listeners
-/// alone make true; a proxy DHCP listener (`proxies`) gives boot information and no address.
-fn leases_v4(status: &DhcpStatus) -> bool {
-    !status.listeners.is_empty()
-}
-
 /// The findings one newest row raises, and the delete gate's reading of it.
 #[allow(
     clippy::too_many_lines,
@@ -420,7 +413,7 @@ fn judge(
                 Role::Status(Some(status)) if !passed(status.started, ROLE_GRACE_SECS) => {
                     Tenko::NotJudged
                 }
-                Role::Status(Some(status)) if leases_v4(status) => {
+                Role::Status(Some(status)) if status.leases_v4() => {
                     // An edit is loaded within milliseconds; behind only once it is 120 s old.
                     if status.revision < revision && passed(scope.updated.at, ROLE_GRACE_SECS) {
                         Tenko::Behind
@@ -434,7 +427,7 @@ fn judge(
     };
     let off = !matches!(tenko, Tenko::Serves | Tenko::NotJudged);
     // Another Tenko scope, in any VRF, answers addresses of the scope while the role serves.
-    let others_serve = matches!(&inputs.role, Role::Status(Some(status)) if leases_v4(status))
+    let others_serve = matches!(&inputs.role, Role::Status(Some(status)) if status.leases_v4())
         && !tenko_ipam::takeover::answering(
             served,
             row.scope,

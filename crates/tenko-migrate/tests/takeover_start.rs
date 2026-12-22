@@ -23,6 +23,8 @@
 //! | 15 | the run row written before the second, third and fourth submit | start | 409 `auth.conflict` after three; the first job stays listed |
 //! | 16 | any start | each submit | `START_LOCK` is held; a second run's start after the first sees its job (`job`) |
 //! | 16b | the node's start gate refuses | start | its refusal, asked under `START_LOCK`; nothing submitted |
+//! | 16c | the start gate refuses; the plan has no scope / every scope has a job / one of two has none | start | 200 (`submitted` 0) with the window's jobs, the gate not asked; the same; its refusal, nothing submitted |
+//! | 16d | the first submit loses, so the run is read again | start | the start gate is asked once |
 //! | 17 | every scope has a job, one canceled | start again | 200 (`submitted` 0), the same jobs; none started again |
 //! | 18 | a started job | read its spec | timeout = `WAIT_SECS + ADOPT_SECS + ADOPT_WINDOW_SECS + DECIDE_SECS + SILENCE_BUDGET_MAX` |
 //! | 19 | the second submit fails (no quorum) | start, start again | the store's code; then one job per scope |
@@ -732,6 +734,69 @@ async fn the_start_gate_is_asked_under_the_start_lock_and_its_refusal_submits_no
     assert_eq!(*lock(&asked), vec![true]);
     assert_eq!(world.probe.proposals.load(Ordering::SeqCst), 0);
     assert_eq!(world.window_jobs().await, Vec::<JobId>::new());
+}
+
+/// The gate judges a start only while a scope is left to start: a plan without a scope and a
+/// window whose scopes all have a job are answered without it, also on a node that would
+/// refuse. With one scope of two left it refuses, and nothing more is submitted.
+#[tokio::test]
+async fn the_start_gate_is_asked_only_while_a_scope_is_left_to_start() {
+    for (scopes, failed, questions) in [(0, None, 0), (2, None, 0), (2, Some(2), 1)] {
+        let world = World::new(scopes, 1, all).await;
+        lock(&world.probe.fail).extend(failed);
+        let first = world.start().await;
+        assert_eq!(first.is_err(), failed.is_some(), "{first:?}");
+        let jobs = world.window_jobs().await;
+        assert_eq!(jobs.len(), usize::from(scopes) - failed.iter().count());
+        let submits = world.probe.proposals.load(Ordering::SeqCst);
+
+        let asked = Arc::new(AtomicUsize::new(0));
+        let noted = Arc::clone(&asked);
+        let gated = Arc::new(
+            MirrorService::new(world.store.clone(), Arc::clone(&world.env.service))
+                .with_start_gate(Arc::new(move |_| {
+                    noted.fetch_add(1, Ordering::SeqCst);
+                    let detail = "the node says no";
+                    Err(CodedError::new("migrate.takeover.running", 409, detail))
+                })),
+        );
+        let again = plan_start(&world.engine, &gated, &world.cx(), world.run).await;
+        if questions == 0 {
+            let again = again.expect("answered");
+            let listed: Vec<JobId> = again.jobs.iter().map(|entry| entry.job).collect();
+            assert_eq!((again.submitted, &listed), (0, &jobs), "{scopes} scopes");
+        } else {
+            assert_eq!(refusal(again).0, "migrate.takeover.running");
+        }
+        assert_eq!(asked.load(Ordering::SeqCst), questions, "{scopes} scopes");
+        assert_eq!(world.probe.proposals.load(Ordering::SeqCst), submits);
+        assert_eq!(world.window_jobs().await, jobs);
+    }
+}
+
+/// A start whose submit loses reads the run again and does not ask the gate again.
+#[tokio::test]
+async fn a_start_that_reads_the_run_again_asks_the_start_gate_once() {
+    let mut world = World::new(1, 1, all).await;
+    let asked = Arc::new(AtomicUsize::new(0));
+    let noted = Arc::clone(&asked);
+    world.service = Arc::new(
+        MirrorService::new(world.store.clone(), Arc::clone(&world.env.service))
+            .with_clock(Arc::new(Shared(world.clock.clone())))
+            .with_start_gate(Arc::new(move |_| {
+                noted.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            })),
+    );
+    world.push(0).await;
+    world.before(1, world.touch(|_| {}));
+    assert_eq!(world.start().await.expect("started").submitted, 1);
+    assert_eq!(
+        world.probe.proposals.load(Ordering::SeqCst),
+        2,
+        "the first submit lost"
+    );
+    assert_eq!(asked.load(Ordering::SeqCst), 1);
 }
 
 /// A second run's start after the first sees the first's open job.

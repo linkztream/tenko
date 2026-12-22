@@ -126,6 +126,14 @@ publishes the releases. For the stronger check, on any machine:
   (`GET /api/v1/migrate/runs/{run}`) names the DHCP window's jobs (`takeover`) and what it
   could not adopt (`skipped`): a node without them is refused in the first sitting, before
   phase 2 changes anything.
+- On that node both the DHCP and the DNS role, and a DHCPv4 listener that gives addresses: an
+  entry of `[dhcp] listen` in `tenko.toml` with an IPv4 address, `relay` or `direct`. A
+  DHCPv6 listener and a proxy DHCP listener do not count. Set it before phase 1, since it
+  needs a restart of the node: Tenko refuses the DHCP window (phase 5) without it, and no
+  earlier phase checks it. A plan without a DHCP scope needs no listener. A scope on the node's
+  own link needs `direct` on that link, unless a relay agent forwards it; every other scope needs
+  a relay agent that sends to this node. Tenko does not check that the listener reaches the
+  network, so see to it before the window (`docs/MIGRATION.md`, "Windows DHCP", step 6).
 - A machine with no Name Resolution Policy Table rule (local or from Group Policy) that sends
   the domain's names to name servers: the DNS window's check asks Tenko by address, and no
   form of the query goes around such a rule, so the script stops before any change (and
