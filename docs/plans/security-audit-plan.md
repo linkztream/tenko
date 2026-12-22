@@ -204,7 +204,7 @@ Hosted minutes cost nothing here. The cost that matters is the triage (section 4
 
 ### 4.4 What blocks
 
-As SA-Q1 decided (option b): from the first run `net.*`, `tls.*`, `unit.*`, `fuzz.*` and `web.unauth` block (deterministic, and expected to pass on today's `main`); `ad.*` is a blocking group too, but the workflow's default rows leave `ad` out for now, so it blocks a release once the defaults hold it; `web.ui_baseline` and `web.api_baseline` report until their rule files have been through two releases; `priv.*` reports until ADR 0023's packages are merged and blocks from the first release after.
+As SA-Q1 decided (option b): from the first run `net.*`, `tls.*`, `unit.*`, `fuzz.*` and `web.unauth` block (deterministic, and expected to pass on today's `main`); `ad.*` blocks from the first release after 0.0.13, whose binary passed its three rows; `web.ui_baseline` and `web.api_baseline` report until their rule files have been through two releases; `priv.*` reports until ADR 0023's packages are merged and blocks from the first release after.
 
 ### 4.5 The report
 

@@ -28,9 +28,9 @@
 # The scanners (nmap, testssl.sh and ZAP, pinned by digest in deploy/security/compose.yml)
 # run in containers that reach only the node under test, so a compromised image reads the
 # binary it tests and nothing else; the round does not pass GH_TOKEN to the scripts or the
-# containers. ZAP, which scans the web interface and the API in the web group (run last,
-# after the net, tls, unit and fuzz groups, in this same job), gets a read-only viewer
-# session and token of the throwaway node, which the round revokes at the end of the group.
+# containers. ZAP, which scans the web interface and the API in the web group (after the net,
+# tls, unit and fuzz groups, in this same job), gets a read-only viewer session and token of
+# the throwaway node, which the round revokes at the end of the group. The ad group runs last.
 # Every `uses:` is pinned to a full commit SHA with its tag in a comment, the same commits
 # ci.yml and release.yml use for the same actions.
 name: Security round
@@ -59,7 +59,7 @@ on:
         description: "Row groups to run (space separated); empty: every deterministic row"
         required: false
         type: string
-        default: "net tls unit fuzz web"
+        default: "net tls unit fuzz web ad"
   workflow_dispatch:
     inputs:
       tag:
@@ -70,7 +70,7 @@ on:
         description: "Row groups to run (space separated)"
         required: false
         type: string
-        default: "net tls unit fuzz web"
+        default: "net tls unit fuzz web ad"
       # For rehearsing the round against a throwaway node: each FAIL row's reason sentence
       # (the row's one sentence, never scanner output or evidence) is printed after its line
       # in the public log and the job summary. Off by default because findings on a release
