@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { Address, Interface } from "../../api/types";
 import type { Scope } from "../types";
-import { hasLeaseToRead, heldByReserved, hexDigits, identity6Of, identityOf, reservationRows, sameClient, sameClient6, scopeFor, stateOf } from "./model";
+import { hasLeaseToRead, heldByReserved, hexDigits, identity6Of, identityOf, ofOneTakeover, optionSpaceOf, reservationRows, sameClient, sameClient6, scopeFor, stateOf } from "./model";
 
 const VRF = "0190d1c2-0000-7000-8000-000000000001";
 const OTHER_VRF = "0190d1c2-0000-7000-8000-000000000002";
@@ -123,6 +123,38 @@ describe("the rows of a host", () => {
       ["198.51.100.7", "scope_disabled"],
       ["203.0.113.9", "no_scope"],
     ]);
+  });
+});
+
+describe("the options of an interface", () => {
+  const eth0 = iface("eth0");
+  const V4 = address("192.0.2.41", "eth0");
+  const V6 = address("2001:db8:0:10::41", "eth0");
+
+  it("takes the codes of the family its reservations have, and of both when they have both or none is known", () => {
+    expect(optionSpaceOf(eth0, [V4])).toBe("dhcp4");
+    expect(optionSpaceOf(eth0, [V6])).toBe("dhcp6");
+    expect(optionSpaceOf(eth0, [V4, V6])).toBe("both");
+    expect(optionSpaceOf(eth0, [])).toBe("both");
+  });
+
+  it("does not count an address that is deleted, reserves nothing or belongs to another interface", () => {
+    expect(optionSpaceOf(eth0, [V4, address("2001:db8:0:10::42", "eth0", {}, true)])).toBe("dhcp4");
+    expect(optionSpaceOf(eth0, [V4, address("2001:db8:0:10::43", "eth0", { status: "deprecated" })])).toBe("dhcp4");
+    expect(optionSpaceOf(eth0, [V4, address("2001:db8:0:10::44", "eth1")])).toBe("dhcp4");
+  });
+
+  it("is a takeover's when the same run made and last changed the interface", () => {
+    const by = (delegation?: string | null) => ({ at: "2025-01-01T00:00:00Z", by: { kind: "user", id: "u", session: "s", strength: "password", delegation } });
+    const made = (created: unknown, updated: unknown) => ofOneTakeover({ meta: { ...META, created, updated } } as unknown as Interface);
+    expect(made(by("run-1"), by("run-1"))).toBe(true);
+    expect(made(by("run-1"), by("run-2"))).toBe(false);
+    expect(made(by("run-1"), by())).toBe(false);
+    expect(made(by(), by("run-1"))).toBe(false);
+    expect(made(by(), by())).toBe(false);
+    expect(made(by(null), by(null))).toBe(false);
+    const system = { at: "2025-01-01T00:00:00Z", by: { kind: "system", component: "api" } };
+    expect(made(system, system)).toBe(false);
   });
 });
 

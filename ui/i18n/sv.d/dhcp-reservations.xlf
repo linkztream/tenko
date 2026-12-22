@@ -78,6 +78,14 @@
         <notes><note category="description">What a reservation imported from a Windows DHCP server is keyed by: the key that server stored.</note></notes>
         <segment><source>Windows key</source><target>Windows-nyckel</target></segment>
       </unit>
+      <unit id="dhcp.reservations.options_help">
+        <notes><note category="description">Introduction of the dialog with the DHCP options of a host's interface.</note></notes>
+        <segment><source>All reservations of this interface share these options. The options stay with the interface when a reservation ends.</source><target>Alla reservationer för gränssnittet delar dessa alternativ. Alternativen finns kvar på gränssnittet när en reservation upphör.</target></segment>
+      </unit>
+      <unit id="dhcp.reservations.options_takeover">
+        <notes><note category="description">Warning in the dialog with the DHCP options of an interface that a run of the takeover from a Windows DHCP server made and was the last to change.</note></notes>
+        <segment><source>A takeover created this interface. As long as that takeover is open, options set here stop it from rebuilding or removing a scope where the interface has an address, and from deleting the reservation.</source><target>Ett övertagande skapade gränssnittet. Så länge övertagandet är öppet hindrar alternativ som anges här att det bygger om eller tar bort ett omfång där gränssnittet har en adress, och att det tar bort reservationen.</target></segment>
+      </unit>
       <unit id="dhcp.reservations.windows_hint">
         <notes><note category="description">Hint under a Windows key on the host page: which clients it matches.</note></notes>
         <segment><source>Imported from a Windows DHCP server. It matches a client whose client identifier, without its first octet, is this value. Without a client identifier, it matches a client whose MAC address is this value.</source><target>Importerad från en Windows-DHCP-server. Den matchar en klient vars klientidentifierare utan första oktetten är detta värde. Utan klientidentifierare matchar den en klient vars MAC-adress är detta värde.</target></segment>

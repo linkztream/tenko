@@ -6,28 +6,33 @@
 // dhcp role of this server answers) and the lease on the address with its end, and a warning when
 // another client holds it. A Windows key with the active lease of its client offers to reserve by
 // the lease's own identifier instead, except while a mirror covers the scope: a takeover compares
-// the reservation with the Windows server's until the cut-over. The block loads lazily with the
+// the reservation with the Windows server's until the cut-over. Each row opens the options of its
+// interface, which all its reservations share. The block loads lazily with the
 // dhcp words; it follows the `dhcp` topic, and it hides itself for a principal who may not read
 // DHCP and where the DHCP routes are not there.
 import { A } from "@solidjs/router";
-import { createEffect, createMemo, createSignal, For, lazy, on, Show } from "solid-js";
+import { createEffect, createMemo, createResource, createSignal, For, lazy, on, Show } from "solid-js";
 import { api } from "../../api/client";
+import type { components } from "../../api/generated/schema";
 import { createLiveQuery } from "../../api/live";
+import { fetchAll } from "../../api/paginate";
 import { ApiError } from "../../api/problem";
 import type { Address, AddressRow, Host, Interface } from "../../api/types";
 import { paths } from "../../app/paths";
+import { may } from "../../auth/gate";
 import { Addr, Mac } from "../../components/Addr";
-import { ErrorNotice } from "../../components/Notice";
+import { ErrorNotice, Notice } from "../../components/Notice";
 import { formatRelative, t } from "../../i18n";
 import { listMirrors } from "../../migrate/api";
 import { mayWriteDhcp } from "../access";
 import { listScopes, type Scope } from "../api";
 import { thisNodeDhcp } from "../leases/api";
 import { colons, familyName, historyHref, holderOf, type Lease } from "../leases/model";
+import { OptionSetDialog } from "../options/OptionSetDialog";
 import { unavailable } from "../Parts";
 import { dhcpPaths } from "../paths";
 import { mayReserveIn } from "./gate";
-import { hasLeaseToRead, heldByReserved, hexDigits, reservationRows, type Identity, type ReservationRow } from "./model";
+import { hasLeaseToRead, heldByReserved, hexDigits, ofOneTakeover, optionSpaceOf, reservationRows, type Identity, type ReservationRow } from "./model";
 import "./reservations.css";
 
 // Lazy: the dialog shows this block after its save.
@@ -240,6 +245,30 @@ function LeaseCell(props: { row: ReservationRow; result: LeaseResult | undefined
   );
 }
 
+/** The options of an interface. They outlive its reservations, and the server checks the right on the interface, an IPAM one. */
+function InterfaceOptions(props: { host: Host; iface: Interface; addresses: readonly Address[]; onClose: () => void }) {
+  // The page of one address gives the block that address alone; the codes on offer follow all of the interface's.
+  const [all] = createResource(async () => (await fetchAll<components["schemas"]["Address"]>("/api/v1/addresses", { query: { host: props.host.id } })).items);
+  return (
+    <OptionSetDialog
+      owner={`host:${props.iface.id}`}
+      name={`${props.host.name} (${props.iface.name})`}
+      space={all.error ? "both" : optionSpaceOf(props.iface, [...props.addresses, ...(all.latest ?? [])])}
+      canWrite={mayWriteDhcp() && may.host(props.host)}
+      onClose={props.onClose}
+    >
+      <p class="muted" data-testid="reservation-options-help">
+        {t("dhcp.reservations.options_help")}
+      </p>
+      <Show when={ofOneTakeover(props.iface)}>
+        <Notice kind="warn" testid="reservation-options-takeover">
+          {t("dhcp.reservations.options_takeover")}
+        </Notice>
+      </Show>
+    </OptionSetDialog>
+  );
+}
+
 export default function HostReservations(props: { host: Host; interfaces: readonly Interface[]; addresses: readonly Address[] }) {
   const live = createLiveQuery<Loaded>({
     topics: ["dhcp"],
@@ -286,6 +315,7 @@ export default function HostReservations(props: { host: Host; interfaces: readon
     return row.scope && mirrored.has(row.scope.cidr) ? ("dhcp.reservations.windows_mirrored" as const) : undefined;
   };
   const [replacing, setReplacing] = createSignal<{ address: AddressRow; lease: Lease }>();
+  const [optionsOf, setOptionsOf] = createSignal<Interface>();
 
   return (
     <Show when={!hidden() && (data() !== undefined || live.value.error !== undefined)}>
@@ -314,6 +344,9 @@ export default function HostReservations(props: { host: Host; interfaces: readon
                         <th scope="col">{t("dhcp.col.scope")}</th>
                         <th scope="col">{t("dhcp.reservations.col_served")}</th>
                         <th scope="col">{t("dhcp.reservations.col_lease")}</th>
+                        <th scope="col">
+                          <span class="sr-only">{t("dhcp.optset.col.actions")}</span>
+                        </th>
                       </tr>
                     </thead>
                     <tbody>
@@ -382,6 +415,17 @@ export default function HostReservations(props: { host: Host; interfaces: readon
                                   </div>
                                 </Show>
                               </td>
+                              <td class="r">
+                                <button
+                                  type="button"
+                                  class="btn sm"
+                                  aria-label={t("dhcp.optset.title", { name: `${props.host.name} (${row.iface.name})` })}
+                                  data-testid="host-reservation-options"
+                                  onClick={() => setOptionsOf(row.iface)}
+                                >
+                                  {t("dhcp.do.options")}
+                                </button>
+                              </td>
                             </tr>
                           );
                         }}
@@ -393,6 +437,7 @@ export default function HostReservations(props: { host: Host; interfaces: readon
             </>
           )}
         </Show>
+        <Show when={optionsOf()}>{(iface) => <InterfaceOptions host={props.host} iface={iface()} addresses={props.addresses} onClose={() => setOptionsOf(undefined)} />}</Show>
         <Show when={replacing()}>{(source) => <ReserveDialog source={source()} onClose={() => setReplacing(undefined)} />}</Show>
       </section>
     </Show>

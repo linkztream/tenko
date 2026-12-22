@@ -2,14 +2,15 @@
 // role DHCP pool are made through the API; then, in the UI, a scope is created for the network, its
 // pool shows with its size, an exclusion is added (the pool shrinks by the addresses it holds), the
 // scope's option 6 is set and shows in the effective options of a MAC address with the level
-// "scope", and the server settings are saved. Swedish rendering of the scope list, the scope page
-// and the settings.
+// "scope", and the server settings are saved. The options of a shared network, an address pool, a
+// delegation pool and a reservation are set in their dialogs, and the effective options name the
+// level they come from. Swedish rendering of the scope list, the scope page and the settings.
 //
 // NO FAKES: the DHCP, IPAM and settings routes are the real server's (the e2e server runs every
-// module). Documentation values only: 192.0.2.0/24, MAC 00:00:5e:00:53:xx.
+// module). Documentation values only: 192.0.2.0/24, 2001:db8:180::/48, MAC 00:00:5e:00:53:xx.
 
-import type { Page } from "@playwright/test";
-import type { Schemas } from "./support/api";
+import type { Locator, Page } from "@playwright/test";
+import type { Api, Schemas } from "./support/api";
 import { expect, test } from "./support/fixtures";
 import { expectRendered } from "./support/i18n";
 import { cell, gridRow, withKey } from "./support/ui";
@@ -123,6 +124,63 @@ test("creates a scope for an IPAM network and sets its pool, an exclusion and an
   await page.getByTestId("field-lease-default-unit").selectOption("days");
   await page.getByTestId("dhcp-settings-save").click();
   await expect.poll(async () => (await api.get<Schemas["DhcpSettingsItem"]>("/dhcp/settings")).lease?.default_secs).toBe(172_800);
+});
+
+/** Opens the options of a grid row, sets one IPv4 or IPv6 address list, waits until the server holds it, and closes the dialog. */
+async function setOption(page: Page, api: Api, open: Locator, owner: string, code: string, address: string): Promise<void> {
+  await open.click();
+  const dialog = page.getByTestId("dialog-options");
+  await dialog.getByTestId("optset-add").selectOption(code);
+  await withKey(dialog, "optset-row", code.replace("|", ":")).getByTestId("optset-value").fill(address);
+  await dialog.getByTestId("optset-save").click();
+  await expect.poll(async () => (await api.get<Schemas["OptionSetItem"]>(`/dhcp/option-sets/${owner}`)).values.map((v) => `${v.space}|${v.code}`)).toEqual([code]);
+  await dialog.getByTestId("form-cancel").click();
+  await expect(dialog).toHaveCount(0);
+}
+
+test("sets the options of a shared network, the pools and a reservation in their dialogs", async ({ page, api, signedIn }) => {
+  void signedIn;
+  const link = (await api.post<Schemas["SharedNetworkItem"]>("/dhcp/shared-networks", { name: "office-links" })).id;
+  const { prefix, pool } = await arrangeScope(api, { ...SETUP, scope: { shared_network: link } });
+  const six = (await arrangeScope(api, { cidr: "2001:db8:180::/48", description: "Delegation" })).prefix;
+  const delegation = { first: "2001:db8:180:100::", last: "2001:db8:180:1ff:ffff:ffff:ffff:ffff" };
+  const pd = (await api.post<Schemas["WriteResponse_Range"]>(`/prefixes/${six.id}/ranges`, { ...delegation, role: "dhcp_pd_pool", delegated_len: 60 })).item!;
+  const mac = "00:00:5e:00:53:21";
+  const host = (await api.post<Schemas["WriteResponse_Host"]>("/hosts", { name: "printer.example.test", mode: "reserved", interfaces: [{ name: "eth0", mac }] })).item!;
+  const iface = (await api.get<{ items: Schemas["Interface"][] }>(`/hosts/${host.id}/interfaces`)).items[0]!;
+  await api.post("/addresses", { ip: "192.0.2.20", interface: iface.id });
+
+  const menuItem = async (grid: string, key: string) => {
+    await gridRow(page, grid, key).getByRole("button", { name: /Actions for/ }).click();
+    return page.getByTestId("row-menu").locator('[data-key="options"]');
+  };
+  await page.goto("/dhcp/shared-networks");
+  await setOption(page, api, await menuItem("dhcp-networks", "office-links"), `shared_network:${link}`, "dhcp4|42", "192.0.2.1");
+  await page.goto(`/dhcp/scopes/${prefix.id}/pools`);
+  await setOption(page, api, await menuItem("dhcp-pools", POOL_KEY), `pool:${pool.id}`, "dhcp4|42", "192.0.2.2");
+  await page.goto(`/dhcp/scopes/${six.id}/pools`);
+  await setOption(page, api, await menuItem("dhcp-pd-pools", `${delegation.first}-${delegation.last}`), `pool:${pd.id}`, "dhcp6|23", "2001:db8:180::53");
+  // The reservation: the set belongs to the interface; a person made it, so nothing is said about a takeover.
+  await page.goto("/ipam/hosts/printer.example.test");
+  const row = withKey(page.getByTestId("host-reservations"), "host-reservation", "192.0.2.20");
+  await row.getByTestId("host-reservation-options").click();
+  await expect(page.getByTestId("reservation-options-help")).toBeVisible();
+  await expect(page.getByTestId("reservation-options-takeover")).toHaveCount(0);
+  await page.getByTestId("dialog-options").getByTestId("form-cancel").click();
+  await setOption(page, api, row.getByTestId("host-reservation-options"), `host:${iface.id}`, "dhcp4|42", "192.0.2.3");
+
+  // The reservation wins for its client; every other client of the scope gets the shared network's value.
+  await page.goto(`/dhcp/scopes/${prefix.id}/options`);
+  const effective = withKey(page.getByTestId("effective-options"), "effective-option", "dhcp4:42");
+  for (const [client, level, value] of [
+    [mac, "host", "192.0.2.3"],
+    ["00:00:5e:00:53:01", "shared_network", "192.0.2.1"],
+  ] as const) {
+    await page.getByTestId("field-mac").fill(client);
+    await page.getByTestId("effective-show").click();
+    await expect(effective).toHaveAttribute("data-level", level);
+    await expect(effective).toContainText(value);
+  }
 });
 
 test.describe("in Swedish", () => {

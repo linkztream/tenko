@@ -1,8 +1,8 @@
 // The delegation pools of a DHCPv6 scope (WP9.2): the section of the pools tab below the address
 // pools (rows with the delegated length, the prefixes it holds and the prefixes bound, the empty
 // state, no section for a DHCPv4 scope), the dialog that adds one (the local checks, the request,
-// the refusals of the server under their fields), the delegated prefixes in the utilization, and
-// who may add one.
+// the refusals of the server under their fields), the options of a pool of the scope, the delegated
+// prefixes in the utilization, and who may add one.
 import { fireEvent, screen, waitFor, within } from "@solidjs/testing-library";
 import { http, HttpResponse } from "msw";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -18,7 +18,7 @@ import { setLocale } from "../../i18n";
 import { applied, noteOf, recordWrites, typeInto } from "../../ipam/testkit";
 import ScopePage from "../ScopePage";
 import { UtilizationBar } from "../UtilizationBar";
-import { cell, row, rows } from "../testkit";
+import { cell, recordIfMatch, row, rowAction, rowActions, rows } from "../testkit";
 import { checkPdDraft } from "./pdModel";
 
 beforeEach(async () => {
@@ -213,6 +213,55 @@ describe("adding a delegation pool", () => {
     expect(await axeViolations(dialog().closest("[role='dialog']") as HTMLElement)).toEqual([]);
     submit();
     expect(await axeViolations(dialog().closest("[role='dialog']") as HTMLElement)).toEqual([]);
+  });
+});
+
+describe("the options of a pool of a DHCPv6 scope", () => {
+  const LAN_POOL = "2001:db8:0:10::100-2001:db8:0:10::1ff";
+  const pools = [
+    { what: "a delegation pool", scope: DHCP_IDS.pdV6, grid: "dhcp-pd-pools", key: POOL_KEY, range: DHCP_IDS.pdV6Pool, help: /a prefix from this pool and no address/ },
+    { what: "an address pool", scope: DHCP_IDS.lanV6, grid: "dhcp-pools", key: LAN_POOL, range: DHCP_IDS.lanV6Pool, help: /an address from this pool/ },
+  ];
+  // The mock's option sets know no delegation pool as an owner, the server's do: the test answers for the owner asked.
+  beforeEach(() => {
+    const empty = { owner: { pool: DHCP_IDS.pdV6Pool }, path: `pool:${DHCP_IDS.pdV6Pool}`, level: "pool", values: [], updated: { at: "2025-01-01T00:00:00Z", by: { kind: "system", component: "api" } }, revision: 0 };
+    const mine = (owner: unknown) => decodeURIComponent(String(owner)) === empty.path;
+    server.use(
+      http.get("/api/v1/dhcp/option-sets/:owner", ({ params }) => (mine(params.owner) ? HttpResponse.json(empty) : undefined)),
+      http.put("/api/v1/dhcp/option-sets/:owner", ({ params }) => (mine(params.owner) ? HttpResponse.json(empty) : undefined)),
+    );
+  });
+
+  it.each(pools)("edits those of $what with the DHCPv6 codes", async ({ scope, grid, key, range, help }) => {
+    const writes = recordIfMatch();
+    open(scope, "pools");
+    await loaded();
+    await waitFor(() => expect(rows(grid)).toHaveLength(1));
+    await rowAction(row(grid, key), "options");
+    const dialog = await screen.findByTestId("dialog-options");
+    expect(dialog.textContent).toMatch(help);
+    const add = (await within(dialog).findByTestId("optset-add")) as HTMLSelectElement;
+    const codes = [...add.options].map((o) => o.value).filter((v) => v !== "");
+    expect(codes).toContain("dhcp6|23");
+    expect(codes.filter((v) => !v.startsWith("dhcp6|"))).toEqual([]);
+    fireEvent.change(add, { target: { value: "dhcp6|23" } });
+    fireEvent.input(within(dialog).getByTestId("optset-value"), { target: { value: "2001:db8::53" } });
+    fireEvent.click(within(dialog).getByTestId("optset-save"));
+    await waitFor(() => expect(writes()).toHaveLength(1));
+    expect(decodeURIComponent(writes()[0]!.url)).toMatch(new RegExp(`/dhcp/option-sets/pool:${range}$`));
+    expect(writes()[0]?.body).toEqual({ values: [{ space: "dhcp6", code: 23, typed: { ipv6: { values: ["2001:db8::53"] } } }] });
+  });
+
+  it("gives a viewer those of a delegation pool to read and no save", async () => {
+    await signInWithRoles(["viewer"]);
+    open(DHCP_IDS.pdV6, "pools");
+    await loaded();
+    await waitFor(() => expect(pdRows()).toHaveLength(1));
+    expect(await rowActions(row("dhcp-pd-pools", POOL_KEY))).toEqual(["options"]);
+    await rowAction(row("dhcp-pd-pools", POOL_KEY), "options");
+    const dialog = await screen.findByTestId("dialog-options");
+    await within(dialog).findByTestId("optset-empty");
+    expect(within(dialog).queryByTestId("optset-save")).toBeNull();
   });
 });
 

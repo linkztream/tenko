@@ -1,6 +1,6 @@
 // The page of one scope: the settings saved with the revision (only what changed is sent, a stale
 // revision is refused, an authoritative setting cannot be taken back), the utilization figures, the
-// pools with their DHCP settings, the exclusions with the local check of a range, the scope's
+// pools with their DHCP settings and options, the exclusions with the local check of a range, the scope's
 // options and the effective options of a client with the level of each; who sees what; Swedish.
 import { fireEvent, screen, waitFor, within } from "@solidjs/testing-library";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -173,7 +173,7 @@ describe("the pools tab", () => {
     expect(within(pool).getByTestId("pool-size").dataset.value).toBe("90");
     expect(pool.textContent).toContain("from the range");
     expect(screen.getByTestId("pools-ipam-link").getAttribute("href")).toBe("/ipam/prefixes/192.0.2.0/24");
-    expect(await rowActions(pool)).toEqual(["edit"]);
+    expect(await rowActions(pool)).toEqual(["edit", "options"]);
     expect(await axeViolations(view.container)).toEqual([]);
   });
 
@@ -199,11 +199,42 @@ describe("the pools tab", () => {
     expect(sent?.ifMatch).toBe('"0"');
     const pool = () => row("dhcp-pools", "192.0.2.100-192.0.2.199");
     await waitFor(() => expect(within(pool()).queryByText("pxe-clients")).toBeTruthy());
-    expect(await rowActions(pool())).toEqual(["edit", "clear"]);
+    expect(await rowActions(pool())).toEqual(["edit", "options", "clear"]);
 
     await rowAction(pool(), "clear");
     fireEvent.click(within(await screen.findByTestId("dialog-pool-clear")).getByTestId("confirm-ok"));
     await waitFor(() => expect(dhcpState().pools).toHaveLength(0));
+  });
+
+  it("edits the options of a pool with the DHCPv4 codes", async () => {
+    const owner = `pool:${DHCP_IDS.lanPool}`;
+    open("pools");
+    await loaded();
+    await waitFor(() => expect(rows("dhcp-pools")).toHaveLength(1));
+    await rowAction(row("dhcp-pools", "192.0.2.100-192.0.2.199"), "options");
+    const dialog = await screen.findByTestId("dialog-options");
+    expect(within(dialog).getByRole("heading").textContent).toBe("Options of 192.0.2.100 – 192.0.2.199");
+    const add = (await within(dialog).findByTestId("optset-add")) as HTMLSelectElement;
+    const codes = [...add.options].map((o) => o.value).filter((v) => v !== "");
+    expect(codes).toContain("dhcp4|3");
+    expect(codes.filter((v) => v.startsWith("dhcp6|"))).toEqual([]);
+    fireEvent.change(add, { target: { value: "dhcp4|3" } });
+    fireEvent.input(within(dialog).getByTestId("optset-value"), { target: { value: "192.0.2.1" } });
+    fireEvent.click(within(dialog).getByTestId("optset-save"));
+    await waitFor(() => expect(dhcpState().optionSets.get(owner)?.values.map((v) => v.code)).toEqual([3]));
+  });
+
+  it("gives a viewer the options of a pool to read and no save", async () => {
+    await signInWithRoles(["viewer"]);
+    open("pools");
+    await loaded();
+    await waitFor(() => expect(rows("dhcp-pools")).toHaveLength(1));
+    const pool = row("dhcp-pools", "192.0.2.100-192.0.2.199");
+    expect(await rowActions(pool)).toEqual(["options"]);
+    await rowAction(pool, "options");
+    const dialog = await screen.findByTestId("dialog-options");
+    await within(dialog).findByTestId("optset-empty");
+    expect(within(dialog).queryByTestId("optset-save")).toBeNull();
   });
 });
 

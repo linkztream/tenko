@@ -102,6 +102,20 @@ export function reservationRows(
   return { rows };
 }
 
+/** The option space whose codes the reservations of an interface use: that of the one family it has addresses of, else both. */
+export function optionSpaceOf(iface: Interface, addresses: readonly Address[]): "dhcp4" | "dhcp6" | "both" {
+  const families = new Set(reservationRows([iface], addresses, [], false).rows.map((r) => r.family));
+  if (families.size !== 1) return "both";
+  return families.has("v6") ? "dhcp6" : "dhcp4";
+}
+
+/** Whether one run of a takeover made the interface and was the last to change it: an option set on it then stops that run. */
+export function ofOneTakeover(iface: Pick<Interface, "meta">): boolean {
+  const { created, updated } = iface.meta;
+  const run = created.by.kind === "user" ? created.by.delegation : undefined;
+  return !!run && updated.by.kind === "user" && updated.by.delegation === run;
+}
+
 /** Whether the reservation is made, and served: the identity first (IPAM-18), then the scope, then the role. */
 export function stateOf(identity: Identity | undefined, scope: Scope | undefined, serving: boolean): ReservationState {
   if (!identity) return "no_identity";

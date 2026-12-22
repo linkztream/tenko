@@ -1,6 +1,6 @@
 // The shared networks of the DHCP area (/dhcp/shared-networks): scopes that share one link. A row
 // has the name, the listener interface, the scopes it holds (linked) and a description. Create, edit
-// (with the revision) and delete; a shared network that scopes name is not deleted, and the
+// (with the revision), the options in a dialog, and delete; a shared network that scopes name is not deleted, and the
 // confirmation shows the server's message.
 import { A } from "@solidjs/router";
 import { createResource, createSignal, For, Show, untrack } from "solid-js";
@@ -17,6 +17,7 @@ import { mayWriteDhcp } from "./access";
 import { createSharedNetwork, deleteSharedNetwork, listScopes, listSharedNetworks, updateSharedNetwork, type SharedNetwork } from "./api";
 import { DhcpNav } from "./DhcpNav";
 import { validDhcpName } from "./model";
+import { OptionSetDialog } from "./options/OptionSetDialog";
 import { describedBy, DhcpProblem, errorFor, Field, fieldErrors, hasField, unavailable } from "./Parts";
 import { dhcpPaths } from "./paths";
 import "./dhcp.css";
@@ -136,7 +137,7 @@ function DeleteNetworkDialog(props: { network: SharedNetwork; onClose: () => voi
 }
 
 export default function SharedNetworksPage() {
-  const [dialog, setDialog] = createSignal<{ kind: "edit"; network?: SharedNetwork } | { kind: "delete"; network: SharedNetwork } | null>(null);
+  const [dialog, setDialog] = createSignal<{ kind: "edit"; network?: SharedNetwork } | { kind: "options" | "delete"; network: SharedNetwork } | null>(null);
   const query = createLiveQuery({
     topics: ["dhcp"],
     fetch: async (signal) => {
@@ -177,6 +178,7 @@ export default function SharedNetworksPage() {
   ];
   const actions: RowAction<SharedNetwork>[] = [
     { id: "edit", label: () => t("dhcp.do.edit"), hidden: () => !mayWriteDhcp(), run: (n) => setDialog({ kind: "edit", network: n }) },
+    { id: "options", label: () => t("dhcp.do.options"), run: (n) => setDialog({ kind: "options", network: n }) },
     { id: "delete", label: () => t("dhcp.do.delete"), danger: true, hidden: () => !mayWriteDhcp(), run: (n) => setDialog({ kind: "delete", network: n }) },
   ];
 
@@ -232,6 +234,10 @@ export default function SharedNetworksPage() {
         {(d) =>
           d.kind === "edit" ? (
             <NetworkDialog network={d.network} onClose={() => close(false)} onDone={() => close(true)} />
+          ) : d.kind === "options" ? (
+            <OptionSetDialog owner={`shared_network:${d.network.id}`} name={d.network.name} space="both" canWrite={mayWriteDhcp()} onClose={() => close(false)}>
+              <p class="muted">{t("dhcp.network.options_help")}</p>
+            </OptionSetDialog>
           ) : (
             <DeleteNetworkDialog network={d.network} onClose={() => close(false)} onDone={() => close(true)} />
           )

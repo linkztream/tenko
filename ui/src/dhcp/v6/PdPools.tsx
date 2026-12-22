@@ -1,15 +1,16 @@
 // The delegation pools of a DHCPv6 scope (WP9.2): a section of the pools tab, below the address
 // pools, that lists the IPAM ranges of the role Delegation pool with the length of the prefixes they
-// hand to routers, how many prefixes that is and how many are bound, and adds one. A pool is
-// moved, changed and deleted on the page of the network in IPAM.
+// hand to routers, how many prefixes that is and how many are bound, adds one, and shows the options
+// of each in a dialog. A pool is moved, changed and deleted on the page of the network in IPAM.
 import { createSignal, Show } from "solid-js";
 import { Icon } from "../../components/Icon";
 import { DataGrid } from "../../grid/DataGrid";
-import type { Column } from "../../grid/types";
+import type { Column, RowAction } from "../../grid/types";
 import { formatDuration, formatNumber, t } from "../../i18n";
 import { may } from "../../auth/gate";
 import { mayWriteDhcp } from "../access";
 import type { Pool, Scope } from "../api";
+import { OptionSetDialog } from "../options/OptionSetDialog";
 import { PdPoolDialog } from "./PdPoolDialog";
 
 /** The lease time a delegation pool hands out with: its range's, else the scope's. */
@@ -30,6 +31,7 @@ export function PdPools(props: {
   onChanged: () => void;
 }) {
   const [adding, setAdding] = createSignal(false);
+  const [optionsOf, setOptionsOf] = createSignal<Pool>();
   const mayAdd = () => mayWriteDhcp() && may.prefix(props.scope.prefix);
   const columns: Column<Pool>[] = [
     {
@@ -80,6 +82,7 @@ export function PdPools(props: {
     },
     { id: "lease", header: () => t("dhcp.col.lease"), text: pdLease, render: (p) => <span>{pdLease(p)}</span> },
   ];
+  const actions: RowAction<Pool>[] = [{ id: "options", label: () => t("dhcp.do.options"), run: setOptionsOf }];
   return (
     <section class="dhcp-pd" aria-labelledby="dhcp-pd-title" data-testid="pd-pools">
       <div class="dhcp-section-head">
@@ -106,6 +109,7 @@ export function PdPools(props: {
           initial={props.initial}
           error={props.error}
           onRetry={props.onRetry}
+          rowActions={actions}
           empty={
             <div class="empty" data-testid="pd-pools-empty">
               <h3>{t("dhcp.pd.empty")}</h3>
@@ -114,6 +118,13 @@ export function PdPools(props: {
           }
         />
       </div>
+      <Show when={optionsOf()}>
+        {(pool) => (
+          <OptionSetDialog owner={`pool:${pool().range}`} name={`${pool().first} – ${pool().last}`} space="dhcp6" canWrite={mayWriteDhcp()} onClose={() => setOptionsOf(undefined)}>
+            <p class="muted">{t("dhcp.pd.options_help")}</p>
+          </OptionSetDialog>
+        )}
+      </Show>
       <Show when={adding()}>
         <PdPoolDialog
           scope={props.scope}

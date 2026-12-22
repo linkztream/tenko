@@ -2022,6 +2022,7 @@ export type MessageKey =
   | "dhcp.do.edit"
   | "dhcp.do.history"
   | "dhcp.do.open"
+  | "dhcp.do.options"
   | "dhcp.do.refresh"
   | "dhcp.effective.architecture"
   | "dhcp.effective.classes"
@@ -2261,6 +2262,7 @@ export type MessageKey =
   | "dhcp.network.field.interface"
   | "dhcp.network.field.interface_help"
   | "dhcp.network.field.name"
+  | "dhcp.network.options_help"
   | "dhcp.network.save"
   | "dhcp.network.saved"
   | "dhcp.network.sub"
@@ -2315,6 +2317,7 @@ export type MessageKey =
   | "dhcp.optset.routes_help"
   | "dhcp.optset.save"
   | "dhcp.optset.saved"
+  | "dhcp.optset.title"
   | "dhcp.optset.unknown"
   | "dhcp.optset.value_of"
   | "dhcp.pd.add"
@@ -2339,6 +2342,7 @@ export type MessageKey =
   | "dhcp.pd.field.last_before_first"
   | "dhcp.pd.help"
   | "dhcp.pd.note"
+  | "dhcp.pd.options_help"
   | "dhcp.pd.title"
   | "dhcp.policies.empty"
   | "dhcp.policies.empty_body"
@@ -2385,6 +2389,7 @@ export type MessageKey =
   | "dhcp.pool.lease_inherit_help"
   | "dhcp.pool.lease_range"
   | "dhcp.pool.lease_scope"
+  | "dhcp.pool.options_help"
   | "dhcp.pool.save"
   | "dhcp.pool.saved"
   | "dhcp.pool.settings"
@@ -2430,6 +2435,8 @@ export type MessageKey =
   | "dhcp.reservations.lease_failed"
   | "dhcp.reservations.lease_none"
   | "dhcp.reservations.lease_other"
+  | "dhcp.reservations.options_help"
+  | "dhcp.reservations.options_takeover"
   | "dhcp.reservations.scope_none"
   | "dhcp.reservations.scope_setup"
   | "dhcp.reservations.state_not_serving"
@@ -9183,6 +9190,7 @@ export interface MessageArgs {
   "dhcp.network.saved": { name: string | number };
   "dhcp.optset.kind_list": { kind: string | number };
   "dhcp.optset.remove": { name: string | number };
+  "dhcp.optset.title": { name: string | number };
   "dhcp.optset.unknown": { code: string | number };
   "dhcp.optset.value_of": { name: string | number };
   "dhcp.pd.created": { first: string | number; last: string | number };
@@ -12544,6 +12552,7 @@ export const messageKeys: readonly MessageKey[] = [
   "dhcp.do.edit",
   "dhcp.do.history",
   "dhcp.do.open",
+  "dhcp.do.options",
   "dhcp.do.refresh",
   "dhcp.effective.architecture",
   "dhcp.effective.classes",
@@ -12783,6 +12792,7 @@ export const messageKeys: readonly MessageKey[] = [
   "dhcp.network.field.interface",
   "dhcp.network.field.interface_help",
   "dhcp.network.field.name",
+  "dhcp.network.options_help",
   "dhcp.network.save",
   "dhcp.network.saved",
   "dhcp.network.sub",
@@ -12837,6 +12847,7 @@ export const messageKeys: readonly MessageKey[] = [
   "dhcp.optset.routes_help",
   "dhcp.optset.save",
   "dhcp.optset.saved",
+  "dhcp.optset.title",
   "dhcp.optset.unknown",
   "dhcp.optset.value_of",
   "dhcp.pd.add",
@@ -12861,6 +12872,7 @@ export const messageKeys: readonly MessageKey[] = [
   "dhcp.pd.field.last_before_first",
   "dhcp.pd.help",
   "dhcp.pd.note",
+  "dhcp.pd.options_help",
   "dhcp.pd.title",
   "dhcp.policies.empty",
   "dhcp.policies.empty_body",
@@ -12907,6 +12919,7 @@ export const messageKeys: readonly MessageKey[] = [
   "dhcp.pool.lease_inherit_help",
   "dhcp.pool.lease_range",
   "dhcp.pool.lease_scope",
+  "dhcp.pool.options_help",
   "dhcp.pool.save",
   "dhcp.pool.saved",
   "dhcp.pool.settings",
@@ -12952,6 +12965,8 @@ export const messageKeys: readonly MessageKey[] = [
   "dhcp.reservations.lease_failed",
   "dhcp.reservations.lease_none",
   "dhcp.reservations.lease_other",
+  "dhcp.reservations.options_help",
+  "dhcp.reservations.options_takeover",
   "dhcp.reservations.scope_none",
   "dhcp.reservations.scope_setup",
   "dhcp.reservations.state_not_serving",

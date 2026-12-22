@@ -109,6 +109,10 @@
       <unit id="dhcp.do.edit">
         <segment><source>Edit</source></segment>
       </unit>
+      <unit id="dhcp.do.options">
+        <notes><note category="description">Action in the menu or the row of a shared network, a pool or a reservation: open its DHCP options.</note></notes>
+        <segment><source>Options</source></segment>
+      </unit>
       <unit id="dhcp.do.delete">
         <segment><source>Delete</source></segment>
       </unit>
@@ -520,6 +524,10 @@
       <unit id="dhcp.pool.save">
         <segment><source>Save</source></segment>
       </unit>
+      <unit id="dhcp.pool.options_help">
+        <notes><note category="description">Introduction of the dialog with the DHCP options of an address pool.</note></notes>
+        <segment><source>These options go to the clients with an address from this pool and replace the same codes in the options of the scope. The options of a reservation, and in DHCPv4 those of a policy, replace them.</source></segment>
+      </unit>
       <unit id="dhcp.pool.saved">
         <segment><source>DHCP settings of {first} to {last} saved</source></segment>
       </unit>
@@ -567,6 +575,10 @@
       </unit>
       <unit id="dhcp.exclusion.deleted">
         <segment><source>Exclusion {range} deleted</source></segment>
+      </unit>
+      <unit id="dhcp.optset.title">
+        <notes><note category="description">Title of the dialog with the DHCP options of a shared network, a pool or a host's interface; {name} is its name or address range.</note></notes>
+        <segment><source>Options of {name}</source></segment>
       </unit>
       <unit id="dhcp.optset.col.code">
         <segment><source>Code</source></segment>
@@ -744,6 +756,10 @@
       </unit>
       <unit id="dhcp.example.mac_pattern">
         <segment><source>00:00:5e:00:53:*</source></segment>
+      </unit>
+      <unit id="dhcp.network.options_help">
+        <notes><note category="description">Introduction of the dialog with the DHCP options of a shared network.</note></notes>
+        <segment><source>These options go to every client in the scopes of the shared network and replace the same codes in the options of the server. The options of a scope replace them.</source></segment>
       </unit>
       <unit id="dhcp.network.sub">
         <segment><source>Scopes that share one link.</source></segment>

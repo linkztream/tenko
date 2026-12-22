@@ -106,6 +106,10 @@
         <notes><note category="description">Heading of the empty state of the delegation pools.</note></notes>
         <segment><source>No delegation pools</source><target>Inga delegeringspooler</target></segment>
       </unit>
+      <unit id="dhcp.pd.options_help">
+        <notes><note category="description">Introduction of the dialog with the DHCP options of a delegation pool.</note></notes>
+        <segment><source>These options go to a client that gets a prefix from this pool and no address, and replace the same codes in the options of the scope. When the client gets an address too, the options of the address's pool go out instead.</source><target>Dessa alternativ går till en klient som får ett prefix från poolen men ingen adress, och ersätter samma koder i omfångets alternativ. Får klienten även en adress skickas i stället alternativen för adressens pool.</target></segment>
+      </unit>
       <unit id="dhcp.pd.empty_body">
         <notes><note category="description">Text of the empty state of the delegation pools.</note></notes>
         <segment><source>Add a delegation pool so that routers on this network can be given prefixes.</source><target>Lägg till en delegeringspool så att routrar på det här nätverket kan få prefix.</target></segment>

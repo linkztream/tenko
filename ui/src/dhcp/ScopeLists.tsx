@@ -1,6 +1,6 @@
 // The pools and the exclusions of a scope. A pool is an IPAM range of role DHCP pool: it is made on
-// the prefix's page in IPAM, and here it gets what DHCP adds (the classes it admits and its lease
-// times). A DHCPv6 scope (WP9.2) lists its delegation pools, IPAM ranges of the role Delegation
+// the prefix's page in IPAM, and here it gets what DHCP adds (the classes it admits, its lease
+// times and its options). A DHCPv6 scope (WP9.2) lists its delegation pools, IPAM ranges of the role Delegation
 // pool, in a section of their own below the address pools. An exclusion is an explicit range inside the scope's network that is never leased.
 import { A } from "@solidjs/router";
 import { createResource, createSignal, For, Show, untrack } from "solid-js";
@@ -32,6 +32,7 @@ import {
 } from "./api";
 import { LeaseChoice, leaseProblem } from "./LeaseFields";
 import { checkExclusion, draftOfLease, isV6, leaseOfDraft, networkOf, rangeBits, type LeaseDraft, type LeaseField } from "./model";
+import { OptionSetDialog } from "./options/OptionSetDialog";
 import { describedBy, DhcpProblem, errorFor, Field, fieldErrors, hasField, unavailable } from "./Parts";
 import { PdPools } from "./v6/PdPools";
 import { V4Only } from "./v6/V4Only";
@@ -141,7 +142,7 @@ function poolLease(pool: Pool): string {
 }
 
 export function PoolsTab(props: { scope: Scope }) {
-  const [dialog, setDialog] = createSignal<{ kind: "edit"; pool: Pool } | { kind: "clear"; pool: Pool } | null>(null);
+  const [dialog, setDialog] = createSignal<{ kind: "edit" | "options" | "clear"; pool: Pool } | null>(null);
   const query = createLiveQuery({
     topics: ["dhcp", "ipam"],
     fetch: async (signal) => {
@@ -185,6 +186,7 @@ export function PoolsTab(props: { scope: Scope }) {
   ];
   const actions: RowAction<Pool>[] = [
     { id: "edit", label: () => t("dhcp.pool.settings"), hidden: () => !mayWriteDhcp(), run: (p) => setDialog({ kind: "edit", pool: p }) },
+    { id: "options", label: () => t("dhcp.do.options"), run: (p) => setDialog({ kind: "options", pool: p }) },
     { id: "clear", label: () => t("dhcp.pool.clear"), danger: true, hidden: (p) => !mayWriteDhcp() || !p.settings, run: (p) => setDialog({ kind: "clear", pool: p }) },
   ];
   return (
@@ -239,6 +241,16 @@ export function PoolsTab(props: { scope: Scope }) {
         {(d) =>
           d.kind === "edit" ? (
             <PoolDialog pool={d.pool} classes={classList()} v6={isV6(props.scope)} onClose={() => close(false)} onDone={() => close(true)} />
+          ) : d.kind === "options" ? (
+            <OptionSetDialog
+              owner={`pool:${d.pool.range}`}
+              name={`${d.pool.first} – ${d.pool.last}`}
+              space={isV6(props.scope) ? "dhcp6" : "dhcp4"}
+              canWrite={mayWriteDhcp()}
+              onClose={() => close(false)}
+            >
+              <p class="muted">{t("dhcp.pool.options_help")}</p>
+            </OptionSetDialog>
           ) : (
             <ClearPoolDialog pool={d.pool} onClose={() => close(false)} onDone={() => close(true)} />
           )

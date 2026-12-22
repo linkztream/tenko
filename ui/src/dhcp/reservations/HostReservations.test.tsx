@@ -6,7 +6,8 @@
 // either, and a lease held by another DUID or another MAC address. A Windows key: the hint, and the
 // replace by the lease's identifier offered, held while a mirror covers the scope or the mirrors
 // cannot be read, or absent where the principal may not reserve or the lease is not the client's.
-import { cleanup, screen, waitFor, within } from "@solidjs/testing-library";
+// The options of the interface in a dialog: its families, who may save, the word on a takeover.
+import { cleanup, fireEvent, screen, waitFor, within } from "@solidjs/testing-library";
 import { http, HttpResponse } from "msw";
 import { createSignal } from "solid-js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -23,10 +24,11 @@ import type { MirrorItem } from "../../migrate/api";
 import { axeViolations } from "../../app/testing/axe";
 import { renderRoute } from "../../app/testing/render";
 import { signInAlex } from "../../auth/account/testkit";
+import { may } from "../../auth/gate";
 import { signInWithRoles } from "../../auth/scope-testkit";
 import { setSessionForTest } from "../../auth/session";
 import { setLocale } from "../../i18n";
-import { dhcpNoService, dhcpSwitchedOff } from "../testkit";
+import { dhcpNoService, dhcpSwitchedOff, recordIfMatch } from "../testkit";
 import HostReservations from "./HostReservations";
 
 beforeEach(async () => {
@@ -39,7 +41,8 @@ afterEach(async () => {
 });
 
 const VRF = IPAM_IDS.vrf.default;
-const META = { revision: 1, tags: [], custom: {}, created: { at: "2025-01-01T00:00:00Z" }, updated: { at: "2025-01-01T00:00:00Z" } };
+const STAMPED = { at: "2025-01-01T00:00:00Z", by: { kind: "system", component: "api" } };
+const META = { revision: 1, tags: [], custom: {}, created: STAMPED, updated: STAMPED };
 const MAC = "00:00:5e:00:53:29";
 const OTHER_MAC = "00:00:5e:00:53:7f";
 
@@ -498,6 +501,15 @@ describe("a reservation keyed by a Windows key", () => {
     expect(reads()).toBe(0);
   });
 
+  it("offers the options of the interface while a mirror covers the scope, and reads no mirror for them", async () => {
+    const reads = mirrorReads();
+    seedMirror({ item: mirror });
+    const { row } = await shown([eth0()], [served()]);
+    fireEvent.click(within(row).getByTestId("host-reservation-options"));
+    expect(await within(await screen.findByTestId("dialog-options")).findByTestId("optset-save")).toBeTruthy();
+    expect(reads()).toBe(0);
+  });
+
   it("offers nothing for a key that appears until the mirrors are read", async () => {
     let release = () => {};
     const held = new Promise<void>((resolve) => (release = resolve));
@@ -515,6 +527,127 @@ describe("a reservation keyed by a Windows key", () => {
     expect(wait(rowOf("192.0.2.41"))).toBeNull();
     release();
     await waitFor(() => expect(replace(rowOf("192.0.2.41"))).not.toBeNull());
+  });
+});
+
+describe("the options of a reservation", () => {
+  const V4 = "192.0.2.41";
+  const V6 = "2001:db8:0:10::41";
+  const RUN = "0190d1c2-0000-7000-8000-00000000f001";
+  const OTHER_RUN = "0190d1c2-0000-7000-8000-00000000f002";
+  const TAKEOVER =
+    "A takeover created this interface. As long as that takeover is open, options set here stop it from rebuilding or removing a scope where the interface has an address, and from deleting the reservation.";
+  /** An interface whose stamps carry the runs of a takeover (none: a person's own session). */
+  const stamped = (created?: string, updated?: string) => {
+    const stamp = (delegation?: string) => ({ at: STAMPED.at, by: { kind: "user", id: "u", session: "s", strength: "password", ...(delegation ? { delegation } : {}) } });
+    return eth0({ meta: { ...META, created: stamp(created), updated: stamp(updated) } as unknown as Interface["meta"] });
+  };
+  /** Opens the options from the row of `ip`; `known` is what IPAM answers for the addresses of the host (null: it refuses). */
+  const openOptions = async (interfaces: Interface[], addresses: Address[], ip = V4, known: Address[] | null = addresses) => {
+    server.use(
+      http.get("/api/v1/addresses", ({ request }) =>
+        known && new URL(request.url).searchParams.get("host") === host.id ? HttpResponse.json({ items: known, next_cursor: null, revision: 1 }) : problem(400, "sys.invalid_query"),
+      ),
+    );
+    show(interfaces, addresses);
+    await loaded(addresses.length);
+    fireEvent.click(within(rowOf(ip)).getByTestId("host-reservation-options"));
+    const dialog = await screen.findByTestId("dialog-options");
+    await within(dialog).findByTestId("optset-empty");
+    return dialog;
+  };
+  const spaces = (dialog: HTMLElement) => [...new Set([...(within(dialog).getByTestId("optset-add") as HTMLSelectElement).options].map((o) => o.value.split("|")[0]).filter((s) => s !== ""))].sort();
+
+  it("edits the set of the interface and says that its reservations share it", async () => {
+    const writes = recordIfMatch();
+    const dialog = await openOptions([stamped()], [addr(V4)]);
+    expect(within(dialog).getByRole("heading").textContent).toBe("Options of thermostat-1 (eth0)");
+    expect(within(dialog).getByTestId("optset-editor").dataset.owner).toBe("host:if-1");
+    expect(within(dialog).getByTestId("reservation-options-help").textContent).toBe(
+      "All reservations of this interface share these options. The options stay with the interface when a reservation ends.",
+    );
+    expect(await axeViolations(dialog)).toEqual([]);
+    fireEvent.change(within(dialog).getByTestId("optset-add"), { target: { value: "dhcp4|3" } });
+    fireEvent.input(within(dialog).getByTestId("optset-value"), { target: { value: "192.0.2.1" } });
+    fireEvent.click(within(dialog).getByTestId("optset-save"));
+    await waitFor(() => expect(dhcpState().optionSets.get("host:if-1")?.values.map((v) => v.code)).toEqual([3]));
+    expect(writes()).toHaveLength(1);
+  });
+
+  it("offers the codes of the one family the interface has addresses of", async () => {
+    expect(spaces(await openOptions([stamped()], [addr(V4)]))).toEqual(["dhcp4"]);
+    cleanup();
+    expect(spaces(await openOptions([stamped()], [addr(V6)], V6))).toEqual(["dhcp6"]);
+  });
+
+  it("offers both families when the interface has addresses of both", async () => {
+    expect(spaces(await openOptions([stamped()], [addr(V4), addr(V6)]))).toEqual(["dhcp4", "dhcp6"]);
+  });
+
+  it("offers both families on the page of one address, which shows only its own row", async () => {
+    const dialog = await openOptions([stamped()], [addr(V4)], V4, [addr(V4), addr(V6)]);
+    await waitFor(() => expect(spaces(dialog)).toEqual(["dhcp4", "dhcp6"]));
+  });
+
+  it("offers both families when the addresses of the host cannot be read", async () => {
+    const dialog = await openOptions([stamped()], [addr(V4)], V4, null);
+    await waitFor(() => expect(spaces(dialog)).toEqual(["dhcp4", "dhcp6"]));
+  });
+
+  it("does not count the addresses of another interface", async () => {
+    const dialog = await openOptions([stamped(), eth0({ id: "if-2", name: "eth1" })], [addr(V4), addr(V6, { interface: "if-2" })]);
+    expect(spaces(dialog)).toEqual(["dhcp4"]);
+  });
+
+  it("gives a viewer the values to read and no save", async () => {
+    await signInWithRoles(["viewer"]);
+    dhcpState().optionSets.set("host:if-1", { ...dhcpState().optionSets.get("server")!, path: "host:if-1" });
+    show([stamped()], [addr(V4)]);
+    await loaded();
+    fireEvent.click(within(rowOf(V4)).getByTestId("host-reservation-options"));
+    const dialog = await screen.findByTestId("dialog-options");
+    await waitFor(() => expect(within(dialog).getAllByTestId("optset-row").map((r) => r.dataset.key)).toEqual(["dhcp4:6", "dhcp4:15"]));
+    expect(within(dialog).queryByTestId("optset-save")).toBeNull();
+  });
+
+  it("offers no save to a DHCP writer who may not write the host in IPAM", async () => {
+    const mayHost = vi.spyOn(may, "host").mockReturnValue(false);
+    const dialog = await openOptions([stamped()], [addr(V4)]);
+    expect(mayHost).toHaveBeenCalledWith(host);
+    expect(within(dialog).queryByTestId("optset-save")).toBeNull();
+  });
+
+  it("shows a refused save in the dialog", async () => {
+    server.use(http.put("/api/v1/dhcp/option-sets/:owner", () => problem(403, "auth.out_of_scope")));
+    const dialog = await openOptions([stamped()], [addr(V4)]);
+    fireEvent.click(within(dialog).getByTestId("optset-save"));
+    expect((await within(dialog).findByTestId("error-notice")).dataset.code).toBe("auth.out_of_scope");
+  });
+
+  it("writes nothing when the dialog closes without a save", async () => {
+    const writes = recordIfMatch();
+    const dialog = await openOptions([stamped()], [addr(V4)]);
+    fireEvent.change(within(dialog).getByTestId("optset-add"), { target: { value: "dhcp4|3" } });
+    fireEvent.keyDown(dialog, { key: "Escape" });
+    await waitFor(() => expect(screen.queryByTestId("dialog-options")).toBeNull());
+    expect(writes()).toHaveLength(0);
+  });
+
+  it("warns when one run of a takeover made the interface and was the last to change it", async () => {
+    const dialog = await openOptions([stamped(RUN, RUN)], [addr(V4)]);
+    expect(within(dialog).getByTestId("reservation-options-takeover").textContent).toBe(TAKEOVER);
+    // The dialog is offered all the same.
+    expect(within(dialog).getByTestId("optset-save")).toBeTruthy();
+  });
+
+  it.each([
+    ["a person made it", undefined, undefined],
+    ["a run made it and a person changed it", RUN, undefined],
+    ["a person made it and a run changed it", undefined, RUN],
+    ["two runs made and changed it", RUN, OTHER_RUN],
+  ])("says nothing about a takeover when %s", async (_, created, updated) => {
+    const dialog = await openOptions([stamped(created, updated)], [addr(V4)]);
+    expect(within(dialog).queryByTestId("reservation-options-takeover")).toBeNull();
   });
 });
 
