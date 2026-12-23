@@ -3,8 +3,10 @@
 // pools with their DHCP settings and options, the exclusions with the local check of a range, the scope's
 // options and the effective options of a client with the level of each; who sees what; Swedish.
 import { fireEvent, screen, waitFor, within } from "@solidjs/testing-library";
+import { http, HttpResponse } from "msw";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { DHCP_IDS } from "../api/mock/dhcp-model";
+import { server } from "../api/mock/node";
 import { dhcpState } from "../api/mock/routes-dhcp";
 import { axeViolations } from "../app/testing/axe";
 import { renderRoute } from "../app/testing/render";
@@ -13,7 +15,7 @@ import { signInWithRoles } from "../auth/scope-testkit";
 import { setSessionForTest } from "../auth/session";
 import { setLocale } from "../i18n";
 import ScopePage from "./ScopePage";
-import { dhcpChanges, dhcpSwitchedOff, recordIfMatch, row, rowAction, rowActions, rows } from "./testkit";
+import { dhcpChanges, dhcpNotBuilt, dhcpSwitchedOff, recordIfMatch, row, rowAction, rowActions, rows } from "./testkit";
 
 beforeEach(async () => {
   await signInAlex();
@@ -417,6 +419,50 @@ describe("the page", () => {
     renderRoute(ScopePage, { url: "/dhcp/scopes/0190d1c2-0000-7000-8000-0000000a00ff", path: "/dhcp/scopes/:prefix/:tab?" });
     const notice = await screen.findByTestId("error-notice");
     expect(notice.dataset.code).toBe("dhcp.scope.not_found");
+  });
+
+  it.each(["options", "pools"])("keeps what is typed on the %s tab, and shows the error, when a later read of the scope fails", async (tab) => {
+    const announce = dhcpChanges();
+    open(tab);
+    await loaded();
+    if (tab === "pools") {
+      await waitFor(() => expect(rows("dhcp-pools")).toHaveLength(1));
+      await rowAction(row("dhcp-pools", "192.0.2.100-192.0.2.199"), "options");
+      fireEvent.change(await screen.findByTestId("optset-add"), { target: { value: "dhcp4|3" } });
+    }
+    fireEvent.input(await screen.findByTestId("optset-value"), { target: { value: "192.0.2.77" } });
+    server.use(
+      http.get("/api/v1/dhcp/scopes/:prefix", () =>
+        HttpResponse.json({ type: "about:blank", status: 503, code: "sys.store.no_quorum", title: "Unavailable", detail: "no", params: {} }, { status: 503, headers: { "content-type": "application/problem+json" } }),
+      ),
+    );
+    announce();
+    const notice = await screen.findByTestId("error-notice");
+    expect(notice.dataset.code).toBe("sys.store.no_quorum");
+    expect(notice.compareDocumentPosition(screen.getByRole("tablist"))).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
+    const typed = () => (screen.getByTestId("optset-value") as HTMLInputElement).value;
+    expect(typed()).toBe("192.0.2.77");
+    // The next read succeeds: the notice goes and the page follows the scope again.
+    server.resetHandlers();
+    lan().description = "Read again";
+    announce();
+    await screen.findByText("Read again");
+    expect([screen.queryByTestId("error-notice"), typed()]).toEqual([null, "192.0.2.77"]);
+  });
+
+  it.each([
+    ["is deleted", () => void dhcpState().scopes.splice(0), "error-notice"],
+    ["is out of reach, with the module switched off", dhcpSwitchedOff, "dhcp-off"],
+    ["is out of reach, on a server without the service", dhcpNotBuilt, "dhcp-not-built"],
+  ])("shows no scope any more when the scope %s", async (_, change, notice) => {
+    const announce = dhcpChanges();
+    open("exclusions");
+    await loaded();
+    change();
+    announce();
+    await waitFor(() => expect(screen.queryByTestId("scope-name")).toBeNull());
+    expect(screen.getByTestId(notice)).toBeTruthy();
+    expect(screen.queryByRole("tablist")).toBeNull();
   });
 
   it("speaks Swedish", async () => {

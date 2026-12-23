@@ -5,8 +5,9 @@
 // says why. The scope follows the `dhcp` topic; a switched-off module or a server without the
 // service shows the notice.
 import { A, useNavigate, useParams } from "@solidjs/router";
-import { createSignal, For, Match, Show, Switch } from "solid-js";
+import { createMemo, createSignal, For, Match, Show, Switch } from "solid-js";
 import { createLiveQuery, latest } from "../api/live";
+import { isApiError } from "../api/problem";
 import { decodeSegment, paths } from "../app/paths";
 import { Icon } from "../components/Icon";
 import { ErrorNotice } from "../components/Notice";
@@ -57,10 +58,13 @@ export default function ScopePage() {
       return { value: scope, revision: scope.revision };
     },
   });
+  // A later read that fails takes nothing off the page, so text being typed on a tab stays; a deleted scope and a switched-off module do.
+  const gone = (err: unknown) => unavailable(err) || (isApiError(err) && err.status === 404);
+  const read = createMemo<Scope | undefined>((last) => latest(query) ?? (gone(query.value.error) ? undefined : last));
   const [saved, setSaved] = createSignal<Scope | null>(null);
   // A save answers the new scope before the event arrives; show it at once.
   const current = () => {
-    const s = latest(query);
+    const s = read();
     const k = saved();
     return k && s && k.prefix === s.prefix && k.revision >= s.revision ? k : s;
   };
@@ -118,6 +122,13 @@ export default function ScopePage() {
                 </>
               }
             />
+            <Show when={query.value.error}>
+              {(err) => (
+                <div class="page-body">
+                  <ErrorNotice error={err()} />
+                </div>
+              )}
+            </Show>
             <div class="tabs" role="tablist" aria-label={t("dhcp.scope.tabs")}>
               <For each={tabsOf(s())}>
                 {(name) => (
