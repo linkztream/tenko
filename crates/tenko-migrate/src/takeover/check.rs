@@ -60,7 +60,8 @@ use tenko_net::reverse::zone_network;
 use tenko_store::{KeyRange, ReadView, ReadViewExt};
 
 use crate::mirror::{
-    DiffAction, DiffKind, DiffRow, MirrorError, MirrorService, ScopeDiff, service::NewestLeases,
+    DiffAction, DiffKind, DiffRow, MirrorError, MirrorService, ScopeDiff, diff::Unlike,
+    service::NewestLeases,
 };
 
 /// How far a push's reading time (the source's clock) may be from its reception (Tenko's
@@ -177,18 +178,23 @@ fn unready(code: &'static str, what: &str, way: Way, params: &[(&str, String)]) 
     refuse(code, format!("{what}. {end}"), params)
 }
 
-/// What gets past the refusal of `item` of a scope's diff.
-fn way(item: &str) -> Way {
+/// What gets past the refusal of `item`.
+fn way(item: &Unlike) -> Way {
     match item {
-        "server_id" | "prefix" | "family" => Way::NewRun,
+        Unlike::ServerId | Unlike::Prefix | Unlike::Family => Way::NewRun,
         _ => Way::Hand,
     }
 }
 
 /// [`unready`] for the one `item`.
-fn unready_item(item: &str, act: &str) -> MirrorError {
+fn unready_item(item: &str, act: &str, way: Way) -> MirrorError {
     let (what, params) = (format!("{item}: {act}"), [("item", item.to_owned())]);
-    unready(codes::TAKEOVER_DIFF, &what, way(item), &params)
+    unready(codes::TAKEOVER_DIFF, &what, way, &params)
+}
+
+/// [`unready_item`] for a kind of item that is refused alone.
+fn unready_alone(item: &Unlike) -> MirrorError {
+    unready_item(&item.to_string(), act(item), way(item))
 }
 
 /// The prepare's and the takeover's rule for a scope's diff: no open loss entry and no row
@@ -210,11 +216,11 @@ fn decide(diff: &ScopeDiff) -> Option<&DiffRow> {
 
 /// The diff item Tenko's switched-off scope is refused for: one that answers as
 /// authoritative, or one wider than [`MIN_PREFIX`].
-fn scope_item(authoritative: Option<bool>, cidr: Ipv4Net) -> Option<&'static str> {
+fn scope_item(authoritative: Option<bool>, cidr: Ipv4Net) -> Option<Unlike> {
     if authoritative != Some(false) {
-        Some("authoritative")
+        Some(Unlike::Authoritative)
     } else if cidr.prefix_len() < MIN_PREFIX {
-        Some("prefix")
+        Some(Unlike::Prefix)
     } else {
         None
     }
@@ -296,7 +302,7 @@ pub fn check(view: &dyn ReadView, input: &CheckInput<'_>) -> Result<Checked, Cod
 fn checked(view: &dyn ReadView, input: &CheckInput<'_>) -> Result<Checked, MirrorError> {
     let (run, plan, now) = (input.run, input.plan, input.service.now());
     let IpNet::V4(cidr) = input.scope else {
-        return Err(unready_item("family", act("family")));
+        return Err(unready_alone(&Unlike::Family));
     };
     // The diff in this view, so its verdict and the revisions below are of one state.
     let (diff, push) = input.service.diff_in(view, input.mirror, input.scope)?;
@@ -315,7 +321,7 @@ fn checked(view: &dyn ReadView, input: &CheckInput<'_>) -> Result<Checked, Mirro
         return Err(refusal.param("item", cidr.to_string()).into());
     }
     if let Some(item) = scope_item(scope.authoritative, cidr) {
-        return Err(unready_item(item, act(item)));
+        return Err(unready_alone(&item));
     }
     let mirrors: Vec<MirrorId> = std::iter::once(diff.mirror).chain(diff.partner).collect();
     window(view, input.service, (run, plan), &mirrors)?;
@@ -418,11 +424,13 @@ fn reservations(diff: &ScopeDiff, push: &Snapshot) -> Result<(), MirrorError> {
         } else {
             "change it in Windows, on both partners, then wait for the push"
         };
-        return Err(unready_item(&row.item, act));
+        return Err(unready_item(&row.item, act, Way::Hand));
     }
     ready(diff)?;
     // Without a scope nothing is served, and no address is named in `unlike`.
-    let served = |item: &String| diff.tenko_scope.is_some() && !diff.unlike.contains(item);
+    let served = |item: &String| {
+        diff.tenko_scope.is_some() && !diff.unlike.contains(&Unlike::Reservation(item.clone()))
+    };
     let mut unwritten: Vec<&DiffRow> = (diff.rows.iter())
         .filter(|row| row.kind == DiffKind::Reservation)
         .filter(|row| match row.action {
@@ -477,55 +485,53 @@ const NEW: &str = "their rows in the scope's diff hold the client's key; make a 
 const CHANGED: &str = "the run's host, which the row in the scope's diff names, is not as Windows has it now. Where that host does not have the address, create the address on that host's interface (POST /addresses) and delete the one it had in this network; where it has the address, delete the address and that host, then make a host with this MAC address and reserve the address for it";
 
 /// Where the setting an item names is, and the act that sets it right (paths under `/api/v1`).
-fn act(item: &str) -> &'static str {
-    let is = |prefixes: &[&str]| prefixes.iter().any(|prefix| item.starts_with(prefix));
+fn act(item: &Unlike) -> &'static str {
     match item {
-        "family" => "a takeover takes no DHCPv6 scope: leave it out of the run",
-        "prefix" => "a takeover takes no network wider than a /16: leave it out of the run",
-        "authoritative" => {
+        Unlike::Family => "a takeover takes no DHCPv6 scope: leave it out of the run",
+        Unlike::Prefix => "a takeover takes no network wider than a /16: leave it out of the run",
+        Unlike::Authoritative => {
             "Tenko's scope would refuse the addresses of other networks: PATCH /dhcp/scopes/{prefix} with `authoritative` false"
         }
-        "lease_secs" => {
+        Unlike::LeaseSecs => {
             "`lease_secs` is the scope's lease time: set the default, the minimum and the maximum to Windows' one (PATCH /dhcp/scopes/{prefix})"
         }
-        "pool:lease_secs" => {
+        Unlike::PoolLeaseSecs => {
             "`pool:lease_secs` is the lease time of a pool of the scope: set all three to Windows' one (PUT /dhcp/pools/{range}), or `lease_secs` null on the range that holds it"
         }
-        "pool:classes" => {
+        Unlike::PoolClasses => {
             "`pool:classes`: a pool of the scope admits some classes only, which Windows' range does not (PUT /dhcp/pools/{range} with none)"
         }
-        "classes" => {
+        Unlike::Classes => {
             "`classes`: the scope admits some classes only, which Windows' does not (PATCH /dhcp/scopes/{prefix} with none)"
         }
-        "server_id" => {
+        Unlike::ServerId => {
             "`server_id`: the scope answers under a server identifier of its own, which cannot be cleared"
         }
-        "shared_network" => {
+        Unlike::SharedNetwork => {
             "`shared_network`: the scope is in a shared network and Windows has no superscope (PATCH /dhcp/scopes/{prefix} with the nil UUID)"
         }
-        "ddns" => {
+        Unlike::Ddns => {
             "`ddns` is the scope's DNS updates (PATCH /dhcp/scopes/{prefix} with the whole `ddns`, since a field left out falls back to its default): set each field as the scope's diff shows it for Windows, and keep `forward_zone` and `ttl`, which the diff leaves out there. Where option 15 names another zone than `forward_zone`, take `forward_zone` away or set it to that zone; where Windows writes under a DNS suffix of its own, set it to the zone of that suffix"
         }
-        "active" => {
+        Unlike::Active => {
             "`active`: Windows does not serve the scope: activate it in Windows, then wait for the push"
         }
-        "restricted" => {
+        Unlike::Restricted | Unlike::Filter(_) => {
             "`restricted`, `allow` and `deny` are the MAC filters: set each in Tenko as the scope's diff shows it for Windows"
         }
-        _ if is(&["allow ", "deny "]) => act("restricted"),
-        _ if is(&["pool ", "exclusion "]) => {
+        Unlike::Pool(_) | Unlike::Exclusion(_) => {
             "`pool` is an address range of the scope (PATCH /ranges/{id}, `first` and `last`) and `exclusion` one it leaves out (POST or DELETE /dhcp/scopes/{prefix}/exclusions): make each Windows' one"
         }
-        _ if is(&["policy:", "server:policy:"]) => {
+        Unlike::Policy(_) | Unlike::ServerPolicy(_) => {
             "`policy:<name>` is a policy of Tenko's scope and `server:policy:<name>` one of the server that serves clients otherwise than Windows did: PATCH /dhcp/policies/{id} with `enabled` false, and first give each other scope that needs a server's one a policy of its own"
         }
-        _ if is(&["pool:"]) => {
+        Unlike::PoolOption(_) => {
             "`pool:6` is option 6 of a pool, a level Windows does not have: PUT /dhcp/option-sets/pool:{range} with no values, and the value on the scope"
         }
-        _ if item.parse::<IpAddr>().is_ok() => {
+        Unlike::Reservation(_) => {
             "an address alone is a reservation Tenko does not serve to that client: PATCH /addresses/{id} with `status` active, remove the other address of its interface in the scope, or delete a smaller network inside the scope that holds the address"
         }
-        _ => {
+        Unlike::Option(_) => {
             "`scope:3` is option 3 of the scope, `server:6` option 6 of the server, `shared_network:6` of its shared network, an address before a code the option of that reservation. Set each in Tenko as the diff shows it for Windows (PUT /dhcp/option-sets/{owner}; an unknown code first POST /dhcp/option-defs), and take away one that Tenko alone gives (from the server level: set it on each other scope first)"
         }
     }
@@ -541,9 +547,11 @@ pub(crate) fn agreed(diff: &ScopeDiff, push: &Snapshot) -> Result<(), MirrorErro
     if items.is_empty() || diff.tenko_scope.is_none() {
         return Ok(());
     }
-    let shown = &items[..count.min(SHOWN)];
-    let acts: BTreeSet<&str> = items.iter().map(|item| act(item)).collect();
-    let way = items.iter().map(|item| way(item)).max();
+    let shown: Vec<String> = (items[..count.min(SHOWN)].iter())
+        .map(ToString::to_string)
+        .collect();
+    let acts: BTreeSet<&str> = items.iter().map(act).collect();
+    let way = items.iter().map(way).max();
     let what = format!(
         "Tenko would not serve {} as Windows does, {count} settings: {}. {}",
         diff.scope,
@@ -879,8 +887,11 @@ mod tests {
     #[test]
     fn a_scope_wider_than_min_prefix_is_refused() {
         let net = |len| Ipv4Net::new(Ipv4Addr::new(192, 0, 2, 0), len).expect("net");
-        assert_eq!(scope_item(Some(false), net(MIN_PREFIX - 1)), Some("prefix"));
+        assert_eq!(
+            scope_item(Some(false), net(MIN_PREFIX - 1)),
+            Some(Unlike::Prefix)
+        );
         assert_eq!(scope_item(Some(false), net(MIN_PREFIX)), None);
-        assert_eq!(scope_item(None, net(24)), Some("authoritative"));
+        assert_eq!(scope_item(None, net(24)), Some(Unlike::Authoritative));
     }
 }
