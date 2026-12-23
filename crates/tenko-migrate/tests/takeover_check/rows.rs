@@ -977,7 +977,8 @@ async fn only_the_scopes_own_policy_passes_with_a_policy_loss() {
 /// both sides are the act. When Windows updates nothing, no setting is compared.
 #[tokio::test]
 async fn a_dns_setting_that_is_not_windows_is_refused() {
-    let settings: [(&str, fn(&mut DdnsPolicy)); 5] = [
+    type Setting = (&'static str, fn(&mut DdnsPolicy));
+    let settings: [Setting; 5] = [
         ("reverse", |ddns| ddns.reverse = !ddns.reverse),
         ("conflict", |ddns| ddns.conflict = DdnsConflict::Replace),
         ("client_may_update_a", |ddns| {
@@ -1415,9 +1416,11 @@ async fn an_own_option_is_compared_by_its_octets() {
 /// pass, other ones are refused.
 #[tokio::test]
 async fn a_catalog_option_is_compared_by_its_octets() {
+    /// A code, Windows' text, the same octets, other ones.
+    type Case = (u8, &'static [&'static str], &'static [u8], &'static [u8]);
     let names = b"\x04corp\x07example\x04test\x00";
     let others = b"\x05other\x07example\x04test\x00";
-    let cases: [(u8, &[&str], &[u8], &[u8]); 8] = [
+    let cases: [Case; 8] = [
         (2, &["3600"], &[0, 0, 0x0e, 0x10], &[0, 0, 0, 0]),
         (
             6,
