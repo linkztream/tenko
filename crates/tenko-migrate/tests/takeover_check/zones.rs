@@ -115,6 +115,7 @@ async fn a_forward_zone_that_is_gone_is_refused() {
             let detail = not_primary(lab.check().await, zone);
             assert!(detail.contains("missing"), "{detail}");
             assert!(detail.contains(&gone.to_string()), "{gone}: {detail}");
+            assert!(detail.ends_with(BY_HAND), "{detail}");
             lab.put_scope(|_| {}).await;
             let result = lab.check().await;
             result.unwrap_or_else(|error| panic!("{domain:?}, {updates}: {error:?}"));
@@ -184,7 +185,9 @@ async fn an_option_15_that_is_no_domain_name_is_refused() {
         lab.domain(Some(WORDS)).await;
         lab.put_scope(unnamed).await;
         let detail = not_primary(lab.check().await, FORWARD);
+        assert!(detail.contains("missing"), "{detail}");
         assert!(detail.contains(WORDS), "{detail}");
+        assert!(detail.ends_with(BY_HAND), "{detail}");
         lab.put_scope(|_| {}).await;
         lab.check().await.expect("a forward zone that stands");
 
@@ -246,7 +249,8 @@ async fn a_reverse_zone_of_the_plan_that_tenko_lacks_is_refused() {
 
     lab.change_zone(REVERSE, |zone| zone.kind = ZoneKind::Secondary)
         .await;
-    not_primary(lab.check().await, REVERSE);
+    let detail = not_primary(lab.check().await, REVERSE);
+    assert!(detail.ends_with(BY_HAND), "the DNS window's flip: {detail}");
     lab.change_zone(REVERSE, |zone| zone.kind = ZoneKind::Primary)
         .await;
     lab.check().await.expect("flipped");
@@ -272,7 +276,7 @@ async fn a_scope_without_reverse_names_needs_no_reverse_zone() {
 }
 
 /// Row 14: a zone of the plan around the network, here of its /16, is the network's reverse
-/// zone.
+/// zone; one of another network is not.
 #[tokio::test]
 async fn a_wider_reverse_zone_of_the_plan_is_judged() {
     const WIDER: &str = "0.192.in-addr.arpa";
@@ -284,6 +288,9 @@ async fn a_wider_reverse_zone_of_the_plan_is_judged() {
     not_primary(lab.check_with(&run, &plan, None).await, WIDER);
     lab.put_zone(lab.zone(WIDER, true)).await;
     lab.check_with(&run, &plan, None).await.expect("ready");
+    plan.zones[1] = name("3.0.192.in-addr.arpa");
+    let other = lab.check_with(&run, &plan, None).await;
+    other.expect("the reverse zone of another network");
 }
 
 const WIDE: &str = "198.18.0.0/16";

@@ -502,7 +502,7 @@ fn act(item: &str) -> &'static str {
             "`pool:6` is option 6 of a pool, a level Windows does not have: PUT /dhcp/option-sets/pool:{range} with no values, and the value on the scope"
         }
         _ if item.parse::<IpAddr>().is_ok() => {
-            "an address alone is a reservation Tenko does not serve to that client: PATCH /addresses/{id} with `status` active, remove the address of a second interface that holds the client's key, or delete a smaller network inside the scope that holds the address"
+            "an address alone is a reservation Tenko does not serve to that client: PATCH /addresses/{id} with `status` active, remove the other address of its interface in the scope, or delete a smaller network inside the scope that holds the address"
         }
         _ => {
             "`scope:3` is option 3 of the scope, `server:6` option 6 of the server, `shared_network:6` of its shared network, an address before a code the option of that reservation. Set each in Tenko as the diff shows it for Windows (PUT /dhcp/option-sets/{owner}; an unknown code first POST /dhcp/option-defs), and take away one that Tenko alone gives (from the server level: set it on each other scope first)"
@@ -637,12 +637,21 @@ pub(crate) fn names<'a>(
 
     let name = domain.as_ref().and_then(|domain| domain.as_ref().ok());
     let forward = match ForwardZone::of(policy, name) {
-        ForwardZone::Id(id) => by_id(id).ok_or_else(|| Closed {
-            reason: "not_primary",
-            act: format!(
-                "(the scope's `forward_zone` {id} is missing: set it to a primary zone of Tenko, PATCH /dhcp/scopes/{{prefix}})"
-            ),
-            way: Way::Hand,
+        ForwardZone::Id(id) => by_id(id).ok_or_else(|| {
+            let zone = name.unwrap_or(&plan.domain);
+            let why = if named(zone).is_some() {
+                Closed {
+                    reason: "not_primary",
+                    act: "set it to a primary zone of Tenko, PATCH /dhcp/scopes/{prefix}"
+                        .to_owned(),
+                    way: Way::Hand,
+                }
+            } else {
+                // The zone the names belong in is gone too: its own act.
+                Closed::not_primary(plan, zone, false)
+            };
+            let act = format!("(the scope's `forward_zone` {id} is missing) {}", why.act);
+            Closed { act, ..why }
         }),
         ForwardZone::Domain(name) => {
             named(name).ok_or_else(|| Closed::not_primary(plan, name, false))
@@ -651,7 +660,10 @@ pub(crate) fn names<'a>(
             reason: "not_primary",
             act: format!(
                 "(option 15 of the scope, \"{}\", is no domain name, so the zone of its names is missing: correct it in Windows and in Tenko, or set the scope's `forward_zone`; or {UPDATES_OFF})",
-                domain.as_ref().and_then(|domain| domain.as_ref().err()).map_or("", String::as_str)
+                domain
+                    .as_ref()
+                    .and_then(|domain| domain.as_ref().err())
+                    .map_or("", String::as_str)
             ),
             way: Way::Hand,
         }),
