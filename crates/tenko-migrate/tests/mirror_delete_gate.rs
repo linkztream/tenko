@@ -44,7 +44,7 @@ use tenko_core::{
     PrefixId, Principal, RequestCtx, Revision, SessionId, TakeoverId, TenantId, Timestamp, UserId,
     VrfId,
     codec::to_cbor,
-    dhcp::{BindingState, DdnsPolicy, Scope, tables::SCOPES},
+    dhcp::{BindingState, DdnsPolicy, LeaseTimes, Scope, tables::SCOPES},
     dns::{DnsName, SerialPolicy, SoaDefaults, ZoneId, ZoneKind},
     ipam::{AllocPolicy, Meta, Prefix, PrefixRole, Stamp, Status},
     ir::{
@@ -115,6 +115,14 @@ fn scope(k: u16) -> IpNet {
 fn addr(k: u16, host: u8) -> Ipv4Addr {
     let octets = net(k).network().octets();
     Ipv4Addr::new(octets[0], octets[1], octets[2], host)
+}
+
+/// Windows' one range of scope `k`.
+fn range(k: u16) -> IrRange {
+    IrRange {
+        first: addr(k, 100).into(),
+        last: addr(k, 199).into(),
+    }
 }
 
 fn secs(at: Timestamp, secs: u64) -> Timestamp {
@@ -310,6 +318,8 @@ impl Default for Setup {
     }
 }
 
+mod as_prepared;
+
 struct Lab {
     /// Kept alive for the store and the service it installed.
     _env: TestEnv,
@@ -374,7 +384,7 @@ impl Lab {
         })
         .at(clock.now());
         let zones = ZoneService::with_direct_jobs(store.clone(), None, ZoneConfig::default());
-        zone(&zones, &run_ctx, DOMAIN).await;
+        let forward = zone(&zones, &run_ctx, DOMAIN).await;
         zone(&zones, &run_ctx, REVERSE).await;
         let mut writer = Writer::new(store.clone() as Arc<dyn Store>, zones);
         writer.clock = Arc::new(clock.clone());
@@ -413,7 +423,7 @@ impl Lab {
         if setup.paired {
             lab.pair(Some(lab.mirrors[1].0)).await;
         }
-        lab.put_scopes(&run_ctx).await;
+        lab.put_scopes(&run_ctx, forward).await;
         lab.serving().await;
         lab.write_run(&[]).await;
         lab
@@ -570,7 +580,7 @@ impl Lab {
 
     /// The scopes' prefixes in the default tenant and VRF, and Tenko's scopes, switched off
     /// and not authoritative.
-    async fn put_scopes(&mut self, by: &RequestCtx) {
+    async fn put_scopes(&mut self, by: &RequestCtx, forward: ZoneId) {
         let (tenant, vrf) = (TenantId::generate(), VrfId::generate());
         let stamp = Stamp::new(self.clock.now(), by.principal.clone());
         let mut rows = Vec::new();
@@ -593,11 +603,12 @@ impl Lab {
             let row = Scope {
                 prefix: id,
                 enabled: false,
-                lease: None,
+                lease: Some(LeaseTimes::fixed(LONG)),
                 authoritative: Some(false),
                 server_id: None,
                 ddns: DdnsPolicy {
                     enabled: true,
+                    forward_zone: Some(forward),
                     ..DdnsPolicy::default()
                 },
                 shared_network: None,
@@ -618,7 +629,8 @@ impl Lab {
             batch
                 .put_typed(&VRF_NAMES, &(tenant, default), &vrf)
                 .expect("vrf");
-            for (prefix, row) in &rows {
+            for (k, (prefix, row)) in (0..).zip(&rows) {
+                as_prepared::stage(batch, prefix.id, &[range(k)], &[], &stamp);
                 batch
                     .put_typed(&PREFIXES, &prefix.id, prefix)
                     .expect("prefix");
@@ -692,10 +704,7 @@ impl Lab {
             .map(|k| tenko_core::ir::dhcp::IrScope {
                 cidr: scope(k),
                 lease_secs: Some(LONG),
-                ranges: vec![IrRange {
-                    first: addr(k, 100).into(),
-                    last: addr(k, 199).into(),
-                }],
+                ranges: vec![range(k)],
                 exclusions: Vec::new(),
                 reservations: Vec::new(),
                 options: Vec::new(),

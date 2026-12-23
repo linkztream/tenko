@@ -15,7 +15,7 @@ use tenko_core::{
     NodeId, PrefixId, Principal, RequestCtx, Revision, SessionId, TenantId, Timestamp, UserId,
     VrfId,
     dhcp::{
-        DdnsPolicy, DhcpSettings, Filter, FilterId, FilterKind, MacPattern, OptionKind,
+        DdnsPolicy, DhcpSettings, Filter, FilterId, FilterKind, LeaseTimes, MacPattern, OptionKind,
         OptionOwner, OptionSet, OptionValue, Scope, SharedNetworkId, TrustedRelay,
         tables::{FILTERS, OPTION_SETS, SCOPES, SETTINGS},
     },
@@ -58,9 +58,15 @@ use tenko_store::{KeyRange, ReadConsistency, ReadViewExt, Store, WriteBatch};
 const SCOPE: &str = "192.0.2.0/24";
 const FIXTURE: &str = include_str!("../../tenko-core/tests/fixtures/mirror/snapshot.json");
 
+fn fixture() -> MirrorSnapshot {
+    body::decode(FIXTURE.as_bytes(), false).expect("the fixture")
+}
+
 fn name(text: &str) -> DnsName {
     DnsName::new(text).expect("a name")
 }
+
+mod as_prepared;
 
 struct Lab {
     env: TestEnv,
@@ -99,9 +105,9 @@ impl Lab {
         };
         lab.put_prefix().await;
         lab.push(1, |_| {}).await;
-        lab.put_scope(|_| {}).await;
         lab.put_zone(lab.zone("corp.example.test", true)).await;
         lab.put_zone(lab.zone("2.0.192.in-addr.arpa", true)).await;
+        lab.put_scope(|_| {}).await;
         lab
     }
 
@@ -176,6 +182,15 @@ impl Lab {
             batch
                 .put_typed(&PREFIX_CIDRS, &index, &prefix.id)
                 .expect("index");
+            let windows = &fixture().dhcp.scopes[0];
+            let stamp = &prefix.meta.created;
+            as_prepared::stage(
+                batch,
+                prefix.id,
+                &windows.ranges,
+                &windows.exclusions,
+                stamp,
+            );
         })
         .await;
     }
@@ -194,7 +209,7 @@ impl Lab {
         sequence: u64,
         change: impl FnOnce(&mut MirrorSnapshot),
     ) {
-        let mut snapshot = body::decode(FIXTURE.as_bytes(), false).expect("the fixture");
+        let mut snapshot = fixture();
         let dhcp = &mut snapshot.dhcp;
         dhcp.server_options.clear();
         dhcp.policies.clear();
@@ -274,15 +289,21 @@ impl Lab {
 
     async fn put_scope(&self, change: impl FnOnce(&mut Scope)) {
         let stamp = Stamp::new(self.env.now(), self.principal());
+        let windows = fixture().dhcp.scopes.remove(0);
+        let zones = self.zones().await.into_iter();
+        let forward = zones
+            .into_iter()
+            .find(|(_, zone, _)| zone.name == name("corp.example.test"));
         let mut scope = Scope {
             prefix: self.scope,
             enabled: false,
-            lease: None,
+            lease: windows.lease_secs.map(LeaseTimes::fixed),
             authoritative: Some(false),
             server_id: None,
             // As the prepare writes it: the fixture's Windows scope updates DNS.
             ddns: DdnsPolicy {
                 enabled: true,
+                forward_zone: forward.map(|(id, ..)| id),
                 ..DdnsPolicy::default()
             },
             shared_network: None,

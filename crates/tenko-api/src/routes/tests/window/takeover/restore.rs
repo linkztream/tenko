@@ -477,6 +477,7 @@ pub(super) async fn failed(fail: &[usize]) -> Failed {
 /// [`failed`] on `lab`.
 pub(super) async fn failed_on(lab: Lab, fail: &[usize]) -> Failed {
     wire(&lab);
+    names_on(&lab).await;
     windows_records(&lab).await;
     let before = data(&lab).await;
     lab.started().await;
@@ -557,6 +558,23 @@ impl Failed {
             assert_eq!(rolled_back_audits(&self.lab, *job).await, 1, "{job}");
         }
     }
+}
+
+/// DNS updates on for both prepared scopes, into the run's domain zone: the push says nothing
+/// of them, and the job takes over the names of a scope only where Tenko will write them.
+/// Written directly: the change is no act of the run, whose records a test reads.
+async fn names_on(lab: &Lab) {
+    use tenko_core::dhcp::tables::SCOPES;
+    let view = lab.run.view().await;
+    let by = Principal::system(tenko_core::SystemComponent::Api);
+    let mut batch = WriteBatch::new(by, Timestamp::now());
+    for prefix in &lab.prefixes {
+        let (mut scope, _) = (view.get_typed(&SCOPES, prefix).expect("read")).expect("scope");
+        scope.ddns.enabled = true;
+        scope.ddns.forward_zone = Some(lab.run.zones[0].parse().expect("a zone id"));
+        batch.put_typed(&SCOPES, prefix, &scope).expect("scope");
+    }
+    lab.run.env.store.propose(batch).await.expect("written");
 }
 
 /// Whether the plan scope `k` is held against a person's change, and why.

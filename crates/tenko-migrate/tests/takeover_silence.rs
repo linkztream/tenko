@@ -122,7 +122,7 @@ use tenko_core::{
     audit::AuditOutcome,
     codec::{from_cbor, to_cbor},
     dhcp::{
-        ClientKey, DdnsPolicy, Join, OptionOwner, OptionSet, OptionValue, Scope,
+        ClientKey, DdnsPolicy, Join, LeaseTimes, OptionOwner, OptionSet, OptionValue, Scope,
         audit::SCOPE_TAKEOVER,
         tables::{LEASES, LEASES_BY_CLIENT, OPTION_SETS, SCOPES},
     },
@@ -618,6 +618,8 @@ enum Odd {
     OtherRun,
 }
 
+mod as_prepared;
+
 struct Lab {
     env: TestEnv,
     admin: RequestCtx,
@@ -902,7 +904,7 @@ impl Lab {
         let (tenant, vrf) = (TenantId::generate(), VrfId::generate());
         let stamp = Stamp::new(self.clock.now(), by.principal.clone());
         let mut rows = Vec::new();
-        for k in 0..self.setup.scopes {
+        for (k, windows) in (0..).zip(self.windows_config().dhcp.scopes) {
             let id = PrefixId::generate();
             self.prefixes.push(id);
             let prefix = Prefix {
@@ -921,12 +923,13 @@ impl Lab {
             let scope = Scope {
                 prefix: id,
                 enabled: false,
-                lease: None,
+                lease: windows.lease_secs.map(LeaseTimes::fixed),
                 authoritative: Some(false),
                 server_id: None,
                 // As the prepare writes it: the fixture's Windows scope updates DNS.
                 ddns: DdnsPolicy {
                     enabled: true,
+                    forward_zone: Some(self.forward),
                     ..DdnsPolicy::default()
                 },
                 shared_network: None,
@@ -937,7 +940,7 @@ impl Lab {
                 created: stamp.clone(),
                 updated: stamp.clone(),
             };
-            rows.push((prefix, scope));
+            rows.push((prefix, scope, windows));
         }
         for chunk in rows.chunks(64) {
             self.write(|batch| {
@@ -948,7 +951,9 @@ impl Lab {
                 batch
                     .put_typed(&VRF_NAMES, &(tenant, default), &vrf)
                     .expect("vrf");
-                for (prefix, scope) in chunk {
+                for (prefix, scope, windows) in chunk {
+                    let exclusions = &windows.exclusions;
+                    as_prepared::stage(batch, prefix.id, &windows.ranges, exclusions, &stamp);
                     batch
                         .put_typed(&PREFIXES, &prefix.id, prefix)
                         .expect("prefix");
@@ -1064,6 +1069,18 @@ impl Lab {
         taken_at: Timestamp,
         change: impl FnOnce(&mut MirrorSnapshot),
     ) -> Decoded {
+        let mut snapshot = self.windows_config();
+        snapshot.dhcp.leases.clone_from(&self.leases);
+        snapshot.dhcp.bindings = bindings;
+        snapshot.sequence = self.sequences[m].fetch_add(1, Ordering::SeqCst) + 1;
+        snapshot.taken_at = taken_at;
+        snapshot.source.server = format!("dhcp{}.{DOMAIN}", m + 1);
+        change(&mut snapshot);
+        Decoded::of(snapshot).expect("decoded")
+    }
+
+    /// Windows' configuration, which the window binds.
+    fn windows_config(&self) -> MirrorSnapshot {
         let mut snapshot = body::decode(FIXTURE.as_bytes(), false).expect("the fixture");
         let dhcp = &mut snapshot.dhcp;
         dhcp.server_options.clear();
@@ -1087,15 +1104,9 @@ impl Lab {
                 ..template.clone()
             })
             .collect();
-        dhcp.leases.clone_from(&self.leases);
-        dhcp.bindings = bindings;
         snapshot.losses.entries.clear();
-        snapshot.sequence = self.sequences[m].fetch_add(1, Ordering::SeqCst) + 1;
-        snapshot.taken_at = taken_at;
-        snapshot.source.server = format!("dhcp{}.{DOMAIN}", m + 1);
         (self.setup.config)(&mut snapshot.dhcp);
-        change(&mut snapshot);
-        Decoded::of(snapshot).expect("decoded")
+        snapshot
     }
 
     async fn push_with(
