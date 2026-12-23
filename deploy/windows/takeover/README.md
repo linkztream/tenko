@@ -467,7 +467,7 @@ row: a refusal of the revert (`params.reason`, else the code) or a case of the f
 | the same | True | both can answer. Disable that scope now, make the `revision` check (part B) and read the table again. If it must stay on for other clients, turn the bindings off instead |
 | off, and the revert was refused because the DNS module is off (501, `modules`) | True | part B once more, since Tenko's service restarts. Then turn the module on ("A module", below), which changes nothing in who answers, and read the table again |
 | off, and their takeover reads `reverted`, or `silencing` with no job open, so that Tenko refuses to switch them on (`reverted`; `stuck`) | none True | nobody serves them, and only Windows can: part A; then part B, which first disables each of the scopes that is still on (one whose takeover reads `silencing` is off already and refuses the change) and then makes its checks; then part C, at once. Not part D |
-| the same | True | the checks of part B; step 5 on each server that is still off and through step 4; the proof of part C. For `reverted` nothing is left to do in Tenko. For `silencing` send the request of part E with `silencing` in `expect_state`: it puts back what the window changed in Tenko's data and switches no scope, and the takeover then reads `rolled_back` |
+| the same | True | the checks of part B; step 5 on each server that is still off and through step 4; the proof of part C. For `reverted` nothing is left to do in Tenko. For `silencing` send the request of part E with `silencing` in `expect_state`: it puts back what the window changed in Tenko's data and switches no scope, and the takeover then reads `rolled_back`. When the request is refused, or its job fails, with `dhcp.scope.not_found`, leave it: Windows serves, and a prefix created again does not help, since the restore needs the network's scope too, which Tenko refuses to create |
 | on | none True | part A |
 | off (`revert_failed`, `scope_off`, `not_serving`) | none True | nobody serves: part B once more and then part C if every server is through step 4, else part D |
 | off, and the revert was refused because a prefix has another network now (`renumbered`; `params.scope` is the old network) | True | the prefix must not get its old network back while its scope is on, or that scope answers it beside Windows at once. So part B once more, and in it disable the scope of that prefix too, also when its present network is none of the scopes; its clients there then get no address from Tenko, so see first who serves them. Only then `PATCH /api/v1/prefixes/{prefix}` with `{"cidr": "<the old network>"}`, and read the table again. `{prefix}` is the prefix in `job.spec.targets` of `GET /api/v1/jobs/{id}`, `{id}` being the takeover's `job`. If it cannot have that network again, or those clients have no other server: leave it, and do the second point of part E |
@@ -478,7 +478,8 @@ row: a refusal of the revert (`params.reason`, else the code) or a case of the f
 **A module.** `GET /api/v1/system/modules` shows which are on. Turn one on with `PUT` on the same
 path and the whole set, `{"modules": ["ipam", "dns", "dhcp", "discovery"]}`, or in `modules` of
 `tenko.toml` where that decides (409 `modules.pinned`). It applies when Tenko's service has
-restarted, which a service manager does at once.
+restarted: after the `PUT` a service manager does that at once, after an edit of `tenko.toml`
+restart the service yourself.
 
 **Two states no row makes safe.** Turn no binding on in them:
 
@@ -630,6 +631,10 @@ one, while Tenko serves those you have switched on: the table has a row for each
   network, and it raises no such error while it is on. A delete takes with it the scope's
   exclusions, its options, the settings of its pools and its policies. The network's prefix, its
   ranges, its addresses and reservations, and the lease records stay in Tenko.
+
+If a `dhcp shutdown` is still in place on a node, lift it now (`dhcp start`), since the node
+serves none of its networks until then; but only when every scope that part B names is disabled
+or deleted, also the others at, around or inside these.
 
 DNS goes back as ADR 0034 decides, from the controllers' current secondary copies of Tenko's
 zones, not from the exports of phase 2, which are older than the parallel period. On the PDC

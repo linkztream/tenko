@@ -970,6 +970,45 @@ async fn a_restore_without_the_scope_fails_and_the_row_stays_silencing() {
     );
 }
 
+/// A job record gone and the network without a prefix: the restore is refused with
+/// `dhcp.scope.not_found`, and a prefix created again does not let it through. The step needs
+/// the network's scope too, which the `silencing` record refuses to have created.
+#[tokio::test]
+async fn a_prefix_created_again_does_not_let_the_restore_through() {
+    use tenko_ipam::tables::{PREFIX_CIDRS, PREFIXES};
+    let failed = failed(&[0, 1]).await;
+    let (lab, lost) = (&failed.lab, failed.jobs[0]);
+    delete_record(lab, lost).await;
+    // Fabricated: the prefix and its scope deleted by hand, which Tenko refuses a person.
+    let view = lab.run.view().await;
+    let own = lab.prefixes[0];
+    let (prefix, _) = (view.get_typed(&PREFIXES, &own).expect("read")).expect("the prefix");
+    let mut batch = WriteBatch::new(Principal::system(SystemComponent::Api), Timestamp::now());
+    batch.delete_typed(&DHCP_SCOPES, &own);
+    batch.delete_typed(&PREFIXES, &own);
+    batch.delete_typed(&PREFIX_CIDRS, &(prefix.vrf, prefix.cidr));
+    lab.run.env.store.propose(batch).await.expect("commit");
+    let refused = revert(lab, lost).await;
+    refused.assert_problem(404, "dhcp.scope.not_found");
+    assert_eq!(refused.body["params"]["prefix"], SCOPES[0]);
+
+    let body = json!({ "cidr": SCOPES[0] }).to_string();
+    let created = lab.run.person("POST", "/prefixes", Some(&body)).await;
+    created.assert_status(201);
+    let id = accepted(lab, &revert(lab, lost).await).await;
+    let job = failed.drive(id).await;
+    assert_eq!(job.state, JobState::RolledBack);
+    assert_eq!(
+        job.error.as_ref().map(|error| error.code.as_ref()),
+        Some("dhcp.scope.not_found")
+    );
+    let body = json!({ "prefix": created.body["item"]["id"] }).to_string();
+    let scope = lab.run.person("POST", "/dhcp/scopes", Some(&body)).await;
+    scope.assert_problem(409, "migrate.takeover.running");
+    assert_eq!(scope.body["params"]["reason"], "silencing");
+    assert_eq!(failed.states().await, [TakeoverState::Silencing; 2]);
+}
+
 /// A window of which one rollback failed and one succeeded: the `silencing` scope is off and
 /// refuses even to be switched off, while the other one is switched on and off as any scope.
 #[tokio::test]
