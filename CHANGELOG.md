@@ -33,6 +33,7 @@ All notable changes to Tenko DDI are recorded here, one section per release, in 
 - The page of a DHCP scope keeps the scope and what is being typed on its tabs when a later read of the scope fails, and shows the error above the tabs. The page used to be replaced by the error, and an option or a field that was not saved was lost.
 - The options dialog of a shared network, a pool or a reservation stays open while its save runs. It could be closed before the answer came, and a refusal was then shown nowhere. Its button says "Cancel" instead of "Close" while the dialog holds an option that is not saved.
 - The network boot tab, the DHCPv6 tab and the "Add a boot file" dialog of a DHCP scope take no typing while their save runs, as the option editor already did. Text typed in that time was replaced by the answer of the server, or was not part of what was saved.
+- `GET /api/v1/jobs` with several open `state` values (`queued`, `running`, `waiting`, `rolling_back`), as the jobs page asks by default, reads only the jobs in those states. Before, it read every job ever run, so the answer took longer with each finished job. The answer, its order and its cursors are the same. A list with a final state beside an open one, or with no `state`, can still read through the finished jobs.
 
 ## [0.0.13] - 2026-12-22
 

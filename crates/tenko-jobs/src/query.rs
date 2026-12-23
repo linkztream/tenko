@@ -1,10 +1,13 @@
 //! Reading jobs for the API: summaries, details and filtered pages (plan section 4).
 //!
 //! Lists run newest first (job ids are UUIDv7) and page by an opaque cursor, the id of
-//! the last job of the previous page. A target filter scans `jobs.by_target`, a single
-//! state scans `jobs.by_state`, anything else scans `jobs.jobs`; remaining filters are
-//! applied while scanning, so pages stay full: the group filter and the scope of a scoped
-//! principal (IAM-01) of [`JobFilter`] too ([`list_filtered`]).
+//! the last job of the previous page. A target filter scans `jobs.by_target`; a single
+//! state, or several that are not final, scan `jobs.by_state`, so that a list of the open
+//! jobs never reads the finished ones; anything else scans `jobs.jobs`. Remaining filters
+//! are applied while scanning, so pages stay full: the group filter and the scope of a
+//! scoped principal (IAM-01) of [`JobFilter`] too ([`list_filtered`]).
+
+use std::cmp::Reverse;
 
 use serde::{Deserialize, Serialize};
 use tenko_core::{
@@ -172,8 +175,17 @@ pub(crate) fn detail(view: &dyn ReadView, id: JobId) -> Result<JobDetail, JobErr
 /// Where a list scan reads ids from.
 enum Source {
     Target(ObjectRef),
-    State(JobState),
+    States(Vec<JobState>),
     All,
+}
+
+/// The keys of `prefix` whose job id, which follows it, is older than `before`.
+fn older(prefix: &[u8], before: Option<JobId>) -> KeyRange {
+    let range = KeyRange::prefix(prefix.to_vec());
+    match before {
+        Some(id) => range.before([prefix, &encode_key(&id)].concat()),
+        None => range,
+    }
 }
 
 /// Filters of a job list beyond [`JobQuery`]: applied while scanning, before the page is
@@ -215,10 +227,18 @@ pub fn list_filtered(
         0 => DEFAULT_LIMIT,
         limit => limit.min(MAX_LIMIT),
     };
-    let source = match (&query.target, query.states.as_slice()) {
-        (Some(target), _) => Source::Target(*target),
-        (None, [state]) => Source::State(*state),
-        (None, _) => Source::All,
+    // Each state once: a request may repeat one, and every state costs a scan per page.
+    let states: Vec<JobState> = JobState::ALL
+        .into_iter()
+        .filter(|state| query.states.contains(state))
+        .collect();
+    let source = match &query.target {
+        Some(target) => Source::Target(*target),
+        None if states.is_empty() => Source::All,
+        None if states.len() == 1 || states.iter().all(|state| !state.is_terminal()) => {
+            Source::States(states)
+        }
+        None => Source::All,
     };
     let keep = |job: &Job| {
         (query.states.is_empty() || query.states.contains(&job.state))
@@ -232,48 +252,40 @@ pub fn list_filtered(
                 .is_none_or(|group| job.spec.group.as_ref() == Some(group))
             && filter.keep.is_none_or(|keep| keep(job))
     };
-    let prefix = match &source {
-        Source::Target(target) => KeyRange::prefix(encode_key(target)),
-        Source::State(state) => KeyRange::prefix(encode_key(state)),
-        Source::All => KeyRange::all(),
-    };
-    let mut range = prefix.clone();
-    if let Some(cursor) = query.cursor {
-        let mut key = match &source {
-            Source::Target(target) => encode_key(target).to_vec(),
-            Source::State(state) => encode_key(state).to_vec(),
-            Source::All => Vec::new(),
-        };
-        key.extend_from_slice(&encode_key(&cursor));
-        range = range.before(key);
-    }
-
     let mut items: Vec<JobSummary> = Vec::new();
     let mut more = false;
+    let mut before = query.cursor;
     'scan: loop {
-        let ids: Vec<(JobId, Option<Job>, Vec<u8>)> = match &source {
-            Source::Target(_) => view
-                .scan_typed(&BY_TARGET, range.clone(), PAGE, true)?
+        let ids: Vec<(JobId, Option<Job>)> = match &source {
+            Source::Target(target) => view
+                .scan_typed(&BY_TARGET, older(&encode_key(target), before), PAGE, true)?
                 .into_iter()
-                .map(|(key, (), _)| (key.1, None, BY_TARGET.key(&key).to_vec()))
+                .map(|((_, id), (), _)| (id, None))
                 .collect(),
-            Source::State(_) => view
-                .scan_typed(&BY_STATE, range.clone(), PAGE, true)?
-                .into_iter()
-                .map(|(key, (), _)| (key.1, None, BY_STATE.key(&key).to_vec()))
-                .collect(),
+            Source::States(states) => {
+                // The newest of all are among the newest of each state.
+                let mut ids = Vec::new();
+                for state in states {
+                    let range = older(&encode_key(state), before);
+                    let rows = view.scan_typed(&BY_STATE, range, PAGE, true)?;
+                    ids.extend(rows.into_iter().map(|((_, id), (), _)| (id, None)));
+                }
+                ids.sort_unstable_by_key(|(id, _)| Reverse(*id));
+                ids.truncate(PAGE);
+                ids
+            }
             Source::All => view
-                .scan_typed(&JOBS, range.clone(), PAGE, true)?
+                .scan_typed(&JOBS, older(&[], before), PAGE, true)?
                 .into_iter()
                 .map(|(id, mut job, revision)| {
                     job.revision = revision;
-                    (id, Some(job), JOBS.key(&id).to_vec())
+                    (id, Some(job))
                 })
                 .collect(),
         };
         let full = ids.len() == PAGE;
-        let last_key = ids.last().map(|(_, _, key)| key.clone());
-        for (id, job, _) in ids {
+        let last = ids.last().map(|(id, _)| *id);
+        for (id, job) in ids {
             let job = match job {
                 Some(job) => job,
                 None => match view.get_typed(&JOBS, &id)? {
@@ -293,10 +305,10 @@ pub fn list_filtered(
             }
             items.push(JobSummary::from(&job));
         }
-        match last_key {
-            Some(key) if full => range = prefix.clone().before(key),
-            _ => break,
+        if !full {
+            break;
         }
+        before = last;
     }
     let next_cursor = if more {
         items.last().map(|item| item.id)
