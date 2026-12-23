@@ -105,14 +105,18 @@ export function unseen(text: string): boolean {
 /**
  * Octets as the user typed them (`c0ff`, `c0:ff`, `0xc0ff`) to lowercase hexadecimal; null unless
  * 1 to `max` octets in groups of whole ones: `1 2` is not 12, and `fe80::` leaves octets out. An IP
- * address is not octets, also when its groups could be read as some: `10.20.30.40` is not 10203040.
+ * address is not octets, alone or in a list, also when its groups could be read as some:
+ * `10.20.30.40` is not 10203040.
  */
 export function parseHex(text: string, max = 255): string | null {
   const body = text.trim().replace(/[:.-]$/, "");
+  const address = (part: string) => {
+    const ip = parseIp(part);
+    // Eight groups of two digits, or of four, are an IPv6 address too, but they say every octet they are read as.
+    return ip !== null && (ip.version === 4 || part.split(":").some((g, _, all) => g.length !== all[0]?.length));
+  };
+  if (body.split(/\s+/).some(address)) return null;
   const groups = body.replace(/^0x/i, "").split(/\s+|[:.-]/);
-  const ip = parseIp(body);
-  // Eight groups of two digits, or of four, are an IPv6 address too, but they say every octet they are read as.
-  if (ip && (ip.version === 4 || groups.some((g) => g.length !== groups[0]?.length))) return null;
   const s = groups.join("").toLowerCase();
   return s.length <= max * 2 && groups.every((g) => /^([0-9a-f]{2})+$/i.test(g)) ? s : null;
 }

@@ -110,8 +110,8 @@ const KINDS: Readonly<Record<OptionKind, Case>> = {
   },
   binary: {
     stored: ["c0ff", ""],
-    typed: { c0ff: "c0ff", "0xC0FF": "c0ff", "c0 ff\n ee:00:": "c0ffee00", "c0.00.02.01": "c0000201" },
-    refused: { "": "hex", c0f: "hex", "c0f f00": "hex", "fe80::": "hex", "2001:0db8:10:20:30:40:50:60": "hex", "10.20.30.40": "hex", "c0::ff": "hex" },
+    typed: { c0ff: "c0ff", "0xC0FF": "c0ff", "c0 ff\n ee:00:": "c0ffee00", "c0.00.02.01": "c0000201", "00:00:5e:00:53:01 01:02:03:04:05:06:07:08": "00005e0053010102030405060708" },
+    refused: { "": "hex", c0f: "hex", "c0f f00": "hex", "fe80::": "hex", "2001:0db8:10:20:30:40:50:60": "hex", "10.20.30.40": "hex", "10.20.30.40\n10.20.30.41": "hex", "c0::ff": "hex" },
     value: (text) => text.trim().toLowerCase().replace(/^0x/, "").replace(/[\s:.-]/g, ""),
   },
   empty: { stored: [""], typed: { "": "" }, refused: {}, value: () => "" },

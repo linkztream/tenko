@@ -17,11 +17,13 @@ export { cell, loaded, recordWrites, row, rowAction, rowActions, rows, type Sent
 /**
  * Texts that no field reads as octets. A separator stands inside an octet: single digits, a MAC
  * address without all or some of its leading zeros, three digits per group, a cut octet. Or the text
- * is an IP address, also one whose groups are whole octets when they are read as hexadecimal.
+ * is an IP address or a list of them, also one whose groups are whole octets when they are read as
+ * hexadecimal, or an address stands beside octets.
  */
 export const CUT_OCTETS = [
   ...["1 2", "0x1 2", "0:1:2:3:4:5", "0-1-2-3", "0:0:5e:0:53:1", "00:0:5e:0:53:01", "001.122.334.455", "c0f f00"],
   ...["192.0.2.1", "10.20.30.40", "fe80::", "fd12:3456:789a::10", "2001:0db8:10:20:30:40:50:60"],
+  ...["10.20.30.40 10.20.30.41", "2001:0db8:10:20:30:40:50:60 2001:0db8:10:20:30:40:50:61", "c0ff 10.20.30.40", "10.20.30.40. c0ff"],
 ] as const;
 
 export interface SentWrite {
