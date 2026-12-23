@@ -1,6 +1,7 @@
 // A DHCP field sends what it shows: the stored octets while its text is the one they were shown as,
 // else exactly what the text says, else nothing, and the field names the fault. First every kind of
-// option value (`fieldOf`, `valueOf`), then every page with a text the server stores as it is typed.
+// option value (`fieldOf`, `valueOf`), then every page with a text the server stores as it is typed:
+// the last test reads the sources and fails for a file that sends such a text and has no row here.
 import { fireEvent, screen, waitFor, within } from "@solidjs/testing-library";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { DHCP_IDS, decodeData, encodeData } from "../api/mock/dhcp-model";
@@ -401,5 +402,33 @@ describe("a text the page shows with a space in it", () => {
     save();
     await waitFor(() => expect(writes()).toHaveLength(1));
     expect(writes()[0]?.body).toEqual({ v6: { rapid_commit: true, preferred_secs: 600, interface_id: "ge-0/0/1 " } });
+  });
+});
+
+/** The functions of `api.ts` whose body can hold an option value, a match, an Interface-Id or a vendor class. */
+const WRITERS = /\b(putOptionSet|(create|update)(Scope|Class|Policy|OptionDef))\b/;
+
+/** Every source file that names a writer, with the rows above that type in its fields. */
+const WRITING: Readonly<Record<string, readonly string[]>> = {
+  "dhcp/options/OptionSetEditor.tsx": ["the option editor"],
+  "dhcp/boot/ScopeBoot.tsx": ["the boot tab"],
+  "dhcp/boot/AddBootDialog.tsx": ["the boot file dialog"],
+  "dhcp/v6/ScopeV6.tsx": ["the Interface-Id"],
+  "dhcp/options/OptionsPage.tsx": ["the vendor class of a definition"],
+  "dhcp/classes/ClassesPage.tsx": ["a class"],
+  "dhcp/policies/PoliciesPage.tsx": ["a policy"],
+  // These send a description, numbers, choices, DDNS names and checked addresses, and no such text.
+  "dhcp/ScopeDialogs.tsx": [],
+  "dhcp/ScopeSettings.tsx": [],
+  "dhcp/ddns/ScopeDdns.tsx": [],
+  "setup/dhcp.ts": [],
+};
+
+describe("the pages of this file", () => {
+  it("are all the sources that send a text the server stores as it is typed", () => {
+    const sources = import.meta.glob<string>(["../**/*.{ts,tsx}", "!../**/*.test.{ts,tsx}", "!../api/{mock,generated}/**", "!./api.ts"], { query: "?raw", import: "default", eager: true });
+    const writing = Object.entries(sources).filter(([, text]) => WRITERS.test(text)).map(([path]) => path.replace(/^\.\//, "dhcp/").replace(/^\.\.\//, ""));
+    expect(writing.sort()).toEqual(Object.keys(WRITING).sort());
+    expect(Object.values(WRITING).flat().sort()).toEqual([...Object.keys(REFUSING), ...Object.keys(MATCHING)].sort());
   });
 });
