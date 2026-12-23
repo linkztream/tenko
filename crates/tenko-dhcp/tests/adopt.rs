@@ -1040,7 +1040,30 @@ async fn each_row_kind_carries_its_ddns_fields() {
         lab.lease(67, 7, 0, 600),
         lab.lease(68, 8, 0, 600),
         lab.lease(20, 9, 0, 600),
+        lab.lease(69, 10, 0, 600),
     ];
+    // A host without a fixed address: the pool still leases .69, which IPAM names.
+    let laptop = InterfaceId::generate();
+    let commands = vec![
+        IpamCommand::CreateHost(HostInput {
+            id: Some(HostId::generate()),
+            tenant: None,
+            name: "laptop".parse().expect("name"),
+            mode: Some(AssignmentMode::Dynamic),
+            lock: None,
+            site: None,
+            interfaces: vec![nic(laptop, "eth0", Some(MacAddr::new(mac(10))), None)],
+            tags: BTreeSet::new(),
+            custom: BTreeMap::new(),
+            description: None,
+        }),
+        address(ip(69), Some(laptop), Some("laptop.example.test")),
+    ];
+    IpamService::with_direct_jobs(Arc::clone(&lab.store))
+        .expect("ipam")
+        .execute(&commands, &person(), &PlanOptions::default())
+        .await
+        .expect("the dynamic host");
     let push = lab.push(lab.mirror, 7, lab.now, 0, leases);
     let adoption = (lab
         .adopt_at(&[push], &names, &records, &BTreeSet::new())
@@ -1078,12 +1101,17 @@ async fn each_row_kind_carries_its_ddns_fields() {
         (plain.ddns_policy, plain.ddns),
         (None, DdnsState::default())
     );
-    // IPAM names .20 by address: DDNS off, the lease adopted, the name listed.
-    let ipam = lab.row(20).await.expect("adopted");
+    // IPAM names .69 by address: DDNS off, the lease adopted, the name listed.
+    let ipam = lab.row(69).await.expect("adopted");
     assert_eq!(ipam.ddns_policy.map(|policy| policy.enabled), Some(false));
+    // The engine would refuse a renewal at .20, outside the pool.
+    assert_eq!(lab.row(20).await, None);
     assert_eq!(
         codes(&adoption),
-        [("192.0.2.20".to_owned(), skip::IPAM_NAME.to_owned())]
+        [
+            ("192.0.2.20".to_owned(), skip::OUTSIDE_POOL.to_owned()),
+            ("192.0.2.69".to_owned(), skip::IPAM_NAME.to_owned()),
+        ]
     );
     assert_eq!(
         (
