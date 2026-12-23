@@ -47242,7 +47242,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
-            /** @description The notice's refusals, each unchanged: this node would not serve the window (`migrate.takeover.running`, `params.reason` `module`, `update` or `role`, as for the start); a job not waiting at its silence step, or a scope or zone changed since step 1 (`migrate.takeover.state`, `params.reason`); a newest push without bindings or with none on (`migrate.takeover.no_final_push`); a budget too short or unknown, or a commit that could exceed the store's batch limit (`migrate.takeover.budget`, `params.reason` `lease`, `unknown`, `job` or `size`); step 1's rules for the window, the diff and the zones the clients' names go to (their codes, `migrate.takeover.diff` and `migrate.takeover.zone` among them) */
+            /** @description The notice's refusals, each unchanged: this node would not serve the window (`migrate.takeover.running`, `params.reason` `module`, `update` or `role`, as for the start); a job not waiting at its silence step, or a scope, a zone or whether Tenko writes the scope's names changed since step 1 (`migrate.takeover.state`, `params.reason`); a newest push without bindings or with none on (`migrate.takeover.no_final_push`); a budget too short or unknown, or a commit that could exceed the store's batch limit (`migrate.takeover.budget`, `params.reason` `lease`, `unknown`, `job` or `size`); step 1's rules for the window, the diff and the zones the clients' names go to (their codes, `migrate.takeover.diff` and `migrate.takeover.zone` among them) */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -47543,7 +47543,7 @@ export interface operations {
                     "application/json": components["schemas"]["WindowStarted"];
                 };
             };
-            /** @description Jobs were started; every job of the window. A job whose check refuses the scope fails before anything is written: the run's view shows the code, and `GET /jobs/{id}` the text and the params: `migrate.takeover.diff` (`params.item`, the first 20, and `params.count`) while a reservation is not written, or while an option, a MAC filter or the DDNS settings would make Tenko serve a client otherwise than Windows does; `migrate.takeover.zone` (`params.zone`, `params.reason` `not_primary` or `no_dhcp_updates`) while a zone the clients' names go to takes no DHCP updates */
+            /** @description Jobs were started; every job of the window. A job whose check refuses the scope fails before anything is written: the run's view shows the code, and `GET /jobs/{id}` the text and the params: `migrate.takeover.diff` (`params.item`, the first 20, and `params.count`) while a reservation is not written, or while an option, a range, a lease time, a policy, a MAC filter or the DDNS settings would make Tenko serve a client otherwise than Windows does; `migrate.takeover.zone` (`params.zone`, `params.reason` `not_primary`, `not_flipped` or `no_dhcp_updates`) while a zone the clients' names go to is missing, not primary or takes no DHCP updates. The text says what to do and whether the same window or a new run goes on */
             202: {
                 headers: {
                     [name: string]: unknown;
