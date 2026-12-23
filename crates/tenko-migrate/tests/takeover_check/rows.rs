@@ -15,7 +15,7 @@
 //! | 5 | a code Windows gives reaches the client otherwise | `scope:1`, `192.0.2.10:6` | the same value; a managed code passes |
 //! | 6 | a code only Tenko gives, in the scope's or the reservation's own set, or 3, 108, 121, 249, 15 from above | `scope:42`, `server:121`, `shared_network:15` | taken away; other codes from above pass |
 //! | 7 | a policy that serves its clients otherwise | `policy:<name>`, `server:policy:<name>` | switched off; the scope's own passes with a policy loss |
-//! | 8 | Windows updates DNS with another setting, or under a suffix Tenko does not know | `ddns` | the same settings; a forward zone |
+//! | 8 | Windows updates DNS with another setting, under a suffix Tenko does not know, or under another domain than the scope's forward zone | `ddns` | the same settings; the forward zone of that suffix; none, or option 15's zone |
 //! | 9 | the scope is active on neither server | `active` | activated; active on the partner alone passes |
 //! | 10 | Windows' reservation is not served at its address | `192.0.2.10` | the address active, and the interface with that one address |
 //! | E | the endings of the texts, one item that needs a new run among others | — | — |
@@ -44,6 +44,9 @@ pub(super) const NEW_RUN: &str = "Run the script with -Reverse to the run's star
 
 /// The fixture's lease time.
 const LONG: u32 = 691_200;
+
+/// A domain that is not the run's.
+pub(super) const OTHER: &str = "other.example.test";
 
 /// The server's Tenko level, and the shared network's.
 const SERVER: &str = "server";
@@ -1122,6 +1125,76 @@ async fn a_dns_suffix_windows_uses_needs_a_forward_zone() {
     by_hand(lab.check_pair(partner).await, &["ddns"]);
     lab.put_scope(|_| {}).await;
     lab.check_pair(partner).await.expect("a forward zone");
+}
+
+/// Row 8 (c): while Windows updates DNS, it writes the names under its option 15, the scope's
+/// over the server's, and Tenko under the scope's forward zone. Another zone there is refused
+/// until the scope names none, or names option 15's zone; the case of the letters is nothing.
+#[tokio::test]
+async fn a_forward_zone_other_than_windows_domain_is_refused() {
+    let lab = Lab::new().await;
+    let (forward, ..) = lab.zone_named(FORWARD).await;
+    let other = lab.put_zone(lab.zone(OTHER, false)).await;
+    let domain = |text: &str| vec![OptionValue::v4(15, text.as_bytes().to_vec())];
+    // Windows' domain of the server and of the scope, its zone, and another one.
+    let cases = [
+        (Some(FORWARD), None, forward, other),
+        (None, Some("Corp.Example.Test"), forward, other),
+        (Some(FORWARD), Some(OTHER), other, forward),
+    ];
+    for ((server, scope, right, wrong), sequence) in cases.into_iter().zip(2..) {
+        lab.push(sequence, |snapshot| {
+            let given = |text: Option<&str>| text.map(|text| option(15, &[text]));
+            snapshot.dhcp.server_options = given(server).into_iter().collect();
+            snapshot.dhcp.scopes[0].options = given(scope).into_iter().collect();
+        })
+        .await;
+        lab.set(OptionOwner::Server, server.map(domain).unwrap_or_default())
+            .await;
+        lab.scope_set(scope.map(domain).unwrap_or_default()).await;
+        lab.put_scope(|scope| scope.ddns.forward_zone = Some(wrong))
+            .await;
+        let detail = by_hand(lab.check().await, &["ddns"]);
+        assert!(detail.contains("take `forward_zone` away"), "{detail}");
+        for named in [None, Some(right)] {
+            lab.put_scope(|scope| scope.ddns.forward_zone = named).await;
+            let result = lab.check().await;
+            result.unwrap_or_else(|error| panic!("{server:?} {scope:?} {named:?}: {error:?}"));
+        }
+    }
+}
+
+/// Row 8 (c) says nothing where the push does not tell the zone of Windows' names: no option
+/// 15, one that is no domain name, or a DNS suffix of its own; nor where Windows writes none.
+#[tokio::test]
+async fn a_forward_zone_is_not_compared_with_a_domain_windows_does_not_use() {
+    let lab = Lab::new().await;
+    let other = lab.put_zone(lab.zone(OTHER, false)).await;
+    lab.put_scope(|scope| scope.ddns.forward_zone = Some(other))
+        .await;
+    lab.check().await.expect("no option 15");
+    let cases = [
+        ("two names", true, false),
+        (FORWARD, false, false),
+        (FORWARD, true, true),
+    ];
+    for ((domain, updates, suffix), sequence) in cases.into_iter().zip(2..) {
+        lab.push(sequence, |snapshot| {
+            let scope = &mut snapshot.dhcp.scopes[0];
+            scope.options = vec![option(15, &[domain])];
+            scope.ddns.as_mut().expect("the fixture's").enabled = updates;
+            let suffix = suffix.then(|| loss(losses::DDNS_SUFFIX, "192.0.2.0"));
+            snapshot.losses.entries.extend(suffix);
+        })
+        .await;
+        lab.scope_set(vec![OptionValue::v4(15, domain.as_bytes().to_vec())])
+            .await;
+        if suffix {
+            lab.acknowledge(lab.mirror).await;
+        }
+        let result = lab.check().await;
+        result.unwrap_or_else(|error| panic!("{domain} {updates} {suffix}: {error:?}"));
+    }
 }
 
 // ---------------------------------------------------------------------------------------

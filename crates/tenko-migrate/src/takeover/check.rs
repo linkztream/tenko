@@ -11,7 +11,7 @@
 //! | a reservation row to create or update (the prepare has not written it) | `migrate.takeover.diff` (the count and the first 20 addresses) |
 //! | an option a client of the scope gets with another value from Tenko than from Windows, or from one side alone, each client's most specific level winning; not a value Tenko holds and cannot compare (octets, routes), whose row stays, nor one that only Tenko's server or shared network gives, unless it routes (3, 108, 121, 249) or chooses the zone of the names (15) | `migrate.takeover.diff` (the count and the first 20 items, as `scope:3`, `server:6`, `192.0.2.10:3`) |
 //! | a filter row: the scope restricted on one side alone, an entry to deny, and on a restricted scope an entry to allow | the same (`restricted`, `deny 00:00:5e:00:53:20`) |
-//! | DDNS settings other than Windows' while Windows updates DNS for the scope, or no `forward_zone` where it writes under a suffix of its own | the same (`ddns`) |
+//! | DDNS settings other than Windows' while Windows updates DNS for the scope, no `forward_zone` where it writes under a suffix of its own, or a `forward_zone` that is not the zone of its option 15 where it does not | the same (`ddns`) |
 //! | another range, exclusion or lease time than Windows'; a pool with classes or options | the same (`pool 192.0.2.50-192.0.2.60`, `exclusion ...`, `lease_secs`, `pool:lease_secs`, `pool:classes`, `pool:6`) |
 //! | a scope with classes, a server identifier, or a shared network Windows has no superscope for | the same (`classes`, `server_id`, `shared_network`) |
 //! | an enabled policy that serves a client otherwise; not one of the scope once Windows had policies there | the same (`policy:<name>`, `server:policy:<name>`) |
@@ -483,7 +483,7 @@ fn act(item: &str) -> &'static str {
             "`shared_network`: the scope is in a shared network and Windows has no superscope (PATCH /dhcp/scopes/{prefix} with the nil UUID)"
         }
         "ddns" => {
-            "`ddns` is the scope's DNS updates: set them as the scope's diff shows them for Windows, and `forward_zone` where Windows writes under a DNS suffix of its own (PATCH /dhcp/scopes/{prefix})"
+            "`ddns` is the scope's DNS updates (PATCH /dhcp/scopes/{prefix} with the whole `ddns`, since a field left out falls back to its default): set each field as the scope's diff shows it for Windows, and keep `forward_zone` and `ttl`, which the diff leaves out there. Where option 15 names another zone than `forward_zone`, take `forward_zone` away or set it to that zone; where Windows writes under a DNS suffix of its own, set it to the zone of that suffix"
         }
         "active" => {
             "`active`: Windows does not serve the scope: activate it in Windows, then wait for the push"
