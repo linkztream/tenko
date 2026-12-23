@@ -245,3 +245,18 @@ pub fn scope_data(view: &dyn ReadView, prefix: PrefixId) -> ConfigResult<DhcpDat
     data.prefixes.insert(prefix, row);
     Ok(data)
 }
+
+/// [`scope_data`] with the scope switched on in the copy: the image built from it is the one
+/// the engine would serve a disabled scope from, which the image of the stored rows leaves
+/// out.
+///
+/// # Errors
+///
+/// The store's error.
+pub fn switched_on(view: &dyn ReadView, prefix: PrefixId) -> ConfigResult<DhcpData> {
+    let mut data = scope_data(view, prefix)?;
+    if let Some(scope) = data.scopes.get_mut(&prefix) {
+        scope.enabled = true;
+    }
+    Ok(data)
+}

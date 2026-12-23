@@ -197,6 +197,8 @@ struct Plan<'a> {
     zones: Zones,
     frozen: &'a BTreeSet<ZoneId>,
     writers: &'a BTreeSet<PrincipalName>,
+    /// Whether the scope's DDNS writes PTRs.
+    reverse: bool,
     job: JobId,
     push_seq: u64,
     stamp: Stamp,
@@ -210,12 +212,13 @@ struct Plan<'a> {
 }
 
 impl Plan<'_> {
-    /// The lease's forward name, then its PTR unless the forward name was skipped for
-    /// another reason than another client's DHCID.
+    /// The lease's forward name, then its PTR unless the scope writes none or the forward
+    /// name was skipped for another reason than another client's DHCID.
     fn adopt(&mut self, zone: &Zone, lease: &LeaseName) -> ZoneResult<Adoption> {
         let forward = self.forward(zone, lease)?;
         let (reverse, skipped_ptr) = match forward {
             Forward::Skipped(code) if code != skip::DHCID_MISMATCH => (None, None),
+            _ if !self.reverse => (None, None),
             _ => match self.ptr(lease)? {
                 Ok(reverse) => (reverse, None),
                 Err(skipped) => (None, Some(skipped)),
@@ -490,8 +493,10 @@ impl ZoneService {
     /// Stages the adoption of the names of `leases` in the forward zone `zone` into `batch`,
     /// planned on `view`, for the takeover job `job` from the push `push_seq` (the module's
     /// rules). `frozen` are the RFC 2317 zones IPAM keeps no longer, as the DDNS worker reads
-    /// them; `writers` are the computer accounts of the scope's source DHCP servers. One result
-    /// per lease, in order. On an error the batch is the caller's to drop.
+    /// them; `writers` are the computer accounts of the scope's source DHCP servers. `reverse`
+    /// is the scope's DDNS setting: off, no PTR is adopted, since the DDNS worker removes each
+    /// one it holds there. One result per lease, in order. On an error the batch is the
+    /// caller's to drop.
     ///
     /// # Errors
     ///
@@ -509,6 +514,7 @@ impl ZoneService {
         cx: &RequestCtx,
         (job, push_seq): (JobId, u64),
         zone: ZoneId,
+        reverse: bool,
         (frozen, writers): (&BTreeSet<ZoneId>, &BTreeSet<PrincipalName>),
         leases: &[LeaseName],
         batch: &mut WriteBatch,
@@ -535,6 +541,7 @@ impl ZoneService {
             zones: Zones::new(Self::zones(view)?.into_iter().map(|row| row.zone)),
             frozen,
             writers,
+            reverse,
             job,
             push_seq,
             stamp: Stamp::new(cx.now, cx.principal.clone()),

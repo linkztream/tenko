@@ -195,16 +195,7 @@ struct Summary {
 
 impl Summary {
     fn of(snapshot: &MirrorSnapshot, stored_at: Timestamp) -> Result<Self, MirrorError> {
-        let scopes: Vec<MirroredScope> = snapshot
-            .dhcp
-            .scopes
-            .iter()
-            .map(|scope| MirroredScope {
-                cidr: scope.cidr,
-                name: scope.name.clone(),
-                active: scope.active,
-            })
-            .collect();
+        let scopes = mirrored(snapshot);
         let losses = snapshot
             .losses
             .entries
@@ -331,6 +322,17 @@ impl Decoded {
             snapshot,
         })
     }
+}
+
+/// The scopes of a snapshot.
+pub(crate) fn mirrored(snapshot: &MirrorSnapshot) -> Vec<MirroredScope> {
+    (snapshot.dhcp.scopes.iter())
+        .map(|scope| MirroredScope {
+            cidr: scope.cidr,
+            name: scope.name.clone(),
+            active: scope.active,
+        })
+        .collect()
 }
 
 fn entry_hash(entry: &LossEntry) -> Result<Vec<u8>, MirrorError> {

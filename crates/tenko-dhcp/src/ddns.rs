@@ -34,8 +34,43 @@ use std::net::IpAddr;
 use tenko_core::{
     PrefixId, Revision, Timestamp, VrfId,
     dhcp::{ClientKey, DdnsNames, DdnsPolicy, DdnsState, tables::DDNS_NAMES},
+    dns::{DnsName, ZoneId},
 };
 use tenko_store::{ReadView, ReadViewExt as _, StoreError};
+
+/// The domain name in the data of option 15.
+///
+/// # Errors
+///
+/// The data as text when it is no domain name.
+pub fn domain_name(data: &[u8]) -> Result<DnsName, String> {
+    let text = String::from_utf8_lossy(data);
+    let text = text.trim_end_matches('\0');
+    DnsName::new(text).map_err(|_| text.to_owned())
+}
+
+/// Where the names of a scope's leases go: the one choice, for the planner and for the
+/// takeover's check. Each looks the zone up itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ForwardZone<'a> {
+    /// The zone its DDNS settings name.
+    Id(ZoneId),
+    /// The zone of its domain.
+    Domain(&'a DnsName),
+    /// None: its leases get no names.
+    None,
+}
+
+impl<'a> ForwardZone<'a> {
+    /// The choice under `policy` for a scope of `domain`.
+    pub fn of(policy: &DdnsPolicy, domain: Option<&'a DnsName>) -> Self {
+        match (policy.forward_zone, domain) {
+            (Some(id), _) => Self::Id(id),
+            (None, Some(domain)) => Self::Domain(domain),
+            (None, None) => Self::None,
+        }
+    }
+}
 
 /// The names the DDNS worker wrote for the lease at `addr`, whose row holds `legacy`, as every
 /// reader sees them: its record read through to the names an earlier version left on the

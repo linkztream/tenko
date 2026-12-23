@@ -926,9 +926,9 @@ impl Lab {
                 lease: windows.lease_secs.map(LeaseTimes::fixed),
                 authoritative: Some(false),
                 server_id: None,
-                // As the prepare writes it: the fixture's Windows scope updates DNS.
+                // As the prepare writes it.
                 ddns: DdnsPolicy {
-                    enabled: true,
+                    enabled: windows.ddns.as_ref().is_some_and(|ddns| ddns.enabled),
                     forward_zone: Some(self.forward),
                     ..DdnsPolicy::default()
                 },
@@ -1662,6 +1662,12 @@ impl Lab {
     }
 }
 
+/// Windows writes no name of the first scope's clients.
+fn updates_off(dhcp: &mut DhcpIr) {
+    let ddns = dhcp.scopes[0].ddns.as_mut();
+    ddns.expect("the fixture's").enabled = false;
+}
+
 fn server_option(code: u16, value: &str) -> IrOption {
     IrOption {
         code,
@@ -1696,23 +1702,26 @@ async fn the_notice_reruns_the_rule_for_the_options() {
 /// that says nothing, and changing it moves no zone's revision, which the notice compares.
 #[tokio::test]
 async fn the_notice_reruns_the_rule_for_the_zones() {
-    let named: fn(&mut DhcpIr) = |dhcp| dhcp.server_options = vec![server_option(15, DOMAIN)];
-    let unnamed: fn(&mut DhcpIr) = |_| {};
-    for (config, given, zone) in [
-        (
-            named,
-            vec![OptionValue::v4(15, DOMAIN.as_bytes().to_vec())],
-            DOMAIN,
-        ),
-        (unnamed, Vec::new(), REVERSE),
-    ] {
+    // The forward zone first, then, where it takes updates by its own word, the reverse zone.
+    for (allowed, zone) in [(None, DOMAIN), (Some(true), REVERSE)] {
         let mut lab = Lab::prepare(Setup {
             scopes: 2,
-            config,
+            config: |dhcp| dhcp.server_options = vec![server_option(15, DOMAIN)],
             ..Setup::default()
         })
         .await;
+        let given = vec![OptionValue::v4(15, DOMAIN.as_bytes().to_vec())];
         lab.server_options(given).await;
+        let view = lab.view().await;
+        let forward = view.get_typed(&ZONES, &lab.forward).expect("read");
+        let (mut forward, _) = forward.expect("zone");
+        forward.update.dhcp = allowed;
+        lab.write(|batch| {
+            batch
+                .put_typed(&ZONES, &forward.id, &forward)
+                .expect("zone");
+        })
+        .await;
         lab.start(Odd::None).await;
         lab.profile(Profile::Standard).await;
         let params = lab.unnoticed(codes::TAKEOVER_ZONE).await;
@@ -3578,13 +3587,17 @@ async fn z5_the_count_holds_the_commit_of_scopes_with_many_zones_and_skips() {
     measured(&lab, &[binding(0, true)]).await;
 }
 
-/// Row Z5, window (c): one scope, no forward zone, one binding.
+/// Row Z5, window (c): one scope, no forward zone (DNS updates off), one binding.
 #[tokio::test]
 async fn z5_the_count_holds_the_commit_of_one_scope_without_a_forward_zone() {
-    let lab = Lab::new(Setup::default()).await;
+    let lab = Lab::new(Setup {
+        config: updates_off,
+        ..Setup::default()
+    })
+    .await;
     let forward = ObjectRef::from(lab.forward);
     lab.reshape(0, |record, found, _| {
-        found.forward = None;
+        assert_eq!(found.forward, None);
         record.spec.targets.retain(|target| *target != forward);
     })
     .await;

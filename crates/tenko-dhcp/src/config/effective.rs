@@ -25,7 +25,9 @@ use tenko_core::{
 };
 use tenko_store::ReadView;
 
-use super::{ConfigResult, ConfigService, image::build, load::scope_data, scopes::scope_not_found};
+use super::{
+    ConfigResult, ConfigService, image::build, load::switched_on, scopes::scope_not_found,
+};
 // WP8.4: the facts of the compiled matcher.
 use crate::class::Facts;
 use crate::class::vendor;
@@ -192,11 +194,10 @@ impl ConfigService {
         client: &ClientFacts,
         matcher: &dyn PolicyMatcher,
     ) -> ConfigResult<Effective> {
-        let mut data = scope_data(view, prefix)?;
-        let Some(scope) = data.scopes.get_mut(&prefix) else {
+        let data = switched_on(view, prefix)?;
+        let Some(scope) = data.scopes.get(&prefix) else {
             return Err(scope_not_found(prefix));
         };
-        scope.enabled = true;
         let shared_network = scope.shared_network;
         let built = build(&data);
         // The client identifier's identity, else the hardware address's; the hardware

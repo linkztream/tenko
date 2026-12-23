@@ -24,7 +24,7 @@ use super::{
     ConfigError, ConfigResult, ConfigService, Planned, Written, check_expect, delete_option_set,
     image::build,
     live_prefix,
-    load::{address_range, ranges_of, scope_data},
+    load::{address_range, ranges_of, switched_on},
     refuse_held, refuse_overlapping, stamp, text,
 };
 use crate::image::ScopeImage;
@@ -814,11 +814,10 @@ impl ConfigService {
         prefix: PrefixId,
         now: Timestamp,
     ) -> ConfigResult<Utilization> {
-        let mut data = scope_data(view, prefix)?;
-        let Some(scope) = data.scopes.get_mut(&prefix) else {
+        let data = switched_on(view, prefix)?;
+        if !data.scopes.contains_key(&prefix) {
             return Err(scope_not_found(prefix));
-        };
-        scope.enabled = true;
+        }
         let built = build(&data);
         let Some(image) = built.image.scope(prefix) else {
             // A prefix that is not an IPv4 network has no pools to count.
@@ -960,11 +959,10 @@ impl ConfigService {
         prefix: PrefixId,
         now: Timestamp,
     ) -> ConfigResult<Option<Utilization6>> {
-        let mut data = scope_data(view, prefix)?;
-        let Some(scope) = data.scopes.get_mut(&prefix) else {
+        let data = switched_on(view, prefix)?;
+        if !data.scopes.contains_key(&prefix) {
             return Err(scope_not_found(prefix));
-        };
-        scope.enabled = true;
+        }
         let Some(row) = data.prefixes.get(&prefix).cloned() else {
             return Ok(None);
         };
