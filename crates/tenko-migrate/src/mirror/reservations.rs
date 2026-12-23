@@ -21,12 +21,13 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     net::IpAddr,
     rc::Rc,
+    sync::Arc,
 };
 
 use ipnet::{IpNet, Ipv4Net};
 use tenko_core::{
-    AddressId, DelegationId, HostId, InterfaceId, MacAddr, Principal, Revision, SessionId,
-    SystemComponent, TenantId, VrfId,
+    AddressId, DelegationId, HostId, InterfaceId, MacAddr, MirrorId, Principal, Revision,
+    SessionId, SystemComponent, TenantId, VrfId,
     auth::Delegated,
     codec::encode_key,
     dhcp::{
@@ -379,15 +380,82 @@ struct Context {
     networks: Vec<Ipv4Net>,
     tenant: Option<TenantId>,
     vrf: Option<VrfId>,
-    /// The live interfaces with a client identifier or Windows' key that hold each key of the
-    /// run's reservations ([`Context::form`]).
-    ids: HashMap<Vec<u8>, Vec<Interface>>,
+    /// [`RunReads::ids`].
+    ids: Arc<HashMap<Vec<u8>, Vec<Interface>>>,
     /// The contents of each host read so far.
     contents: RefCell<HashMap<HostId, Rc<HostFacts>>>,
     /// The run's latest recorded sitting and its session, for the gate of [`planned`]; none
     /// without a run or without a recorded sitting (then the gate holds every write: fail
     /// closed).
     sitting: Option<(Delegated, SessionId)>,
+}
+
+/// What the reservation rows of every scope of a run share in one view, so that a check of many
+/// scopes reads it once: the reservations of the run's mirrors, and the interfaces that hold
+/// their keys. A mirror a person created has no run, and stands for itself.
+pub(super) struct RunReads {
+    /// The reservations of the run's plan scopes, slim ([`slim`]), by the mirror that holds
+    /// them. A mirror of the run without a snapshot holds none yet: its conflict with a scope
+    /// becomes a row once it pushes, and the prepare writes nothing of it meanwhile.
+    reservations: BTreeMap<MirrorId, Vec<(IpNet, IrReservation)>>,
+    /// The live interfaces with a client identifier or Windows' key that hold each key of any
+    /// reservation of these mirrors ([`Context::form`]).
+    ids: Arc<HashMap<Vec<u8>, Vec<Interface>>>,
+}
+
+impl RunReads {
+    /// Reads them for the run of `snapshot`'s mirror. The caller holds `snapshot` and its
+    /// partner's; the snapshots of the run's other mirrors are read one at a time (the caller
+    /// holds the node's one read of a stored snapshot).
+    ///
+    /// # Errors
+    ///
+    /// A store error.
+    pub(super) fn read(
+        view: &dyn ReadView,
+        snapshot: &Snapshot,
+        partner: Option<&Snapshot>,
+    ) -> Result<Self, MirrorError> {
+        let run = run_of(view, snapshot.mirror)?;
+        let cx = Context::of(view, run)?;
+        let (mut wanted, mut reservations) = (BTreeSet::new(), BTreeMap::new());
+        let mut keep = |snapshot: &Snapshot| {
+            let scopes = &snapshot.envelope.dhcp.scopes;
+            wanted.extend(scopes.iter().flat_map(|s| &s.reservations).filter_map(key));
+            let planned = (scopes.iter())
+                .filter(|scope| matches!(scope.cidr, IpNet::V4(net) if cx.networks.contains(&net)));
+            let slim = planned.flat_map(|scope| {
+                let of_scope = scope.reservations.iter();
+                of_scope.map(|reservation| (scope.cidr, slim(reservation)))
+            });
+            reservations.insert(snapshot.mirror, slim.collect());
+        };
+        keep(snapshot);
+        for (id, mirror, _) in view.scan_typed(&MIRRORS, KeyRange::all(), usize::MAX, false)? {
+            if run.is_none() || id == snapshot.mirror || mirror.created.by.delegation() != run {
+                continue;
+            }
+            if let Some(partner) = partner.filter(|partner| partner.mirror == id) {
+                keep(partner);
+            } else if let Some((other, _)) = view.get_typed(&SNAPSHOTS, &id)? {
+                keep(&other);
+            }
+        }
+        // Linear in the interfaces, since IPAM has no index of client identifiers or Windows'
+        // keys.
+        let ids = Arc::new(cx.client_ids(view, &wanted)?);
+        Ok(Self { reservations, ids })
+    }
+}
+
+/// The run whose delegated session created the mirror. A mirror belongs to at most one run for
+/// its whole life: its creation stamp is written once, a run's mirror is listed in the run's
+/// record, and a run cannot close while one of its mirrors exists (`tenko_auth` `close_run`).
+/// A mirror a person created has no run, and the diff then classifies against its own scope
+/// alone.
+fn run_of(view: &dyn ReadView, mirror: MirrorId) -> Result<Option<DelegationId>, MirrorError> {
+    let mirror = view.get_typed(&MIRRORS, &mirror)?;
+    Ok(mirror.and_then(|(mirror, _)| mirror.created.by.delegation()))
 }
 
 /// The reason on every reservation row of a scope whose writes wait (F163, the gate of
@@ -448,17 +516,6 @@ fn slim(reservation: &IrReservation) -> IrReservation {
 }
 
 impl Context {
-    /// The run is the one whose delegated session created the mirror. A mirror belongs to at
-    /// most one run for its whole life: its creation stamp is written once, a run's mirror is
-    /// listed in the run's record, and a run cannot close while one of its mirrors exists
-    /// (`tenko_auth` `close_run`). A mirror a person created has no run, and the diff then
-    /// classifies against its own scope alone.
-    fn read(view: &dyn ReadView, snapshot: &Snapshot) -> Result<Self, MirrorError> {
-        let run = (view.get_typed(&MIRRORS, &snapshot.mirror)?)
-            .and_then(|(mirror, _)| mirror.created.by.delegation());
-        Self::of(view, run)
-    }
-
     /// The context of `run` (none: a mirror a person created).
     fn of(view: &dyn ReadView, run: Option<DelegationId>) -> Result<Self, MirrorError> {
         let default = "default".to_owned();
@@ -491,7 +548,7 @@ impl Context {
             networks,
             tenant,
             vrf,
-            ids: HashMap::new(),
+            ids: Arc::default(),
             contents: RefCell::default(),
             sitting,
         })
@@ -546,10 +603,11 @@ impl Context {
     /// `wanted`: IPAM has no index of either, so every interface is read, a page at a time. An
     /// interface with a MAC address alone is found by IPAM's MAC index ([`Context::classify`]).
     fn client_ids(
-        &mut self,
+        &self,
         view: &dyn ReadView,
         wanted: &BTreeSet<Vec<u8>>,
-    ) -> Result<(), MirrorError> {
+    ) -> Result<HashMap<Vec<u8>, Vec<Interface>>, MirrorError> {
+        let mut ids: HashMap<_, Vec<_>> = HashMap::new();
         let mut range = KeyRange::all();
         while !wanted.is_empty() {
             let page = view.scan_typed(&INTERFACES, range, PAGE, false)?;
@@ -573,14 +631,14 @@ impl Context {
                 if let (_, Some(key)) = self.form(&interface, host.as_ref().map(|host| &host.meta))
                     && wanted.contains(&key)
                 {
-                    self.ids.entry(key).or_default().push(interface);
+                    ids.entry(key).or_default().push(interface);
                 }
             }
             if !full {
                 break;
             }
         }
-        Ok(())
+        Ok(ids)
     }
 
     /// The form of `interface`'s identity and the key it holds, the one home of the raw fact:
@@ -1054,42 +1112,22 @@ impl Context {
     }
 }
 
-/// The run's other reservations by scope and address, slim: each plan scope of `snapshot`
-/// but `ir`, and of the snapshots of the run's other mirrors, read one at a time (the
-/// caller holds the node's one read of a stored snapshot). An address of `ir` is `ir`'s. A
-/// mirror of the run without a snapshot holds no reservation yet: its conflict with this
-/// scope becomes a row once it pushes, and the prepare writes nothing of it meanwhile.
-fn others(
-    view: &dyn ReadView,
-    snapshot: &Snapshot,
+/// The run's other reservations by scope and address, slim: each plan scope of `mirror` but
+/// `ir`, then of the run's other mirrors. An address of `ir` is `ir`'s.
+fn others<'a>(
+    reads: &'a RunReads,
+    mirror: MirrorId,
     (ir, ours): (&IrScope, &BTreeSet<IpAddr>),
-    cx: &Context,
-) -> Result<BTreeMap<(IpNet, IpAddr), IrReservation>, MirrorError> {
-    let (mut out, networks) = (BTreeMap::new(), &cx.networks);
-    let mut keep = |scopes: &[IrScope]| {
-        let planned = scopes
-            .iter()
-            .filter(|scope| matches!(scope.cidr, IpNet::V4(net) if networks.contains(&net)));
-        for scope in planned {
-            for reservation in &scope.reservations {
-                if scope.cidr != ir.cidr || !ours.contains(&reservation.ip) {
-                    out.entry((scope.cidr, reservation.ip))
-                        .or_insert_with(|| slim(reservation));
-                }
-            }
-        }
-    };
-    keep(&snapshot.envelope.dhcp.scopes);
-    for (id, mirror, _) in view.scan_typed(&MIRRORS, KeyRange::all(), usize::MAX, false)? {
-        if cx.run.is_some()
-            && id != snapshot.mirror
-            && mirror.created.by.delegation() == cx.run
-            && let Some((other, _)) = view.get_typed(&SNAPSHOTS, &id)?
-        {
-            keep(&other.envelope.dhcp.scopes);
+) -> BTreeMap<(IpNet, IpAddr), &'a IrReservation> {
+    let mut out = BTreeMap::new();
+    let own = reads.reservations.get(&mirror);
+    let rest = (reads.reservations.iter()).filter(|(id, _)| **id != mirror);
+    for (scope, reservation) in own.into_iter().chain(rest.map(|(_, held)| held)).flatten() {
+        if *scope != ir.cidr || !ours.contains(&reservation.ip) {
+            out.entry((*scope, reservation.ip)).or_insert(reservation);
         }
     }
-    Ok(out)
+    out
 }
 
 /// Case 14: the keys of this scope (the first `ours` of `keys`) that one scope of the run
@@ -1116,29 +1154,29 @@ fn repeated(
 
 /// The reservations of `ir`, a scope of `snapshot`, against IPAM in `view`, and Tenko's
 /// reservations in `data` (the scope's own data, empty without a scope) the mirror lacks.
+/// `reads` are of `snapshot`'s run in the same view.
 ///
 /// # Errors
 ///
 /// A store error.
 pub(super) fn planned(
     view: &dyn ReadView,
+    reads: &RunReads,
     snapshot: &Snapshot,
     ir: &IrScope,
     data: &DhcpData,
 ) -> Result<Vec<Planned>, MirrorError> {
-    let mut cx = Context::read(view, snapshot)?;
+    let mut cx = Context::of(view, run_of(view, snapshot.mirror)?)?;
+    cx.ids = Arc::clone(&reads.ids);
     let ours: BTreeSet<IpAddr> = ir.reservations.iter().map(|r| r.ip).collect();
-    let others = others(view, snapshot, (ir, &ours), &cx)?;
+    let others = others(reads, snapshot.mirror, (ir, &ours));
     let all = || {
         ir.reservations
             .iter()
             .map(|r| (ir.cidr, r))
-            .chain(others.iter().map(|((scope, _), r)| (*scope, r)))
+            .chain(others.iter().map(|((scope, _), r)| (*scope, *r)))
     };
     let keys: Vec<_> = all().map(|(_, r)| key(r)).collect();
-    // The interfaces are read once per diff for every key, since IPAM has no index of client
-    // identifiers or Windows' keys; linear in the interfaces.
-    cx.client_ids(view, &keys.iter().flatten().cloned().collect())?;
     let mirrored: BTreeSet<_> = all().map(|(scope, r)| (scope, r.ip)).collect();
     // Addresses without their VRF, as `mirrored` holds them: one IP in two VRFs on one host
     // counts as reserved in both (a corner the earlier check shared).
@@ -1310,7 +1348,7 @@ pub(super) fn removal(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::{BTreeMap, HashMap};
+    use std::collections::BTreeMap;
 
     use tenko_core::{
         DelegationId, HostId, InterfaceId, Principal, SessionId, UserId,
@@ -1613,7 +1651,7 @@ mod tests {
             networks: Vec::new(),
             tenant: None,
             vrf: None,
-            ids: HashMap::new(),
+            ids: std::sync::Arc::default(),
             contents: std::cell::RefCell::default(),
             sitting: None,
         };

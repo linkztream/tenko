@@ -44,8 +44,8 @@ use tenko_auth::{
     settings::Profile,
 };
 use tenko_core::{
-    ApiTokenId, CounterKey, MirrorId, Principal, RequestCtx, Revision, TakeoverId, Timestamp,
-    UserId,
+    ApiTokenId, CounterKey, DelegationId, MirrorId, Principal, RequestCtx, Revision, TakeoverId,
+    Timestamp, UserId,
     audit::AuditDraft,
     codec::{canonical_sha256, encode_key},
     dhcp::tables::SCOPES,
@@ -68,7 +68,7 @@ use tenko_store::{
 
 use super::{
     MirrorError, MirrorItem, MirrorLossItem, MirrorLosses, MirrorPatch, MirroredScope, ScopeDiff,
-    SnapshotAccepted, SnapshotCounts,
+    SnapshotAccepted, SnapshotCounts, reservations::RunReads,
 };
 
 /// The mirrors with metric series (three push outcomes and one age each): every mirror an
@@ -321,6 +321,31 @@ impl Decoded {
             summary: Summary::of(&snapshot, snapshot.taken_at)?,
             snapshot,
         })
+    }
+}
+
+/// What the diffs of several scopes share in one view, each read once: the stored snapshots of
+/// the last mirror and its partner, and what [`RunReads`] holds of their run.
+#[derive(Default)]
+pub(crate) struct Reads {
+    pair: BTreeMap<MirrorId, Option<Arc<Snapshot>>>,
+    run: Option<(Option<DelegationId>, MirrorId, Arc<RunReads>)>,
+}
+
+impl Reads {
+    /// The stored snapshot of `id`, a mirror of the pair.
+    fn snapshot(
+        &mut self,
+        view: &dyn ReadView,
+        id: MirrorId,
+    ) -> Result<Option<Arc<Snapshot>>, MirrorError> {
+        if let Some(held) = self.pair.get(&id) {
+            return Ok(held.clone());
+        }
+        let read = view.get_typed(&tables::SNAPSHOTS, &id)?;
+        let read = read.map(|(snapshot, _)| Arc::new(snapshot));
+        self.pair.insert(id, read.clone());
+        Ok(read)
     }
 }
 
@@ -1776,30 +1801,48 @@ impl MirrorService {
     pub async fn diff(&self, id: MirrorId, scope: IpNet) -> Result<ScopeDiff, MirrorError> {
         // One read holds both snapshots of a pair.
         let _reading = self.reading().await?;
-        Ok(self.diff_in(self.view().await?.as_ref(), id, scope)?.0)
+        let view = self.view().await?;
+        let diff = self.diff_in(view.as_ref(), id, scope, &mut Reads::default())?;
+        Ok(diff.0)
     }
 
     /// The diff of a mirrored scope in `view`, with the stored snapshot it was made from; the
-    /// caller holds the node's one read of a stored snapshot.
+    /// caller holds the node's one read of a stored snapshot. `reads` are of the same view.
     pub(crate) fn diff_in(
         &self,
         view: &dyn ReadView,
         id: MirrorId,
         scope: IpNet,
-    ) -> Result<(ScopeDiff, Snapshot), MirrorError> {
-        let (mirror, snapshot, _) = Self::stored_in(view, id)?;
+        reads: &mut Reads,
+    ) -> Result<(ScopeDiff, Arc<Snapshot>), MirrorError> {
+        let (mirror, _) = Self::row(view, id)?;
+        // The pair of the last scope goes before another is decoded.
+        let pair = |held: &MirrorId| *held == id || Some(*held) == mirror.partner;
+        reads.pair.retain(|held, _| pair(held));
+        let snapshot = reads.snapshot(view, id)?;
+        let snapshot = snapshot.ok_or(MirrorError::NoSnapshot(id))?;
+        let partner = match mirror.partner {
+            Some(partner) => Some((partner, reads.snapshot(view, partner)?)),
+            None => None,
+        };
+        let partner = (partner.as_ref()).map(|(id, snapshot)| (*id, snapshot.as_deref()));
+        let run = mirror.created.by.delegation();
+        let shared = match &reads.run {
+            // Two mirrors without a run share nothing.
+            Some((of, by, shared)) if *of == run && (run.is_some() || *by == id) => {
+                Arc::clone(shared)
+            }
+            _ => {
+                let theirs = partner.and_then(|(_, snapshot)| snapshot);
+                let shared = Arc::new(RunReads::read(view, &snapshot, theirs)?);
+                reads.run = Some((run, id, Arc::clone(&shared)));
+                shared
+            }
+        };
         let open = self
             .summary_of(&snapshot)?
             .open(&Self::acks(view, id)?, Some(scope));
-        let partner = match mirror.partner {
-            Some(partner) => Some((
-                partner,
-                view.get_typed(&tables::SNAPSHOTS, &partner)?
-                    .map(|(snapshot, _)| snapshot),
-            )),
-            None => None,
-        };
-        let diff = super::diff::diff(view, &snapshot, scope, open, partner)?;
+        let diff = super::diff::diff_with(view, &shared, &snapshot, scope, open, partner)?;
         Ok((diff, snapshot))
     }
 

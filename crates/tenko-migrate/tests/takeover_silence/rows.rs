@@ -522,6 +522,130 @@ fn largest(dhcp: &mut DhcpIr) {
     }
 }
 
+/// The window of `scopes` scopes with [`reserved`]'s hosts, their mirrors and rows made by the
+/// run as its prepare makes them; no job yet.
+async fn prepared_window(scopes: u16, paired: bool) -> Lab {
+    let lab = Lab::prepare(Setup {
+        scopes,
+        paired,
+        config: largest,
+        ..Setup::default()
+    })
+    .await;
+    let run = Principal::User {
+        id: UserId::generate(),
+        session: SessionId::generate(),
+        strength: AuthStrength::Password,
+        delegation: Some(lab.run),
+    };
+    let stamp = Stamp::new(lab.clock.now(), run);
+    for (id, _) in &lab.mirrors {
+        let view = lab.view().await;
+        let (mut mirror, _) = (view.get_typed(&MIRRORS, id).expect("read")).expect("mirror");
+        mirror.created = stamp.clone();
+        lab.write(|batch| {
+            batch.put_typed(&MIRRORS, id, &mirror).expect("mirror");
+        })
+        .await;
+    }
+    for (k, prefix) in (0..).zip(&lab.prefixes) {
+        let view = lab.view().await;
+        let (prefix, _) = (view.get_typed(&PREFIXES, prefix).expect("read")).expect("prefix");
+        lab.write(|batch| {
+            for ip in reserved(k) {
+                prepared::stage_reservation(view.as_ref(), batch, &prefix, ip, &stamp);
+            }
+        })
+        .await;
+    }
+    lab
+}
+
+/// The scopes of a window share the stored snapshots and IPAM's interfaces, which the notice
+/// reads once for all of them: each mirror's snapshot three times, once for the scopes, for
+/// the window's own rules and for the budget, and the one page of interfaces once.
+#[tokio::test]
+async fn the_notice_reads_what_its_scopes_share_once() {
+    for (paired, mirrors) in [(false, 1), (true, 2)] {
+        for scopes in [2, 4] {
+            let mut lab = prepared_window(scopes, paired).await;
+            lab.start(Odd::None).await;
+            let probe = Probe::over(&lab.store);
+            let notice = lab.metered(&probe).notice(&lab.cx(), lab.run).await;
+            notice.expect("noticed");
+            let [snapshots, _] = probe.reads_of(SNAPSHOTS.name());
+            let [_, interfaces] = probe.reads_of(INTERFACES.name());
+            let read = (snapshots, interfaces);
+            assert_eq!(read, (3 * mirrors, 1), "paired {paired}, {scopes} scopes");
+        }
+    }
+}
+
+/// Two scopes that differ, the first of them judged last, since its mirror comes last: the
+/// answer is still the first one's.
+#[tokio::test]
+async fn the_first_refusal_in_the_windows_order_is_the_answer() {
+    let lab = Lab::new(Setup {
+        scopes: 2,
+        paired: true,
+        ..Setup::default()
+    })
+    .await;
+    let mut mirrors: Vec<MirrorId> = lab.mirrors.iter().map(|(id, _)| *id).collect();
+    mirrors.sort();
+    for (k, mirror, partner) in [(0, mirrors[1], mirrors[0]), (1, mirrors[0], mirrors[1])] {
+        lab.reshape(k, |job, found, _| {
+            let step = &mut job.spec.steps[0];
+            let mut params: Params = from_cbor(&step.params.0).expect("params");
+            params.mirror = mirror;
+            step.params = HexBytes(to_cbor(&params).expect("params").to_vec());
+            found.mirrors = vec![mirror, partner];
+        })
+        .await;
+    }
+    lab.change_scope(0, |scope| scope.lease = Some(LeaseTimes::fixed(3_600)))
+        .await;
+    lab.change_scope(1, |scope| scope.server_id = Some(at(2)))
+        .await;
+    lab.differs("lease_secs", BY_HAND).await;
+}
+
+/// The last scope is judged by all that IPAM holds of its clients, though the interfaces were
+/// read with the first one: a second interface with the key of one of its reservations is a
+/// person's to settle.
+#[tokio::test]
+async fn a_second_holder_of_a_key_of_the_last_scope_refuses_the_notice() {
+    let mut lab = prepared_window(2, false).await;
+    lab.start(Odd::None).await;
+    let key = prepared::reservation(addr(1, 48))
+        .client
+        .mac
+        .expect("a MAC address");
+    let view = lab.view().await;
+    let rows = view.scan_typed(&INTERFACES, KeyRange::all(), usize::MAX, false);
+    let (_, held, _) = (rows.expect("read").into_iter())
+        .find(|(_, row, _)| {
+            (row.windows_key.as_ref()).is_some_and(|held| held.0 == key.octets().to_vec())
+        })
+        .expect("the run's interface");
+    let second = Interface {
+        id: InterfaceId::generate(),
+        name: "eth1".to_owned(),
+        ..held
+    };
+    lab.write(|batch| {
+        batch
+            .put_typed(&INTERFACES, &second.id, &second)
+            .expect("eth1");
+        batch
+            .put_typed(&HOST_INTERFACES, &(second.host, second.id), &())
+            .expect("index");
+    })
+    .await;
+    let error = lab.stopped(codes::TAKEOVER_DIFF).await;
+    assert_eq!(error.params["item"], "198.18.1.48", "{}", error.detail);
+}
+
 /// The notice of a window of 256 scopes with 10,000 reservations in all, as a run prepared
 /// them, answers within 10 s: it judges each scope again while Windows still serves. A
 /// measurement: not in the normal suite; whoever changes the check runs it by name in a
@@ -532,39 +656,7 @@ fn largest(dhcp: &mut DhcpIr) {
 async fn the_notice_judges_the_largest_window_within_its_bound() {
     let mut slowest = Duration::ZERO;
     for paired in [false, true] {
-        let mut lab = Lab::prepare(Setup {
-            scopes: 256,
-            paired,
-            config: largest,
-            ..Setup::default()
-        })
-        .await;
-        let run = Principal::User {
-            id: UserId::generate(),
-            session: SessionId::generate(),
-            strength: AuthStrength::Password,
-            delegation: Some(lab.run),
-        };
-        let stamp = Stamp::new(lab.clock.now(), run);
-        for (id, _) in &lab.mirrors {
-            let view = lab.view().await;
-            let (mut mirror, _) = (view.get_typed(&MIRRORS, id).expect("read")).expect("mirror");
-            mirror.created = stamp.clone();
-            lab.write(|batch| {
-                batch.put_typed(&MIRRORS, id, &mirror).expect("mirror");
-            })
-            .await;
-        }
-        for (k, prefix) in (0..).zip(&lab.prefixes) {
-            let view = lab.view().await;
-            let (prefix, _) = (view.get_typed(&PREFIXES, prefix).expect("read")).expect("prefix");
-            lab.write(|batch| {
-                for ip in reserved(k) {
-                    prepared::stage_reservation(view.as_ref(), batch, &prefix, ip, &stamp);
-                }
-            })
-            .await;
-        }
+        let mut lab = prepared_window(256, paired).await;
         let began = std::time::Instant::now();
         lab.start(Odd::None).await;
         let step_1 = began.elapsed();

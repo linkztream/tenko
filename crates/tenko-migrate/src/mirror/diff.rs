@@ -61,7 +61,7 @@ use tenko_store::{KeyRange, ReadView, ReadViewExt};
 
 use super::{
     DiffAction, DiffKind, DiffRow, MirrorError, ScopeDiff, profile,
-    reservations::{identity, key},
+    reservations::{RunReads, identity, key},
     service::{entry_scope, mirrored},
 };
 
@@ -731,16 +731,29 @@ fn set_of(
 /// # Errors
 ///
 /// [`MirrorError::ScopeNotFound`], a store error.
-#[allow(
-    clippy::too_many_lines,
-    reason = "one block per kind of row, read top to bottom"
-)]
 pub fn diff(
     view: &dyn ReadView,
     snapshot: &Snapshot,
     scope: IpNet,
     losses_open: u32,
-    partner: Option<(MirrorId, Option<Snapshot>)>,
+    partner: Option<(MirrorId, Option<&Snapshot>)>,
+) -> Result<ScopeDiff, MirrorError> {
+    let reads = RunReads::read(view, snapshot, partner.and_then(|(_, theirs)| theirs))?;
+    diff_with(view, &reads, snapshot, scope, losses_open, partner)
+}
+
+/// [`diff`] with what the scopes of the mirror's run share, read in the same view.
+#[allow(
+    clippy::too_many_lines,
+    reason = "one block per kind of row, read top to bottom"
+)]
+pub(super) fn diff_with(
+    view: &dyn ReadView,
+    reads: &RunReads,
+    snapshot: &Snapshot,
+    scope: IpNet,
+    losses_open: u32,
+    partner: Option<(MirrorId, Option<&Snapshot>)>,
 ) -> Result<ScopeDiff, MirrorError> {
     let ir: &IrScope = snapshot
         .envelope
@@ -881,7 +894,7 @@ pub fn diff(
     // Reservations (`super::reservations`), each compared with the options of the interface
     // that holds it.
     let mut unserved = Vec::new();
-    for planned in super::reservations::planned(view, snapshot, ir, &data)? {
+    for planned in super::reservations::planned(view, reads, snapshot, ir, &data)? {
         let update = (planned.row.as_ref()).is_some_and(|row| row.action == DiffAction::Update);
         rows.extend(planned.row);
         let Some(reservation) = planned.index.map(|index| &ir.reservations[index]) else {
@@ -971,7 +984,7 @@ pub fn diff(
             // The source writes under a suffix the mirror does not carry, else under its option
             // 15, and Tenko under the scope's zone. A zone that is gone is refused as one.
             let suffix = |snapshot: &Snapshot| lost(snapshot, scope, &[losses::DDNS_SUFFIX]);
-            let partner = partner.as_ref().and_then(|(_, partner)| partner.as_ref());
+            let partner = partner.and_then(|(_, partner)| partner);
             let suffixed = suffix(snapshot) || partner.is_some_and(suffix);
             let elsewhere = match tenko.forward_zone {
                 None => suffixed,
@@ -1022,15 +1035,15 @@ pub fn diff(
         }));
         unlike.extend(settings(snapshot, ir, (&image, &data), answers));
     }
-    let theirs = (partner.iter()).filter_map(|(_, theirs)| theirs.as_ref()?.envelope.scope(&scope));
-    if !ir.active && !theirs.into_iter().any(|scope| scope.active) {
+    let theirs = partner.and_then(|(_, theirs)| theirs?.envelope.scope(&scope));
+    if !ir.active && !theirs.is_some_and(|scope| scope.active) {
         unlike.push(Unlike::Active);
     }
     unlike.extend(unserved);
     let mut seen = BTreeSet::new();
     unlike.retain(|item| seen.insert(item.clone()));
-    if let Some((_, theirs)) = &partner {
-        partner_rows(&mut rows, snapshot, ir, theirs.as_ref());
+    if let Some((_, theirs)) = partner {
+        partner_rows(&mut rows, snapshot, ir, theirs);
     }
 
     rows.sort_by(|a, b| (a.kind, &a.item).cmp(&(b.kind, &b.item)));
@@ -1041,9 +1054,7 @@ pub fn diff(
         source_active: ir.active,
         tenko_scope: tenko_scope.map(|scope| scope.prefix),
         tenko_enabled: enabled,
-        partner_sequence: partner
-            .as_ref()
-            .and_then(|(_, theirs)| Some(theirs.as_ref()?.sequence)),
+        partner_sequence: partner.and_then(|(_, theirs)| Some(theirs?.sequence)),
         partner: partner.map(|(id, _)| id),
         rows,
         losses_open,

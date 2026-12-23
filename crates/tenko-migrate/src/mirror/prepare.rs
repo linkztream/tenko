@@ -45,7 +45,7 @@ use tenko_store::{ReadView, ReadViewExt, format};
 
 use super::{
     DiffAction, DiffKind, MirrorError, MirrorService, ScopePrepared, diff::prefix_of, reservations,
-    writes,
+    service::Reads, writes,
 };
 
 /// The kinds of row the prepare writes.
@@ -268,7 +268,7 @@ impl MirrorService {
         let (view, diff, ir, snapshot) = {
             let _reading = self.reading().await?;
             let view = self.view().await?;
-            let (diff, snapshot) = self.diff_in(view.as_ref(), id, cidr)?;
+            let (diff, snapshot) = self.diff_in(view.as_ref(), id, cidr, &mut Reads::default())?;
             let ir = (snapshot.envelope.scope(&cidr).cloned())
                 .ok_or(MirrorError::ScopeNotFound(id, cidr))?;
             (view, diff, ir, snapshot)
@@ -432,7 +432,8 @@ impl MirrorService {
             let _reading = self.reading().await?;
             let view = ipam.view(None).await?;
             let data = load::scope_data(view.as_ref(), prefix)?;
-            let mut planned = reservations::planned(view.as_ref(), snapshot, ir, &data)?;
+            let reads = reservations::RunReads::read(view.as_ref(), snapshot, None)?;
+            let mut planned = reservations::planned(view.as_ref(), &reads, snapshot, ir, &data)?;
             let mut writes = Vec::new();
             for change in planned
                 .iter_mut()

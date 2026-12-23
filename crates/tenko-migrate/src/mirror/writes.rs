@@ -317,7 +317,9 @@ mod tests {
     ) -> Vec<Write> {
         let view = ipam.view(None).await.expect("a view");
         let data = load::scope_data(view.as_ref(), prefix).expect("the scope");
-        let planned = reservations::planned(view.as_ref(), snapshot, ir, &data).expect("rows");
+        let reads = reservations::RunReads::read(view.as_ref(), snapshot, None).expect("reads");
+        let planned =
+            reservations::planned(view.as_ref(), &reads, snapshot, ir, &data).expect("rows");
         let changes = planned.into_iter().filter_map(|planned| planned.change);
         changes
             .map(|change| write(view.as_ref(), change).expect("commands"))

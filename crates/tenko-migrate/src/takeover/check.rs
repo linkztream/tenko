@@ -60,8 +60,9 @@ use tenko_net::reverse::zone_network;
 use tenko_store::{KeyRange, ReadView, ReadViewExt};
 
 use crate::mirror::{
-    DiffAction, DiffKind, DiffRow, MirrorError, MirrorService, ScopeDiff, diff::Unlike,
-    service::NewestLeases,
+    DiffAction, DiffKind, DiffRow, MirrorError, MirrorService, ScopeDiff,
+    diff::Unlike,
+    service::{NewestLeases, Reads},
 };
 
 /// How far a push's reading time (the source's clock) may be from its reception (Tenko's
@@ -305,7 +306,8 @@ fn checked(view: &dyn ReadView, input: &CheckInput<'_>) -> Result<Checked, Mirro
         return Err(unready_alone(&Unlike::Family));
     };
     // The diff in this view, so its verdict and the revisions below are of one state.
-    let (diff, push) = input.service.diff_in(view, input.mirror, input.scope)?;
+    let mut reads = Reads::default();
+    let (diff, push) = (input.service).diff_in(view, input.mirror, input.scope, &mut reads)?;
     agreed(&diff, &push)?;
     let not_found = || missing(cidr.to_string());
     let prefix = diff.tenko_scope.ok_or_else(not_found)?;
