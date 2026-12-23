@@ -7,15 +7,27 @@
 // Each test binary uses a part of it.
 #![allow(dead_code)]
 
+use std::net::Ipv4Addr;
+
 use tenko_core::{
-    PrefixId, RangeId,
+    AddressId, HostId, InterfaceId, MacAddr, PrefixId, RangeId,
     dhcp::{DdnsPolicy, ExclusionId, ExclusionRange, LeaseTimes, Scope, tables::EXCLUSIONS},
     dns::ZoneId,
-    ipam::{Meta, Range, RangeRole, Stamp, Status},
-    ir::dhcp::IrScope,
+    ipam::{
+        Address, AssignmentMode, Host, Interface, Meta, Prefix, Range, RangeRole, Stamp, Status,
+    },
+    ir::{
+        SourceLocation,
+        dhcp::{IrClientId, IrReservation, IrScope},
+    },
+    net::HostName,
+    serde_util::HexBytes,
 };
-use tenko_ipam::tables::{PREFIX_RANGES, RANGES};
-use tenko_store::WriteBatch;
+use tenko_ipam::tables::{
+    ADDRESS_IPS, ADDRESSES, HOST_INTERFACES, HOST_NAMES, HOSTS, INTERFACE_ADDRESSES, INTERFACES,
+    PREFIX_RANGES, RANGES, TENANT_NAMES,
+};
+use tenko_store::{ReadView, ReadViewExt, WriteBatch};
 
 /// Stages the pool range and the exclusions of `source` in Tenko's network `prefix`; the
 /// range's id. A mirrored scope has one range.
@@ -89,4 +101,82 @@ pub fn scope(
         created: stamp.clone(),
         updated: stamp.clone(),
     }
+}
+
+/// Windows' reservation of `ip` for the client whose MAC address is `02:00` and `ip`.
+pub fn reservation(ip: Ipv4Addr) -> IrReservation {
+    let [a, b, c, d] = ip.octets();
+    IrReservation {
+        ip: ip.into(),
+        client: IrClientId {
+            mac: Some(MacAddr::new([2, 0, a, b, c, d])),
+            client_id: None,
+        },
+        name: None,
+        source_name: None,
+        description: None,
+        bootp: false,
+        options: Vec::new(),
+        origin: SourceLocation::default(),
+    }
+}
+
+/// Stages the run's own rows of [`reservation`] at `ip` in `prefix`: a reserved host whose one
+/// interface holds Windows' key.
+pub fn stage_reservation(
+    view: &dyn ReadView,
+    batch: &mut WriteBatch,
+    prefix: &Prefix,
+    ip: Ipv4Addr,
+    stamp: &Stamp,
+) {
+    let tenant = view.get_typed(&TENANT_NAMES, &"default".to_owned());
+    let (tenant, _) = tenant.expect("read").expect("the default tenant");
+    let meta = || Meta::new(stamp.clone());
+    let name = format!("dhcp-{}", ip.to_string().replace('.', "-"));
+    let host = Host {
+        id: HostId::generate(),
+        tenant,
+        name: HostName::new(&name).expect("a name"),
+        mode: AssignmentMode::Reserved,
+        lock: false,
+        site: None,
+        decommissioned: None,
+        meta: meta(),
+    };
+    let mac = reservation(ip).client.mac.expect("a MAC address");
+    let interface = Interface {
+        id: InterfaceId::generate(),
+        host: host.id,
+        name: "eth0".to_owned(),
+        mac: None,
+        duid: None,
+        client_id: None,
+        windows_key: Some(HexBytes(mac.octets().to_vec())),
+        meta: meta(),
+    };
+    let address = Address {
+        id: AddressId::generate(),
+        vrf: prefix.vrf,
+        ip: ip.into(),
+        prefix: prefix.id,
+        status: Status::Active,
+        interface: Some(interface.id),
+        dns_name: None,
+        meta: meta(),
+    };
+    let (h, i, a) = (host.id, interface.id, address.id);
+    batch.put_typed(&HOSTS, &h, &host).expect("host");
+    let name = (tenant, host.name.clone());
+    batch.put_typed(&HOST_NAMES, &name, &h).expect("index");
+    batch.put_typed(&INTERFACES, &i, &interface).expect("eth0");
+    batch
+        .put_typed(&HOST_INTERFACES, &(h, i), &())
+        .expect("index");
+    batch.put_typed(&ADDRESSES, &a, &address).expect("address");
+    let at = (address.vrf, address.ip);
+    batch.put_typed(&ADDRESS_IPS, &at, &a).expect("index");
+    batch
+        .put_typed(&INTERFACE_ADDRESSES, &(i, a), &())
+        .expect("index");
 }

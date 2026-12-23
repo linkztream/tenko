@@ -486,3 +486,76 @@ async fn names_in_another_zone_without_the_runs_zone_are_noticed() {
     lab.start(Odd::None).await;
     lab.notice().await.expect("noticed");
 }
+
+// ---------------------------------------------------------------------------------------
+// The time of the notice's rules.
+
+/// The reserved hosts of a scope of [`largest`]: 10,000 in 256 scopes, 40 in the first 16 and
+/// 39 in each other one.
+fn reserved(k: u16) -> impl Iterator<Item = Ipv4Addr> {
+    (10..if k < 16 { 50 } else { 49 }).map(move |host| addr(k, host))
+}
+
+/// Windows' reservations of the largest window.
+fn largest(dhcp: &mut DhcpIr) {
+    for (k, scope) in (0..).zip(&mut dhcp.scopes) {
+        scope.reservations = reserved(k).map(prepared::reservation).collect();
+    }
+}
+
+/// The notice of a window of 256 scopes with 10,000 reservations in all, as a run prepared
+/// them, answers within 10 s: it judges each scope again while Windows still serves. A
+/// measurement: not in the normal suite; whoever changes the check runs it by name in a
+/// release build (`cargo test --release -p tenko-migrate --test takeover_silence
+/// the_notice_judges_the_largest_window -- --ignored --nocapture`).
+#[tokio::test]
+#[ignore = "a measurement of the largest window; runner: crates/tenko-migrate/tests/takeover_silence/rows.rs"]
+async fn the_notice_judges_the_largest_window_within_its_bound() {
+    let mut slowest = Duration::ZERO;
+    for paired in [false, true] {
+        let mut lab = Lab::prepare(Setup {
+            scopes: 256,
+            paired,
+            config: largest,
+            ..Setup::default()
+        })
+        .await;
+        let run = Principal::User {
+            id: UserId::generate(),
+            session: SessionId::generate(),
+            strength: AuthStrength::Password,
+            delegation: Some(lab.run),
+        };
+        let stamp = Stamp::new(lab.clock.now(), run);
+        for (id, _) in &lab.mirrors {
+            let view = lab.view().await;
+            let (mut mirror, _) = (view.get_typed(&MIRRORS, id).expect("read")).expect("mirror");
+            mirror.created = stamp.clone();
+            lab.write(|batch| {
+                batch.put_typed(&MIRRORS, id, &mirror).expect("mirror");
+            })
+            .await;
+        }
+        for (k, prefix) in (0..).zip(&lab.prefixes) {
+            let view = lab.view().await;
+            let (prefix, _) = (view.get_typed(&PREFIXES, prefix).expect("read")).expect("prefix");
+            lab.write(|batch| {
+                for ip in reserved(k) {
+                    prepared::stage_reservation(view.as_ref(), batch, &prefix, ip, &stamp);
+                }
+            })
+            .await;
+        }
+        let began = std::time::Instant::now();
+        lab.start(Odd::None).await;
+        let step_1 = began.elapsed();
+        let began = std::time::Instant::now();
+        lab.notice().await.expect("noticed");
+        let took = began.elapsed();
+        println!(
+            "256 scopes, 10,000 reservations, paired {paired}: notice {took:?}; the 256 jobs to the silence step {step_1:?}"
+        );
+        slowest = slowest.max(took);
+    }
+    assert!(slowest < Duration::from_secs(10), "{slowest:?}");
+}
