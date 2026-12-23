@@ -441,13 +441,17 @@ Tenko's service started, read the node again a minute later: the API answers bef
 A scope counts as on until the `revision` check of part B holds for the change that switched it
 off. While the API does not answer, or cannot read a scope, the scope counts as on until port 67
 of the node is closed or the node is powered off (part B). If only some scopes are on, take the
-row off / none True when no binding is True, else the row on / True, there only for the servers
-that hold a scope that is on.
+row off / none True when no binding is True, else the row on / True, which is only for the
+servers that hold a scope that is on. Leave a network out of this when Tenko has no scope of it
+only because its prefix was renumbered since the takeover (the row `renumbered` says how to find
+that prefix): go by the other scopes. It counts as off when there are no others.
 
 Of a network's takeovers (`GET /api/v1/migrate/takeovers`) only the newest that is not
 `rolled_back` counts. Read them again when Tenko refuses the revert with `window` or `moved`. Go
 by the scopes and the bindings, not by the findings alone: no finding says that nobody answers
-the old network of a prefix that was renumbered while its scope is on.
+the old network of a prefix that was renumbered while its scope is on, and when Windows serves
+that network again `migrate.mirror.scope_active` (`two_answer`) says that both can answer it,
+also where Tenko answers only the network that the prefix has now.
 
 Take the first row that fits, and do its acts in their order: every act keeps the rule, also
 when you stop after it. Read the table again when an act failed, when somebody else acted, when
@@ -584,12 +588,14 @@ Windows server of the scope. If a client gets no address, do part D. Else do par
 
 **D. Let Tenko serve again**, when Windows does not. Make every server of the scopes silent, as
 the rule says, and check it. Only then switch all of the scopes on in Tenko, and any other you
-switched off for them; a prefix that has another network now is renumbered back first. The node
-serves them only while its DHCP runs with a `relay` or `direct` entry of `[dhcp] listen` that
-has an IPv4 address. A scope that was deleted is created again with `enabled` false, and
-switched on when its exclusions and options are in. Lift a `dhcp shutdown`. Make the `revision`
-check, and check that a client gets an address from Tenko. Then find the cause, and start over
-at part A.
+switched off for them. A prefix that has another network now is renumbered back first, but only
+when its clients in the present network have another server, since Tenko answers them no more
+after it; otherwise leave the prefix as it is, and its old network waits for Windows, from
+part A on. The node serves the scopes only while its DHCP runs with a `relay` or `direct` entry
+of `[dhcp] listen` that has an IPv4 address. A scope that was deleted is created again with
+`enabled` false, and switched on when its exclusions and options are in. Lift a `dhcp shutdown`.
+Make the `revision` check, and check that a client gets an address from Tenko. Then find the
+cause, and start over at part A.
 
 If Tenko refuses to switch a scope on here (409 `migrate.takeover.running`), nobody serves that
 one, while Tenko serves those you have switched on: the table has a row for each reason
@@ -619,10 +625,11 @@ one, while Tenko serves those you have switched on: the table has a row for each
   (`POST /api/v1/migrate/runs/{id}/close`, in a session signed in within five minutes; refused
   while a mirror or an unserved zone of the run is left), which ends the error. Only where a
   revert had failed or was canceled earlier the close does not end it: then delete each of these
-  scopes in Tenko (`DELETE /api/v1/dhcp/scopes/{prefix}`, audited as `dhcp.scope.delete`). That
-  deletes the scope's exclusions, its options, the settings of its pools and its policies. The
-  network's prefix, its ranges, its addresses and reservations, and the lease records stay in
-  Tenko.
+  scopes in Tenko (`DELETE /api/v1/dhcp/scopes/{prefix}`, audited as `dhcp.scope.delete`), but
+  not the scope of a prefix that keeps its present network: it is there for the clients of that
+  network, and it raises no such error while it is on. A delete takes with it the scope's
+  exclusions, its options, the settings of its pools and its policies. The network's prefix, its
+  ranges, its addresses and reservations, and the lease records stay in Tenko.
 
 DNS goes back as ADR 0034 decides, from the controllers' current secondary copies of Tenko's
 zones, not from the exports of phase 2, which are older than the parallel period. On the PDC
