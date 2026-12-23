@@ -338,13 +338,9 @@ fn checked(view: &dyn ReadView, input: &CheckInput<'_>) -> Result<Checked, Mirro
         None => None,
         Some((id, zone, revision)) => {
             let closed = if zone.kind != ZoneKind::Primary {
-                Some(Closed::not_primary(plan, &zone.name, true))
+                Some(Closed::not_primary(plan, &zone.name, true, Names::Forward))
             } else if zone.created.by.delegation() != Some(run.id) {
-                Some(Closed {
-                    reason: "not_flipped",
-                    act: "is primary, and the run did not make it so: start a new run".to_owned(),
-                    way: Way::NewRun,
-                })
+                Some(Closed::not_flipped())
             } else {
                 None
             };
@@ -418,13 +414,7 @@ fn reservations(diff: &ScopeDiff, push: &Snapshot) -> Result<(), MirrorError> {
     if diff.losses_open == 0
         && let Some(row) = decide(diff)
     {
-        // The reason of a reservation's row names the one edit in IPAM that settles it.
-        let act = if row.kind == DiffKind::Reservation {
-            "do in Tenko what the reason of its row in the scope's diff says"
-        } else {
-            "change it in Windows, on both partners, then wait for the push"
-        };
-        return Err(unready_item(&row.item, act, Way::Hand));
+        return Err(unready_item(&row.item, decided(row), Way::Hand));
     }
     ready(diff)?;
     // Without a scope nothing is served, and no address is named in `unlike`.
@@ -477,8 +467,39 @@ fn reservations(diff: &ScopeDiff, push: &Snapshot) -> Result<(), MirrorError> {
     Err(unready(codes::TAKEOVER_DIFF, &what, way, &params))
 }
 
+/// What settles a row of the diff that a person decides, on the side that is wrong: only the
+/// rows of the partners and of an option for a class are Windows'.
+fn decided(row: &DiffRow) -> &'static str {
+    match row.kind {
+        DiffKind::Partner => {
+            "the two servers differ there: make them alike in Windows, on both partners, then wait for the push of each. A replication of the scope overwrites the other server's settings"
+        }
+        DiffKind::Option if row.item.contains('@') => {
+            "it is an option for a class of clients, which no option set of Tenko holds: take it away in Windows, on both partners, then wait for the push. Those clients go without it until Tenko gives it through a class and a policy, after the takeover"
+        }
+        DiffKind::Option if row.tenko.is_none() => {
+            "Tenko holds a value of a code it has no definition of: define the code with Windows' type (POST /dhcp/option-defs), or take the value away (PUT /dhcp/option-sets/{owner} with the rest of the whole set)"
+        }
+        DiffKind::Option => {
+            "Tenko's server level holds another value of the option than Windows' server. First give each other scope that needs Tenko's value that value of its own. Then set Windows' value on the server level; or, for one the diff cannot compare (octets, routes), take the option off there and set Windows' value on this scope (PUT /dhcp/option-sets/server or scope:{prefix} with the whole set, since it replaces it)"
+        }
+        DiffKind::Filter => {
+            "Tenko's allow list lets a client in that Windows does not serve: delete it in Tenko (DELETE /dhcp/filters/{id}). Tenko has one list for all its scopes: when another restricted scope needs the entry, add it to the allow list in Windows, on both partners, instead, and wait for the push; the client is then served here too"
+        }
+        DiffKind::Reservation => {
+            "the reason of its row in the scope's diff says what stands in the way: an object of IPAM is set right in Tenko; the key or the description of the reservation itself in Windows, on both partners, then wait for the push"
+        }
+        // The diff leaves none of these to a person.
+        DiffKind::Prefix
+        | DiffKind::Pool
+        | DiffKind::Exclusion
+        | DiffKind::LeaseTime
+        | DiffKind::Ddns => "make the two sides of its row in the scope's diff alike",
+    }
+}
+
 /// What writes a reservation by hand that Tenko does not have.
-const NEW: &str = "their rows in the scope's diff hold the client's key; make a host with this MAC address and reserve the address for it";
+const NEW: &str = "their rows in the scope's diff hold the client's key; make a host with this MAC address and reserve the address for it (POST /hosts with `mode` reserved, then POST /addresses on its interface)";
 
 /// What settles a reservation by hand whose client or address Windows changed after the
 /// prepare. IPAM refuses to delete a host that still holds an address.
@@ -487,52 +508,57 @@ const CHANGED: &str = "the run's host, which the row in the scope's diff names, 
 /// Where the setting an item names is, and the act that sets it right (paths under `/api/v1`).
 fn act(item: &Unlike) -> &'static str {
     match item {
-        Unlike::Family => "a takeover takes no DHCPv6 scope: leave it out of the run",
-        Unlike::Prefix => "a takeover takes no network wider than a /16: leave it out of the run",
+        Unlike::Family => "a takeover takes no DHCPv6 scope, and the plan of a run holds none",
+        Unlike::Prefix => {
+            "a takeover takes no network wider than a /16, nor a server that still holds one: before the new run, move the scope to another DHCP server, or delete it when it is retired, in Windows, on both partners"
+        }
         Unlike::Authoritative => {
             "Tenko's scope would refuse the addresses of other networks: PATCH /dhcp/scopes/{prefix} with `authoritative` false"
         }
         Unlike::LeaseSecs => {
-            "`lease_secs` is the scope's lease time: set the default, the minimum and the maximum to Windows' one (PATCH /dhcp/scopes/{prefix})"
+            "`lease_secs` is the scope's lease time: set the default, the minimum and the maximum to Windows' one (PATCH /dhcp/scopes/{prefix} with `lease`)"
         }
         Unlike::PoolLeaseSecs => {
-            "`pool:lease_secs` is the lease time of a pool of the scope: set all three to Windows' one (PUT /dhcp/pools/{range}), or `lease_secs` null on the range that holds it"
+            "`pool:lease_secs` is the lease time of a pool of the scope: set all three to Windows' one (PUT /dhcp/pools/{range} with `lease` alone: it replaces the pool's settings whole, and its classes must go too). When the pool has no `lease` of its own, `lease_secs` null on its range does it (PATCH /ranges/{id})"
         }
         Unlike::PoolClasses => {
-            "`pool:classes`: a pool of the scope admits some classes only, which Windows' range does not (PUT /dhcp/pools/{range} with none)"
+            "`pool:classes`: a pool of the scope admits some classes only, which Windows' range does not (PUT /dhcp/pools/{range} without `classes` and with the pool's `lease` as it is, since it replaces the pool's settings whole)"
         }
         Unlike::Classes => {
-            "`classes`: the scope admits some classes only, which Windows' does not (PATCH /dhcp/scopes/{prefix} with none)"
+            "`classes`: the scope admits some classes only, which Windows' does not (PATCH /dhcp/scopes/{prefix} with `classes` empty)"
         }
         Unlike::ServerId => {
             "`server_id`: the scope answers under a server identifier of its own, which cannot be cleared"
         }
         Unlike::SharedNetwork => {
-            "`shared_network`: the scope is in a shared network and Windows has no superscope (PATCH /dhcp/scopes/{prefix} with the nil UUID)"
+            "`shared_network`: the scope is in a shared network and Windows has no superscope (PATCH /dhcp/scopes/{prefix} with the nil UUID as `shared_network`, which also ends the options it had from there)"
         }
         Unlike::Ddns => {
             "`ddns` is the scope's DNS updates (PATCH /dhcp/scopes/{prefix} with the whole `ddns`, since a field left out falls back to its default): set each field as the scope's diff shows it for Windows, and keep `forward_zone` and `ttl`, which the diff leaves out there. Where option 15 names another zone than `forward_zone`, take `forward_zone` away or set it to that zone; where Windows writes under a DNS suffix of its own, set it to the zone of that suffix"
         }
         Unlike::Active => {
-            "`active`: Windows does not serve the scope: activate it in Windows, then wait for the push"
+            "`active`: Windows serves the scope on no server. When its clients shall be served, activate it in Windows, which then gives addresses there, and wait for the push. When it is retired, delete it in Windows, on both partners, and take a new run instead of this one (-Reverse to the run's start, close the run, start a new one), since the plan of this run names it"
         }
-        Unlike::Restricted | Unlike::Filter(_) => {
-            "`restricted`, `allow` and `deny` are the MAC filters: set each in Tenko as the scope's diff shows it for Windows"
+        Unlike::Restricted => {
+            "`restricted` says whether the scope serves only the clients of the allow list: set it on Tenko's scope as the scope's diff shows it for Windows (PATCH /dhcp/scopes/{prefix})"
+        }
+        Unlike::Filter(_) => {
+            "`allow` and `deny` are entries of Windows' MAC filters that Tenko lacks: add each (POST /dhcp/filters). Tenko has one list for all its scopes, so each counts on the others too"
         }
         Unlike::Pool(_) | Unlike::Exclusion(_) => {
-            "`pool` is an address range of the scope (PATCH /ranges/{id}, `first` and `last`) and `exclusion` one it leaves out (POST or DELETE /dhcp/scopes/{prefix}/exclusions): make each Windows' one"
+            "`pool` is an address range of the scope (PATCH /ranges/{id} with `first` and `last`, DELETE /ranges/{id} for one too many, POST /prefixes/{prefix}/ranges for one too few) and `exclusion` one it leaves out (POST /dhcp/scopes/{prefix}/exclusions, DELETE /dhcp/scopes/{prefix}/exclusions/{id}): make them Windows' ones"
         }
         Unlike::Policy(_) | Unlike::ServerPolicy(_) => {
-            "`policy:<name>` is a policy of Tenko's scope and `server:policy:<name>` one of the server that serves clients otherwise than Windows did: PATCH /dhcp/policies/{id} with `enabled` false, and first give each other scope that needs a server's one a policy of its own"
+            "`policy:<name>` is a policy of Tenko's scope and `server:policy:<name>` one of the server that serves clients otherwise than Windows does. One of the server counts on every scope: first give each other scope that needs it a policy of its own (POST /dhcp/policies). Then switch it off (PATCH /dhcp/policies/{id} with `enabled` false)"
         }
         Unlike::PoolOption(_) => {
-            "`pool:6` is option 6 of a pool, a level Windows does not have: PUT /dhcp/option-sets/pool:{range} with no values, and the value on the scope"
+            "`pool:6` is option 6 of a pool, a level Windows does not have: empty the pool's whole set (PUT /dhcp/option-sets/pool:{range} with no `values`). A value Windows gives belongs on the scope"
         }
         Unlike::Reservation(_) => {
-            "an address alone is a reservation Tenko does not serve to that client: PATCH /addresses/{id} with `status` active, remove the other address of its interface in the scope, or delete a smaller network inside the scope that holds the address"
+            "an address alone is a reservation Tenko does not serve to that client. Set the address active (PATCH /addresses/{id} with `status`); or, when its interface has another address in the scope, delete that one, its DNS name with it (DELETE /addresses/{id}); or, when a smaller network inside the scope holds the address, delete that network without `cascade`, which moves the address to the scope's (DELETE /prefixes/{id})"
         }
         Unlike::Option(_) => {
-            "`scope:3` is option 3 of the scope, `server:6` option 6 of the server, `shared_network:6` of its shared network, an address before a code the option of that reservation. Set each in Tenko as the diff shows it for Windows (PUT /dhcp/option-sets/{owner}; an unknown code first POST /dhcp/option-defs), and take away one that Tenko alone gives (from the server level: set it on each other scope first)"
+            "`scope:3` is option 3 of the scope, `server:6` option 6 of the server, `shared_network:6` of its shared network, an address before a code the option of that reservation. Where Windows gives the option, set Windows' value on Tenko's scope, or for a reservation on its interface (PUT /dhcp/option-sets/scope:{prefix} or host:{interface} with the whole set, since it replaces it; a code Tenko does not know first POST /dhcp/option-defs). One that Tenko alone gives, take away; from the server or a shared network, first set it on each other scope that needs it"
         }
     }
 }
@@ -563,8 +589,15 @@ pub(crate) fn agreed(diff: &ScopeDiff, push: &Snapshot) -> Result<(), MirrorErro
     Err(unready(codes::TAKEOVER_DIFF, &what, way, &params))
 }
 
-const UPDATES_OFF: &str =
-    "switch DNS updates off in Windows, on both partners, wait for the push, then in Tenko";
+/// The act that needs no zone: neither side writes the names.
+const UPDATES_OFF: &str = "switch DNS updates off in Windows, on both partners, wait for the push, then in Tenko (PATCH /dhcp/scopes/{prefix} with the whole `ddns`, `enabled` false): no names are then written for its clients";
+
+/// The names of a scope's clients that go into a zone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Names {
+    Forward,
+    Reverse,
+}
 
 /// Why no DHCP name goes into a zone, and what sets it right.
 struct Closed {
@@ -574,8 +607,18 @@ struct Closed {
 }
 
 impl Closed {
-    /// `zone` is no primary zone of Tenko's, or (not `held`) no zone of it.
-    fn not_primary(plan: &TakeoverPlan, zone: &DnsName, held: bool) -> Self {
+    /// `zone`, the run's domain and primary, was not made so by the run.
+    fn not_flipped() -> Self {
+        Self {
+            reason: "not_flipped",
+            act: "is primary, and the run did not make it so. A run takes no zone that Tenko already holds: after the -Reverse and before the new run, when Windows' DNS servers hold the zone as their own, delete it in Tenko, its records with it (DELETE /dns/zones/{id})".to_owned(),
+            way: Way::NewRun,
+        }
+    }
+
+    /// `zone` for the names of `side` is no primary zone of Tenko's, or (not `held`) no zone
+    /// of it.
+    fn not_primary(plan: &TakeoverPlan, zone: &DnsName, held: bool, side: Names) -> Self {
         let state = if held {
             "is not a primary zone"
         } else {
@@ -583,14 +626,19 @@ impl Closed {
         };
         let planned = plan.zones.contains(zone);
         let (act, way) = if planned && held {
-            let act = "the script's DNS window makes it primary";
+            let act = "the script's DNS window makes it primary; when that window has run and the zone was flipped back since, transfer it (POST /dns/zones/{id}/transfer) and flip it to primary again (POST /dns/zones/{id}/flip)";
             (act.to_owned(), Way::Hand)
         } else if planned || *zone == plan.domain {
             let act = "only a run makes it Tenko's: start a new run that takes it, and never make it by hand";
             (act.to_owned(), Way::NewRun)
+        } else if side == Names::Reverse {
+            let act = "switch the reverse names off in Windows, on both partners, wait for the push, then in Tenko (PATCH /dhcp/scopes/{prefix} with the whole `ddns`, `reverse` false): no reverse names are then written for its clients. Or, when this zone is wider than the scope's network, make a primary reverse zone of that network in Tenko that takes DHCP updates (POST /dns/zones): Tenko then answers every name in it itself";
+            (act.to_owned(), Way::Hand)
         } else {
             let act = "copy it from Windows as a secondary zone, make it primary, let Windows' DNS servers take it from Tenko and set it as the scope's `forward_zone`";
-            (format!("{act}; or {UPDATES_OFF}"), Way::Hand)
+            let act =
+                format!("{act}; or, also when Windows has no zone of that name, {UPDATES_OFF}");
+            (act, Way::Hand)
         };
         Self {
             reason: "not_primary",
@@ -599,19 +647,22 @@ impl Closed {
         }
     }
 
-    /// `zone`, one of Tenko's, unless DHCP names go into it under `profile`.
-    fn of(plan: &TakeoverPlan, zone: &Zone, profile: DdnsProfile) -> Option<Self> {
+    /// `zone`, one of Tenko's, unless DHCP names of `side` go into it under `profile`.
+    fn of(plan: &TakeoverPlan, zone: &Zone, profile: DdnsProfile, side: Names) -> Option<Self> {
         if zone.kind != ZoneKind::Primary {
-            Some(Self::not_primary(plan, &zone.name, true))
+            Some(Self::not_primary(plan, &zone.name, true, side))
         } else if zone.update.dhcp_allowed(profile.allows_by_default) {
             None
         } else {
-            Some(Self {
-                reason: "no_dhcp_updates",
-                act: "takes no DHCP updates: allow them (PATCH /dns/zones/{id}, `update.dhcp`)"
-                    .to_owned(),
-                way: Way::Hand,
-            })
+            Some(Self::no_dhcp_updates())
+        }
+    }
+
+    fn no_dhcp_updates() -> Self {
+        Self {
+            reason: "no_dhcp_updates",
+            act: "takes no DHCP updates: read the zone and send its whole `update` back with `dhcp` true (PATCH /dns/zones/{id}). The PATCH replaces the policy whole, and what is left out of it, as the access lists and Kerberos, ends".to_owned(),
+            way: Way::Hand,
         }
     }
 }
@@ -671,24 +722,23 @@ pub(crate) fn names<'a>(
             let why = if named(zone).is_some() {
                 Closed {
                     reason: "not_primary",
-                    act: "set it to a primary zone of Tenko, PATCH /dhcp/scopes/{prefix}"
-                        .to_owned(),
+                    act: "set it to this zone, or take it away when option 15 names the zone (PATCH /dhcp/scopes/{prefix} with the whole `ddns`)".to_owned(),
                     way: Way::Hand,
                 }
             } else {
                 // The zone the names belong in is gone too: its own act.
-                Closed::not_primary(plan, zone, false)
+                Closed::not_primary(plan, zone, false, Names::Forward)
             };
             let act = format!("(the scope's `forward_zone` {id} is missing) {}", why.act);
             Closed { act, ..why }
         }),
         ForwardZone::Domain(name) => {
-            named(name).ok_or_else(|| Closed::not_primary(plan, name, false))
+            named(name).ok_or_else(|| Closed::not_primary(plan, name, false, Names::Forward))
         }
         ForwardZone::None => Err(Closed {
             reason: "not_primary",
             act: format!(
-                "(option 15 of the scope, \"{}\", is no domain name, so the zone of its names is missing: correct it in Windows and in Tenko, or set the scope's `forward_zone`; or {UPDATES_OFF})",
+                "(option 15 of the scope, \"{}\", is no domain name, so the zone of its names is missing: correct it in Windows, on both partners, and in Tenko, or set the scope's `forward_zone`; or {UPDATES_OFF})",
                 domain
                     .as_ref()
                     .and_then(|domain| domain.as_ref().err())
@@ -700,7 +750,8 @@ pub(crate) fn names<'a>(
     let mut closed = Vec::new();
     let forward = match forward {
         Ok((id, zone, _)) => {
-            closed.extend(Closed::of(plan, zone, profile).map(|why| (zone.name.clone(), why)));
+            let why = Closed::of(plan, zone, profile, Names::Forward);
+            closed.extend(why.map(|why| (zone.name.clone(), why)));
             Some(*id)
         }
         Err(why) => {
@@ -712,7 +763,7 @@ pub(crate) fn names<'a>(
         let mut ptrs = BTreeMap::new();
         for (id, zone, _) in reverse.into_iter().filter_map(|id| by_id(*id)) {
             if Some(*id) != forward
-                && let Some(why) = Closed::of(plan, zone, profile)
+                && let Some(why) = Closed::of(plan, zone, profile, Names::Reverse)
             {
                 ptrs.insert(zone.name.clone(), why);
             }
@@ -725,7 +776,7 @@ pub(crate) fn names<'a>(
         for zone in plan.zones.iter().filter(of_network) {
             let held = named(zone);
             if held.is_none_or(|(_, zone, _)| zone.kind != ZoneKind::Primary) {
-                let why = Closed::not_primary(plan, zone, held.is_some());
+                let why = Closed::not_primary(plan, zone, held.is_some(), Names::Reverse);
                 ptrs.insert(zone.clone(), why);
             }
         }
@@ -881,6 +932,228 @@ mod tests {
     use std::net::Ipv4Addr;
 
     use super::*;
+
+    /// What an act changes: Tenko, Windows (always on both partners), one or the other, or
+    /// neither (the new run that ends the text).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Side {
+        Tenko,
+        Windows,
+        Either,
+        Run,
+    }
+
+    impl Side {
+        fn of(text: &str) -> Self {
+            let calls = ["PATCH /", "PUT /", "POST /", "DELETE /"];
+            let tenko = calls.iter().any(|call| text.contains(call)) || text.contains("in Tenko");
+            let windows = text.contains("in Windows, on both partners");
+            match (tenko, windows) {
+                (true, true) => Self::Either,
+                (true, false) => Self::Tenko,
+                (false, true) => Self::Windows,
+                (false, false) => Self::Run,
+            }
+        }
+    }
+
+    /// The side the act of an item names, and a phrase of it. A new kind of item does not build
+    /// without a row; its sample goes into [`items`].
+    const fn row(item: &Unlike) -> (Side, &'static str) {
+        use Side::{Run, Tenko, Windows};
+        match item {
+            Unlike::Family => (Run, "takes no DHCPv6 scope"),
+            Unlike::Prefix => (Windows, "move the scope to another DHCP server"),
+            Unlike::Authoritative => (Tenko, "`authoritative` false"),
+            Unlike::Pool(_) | Unlike::Exclusion(_) => (Tenko, "PATCH /ranges/{id}"),
+            Unlike::LeaseSecs => (Tenko, "the default, the minimum and the maximum"),
+            Unlike::PoolLeaseSecs => (Tenko, "PUT /dhcp/pools/{range} with `lease` alone"),
+            Unlike::PoolClasses => (Tenko, "with the pool's `lease` as it is"),
+            Unlike::PoolOption(_) => (Tenko, "A value Windows gives belongs on the scope"),
+            Unlike::Classes => (Tenko, "with `classes` empty"),
+            Unlike::ServerId => (Run, "cannot be cleared"),
+            Unlike::SharedNetwork => (Tenko, "the nil UUID"),
+            Unlike::Option(_) => (Tenko, "set Windows' value on Tenko's scope"),
+            Unlike::Policy(_) | Unlike::ServerPolicy(_) => (Tenko, "with `enabled` false"),
+            Unlike::Ddns => (Tenko, "keep `forward_zone` and `ttl`"),
+            Unlike::Restricted => (Tenko, "set it on Tenko's scope"),
+            Unlike::Filter(_) => (Tenko, "one list for all its scopes"),
+            Unlike::Active => (Windows, "When it is retired, delete it"),
+            Unlike::Reservation(_) => (Tenko, "without `cascade`"),
+        }
+    }
+
+    fn items() -> Vec<Unlike> {
+        let text = |text: &str| text.to_owned();
+        vec![
+            Unlike::Family,
+            Unlike::Authoritative,
+            Unlike::Prefix,
+            Unlike::Pool(text("192.0.2.50-192.0.2.60")),
+            Unlike::Exclusion(text("192.0.2.55-192.0.2.56")),
+            Unlike::LeaseSecs,
+            Unlike::PoolLeaseSecs,
+            Unlike::PoolClasses,
+            Unlike::PoolOption(6),
+            Unlike::Classes,
+            Unlike::ServerId,
+            Unlike::SharedNetwork,
+            Unlike::Option(text("server:6")),
+            Unlike::Policy(text("Printers")),
+            Unlike::ServerPolicy(text("Printers")),
+            Unlike::Ddns,
+            Unlike::Restricted,
+            Unlike::Filter(text("deny 00:00:5e:00:53:20")),
+            Unlike::Active,
+            Unlike::Reservation(text("192.0.2.10")),
+        ]
+    }
+
+    /// An act of a refusal: what it is for, its text, the side it names and a phrase of it.
+    type Act = (String, String, Side, &'static str);
+
+    /// The acts of the rows a person decides, and of the reservations the prepare left.
+    fn decisions() -> Vec<Act> {
+        use Side::{Either, Tenko, Windows};
+        let decide = |kind, item: &str, tenko: Option<&str>, side, phrase| {
+            let row = DiffRow {
+                kind,
+                item: item.to_owned(),
+                mirror: None,
+                tenko: tenko.map(str::to_owned),
+                partner: None,
+                action: DiffAction::Decide,
+                reason: None,
+            };
+            let text = decided(&row).to_owned();
+            (format!("decide {item}"), text, side, phrase)
+        };
+        let (option, entry) = (DiffKind::Option, "allow 00:00:5e:00:53:20");
+        let scopes = "each other scope that needs Tenko's value";
+        let ipam = "an object of IPAM is set right in Tenko";
+        let host = "make a host with this MAC address and reserve the address for it";
+        let address = "create the address on that host's interface";
+        vec![
+            decide(DiffKind::Partner, "ddns", None, Windows, "make them alike"),
+            decide(option, "server:43@a", None, Windows, "after the takeover"),
+            decide(option, "server:6", Some("192.0.2.7"), Tenko, scopes),
+            decide(option, "scope:224", None, Tenko, "POST /dhcp/option-defs"),
+            decide(DiffKind::Filter, entry, Some(entry), Either, "delete it in"),
+            decide(DiffKind::Reservation, "192.0.2.10", None, Either, ipam),
+            ("a new reservation".to_owned(), NEW.to_owned(), Tenko, host),
+            (
+                "a changed reservation".to_owned(),
+                CHANGED.to_owned(),
+                Tenko,
+                address,
+            ),
+        ]
+    }
+
+    /// The acts of the zones that DHCP names may not go into.
+    fn zones() -> Vec<Act> {
+        use Side::{Either, Run, Tenko};
+        let plan: TakeoverPlan =
+            serde_json::from_value(tenko_auth::testing::approval::plan()).expect("the plan");
+        let mut unplanned = plan.clone();
+        unplanned.zones.clear();
+        let name = |text: &str| DnsName::new(text).expect("a name");
+        let (other, reverse) = (name("other.example.test"), name("0.192.in-addr.arpa"));
+        let gone = |plan: &TakeoverPlan, zone: &DnsName| {
+            Closed::not_primary(plan, zone, false, Names::Forward).act
+        };
+        let held = |zone: &DnsName, side| Closed::not_primary(&plan, zone, true, side).act;
+        let by_run = "never make it by hand";
+        let rows = [
+            (
+                "a zone of the plan, flipped back",
+                held(&plan.domain, Names::Forward),
+                Tenko,
+                "when that window has run",
+            ),
+            (
+                "a zone of the plan that is gone",
+                gone(&plan, &plan.domain),
+                Run,
+                by_run,
+            ),
+            (
+                "the run's domain outside the plan",
+                gone(&unplanned, &plan.domain),
+                Run,
+                by_run,
+            ),
+            (
+                "another forward zone",
+                gone(&plan, &other),
+                Either,
+                "also when Windows has no zone of that name",
+            ),
+            (
+                "another reverse zone",
+                held(&reverse, Names::Reverse),
+                Either,
+                "make a primary reverse zone of that network",
+            ),
+            (
+                "the run's domain, primary by another hand",
+                Closed::not_flipped().act,
+                Tenko,
+                "before the new run",
+            ),
+            (
+                "a zone closed to DHCP updates",
+                Closed::no_dhcp_updates().act,
+                Tenko,
+                "send its whole `update` back with `dhcp` true",
+            ),
+        ];
+        rows.map(|(what, text, side, phrase)| (what.to_owned(), text, side, phrase))
+            .into()
+    }
+
+    /// Each act names the side it changes and says how; one that replaces settings whole says
+    /// so; none sends a person where he cannot go: no plan leaves a scope out, a run with a
+    /// window prepares nothing again, and no reverse zone is a scope's forward zone.
+    #[test]
+    fn each_act_names_its_side_and_can_be_done() {
+        let items = items().into_iter().map(|item| {
+            let (side, phrase) = row(&item);
+            (item.to_string(), act(&item).to_owned(), side, phrase)
+        });
+        let mut wrong = Vec::new();
+        for (what, text, side, phrase) in items.chain(decisions()).chain(zones()) {
+            if Side::of(&text) != side {
+                wrong.push(format!(
+                    "{what}: {:?}, not {side:?}: {text}",
+                    Side::of(&text)
+                ));
+            }
+            if !text.contains(phrase) {
+                wrong.push(format!("{what}: no \"{phrase}\": {text}"));
+            }
+            let replaced = [
+                "PUT /dhcp/option-sets",
+                "PUT /dhcp/pools",
+                "`ddns`",
+                "`update`",
+            ];
+            if replaced.iter().any(|call| text.contains(call)) && !text.contains("whole") {
+                wrong.push(format!(
+                    "{what}: does not say what is replaced whole: {text}"
+                ));
+            }
+            for never in ["leave it out of the run", "prepare the scope again"] {
+                if text.contains(never) {
+                    wrong.push(format!("{what}: {never}: {text}"));
+                }
+            }
+            if what.contains("reverse") && text.contains("`forward_zone`") {
+                wrong.push(format!("{what}: a reverse zone as `forward_zone`: {text}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
 
     /// A scope wider than a /16 is refused, a /16 is taken (an address of RFC 5737 with a
     /// wider length: no documentation range is that wide).

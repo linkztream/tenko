@@ -783,6 +783,52 @@ async fn a_domain_only_tenkos_server_gives_passes_when_it_chooses_no_zone() {
     lab.check().await.expect("no names on either side");
 }
 
+/// Row 5: another value of Windows' server option on Tenko's server is a decision row, also for
+/// a scope that gives Windows' value itself. The wrong value is Tenko's, so the act is too:
+/// Windows' value on the server, or none there and Windows' on the scope. For a value Tenko
+/// cannot compare, option 43 here, only the second settles it.
+#[tokio::test]
+async fn another_value_on_tenkos_server_is_settled_in_tenko() {
+    let lab = Lab::new().await;
+    let refused = async |item: &str| {
+        let error = lab.check().await.expect_err(item);
+        assert!(error.detail.ends_with(BY_HAND), "{}", error.detail);
+        assert!(
+            error
+                .detail
+                .contains("each other scope that needs Tenko's value"),
+            "{}",
+            error.detail
+        );
+        assert_eq!(verdict(Err(error)), Some(differs(item)));
+    };
+    lab.push(2, |snapshot| {
+        snapshot.dhcp.server_options = windows(&[(6, 5)]);
+    })
+    .await;
+    lab.set(OptionOwner::Server, tenko(&[(6, 7)])).await;
+    refused("server:6").await;
+    lab.scope_set(tenko(&[(6, 5)])).await;
+    refused("server:6").await;
+    lab.set(OptionOwner::Server, Vec::new()).await;
+    lab.check().await.expect("Windows' value on the scope");
+    lab.set(OptionOwner::Server, tenko(&[(6, 5)])).await;
+    lab.scope_set(Vec::new()).await;
+    lab.check().await.expect("Windows' value on the server");
+
+    lab.set(OptionOwner::Server, Vec::new()).await;
+    lab.push(3, |snapshot| {
+        snapshot.dhcp.server_options = vec![option(43, &["0x01", "0x01", "0x02"])];
+    })
+    .await;
+    let value = || vec![OptionValue::v4(43, vec![1, 1, 2])];
+    lab.set(OptionOwner::Server, value()).await;
+    refused("server:43").await;
+    lab.set(OptionOwner::Server, Vec::new()).await;
+    lab.scope_set(value()).await;
+    lab.check().await.expect("a person set it on the scope");
+}
+
 // ---------------------------------------------------------------------------------------
 // Row 7: the policies.
 
