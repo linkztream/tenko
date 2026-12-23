@@ -65,6 +65,71 @@ use super::{
     service::{entry_scope, mirrored},
 };
 
+/// What a takeover refuses a scope for, beside its rows to decide. Its text is the refusal's
+/// `item`. The takeover's check matches on it for what a person does about each, so a new kind
+/// does not build without an act.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Unlike {
+    /// An IPv6 network.
+    Family,
+    /// Tenko's scope refuses the addresses of other networks.
+    Authoritative,
+    /// A network wider than a takeover takes.
+    Prefix,
+    /// A range, or an exclusion, of one side alone.
+    Pool(String),
+    Exclusion(String),
+    /// A lease time of the scope, or of a pool of its own.
+    LeaseSecs,
+    PoolLeaseSecs,
+    /// What only a pool of Tenko's has: classes, or an option by its code.
+    PoolClasses,
+    PoolOption(u16),
+    /// What the scope has and Windows' does not.
+    Classes,
+    ServerId,
+    SharedNetwork,
+    /// An option by the level and code of its row (`server:6`).
+    Option(String),
+    /// A policy of the scope, or of the server, by name.
+    Policy(String),
+    ServerPolicy(String),
+    /// The DDNS settings.
+    Ddns,
+    /// The scope's restriction to the allow list, or an entry of the filters Tenko lacks.
+    Restricted,
+    Filter(String),
+    /// Active on no server of Windows.
+    Active,
+    /// A reservation by its address, which Tenko does not serve to its client.
+    Reservation(String),
+}
+
+impl std::fmt::Display for Unlike {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Family => f.write_str("family"),
+            Self::Authoritative => f.write_str("authoritative"),
+            Self::Prefix => f.write_str("prefix"),
+            Self::Pool(range) => write!(f, "pool {range}"),
+            Self::Exclusion(range) => write!(f, "exclusion {range}"),
+            Self::LeaseSecs => f.write_str("lease_secs"),
+            Self::PoolLeaseSecs => f.write_str("pool:lease_secs"),
+            Self::PoolClasses => f.write_str("pool:classes"),
+            Self::PoolOption(code) => write!(f, "pool:{code}"),
+            Self::Classes => f.write_str("classes"),
+            Self::ServerId => f.write_str("server_id"),
+            Self::SharedNetwork => f.write_str("shared_network"),
+            Self::Policy(name) => write!(f, "policy:{name}"),
+            Self::ServerPolicy(name) => write!(f, "server:policy:{name}"),
+            Self::Ddns => f.write_str("ddns"),
+            Self::Restricted => f.write_str("restricted"),
+            Self::Active => f.write_str("active"),
+            Self::Option(item) | Self::Filter(item) | Self::Reservation(item) => f.write_str(item),
+        }
+    }
+}
+
 pub(super) fn row(kind: DiffKind, item: impl Into<String>, action: DiffAction) -> DiffRow {
     DiffRow {
         kind,
@@ -345,7 +410,7 @@ impl<'a> Answers<'a> {
 
     /// The items of the codes among `codes` the client gets otherwise: the option rows of
     /// `rows` that are no decision (a decision is refused as one), else the level that gives it.
-    fn unlike(&self, rows: &[DiffRow], codes: impl IntoIterator<Item = u16>) -> Vec<String> {
+    fn unlike(&self, rows: &[DiffRow], codes: impl IntoIterator<Item = u16>) -> Vec<Unlike> {
         let codes = codes.into_iter().filter(|code| self.differ(*code));
         let wrong: BTreeSet<u16> = codes.collect();
         let code = |row: &DiffRow| row.item.rsplit(':').next()?.parse::<u16>().ok();
@@ -360,7 +425,7 @@ impl<'a> Answers<'a> {
                 format!("{level}:{code}")
             });
         let named = named.iter().map(|row| row.item.clone());
-        named.chain(rest).collect()
+        named.chain(rest).map(Unlike::Option).collect()
     }
 }
 
@@ -379,7 +444,7 @@ fn lost(snapshot: &Snapshot, scope: IpNet, codes: &[&str]) -> bool {
 }
 
 /// The settings of Tenko's scope, pools and policies under which it would serve a client
-/// otherwise than the source, besides options, filters and DDNS, as items. Every field of the
+/// otherwise than the source, besides options, filters and DDNS. Every field of the
 /// image is judged here, beside this function, or named as one that says nothing:
 /// a new field does not build until it is.
 fn settings(
@@ -387,7 +452,7 @@ fn settings(
     ir: &IrScope,
     (image, data): (&ConfigImage, &DhcpData),
     answers: &Answers<'_>,
-) -> Vec<String> {
+) -> Vec<Unlike> {
     let ScopeImage {
         prefix: _,
         revision: _,
@@ -411,12 +476,12 @@ fn settings(
     let mut out = Vec::new();
     if let Some(secs) = ir.lease_secs {
         if grants(lease) != [secs; 3] {
-            out.push("lease_secs".to_owned());
+            out.push(Unlike::LeaseSecs);
         }
         // A pool that follows the scope is not named beside it.
         let own = |times| times != [secs; 3] && times != grants(lease);
         if pools.iter().any(|pool| own(grants(&pool.lease))) {
-            out.push("pool:lease_secs".to_owned());
+            out.push(Unlike::PoolLeaseSecs);
         }
     }
     for PoolImage {
@@ -429,24 +494,20 @@ fn settings(
     } in pools
     {
         if !classes.is_empty() {
-            out.push("pool:classes".to_owned());
+            out.push(Unlike::PoolClasses);
         }
-        out.extend(
-            (options.iter())
-                .filter_map(code_of)
-                .map(|code| format!("pool:{code}")),
-        );
+        out.extend((options.iter()).filter_map(code_of).map(Unlike::PoolOption));
     }
     if !classes.is_empty() {
-        out.push("classes".to_owned());
+        out.push(Unlike::Classes);
     }
     if server_id.is_some() {
-        out.push("server_id".to_owned());
+        out.push(Unlike::ServerId);
     }
     // The source's superscope is a shared network; which of its scopes it holds is a loss.
     let superscope = |entry: &LossEntry| entry.code == losses::SUPERSCOPE;
     if shared_network.is_some() && !snapshot.envelope.losses.entries.iter().any(superscope) {
-        out.push("shared_network".to_owned());
+        out.push(Unlike::SharedNetwork);
     }
     let carried = lost(snapshot, ir.cidr, &[losses::POLICY, losses::OPTION_POLICY]);
     let mask = network.netmask().octets();
@@ -477,8 +538,11 @@ fn settings(
             || names.as_ref().is_some_and(|names| names != ddns)
             || set.is_some_and(|set| set.values.iter().any(other))
         {
-            let level = policy.scope.map_or("server:", |_| "");
-            out.push(format!("{level}policy:{}", policy.name));
+            let name = policy.name.clone();
+            out.push(match policy.scope {
+                Some(_) => Unlike::Policy(name),
+                None => Unlike::ServerPolicy(name),
+            });
         }
     }
     out
@@ -845,7 +909,7 @@ pub fn diff(
         let served =
             |held: &ReservationImage| !update || held.identity.first() == Some(&WINDOWS_KEY_TAG);
         if !held.is_some_and(served) {
-            unserved.push(item.clone());
+            unserved.push(Unlike::Reservation(item.clone()));
         }
         let host = held.map_or(&[][..], |held| {
             let ReservationImage {
@@ -923,7 +987,7 @@ pub fn diff(
                 }
             };
             if *tenko != compared || elsewhere {
-                unlike.push("ddns".to_owned());
+                unlike.push(Unlike::Ddns);
             }
         }
     }
@@ -945,18 +1009,22 @@ pub fn diff(
         (rows.iter())
             .filter(|row| row.kind == DiffKind::Filter && row.action != DiffAction::Decide)
             .filter(|row| ir.restricted || !row.item.starts_with("allow "))
-            .map(|row| row.item.clone()),
+            .map(|row| match row.item.as_str() {
+                "restricted" => Unlike::Restricted,
+                entry => Unlike::Filter(entry.to_owned()),
+            }),
     );
     if let Some(answers) = &answers {
-        for (kind, name) in [(DiffKind::Pool, "pool"), (DiffKind::Exclusion, "exclusion")] {
-            let ranges = rows.iter().filter(|row| row.kind == kind);
-            unlike.extend(ranges.map(|row| format!("{name} {}", row.item)));
-        }
+        unlike.extend(rows.iter().filter_map(|row| match row.kind {
+            DiffKind::Pool => Some(Unlike::Pool(row.item.clone())),
+            DiffKind::Exclusion => Some(Unlike::Exclusion(row.item.clone())),
+            _ => None,
+        }));
         unlike.extend(settings(snapshot, ir, (&image, &data), answers));
     }
     let theirs = (partner.iter()).filter_map(|(_, theirs)| theirs.as_ref()?.envelope.scope(&scope));
     if !ir.active && !theirs.into_iter().any(|scope| scope.active) {
-        unlike.push("active".to_owned());
+        unlike.push(Unlike::Active);
     }
     unlike.extend(unserved);
     let mut seen = BTreeSet::new();

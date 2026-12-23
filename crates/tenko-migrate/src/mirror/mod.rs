@@ -306,10 +306,9 @@ pub struct ScopeDiff {
     /// How many loss entries of the scope are not acknowledged.
     pub losses_open: u32,
     /// The settings under which Tenko would answer or name a client otherwise than the source
-    /// does, which a takeover refuses, by the item of their row or by a name of their own
-    /// (`server_id`, `policy:<name>`); not sent.
+    /// does, which a takeover refuses; not sent.
     #[serde(skip)]
-    pub(crate) unlike: Vec<String>,
+    pub(crate) unlike: Vec<diff::Unlike>,
 }
 
 /// The answer of a prepare: Tenko's scope of the network, switched off.
