@@ -20,6 +20,9 @@
 //! | the job's own adopted row ([`Input::own`]) | the push wins |
 //! | active for another client, or a hold that has not ended | skipped, `held_other` |
 //! | any, the address reserved in Tenko for another client | skipped, `reserved_other` |
+//! | any, the address neither reserved for the client nor in a pool Tenko leases from | skipped, `outside_pool` |
+//!
+//! The last two hold for a client's lease; a hold row takes no address from anybody.
 //!
 //! Two clients at one address across the pushes (by the pushed client identifier) give one
 //! `abandoned` hold row without a client until the later end (`conflict`); a declined lease
@@ -439,11 +442,18 @@ fn judge<'a>(
         let guessed = row.adopted.is_some_and(|mark| mark.guessed);
         return Ok(judged(Admit::Unchanged { guessed }));
     }
-    if let Some(client) = client
-        && let Some(reserved) = scope.image.reserved_at(input.scope, lease.addr)
-        && !reserved_for(reserved, client)
-    {
-        return Ok(judged(Admit::Skip(skip::RESERVED_OTHER)));
+    if let Some(client) = client {
+        match scope.image.reserved_at(input.scope, lease.addr) {
+            Some(reserved) if !reserved_for(reserved, client) => {
+                return Ok(judged(Admit::Skip(skip::RESERVED_OTHER)));
+            }
+            // The engine refuses the client's renewal there: the row would only hold the
+            // address and its names until its end.
+            None if !scope.scope().is_dynamic(lease.addr) => {
+                return Ok(judged(Admit::Skip(skip::OUTSIDE_POOL)));
+            }
+            _ => {}
+        }
     }
     // `held_by_other` decides the table's rows; the job's own row is built as if absent, so
     // the push wins whatever client it holds. A hold row's change belongs to no client,
