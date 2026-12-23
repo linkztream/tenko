@@ -13,6 +13,8 @@
 //! | 14 | a reverse zone of the plan around or inside the network is missing or no primary zone | that zone, `not_primary` | the zone; `reverse` or the updates off on both sides |
 //! | 13 | no updates on either side, or neither option 15 nor `forward_zone` | — | ready without a forward zone; the refusals of the run's own zone and of a signed zone stay |
 
+use std::net::Ipv4Addr;
+
 use tenko_core::ir::dhcp::{IrRange, IrScope};
 
 use super::{
@@ -446,4 +448,57 @@ async fn a_scope_without_updates_keeps_the_refusals_of_the_runs_zone() {
         lab.put_zone(zone).await;
     }
     assert_eq!(lab.check().await.expect("ready").forward, None);
+}
+
+/// Step 1 of a /16 with 10,000 reservations, as a run prepared them, answers within 10 s. A
+/// measurement: not in the normal suite; whoever changes the check runs it by name in a release
+/// build (`cargo test --release -p tenko-migrate --test takeover_check
+/// step_1_judges_the_widest_scope -- --ignored --nocapture`).
+#[tokio::test]
+#[ignore = "a measurement of the widest scope; runner: crates/tenko-migrate/tests/takeover_check/zones.rs"]
+async fn step_1_judges_the_widest_scope_within_its_bound() {
+    let hosts =
+        || (10_u8..50).flat_map(|c| (1_u8..=250).map(move |d| Ipv4Addr::new(198, 18, c, d)));
+    let lab = Lab::new().await;
+    lab.widen().await;
+    let view = lab.view().await;
+    let row = view.get_typed(&MIRRORS, &lab.mirror).expect("read");
+    let (mut mirror, _) = row.expect("mirror");
+    mirror.created = Stamp::new(lab.env.now(), lab.principal());
+    let row = view.get_typed(&PREFIXES, &lab.scope).expect("read");
+    let (prefix, _) = row.expect("prefix");
+    lab.write(|batch| {
+        batch
+            .put_typed(&MIRRORS, &mirror.id, &mirror)
+            .expect("mirror");
+    })
+    .await;
+    let hosts: Vec<Ipv4Addr> = hosts().collect();
+    assert_eq!(hosts.len(), 10_000);
+    for chunk in hosts.chunks(100) {
+        lab.write(|batch| {
+            for ip in chunk {
+                let stamp = &mirror.created;
+                prepared::stage_reservation(view.as_ref(), batch, &prefix, *ip, stamp);
+            }
+        })
+        .await;
+    }
+    lab.push(2, |snapshot| {
+        let scope = &mut snapshot.dhcp.scopes[0];
+        wide(scope);
+        scope.reservations = hosts.iter().copied().map(prepared::reservation).collect();
+    })
+    .await;
+    lab.put_zone(lab.zone("18.198.in-addr.arpa", true)).await;
+    let mut plan = plan();
+    plan.scopes = vec![WIDE.parse().expect("net")];
+    plan.zones = vec![name("18.198.in-addr.arpa"), name(FORWARD)];
+    let run = lab.run().await;
+    let began = std::time::Instant::now();
+    let result = lab.check_on(&lab.service, &run, &plan, WIDE, None).await;
+    let took = began.elapsed();
+    println!("a /16 with 10,000 reservations: step 1 {took:?}");
+    result.expect("ready");
+    assert!(took < std::time::Duration::from_secs(10), "{took:?}");
 }
