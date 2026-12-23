@@ -1,12 +1,13 @@
-//! The names of a scope Tenko will write none for (row 13), with step 1's real check as the
-//! gate of step 3 and the DDNS worker running from before the jobs start. The worker removes a
-//! name that is Tenko's and that the scope's settings no longer want, on a switched-off scope
-//! too, so a name step 3 takes over against the settings is gone within seconds, while Windows
-//! still answers, and a cancel does not bring it back.
+//! The names of a scope through a window, above all those Tenko will not write (row 13), with
+//! step 1's real check as the gate of step 3 and the DDNS worker running from before the jobs
+//! start. The worker removes a name that is Tenko's and that the scope's settings no longer
+//! want, on a switched-off scope too, so a name step 3 takes over against the settings is gone
+//! within seconds, while Windows still answers, and a cancel does not bring it back.
 //!
 //! | Given, on both sides | After | Expected |
 //! |---|---|---|
 //! | DNS updates off | step 3; the commit; a cancel | the lease adopted, Windows' A, DHCID and PTR as they were, frozen; a dry run of the release lists them |
+//! | updates and reverse names on | step 3; the commit; a cancel | all three taken over, given back by the cancel; the dry run lists none until then |
 //! | updates on, reverse names off | step 3; the commit; a cancel | the A and the DHCID taken over, given back by the cancel; the PTR as it was, frozen; the dry run lists it |
 //!
 //! The worker is known to be past a change of the window when it has written the names of a
@@ -247,6 +248,34 @@ impl Lab {
             counts.ptrs_adopted,
         )
     }
+}
+
+/// Updates and reverse names on, on both sides, as in an ordinary window: the A, the DHCID and
+/// the PTR are taken over and stand beside the worker, after step 3 and after the commit.
+#[tokio::test]
+async fn names_of_both_directions_are_taken_over_through_the_commit() {
+    let (lab, worker, windows) = adopted_beside_the_worker(|_| {}).await;
+    assert_eq!(lab.taken_over().await, (1, 1, 1));
+    let records = |names: &Names| {
+        (names.each_ref()).map(|set| set.as_ref().map(|set| (set.origin, set.rdata.clone())))
+    };
+    let expected = records(&windows).map(|set| set.map(|(_, data)| (Origin::Dhcp, data)));
+    assert_eq!(records(&lab.names_of_pc1().await), expected, "step 3");
+    lab.commit_beside_the_worker().await;
+    assert_eq!(records(&lab.names_of_pc1().await), expected, "the commit");
+    for zone in [lab.forward, lab.reverse] {
+        assert_eq!(lab.frozen_in(zone).await, (Vec::new(), 0));
+    }
+    worker.stop().await;
+}
+
+/// The same after a cancel: all three are Windows' again.
+#[tokio::test]
+async fn names_of_both_directions_are_given_back_by_a_cancel() {
+    let (lab, worker, windows) = adopted_beside_the_worker(|_| {}).await;
+    lab.cancel_beside_the_worker().await;
+    lab.all_frozen(&windows, "the cancel").await;
+    worker.stop().await;
 }
 
 /// Updates off on both sides: the lease is adopted and none of its names, so the worker, which
