@@ -1435,33 +1435,35 @@ fn section_4_the_route_texts_equal_their_units() {
     }
 }
 
-/// A takeover whose rollback failed is reported `stuck` until a person reverts it: the text
-/// names the takeovers and that way out, in English and in Swedish.
+/// A takeover whose rollback failed is reported `stuck` until a person acts: the text names the
+/// takeovers, orders no act and ends as the refusals do, in English and in Swedish.
 #[test]
-fn the_stuck_text_names_the_takeover_and_the_revert() {
+fn the_stuck_text_names_the_takeover_and_sends_the_reader_to_the_readme() {
     use tenko_core::migrate::findings::TAKEOVER_BOTH_SILENT as BS;
-    use tenko_migrate::mirror::findings::cases;
+    use tenko_migrate::{mirror::findings::cases, takeover::revert::BY_HAND};
 
+    let cause = "the rollback of the takeover ({takeovers}) failed, so it stays silencing while \
+                 its job no longer waits";
     let text = super::finding_text(BS, Some(cases::STUCK));
-    assert!(
-        text.contains("reverts the takeover ({takeovers})"),
-        "{text}"
-    );
+    let end = format!("{cause}. {BY_HAND}. Pushes: {{evidence}}.");
+    assert!(text.ends_with(&end), "{text}");
+
     let file =
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../ui/i18n/sv.d/dashboard.xlf");
     let bytes = std::fs::read(&file).unwrap_or_else(|error| panic!("{}: {error}", file.display()));
-    let key = format!("dashboard.finding.health.{BS}.{}", cases::STUCK);
-    let swedish = (crate::i18n::xliff::read(&bytes)
-        .expect("dashboard.xlf reads")
-        .units)
-        .into_iter()
-        .find(|unit| unit.id == key)
-        .and_then(|unit| unit.target)
-        .expect("the Swedish unit");
-    assert!(
-        swedish.contains("återställer övertagandet ({takeovers})"),
-        "{swedish}"
-    );
+    let units = (crate::i18n::xliff::read(&bytes).expect("dashboard.xlf reads")).units;
+    let swedish = |case: &str| {
+        let key = format!("dashboard.finding.health.{BS}.{case}");
+        (units.iter().find(|unit| unit.id == key))
+            .and_then(|unit| unit.target.clone())
+            .expect("the Swedish unit")
+    };
+    let (stuck, reverted) = (swedish(cases::STUCK), swedish(cases::REVERTED));
+    assert!(stuck.contains("övertagandet ({takeovers})"), "{stuck}");
+    let at = reverted
+        .find("Övertagandeskriptets README")
+        .expect("the README");
+    assert!(stuck.ends_with(&reverted[at..]), "{stuck}");
 }
 
 // ---------------------------------------------------------------------------------------

@@ -268,7 +268,7 @@ describe("problem details", () => {
     const state = (reason: string) => ["migrate.takeover.state", { reason, scope: "192.0.2.0/24" }] as const;
     const refusals = [
       ...["reverted", "rolled_back", "window", "renumbered", "no_mirror", "moved"].map(state),
-      ["migrate.takeover.running", { reason: "job" }] as const,
+      ...["job", "silencing"].map((reason) => ["migrate.takeover.running", { reason }] as const),
       ["migrate.takeover.scope_enabled", { scope: "192.0.2.0/24" }] as const,
     ];
     const refused = ([code, params]: (typeof refusals)[number]) => errorMessage(new ApiError({ status: 409, code, title: "Conflict", detail: "", params: { ...params } }));
