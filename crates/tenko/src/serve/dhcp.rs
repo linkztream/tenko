@@ -118,19 +118,13 @@ fn probe_expected(profile: Profile) -> bool {
 /// The DDNS rules of the profile in force, read from the system settings of a view (the
 /// bootstrap profile before setup).
 pub(crate) fn ddns_profile(bootstrap: Profile) -> tenko_dhcp::ddns::ProfileSource {
-    use tenko_dhcp::ddns::DdnsProfile;
     Arc::new(move |view| {
         let profile = view
             .get_typed(&SETTINGS, &())
             .ok()
             .flatten()
             .map_or(bootstrap, |(settings, _)| settings.profile);
-        match profile {
-            Profile::Home => DdnsProfile::HOME,
-            Profile::Standard => DdnsProfile::STANDARD,
-            Profile::Hardened => DdnsProfile::HARDENED,
-            Profile::Lab => DdnsProfile::LAB,
-        }
+        tenko_migrate::mirror::ddns_profile(profile)
     })
 }
 

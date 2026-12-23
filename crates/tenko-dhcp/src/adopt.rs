@@ -59,7 +59,7 @@ use crate::{
     config::{
         ConfigError, ConfigResult,
         image::build,
-        load::{address_range, scope_data},
+        load::{address_range, switched_on},
     },
     ddns::{dhcid::dhcid, worker::ipam_named},
     image::{ConfigImage, ReservationImage, ScopeImage},
@@ -298,22 +298,21 @@ pub fn identity(client: &IrClientId, at_name: Option<(&DnsName, &[u8])>) -> (Cli
 /// at the adopted address gets no answer (the scope is not authoritative), and the old row
 /// stays until its end.
 fn reserved_for(reserved: &ReservationImage, client: &ClientKey) -> bool {
-    windows_key(&client.identity()).is_some_and(|key| {
-        reserved_key(&reserved.identity) == Some(key)
-            // Rows mirrored before the mirror stored Windows' key keep it as option 61 data;
-            // this goes when the mirror switches to the stored key.
-            || reserved.identity.strip_prefix(&[1]) == Some(key)
-    })
+    windows_key(&client.identity()).is_some_and(|key| holds_key(reserved, key))
+}
+
+/// Whether `reserved` is held by the client Windows keys as `key`.
+pub fn holds_key(reserved: &ReservationImage, key: &[u8]) -> bool {
+    reserved_key(&reserved.identity) == Some(key)
+        // Rows mirrored before the mirror stored Windows' key keep it as option 61 data;
+        // this goes when the mirror switches to the stored key.
+        || reserved.identity.strip_prefix(&[1]) == Some(key)
 }
 
 /// The scope's configuration as if it served: the image leaves a disabled scope out, and
 /// the takeover's scope is disabled until its commit.
 fn image(view: &dyn ReadView, scope: PrefixId) -> ConfigResult<ConfigImage> {
-    let mut data = scope_data(view, scope)?;
-    if let Some(row) = data.scopes.get_mut(&scope) {
-        row.enabled = true;
-    }
-    let image = build(&data).image;
+    let image = build(&switched_on(view, scope)?).image;
     held(&image, scope)?;
     Ok(image)
 }

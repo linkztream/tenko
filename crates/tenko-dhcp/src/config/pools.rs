@@ -21,7 +21,7 @@ use super::{
     hold_scope,
     image::build,
     live_prefix,
-    load::{ranges_of, scope_data},
+    load::{ranges_of, switched_on},
     refuse_held,
     scopes::{dynamic_size, expect_classes, leases_of, scope_of},
     stamp,
@@ -103,10 +103,7 @@ fn bound_prefixes(
 
 /// The pools of one prefix with their sizes and leases.
 fn pools_of(view: &dyn ReadView, prefix: PrefixId) -> ConfigResult<Vec<PoolRow>> {
-    let mut data = scope_data(view, prefix)?;
-    if let Some(scope) = data.scopes.get_mut(&prefix) {
-        scope.enabled = true;
-    }
+    let data = switched_on(view, prefix)?;
     let built = build(&data);
     let image = built.image.scope(prefix);
     let in_network = match data.prefixes.get(&prefix) {

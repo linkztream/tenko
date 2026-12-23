@@ -77,7 +77,7 @@ use tenko_dns::{
 use tenko_ipam::tables;
 use tenko_store::{ReadView, ReadViewExt as _, StoreError};
 
-use super::{dhcid, flags, names, names::NameRefusal};
+use super::{ForwardZone, dhcid, flags, names, names::NameRefusal};
 
 /// The DHCID record type.
 pub const DHCID: Rtype = Rtype(dhcid::RTYPE);
@@ -350,21 +350,19 @@ pub fn desired(
             "IPAM manages the names of this address".to_owned(),
         )));
     }
-    let zone = match policy.forward_zone {
-        Some(id) => zones.get(id).ok_or_else(|| {
+    let unnamed = || {
+        Skip::Quiet(Some(
+            "the scope names no forward zone Tenko serves".to_owned(),
+        ))
+    };
+    let zone = match ForwardZone::of(policy, lease.domain.as_ref()) {
+        ForwardZone::Id(id) => zones.get(id).ok_or_else(|| {
             Skip::Refused(format!(
                 "the scope's forward zone {id} is not a primary zone Tenko serves"
             ))
         })?,
-        None => lease
-            .domain
-            .as_ref()
-            .and_then(|domain| zones.by_name(domain))
-            .ok_or_else(|| {
-                Skip::Quiet(Some(
-                    "the scope names no forward zone Tenko serves".to_owned(),
-                ))
-            })?,
+        ForwardZone::Domain(domain) => zones.by_name(domain).ok_or_else(unnamed)?,
+        ForwardZone::None => return Err(unnamed()),
     };
     if !zone.update.dhcp_allowed(profile.allows_by_default) {
         return Err(Skip::Refused(format!(

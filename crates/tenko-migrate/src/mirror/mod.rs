@@ -25,17 +25,37 @@ use std::{collections::BTreeMap, fmt};
 
 use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
-use tenko_auth::AuthError;
+use tenko_auth::{AuthError, settings::Profile};
 use tenko_core::{
     Coded, MirrorId, PrefixId, TakeoverId, Timestamp,
     error::codes::{BODY_TIMEOUT, INVALID_REQUEST},
     ir::{LossEntry, MirrorOrigin, SnapshotInvalid},
     migrate::{LossAck, Mirror, codes},
 };
-use tenko_store::StoreError;
+use tenko_dhcp::ddns::DdnsProfile;
+use tenko_store::{ReadView, ReadViewExt as _, StoreError};
 use utoipa::ToSchema;
 
 pub use service::{Evidence, Finding, MirrorService, PushFact, RoleStatus};
+
+/// The DDNS rules of a profile, for the DDNS worker and for the takeover's check of what it
+/// will write.
+pub const fn ddns_profile(profile: Profile) -> DdnsProfile {
+    match profile {
+        Profile::Home => DdnsProfile::HOME,
+        Profile::Standard => DdnsProfile::STANDARD,
+        Profile::Hardened => DdnsProfile::HARDENED,
+        Profile::Lab => DdnsProfile::LAB,
+    }
+}
+
+/// The DDNS rules in force in `view`; Home's before setup, when no takeover runs.
+pub(crate) fn profile(view: &dyn ReadView) -> Result<DdnsProfile, StoreError> {
+    let settings = view.get_typed(&tenko_auth::model::SETTINGS, &())?;
+    Ok(settings.map_or(DdnsProfile::HOME, |(settings, _)| {
+        ddns_profile(settings.profile)
+    }))
+}
 
 /// A mirrored source with its freshness (plan section 2.4): the row and what the card shows.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -285,8 +305,9 @@ pub struct ScopeDiff {
     pub rows: Vec<DiffRow>,
     /// How many loss entries of the scope are not acknowledged.
     pub losses_open: u32,
-    /// The items of the option, filter and DDNS rows under which Tenko would answer or name a
-    /// client otherwise than the source does, which a takeover refuses; not sent.
+    /// The settings under which Tenko would answer or name a client otherwise than the source
+    /// does, which a takeover refuses, by the item of their row or by a name of their own
+    /// (`server_id`, `policy:<name>`); not sent.
     #[serde(skip)]
     pub(crate) unlike: Vec<String>,
 }
@@ -391,14 +412,6 @@ pub enum MirrorError {
         /// What the refusal names.
         item: String,
     },
-    /// Reservations the prepare has not written or that wait for a person (409
-    /// `migrate.takeover.diff`): how many, and the first addresses, comma-separated.
-    Unwritten {
-        /// How many.
-        count: usize,
-        /// The first addresses.
-        items: String,
-    },
     /// The scope has open loss entries (409 `migrate.takeover.losses`).
     Losses {
         /// The scope.
@@ -498,10 +511,6 @@ impl fmt::Display for MirrorError {
                 f,
                 "the mirrored scope holds {item}, which Tenko does not prepare as it stands: change it on the Windows server, then run the script again"
             ),
-            Self::Unwritten { count, items } => write!(
-                f,
-                "{count} reservations of the scope are not written by the prepare ({items}): prepare the scope again (where a row waits for a later sitting, approve a new sitting first)"
-            ),
             Self::Losses { scope, count } => write!(
                 f,
                 "the scope {scope} has {count} open losses: acknowledge them on the Losses tab of the mirrored source in Tenko, then run the script again"
@@ -556,7 +565,6 @@ impl Coded for MirrorError {
             Self::Source { .. } => codes::MIRROR_SOURCE,
             Self::Partner { .. } => codes::MIRROR_PARTNER,
             Self::Takeover { code, .. } | Self::Touched { code, .. } => code,
-            Self::Unwritten { .. } => codes::TAKEOVER_DIFF,
             Self::Losses { .. } => codes::TAKEOVER_LOSSES,
             Self::Unrestored { .. } => codes::MIRROR_UNRESTORED,
             Self::Auth(error) => error.code(),
@@ -576,7 +584,6 @@ impl Coded for MirrorError {
             | Self::Source { .. }
             | Self::Partner { .. }
             | Self::Takeover { .. }
-            | Self::Unwritten { .. }
             | Self::Losses { .. }
             | Self::Unrestored { .. }
             | Self::Touched { .. } => 409,
@@ -634,9 +641,6 @@ impl Coded for MirrorError {
                 ("reason", (*reason).to_owned()),
             ]),
             Self::Takeover { item, .. } => BTreeMap::from([("item", item.clone())]),
-            Self::Unwritten { count, items } => {
-                BTreeMap::from([("item", items.clone()), ("count", count.to_string())])
-            }
             Self::Touched { item, .. } => BTreeMap::from([("item", (*item).to_owned())]),
             Self::Losses { scope, count } => {
                 BTreeMap::from([("scope", scope.to_string()), ("count", count.to_string())])

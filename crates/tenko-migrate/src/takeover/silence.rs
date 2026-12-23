@@ -48,6 +48,7 @@ use tenko_core::{
         tables::{MIRRORS, RUN_PLANS, RUNS, SNAPSHOTS, TAKEOVERS},
     },
 };
+use tenko_dhcp::config::ConfigError;
 use tenko_jobs::{
     Job, JobEngine, JobError, JobKind, JobState, StagedWrite, StepState, tables::JOBS,
 };
@@ -641,10 +642,16 @@ impl Silence {
             let _reading = reading;
             let (service, view, record, plan) = work;
             for (mirror, scope, checked) in scopes {
-                let (diff, _) = service.diff_in(view.as_ref(), mirror, scope)?;
-                check::agreed(&diff)?;
+                let (diff, push) = service.diff_in(view.as_ref(), mirror, scope)?;
+                check::agreed(&diff, &push)?;
                 if let Some(checked) = checked {
-                    check::names(view.as_ref(), checked.scope, checked.reverse.keys())?;
+                    let reverse = checked.reverse.keys();
+                    let named = check::names(view.as_ref(), checked.scope, reverse, &plan)?;
+                    // The adoption took the clients' names over by step 1's answer.
+                    if check::renamed(view.as_ref(), &checked, named, &plan)? {
+                        let error = changed(record.id, "scope", scope.to_string());
+                        return Err(ConfigError::from_coded(error).into());
+                    }
                 }
             }
             check::window(view.as_ref(), &service, (&record, &plan), &ids_all)

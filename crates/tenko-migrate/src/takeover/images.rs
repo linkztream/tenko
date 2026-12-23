@@ -602,6 +602,9 @@ impl Shared {
         let frozen =
             tenko_ipam::dns::plan::frozen_zones(view).map_err(|error| StepError::coded(&error))?;
         let leases: Vec<LeaseName> = named.iter().map(|(.., name)| name.clone()).collect();
+        // The batch expects this row at step 1's revision (`expect`).
+        let reverse = (view.get_typed(&SCOPES, &self.checked.scope)?)
+            .is_some_and(|(scope, _)| scope.ddns.reverse);
         // The job's own mirror's sequence: the restore never reads it for a record.
         let push_seq = self.pushes.first().map_or(0, |push| push.sequence);
         let results = self
@@ -612,6 +615,7 @@ impl Shared {
                 &self.cx,
                 (self.job, push_seq),
                 *zone,
+                reverse,
                 (&frozen, &self.checked.writers),
                 &leases,
                 batch,

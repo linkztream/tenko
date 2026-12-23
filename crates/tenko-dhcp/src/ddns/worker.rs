@@ -377,8 +377,7 @@ fn domain_of(image: &ConfigImage, request: &DdnsRequest) -> Option<DnsName> {
         .scope(request.scope)
         .and_then(|scope| scope.option(15))
         .or_else(disabled)?;
-    let text = std::str::from_utf8(&value.data.0).ok()?;
-    DnsName::new(text.trim_end_matches('\0')).ok()
+    super::domain_name(&value.data.0).ok()
 }
 
 /// Whether IPAM names the address (an address object with a DNS name): such a lease gets

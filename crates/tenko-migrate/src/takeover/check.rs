@@ -9,9 +9,13 @@
 //! | an IPv6 scope | `migrate.takeover.diff` (`family`) |
 //! | open loss entries, a row to decide | `migrate.takeover.losses`, `migrate.takeover.diff` |
 //! | a reservation row to create or update (the prepare has not written it) | `migrate.takeover.diff` (the count and the first 20 addresses) |
-//! | an option row under which a client of the scope gets another value from Tenko than from Windows, or a value from one side alone, each client's most specific level winning; not a value Tenko holds and cannot compare (octets, routes), whose row stays | `migrate.takeover.diff` (the count and the first 20 rows, as `scope:3`, `server:6`, `192.0.2.10:3`) |
-//! | a filter row: the scope restricted on one side alone, an entry to deny, and on a restricted scope an entry to allow | `migrate.takeover.diff` (with the option rows, as `restricted`, `deny 00:00:5e:00:53:20`) |
-//! | DDNS settings other than Windows' while Windows updates DNS for the scope | `migrate.takeover.diff` (with the option rows, as `ddns`) |
+//! | an option a client of the scope gets with another value from Tenko than from Windows, or from one side alone, each client's most specific level winning; not a value Tenko holds and cannot compare (octets, routes), whose row stays, nor one that only Tenko's server or shared network gives, unless it routes (3, 108, 121, 249) or chooses the zone of the names (15) | `migrate.takeover.diff` (the count and the first 20 items, as `scope:3`, `server:6`, `192.0.2.10:3`) |
+//! | a filter row: the scope restricted on one side alone, an entry to deny, and on a restricted scope an entry to allow | the same (`restricted`, `deny 00:00:5e:00:53:20`) |
+//! | DDNS settings other than Windows' while Windows updates DNS for the scope, or no `forward_zone` where it writes under a suffix of its own | the same (`ddns`) |
+//! | another range, exclusion or lease time than Windows'; a pool with classes or options | the same (`pool 192.0.2.50-192.0.2.60`, `exclusion ...`, `lease_secs`, `pool:lease_secs`, `pool:classes`, `pool:6`) |
+//! | a scope with classes, a server identifier, or a shared network Windows has no superscope for | the same (`classes`, `server_id`, `shared_network`) |
+//! | an enabled policy that serves a client otherwise; not one of the scope once Windows had policies there | the same (`policy:<name>`, `server:policy:<name>`) |
+//! | a scope active on neither partner; a reservation Tenko does not serve to its client | the same (`active`, `192.0.2.10`) |
 //! | Tenko's scope missing, switched on, or authoritative | `dhcp.scope.not_found`, `migrate.takeover.scope_enabled`, `migrate.takeover.diff` (`authoritative`) |
 //! | a scope wider than [`MIN_PREFIX`] | `migrate.takeover.diff` (`prefix`) |
 //! | a mirror of the scope not in the window, or a push with another configuration than the window bound | `migrate.run.binding` (`missing`, `hash`) |
@@ -19,18 +23,21 @@
 //! | an active scope of the window the plan leaves out | `migrate.takeover.scope_left` |
 //! | a push of the scope read more than [`CLOCK_SECS`] off Tenko's clock | `migrate.takeover.clock` |
 //! | the run's domain zone not primary or not flipped by the run | `migrate.takeover.zone` |
-//! | with DDNS on, the zone the scope's names go to (its DDNS settings', else its domain option's) or its PTRs, when it is not primary or takes no DHCP updates under the profile | `migrate.takeover.zone` (`not_primary`, `no_dhcp_updates`) |
+//! | while Tenko writes names for the scope: the zone they go to (its DDNS settings', else its domain option's) or its PTRs, when it is missing, not primary or takes no DHCP updates under the profile; with PTRs, a reverse zone the plan names for the network that is missing or not primary | `migrate.takeover.zone` (`not_primary`, `no_dhcp_updates`) |
 //! | a signed forward zone, or a signed zone the PTR of an address of the scope goes to | `migrate.takeover.signed_zone` |
 //! | a relayed scope whose relay sent nothing within [`RELAY_SEEN_SECS`] | `migrate.takeover.relay` |
 //!
-//! Tenko's own server options and deny entries give no row (plan section 2.5) and refuse
-//! nothing.
+//! Tenko's own server options and deny entries give no row (plan section 2.5) and, but for
+//! the options above, refuse nothing. Where Tenko writes no names, Windows' stay as they are:
+//! the job takes none over, since the DDNS worker would remove them.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    net::IpAddr,
+};
 
 use ipnet::{IpNet, Ipv4Net};
 use serde::{Deserialize, Serialize};
-use tenko_auth::settings::Profile;
 use tenko_core::{
     Coded, CodedError, MirrorId, NodeId, PrefixId, Revision, Timestamp,
     dhcp::{
@@ -42,14 +49,18 @@ use tenko_core::{
         ZoneKind,
         tables::{RRSETS, ZONES},
     },
-    migrate::{codes, plan::TakeoverPlan, run::RunRecord, tables},
+    migrate::{Snapshot, codes, plan::TakeoverPlan, run::RunRecord, tables},
 };
-use tenko_dhcp::config::{ConfigError, image, load};
+use tenko_dhcp::{
+    config::{ConfigError, image, load},
+    ddns::{self, DdnsProfile, ForwardZone},
+};
 use tenko_dns::placement::{NoPlace, Zones, ptr_place};
+use tenko_net::reverse::zone_network;
 use tenko_store::{KeyRange, ReadView, ReadViewExt};
 
 use crate::mirror::{
-    DiffAction, DiffKind, MirrorError, MirrorService, ScopeDiff, service::NewestLeases,
+    DiffAction, DiffKind, DiffRow, MirrorError, MirrorService, ScopeDiff, service::NewestLeases,
 };
 
 /// How far a push's reading time (the source's clock) may be from its reception (Tenko's
@@ -78,7 +89,8 @@ pub struct Checked {
     /// The scope row's revision.
     pub scope_rev: Revision,
     /// The run's domain zone, where the adopted names live: its id, apex and zone row
-    /// revision. None: no records are adopted, only leases.
+    /// revision. None, without that zone in Tenko or where Tenko will write no name for the
+    /// scope ([`names`]): no records are adopted, only leases.
     pub forward: Option<(ZoneId, DnsName, Revision)>,
     /// Each zone that answers the PTR of an address of the scope (a reverse zone or an RFC 2317
     /// block zone), with its zone row revision.
@@ -131,9 +143,52 @@ fn refuse(code: &'static str, detail: String, params: &[(&str, String)]) -> Mirr
         .into()
 }
 
+fn missing(prefix: String) -> ConfigError {
+    ConfigError::new(SCOPE_NOT_FOUND, 404, format!("{prefix} has no DHCP scope"))
+        .param("prefix", prefix)
+}
+
 fn diff_item(item: &str) -> MirrorError {
     let (code, item) = (codes::TAKEOVER_DIFF, item.to_owned());
     MirrorError::Takeover { code, item }
+}
+
+/// What gets past a refusal of a scope whose window is started; of several, the last.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Way {
+    /// An act by hand, then the same window again.
+    Hand,
+    /// A new run: a run with a window prepares nothing (`tenko_auth::delegation`).
+    NewRun,
+}
+
+/// The refusal of a scope that Tenko would not serve or name as Windows does
+/// (`migrate.takeover.diff`, `migrate.takeover.zone`): what is wrong with the acts that set it
+/// right, then how a person goes on, the one end of every such text.
+fn unready(code: &'static str, what: &str, way: Way, params: &[(&str, String)]) -> MirrorError {
+    let end = match way {
+        Way::Hand => {
+            "The script cancels this window's jobs (by hand: cancel them). Do this, start the window again on the run's page, then run the script again."
+        }
+        Way::NewRun => {
+            "Run the script with -Reverse to the run's start, have a person close the run, then start a new one."
+        }
+    };
+    refuse(code, format!("{what}. {end}"), params)
+}
+
+/// What gets past the refusal of `item` of a scope's diff.
+fn way(item: &str) -> Way {
+    match item {
+        "server_id" | "prefix" | "family" => Way::NewRun,
+        _ => Way::Hand,
+    }
+}
+
+/// [`unready`] for the one `item`.
+fn unready_item(item: &str, act: &str) -> MirrorError {
+    let (what, params) = (format!("{item}: {act}"), [("item", item.to_owned())]);
+    unready(codes::TAKEOVER_DIFF, &what, way(item), &params)
 }
 
 /// The prepare's and the takeover's rule for a scope's diff: no open loss entry and no row
@@ -143,11 +198,14 @@ pub(crate) fn ready(diff: &ScopeDiff) -> Result<(), MirrorError> {
         let (scope, count) = (diff.scope, diff.losses_open);
         return Err(MirrorError::Losses { scope, count });
     }
-    let decide = diff
-        .rows
+    decide(diff).map_or(Ok(()), |row| Err(diff_item(&row.item)))
+}
+
+/// The first row of the diff a person decides.
+fn decide(diff: &ScopeDiff) -> Option<&DiffRow> {
+    diff.rows
         .iter()
-        .find(|row| row.action == DiffAction::Decide);
-    decide.map_or(Ok(()), |row| Err(diff_item(&row.item)))
+        .find(|row| row.action == DiffAction::Decide)
 }
 
 /// The diff item Tenko's switched-off scope is refused for: one that answers as
@@ -238,15 +296,12 @@ pub fn check(view: &dyn ReadView, input: &CheckInput<'_>) -> Result<Checked, Cod
 fn checked(view: &dyn ReadView, input: &CheckInput<'_>) -> Result<Checked, MirrorError> {
     let (run, plan, now) = (input.run, input.plan, input.service.now());
     let IpNet::V4(cidr) = input.scope else {
-        return Err(diff_item("family"));
+        return Err(unready_item("family", act("family")));
     };
     // The diff in this view, so its verdict and the revisions below are of one state.
-    let (diff, _) = input.service.diff_in(view, input.mirror, input.scope)?;
-    agreed(&diff)?;
-    let not_found = || {
-        ConfigError::new(SCOPE_NOT_FOUND, 404, format!("{cidr} has no DHCP scope"))
-            .param("prefix", cidr.to_string())
-    };
+    let (diff, push) = input.service.diff_in(view, input.mirror, input.scope)?;
+    agreed(&diff, &push)?;
+    let not_found = || missing(cidr.to_string());
     let prefix = diff.tenko_scope.ok_or_else(not_found)?;
     let (scope, scope_rev) = view.get_typed(&SCOPES, &prefix)?.ok_or_else(not_found)?;
     if scope.enabled {
@@ -260,7 +315,7 @@ fn checked(view: &dyn ReadView, input: &CheckInput<'_>) -> Result<Checked, Mirro
         return Err(refusal.param("item", cidr.to_string()).into());
     }
     if let Some(item) = scope_item(scope.authoritative, cidr) {
-        return Err(diff_item(item));
+        return Err(unready_item(item, act(item)));
     }
     let mirrors: Vec<MirrorId> = std::iter::once(diff.mirror).chain(diff.partner).collect();
     window(view, input.service, (run, plan), &mirrors)?;
@@ -276,23 +331,20 @@ fn checked(view: &dyn ReadView, input: &CheckInput<'_>) -> Result<Checked, Mirro
     let forward = match forward {
         None => None,
         Some((id, zone, revision)) => {
-            let reason = if zone.kind != ZoneKind::Primary {
-                Some("not_primary")
+            let closed = if zone.kind != ZoneKind::Primary {
+                Some(Closed::not_primary(plan, &zone.name, true))
             } else if zone.created.by.delegation() != Some(run.id) {
-                Some("not_flipped")
+                Some(Closed {
+                    reason: "not_flipped",
+                    act: "is primary, and the run did not make it so: start a new run".to_owned(),
+                    way: Way::NewRun,
+                })
             } else {
                 None
             };
-            if let Some(reason) = reason {
-                let detail = format!(
-                    "{}: the takeover adopts names only in a zone the run flipped to primary",
-                    zone.name
-                );
-                let params = [
-                    ("zone", zone.name.as_str().to_owned()),
-                    ("reason", reason.to_owned()),
-                ];
-                return Err(refuse(codes::TAKEOVER_ZONE, detail, &params));
+            if let Some(closed) = closed {
+                let what = "the takeover adopts names only in a zone the run made primary";
+                return Err(closed_zones(what, &[(zone.name.clone(), closed)]));
             }
             signed(zone)?;
             Some((*id, zone.name.clone(), *revision))
@@ -326,13 +378,15 @@ fn checked(view: &dyn ReadView, input: &CheckInput<'_>) -> Result<Checked, Mirro
             _ => {}
         }
     }
-    names(view, prefix, reverse.keys().chain(&elsewhere))?;
+    // Names Tenko will not write are left as they are: the DDNS worker removes each one it
+    // holds for such a scope.
+    let named = names(view, prefix, reverse.keys().chain(&elsewhere), plan)?;
 
     relayed(view, cidr, input, now)?;
     Ok(Checked {
         scope: prefix,
         scope_rev,
-        forward,
+        forward: forward.filter(|_| named),
         reverse,
         frozen,
         writers: writers(plan, run, &mirrors),
@@ -353,7 +407,18 @@ pub(crate) fn skewed(push: &NewestLeases) -> bool {
 /// not written: one would go unserved once the source is silenced. A removal is the run's
 /// stale row of a reservation the source dropped: it does not block, and Tenko serves it
 /// until the scope is prepared again.
-fn reservations(diff: &ScopeDiff) -> Result<(), MirrorError> {
+fn reservations(diff: &ScopeDiff, push: &Snapshot) -> Result<(), MirrorError> {
+    if diff.losses_open == 0
+        && let Some(row) = decide(diff)
+    {
+        // The reason of a reservation's row names the one edit in IPAM that settles it.
+        let act = if row.kind == DiffKind::Reservation {
+            "do in Tenko what the reason of its row in the scope's diff says"
+        } else {
+            "change it in Windows, on both partners, then wait for the push"
+        };
+        return Err(unready_item(&row.item, act));
+    }
     ready(diff)?;
     let mut unwritten: Vec<&str> = (diff.rows.iter())
         .filter(|row| row.kind == DiffKind::Reservation)
@@ -366,93 +431,286 @@ fn reservations(diff: &ScopeDiff) -> Result<(), MirrorError> {
         })
         .map(|row| row.item.as_str())
         .collect();
-    unwritten.sort_by_key(|item| item.parse::<std::net::IpAddr>().ok());
-    if !unwritten.is_empty() {
-        let (count, items) = (
-            unwritten.len(),
-            unwritten[..unwritten.len().min(SHOWN)].join(","),
-        );
-        return Err(MirrorError::Unwritten { count, items });
-    }
-    Ok(())
-}
-
-/// [`reservations`], and no row under which Tenko would answer or name a client otherwise
-/// than Windows does (`ScopeDiff::unlike`): the prepare writes no option and no filter, and
-/// nobody else would tell that a person forgot one. A missing scope has its own refusal. The
-/// notice runs it again per scope.
-pub(crate) fn agreed(diff: &ScopeDiff) -> Result<(), MirrorError> {
-    reservations(diff)?;
-    let (rows, count) = (&diff.unlike, diff.unlike.len());
-    if rows.is_empty() || diff.tenko_scope.is_none() {
+    unwritten.sort_by_key(|item| item.parse::<IpAddr>().ok());
+    if unwritten.is_empty() {
         return Ok(());
     }
-    let shown = &rows[..count.min(SHOWN)];
-    let detail = format!(
-        "Tenko would not serve {} as Windows does, {count} rows of its diff: {}. `scope:3` is option 3 of the scope, `server:6` option 6 of the server, an address before a code the option of that reservation; `restricted`, `allow` and `deny` are the MAC filters, `ddns` the DNS updates. Set each in Tenko as the diff shows it for Windows, then start the takeover again",
-        diff.scope,
-        shown.join(", ")
-    );
-    let params = [("item", shown.join(",")), ("count", count.to_string())];
-    Err(refuse(codes::TAKEOVER_DIFF, detail, &params))
+    // No route lets a person set Windows' key on an interface; the prepare alone writes it.
+    let scope = push.envelope.scope(&diff.scope);
+    let keyed: BTreeSet<String> = (scope.iter().flat_map(|scope| &scope.reservations))
+        .filter(|reservation| reservation.client.mac.is_none())
+        .map(|reservation| reservation.ip.to_string())
+        .collect();
+    let count = unwritten.len();
+    let items = unwritten[..count.min(SHOWN)].join(",");
+    let (act, way) = if unwritten.iter().any(|item| keyed.contains(*item)) {
+        let act = "Windows keys one of them by something else than a MAC address, and only a prepare writes such a reservation";
+        (act, Way::NewRun)
+    } else {
+        let act = "their rows in the scope's diff hold the client's key; make a host with this MAC address and reserve the address for it";
+        (act, Way::Hand)
+    };
+    let what = format!("{count} reservations of the scope are not in Tenko ({items}): {act}");
+    let params = [("item", items), ("count", count.to_string())];
+    Err(unready(codes::TAKEOVER_DIFF, &what, way, &params))
 }
 
-/// Every zone the names of Tenko's switched-off scope `prefix` go to takes DHCP updates under
-/// the profile, or its clients would lose their names: the forward zone as the DDNS worker
-/// chooses it, and the zones of its PTRs, `reverse`. The notice runs it again, since a change
-/// of the profile moves no zone's revision.
+/// Where the setting an item names is, and the act that sets it right (paths under `/api/v1`).
+fn act(item: &str) -> &'static str {
+    let is = |prefixes: &[&str]| prefixes.iter().any(|prefix| item.starts_with(prefix));
+    match item {
+        "family" => "a takeover takes no DHCPv6 scope: leave it out of the run",
+        "prefix" => "a takeover takes no network wider than a /16: leave it out of the run",
+        "authoritative" => {
+            "Tenko's scope would refuse the addresses of other networks: PATCH /dhcp/scopes/{prefix} with `authoritative` false"
+        }
+        "lease_secs" => {
+            "`lease_secs` is the scope's lease time: set the default, the minimum and the maximum to Windows' one (PATCH /dhcp/scopes/{prefix})"
+        }
+        "pool:lease_secs" => {
+            "`pool:lease_secs` is the lease time of a pool of the scope: set all three to Windows' one (PUT /dhcp/pools/{range}), or `lease_secs` null on the range that holds it"
+        }
+        "pool:classes" => {
+            "`pool:classes`: a pool of the scope admits some classes only, which Windows' range does not (PUT /dhcp/pools/{range} with none)"
+        }
+        "classes" => {
+            "`classes`: the scope admits some classes only, which Windows' does not (PATCH /dhcp/scopes/{prefix} with none)"
+        }
+        "server_id" => {
+            "`server_id`: the scope answers under a server identifier of its own, which cannot be cleared"
+        }
+        "shared_network" => {
+            "`shared_network`: the scope is in a shared network and Windows has no superscope (PATCH /dhcp/scopes/{prefix} with the nil UUID)"
+        }
+        "ddns" => {
+            "`ddns` is the scope's DNS updates: set them as the scope's diff shows them for Windows, and `forward_zone` where Windows writes under a DNS suffix of its own (PATCH /dhcp/scopes/{prefix})"
+        }
+        "active" => {
+            "`active`: Windows does not serve the scope: activate it in Windows, then wait for the push"
+        }
+        "restricted" => {
+            "`restricted`, `allow` and `deny` are the MAC filters: set each in Tenko as the scope's diff shows it for Windows"
+        }
+        _ if is(&["allow ", "deny "]) => act("restricted"),
+        _ if is(&["pool ", "exclusion "]) => {
+            "`pool` is an address range of the scope (PATCH /ranges/{id}, `first` and `last`) and `exclusion` one it leaves out (POST or DELETE /dhcp/scopes/{prefix}/exclusions): make each Windows' one"
+        }
+        _ if is(&["policy:", "server:policy:"]) => {
+            "`policy:<name>` is a policy of Tenko's scope and `server:policy:<name>` one of the server that serves clients otherwise than Windows did: PATCH /dhcp/policies/{id} with `enabled` false, and first give each other scope that needs a server's one a policy of its own"
+        }
+        _ if is(&["pool:"]) => {
+            "`pool:6` is option 6 of a pool, a level Windows does not have: PUT /dhcp/option-sets/pool:{range} with no values, and the value on the scope"
+        }
+        _ if item.parse::<IpAddr>().is_ok() => {
+            "an address alone is a reservation Tenko does not serve to that client: PATCH /addresses/{id} with `status` active, remove the address of a second interface that holds the client's key, or delete a smaller network inside the scope that holds the address"
+        }
+        _ => {
+            "`scope:3` is option 3 of the scope, `server:6` option 6 of the server, `shared_network:6` of its shared network, an address before a code the option of that reservation. Set each in Tenko as the diff shows it for Windows (PUT /dhcp/option-sets/{owner}; an unknown code first POST /dhcp/option-defs), and take away one that Tenko alone gives (from the server level: set it on each other scope first)"
+        }
+    }
+}
+
+/// [`reservations`], and nothing under which Tenko would answer or name a client otherwise
+/// than Windows does (`ScopeDiff::unlike`): the prepare writes no option and no filter, and
+/// nobody else would tell that a person forgot one or set what Windows does not have. A
+/// missing scope has its own refusal. The notice runs it again per scope.
+pub(crate) fn agreed(diff: &ScopeDiff, push: &Snapshot) -> Result<(), MirrorError> {
+    reservations(diff, push)?;
+    let (items, count) = (&diff.unlike, diff.unlike.len());
+    if items.is_empty() || diff.tenko_scope.is_none() {
+        return Ok(());
+    }
+    let shown = &items[..count.min(SHOWN)];
+    let acts: BTreeSet<&str> = items.iter().map(|item| act(item)).collect();
+    let way = items.iter().map(|item| way(item)).max();
+    let what = format!(
+        "Tenko would not serve {} as Windows does, {count} settings: {}. {}",
+        diff.scope,
+        shown.join(", "),
+        acts.into_iter().collect::<Vec<_>>().join("; ")
+    );
+    let params = [("item", shown.join(",")), ("count", count.to_string())];
+    let way = way.unwrap_or(Way::Hand);
+    Err(unready(codes::TAKEOVER_DIFF, &what, way, &params))
+}
+
+const UPDATES_OFF: &str =
+    "switch DNS updates off in Windows, on both partners, wait for the push, then in Tenko";
+
+/// Why no DHCP name goes into a zone, and what sets it right.
+struct Closed {
+    reason: &'static str,
+    act: String,
+    way: Way,
+}
+
+impl Closed {
+    /// `zone` is no primary zone of Tenko's, or (not `held`) no zone of it.
+    fn not_primary(plan: &TakeoverPlan, zone: &DnsName, held: bool) -> Self {
+        let state = if held {
+            "is not a primary zone"
+        } else {
+            "is missing"
+        };
+        let planned = plan.zones.contains(zone);
+        let (act, way) = if planned && held {
+            let act = "the script's DNS window makes it primary";
+            (act.to_owned(), Way::Hand)
+        } else if planned || *zone == plan.domain {
+            let act = "only a run makes it Tenko's: start a new run that takes it, and never make it by hand";
+            (act.to_owned(), Way::NewRun)
+        } else {
+            let act = "copy it from Windows as a secondary zone, make it primary, let Windows' DNS servers take it from Tenko and set it as the scope's `forward_zone`";
+            (format!("{act}; or {UPDATES_OFF}"), Way::Hand)
+        };
+        Self {
+            reason: "not_primary",
+            act: format!("{state}: {act}"),
+            way,
+        }
+    }
+
+    /// `zone`, one of Tenko's, unless DHCP names go into it under `profile`.
+    fn of(plan: &TakeoverPlan, zone: &Zone, profile: DdnsProfile) -> Option<Self> {
+        if zone.kind != ZoneKind::Primary {
+            Some(Self::not_primary(plan, &zone.name, true))
+        } else if zone.update.dhcp_allowed(profile.allows_by_default) {
+            None
+        } else {
+            Some(Self {
+                reason: "no_dhcp_updates",
+                act: "takes no DHCP updates: allow them (PATCH /dns/zones/{id}, `update.dhcp`)"
+                    .to_owned(),
+                way: Way::Hand,
+            })
+        }
+    }
+}
+
+/// The refusal of `zones`, never empty: the first is its `zone` and `reason`; the text names
+/// each with its act, so that one round sets them all.
+fn closed_zones(what: &str, zones: &[(DnsName, Closed)]) -> MirrorError {
+    let acts: Vec<String> = (zones.iter())
+        .map(|(zone, closed)| format!("{zone} {}", closed.act))
+        .collect();
+    let way = zones.iter().map(|(_, closed)| closed.way).max();
+    let (zone, first) = &zones[0];
+    let params = [
+        ("zone", zone.as_str().to_owned()),
+        ("reason", first.reason.to_owned()),
+    ];
+    let what = format!("{what}: {}", acts.join(", "));
+    unready(
+        codes::TAKEOVER_ZONE,
+        &what,
+        way.unwrap_or(Way::Hand),
+        &params,
+    )
+}
+
+/// Whether Tenko will write names for the clients of its switched-off scope `prefix`: DNS
+/// updates are on, and its settings or option 15 name a zone. Then every zone they go to takes
+/// DHCP updates under the profile, or its clients would lose their names: the forward zone as
+/// the DDNS worker chooses it, and with PTRs the zones they go to, `reverse`, and each reverse
+/// zone the plan names for the network. The notice runs it again, since a change of the
+/// profile moves no zone's revision.
 pub(crate) fn names<'a>(
     view: &dyn ReadView,
     prefix: PrefixId,
     reverse: impl IntoIterator<Item = &'a ZoneId>,
-) -> Result<(), MirrorError> {
-    let image = image::build(&load::scope_data(view, prefix)?).image;
-    let Some(scope) = image.disabled(prefix).filter(|scope| scope.ddns.enabled) else {
-        return Ok(());
-    };
-    let domain = (scope.domain.as_ref())
-        .and_then(|value| std::str::from_utf8(&value.data.0).ok())
-        .and_then(|text| DnsName::new(text.trim_end_matches('\0')).ok());
-    let reverse: BTreeSet<ZoneId> = (reverse.into_iter().copied())
-        .filter(|_| scope.ddns.reverse)
-        .collect();
-    let allows = (view.get_typed(&tenko_auth::model::SETTINGS, &())?)
-        .is_none_or(|(settings, _)| matches!(settings.profile, Profile::Home | Profile::Lab));
-    let mut closed = Vec::new();
-    for (id, zone, _) in view.scan_typed(&ZONES, KeyRange::all(), usize::MAX, false)? {
-        let forward = match scope.ddns.forward_zone {
-            Some(chosen) => chosen == id,
-            None => domain.as_ref() == Some(&zone.name),
-        };
-        if !forward && !reverse.contains(&id) {
-            continue;
-        }
-        let (reason, act) = if zone.kind != ZoneKind::Primary {
-            ("not_primary", "make it a primary zone of Tenko")
-        } else if !zone.update.dhcp_allowed(allows) {
-            ("no_dhcp_updates", "allow DHCP updates on it")
-        } else {
-            continue;
-        };
-        closed.push((!forward, zone.name, reason, act));
+    plan: &TakeoverPlan,
+) -> Result<bool, MirrorError> {
+    let image = image::build(&load::switched_on(view, prefix)?).image;
+    // The prefix is no network any more, so the engine would serve nobody from it.
+    let scope = image
+        .scope(prefix)
+        .ok_or_else(|| missing(prefix.to_string()))?;
+    let domain = (scope.option(15)).map(|value| ddns::domain_name(&value.data.0));
+    let policy = &scope.ddns;
+    if !policy.enabled || (policy.forward_zone.is_none() && domain.is_none()) {
+        return Ok(false);
     }
-    // The forward zone first; the text names every zone, so that one round sets them all.
-    closed.sort();
-    let Some((_, first, reason, _)) = closed.first() else {
-        return Ok(());
+    let profile = crate::mirror::profile(view)?;
+    let zones = view.scan_typed(&ZONES, KeyRange::all(), usize::MAX, false)?;
+    let named = |name: &DnsName| zones.iter().find(|(_, zone, _)| zone.name == *name);
+    let by_id = |id: ZoneId| zones.iter().find(|(found, ..)| *found == id);
+
+    let name = domain.as_ref().and_then(|domain| domain.as_ref().ok());
+    let forward = match ForwardZone::of(policy, name) {
+        ForwardZone::Id(id) => by_id(id).ok_or_else(|| Closed {
+            reason: "not_primary",
+            act: format!(
+                "(the scope's `forward_zone` {id} is missing: set it to a primary zone of Tenko, PATCH /dhcp/scopes/{{prefix}})"
+            ),
+            way: Way::Hand,
+        }),
+        ForwardZone::Domain(name) => {
+            named(name).ok_or_else(|| Closed::not_primary(plan, name, false))
+        }
+        ForwardZone::None => Err(Closed {
+            reason: "not_primary",
+            act: format!(
+                "(option 15 of the scope, \"{}\", is no domain name, so the zone of its names is missing: correct it in Windows and in Tenko, or set the scope's `forward_zone`; or {UPDATES_OFF})",
+                domain.as_ref().and_then(|domain| domain.as_ref().err()).map_or("", String::as_str)
+            ),
+            way: Way::Hand,
+        }),
     };
-    let acts: Vec<String> = (closed.iter())
-        .map(|(_, zone, _, act)| format!("{zone} ({act})"))
-        .collect();
-    let detail = format!(
-        "Tenko's DHCP server may not write the names of the scope's clients in the zones they go to: {}, then start the takeover again",
-        acts.join(", ")
-    );
-    let params = [
-        ("zone", first.as_str().to_owned()),
-        ("reason", (*reason).to_owned()),
-    ];
-    Err(refuse(codes::TAKEOVER_ZONE, detail, &params))
+    let mut closed = Vec::new();
+    let forward = match forward {
+        Ok((id, zone, _)) => {
+            closed.extend(Closed::of(plan, zone, profile).map(|why| (zone.name.clone(), why)));
+            Some(*id)
+        }
+        Err(why) => {
+            closed.push((name.unwrap_or(&plan.domain).clone(), why));
+            None
+        }
+    };
+    if policy.reverse {
+        let mut ptrs = BTreeMap::new();
+        for (id, zone, _) in reverse.into_iter().filter_map(|id| by_id(*id)) {
+            if Some(*id) != forward
+                && let Some(why) = Closed::of(plan, zone, profile)
+            {
+                ptrs.insert(zone.name.clone(), why);
+            }
+        }
+        let of_network = |zone: &&DnsName| match zone_network(zone.as_str()) {
+            Some((IpAddr::V4(address), len)) => Ipv4Net::new(address, len)
+                .is_ok_and(|net| net.contains(&scope.network) || scope.network.contains(&net)),
+            _ => false,
+        };
+        for zone in plan.zones.iter().filter(of_network) {
+            let held = named(zone);
+            if held.is_none_or(|(_, zone, _)| zone.kind != ZoneKind::Primary) {
+                let why = Closed::not_primary(plan, zone, held.is_some());
+                ptrs.insert(zone.clone(), why);
+            }
+        }
+        closed.extend(ptrs);
+    }
+    if closed.is_empty() {
+        return Ok(true);
+    }
+    let what = "Tenko's DHCP server may not write the names of the scope's clients in the zones they go to";
+    Err(closed_zones(what, &closed))
+}
+
+/// Whether the names Tenko will write for a scope (`named`, [`names`]) are not those step 1
+/// found: it stored the run's domain zone where Tenko will write none, or none while Tenko
+/// holds that zone and will.
+pub(crate) fn renamed(
+    view: &dyn ReadView,
+    checked: &Checked,
+    named: bool,
+    plan: &TakeoverPlan,
+) -> Result<bool, MirrorError> {
+    if checked.forward.is_some() {
+        return Ok(!named);
+    }
+    let zones = view.scan_typed(&ZONES, KeyRange::all(), usize::MAX, false)?;
+    Ok(named && zones.iter().any(|(_, zone, _)| zone.name == plan.domain))
 }
 
 /// The window's rules for a scope of `mirrors` (its mirror and partner): each bound by the

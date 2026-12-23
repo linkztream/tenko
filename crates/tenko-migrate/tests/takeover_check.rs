@@ -30,11 +30,11 @@ use tenko_core::{
         Status,
     },
     ir::{
-        MirrorSnapshot, SourceKindLabel, SourceLocation,
+        LossEntry, MirrorSnapshot, SourceKindLabel, SourceLocation,
         dhcp::{IrBinding, IrClientId, IrFilter, IrOption, IrOptionDef, IrReservation},
     },
     migrate::{
-        codes,
+        codes, losses,
         plan::TakeoverPlan,
         run::{RunMirror, RunRecord, RunWindow, WindowMirror},
         tables::MIRRORS,
@@ -518,12 +518,18 @@ async fn an_rfc_2317_block_zone_answers_and_a_signed_one_is_refused() {
     .await;
     let mut block = lab.zone("0/26.2.0.192.in-addr.arpa", false);
     let id = lab.put_zone(block.clone()).await;
-    let checked = lab.check().await.expect("ready");
+    // Windows has the block zone, not the parent, so the plan names the block zone.
+    let mut plan = plan();
+    plan.zones
+        .retain(|zone| *zone != name("2.0.192.in-addr.arpa"));
+    plan.zones.push(block.name.clone());
+    let run = lab.run().await;
+    let checked = lab.check_with(&run, &plan, None).await.expect("ready");
     assert_eq!(checked.reverse.keys().copied().collect::<Vec<_>>(), [id]);
 
     block.dnssec.mode = DnssecMode::Online;
     lab.put_zone(block).await;
-    let (code, params) = refused(lab.check().await);
+    let (code, params) = refused(lab.check_with(&run, &plan, None).await);
     let expected = (codes::TAKEOVER_SIGNED_ZONE, "0/26.2.0.192.in-addr.arpa");
     assert_eq!((code.as_str(), params["zone"].as_str()), expected);
 }
@@ -1160,8 +1166,9 @@ async fn takeover_refuses_an_unwritten_reservation_row() {
     assert_eq!(refused_at(lab.check().await), diff("scope:6"));
 }
 
-/// The refusal of unwritten reservations says to prepare again
-/// (never to change Windows), and names the count and at most the first 20 addresses.
+/// The refusal of unwritten reservations says to write them by hand and to start the window
+/// again (a run with a window prepares nothing), and names the count and at most the first 20
+/// addresses.
 #[tokio::test]
 async fn an_unwritten_reservation_refusal_is_bounded_and_says_what_to_do() {
     let lab = Lab::new().await;
@@ -1188,7 +1195,7 @@ async fn an_unwritten_reservation_refusal_is_bounded_and_says_what_to_do() {
     assert_eq!(
         error.detail,
         format!(
-            "22 reservations of the scope are not written by the prepare ({}): prepare the scope again (where a row waits for a later sitting, approve a new sitting first)",
+            "22 reservations of the scope are not in Tenko ({}): their rows in the scope's diff hold the client's key; make a host with this MAC address and reserve the address for it. The script cancels this window's jobs (by hand: cancel them). Do this, start the window again on the run's page, then run the script again.",
             first.join(",")
         )
     );
@@ -1263,6 +1270,9 @@ async fn step_1_refuses_an_older_raw_row_a_person_changed() {
 
 #[path = "takeover_check/answer_set.rs"]
 mod answer_set;
+
+#[path = "takeover_check/served.rs"]
+mod served;
 
 // ---------------------------------------------------------------------------------------
 // The rows under which Tenko would answer or name a client otherwise than Windows did.
@@ -1427,15 +1437,21 @@ async fn an_option_tenko_would_give_otherwise_is_refused_by_its_rows() {
         assert_eq!(verdict(lab.check().await), refused.map(differs), "{case}");
     }
 
-    // A client of the scope gets its shared network's options too.
+    // A client of the scope gets its shared network's options too: Windows' superscope.
     let lab = Lab::new().await;
     lab.push(2, |snapshot| {
         snapshot.dhcp.scopes[0].options = windows(&[(6, 5)]);
+        snapshot.losses.entries.push(LossEntry {
+            location: SourceLocation::default(),
+            code: losses::SUPERSCOPE.into(),
+            detail: "a superscope".to_owned(),
+        });
     })
     .await;
     let network = SharedNetworkId::generate();
     lab.put_scope(|scope| scope.shared_network = Some(network))
         .await;
+    lab.acknowledge(2).await;
     assert_eq!(verdict(lab.check().await), Some(differs("scope:6")));
     lab.set(OptionOwner::SharedNetwork(network), tenko(&[(6, 5)]))
         .await;
@@ -1638,6 +1654,8 @@ async fn a_zone_the_scopes_names_go_to_must_take_dhcp_updates() {
     .await;
     let domain = OptionValue::v4(15, FORWARD.as_bytes().to_vec());
     lab.set(OptionOwner::Scope(lab.scope), vec![domain]).await;
+    let by_domain = |scope: &mut Scope| scope.ddns.forward_zone = None;
+    lab.put_scope(by_domain).await;
     assert_eq!(
         zone(lab.check().await),
         None,
@@ -1673,7 +1691,7 @@ async fn a_zone_the_scopes_names_go_to_must_take_dhcp_updates() {
         zone(lab.check().await),
         refuses("other.example.test", "no_dhcp_updates")
     );
-    lab.put_scope(|_| {}).await;
+    lab.put_scope(by_domain).await;
 
     lab.change_zone(REVERSE, |zone| zone.kind = ZoneKind::Secondary)
         .await;
