@@ -36,6 +36,7 @@ use tenko_core::{
         DhcpSettings, Filter, FilterKind, LeaseTimes, MacPattern, OptionData, OptionDef,
         OptionKind, OptionOwner, OptionSpace, OptionValue, PolicyAction, SERVER_MANAGED_V4,
         catalog_v4, kind_of,
+        lease::WINDOWS_KEY_TAG,
         tables::{FILTERS, OPTION_SETS, SCOPES},
     },
     dns::{DnsName, tables::ZONES},
@@ -817,6 +818,7 @@ pub fn diff(
     // that holds it.
     let mut unserved = Vec::new();
     for planned in super::reservations::planned(view, snapshot, ir, &data)? {
+        let update = (planned.row.as_ref()).is_some_and(|row| row.action == DiffAction::Update);
         rows.extend(planned.row);
         let Some(reservation) = planned.index.map(|index| &ir.reservations[index]) else {
             continue;
@@ -838,7 +840,11 @@ pub fn diff(
             IpAddr::V6(_) => None,
         };
         let held = held.filter(|held| key(reservation).is_some_and(|key| holds_key(held, &key)));
-        if held.is_none() {
+        // A row the run would write again: one an earlier build keyed otherwise than by
+        // Windows' key misses requests that Windows serves.
+        let served =
+            |held: &ReservationImage| !update || held.identity.first() == Some(&WINDOWS_KEY_TAG);
+        if !held.is_some_and(served) {
             unserved.push(item.clone());
         }
         let host = held.map_or(&[][..], |held| {

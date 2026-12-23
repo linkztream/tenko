@@ -8,7 +8,7 @@
 //! |---|---|
 //! | an IPv6 scope | `migrate.takeover.diff` (`family`) |
 //! | open loss entries, a row to decide | `migrate.takeover.losses`, `migrate.takeover.diff` |
-//! | a reservation row to create or update (the prepare has not written it) | `migrate.takeover.diff` (the count and the first 20 addresses) |
+//! | a reservation row to create (the prepare has not written it), or to update unless Tenko serves the address to that client (only the name or the description differs) | `migrate.takeover.diff` (the count and the first 20 addresses) |
 //! | an option a client of the scope gets with another value from Tenko than from Windows, or from one side alone, each client's most specific level winning; not a value Tenko holds and cannot compare (octets, routes), whose row stays, nor one that only Tenko's server or shared network gives, unless it routes (3, 108, 121, 249) or chooses the zone of the names (15) | `migrate.takeover.diff` (the count and the first 20 items, as `scope:3`, `server:6`, `192.0.2.10:3`) |
 //! | a filter row: the scope restricted on one side alone, an entry to deny, and on a restricted scope an entry to allow | the same (`restricted`, `deny 00:00:5e:00:53:20`) |
 //! | DDNS settings other than Windows' while Windows updates DNS for the scope, no `forward_zone` where it writes under a suffix of its own, or a `forward_zone` that is not the zone of its option 15 where it does not | the same (`ddns`) |
@@ -404,8 +404,9 @@ pub(crate) fn skewed(push: &NewestLeases) -> bool {
 }
 
 /// The prepare's rule for a scope's diff ([`ready`]), and no reservation row the prepare has
-/// not written: one would go unserved once the source is silenced. A removal is the run's
-/// stale row of a reservation the source dropped: it does not block, and Tenko serves it
+/// not written: one would go unserved once the source is silenced. An update of a row that
+/// Tenko serves to the same client does not block: it changes a name or a description. Nor
+/// does a removal, the run's stale row of a reservation the source dropped: Tenko serves it
 /// until the scope is prepared again.
 fn reservations(diff: &ScopeDiff, push: &Snapshot) -> Result<(), MirrorError> {
     if diff.losses_open == 0
@@ -420,18 +421,18 @@ fn reservations(diff: &ScopeDiff, push: &Snapshot) -> Result<(), MirrorError> {
         return Err(unready_item(&row.item, act));
     }
     ready(diff)?;
-    let mut unwritten: Vec<&str> = (diff.rows.iter())
+    // Without a scope nothing is served, and no address is named in `unlike`.
+    let served = |item: &String| diff.tenko_scope.is_some() && !diff.unlike.contains(item);
+    let mut unwritten: Vec<&DiffRow> = (diff.rows.iter())
         .filter(|row| row.kind == DiffKind::Reservation)
-        .filter(|row| {
-            matches!(
-                row.action,
-                // No reservation row is an attach (it stays in the API); kept so one would block.
-                DiffAction::Create | DiffAction::Update | DiffAction::Attach
-            )
+        .filter(|row| match row.action {
+            // No reservation row is an attach (it stays in the API); kept so one would block.
+            DiffAction::Create | DiffAction::Attach => true,
+            DiffAction::Update => !served(&row.item),
+            _ => false,
         })
-        .map(|row| row.item.as_str())
         .collect();
-    unwritten.sort_by_key(|item| item.parse::<IpAddr>().ok());
+    unwritten.sort_by_key(|row| row.item.parse::<IpAddr>().ok());
     if unwritten.is_empty() {
         return Ok(());
     }
@@ -442,18 +443,38 @@ fn reservations(diff: &ScopeDiff, push: &Snapshot) -> Result<(), MirrorError> {
         .map(|reservation| reservation.ip.to_string())
         .collect();
     let count = unwritten.len();
-    let items = unwritten[..count.min(SHOWN)].join(",");
-    let (act, way) = if unwritten.iter().any(|item| keyed.contains(*item)) {
-        let act = "Windows keys one of them by something else than a MAC address, and only a prepare writes such a reservation";
-        (act, Way::NewRun)
-    } else {
-        let act = "their rows in the scope's diff hold the client's key; make a host with this MAC address and reserve the address for it";
-        (act, Way::Hand)
+    let shown = &unwritten[..count.min(SHOWN)];
+    let items = |rows: &[&DiffRow]| {
+        let items: Vec<&str> = rows.iter().map(|row| row.item.as_str()).collect();
+        items.join(",")
     };
-    let what = format!("{count} reservations of the scope are not in Tenko ({items}): {act}");
+    let (act, way) = if unwritten.iter().any(|row| keyed.contains(&row.item)) {
+        let act = "Windows keys one of them by something else than a MAC address, and only a prepare writes such a reservation";
+        (act.to_owned(), Way::NewRun)
+    } else {
+        let (changed, new): (Vec<&DiffRow>, Vec<&DiffRow>) =
+            (shown.iter()).partition(|row| row.action == DiffAction::Update);
+        let acts = [(new, NEW), (changed, CHANGED)].into_iter();
+        let acts = acts.filter(|(rows, _)| !rows.is_empty());
+        let acts: Vec<String> = acts
+            .map(|(rows, act)| format!("{}: {act}", items(&rows)))
+            .collect();
+        (acts.join("; "), Way::Hand)
+    };
+    let items = items(shown);
+    let what = format!(
+        "{count} reservations of the scope are not in Tenko as Windows has them ({items}): {act}"
+    );
     let params = [("item", items), ("count", count.to_string())];
     Err(unready(codes::TAKEOVER_DIFF, &what, way, &params))
 }
+
+/// What writes a reservation by hand that Tenko does not have.
+const NEW: &str = "their rows in the scope's diff hold the client's key; make a host with this MAC address and reserve the address for it";
+
+/// What settles a reservation by hand whose client or address Windows changed after the
+/// prepare. IPAM refuses to delete a host that still holds an address.
+const CHANGED: &str = "the run's host, which the row in the scope's diff names, is not as Windows has it now. Where that host does not have the address, create the address on that host's interface (POST /addresses) and delete the one it had in this network; where it has the address, delete the address and that host, then make a host with this MAC address and reserve the address for it";
 
 /// Where the setting an item names is, and the act that sets it right (paths under `/api/v1`).
 fn act(item: &str) -> &'static str {
