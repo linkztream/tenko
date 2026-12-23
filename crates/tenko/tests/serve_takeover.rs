@@ -5,7 +5,8 @@
 //! the DNS module the calls answer 501, and a start that finds takeover jobs open logs one
 //! error event that names them. A node that does not run the dhcp and the dns role, or whose
 //! dhcp role has no DHCPv4 listener that leases, refuses the start, the notice and the
-//! silence call with 409 `reason` `role`.
+//! silence call with 409 `reason` `role`. After the commit the node is asked what the table of
+//! the takeover script's README ("Going back by hand") says of Tenko in its rows.
 //!
 //! The run is built as the takeover script and a person build it, through the API: the
 //! script's approval over the node's internal authority, its mirror of one DHCP server with
@@ -41,6 +42,9 @@ const OPEN_EVENT: &str = "takeover jobs are open but this node runs without the 
 
 /// The modules of a node without DNS.
 const NO_DNS: &str = "modules = [\"ipam\", \"dhcp\", \"discovery\"]";
+
+/// The modules of a node without DHCP.
+const NO_DHCP: &str = "modules = [\"ipam\", \"dns\", \"discovery\"]";
 
 /// How long a job may take to reach a step.
 const STEP_TIMEOUT: Duration = Duration::from_secs(90);
@@ -685,5 +689,133 @@ fn the_stored_modules_refuse_a_start_before_the_dhcp_listener_does() {
     assert_eq!(choose(json!(["ipam", "dns", "dhcp", "discovery"])), "none");
     assert_refused_because(&run.call("takeover"), NO_DHCPV4);
     assert_eq!(run.takeover(), Vec::<Value>::new());
+    server.stop().assert_code(0);
+}
+
+/// The code and the `params.reason` of a refusal with `status`.
+#[track_caller]
+fn refusal(reply: &Reply, status: u16) -> (String, Value) {
+    let reason = reply.expect(status)["params"]["reason"].clone();
+    (reply.code().unwrap_or_default(), reason)
+}
+
+/// What the table of the takeover script's README ("Going back by hand") says of Tenko, played
+/// on a committed window:
+///
+/// - without the DHCP module none of its paths answers, nor the revert's, while the scopes stay
+///   stored as switched on;
+/// - `dhcp shutdown` holds when the module is on again: the paths are there, the node answers
+///   nobody, and the scopes can be switched off;
+/// - a prefix renumbered back while its scope is on has the scope on again at its old network;
+/// - without the DNS module the DHCP role serves on and only the revert is refused;
+/// - a reverted window is served by Tenko no more.
+#[test]
+fn the_way_back_by_hand_finds_tenko_as_the_readme_says() {
+    const NO_ROUTE: &str = "sys.route_not_found";
+    let relay = relay_listener();
+    let mut node = dns_node();
+    let mut server = start_with(&mut node, &relay);
+    let mut person = Api::new(&node);
+    let setup = person.setup(&wait_for_setup_token(&server));
+    let run = Run::bound(&person, root_of(&setup));
+    run.push_paced(2);
+    run.call("takeover").expect(202);
+    run.wait_for_step(1, "running");
+    run.push_paced(3);
+    run.wait_for_step(3, "waiting");
+    run.call("notice").expect(200);
+    run.push_paced_as(4, false);
+    run.push_paced_as(5, false);
+    run.call("silence").expect(200);
+
+    let node_id = person.get("/system/status").ok()["node"]["id"].clone();
+    let role = format!("/nodes/{node_id}/dhcp");
+    let takeovers = listed(&person, "/migrate/takeovers");
+    assert_eq!(each(&takeovers, "state"), ["done", "done"]);
+    let taken = (takeovers.iter())
+        .find(|row| row["scope"] == SCOPES[0])
+        .expect("the first scope's takeover");
+    let revert = format!(
+        "/migrate/takeovers/{}/revert",
+        taken["id"].as_str().expect("an id")
+    );
+    let request = json!({ "confirm": run.id, "expect_state": "done" });
+    let scopes = || {
+        let mut scopes = listed(&person, "/dhcp/scopes");
+        scopes.sort_by_key(|scope| scope["cidr"] != SCOPES[0]);
+        scopes
+    };
+    let on = || each(&scopes(), "enabled");
+    assert_eq!(on(), [true, true]);
+    let paths: Vec<[String; 2]> = (scopes().iter())
+        .map(|scope| {
+            let prefix = scope["prefix"].as_str().expect("a prefix");
+            [
+                format!("/dhcp/scopes/{prefix}"),
+                format!("/prefixes/{prefix}"),
+            ]
+        })
+        .collect();
+    let [scope, prefix] = &paths[0];
+    // The takeover names the network it took over; its job names the prefix.
+    let job = person.get(&format!("/jobs/{}", taken["job"].as_str().expect("a job")));
+    let target = json!({ "kind": "prefix", "id": scopes()[0]["prefix"] });
+    assert_eq!(job.ok()["job"]["spec"]["targets"][0], target);
+    let renumber = |cidr: &str| person.patch(prefix, &json!({ "cidr": cidr }), None).ok();
+    let switch = |path: &str, on: bool| person.patch(path, &json!({ "enabled": on }), None);
+
+    // Renumbered while its scope is on, and back: the scope is on at each network.
+    renumber("192.0.2.0/23");
+    let refused = person.post_unkeyed(&revert, &request);
+    let renumbered = ("migrate.takeover.state".to_owned(), json!("renumbered"));
+    assert_eq!(refusal(&refused, 409), renumbered);
+    renumber(SCOPES[0]);
+    assert_eq!(on(), [true, true]);
+    server.stop().assert_code(0);
+
+    // The DHCP module off.
+    let mut server = start_with(&mut node, &format!("{NO_DHCP}\n{relay}"));
+    for path in ["/dhcp/scopes", "/migrate/takeovers", role.as_str()] {
+        assert_eq!(refusal(&person.get(path), 404).0, NO_ROUTE, "{path}");
+    }
+    let refused = person.post_unkeyed(&revert, &request);
+    assert_eq!(refusal(&refused, 404).0, NO_ROUTE);
+    server.stop().assert_code(0);
+
+    // Stopped on the machine first, then every module on.
+    local_stop(&node, Some("dhcp\n"));
+    let mut server = start_with(&mut node, &relay);
+    assert_eq!(refusal(&person.get(&role), 409).0, "dhcp.node.not_dhcp");
+    assert_eq!(on(), [true, true], "stored as they were");
+    for [scope, _] in &paths {
+        switch(scope, false).ok();
+    }
+    assert_eq!(on(), [false, false]);
+    server.stop().assert_code(0);
+
+    // The DNS module off, and the stop lifted: the role serves without that module.
+    local_stop(&node, None);
+    let mut server = start_with(&mut node, &format!("{NO_DNS}\n{relay}"));
+    assert_eq!(person.get(&role).ok()["serving"], true);
+    let refused = person.post_unkeyed(&revert, &request);
+    assert_eq!(
+        refusal(&refused, 501),
+        ("sys.not_implemented".to_owned(), json!("modules"))
+    );
+    server.stop().assert_code(0);
+
+    // The revert last. From then on Tenko refuses to serve the scopes.
+    let mut server = start_with(&mut node, &relay);
+    let accepted = person.post_unkeyed(&revert, &request).expect(202);
+    let job = accepted["job"].as_str().expect("a job");
+    let ended = person.wait_for_job(job, STEP_TIMEOUT);
+    assert_eq!(ended["job"]["state"], "succeeded", "{ended}");
+    let takeovers = listed(&person, "/migrate/takeovers");
+    assert_eq!(each(&takeovers, "state"), ["reverted", "reverted"]);
+    let held = ("migrate.takeover.running".to_owned(), json!("reverted"));
+    assert_eq!(refusal(&switch(scope, true), 409), held);
+    let refused = person.post_unkeyed(&revert, &request);
+    let reverted = ("migrate.takeover.state".to_owned(), json!("reverted"));
+    assert_eq!(refusal(&refused, 409), reverted);
     server.stop().assert_code(0);
 }
