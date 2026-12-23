@@ -849,7 +849,7 @@ impl Silence {
             if !tenko_ipam::takeover::answering(&served, scope, Some(checked.scope), false)
                 .is_empty()
             {
-                let answered = tenko_ipam::takeover::answered_detail(scope, "run the takeover");
+                let answered = tenko_ipam::takeover::answered_detail(scope);
                 let detail = format!("{run}: {answered}");
                 return Err(CodedError::new(codes::TAKEOVER_STATE, 409, detail)
                     .with_param("id", run.to_string())

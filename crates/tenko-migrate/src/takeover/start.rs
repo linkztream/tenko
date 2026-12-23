@@ -758,7 +758,7 @@ fn refuse_answered(
     )
     .is_empty()
     {
-        tenko_ipam::takeover::answered_detail(cidr, "run the takeover")
+        tenko_ipam::takeover::answered_detail(cidr)
     } else {
         return Ok(());
     };

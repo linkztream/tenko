@@ -312,7 +312,7 @@ impl MirrorService {
         let own = found.as_ref().map(|(prefix, ..)| prefix.id);
         let served = tenko_ipam::takeover::served(view.as_ref())?;
         if !tenko_ipam::takeover::answering(&served, cidr, own, true).is_empty() {
-            let detail = tenko_ipam::takeover::answered_detail(cidr, "run the takeover");
+            let detail = tenko_ipam::takeover::answered_detail(cidr);
             let refusal = ConfigError::new(codes::TAKEOVER_SCOPE_ENABLED, 409, detail);
             return Err(refusal.param("item", cidr.to_string()).into());
         }
