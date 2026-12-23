@@ -1049,7 +1049,9 @@ proxy_port = 4011
 
 **Do not switch a network by this section now: the procedure is being rewritten. Step 1 of section 17.3 deactivates the old server's scope, and a Windows server then refuses the next renewal of each client, which drops its address at once. Do not leave step 1 out and set the relay either: both servers then give out the same addresses, and two devices can get one address.**
 
-The procedure of exit criterion E23 (WP8.7, decisions P3-Q5 and P3-Q18) and of check E80a of the Windows takeover: the reference home network runs DHCPv4 through one Tenko node for all four of its networks. For E23 and so for the Phase 3 exit, one network without clients that depend on Active Directory (an IoT network) is enough (the owner's decision of 2026-11-20); the four networks are the cut-over of the takeover, E80a of [windows-takeover-plan.md](plans/windows-takeover-plan.md). The gateway relays each network to the node's address, giaddr (and option 82 where the gateway adds it) selects the scope, the clients keep their addresses across the switch, options 6 and 42 reach them, and the rollback is one setting per network on the gateway with the old server's scopes activated again (DHCP-01, DHCP-02, DHCP-04, DHCP-15). Until the gateway relays to the node, nothing in the network changes; the old DHCP server stays installed with its scopes deactivated until the cut-over has held for a while.
+**If you have already switched a network, you can leave it with Tenko: while the old server's scope stays deactivated, only Tenko gives out addresses there. If you go back, go back by section 17.6 and in its order. The gateway's setting alone is not enough, and never set the old server back to a snapshot or a backup: two devices can get one address.**
+
+The procedure of exit criterion E23 (WP8.7, decisions P3-Q5 and P3-Q18) and of check E80a of the Windows takeover: the reference home network runs DHCPv4 through one Tenko node for all four of its networks. For E23 and so for the Phase 3 exit, one network without clients that depend on Active Directory (an IoT network) is enough (the owner's decision of 2026-11-20); the four networks are the cut-over of the takeover, E80a of [windows-takeover-plan.md](plans/windows-takeover-plan.md). The gateway relays each network to the node's address, giaddr (and option 82 where the gateway adds it) selects the scope, the clients keep their addresses across the switch, options 6 and 42 reach them, and the way back is section 17.6 (DHCP-01, DHCP-02, DHCP-04, DHCP-15). Until the gateway relays to the node, nothing in the network changes; the old DHCP server stays installed with its scopes deactivated until the cut-over has held for a while.
 
 Every name and address below is a placeholder. Put in your own:
 
@@ -1117,13 +1119,36 @@ The DHCP tiles of the start page show the node live (OPS-20), next to the contro
 | NAKs and DECLINEs | Near zero; a few NAKs at the switch from clients that ask for an address of another network | Many DECLINEs: an address in a pool is used by a device with a fixed address; the conflict and reconcile views name it |
 | DDNS names written | Names as clients renew, when DDNS is on | Refusals: the zone takes no DHCP updates, or a name belongs to another client (section 13.4) |
 
-The lease list's live strip shows how full the chosen scope's pools are and how many leases were granted since the page was opened; `/ipam/reconcile` lists rogues (a lease without intent), conflicts (two MACs on one address) and ghosts; `GET /api/v1/system/status` warns with `dhcp.role.not_serving` or `dhcp.role.store_refused` when the role stops answering or the store refuses its writes: roll back at once.
+The lease list's live strip shows how full the chosen scope's pools are and how many leases were granted since the page was opened; `/ipam/reconcile` lists rogues (a lease without intent), conflicts (two MACs on one address) and ghosts; `GET /api/v1/system/status` warns with `dhcp.role.not_serving` or `dhcp.role.store_refused` when the role stops answering or the store refuses its writes: go to section 17.6 at once.
 
 ### 17.6 The rollback
 
-1. On the gateway, set each network's DHCP back to what it was (the old server, or the relay to `192.0.2.5`).
-2. Activate the old server's scopes: `Set-DhcpServerv4Scope -ScopeId 192.0.2.0 -State Active`, and set their lease time back.
-3. Renew the clients that matter now (`ipconfig /renew`); the others follow within half a lease time. The node keeps running with its leases and history for the follow-up; its scopes can be disabled (`enabled` off on the scope) so that a relay set by mistake gets no answer.
+This is for a network that has been switched: the gateway relays it to the node and the old server's scope is deactivated. Two things decide the order:
+
+- The old server does not know which addresses Tenko has given out: nothing tells it, and a snapshot or a backup of it does not know them either. It can give an address that a device still has from Tenko to another device.
+- A device that has its address from Tenko does not come back by itself when the gateway is set back. It renews straight with the node, not through the gateway, and the node renews its lease as long as Tenko's scope is on. Where a firewall stops that, it keeps the address and asks through the gateway only when seven eighths of its lease have passed.
+
+So Tenko's leases end first, and only then does the old server start. No device then still has an address from Tenko that the old server could give to another.
+
+**The order, one network at a time.** First see that the old server runs, enter there the reservations and exclusions made in Tenko since the switch, and find the network's DHCP setting on the gateway: from step 3 to step 6 no server answers this network, a little over five minutes. In that time a device loses its address when its lease ends, and a new device gets none.
+
+1. **Short leases in Tenko.** Write down the scope's lease times, then set all three to five minutes: on the scope's **Settings** tab, or with `tenko dhcp scope set PREFIX --lease-default 300 --lease-min 300 --lease-max 300` (`tenko dhcp scope list` shows `PREFIX`, the prefix's identifier). A pool, its range in IPAM or a policy with a lease time of its own wins over the scope: shorten that too. Tenko goes on serving, and each device gets the short lease when it next renews or restarts.
+2. **Wait until every lease is short.** `tenko dhcp lease list --scope PREFIX --state active` shows each lease with its end in UTC (`ENDS`), as `/dhcp/leases` does. Go on when none ends more than five minutes from now. A device that is on renews by itself, after half its old lease time or later; turn its network off and on, and it asks at once. A device that is off stays in the list until its lease ends: with Tenko's default lease times within a day, or seven days if it asked for a longer lease. Turn it on, or wait. Do not release a lease by hand to empty the list: the device keeps the address.
+3. **Tenko silent.** Switch the scope off: take away the tick at **Serve clients**, or `tenko dhcp scope set PREFIX --disabled`. Check that the node has taken it in: the `revision` of `GET /api/v1/nodes/{id}/dhcp` is at or above that of `GET /api/v1/dhcp/scopes/PREFIX`. Tenko now answers nobody in this network, renewals included, unless another scope that is on has a network around or inside it: switch that one off too.
+4. **Wait until the list of step 2 is empty**, about five minutes. No device has an address from Tenko any more.
+5. **The old server.** On each server that holds the scope, both servers of a failover pair included: `Set-DhcpServerv4Scope -ScopeId 192.0.2.0 -State Active`, and set its lease time back.
+6. **The gateway.** Set the network's DHCP back to what it was (the old server, or the relay to `192.0.2.5`).
+7. **Check.** Turn one device's network off and on: it gets an address and shows `192.0.2.5` as its DHCP server (`ipconfig /all`). Do the same with each device that still has no address after some minutes. A device that still shows `192.0.2.10` was left out, see below. Leave Tenko's scope off, and set its lease times back.
+
+If you must stop before step 5, switch Tenko's scope on again (`--enabled`) and set its lease times back: Tenko serves as before. If the old server gives nobody an address in step 7, deactivate its scope again, set the gateway to relay to the node, and only then switch Tenko's scope on.
+
+**A device that was left out**, because it was off or you did not wait for it, goes on using its address, and its lease runs until the time under `ENDS`. Tenko does not answer it any more, and the old server can in that time give the same address to another device: two devices then have one address. Turn its network off and on until it shows `192.0.2.5` as its DHCP server.
+
+**When you cannot follow the order**: Tenko does not answer or its store refuses writes, the network cannot wait, or the gateway is set back already while Tenko's scope is still on. If Tenko can be repaired soon, repair it and follow the order: a device that has an address keeps it until its lease ends. Otherwise the old server can serve at once, but **two devices can have one address until every device is through step 3 below**:
+
+1. Keep a copy of the list of step 2, if Tenko still shows it: it names the devices to go through. Then make Tenko silent as in step 3 above. If its API does not answer or refuses the change, run `sudo /usr/local/sbin/tenko dhcp shutdown` on the node (on Windows see [cluster.md](cluster.md) section 13.6); `ss -Hulpn 'sport = :67'` must then print nothing. That stops DHCP for every network of the node, also after a restart, so go back with all of them. If you cannot sign in to the node, power it off, and run that command at its console before you connect it to the network again: a node that comes back with the scope on renews its leases beside the old server. Switch the scopes off before you lift the stop with `dhcp start`.
+2. Do steps 5 and 6 above.
+3. Turn the network of every device off and on until the device shows `192.0.2.5` as its DHCP server. For one that does not show it, look for its MAC address in the old server's list, `Get-DhcpServerv4Lease -ScopeId 192.0.2.0`. A device you do not reach is a device that was left out.
 
 Roll back when a network's clients get no address, when the role stops answering, when NAKs or DECLINEs keep rising, or when the household asks for it.
 
@@ -1140,7 +1165,7 @@ E23 is met when every row holds for the one network; E80a asks for every network
 | [ ] | E23: clients keep their addresses | A few dynamic clients, before and after their network's switch | The same address |
 | [ ] | DHCP-02: option 6 | `ipconfig /all`, `resolvectl status` | `192.0.2.53` |
 | [ ] | DHCP-15: option 42 | `w32tm /query /configuration` on a client that takes NTP from DHCP, or `dhclient -v` with `ntp-servers` requested | `192.0.2.123` |
-| [ ] | E23: the rollback is one setting | Section 17.6 on one network, then the switch again | The old server answers within a renewal; Tenko again after the switch |
+| [ ] | E23: the rollback is one setting | None now | Not to be ticked while the procedure is rewritten: the way back of section 17.6 is more than one setting |
 | [ ] | The relay check without the controller (P3-Q18) | Section 17.3, the offer from a host in each network | Server identifier `192.0.2.10`, the network's router |
 
 Record the date, the lease times used and the findings in the Phase 3 status (`docs/plans/phase-3-status.md`).
