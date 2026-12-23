@@ -970,6 +970,34 @@ async fn a_restore_without_the_scope_fails_and_the_row_stays_silencing() {
     );
 }
 
+/// A window of which one rollback failed and one succeeded: the `silencing` scope is off and
+/// refuses even to be switched off, while the other one is switched on and off as any scope.
+#[tokio::test]
+async fn a_half_rolled_back_window_holds_only_its_silencing_scope() {
+    let failed = failed(&[0]).await;
+    let lab = &failed.lab;
+    let person = lab.person_ctx().await;
+    (lab.engine.cancel(failed.jobs[1], &person).await).expect("cancel");
+    let job = failed.drive(failed.jobs[1]).await;
+    assert_eq!(job.state, JobState::Canceled, "{:?}", job.error);
+    let states = [TakeoverState::Silencing, TakeoverState::RolledBack];
+    assert_eq!(failed.states().await, states);
+
+    let path = |k: usize| format!("/dhcp/scopes/{}", lab.prefixes[k]);
+    let switch = async |k: usize, on: bool| {
+        let body = json!({ "enabled": on }).to_string();
+        lab.run.person("PATCH", &path(k), Some(&body)).await
+    };
+    let scope = lab.run.person("GET", &path(0), None).await;
+    assert_eq!(scope.body["enabled"], false, "{}", scope.text);
+    for on in [true, false] {
+        let refused = switch(0, on).await;
+        refused.assert_problem(409, "migrate.takeover.running");
+        assert_eq!(refused.body["params"]["reason"], "silencing");
+        switch(1, on).await.assert_status(200);
+    }
+}
+
 /// A scope whose row is no longer `silencing` when the restore runs (restored before) is not
 /// restored again: the job succeeds and writes nothing.
 #[tokio::test]

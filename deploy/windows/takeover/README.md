@@ -462,7 +462,7 @@ row: a refusal of the revert (`params.reason`, else the code) or a case of the f
 | off, but another Tenko scope that is on, in any VRF, has a network at, around or inside one of theirs (`migrate.takeover.scope_enabled`; `overlap`). It can be the scope of one of their own prefixes, renumbered since | none True | that scope answers their clients, with its own pools and options: part A, then part B, which disables it too, then part C. If it must stay on for other clients: part D |
 | the same | True | both can answer. Disable that scope now, make the `revision` check (part B) and read the table again. If it must stay on for other clients, turn the bindings off instead |
 | off, and the revert was refused because the DNS module is off (501, `modules`) | True | part B once more, since Tenko's service restarts. Then turn the module on ("A module", below), which changes nothing in who answers, and read the table again |
-| off, and their takeover reads `reverted`, or `silencing` with no job open, so that Tenko refuses to switch them on (`reverted`; `stuck`) | none True | nobody serves them, and only Windows can: part A, the checks of part B, and part C, at once. Not part D |
+| off, and their takeover reads `reverted`, or `silencing` with no job open, so that Tenko refuses to switch them on (`reverted`; `stuck`) | none True | nobody serves them, and only Windows can: part A; then part B, which first disables each of the scopes that is still on (one whose takeover reads `silencing` is off already and refuses the change) and then makes its checks; then part C, at once. Not part D |
 | the same | True | the checks of part B; step 5 on each server that is still off and through step 4; the proof of part C. For `reverted` nothing is left to do in Tenko. For `silencing` send the request of part E with `silencing` in `expect_state`: it puts back what the window changed in Tenko's data and switches no scope, and the takeover then reads `rolled_back` |
 | on | none True | part A |
 | off (`revert_failed`, `scope_off`, `not_serving`) | none True | nobody serves: part B once more and then part C if every server is through step 4, else part D |
@@ -539,7 +539,9 @@ a revert Tenko refuses to serve the scopes again, and part D is closed.
 
 - Disable each of the scopes in Tenko (`PATCH /api/v1/dhcp/scopes/{prefix}` with
   `{"enabled": false}`; `{prefix}` is the field `prefix` of the scope in
-  `GET /api/v1/dhcp/scopes`, not its network).
+  `GET /api/v1/dhcp/scopes`, not its network). One whose takeover reads `silencing` with no job
+  open is off already and refuses the change (409 `migrate.takeover.running`, `silencing`): go on
+  with the next.
 - Read every page of that list with an account that may read every network. Any other scope that
   is on, in any VRF, with a network at, around or inside one of these would answer beside
   Windows, and Tenko does not refuse it: disable it too. Its clients outside these networks then
@@ -589,12 +591,12 @@ switched on when its exclusions and options are in. Lift a `dhcp shutdown`. Make
 check, and check that a client gets an address from Tenko. Then find the cause, and start over
 at part A.
 
-If Tenko refuses a change of the scopes here (409 `migrate.takeover.running`), nobody serves
-them: the table has a row for each reason (`params.reason`), an open job, `reverted` and
-`silencing`.
+If Tenko refuses to switch a scope on here (409 `migrate.takeover.running`), nobody serves that
+one, while Tenko serves those you have switched on: the table has a row for each reason
+(`params.reason`), an open job, `reverted` and `silencing`.
 
 **E. The end in Tenko**, when every scope has the proof of part C. When no takeover of them reads
-`done`, there is nothing to revert.
+`done`, there is nothing to revert; one that reads `silencing` has its row in the table.
 
 - While every scope of the DHCP window has a mirror left, its own or its partner's: revert the
   takeover now, in an interactive session of a person who may change every scope of the window:
