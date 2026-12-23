@@ -11,6 +11,7 @@
 //! | 11 | no `forward_zone`, option 15 names a zone Tenko lacks | that domain, `not_primary` | that zone, or no updates on either side |
 //! | 11 | no `forward_zone`, option 15 is no domain name | the run's domain, `not_primary`, the text with the value | a domain name on both sides; a forward zone that stands |
 //! | 14 | a reverse zone of the plan around or inside the network is missing or no primary zone | that zone, `not_primary` | the zone; `reverse` or the updates off on both sides |
+//! | — | a zone the plan does not name answers the reverse names of the network and is no primary zone | that zone, `not_primary` | `reverse` off on both sides; a primary reverse zone of the network's own |
 //! | 13 | no updates on either side, or neither option 15 nor `forward_zone` | — | ready without a forward zone; the refusals of the run's own zone and of a signed zone stay |
 
 use std::net::Ipv4Addr;
@@ -237,9 +238,70 @@ async fn a_zone_closed_to_dhcp_is_opened_by_hand() {
             .await;
         let detail = zone_refused(lab.check().await, zone, "no_dhcp_updates");
         assert!(detail.ends_with(BY_HAND), "{detail}");
+        // The PATCH replaces the policy whole: with `dhcp` alone the zone's other updates end.
+        assert!(detail.contains("send its whole `update` back"), "{detail}");
         lab.change_zone(zone, |zone| zone.update.dhcp = Some(true))
             .await;
         lab.check().await.expect("open");
+    }
+}
+
+/// A forward zone that is gone while the zone of the names stands: the scope names that zone,
+/// or none, which is the same zone by option 15.
+#[tokio::test]
+async fn a_forward_zone_that_is_gone_is_set_to_the_zone_of_the_domain() {
+    let lab = Lab::new().await;
+    lab.push(2, naming(Some(FORWARD), true)).await;
+    lab.domain(Some(FORWARD)).await;
+    lab.put_scope(|scope| scope.ddns.forward_zone = Some(ZoneId::generate()))
+        .await;
+    let detail = not_primary(lab.check().await, FORWARD);
+    assert!(detail.contains("set it to this zone"), "{detail}");
+    let (forward, ..) = lab.zone_named(FORWARD).await;
+    for named in [Some(forward), None] {
+        lab.put_scope(|scope| scope.ddns.forward_zone = named).await;
+        lab.check().await.expect("the zone of the domain");
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// The reverse zones.
+
+/// A zone of Tenko's that forwards the reverse names of the network elsewhere, or holds a copy
+/// of them, takes no PTR, and the plan does not name it. The text never offers it as the
+/// scope's forward zone, under which every client would lose its name. The acts are the
+/// network's own reverse zone, or no reverse names on either side.
+#[tokio::test]
+async fn a_reverse_zone_outside_the_plan_has_acts_of_its_own() {
+    const WIDER: &str = "0.192.in-addr.arpa";
+    for kind in [ZoneKind::Forward, ZoneKind::Stub, ZoneKind::Secondary] {
+        let lab = Lab::new().await;
+        lab.delete_zone(REVERSE).await;
+        let mut wider = lab.zone(WIDER, false);
+        wider.kind = kind;
+        lab.put_zone(wider).await;
+        let mut plan = plan();
+        plan.zones = vec![name(FORWARD)];
+        let run = lab.run().await;
+        let detail = not_primary(lab.check_with(&run, &plan, None).await, WIDER);
+        assert!(!detail.contains("`forward_zone`"), "{kind:?}: {detail}");
+        assert!(detail.ends_with(BY_HAND), "{kind:?}: {detail}");
+
+        let own = lab.put_zone(lab.zone(REVERSE, false)).await;
+        let checked = lab.check_with(&run, &plan, None).await;
+        let checked = checked.expect("the network's own reverse zone");
+        assert_eq!(checked.reverse.into_keys().collect::<Vec<_>>(), [own]);
+        lab.delete_zone(REVERSE).await;
+
+        lab.push(2, |snapshot| {
+            let ddns = snapshot.dhcp.scopes[0].ddns.as_mut();
+            ddns.expect("the fixture's").reverse = false;
+        })
+        .await;
+        lab.put_scope(|scope| scope.ddns.reverse = false).await;
+        let run = lab.run().await;
+        let checked = lab.check_with(&run, &plan, None).await;
+        checked.expect("no reverse names on either side");
     }
 }
 
