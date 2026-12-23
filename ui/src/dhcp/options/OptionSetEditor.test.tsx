@@ -2,7 +2,7 @@
 // each option (a list of addresses, a number, true or false, text, names, classless routes, octets,
 // a flag), the typed data it sends, a code without a known type as hexadecimal, removing a row, the
 // refusals under the row they name or at the top, the read-only view, and what is being typed while
-// the definitions change or cannot be read.
+// the definitions change or cannot be read. The dialog around it: when it closes, and what its button says.
 import { fireEvent, render, screen, waitFor, within } from "@solidjs/testing-library";
 import { http, HttpResponse } from "msw";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -17,6 +17,7 @@ import { setSessionForTest } from "../../auth/session";
 import { setLocale } from "../../i18n";
 import { CUT_OCTETS, dhcpChanges, recordIfMatch } from "../testkit";
 import type { OptionKind } from "../types";
+import { OptionSetDialog } from "./OptionSetDialog";
 import { OptionSetEditor } from "./OptionSetEditor";
 
 beforeEach(async () => {
@@ -579,5 +580,80 @@ describe("the option space of the editor", () => {
     add("dhcp6|23");
     expect(rowOf("dhcp6:23").textContent).toContain("DHCPv6");
     expect(rowOf("dhcp4:6").textContent).not.toContain("DHCPv6");
+  });
+});
+
+describe("the dialog of an option set", () => {
+  const open = () => {
+    const onClose = vi.fn();
+    render(() => (
+      <>
+        <IconSprite />
+        <OptionSetDialog owner="server" name="home" space="dhcp4" canWrite onClose={onClose}>
+          <p>Words</p>
+        </OptionSetDialog>
+      </>
+    ));
+    return onClose;
+  };
+  const button = () => screen.getByTestId("form-cancel") as HTMLButtonElement;
+
+  it("does not close while a save runs, so a refusal is seen", async () => {
+    let refuse = () => {};
+    const answered = new Promise<void>((resolve) => (refuse = resolve));
+    server.use(
+      http.put("/api/v1/dhcp/option-sets/:owner", async () => {
+        await answered;
+        return HttpResponse.json(
+          { type: "about:blank", status: 412, code: "sys.store.precondition_failed", title: "Precondition Failed", detail: "no", params: {} },
+          { status: 412, headers: { "content-type": "application/problem+json" } },
+        );
+      }),
+    );
+    const onClose = open();
+    await loaded();
+    type("dhcp4:15", "typed.example.test");
+    fireEvent.click(screen.getByTestId("optset-save"));
+    fireEvent.keyDown(screen.getByTestId("dialog-options"), { key: "Escape" });
+    fireEvent.mouseDown(document.querySelector(".overlay") as HTMLElement);
+    fireEvent.click(button());
+    expect([onClose.mock.calls.length, button().disabled]).toEqual([0, true]);
+    refuse();
+    expect((await screen.findByTestId("error-notice")).dataset.code).toBe("sys.store.precondition_failed");
+    expect(valueOf("dhcp4:15")).toBe("typed.example.test");
+    expect(button().disabled).toBe(false);
+    fireEvent.click(button());
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ["a changed text", () => type("dhcp4:15", "typed.example.test")],
+    ["an added option", () => add("dhcp4|26")],
+    ["a removed option", () => fireEvent.click(within(rowOf("dhcp4:15")).getByTestId("optset-remove"))],
+    ["an option removed and added again", () => {
+      fireEvent.click(within(rowOf("dhcp4:15")).getByTestId("optset-remove"));
+      add("dhcp4|15");
+    }],
+  ])("says Cancel while the set holds %s that is not saved", async (_, edit) => {
+    open();
+    await loaded();
+    expect(button().textContent).toBe("Close");
+    edit();
+    expect(button().textContent).toBe("Cancel");
+    fireEvent.click(screen.getByTestId("optset-revert"));
+    await waitFor(() => expect(button().textContent).toBe("Close"));
+  });
+
+  it("says Close again when the text is as it was, and after a save", async () => {
+    open();
+    await loaded();
+    type("dhcp4:15", "typed.example.test");
+    type("dhcp4:15", "example.test");
+    expect(button().textContent).toBe("Close");
+    type("dhcp4:15", "typed.example.test");
+    expect(button().textContent).toBe("Cancel");
+    fireEvent.click(screen.getByTestId("optset-save"));
+    await waitFor(() => expect(button().textContent).toBe("Close"));
+    expect(valueOf("dhcp4:15")).toBe("typed.example.test");
   });
 });

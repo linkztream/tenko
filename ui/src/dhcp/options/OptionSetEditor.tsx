@@ -97,6 +97,13 @@ function multiline(shape: OptionShape | undefined): boolean {
   return !!shape && (shape.kind === "classless_routes" || shape.kind === "binary" || (shape.array && LISTED.has(shape.kind)));
 }
 
+export interface EditorState {
+  /** A save runs: what surrounds the editor stays, because a refusal shows in it. */
+  busy: boolean;
+  /** The rows hold something that is not saved. */
+  edited: boolean;
+}
+
 export function OptionSetEditor(props: {
   /** The owner in its path form: `server`, `scope:<prefix>`. */
   owner: string;
@@ -109,6 +116,8 @@ export function OptionSetEditor(props: {
   refresh?: unknown;
   /** Called after a save, with the saved set. */
   onSaved?: () => void;
+  /** Called when a save starts or ends, and when the rows start or stop to differ from the set that was read. */
+  onState?: (state: EditorState) => void;
   testid?: string;
 }) {
   const mode = (): EditorSpace => props.space ?? "dhcp4";
@@ -138,6 +147,11 @@ export function OptionSetEditor(props: {
 
   const available = createMemo(() => shapes.choices().filter((c) => !rows().some((r) => r.key === keyOf(c.space, c.code))));
   const editable = () => props.canWrite && !busy();
+  const edited = createMemo(() => {
+    const current = latest(set);
+    return !!current && (rows().length !== current.values.length || rows().some((r) => r.data === undefined || r.text() !== (r.shown ?? "")));
+  });
+  createEffect(() => props.onState?.({ busy: busy(), edited: edited() }));
   /** The reads that failed: the retry button reads these again and no others. */
   const failed = () => [{ of: set, again: () => void refetch() }, ...shapes.reads].filter((read) => read.of.error);
 
