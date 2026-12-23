@@ -97,9 +97,9 @@ export function validDhcpName(name: string): boolean {
   return /^[a-z0-9-]{1,64}$/.test(name);
 }
 
-/** Whether a text holds something a field does not show: an outer space, other white space than the plain space, a control or format character. */
+/** Whether a text holds something a field does not show: an outer space, other white space than the plain space, a control or format character, a character that draws nothing (a variation selector, a filler, an empty braille cell). */
 export function unseen(text: string): boolean {
-  return /^ | $|[^\S ]|[\p{Cc}\p{Cf}]/u.test(text);
+  return /^ | $|[^\S ]|[\p{Cc}\p{Cf}\p{Default_Ignorable_Code_Point}\u2800]/u.test(text);
 }
 
 /**

@@ -84,6 +84,12 @@ const KINDS: Readonly<Record<OptionKind, Case>> = {
       "ab\u200b": "unseen",
       "\u200eab": "unseen",
       "\ufeffab": "unseen",
+      // No control or format characters: a joiner, a variation selector, two Hangul fillers and an empty braille cell.
+      "a\u034fb": "unseen",
+      "ab\ufe0f": "unseen",
+      "a\u3164b": "unseen",
+      "a\u115fb": "unseen",
+      "a\u2800b": "unseen",
     },
     value: (text) => text,
   },
@@ -177,8 +183,8 @@ describe.each(cases)("a value of the kind $kind", ({ shape, stored, typed, refus
 describe("a stored text that a field cannot show", () => {
   const shape: OptionShape = { kind: "string", array: false };
 
-  // An outer space, a line break, a tab, a no-break space, a zero-width space, a byte order mark.
-  it.each(["2061", "6120", "610a", "610a62", "610962", "61c2a062", "61e2808b", "efbbbf61"])("%s is shown as octets", (data) => {
+  // An outer space, a line break, a tab, a no-break space, a zero-width space, a byte order mark, a variation selector, a Hangul filler, an empty braille cell.
+  it.each(["2061", "6120", "610a", "610a62", "610962", "61c2a062", "61e2808b", "efbbbf61", "6162efb88f", "61e385a4", "61e2a080"])("%s is shown as octets", (data) => {
     const shown = fieldOf(item(shape, data), shape);
     expect([shown.shape, shown.shown]).toEqual([undefined, data]);
     expect(valueOf(shown, "206162")).toEqual({ ok: true, value: { code: 230, data: "206162" } });
@@ -246,7 +252,7 @@ const REFUSING: Readonly<Record<string, () => Promise<OpenPage>>> = {
 };
 
 describe.each(Object.keys(REFUSING))("%s", (page) => {
-  it.each([" ab", "ab ", "ab\u200b", "a\u00a0b"])("refuses %j and sends nothing", async (text) => {
+  it.each([" ab", "ab ", "ab\u200b", "a\u00a0b", "ab\ufe0f"])("refuses %j and sends nothing", async (text) => {
     const writes = recordIfMatch();
     const { field, save } = await REFUSING[page]!();
     type(field, text);
