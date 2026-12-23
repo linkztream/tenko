@@ -21,16 +21,10 @@
 //! | a canceled and a failed revert job; one ended before the commit; no failed revert, the run closed | findings | `overlap`; not `overlap` |
 
 use tenko_core::dhcp::audit::SCOPE_REVERT;
+use tenko_migrate::takeover::revert::BY_HAND;
 
 use super::*;
 use crate::answer_set::other_vrf::{Other, Seed, V6, assert_refusal, disjoint, overlapping, stage};
-
-/// How every refusal ends, after what stands in the way: which act is safe depends on who
-/// answers the scopes, so the acts stand in one place. A revert sent before Windows serves
-/// leaves the scopes of the window without a server.
-const BY_HAND: &str = ". The takeover script's README says what to do in each state (\"Going \
-                       back by hand\"); the revert of a committed takeover is sent only when \
-                       Windows serves every scope of its window";
 
 /// A committed window of two scopes.
 async fn committed_of_two() -> Lab {
@@ -134,7 +128,7 @@ impl Lab {
 fn assert_answered(error: &CodedError, k: u16, other: &Other) {
     let own = net(k).to_string();
     assert_refusal(error, codes::TAKEOVER_SCOPE_ENABLED, "scope", &own, other);
-    let says = format!("another Tenko scope, in some VRF, answers addresses of {own}{BY_HAND}");
+    let says = format!("another Tenko scope, in some VRF, answers addresses of {own}. {BY_HAND}");
     assert_eq!(error.detail, says);
 }
 
@@ -318,8 +312,9 @@ async fn every_refusal_sends_the_reader_to_the_readme() {
     ] {
         refusals.push((now.as_str(), revert::moved(now)));
     }
+    let end = format!(". {BY_HAND}");
     for (case, error) in &refusals {
-        assert!(error.detail.ends_with(BY_HAND), "{case}: {}", error.detail);
+        assert!(error.detail.ends_with(&end), "{case}: {}", error.detail);
     }
 }
 
