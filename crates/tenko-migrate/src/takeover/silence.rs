@@ -62,7 +62,10 @@ use super::{
     images::{self, Writer},
     job::{Adopted, Params, TAKEOVER_JOB, snapshots},
 };
-use crate::mirror::{MirrorService, service::NewestLeases};
+use crate::mirror::{
+    MirrorError, MirrorService,
+    service::{NewestLeases, Reads},
+};
 
 /// The longest silence budget: the most time Tenko's scopes stay off after the notice.
 pub const SILENCE_BUDGET_MAX: u64 = 600;
@@ -104,6 +107,9 @@ pub struct Notice {
     /// Per window mirror, the bindings a rollback restores.
     pub restore: BTreeMap<MirrorId, Vec<IrBinding>>,
 }
+
+/// What the notice judges again of a job: its mirror, its scope and step 1's output.
+type Rechecked = (MirrorId, ipnet::IpNet, Option<Checked>);
 
 /// One job of the window as the store holds it, with its takeover row.
 struct Member {
@@ -630,7 +636,7 @@ impl Silence {
             plan.clone(),
         );
         // A job without step 1's output is refused below, before anything is written.
-        let scopes: Vec<_> = (members.iter())
+        let scopes: Vec<Rechecked> = (members.iter())
             .map(|member| {
                 let checked = member.outputs().ok().map(|(checked, _)| checked);
                 (member.params.mirror, member.params.scope, checked)
@@ -641,18 +647,41 @@ impl Silence {
         let rechecked = tokio::task::spawn_blocking(move || {
             let _reading = reading;
             let (service, view, record, plan) = work;
-            for (mirror, scope, checked) in scopes {
-                let (diff, push) = service.diff_in(view.as_ref(), mirror, scope)?;
+            let mut reads = Reads::default();
+            let mut judge = |(mirror, scope, checked): &Rechecked| -> Result<(), MirrorError> {
+                let (diff, push) = service.diff_in(view.as_ref(), *mirror, *scope, &mut reads)?;
                 check::agreed(&diff, &push)?;
                 if let Some(checked) = checked {
                     let reverse = checked.reverse.keys();
                     let named = check::names(view.as_ref(), checked.scope, reverse, &plan)?;
                     // The adoption took the clients' names over by step 1's answer.
-                    if check::renamed(view.as_ref(), &checked, named, &plan)? {
+                    if check::renamed(view.as_ref(), checked, named, &plan)? {
                         let error = changed(record.id, "scope", scope.to_string());
                         return Err(ConfigError::from_coded(error).into());
                     }
                 }
+                Ok(())
+            };
+            // Pair by pair, so that each snapshot is decoded once; the answer is the first
+            // refusal in the window's order all the same.
+            let mut order: Vec<usize> = (0..scopes.len()).collect();
+            order.sort_by_key(|at| {
+                let (mirror, _, checked) = &scopes[*at];
+                let pair = checked
+                    .as_ref()
+                    .and_then(|checked| checked.mirrors.iter().min());
+                (*pair.unwrap_or(mirror), *mirror)
+            });
+            let mut refused: Option<(usize, MirrorError)> = None;
+            for at in order {
+                if (refused.as_ref()).is_none_or(|(first, _)| at < *first)
+                    && let Err(error) = judge(&scopes[at])
+                {
+                    refused = Some((at, error));
+                }
+            }
+            if let Some((_, error)) = refused {
+                return Err(error);
             }
             check::window(view.as_ref(), &service, (&record, &plan), &ids_all)
         })

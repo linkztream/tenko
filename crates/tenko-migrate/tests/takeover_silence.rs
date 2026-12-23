@@ -150,7 +150,7 @@ use tenko_core::{
         codes,
         plan::TakeoverPlan,
         run::{RunMirror, RunWindow, Sitting, WindowMirror},
-        tables::{MIRRORS, RUN_PLANS, RUNS, TAKEOVER_IMAGES, TAKEOVERS},
+        tables::{MIRRORS, RUN_PLANS, RUNS, SNAPSHOTS, TAKEOVER_IMAGES, TAKEOVERS},
     },
     net::HostName,
     serde_util::HexBytes,
@@ -322,6 +322,51 @@ struct Probe {
     late: Mutex<Option<Late>>,
     /// Held by a held proposal: every later one waits behind it, in log order.
     log: Arc<tokio::sync::Mutex<()>>,
+    /// The reads of each table through the views given out: single rows, and scans.
+    reads: Arc<Mutex<BTreeMap<TableName, [usize; 2]>>>,
+}
+
+/// A view of a [`Probe`]'s store that counts its reads there.
+struct Counted {
+    view: Arc<dyn ReadView>,
+    reads: Arc<Mutex<BTreeMap<TableName, [usize; 2]>>>,
+}
+
+impl Counted {
+    fn count(&self, table: &TableName, scan: usize) {
+        let mut reads = self.reads.lock().unwrap_or_else(PoisonError::into_inner);
+        reads.entry(table.clone()).or_default()[scan] += 1;
+    }
+}
+
+impl ReadView for Counted {
+    fn revision(&self) -> Revision {
+        self.view.revision()
+    }
+
+    fn get(
+        &self,
+        table: &TableName,
+        key: &[u8],
+    ) -> Result<Option<tenko_store::Versioned>, StoreError> {
+        self.count(table, 0);
+        self.view.get(table, key)
+    }
+
+    fn scan(
+        &self,
+        table: &TableName,
+        range: KeyRange,
+        limit: usize,
+        reverse: bool,
+    ) -> Result<Vec<(Bytes, tenko_store::Versioned)>, StoreError> {
+        self.count(table, 1);
+        self.view.scan(table, range, limit, reverse)
+    }
+
+    fn counter(&self, counter: &CounterKey) -> Result<u64, StoreError> {
+        self.view.counter(counter)
+    }
 }
 
 /// A proposal held in the store: told when held, applied on `release`, then told `landed`.
@@ -396,6 +441,12 @@ impl Probe {
 
     fn enforce(&self) {
         self.enforce.store(true, Ordering::SeqCst);
+    }
+
+    /// The single rows and the scans of `table` read so far.
+    fn reads_of(&self, table: &TableName) -> [usize; 2] {
+        let reads = self.reads.lock().unwrap_or_else(PoisonError::into_inner);
+        reads.get(table).copied().unwrap_or_default()
     }
 
     fn batches(&self) -> Vec<WriteBatch> {
@@ -475,7 +526,10 @@ impl Store for Probe {
     }
 
     async fn read(&self, consistency: ReadConsistency) -> Result<Arc<dyn ReadView>, StoreError> {
-        self.inner.read(consistency).await
+        Ok(Arc::new(Counted {
+            view: self.inner.read(consistency).await?,
+            reads: Arc::clone(&self.reads),
+        }))
     }
 
     fn watch(

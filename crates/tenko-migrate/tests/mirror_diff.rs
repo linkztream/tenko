@@ -1278,7 +1278,7 @@ async fn two_run_mirrors_with_different_reservations_in_one_scope_answer_with_pa
         &snapshot,
         SCOPE.parse().expect("net"),
         0,
-        Some((partner, Some(partner_snapshot))),
+        Some((partner, Some(&partner_snapshot))),
     )
     .expect("diff");
     let reservations: Vec<_> = found
