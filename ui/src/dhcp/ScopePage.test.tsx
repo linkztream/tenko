@@ -13,7 +13,7 @@ import { signInWithRoles } from "../auth/scope-testkit";
 import { setSessionForTest } from "../auth/session";
 import { setLocale } from "../i18n";
 import ScopePage from "./ScopePage";
-import { dhcpSwitchedOff, recordIfMatch, row, rowAction, rowActions, rows } from "./testkit";
+import { dhcpChanges, dhcpSwitchedOff, recordIfMatch, row, rowAction, rowActions, rows } from "./testkit";
 
 beforeEach(async () => {
   await signInAlex();
@@ -141,6 +141,22 @@ describe("the settings tab", () => {
     const notice = await screen.findByTestId("error-notice");
     expect(notice.dataset.code).toBe("sys.store.precondition_failed");
     expect(lan().description).toBe("House LAN");
+  });
+
+  it("does not switch on a scope that another person switched off meanwhile", async () => {
+    const announce = dhcpChanges();
+    const writes = recordIfMatch();
+    open();
+    await loaded();
+    const { revision } = lan();
+    Object.assign(lan(), { enabled: false, revision: revision + 5 });
+    announce();
+    await waitFor(() => expect(screen.getByTestId("scope-state").dataset.key).toBe("off"));
+    change("field-description", "Mine");
+    fireEvent.click(screen.getByTestId("scope-save"));
+    expect((await screen.findByTestId("error-notice")).dataset.code).toBe("sys.store.precondition_failed");
+    expect(writes()).toMatchObject([{ body: { description: "Mine" }, ifMatch: `"${revision}"` }]);
+    expect([lan().enabled, lan().description]).toEqual([false, "House LAN"]);
   });
 
   it("leaves a viewer the figures and nothing to change", async () => {

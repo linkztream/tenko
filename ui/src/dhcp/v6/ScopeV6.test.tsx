@@ -14,7 +14,7 @@ import { signInWithRoles } from "../../auth/scope-testkit";
 import { setSessionForTest } from "../../auth/session";
 import { setLocale } from "../../i18n";
 import ScopePage from "../ScopePage";
-import { recordIfMatch, row, rowAction, rows } from "../testkit";
+import { dhcpChanges, recordIfMatch, row, rowAction, rows } from "../testkit";
 
 beforeEach(async () => {
   await signInAlex();
@@ -208,6 +208,39 @@ describe("the DHCPv6 tab", () => {
     updateLease(3600);
     fireEvent.click(screen.getByTestId("v6-save"));
     await waitFor(() => expect(screen.getByTestId("field-error").dataset.field).toBe("preferred"));
+  });
+
+  it("does not put back an Interface-Id that another person changed meanwhile", async () => {
+    lan6().v6 = { rapid_commit: true, interface_id: "ge-0/0/1" };
+    const change6 = dhcpChanges();
+    const writes = recordIfMatch();
+    open(DHCP_IDS.lanV6, "v6");
+    await loaded();
+    const { revision } = lan6();
+    Object.assign(lan6(), { v6: { rapid_commit: true, interface_id: "ge-0/0/2" }, description: "Changed by another person", revision: revision + 5 });
+    change6();
+    await screen.findByText("Changed by another person");
+    change("field-preferred", "600");
+    fireEvent.click(screen.getByTestId("v6-save"));
+    expect((await screen.findByTestId("error-notice")).dataset.code).toBe("sys.store.precondition_failed");
+    expect(writes().map((w) => w.ifMatch)).toEqual([`"${revision}"`]);
+    expect(lan6().v6).toEqual({ rapid_commit: true, interface_id: "ge-0/0/2" });
+    expect((screen.getByTestId("field-preferred") as HTMLInputElement).value).toBe("600");
+  });
+
+  it("saves twice in a row, the second time with the revision of the first save", async () => {
+    const writes = recordIfMatch();
+    open(DHCP_IDS.lanV6, "v6");
+    await loaded();
+    change("field-interface_id", "ge-0/0/1");
+    fireEvent.click(screen.getByTestId("v6-save"));
+    await waitFor(() => expect(lan6().v6?.interface_id).toBe("ge-0/0/1"));
+    const { revision } = lan6();
+    await waitFor(() => expect((screen.getByTestId("v6-save") as HTMLButtonElement).disabled).toBe(false));
+    change("field-preferred", "600");
+    fireEvent.click(screen.getByTestId("v6-save"));
+    await waitFor(() => expect(lan6().v6).toEqual({ rapid_commit: true, preferred_secs: 600, interface_id: "ge-0/0/1" }));
+    expect(writes()[1]?.ifMatch).toBe(`"${revision}"`);
   });
 
   it("gives a viewer the values to read and no save", async () => {

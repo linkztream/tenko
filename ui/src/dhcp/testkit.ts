@@ -1,7 +1,9 @@
 // Helpers of the DHCP view tests: the grid rows and their menus (as in the DNS tests), the 501
-// answer of a server without the service, the switched-off module, and the writes a view sent.
+// answer of a server without the service, the switched-off module, a DHCP change announced to a view, and the writes a view sent.
 import { http, HttpResponse } from "msw";
 import { vi } from "vitest";
+import { events, type ApiEvent } from "../api/events";
+import { db } from "../api/mock/db";
 import { server } from "../api/mock/node";
 import { dhcpStubs } from "../api/mock/routes-dhcp";
 import type { SentValue } from "./model";
@@ -42,6 +44,16 @@ export function recordIfMatch(): () => SentWrite[] {
         ifMatch: new Headers(init?.headers).get("if-match"),
       }))
       .filter((call) => call.method !== "GET");
+}
+
+/** Watches the subscriptions of what is mounted after it; the function it returns announces a DHCP change to them, such as a lease. */
+export function dhcpChanges(): () => void {
+  const subscribe = vi.spyOn(events, "subscribe");
+  return () => {
+    const revision = db.revision + 100_000;
+    const event: ApiEvent = { topic: "dhcp", type: "dhcp", objects: [], deleted: [], revision, data: { tables: ["dhcp.leases"], revision } };
+    for (const [topic, handler] of subscribe.mock.calls) if (topic === "dhcp") handler(event);
+  };
 }
 
 /** Every DHCP route answers 501, as a server without the service does. */

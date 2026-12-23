@@ -73,7 +73,9 @@ function Utilization(props: { prefix: string }) {
 }
 
 export function SettingsTab(props: { scope: Scope; onSaved: (scope: Scope) => void }) {
-  const initial = untrack(() => props.scope);
+  // The scope the form shows: a save compares with it and sends its revision, so a change made meanwhile by another person answers 412.
+  const [shown, setShown] = createSignal(untrack(() => props.scope));
+  const initial = untrack(shown);
   const writable = () => mayWriteDhcp();
   const [shared] = createResource(() => listSharedNetworks());
   const [classes] = createResource(() => listClasses());
@@ -96,14 +98,14 @@ export function SettingsTab(props: { scope: Scope; onSaved: (scope: Scope) => vo
 
   const toggleInherit = (on: boolean) => {
     setInherit(on);
-    if (!on && !props.scope.lease) setLease(draftOfLease(serverLease()));
+    if (!on && !shown().lease) setLease(draftOfLease(serverLease()));
   };
   const toggleClass = (id: string, on: boolean) => setAdmitted((list) => (on ? [...list, id] : list.filter((x) => x !== id)));
 
   const save = async (event: Event) => {
     event.preventDefault();
     if (busy() || !writable()) return;
-    const scope = props.scope;
+    const scope = shown();
     const e: Record<string, string> = {};
     const le: Partial<Record<LeaseField, string>> = {};
     const patch: ScopePatch = {};
@@ -140,6 +142,7 @@ export function SettingsTab(props: { scope: Scope; onSaved: (scope: Scope) => vo
     setBusy(true);
     try {
       const next = await updateScope(scope, patch);
+      setShown(next);
       toast({ kind: "ok", title: t("dhcp.scope.saved", { network: next.cidr }) });
       props.onSaved(next);
     } catch (err) {
@@ -151,7 +154,7 @@ export function SettingsTab(props: { scope: Scope; onSaved: (scope: Scope) => vo
     }
   };
 
-  const lockedAuth = () => props.scope.authoritative !== undefined && props.scope.authoritative !== null;
+  const lockedAuth = () => shown().authoritative !== undefined && shown().authoritative !== null;
   return (
     <>
       <form class="page-body dhcp-form" data-testid="scope-settings" onSubmit={(ev) => void save(ev)} novalidate>

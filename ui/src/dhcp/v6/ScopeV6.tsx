@@ -25,7 +25,9 @@ function draftOf(v6: Scope6Settings | null | undefined): Draft {
 }
 
 export function ScopeV6Tab(props: { scope: Scope; onSaved: (scope: Scope) => void }) {
-  const initial = draftOf(untrack(() => props.scope.v6));
+  // The scope the form shows: a save compares with it and sends its revision, so a change made meanwhile by another person answers 412.
+  const [shown, setShown] = createSignal(untrack(() => props.scope));
+  const initial = draftOf(untrack(shown).v6);
   const writable = () => mayWriteDhcp();
   const [settings] = createResource(() => getSettings());
   // The valid lifetime of an address is the lease time of the scope (a pool or a range may set its own).
@@ -47,11 +49,10 @@ export function ScopeV6Tab(props: { scope: Scope; onSaved: (scope: Scope) => voi
   const save = async (event: Event) => {
     event.preventDefault();
     if (busy() || !writable()) return;
-    const scope = props.scope;
     const e: Record<string, string> = {};
     const parsed = preferredOfText(preferred(), validSecs());
     if (!parsed.ok) e.preferred = t(`dhcp.v6.check.preferred_${parsed.problem}`, { valid: formatNumber(validSecs()) });
-    const now = draftOf(scope.v6);
+    const now = draftOf(shown().v6);
     const id = interfaceId();
     if (id.length > MAX_INTERFACE_ID) e.interface_id = t("dhcp.v6.check.interface_id", { max: MAX_INTERFACE_ID });
     else if (id !== now.interfaceId && unseen(id)) e.interface_id = t("dhcp.optset.check.unseen");
@@ -72,8 +73,9 @@ export function ScopeV6Tab(props: { scope: Scope; onSaved: (scope: Scope) => voi
   const send = async (patch: { v6: Scope6Settings } | { clear_v6: true }) => {
     setBusy(true);
     try {
-      const next = await updateScope(props.scope, patch);
+      const next = await updateScope(shown(), patch);
       toast({ kind: "ok", title: t("dhcp.v6.saved", { network: next.cidr }) });
+      setShown(next);
       show(draftOf(next.v6));
       setErrors({});
       props.onSaved(next);
@@ -134,7 +136,7 @@ export function ScopeV6Tab(props: { scope: Scope; onSaved: (scope: Scope) => voi
             <button type="submit" class="btn primary" disabled={busy()} data-testid="v6-save">
               {t("dhcp.v6.save")}
             </button>
-            <Show when={props.scope.v6}>
+            <Show when={shown().v6}>
               <button type="button" class="btn ghost" disabled={busy()} data-testid="v6-defaults" onClick={() => void send({ clear_v6: true })}>
                 {t("dhcp.v6.defaults")}
               </button>

@@ -17,7 +17,7 @@ import { session, setSessionForTest } from "../../auth/session";
 import { dnsSwitchedOff } from "../../dns/testkit";
 import { setLocale } from "../../i18n";
 import ScopePage from "../ScopePage";
-import { recordIfMatch } from "../testkit";
+import { dhcpChanges, recordIfMatch } from "../testkit";
 
 beforeEach(async () => {
   await signInAlex();
@@ -194,6 +194,41 @@ describe("the settings of the server", () => {
     fireEvent.input(screen.getByTestId("field-ddns-ttl"), { target: { value: "45" } });
     fireEvent.click(screen.getByTestId("ddns-save"));
     await waitFor(() => expect(lan().ddns?.ttl).toBe(45));
+    // The next save starts from what the first one stored.
+    await waitFor(() => expect((screen.getByTestId("ddns-save") as HTMLButtonElement).disabled).toBe(false));
+    fireEvent.input(screen.getByTestId("field-ddns-ttl"), { target: { value: "30" } });
+    fireEvent.click(screen.getByTestId("ddns-save"));
+    await waitFor(() => expect(lan().ddns?.ttl).toBe(30));
+  });
+});
+
+describe("a scope that another person changed meanwhile", () => {
+  it.each([
+    ["settings of its own", { enabled: false, ttl: 600 }],
+    ["none, and followed the server", undefined],
+  ])("keeps the change when it had %s", async (_, before) => {
+    dhcpState().settings.ddns = { enabled: true, ttl: 90 };
+    if (before) lan().ddns = before;
+    else delete lan().ddns;
+    const announce = dhcpChanges();
+    const writes = recordIfMatch();
+    open();
+    await loaded();
+    await waitFor(() => expect(value("field-ddns-ttl")).toBe(before ? "600" : "90"));
+    const { revision } = lan();
+    const theirs = { enabled: true, conflict: "replace" as const, ttl: 300 };
+    Object.assign(lan(), { ddns: theirs, description: "Changed by another person", revision: revision + 5 });
+    announce();
+    await screen.findByText("Changed by another person");
+    // What the form was filled from is what "changed" is measured from.
+    fireEvent.click(screen.getByTestId("ddns-save"));
+    expect(await screen.findByText("Nothing was changed.")).toBeTruthy();
+    expect(writes()).toEqual([]);
+    fireEvent.input(screen.getByTestId("field-ddns-ttl"), { target: { value: "45" } });
+    fireEvent.click(screen.getByTestId("ddns-save"));
+    expect((await screen.findByTestId("error-notice")).dataset.code).toBe("sys.store.precondition_failed");
+    expect(writes().map((w) => w.ifMatch)).toEqual([`"${revision}"`]);
+    expect(lan().ddns).toEqual(theirs);
   });
 });
 

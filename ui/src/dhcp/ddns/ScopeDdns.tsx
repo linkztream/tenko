@@ -17,13 +17,14 @@ import { ddnsFieldErrors, ddnsOfDraft, draftOfDdns, sameDdns, type DdnsDraft, ty
 import "./ddns.css";
 
 export function DdnsTab(props: { scope: Scope; onSaved: (scope: Scope) => void }) {
-  const initial = untrack(() => props.scope);
+  // The scope the form shows: a save compares with it and sends its revision, so a change made meanwhile by another person answers 412.
+  const [shown, setShown] = createSignal(untrack(() => props.scope));
   const writable = () => mayWriteDhcp();
   const [settings] = createResource(() => getSettings());
   const zones = createZoneChoices();
   const server = () => (settings.error ? undefined : settings.latest?.ddns);
 
-  const [draft, setDraftSignal] = createSignal<DdnsDraft>(draftOfDdns(initial.ddns));
+  const [draft, setDraftSignal] = createSignal<DdnsDraft>(draftOfDdns(untrack(shown).ddns));
   const [touched, setTouched] = createSignal(false);
   const [errors, setErrors] = createSignal<Partial<Record<DdnsField, string>>>({});
   const [error, setError] = createSignal<unknown>();
@@ -36,11 +37,11 @@ export function DdnsTab(props: { scope: Scope; onSaved: (scope: Scope) => void }
   // A scope without settings of its own follows the server: the form starts from the server's.
   createEffect(() => {
     const s = server();
-    if (s && !initial.ddns && !touched()) setDraftSignal(draftOfDdns(s));
+    if (s && !shown().ddns && !touched()) setDraftSignal(draftOfDdns(s));
   });
 
-  /** What the scope has now: its own settings, or the server's it follows. */
-  const baseline = () => props.scope.ddns ?? server();
+  /** What the form was filled from: the scope's own settings, or the server's it follows. */
+  const baseline = () => shown().ddns ?? server();
 
   const save = async (event: Event) => {
     event.preventDefault();
@@ -58,7 +59,8 @@ export function DdnsTab(props: { scope: Scope; onSaved: (scope: Scope) => void }
     }
     setBusy(true);
     try {
-      const next = await updateScope(props.scope, { ddns: parsed.ddns });
+      const next = await updateScope(shown(), { ddns: parsed.ddns });
+      setShown(next);
       toast({ kind: "ok", title: t("dhcp.ddns.saved", { network: next.cidr }) });
       props.onSaved(next);
     } catch (err) {

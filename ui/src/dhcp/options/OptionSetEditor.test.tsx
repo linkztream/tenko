@@ -6,8 +6,6 @@
 import { fireEvent, render, screen, waitFor, within } from "@solidjs/testing-library";
 import { http, HttpResponse } from "msw";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { events, type ApiEvent } from "../../api/events";
-import { db } from "../../api/mock/db";
 import { DHCP_IDS } from "../../api/mock/dhcp-model";
 import { server } from "../../api/mock/node";
 import { dhcpState } from "../../api/mock/routes-dhcp";
@@ -17,7 +15,7 @@ import { Toasts } from "../../components/toast";
 import { signInAlex } from "../../auth/account/testkit";
 import { setSessionForTest } from "../../auth/session";
 import { setLocale } from "../../i18n";
-import { CUT_OCTETS, recordIfMatch } from "../testkit";
+import { CUT_OCTETS, dhcpChanges, recordIfMatch } from "../testkit";
 import type { OptionKind } from "../types";
 import { OptionSetEditor } from "./OptionSetEditor";
 
@@ -52,16 +50,6 @@ const addCode = (code: string) => {
   fireEvent.click(screen.getByTestId("optset-add-code-go"));
 };
 const valueOf = (key: string) => (within(rowOf(key)).getByTestId("optset-value") as HTMLInputElement).value;
-
-/** Watches the subscriptions of what is mounted after it; the function it returns announces a DHCP change to them, such as a lease. */
-function dhcpChanges(): () => void {
-  const subscribe = vi.spyOn(events, "subscribe");
-  return () => {
-    const revision = db.revision + 100_000;
-    const event: ApiEvent = { topic: "dhcp", type: "dhcp", objects: [], deleted: [], revision, data: { tables: ["dhcp.leases"], revision } };
-    for (const [topic, handler] of subscribe.mock.calls) if (topic === "dhcp") handler(event);
-  };
-}
 
 describe("the option set editor", () => {
   it("shows the options of the set with their names and types, and is accessible", async () => {
