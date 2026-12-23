@@ -2496,12 +2496,16 @@ impl Lab {
     }
 }
 
-/// How Windows gives the address step 3 adopted (whose name step 3 skipped) to another
-/// client before the notice, in [`a_new_skipped_item_at_a_known_address_is_refused`].
+/// What happens to the address step 3 adopted (whose name step 3 skipped) before the notice,
+/// in [`a_new_skipped_item_at_a_known_address_is_refused`]: Windows gives it to another client,
+/// or IPAM does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Reuse {
     /// Nothing changes: the delta skips the same name again.
     Same,
+    /// Client 1 keeps the address, which IPAM now reserves for client 9: its adopted lease
+    /// skips, since Tenko would refuse its renewal.
+    Registered,
     /// Client 3 takes the address, which IPAM now reserves for client 9: its lease skips.
     Lease,
     /// Client 3 takes it named `pc3`, a name holding client 4's DHCID: its name skips.
@@ -2518,7 +2522,13 @@ enum Reuse {
 #[tokio::test]
 async fn a_new_skipped_item_at_a_known_address_is_refused() {
     let host = 120;
-    for reuse in [Reuse::Same, Reuse::Lease, Reuse::Name, Reuse::Ptr] {
+    for reuse in [
+        Reuse::Same,
+        Reuse::Registered,
+        Reuse::Lease,
+        Reuse::Name,
+        Reuse::Ptr,
+    ] {
         let mut lab = Lab::prepare(Setup {
             leases: named_lease,
             ..Setup::default()
@@ -2533,6 +2543,10 @@ async fn a_new_skipped_item_at_a_known_address_is_refused() {
         let pc3 = format!("pc3.{DOMAIN}");
         let item = match reuse {
             Reuse::Same => None,
+            Reuse::Registered => {
+                lab.host_at(0, host, 9).await;
+                Some(addr(0, host).to_string())
+            }
             Reuse::Lease => {
                 lab.host_at(0, host, 9).await;
                 lab.leases = vec![lease(0, host, 3, None, ends)];

@@ -1227,6 +1227,33 @@ async fn a_second_run_skips_the_same_leases_outside_the_pool() {
     assert_eq!(lab.row(93).await.expect("adopted").client, guessed(5));
 }
 
+/// The address of a lease the job adopted is judged again: a host a person registers there in
+/// IPAM after step 3 takes it from the client, so the delta lists the lease, also when the push
+/// gives the end the row holds. A reservation for the client itself changes nothing.
+#[tokio::test]
+async fn a_lease_the_job_adopted_is_judged_again() {
+    let own = BTreeSet::from([ip(93)]);
+    for (mode, k, code) in [
+        (AssignmentMode::Static, 0x30, Some(skip::OUTSIDE_POOL)),
+        (AssignmentMode::Reserved, 0x30, Some(skip::RESERVED_OTHER)),
+        (AssignmentMode::Reserved, 5, None),
+    ] {
+        let lab = Lab::new().await;
+        let push = lab.push(lab.mirror, 7, lab.now, 0, vec![lab.lease(93, 5, 0, 600)]);
+        let pushes = std::slice::from_ref(&push);
+        let first = lab.adopt(pushes, &none(), &BTreeSet::new()).await;
+        lab.commit(&first).await;
+        assert_eq!(first.counts.leases_adopted, 1, "step 3");
+
+        host(&lab, ("later", mode), k, (ip(93), None)).await;
+        let delta = lab.adopt(pushes, &none(), &own).await;
+        let skipped = code.map(|code| ("192.0.2.93".to_owned(), code.to_owned()));
+        assert_eq!(codes(&delta), Vec::from_iter(skipped), "{mode:?} {k:#x}");
+        assert_eq!(delta.counts.leases_adopted, u32::from(code.is_none()));
+        assert!(delta.changes.is_empty(), "the row stands: {mode:?} {k:#x}");
+    }
+}
+
 /// Windows' key S as the exporter sends it: six octets as a MAC address, else the octets.
 fn pushed(key: &[u8]) -> IrClientId {
     let mac = <[u8; 6]>::try_from(key).ok().map(MacAddr::new);

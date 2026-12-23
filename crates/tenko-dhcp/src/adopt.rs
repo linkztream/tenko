@@ -22,7 +22,8 @@
 //! | any, the address reserved in Tenko for another client | skipped, `reserved_other` |
 //! | any, the address neither reserved for the client nor in a pool Tenko leases from | skipped, `outside_pool` |
 //!
-//! The last two hold for a client's lease; a hold row takes no address from anybody.
+//! The last two hold for a client's lease, also at the job's own row, which then stays as it
+//! is; a hold row takes no address from anybody.
 //!
 //! Two clients at one address across the pushes (by the pushed client identifier) give one
 //! `abandoned` hold row without a client until the later end (`conflict`); a declined lease
@@ -432,16 +433,7 @@ fn judge<'a>(
         previous,
         ends,
     };
-    // Known: only the client and the end are compared, as the rows' other fields follow
-    // from them in a disabled scope.
-    if own
-        && let Some(row) = stored
-        && client == Some(&row.client)
-        && ends == row.ends
-    {
-        let guessed = row.adopted.is_some_and(|mark| mark.guessed);
-        return Ok(judged(Admit::Unchanged { guessed }));
-    }
+    // First, also for the job's own row: IPAM may have given the address away since step 3.
     if let Some(client) = client {
         match scope.image.reserved_at(input.scope, lease.addr) {
             Some(reserved) if !reserved_for(reserved, client) => {
@@ -454,6 +446,16 @@ fn judge<'a>(
             }
             _ => {}
         }
+    }
+    // Known: only the client and the end are compared, as the rows' other fields follow
+    // from them in a disabled scope.
+    if own
+        && let Some(row) = stored
+        && client == Some(&row.client)
+        && ends == row.ends
+    {
+        let guessed = row.adopted.is_some_and(|mark| mark.guessed);
+        return Ok(judged(Admit::Unchanged { guessed }));
     }
     // `held_by_other` decides the table's rows; the job's own row is built as if absent, so
     // the push wins whatever client it holds. A hold row's change belongs to no client,
