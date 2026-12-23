@@ -104,26 +104,73 @@ A change of S that Windows makes after the current sitting wrote the run's row i
 
 The reserved hosts the prepare wrote outlive the run: closing a run, done or abandoned, deletes its record and plan, not its hosts, and Tenko serves them, keyed by Windows' key, once their scope is switched on. Remove a prepared scope that will not be taken over (`DELETE /api/v1/migrate/runs/{id}/scopes/{cidr}`) before you close the run: it deletes the run's own reservations of the network first. A scope already switched on is never prepared again, so the rows an earlier pre-release wrote there keep their earlier form ([dhcp.md](dhcp.md) section 12.1). A run's row of an earlier build keyed by MAC address S is converted only when the run made and last changed its host, its interface and address R; a row a person changed stays a MAC row, with the limit above. A run's row of an earlier pre-release whose client identifier is S itself, which no client presents, is the run's only while the run made and last changed its host and its interface; a person's change of either, or of address R, makes it a decision row that says to delete address R. Then the prepare converts the run's row, or, when a person changed its host or interface, writes a new one under Windows' name for it when no host holds that name, else under a name made from its address. Known residual: a prefix that adopts an address stamps it as the run's, so a person's earlier edit of a run address reads as the run's, and the prepare may then update or delete that address with its DNS name.
 
-**Options, MAC filters and names before the takeover.** The prepare writes no option, no MAC filter and no zone setting: a person sets them. The takeover's first step refuses the scope while Tenko would serve a client otherwise than Windows does, and the notice checks again before a Windows server is told to stop. The refusal names what is missing: the job's page shows the text, and the job (`GET /api/v1/jobs/{id}`) also the params, for `migrate.takeover.diff` the diff's rows in `item` (the first 20) and their number in `count`, for `migrate.takeover.zone` the `zone` and the `reason`.
+**What Tenko must serve as Windows does.** The prepare writes the scope's range, exclusions, lease time, DNS settings and reservations. It writes no option, no MAC filter, no policy and no zone setting: a person sets them. The takeover's first step builds what Tenko's DHCP server would serve with the scope switched on, and refuses the scope while a client would get something else than from Windows. The notice checks again before a Windows server is told to stop. The refusal names what is wrong and what to do: the job's page shows the text, and the job (`GET /api/v1/jobs/{id}`) also the params, for `migrate.takeover.diff` the rows in `item` (the first 20) and their number in `count`, for `migrate.takeover.zone` the `zone` and the `reason`.
 
 | Named | Refused while | What a person does |
 |---|---|---|
-| `server:6`, `scope:6`, `192.0.2.10:6` (the option of a reservation) | A client gets another value of the option from Tenko, or gets it from one side alone. The most specific level counts, so an option Windows gives on the server passes when Tenko gives the same value on the scope | Set the value on Tenko's scope, server or reserved interface (`PUT /api/v1/dhcp/option-sets/{owner}`), or take Tenko's away. Define an option that Tenko does not know first (`POST /api/v1/dhcp/option-defs`). If Tenko cannot hold the value, remove or change the option on Windows |
+| `pool 192.0.2.50-192.0.2.60`, `exclusion 192.0.2.55-192.0.2.56` | The scope's ranges or exclusions are not Windows' ones | Change the range (`PATCH /api/v1/ranges/{id}`, `first` and `last`), or add or delete the exclusion (`/api/v1/dhcp/scopes/{prefix}/exclusions`) |
+| `lease_secs`, `pool:lease_secs` | The default, minimum or maximum lease time of the scope, or of a pool, is not Windows' lease time | Set all three (`PATCH /api/v1/dhcp/scopes/{prefix}`, `PUT /api/v1/dhcp/pools/{range}`), or `lease_secs` null on the range that holds its own |
+| `pool:classes`, `pool:6` | A pool admits some classes only, or has an option: Windows has no such level | Take the classes away (`PUT /api/v1/dhcp/pools/{range}`), or empty the pool's option set (`PUT /api/v1/dhcp/option-sets/pool:{range}`) and set the value on the scope |
+| `classes`, `server_id`, `shared_network` | The scope admits some classes only, answers under a server identifier of its own, or is in a shared network while Windows reports no superscope | Take it away (`PATCH /api/v1/dhcp/scopes/{prefix}`: `classes` empty, `shared_network` the nil UUID). A server identifier cannot be cleared: start a new run |
+| `server:6`, `scope:6`, `192.0.2.10:6` (the option of a reservation) | A client gets another value of the option from Tenko, or gets it from one side alone. The most specific level counts, so an option Windows gives on the server passes when Tenko gives the same value on the scope. An option that only Tenko's server level or shared network gives is refused when it routes (3, 108, 121, 249), or when it is the domain (15) that chooses the zone of the names | Set the value on Tenko's scope, server or reserved interface (`PUT /api/v1/dhcp/option-sets/{owner}`), or take Tenko's away; from the server level, set it on each other scope first. Define an option that Tenko does not know first (`POST /api/v1/dhcp/option-defs`). If Tenko cannot hold the value, remove or change the option on Windows |
+| `policy:<name>`, `server:policy:<name>` | An enabled policy of the scope or of the server sets a range, another lease time, other DNS settings, or an option Windows gives with another value. A policy of the scope passes when Windows reported a policy for it | Switch the policy off (`PATCH /api/v1/dhcp/policies/{id}`, `enabled` false); when other scopes need a server's policy, first give each of them one of its own |
 | `restricted` | The scope serves only the MAC addresses of the allow list on one side alone | Set `restricted` on Tenko's scope as the diff shows it for Windows |
 | `deny 00:00:5e:00:53:20`, and `allow ...` when Windows restricts the scope | Tenko's filters lack the entry | Add it (`POST /api/v1/dhcp/filters`) |
-| `ddns` | Windows updates DNS for the scope, and the DDNS settings of Tenko's scope are off or not the same | Set them on the scope as the diff shows them for Windows |
-| A zone, `no_dhcp_updates` | The zone the scope's names or PTR records go to takes no DHCP updates; under the profiles Standard and Hardened no zone does until it is told to ([dhcp.md](dhcp.md) section 13.1) | Allow DHCP updates in the zone's settings (`update.dhcp`) |
-| A zone, `not_primary` | Tenko holds the zone, but not as a primary zone | Make it a primary zone of Tenko |
+| `ddns` | Windows updates DNS for the scope, and the DDNS settings of Tenko's scope are off or not the same; or Windows writes the names under a DNS suffix of its own and Tenko's scope has no `forward_zone` | Set them on the scope as the diff shows them for Windows, and `forward_zone` to the zone of that suffix |
+| `active` | The scope is active on neither Windows server | Activate it in Windows and wait for the push, or leave it out: start a new run |
+| `192.0.2.10` | Tenko would not give the reserved address to the client Windows reserves it for | Set the address `active` (`PATCH /api/v1/addresses/{id}`). When a second interface holds the client's key, remove the address of that one. When a smaller network inside the scope holds the address, delete that network |
+| A zone, `not_primary` | The zone the scope's names go to (its `forward_zone`, else the domain of option 15) is missing or not a primary zone of Tenko, or a reverse zone of the plan that covers the network is | See the zones below |
+| A zone, `not_flipped` | The run's domain is a primary zone, but the run did not make it so | Start a new run |
+| A zone, `no_dhcp_updates` | The zone the scope's names or PTR records go to takes no DHCP updates; under the profiles Standard and Hardened no zone does until it is told to ([dhcp.md](dhcp.md) section 13.1) | Allow DHCP updates in the zone's settings (`PATCH /api/v1/dns/zones/{id}`, `update.dhcp`) |
 
-A row that the diff leaves to a person (`decide`), a difference between the two partners among them, is refused as well, one row at a time; its `reason` says what to decide.
+A row that the diff leaves to a person (`decide`), a difference between the two partners among them, is refused as well, one row at a time; its `reason` says what to decide. Every change in Windows is made on both partners; then wait for the push.
 
-Tenko's scope cannot be changed while a job of the window is open, so cancel the window first, set what is missing, and start the window again. Set everything the diff lists before the window, and keep options such as the DNS servers (6) as Windows gives them until the takeover is done; change them on Tenko's scope afterwards.
+Zones that are `not_primary`:
 
-Check these by eye, since nothing refuses them:
+- A zone of the plan: the takeover script's DNS window makes it primary. When it is gone from Tenko, or when it is the run's domain and the plan leaves it out, start a new run that takes it. Do not make it by hand.
+- Another zone, for example one that option 15 names: copy it from Windows (a secondary zone), make it primary, let Windows' DNS servers take it from Tenko, and set it as the scope's `forward_zone`. Or switch DNS updates off in Windows, wait for the push, and then in Tenko.
+- An option 15 that is no domain name (a space in it, or empty): correct it in Windows and in Tenko, or set `forward_zone`.
+
+Tenko's scope cannot be changed while a job of the window is open, and a run with a window prepares nothing more. The end of each refusal says how to go on. When a change by hand is enough, cancel the window, make the change, start the window again on the run's page and run the script again. When only a new run helps, run the script with `-Reverse` to the run's start, close the run and start a new one. Set everything the diff lists before the window, and keep options such as the DNS servers (6) as Windows gives them until the takeover is done; change them on Tenko's scope afterwards.
+
+**Check these by eye.** Nothing refuses these. Read the list before a Windows server is told to stop.
+
+Names:
+
+- A network for which the plan has no reverse zone: Tenko writes no reverse names there.
+- A network with neither option 15 nor a `forward_zone`: its clients get addresses and no names.
+- Option 15 that names another zone than the AD domain: do what the list of zones above says before the window.
+- The TTL of the names: Tenko uses its own, not Windows'.
+- Windows does not update DNS for the network and Tenko does: Tenko starts to write names there.
+- A Windows server whose push holds no DNS setting for the scope: nothing is compared.
+- Under the profile Hardened, Tenko never replaces a name that another client holds, whatever Windows did.
+- A domain (option 15) on a reservation: Tenko writes that client's name in the scope's zone.
+- Addresses IPAM names: IPAM's name stands, not the client's.
+- Names left as they are. A network whose names Tenko will not write (DNS updates off, or no domain) keeps the names Windows wrote; so do names the adoption skipped, and names in a zone outside the plan. No renewal changes them. `POST /api/v1/dns/zones/{id}/release` with `dry_run` true lists and counts them, and with `delete` true removes them.
+- Turn names off after the takeover, not before.
+
+Answers:
 
 - An option whose value Tenko cannot compare with Windows' text: octets and routes, for example 43 and 121. It is refused only while Tenko lacks the option; once Tenko holds a value the row stays in the diff and passes.
-- An option on Tenko's server level that Windows does not give, and Tenko's own entries to deny: the diff has no row for them.
-- Names that go to no zone Tenko holds: the clients get their addresses, but Tenko writes no names for them.
+- An option below 128 that Tenko's catalog lacks (22, 24, 35 and 38): check in Windows that the type you gave it in Tenko is the same.
+- An option that only Tenko's server level, shared network or policies give, except those the table names.
+- The policies of a scope when Windows had one there: Tenko compares none of them.
+- Options that Tenko's server answers by itself, 97 and 118 among them, and the times T1 and T2 (58 and 59).
+- The next server and the boot file.
+
+Clients and addresses:
+
+- Whether the clients reach Tenko: a scope behind a relay that has no relay entry in Tenko passes.
+- Other scopes of the same shared network may serve these clients.
+- BOOTP clients.
+- Tenko's own entries to deny: the diff has no row for them.
+- The leases the adoption skipped (`GET /api/v1/migrate/runs/{id}/skipped`), those outside the ranges Tenko leases from (`migrate.skip.outside_pool`) among them.
+- A reservation that only Tenko has.
+- Ranges and hosts of IPAM inside the scope's range: Tenko leases none of their addresses.
+- Conflict detection: whether the server probes an address before it leases it.
+- Networks left out because they are not active in Windows.
+
+From the start of the window to the commit, change no server option, filter, policy, DHCP setting or range, in Windows or in Tenko.
 
 What the push refuses, each with its code: any token but the mirror's own, and a session (403 `auth.forbidden`), a token replaced while the push's body was arriving (401 `auth.unauthenticated`), a disabled mirror (403 `migrate.mirror.disabled`), a sequence not above the last one accepted from the current token (409 `migrate.mirror.sequence`, the last one in `params.last`; a new token starts a new series), a server other than the one the mirror is bound to (409 `migrate.mirror.source`), a body above 8 MiB on the wire or 32 MiB after gzip (413 `migrate.mirror.too_large`), more than 1,000 scopes, 10,000 reservations or 20,000 leases (the reason names the count), more than 102,000 list items (twice the scopes, reservations, leases, loss entries and MAC filters a snapshot may hold), a nesting deeper than 32 levels, a string longer than 48 KiB, a text with a control character or a format character that hides or reorders text (the reason names it, as `U+202E`) or an envelope that does not validate otherwise, with the JSON path of the first error (422 `migrate.mirror.invalid`), and a push sooner than 10 s after the previous one (429 `migrate.mirror.rate` with `Retry-After`). The body is read whole first, within the server's deadline for request bodies (408 `sys.body_timeout`). Once it is read, a node decodes one push at a time, which takes at most 146 MiB of memory; a push that waits 2 s for it gets the same 429 with `Retry-After: 2`. One push of a mirror is in flight on a controller at a time, and the next one gets 429 until it ends, so the bodies arriving hold at most 8 MiB per mirror and 256 MiB over 32 mirrors, and all pushes together at most 402 MiB of a node. The reads that decode a stored snapshot (the snapshot, the losses, their acknowledgment and the diff) run one at a time per node, wait at most 2 s for it and are otherwise answered 429 `migrate.mirror.busy` with `Retry-After`; they hold at most 292 MiB, so the mirrors take at most 694 MiB of a node. A push whose configuration changed (a scope that turned inactive among it) is stored at once and audited while the mirror's reserve lasts: 30 changes in a row, and one more for every ten minutes since, so it is full again after five quiet hours. Past the reserve the push is answered as changed, and the first push after the refill whose configuration still differs stores it with every change made meanwhile; nothing is lost while the exporter keeps pushing, and a change undone before it is stored is never stored or audited. The reserve is kept on the mirror, so it counts the same on every controller and across restarts, and replacing the token fills it again. A controller whose clock guard holds its clock (`sys.clock.jumped`, `sys.clock.held`) stores no changed configuration until the clock is trusted again. A controller that stored a change while its clock was far ahead holds the next changes after its clock is corrected; the hold ends by itself as the clock catches up with the time stored on the mirror (with a full reserve before: none after a correction of up to four hours and forty minutes, about 19 hours 20 minutes after one of a day), or at once when the token is replaced; changed leases alone are stored at most every ten minutes without an audit record, and the mirror's `stored_sequence` and `stored_at` say which push the stored leases are from.
 
