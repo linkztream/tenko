@@ -97,6 +97,11 @@ pub const WRITE_SECS: u64 = 60;
 /// The label of the job and of its steps (`jobs.title.<kind>`).
 const TITLE: &str = "jobs.title.migrate.takeover.revert";
 
+/// What a refusal says that asks for the revert again. Every such refusal says it from here:
+/// sent before Windows serves, the revert leaves the window's scopes without a server.
+const AGAIN: &str = "go back by hand as the takeover's document says, and send the revert again \
+                     only when Windows serves every scope of the window";
+
 /// The steps' parameters: none.
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct Params {}
@@ -357,7 +362,7 @@ fn alone(view: &dyn ReadView, members: &[Member]) -> Result<(), Refusal> {
     let served = served(view)?;
     for Member { row, prefix, .. } in members {
         if !answering(&served, row.scope, Some(*prefix), true).is_empty() {
-            let detail = answered_detail(row.scope, "revert again");
+            let detail = answered_detail(row.scope, AGAIN);
             let refused = CodedError::new(codes::TAKEOVER_SCOPE_ENABLED, 409, detail);
             return Err(Refusal::Coded(
                 refused.with_param("scope", row.scope.to_string()),
@@ -419,17 +424,21 @@ fn state(reason: &str, detail: &str) -> CodedError {
 fn not_one() -> CodedError {
     state(
         "window",
-        "the takeover's records are not one committed window: a record of it is not the newest \
-         of its scope, not done, or of another run or window; or a scope of the window was \
-         switched on while the revert ran: send the revert again only when Windows serves every \
-         scope of the window",
+        &format!(
+            "the takeover's records are not one committed window: a record of it is not the \
+             newest of its scope, not done, or of another run or window; or a scope of the window \
+             was switched on while the revert ran: {AGAIN}"
+        ),
     )
 }
 
 fn renumbered(scope: IpNet) -> CodedError {
     state(
         "renumbered",
-        &format!("the prefix of the takeover of {scope} has another network now: renumber it back to revert"),
+        &format!(
+            "the prefix of the takeover of {scope} has another network now: renumber it back, \
+             then {AGAIN}"
+        ),
     )
     .with_param("scope", scope.to_string())
 }

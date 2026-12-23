@@ -573,8 +573,9 @@ async fn a_scope_of_the_window_on_again_before_the_close_leaves_the_record_done(
         let error = done.error.expect("the step's error");
         let refused = (&*error.code, params(&error, "reason"));
         assert_eq!(refused, (STATE, Some("window".to_owned())), "{what}");
-        let cause = "switched on while the revert ran: send the revert again only when Windows \
-                     serves every scope of the window";
+        let cause = "switched on while the revert ran: go back by hand as the takeover's \
+                     document says, and send the revert again only when Windows serves every \
+                     scope of the window";
         assert!(error.detail.ends_with(cause), "{what}: {}", error.detail);
         assert_eq!(done.steps[2].attempts, 1 + u32::from(commit), "{what}");
         let states = lab.row_states().await;

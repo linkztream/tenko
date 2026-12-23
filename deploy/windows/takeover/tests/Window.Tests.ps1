@@ -301,10 +301,10 @@ Describe 'The start of the window''s jobs' {
         $script:lastError | Should -Match 'four times .*a person replaces the window in Tenko'
     }
 
-    It 'stops with 1 when Tenko holds a network from an earlier window that is done: revert it first' {
+    It 'stops with 1 when Tenko holds a network from an earlier window that is done: go back by hand first' {
         [void]$script:world.startPlan.Add('409 migrate.takeover.running done')
         Invoke-ToWindow | Should -Be 1
-        $script:lastError | Should -Match 'revert the earlier window first; nothing of the DHCP window was changed$'
+        $script:lastError | Should -Match 'go back by hand first, as the README''s ''Going back by hand'' says, with the revert as the last step; nothing of the DHCP window was changed$'
         Get-Cancel | Should -BeNullOrEmpty
     }
 

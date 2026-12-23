@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ANY_REVISION, api, buildPath, queryString, rawRequest, setUnauthorizedHandler } from "./client";
+import { setLocale } from "../i18n";
 import { fetchAll, fetchPage, pages } from "./paginate";
 import { ApiError, CLIENT_CODES, errorMessage, fieldErrorMessage, isApiError, toProblem } from "./problem";
 
@@ -263,17 +264,32 @@ describe("problem details", () => {
     expect(held("something_new")).toBe("A DHCP takeover holds this change. Open the run to see its jobs.");
   });
 
-  it("says why a takeover's revert is refused with no mirror left, or while another scope answers", () => {
+  it("says why a takeover's revert is refused with no mirror left, or while another scope answers", async () => {
     const refused = (code: string, params: Record<string, string>) => errorMessage(new ApiError({ status: 409, code, title: "Conflict", detail: "", params }));
     const gone = refused("migrate.takeover.state", { reason: "no_mirror", scope: "192.0.2.0/24" });
     expect(gone).toContain("no longer knows the Windows server of the scope 192.0.2.0/24");
     expect(gone).toContain("Go back by hand as the takeover document says: prepare every Windows server while Tenko serves, then make Tenko silent, then turn Windows on");
-    const again = refused("migrate.takeover.state", { reason: "window" });
-    expect(again).toContain("send the revert again only when Windows serves every scope of the window");
     // The takeover's own steps name the network in `item`, the revert in `scope`.
     for (const name of ["scope", "item"]) {
       const answered = refused("migrate.takeover.scope_enabled", { [name]: "192.0.2.0/24" });
+      expect(answered).toContain("then try again");
       expect(answered).toContain("leave the network's own scope as it is");
+    }
+    // Sent before Windows serves, a revert leaves the scopes without a server: each refusal that
+    // asks for it again says when, in the same words.
+    const when = {
+      en: "go back by hand as the takeover's document says, and send the revert again only when Windows serves every scope of the window.",
+      sv: "gå tillbaka för hand som övertagandets dokument säger, och kör återgången igen först när Windows svarar på alla omfång i fönstret.",
+    };
+    try {
+      for (const [language, words] of Object.entries(when)) {
+        await setLocale(language);
+        expect(refused("migrate.takeover.state", { reason: "window" })).toContain(words);
+        expect(refused("migrate.takeover.state", { reason: "renumbered", scope: "192.0.2.0/24" })).toContain(words);
+        expect(refused("migrate.takeover.scope_enabled", { scope: "192.0.2.0/24" })).toContain(words);
+      }
+    } finally {
+      await setLocale("en");
     }
   });
 

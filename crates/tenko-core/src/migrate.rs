@@ -660,11 +660,18 @@ pub mod codes {
     /// remove it (409). Params: `item`. Another Tenko scope answers a network of a committed
     /// window, so its revert cannot run (409). Params: `scope`.
     pub const TAKEOVER_SCOPE_ENABLED: &str = "migrate.takeover.scope_enabled";
-    /// A takeover holds the object, so a person's change or a start is refused (409). Params:
-    /// `reason` (`job`: an open takeover, revert or restore job targets it; `silencing`,
-    /// `reverted` or `done`: the newest takeover record of the network that was not rolled
-    /// back; `module`: the module switch while such a job is open), and `scope` (the network),
-    /// `zone` (a zone's name), `mirror`, `job` (only a start's, for `job`) or `jobs`.
+    /// A takeover holds the object, so a person's change, a start, a revert or a restore is
+    /// refused, or a window call (a start with a scope left to start, the notice, the silence
+    /// call) is refused for the node's state (409). Params: `reason` (`job`: an open takeover,
+    /// revert or restore job targets it; `silencing`, `reverted` or `done`: the newest takeover
+    /// record of the network that was not rolled back; `module`: the module switch while such a
+    /// job is open, or a window call while the stored modules lack DHCP or DNS; `update`: an
+    /// install or an upload while such a job is open, or a window call while an update waits for
+    /// its restart or its confirmation; `role`: a window call on a node that does not run both
+    /// roles or whose dhcp role gives no DHCPv4 address), and `scope` (the network), `zone` (a
+    /// zone's name), `job` (a start's, a revert's or a restore's, for `job`) or `jobs` (the open
+    /// jobs, for `module` and `update`); none beside `reason` for a window call that the node's
+    /// state refuses.
     pub const TAKEOVER_RUNNING: &str = "migrate.takeover.running";
 
     /// The latest snapshot is not the one the request was made from: a newer push came in

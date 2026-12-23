@@ -461,7 +461,10 @@ async fn an_answering_scope_refuses_the_revert_after_the_state_and_the_rights() 
         assert_eq!(reply.body["params"]["scope"], SCOPES[1], "{}", reply.text);
         let detail = reply.body["detail"].as_str().expect("a detail");
         assert!(
-            detail.ends_with("switch that scope off, then revert again"),
+            detail.ends_with(
+                "switch that scope off, then go back by hand as the takeover's document says, \
+                 and send the revert again only when Windows serves every scope of the window"
+            ),
             "{detail}"
         );
         for secret in [other.id.to_string(), other.vrf.to_string()] {

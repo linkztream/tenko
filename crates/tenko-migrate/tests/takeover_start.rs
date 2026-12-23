@@ -710,8 +710,8 @@ async fn a_window_without_a_push_held_here_is_refused() {
     assert_eq!(world.probe.proposals.load(Ordering::SeqCst), 0);
 }
 
-/// The node's gate is asked once, under `START_LOCK`, before the run is read; its refusal
-/// passes through as it is and nothing is submitted.
+/// The node's gate is asked once, under `START_LOCK`, in the view that shows a scope left to
+/// start; its refusal passes through as it is and nothing is submitted.
 #[tokio::test]
 async fn the_start_gate_is_asked_under_the_start_lock_and_its_refusal_submits_nothing() {
     let world = World::new(1, 1, all).await;

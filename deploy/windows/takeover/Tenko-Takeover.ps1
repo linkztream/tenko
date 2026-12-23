@@ -4065,7 +4065,7 @@ function Invoke-TkWindowStart {
             Exit-TkTakeover 2 "Tenko's run changed while the DHCP window started, four times ($text): the window's jobs are canceled and Windows serves; a person replaces the window in Tenko (the run's page), then runs the script again" -Named
         }
         if ($status -eq 409 -and $code -ceq 'migrate.takeover.running' -and [string](Get-TkField $failure.Data['tk.params'] 'reason') -ceq 'done') {
-            Exit-TkTakeover 1 "Tenko already holds a network of this plan from an earlier window ($text): revert the earlier window first; nothing of the DHCP window was changed"
+            Exit-TkTakeover 1 "Tenko already holds a network of this plan from an earlier window ($text): go back by hand first, as the README's 'Going back by hand' says, with the revert as the last step; nothing of the DHCP window was changed"
         }
         if ($status -eq 501) { Exit-TkTakeover 1 "this node's version of Tenko cannot run the DHCP window ($text); nothing of the DHCP window was changed" }
         if ($status -ge 400 -and $status -lt 500) {

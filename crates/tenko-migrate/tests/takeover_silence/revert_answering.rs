@@ -1,16 +1,18 @@
 //! A revert while another Tenko scope, in any VRF, answers addresses of a network of its
 //! window: once the window's own scope is off, the server picks the longest enabled network
 //! that holds the address, so a scope around, at or inside the network would answer beside
-//! Windows. Written from the contract alone by a writer who did not read the revert's code. The
-//! other network is written directly, in a VRF of its own; it is switched on during a job by a
-//! raw batch, past the guard that refuses a person's change while a revert job is open.
+//! Windows. Written from the contract alone by a writer who did not read the revert's code; the
+//! walk over the refusals' words came later, with those words. The other network is written
+//! directly, in a VRF of its own; it is switched on during a job by a raw batch, past the guard
+//! that refuses a person's change while a revert job is open.
 //!
 //! | Given | Action | Expected |
 //! |---|---|---|
-//! | another VRF's enabled scope around, at, inside the network | submit; again with it off | 409 `migrate.takeover.scope_enabled`, `scope` the network, "then revert again", nothing of the other named, nothing written; accepted, `reverted` |
+//! | another VRF's enabled scope around, at, inside the network | submit; again with it off | 409 `migrate.takeover.scope_enabled`, `scope` the network, the act of `THEN`, nothing of the other named, nothing written; accepted, `reverted` |
 //! | the other scope off, its network deleted or a supernet, a DHCPv6 network, one beside | submit, drive | `reverted` |
 //! | a window of two networks, the second answered | submit; without the right on the second | names the second; the right's refusal, nothing of the second |
-//! | an answering scope and no mirror left, an open revert, a record `reverted`, without a run, renumbered | submit | the other refusal |
+//! | an answering scope and no mirror left, an open revert, a record `reverted`, `rolled_back` or without a run, renumbered | submit | the other refusal |
+//! | each refusal of the request | its detail | one that asks for the revert again ends with `AGAIN`, the others do not ask |
 //! | the other scope switched on before step 1's read | drive | step 1 fails `scope_enabled`: nothing written, Tenko serves, no finding |
 //! | switched on between step 1's read and its commit, before step 2, before step 3 | drive; submit; the other off, submit | step 3 fails `scope_enabled`: the record `done`, the scope off, `both_silent` `overlap` at once; refused; `revert_failed`, `reverted` |
 //! | the other scope created, switched on, before step 1 or step 3 | drive | the step fails `scope_enabled`; Tenko's scope on, or off; the record `done` |
@@ -23,8 +25,13 @@ use tenko_core::dhcp::audit::SCOPE_REVERT;
 use super::*;
 use crate::answer_set::other_vrf::{Other, Seed, V6, assert_refusal, disjoint, overlapping, stage};
 
-/// The act that ends the refusal, the last words of its detail.
-const THEN: &str = "switch that scope off, then revert again";
+/// How every refusal ends that asks for the revert again: a revert sent before Windows serves
+/// leaves the scopes of the window without a server.
+const AGAIN: &str = "go back by hand as the takeover's document says, and send the revert again \
+                     only when Windows serves every scope of the window";
+
+/// The act that ends the refusal, before [`AGAIN`].
+const THEN: &str = "switch that scope off, then ";
 
 /// A committed window of two scopes.
 async fn committed_of_two() -> Lab {
@@ -128,7 +135,8 @@ impl Lab {
 fn assert_answered(error: &CodedError, k: u16, other: &Other) {
     let own = net(k).to_string();
     assert_refusal(error, codes::TAKEOVER_SCOPE_ENABLED, "scope", &own, other);
-    assert!(error.detail.ends_with(THEN), "{}", error.detail);
+    let end = format!("{THEN}{AGAIN}");
+    assert!(error.detail.ends_with(&end), "{}", error.detail);
 }
 
 /// `job` rolled back because its step `step` found `other` answering scope `k`; the steps
@@ -230,28 +238,50 @@ async fn the_refusal_names_the_answered_network_after_the_rights_on_the_window()
     assert_eq!(lab.revision().await, before, "nothing written");
 }
 
-/// The answering scope is judged last: no mirror left, an open revert, a record `reverted`, a
-/// record without a run and a renumbered network answer as they do without it.
+/// The refusals judged before the answering scope, by their `reason`.
+const OTHERS: [&str; 6] = [
+    "no_mirror",
+    "job",
+    "reverted",
+    "rolled_back",
+    "window",
+    "renumbered",
+];
+
+/// A committed window whose revert is refused with the `reason` `case`, one of [`OTHERS`].
+async fn refused_as(case: &str) -> Lab {
+    let lab = committed(false).await;
+    match case {
+        "no_mirror" => lab.delete_mirror(0).await,
+        "job" => {
+            lab.submit().await.expect("an open revert");
+        }
+        "reverted" => lab.assert_reverts("setup").await,
+        // Fabricated: the record without a run, or rolled back.
+        "window" | "rolled_back" => {
+            let mut row = lab.row().await;
+            if case == "window" {
+                row.run = None;
+            } else {
+                row.state = TakeoverState::RolledBack;
+            }
+            lab.write(|batch| {
+                batch.put_typed(&TAKEOVERS, &row.id, &row).expect("encode");
+            })
+            .await;
+        }
+        "renumbered" => lab.renumber().await,
+        _ => panic!("no such case: {case}"),
+    }
+    lab
+}
+
+/// The answering scope is judged last: no mirror left, an open revert, a record `reverted` or
+/// `rolled_back`, a record without a run and a renumbered network answer as they do without it.
 #[tokio::test]
 async fn the_other_refusals_answer_before_the_answering_scope() {
-    for case in ["no_mirror", "job", "reverted", "window", "renumbered"] {
-        let lab = committed(false).await;
-        match case {
-            "no_mirror" => lab.delete_mirror(0).await,
-            "job" => {
-                lab.submit().await.expect("an open revert");
-            }
-            "reverted" => lab.assert_reverts("setup").await,
-            "window" => {
-                let mut row = lab.row().await;
-                row.run = None;
-                lab.write(|batch| {
-                    batch.put_typed(&TAKEOVERS, &row.id, &row).expect("encode");
-                })
-                .await;
-            }
-            _ => lab.renumber().await,
-        }
+    for case in OTHERS {
+        let lab = refused_as(case).await;
         lab.put_other(net(0).into(), Seed::On).await;
         let before = lab.revision().await;
         let code = if case == "job" {
@@ -266,6 +296,32 @@ async fn the_other_refusals_answer_before_the_answering_scope() {
         );
         assert_eq!(lab.revision().await, before, "{case}: nothing written");
     }
+}
+
+/// Every refusal of the request that asks for the revert again says in the same words when to
+/// send it: a window whose records are not one, a renumbered network, an answering scope. The
+/// others ask for no new revert.
+#[tokio::test]
+async fn a_refusal_that_asks_for_the_revert_again_says_when_to_send_it() {
+    let mut refusals = Vec::new();
+    for case in OTHERS {
+        let error = refused_as(case).await.submit().await;
+        refusals.push((case, error.expect_err("refused")));
+    }
+    let lab = committed(false).await;
+    lab.put_other(net(0).into(), Seed::On).await;
+    refusals.push(("answered", lab.submit().await.expect_err("refused")));
+    for now in [TakeoverState::Silencing, TakeoverState::Done] {
+        refusals.push(("moved", revert::moved(now)));
+    }
+    let mut asking = Vec::new();
+    for (case, error) in &refusals {
+        if error.detail.contains("revert again") {
+            assert!(error.detail.ends_with(AGAIN), "{case}: {}", error.detail);
+            asking.push(*case);
+        }
+    }
+    assert_eq!(asking, ["window", "renumbered", "answered"]);
 }
 
 // ---------------------------------------------------------------------------------------

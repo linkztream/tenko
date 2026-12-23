@@ -1937,7 +1937,8 @@ without compensation does not end at that limit: the step becomes a manual undo 
 deadline, the job waits for a person, and a cancel does nothing. To install at once, cancel
 the window while its jobs wait; for a job that waits for a person, complete its manual undo
 steps on the Jobs page, or with `POST /api/v1/jobs/{id}/steps/{index}/complete`. A restore
-job ends on its own. Then install; a window can be started again afterwards. The other way round, a takeover start is refused with the same code and
+job ends on its own. Then install; a window can be started again afterwards. The other way
+round, a takeover start that has a scope left to start is refused with the same code and
 `reason` `update` from the switch until the restart, and while the new version is on
 probation (section 8.6), so that no window runs across two versions.
 
@@ -2008,14 +2009,14 @@ retries end. Until it is written:
 
 - an install and an upload are refused with `in_progress` (section 8.4), as they are while
   the record cannot be read at all;
-- a takeover start is refused with `reason` `update`, and its text names the full path of
-  the record;
+- a takeover start that has a scope left to start is refused with `reason` `update`, and its
+  text names the full path of the record;
 - a restart while the disk is still full or read-only does not start the server, because
   the start cannot write the record either; a restart in the few seconds after the disk is
   freed, before the retry wrote the record, counts as a second start of an unconfirmed
   version and goes back to the previous version and its copy of the store.
 
-So free the disk, wait until a takeover start or the updates page no longer reports the
+So free the disk, wait until such a takeover start or the updates page no longer reports the
 update as in progress, and only then restart. The running server writes the audit record
 `sys.update.confirm` of such an attempt within 5 seconds after the confirmation is on disk,
 without a restart; until it is written, an install stays refused with `in_progress` (section
@@ -2697,8 +2698,8 @@ server is restarted. When `tenko.toml` pins the set, `PUT /api/v1/system/modules
 
 The steps of a DHCP takeover need the DHCP and the DNS module. A set without either is
 refused while a takeover, revert or restore job is open (409 `migrate.takeover.running`, `reason`
-`module`), and while the stored set lacks either, a takeover start is refused with the same
-code and reason, also before the restart that applies it.
+`module`), and while the stored set lacks either, a takeover start that has a scope left to
+start is refused with the same code and reason, also before the restart that applies it.
 
 Modules and upgrades meet in two places. The module set is not part of the data format, and
 migrations run on the whole store whatever modules are enabled, so a module that is switched

@@ -1,9 +1,9 @@
 //! The revert of a committed takeover window: a person's revert of a `done` row submits one
 //! revert job over the whole window; its steps switch Tenko's scopes off, wait until the DHCP
-//! role serves without them, and end every row `reverted`, which tells the takeover script that
-//! Windows may serve again. Written from the package's contract and public shape, not from its
-//! code: against the revert route, the job records, the role status the job reads and the
-//! store.
+//! role serves without them, and end every row `reverted`, from which on Tenko refuses to switch
+//! them on. A person sends it last, when Windows serves. Written from the package's contract and
+//! public shape, not from its code: against the revert route, the job records, the role status
+//! the job reads and the store.
 //!
 //! The window is committed through the product's own calls: the run's mirror pushes Windows'
 //! leases, the jobs adopt them, the notice and two quiet pushes let the silence commit. The
@@ -12,8 +12,8 @@
 //! named fabricated where they are written. Documentation addresses only.
 //!
 //! One promise runs through every test: Tenko and Windows never both serve, and never neither
-//! without a person being told. A row `reverted` (the script turns Windows on after it) has its
-//! scope off; a scope off under a row `done`, with Windows silent, is reported `both_silent`.
+//! without a person being told. A row `reverted` has its scope off, since Windows serves by then;
+//! a scope off under a row `done`, with Windows silent, is reported `both_silent`.
 
 use std::{
     collections::BTreeSet,

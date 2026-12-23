@@ -308,7 +308,7 @@ Describe 'The start of the jobs' {
     }
 
     It 'stops with exit 1 before any job when the node refuses the start with <status> <code> <reason>' -ForEach @(
-        @{ status = 409; code = 'migrate.takeover.running'; reason = 'done'; text = 'revert the earlier window first' }
+        @{ status = 409; code = 'migrate.takeover.running'; reason = 'done'; text = 'go back by hand first, as the README''s ''Going back by hand'' says, with the revert as the last step' }
         @{ status = 409; code = 'migrate.takeover.running'; reason = 'job'; text = '' }
         @{ status = 409; code = 'migrate.takeover.running'; reason = 'silencing'; text = '' }
         @{ status = 409; code = 'migrate.takeover.scope_enabled'; reason = ''; text = '' }
