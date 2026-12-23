@@ -962,6 +962,10 @@
         <notes><note category="description">Shown under the text of a match before it is saved, when the text has an outer space, another kind of white space, or a character without a shape.</note></notes>
         <segment><source>The text starts or ends with a space, or holds a character that does not show. It is saved as it is.</source><target>Texten börjar eller slutar med ett blanksteg, eller innehåller ett tecken som inte syns. Den sparas som den är.</target></segment>
       </unit>
+      <unit id="dhcp.match.line_break">
+        <notes><note category="description">Shown under the text of a match in place of the note about characters that do not show, when the stored text has a line break: the field is one line and drops it at the first edit.</note></notes>
+        <segment><source>The text holds a line break, which this field cannot show. It stays while you do not edit the text, and goes when you do.</source><target>Texten innehåller en radbrytning, som det här fältet inte kan visa. Den finns kvar så länge du inte ändrar texten, och försvinner när du gör det.</target></segment>
+      </unit>
       <unit id="dhcp.match.kind.vendor_class">
         <segment><source>Vendor class</source><target>Tillverkarklass</target></segment>
       </unit>

@@ -2231,6 +2231,7 @@ export type MessageKey =
   | "dhcp.match.kind.user_class"
   | "dhcp.match.kind.vendor_class"
   | "dhcp.match.kind_label"
+  | "dhcp.match.line_break"
   | "dhcp.match.mac"
   | "dhcp.match.prefix"
   | "dhcp.match.remote_id"
@@ -12763,6 +12764,7 @@ export const messageKeys: readonly MessageKey[] = [
   "dhcp.match.kind.user_class",
   "dhcp.match.kind.vendor_class",
   "dhcp.match.kind_label",
+  "dhcp.match.line_break",
   "dhcp.match.mac",
   "dhcp.match.prefix",
   "dhcp.match.remote_id",

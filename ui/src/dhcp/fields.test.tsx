@@ -368,6 +368,33 @@ describe("a stored match with an outer space", () => {
   });
 });
 
+describe("a stored match with a line break", () => {
+  const matches: Match[] = [{ vendor_class: { value: "MSFT\n", prefix: false } }, { host_name: { value: " a\r\nb", prefix: true } }];
+  const edit = async () => {
+    dhcpState().classes[0]!.matches = structuredClone(matches);
+    renderRoute(ClassesPage, { url: "/dhcp/classes", path: "/dhcp/classes" });
+    await loaded("dhcp-classes");
+    await rowAction(row("dhcp-classes", "pxe-clients"), "edit");
+    return screen.findByTestId("dialog-class-form");
+  };
+
+  it("says that the break goes when the text is edited, and keeps it until then", async () => {
+    const writes = recordIfMatch();
+    const form = await edit();
+    const [vendor, host] = within(form).getAllByTestId("match-value") as HTMLInputElement[];
+    const words = () => within(form).queryAllByTestId("match-unseen").map((note) => note.textContent);
+    const breaks = "The text holds a line break, which this field cannot show. It stays while you do not edit the text, and goes when you do.";
+    expect(words()).toEqual([breaks, breaks]);
+    expect(vendor!.getAttribute("aria-describedby")).toBe(within(form).getAllByTestId("match-unseen")[0]!.id);
+    // The field holds no break, so the first key takes it out; what is left has a space at the start.
+    type(host!, `${host!.value}c`);
+    expect(words()).toEqual([breaks, "The text starts or ends with a space, or holds a character that does not show. It is saved as it is."]);
+    press("form-submit", form);
+    await waitFor(() => expect(writes()).toHaveLength(1));
+    expect((writes()[0]?.body as { matches: Match[] }).matches).toEqual([matches[0], { host_name: { value: " abc", prefix: true } }]);
+  });
+});
+
 describe("a text the page shows with a space in it", () => {
   it("asks for the effective options of exactly the client described", async () => {
     const spy = vi.spyOn(globalThis, "fetch");

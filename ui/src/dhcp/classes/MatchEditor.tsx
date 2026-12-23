@@ -4,7 +4,7 @@
 // and the terms of a policy share them.
 import { createSignal, For, Index, Show } from "solid-js";
 import { Icon } from "../../components/Icon";
-import { t } from "../../i18n";
+import { t, type MessageKey } from "../../i18n";
 import { ARCHITECTURES, emptyMatch, hasPrefix, isTextMatch, MATCH_KINDS, unseen, type MatchDraft, type MatchKind, type MatchProblem } from "../model";
 import "../policies/policies.css";
 
@@ -93,7 +93,11 @@ export function MatchRow(props: {
   label: string;
 }) {
   // Said before the save: a space nobody sees makes a match that holds for other clients, or for none.
-  const note = () => isTextMatch(props.value.kind) && unseen(props.value.value);
+  const note = (): MessageKey | undefined => {
+    if (!isTextMatch(props.value.kind) || !unseen(props.value.value)) return undefined;
+    // A field of one line drops the line breaks of its text, so the first edit takes them out.
+    return /[\r\n]/.test(props.value.value) ? "dhcp.match.line_break" : "dhcp.match.unseen";
+  };
   const describedby = () => [props.error ? `dhcp-f-${props.id}-error` : "", note() ? `dhcp-f-${props.id}-note` : ""].filter((id) => id !== "").join(" ") || undefined;
   return (
     <div class="dhcp-match" role="group" aria-label={props.label} data-testid="match-row" data-kind={props.value.kind}>
@@ -160,9 +164,11 @@ export function MatchRow(props: {
         </span>
       </Show>
       <Show when={note()}>
-        <span class="help dhcp-match-error" id={`dhcp-f-${props.id}-note`} data-testid="match-unseen">
-          {t("dhcp.match.unseen")}
-        </span>
+        {(words) => (
+          <span class="help dhcp-match-error" id={`dhcp-f-${props.id}-note`} data-testid="match-unseen">
+            {t(words())}
+          </span>
+        )}
       </Show>
     </div>
   );
