@@ -17,7 +17,7 @@
 //! | 7 | a policy that serves its clients otherwise | `policy:<name>`, `server:policy:<name>` | switched off; the scope's own passes with a policy loss |
 //! | 8 | Windows updates DNS with another setting, under a suffix Tenko does not know, or under another domain than the scope's forward zone | `ddns` | the same settings; the forward zone of that suffix; none, or option 15's zone |
 //! | 9 | the scope is active on neither server | `active` | activated; active on the partner alone passes |
-//! | 10 | Windows' reservation is not served at its address | `192.0.2.10` | the address active, and the interface with that one address |
+//! | 10 | Windows' reservation is not served at its address | `192.0.2.10` | the address active, and the interface with that one address; renamed in Windows passes |
 //! | E | the endings of the texts, one item that needs a new run among others | — | — |
 //! | O | an option of a type of its own on each side | `scope:<code>` | the same octets |
 
@@ -1245,19 +1245,11 @@ async fn prepared_reservation(lab: &Lab) -> InterfaceId {
     let eth0 = lab
         .host_at(lab.principal(), AssignmentMode::Reserved, (1, Some(1)), 10)
         .await;
-    let view = lab.view().await;
-    let row = view.get_typed(&INTERFACES, &eth0).expect("read");
-    let (mut interface, _) = row.expect("eth0");
-    let key = MacAddr::new([0, 0, 0x5e, 0, 0x53, 1]);
-    interface.client_id = None;
-    interface.windows_key = Some(HexBytes(key.octets().to_vec()));
+    lab.key_by_windows(eth0, 1).await;
     lab.write(|batch| {
         batch
             .put_typed(&MIRRORS, &mirror.id, &mirror)
             .expect("mirror");
-        batch
-            .put_typed(&INTERFACES, &eth0, &interface)
-            .expect("eth0");
     })
     .await;
     lab.push(2, reserving(&[(10, 1)])).await;
@@ -1266,6 +1258,39 @@ async fn prepared_reservation(lab: &Lab) -> InterfaceId {
 }
 
 impl Lab {
+    /// The interface holds the key of `00:00:5e:00:53:<k>` as the prepare writes it.
+    async fn key_by_windows(&self, interface: InterfaceId, k: u8) {
+        let view = self.view().await;
+        let row = view.get_typed(&INTERFACES, &interface).expect("read");
+        let (mut row, _) = row.expect("the interface");
+        let key = MacAddr::new([0, 0, 0x5e, 0, 0x53, k]);
+        (row.client_id, row.windows_key) = (None, Some(HexBytes(key.octets().to_vec())));
+        self.write(|batch| {
+            batch
+                .put_typed(&INTERFACES, &interface, &row)
+                .expect("the interface");
+        })
+        .await;
+    }
+
+    /// The host of `interface`, which has no other, deleted with its one address.
+    async fn delete_reservation(&self, interface: InterfaceId) {
+        let address = address_of(self, interface).await;
+        self.delete_address(&address).await;
+        let view = self.view().await;
+        let row = view.get_typed(&INTERFACES, &interface).expect("read");
+        let (row, _) = row.expect("the interface");
+        let host = view.get_typed(&HOSTS, &row.host).expect("read");
+        let (host, _) = host.expect("the host");
+        self.write(|batch| {
+            batch.delete_typed(&INTERFACES, &interface);
+            batch.delete_typed(&HOST_INTERFACES, &(host.id, interface));
+            batch.delete_typed(&HOSTS, &host.id);
+            batch.delete_typed(&HOST_NAMES, &(host.tenant, host.name));
+        })
+        .await;
+    }
+
     async fn put_address(&self, address: &Address) {
         self.write(|batch| {
             let id = address.id;
@@ -1349,6 +1374,121 @@ async fn a_reservation_behind_a_second_address_is_refused() {
     by_hand(lab.check().await, &["192.0.2.10"]);
     lab.delete_address(&second).await;
     lab.check().await.expect("ready");
+}
+
+/// Row 10: a reservation that Windows renames or describes anew after the prepare is an
+/// `update` row, and Tenko still serves the address to that client: nothing a client sees
+/// differs, so it passes.
+#[tokio::test]
+async fn a_reservation_renamed_in_windows_passes() {
+    let lab = Lab::new().await;
+    prepared_reservation(&lab).await;
+    let name = || Some(HostName::new("printer").expect("a name"));
+    let text = || Some("second floor".to_owned());
+    for (sequence, name, description) in [(3, name(), None), (4, None, text()), (5, name(), text())]
+    {
+        lab.push(sequence, |snapshot| {
+            reserving(&[(10, 1)])(snapshot);
+            let reservation = &mut snapshot.dhcp.scopes[0].reservations[0];
+            (reservation.name, reservation.description) = (name, description);
+        })
+        .await;
+        assert_eq!(
+            lab.rows().await,
+            [("192.0.2.10".to_owned(), DiffAction::Update)]
+        );
+        lab.check().await.expect("served to the same client");
+    }
+}
+
+/// Row 10: an `update` row whose client Tenko would not serve is refused with an act of its
+/// own, since the run's host is there. Another client at the address: the run's host goes and
+/// a new one comes. The client at another address: that address on the run's host. The act
+/// done, it passes.
+#[tokio::test]
+async fn a_reservation_windows_changed_says_what_to_do_with_the_runs_host() {
+    let lab = Lab::new().await;
+    let eth0 = prepared_reservation(&lab).await;
+    lab.push(3, reserving(&[(10, 2)])).await;
+    let update = |item: &str| (item.to_owned(), DiffAction::Update);
+    assert_eq!(lab.rows().await, [update("192.0.2.10")]);
+    let detail = by_hand(lab.check().await, &["192.0.2.10"]);
+    assert!(
+        detail.contains("delete the address and that host"),
+        "{detail}"
+    );
+    lab.delete_reservation(eth0).await;
+    let person = lab.admin.principal.clone();
+    lab.host_at(person, AssignmentMode::Reserved, (2, None), 10)
+        .await;
+    lab.check().await.expect("the new client's host");
+
+    let lab = Lab::new().await;
+    let eth0 = prepared_reservation(&lab).await;
+    lab.push(3, reserving(&[(11, 1)])).await;
+    let detail = by_hand(lab.check().await, &["192.0.2.11"]);
+    assert!(
+        detail.contains("create the address on that host's interface"),
+        "{detail}"
+    );
+    let old = address_of(&lab, eth0).await;
+    let new = Address {
+        id: AddressId::generate(),
+        ip: at(11),
+        meta: Meta::new(lab.stamp()),
+        ..old.clone()
+    };
+    lab.put_address(&new).await;
+    lab.delete_address(&old).await;
+    lab.check().await.expect("the client's new address");
+}
+
+/// Row 10: of several rows only those Tenko would not serve are named, a new one and a changed
+/// one each with its act; the renamed one beside them is not.
+#[tokio::test]
+async fn a_new_a_changed_and_a_renamed_reservation_are_told_apart() {
+    let lab = Lab::new().await;
+    prepared_reservation(&lab).await;
+    let eth0 = lab
+        .host_at(lab.principal(), AssignmentMode::Reserved, (3, Some(1)), 12)
+        .await;
+    lab.key_by_windows(eth0, 3).await;
+    lab.push(3, |snapshot| {
+        reserving(&[(10, 1), (11, 2), (12, 4)])(snapshot);
+        let first = &mut snapshot.dhcp.scopes[0].reservations[0];
+        first.description = Some("second floor".to_owned());
+    })
+    .await;
+    let detail = by_hand(lab.check().await, &["192.0.2.11", "192.0.2.12"]);
+    for act in [
+        "192.0.2.11: their rows in the scope's diff hold the client's key; make a host",
+        "192.0.2.12: the run's host",
+    ] {
+        assert!(detail.contains(act), "{act}: {detail}");
+    }
+}
+
+/// Row 10: a row of the run that an earlier build keyed by Windows' key as if it were a client
+/// identifier reaches no request, though it holds the key: still refused.
+#[tokio::test]
+async fn a_row_of_an_earlier_build_that_reaches_no_client_is_refused() {
+    let lab = Lab::new().await;
+    let eth0 = prepared_reservation(&lab).await;
+    let view = lab.view().await;
+    let row = view.get_typed(&INTERFACES, &eth0).expect("read");
+    let (mut interface, _) = row.expect("eth0");
+    interface.client_id = interface.windows_key.take();
+    lab.write(|batch| {
+        batch
+            .put_typed(&INTERFACES, &eth0, &interface)
+            .expect("eth0");
+    })
+    .await;
+    assert_eq!(
+        lab.rows().await,
+        [("192.0.2.10".to_owned(), DiffAction::Update)]
+    );
+    by_hand(lab.check().await, &["192.0.2.10"]);
 }
 
 /// Row 10: a second interface that holds the reservation's key is a decision row of the diff,
