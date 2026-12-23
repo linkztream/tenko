@@ -1235,6 +1235,22 @@ async fn a_reservation_at_a_deprecated_address_is_refused() {
     lab.check().await.expect("ready");
 }
 
+/// Row 10: the reserved address lies in a smaller network inside the scope's, which has no
+/// scope of its own: no row of the diff, and the engine does not serve it.
+#[tokio::test]
+async fn a_reservation_in_a_smaller_network_is_refused() {
+    let lab = Lab::new().await;
+    let eth0 = prepared_reservation(&lab).await;
+    let reserved = address_of(&lab, eth0).await;
+    let mut moved = reserved.clone();
+    moved.prefix = PrefixId::generate();
+    lab.put_address(&moved).await;
+    assert_eq!(lab.rows().await, Vec::<(String, DiffAction)>::new());
+    by_hand(lab.check().await, &["192.0.2.10"]);
+    lab.put_address(&reserved).await;
+    lab.check().await.expect("ready");
+}
+
 /// Row 10: an interface with two addresses in the scope is served one of them. When that is
 /// not Windows', the reservation is refused by its address until the other one is gone; the
 /// diff lists only the address Windows does not reserve, which blocks nothing by itself.
@@ -1261,8 +1277,9 @@ async fn a_reservation_behind_a_second_address_is_refused() {
     lab.check().await.expect("ready");
 }
 
-/// Row 10: a second interface that holds the reservation's key is refused by the reserved
-/// address until that interface is gone.
+/// Row 10: a second interface that holds the reservation's key is a decision row of the diff,
+/// refused as one, by the reserved address, until that interface is gone: without its address
+/// it still holds the key.
 #[tokio::test]
 async fn a_second_interface_with_the_reservations_key_is_refused() {
     let lab = Lab::new().await;
@@ -1271,9 +1288,15 @@ async fn a_second_interface_with_the_reservations_key_is_refused() {
     let second = lab
         .host_at(person, AssignmentMode::Reserved, (1, None), 11)
         .await;
-    by_hand(lab.check().await, &["192.0.2.10"]);
     let address = address_of(&lab, second).await;
-    lab.delete_address(&address).await;
+    for step in ["with its address", "without"] {
+        let decide = ("192.0.2.10".to_owned(), DiffAction::Decide);
+        assert!(lab.rows().await.contains(&decide), "{step}");
+        let error = lab.check().await.expect_err(step);
+        assert!(error.detail.ends_with(BY_HAND), "{}", error.detail);
+        assert_eq!(verdict(Err(error)), Some(differs("192.0.2.10")), "{step}");
+        lab.delete_address(&address).await;
+    }
     let view = lab.view().await;
     let interface = |id| {
         let row = view.get_typed(&INTERFACES, &id).expect("read");
