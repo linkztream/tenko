@@ -440,7 +440,8 @@ fn judge<'a>(
                 return Ok(judged(Admit::Skip(skip::RESERVED_OTHER)));
             }
             // The engine refuses the client's renewal there: the row would only hold the
-            // address and its names until its end.
+            // address until its end. The client's names stay the origin's, at this address,
+            // until a person releases them.
             None if !scope.scope().is_dynamic(lease.addr) => {
                 return Ok(judged(Admit::Skip(skip::OUTSIDE_POOL)));
             }
