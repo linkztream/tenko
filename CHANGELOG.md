@@ -32,6 +32,7 @@ All notable changes to Tenko DDI are recorded here, one section per release, in 
 - The Settings, DHCPv6 and DDNS tabs of a DHCP scope no longer put back what another person changed while the tab was open. A tab shows the scope as it was when the tab was opened, but a save compared with the scope as it is now and was accepted for it. So a save of one field also sent the old value of another: a scope that had been switched off was switched on again when only its description was edited, and an old Interface-Id or old DDNS settings came back. Such a save is now refused with "Someone else changed this in the meantime", as in the other DHCP forms, and stores nothing.
 - The page of a DHCP scope keeps the scope and what is being typed on its tabs when a later read of the scope fails, and shows the error above the tabs. The page used to be replaced by the error, and an option or a field that was not saved was lost.
 - The options dialog of a shared network, a pool or a reservation stays open while its save runs. It could be closed before the answer came, and a refusal was then shown nowhere. Its button says "Cancel" instead of "Close" while the dialog holds an option that is not saved.
+- The network boot tab, the DHCPv6 tab and the "Add a boot file" dialog of a DHCP scope take no typing while their save runs, as the option editor already did. Text typed in that time was replaced by the answer of the server, or was not part of what was saved.
 
 ## [0.0.13] - 2026-12-22
 

@@ -115,7 +115,7 @@ export function AddBootDialog(props: {
             id="dhcp-f-boot-kind"
             class="select"
             value={kind()}
-            disabled={madeClass() !== undefined || madePolicy() !== undefined}
+            disabled={busy() || madeClass() !== undefined || madePolicy() !== undefined}
             aria-describedby="dhcp-f-boot-kind-help"
             data-testid="field-boot-kind"
             onChange={(e) => setKind(e.currentTarget.value as BootKind)}
@@ -132,6 +132,7 @@ export function AddBootDialog(props: {
             id="dhcp-f-boot-add-file"
             class="input mono"
             value={file()}
+            readOnly={busy()}
             spellcheck={false}
             autocomplete="off"
             aria-invalid={fileError() ? "true" : undefined}

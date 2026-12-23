@@ -105,6 +105,7 @@ export function ScopeV6Tab(props: { scope: Scope; onSaved: (scope: Scope) => voi
             inputmode="numeric"
             value={preferred()}
             disabled={!writable()}
+            readOnly={busy()}
             placeholder={String(defaultPreferred(validSecs()))}
             aria-invalid={errors().preferred ? "true" : undefined}
             aria-describedby={describedBy("preferred", errors().preferred, "help")}
@@ -115,13 +116,14 @@ export function ScopeV6Tab(props: { scope: Scope; onSaved: (scope: Scope) => voi
         <p class="muted" data-testid="v6-preferred-default" data-value={String(defaultPreferred(validSecs()))}>
           {t("dhcp.v6.preferred_default", { seconds: formatNumber(defaultPreferred(validSecs())), valid: formatDuration(validSecs()) })}
         </p>
-        <Check id="rapid_commit" label={t("dhcp.v6.field.rapid_commit")} checked={rapid()} onChange={setRapid} disabled={!writable()} help={t("dhcp.v6.field.rapid_commit_help")} />
+        <Check id="rapid_commit" label={t("dhcp.v6.field.rapid_commit")} checked={rapid()} onChange={setRapid} disabled={!writable() || busy()} help={t("dhcp.v6.field.rapid_commit_help")} />
         <Field id="interface_id" label={t("dhcp.v6.field.interface_id")} error={errors().interface_id} help={t("dhcp.v6.field.interface_id_help")}>
           <input
             id="dhcp-f-interface_id"
             class="input mono"
             value={interfaceId()}
             disabled={!writable()}
+            readOnly={busy()}
             spellcheck={false}
             autocomplete="off"
             aria-invalid={errors().interface_id ? "true" : undefined}

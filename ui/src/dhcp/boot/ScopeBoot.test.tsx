@@ -17,7 +17,7 @@ import { setSessionForTest } from "../../auth/session";
 import { setLocale } from "../../i18n";
 import { createClass, createPolicy, putOptionSet } from "../api";
 import ScopePage from "../ScopePage";
-import { givenValues, recordIfMatch } from "../testkit";
+import { givenValues, holdWrites, openFields, recordIfMatch } from "../testkit";
 
 beforeEach(async () => {
   await signInAlex();
@@ -173,6 +173,21 @@ describe("the boot form", () => {
     await waitFor(() => expect(inherited.some((e) => e.dataset.field === "boot-file" && e.isConnected)).toBe(false));
   });
 
+  it("takes no text while a save runs, because the answer fills the fields", async () => {
+    open();
+    const form = await ready();
+    const fields = ["next-server", "tftp-name", "file", "pxelinux-config", "pxelinux-prefix", "pxelinux-reboot"].map((id) => `field-boot-${id}`);
+    expect(openFields(form)).toEqual(fields);
+    type("field-boot-file", "undionly.kpxe");
+    const release = holdWrites();
+    fireEvent.click(screen.getByTestId("boot-save"));
+    expect(openFields(form)).toEqual([]);
+    release();
+    await screen.findByText("Boot settings saved");
+    await waitFor(() => expect(openFields(screen.getByTestId("boot-form"))).toEqual(fields));
+    expect(input("field-boot-file").value).toBe("undionly.kpxe");
+  });
+
   it("lets a viewer read the form and change nothing", async () => {
     await signInWithRoles(["viewer"]);
     scopeSet()?.values.push({ space: "dhcp4", code: 67, data: hexOf("undionly.kpxe") });
@@ -302,6 +317,18 @@ describe("adding a boot file", () => {
     fireEvent.click(within(dialog).getByTestId("form-submit"));
     await waitFor(() => expect(within(dialog).getByTestId("field-error").dataset.field).toBe("boot-add-file"));
     expect(writes()).toHaveLength(0);
+  });
+
+  it("takes no change of the client type or the file while the steps run", async () => {
+    const dialog = await openDialog();
+    choose(dialog, "bios", "undionly.kpxe");
+    expect(openFields(dialog)).toEqual(["field-boot-kind", "field-boot-add-file"]);
+    const release = holdWrites();
+    fireEvent.click(within(dialog).getByTestId("form-submit"));
+    expect(openFields(dialog)).toEqual([]);
+    release();
+    await waitFor(() => expect(screen.queryByTestId("dialog-boot-add")).toBeNull());
+    expect(dhcpState().optionSets.get(`policy:${policyOf("boot-bios")?.id}`)?.values).toHaveLength(1);
   });
 
   it("reports a partial result as it is and goes on from there when tried again", async () => {

@@ -154,7 +154,7 @@ function BootForm(props: { scope: Scope }) {
       server={serverDraft()?.[field] || undefined}
       serverKnown={serverDraft() !== undefined}
       error={errors()[field]}
-      readOnly={!writable()}
+      readOnly={!writable() || busy()}
       onInput={(value) => setDraft((d) => ({ ...d, [field]: value }))}
     />
   );

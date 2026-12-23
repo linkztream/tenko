@@ -1,5 +1,5 @@
 // Helpers of the DHCP view tests: the grid rows and their menus (as in the DNS tests), the 501
-// answer of a server without the service, the switched-off module, a DHCP change announced to a view, and the writes a view sent.
+// answer of a server without the service, the switched-off module, a DHCP change announced to a view, a write that waits for its answer, and the writes a view sent.
 import { http, HttpResponse } from "msw";
 import { vi } from "vitest";
 import { events, type ApiEvent } from "../api/events";
@@ -55,6 +55,22 @@ export function dhcpChanges(): () => void {
     for (const [topic, handler] of subscribe.mock.calls) if (topic === "dhcp") handler(event);
   };
 }
+
+/** Holds every DHCP write until the returned function is called; the write then goes on. */
+export function holdWrites(): () => void {
+  let release = () => {};
+  const released = new Promise<void>((resolve) => (release = resolve));
+  server.use(
+    http.all("/api/v1/dhcp/*", async ({ request }) => {
+      if (request.method !== "GET") await released;
+    }),
+  );
+  return release;
+}
+
+/** The fields of a form that take a change, by their test id. */
+export const openFields = (form: HTMLElement) =>
+  [...form.querySelectorAll<HTMLInputElement | HTMLSelectElement>("input, select")].filter((el) => !el.disabled && !("readOnly" in el && el.readOnly)).map((el) => el.dataset.testid);
 
 /** Every DHCP route answers 501, as a server without the service does. */
 export function dhcpNotBuilt(): void {

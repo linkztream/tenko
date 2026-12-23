@@ -14,7 +14,7 @@ import { signInWithRoles } from "../../auth/scope-testkit";
 import { setSessionForTest } from "../../auth/session";
 import { setLocale } from "../../i18n";
 import ScopePage from "../ScopePage";
-import { dhcpChanges, recordIfMatch, row, rowAction, rows } from "../testkit";
+import { dhcpChanges, holdWrites, openFields, recordIfMatch, row, rowAction, rows } from "../testkit";
 
 beforeEach(async () => {
   await signInAlex();
@@ -226,6 +226,21 @@ describe("the DHCPv6 tab", () => {
     expect(writes().map((w) => w.ifMatch)).toEqual([`"${revision}"`]);
     expect(lan6().v6).toEqual({ rapid_commit: true, interface_id: "ge-0/0/2" });
     expect((screen.getByTestId("field-preferred") as HTMLInputElement).value).toBe("600");
+  });
+
+  it("takes no change while a save runs, because the answer fills the fields", async () => {
+    open(DHCP_IDS.lanV6, "v6");
+    await loaded();
+    const form = screen.getByTestId("scope-v6");
+    const fields = openFields(form);
+    expect(fields).toHaveLength(3);
+    change("field-preferred", "600");
+    const release = holdWrites();
+    fireEvent.click(screen.getByTestId("v6-save"));
+    expect(openFields(form)).toEqual([]);
+    release();
+    await waitFor(() => expect(openFields(form)).toEqual(fields));
+    expect(lan6().v6?.preferred_secs).toBe(600);
   });
 
   it("saves twice in a row, the second time with the revision of the first save", async () => {
