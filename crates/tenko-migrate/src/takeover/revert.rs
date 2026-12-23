@@ -60,7 +60,7 @@ use tenko_core::{
 };
 use tenko_ipam::{
     tables::PREFIXES,
-    takeover::{answered_detail, answering, governing_row, open_job_on, served},
+    takeover::{answering, governing_row, open_job_on, served},
 };
 use tenko_jobs::{
     Job, JobEngine, JobKind, JobSpec, StepContext, StepError, StepHandler, StepKind, StepOutcome,
@@ -97,12 +97,13 @@ pub const WRITE_SECS: u64 = 60;
 /// The label of the job and of its steps (`jobs.title.<kind>`).
 const TITLE: &str = "jobs.title.migrate.takeover.revert";
 
-/// What a refusal says that asks for the revert again. Every such refusal says it from here, the
-/// route's own too: sent before Windows serves, the revert leaves the window's scopes without a
-/// server.
-pub const AGAIN: &str = "go back by hand as the takeover script's README says (\"Going back by \
-                         hand\"), and send the revert again only when Windows serves every \
-                         scope of the window";
+/// How every refusal of a revert or a restore ends, the route's own too, after what stands in
+/// the way. Which act is safe depends on who answers the scopes, Tenko or Windows, so no refusal
+/// names one: the README's table is their one home. Sent before Windows serves, a revert leaves
+/// the window's scopes without a server.
+pub const BY_HAND: &str = "The takeover script's README says what to do in each state (\"Going \
+                           back by hand\"); the revert of a committed takeover is sent only when \
+                           Windows serves every scope of its window";
 
 /// The steps' parameters: none.
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -364,7 +365,10 @@ fn alone(view: &dyn ReadView, members: &[Member]) -> Result<(), Refusal> {
     let served = served(view)?;
     for Member { row, prefix, .. } in members {
         if !answering(&served, row.scope, Some(*prefix), true).is_empty() {
-            let detail = answered_detail(row.scope, AGAIN);
+            let detail = format!(
+                "another Tenko scope, in some VRF, answers addresses of {}. {BY_HAND}",
+                row.scope
+            );
             let refused = CodedError::new(codes::TAKEOVER_SCOPE_ENABLED, 409, detail);
             return Err(Refusal::Coded(
                 refused.with_param("scope", row.scope.to_string()),
@@ -379,9 +383,7 @@ fn no_mirror(scope: IpNet) -> CodedError {
         "no_mirror",
         &format!(
             "Tenko no longer knows the Windows server of {scope}: its mirrors are deleted, so its \
-             takeover cannot be reverted. Go back by hand as the takeover script's README says \
-             (\"Going back by hand\"): prepare every Windows server while Tenko serves, then make \
-             Tenko silent, then turn Windows on, and close the run in place of the revert"
+             takeover cannot be reverted. {BY_HAND}"
         ),
     )
     .with_param("scope", scope.to_string())
@@ -391,13 +393,16 @@ fn no_mirror(scope: IpNet) -> CodedError {
 fn rolled_back() -> CodedError {
     state(
         "rolled_back",
-        "the takeover rolled back: Tenko's scope was never switched on by it",
+        &format!("the takeover rolled back: Tenko's scope was never switched on by it. {BY_HAND}"),
     )
 }
 
 /// The refusal of the revert of a window reverted already.
 fn reverted() -> CodedError {
-    state("reverted", "the takeover's window is reverted already")
+    state(
+        "reverted",
+        &format!("the takeover's window is reverted already. {BY_HAND}"),
+    )
 }
 
 /// The refusal of a request decided on another state of the takeover than `now`, the one that
@@ -412,9 +417,7 @@ pub fn moved(now: TakeoverState) -> CodedError {
     let now = now.as_str();
     state(
         "moved",
-        &format!(
-            "the takeover is `{now}`, not in the state the request was decided on: read it again"
-        ),
+        &format!("the takeover is `{now}`, not in the state the request was decided on. {BY_HAND}"),
     )
     .with_param("row_state", now)
 }
@@ -429,7 +432,7 @@ fn not_one() -> CodedError {
         &format!(
             "the takeover's records are not one committed window: a record of it is not the \
              newest of its scope, not done, or of another run or window; or a scope of the window \
-             was switched on while the revert ran: {AGAIN}"
+             was switched on while the revert ran. {BY_HAND}"
         ),
     )
 }
@@ -437,18 +440,15 @@ fn not_one() -> CodedError {
 fn renumbered(scope: IpNet) -> CodedError {
     state(
         "renumbered",
-        &format!(
-            "the prefix of the takeover of {scope} has another network now: renumber it back, \
-             then {AGAIN}"
-        ),
+        &format!("the prefix of the takeover of {scope} has another network now. {BY_HAND}"),
     )
     .with_param("scope", scope.to_string())
 }
 
 fn running(scope: IpNet, job: JobId) -> CodedError {
     let detail = format!(
-        "an open job holds {scope}: its takeover cannot be reverted until the job has ended. If \
-         the takeover is still `done` then, {AGAIN}"
+        "an open job holds {scope}: its takeover cannot be reverted until the job has ended. \
+         {BY_HAND}"
     );
     CodedError::new(codes::TAKEOVER_RUNNING, 409, detail)
         .with_param("reason", "job")

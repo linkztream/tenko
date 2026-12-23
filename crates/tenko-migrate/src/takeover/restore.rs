@@ -42,6 +42,7 @@ use tenko_store::{KeyRange, ReadConsistency, ReadView, ReadViewExt as _, StoreEr
 use super::{
     images::{self, Writer},
     job::ADOPT_SECS,
+    revert::BY_HAND,
     start::START_LOCK,
 };
 
@@ -264,7 +265,8 @@ fn by_network(view: &dyn ReadView, cidr: IpNet) -> Result<Option<PrefixId>, Stor
 
 fn running(scope: IpNet, job: JobId) -> CodedError {
     let detail = format!(
-        "an open job holds {scope}: its takeover cannot be restored until the job has ended"
+        "an open job holds {scope}: its takeover cannot be restored until the job has ended. \
+         {BY_HAND}"
     );
     CodedError::new(codes::TAKEOVER_RUNNING, 409, detail)
         .with_param("reason", "job")
@@ -276,7 +278,9 @@ fn no_prefix(cidr: IpNet) -> CodedError {
     CodedError::new(
         SCOPE_NOT_FOUND,
         404,
-        format!("{cidr} has no prefix in the default VRF: its takeover cannot be restored"),
+        format!(
+            "{cidr} has no prefix in the default VRF: its takeover cannot be restored. {BY_HAND}"
+        ),
     )
     .with_param("prefix", cidr.to_string())
 }

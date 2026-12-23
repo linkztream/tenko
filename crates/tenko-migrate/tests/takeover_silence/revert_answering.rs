@@ -8,11 +8,11 @@
 //!
 //! | Given | Action | Expected |
 //! |---|---|---|
-//! | another VRF's enabled scope around, at, inside the network | submit; again with it off | 409 `migrate.takeover.scope_enabled`, `scope` the network, the act of `THEN`, nothing of the other named, nothing written; accepted, `reverted` |
+//! | another VRF's enabled scope around, at, inside the network | submit; again with it off | 409 `migrate.takeover.scope_enabled`, `scope` the network, nothing of the other named, nothing written; accepted, `reverted` |
 //! | the other scope off, its network deleted or a supernet, a DHCPv6 network, one beside | submit, drive | `reverted` |
 //! | a window of two networks, the second answered | submit; without the right on the second | names the second; the right's refusal, nothing of the second |
 //! | an answering scope and no mirror left, an open revert, a record `reverted`, `rolled_back` or without a run, renumbered | submit | the other refusal |
-//! | each refusal of `submit` | its detail | one that asks for the revert again ends with `AGAIN`, the others do not ask |
+//! | each refusal of `submit` | its detail | what stands in the way, then `BY_HAND` |
 //! | the other scope switched on before step 1's read | drive | step 1 fails `scope_enabled`: nothing written, Tenko serves, no finding |
 //! | switched on between step 1's read and its commit, before step 2, before step 3 | drive; submit; the other off, submit | step 3 fails `scope_enabled`: the record `done`, the scope off, `both_silent` `overlap` at once; refused; `revert_failed`, `reverted` |
 //! | the other scope created, switched on, before step 1 or step 3 | drive | the step fails `scope_enabled`; Tenko's scope on, or off; the record `done` |
@@ -25,14 +25,12 @@ use tenko_core::dhcp::audit::SCOPE_REVERT;
 use super::*;
 use crate::answer_set::other_vrf::{Other, Seed, V6, assert_refusal, disjoint, overlapping, stage};
 
-/// How every refusal ends that asks for the revert again: a revert sent before Windows serves
+/// How every refusal ends, after what stands in the way: which act is safe depends on who
+/// answers the scopes, so the acts stand in one place. A revert sent before Windows serves
 /// leaves the scopes of the window without a server.
-const AGAIN: &str = "go back by hand as the takeover script's README says (\"Going back by \
-                     hand\"), and send the revert again only when Windows serves every scope of \
-                     the window";
-
-/// The act that ends the refusal, before [`AGAIN`].
-const THEN: &str = "switch that scope off, then ";
+const BY_HAND: &str = ". The takeover script's README says what to do in each state (\"Going \
+                       back by hand\"); the revert of a committed takeover is sent only when \
+                       Windows serves every scope of its window";
 
 /// A committed window of two scopes.
 async fn committed_of_two() -> Lab {
@@ -136,8 +134,8 @@ impl Lab {
 fn assert_answered(error: &CodedError, k: u16, other: &Other) {
     let own = net(k).to_string();
     assert_refusal(error, codes::TAKEOVER_SCOPE_ENABLED, "scope", &own, other);
-    let end = format!("{THEN}{AGAIN}");
-    assert!(error.detail.ends_with(&end), "{}", error.detail);
+    let says = format!("another Tenko scope, in some VRF, answers addresses of {own}{BY_HAND}");
+    assert_eq!(error.detail, says);
 }
 
 /// `job` rolled back because its step `step` found `other` answering scope `k`; the steps
@@ -299,12 +297,11 @@ async fn the_other_refusals_answer_before_the_answering_scope() {
     }
 }
 
-/// Every refusal of `submit` that asks for the revert again says in the same words when to send
-/// it: an open job, a window whose records are not one, a renumbered network, an answering
-/// scope. The others ask for no new revert. The list is written by hand; the test `words.rs` of
-/// the revert's route reads the texts from the code, the route's own among them.
+/// Every refusal of `submit` ends in the same words, whatever stands in the way: also a window
+/// reverted already, which only Windows can serve, and a takeover in another state. The list is
+/// written by hand; the test `words.rs` of the revert's route reads the texts from the code.
 #[tokio::test]
-async fn a_refusal_that_asks_for_the_revert_again_says_when_to_send_it() {
+async fn every_refusal_sends_the_reader_to_the_readme() {
     let mut refusals = Vec::new();
     for case in OTHERS {
         let error = refused_as(case).await.submit().await;
@@ -313,17 +310,17 @@ async fn a_refusal_that_asks_for_the_revert_again_says_when_to_send_it() {
     let lab = committed(false).await;
     lab.put_other(net(0).into(), Seed::On).await;
     refusals.push(("answered", lab.submit().await.expect_err("refused")));
-    for now in [TakeoverState::Silencing, TakeoverState::Done] {
-        refusals.push(("moved", revert::moved(now)));
+    for now in [
+        TakeoverState::Silencing,
+        TakeoverState::Done,
+        TakeoverState::RolledBack,
+        TakeoverState::Reverted,
+    ] {
+        refusals.push((now.as_str(), revert::moved(now)));
     }
-    let mut asking = Vec::new();
     for (case, error) in &refusals {
-        if error.detail.contains("revert again") {
-            assert!(error.detail.ends_with(AGAIN), "{case}: {}", error.detail);
-            asking.push(*case);
-        }
+        assert!(error.detail.ends_with(BY_HAND), "{case}: {}", error.detail);
     }
-    assert_eq!(asking, ["job", "window", "renumbered", "answered"]);
 }
 
 // ---------------------------------------------------------------------------------------

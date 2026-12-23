@@ -264,33 +264,40 @@ describe("problem details", () => {
     expect(held("something_new")).toBe("A DHCP takeover holds this change. Open the run to see its jobs.");
   });
 
-  it("says why a takeover's revert is refused with no mirror left, or while another scope answers", async () => {
-    const refused = (code: string, params: Record<string, string>) => errorMessage(new ApiError({ status: 409, code, title: "Conflict", detail: "", params }));
-    const gone = refused("migrate.takeover.state", { reason: "no_mirror", scope: "192.0.2.0/24" });
-    expect(gone).toContain("no longer knows the Windows server of the scope 192.0.2.0/24");
-    expect(gone).toContain('Go back by hand as the takeover script\'s README says ("Going back by hand"): prepare every Windows server while Tenko serves, then make Tenko silent, then turn Windows on');
-    // The takeover's own steps name the network in `item`, the revert in `scope`.
-    for (const name of ["scope", "item"]) {
-      const answered = refused("migrate.takeover.scope_enabled", { [name]: "192.0.2.0/24" });
-      expect(answered).toContain("then try again");
-      expect(answered).toContain("leave the network's own scope as it is");
-    }
-    // Sent before Windows serves, a revert leaves the scopes without a server: each refusal that
-    // asks for it again says when, in the same words.
-    const when = {
-      en: 'go back by hand as the takeover script\'s README says ("Going back by hand"), and send the revert again only when Windows serves every scope of the window.',
-      sv: 'gå tillbaka för hand som övertagandeskriptets README säger ("Going back by hand"), och kör återgången igen först när Windows svarar på alla omfång i fönstret.',
+  it("says what stands in the way of a takeover's revert and sends the reader to the README, with no act", async () => {
+    const state = (reason: string) => ["migrate.takeover.state", { reason, scope: "192.0.2.0/24" }] as const;
+    const refusals = [
+      ...["reverted", "rolled_back", "window", "renumbered", "no_mirror", "moved"].map(state),
+      ["migrate.takeover.running", { reason: "job" }] as const,
+      ["migrate.takeover.scope_enabled", { scope: "192.0.2.0/24" }] as const,
+    ];
+    const refused = ([code, params]: (typeof refusals)[number]) => errorMessage(new ApiError({ status: 409, code, title: "Conflict", detail: "", params: { ...params } }));
+    // Which act is safe depends on who answers the scopes, which no refusal knows: the acts stand
+    // in the README's table alone. Sent before Windows serves, a revert leaves the scopes without
+    // a server. Without its first letter, which is small after "For a revert:".
+    const says = {
+      en: 'he takeover script\'s README says what to do in each state ("Going back by hand"); the revert of a committed takeover is sent only when Windows serves every scope of its window.',
+      sv: 'vertagandeskriptets README säger vad som ska göras i varje läge ("Going back by hand"); återgången av ett bekräftat övertagande körs först när Windows svarar på alla omfång i dess fönster.',
     };
+    // The orders the texts gave before, each of which was unsafe in some state.
+    const orders = /change the prefix|switch the other|go back by hand|prepare every|close the run|wait until|open it|send the|ändra tillbaka|slå av det andra|gå tillbaka för hand|förbered|stäng körningen|vänta tills|öppna/i;
     try {
-      for (const [language, words] of Object.entries(when)) {
+      for (const [language, words] of Object.entries(says)) {
         await setLocale(language);
-        expect(refused("migrate.takeover.state", { reason: "window" })).toContain(words);
-        expect(refused("migrate.takeover.state", { reason: "renumbered", scope: "192.0.2.0/24" })).toContain(words);
-        expect(refused("migrate.takeover.scope_enabled", { scope: "192.0.2.0/24" })).toContain(words);
+        for (const refusal of refusals) {
+          const text = refused(refusal);
+          expect(text.endsWith(words), text).toBe(true);
+          expect(text).not.toMatch(orders);
+        }
       }
     } finally {
       await setLocale("en");
     }
+    expect(refused(state("no_mirror"))).toContain("no longer knows the Windows server of the scope 192.0.2.0/24");
+    // The takeover's own steps name the network in `item`, the revert in `scope`.
+    const taken = errorMessage(new ApiError({ status: 409, code: "migrate.takeover.scope_enabled", title: "Conflict", detail: "", params: { item: "192.0.2.0/24" } }));
+    expect(taken).toContain("For a takeover, it is the network's own scope or another one: switch it off, then try again.");
+    expect(taken).toContain("never the network's own");
   });
 
   it("falls back to the English title for codes without a translation, and to generic words", async () => {

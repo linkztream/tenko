@@ -101,7 +101,7 @@ use tenko_migrate::mirror::{
 };
 use tenko_migrate::takeover::{
     restore,
-    revert::{self, AGAIN},
+    revert::{self, BY_HAND},
     silence::Silence,
     start::{Adoption, Entry, Skipped, Started, adoptions, plan_start, run_view},
 };
@@ -1249,7 +1249,7 @@ pub struct RevertAccepted {
     tag = "migrate",
     operation_id = "revert_takeover",
     summary = "Revert a takeover",
-    description = "Scope: `migrate.write` and `dhcp.write` on the takeover's scope, a person's interactive session; a takeover script's delegated session is refused (`auth.delegation.refused`, `params.reason` `unlisted`). The person confirms by typing the takeover's run in `confirm` and sends the takeover's state they reviewed in `expect_state`, which names what the request starts: `silencing` the restore, `done` the revert. When the takeover is in the other state by then, the request is refused with `params.reason` `moved` and starts nothing: read the takeover again. For a takeover still `silencing` whose job has ended (its rollback failed), it starts one job of kind `migrate.takeover.restore` for every `silencing` takeover of the same window (the same run and `silencing_at`): the job puts back the lease rows and records the takeover jobs changed and ends each takeover `rolled_back`, and while it runs it holds their scopes and zones as a takeover job does. If the job fails, its error says why and the takeovers stay `silencing`; a new request starts a new job, which goes on from what is left. For a committed (`done`) takeover, it starts one job of kind `migrate.takeover.revert` for every takeover of the same window: the job switches Tenko's scopes of the window off in one write, waits until this node's DHCP server serves without them (at most 120 s), then marks each takeover `reverted`; leases and names stay. While it runs it holds the window's scopes and zones. If it fails or is canceled, the takeovers stay `done` and the scopes off, except that a revert refused at its first step, or canceled before that step wrote, leaves the scopes as they were, and that a scope of the window switched on while the job ran stays on; a new request starts again. A revert is refused while another Tenko scope answers addresses of one of the window's networks, and fails when one, or a scope of the window itself, is switched on before the job marks the takeovers. The revert does not start Windows, and no script does yet: send it last, when Windows serves every scope of the window. The steps by hand are in `deploy/windows/takeover/README.md`, section \"Going back by hand\": prepare every Windows server while Tenko serves, then make Tenko silent, then turn Windows on, and only then send this request. Sent earlier, the revert leaves these scopes without a DHCP server from its first step until Windows answers, also when it fails or is canceled later. From `reverted` on, switching these scopes on in Tenko or deleting them is refused (`migrate.takeover.running`, `params.reason` `reverted`); a new window of the same run can take the networks over while that run is open, and this version refuses them to a new run. A window is refused when one of its records has no mirror left (neither its own nor its partner): Tenko no longer knows that record's Windows server. The person needs `dhcp.write` on the scope of every takeover of that window too; without it the request is refused with 403 and names none of the other scopes. A node with the DHCP or the DNS module off answers 501 with `params.reason` `modules`, except for a takeover that is `reverted` or `rolled_back`, which answers 409 there too.",
+    description = "Scope: `migrate.write` and `dhcp.write` on the takeover's scope, a person's interactive session; a takeover script's delegated session is refused (`auth.delegation.refused`, `params.reason` `unlisted`). The person confirms by typing the takeover's run in `confirm` and sends the takeover's state they reviewed in `expect_state`, which names what the request starts: `silencing` the restore, `done` the revert. When the takeover is in the other state by then, the request is refused with `params.reason` `moved` and starts nothing. For a takeover still `silencing` whose job has ended (its rollback failed), it starts one job of kind `migrate.takeover.restore` for every `silencing` takeover of the same window (the same run and `silencing_at`): the job puts back the lease rows and records the takeover jobs changed and ends each takeover `rolled_back`, and while it runs it holds their scopes and zones as a takeover job does. If the job fails, its error says why and the takeovers stay `silencing`; a new request starts a new job, which goes on from what is left. For a committed (`done`) takeover, it starts one job of kind `migrate.takeover.revert` for every takeover of the same window: the job switches Tenko's scopes of the window off in one write, waits until this node's DHCP server serves without them (at most 120 s), then marks each takeover `reverted`; leases and names stay. While it runs it holds the window's scopes and zones. If it fails or is canceled, the takeovers stay `done` and the scopes off, except that a revert refused at its first step, or canceled before that step wrote, leaves the scopes as they were, and that a scope of the window switched on while the job ran stays on; a new request starts again. A revert is refused while another Tenko scope answers addresses of one of the window's networks, and fails when one, or a scope of the window itself, is switched on before the job marks the takeovers. The revert does not start Windows, and no script does yet: sent before Windows serves every scope of the window, it leaves these scopes without a DHCP server from its first step until Windows answers, also when it fails or is canceled later. What a person does by hand depends on what Tenko and Windows show: the table in `deploy/windows/takeover/README.md`, section \"Going back by hand\", has a row for each state. A refusal's `detail` says what stands in the way and names that section. From `reverted` on, switching these scopes on in Tenko or deleting them is refused (`migrate.takeover.running`, `params.reason` `reverted`); a new window of the same run can take the networks over while that run is open, and this version refuses them to a new run. A window is refused when one of its records has no mirror left (neither its own nor its partner): Tenko no longer knows that record's Windows server. The person needs `dhcp.write` on the scope of every takeover of that window too; without it the request is refused with 403 and names none of the other scopes. A node with the DNS module off answers 501 with `params.reason` `modules`, except for a takeover that is `reverted` or `rolled_back`, which answers 409 there too; its DHCP server does not need that module. With the DHCP module off this path does not exist, like every path of that module: 404 `sys.route_not_found`, while the scopes stay stored as they are and answer again once the module is on.",
     params(("id" = String, Path, description = "Takeover identifier (UUID)")),
     request_body(content = RevertRequest, content_type = "application/json"),
     security(("session" = [])),
@@ -1258,9 +1258,9 @@ pub struct RevertAccepted {
         (status = 400, description = "The request is malformed, `confirm` is not the takeover's run (`sys.invalid_request`, `params.field` `confirm`), or `expect_state` is missing (`params.field` `expect_state`) or not `silencing` or `done`", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 401, description = "No valid session", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 403, description = "The principal lacks the scope `migrate.write`, or `dhcp.write` on the takeover's scope or on any other scope of its window (the answer names none of them), a token was used, or a takeover script's delegated session (`auth.delegation.refused`)", body = ProblemDetails, content_type = "application/problem+json"),
-        (status = 404, description = "No such takeover (`migrate.takeover.not_found`); a takeover of the window whose job record is gone and whose network has no prefix in the default VRF (`dhcp.scope.not_found`, `params.prefix`)", body = ProblemDetails, content_type = "application/problem+json"),
-        (status = 409, description = "A job of the window has not ended, or an open takeover, revert or restore job holds a scope of the window (`migrate.takeover.running`, `params.reason` `job`, `params.job`, `params.scope`); the takeover cannot be reverted (`migrate.takeover.state`, `params.reason`: `reverted` the window is reverted already, `rolled_back` the takeover rolled back, `window` its takeovers are not one committed window, each the newest of its scope, `renumbered` a scope's prefix has another network now, `params.scope`, `no_mirror` a takeover of the window has no mirror left (the finish or a person deleted them): go back by hand (prepare every Windows server while Tenko serves, then make Tenko silent, then turn Windows on) and close the run in place of the revert, `params.scope`, `moved` the takeover is not in the state `expect_state` names, or changed while the request was read, `params.row_state` the state it is in: read it again); another Tenko scope of any VRF at, around or inside a network of the window is switched on, which `detail` does not name; never the window's own scope (`migrate.takeover.scope_enabled`, `params.scope`); nothing is started", body = ProblemDetails, content_type = "application/problem+json"),
-        (status = 501, description = "The DHCP or the DNS module is off on this node, so the takeover job's steps do not run (`sys.not_implemented`, `params.reason` `modules`)", body = ProblemDetails, content_type = "application/problem+json")
+        (status = 404, description = "No such takeover (`migrate.takeover.not_found`); a takeover of the window whose job record is gone and whose network has no prefix in the default VRF (`dhcp.scope.not_found`, `params.prefix`); the DHCP module is off (`sys.route_not_found`)", body = ProblemDetails, content_type = "application/problem+json"),
+        (status = 409, description = "A job of the window has not ended, or an open takeover, revert or restore job holds a scope of the window (`migrate.takeover.running`, `params.reason` `job`, `params.job`, `params.scope`); the takeover cannot be reverted (`migrate.takeover.state`, `params.reason`: `reverted` the window is reverted already, `rolled_back` the takeover rolled back, `window` its takeovers are not one committed window, each the newest of its scope, `renumbered` a scope's prefix has another network now, `params.scope`, `no_mirror` a takeover of the window has no mirror left (the finish or a person deleted them), `params.scope`, `moved` the takeover is not in the state `expect_state` names, or changed while the request was read, `params.row_state` the state it is in); another Tenko scope of any VRF at, around or inside a network of the window is switched on, which `detail` does not name; never the window's own scope (`migrate.takeover.scope_enabled`, `params.scope`); nothing is started", body = ProblemDetails, content_type = "application/problem+json"),
+        (status = 501, description = "The DNS module is off on this node, so the job's steps do not run (`sys.not_implemented`, `params.reason` `modules`)", body = ProblemDetails, content_type = "application/problem+json")
     )
 )]
 #[allow(
@@ -1286,7 +1286,7 @@ async fn revert_takeover(
     }
     // The state the person reviewed names the operation: a request decided on another one
     // starts nothing. No request names a takeover rolled back or reverted, so it answers so
-    // here, whatever was reviewed and also with the modules off.
+    // here, whatever was reviewed and also with the DNS module off.
     let reviewed = match body.expect_state {
         RevertExpect::Silencing => TakeoverState::Silencing,
         RevertExpect::Done => TakeoverState::Done,
@@ -1298,19 +1298,11 @@ async fn revert_takeover(
     // The steps are registered with the calls: without them the job could not run.
     let (Some(Extension(engine)), Some(_)) = (engine, calls) else {
         let mut off = not_implemented(route.0, route.1).coded_error().clone();
-        off.detail = match body.expect_state {
-            // The restore switches no scope off, and the window's scopes are off in Tenko.
-            RevertExpect::Silencing => "the DHCP or the DNS module is off on this node: turn \
-                                        both on to revert the takeover"
-                .to_owned(),
-            // The window's scopes may be on in Tenko: with the DHCP module on it answers them.
-            RevertExpect::Done => format!(
-                "the DHCP or the DNS module is off on this node, and the revert needs both. With \
-                 the DHCP module on, Tenko answers every scope that is switched on: if that \
-                 module is off, first make every Windows server of those scopes silent. Then turn \
-                 both modules on, {AGAIN}"
-            ),
-        };
+        // The DHCP module is on: without it this route is not registered.
+        off.detail = format!(
+            "the DNS module is off on this node: a revert needs it, Tenko's DHCP server does \
+             not. {BY_HAND}"
+        );
         return Err(ApiError::from_coded_error(
             off.with_param("reason", "modules"),
         ));
@@ -2260,13 +2252,13 @@ fn finding_text(code: &str, case: Option<&str>) -> &'static str {
             "Tenko does not serve the scope, and it is not proven that Windows answers it, after the takeover committed at {silent_since}: Tenko's DHCP role does not serve the scope. The role has stopped, or no relay or direct entry of [dhcp] listen with an IPv4 address is listening on this node. Pushes: {evidence}."
         }
         (_, Some(cases::REVERT_FAILED)) => {
-            "Tenko does not serve the scope, or cannot read whether it does, and it is not proven that Windows answers it, after the takeover committed at {silent_since}: a revert failed or was canceled. Choose one server. Windows: go back by hand as the takeover script's README says (\"Going back by hand\"), and send the revert again only when Windows serves every scope of the window; if it is refused because no mirror is left, close the run, then delete this scope in Tenko. Tenko: make every Windows server of the scope silent and check it, then switch the scope on, with Tenko's DHCP role running and a relay or direct entry of [dhcp] listen with an IPv4 address listening on this node. Pushes: {evidence}."
+            "Tenko does not serve the scope, or cannot read whether it does, and it is not proven that Windows answers it, after the takeover committed at {silent_since}: a revert failed or was canceled. The takeover script's README says what to do in each state (\"Going back by hand\"); the revert of a committed takeover is sent only when Windows serves every scope of its window. Pushes: {evidence}."
         }
         (_, Some(cases::REVERTING)) => {
             "Tenko does not serve the scope, and it is not proven that Windows answers it, while the takeover is being reverted (counted from {silent_since}). Pushes: {evidence}."
         }
         _ => {
-            "Tenko does not serve the scope, and it is not proven that Windows answers it, since {silent_since}: the scope was reverted to Windows, and not every Windows server of the scope has proven since, with a recent push, that it answers again. Pushes: {evidence}."
+            "Tenko does not serve the scope, and it is not proven that Windows answers it, since {silent_since}: the scope was reverted to Windows, and not every Windows server of the scope has proven since, with a recent push, that it answers again. The takeover script's README says what to do in each state (\"Going back by hand\"); the revert of a committed takeover is sent only when Windows serves every scope of its window. Pushes: {evidence}."
         }
     }
 }

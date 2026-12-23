@@ -453,8 +453,9 @@ and a new revert after the upgrade goes on from the images that are left.
 first. A release from before the revert has no handler for its steps, so the job fails there.
 When its first step was done, the scopes are off, and the undo waits for a person on the Jobs
 page; until then the job holds the scopes. **After a revert that failed or was canceled** and
-left the scopes off, revert again when Windows serves every one of them, or switch the scopes
-on while every binding of their Windows servers is off, before a downgrade: an older release
+left the scopes off, finish the way back before a downgrade, as
+[the takeover script's README](../deploy/windows/takeover/README.md) says ("Going back by
+hand"), until either the takeovers are `reverted` or Tenko serves the scopes: an older release
 does not know the case `revert_failed`, and once the run is closed it raises no finding for a
 scope that no server answers. Nothing is needed when Windows serves the network, the scopes
 are deleted in Tenko and the run is closed. The fields that came with the state are serde

@@ -208,9 +208,9 @@ describe("findingEvidence", () => {
     expect(findingEvidence(gone).text).toMatch(/^Tenko does not serve the scope, and it is not proven that Windows answers it/);
     expect(findingEvidence(gone).text).toContain("after the takeover committed at 2026-10-09T12:00:00Z");
     expect(findingEvidence(gone).text).toMatch(/ none\.$/);
-    // One text whether a mirror is left or not: a finding groups scopes, so it names both ways out.
+    // One text whether a mirror is left or not: a finding groups scopes, so it names no act.
     const text = (rest: string) =>
-      `Tenko does not serve the scope, or cannot read whether it does, and it is not proven that Windows answers it, after the takeover committed at 2026-10-09T12:00:00Z: a revert failed or was canceled. Choose one server. Windows: go back by hand as the takeover script's README says ("Going back by hand"), and send the revert again only when Windows serves every scope of the window; if it is refused because no mirror is left, close the run, then delete this scope in Tenko. Tenko: make every Windows server of the scope silent and check it, then switch the scope on, with Tenko's DHCP role running and a relay or direct entry of [dhcp] listen with an IPv4 address listening on this node. Pushes: ${rest}.`;
+      `Tenko does not serve the scope, or cannot read whether it does, and it is not proven that Windows answers it, after the takeover committed at 2026-10-09T12:00:00Z: a revert failed or was canceled. The takeover script's README says what to do in each state ("Going back by hand"); the revert of a committed takeover is sent only when Windows serves every scope of its window. Pushes: ${rest}.`;
     const failed = finding({ kind: "health", source: "health", code: "migrate.takeover.both_silent", params: { case: "revert_failed", silent_since: "2026-10-09T12:00:00Z", mirrors: "dhcp1 (0a792b05)", evidence } });
     expect(findingEvidence(failed).text).toBe(text(evidence));
     const stranded = finding({ kind: "health", source: "health", code: "migrate.takeover.both_silent", params: { case: "revert_failed", silent_since: "2026-10-09T12:00:00Z", evidence: "none" } });

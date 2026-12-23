@@ -1306,11 +1306,12 @@ async fn b5_the_text_names_the_commit() {
 
 /// Section 4: the cases' templates. B5's causes name the commit; B6 counts from
 /// `silent_since`; `behind` and `unknown` start with their own claim, and `behind` names no
-/// time and ends with the evidence.
+/// time and ends with the evidence. A failed revert and a reverted scope send the reader to the
+/// README, as a refused revert does.
 #[test]
 fn section_4_the_texts_of_b5_b6_behind_and_unknown() {
     use tenko_core::migrate::findings::TAKEOVER_BOTH_SILENT as BS;
-    use tenko_migrate::mirror::findings::cases;
+    use tenko_migrate::{mirror::findings::cases, takeover::revert::BY_HAND};
 
     for case in [cases::SCOPE_OFF, cases::NOT_SERVING] {
         let text = super::finding_text(BS, Some(case));
@@ -1325,17 +1326,15 @@ fn section_4_the_texts_of_b5_b6_behind_and_unknown() {
         "{reverting}"
     );
     let failed = super::finding_text(BS, Some(cases::REVERT_FAILED));
-    for part in [
-        "Tenko does not serve the scope, or cannot read whether it does,",
-        "after the takeover committed at {silent_since}: a revert failed or was canceled. Choose \
-         one server.",
-        "Windows: go back by hand as the takeover script's README says (\"Going back by hand\"), \
-         and send the revert again only when Windows serves every scope of the window;",
-        "if it is refused because no mirror is left, close the run, then delete this scope in Tenko.",
-        "Tenko: make every Windows server of the scope silent and check it, then switch the scope \
-         on, with Tenko's DHCP role running",
-    ] {
-        assert!(failed.contains(part), "{failed}");
+    assert!(
+        failed.starts_with("Tenko does not serve the scope, or cannot read whether it does,"),
+        "{failed}"
+    );
+    let cause = "after the takeover committed at {silent_since}: a revert failed or was canceled";
+    let reverted = super::finding_text(BS, Some(cases::REVERTED));
+    for (text, cause) in [(failed, cause), (reverted, "that it answers again")] {
+        let end = format!("{cause}. {BY_HAND}. Pushes: {{evidence}}.");
+        assert!(text.ends_with(&end), "{text}");
     }
     let behind = super::finding_text(BS, Some(cases::BEHIND));
     assert!(
@@ -1361,11 +1360,11 @@ fn section_4_the_texts_of_b5_b6_behind_and_unknown() {
 }
 
 /// A failed revert's finding groups scopes, so one with a mirror left and one without share
-/// it: its text names both ways out, Windows with the revert sent last, and Tenko.
+/// it, though their ways out differ: its text names no act and sends the reader to the README.
 #[test]
-fn a_failed_revert_grouping_a_scope_with_a_mirror_and_one_without_names_both_ways_out() {
+fn a_failed_revert_grouping_a_scope_with_a_mirror_and_one_without_names_the_readme() {
     use tenko_core::migrate::findings::TAKEOVER_BOTH_SILENT as BS;
-    use tenko_migrate::mirror::findings::cases;
+    use tenko_migrate::{mirror::findings::cases, takeover::revert::BY_HAND};
 
     let finding = tenko_migrate::mirror::Finding {
         code: BS,
@@ -1382,16 +1381,8 @@ fn a_failed_revert_grouping_a_scope_with_a_mirror_and_one_without_names_both_way
         deadline: None,
     };
     let warning = super::status_warning(&finding);
-    for part in [
-        "Choose one server.",
-        "Windows: go back by hand as the takeover script's README says (\"Going back by hand\"), \
-         and send the revert again only when Windows serves every scope of the window;",
-        "if it is refused because no mirror is left, close the run, then delete this scope in Tenko.",
-        "Tenko: make every Windows server of the scope silent and check it, then switch the scope \
-         on, with Tenko's DHCP role running",
-    ] {
-        assert!(warning.detail.contains(part), "{}", warning.detail);
-    }
+    let says = format!("a revert failed or was canceled. {BY_HAND}. Pushes: ");
+    assert!(warning.detail.contains(&says), "{}", warning.detail);
     assert_eq!(
         warning.params.get("case").map(String::as_str),
         Some("revert_failed")

@@ -1024,11 +1024,10 @@ async fn a_person_without_the_right_on_every_scope_of_the_window_is_refused() {
     }
 }
 
-/// Without the DHCP or the DNS module the answer to a restore or a revert says so: 501 with
-/// `params.reason` `modules`. The restore needs them on and nothing else. For a committed
-/// takeover the answer gives the order: Windows silent before the DHCP module lets Tenko answer
-/// its scopes again, and the revert again only when Windows serves. A takeover that is over
-/// answers as it does with them: turning them on would revert nothing. Nothing starts.
+/// Without the DNS module the answer to a restore or a revert says so: 501 with
+/// `params.reason` `modules`, and that Tenko's DHCP goes on without it. A takeover that is over
+/// answers as it does with the module: turning it on would revert nothing. Nothing starts. With
+/// the DHCP module off the path is not there: `serve_takeover.rs` of the crate `tenko` asks.
 #[tokio::test]
 async fn without_the_modules_the_answer_names_them() {
     let world = World::new(2).await;
@@ -1044,17 +1043,10 @@ async fn without_the_modules_the_answer_names_them() {
         let reply = world.revert_on(&world.bare, &b).await;
         let reason = if matches!(state, TakeoverState::Silencing | TakeoverState::Done) {
             reply.assert_problem(501, "sys.not_implemented");
-            let says = if state == TakeoverState::Silencing {
-                "the DHCP or the DNS module is off on this node: turn both on to revert the \
-                 takeover"
-            } else {
-                "the DHCP or the DNS module is off on this node, and the revert needs both. With \
-                 the DHCP module on, Tenko answers every scope that is switched on: if that \
-                 module is off, first make every Windows server of those scopes silent. Then turn \
-                 both modules on, go back by hand as the takeover script's README says (\"Going \
-                 back by hand\"), and send the revert again only when Windows serves every scope \
-                 of the window"
-            };
+            let says = "the DNS module is off on this node: a revert needs it, Tenko's DHCP \
+                        server does not. The takeover script's README says what to do in each \
+                        state (\"Going back by hand\"); the revert of a committed takeover is \
+                        sent only when Windows serves every scope of its window";
             assert_eq!(reply.body["detail"], says);
             "modules"
         } else {
