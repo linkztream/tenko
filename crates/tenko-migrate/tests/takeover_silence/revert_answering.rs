@@ -27,8 +27,9 @@ use crate::answer_set::other_vrf::{Other, Seed, V6, assert_refusal, disjoint, ov
 
 /// How every refusal ends that asks for the revert again: a revert sent before Windows serves
 /// leaves the scopes of the window without a server.
-const AGAIN: &str = "go back by hand as the takeover's document says, and send the revert again \
-                     only when Windows serves every scope of the window";
+const AGAIN: &str = "go back by hand as the takeover script's README says (\"Going back by \
+                     hand\"), and send the revert again only when Windows serves every scope of \
+                     the window";
 
 /// The act that ends the refusal, before [`AGAIN`].
 const THEN: &str = "switch that scope off, then ";

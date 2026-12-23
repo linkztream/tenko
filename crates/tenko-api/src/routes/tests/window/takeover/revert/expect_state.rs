@@ -462,8 +462,9 @@ async fn an_answering_scope_refuses_the_revert_after_the_state_and_the_rights() 
         let detail = reply.body["detail"].as_str().expect("a detail");
         assert!(
             detail.ends_with(
-                "switch that scope off, then go back by hand as the takeover's document says, \
-                 and send the revert again only when Windows serves every scope of the window"
+                "switch that scope off, then go back by hand as the takeover script's README says \
+                 (\"Going back by hand\"), and send the revert again only when Windows serves every \
+                 scope of the window"
             ),
             "{detail}"
         );

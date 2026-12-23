@@ -99,8 +99,9 @@ const TITLE: &str = "jobs.title.migrate.takeover.revert";
 
 /// What a refusal says that asks for the revert again. Every such refusal says it from here:
 /// sent before Windows serves, the revert leaves the window's scopes without a server.
-const AGAIN: &str = "go back by hand as the takeover's document says, and send the revert again \
-                     only when Windows serves every scope of the window";
+const AGAIN: &str = "go back by hand as the takeover script's README says (\"Going back by \
+                     hand\"), and send the revert again only when Windows serves every scope of \
+                     the window";
 
 /// The steps' parameters: none.
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -377,9 +378,9 @@ fn no_mirror(scope: IpNet) -> CodedError {
         "no_mirror",
         &format!(
             "Tenko no longer knows the Windows server of {scope}: its mirrors are deleted, so its \
-             takeover cannot be reverted. Go back by hand as the takeover's document says: \
-             prepare every Windows server while Tenko serves, then make Tenko silent, then turn \
-             Windows on, and close the run in place of the revert"
+             takeover cannot be reverted. Go back by hand as the takeover script's README says \
+             (\"Going back by hand\"): prepare every Windows server while Tenko serves, then make \
+             Tenko silent, then turn Windows on, and close the run in place of the revert"
         ),
     )
     .with_param("scope", scope.to_string())

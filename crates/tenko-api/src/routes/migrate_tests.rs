@@ -1149,8 +1149,8 @@ fn section_4_the_texts_of_b5_b6_behind_and_unknown() {
         "Tenko does not serve the scope, or cannot read whether it does,",
         "after the takeover committed at {silent_since}: a revert failed or was canceled. Choose \
          one server.",
-        "Windows: go back by hand as the takeover's document says, and send the revert again only \
-         when Windows serves every scope of the window;",
+        "Windows: go back by hand as the takeover script's README says (\"Going back by hand\"), \
+         and send the revert again only when Windows serves every scope of the window;",
         "if it is refused because no mirror is left, close the run, then delete this scope in Tenko.",
         "Tenko: make every Windows server of the scope silent and check it, then switch the scope \
          on, with Tenko's DHCP role running",
@@ -1204,8 +1204,8 @@ fn a_failed_revert_grouping_a_scope_with_a_mirror_and_one_without_names_both_way
     let warning = super::status_warning(&finding);
     for part in [
         "Choose one server.",
-        "Windows: go back by hand as the takeover's document says, and send the revert again only \
-         when Windows serves every scope of the window;",
+        "Windows: go back by hand as the takeover script's README says (\"Going back by hand\"), \
+         and send the revert again only when Windows serves every scope of the window;",
         "if it is refused because no mirror is left, close the run, then delete this scope in Tenko.",
         "Tenko: make every Windows server of the scope silent and check it, then switch the scope \
          on, with Tenko's DHCP role running",
