@@ -118,8 +118,8 @@ use ipnet::{IpNet, Ipv4Net};
 use serde::{Deserialize, Serialize};
 use tenko_auth::{settings::Profile, testing::TestEnv};
 use tenko_core::{
-    AddressId, AuthStrength, CodedError, DelegationId, HostId, InterfaceId, JobId, MacAddr,
-    MirrorId, NodeId, ObjectRef, PrefixId, Principal, RequestCtx, Revision, SessionId,
+    AddressId, AuthStrength, CodedError, CounterKey, DelegationId, HostId, InterfaceId, JobId,
+    MacAddr, MirrorId, NodeId, ObjectRef, PrefixId, Principal, RequestCtx, Revision, SessionId,
     SystemComponent, TableName, TenantId, Timestamp, UserId, VrfId,
     audit::AuditOutcome,
     codec::{from_cbor, to_cbor},
@@ -1385,6 +1385,8 @@ impl Lab {
                     updated: stamp.clone(),
                 };
                 batch.put_typed(&RRSETS, &set.key(), &set).expect("rrset");
+                // As every zone write counts it: a release reads the count of `transfer` (5).
+                batch.bump(CounterKey::with("dns.rrsets.added", &(zone, 5_u8)));
             }
         })
         .await;
