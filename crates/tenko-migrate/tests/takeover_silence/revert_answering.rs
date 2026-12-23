@@ -12,7 +12,7 @@
 //! | the other scope off, its network deleted or a supernet, a DHCPv6 network, one beside | submit, drive | `reverted` |
 //! | a window of two networks, the second answered | submit; without the right on the second | names the second; the right's refusal, nothing of the second |
 //! | an answering scope and no mirror left, an open revert, a record `reverted`, `rolled_back` or without a run, renumbered | submit | the other refusal |
-//! | each refusal of the request | its detail | one that asks for the revert again ends with `AGAIN`, the others do not ask |
+//! | each refusal of `submit` | its detail | one that asks for the revert again ends with `AGAIN`, the others do not ask |
 //! | the other scope switched on before step 1's read | drive | step 1 fails `scope_enabled`: nothing written, Tenko serves, no finding |
 //! | switched on between step 1's read and its commit, before step 2, before step 3 | drive; submit; the other off, submit | step 3 fails `scope_enabled`: the record `done`, the scope off, `both_silent` `overlap` at once; refused; `revert_failed`, `reverted` |
 //! | the other scope created, switched on, before step 1 or step 3 | drive | the step fails `scope_enabled`; Tenko's scope on, or off; the record `done` |
@@ -299,9 +299,10 @@ async fn the_other_refusals_answer_before_the_answering_scope() {
     }
 }
 
-/// Every refusal of the request that asks for the revert again says in the same words when to
-/// send it: a window whose records are not one, a renumbered network, an answering scope. The
-/// others ask for no new revert.
+/// Every refusal of `submit` that asks for the revert again says in the same words when to send
+/// it: an open job, a window whose records are not one, a renumbered network, an answering
+/// scope. The others ask for no new revert. The list is written by hand; the test `words.rs` of
+/// the revert's route reads the texts from the code, the route's own among them.
 #[tokio::test]
 async fn a_refusal_that_asks_for_the_revert_again_says_when_to_send_it() {
     let mut refusals = Vec::new();
@@ -322,7 +323,7 @@ async fn a_refusal_that_asks_for_the_revert_again_says_when_to_send_it() {
             asking.push(*case);
         }
     }
-    assert_eq!(asking, ["window", "renumbered", "answered"]);
+    assert_eq!(asking, ["job", "window", "renumbered", "answered"]);
 }
 
 // ---------------------------------------------------------------------------------------

@@ -100,7 +100,8 @@ use tenko_migrate::mirror::{
     service::{Decoded, NewMirror, blocking},
 };
 use tenko_migrate::takeover::{
-    restore, revert,
+    restore,
+    revert::{self, AGAIN},
     silence::Silence,
     start::{Adoption, Entry, Skipped, Started, adoptions, plan_start, run_view},
 };
@@ -1297,8 +1298,19 @@ async fn revert_takeover(
     // The steps are registered with the calls: without them the job could not run.
     let (Some(Extension(engine)), Some(_)) = (engine, calls) else {
         let mut off = not_implemented(route.0, route.1).coded_error().clone();
-        "the DHCP and DNS modules are off on this node: turn both on to revert the takeover"
-            .clone_into(&mut off.detail);
+        off.detail = match body.expect_state {
+            // The restore switches no scope off, and the window's scopes are off in Tenko.
+            RevertExpect::Silencing => "the DHCP or the DNS module is off on this node: turn \
+                                        both on to revert the takeover"
+                .to_owned(),
+            // The window's scopes may be on in Tenko: with the DHCP module on it answers them.
+            RevertExpect::Done => format!(
+                "the DHCP or the DNS module is off on this node, and the revert needs both. With \
+                 the DHCP module on, Tenko answers every scope that is switched on: if that \
+                 module is off, first make every Windows server of those scopes silent. Then turn \
+                 both modules on, {AGAIN}"
+            ),
+        };
         return Err(ApiError::from_coded_error(
             off.with_param("reason", "modules"),
         ));

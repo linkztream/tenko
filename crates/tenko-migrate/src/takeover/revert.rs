@@ -97,11 +97,12 @@ pub const WRITE_SECS: u64 = 60;
 /// The label of the job and of its steps (`jobs.title.<kind>`).
 const TITLE: &str = "jobs.title.migrate.takeover.revert";
 
-/// What a refusal says that asks for the revert again. Every such refusal says it from here:
-/// sent before Windows serves, the revert leaves the window's scopes without a server.
-const AGAIN: &str = "go back by hand as the takeover script's README says (\"Going back by \
-                     hand\"), and send the revert again only when Windows serves every scope of \
-                     the window";
+/// What a refusal says that asks for the revert again. Every such refusal says it from here, the
+/// route's own too: sent before Windows serves, the revert leaves the window's scopes without a
+/// server.
+pub const AGAIN: &str = "go back by hand as the takeover script's README says (\"Going back by \
+                         hand\"), and send the revert again only when Windows serves every \
+                         scope of the window";
 
 /// The steps' parameters: none.
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -446,7 +447,8 @@ fn renumbered(scope: IpNet) -> CodedError {
 
 fn running(scope: IpNet, job: JobId) -> CodedError {
     let detail = format!(
-        "an open job holds {scope}: its takeover cannot be reverted until the job has ended"
+        "an open job holds {scope}: its takeover cannot be reverted until the job has ended. If \
+         the takeover is still `done` then, {AGAIN}"
     );
     CodedError::new(codes::TAKEOVER_RUNNING, 409, detail)
         .with_param("reason", "job")
