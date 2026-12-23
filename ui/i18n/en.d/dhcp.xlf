@@ -273,7 +273,7 @@
         <segment><source>Enter a MAC address such as 00:00:5e:00:53:01.</source></segment>
       </unit>
       <unit id="dhcp.check.hex">
-        <segment><source>Enter whole octets in hexadecimal, such as c0ff.</source></segment>
+        <segment><source>Enter whole octets in hexadecimal, two digits for each octet, such as c0ff. An IP address is not accepted.</source></segment>
       </unit>
       <unit id="dhcp.check.mac_pattern">
         <segment><source>Enter six hexadecimal octets, with * for any octet, or a prefix that ends in *.</source></segment>
@@ -324,7 +324,7 @@
         <segment><source>Enter a MAC pattern such as 00:00:5e:*.</source></segment>
       </unit>
       <unit id="dhcp.check.match_hex">
-        <segment><source>Enter whole octets in hexadecimal, such as c0ff.</source></segment>
+        <segment><source>Enter whole octets in hexadecimal, two digits for each octet, such as c0ff. An IP address is not accepted.</source></segment>
       </unit>
       <unit id="dhcp.check.match_number">
         <segment><source>Enter a number from 0 to 65535.</source></segment>
@@ -702,7 +702,7 @@
         <segment><source>Enter one route per line: destination via router.</source></segment>
       </unit>
       <unit id="dhcp.optset.check.hex">
-        <segment><source>Enter whole octets in hexadecimal, such as c0ff.</source></segment>
+        <segment><source>Enter whole octets in hexadecimal, two digits for each octet, such as c0ff. An IP address is not accepted.</source></segment>
       </unit>
       <unit id="dhcp.optset.check.count">
         <segment><source>This option takes one value.</source></segment>

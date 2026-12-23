@@ -172,7 +172,7 @@
       </unit>
       <unit id="dhcp.reserve.check.client_id">
         <notes><note category="description">The client identifier is not hexadecimal.</note></notes>
-        <segment><source>Enter hexadecimal octets such as 01:02:00:5e:10:00:01.</source></segment>
+        <segment><source>Enter whole octets in hexadecimal, two digits for each octet, such as 01:02:00:5e:10:00:01. An IP address is not accepted.</source></segment>
       </unit>
       <unit id="dhcp.reserve.check.identity">
         <notes><note category="description">Neither a MAC address nor a client identifier is known (IPAM-18).</note></notes>

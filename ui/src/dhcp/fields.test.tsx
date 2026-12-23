@@ -8,6 +8,7 @@ import { dhcpState } from "../api/mock/routes-dhcp";
 import { renderRoute } from "../app/testing/render";
 import { signInAlex } from "../auth/account/testkit";
 import { setSessionForTest } from "../auth/session";
+import { setLocale, t } from "../i18n";
 import ClassesPage from "./classes/ClassesPage";
 import { fieldOf, keptValue, valueOf, type OptionShape, type ValueProblem } from "./model";
 import OptionsPage from "./options/OptionsPage";
@@ -260,6 +261,22 @@ describe.each(Object.keys(REFUSING))("%s", (page) => {
     const error = await screen.findByTestId(/^(field|optset-row)-error$/);
     expect(error.textContent).toBe("The text starts or ends with a space, or holds a character that does not show. Remove it.");
     expect([field.getAttribute("aria-invalid"), writes()]).toEqual(["true", []]);
+  });
+});
+
+describe("the words for a refused octet text", () => {
+  afterEach(() => setLocale("en"));
+
+  it.each([
+    ["en", "two digits for each octet", "An IP address is not accepted."],
+    ["sv", "två siffror för varje oktett", "En IP-adress godtas inte."],
+  ])("name the rule at every field, in %s", async (locale, digitsRule, addressRule) => {
+    await setLocale(locale);
+    const words = [
+      ...[t("dhcp.check.hex"), t("dhcp.check.match_hex"), t("dhcp.optset.check.hex"), t("dhcp.reserve.check.client_id")],
+      ...[t("hosts.form.duid_invalid"), t("hosts.form.hex_invalid")],
+    ];
+    expect(words.filter((text) => !text.includes(digitsRule) || !text.includes(addressRule))).toEqual([]);
   });
 });
 

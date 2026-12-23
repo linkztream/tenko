@@ -232,7 +232,7 @@ describe("the option set editor", () => {
     expect(raw.textContent).toContain("no known type");
     type("dhcp4:200", "zz");
     fireEvent.click(screen.getByTestId("optset-save"));
-    expect((await screen.findByTestId("optset-row-error")).textContent).toBe("Enter whole octets in hexadecimal, such as c0ff.");
+    expect((await screen.findByTestId("optset-row-error")).textContent).toBe("Enter whole octets in hexadecimal, two digits for each octet, such as c0ff. An IP address is not accepted.");
   });
 
   it.each(CUT_OCTETS)("refuses %j, an address or cut octets, with and without a known type", async (text) => {

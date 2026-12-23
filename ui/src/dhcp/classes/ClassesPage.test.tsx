@@ -157,7 +157,7 @@ describe("the classes", () => {
     fireEvent.change(within(matchRows(dialog)[0]!).getByTestId("match-kind"), { target: { value: "client_id" } });
     fireEvent.input(within(matchRows(dialog)[0]!).getByTestId("match-value"), { target: { value: "xyz" } });
     fireEvent.click(within(dialog).getByTestId("form-submit"));
-    await waitFor(() => expect(within(dialog).getByTestId("field-error").textContent).toBe("Enter whole octets in hexadecimal, such as c0ff."));
+    await waitFor(() => expect(within(dialog).getByTestId("field-error").textContent).toBe("Enter whole octets in hexadecimal, two digits for each octet, such as c0ff. An IP address is not accepted."));
     expect(writes()).toHaveLength(0);
   });
 

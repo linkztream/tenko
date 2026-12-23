@@ -6942,10 +6942,10 @@
         <segment><source>Not a MAC address. Write it as 00:00:5e:00:53:01 or 00-00-5E-00-53-01.</source></segment>
       </unit>
       <unit id="hosts.form.duid_invalid">
-        <segment><source>Not a DUID: hexadecimal bytes are expected.</source></segment>
+        <segment><source>Not a DUID. Enter whole octets in hexadecimal, two digits for each octet, such as 00:03:00:01:00:00:5e:00:53:01. An IP address is not accepted.</source></segment>
       </unit>
       <unit id="hosts.form.hex_invalid">
-        <segment><source>Hexadecimal bytes are expected.</source></segment>
+        <segment><source>Enter whole octets in hexadecimal, two digits for each octet, such as 01:00:00:5e:00:53:01. An IP address is not accepted.</source></segment>
       </unit>
       <unit id="hosts.form.lock">
         <segment><source>Locked: no automation touches this host</source></segment>
