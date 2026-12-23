@@ -15,7 +15,7 @@
 //! | 4 | the scope's classes, server identifier, shared network | `diff`, `classes`, `server_id` (a new run), `shared_network` |
 //! | 6 | option 15 of Tenko's server, the scope without a forward zone | `diff`, `server:15` |
 //! | 7 | a policy of the scope, of the server | `diff`, `policy:<name>`, `server:policy:<name>`; off: noticed |
-//! | 8 | a DNS setting | `diff`, `ddns` |
+//! | 8 | a DNS setting, the forward zone of another name than option 15 among them | `diff`, `ddns` |
 //! | 11 | the scope's forward zone names no zone; the run's zone is gone | `zone`, the run's domain, `not_primary` |
 //! | 14 | the plan's reverse zone is gone, or secondary | `zone`, that zone, `not_primary` |
 //! | 13 | step 1 stored a forward zone and Tenko writes no name, or none and Tenko writes names | `state`, `changed`, the network |
@@ -168,10 +168,9 @@ impl Lab {
     }
 }
 
-/// Scopes as the prepare writes them, with Windows' options set in Tenko, pass step 1 and the
-/// notice.
-#[tokio::test]
-async fn prepared_scopes_with_their_options_set_are_noticed() {
+/// A window of two scopes as the prepare writes them, with Windows' options, option 15 of each
+/// among them, set in Tenko; every job past step 1.
+async fn named_by_option_15() -> Lab {
     let mut lab = Lab::prepare(Setup {
         scopes: 2,
         config: |dhcp| {
@@ -198,6 +197,14 @@ async fn prepared_scopes_with_their_options_set_are_noticed() {
         .await;
     }
     lab.start(Odd::None).await;
+    lab
+}
+
+/// Scopes as the prepare writes them, with Windows' options set in Tenko, pass step 1 and the
+/// notice.
+#[tokio::test]
+async fn prepared_scopes_with_their_options_set_are_noticed() {
+    let lab = named_by_option_15().await;
     lab.notice().await.expect("noticed");
 }
 
@@ -367,6 +374,18 @@ async fn another_dns_setting_refuses_the_notice() {
     let lab = window().await;
     lab.scope_differs("ddns", BY_HAND, |scope| scope.ddns.reverse = false)
         .await;
+}
+
+/// Row 8 (c): Windows writes the names of the scopes under their option 15, and after step 1 a
+/// person gives one of them a forward zone of another name.
+#[tokio::test]
+async fn a_forward_zone_other_than_windows_domain_refuses_the_notice() {
+    let lab = named_by_option_15().await;
+    let other = zone(&lab.writer.zones, &lab.admin, "other.example.test").await;
+    lab.scope_differs("ddns", BY_HAND, |scope| {
+        scope.ddns.forward_zone = Some(other);
+    })
+    .await;
 }
 
 /// Row 11: the scope names a forward zone that does not exist, then the run's zone itself is

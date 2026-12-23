@@ -7,8 +7,8 @@
 //!
 //! | Row | Given | `zone`, `reason` | Act, or what passes |
 //! |---|---|---|---|
-//! | 11 | the scope's `forward_zone` is gone | option 15's domain, else the run's; `not_primary`, the text with the identifier | a forward zone that stands |
-//! | 11 | no `forward_zone`, option 15 names a zone Tenko lacks | that domain, `not_primary` | a forward zone, or no updates on either side |
+//! | 11 | the scope's `forward_zone` is gone | option 15's domain, else the run's; `not_primary`, the text with the identifier | a forward zone that stands, of option 15 while Windows updates DNS (row 8) |
+//! | 11 | no `forward_zone`, option 15 names a zone Tenko lacks | that domain, `not_primary` | that zone, or no updates on either side |
 //! | 11 | no `forward_zone`, option 15 is no domain name | the run's domain, `not_primary`, the text with the value | a domain name on both sides; a forward zone that stands |
 //! | 14 | a reverse zone of the plan around or inside the network is missing or no primary zone | that zone, `not_primary` | the zone; `reverse` or the updates off on both sides |
 //! | 13 | no updates on either side, or neither option 15 nor `forward_zone` | — | ready without a forward zone; the refusals of the run's own zone and of a signed zone stay |
@@ -18,11 +18,9 @@ use std::net::Ipv4Addr;
 use tenko_core::ir::dhcp::{IrRange, IrScope};
 
 use super::{
-    rows::{BY_HAND, NEW_RUN},
+    rows::{BY_HAND, NEW_RUN, OTHER},
     *,
 };
-
-const OTHER: &str = "other.example.test";
 
 /// Refused for `zone` with `reason`; the text.
 fn zone_refused(result: Result<Checked, CodedError>, zone: &str, reason: &str) -> String {
@@ -118,15 +116,21 @@ async fn a_forward_zone_that_is_gone_is_refused() {
             assert!(detail.contains("missing"), "{detail}");
             assert!(detail.contains(&gone.to_string()), "{gone}: {detail}");
             assert!(detail.ends_with(BY_HAND), "{detail}");
+            // The run's zone stands, and is another than Windows writes the names of `OTHER` in.
             lab.put_scope(|_| {}).await;
-            let result = lab.check().await;
-            result.unwrap_or_else(|error| panic!("{domain:?}, {updates}: {error:?}"));
+            let elsewhere = updates && domain == Some(OTHER);
+            assert_eq!(
+                verdict(lab.check().await),
+                elsewhere.then(|| differs("ddns")),
+                "{domain:?}, {updates}"
+            );
         }
     }
 }
 
-/// Row 11: option 15 names a zone Tenko lacks. A person sets the scope's forward zone to one
-/// Tenko holds, copies the zone and names it, or turns the updates off on both sides.
+/// Row 11: option 15 names a zone Tenko lacks. A person copies the zone and names it, or turns
+/// the updates off on both sides. A forward zone of another name is an answer only while
+/// Windows writes no names (row 8).
 #[tokio::test]
 async fn a_domain_tenko_has_no_zone_of_is_refused() {
     let lab = Lab::new().await;
@@ -138,7 +142,11 @@ async fn a_domain_tenko_has_no_zone_of_is_refused() {
         assert!(detail.contains("missing"), "{detail}");
         assert!(detail.ends_with(BY_HAND), "{detail}");
         lab.put_scope(|_| {}).await;
-        lab.check().await.expect("a zone Tenko holds");
+        assert_eq!(
+            verdict(lab.check().await),
+            updates.then(|| differs("ddns")),
+            "a zone Tenko holds, updates {updates}"
+        );
     }
     // Windows' updates are off now.
     lab.put_scope(|scope| {
@@ -151,6 +159,8 @@ async fn a_domain_tenko_has_no_zone_of_is_refused() {
     lab.put_scope(|scope| scope.ddns.forward_zone = Some(copied))
         .await;
     lab.check().await.expect("the zone copied and named");
+    lab.push(4, naming(Some(OTHER), true)).await;
+    lab.check().await.expect("Windows writes its names there");
 }
 
 /// Row 11: the run's own domain is a zone of the plan, so when it is gone only a new run takes

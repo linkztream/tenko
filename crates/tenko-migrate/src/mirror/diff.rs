@@ -38,7 +38,7 @@ use tenko_core::{
         catalog_v4, kind_of,
         tables::{FILTERS, OPTION_SETS, SCOPES},
     },
-    dns::DnsName,
+    dns::{DnsName, tables::ZONES},
     ipam::RangeRole,
     ir::{
         LossEntry,
@@ -50,6 +50,7 @@ use tenko_core::{
 use tenko_dhcp::{
     adopt::holds_key,
     config::{image, load, options::describe},
+    ddns::domain_name,
     feed::DhcpData,
     image::{ConfigImage, PoolImage, ReservationImage, ScopeImage},
     v4::engine::assemble::Levels,
@@ -872,6 +873,7 @@ pub fn diff(
     {
         let tenko = tenko_scope.map(|scope| &scope.ddns);
         // The forward zone and the TTL are Tenko's own settings; the mirror carries neither.
+        // The zone is judged by its name below.
         let mut compared = mirror.clone();
         if let Some(tenko) = tenko {
             compared.forward_zone = tenko.forward_zone;
@@ -896,13 +898,25 @@ pub fn diff(
             if profile(view)?.always_protect {
                 compared.conflict = tenko.conflict;
             }
-            // The source writes under a suffix the mirror does not carry.
+            // The source writes under a suffix the mirror does not carry, else under its option
+            // 15, and Tenko under the scope's zone. A zone that is gone is refused as one.
             let suffix = |snapshot: &Snapshot| lost(snapshot, scope, &[losses::DDNS_SUFFIX]);
             let partner = partner.as_ref().and_then(|(_, partner)| partner.as_ref());
-            if *tenko != compared
-                || (tenko.forward_zone.is_none()
-                    && (suffix(snapshot) || partner.is_some_and(suffix)))
-            {
+            let suffixed = suffix(snapshot) || partner.is_some_and(suffix);
+            let elsewhere = match tenko.forward_zone {
+                None => suffixed,
+                Some(_) if suffixed => false,
+                Some(id) => {
+                    let domain = (answers.as_ref())
+                        .and_then(|answers| {
+                            octets(OptionKind::String, answers.source.get(&15)?).ok()
+                        })
+                        .and_then(|data| domain_name(&data).ok());
+                    let zone = view.get_typed(&ZONES, &id)?;
+                    (domain.zip(zone)).is_some_and(|(domain, (zone, _))| zone.name != domain)
+                }
+            };
+            if *tenko != compared || elsewhere {
                 unlike.push("ddns".to_owned());
             }
         }

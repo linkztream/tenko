@@ -116,7 +116,7 @@ The reserved hosts the prepare wrote outlive the run: closing a run, done or aba
 | `policy:<name>`, `server:policy:<name>` | An enabled policy of the scope or of the server sets a range, another lease time, other DNS settings, or an option Windows gives with another value. A policy of the scope passes when Windows reported a policy for it | Switch the policy off (`PATCH /api/v1/dhcp/policies/{id}`, `enabled` false); when other scopes need a server's policy, first give each of them one of its own |
 | `restricted` | The scope serves only the MAC addresses of the allow list on one side alone | Set `restricted` on Tenko's scope as the diff shows it for Windows |
 | `deny 00:00:5e:00:53:20`, and `allow ...` when Windows restricts the scope | Tenko's filters lack the entry | Add it (`POST /api/v1/dhcp/filters`) |
-| `ddns` | Windows updates DNS for the scope, and the DDNS settings of Tenko's scope are off or not the same; or Windows writes the names under a DNS suffix of its own and Tenko's scope has no `forward_zone` | Set them on the scope as the diff shows them for Windows, and `forward_zone` to the zone of that suffix |
+| `ddns` | Windows updates DNS for the scope, and the DDNS settings of Tenko's scope are off or not the same; or Windows writes the names under a DNS suffix of its own and Tenko's scope has no `forward_zone`; or it does not, and the scope's `forward_zone` is another zone than the one of Windows' option 15: its clients would lose their names there | Set them on the scope as the diff shows them for Windows (`PATCH /api/v1/dhcp/scopes/{prefix}` with the whole `ddns`: a field left out falls back to its default) and keep `forward_zone` and `ttl`, which the diff leaves out there. Take `forward_zone` away or set it to the zone of option 15; for a suffix, set it to the zone of that suffix |
 | `active` | The scope is active on neither Windows server | Activate it in Windows and wait for the push, or leave it out: start a new run |
 | `192.0.2.10` | Tenko would not give the reserved address to the client Windows reserves it for | Set the address `active` (`PATCH /api/v1/addresses/{id}`). When its interface has another address in the scope, remove that one. When a smaller network inside the scope holds the address, delete that network. When the diff says that more than one interface holds the client's identity, delete the other interface or take the key (its MAC address or client identifier) from it: to remove its address is not enough |
 | A zone, `not_primary` | The zone the scope's names go to (its `forward_zone`, else the domain of option 15) is missing or not a primary zone of Tenko, or a reverse zone of the plan that covers the network is | See the zones below |
@@ -139,7 +139,7 @@ Names:
 
 - A network for which the plan has no reverse zone: Tenko writes no reverse names there.
 - A network with neither option 15 nor a `forward_zone`: its clients get addresses and no names.
-- Option 15 that names another zone than the AD domain: do what the list of zones above says before the window.
+- Option 15 that names another zone than the AD domain: do what the list of zones above says before the window. A client that has its name in the AD domain loses it there at its first renewal and gets one in the scope's zone.
 - The TTL of the names: Tenko uses its own, not Windows'.
 - Windows does not update DNS for the network and Tenko does: Tenko starts to write names there.
 - A Windows server whose push holds no DNS setting for the scope: nothing is compared.

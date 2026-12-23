@@ -1668,7 +1668,14 @@ async fn a_zone_the_scopes_names_go_to_must_take_dhcp_updates() {
     lab.change_zone(REVERSE, says(Some(true))).await;
     assert_eq!(zone(lab.check().await), None);
 
-    // The zone the scope's own settings name goes before the domain option's.
+    // The zone the scope's own settings name goes before the domain option's. Windows writes no
+    // names now: while it does, another zone than its domain's is a difference (`ddns`).
+    lab.push(3, |snapshot| {
+        let scope = &mut snapshot.dhcp.scopes[0];
+        scope.options = vec![option(15, &[FORWARD])];
+        scope.ddns.as_mut().expect("the fixture's").enabled = false;
+    })
+    .await;
     let other = lab.put_zone(lab.zone("other.example.test", false)).await;
     lab.put_scope(|scope| scope.ddns.forward_zone = Some(other))
         .await;
@@ -1684,7 +1691,7 @@ async fn a_zone_the_scopes_names_go_to_must_take_dhcp_updates() {
 
     // No PTR goes to that zone, then no name anywhere: it does not matter.
     let off: [fn(&mut DdnsPolicy); 2] = [|ddns| ddns.reverse = false, |ddns| ddns.enabled = false];
-    for (sequence, off) in (3..).zip(off) {
+    for (sequence, off) in (4..).zip(off) {
         lab.push(sequence, |snapshot| {
             snapshot.dhcp.scopes[0].options = vec![option(15, &[FORWARD])];
             off(snapshot.dhcp.scopes[0]
