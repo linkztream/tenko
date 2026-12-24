@@ -1221,7 +1221,7 @@ async fn only_the_scopes_own_policy_passes_with_a_policy_loss() {
 #[tokio::test]
 async fn a_dns_setting_that_is_not_windows_is_refused() {
     type Setting = (&'static str, fn(&mut DdnsPolicy));
-    let settings: [Setting; 5] = [
+    let settings: [Setting; 4] = [
         ("reverse", |ddns| ddns.reverse = !ddns.reverse),
         ("conflict", |ddns| ddns.conflict = DdnsConflict::Replace),
         ("client_may_update_a", |ddns| {
@@ -1229,9 +1229,6 @@ async fn a_dns_setting_that_is_not_windows_is_refused() {
         }),
         ("legacy_clients", |ddns| {
             ddns.legacy_clients = !ddns.legacy_clients;
-        }),
-        ("refuse_foreign", |ddns| {
-            ddns.refuse_foreign = !ddns.refuse_foreign;
         }),
     ];
     let lab = Lab::new().await;
@@ -1268,12 +1265,19 @@ async fn a_dns_setting_that_is_not_windows_is_refused() {
     }
 }
 
-/// Row 8: a lifetime of the records that Tenko's scope sets is not compared.
+/// Row 8: a lifetime of the records that Tenko's scope sets is not compared, nor whether it
+/// refuses a name of another domain, which the push says for no Windows server.
 #[tokio::test]
-async fn the_ttl_of_the_names_is_not_compared() {
+async fn what_the_push_cannot_say_of_the_names_is_not_compared() {
     let lab = Lab::new().await;
-    lab.put_scope(|scope| scope.ddns.ttl = Some(300)).await;
-    lab.check().await.expect("ready");
+    for change in [
+        (|ddns| ddns.ttl = Some(300)) as fn(&mut DdnsPolicy),
+        |ddns| ddns.refuse_foreign = true,
+    ] {
+        lab.put_scope(|scope| change(&mut scope.ddns)).await;
+        assert_eq!(lab.rows().await, []);
+        lab.check().await.expect("ready");
+    }
 }
 
 /// Row 8: Hardened never replaces another client's name, so Windows' `replace` against
