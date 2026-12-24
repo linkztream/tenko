@@ -1475,6 +1475,27 @@ async fn a_policys_range_passes_only_with_a_policy_of_this_scope() {
             result.unwrap_or_else(|error| panic!("{loss_of:?}, no range: {error:?}"));
         }
     }
+    // Two addresses of the pool, of which a host of IPAM has the first.
+    lab.host_at(
+        lab.admin.principal.clone(),
+        AssignmentMode::Static,
+        (0x41, None),
+        150,
+    )
+    .await;
+    for (last, passes) in [(150, false), (151, true)] {
+        let ranged = PolicyAction {
+            range: Some(between(150, last)),
+            ..PolicyAction::default()
+        };
+        lab.policy(own, Some(lab.scope), true, &ranged).await;
+        let result = lab.check().await;
+        if passes {
+            result.unwrap_or_else(|error| panic!("150-{last}: {error:?}"));
+        } else {
+            by_hand(result, &["policy:Printers"]);
+        }
+    }
 }
 
 /// The last octet of the MAC address of the client that the policy matches.
