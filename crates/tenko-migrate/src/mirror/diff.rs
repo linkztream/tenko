@@ -521,10 +521,16 @@ impl<'a> Answers<'a> {
     }
 }
 
-/// What a lease time of Tenko's grants: the source has one time, which it always grants. T1
-/// and T2 are Tenko's own.
+/// What a lease time of Tenko's grants. T1 and T2 are Tenko's own.
 fn grants(lease: &LeaseTimes) -> [u32; 3] {
     [lease.default_secs, lease.min_secs, lease.max_secs]
+}
+
+/// Whether a client gets another time under `lease` than from a source of the one time
+/// `secs`: that is the longest one it gives, and it gives a client the shorter time that it
+/// asks for (measured), so a shorter minimum is no difference.
+fn other_time(lease: &LeaseTimes, secs: u32) -> bool {
+    lease.default_secs != secs || lease.max_secs != secs || lease.min_secs > secs
 }
 
 /// Whether `snapshot` names one of `codes` as a loss of `scope`, or of no scope.
@@ -567,12 +573,12 @@ fn settings(
     } = answers.levels.scope;
     let mut out = Vec::new();
     if let Some(secs) = ir.lease_secs {
-        if grants(lease) != [secs; 3] {
+        if other_time(lease, secs) {
             out.push(Unlike::LeaseSecs);
         }
         // A pool that follows the scope is not named beside it.
-        let own = |times| times != [secs; 3] && times != grants(lease);
-        if pools.iter().any(|pool| own(grants(&pool.lease))) {
+        let own = |times: &LeaseTimes| other_time(times, secs) && grants(times) != grants(lease);
+        if pools.iter().any(|pool| own(&pool.lease)) {
             out.push(Unlike::PoolLeaseSecs);
         }
     }
@@ -632,7 +638,7 @@ fn settings(
         };
         if range.is_some()
             || (lease.as_ref().zip(ir.lease_secs))
-                .is_some_and(|(lease, secs)| grants(lease) != [secs; 3])
+                .is_some_and(|(lease, secs)| other_time(lease, secs))
             || names.as_ref().is_some_and(|names| names != ddns)
             || set.iter().any(other)
         {
