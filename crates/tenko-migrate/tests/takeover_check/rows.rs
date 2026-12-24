@@ -832,6 +832,92 @@ async fn another_value_on_tenkos_server_is_settled_in_tenko() {
     lab.check().await.expect("Windows' octets on the scope");
 }
 
+/// The routes the lab set, `198.51.100.1` for the default and for `192.0.2.0/24`, and the first
+/// of them alone.
+const ROUTES: [u8; 13] = [0, 198, 51, 100, 1, 24, 192, 0, 2, 198, 51, 100, 1];
+const ONE_ROUTE: &[u8] = ROUTES.first_chunk::<5>().expect("5 octets");
+
+/// Windows' option `code` of `routes`.
+fn routed(code: u16, routes: &[u8]) -> IrOption {
+    IrOption {
+        values: bytes(routes),
+        ..option(code, &[])
+    }
+}
+
+/// Row 5: Windows answers 249 with the routes of 121 where it has no 249 of its own at any
+/// level. So the client of Tenko's gets both: a scope without 249 is refused, and one with
+/// other routes; the same routes are no code that only Tenko gives, from the server either.
+#[tokio::test]
+async fn option_249_is_windows_own_or_the_routes_of_121() {
+    let lab = Lab::new().await;
+    let v4 = |code, routes: &[u8]| OptionValue::v4(code, routes.to_vec());
+    let set = async |server: Vec<OptionValue>, scope: Vec<OptionValue>| {
+        lab.set(OptionOwner::Server, server).await;
+        lab.scope_set(scope).await;
+        lab.check().await
+    };
+    // Windows' 121 on its server, then on the scope.
+    for sequence in [2, 3] {
+        lab.push(sequence, |snapshot| {
+            let dhcp = &mut snapshot.dhcp;
+            let options = if sequence == 2 {
+                &mut dhcp.server_options
+            } else {
+                &mut dhcp.scopes[0].options
+            };
+            options.push(routed(121, &ROUTES));
+        })
+        .await;
+        let detail = by_hand(set(vec![], vec![v4(121, &ROUTES)]).await, &["scope:249"]);
+        assert!(detail.contains("the same octets as 121"), "{detail}");
+        let other = vec![v4(121, &ROUTES), v4(249, ONE_ROUTE)];
+        by_hand(set(vec![], other).await, &["scope:249"]);
+        let both = || vec![v4(121, &ROUTES), v4(249, &ROUTES)];
+        set(vec![], both()).await.expect("both on the scope");
+        if sequence == 3 {
+            assert_eq!(lab.rows().await, [], "no row asks to take 249 away");
+        }
+        set(both(), vec![]).await.expect("both on the server");
+    }
+    // Its own 249 on the server, and another 121 on the scope.
+    lab.push(4, |snapshot| {
+        snapshot.dhcp.server_options = vec![routed(249, ONE_ROUTE)];
+        snapshot.dhcp.scopes[0].options = vec![routed(121, &ROUTES)];
+    })
+    .await;
+    let alike = vec![v4(121, &ROUTES), v4(249, &ROUTES)];
+    by_hand(set(vec![], alike).await, &["server:249"]);
+    let own = vec![v4(121, &ROUTES), v4(249, ONE_ROUTE)];
+    set(vec![], own).await.expect("Windows' own 249");
+}
+
+/// Row 5: a reservation with routes of its own gets them in 249 too, and not the scope's.
+#[tokio::test]
+async fn option_249_of_a_reservation_is_judged_where_its_121_is() {
+    let lab = Lab::new().await;
+    let person = lab.admin.principal.clone();
+    let eth0 = lab
+        .host_at(person, AssignmentMode::Reserved, (1, None), 10)
+        .await;
+    lab.push(2, |snapshot| {
+        reserving(&[(10, 1)])(snapshot);
+        let scope = &mut snapshot.dhcp.scopes[0];
+        scope.options = vec![routed(121, &ROUTES)];
+        scope.reservations[0].options = vec![routed(121, ONE_ROUTE)];
+    })
+    .await;
+    let v4 = |code, routes: &[u8]| OptionValue::v4(code, routes.to_vec());
+    lab.scope_set(vec![v4(121, &ROUTES), v4(249, &ROUTES)])
+        .await;
+    let host = OptionOwner::Host(eth0);
+    lab.set(host, vec![v4(121, ONE_ROUTE)]).await;
+    by_hand(lab.check().await, &["192.0.2.10:249"]);
+    lab.set(host, vec![v4(121, ONE_ROUTE), v4(249, ONE_ROUTE)])
+        .await;
+    lab.check().await.expect("its own routes in both");
+}
+
 /// Row 5a: a value Tenko cannot read, given by Tenko's server or a shared network, is nobody's
 /// answer for this scope: refused as the scope's item, or the reservation's, whichever level
 /// Windows gives it on, until the scope or the reservation holds it. Windows writes a number
@@ -1036,6 +1122,27 @@ async fn a_policy_that_changes_nothing_windows_does_passes() {
             lab.policy(id, owner, false, &does.action).await;
         }
     }
+}
+
+/// Row 7: a policy's 249 is compared with the routes of Windows' 121 when Windows has no 249.
+#[tokio::test]
+async fn a_policys_249_is_compared_with_windows_121() {
+    let lab = Lab::new().await;
+    lab.push(2, |snapshot| {
+        snapshot.dhcp.scopes[0].options = vec![routed(121, &ROUTES)];
+    })
+    .await;
+    let v4 = |code, routes: &[u8]| OptionValue::v4(code, routes.to_vec());
+    lab.scope_set(vec![v4(121, &ROUTES), v4(249, &ROUTES)])
+        .await;
+    let id = PolicyId::generate();
+    lab.policy(id, Some(lab.scope), true, &PolicyAction::default())
+        .await;
+    let policy = OptionOwner::Policy(id);
+    lab.set(policy, vec![v4(249, ONE_ROUTE)]).await;
+    by_hand(lab.check().await, &["policy:Printers"]);
+    lab.set(policy, vec![v4(249, &ROUTES)]).await;
+    lab.check().await.expect("Windows' routes");
 }
 
 /// Row 7: a policy of the scope itself passes once the push says Windows has one it does not
