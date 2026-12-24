@@ -1049,7 +1049,13 @@ mod tests {
             ),
             Unlike::PoolLeaseSecs => (Tenko, &["PUT /dhcp/pools/{range} with `lease` alone"]),
             Unlike::PoolClasses => (Tenko, &["with the pool's `lease` as it is"]),
-            Unlike::PoolOption(_) => (Tenko, &["A value Windows gives belongs on the scope"]),
+            Unlike::PoolOption(_) => (
+                Tenko,
+                &[
+                    "empty the pool's whole set",
+                    "A value Windows gives belongs on the scope",
+                ],
+            ),
             Unlike::Classes => (Tenko, &["with `classes` empty"]),
             Unlike::ServerId => (Run, &["cannot be cleared"]),
             Unlike::SharedNetwork => (Tenko, &["the nil UUID"]),
@@ -1057,6 +1063,7 @@ mod tests {
                 Either,
                 &[
                     "set Windows' value on Tenko's scope",
+                    "a code Tenko does not know first POST /dhcp/option-defs",
                     "Some values Tenko cannot hold: change or remove those in Windows",
                     "correct the definition (PATCH /dhcp/option-defs/{id})",
                     "first set it on each other scope that needs it",
@@ -1073,6 +1080,7 @@ mod tests {
                 Either,
                 &[
                     "keep `forward_zone`, `ttl` and `refuse_foreign`",
+                    "where Windows writes under a DNS suffix of its own, set it to the zone of that suffix",
                     // By whose network it is: a guest's name never goes into the company's
                     // zone by itself.
                     "for guests, or clients that need no name, switch DNS updates off in Windows",
@@ -1090,7 +1098,14 @@ mod tests {
                     "start a new one. When its clients shall be served, activate it in Windows",
                 ],
             ),
-            Unlike::Reservation { .. } => (Tenko, &["without `cascade`"]),
+            Unlike::Reservation { .. } => (
+                Tenko,
+                &[
+                    "Set the address active",
+                    "when its interface has another address in the scope, delete that one",
+                    "without `cascade`",
+                ],
+            ),
         }
     }
 
@@ -1146,6 +1161,8 @@ mod tests {
         let scopes: Phrases = &[
             "another value of the option than Windows' server, or one that Tenko cannot compare",
             "each other scope that needs Tenko's value",
+            // The one way out for a value that cannot be read.
+            "take the option off there and set Windows' value on this scope",
         ];
         // One that leaves the writing to the prepare is a person's in a run with a window.
         let ipam: Phrases = &[
@@ -1162,7 +1179,11 @@ mod tests {
             "create the address on that host's interface",
             "make a host with the client's MAC address, which the row in the scope's diff holds",
         ];
-        let alike: Phrases = &["make them alike", "overwrites the other server's settings"];
+        let alike: Phrases = &[
+            "make them alike",
+            "wait for the push of each",
+            "overwrites the other server's settings",
+        ];
         let class: Phrases = &["after the takeover"];
         let define: Phrases = &["POST /dhcp/option-defs"];
         let allow: Phrases = &[
@@ -1211,13 +1232,17 @@ mod tests {
             "no run takes it",
             "answers none of its names",
             "`enabled` false",
+            "Where only Tenko answers it, this version does not take the network over: leave it in Windows",
         ];
         let rows: [(&str, String, Side, Phrases); 9] = [
             (
                 "a zone of the plan, flipped back",
                 held(&plan.domain, Names::Forward),
                 Tenko,
-                &["when that window has run"],
+                &[
+                    "when that window has run",
+                    "transfer it (POST /dns/zones/{id}/transfer) and flip it to primary again",
+                ],
             ),
             (
                 "a zone of the plan that is gone",

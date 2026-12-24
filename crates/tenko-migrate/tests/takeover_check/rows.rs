@@ -677,9 +677,29 @@ async fn the_mask_and_the_managed_codes_need_no_value_of_tenkos() {
     lab.scope_set(vec![OptionValue::v4(1, vec![255, 255, 0, 0])])
         .await;
     lab.check().await.expect("ready");
-
     lab.scope_set(Vec::new()).await;
-    lab.push(4, |snapshot| {
+
+    // Windows gives none: the network's own mask set in Tenko changes nothing, on the scope or
+    // in a policy; another one does, also from Tenko's server.
+    lab.push(4, |_| {}).await;
+    let mask = |third| vec![OptionValue::v4(1, vec![255, 255, third, 0])];
+    let policy = PolicyId::generate();
+    lab.policy(policy, Some(lab.scope), true, &PolicyAction::default())
+        .await;
+    for (owner, item) in [
+        (OptionOwner::Scope(lab.scope), "scope:1"),
+        (OptionOwner::Policy(policy), "policy:Printers"),
+        (OptionOwner::Server, "server:1"),
+    ] {
+        lab.set(owner, mask(255)).await;
+        let result = lab.check().await;
+        result.unwrap_or_else(|error| panic!("{item}: {error:?}"));
+        lab.set(owner, mask(0)).await;
+        by_hand(lab.check().await, &[item]);
+        lab.set(owner, Vec::new()).await;
+    }
+
+    lab.push(5, |snapshot| {
         snapshot.dhcp.scopes[0].options = vec![option(97, &["1"])];
     })
     .await;
@@ -1200,6 +1220,30 @@ async fn a_policy_that_changes_nothing_windows_does_passes() {
             lab.policy(id, owner, false, &does.action).await;
         }
     }
+}
+
+/// Row 7: a policy over an option whose value cannot be read passes, as the scope's own value
+/// does: Windows gives 150 as a text, which Tenko's catalog fixes as an address. The diff shows
+/// the same text on both sides.
+#[tokio::test]
+async fn a_policy_over_a_value_that_cannot_be_read_passes() {
+    let lab = Lab::new().await;
+    lab.push(2, |snapshot| {
+        let text = windows_def(150, OptionKind::String);
+        snapshot.dhcp.option_defs.push(text);
+        snapshot.dhcp.scopes[0].options = vec![option(150, &["192.0.2.7"])];
+    })
+    .await;
+    by_hand(lab.check().await, &["scope:150"]);
+    lab.scope_set(tenko(&[(150, 7)])).await;
+    let update = ("scope:150".to_owned(), DiffAction::Update);
+    assert_eq!(lab.rows().await, [update]);
+    lab.check().await.expect("a person's to check");
+    let id = PolicyId::generate();
+    lab.policy(id, Some(lab.scope), true, &PolicyAction::default())
+        .await;
+    lab.set(OptionOwner::Policy(id), tenko(&[(150, 8)])).await;
+    lab.check().await.expect("a policy's too");
 }
 
 /// Row 7: a policy's 249 is compared with the routes of Windows' 121 when Windows has no 249.
