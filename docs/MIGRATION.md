@@ -168,7 +168,7 @@ Answers:
 Clients and addresses:
 
 - Whether the clients reach Tenko: a scope behind a relay that has no relay entry in Tenko passes.
-- Other scopes of the same shared network may serve these clients.
+- Other scopes of the same shared network may serve these clients. For each request the policies of the scope that it selects count ([dhcp.md](dhcp.md) section 9.1), not those of the scope that the client's address is in: a policy of another scope can reach a client at an address of this network. The range of a scope's policy goes only to requests that select that scope.
 - BOOTP clients.
 - Tenko's own entries to deny: the diff has no row for them.
 - The leases the adoption skipped (`GET /api/v1/migrate/runs/{id}/skipped`), those outside the ranges Tenko leases from (`migrate.skip.outside_pool`) among them. Such a client keeps its address until its lease ends and then gets another one, and its name keeps the old one until it is released. Do not free such an address in IPAM before that lease has ended: Tenko could give it to a second client.
