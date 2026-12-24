@@ -242,6 +242,16 @@ describe("findingEvidence", () => {
     );
   });
 
+  it("says in both languages that not everything the findings come from could be read", async () => {
+    const marker = finding({ kind: "health", source: "health", code: "sys.store.codec", severity: "act", area: "nodes", subject: { kind: "node", label: "sys.store.codec" } });
+    const english = "Tenko could not read everything its findings come from. Findings may be missing or out of date here. The node's log says why.";
+    expect(findingEvidence(marker)).toEqual({ text: english, mono: false });
+    await setLocale("sv");
+    const swedish = findingEvidence(marker).text;
+    expect(swedish).toContain("Tenko");
+    expect([english, marker.summary]).not.toContain(swedish);
+  });
+
   it("falls back to the summary for a health code the page has no words for", () => {
     const unknown = finding({ kind: "health", source: "health", code: "sys.unheard.of", params: { detail: "x" } });
     expect(findingEvidence(unknown)).toEqual({ text: "the server's one-line summary", mono: false });
