@@ -59,7 +59,8 @@ impl tenko_auth::clock::Clock for Shared {
     }
 }
 
-/// A snapshot's scope `cidr` with one pool, switched on at the source.
+/// A snapshot's scope `cidr` with one pool, switched on at the source, whose names the source
+/// writes in DNS.
 fn source_scope(cidr: &str) -> Value {
     let net: ipnet::Ipv4Net = cidr.parse().expect("a network");
     let [a, b, c, _] = net.network().octets();
@@ -69,6 +70,10 @@ fn source_scope(cidr: &str) -> Value {
         "cidr": cidr, "name": format!("Net {c}"), "active": true, "lease_secs": 691_200,
         "ranges": [{ "first": format!("{a}.{b}.{c}.100"), "last": format!("{a}.{b}.{c}.199") }],
         "exclusions": [], "reservations": [], "options": [],
+        "ddns": {
+            "enabled": true, "reverse": true, "conflict": "protect",
+            "client_may_update_a": false, "legacy_clients": true, "refuse_foreign": false
+        },
         "restricted": false, "delay_ms": 0, "origin": origin
     })
 }
@@ -336,6 +341,7 @@ async fn lab_over(
         assert!(prepared.status.is_success(), "prepare: {}", prepared.text);
     }
     lab.prefixes = lab.scope_prefixes().await;
+    lab.name_forward_zone().await;
     if stage == Stage::Bound {
         lab.bind().await;
         let soa =
@@ -376,6 +382,23 @@ impl Lab {
     async fn bind(&self) {
         let shown = self.run.shown().await;
         (self.run.bind(Cookie(&self.run.admin), &shown).await).assert_status(204);
+    }
+
+    /// Fabricated, as a person sets it after the prepare: the names of each plan scope go to
+    /// the run's domain zone, or its clients would get none.
+    async fn name_forward_zone(&self) {
+        use tenko_core::{dhcp::tables::SCOPES as ROWS, dns::ZoneId};
+        let zone: ZoneId = self.run.zones[0].parse().expect("a zone id");
+        let view = self.run.view().await;
+        let mut batch = WriteBatch::new(Principal::system(SystemComponent::Api), Timestamp::now());
+        for prefix in &self.prefixes {
+            let row = view.get_typed(&ROWS, prefix).expect("read");
+            let (mut scope, _) = row.expect("the prepared scope");
+            scope.ddns.forward_zone = Some(zone);
+            batch.put_typed(&ROWS, prefix, &scope).expect("scope");
+        }
+        let written = self.run.env.store.propose(batch).await;
+        written.expect("the forward zone");
     }
 
     /// Tenko's prefix of each plan scope, by its scope row, in plan order.
