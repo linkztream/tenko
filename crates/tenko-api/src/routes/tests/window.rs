@@ -64,8 +64,8 @@ struct Ready {
     zones: Vec<String>,
 }
 
-/// With `lossy`, the first mirror's push carries a loss entry; the plan keeps its first
-/// `servers` DHCP servers.
+/// With `lossy`, each mirror's push carries a loss entry; the plan keeps its first `servers`
+/// DHCP servers.
 async fn ready(lossy: bool, servers: usize) -> Ready {
     let (env, admin, app) = served().await;
     let store: Arc<dyn Store> = env.store.clone();
@@ -103,10 +103,9 @@ async fn ready(lossy: bool, servers: usize) -> Ready {
             text(&created.body["mirror"]["id"]),
             text(&created.body["token"]),
         );
-        let lost = lossy && ready.mirrors.is_empty();
         ready.mirrors.push(mirror);
         ready
-            .push(ready.mirrors.len() - 1, &envelope(server, lost))
+            .push(ready.mirrors.len() - 1, &envelope(server, lossy))
             .await;
     }
     if let [one, other] = ready.mirrors.as_slice() {
@@ -319,10 +318,21 @@ async fn the_window_is_refused_until_the_run_is_ready() {
     run.person("DELETE", &zone, None).await.assert_status(204);
     let reply = run.bind(Cookie(&run.admin), &shown).await;
     refused(reply, "zones", "zone", "2.0.192.in-addr.arpa");
-    // Open losses, of a run otherwise ready.
+    // Open losses, of a run otherwise ready; those of the second server alone refuse as well.
     let lossy = ready(true, 2).await;
-    let reply = lossy.bind(Cookie(&lossy.admin), &lossy.shown().await).await;
-    refused(reply, "losses", "server", dhcp1);
+    for (server, (id, _)) in [dhcp1, dhcp2].into_iter().zip(&lossy.mirrors) {
+        let reply = lossy.bind(Cookie(&lossy.admin), &lossy.shown().await).await;
+        refused(reply, "losses", "server", server);
+        let path = format!("/migrate/mirrors/{id}/losses");
+        let report = lossy.person("GET", &path, None).await.body;
+        let keys = json!([report["entries"][0]["key"]]);
+        let ack = json!({ "sequence": report["sequence"], "keys": keys }).to_string();
+        let path = format!("{path}/ack");
+        let acked = lossy.person("POST", &path, Some(&ack)).await;
+        acked.assert_status(200);
+    }
+    let bound = lossy.bind(Cookie(&lossy.admin), &lossy.shown().await).await;
+    bound.assert_status(204);
     // Who may bind.
     let created = run
         .person(
