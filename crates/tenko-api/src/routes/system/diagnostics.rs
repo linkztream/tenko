@@ -621,4 +621,37 @@ mod tests {
             "{json}"
         );
     }
+
+    // Issue 152: what the findings cannot read is an error. The rows are of its contract.
+
+    use tenko_ipam::tables::ALARMS;
+    use tenko_store::StoreError;
+
+    use crate::routes::findings::testkit::{Bench, Fault, ms, pass};
+
+    /// The severity of the one finding with `code` in the diagnostics.
+    async fn severity_in(bench: &Bench, code: &str) -> serde_json::Value {
+        bench.start();
+        pass(ms(10)).await;
+        let document = bench.get("/system/diagnostics").await;
+        let findings = document.with_code("findings", code);
+        assert_eq!(findings.len(), 1, "{}", document.body);
+        findings[0]["severity"].clone()
+    }
+
+    /// Row L8b: the first load of the findings fails on the disk.
+    #[tokio::test(start_paused = true)]
+    async fn a_first_load_of_the_findings_that_fails_is_an_error() {
+        let bench = Bench::new().await;
+        bench.rig.fail(ALARMS.name(), Fault::Disk);
+        assert_eq!(severity_in(&bench, StoreError::STORAGE).await, "error");
+    }
+
+    /// Row D8b: an alarm row does not decode.
+    #[tokio::test(start_paused = true)]
+    async fn a_row_that_the_findings_cannot_read_is_an_error() {
+        let bench = Bench::new().await;
+        bench.spoil(ALARMS.name(), ALARMS.key(&bench.network)).await;
+        assert_eq!(severity_in(&bench, StoreError::CODEC).await, "error");
+    }
 }

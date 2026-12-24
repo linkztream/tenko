@@ -1962,4 +1962,72 @@ mod tests {
             "every confirm is audited"
         );
     }
+
+    // Issue 152: what the findings cannot read, in the status. The rows are of its contract.
+
+    use tenko_ipam::tables::ALARMS;
+
+    use crate::routes::findings::testkit::{Bench, Fault, ms, pass};
+
+    /// Row L7b: a server whose findings are not loaded serves everything else, so it is ready.
+    #[tokio::test(start_paused = true)]
+    async fn a_server_whose_findings_are_not_loaded_is_ready() {
+        let bench = Bench::new().await;
+        bench.rig.fail(ALARMS.name(), Fault::Disk);
+        bench.start();
+        bench.loads_reach(1).await;
+        assert_eq!(bench.get("/health/ready").await.status, 200);
+    }
+
+    /// Row L8a: the first load fails on the disk.
+    #[tokio::test(start_paused = true)]
+    async fn the_status_names_the_error_of_the_findings_first_load() {
+        let bench = Bench::new().await;
+        bench.rig.fail(ALARMS.name(), Fault::Disk);
+        bench.start();
+        pass(ms(10)).await;
+        let status = bench.get("/system/status").await;
+        let warnings = status.with_code("warnings", StoreError::STORAGE);
+        assert_eq!(warnings.len(), 1, "{}", status.body);
+    }
+
+    /// Row L8c: the store is stopped before the first load, and the disk guard says so too.
+    #[tokio::test(start_paused = true)]
+    async fn the_status_names_a_stopped_store_once() {
+        let bench = Bench::new().await;
+        bench.rig.stop();
+        bench.rig.report(StoreSafety {
+            free_bytes: 10,
+            reserve_bytes: 100,
+            margin_bytes: 200,
+            pressure: Pressure::Reserve,
+            compacting: false,
+            snapshotting: false,
+            snapshot_failed: false,
+            stopped: Some("a storage failure".to_owned()),
+            restartable: true,
+            free_unknown: false,
+            running_secs: 0,
+        });
+        bench.start();
+        bench
+            .get("/findings")
+            .await
+            .assert_problem(503, StoreError::STOPPED);
+        let status = bench.get("/system/status").await;
+        let warnings = status.with_code("warnings", StoreError::STOPPED);
+        assert_eq!(warnings.len(), 1, "{}", status.body);
+    }
+
+    /// Row D8a: an alarm row does not decode.
+    #[tokio::test(start_paused = true)]
+    async fn the_status_names_a_row_that_the_findings_cannot_read_once() {
+        let bench = Bench::new().await;
+        bench.spoil(ALARMS.name(), ALARMS.key(&bench.network)).await;
+        bench.start();
+        pass(ms(10)).await;
+        let status = bench.get("/system/status").await;
+        let warnings = status.with_code("warnings", StoreError::CODEC);
+        assert_eq!(warnings.len(), 1, "{}", status.body);
+    }
 }
