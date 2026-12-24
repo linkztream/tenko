@@ -15,7 +15,7 @@ use axum::{
 use tenko_cluster::model::tables::NODES;
 use tenko_core::{
     Action, CodedError, ObjectRef, Revision,
-    dns::{Origin, RrSet, ZoneId},
+    dns::{Origin, RrSet, RrSetKey, ZoneId},
 };
 use tenko_dns::zone::{
     RrSetFilter, ZoneService,
@@ -173,7 +173,7 @@ fn batch_result(outcome: &BatchOutcome) -> Result<RecordBatchResult, ApiError> {
         (status = 401, description = "No valid session or token", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 403, description = "The principal lacks the scope `dns.write`", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 404, description = "No such zone (`dns.zone.not_found`)", body = ProblemDetails, content_type = "application/problem+json"),
-        (status = 409, description = "RRsets conflict (`dns.record.conflict`) or belong to another origin without `take_over` (`dns.record.origin`)", body = ProblemDetails, content_type = "application/problem+json")
+        (status = 409, description = "RRsets conflict (`dns.record.conflict`), belong to another origin without `take_over` (`dns.record.origin`), or an RRset is not at the `expect_revision` of its change (`dns.record.changed`, parameters `scope`, `name` and `type` of the first such change in the request). For `dns.record.changed`: This request wrote nothing. An earlier request with the same `Idempotency-Key` can have made the change: read the RRset.", body = ProblemDetails, content_type = "application/problem+json")
     )
 )]
 pub(super) async fn change_dns_records(
@@ -187,27 +187,38 @@ pub(super) async fn change_dns_records(
     let id = parse_id::<ZoneId>(&id)?;
     app.authorize(&cx.principal, Action::Update, &ObjectRef::from(id))?;
     let service = zones.get()?;
-    let changes: Vec<Change> = body
-        .changes
-        .into_iter()
-        .map(|change| Change {
+    let mut conditions = Vec::new();
+    let mut changes = Vec::with_capacity(body.changes.len());
+    for change in body.changes {
+        let scope = change.scope.unwrap_or_default();
+        if let Some(revision) = change.expect_revision {
+            let key = RrSetKey {
+                zone: id,
+                scope: scope.clone(),
+                name: change.name.clone(),
+                rtype: change.rtype,
+            };
+            conditions.push((key, revision));
+        }
+        changes.push(Change {
             op: match change.op {
                 RecordOp::Set => Op::Set,
                 RecordOp::Add => Op::Add,
                 RecordOp::Remove => Op::Remove,
                 RecordOp::Delete => Op::Delete,
             },
-            scope: change.scope.unwrap_or_default(),
+            scope,
             name: change.name,
             rtype: change.rtype,
             ttl: change.ttl,
             records: change.records,
             take_over: change.take_over.unwrap_or(false),
             origin: Origin::Manual,
-        })
-        .collect();
+        });
+    }
+    let dry_run = query.dry_run.unwrap_or(false);
     let outcome = service
-        .change_records(&cx, id, &changes, query.dry_run.unwrap_or(false))
+        .change_records_if(&cx, id, &changes, &conditions, dry_run)
         .await?;
     Ok(Json(batch_result(&outcome)?).into_response())
 }

@@ -141,6 +141,30 @@ fn invalid(name: &DnsName, rtype: Rtype, reason: &str) -> ZoneError {
     DnsError::record_invalid(name, rtype, reason).into()
 }
 
+/// Refuses when an RRset of `conditions` does not stand at its revision in `view`, and names
+/// the first one ([`Revision::ZERO`]: there is no such RRset).
+fn check_revisions(view: &dyn ReadView, conditions: &[(RrSetKey, Revision)]) -> ZoneResult<()> {
+    for (key, expected) in conditions {
+        let standing = view
+            .get_typed(&RRSETS, key)?
+            .map_or(Revision::ZERO, |(_, revision)| revision);
+        if standing != *expected {
+            return Err(ZoneError::new(
+                codes::RECORD_CHANGED,
+                409,
+                format!(
+                    "{} {} in the scope {} is not at the revision that the change expects",
+                    key.name, key.rtype, key.scope
+                ),
+            )
+            .param("scope", key.scope.as_str())
+            .param("name", key.name.as_str())
+            .param("type", key.rtype.to_string()));
+        }
+    }
+    Ok(())
+}
+
 /// The data of a change, checked: each record of the change's type and valid, without
 /// duplicates.
 fn change_rdata(change: &Change) -> ZoneResult<Vec<Rdata>> {
@@ -811,10 +835,6 @@ impl ZoneService {
     ///
     /// `dns.record.changed` when a condition does not hold, and then nothing is written; else
     /// as [`ZoneService::change_records`].
-    #[expect(
-        unused_variables,
-        reason = "the shape alone: the conditions are not judged yet"
-    )]
     pub async fn change_records_if(
         &self,
         cx: &RequestCtx,
@@ -828,6 +848,7 @@ impl ZoneService {
         if dry_run {
             let view = self.view(None).await?;
             let row = Self::zone(view.as_ref(), zone)?;
+            check_revisions(view.as_ref(), conditions)?;
             let planned = plan(view.as_ref(), &row.zone, changes, cx, limits, max_changes)?;
             return Ok(BatchOutcome {
                 dry_run: true,
@@ -838,7 +859,7 @@ impl ZoneService {
             });
         }
         Ok(self
-            .write_records(cx, zone, &[changes], true, None, None, None)
+            .write_records(cx, zone, &[changes], conditions, true, None, None, None)
             .await?
             .0)
     }
@@ -886,7 +907,7 @@ impl ZoneService {
         fence: Option<u64>,
     ) -> ZoneResult<BatchOutcome> {
         Ok(self
-            .write_records(cx, zone, &[changes], true, None, fence, None)
+            .write_records(cx, zone, &[changes], &[], true, None, fence, None)
             .await?
             .0)
     }
@@ -925,6 +946,7 @@ impl ZoneService {
             cx,
             zone,
             &parts,
+            &[],
             job,
             Some(allows_by_default),
             fence,
@@ -933,11 +955,13 @@ impl ZoneService {
         .await
     }
 
+    #[allow(clippy::too_many_arguments, reason = "the parts of one write")]
     async fn write_records(
         &self,
         cx: &RequestCtx,
         zone: ZoneId,
         parts: &[&[Change]],
+        conditions: &[(RrSetKey, Revision)],
         job: bool,
         dhcp: Option<bool>,
         fence: Option<u64>,
@@ -948,6 +972,7 @@ impl ZoneService {
         let ((diff, before, serials, refused), written) = self
             .execute(cx, |view| {
                 let row = Self::zone(view, zone)?;
+                check_revisions(view, conditions)?;
                 let mut refused = Vec::new();
                 let mut changes = Vec::new();
                 for (index, part) in parts.iter().enumerate() {
@@ -964,6 +989,14 @@ impl ZoneService {
                     changes.extend_from_slice(part);
                 }
                 let mut planned = plan(view, &row.zone, &changes, cx, limits, max_changes)?;
+                if let Some(batch) = planned.batch.as_mut() {
+                    // Every condition, also of an RRset that the batch does not write: only
+                    // the store sees a commit after this view.
+                    for (key, revision) in conditions {
+                        let expect = (*revision != Revision::ZERO).then_some(*revision);
+                        batch.expect_typed(&RRSETS, key, expect);
+                    }
+                }
                 if let Some(epoch) = fence
                     && let Some(batch) = planned.batch.as_mut()
                 {

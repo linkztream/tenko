@@ -142,6 +142,7 @@ The node routes sit beside the node's other routes, as the scan configuration of
 | `dns.record.invalid` | 400 | A record or RRset breaks a rule of its type (`name`, `type`, `reason`) |
 | `dns.record.conflict` | 409 | RRsets of one owner conflict (`name`, `type`, `reason`) |
 | `dns.record.origin` | 409 | The writer may not replace an RRset of another origin |
+| `dns.record.changed` | 409 | An RRset does not stand at the revision that its change expects (`scope`, `name`, `type`); nothing of the batch is written |
 | `dns.zonefile.invalid` | 422 | A zone file does not parse (`line`, `reason`) |
 | `dns.view.not_found`, `dns.view.invalid` | 404, 400 | Views |
 | `dns.view.in_use` | 409 | A view named by a forwarding rule, or a zone or zone scope named by a view (`id`, `by`; WP6.4) |

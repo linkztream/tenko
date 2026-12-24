@@ -41384,7 +41384,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
-            /** @description RRsets conflict (`dns.record.conflict`) or belong to another origin without `take_over` (`dns.record.origin`) */
+            /** @description RRsets conflict (`dns.record.conflict`), belong to another origin without `take_over` (`dns.record.origin`), or an RRset is not at the `expect_revision` of its change (`dns.record.changed`, parameters `scope`, `name` and `type` of the first such change in the request). For `dns.record.changed`: This request wrote nothing. An earlier request with the same `Idempotency-Key` can have made the change: read the RRset. */
             409: {
                 headers: {
                     [name: string]: unknown;

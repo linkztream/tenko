@@ -118,6 +118,10 @@ The answer lists the changed RRsets with `before` and `after` (absent for a new 
 
 Each RRset in the list and in the answer of a batch has its own `revision`: the store revision of its last change. `before` has the one that the batch found and `after` the one of the write; `after` of a dry run has none.
 
+A change can name the revision at which its RRset was read, in `expect_revision`; 0 says that the RRset did not exist. The batch is made only when each such RRset stood at that revision before the batch and still does when the write commits. Otherwise it is refused with 409 `dns.record.changed`, in a dry run too, and also when the change would change nothing. The refusal names the RRset of the first such change in the request (`scope`, `name`, `type`) and not its present revision: read the RRset again. A change without `expect_revision` is made at any revision.
+
+A retry with the same `Idempotency-Key` gets the stored answer of the first request, but only a successful answer is stored. When the first request ended in a timeout, or the server stopped before it stored the answer, its change can have been made all the same, and the retry then gets `dns.record.changed` because of it. The code means: This request wrote nothing. An earlier request with the same `Idempotency-Key` can have made the change: read the RRset.
+
 ```
 tenko dns record add example.test www A 192.0.2.10 --ttl 300 --dry-run
 tenko dns record replace example.test www A 192.0.2.10 192.0.2.11
@@ -143,6 +147,7 @@ POST /api/v1/dns/zones/{id}/records/batch?dry_run=true
 | `dns.record.invalid` | 400 | A record or RRset breaks a rule of its type, an owner outside the zone, the SOA in a batch, no records for `set`/`add`/`remove` |
 | `dns.record.conflict` | 409 | RRsets of one owner conflict (a CNAME beside data, data beside a delegation) |
 | `dns.record.origin` | 409 | An RRset of another origin without `take_over` |
+| `dns.record.changed` | 409 | An RRset is not at the `expect_revision` of its change; nothing of the batch is written |
 | `dns.zone.invalid` | 400 | A zone without data (stub, forward), a scope the zone lacks |
 | `dns.zone.secondary` | 409 | A secondary zone, whose records come from transfers (section 10.7) |
 
