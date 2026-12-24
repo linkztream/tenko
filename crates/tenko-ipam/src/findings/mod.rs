@@ -55,6 +55,14 @@
 //! changed, at most once per `reconcile_refresh_secs`, and once a minute for what ages with
 //! time (ghosts). Health conditions are set with [`FindingsIndex::set_health`] by the status.
 //! The counts are cached until the next change.
+//!
+//! # What cannot be read
+//!
+//! A row that does not decode hides nothing but its own finding, and an index that could not
+//! read everything says so with one finding more, the marker ([`of_unread`]): while a row
+//! does not decode, while the reconciliation view is unread, and after a failed load that
+//! followed a good one ([`FindingsIndex::set_unread`]). What the index had of the unread part
+//! stays listed as it last was. The marker passes every filter except the severity.
 
 mod index;
 pub mod map;
@@ -64,7 +72,9 @@ pub use index::{
     Applied, DEFAULT_LIMIT, FindingPage, FindingQuery, FindingsIndex, MAX_LIMIT, Unread, ViewRead,
     view_input,
 };
-pub use map::{HealthItem, finding_id, of_alarm, of_health, of_job, of_proposal};
+pub use map::{
+    HealthItem, UNREAD_ID, finding_id, of_alarm, of_health, of_job, of_proposal, of_unread,
+};
 pub use model::{
     AreaCounts, Finding, FindingAction, FindingArea, FindingCounts, FindingEvidence, FindingKind,
     FindingLevel, FindingSource, FindingSubject, FindingsConfig, GHOST_REVIEW_AFTER_SECS,
