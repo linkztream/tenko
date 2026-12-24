@@ -362,4 +362,6 @@ async fn get_finding(
 }
 
 #[cfg(test)]
+pub(crate) mod testkit;
+#[cfg(test)]
 mod tests;

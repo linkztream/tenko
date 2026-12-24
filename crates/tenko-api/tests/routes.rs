@@ -1077,6 +1077,43 @@ fn operations_have_a_declared_tag_and_a_summary() {
     }
 }
 
+/// Issue 152, row A1: what the findings routes answer while they cannot answer the findings.
+#[test]
+fn the_findings_operations_name_each_code_of_an_unread_index() {
+    let document = tenko_api::openapi();
+    let unread = [
+        "findings.unavailable",
+        "sys.not_ready",
+        "sys.store.shutting_down",
+        "sys.store.stopped",
+    ];
+    let failed = ["sys.store.storage", "sys.internal"];
+    let mut missing = Vec::new();
+    for (template, one_record) in [
+        ("/findings", None),
+        ("/findings/counts", None),
+        ("/findings/{id}", Some("sys.store.codec")),
+    ] {
+        let item = &document.paths.paths[&format!("{API_BASE}{template}")];
+        let operation = item.get.as_ref().expect("a GET operation");
+        let wanted = unread
+            .map(|code| ("503", code))
+            .into_iter()
+            .chain(failed.map(|code| ("500", code)))
+            .chain(one_record.map(|code| ("500", code)));
+        for (status, code) in wanted {
+            let named = match operation.responses.responses.get(status) {
+                Some(RefOr::T(response)) => response.description.contains(code),
+                _ => false,
+            };
+            if !named {
+                missing.push(format!("{template} {status} {code}"));
+            }
+        }
+    }
+    assert!(missing.is_empty(), "not in the document: {missing:#?}");
+}
+
 #[test]
 fn the_document_has_security_schemes_and_the_problem_schema() {
     let document = tenko_api::openapi();
