@@ -116,6 +116,8 @@ Each change names the `scope` (default `default`), the owner `name`, the `type`,
 
 The answer lists the changed RRsets with `before` and `after` (absent for a new or a deleted RRset). With `dry_run=true` nothing is written; otherwise the answer adds the new `serial` (of the default scope when the batch touched it) and the `revision`. A batch that changes nothing writes nothing and moves no serial.
 
+Each RRset in the list and in the answer of a batch has its own `revision`: the store revision of its last change. `before` has the one that the batch found and `after` the one of the write; `after` of a dry run has none.
+
 ```
 tenko dns record add example.test www A 192.0.2.10 --ttl 300 --dry-run
 tenko dns record replace example.test www A 192.0.2.10 192.0.2.11

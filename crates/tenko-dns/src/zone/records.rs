@@ -102,6 +102,8 @@ pub struct BatchOutcome {
     pub dry_run: bool,
     /// The changed RRsets, by scope, name and type.
     pub diff: Vec<Diff>,
+    /// The revision at which each RRset of the changed owner names stood before the batch.
+    pub before: BTreeMap<RrSetKey, Revision>,
     /// The serial steps, by scope.
     pub serials: Vec<SerialStep>,
     /// The write; none for a dry run or a batch that changes nothing.
@@ -126,9 +128,11 @@ struct Node {
     after: BTreeMap<Rtype, RrSet>,
 }
 
-/// The planned batch: the diff, the serial steps and the write.
+/// The planned batch: the diff, the revisions it was planned from, the serial steps and the
+/// write.
 pub(crate) struct BatchPlan {
     pub(crate) diff: Vec<Diff>,
+    pub(crate) before: BTreeMap<RrSetKey, Revision>,
     pub(crate) serials: Vec<SerialStep>,
     pub(crate) batch: Option<WriteBatch>,
 }
@@ -247,10 +251,12 @@ pub(crate) fn plan(
     max_changes: usize,
 ) -> ZoneResult<BatchPlan> {
     let mut batch = WriteBatch::for_request(cx);
-    let (diff, serials) = stage_zone(view, zone, changes, cx, limits, max_changes, &mut batch)?;
+    let (diff, serials, before) =
+        stage_zone(view, zone, changes, cx, limits, max_changes, &mut batch)?;
     let batch = (!diff.is_empty()).then_some(batch);
     Ok(BatchPlan {
         diff,
+        before,
         serials,
         batch,
     })
@@ -267,7 +273,7 @@ fn stage_zone(
     limits: JournalLimits,
     max_changes: usize,
     batch: &mut WriteBatch,
-) -> ZoneResult<(Vec<Diff>, Vec<SerialStep>)> {
+) -> ZoneResult<Staged> {
     if journal::appended_scopes(batch)
         .iter()
         .any(|(id, _)| *id == zone.id)
@@ -281,6 +287,10 @@ fn stage_zone(
     let checked = check(view, zone, changes, cx, max_changes)?;
     stage(view, zone, changes, cx, limits, checked, batch)
 }
+
+/// What [`stage`] put into a batch: the diff, the serial steps, and the revisions of the
+/// RRsets that [`check`] read.
+type Staged = (Vec<Diff>, Vec<SerialStep>, BTreeMap<RrSetKey, Revision>);
 
 /// What [`check`] found: the diff, the revisions of the RRsets it read, and the RRsets
 /// taken over.
@@ -564,14 +574,14 @@ fn stage(
     limits: JournalLimits,
     checked: Checked,
     batch: &mut WriteBatch,
-) -> ZoneResult<(Vec<Diff>, Vec<SerialStep>)> {
+) -> ZoneResult<Staged> {
     let Checked {
         diff,
         before,
         taken_over,
     } = checked;
     if diff.is_empty() {
-        return Ok((diff, Vec::new()));
+        return Ok((diff, Vec::new(), before));
     }
     let stamp = Stamp::new(cx.now, cx.principal.clone());
     for item in &diff {
@@ -602,7 +612,7 @@ fn stage(
         draft = draft.with_context("take_over", taken_over.join(", "));
     }
     batch.audit(draft);
-    Ok((diff, serials))
+    Ok((diff, serials, before))
 }
 
 /// Plans `changes` against `view` as a batch would, the serial step, the stored rows and the
@@ -822,6 +832,7 @@ impl ZoneService {
             return Ok(BatchOutcome {
                 dry_run: true,
                 diff: planned.diff,
+                before: planned.before,
                 serials: planned.serials,
                 written: None,
             });
@@ -854,7 +865,9 @@ impl ZoneService {
     ) -> ZoneResult<(Vec<Diff>, Vec<SerialStep>)> {
         let row = Self::zone(view, zone)?;
         let (limits, max_changes) = (self.config.journal, self.config.max_changes);
-        stage_zone(view, &row.zone, changes, cx, limits, max_changes, batch)
+        let (diff, serials, _) =
+            stage_zone(view, &row.zone, changes, cx, limits, max_changes, batch)?;
+        Ok((diff, serials))
     }
 
     /// [`ZoneService::change_records`] for a leader service: with `fence`, the batch commits
@@ -932,7 +945,7 @@ impl ZoneService {
     ) -> ZoneResult<(BatchOutcome, Vec<(usize, ZoneError)>)> {
         let limits = self.config.journal;
         let max_changes = self.config.max_changes;
-        let ((diff, serials, refused), written) = self
+        let ((diff, before, serials, refused), written) = self
             .execute(cx, |view| {
                 let row = Self::zone(view, zone)?;
                 let mut refused = Vec::new();
@@ -961,7 +974,7 @@ impl ZoneService {
                     let positions: Vec<usize> = refused.iter().map(|(at, _)| *at).collect();
                     record(view, &positions, batch)?;
                 }
-                let result = (planned.diff, planned.serials, refused);
+                let result = (planned.diff, planned.before, planned.serials, refused);
                 Ok(match planned.batch {
                     Some(batch) => Planned {
                         result,
@@ -983,6 +996,7 @@ impl ZoneService {
         let outcome = BatchOutcome {
             dry_run: false,
             diff,
+            before,
             serials,
             written,
         };

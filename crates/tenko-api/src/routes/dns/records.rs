@@ -14,7 +14,7 @@ use axum::{
 };
 use tenko_cluster::model::tables::NODES;
 use tenko_core::{
-    Action, CodedError, ObjectRef,
+    Action, CodedError, ObjectRef, Revision,
     dns::{Origin, RrSet, ZoneId},
 };
 use tenko_dns::zone::{
@@ -42,8 +42,8 @@ use crate::{
     state::AppState,
 };
 
-/// The item of a stored RRset.
-pub(crate) fn rrset_item(rrset: &RrSet) -> Result<RrSetItem, ApiError> {
+/// The item of an RRset, with the revision it stands at when it is stored.
+pub(crate) fn rrset_item(rrset: &RrSet, revision: Option<Revision>) -> Result<RrSetItem, ApiError> {
     Ok(RrSetItem {
         scope: rrset.scope.clone(),
         name: rrset.name.clone(),
@@ -53,7 +53,7 @@ pub(crate) fn rrset_item(rrset: &RrSet) -> Result<RrSetItem, ApiError> {
         origin: rrset.origin,
         key: rrset.key.clone(),
         updated: rrset.updated.clone(),
-        revision: None,
+        revision,
     })
 }
 
@@ -124,7 +124,7 @@ pub(super) async fn list_dns_records(
     let (rows, next) = ZoneService::rrsets(view.as_ref(), &zone, &filter, after.as_deref(), limit)?;
     let items = rows
         .iter()
-        .map(|(rrset, _)| rrset_item(rrset))
+        .map(|(rrset, revision)| rrset_item(rrset, Some(*revision)))
         .collect::<Result<Vec<_>, _>>()?;
     let next = next.map(|key| encode_key_cursor(cursor_scope, &key));
     Ok(Json(Page::new(items, next, view.revision())).into_response())
@@ -132,16 +132,21 @@ pub(super) async fn list_dns_records(
 
 fn batch_result(outcome: &BatchOutcome) -> Result<RecordBatchResult, ApiError> {
     let serial = outcome.serial();
+    let revision = outcome.written.as_ref().map(|written| written.revision);
     let changes = outcome
         .diff
         .iter()
         .map(|diff| {
+            let before = outcome.before.get(&diff.key).copied();
+            let item = |rrset: Option<&RrSet>, revision| {
+                rrset.map(|rrset| rrset_item(rrset, revision)).transpose()
+            };
             Ok(RecordDiff {
                 scope: diff.key.scope.clone(),
                 name: diff.key.name.clone(),
                 rtype: diff.key.rtype,
-                before: diff.before.as_ref().map(rrset_item).transpose()?,
-                after: diff.after.as_ref().map(rrset_item).transpose()?,
+                before: item(diff.before.as_ref(), before)?,
+                after: item(diff.after.as_ref(), revision)?,
             })
         })
         .collect::<Result<Vec<_>, ApiError>>()?;
@@ -149,7 +154,7 @@ fn batch_result(outcome: &BatchOutcome) -> Result<RecordBatchResult, ApiError> {
         dry_run: outcome.dry_run,
         changes,
         serial,
-        revision: outcome.written.as_ref().map(|written| written.revision),
+        revision,
     })
 }
 
