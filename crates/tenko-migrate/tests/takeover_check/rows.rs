@@ -32,6 +32,12 @@ use tenko_core::{
     ipam::{Range, RangeRole},
     ir::{LossEntry, dhcp::IrRange},
 };
+use tenko_dhcp::config::{
+    ConfigService,
+    classes::{NewPolicy, PolicyChange},
+    effective::{ClientFacts, ImageMatcher},
+    options::OptionInput,
+};
 use tenko_ipam::tables::{PREFIX_RANGES, RANGES};
 
 use super::*;
@@ -287,6 +293,20 @@ impl Lab {
             batch.put_typed(&POLICIES, &id, &policy).expect("policy");
         })
         .await;
+    }
+
+    /// Option 6 as the client with the MAC address `k` gets it in the scope.
+    async fn dns_server_of(&self, k: u8) -> Vec<u8> {
+        let view = self.view().await;
+        let client = ClientFacts {
+            mac: Some([0, 0, 0x5e, 0, 0x53, k]),
+            ..ClientFacts::default()
+        };
+        let given =
+            ConfigService::effective_options(view.as_ref(), self.scope, &client, &ImageMatcher);
+        let options = given.expect("the options").options;
+        let found = options.into_iter().find(|option| option.value.code == 6);
+        found.expect("option 6").value.data.0
     }
 
     /// Tenko's own definition of the option `code`.
@@ -1309,6 +1329,77 @@ async fn only_the_scopes_own_policy_passes_with_a_policy_loss() {
             lab.policy(server, None, false, &action).await;
             lab.check().await.expect("both switched off");
         }
+    }
+}
+
+/// Row 7: a person made a policy of Windows on Tenko's server level, with a range. Windows has
+/// it on its server level, or on this scope alone. The act, carried out with the calls' own
+/// code, ends the refusal, and the client of the policy keeps the DNS server it had from it.
+#[tokio::test]
+async fn the_act_for_a_policy_of_the_server_keeps_it_for_this_scope() {
+    let range = Some(AddressRange {
+        first: at(150),
+        last: at(160),
+    });
+    // A policy of Windows has a range on a scope only.
+    for (column, own_range) in [("policy:Printers", None), ("192.0.2.0:Printers", range)] {
+        let lab = with_dns_server().await;
+        lab.push(3, |snapshot| {
+            snapshot.dhcp.scopes[0].options = windows(&[(6, 5)]);
+            snapshot.losses.entries.push(loss(losses::POLICY, column));
+        })
+        .await;
+        lab.acknowledge(lab.mirror).await;
+        let config = ConfigService::with_direct_jobs(lab.env.store.clone());
+        // POST /dhcp/policies, then PUT /dhcp/option-sets/policy:{id}.
+        let printers = async |scope, range| {
+            let new = NewPolicy {
+                name: "printers".to_owned(),
+                scope,
+                order: None,
+                enabled: None,
+                condition: Condition {
+                    join: Join::And,
+                    terms: vec![Term::Match(Match::Mac {
+                        pattern: mac_pattern(0x31),
+                    })],
+                },
+                action: PolicyAction {
+                    range,
+                    ..PolicyAction::default()
+                },
+                description: None,
+            };
+            let (policy, _) = config.create_policy(&lab.admin, new).await.expect("made");
+            let options = vec![OptionInput {
+                space: OptionSpace::dhcp4(),
+                code: 6,
+                data: Some(vec![192, 0, 2, 7]),
+                typed: None,
+            }];
+            let owner = OptionOwner::Policy(policy.id);
+            let set = config.set_option_set(&lab.admin, owner, options, None, false);
+            set.await.expect("its options");
+            policy.id
+        };
+        let server = printers(None, range).await;
+        by_hand(lab.check().await, &["server:policy:printers"]);
+        assert_eq!(lab.dns_server_of(0x31).await, [192, 0, 2, 7], "{column}");
+
+        printers(Some(lab.scope), own_range).await;
+        // The server's still counts here.
+        by_hand(lab.check().await, &["server:policy:printers"]);
+        let off = PolicyChange {
+            enabled: Some(false),
+            ..PolicyChange::default()
+        };
+        let off = config.update_policy(&lab.admin, server, off, None).await;
+        off.expect("switched off");
+
+        let result = lab.check().await;
+        result.unwrap_or_else(|error| panic!("{column}: {error:?}"));
+        assert_eq!(lab.dns_server_of(0x31).await, [192, 0, 2, 7], "{column}");
+        assert_eq!(lab.dns_server_of(0x32).await, [192, 0, 2, 5], "{column}");
     }
 }
 

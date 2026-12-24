@@ -573,7 +573,7 @@ fn act(item: &Unlike) -> String {
             "`pool` is an address range of the scope (PATCH /ranges/{id} with `first` and `last`, DELETE /ranges/{id} for one too many, POST /prefixes/{prefix}/ranges for one too few) and `exclusion` one it leaves out (POST /dhcp/scopes/{prefix}/exclusions, DELETE /dhcp/scopes/{prefix}/exclusions/{id}): make them Windows' ones"
         }
         Unlike::Policy(_) | Unlike::ServerPolicy(_) => {
-            "`policy:<name>` is a policy of Tenko's scope and `server:policy:<name>` one of the server that serves clients otherwise than Windows does. One of the server counts on every scope: first give each other scope that needs it a policy of its own (POST /dhcp/policies). Then switch it off (PATCH /dhcp/policies/{id} with `enabled` false)"
+            "`policy:<name>` is a policy of Tenko's scope and `server:policy:<name>` one of the server that serves clients otherwise than Windows does, or that Tenko cannot compare with a policy of Windows. One of the server counts on every scope: first give each scope that needs it a policy of its own with its options, this one too where Windows has such a policy for it (POST /dhcp/policies, then PUT /dhcp/option-sets/policy:{id} with the whole set). Then switch it off (PATCH /dhcp/policies/{id} with `enabled` false)"
         }
         Unlike::PoolOption(_) => {
             "`pool:6` is option 6 of a pool, a level Windows does not have: empty the pool's whole set (PUT /dhcp/option-sets/pool:{range} with no `values`). A value Windows gives belongs on the scope"
@@ -1072,7 +1072,11 @@ mod tests {
             Unlike::Policy(_) | Unlike::ServerPolicy(_) => (
                 Tenko,
                 &[
-                    "first give each other scope that needs it a policy of its own",
+                    "or that Tenko cannot compare with a policy of Windows",
+                    // Without its options, or without this scope, a client loses what the
+                    // policy gives it.
+                    "first give each scope that needs it a policy of its own with its options, this one too where Windows has such a policy for it",
+                    "PUT /dhcp/option-sets/policy:{id}",
                     "with `enabled` false",
                 ],
             ),
