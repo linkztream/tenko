@@ -4282,10 +4282,11 @@ function Get-TkWindowPage {
     $lines.Add('   Windows: Get-NetUDPEndpoint -LocalPort 67 -ErrorAction SilentlyContinue prints nothing.')
     $lines.Add('   No login or no proof, no B2: power the node off and disconnect its network.')
     $lines.Add("B2 Windows on. PowerShell as administrator on each server. -IPAddress is the server's own.")
-    $lines.Add('   Only where Get-Service DHCPServer shows Stopped:')
+    $lines.Add('   Each:  Set-Service DHCPServer -StartupType Automatic; Start-Service DHCPServer')
     foreach ($server in $servers) { foreach ($line in @(Format-TkPageCommand $label[$server.name] "Add-DhcpServerInDC -DnsName $($server.name) -IPAddress $($server.address)")) { $lines.Add($line) } }
-    $lines.Add('     (Add-DhcpServerInDC needs an Enterprise Admin.)')
-    $lines.Add('     Then:  Set-Service DHCPServer -StartupType Automatic; Start-Service DHCPServer')
+    $lines.Add('     (Needs an Enterprise Admin; "already authorized" is fine. None there: call, go on.)')
+    # A server that runs unauthorized takes its authorization up at its restart (measured), whatever state it was found in.
+    $lines.Add('   Each:  repadmin /syncall /AdeP on a domain controller, then Restart-Service DHCPServer')
     $lines.Add('   Each:  Set-DhcpServerSetting -ConflictDetectionAttempts 2')
     foreach ($server in $servers) {
         # One line per interface: -InterfaceAlias takes one name.

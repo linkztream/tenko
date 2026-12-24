@@ -358,10 +358,10 @@ B1 Stop Tenko's DHCP, for EVERY network on <node>. Call first. No answer: go on
    Windows: Get-NetUDPEndpoint -LocalPort 67 -ErrorAction SilentlyContinue prints nothing.
    No login or no proof, no B2: power the node off and disconnect its network.
 B2 Windows on. PowerShell as administrator on each server. -IPAddress is the server's own.
-   Only where Get-Service DHCPServer shows Stopped:
+   Each:  Set-Service DHCPServer -StartupType Automatic; Start-Service DHCPServer
      <SERVER>: Add-DhcpServerInDC -DnsName <server> -IPAddress <server's address>
-     (Add-DhcpServerInDC needs an Enterprise Admin.)
-     Then:  Set-Service DHCPServer -StartupType Automatic; Start-Service DHCPServer
+     (Needs an Enterprise Admin; "already authorized" is fine. None there: call, go on.)
+   Each:  repadmin /syncall /AdeP on a domain controller, then Restart-Service DHCPServer
    Each:  Set-DhcpServerSetting -ConflictDetectionAttempts 2
    <SERVER>: Set-DhcpServerv4Binding -InterfaceAlias '<interface>' -BindingState $true
    Proof on each: Get-DhcpServerv4Binding shows True for these names. An error: call now.

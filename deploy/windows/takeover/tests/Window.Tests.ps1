@@ -209,12 +209,27 @@ Describe 'The page of the DHCP window' {
         }
     }
 
-    It 'has in B1 the text that the form in README.md has' {
-        $form = @(Get-Content -LiteralPath (Join-Path (Join-Path $PSScriptRoot '..') 'README.md')) -replace '<node''s host name>', 'tenko1.example.test' -replace '<node>', 'tenko1'
+    It 'restarts the DHCP service on each server after every authorization and before the bindings, whatever state the service is in' {
+        $text = (@(Get-TkWindowPage -State (Get-PageState -Servers 2) -Stamp '20261216T220512Z') -join ' ') -replace '\s+', ' '
+        $b2 = $text.Substring($text.IndexOf('B2 Windows'), $text.IndexOf('B3 A client') - $text.IndexOf('B2 Windows'))
+        # A server that runs without its authorization logs 1046 until its restart, also once it is authorized.
+        $at = -1
+        foreach ($part in @('Each: Set-Service DHCPServer -StartupType Automatic; Start-Service DHCPServer', 'DHCP1: Add-DhcpServerInDC', 'DHCP2: Add-DhcpServerInDC', 'Each: repadmin /syncall /AdeP',
+                'Restart-Service DHCPServer', 'Set-DhcpServerSetting -ConflictDetectionAttempts 2', 'DHCP1: Set-DhcpServerv4Binding', 'DHCP2: Set-DhcpServerv4Binding', 'Proof on each')) {
+            $next = $b2.IndexOf($part, $at + 1, [System.StringComparison]::Ordinal)
+            $next | Should -BeGreaterThan $at -Because "B2 says '$part', in this order"
+            $at = $next
+        }
+        $b2 | Should -Not -Match 'Only where' -Because 'a running server can lack its authorization too'
+    }
+
+    It 'has in B1 and B2 the text that the form in README.md has' {
+        $form = @(Get-Content -LiteralPath (Join-Path (Join-Path $PSScriptRoot '..') 'README.md')) -replace '<node''s host name>', 'tenko1.example.test' -replace '<node>', 'tenko1' `
+            -creplace '<SERVER>', 'DHCP1' -creplace '<server''s address>', '192.0.2.11' -creplace '<server>', 'dhcp1.example.test' -creplace '<interface>', 'LAN-A'
         $page = @(Get-TkWindowPage -State (Get-PageState) -Stamp '20261216T220512Z')
-        $b1 = @($form, $page | ForEach-Object { [regex]::Match(($_ -join "`n"), '(?ms)^B1 Stop.*?(?=^B2 Windows)').Value })
-        $b1[0] | Should -Not -BeNullOrEmpty
-        $b1[1] | Should -BeExactly $b1[0]
+        $b = @($form, $page | ForEach-Object { [regex]::Match(($_ -join "`n"), '(?ms)^B1 Stop.*?^B2 Windows.*?(?=^B3 A client)').Value })
+        $b[0] | Should -Not -BeNullOrEmpty
+        $b[1] | Should -BeExactly $b[0]
     }
 
     It 'keeps its width with a node name of 15 characters, whatever machine runs the script' {

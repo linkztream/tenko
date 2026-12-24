@@ -586,7 +586,7 @@ Describe 'The restore list and the page' {
         foreach ($line in $commands) { $line | Should -Not -Match 'on-call|555-0100' }
     }
 
-    It 'puts part A before part B, B1''s proof by the port before B2''s first binding, and the label sentence' {
+    It 'puts part A before part B, B1''s proof by the port before B2''s first binding, the restart of the DHCP service between the authorizations and the bindings, and the label sentence' {
         $run = Invoke-WindowRun
         $run.Exit | Should -Be 3 -Because $run.Text
         $lines = @(Get-PageLine)
@@ -598,6 +598,11 @@ Describe 'The restore list and the page' {
         $bind = [array]::IndexOf($lines, @($lines | Where-Object { $_ -match 'Set-DhcpServerv4Binding' })[0])
         $proof | Should -BeGreaterThan $b
         $bind | Should -BeGreaterThan $proof
+        # Measured: a running server that is authorized again serves nobody until its restart.
+        $restart = @(0..($lines.Count - 1) | Where-Object { $lines[$_] -match 'Restart-Service DHCPServer' })
+        $restart.Count | Should -Be 1 -Because 'B2 restarts the DHCP service'
+        $restart[0] | Should -BeGreaterThan ([array]::IndexOf($lines, @($lines | Where-Object { $_ -match 'Add-DhcpServerInDC -DnsName dc2' })[0]))
+        $bind | Should -BeGreaterThan $restart[0]
         (($lines -join ' ') -replace '\s+', ' ') | Should -Match 'ONLY with its network disconnected'
     }
 
