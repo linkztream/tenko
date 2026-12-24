@@ -256,6 +256,9 @@ async fn an_option_15_that_is_no_domain_name_is_refused() {
         let detail = not_primary(lab.check().await, FORWARD);
         assert!(detail.contains("missing"), "{detail}");
         assert!(detail.contains(WORDS), "{detail}");
+        let act = "correct it in Windows, on both partners, and in Tenko";
+        assert!(detail.contains(act), "{detail}");
+        assert!(detail.contains("wait for the push, then in"), "{detail}");
         assert!(detail.ends_with(BY_HAND), "{detail}");
         lab.put_scope(|_| {}).await;
         lab.check().await.expect("a forward zone that stands");
@@ -281,6 +284,17 @@ async fn the_differences_come_before_the_zones_and_the_forward_zone_first() {
     assert_eq!(verdict(lab.check().await), Some(differs("scope:42")));
     lab.domain(None).await;
     not_primary(lab.check().await, FORWARD);
+    // Both zones in one text, the forward one first: of an act by hand and a new run, the
+    // later one ends it.
+    lab.push(2, naming(Some(OTHER), true)).await;
+    lab.domain(Some(OTHER)).await;
+    lab.put_scope(unnamed).await;
+    let detail = not_primary(lab.check().await, OTHER);
+    assert!(detail.contains("let it take DHCP updates"), "{detail}");
+    assert!(detail.contains(REVERSE), "{detail}");
+    assert!(detail.ends_with(NEW_RUN), "{detail}");
+    lab.push(3, |_| {}).await;
+    lab.domain(None).await;
     lab.put_scope(|_| {}).await;
     not_primary(lab.check().await, REVERSE);
 }

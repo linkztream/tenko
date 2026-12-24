@@ -170,7 +170,7 @@ enum Way {
 fn unready(code: &'static str, what: &str, way: Way, params: &[(&str, String)]) -> MirrorError {
     let end = match way {
         Way::Hand => {
-            "The script cancels this window's jobs (by hand: cancel them). Do this, start the window again on the run's page, then run the script again."
+            "The script cancels this window's jobs (by hand: cancel them). Do this, start the window again on the run's page (by hand: POST /migrate/runs/{id}/window), then run the script again."
         }
         // -Reverse leaves a scope that a person touched, only an open run removes it, and the
         // next prepare refuses a network that has one.
@@ -462,8 +462,7 @@ fn reservations(diff: &ScopeDiff, push: &Snapshot) -> Result<(), MirrorError> {
     } else {
         let (changed, new): (Vec<&DiffRow>, Vec<&DiffRow>) =
             (shown.iter()).partition(|row| row.action == DiffAction::Update);
-        let new_act = format!("their rows in the scope's diff hold the client's key; {RESERVE}");
-        let acts = [(new, &*new_act), (changed, CHANGED)].into_iter();
+        let acts = [(new, RESERVE), (changed, CHANGED)].into_iter();
         let acts = acts.filter(|(rows, _)| !rows.is_empty());
         let acts: Vec<String> = acts
             .map(|(rows, act)| format!("{}: {act}", items(&rows)))
@@ -513,11 +512,11 @@ fn decided(row: &DiffRow) -> String {
 }
 
 /// What writes a reservation by hand.
-const RESERVE: &str = "make a host with this MAC address and reserve the address for it (POST /hosts with `mode` reserved, then POST /addresses on its interface)";
+const RESERVE: &str = "make a host with the client's MAC address, which the row in the scope's diff holds (its `windows-key`), and reserve the address for it (POST /hosts with `mode` reserved, then POST /addresses on its interface)";
 
 /// What settles a reservation by hand whose client or address Windows changed after the
 /// prepare. IPAM refuses to delete a host that still holds an address.
-const CHANGED: &str = "the run's host, which the row in the scope's diff names, is not as Windows has it now. Where that host does not have the address, create the address on that host's interface (POST /addresses) and delete the one it had in this network; where it has the address, delete the address and that host, then make a host with this MAC address and reserve the address for it";
+const CHANGED: &str = "the run's host, which the row in the scope's diff names, is not as Windows has it now. Where that host does not have the address, create the address on that host's interface (POST /addresses) and delete the one it had in this network; where it has the address, delete the address and that host, then make a host with the client's MAC address, which the row in the scope's diff holds (its `windows-key`), and reserve the address for it";
 
 /// Where the setting an item names is, and the act that sets it right (paths under `/api/v1`).
 fn act(item: &Unlike) -> &'static str {
@@ -672,7 +671,7 @@ impl Closed {
             let act = "switch the reverse names off in Windows, on both partners, wait for the push, then in Tenko (PATCH /dhcp/scopes/{prefix} with the whole `ddns`, `reverse` false): no reverse names are then written for its clients. Or, when this zone is wider than the scope's network, make a primary reverse zone of that network in Tenko that takes DHCP updates (POST /dns/zones): Tenko then answers every name in it itself";
             (act.to_owned(), Way::Hand)
         } else {
-            let act = "copy it from Windows as a secondary zone, make it primary, let Windows' DNS servers take it from Tenko and set it as the scope's `forward_zone`";
+            let act = "copy it from Windows as a secondary zone, make it primary, let Windows' DNS servers take it from Tenko, let it take DHCP updates (PATCH /dns/zones/{id} with its whole `update`, `dhcp` true) and set it as the scope's `forward_zone`";
             let act =
                 format!("{act}; or, also when Windows has no zone of that name, {UPDATES_OFF}");
             (act, Way::Hand)
@@ -1106,10 +1105,14 @@ mod tests {
             "an object of IPAM is set right in Tenko",
             "delete the other interface or take the key",
             "this run prepares nothing more",
-            "make a host with this MAC address and reserve the address for it",
+            "make a host with the client's MAC address, which the row in the scope's diff holds",
         ];
-        let host: Phrases = &["make a host with this MAC address and reserve the address for it"];
-        let address: Phrases = &["create the address on that host's interface"];
+        let host: Phrases =
+            &["make a host with the client's MAC address, which the row in the scope's diff holds"];
+        let address: Phrases = &[
+            "create the address on that host's interface",
+            "make a host with the client's MAC address, which the row in the scope's diff holds",
+        ];
         let alike: Phrases = &["make them alike", "overwrites the other server's settings"];
         let class: Phrases = &["after the takeover"];
         let define: Phrases = &["POST /dhcp/option-defs"];
@@ -1195,7 +1198,11 @@ mod tests {
                 "another forward zone",
                 gone(&plan, &other),
                 Either,
-                &["also when Windows has no zone of that name"],
+                &[
+                    "let it take DHCP updates",
+                    "also when Windows has no zone of that name",
+                    "wait for the push, then in Tenko",
+                ],
             ),
             (
                 "another reverse zone",
