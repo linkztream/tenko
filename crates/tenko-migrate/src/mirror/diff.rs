@@ -205,7 +205,8 @@ enum Alike {
     No,
     /// The text cannot be read, or Tenko cannot hold it: no value a person sets there would
     /// read equal, so one that is set passes, and a person checks it by eye. One from above the
-    /// scope was set for others, and does not pass.
+    /// scope, or above the reservation whose own value it is, was set for others and does not
+    /// pass.
     Unread,
 }
 
@@ -411,6 +412,8 @@ struct Answers<'a> {
     kinds: &'a Kinds<'a>,
     /// The source's plain options, the most specific level's per code.
     source: BTreeMap<u16, &'a [String]>,
+    /// The source's options of the reservation itself; none for the scope's answers.
+    reserved: &'a [IrOption],
     /// Tenko's levels as the engine reads them; no pool or policy level (each has a rule of
     /// its own).
     levels: Levels<'a>,
@@ -457,17 +460,24 @@ impl<'a> Answers<'a> {
 
     /// The level that settles `code` whatever rows it has: that of a vendor value, which some
     /// clients get as 43 and Windows gives nobody; or this client's own, for a value that
-    /// cannot be read and that Tenko's server or shared network gives.
+    /// cannot be read and that Tenko gives from above: from its server or shared network, or
+    /// from its scope for a value of the reservation itself.
     fn settled_at(&self, code: u16) -> Option<&str> {
         if code == 43
             && let Some(level) = self.vendor()
         {
             return Some(level);
         }
-        let above = matches!(self.holder(&[code]), Some("server" | "shared_network"));
         let ours = self.levels.lookup(u8::try_from(code).ok()?)?;
-        let (own, source) = self.given(code).filter(|_| above)?;
-        let unread = self.kinds.compare(own, source, ours) == Alike::Unread;
+        let (own, source) = self.given(code)?;
+        let above = match self.holder(&[code]) {
+            Some("server" | "shared_network") => true,
+            Some("scope") => {
+                (self.reserved.iter()).any(|option| plain(option) && option.code == own)
+            }
+            _ => false,
+        };
+        let unread = above && self.kinds.compare(own, source, ours) == Alike::Unread;
         unread.then_some(&*self.sets[0].0)
     }
 
@@ -970,6 +980,7 @@ pub(super) fn diff_with(
         let mut answers = Answers {
             kinds: &kinds,
             source: BTreeMap::new(),
+            reserved: &[],
             levels: Levels {
                 scope,
                 pool: None,
@@ -1047,6 +1058,7 @@ pub(super) fn diff_with(
         if !reservation.options.is_empty() || !host.is_empty() {
             let mut answers = answers.clone();
             answers.source(&reservation.options);
+            answers.reserved = &reservation.options;
             answers.levels.host = Some(host);
             answers.sets.insert(0, (item, host));
             let mut codes: BTreeSet<u16> = (reservation.options.iter().map(|option| option.code))
