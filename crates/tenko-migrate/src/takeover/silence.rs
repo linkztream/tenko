@@ -15,7 +15,7 @@
 //! | silence | a note over [`tenko_jobs::MAX_NOTE_BYTES`] bytes or with a hidden character | `sys.invalid_request` (400) |
 //! | both | an empty window; no notice, a row not `silencing`, a deadline unset | `migrate.takeover.state` |
 //! | silence | the two newest pushes of a window mirror are no evidence | `migrate.takeover.no_final_push` |
-//! | silence | an absent lease ending after [`ABSENT_GRACE_SECS`]; a new skip in the delta | `migrate.takeover.absent`, `migrate.takeover.skips` |
+//! | silence | an absent lease ending after [`ABSENT_GRACE_SECS`]; a new skip in the delta, but for a client's lease at an address Tenko leases to nobody (`outside_pool`) where the job wrote no row | `migrate.takeover.absent`, `migrate.takeover.skips` |
 //! | silence | a scope, zone or row changed since step 1 or the notice | `migrate.takeover.state` (`changed`) |
 
 #![allow(clippy::result_large_err, reason = "the coded error a route answers")]
@@ -40,7 +40,7 @@ use tenko_core::{
     ipam::Stamp,
     ir::dhcp::{IrBinding, IrLeaseState},
     migrate::{
-        Takeover, TakeoverId, TakeoverPartner, TakeoverState,
+        SkippedItem, Takeover, TakeoverId, TakeoverPartner, TakeoverState,
         audit::{TAKEOVER_NOTICE, TAKEOVER_SILENCE},
         codes, mirror_object,
         plan::TakeoverPlan,
@@ -983,12 +983,18 @@ impl Silence {
         for ((member, (prepared, checked, adopted)), deadline) in
             members.iter().zip(planned).zip(deadlines)
         {
+            let own = prepared.own();
             let pass = (prepared.apply(None, (&fence, deadline)).await)
                 .map_err(|error| error.to_coded_error())?;
-            let new = pass
-                .skipped
-                .iter()
-                .filter(|item| !adopted.skipped.contains(&item.item));
+            // Windows gave a client an address that IPAM held all along: nobody changed anything,
+            // and a refusal would leave the network without a server and mend nothing. The counts
+            // and the chunk's audit hold the skip.
+            let harmless = |item: &SkippedItem| {
+                item.code == codes::skip::OUTSIDE_POOL
+                    && (item.item.parse()).is_ok_and(|address| !own.contains(&address))
+            };
+            let new = (pass.skipped.iter())
+                .filter(|item| !adopted.skipped.contains(&item.item) && !harmless(item));
             skips.extend(new.map(|item| format!("{}={}", item.item, item.code)));
             commits.push((member, checked, pass.counts));
         }

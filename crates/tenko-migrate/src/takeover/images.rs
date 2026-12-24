@@ -300,6 +300,11 @@ impl Prepared {
         Ok(out)
     }
 
+    /// The addresses the job wrote a lease row at.
+    pub fn own(&self) -> BTreeSet<Ipv4Addr> {
+        self.pass.own.clone()
+    }
+
     /// Writes the planned pass in chunks ([`adopt_pass`]).
     ///
     /// # Errors
