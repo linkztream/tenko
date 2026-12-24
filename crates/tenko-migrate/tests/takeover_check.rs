@@ -1178,7 +1178,7 @@ async fn an_unwritten_reservation_refusal_is_bounded_and_says_what_to_do() {
     assert_eq!(error.params["count"], "22");
     assert_eq!(error.params["item"], first.join(","));
     let detail = &error.detail;
-    let act = "make a host with this MAC address and reserve the address for it";
+    let act = "make a host with the client's MAC address, which the row in the scope's diff holds";
     assert!(detail.contains(act), "{detail}");
     assert!(detail.contains("192.0.2.29"), "the twentieth: {detail}");
     assert!(!detail.contains("192.0.2.30"), "no more: {detail}");

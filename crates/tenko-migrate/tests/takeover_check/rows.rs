@@ -37,7 +37,7 @@ use tenko_ipam::tables::{PREFIX_RANGES, RANGES};
 use super::*;
 
 /// How a refusal ends that a person can clear while the run's window stays.
-pub(super) const BY_HAND: &str = "The script cancels this window's jobs (by hand: cancel them). Do this, start the window again on the run's page, then run the script again.";
+pub(super) const BY_HAND: &str = "The script cancels this window's jobs (by hand: cancel them). Do this, start the window again on the run's page (by hand: POST /migrate/runs/{id}/window), then run the script again.";
 
 /// How a refusal ends that only a new run clears.
 pub(super) const NEW_RUN: &str = "Run the script with -Reverse to the run's start, remove each scope that the script says Tenko keeps, have a person close the run, then start a new one.";
@@ -1647,7 +1647,7 @@ async fn a_new_a_changed_and_a_renamed_reservation_are_told_apart() {
     .await;
     let detail = by_hand(lab.check().await, &["192.0.2.11", "192.0.2.12"]);
     for act in [
-        "192.0.2.11: their rows in the scope's diff hold the client's key; make a host",
+        "192.0.2.11: make a host with the client's MAC address, which the row in the scope's diff holds",
         "192.0.2.12: the run's host",
     ] {
         assert!(detail.contains(act), "{act}: {detail}");
@@ -1732,7 +1732,9 @@ async fn an_unwritten_reservation_says_who_writes_it() {
     lab.push(2, reserving(&[(10, 1)])).await;
     let detail = by_hand(lab.check().await, &["192.0.2.10"]);
     assert!(
-        detail.contains("make a host with this MAC address and reserve the address for it"),
+        detail.contains(
+            "make a host with the client's MAC address, which the row in the scope's diff holds"
+        ),
         "{detail}"
     );
     let person = lab.admin.principal.clone();
