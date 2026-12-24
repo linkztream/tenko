@@ -579,7 +579,7 @@ fn act(item: &Unlike) -> String {
             "`policy:<name>` is a policy of Tenko's scope that is switched on. The push does not say what Windows' policies give, so Tenko cannot compare it with them, and none may count on a network while it is taken over. A policy that is off keeps its settings, and you can switch it on again after the commit. Switch it off (PATCH /dhcp/policies/{id} with `enabled` false)"
         }
         Unlike::ServerPolicy(_) => {
-            "`server:policy:<name>` is a policy of Tenko's server level that is switched on. It counts on every network, this one too, and Tenko cannot compare it with Windows. Other networks that Tenko serves lose it when it is off. For each one that needs it, first make a policy of that scope with the same condition, action and options, and leave it off until its options are there (POST /dhcp/policies with `scope` and `enabled` false, PUT /dhcp/option-sets/policy:{id} with the whole set, then PATCH /dhcp/policies/{id} with `enabled` true). Make several of them in the order they have now, each with its `range` only where that lies inside the network. Then switch the one of the server off (PATCH /dhcp/policies/{id} with `enabled` false)"
+            "`server:policy:<name>` is a policy of Tenko's server level that is switched on. It counts on every network, this one too, and Tenko cannot compare it with Windows. Other networks that Tenko serves lose it when it is off. For each one that needs it, first make a policy of that scope with the same condition, action and options, and leave it off until its options are there (POST /dhcp/policies with `scope` and `enabled` false, PUT /dhcp/option-sets/policy:{id} with the whole set, then PATCH /dhcp/policies/{id} with `enabled` true). Make several of them in the order they have now, each with its `range` only where that lies inside the network: in a shared network it then goes only to requests that select that scope. Then switch the one of the server off (PATCH /dhcp/policies/{id} with `enabled` false)"
         }
         Unlike::PoolOption(_) => {
             "`pool:6` is option 6 of a pool, a level Windows does not have: empty the pool's whole set (PUT /dhcp/option-sets/pool:{range} with no `values`). A value Windows gives belongs on the scope"
@@ -1097,6 +1097,8 @@ mod tests {
                     "PUT /dhcp/option-sets/policy:{id}",
                     "in the order they have now",
                     "with its `range` only where that lies inside the network",
+                    // Its client loses the address when its requests select another scope.
+                    "in a shared network it then goes only to requests that select that scope",
                     "Then switch the one of the server off (PATCH /dhcp/policies/{id} with `enabled` false)",
                 ],
             ),
