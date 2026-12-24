@@ -45,12 +45,12 @@ use tenko_core::{
     AuthStrength, CodedError, DelegationId, JobId, MirrorId, NodeId, ObjectRef, PrefixId,
     Principal, RequestCtx, Revision, SessionId, TakeoverId, TenantId, Timestamp, UserId, VrfId,
     codec::to_cbor,
-    dhcp::{BindingState, DdnsPolicy, LeaseTimes, Scope, tables::SCOPES},
+    dhcp::{BindingState, DdnsPolicy, Scope, tables::SCOPES},
     dns::{DnsName, SerialPolicy, SoaDefaults, ZoneId, ZoneKind},
     ipam::{AllocPolicy, Meta, Prefix, PrefixRole, Stamp, Status},
     ir::{
         MirrorSnapshot,
-        dhcp::{IrBinding, IrRange},
+        dhcp::{IrBinding, IrRange, IrScope},
     },
     metrics::{Registry, encode},
     migrate::{
@@ -93,6 +93,8 @@ use tenko_store::{
     Versioned, WatchFilter, WriteBatch,
 };
 
+mod prepared;
+
 const FIXTURE: &str = include_str!("../../tenko-core/tests/fixtures/mirror/snapshot.json");
 const DOMAIN: &str = "corp.example.test";
 const REVERSE: &str = "18.198.in-addr.arpa";
@@ -120,14 +122,6 @@ fn scope(k: u16) -> IpNet {
 fn addr(k: u16, host: u8) -> Ipv4Addr {
     let octets = net(k).network().octets();
     Ipv4Addr::new(octets[0], octets[1], octets[2], host)
-}
-
-/// Windows' one range of scope `k`.
-fn range(k: u16) -> IrRange {
-    IrRange {
-        first: addr(k, 100).into(),
-        last: addr(k, 199).into(),
-    }
 }
 
 fn secs(at: Timestamp, secs: u64) -> Timestamp {
@@ -424,8 +418,6 @@ impl Default for Setup {
     }
 }
 
-mod as_prepared;
-
 struct Lab {
     env: TestEnv,
     admin: RequestCtx,
@@ -700,19 +692,40 @@ impl Lab {
         self.store.propose(batch).await.expect("written");
     }
 
-    /// The scopes' prefixes in the default tenant and VRF, and Tenko's scopes, switched off
-    /// and not authoritative.
+    /// The window's scopes as every push holds them.
+    fn sources(&self) -> Vec<IrScope> {
+        let fixture = body::decode(FIXTURE.as_bytes(), false).expect("the fixture");
+        let template = &fixture.dhcp.scopes[0];
+        (0..self.setup.scopes)
+            .map(|k| IrScope {
+                cidr: scope(k),
+                lease_secs: Some(LONG),
+                ranges: vec![IrRange {
+                    first: addr(k, 100).into(),
+                    last: addr(k, 199).into(),
+                }],
+                exclusions: Vec::new(),
+                reservations: Vec::new(),
+                options: Vec::new(),
+                ..template.clone()
+            })
+            .collect()
+    }
+
+    /// The scopes' prefixes in the default tenant and VRF, and Tenko's scopes as the prepare
+    /// writes them, their names in `forward`.
     async fn put_scopes(&mut self, by: &RequestCtx, forward: ZoneId) {
         let (tenant, vrf) = (TenantId::generate(), VrfId::generate());
         let stamp = Stamp::new(self.clock.now(), by.principal.clone());
+        let sources = self.sources();
         let mut rows = Vec::new();
-        for k in 0..self.setup.scopes {
+        for source in &sources {
             let id = PrefixId::generate();
             self.prefixes.push(id);
             let prefix = Prefix {
                 id,
                 vrf,
-                cidr: scope(k),
+                cidr: source.cidr,
                 role: PrefixRole::Network,
                 status: Status::Active,
                 vlan: None,
@@ -722,25 +735,7 @@ impl Lab {
                 dns_reverse: None,
                 meta: Meta::new(stamp.clone()),
             };
-            let row = Scope {
-                prefix: id,
-                enabled: false,
-                lease: Some(LeaseTimes::fixed(LONG)),
-                authoritative: Some(false),
-                server_id: None,
-                ddns: DdnsPolicy {
-                    enabled: true,
-                    forward_zone: Some(forward),
-                    ..DdnsPolicy::default()
-                },
-                shared_network: None,
-                restricted: false,
-                classes: Vec::new(),
-                description: None,
-                v6: None,
-                created: stamp.clone(),
-                updated: stamp.clone(),
-            };
+            let row = prepared::scope(id, source, Some(forward), &stamp);
             rows.push((prefix, row));
         }
         self.write(|batch| {
@@ -751,8 +746,7 @@ impl Lab {
             batch
                 .put_typed(&VRF_NAMES, &(tenant, default), &vrf)
                 .expect("vrf");
-            for (k, (prefix, row)) in (0..).zip(&rows) {
-                as_prepared::stage(batch, prefix.id, &[range(k)], &[], &stamp);
+            for ((prefix, row), source) in rows.iter().zip(&sources) {
                 batch
                     .put_typed(&PREFIXES, &prefix.id, prefix)
                     .expect("prefix");
@@ -760,6 +754,7 @@ impl Lab {
                     .put_typed(&PREFIX_CIDRS, &(vrf, prefix.cidr), &prefix.id)
                     .expect("index");
                 batch.put_typed(&SCOPES, &prefix.id, row).expect("scope");
+                prepared::stage_ranges(batch, prefix.id, source, &stamp);
             }
         })
         .await;
@@ -830,18 +825,7 @@ impl Lab {
         dhcp.failover.clear();
         dhcp.classes.clear();
         dhcp.superscopes.clear();
-        let template = dhcp.scopes[0].clone();
-        dhcp.scopes = (0..self.setup.scopes)
-            .map(|k| tenko_core::ir::dhcp::IrScope {
-                cidr: scope(k),
-                lease_secs: Some(LONG),
-                ranges: vec![range(k)],
-                exclusions: Vec::new(),
-                reservations: Vec::new(),
-                options: Vec::new(),
-                ..template.clone()
-            })
-            .collect();
+        dhcp.scopes = self.sources();
         dhcp.leases.clear();
         dhcp.bindings = bindings;
         snapshot.losses.entries.clear();
