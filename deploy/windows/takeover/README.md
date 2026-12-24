@@ -533,7 +533,8 @@ and no Windows server gives an address, turn every Windows server off and take s
 serves the scopes that are on.
 
 **4. Start Tenko's DHCP** on each node: the command of step 1 with `start` for `shutdown`. If
-the service does not start: as in step 3. The proof is a client in each network, as in step 2: a
+the service does not start: as in step 3. If it says `still stopped: dns` and nobody stopped DNS
+on purpose: the same command with `dns start`. The proof is a client in each network, as in step 2: a
 Windows server serves it in Windows' networks, Tenko in the others. If Tenko answers in one of
 Windows' networks, begin again at step 1; if it answers nobody, restart its service. After a
 renumbering `migrate.mirror.scope_active` can say wrongly that both answer.
