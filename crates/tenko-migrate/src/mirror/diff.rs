@@ -197,7 +197,8 @@ enum Alike {
     Yes,
     No,
     /// The text cannot be read, or Tenko cannot hold it: no value a person sets there would
-    /// read equal, so one that is set passes, and a person checks it by eye.
+    /// read equal, so one that is set passes, and a person checks it by eye. One from above the
+    /// scope was set for others, and does not pass.
     Unread,
 }
 
@@ -391,9 +392,22 @@ impl<'a> Answers<'a> {
         level.map(|(level, _)| level.as_str())
     }
 
+    /// The level that settles `code` whatever rows it has: this client's own, for a value that
+    /// cannot be read and that Tenko's server or shared network gives.
+    fn settled_at(&self, code: u16) -> Option<&str> {
+        let above = matches!(self.holder(code), Some("server" | "shared_network"));
+        let ours = self.levels.lookup(u8::try_from(code).ok()?)?;
+        let source = self.source.get(&code).filter(|_| above)?;
+        let unread = self.kinds.compare(code, source, ours) == Alike::Unread;
+        unread.then_some(&*self.sets[0].0)
+    }
+
     /// Whether the client gets `code` from Tenko otherwise than from the source, or from one
     /// side alone. Without a value of option 1 both send the network's mask.
     fn differ(&self, code: u16) -> bool {
+        if self.settled_at(code).is_some() {
+            return true;
+        }
         let mask = self.levels.scope.network.netmask().octets();
         let ours = u8::try_from(code)
             .ok()
@@ -408,21 +422,25 @@ impl<'a> Answers<'a> {
         }
     }
 
-    /// The items of the codes among `codes` the client gets otherwise: the option rows of
-    /// `rows` that are no decision (a decision is refused as one), else the level that gives it.
+    /// The items of the codes among `codes` the client gets otherwise: the level that settles
+    /// it ([`Self::settled_at`]), else the option rows of `rows` that are no decision (a
+    /// decision is refused as one), else the level that gives it.
     fn unlike(&self, rows: &[DiffRow], codes: impl IntoIterator<Item = u16>) -> Vec<Unlike> {
         let codes = codes.into_iter().filter(|code| self.differ(*code));
         let wrong: BTreeSet<u16> = codes.collect();
         let code = |row: &DiffRow| row.item.rsplit(':').next()?.parse::<u16>().ok();
         let named: Vec<&DiffRow> = (rows.iter())
             .filter(|row| row.kind == DiffKind::Option && row.action != DiffAction::Decide)
-            .filter(|row| code(row).is_some_and(|code| wrong.contains(&code)))
+            .filter(|row| {
+                code(row)
+                    .is_some_and(|code| wrong.contains(&code) && self.settled_at(code).is_none())
+            })
             .collect();
         let rest = (wrong.iter())
             .filter(|wrong| !named.iter().any(|row| code(row) == Some(**wrong)))
             .map(|code| {
-                let level = self.holder(*code).unwrap_or(&self.sets[0].0);
-                format!("{level}:{code}")
+                let level = self.settled_at(*code).or_else(|| self.holder(*code));
+                format!("{}:{code}", level.unwrap_or(&self.sets[0].0))
             });
         let named = named.iter().map(|row| row.item.clone());
         named.chain(rest).map(Unlike::Option).collect()
