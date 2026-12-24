@@ -1098,18 +1098,18 @@ pub(super) fn diff_with(
                 compared.conflict = tenko.conflict;
             }
             // The source writes under a suffix the mirror does not carry, else under its option
-            // 15, and Tenko under the scope's zone. A zone that is gone is refused as one.
+            // 15, else in the domain the client itself sends (measured); and Tenko under the
+            // scope's zone. A zone that is gone is refused as one.
             let suffix = |snapshot: &Snapshot| lost(snapshot, scope, &[losses::DDNS_SUFFIX]);
             let partner = partner.and_then(|(_, partner)| partner);
             let suffixed = suffix(snapshot) || partner.is_some_and(suffix);
+            let domain = (answers.as_ref()).and_then(|answers| answers.source.get(&15));
             let elsewhere = match tenko.forward_zone {
-                None => suffixed,
+                None => suffixed || (answers.is_some() && domain.is_none()),
                 Some(_) if suffixed => false,
                 Some(id) => {
-                    let domain = (answers.as_ref())
-                        .and_then(|answers| {
-                            octets(OptionKind::String, answers.source.get(&15)?).ok()
-                        })
+                    let domain = domain
+                        .and_then(|text| octets(OptionKind::String, text).ok())
                         .and_then(|data| domain_name(&data).ok());
                     let zone = view.get_typed(&ZONES, &id)?;
                     (domain.zip(zone)).is_some_and(|(domain, (zone, _))| zone.name != domain)

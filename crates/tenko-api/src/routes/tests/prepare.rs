@@ -334,9 +334,10 @@ impl Run {
         changed.await.expect("a person's change");
     }
 
-    /// A person sets the snapshot's one option, the router, on Tenko's scope: the prepare
-    /// writes no option, and step 1 refuses the scope without it.
-    async fn person_sets_the_router(&self) {
+    /// A person sets on Tenko's scope what the prepare leaves out and step 1 refuses it for:
+    /// the snapshot's one option, the router, and the zone of the names, which Windows writes
+    /// without a domain. No zone is judged in these tests, so any identifier does.
+    async fn person_completes_the_scope(&self) {
         let scopes = (self.view().await)
             .scan_typed(&SCOPES, KeyRange::all(), usize::MAX, false)
             .expect("read");
@@ -346,7 +347,15 @@ impl Run {
             data: Some(vec![192, 0, 2, 1]),
             typed: None,
         };
-        let owner = OptionOwner::Scope(scopes[0].0);
+        let (prefix, scope, _) = scopes[0].clone();
+        let mut ddns = scope.ddns;
+        ddns.forward_zone = Some(tenko_core::dns::ZoneId::generate());
+        let change = ScopeChange {
+            ddns: Some(ddns),
+            ..ScopeChange::default()
+        };
+        self.person_changes(prefix, change).await;
+        let owner = OptionOwner::Scope(prefix);
         let (person, config) = (self.person().await, self.config());
         let set = config.set_option_set(&person, owner, vec![router], None, true);
         set.await.expect("a person's option");
@@ -3637,7 +3646,7 @@ async fn case_5_in_a_kept_cell_followed_by_unbinding_the_other_address_keeps_the
     );
     assert_eq!(after, before, "the person's objects keep their data");
     assert_eq!(run.reservation_rows().await, []);
-    run.person_sets_the_router().await;
+    run.person_completes_the_scope().await;
     assert_eq!(
         step_1_code(&run).await,
         tenko_core::migrate::codes::RUN_BINDING

@@ -12,7 +12,7 @@
 //! | 11 | no `forward_zone`, option 15 is no domain name | the run's domain, `not_primary`, the text with the value | a domain name on both sides; a forward zone that stands |
 //! | 14 | a reverse zone of the plan around or inside the network is missing or no primary zone | that zone, `not_primary` | the zone; `reverse` or the updates off on both sides |
 //! | — | a zone the plan does not name answers the reverse names of the network and is no primary zone | that zone, `not_primary` | `reverse` off on both sides; a primary reverse zone of the network's own |
-//! | 13 | no updates on either side, or neither option 15 nor `forward_zone` | — | ready without a forward zone; the refusals of the run's own zone and of a signed zone stay |
+//! | 13 | no updates on either side, or none in Windows and neither option 15 nor `forward_zone` | — | ready without a forward zone; the refusals of the run's own zone and of a signed zone stay |
 
 use std::net::Ipv4Addr;
 
@@ -557,10 +557,12 @@ async fn a_scope_without_updates_takes_no_name_over() {
 }
 
 /// Row 13: with neither option 15 nor a forward zone Tenko has no zone to write a name in, and
-/// takes none over, also with the reverse zone closed to DHCP.
+/// takes none over, also with the reverse zone closed to DHCP. It passes only while Windows
+/// updates nothing (row 8).
 #[tokio::test]
 async fn a_scope_without_a_domain_takes_no_name_over() {
     let lab = Lab::new().await;
+    lab.push(2, naming(None, false)).await;
     lab.put_scope(unnamed).await;
     let checked = lab.check().await.expect("ready");
     assert_eq!(checked.forward, None);
