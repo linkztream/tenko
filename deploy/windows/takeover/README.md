@@ -502,12 +502,13 @@ latest, each server is one of these two:
 
 **3. Give each network one server in Tenko's settings**, while its DHCP is still stopped. Start
 a node that you powered off as its label says, then connect it. Start Tenko's service if it does
-not run; the stop holds. If Linux refuses: `sudo systemctl reset-failed tenko`, then
+not run. If Linux refuses: `sudo systemctl reset-failed tenko`, then
 `sudo systemctl start tenko`. On the Jobs page cancel every open takeover, revert and restore
-job, and do what it then asks for. Read every scope as an administrator, on the DHCP page or
-with `tenko dhcp scope list`. *Windows' networks* are the active scopes of every Windows server
-that is not off. Compare networks, in every VRF, never names: a prefix can be renumbered. The
-first rule that fits counts:
+job, and do what it then asks for. Read the list of step 5: a server without proof whose
+networks all read `done` goes off now, as in step 2. Read every scope as an administrator, on
+the DHCP page or with `tenko dhcp scope list`. *Windows' networks* are the active scopes of
+every Windows server that is not off. Compare networks, in every VRF, never names: a prefix can
+be renumbered. The first rule that fits counts:
 
 - A scope that equals, holds or lies inside one of Windows' networks: off; write down each that
   you switch off (`Serve clients` on its Settings tab, or
@@ -534,13 +535,14 @@ serves the scopes that are on.
 **4. Start Tenko's DHCP** on each node: the command of step 1 with `start` for `shutdown`. If
 the service does not start: as in step 3. The proof is a client in each network, as in step 2: a
 Windows server serves it in Windows' networks, Tenko in the others. If Tenko answers in one of
-Windows' networks, begin again at step 1; if it answers nobody, restart its service. A network
-that still waits holds back step 5. After a renumbering `migrate.mirror.scope_active` can say
-wrongly that both answer.
+Windows' networks, begin again at step 1; if it answers nobody, restart its service. After a
+renumbering `migrate.mirror.scope_active` can say wrongly that both answer.
 
 **5. Close the takeover in Tenko**, last, and only while Windows serves every network of its
-`run`, since the revert switches their scopes off. No page sends it: in a tab signed in to Tenko
-as an administrator, open the console (F12; allow pasting if it asks):
+`run`, since the revert switches their scopes off. If Tenko took some of them back, do not send
+it: tell everyone who may switch the others' scopes on, since Tenko does not keep them off. No
+page sends it: in a tab signed in to Tenko as an administrator, open the console (F12; allow
+pasting if it asks):
 
 ```js
 await (await fetch('/api/v1/migrate/takeovers?limit=1000')).json()   // id, scope, run, state
@@ -560,18 +562,18 @@ refusal or failed job takes a server from Windows' networks:
   `jobs.step.timeout`: when the job has ended, read the list and send it again.
 - `scope_enabled`, or a scope of the window that is on: it answers beside Windows. Begin again
   at step 1.
-- Only `no_mirror`, `renumbered`, `dhcp.scope.not_found`, or `window` again: leave it. Tenko
-  then does not keep the scopes off: tell everyone who may switch them on. To end the error in
-  the system status, delete the mirrors left and close the run
-  (`POST /api/v1/migrate/runs/{id}/close`, signed in within five minutes); this version cannot
-  take these networks over after that. After a failed revert delete the scopes too, but not one
-  whose prefix has another network now.
+- Only `no_mirror`, `renumbered`, `dhcp.scope.not_found`, or `window` again: leave it, and tell
+  everyone who may switch the scopes on. To end the error in the system status, delete the
+  mirrors left and close the run (`POST /api/v1/migrate/runs/{id}/close`, signed in within five
+  minutes); this version cannot take these networks over after that. After a failed revert
+  delete the scopes too, but not one whose prefix has another network now.
 - Anything else: change nothing, and find the cause.
 
 Keep the exporters until `migrate.takeover.both_silent` has ended: it needs a push from every
-mirror. Last, enter in Windows the options and lease times changed in Tenko since the window,
-and, where the finish deleted the user `tenko-dhcp-dns`, another DNS credential
-(`Set-DhcpServerDnsCredential`).
+mirror. If it is gone while the error `migrate.findings.unread` is shown, do not take it as
+ended: Tenko could not read its findings. Last, enter in Windows the options and lease times
+changed in Tenko since the window, and, where the finish deleted the user `tenko-dhcp-dns`,
+another DNS credential (`Set-DhcpServerDnsCredential`).
 
 **When nobody can serve.** These states leave a network without a server for longer:
 
