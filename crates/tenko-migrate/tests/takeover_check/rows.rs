@@ -1614,11 +1614,16 @@ async fn prepared_reservation(lab: &Lab) -> InterfaceId {
 impl Lab {
     /// The interface holds the key of `00:00:5e:00:53:<k>` as the prepare writes it.
     async fn key_by_windows(&self, interface: InterfaceId, k: u8) {
+        self.hold_key(interface, &[0, 0, 0x5e, 0, 0x53, k]).await;
+    }
+
+    /// The interface holds Windows' key `key` alone.
+    async fn hold_key(&self, interface: InterfaceId, key: &[u8]) {
         let view = self.view().await;
         let row = view.get_typed(&INTERFACES, &interface).expect("read");
         let (mut row, _) = row.expect("the interface");
-        let key = MacAddr::new([0, 0, 0x5e, 0, 0x53, k]);
-        (row.client_id, row.windows_key) = (None, Some(HexBytes(key.octets().to_vec())));
+        (row.mac, row.client_id) = (None, None);
+        row.windows_key = Some(HexBytes(key.to_vec()));
         self.write(|batch| {
             batch
                 .put_typed(&INTERFACES, &interface, &row)
@@ -1873,6 +1878,75 @@ async fn a_keyed_reservation_that_windows_only_moved_is_settled_by_hand() {
     lab.put_address(&new).await;
     lab.delete_address(&old).await;
     lab.check().await.expect("the client's new address");
+}
+
+/// Row 10: a reservation that Windows moved to an address IPAM holds for another host is a
+/// person's to decide, and its reason leaves the writing to the prepare, which this run does no
+/// more. The run's host holds the client's key, so the address goes on that host, whatever the
+/// key is: a host made by hand would be a second one with it. Where no host holds a key that is
+/// no MAC address, only a new run writes it; one that Tenko serves already needs none.
+#[tokio::test]
+async fn a_reservation_moved_to_an_address_of_ipam_goes_on_the_runs_host() {
+    const LONG_KEY: [u8; 7] = [0x0a, 0x1b, 0x2c, 0x3d, 0x4e, 0x5f, 0x60];
+    for keyed in [false, true] {
+        let moved = |snapshot: &mut MirrorSnapshot| {
+            reserving(&[(11, 1)])(snapshot);
+            if keyed {
+                snapshot.dhcp.scopes[0].reservations[0].client = IrClientId {
+                    mac: None,
+                    client_id: Some(HexBytes(LONG_KEY.to_vec())),
+                };
+            }
+        };
+        let lab = Lab::new().await;
+        let refused = async |ending: &str| {
+            let error = lab.check().await.expect_err("a decision");
+            let detail = error.detail.clone();
+            assert!(detail.ends_with(ending), "keyed {keyed}: {detail}");
+            assert_eq!(verdict(Err(error)), Some(differs("192.0.2.11")));
+            detail
+        };
+        let eth0 = prepared_reservation(&lab).await;
+        let person = lab.admin.principal.clone();
+        let other = lab
+            .host_at(person, AssignmentMode::Reserved, (2, None), 11)
+            .await;
+        lab.push(3, moved).await;
+        if keyed {
+            refused(NEW_RUN).await;
+            lab.hold_key(eth0, &LONG_KEY).await;
+        }
+        let detail = refused(BY_HAND).await;
+        assert!(
+            detail.contains("create the address on that host's interface"),
+            "{detail}"
+        );
+
+        lab.delete_address(&address_of(&lab, other).await).await;
+        let old = address_of(&lab, eth0).await;
+        let new = Address {
+            id: AddressId::generate(),
+            ip: at(11),
+            meta: Meta::new(lab.stamp()),
+            ..old.clone()
+        };
+        lab.put_address(&new).await;
+        lab.delete_address(&old).await;
+        let result = lab.check().await;
+        result.unwrap_or_else(|error| panic!("keyed {keyed}: {error:?}"));
+
+        // A second holder of the key: it goes, and the first one serves the client as before.
+        let third = lab
+            .host_at(lab.principal(), AssignmentMode::Reserved, (3, None), 12)
+            .await;
+        let key: &[u8] = if keyed {
+            &LONG_KEY
+        } else {
+            &[0, 0, 0x5e, 0, 0x53, 1]
+        };
+        lab.hold_key(third, key).await;
+        refused(BY_HAND).await;
+    }
 }
 
 /// Row 10: of several rows only those Tenko would not serve are named, a new one and a changed
