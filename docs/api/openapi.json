@@ -74999,7 +74999,7 @@
                   "oneOf": [
                     {
                       "$ref": "#/components/schemas/Revision",
-                      "description": "The store revision of the RRset, for `expect_revision` of a change; absent in\n`after` of a dry run. A retry without `expect_revision` can get the one of the first\nrequest's write in `after`: below the one in `before` it means that nothing was\nwritten now, so read the RRset."
+                      "description": "The store revision of the RRset, for `expect_revision` of a change; absent in\n`after` of a dry run. The answer of a retry can have the one of the first request's\nwrite in `after`; see `revision` of the batch answer."
                     },
                     {
                       "type": "null"
@@ -80543,7 +80543,7 @@
             "oneOf": [
               {
                 "$ref": "#/components/schemas/Revision",
-                "description": "The store revision of the write; a retry without `expect_revision` can get the one of\nthe first request's write."
+                "description": "The store revision of the write. A retry can get the one of the first request's write:\nfrom a stored answer (the header `Idempotency-Replayed: true`), or without\n`expect_revision`. When it is below a `before.revision`, nothing was written now, and\nneither `after` (or its absence) nor `serial` need be true: read the RRset."
               },
               {
                 "type": "null"
@@ -80574,7 +80574,7 @@
             "oneOf": [
               {
                 "$ref": "#/components/schemas/Revision",
-                "description": "The `revision` at which the caller read the RRset; 0 when the RRset did not exist.\nIt is compared with the RRset as it was before the batch, in a dry run too. At\nanother revision the batch is refused with 409 `dns.record.changed` and nothing of\nit is written. A retry gets the same refusal when the first request with its\n`Idempotency-Key` made the change and the answer was lost, also when the RRset stands\nat this revision again. Without it the change is made at any revision."
+                "description": "The `revision` at which the caller read the RRset; 0 when the RRset did not exist.\nIt is compared with the RRset as it was before the batch, in a dry run too. At\nanother revision the batch is refused with 409 `dns.record.changed` and nothing of\nit is written. A retry gets the same refusal when the first request with its\n`Idempotency-Key` made the change and the server did not store its answer, also when\nthe RRset stands at this revision again. A stored answer comes back as it was, with\nthe header `Idempotency-Replayed: true`: it tells what the first request wrote.\nWithout this field the change is made at any revision."
               },
               {
                 "type": "null"
@@ -83141,7 +83141,7 @@
             "oneOf": [
               {
                 "$ref": "#/components/schemas/Revision",
-                "description": "The store revision of the RRset, for `expect_revision` of a change; absent in\n`after` of a dry run. A retry without `expect_revision` can get the one of the first\nrequest's write in `after`: below the one in `before` it means that nothing was\nwritten now, so read the RRset."
+                "description": "The store revision of the RRset, for `expect_revision` of a change; absent in\n`after` of a dry run. The answer of a retry can have the one of the first request's\nwrite in `after`; see `revision` of the batch answer."
               },
               {
                 "type": "null"

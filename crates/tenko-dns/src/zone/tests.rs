@@ -3284,6 +3284,68 @@ async fn a_call_again_is_refused_when_its_new_rrset_was_deleted_since() {
     assert_eq!(revision_of(&store, &new).await, Revision::ZERO);
 }
 
+/// A job of another kind took the key first. The engine answers the batch with that job, so
+/// nothing is written, and that is the same refusal.
+#[tokio::test]
+async fn a_batch_whose_key_another_kind_of_job_took_is_refused() {
+    use super::jobs::{WRITE_STEP, WriteParams, with_batch};
+    use tenko_jobs::{JobKind, JobSpec, StepKind, StepSpec};
+
+    let store = Arc::new(MemStore::default());
+    let shared = Arc::clone(&store) as Arc<dyn Store>;
+    let service = service_with_engine(Arc::clone(&shared));
+    let (zone, key) = zone_with_www(&service).await;
+    let config = tenko_jobs::EngineConfig::default();
+    let mut other = tenko_jobs::JobEngine::new(shared, config);
+    other.register(Arc::new(super::jobs::WriteStep));
+    let params = WriteParams {
+        nonce: uuid::Uuid::now_v7(),
+        summary: "another job".to_owned(),
+        targets: Vec::new(),
+        mutations: 0,
+    };
+    let spec = JobSpec {
+        kind: JobKind::from_static("ipam.edit"),
+        title: tenko_core::MessageKey::from_static("jobs.ipam.edit"),
+        targets: Vec::new(),
+        steps: vec![StepSpec {
+            kind: StepKind::from_static(WRITE_STEP),
+            params: HexBytes(
+                tenko_core::codec::to_cbor(&params)
+                    .expect("params")
+                    .to_vec(),
+            ),
+            timeout: None,
+        }],
+        timeout: std::time::Duration::from_secs(60),
+        group: None,
+        group_limit: None,
+        idempotency: None,
+        node: None,
+    };
+    let request = keyed();
+    let batch = WriteBatch::for_request(&request);
+    with_batch(&params, batch, other.run_inline(spec, &request))
+        .await
+        .expect("the job of the other kind");
+
+    let at = revision_of(&store, &key).await;
+    let before = store_revision(&store).await;
+    let error = service
+        .change_records_if(
+            &keyed(),
+            zone,
+            &[a(WWW, &["192.0.2.90"])],
+            &[(key.clone(), at)],
+            false,
+        )
+        .await
+        .expect_err("the batch with the key of the other job");
+    assert_changed(&error, &key);
+    assert_eq!(store_revision(&store).await, before, "no commit");
+    assert_eq!(revision_of(&store, &key).await, at);
+}
+
 /// Another took the first write back to the same records, and the key comes again with the
 /// revisions that stand now, for the same change and for another value. Every condition
 /// holds, nothing is written, and the refusal names the first condition in the list.

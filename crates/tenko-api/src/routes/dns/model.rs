@@ -182,9 +182,8 @@ pub struct RrSetItem {
     /// The last change.
     pub updated: Stamp,
     /// The store revision of the RRset, for `expect_revision` of a change; absent in
-    /// `after` of a dry run. A retry without `expect_revision` can get the one of the first
-    /// request's write in `after`: below the one in `before` it means that nothing was
-    /// written now, so read the RRset.
+    /// `after` of a dry run. The answer of a retry can have the one of the first request's
+    /// write in `after`; see `revision` of the batch answer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revision: Option<Revision>,
 }
@@ -251,8 +250,10 @@ pub struct RecordChange {
     /// It is compared with the RRset as it was before the batch, in a dry run too. At
     /// another revision the batch is refused with 409 `dns.record.changed` and nothing of
     /// it is written. A retry gets the same refusal when the first request with its
-    /// `Idempotency-Key` made the change and the answer was lost, also when the RRset stands
-    /// at this revision again. Without it the change is made at any revision.
+    /// `Idempotency-Key` made the change and the server did not store its answer, also when
+    /// the RRset stands at this revision again. A stored answer comes back as it was, with
+    /// the header `Idempotency-Replayed: true`: it tells what the first request wrote.
+    /// Without this field the change is made at any revision.
     #[serde(default)]
     pub expect_revision: Option<Revision>,
 }
@@ -301,8 +302,10 @@ pub struct RecordBatchResult {
     /// The serial after the write.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub serial: Option<u32>,
-    /// The store revision of the write; a retry without `expect_revision` can get the one of
-    /// the first request's write.
+    /// The store revision of the write. A retry can get the one of the first request's write:
+    /// from a stored answer (the header `Idempotency-Replayed: true`), or without
+    /// `expect_revision`. When it is below a `before.revision`, nothing was written now, and
+    /// neither `after` (or its absence) nor `serial` need be true: read the RRset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revision: Option<Revision>,
 }
