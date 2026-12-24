@@ -61,7 +61,7 @@ pub mod map;
 pub mod model;
 
 pub use index::{
-    Applied, DEFAULT_LIMIT, FindingPage, FindingQuery, FindingsIndex, MAX_LIMIT, ViewRead,
+    Applied, DEFAULT_LIMIT, FindingPage, FindingQuery, FindingsIndex, MAX_LIMIT, Unread, ViewRead,
     view_input,
 };
 pub use map::{HealthItem, finding_id, of_alarm, of_health, of_job, of_proposal};

@@ -133,6 +133,15 @@ impl State {
     }
 }
 
+/// What the caller could not read ([`FindingsIndex::set_unread`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unread {
+    /// The proposals, alarms and jobs: a load after a good one failed.
+    Load,
+    /// The reconciliation view.
+    View,
+}
+
 /// What applying a change set changed.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Applied {
@@ -142,6 +151,9 @@ pub struct Applied {
     /// Whether a table the reconciliation view reads changed, so the view's findings need a
     /// refresh.
     pub view_inputs: bool,
+    /// Whether the finding that says that something could not be read came or went. Not
+    /// built yet: always `false`.
+    pub marker: bool,
 }
 
 /// The tables the index follows record by record.
@@ -315,14 +327,16 @@ impl FindingsIndex {
 
     /// What a change set touches, without reading anything: whether it changes a record the
     /// index follows (a proposal, an alarm, a job), so [`Self::apply`] needs a read view,
-    /// and whether it changes an input of the reconciliation view.
-    pub fn touches(changes: &ChangeSet) -> (bool, bool) {
+    /// whether it changes an input of the reconciliation view, and whether the index must be
+    /// loaded again (a row changed that the last load could not read; not built yet: always
+    /// `false`).
+    pub fn touches(&self, changes: &ChangeSet) -> (bool, bool, bool) {
         let records = changes.changes.iter().any(|change| followed(&change.table));
         let inputs = changes
             .changes
             .iter()
             .any(|change| view_input(&change.table));
-        (records, inputs)
+        (records, inputs, false)
     }
 
     /// Records that the index is current at `revision`, for a change set that touches no
@@ -338,19 +352,14 @@ impl FindingsIndex {
         }
     }
 
-    /// Reads every followed source from `view` and replaces the proposals, alarms and jobs
-    /// of the index; with `with_view`, the findings of the reconciliation view too.
+    /// Reads every followed source from `owned` at `now` and replaces the proposals, alarms
+    /// and jobs of the index. The findings of the reconciliation view are the caller's to
+    /// refresh ([`Self::read_view`], [`Self::refresh_view`]).
     ///
     /// # Errors
     ///
     /// Store and decoding errors; the index is left as it was.
-    /// The view is dropped before the findings of the reconciliation view are computed.
-    pub fn load(
-        &self,
-        owned: std::sync::Arc<dyn ReadView>,
-        now: Timestamp,
-        with_view: bool,
-    ) -> IpamResult<()> {
+    pub fn load(&self, owned: Arc<dyn ReadView>, _now: Timestamp) -> IpamResult<()> {
         let view = owned.as_ref();
         let mut proposals = Vec::new();
         for (_, id, _) in view.scan_typed(&OPEN_KEYS, KeyRange::all(), usize::MAX, false)? {
@@ -380,10 +389,8 @@ impl FindingsIndex {
                 }
             }
         }
-        let read = with_view.then(|| self.read_view(view, now)).transpose()?;
         let revision = view.revision();
         drop(owned);
-        let derived = read.as_ref().map(|read| self.view_findings(read));
         let mut state = self.write();
         for prefix in ["proposal:", "alarm:", "job:"] {
             state.remove_prefixed(prefix);
@@ -403,9 +410,6 @@ impl FindingsIndex {
         for job in &jobs {
             let id = map::finding_id(FindingSource::Job, &job.id.to_string());
             state.put(&id, map::of_job(job), false);
-        }
-        if let Some(derived) = derived {
-            Self::replace_view(&mut state, derived);
         }
         state.revision = state.revision.max(revision);
         state.counts = None;
@@ -544,6 +548,12 @@ impl FindingsIndex {
         let changed = Self::replace_view(&mut state, derived);
         state.revision = state.revision.max(read.revision);
         changed
+    }
+
+    /// Says that `what` could not be read at `now`. Answers whether the list changed. Not
+    /// built yet: the list does not say so, and the answer is `false`.
+    pub fn set_unread(&self, _what: Unread, _now: Timestamp) -> bool {
+        false
     }
 
     /// Replaces the health findings with `items` as of `now`; a condition keeps the time it

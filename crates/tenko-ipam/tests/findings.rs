@@ -53,7 +53,9 @@ async fn index_of(world: &World, now: tenko_core::Timestamp) -> FindingsIndex {
         .read(ReadConsistency::Linearizable)
         .await
         .expect("view");
-    index.load(view, now, true).expect("load");
+    let read = index.read_view(view.as_ref(), now).expect("read");
+    index.load(view, now).expect("load");
+    index.refresh_view(&read);
     index
 }
 
