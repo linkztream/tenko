@@ -10,6 +10,13 @@
 //! whose findings changed, so every surface reads one query and one subscription. A
 //! subscriber that falls behind or a journal gap reloads the index from the store.
 //!
+//! Until a load has been good, the routes answer that the index is not loaded, or the error of
+//! the last load ([`FindingsService::wait_loaded`]); after it the last list always answers.
+//! A load that fails is tried again after a second, then after twice the time, at most a
+//! minute. What cannot be read after a good load is one finding of the list, the marker
+//! ([`tenko_ipam::findings::of_unread`]), and so is a lease view that was never built or is
+//! [`LEASES_LATE`] behind the store, since the findings of the reconciliation view read it.
+//!
 //! The topology's findings (its root and the WLAN rules, U7) come from the topology service
 //! ([`FindingsService::set_topology`]): they are derived again with the view's findings and
 //! at least every [`TOPOLOGY_EVERY`], in a task of their own so that a slow network
@@ -22,7 +29,8 @@
 //! severity ([`health_level`]).
 
 use std::{
-    collections::BTreeMap,
+    borrow::Cow,
+    collections::{BTreeMap, VecDeque},
     sync::{
         Arc, Mutex, PoisonError,
         atomic::{AtomicBool, Ordering},
@@ -31,10 +39,11 @@ use std::{
 };
 
 use futures::StreamExt;
-use tenko_core::{ObjectRef, Revision, Timestamp};
+use tenko_core::{Coded, CodedError, ObjectRef, Revision, Timestamp};
 use tenko_ipam::{
-    IpamError,
-    findings::{FindingLevel, FindingsConfig, FindingsIndex, HealthItem},
+    IpamResult,
+    findings::{FindingLevel, FindingsConfig, FindingsIndex, HealthItem, Unread},
+    observe::dhcp::LeaseFacts,
     topology::TopologyService,
 };
 use tenko_store::{ReadConsistency, Store, StoreError, WatchError, WatchFilter};
@@ -46,6 +55,7 @@ use crate::{
         system::{FindingSeverity, StatusWarning},
     },
     host::disk_watch::Severity,
+    problem::{ApiError, codes},
     routes::system::{
         DISK_LOW, IPAM_LEASE_CONFLICT,
         diagnostics::{is_review, severity_of},
@@ -95,6 +105,129 @@ const PERIODIC: Duration = Duration::from_secs(60);
 /// change without a write to the store.
 pub const TOPOLOGY_EVERY: Duration = Duration::from_secs(30);
 
+/// The time to the next load after one that failed: this, then twice the time before, at most
+/// [`RETRY_MAX`].
+const RETRY: Duration = Duration::from_secs(1);
+const RETRY_MAX: Duration = Duration::from_secs(60);
+
+/// How long after its start the first load waits for the first build of the lease view: less
+/// than a request waits for the load.
+const LEASES_BUILD_WAIT: Duration = Duration::from_secs(4);
+
+/// How far behind the store the lease view may be before the findings of the reconciliation
+/// view, which read it, count as unread.
+const LEASES_LATE: Duration = Duration::from_secs(30);
+
+/// How far the index is.
+#[derive(Debug, Clone)]
+enum Progress {
+    /// The first load has not ended.
+    Starting,
+    /// No load has been good: the error of the last one.
+    Failed(ApiError),
+    /// A load has been good.
+    Loaded,
+}
+
+/// Why something could not be read.
+struct Failure {
+    /// What a caller is told.
+    error: ApiError,
+    /// What the log says.
+    log: String,
+}
+
+impl<E: Coded> From<E> for Failure {
+    fn from(error: E) -> Self {
+        // The text of a decoding error can quote the stored value.
+        let log = if error.code() == StoreError::CODEC {
+            error.code().to_owned()
+        } else {
+            format!("{}: {error}", error.code())
+        };
+        Self {
+            error: error.into(),
+            log,
+        }
+    }
+}
+
+impl Failure {
+    /// The lease view, which the findings of the reconciliation view read, is not there or
+    /// late. Only the log says so.
+    fn of_leases() -> Self {
+        Self {
+            error: StoreError::Timeout.into(),
+            log: "the lease view has not followed the store".to_owned(),
+        }
+    }
+
+    fn code(&self) -> &Cow<'static, str> {
+        &self.error.coded_error().code
+    }
+}
+
+/// Runs `read` on a blocking thread. A panic is an internal error, and only the log has its
+/// text.
+async fn blocking<T: Send + 'static>(
+    read: impl FnOnce() -> IpamResult<T> + Send + 'static,
+) -> Result<T, Failure> {
+    match tokio::task::spawn_blocking(read).await {
+        Ok(done) => Ok(done?),
+        Err(error) => Err(Failure {
+            error: ApiError::from_coded_error(CodedError::internal(
+                "the read of the findings stopped unexpectedly",
+            )),
+            log: error.to_string(),
+        }),
+    }
+}
+
+/// What the task of the service remembers from one read to the next.
+#[derive(Default)]
+struct Memory {
+    /// The code of the last load, if it failed.
+    load: Option<Cow<'static, str>>,
+    /// The code of the last read of the reconciliation view, if it failed.
+    view: Option<Cow<'static, str>>,
+    /// The revisions that the reads asked the lease view for, with their times: the newest
+    /// one that is [`LEASES_LATE`] old, and the ones after it.
+    asked: VecDeque<(Revision, Instant)>,
+    /// The last read did not find the lease view at the revision it asked for.
+    behind: bool,
+}
+
+impl Memory {
+    /// Waits for `leases` to follow the store to `revision`, a second at most.
+    ///
+    /// # Errors
+    ///
+    /// The lease view was never built, which is not waited for, or it has not reached a
+    /// revision that a read asked for [`LEASES_LATE`] ago. One that is less late is read as it
+    /// is.
+    async fn follow(&mut self, leases: &LeaseFacts, revision: Revision) -> Result<(), Failure> {
+        if leases.is_unbuilt() {
+            self.behind = true;
+            return Err(Failure::of_leases());
+        }
+        self.asked.push_back((revision, Instant::now()));
+        let reached = leases.caught_up(revision).await;
+        // A view without a follower is built by its reader.
+        self.behind = !reached && leases.is_following();
+        while (self.asked.get(1)).is_some_and(|(_, at)| at.elapsed() >= LEASES_LATE) {
+            self.asked.pop_front();
+        }
+        let late = self.behind
+            && self.asked.front().is_some_and(|(revision, at)| {
+                at.elapsed() >= LEASES_LATE && *revision > leases.revision()
+            });
+        if late {
+            return Err(Failure::of_leases());
+        }
+        Ok(())
+    }
+}
+
 /// The findings index of this controller with the task that keeps it current.
 pub struct FindingsService {
     index: FindingsIndex,
@@ -102,7 +235,7 @@ pub struct FindingsService {
     /// Whether the IPAM module runs: without it there is no reconciliation view.
     with_view: bool,
     events: EventHub,
-    loaded: watch::Sender<bool>,
+    progress: watch::Sender<Progress>,
     health_at: Mutex<Option<Instant>>,
     topology: Mutex<Option<Arc<TopologyService>>>,
     topology_running: AtomicBool,
@@ -131,7 +264,7 @@ impl FindingsService {
             store,
             with_view,
             events,
-            loaded: watch::channel(false).0,
+            progress: watch::channel(Progress::Starting).0,
             health_at: Mutex::new(None),
             topology: Mutex::new(None),
             topology_running: AtomicBool::new(false),
@@ -140,7 +273,7 @@ impl FindingsService {
 
     // ADR 0031: the reconciliation view reads the leases through the lease view.
     /// Gives the index the lease view of the IPAM service, once.
-    pub fn set_leases(&self, leases: Arc<tenko_ipam::observe::dhcp::LeaseFacts>) {
+    pub fn set_leases(&self, leases: Arc<LeaseFacts>) {
         self.index.set_leases(leases);
     }
 
@@ -184,10 +317,30 @@ impl FindingsService {
         &self.index
     }
 
-    /// Waits until the index was loaded once, at most `limit`.
-    pub async fn wait_loaded(&self, limit: Duration) {
-        let mut loaded = self.loaded.subscribe();
-        let _ = tokio::time::timeout(limit, loaded.wait_for(|loaded| *loaded)).await;
+    /// Waits until the first load has ended, at most `limit`.
+    ///
+    /// # Errors
+    ///
+    /// While no load has been good: `sys.not_ready` before the first one has ended, then the
+    /// error of the last one.
+    pub async fn wait_loaded(&self, limit: Duration) -> Result<(), ApiError> {
+        let mut progress = self.progress.subscribe();
+        let ended = progress.wait_for(|progress| !matches!(progress, Progress::Starting));
+        let _ = tokio::time::timeout(limit, ended).await;
+        match self.progress.borrow().clone() {
+            Progress::Loaded => Ok(()),
+            Progress::Failed(error) => Err(error),
+            Progress::Starting => {
+                Err(
+                    ApiError::new(codes::NOT_READY, 503, "the findings are still being loaded")
+                        .with_param("reason", "starting"),
+                )
+            }
+        }
+    }
+
+    fn is_loaded(&self) -> bool {
+        matches!(*self.progress.borrow(), Progress::Loaded)
     }
 
     /// Whether the health conditions are older than [`HEALTH_TTL`] or were never set.
@@ -245,97 +398,155 @@ impl FindingsService {
     /// turns true or the store shuts down.
     pub fn spawn(self: &Arc<Self>, stop: watch::Receiver<bool>) -> JoinHandle<()> {
         let service = Arc::clone(self);
-        tokio::spawn(async move { service.run(stop).await })
+        tokio::spawn(async move {
+            service.run(stop).await;
+            // The node ended before the first load did.
+            if matches!(*service.progress.borrow(), Progress::Starting) {
+                let ended = Progress::Failed(StoreError::ShuttingDown.into());
+                service.progress.send_replace(ended);
+                service.publish(&[]);
+            }
+        })
     }
 
-    /// Loads everything from the store; answers the revision loaded.
-    async fn load(self: &Arc<Self>) -> Result<Revision, StoreError> {
+    /// Loads everything from the store; answers the revision loaded. The load is good when the
+    /// records were read; a view that could not be read is said by the marker.
+    async fn load(
+        self: &Arc<Self>,
+        memory: &mut Memory,
+        stop: &watch::Receiver<bool>,
+    ) -> Result<Revision, Failure> {
+        let began = Instant::now();
         let view = self.store.read(ReadConsistency::Local).await?;
         let revision = view.revision();
         let service = Arc::clone(self);
-        let loaded = tokio::task::spawn_blocking(move || {
-            let (index, now) = (&service.index, Timestamp::now());
-            // The view is read first: when it fails, the index is left as it was.
-            let read = service
-                .with_view
-                .then(|| index.read_view(view.as_ref(), now))
-                .transpose()?;
-            // The load drops the view before the findings of `read` are computed.
-            index.load(view, now)?;
-            if let Some(read) = read {
-                index.refresh_view(&read);
+        blocking(move || service.index.load(view, Timestamp::now())).await?;
+        if self.with_view {
+            // The records come first, so that their error is answered at once.
+            if let Some(leases) = self.index.leases().filter(|_| !self.is_loaded()) {
+                let mut stop = stop.clone();
+                tokio::select! {
+                    _ = tokio::time::timeout_at(began + LEASES_BUILD_WAIT, leases.built()) => {}
+                    _ = stop.wait_for(|stop| *stop) => {
+                        return Err(StoreError::ShuttingDown.into());
+                    }
+                }
             }
-            Ok::<_, IpamError>(())
-        })
-        .await;
-        match loaded {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => {
-                tracing::warn!(error = %error.code_str(), "the findings index could not be loaded");
-            }
-            Err(error) => tracing::warn!(%error, "the findings index load stopped"),
+            self.refresh_view(memory).await;
         }
-        self.loaded.send_replace(true);
+        self.progress.send_replace(Progress::Loaded);
         self.publish(&[]);
         self.refresh_topology();
         Ok(revision)
     }
 
-    /// Refreshes the view's findings from the newest local state.
-    async fn refresh_view(self: &Arc<Self>) {
-        let view = match self.store.read(ReadConsistency::Local).await {
-            Ok(view) => view,
-            Err(error) => {
-                tracing::debug!(%error, "the findings of the view cannot be refreshed now");
-                return;
-            }
+    /// Says that a load failed: to the routes while none has been good, with the marker after.
+    /// One warning and one event per code.
+    fn load_failed(&self, failure: Failure, memory: &mut Memory) {
+        let code = failure.code().clone();
+        if code == StoreError::SHUTTING_DOWN {
+            return;
+        }
+        let news = memory.load.as_ref() != Some(&code);
+        if news {
+            tracing::warn!(error = %failure.log, "the findings index could not be loaded");
+            memory.load = Some(code);
+        }
+        let changed = if self.is_loaded() {
+            self.index.set_unread(Unread::Load, Timestamp::now())
+        } else {
+            self.progress.send_replace(Progress::Failed(failure.error));
+            news
         };
+        if changed {
+            self.publish(&[]);
+        }
+    }
+
+    /// Refreshes the view's findings from the newest local state, or says that the view is
+    /// unread. Answers whether the list changed.
+    async fn refresh_view(self: &Arc<Self>, memory: &mut Memory) -> bool {
+        let failure = match self.read_view(memory).await {
+            Ok(changed) => {
+                memory.view = None;
+                return changed;
+            }
+            Err(failure) => failure,
+        };
+        let code = failure.code().clone();
+        if code == StoreError::SHUTTING_DOWN {
+            return false;
+        }
+        if memory.view.as_ref() != Some(&code) {
+            tracing::warn!(error = %failure.log, "the findings of the view could not be refreshed");
+            memory.view = Some(code);
+        }
+        self.index.set_unread(Unread::View, Timestamp::now())
+    }
+
+    async fn read_view(self: &Arc<Self>, memory: &mut Memory) -> Result<bool, Failure> {
+        let view = self.store.read(ReadConsistency::Local).await?;
         // ADR 0031: the lease view has followed this view first.
         if let Some(leases) = self.index.leases() {
-            leases.caught_up(view.revision()).await;
+            memory.follow(leases, view.revision()).await?;
         }
         let service = Arc::clone(self);
-        let refreshed = tokio::task::spawn_blocking(move || {
+        blocking(move || {
             let read = service.index.read_view(view.as_ref(), Timestamp::now());
             // An open view keeps the store from reusing the pages written meanwhile: it goes
             // before the findings are computed.
             drop(view);
             read.map(|read| service.index.refresh_view(&read))
         })
-        .await;
-        match refreshed {
-            Ok(Ok(true)) => self.publish(&[]),
-            Ok(Ok(false)) => {}
-            Ok(Err(error)) => {
-                tracing::warn!(error = %error.code_str(), "the findings of the view could not be refreshed");
-            }
-            Err(error) => tracing::warn!(%error, "the refresh of the findings stopped"),
-        }
+        .await
     }
 
-    async fn run(self: Arc<Self>, mut stop: watch::Receiver<bool>) {
-        loop {
-            if *stop.borrow() {
-                return;
-            }
-            let from = match self.load().await {
-                Ok(revision) => revision,
-                Err(StoreError::ShuttingDown | StoreError::Stopped) => return,
-                Err(error) => {
-                    tracing::warn!(%error, "the findings index cannot read the store; retrying");
-                    tokio::select! {
-                        () = tokio::time::sleep(Duration::from_secs(1)) => continue,
-                        _ = stop.changed() => return,
+    /// Loads until a load is good; answers the revision loaded, or none when the node or its
+    /// store ends.
+    async fn load_until_good(
+        self: &Arc<Self>,
+        memory: &mut Memory,
+        stop: &mut watch::Receiver<bool>,
+    ) -> Option<Revision> {
+        let mut retry = RETRY;
+        while !*stop.borrow() {
+            let failure = match self.load(memory, stop).await {
+                Ok(revision) => {
+                    if memory.load.take().is_some() {
+                        tracing::info!("the findings index is loaded again");
                     }
+                    return Some(revision);
                 }
+                Err(failure) => failure,
             };
+            let ends =
+                [StoreError::SHUTTING_DOWN, StoreError::STOPPED].contains(&&**failure.code());
+            self.load_failed(failure, memory);
+            if ends {
+                return None;
+            }
+            tokio::select! {
+                () = tokio::time::sleep(retry) => {}
+                _ = stop.changed() => return None,
+            }
+            retry = (retry * 2).min(RETRY_MAX);
+        }
+        None
+    }
+
+    async fn run(self: &Arc<Self>, mut stop: watch::Receiver<bool>) {
+        let mut memory = Memory::default();
+        while let Some(from) = self.load_until_good(&mut memory, &mut stop).await {
             let mut changes = match self.store.watch(Some(from), WatchFilter::all()) {
                 Ok(changes) => changes,
-                Err(StoreError::ShuttingDown | StoreError::Stopped) => return,
+                Err(error @ (StoreError::ShuttingDown | StoreError::Stopped)) => {
+                    self.load_failed(error.into(), &mut memory);
+                    return;
+                }
                 Err(error) => {
                     tracing::warn!(%error, "the findings index cannot follow the store; retrying");
                     tokio::select! {
-                        () = tokio::time::sleep(Duration::from_secs(1)) => continue,
+                        () = tokio::time::sleep(RETRY) => continue,
                         _ = stop.changed() => return,
                     }
                 }
@@ -351,7 +562,10 @@ impl FindingsService {
                         Some(Ok(change_set)) => {
                             // Most change sets (leases, facts, audit) touch no record the
                             // index follows: they cost no read.
-                            let (records, inputs, _) = self.index.touches(&change_set);
+                            let (records, inputs, load) = self.index.touches(&change_set);
+                            if load {
+                                break;
+                            }
                             if inputs && self.with_view {
                                 dirty.get_or_insert_with(Instant::now);
                             }
@@ -369,6 +583,9 @@ impl FindingsService {
                                 Err(_) => break,
                             };
                             match self.index.apply(view.as_ref(), &change_set) {
+                                // Only an event without an object reaches everybody who gets
+                                // the marker.
+                                Ok(applied) if applied.marker => self.publish(&[]),
                                 Ok(applied) => {
                                     if !applied.changed.is_empty() {
                                         self.publish(&applied.changed);
@@ -387,14 +604,18 @@ impl FindingsService {
                         if !self.with_view {
                             continue;
                         }
-                        let due = dirty.is_some_and(|since| {
-                            since.elapsed() >= DEBOUNCE
-                                && refreshed.elapsed() >= self.index.config().reconcile_refresh()
-                        });
+                        // The findings of a lease view that was behind are read again as after
+                        // a change.
+                        let stale = memory.behind
+                            || dirty.is_some_and(|since| since.elapsed() >= DEBOUNCE);
+                        let due = stale
+                            && refreshed.elapsed() >= self.index.config().reconcile_refresh();
                         if due || refreshed.elapsed() >= PERIODIC {
                             dirty = None;
                             refreshed = Instant::now();
-                            self.refresh_view().await;
+                            if self.refresh_view(&mut memory).await {
+                                self.publish(&[]);
+                            }
                             topology_at = Instant::now();
                             self.refresh_topology();
                         } else if topology_at.elapsed() >= TOPOLOGY_EVERY {

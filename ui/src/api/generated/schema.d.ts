@@ -42236,7 +42236,16 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
-            /** @description The findings index does not run on this server (`findings.unavailable`) */
+            /** @description The first load of the findings failed on the disk (`sys.store.storage`) or on an internal error (`sys.internal`); Tenko tries again at most a minute apart, so try again after a minute */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description No findings to answer from: this server runs no index (`findings.unavailable`, a retry does not help); the first load has not ended after 5 s (`sys.not_ready` with `reason` `starting`, try again in seconds); or, before a load was good, the node ends (`sys.store.shutting_down`) or its store stopped on a storage failure (`sys.store.stopped`), try again after its restart: if the request was a change, it may have been made; read it before you try again */
             503: {
                 headers: {
                     [name: string]: unknown;
@@ -42274,7 +42283,16 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
-            /** @description The findings index does not run on this server (`findings.unavailable`) */
+            /** @description The first load of the findings failed on the disk (`sys.store.storage`) or on an internal error (`sys.internal`); Tenko tries again at most a minute apart, so try again after a minute */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description No findings to answer from: this server runs no index (`findings.unavailable`, a retry does not help); the first load has not ended after 5 s (`sys.not_ready` with `reason` `starting`, try again in seconds); or, before a load was good, the node ends (`sys.store.shutting_down`) or its store stopped on a storage failure (`sys.store.stopped`), try again after its restart: if the request was a change, it may have been made; read it before you try again */
             503: {
                 headers: {
                     [name: string]: unknown;
@@ -42324,7 +42342,16 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
-            /** @description The findings index does not run on this server (`findings.unavailable`) */
+            /** @description The first load of the findings failed on the disk (`sys.store.storage`) or on an internal error (`sys.internal`); Tenko tries again at most a minute apart, so try again after a minute */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description No findings to answer from: this server runs no index (`findings.unavailable`, a retry does not help); the first load has not ended after 5 s (`sys.not_ready` with `reason` `starting`, try again in seconds); or, before a load was good, the node ends (`sys.store.shutting_down`) or its store stopped on a storage failure (`sys.store.stopped`), try again after its restart: if the request was a change, it may have been made; read it before you try again */
             503: {
                 headers: {
                     [name: string]: unknown;

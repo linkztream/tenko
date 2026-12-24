@@ -5,9 +5,9 @@
 //!
 //! | Endpoint | Success | Errors |
 //! |---|---|---|
-//! | `GET /findings` | 200 page of findings, the most urgent first | 400 `sys.invalid_query`, `sys.invalid_cursor`, `ipam.invalid_filter`, 404 `ipam.not_found` (prefix or site filter), 503 `findings.unavailable` |
-//! | `GET /findings/counts` | 200 counts per severity, area and source | 503 |
-//! | `GET /findings/{id}` | 200 one finding | 404 `findings.not_found`, 503 |
+//! | `GET /findings` | 200 page of findings, the most urgent first | 400 `sys.invalid_query`, `sys.invalid_cursor`, `ipam.invalid_filter`, 404 `ipam.not_found` (prefix or site filter), 500 and 503 ("What cannot be read") |
+//! | `GET /findings/counts` | 200 counts per severity, area and source | 500 and 503 ("What cannot be read") |
+//! | `GET /findings/{id}` | 200 one finding | 404 `findings.not_found`, 500 and 503 ("What cannot be read") |
 //!
 //! A finding is derived from its source and never stored ([`tenko_ipam::findings`]): an open
 //! proposal, a prefix's utilization alarm, a row of the reconciliation view (or a scan
@@ -22,6 +22,18 @@
 //! comma-separated), `prefix` (a prefix identifier: findings about it, its addresses and its
 //! networks), `site` (a site identifier: the findings of the site's prefixes) and `q` (text
 //! of the summary, the subject or the code), and pages like every list (`limit`, `cursor`).
+//!
+//! # What cannot be read
+//!
+//! | Answer | When | Worth a retry |
+//! |---|---|---|
+//! | 503 `findings.unavailable` | This server runs no index | No |
+//! | 503 `sys.not_ready`, `reason` `starting` | The first load of the index has not ended; a request waits 5 s for it | Yes, in seconds |
+//! | 503 `sys.store.shutting_down` | The node ends before a good load | Yes, after its restart |
+//! | 503 `sys.store.stopped` | The store stopped on a storage failure before a good load | Only after its restart |
+//! | 500 `sys.store.storage`, 500 `sys.internal` | The first load failed on the disk, or on a panic. Tenko tries again, at most a minute apart | Yes, after a minute |
+//!
+//! After a good load the last list always answers.
 //!
 //! # Authorization
 //!
@@ -72,6 +84,17 @@ pub const UNAVAILABLE: &str = "findings.unavailable";
 /// No finding with this identifier, or none the principal may read (404). Params: `id`.
 pub const NOT_FOUND: &str = "findings.not_found";
 
+/// What a 503 of the three operations means. It ends as every 503 that can be the store's.
+const NOT_LOADED_503: &str = "No findings to answer from: this server runs no index \
+    (`findings.unavailable`, a retry does not help); the first load has not ended after 5 s \
+    (`sys.not_ready` with `reason` `starting`, try again in seconds); or, before a load was good, \
+    the node ends (`sys.store.shutting_down`) or its store stopped on a storage failure \
+    (`sys.store.stopped`), try again after its restart: if the request was a change, it may have \
+    been made; read it before you try again";
+/// What a 500 of the three operations means.
+const LOAD_FAILED_500: &str = "The first load of the findings failed on the disk \
+    (`sys.store.storage`) or on an internal error (`sys.internal`); Tenko tries again at most a \
+    minute apart, so try again after a minute";
 /// How long a request waits for the first load of the index after a start.
 const LOAD_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
@@ -83,7 +106,8 @@ pub(crate) fn routes() -> OpenApiRouter<AppState> {
         .routes(routes!(get_finding))
 }
 
-/// The service, its index loaded, with fresh health conditions.
+/// The service, its index loaded, with fresh health conditions. Without a good load it is the
+/// error that the module's table gives.
 async fn service(
     app: &AppState,
     service: Option<Extension<Arc<FindingsService>>>,
@@ -97,11 +121,11 @@ async fn service(
             "the findings index does not run on this server",
         ));
     };
+    service.wait_loaded(LOAD_WAIT).await?;
     if service.health_stale() {
         let warnings = sources.warnings(app, now).await;
         service.set_health(&warnings, now);
     }
-    service.wait_loaded(LOAD_WAIT).await;
     Ok(service)
 }
 
@@ -201,7 +225,8 @@ fn record_of(finding: &Finding) -> ObjectRef {
         (status = 400, description = "Invalid parameter (`sys.invalid_query`, `sys.invalid_cursor`, `ipam.invalid_filter`)", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 401, description = "No valid session or token", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 404, description = "The prefix or site filter names no prefix or site (`ipam.not_found`)", body = ProblemDetails, content_type = "application/problem+json"),
-        (status = 503, description = "The findings index does not run on this server (`findings.unavailable`)", body = ProblemDetails, content_type = "application/problem+json")
+        (status = 500, description = LOAD_FAILED_500, body = ProblemDetails, content_type = "application/problem+json"),
+        (status = 503, description = NOT_LOADED_503, body = ProblemDetails, content_type = "application/problem+json")
     )
 )]
 async fn list_findings(
@@ -303,7 +328,8 @@ async fn within(
     responses(
         (status = 200, description = "The counts", body = FindingCounts),
         (status = 401, description = "No valid session or token", body = ProblemDetails, content_type = "application/problem+json"),
-        (status = 503, description = "The findings index does not run on this server (`findings.unavailable`)", body = ProblemDetails, content_type = "application/problem+json")
+        (status = 500, description = LOAD_FAILED_500, body = ProblemDetails, content_type = "application/problem+json"),
+        (status = 503, description = NOT_LOADED_503, body = ProblemDetails, content_type = "application/problem+json")
     )
 )]
 async fn count_findings(
@@ -338,7 +364,8 @@ async fn count_findings(
         (status = 200, description = "The finding", body = Finding),
         (status = 401, description = "No valid session or token", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 404, description = "No such finding, or none the principal may read (`findings.not_found`)", body = ProblemDetails, content_type = "application/problem+json"),
-        (status = 503, description = "The findings index does not run on this server (`findings.unavailable`)", body = ProblemDetails, content_type = "application/problem+json")
+        (status = 500, description = LOAD_FAILED_500, body = ProblemDetails, content_type = "application/problem+json"),
+        (status = 503, description = NOT_LOADED_503, body = ProblemDetails, content_type = "application/problem+json")
     )
 )]
 async fn get_finding(
