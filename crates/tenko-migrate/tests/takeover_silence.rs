@@ -94,7 +94,9 @@
 //! | N1 | a scope or zone row written after step 1, or while the notice runs | notice | 409 `state`, `reason=changed`, the scope or zone named; nothing written |
 //! | N2 | a note over `MAX_NOTE_BYTES` bytes, or with a hidden character | silence | 400 before any read |
 //! | N3 | a server option of Windows that Tenko gave at step 1 and lacks now | notice | 409 `migrate.takeover.diff` naming `server:6`; nothing written; every job waits |
-//! | N4 | the profile goes to Standard after step 1, under which a zone that says nothing takes no DHCP updates | notice | 409 `migrate.takeover.zone`, the forward zone, or the reverse zone when no forward zone is named; nothing written; back under Home it is accepted |
+//! | names.rs | DNS updates, or the reverse names, off on both sides; the DDNS worker running | step 3, then the commit or a cancel | Windows' names stand frozen; the release's dry run lists them |
+//! | rows.rs | what a person changes in Tenko after step 1 so that a scope differs from Windows', or step 1's stored forward zone | notice | 409 `diff`, `zone` or `state` as its table says; nothing written |
+//! | N4 | the profile goes to Standard after step 1, under which a zone that says nothing takes no DHCP updates | notice | 409 `migrate.takeover.zone`, the forward zone, or the reverse zone when the forward zone says it takes them; nothing written; back under Home it is accepted |
 
 // The package's refusals are coded errors, as the routes of T5 will answer them.
 #![allow(clippy::result_large_err)]
@@ -122,13 +124,13 @@ use tenko_core::{
     audit::AuditOutcome,
     codec::{from_cbor, to_cbor},
     dhcp::{
-        ClientKey, DdnsPolicy, Join, LeaseTimes, OptionOwner, OptionSet, OptionValue, Scope,
+        ClientKey, DdnsPolicy, Join, OptionOwner, OptionSet, OptionValue, Scope,
         audit::SCOPE_TAKEOVER,
         tables::{LEASES, LEASES_BY_CLIENT, OPTION_SETS, SCOPES},
     },
     dns::{
         DnsName, Origin, Rdata, RecordData, RrSet, RrSetKey, Rtype, ScopeName, SerialPolicy,
-        SoaDefaults, ZoneId, ZoneKind,
+        SoaDefaults, Zone, ZoneId, ZoneKind,
         tables::{NAME_OWNERS, RRSETS, ZONES},
     },
     ipam::{
@@ -176,6 +178,8 @@ use tenko_store::{
     Mutation, Precondition, ReadConsistency, ReadView, ReadViewExt as _, Store, StoreError,
     StoreStatus, WatchFilter, WriteBatch, tables::AUDIT,
 };
+
+mod prepared;
 
 const FIXTURE: &str = include_str!("../../tenko-core/tests/fixtures/mirror/snapshot.json");
 const DOMAIN: &str = "corp.example.test";
@@ -618,8 +622,6 @@ enum Odd {
     OtherRun,
 }
 
-mod as_prepared;
-
 struct Lab {
     env: TestEnv,
     admin: RequestCtx,
@@ -732,7 +734,7 @@ impl Lab {
                 .await
                 .expect("paired");
         }
-        lab.put_scopes(&run_ctx).await;
+        lab.put_scopes(&run_ctx, forward).await;
         lab.leases = (setup.leases)(lab.clock.now());
         lab.serving().await;
         lab.write_run(&[]).await;
@@ -898,19 +900,19 @@ impl Lab {
         self.store.propose(batch).await.expect("written");
     }
 
-    /// The scopes' prefixes in the default tenant and VRF, and Tenko's scopes, switched off
-    /// and not authoritative.
-    async fn put_scopes(&mut self, by: &RequestCtx) {
+    /// The scopes' prefixes in the default tenant and VRF, and Tenko's scopes as the prepare
+    /// writes the setup's, their names in `forward`.
+    async fn put_scopes(&mut self, by: &RequestCtx, forward: ZoneId) {
         let (tenant, vrf) = (TenantId::generate(), VrfId::generate());
         let stamp = Stamp::new(self.clock.now(), by.principal.clone());
         let mut rows = Vec::new();
-        for (k, windows) in (0..).zip(self.windows_config().dhcp.scopes) {
+        for source in self.source().dhcp.scopes {
             let id = PrefixId::generate();
             self.prefixes.push(id);
             let prefix = Prefix {
                 id,
                 vrf,
-                cidr: net(k).into(),
+                cidr: source.cidr,
                 role: PrefixRole::Network,
                 status: Status::Active,
                 vlan: None,
@@ -920,27 +922,8 @@ impl Lab {
                 dns_reverse: None,
                 meta: Meta::new(stamp.clone()),
             };
-            let scope = Scope {
-                prefix: id,
-                enabled: false,
-                lease: windows.lease_secs.map(LeaseTimes::fixed),
-                authoritative: Some(false),
-                server_id: None,
-                // As the prepare writes it.
-                ddns: DdnsPolicy {
-                    enabled: windows.ddns.as_ref().is_some_and(|ddns| ddns.enabled),
-                    forward_zone: Some(self.forward),
-                    ..DdnsPolicy::default()
-                },
-                shared_network: None,
-                restricted: false,
-                classes: Vec::new(),
-                description: None,
-                v6: None,
-                created: stamp.clone(),
-                updated: stamp.clone(),
-            };
-            rows.push((prefix, scope, windows));
+            let scope = prepared::scope(id, &source, Some(forward), &stamp);
+            rows.push((prefix, scope, source));
         }
         for chunk in rows.chunks(64) {
             self.write(|batch| {
@@ -951,9 +934,7 @@ impl Lab {
                 batch
                     .put_typed(&VRF_NAMES, &(tenant, default), &vrf)
                     .expect("vrf");
-                for (prefix, scope, windows) in chunk {
-                    let exclusions = &windows.exclusions;
-                    as_prepared::stage(batch, prefix.id, &windows.ranges, exclusions, &stamp);
+                for (prefix, scope, source) in chunk {
                     batch
                         .put_typed(&PREFIXES, &prefix.id, prefix)
                         .expect("prefix");
@@ -961,6 +942,7 @@ impl Lab {
                         .put_typed(&PREFIX_CIDRS, &(vrf, prefix.cidr), &prefix.id)
                         .expect("index");
                     batch.put_typed(&SCOPES, &prefix.id, scope).expect("scope");
+                    prepared::stage_ranges(batch, prefix.id, source, &stamp);
                 }
             })
             .await;
@@ -973,6 +955,8 @@ impl Lab {
         let mut plan: TakeoverPlan =
             serde_json::from_value(tenko_auth::testing::approval::plan()).expect("plan");
         plan.scopes = (0..self.setup.scopes).map(net).collect();
+        // The zones the run flipped.
+        plan.zones = vec![name(DOMAIN), name(REVERSE)];
         let mut window = Vec::new();
         let mut members = Vec::new();
         for (m, (id, _)) in self.mirrors.iter().enumerate() {
@@ -1060,27 +1044,9 @@ impl Lab {
         other
     }
 
-    /// Mirror `m`'s push of Windows' configuration and `self.leases`, read at `taken_at`,
-    /// with `bindings`, changed by `change`.
-    fn snapshot(
-        &self,
-        m: usize,
-        bindings: Option<Vec<IrBinding>>,
-        taken_at: Timestamp,
-        change: impl FnOnce(&mut MirrorSnapshot),
-    ) -> Decoded {
-        let mut snapshot = self.windows_config();
-        snapshot.dhcp.leases.clone_from(&self.leases);
-        snapshot.dhcp.bindings = bindings;
-        snapshot.sequence = self.sequences[m].fetch_add(1, Ordering::SeqCst) + 1;
-        snapshot.taken_at = taken_at;
-        snapshot.source.server = format!("dhcp{}.{DOMAIN}", m + 1);
-        change(&mut snapshot);
-        Decoded::of(snapshot).expect("decoded")
-    }
-
-    /// Windows' configuration, which the window binds.
-    fn windows_config(&self) -> MirrorSnapshot {
+    /// Windows' configuration, which every push holds: the window's scopes, changed by the
+    /// setup, and no lease.
+    fn source(&self) -> MirrorSnapshot {
         let mut snapshot = body::decode(FIXTURE.as_bytes(), false).expect("the fixture");
         let dhcp = &mut snapshot.dhcp;
         dhcp.server_options.clear();
@@ -1104,9 +1070,29 @@ impl Lab {
                 ..template.clone()
             })
             .collect();
+        dhcp.leases.clear();
         snapshot.losses.entries.clear();
         (self.setup.config)(&mut snapshot.dhcp);
         snapshot
+    }
+
+    /// Mirror `m`'s push of Windows' configuration and `self.leases`, read at `taken_at`,
+    /// with `bindings`, changed by `change`.
+    fn snapshot(
+        &self,
+        m: usize,
+        bindings: Option<Vec<IrBinding>>,
+        taken_at: Timestamp,
+        change: impl FnOnce(&mut MirrorSnapshot),
+    ) -> Decoded {
+        let mut snapshot = self.source();
+        snapshot.dhcp.leases.clone_from(&self.leases);
+        snapshot.dhcp.bindings = bindings;
+        snapshot.sequence = self.sequences[m].fetch_add(1, Ordering::SeqCst) + 1;
+        snapshot.taken_at = taken_at;
+        snapshot.source.server = format!("dhcp{}.{DOMAIN}", m + 1);
+        change(&mut snapshot);
+        Decoded::of(snapshot).expect("decoded")
     }
 
     async fn push_with(
@@ -1662,10 +1648,12 @@ impl Lab {
     }
 }
 
-/// Windows writes no name of the first scope's clients.
+/// Windows updates DNS for no scope of the window.
 fn updates_off(dhcp: &mut DhcpIr) {
-    let ddns = dhcp.scopes[0].ddns.as_mut();
-    ddns.expect("the fixture's").enabled = false;
+    for scope in &mut dhcp.scopes {
+        let ddns = scope.ddns.as_mut();
+        ddns.expect("the fixture's DNS settings").enabled = false;
+    }
 }
 
 fn server_option(code: u16, value: &str) -> IrOption {
@@ -1698,30 +1686,54 @@ async fn the_notice_reruns_the_rule_for_the_options() {
     lab.notice().await.expect("noticed");
 }
 
+impl Lab {
+    /// Tenko's scope `k` changed by `change`.
+    async fn change_scope(&self, k: usize, change: impl FnOnce(&mut Scope)) {
+        let prefix = self.prefixes[k];
+        let view = self.view().await;
+        let (mut row, _) = (view.get_typed(&SCOPES, &prefix).expect("read")).expect("scope");
+        drop(view);
+        change(&mut row);
+        self.write(|batch| {
+            batch.put_typed(&SCOPES, &prefix, &row).expect("scope");
+        })
+        .await;
+    }
+
+    /// The zone `id` changed by `change`.
+    async fn change_zone(&self, id: ZoneId, change: impl FnOnce(&mut Zone)) {
+        let view = self.view().await;
+        let (mut row, _) = (view.get_typed(&ZONES, &id).expect("read")).expect("zone");
+        drop(view);
+        change(&mut row);
+        self.write(|batch| {
+            batch.put_typed(&ZONES, &id, &row).expect("zone");
+        })
+        .await;
+    }
+}
+
 /// Row N4: the notice runs step 1's rule for the zones again. The profile decides for a zone
 /// that says nothing, and changing it moves no zone's revision, which the notice compares.
+/// Option 15 chooses the forward zone here; when that zone says it takes DHCP updates, the
+/// reverse zone alone is refused.
 #[tokio::test]
 async fn the_notice_reruns_the_rule_for_the_zones() {
-    // The forward zone first, then, where it takes updates by its own word, the reverse zone.
-    for (allowed, zone) in [(None, DOMAIN), (Some(true), REVERSE)] {
+    for (forward, zone) in [(None, DOMAIN), (Some(true), REVERSE)] {
         let mut lab = Lab::prepare(Setup {
             scopes: 2,
             config: |dhcp| dhcp.server_options = vec![server_option(15, DOMAIN)],
             ..Setup::default()
         })
         .await;
-        let given = vec![OptionValue::v4(15, DOMAIN.as_bytes().to_vec())];
-        lab.server_options(given).await;
-        let view = lab.view().await;
-        let forward = view.get_typed(&ZONES, &lab.forward).expect("read");
-        let (mut forward, _) = forward.expect("zone");
-        forward.update.dhcp = allowed;
-        lab.write(|batch| {
-            batch
-                .put_typed(&ZONES, &forward.id, &forward)
-                .expect("zone");
-        })
-        .await;
+        lab.server_options(vec![OptionValue::v4(15, DOMAIN.as_bytes().to_vec())])
+            .await;
+        for k in 0..2 {
+            lab.change_scope(k, |scope| scope.ddns.forward_zone = None)
+                .await;
+        }
+        lab.change_zone(lab.forward, |zone| zone.update.dhcp = forward)
+            .await;
         lab.start(Odd::None).await;
         lab.profile(Profile::Standard).await;
         let params = lab.unnoticed(codes::TAKEOVER_ZONE).await;
@@ -3587,7 +3599,8 @@ async fn z5_the_count_holds_the_commit_of_scopes_with_many_zones_and_skips() {
     measured(&lab, &[binding(0, true)]).await;
 }
 
-/// Row Z5, window (c): one scope, no forward zone (DNS updates off), one binding.
+/// Row Z5, window (c): one scope, no forward zone, one binding. DNS updates are off on both
+/// sides, so step 1 stores no forward zone and the notice agrees with it.
 #[tokio::test]
 async fn z5_the_count_holds_the_commit_of_one_scope_without_a_forward_zone() {
     let lab = Lab::new(Setup {
@@ -3597,7 +3610,7 @@ async fn z5_the_count_holds_the_commit_of_one_scope_without_a_forward_zone() {
     .await;
     let forward = ObjectRef::from(lab.forward);
     lab.reshape(0, |record, found, _| {
-        assert_eq!(found.forward, None);
+        found.forward = None;
         record.spec.targets.retain(|target| *target != forward);
     })
     .await;
@@ -4086,11 +4099,14 @@ async fn a_scope_of_another_vrf_at_or_inside_the_network_refuses_the_commit() {
 #[path = "takeover_silence/answer_set.rs"]
 mod answer_set;
 
+#[path = "takeover_silence/names.rs"]
+mod names;
+
+#[path = "takeover_silence/rows.rs"]
+mod rows;
+
 #[path = "takeover_silence/revert.rs"]
 mod revert;
 
 #[path = "takeover_silence/revert_independent.rs"]
 mod revert_independent;
-
-#[path = "takeover_silence/names_off.rs"]
-mod names_off;

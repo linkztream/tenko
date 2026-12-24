@@ -1,0 +1,488 @@
+//! The notice judges the scopes by step 1's rules again: what a person changes in Tenko after
+//! step 1, so that the scope would be served or named otherwise than by Windows, refuses the
+//! notice before Windows is told to be silent. Nothing is written and every job still waits.
+//!
+//! The second scope of the window is the one that differs. A refusal ends by what the person
+//! does next: the window again, or a new run where only that helps. A row that step 1 read,
+//! the scope's or a zone's, put back as it was is still a row changed since step 1; any other
+//! row put back lets the notice through.
+//!
+//! | Row | Changed after step 1 | Expected |
+//! |---|---|---|
+//! | — | nothing; the scopes as prepared, their options set | noticed |
+//! | 1 | a pool range or an exclusion only Tenko has | `diff`, `pool …`, `exclusion …`; gone: noticed |
+//! | 2 | the pool's lease time, the scope's | `diff`, `pool:lease_secs`, `lease_secs` |
+//! | 4 | the scope's classes, server identifier, shared network | `diff`, `classes`, `server_id` (a new run), `shared_network` |
+//! | 6 | option 15 of Tenko's server, the scope without a forward zone | `diff`, `server:15` |
+//! | 7 | a policy of the scope, of the server | `diff`, `policy:<name>`, `server:policy:<name>`; off: noticed |
+//! | 8 | a DNS setting | `diff`, `ddns` |
+//! | 11 | the scope's forward zone names no zone; the run's zone is gone | `zone`, the run's domain, `not_primary` |
+//! | 14 | the plan's reverse zone is gone, or secondary | `zone`, that zone, `not_primary` |
+//! | 13 | step 1 stored a forward zone and Tenko writes no name, or none and Tenko writes names | `state`, `changed`, the network |
+
+use tenko_core::{
+    RangeId,
+    dhcp::{
+        Class, ClassId, Condition, ExclusionId, ExclusionRange, LeaseTimes, MacPattern, Match,
+        Policy, PolicyAction, PolicyId, PoolSettings, SharedNetwork, SharedNetworkId, Term,
+        tables::{CLASSES, EXCLUSIONS, POLICIES, POOLS, SHARED_NETWORKS},
+    },
+    ipam::{Range, RangeRole},
+};
+use tenko_ipam::tables::{PREFIX_RANGES, RANGES};
+
+use super::*;
+
+const BY_HAND: &str = "The script cancels this window's jobs (by hand: cancel them). Do this, start the window again on the run's page, then run the script again.";
+const NEW_RUN: &str = "Run the script with -Reverse to the run's start, have a person close the run, then start a new one.";
+
+/// The scope of the window that differs.
+const K: usize = 1;
+
+/// `198.18.1.<host>`.
+fn at(host: u8) -> IpAddr {
+    addr(1, host).into()
+}
+
+/// A window of two scopes, every job past step 1.
+async fn window() -> Lab {
+    Lab::new(Setup {
+        scopes: 2,
+        ..Setup::default()
+    })
+    .await
+}
+
+impl Lab {
+    fn by_person(&self) -> Stamp {
+        Stamp::new(self.clock.now(), self.admin.principal.clone())
+    }
+
+    /// The notice refused with `code`, after a look that nothing was written and every job
+    /// still waits.
+    async fn stopped(&self, code: &str) -> CodedError {
+        let before = self.revision().await;
+        let error = self.notice().await.expect_err(code);
+        assert_eq!(
+            (error.code.as_ref(), error.status),
+            (code, 409),
+            "{}",
+            error.detail
+        );
+        assert_eq!(self.revision().await, before, "nothing written");
+        assert!(self.row_states().await.iter().all(Option::is_none));
+        let jobs = self.job_states().await;
+        assert!(jobs.iter().all(|state| *state == JobState::Waiting));
+        error
+    }
+
+    /// The notice refused for the one difference `item`, its text ending with `ending`.
+    async fn differs(&self, item: &str, ending: &str) {
+        let error = self.stopped(codes::TAKEOVER_DIFF).await;
+        assert_eq!(
+            (
+                error.params["item"].as_str(),
+                error.params["count"].as_str()
+            ),
+            (item, "1")
+        );
+        assert!(error.detail.ends_with(ending), "{item}: {}", error.detail);
+    }
+
+    /// The notice refused for the zone `apex`, not a primary zone in Tenko; the text.
+    async fn lacks(&self, apex: &str) -> String {
+        let error = self.stopped(codes::TAKEOVER_ZONE).await;
+        assert_eq!(
+            (
+                error.params["zone"].as_str(),
+                error.params["reason"].as_str()
+            ),
+            (apex, "not_primary")
+        );
+        error.detail
+    }
+
+    /// The notice refused because the row `key` names is another than step 1 read.
+    async fn changed(&self, key: &str, value: &str) {
+        let error = self.stopped(STATE).await;
+        assert_eq!(
+            (
+                error.params["reason"].as_str(),
+                error.params.get(key).map(String::as_str)
+            ),
+            ("changed", Some(value)),
+            "{}",
+            error.detail
+        );
+    }
+
+    /// The differing scope's row changed by `change` is refused as `item`, and put back it is
+    /// still not the row step 1 read.
+    async fn scope_differs(&self, item: &str, ending: &str, change: impl FnOnce(&mut Scope)) {
+        let prefix = self.prefixes[K];
+        let view = self.view().await;
+        let row = view.get_typed(&SCOPES, &prefix).expect("read");
+        let (prepared, _) = row.expect("scope");
+        drop(view);
+        self.change_scope(K, change).await;
+        self.differs(item, ending).await;
+        self.change_scope(K, |scope| *scope = prepared).await;
+        self.changed("scope", &net(1).to_string()).await;
+    }
+
+    /// The pool range of the differing scope.
+    async fn pool_range(&self) -> RangeId {
+        let view = self.view().await;
+        let rows = view.scan_typed(&RANGES, KeyRange::all(), 10, false);
+        let prefix = self.prefixes[K];
+        let mut own =
+            (rows.expect("ranges").into_iter()).filter(|(_, row, _)| row.prefix == prefix);
+        own.next().expect("the prepared range").0
+    }
+
+    async fn policy(&self, id: PolicyId, scope: Option<PrefixId>, enabled: bool) {
+        let policy = Policy {
+            id,
+            name: "Printers".to_owned(),
+            scope,
+            order: 1,
+            enabled,
+            condition: Condition {
+                join: Join::And,
+                terms: vec![Term::Match(Match::Mac {
+                    pattern: MacPattern::exact([0, 0, 0x5e, 0, 0x53, 0x31]),
+                })],
+            },
+            action: PolicyAction {
+                lease: Some(LeaseTimes::fixed(3_600)),
+                ..PolicyAction::default()
+            },
+            description: None,
+            created: self.by_person(),
+            updated: self.by_person(),
+        };
+        self.write(|batch| {
+            batch.put_typed(&POLICIES, &id, &policy).expect("policy");
+        })
+        .await;
+    }
+}
+
+/// Scopes as the prepare writes them, with Windows' options set in Tenko, pass step 1 and the
+/// notice.
+#[tokio::test]
+async fn prepared_scopes_with_their_options_set_are_noticed() {
+    let mut lab = Lab::prepare(Setup {
+        scopes: 2,
+        config: |dhcp| {
+            dhcp.server_options = vec![server_option(6, "192.0.2.53")];
+            for scope in &mut dhcp.scopes {
+                scope.options = vec![server_option(15, DOMAIN)];
+            }
+        },
+        ..Setup::default()
+    })
+    .await;
+    lab.server_options(vec![OptionValue::v4(6, vec![192, 0, 2, 53])])
+        .await;
+    for prefix in lab.prefixes.clone() {
+        let owner = OptionOwner::Scope(prefix);
+        let set = OptionSet {
+            owner,
+            values: vec![OptionValue::v4(15, DOMAIN.as_bytes().to_vec())],
+            updated: lab.by_person(),
+        };
+        lab.write(|batch| {
+            batch.put_typed(&OPTION_SETS, &owner, &set).expect("set");
+        })
+        .await;
+    }
+    lab.start(Odd::None).await;
+    lab.notice().await.expect("noticed");
+}
+
+/// Row 1: a pool range, then an exclusion, that a person adds in Tenko after step 1.
+#[tokio::test]
+async fn a_range_only_tenko_has_refuses_the_notice() {
+    let lab = window().await;
+    let prefix = lab.prefixes[K];
+    let range = Range {
+        id: RangeId::generate(),
+        prefix,
+        first: at(10),
+        last: at(20),
+        role: RangeRole::DhcpPool,
+        lease_secs: None,
+        delegated_len: None,
+        status: Status::Active,
+        meta: Meta::new(lab.by_person()),
+    };
+    lab.write(|batch| {
+        batch.put_typed(&RANGES, &range.id, &range).expect("range");
+        batch
+            .put_typed(&PREFIX_RANGES, &(prefix, range.id), &())
+            .expect("index");
+    })
+    .await;
+    lab.differs("pool 198.18.1.10-198.18.1.20", BY_HAND).await;
+    lab.write(|batch| {
+        batch.delete_typed(&RANGES, &range.id);
+        batch.delete_typed(&PREFIX_RANGES, &(prefix, range.id));
+    })
+    .await;
+
+    let exclusion = ExclusionRange {
+        id: ExclusionId::generate(),
+        scope: prefix,
+        first: at(120),
+        last: at(121),
+        description: None,
+        created: lab.by_person(),
+    };
+    lab.write(|batch| {
+        batch
+            .put_typed(&EXCLUSIONS, &(prefix, exclusion.id), &exclusion)
+            .expect("exclusion");
+    })
+    .await;
+    lab.differs("exclusion 198.18.1.120-198.18.1.121", BY_HAND)
+        .await;
+    lab.write(|batch| {
+        batch.delete_typed(&EXCLUSIONS, &(prefix, exclusion.id));
+    })
+    .await;
+    lab.notice().await.expect("noticed");
+}
+
+/// Row 2: another lease time of the pool, then of the scope.
+#[tokio::test]
+async fn another_lease_time_refuses_the_notice() {
+    let lab = window().await;
+    let range = lab.pool_range().await;
+    let settings = PoolSettings {
+        range,
+        classes: Vec::new(),
+        lease: Some(LeaseTimes::fixed(3_600)),
+        updated: lab.by_person(),
+    };
+    lab.write(|batch| {
+        batch.put_typed(&POOLS, &range, &settings).expect("pool");
+    })
+    .await;
+    lab.differs("pool:lease_secs", BY_HAND).await;
+    lab.write(|batch| {
+        batch.delete_typed(&POOLS, &range);
+    })
+    .await;
+    lab.notice().await.expect("noticed");
+
+    let lab = window().await;
+    lab.scope_differs("lease_secs", BY_HAND, |scope| {
+        scope.lease = Some(LeaseTimes::fixed(3_600));
+    })
+    .await;
+}
+
+/// Row 4: classes, a server identifier and a shared network that a person gives the scope.
+#[tokio::test]
+async fn classes_an_identifier_or_a_shared_network_refuse_the_notice() {
+    let lab = window().await;
+    let class = Class {
+        id: ClassId::generate(),
+        name: "phones".to_owned(),
+        matches: vec![Match::Mac {
+            pattern: MacPattern::exact([0, 0, 0x5e, 0, 0x53, 0x30]),
+        }],
+        description: None,
+        created: lab.by_person(),
+        updated: lab.by_person(),
+    };
+    lab.write(|batch| {
+        batch.put_typed(&CLASSES, &class.id, &class).expect("class");
+    })
+    .await;
+    lab.scope_differs("classes", BY_HAND, |scope| scope.classes = vec![class.id])
+        .await;
+
+    let lab = window().await;
+    lab.scope_differs("server_id", NEW_RUN, |scope| {
+        scope.server_id = Some(at(2));
+    })
+    .await;
+
+    let lab = window().await;
+    let network = SharedNetwork {
+        id: SharedNetworkId::generate(),
+        name: "campus".to_owned(),
+        interface: None,
+        description: None,
+        created: lab.by_person(),
+        updated: lab.by_person(),
+    };
+    lab.write(|batch| {
+        batch
+            .put_typed(&SHARED_NETWORKS, &network.id, &network)
+            .expect("shared network");
+    })
+    .await;
+    lab.scope_differs("shared_network", BY_HAND, |scope| {
+        scope.shared_network = Some(network.id);
+    })
+    .await;
+}
+
+/// Row 6: a domain of Tenko's server that Windows does not give chooses the zone of a scope
+/// that names none. The other scope names its zone, so the domain is nothing to it.
+#[tokio::test]
+async fn a_domain_only_tenkos_server_gives_refuses_the_notice() {
+    let lab = window().await;
+    let domain = OptionValue::v4(15, DOMAIN.as_bytes().to_vec());
+    lab.server_options(vec![domain]).await;
+    lab.scope_differs("server:15", BY_HAND, |scope| {
+        scope.ddns.forward_zone = None;
+    })
+    .await;
+}
+
+/// Row 7: a policy with another lease time, of the scope and of the whole server, until it is
+/// switched off.
+#[tokio::test]
+async fn a_policy_that_serves_its_clients_otherwise_refuses_the_notice() {
+    let lab = window().await;
+    for (owner, item) in [
+        (Some(lab.prefixes[K]), "policy:Printers"),
+        (None, "server:policy:Printers"),
+    ] {
+        let id = PolicyId::generate();
+        lab.policy(id, owner, true).await;
+        lab.differs(item, BY_HAND).await;
+        lab.policy(id, owner, false).await;
+    }
+    lab.notice().await.expect("noticed");
+}
+
+/// Row 8: a DNS setting that is not Windows' any more.
+#[tokio::test]
+async fn another_dns_setting_refuses_the_notice() {
+    let lab = window().await;
+    lab.scope_differs("ddns", BY_HAND, |scope| scope.ddns.reverse = false)
+        .await;
+}
+
+/// Row 11: the scope names a forward zone that does not exist, then the run's zone itself is
+/// gone, which only a new run takes again.
+#[tokio::test]
+async fn a_forward_zone_that_is_gone_refuses_the_notice() {
+    let lab = window().await;
+    let gone = ZoneId::generate();
+    lab.change_scope(K, |scope| scope.ddns.forward_zone = Some(gone))
+        .await;
+    let detail = lab.lacks(DOMAIN).await;
+    assert!(detail.contains("missing"), "{detail}");
+    assert!(detail.contains(&gone.to_string()), "{gone}: {detail}");
+    let forward = lab.forward;
+    lab.change_scope(K, |scope| scope.ddns.forward_zone = Some(forward))
+        .await;
+    lab.changed("scope", &net(1).to_string()).await;
+
+    let lab = window().await;
+    let forward = lab.forward;
+    lab.write(|batch| {
+        batch.delete_typed(&ZONES, &forward);
+    })
+    .await;
+    let detail = lab.lacks(DOMAIN).await;
+    assert!(detail.contains("missing"), "{detail}");
+    assert!(detail.ends_with(NEW_RUN), "{detail}");
+}
+
+/// Row 14: the plan's reverse zone around the networks is gone from the store since step 1, or
+/// secondary again.
+#[tokio::test]
+async fn a_reverse_zone_of_the_plan_that_is_gone_refuses_the_notice() {
+    let lab = window().await;
+    let reverse = lab.reverse;
+    let view = lab.view().await;
+    let (zone, _) = (view.get_typed(&ZONES, &reverse).expect("read")).expect("zone");
+    drop(view);
+    lab.write(|batch| {
+        batch.delete_typed(&ZONES, &reverse);
+    })
+    .await;
+    let detail = lab.lacks(REVERSE).await;
+    assert!(detail.ends_with(NEW_RUN), "{detail}");
+    lab.write(|batch| {
+        batch.put_typed(&ZONES, &reverse, &zone).expect("zone");
+    })
+    .await;
+    lab.changed("zone", REVERSE).await;
+
+    lab.change_zone(reverse, |zone| zone.kind = ZoneKind::Secondary)
+        .await;
+    lab.lacks(REVERSE).await;
+}
+
+// ---------------------------------------------------------------------------------------
+// Row 13: whether names are taken over is step 1's answer.
+
+/// Row 13: step 1 stored a forward zone, and Tenko writes no name for the scope: the job took
+/// names over that Tenko would remove. The notice names the network and writes nothing.
+#[tokio::test]
+async fn a_stored_forward_zone_of_a_scope_without_names_refuses_the_notice() {
+    let lab = Lab::new(Setup {
+        scopes: 2,
+        config: updates_off,
+        ..Setup::default()
+    })
+    .await;
+    let view = lab.view().await;
+    let zone = view.get_typed(&ZONES, &lab.forward).expect("read");
+    let (_, revision) = zone.expect("the run's zone");
+    drop(view);
+    let forward = Some((lab.forward, name(DOMAIN), revision));
+    lab.reshape(K, |_, found, _| {
+        assert_eq!(found.forward, None, "step 1 takes no name over");
+        found.forward = forward;
+    })
+    .await;
+    lab.changed("scope", &net(1).to_string()).await;
+    lab.reshape(K, |_, found, _| found.forward = None).await;
+    lab.notice().await.expect("as step 1 found it");
+}
+
+/// Row 13: step 1 stored no forward zone, and Tenko writes names for the scope in the run's
+/// zone: names Windows wrote were left behind.
+#[tokio::test]
+async fn no_stored_forward_zone_of_a_scope_with_names_refuses_the_notice() {
+    let lab = window().await;
+    let mut stored = None;
+    lab.reshape(K, |_, found, _| stored = found.forward.take())
+        .await;
+    assert!(stored.is_some(), "step 1 takes names over");
+    lab.changed("scope", &net(1).to_string()).await;
+    lab.reshape(K, |_, found, _| found.forward = stored).await;
+    lab.notice().await.expect("as step 1 found it");
+}
+
+/// Row 13: without the run's own zone in Tenko step 1 takes no name over though the scopes
+/// have names in another zone, and the notice agrees.
+#[tokio::test]
+async fn names_in_another_zone_without_the_runs_zone_are_noticed() {
+    let mut lab = Lab::prepare(Setup {
+        scopes: 2,
+        ..Setup::default()
+    })
+    .await;
+    let other = zone(&lab.writer.zones, &lab.admin, "other.example.test").await;
+    let forward = lab.forward;
+    lab.write(|batch| {
+        batch.delete_typed(&ZONES, &forward);
+    })
+    .await;
+    for k in 0..2 {
+        lab.change_scope(k, |scope| scope.ddns.forward_zone = Some(other))
+            .await;
+    }
+    lab.start(Odd::None).await;
+    lab.notice().await.expect("noticed");
+}
