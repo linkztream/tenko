@@ -1069,12 +1069,14 @@ pub(super) fn diff_with(
         .or(snapshot.envelope.dhcp.server_ddns.as_ref())
     {
         let tenko = tenko_scope.map(|scope| &scope.ddns);
-        // The forward zone and the TTL are Tenko's own settings; the mirror carries neither.
-        // The zone is judged by its name below.
+        // Tenko's own settings, of which the mirror carries none; `refuse_foreign` is always
+        // false there, whatever Windows does with a name of another domain. The zone is judged
+        // by its name below.
         let mut compared = mirror.clone();
         if let Some(tenko) = tenko {
             compared.forward_zone = tenko.forward_zone;
             compared.ttl = tenko.ttl;
+            compared.refuse_foreign = tenko.refuse_foreign;
         }
         if tenko != Some(&compared) {
             let text = |policy: &tenko_core::dhcp::DdnsPolicy| {

@@ -547,7 +547,7 @@ fn act(item: &Unlike) -> &'static str {
             "`shared_network`: the scope is in a shared network and Windows has no superscope (PATCH /dhcp/scopes/{prefix} with the nil UUID as `shared_network`, which also ends the options it had from there)"
         }
         Unlike::Ddns => {
-            "`ddns` is the scope's DNS updates (PATCH /dhcp/scopes/{prefix} with the whole `ddns`, since a field left out falls back to its default): set each field as the scope's diff shows it for Windows, and keep `forward_zone` and `ttl`, which the diff leaves out there. Where option 15 names another zone than `forward_zone`, take `forward_zone` away or set it to that zone; where Windows writes under a DNS suffix of its own, set it to the zone of that suffix"
+            "`ddns` is the scope's DNS updates (PATCH /dhcp/scopes/{prefix} with the whole `ddns`, since a field left out falls back to its default): set each field as the scope's diff shows it for Windows, and keep `forward_zone`, `ttl` and `refuse_foreign`, which are Tenko's own. Where option 15 names another zone than `forward_zone`, take `forward_zone` away or set it to that zone; where Windows writes under a DNS suffix of its own, set it to the zone of that suffix"
         }
         Unlike::Active => {
             "`active`: Windows serves the scope on no server. When its clients shall be served, activate it in Windows, which then gives addresses there, and wait for the push. When it is retired, delete it in Windows, on both partners, and take a new run instead of this one (-Reverse to the run's start, remove each scope that the script says Tenko keeps, close the run, start a new one), since the plan of this run names it"
@@ -1053,7 +1053,7 @@ mod tests {
                     "with `enabled` false",
                 ],
             ),
-            Unlike::Ddns => (Tenko, &["keep `forward_zone` and `ttl`"]),
+            Unlike::Ddns => (Tenko, &["keep `forward_zone`, `ttl` and `refuse_foreign`"]),
             Unlike::Restricted => (Tenko, &["set it on Tenko's scope"]),
             Unlike::Filter(_) => (Tenko, &["one list for all its scopes"]),
             Unlike::Active => (
