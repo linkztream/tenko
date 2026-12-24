@@ -3225,3 +3225,212 @@ async fn a_call_again_with_its_idempotency_key_is_refused() {
         .expect_err("the call again, after another took the change out");
     assert_changed(&error, &key);
 }
+
+const NEW: &str = "new.example.test";
+
+/// The service with a job engine, which answers a repeated idempotency key with its first job.
+fn service_with_engine(store: Arc<dyn Store>) -> Arc<ZoneService> {
+    let staging = Arc::new(super::import::ImportStaging::default());
+    let config = tenko_jobs::EngineConfig::default();
+    let mut jobs = tenko_jobs::JobEngine::new(Arc::clone(&store), config);
+    for handler in super::step_handlers(&staging) {
+        jobs.register(handler);
+    }
+    ZoneService::new(store, Arc::new(jobs), None, staging, ZoneConfig::default())
+}
+
+/// A call with the one idempotency key of these tests.
+fn keyed() -> RequestCtx {
+    let key = tenko_core::IdempotencyKey::new("one-key").expect("key");
+    cx().with_idempotency(key)
+}
+
+/// Deletes the A set at `owner`, as another caller without a key.
+async fn delete_a(service: &ZoneService, zone: tenko_core::dns::ZoneId, owner: &str) {
+    let delete = Change {
+        op: Op::Delete,
+        ..a(owner, &[])
+    };
+    service
+        .change_records(&cx(), zone, &[delete], false)
+        .await
+        .expect("delete");
+}
+
+/// The call made its RRset at revision 0 and another deleted it since, so the condition
+/// holds again. The job engine answers the call again with its first job: nothing is
+/// written, and that is a refusal, not a success. The RRset stays away.
+#[tokio::test]
+async fn a_call_again_is_refused_when_its_new_rrset_was_deleted_since() {
+    let store = Arc::new(MemStore::default());
+    let service = service_with_engine(Arc::clone(&store) as Arc<dyn Store>);
+    let (zone, _) = zone_with_www(&service).await;
+    let new = a_key(zone, &ScopeName::DEFAULT, NEW);
+    let changes = [a(NEW, &["192.0.2.85"])];
+    let conditions = [(new.clone(), Revision::ZERO)];
+    service
+        .change_records_if(&keyed(), zone, &changes, &conditions, false)
+        .await
+        .expect("the first call");
+    delete_a(&service, zone, NEW).await;
+
+    let before = store_revision(&store).await;
+    let error = service
+        .change_records_if(&keyed(), zone, &changes, &conditions, false)
+        .await
+        .expect_err("the call again");
+    assert_changed(&error, &new);
+    assert_eq!(store_revision(&store).await, before, "no commit");
+    assert_eq!(revision_of(&store, &new).await, Revision::ZERO);
+}
+
+/// Another took the first write back to the same records, and the key comes again with the
+/// revisions that stand now, for the same change and for another value. Every condition
+/// holds, nothing is written, and the refusal names the first condition in the list.
+#[tokio::test]
+async fn a_call_again_at_the_present_revision_is_refused() {
+    let store = Arc::new(MemStore::default());
+    let service = service_with_engine(Arc::clone(&store) as Arc<dyn Store>);
+    let (zone, www) = zone_with_www(&service).await;
+    let new = a_key(zone, &ScopeName::DEFAULT, NEW);
+    let changes = |address: &str| {
+        let add = Change {
+            op: Op::Add,
+            ..a(WWW, &[address])
+        };
+        [add, a(NEW, &["192.0.2.85"])]
+    };
+    let conditions = |at: Revision| [(www.clone(), at), (new.clone(), Revision::ZERO)];
+    let first = conditions(revision_of(&store, &www).await);
+    service
+        .change_records_if(&keyed(), zone, &changes("192.0.2.90"), &first, false)
+        .await
+        .expect("the first call");
+    set_www(&service, zone, &["192.0.2.80", "192.0.2.81"]).await;
+    delete_a(&service, zone, NEW).await;
+
+    let before = store_revision(&store).await;
+    let now = conditions(revision_of(&store, &www).await);
+    for address in ["192.0.2.90", "192.0.2.95"] {
+        let error = service
+            .change_records_if(&keyed(), zone, &changes(address), &now, false)
+            .await
+            .expect_err(address);
+        assert_changed(&error, &www);
+        assert_eq!(store_revision(&store).await, before, "no commit: {address}");
+    }
+    assert_eq!(addresses(&store, &www).await, ["192.0.2.80", "192.0.2.81"]);
+    assert_eq!(revision_of(&store, &new).await, Revision::ZERO);
+}
+
+/// Two calls with one key at the same time: the first commits between the plan and the write
+/// of the second, and the job engine answers the second with the job of the first.
+#[tokio::test]
+async fn a_call_beside_the_first_with_its_key_is_refused() {
+    let store = Arc::new(MemStore::default());
+    let service = service_with_engine(Arc::clone(&store) as Arc<dyn Store>);
+    let (zone, key) = zone_with_www(&service).await;
+    let changes = [Change {
+        op: Op::Add,
+        ..a(WWW, &["192.0.2.90"])
+    }];
+    let conditions = [(key.clone(), revision_of(&store, &key).await)];
+    let first = {
+        let (changes, conditions) = (changes.clone(), conditions.clone());
+        Box::pin(async move {
+            service
+                .change_records_if(&keyed(), zone, &changes, &conditions, false)
+                .await
+                .expect("the first call");
+        })
+    };
+    let interloper = Interloper::once(&store, puts_an_rrset, first);
+    let error = service_with_engine(interloper as Arc<dyn Store>)
+        .change_records_if(&keyed(), zone, &changes, &conditions, false)
+        .await
+        .expect_err("the second call");
+    assert_changed(&error, &key);
+    let once = ["192.0.2.80", "192.0.2.81", "192.0.2.90"];
+    assert_eq!(addresses(&store, &key).await, once);
+}
+
+/// Without a condition a call again is answered with the revision and the job of the first
+/// write, also when another has taken that write back; nothing is written.
+#[tokio::test]
+async fn a_call_again_without_a_condition_answers_with_the_first_write() {
+    let store = Arc::new(MemStore::default());
+    let service = service_with_engine(Arc::clone(&store) as Arc<dyn Store>);
+    let (zone, _) = zone_with_www(&service).await;
+    let changes = [a(NEW, &["192.0.2.85"])];
+    let first = service
+        .change_records_if(&keyed(), zone, &changes, &[], false)
+        .await
+        .expect("the first call");
+    let first = first.written.expect("written");
+    delete_a(&service, zone, NEW).await;
+
+    let before = store_revision(&store).await;
+    let again = service
+        .change_records_if(&keyed(), zone, &changes, &[], false)
+        .await
+        .expect("the call again");
+    assert_eq!(again.diff.len(), 1);
+    let again = again.written.expect("the first write");
+    assert_eq!((again.revision, again.job), (first.revision, first.job));
+    assert_eq!(store_revision(&store).await, before, "no commit");
+    let new = a_key(zone, &ScopeName::DEFAULT, NEW);
+    assert_eq!(revision_of(&store, &new).await, Revision::ZERO);
+}
+
+/// The answer has the revision of the commit, not the next one after the view of the plan:
+/// here a write in another zone comes between, and the batch still goes in at once.
+#[tokio::test]
+async fn the_revision_of_a_write_is_the_one_of_its_commit() {
+    let (service, store) = new_service();
+    let (zone, key) = zone_with_www(&service).await;
+    let other = service.create(&cx(), new_zone("other.test")).await;
+    let other = other.expect("create").zone.id;
+    let at = revision_of(&store, &key).await;
+    let write = change_later(&service, other, a("www.other.test", &["192.0.2.95"]));
+    let interloper = Interloper::once(&store, puts_an_rrset, write);
+    let done = service_over(&interloper)
+        .change_records_if(
+            &cx(),
+            zone,
+            &[a(WWW, &["192.0.2.90"])],
+            &[(key.clone(), at)],
+            false,
+        )
+        .await
+        .expect("the other write touches nothing of the batch");
+    let attempts = interloper.fenced.lock().expect("fenced").len();
+    assert_eq!(
+        attempts, 1,
+        "planned once, on the view before the other write"
+    );
+    let written = done.written.expect("written").revision;
+    assert_eq!(written, revision_of(&store, &key).await);
+}
+
+/// The order of the refusals holds in a dry run: the revision, then what the plan refuses.
+#[tokio::test]
+async fn a_dry_run_judges_the_revision_before_the_plan() {
+    let (service, store) = new_service();
+    let (zone, key) = zone_with_www(&service).await;
+    let at = revision_of(&store, &key).await;
+    let change = [Change {
+        origin: Origin::Ipam,
+        ..a(WWW, &["192.0.2.90"])
+    }];
+    let error = service
+        .change_records_if(&cx(), zone, &change, &[(key.clone(), at)], true)
+        .await
+        .expect_err("the origin");
+    assert!(error.is(codes::RECORD_ORIGIN), "{error:?}");
+
+    let error = service
+        .change_records_if(&cx(), zone, &change, &[(key.clone(), Revision(1))], true)
+        .await
+        .expect_err("an old revision");
+    assert_changed(&error, &key);
+}

@@ -762,3 +762,56 @@ async fn a_change_at_another_revision_is_refused() {
         new
     );
 }
+
+/// An RRset that a batch does not write keeps its revision, in the list and in `before` of
+/// the next batch, though the store stands at a later one.
+#[tokio::test]
+async fn an_rrset_that_a_batch_does_not_write_keeps_its_revision() {
+    let (router, ..) = app();
+    let id = populated(&router).await;
+    let (a, c) = ("a.example.test", "c.example.test");
+    let was = listed(&router, &id, c).await;
+    let done = batch(&router, &id, vec![set_a(a, "192.0.2.11")], "").await;
+    assert_eq!(done.status, StatusCode::OK, "{}", done.body);
+    assert_ne!(done.body["revision"], was, "{}", done.body);
+    assert_eq!(listed(&router, &id, a).await, done.body["revision"]);
+    assert_eq!(listed(&router, &id, c).await, was);
+
+    let change = expecting(set_a(c, "192.0.2.13"), &was);
+    let next = batch(&router, &id, vec![change], "").await;
+    assert_eq!(next.status, StatusCode::OK, "{}", next.body);
+    let changed = &next.body["changes"][0];
+    assert_eq!(changed["before"]["revision"], was, "{changed}");
+}
+
+/// `expect_revision` is judged against the RRset in the scope of its change, not against
+/// the one of the same name and type in `default`.
+#[tokio::test]
+async fn a_revision_is_judged_in_the_scope_of_its_change() {
+    let (router, ..) = app();
+    let mut zone = zone_body("example.test");
+    zone["scopes"] = json!([{"name": "inside"}]);
+    let zone = send(&router, "POST", "/dns/zones", Some(zone)).await;
+    assert_eq!(zone.status, StatusCode::CREATED, "{}", zone.body);
+    let id = zone.body["id"].as_str().expect("id");
+    let name = "www.example.test";
+    let inside = |address: &str| {
+        let mut change = set_a(name, address);
+        change["scope"] = json!("inside");
+        change
+    };
+    let default = batch(&router, id, vec![set_a(name, "192.0.2.80")], "").await;
+    let own = batch(&router, id, vec![inside("192.0.2.80")], "").await;
+    assert_eq!(own.status, StatusCode::OK, "{}", own.body);
+
+    let of_default = expecting(inside("192.0.2.90"), &default.body["revision"]);
+    let refused = batch(&router, id, vec![of_default], "").await;
+    refused.assert_problem(409, "dns.record.changed");
+    assert_eq!(
+        refused.body["params"],
+        json!({"scope": "inside", "name": name, "type": "A"})
+    );
+    let right = expecting(inside("192.0.2.90"), &own.body["revision"]);
+    let done = batch(&router, id, vec![right], "").await;
+    assert_eq!(done.status, StatusCode::OK, "{}", done.body);
+}
