@@ -27,17 +27,18 @@ use std::{
         Arc, Mutex, PoisonError,
         atomic::{AtomicBool, Ordering},
     },
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use futures::StreamExt;
 use tenko_core::{ObjectRef, Revision, Timestamp};
 use tenko_ipam::{
+    IpamError,
     findings::{FindingLevel, FindingsConfig, FindingsIndex, HealthItem},
     topology::TopologyService,
 };
 use tenko_store::{ReadConsistency, Store, StoreError, WatchError, WatchFilter};
-use tokio::{sync::watch, task::JoinHandle};
+use tokio::{sync::watch, task::JoinHandle, time::Instant};
 
 use crate::{
     dto::{
@@ -253,9 +254,18 @@ impl FindingsService {
         let revision = view.revision();
         let service = Arc::clone(self);
         let loaded = tokio::task::spawn_blocking(move || {
-            service
-                .index
-                .load(view, Timestamp::now(), service.with_view)
+            let (index, now) = (&service.index, Timestamp::now());
+            // The view is read first: when it fails, the index is left as it was.
+            let read = service
+                .with_view
+                .then(|| index.read_view(view.as_ref(), now))
+                .transpose()?;
+            // The load drops the view before the findings of `read` are computed.
+            index.load(view, now)?;
+            if let Some(read) = read {
+                index.refresh_view(&read);
+            }
+            Ok::<_, IpamError>(())
         })
         .await;
         match loaded {
@@ -341,7 +351,7 @@ impl FindingsService {
                         Some(Ok(change_set)) => {
                             // Most change sets (leases, facts, audit) touch no record the
                             // index follows: they cost no read.
-                            let (records, inputs) = FindingsIndex::touches(&change_set);
+                            let (records, inputs, _) = self.index.touches(&change_set);
                             if inputs && self.with_view {
                                 dirty.get_or_insert_with(Instant::now);
                             }
