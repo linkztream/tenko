@@ -10,7 +10,7 @@
 //! | 11 | the scope's `forward_zone` is gone | option 15's domain, else the run's; `not_primary`, the text with the identifier | a forward zone that stands, of option 15 while Windows updates DNS (row 8) |
 //! | 11 | no `forward_zone`, option 15 names a zone Tenko lacks | that domain, `not_primary` | that zone, or no updates on either side |
 //! | 11 | no `forward_zone`, option 15 is no domain name | the run's domain, `not_primary`, the text with the value | a domain name on both sides; a forward zone that stands |
-//! | 14 | a reverse zone of the plan around or inside the network is missing or no primary zone | that zone, `not_primary` | the zone; `reverse` or the updates off on both sides |
+//! | 14 | a reverse zone of the plan around or inside the network is missing or no primary zone | that zone, `not_primary` | the zone; `reverse` or the updates off on both sides; a network for which the plan has none |
 //! | — | a zone the plan does not name answers the reverse names of the network and is no primary zone | that zone, `not_primary` | `reverse` off on both sides; a primary reverse zone of the network's own |
 //! | 13 | no updates on either side, or none in Windows and neither option 15 nor `forward_zone` | — | ready without a forward zone; the refusals of the run's own zone and of a signed zone stay |
 
@@ -398,6 +398,21 @@ async fn a_reverse_zone_of_the_plan_that_tenko_lacks_is_refused() {
     lab.change_zone(REVERSE, |zone| zone.kind = ZoneKind::Primary)
         .await;
     lab.check().await.expect("flipped");
+}
+
+/// Row 14: a network for which the plan has no reverse zone passes with its reverse names on:
+/// Windows' DNS servers held none, so there is none to take over, and its forward names go on.
+#[tokio::test]
+async fn a_network_without_a_reverse_zone_in_the_plan_passes() {
+    let lab = Lab::new().await;
+    lab.delete_zone(REVERSE).await;
+    let mut plan = plan();
+    plan.zones.retain(|zone| *zone != name(REVERSE));
+    let run = lab.run().await;
+    let checked = lab.check_with(&run, &plan, None).await.expect("ready");
+    assert!(checked.reverse.is_empty());
+    let (forward, _, revision) = lab.zone_named(FORWARD).await;
+    assert_eq!(checked.forward, Some((forward, name(FORWARD), revision)));
 }
 
 /// Row 14: a scope Tenko writes no reverse name for needs no reverse zone: `reverse` off, or
