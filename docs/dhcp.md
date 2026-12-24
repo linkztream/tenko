@@ -986,7 +986,7 @@ The first matching policy wins per action:
 | Options | An option comes from the first matching policy whose option set (`policy:<id>`) holds its code; the level sits between the pool and the reservation (section 4) |
 | `range` | The client gets addresses of this range only (within the pools of the scope); when the range is full the request is dropped as `pool_full`, as Windows DHCP does. An address inside the range of a policy of the scope, or of a server-level policy, goes only to the clients that policy's range applies to |
 | `lease` | The lease times of the grant, over the pool's and the scope's |
-| `ddns` | The DDNS settings of the client over the scope's, as the matcher and the effective view decide them; the reply's option 81 (section 13) applies them; the DDNS worker still reads the scope's settings when it writes the names, which a follow-up changes |
+| `ddns` | The DDNS settings of the client over the scope's, as the matcher and the effective view decide them; the reply's option 81 (section 13) applies them; the DDNS worker writes the names by them (section 13.3) |
 
 Admission comes before the address: a scope that names classes serves only the clients of one of them (a sibling of its shared network may serve the client instead), a pool that names classes gives addresses only to the clients of one of them, and a restricted scope only clients the allow list admits (section 6). A client with a reservation is always served and always gets its reserved address; classes and policy ranges do not apply to it, its options and lease times do.
 
