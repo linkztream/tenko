@@ -427,7 +427,12 @@ const WIDE: &str = "198.18.0.0/16";
 
 /// The fixture's scope as the network `198.18.0.0/16`.
 fn wide(scope: &mut IrScope) {
-    scope.cidr = WIDE.parse().expect("net");
+    of_network(scope, WIDE);
+}
+
+/// The fixture's scope as the network `cidr`, which holds `198.18.5.0/24`.
+fn of_network(scope: &mut IrScope, cidr: &str) {
+    scope.cidr = cidr.parse().expect("net");
     scope.ranges = vec![IrRange {
         first: [198, 18, 5, 10].into(),
         last: [198, 18, 6, 200].into(),
@@ -438,6 +443,11 @@ fn wide(scope: &mut IrScope) {
 impl Lab {
     /// Tenko's network and its range are those of [`wide`].
     async fn widen(&self) {
+        self.widen_to(WIDE).await;
+    }
+
+    /// Tenko's network and its range are those of [`of_network`].
+    async fn widen_to(&self, cidr: &str) {
         for range in self.ranges().await {
             self.delete_range(range.id).await;
         }
@@ -449,7 +459,7 @@ impl Lab {
         let (mut prefix, _) = row.expect("prefix");
         let stamp = Stamp::new(self.env.now(), self.principal());
         let mut source = bare().dhcp.scopes.remove(0);
-        wide(&mut source);
+        of_network(&mut source, cidr);
         self.write(|batch| {
             batch.delete_typed(&PREFIX_CIDRS, &(prefix.vrf, prefix.cidr));
             prefix.cidr = source.cidr;
@@ -485,6 +495,26 @@ async fn the_reverse_zones_of_the_plan_inside_the_network_are_judged_by_name() {
     }
     let result = lab.check_on(&lab.service, &run, &plan, WIDE, None).await;
     assert_eq!(result.expect("ready").scope, lab.scope);
+}
+
+/// A network wider than a /16 is refused, and only a new run without it goes on: no act by
+/// hand narrows it, and a run takes every server of the domain.
+#[tokio::test]
+async fn a_network_wider_than_a_16_needs_a_new_run() {
+    const WIDER: &str = "198.18.0.0/15";
+    let lab = Lab::new().await;
+    lab.widen_to(WIDER).await;
+    lab.push(2, |snapshot| {
+        of_network(&mut snapshot.dhcp.scopes[0], WIDER);
+    })
+    .await;
+    let mut plan = plan();
+    plan.scopes = vec![WIDER.parse().expect("net")];
+    let run = lab.run().await;
+    let result = lab.check_on(&lab.service, &run, &plan, WIDER, None).await;
+    let error = result.expect_err("refused");
+    assert!(error.detail.ends_with(NEW_RUN), "{}", error.detail);
+    assert_eq!(verdict(Err(error)), Some(differs("prefix")));
 }
 
 // ---------------------------------------------------------------------------------------

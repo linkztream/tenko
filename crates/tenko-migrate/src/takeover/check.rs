@@ -516,7 +516,7 @@ fn act(item: &Unlike) -> &'static str {
     match item {
         Unlike::Family => "a takeover takes no DHCPv6 scope, and the plan of a run holds none",
         Unlike::Prefix => {
-            "a takeover takes no network wider than a /16, nor a server that still holds one: before the new run, move the scope to another DHCP server, or delete it when it is retired, in Windows, on both partners"
+            "a takeover takes no network wider than a /16, and a run takes every DHCP server that the domain authorizes, with every scope on it: before the new run, move the scope to a server that this domain does not authorize, or give it up when it is retired, and delete it in Windows, on both partners"
         }
         Unlike::Authoritative => {
             "Tenko's scope would refuse the addresses of other networks: PATCH /dhcp/scopes/{prefix} with `authoritative` false"
@@ -996,7 +996,14 @@ mod tests {
         use Side::{Run, Tenko, Windows};
         match item {
             Unlike::Family => (Run, &["takes no DHCPv6 scope"]),
-            Unlike::Prefix => (Windows, &["move the scope to another DHCP server"]),
+            // A run takes every server the domain authorizes: another one of them is no way out.
+            Unlike::Prefix => (
+                Windows,
+                &[
+                    "a run takes every DHCP server that the domain authorizes",
+                    "move the scope to a server that this domain does not authorize",
+                ],
+            ),
             Unlike::Authoritative => (Tenko, &["`authoritative` false"]),
             Unlike::Pool(_) | Unlike::Exclusion(_) => (Tenko, &["PATCH /ranges/{id}"]),
             Unlike::LeaseSecs => (Tenko, &["the default, the minimum and the maximum"]),
