@@ -1007,6 +1007,37 @@ async fn the_same_clients_other_row_is_ended_in_the_same_change() {
     assert_eq!(lab.index(&guessed(5)).await, Some(ip(65)));
 }
 
+/// Creates the host `name` of `mode` with an `eth0` of client `k`'s MAC address, at the address
+/// `at` gives, with the DNS name beside it.
+async fn host(
+    lab: &Lab,
+    (name, mode): (&str, AssignmentMode),
+    k: u8,
+    at: (Ipv4Addr, Option<&str>),
+) {
+    let interface = InterfaceId::generate();
+    let commands = vec![
+        IpamCommand::CreateHost(HostInput {
+            id: Some(HostId::generate()),
+            tenant: None,
+            name: name.parse().expect("name"),
+            mode: Some(mode),
+            lock: None,
+            site: None,
+            interfaces: vec![nic(interface, "eth0", Some(MacAddr::new(mac(k))), None)],
+            tags: BTreeSet::new(),
+            custom: BTreeMap::new(),
+            description: None,
+        }),
+        address(at.0, Some(interface), at.1),
+    ];
+    IpamService::with_direct_jobs(Arc::clone(&lab.store))
+        .expect("ipam")
+        .execute(&commands, &person(), &PlanOptions::default())
+        .await
+        .expect("the host");
+}
+
 /// The DDNS fields per row kind: an adopted name carries the scope's policy with the zone
 /// and the names in the legacy `ddns` block under Tenko's DHCID of the identity Windows'
 /// DHCID names; no name carries no policy; a skipped name and an address IPAM names carry
@@ -1034,36 +1065,21 @@ async fn each_row_kind_carries_its_ddns_fields() {
         ),
         (ip(67), Names::Skipped),
     ]);
+    // A device that IPAM observes holds an address of the pool, which stays dynamic.
+    host(
+        &lab,
+        ("camera", AssignmentMode::Dynamic),
+        9,
+        (ip(88), Some("camera.example.test")),
+    )
+    .await;
     let records = BTreeMap::from([(ip(66), dhcid(&hardware, &forward))]);
     let leases = vec![
         lab.lease(66, 6, 0, 600),
         lab.lease(67, 7, 0, 600),
         lab.lease(68, 8, 0, 600),
-        lab.lease(20, 9, 0, 600),
-        lab.lease(69, 10, 0, 600),
+        lab.lease(88, 9, 0, 600),
     ];
-    // A host without a fixed address: the pool still leases .69, which IPAM names.
-    let laptop = InterfaceId::generate();
-    let commands = vec![
-        IpamCommand::CreateHost(HostInput {
-            id: Some(HostId::generate()),
-            tenant: None,
-            name: "laptop".parse().expect("name"),
-            mode: Some(AssignmentMode::Dynamic),
-            lock: None,
-            site: None,
-            interfaces: vec![nic(laptop, "eth0", Some(MacAddr::new(mac(10))), None)],
-            tags: BTreeSet::new(),
-            custom: BTreeMap::new(),
-            description: None,
-        }),
-        address(ip(69), Some(laptop), Some("laptop.example.test")),
-    ];
-    IpamService::with_direct_jobs(Arc::clone(&lab.store))
-        .expect("ipam")
-        .execute(&commands, &person(), &PlanOptions::default())
-        .await
-        .expect("the dynamic host");
     let push = lab.push(lab.mirror, 7, lab.now, 0, leases);
     let adoption = (lab
         .adopt_at(&[push], &names, &records, &BTreeSet::new())
@@ -1101,17 +1117,12 @@ async fn each_row_kind_carries_its_ddns_fields() {
         (plain.ddns_policy, plain.ddns),
         (None, DdnsState::default())
     );
-    // IPAM names .69 by address: DDNS off, the lease adopted, the name listed.
-    let ipam = lab.row(69).await.expect("adopted");
+    // IPAM names .88 by address: DDNS off, the lease adopted, the name listed.
+    let ipam = lab.row(88).await.expect("adopted");
     assert_eq!(ipam.ddns_policy.map(|policy| policy.enabled), Some(false));
-    // The engine would refuse a renewal at .20, outside the pool.
-    assert_eq!(lab.row(20).await, None);
     assert_eq!(
         codes(&adoption),
-        [
-            ("192.0.2.20".to_owned(), skip::OUTSIDE_POOL.to_owned()),
-            ("192.0.2.69".to_owned(), skip::IPAM_NAME.to_owned()),
-        ]
+        [("192.0.2.88".to_owned(), skip::IPAM_NAME.to_owned())]
     );
     assert_eq!(
         (
@@ -1120,6 +1131,100 @@ async fn each_row_kind_carries_its_ddns_fields() {
         ),
         (4, 1)
     );
+}
+
+/// A client's lease at an address Tenko would not lease is skipped `outside_pool`, and nothing
+/// is written there: outside the pool, in an exclusion, and at an address that IPAM holds, in
+/// the pool or outside it. The lease beside them, in the pool, is adopted.
+#[tokio::test]
+async fn a_lease_at_an_address_tenko_does_not_lease_is_skipped() {
+    let lab = Lab::new().await;
+    ConfigService::with_direct_jobs(Arc::clone(&lab.store))
+        .create_exclusion(&person(), lab.scope, ip(90).into(), ip(91).into(), None)
+        .await
+        .expect("exclusion");
+    let scanner = ("scanner", AssignmentMode::Static);
+    host(&lab, scanner, 0x30, (ip(92), None)).await;
+    let leases = vec![
+        // The address of `nas.example.test` in IPAM.
+        lab.lease(20, 1, 0, 600),
+        lab.lease(30, 2, 0, 600),
+        lab.lease(90, 3, 0, 600),
+        lab.lease(92, 4, 0, 600),
+        lab.lease(93, 5, 0, 600),
+    ];
+    let adoption = lab.run(leases, &none()).await;
+    let skipped = |last: u8| (ip(last).to_string(), skip::OUTSIDE_POOL.to_owned());
+    assert_eq!(codes(&adoption), [20, 30, 90, 92].map(skipped));
+    assert_eq!(
+        (
+            adoption.counts.leases_adopted,
+            adoption.counts.leases_skipped
+        ),
+        (1, 4)
+    );
+    for last in [20, 30, 90, 92] {
+        assert!(lab.row(last).await.is_none(), "nothing at .{last}");
+    }
+    assert_eq!(lab.row(93).await.expect("adopted").client, guessed(5));
+}
+
+/// A reservation outside the pool is leased to its own client, so that client's lease is
+/// adopted there; another client's is skipped as reserved for another, not as outside the pool.
+#[tokio::test]
+async fn a_lease_at_its_own_reservation_outside_the_pool_is_adopted() {
+    let lab = Lab::new().await;
+    let gate = ("gate", AssignmentMode::Reserved);
+    host(&lab, gate, 0x31, (ip(40), None)).await;
+    let push = |sequence, k| {
+        let leases = vec![lab.lease(40, k, 0, 600)];
+        lab.push(lab.mirror, sequence, lab.now, 0, leases)
+    };
+    let other = lab.adopt(&[push(7, 0x32)], &none(), &BTreeSet::new()).await;
+    assert_eq!(
+        codes(&other),
+        [("192.0.2.40".to_owned(), skip::RESERVED_OTHER.to_owned())]
+    );
+    let own = lab.adopt(&[push(8, 0x31)], &none(), &BTreeSet::new()).await;
+    lab.commit(&own).await;
+    assert_eq!(own.skipped, []);
+    assert_eq!(own.counts.leases_adopted, 1);
+    assert_eq!(lab.row(40).await.expect("adopted").client, guessed(0x31));
+}
+
+/// A hold row belongs to no client and only keeps the address from others, so it is not judged:
+/// a declined address outside the pool is held as one inside it.
+#[tokio::test]
+async fn a_hold_row_outside_the_pool_is_written() {
+    let lab = Lab::new().await;
+    let mut declined = lab.lease(30, 2, 0, 600);
+    declined.state = IrLeaseState::Declined;
+    let adoption = lab.run(vec![declined], &none()).await;
+    assert_eq!(adoption.skipped, []);
+    assert_eq!(adoption.counts.leases_declined, 1);
+    assert_eq!(
+        lab.row(30).await.expect("held").state,
+        BindingState::Abandoned
+    );
+}
+
+/// A second run of the job with the same push skips the same leases again and writes nothing.
+#[tokio::test]
+async fn a_second_run_skips_the_same_leases_outside_the_pool() {
+    let lab = Lab::new().await;
+    let leases = vec![lab.lease(30, 2, 0, 600), lab.lease(93, 5, 0, 600)];
+    let push = lab.push(lab.mirror, 7, lab.now, 0, leases);
+    let pushes = std::slice::from_ref(&push);
+    let outside = [("192.0.2.30".to_owned(), skip::OUTSIDE_POOL.to_owned())];
+    let first = lab.adopt(pushes, &none(), &BTreeSet::new()).await;
+    lab.commit(&first).await;
+    assert_eq!(codes(&first), outside);
+    assert_eq!(first.changes.len(), 1);
+    let again = lab.adopt(pushes, &none(), &BTreeSet::from([ip(93)])).await;
+    assert_eq!(codes(&again), outside);
+    assert!(again.changes.is_empty(), "nothing more to write");
+    assert!(lab.row(30).await.is_none());
+    assert_eq!(lab.row(93).await.expect("adopted").client, guessed(5));
 }
 
 /// Windows' key S as the exporter sends it: six octets as a MAC address, else the octets.
