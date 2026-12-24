@@ -582,6 +582,20 @@ impl LeaseFacts {
         false
     }
 
+    /// Whether a follower runs that has not built the view yet: the view then shows no lease,
+    /// whatever the tables hold.
+    pub fn is_unbuilt(&self) -> bool {
+        self.is_following() && self.builds() == 0
+    }
+
+    /// Waits until the follower has built the view once; at once for a view without a
+    /// follower, which its reader builds.
+    pub async fn built(&self) {
+        let mut followed = self.followed.subscribe();
+        // The sender is this view's own, so the wait ends with a build only.
+        let _ = followed.wait_for(|_| !self.is_unbuilt()).await;
+    }
+
     /// Makes sure the view covers `view` when no follower keeps it current (a tool, a test):
     /// builds it from `view` when it is older. A followed view is left to its follower.
     ///
