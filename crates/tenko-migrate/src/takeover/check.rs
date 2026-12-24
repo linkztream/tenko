@@ -164,6 +164,11 @@ enum Way {
     NewRun,
 }
 
+/// How a person goes on where only a new run helps. -Reverse leaves a scope that a person
+/// touched, only an open run removes it, IPAM keeps the network that an address or a range of a
+/// person's lies in, and the next prepare refuses a network that is there.
+const NEW_RUN: &str = "Run the script with -Reverse to the run's start and remove each scope that the script says Tenko keeps. When a removal answers that the network is still in use, delete the addresses and ranges made by hand there and remove the scope again. Have a person close the run, then start a new one.";
+
 /// The refusal of a scope that Tenko would not serve or name as Windows does
 /// (`migrate.takeover.diff`, `migrate.takeover.zone`): what is wrong with the acts that set it
 /// right, then how a person goes on, the one end of every such text.
@@ -172,11 +177,7 @@ fn unready(code: &'static str, what: &str, way: Way, params: &[(&str, String)]) 
         Way::Hand => {
             "The script cancels this window's jobs (by hand: cancel them). Do this, start the window again on the run's page (by hand: POST /migrate/runs/{id}/window), then run the script again."
         }
-        // -Reverse leaves a scope that a person touched, only an open run removes it, and the
-        // next prepare refuses a network that has one.
-        Way::NewRun => {
-            "Run the script with -Reverse to the run's start, remove each scope that the script says Tenko keeps, have a person close the run, then start a new one."
-        }
+        Way::NewRun => NEW_RUN,
     };
     refuse(code, format!("{what}. {end}"), params)
 }
@@ -558,7 +559,9 @@ fn act(item: &Unlike) -> String {
             );
         }
         Unlike::Active => {
-            "`active`: Windows serves the scope on no server. When its clients shall be served, activate it in Windows, which then gives addresses there, and wait for the push. When it is retired, delete it in Windows, on both partners, and take a new run instead of this one (-Reverse to the run's start, remove each scope that the script says Tenko keeps, close the run, start a new one), since the plan of this run names it"
+            return format!(
+                "`active`: Windows serves the scope on no server. When it is retired, delete it in Windows, on both partners, and do not start this window again, since the plan of this run names the scope. {NEW_RUN} When its clients shall be served, activate it in Windows, which then gives addresses there, and wait for the push"
+            );
         }
         Unlike::Restricted => {
             "`restricted` says whether the scope serves only the clients of the allow list: set it on Tenko's scope as the scope's diff shows it for Windows (PATCH /dhcp/scopes/{prefix})"
@@ -1082,9 +1085,9 @@ mod tests {
             Unlike::Active => (
                 Windows,
                 &[
-                    "activate it in Windows, which then gives addresses there",
-                    "When it is retired, delete it",
-                    "remove each scope that the script says Tenko keeps",
+                    // Each half ends by its own way on: a new run, and the window again.
+                    "do not start this window again, since the plan of this run names the scope. Run the script with -Reverse",
+                    "start a new one. When its clients shall be served, activate it in Windows",
                 ],
             ),
             Unlike::Reservation { .. } => (Tenko, &["without `cascade`"]),

@@ -34,7 +34,7 @@ use tenko_ipam::tables::{PREFIX_RANGES, RANGES};
 use super::*;
 
 const BY_HAND: &str = "The script cancels this window's jobs (by hand: cancel them). Do this, start the window again on the run's page (by hand: POST /migrate/runs/{id}/window), then run the script again.";
-const NEW_RUN: &str = "Run the script with -Reverse to the run's start, remove each scope that the script says Tenko keeps, have a person close the run, then start a new one.";
+const NEW_RUN: &str = "Run the script with -Reverse to the run's start and remove each scope that the script says Tenko keeps. When a removal answers that the network is still in use, delete the addresses and ranges made by hand there and remove the scope again. Have a person close the run, then start a new one.";
 
 /// The scope of the window that differs.
 const K: usize = 1;
