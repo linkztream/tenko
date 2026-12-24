@@ -162,12 +162,14 @@ enum Way {
     Hand,
     /// A new run: a run with a window prepares nothing (`tenko_auth::delegation`).
     NewRun,
+    /// Nothing, in this version: the network stays in Windows.
+    Stay,
 }
 
-/// How a person goes on where only a new run helps. -Reverse leaves a scope that a person
+/// How a person ends a run whose window is started. -Reverse leaves a scope that a person
 /// touched, only an open run removes it, IPAM keeps the network that an address or a range of a
 /// person's lies in, and the next prepare refuses a network that is there.
-const NEW_RUN: &str = "Run the script with -Reverse to the run's start and remove each scope that the script says Tenko keeps. When a removal answers that the network is still in use, delete the addresses and ranges made by hand there and remove the scope again. Have a person close the run, then start a new one.";
+const END_RUN: &str = "Run the script with -Reverse to the run's start and remove each scope that the script says Tenko keeps. When a removal answers that the network is still in use, delete the addresses and ranges made by hand there and remove the scope again. Have a person close the run";
 
 /// The refusal of a scope that Tenko would not serve or name as Windows does
 /// (`migrate.takeover.diff`, `migrate.takeover.zone`): what is wrong with the acts that set it
@@ -175,9 +177,10 @@ const NEW_RUN: &str = "Run the script with -Reverse to the run's start and remov
 fn unready(code: &'static str, what: &str, way: Way, params: &[(&str, String)]) -> MirrorError {
     let end = match way {
         Way::Hand => {
-            "The script cancels this window's jobs (by hand: cancel them). Do this, start the window again on the run's page (by hand: POST /migrate/runs/{id}/window), then run the script again."
+            "The script cancels this window's jobs (by hand: cancel them). Do this, start the window again on the run's page (by hand: POST /migrate/runs/{id}/window), then run the script again.".to_owned()
         }
-        Way::NewRun => NEW_RUN,
+        Way::NewRun => format!("{END_RUN}, then start a new one."),
+        Way::Stay => format!("{END_RUN}."),
     };
     refuse(code, format!("{what}. {end}"), params)
 }
@@ -560,7 +563,7 @@ fn act(item: &Unlike) -> String {
         }
         Unlike::Active => {
             return format!(
-                "`active`: Windows serves the scope on no server. When it is retired, delete it in Windows, on both partners, and do not start this window again, since the plan of this run names the scope. {NEW_RUN} When its clients shall be served, activate it in Windows, which then gives addresses there, and wait for the push"
+                "`active`: Windows serves the scope on no server. When it is retired, delete it in Windows, on both partners, and do not start this window again, since the plan of this run names the scope. {END_RUN}, then start a new one. When its clients shall be served, activate it in Windows, which then gives addresses there, and wait for the push"
             );
         }
         Unlike::Restricted => {
@@ -654,8 +657,7 @@ impl Closed {
     fn not_flipped(plan: &TakeoverPlan) -> Self {
         let state = "is primary, and the run did not make it so";
         let (act, way) = if plan.zones.contains(&plan.domain) {
-            let act = "A run takes no zone that Tenko already holds: after the -Reverse and before the new run, when Windows' DNS servers hold the zone as their own, delete it in Tenko, its records with it (DELETE /dns/zones/{id})";
-            (act.to_owned(), Way::NewRun)
+            Self::stays("A run takes no zone that Tenko already holds")
         } else {
             Self::unplanned(true)
         };
@@ -666,18 +668,24 @@ impl Closed {
         }
     }
 
-    /// What gets past a refusal for the run's domain when its plan leaves the zone out: no
-    /// run takes it, and step 1 refuses one that Tenko holds (`held`) whatever the names are.
+    /// The refusal for the run's domain when its plan leaves the zone out: no run takes it, and
+    /// step 1 refuses one that Tenko holds (`held`) whatever the names are.
     fn unplanned(held: bool) -> (String, Way) {
         let why = "No domain controller held this zone when the run began, so no run takes it, not a new one either";
-        let act = if held {
-            format!(
-                "{why}, and a takeover goes on only with a domain zone that its run made primary, or without one. Where other DNS servers answer the zone, delete it in Tenko (DELETE /dns/zones/{{id}}), which then answers none of its names until you make it again after the takeover, and {UPDATES_OFF}. Where only Tenko answers it, this version does not take the network over: leave it in Windows"
-            )
+        if held {
+            Self::stays(why)
         } else {
-            format!("{why}: {UPDATES_OFF}")
-        };
-        (act, Way::Hand)
+            (format!("{why}: {UPDATES_OFF}"), Way::Hand)
+        }
+    }
+
+    /// Tenko holds the run's domain, and no run makes the zone its own (`why`). No text tells a
+    /// person to delete a zone: Tenko cannot see who else uses it.
+    fn stays(why: &str) -> (String, Way) {
+        let act = format!(
+            "{why}, and a takeover goes on only with a domain zone that its run made primary, or without one. Tenko cannot see who else uses this one. While Tenko holds it, this version does not take the network over: leave the network in Windows"
+        );
+        (act, Way::Stay)
     }
 
     /// `zone` for the names of `side` is no primary zone of Tenko's, or (not `held`) no zone
@@ -1000,7 +1008,7 @@ mod tests {
     use super::*;
 
     /// What an act changes: Tenko, Windows (always on both partners), one or the other, or
-    /// neither (the new run that ends the text).
+    /// neither (the ending says what is done about the run).
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     enum Side {
         Tenko,
@@ -1242,11 +1250,9 @@ mod tests {
         let by_run: Phrases = &["never make it by hand"];
         // No new run would take it: the act is neither side's names, by hand.
         let by_hand: Phrases = &["no run takes it", "no names are then written"];
-        let deleted: Phrases = &[
-            "no run takes it",
-            "answers none of its names",
-            "`enabled` false",
-            "Where only Tenko answers it, this version does not take the network over: leave it in Windows",
+        let stays: Phrases = &[
+            "or without one. Tenko cannot see who else uses this one",
+            "While Tenko holds it, this version does not take the network over: leave the network in Windows",
         ];
         let rows: [(&str, String, Side, Phrases); 9] = [
             (
@@ -1273,14 +1279,14 @@ mod tests {
             (
                 "the run's domain outside the plan, a copy",
                 Closed::not_primary(&unplanned, &plan.domain, true, Names::Forward).act,
-                Either,
-                deleted,
+                Run,
+                stays,
             ),
             (
                 "the run's domain outside the plan, primary",
                 Closed::not_flipped(&unplanned).act,
-                Either,
-                deleted,
+                Run,
+                stays,
             ),
             (
                 "another forward zone",
@@ -1301,8 +1307,8 @@ mod tests {
             (
                 "the run's domain, primary by another hand",
                 Closed::not_flipped(&plan).act,
-                Tenko,
-                &["before the new run"],
+                Run,
+                stays,
             ),
             (
                 "a zone closed to DHCP updates",
@@ -1317,7 +1323,8 @@ mod tests {
 
     /// Each act names the side it changes and says how; one that replaces settings whole says
     /// so; none sends a person where he cannot go: no plan leaves a scope out, a run with a
-    /// window prepares nothing again, and no reverse zone is a scope's forward zone.
+    /// window prepares nothing again, and no reverse zone is a scope's forward zone. None tells
+    /// him to delete a zone, since Tenko cannot see who else uses it.
     #[test]
     fn each_act_names_its_side_and_can_be_done() {
         let items = items().into_iter().map(|item| {
@@ -1353,10 +1360,13 @@ mod tests {
                     "{what}: does not say what is replaced whole: {text}"
                 ));
             }
-            for never in ["leave it out of the run", "prepare the scope again"] {
-                if text.contains(never) {
-                    wrong.push(format!("{what}: {never}: {text}"));
-                }
+            let never = [
+                "leave it out of the run",
+                "prepare the scope again",
+                "DELETE /dns/",
+            ];
+            for never in never.iter().filter(|never| text.contains(**never)) {
+                wrong.push(format!("{what}: {never}: {text}"));
             }
             if what.contains("reverse") && text.contains("`forward_zone`") {
                 wrong.push(format!("{what}: a reverse zone as `forward_zone`: {text}"));
