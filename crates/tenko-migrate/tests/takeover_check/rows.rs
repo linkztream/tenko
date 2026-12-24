@@ -1015,6 +1015,42 @@ async fn an_unreadable_value_from_above_the_scope_is_refused_as_the_scopes() {
     }
 }
 
+/// Row 5a: Tenko's scope is above a reservation that Windows gives a value of its own: one that
+/// cannot be read is refused by the reservation's item until the reservation holds a value. The
+/// value of Windows' scope, unread as well, is the scope's to hold, for the reservation too.
+#[tokio::test]
+async fn an_unreadable_value_of_a_reservation_is_not_settled_by_the_scope() {
+    let lab = Lab::new().await;
+    let person = lab.admin.principal.clone();
+    let eth0 = lab
+        .host_at(person, AssignmentMode::Reserved, (1, None), 10)
+        .await;
+    let host = OptionOwner::Host(eth0);
+    let boot = || OptionValue::v4(66, b"boot".to_vec());
+    lab.push(2, |snapshot| {
+        reserving(&[(10, 1)])(snapshot);
+        let scope = &mut snapshot.dhcp.scopes[0];
+        scope.options = vec![option(66, &["boot"])];
+        scope.reservations[0].options = vec![option(66, &["b\u{f6}\u{f6}t"])];
+    })
+    .await;
+    lab.scope_set(vec![boot()]).await;
+    by_hand(lab.check().await, &["192.0.2.10:66"]);
+    lab.set(host, vec![boot()]).await;
+    lab.check().await.expect("a value of its own, by eye");
+
+    let routes = |code| OptionValue::v4(code, ROUTES.to_vec());
+    lab.push(3, |snapshot| {
+        reserving(&[(10, 1)])(snapshot);
+        let scope = &mut snapshot.dhcp.scopes[0];
+        scope.options = vec![routed(121, &ROUTES), option(249, &["0.0.0.0/0"])];
+    })
+    .await;
+    lab.scope_set(vec![routes(121), routes(249)]).await;
+    lab.set(host, vec![routes(121)]).await;
+    lab.check().await.expect("the scope holds the scope's 249");
+}
+
 // ---------------------------------------------------------------------------------------
 // Row 7: the policies.
 
