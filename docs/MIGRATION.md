@@ -152,7 +152,8 @@ Names:
 Answers:
 
 - An option whose value in Windows Tenko cannot read: a text with letters outside ASCII (Windows sends one octet for each, Tenko UTF-8, though both look the same); an empty text (Windows sends one zero octet, Tenko cannot); several strings; a search list (119) that is written as text or compressed; a value of another type than its definition. It is refused only while Tenko lacks the option; once Tenko's scope, or the reservation, holds a value the row stays in the diff and passes. A value that Tenko's server level or a shared network gives does not count for it.
-- An option below 128 that Tenko's catalog lacks (22, 24, 35 and 38): check in Windows that the type you gave it in Tenko is the same.
+- An option whose definition was made anew in Windows, a code below 128 that somebody defined there, and one that Tenko's catalog lacks (22, 24, 25, 35, 38 and 45, for example): Windows keeps the type a value was set with, and the push does not carry it. Compare the `Type` of each such value (`Get-DhcpServerv4OptionValue`) with the type of the option in Tenko.
+- An option 43 that is not of a class: Windows sends it also to a client that does not ask for it, Tenko only when it is asked (option 55). Check the devices that find their controller by it.
 - An option that only Tenko's server level, shared network or policies give, except those the table names.
 - The policies of a scope when Windows had a policy for that scope or for the whole server, also a disabled one: Tenko compares none of them.
 - Options that Tenko's server answers by itself, 97 and 118 among them, and the times T1 and T2 (58 and 59).
@@ -166,7 +167,7 @@ Clients and addresses:
 - Other scopes of the same shared network may serve these clients.
 - BOOTP clients.
 - Tenko's own entries to deny: the diff has no row for them.
-- The leases the adoption skipped (`GET /api/v1/migrate/runs/{id}/skipped`), those outside the ranges Tenko leases from (`migrate.skip.outside_pool`) among them. Such a client gets another address at its next renewal, and its name keeps the old one until it is released.
+- The leases the adoption skipped (`GET /api/v1/migrate/runs/{id}/skipped`), those outside the ranges Tenko leases from (`migrate.skip.outside_pool`) among them. Such a client keeps its address until its lease ends and then gets another one, and its name keeps the old one until it is released.
 - A reservation that only Tenko has, and one that was renamed or described anew in Windows after the prepare: Tenko keeps the earlier name and description.
 - Ranges and hosts of IPAM inside the scope's range: Tenko leases none of their addresses.
 - Conflict detection: whether the server probes an address before it leases it.
