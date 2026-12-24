@@ -626,6 +626,28 @@ pub fn of_health(item: &HealthItem, since: Timestamp) -> Finding {
     }
 }
 
+/// The identifier of the marker ([`of_unread`]): the one every health condition with its code
+/// and without parameters has.
+pub const UNREAD_ID: &str = "health:59c82011958baea3cc0cc0b79429b271";
+
+/// The marker: the finding that says, since `since`, that the index could not read
+/// everything its findings come from. Each reader of some finding gets it, so it names
+/// nothing of what could not be read; the log does.
+pub fn of_unread(since: Timestamp) -> Finding {
+    let condition = HealthItem {
+        code: tenko_store::StoreError::CODEC.to_owned(),
+        detail: "Tenko could not read everything its findings come from. Findings may be \
+                 missing or out of date here. The node's log says why."
+            .to_owned(),
+        params: BTreeMap::new(),
+        level: FindingLevel::Act,
+    };
+    Finding {
+        action: FindingAction::None,
+        ..of_health(&condition, since)
+    }
+}
+
 impl ReconcileRow {
     /// The `snake_case` name of the row's rule.
     fn rule_id_text(&self) -> &'static str {
