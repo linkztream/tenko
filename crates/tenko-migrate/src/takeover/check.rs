@@ -415,12 +415,6 @@ pub(crate) fn skewed(push: &NewestLeases) -> bool {
 /// does a removal, the run's stale row of a reservation the source dropped: Tenko serves it
 /// until the scope is prepared again.
 fn reservations(diff: &ScopeDiff, push: &Snapshot) -> Result<(), MirrorError> {
-    if diff.losses_open == 0
-        && let Some(row) = decide(diff)
-    {
-        return Err(unready_item(&row.item, &decided(row), Way::Hand));
-    }
-    ready(diff)?;
     let unserved = |item: &str| {
         diff.unlike.iter().find_map(|unlike| match unlike {
             Unlike::Reservation { ip, moved } if ip == item => Some(*moved),
@@ -429,6 +423,26 @@ fn reservations(diff: &ScopeDiff, push: &Snapshot) -> Result<(), MirrorError> {
     };
     // Without a scope nothing is served, and no address is named in `unlike`.
     let served = |item: &str| diff.tenko_scope.is_some() && unserved(item).is_none();
+    // No route lets a person set Windows' key on an interface; the prepare alone writes it. A
+    // host of the run has it already where Windows only moved the reservation.
+    let scope = push.envelope.scope(&diff.scope);
+    let keyed: BTreeSet<String> = (scope.iter().flat_map(|scope| &scope.reservations))
+        .filter(|reservation| reservation.client.mac.is_none())
+        .map(|reservation| reservation.ip.to_string())
+        .collect();
+    let new_key = |item: &String| keyed.contains(item) && unserved(item) != Some(true);
+    if diff.losses_open == 0
+        && let Some(row) = decide(diff)
+    {
+        let reservation = row.kind == DiffKind::Reservation;
+        let way = if reservation && !served(&row.item) && new_key(&row.item) {
+            Way::NewRun
+        } else {
+            Way::Hand
+        };
+        return Err(unready_item(&row.item, &decided(row), way));
+    }
+    ready(diff)?;
     let mut unwritten: Vec<&DiffRow> = (diff.rows.iter())
         .filter(|row| row.kind == DiffKind::Reservation)
         .filter(|row| match row.action {
@@ -442,20 +456,12 @@ fn reservations(diff: &ScopeDiff, push: &Snapshot) -> Result<(), MirrorError> {
     if unwritten.is_empty() {
         return Ok(());
     }
-    // No route lets a person set Windows' key on an interface; the prepare alone writes it. One
-    // that Windows moved has it already.
-    let scope = push.envelope.scope(&diff.scope);
-    let keyed: BTreeSet<String> = (scope.iter().flat_map(|scope| &scope.reservations))
-        .filter(|reservation| reservation.client.mac.is_none())
-        .map(|reservation| reservation.ip.to_string())
-        .collect();
     let count = unwritten.len();
     let shown = &unwritten[..count.min(SHOWN)];
     let items = |rows: &[&DiffRow]| {
         let items: Vec<&str> = rows.iter().map(|row| row.item.as_str()).collect();
         items.join(",")
     };
-    let new_key = |item: &String| keyed.contains(item) && unserved(item) != Some(true);
     let (act, way) = if unwritten.iter().any(|row| new_key(&row.item)) {
         let act = "Windows keys one of them by something else than a MAC address, and only a prepare writes such a reservation";
         (act.to_owned(), Way::NewRun)
@@ -498,7 +504,7 @@ fn decided(row: &DiffRow) -> String {
         }
         DiffKind::Reservation => {
             return format!(
-                "the reason of its row in the scope's diff says what stands in the way: an object of IPAM is set right in Tenko; the key or the description of the reservation itself in Windows, on both partners, then wait for the push. When more than one interface holds the client's identity, delete the other interface or take the key (its MAC address or client identifier) from it; to remove its address is not enough. Where the reason leaves the rest to the prepare, {RESERVE}, since this run prepares nothing more; for a client with another key than a MAC address only a new run does it"
+                "the reason of its row in the scope's diff says what stands in the way: an object of IPAM is set right in Tenko; the key or the description of the reservation itself in Windows, on both partners, then wait for the push. When more than one interface holds the client's identity, delete the other interface or take the key (its MAC address or client identifier) from it; to remove its address is not enough. Where the reason leaves the rest to the prepare, do that by hand, since this run prepares nothing more: when a host of the run holds the client's key as its `windows_key`, create the address on that host's interface (POST /addresses) and delete the one it had in this network; without such a host {RESERVE}, and for a client with another key than a MAC address only a new run does it"
             );
         }
         // The diff leaves none of these to a person.
@@ -1140,7 +1146,9 @@ mod tests {
             "an object of IPAM is set right in Tenko",
             "delete the other interface or take the key",
             "this run prepares nothing more",
-            "make a host with the client's MAC address, which the row in the scope's diff holds",
+            // A host made by hand would be a second one with the key.
+            "create the address on that host's interface",
+            "without such a host make a host with the client's MAC address, which the row in the scope's diff holds",
         ];
         let host: Phrases =
             &["make a host with the client's MAC address, which the row in the scope's diff holds"];

@@ -109,8 +109,9 @@ pub(super) struct Planned {
     pub index: Option<usize>,
     /// The interface whose option set the reservation's options compare with.
     pub interface: Option<InterfaceId>,
-    /// The run's interface holds Windows' key for the client and lacks the address alone
-    /// (cell 2): the source moved the reservation.
+    /// An interface holds Windows' key for the client, which only the run writes, and lacks the
+    /// address alone (cells 2, 5 and 15): the source moved the reservation. For another row to
+    /// decide it says only that one holds the key.
     pub moved: bool,
     /// What the prepare writes for it ([`super::writes`]): only objects the run created and
     /// nobody else changed, never a person's.
@@ -1221,8 +1222,9 @@ pub(super) fn planned(
         } else {
             class
         };
-        let moved = matches!(&class, Class::Own(own, true, _)
-            if own.1.windows_key.as_ref().map(|key| &key.0[..]) == keys[i].as_deref());
+        let holders = keys[i].as_ref().and_then(|key| cx.ids.get(key));
+        let moved = matches!(class, Class::Own(_, true, _) | Class::Refuse(..))
+            && holders.is_some_and(|held| held.iter().any(|held| held.windows_key.is_some()));
         let item = reservation.ip.to_string();
         let (row, change, again) = cx.row(view, reservation, &item, class, &mut taken)?;
         diverged |= again;

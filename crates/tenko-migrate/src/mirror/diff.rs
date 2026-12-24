@@ -102,8 +102,8 @@ pub(crate) enum Unlike {
     Filter(String),
     /// Active on no server of Windows.
     Active,
-    /// A reservation by its address, which Tenko does not serve to its client. `moved`: the
-    /// run's host holds the client's key, and the source gave it another address.
+    /// A reservation by its address, which Tenko does not serve to its client. `moved`: a host
+    /// of the run holds the client's key, and the source gave it another address.
     Reservation {
         ip: String,
         moved: bool,
