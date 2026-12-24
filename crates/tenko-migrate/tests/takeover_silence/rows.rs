@@ -15,7 +15,7 @@
 //! | 4 | the scope's classes, server identifier, shared network | `diff`, `classes`, `server_id` (a new run), `shared_network` |
 //! | 6 | option 15 of Tenko's server, the scope without a forward zone | `diff`, `server:15` |
 //! | 7 | a policy of the scope, of the server | `diff`, `policy:<name>`, `server:policy:<name>`; off: noticed |
-//! | 8 | a DNS setting, the forward zone of another name than option 15 among them | `diff`, `ddns` |
+//! | 8 | a DNS setting, the forward zone of another name than option 15, or none without option 15, among them | `diff`, `ddns` |
 //! | 11 | the scope's forward zone names no zone; the run's zone is gone | `zone`, the run's domain, `not_primary` |
 //! | 14 | the plan's reverse zone is gone, or secondary | `zone`, that zone, `not_primary` |
 //! | 13 | step 1 stored a forward zone and Tenko writes no name, or none and Tenko writes names | `state`, `changed`, the network |
@@ -339,14 +339,20 @@ async fn classes_an_identifier_or_a_shared_network_refuse_the_notice() {
 }
 
 /// Row 6: a domain of Tenko's server that Windows does not give chooses the zone of a scope
-/// that names none. The other scope names its zone, so the domain is nothing to it.
+/// that writes names and names no zone. The other scope writes none, so the domain is nothing
+/// to it; Windows writes none either, so that no other difference is there.
 #[tokio::test]
 async fn a_domain_only_tenkos_server_gives_refuses_the_notice() {
-    let lab = window().await;
+    let lab = Lab::new(Setup {
+        scopes: 2,
+        config: updates_off,
+        ..Setup::default()
+    })
+    .await;
     let domain = OptionValue::v4(15, DOMAIN.as_bytes().to_vec());
     lab.server_options(vec![domain]).await;
     lab.scope_differs("server:15", BY_HAND, |scope| {
-        scope.ddns.forward_zone = None;
+        (scope.ddns.enabled, scope.ddns.forward_zone) = (true, None);
     })
     .await;
 }
@@ -373,6 +379,15 @@ async fn a_policy_that_serves_its_clients_otherwise_refuses_the_notice() {
 async fn another_dns_setting_refuses_the_notice() {
     let lab = window().await;
     lab.scope_differs("ddns", BY_HAND, |scope| scope.ddns.reverse = false)
+        .await;
+}
+
+/// Row 8 (d): Windows gives the scopes no option 15 and updates DNS, and after step 1 a person
+/// takes the forward zone away from one of them.
+#[tokio::test]
+async fn no_forward_zone_without_a_domain_refuses_the_notice() {
+    let lab = window().await;
+    lab.scope_differs("ddns", BY_HAND, |scope| scope.ddns.forward_zone = None)
         .await;
 }
 

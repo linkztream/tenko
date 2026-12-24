@@ -11,7 +11,7 @@
 //! | a reservation row to create (the prepare has not written it), or to update unless Tenko serves the address to that client (only the name or the description differs) | `migrate.takeover.diff` (the count and the first 20 addresses) |
 //! | an option a client of the scope gets with another value from Tenko than from Windows, or from one side alone, each client's most specific level winning; not a value that the scope or the reservation holds in Tenko and whose text from Windows cannot be read, whose row stays, nor one that only Tenko's server or shared network gives, unless it routes (3, 108, 121, 249) or chooses the zone of the names (15) | `migrate.takeover.diff` (the count and the first 20 items, as `scope:3`, `server:6`, `192.0.2.10:3`) |
 //! | a filter row: the scope restricted on one side alone, an entry to deny, and on a restricted scope an entry to allow | the same (`restricted`, `deny 00:00:5e:00:53:20`) |
-//! | DDNS settings other than Windows' while Windows updates DNS for the scope, no `forward_zone` where it writes under a suffix of its own, or a `forward_zone` that is not the zone of its option 15 where it does not | the same (`ddns`) |
+//! | DDNS settings other than Windows' while Windows updates DNS for the scope, no `forward_zone` where it writes under a suffix of its own or gives the scope no option 15, or a `forward_zone` that is not the zone of its option 15 where it does not | the same (`ddns`) |
 //! | another range, exclusion or lease time than Windows'; a pool with classes or options | the same (`pool 192.0.2.50-192.0.2.60`, `exclusion ...`, `lease_secs`, `pool:lease_secs`, `pool:classes`, `pool:6`) |
 //! | a scope with classes, a server identifier, or a shared network Windows has no superscope for | the same (`classes`, `server_id`, `shared_network`) |
 //! | an enabled policy that serves a client otherwise; not one of the scope once Windows had policies there | the same (`policy:<name>`, `server:policy:<name>`) |
@@ -197,7 +197,7 @@ fn unready_item(item: &str, act: &str, way: Way) -> MirrorError {
 
 /// [`unready_item`] for a kind of item that is refused alone.
 fn unready_alone(item: &Unlike) -> MirrorError {
-    unready_item(&item.to_string(), act(item), way(item))
+    unready_item(&item.to_string(), &act(item), way(item))
 }
 
 /// The prepare's and the takeover's rule for a scope's diff: no open loss entry and no row
@@ -519,8 +519,8 @@ const RESERVE: &str = "make a host with the client's MAC address, which the row 
 const CHANGED: &str = "the run's host, which the row in the scope's diff names, is not as Windows has it now. Where that host does not have the address, create the address on that host's interface (POST /addresses) and delete the one it had in this network; where it has the address, delete the address and that host, then make a host with the client's MAC address, which the row in the scope's diff holds (its `windows-key`), and reserve the address for it";
 
 /// Where the setting an item names is, and the act that sets it right (paths under `/api/v1`).
-fn act(item: &Unlike) -> &'static str {
-    match item {
+fn act(item: &Unlike) -> String {
+    let act = match item {
         Unlike::Family => "a takeover takes no DHCPv6 scope, and the plan of a run holds none",
         Unlike::Prefix => {
             "a takeover takes no network wider than a /16, and a run takes every DHCP server that the domain authorizes, with every scope on it: before the new run, move the scope to a server that this domain does not authorize, or give it up when it is retired, and delete it in Windows, on both partners"
@@ -547,7 +547,9 @@ fn act(item: &Unlike) -> &'static str {
             "`shared_network`: the scope is in a shared network and Windows has no superscope (PATCH /dhcp/scopes/{prefix} with the nil UUID as `shared_network`, which also ends the options it had from there)"
         }
         Unlike::Ddns => {
-            "`ddns` is the scope's DNS updates (PATCH /dhcp/scopes/{prefix} with the whole `ddns`, since a field left out falls back to its default): set each field as the scope's diff shows it for Windows, and keep `forward_zone`, `ttl` and `refuse_foreign`, which are Tenko's own. Where option 15 names another zone than `forward_zone`, take `forward_zone` away or set it to that zone; where Windows writes under a DNS suffix of its own, set it to the zone of that suffix"
+            return format!(
+                "`ddns` is the scope's DNS updates (PATCH /dhcp/scopes/{{prefix}} with the whole `ddns`, since a field left out falls back to its default): set each field as the scope's diff shows it for Windows, and keep `forward_zone`, `ttl` and `refuse_foreign`, which are Tenko's own. Where option 15 names another zone than `forward_zone`, take `forward_zone` away or set it to that zone; where Windows writes under a DNS suffix of its own, set it to the zone of that suffix. Where Windows gives the scope no option 15, it writes each name in the domain that the client itself sends, and whose network it is decides: for guests, or clients that need no name, {UPDATES_OFF}; for clients of the run's domain, set `forward_zone` to that zone, and every client's name then goes there, one of another domain by its first label; for clients of one other domain, to that domain's zone. Copy a zone that Tenko lacks first: {COPY}"
+            );
         }
         Unlike::Active => {
             "`active`: Windows serves the scope on no server. When its clients shall be served, activate it in Windows, which then gives addresses there, and wait for the push. When it is retired, delete it in Windows, on both partners, and take a new run instead of this one (-Reverse to the run's start, remove each scope that the script says Tenko keeps, close the run, start a new one), since the plan of this run names it"
@@ -573,7 +575,8 @@ fn act(item: &Unlike) -> &'static str {
         Unlike::Option(_) => {
             "`scope:3` is option 3 of the scope, `server:6` option 6 of the server, `shared_network:6` of its shared network, an address before a code the option of that reservation. Where Windows gives the option, set Windows' value on Tenko's scope, or for a reservation on its interface (PUT /dhcp/option-sets/scope:{prefix} or host:{interface} with the whole set, since it replaces it; a code Tenko does not know first POST /dhcp/option-defs). When Tenko's definition has another type than Windows', take the value away, correct the definition (PATCH /dhcp/option-defs/{id}) and set the value again. One that Tenko alone gives, take away; from the server or a shared network, first set it on each other scope that needs it"
         }
-    }
+    };
+    act.to_owned()
 }
 
 /// What the act of an item leaves out that is so for its code alone.
@@ -602,8 +605,8 @@ pub(crate) fn agreed(diff: &ScopeDiff, push: &Snapshot) -> Result<(), MirrorErro
     let shown: Vec<String> = (items[..count.min(SHOWN)].iter())
         .map(ToString::to_string)
         .collect();
-    let acts: BTreeSet<&str> = (items.iter().map(act))
-        .chain(items.iter().filter_map(also))
+    let acts: BTreeSet<String> = (items.iter().map(act))
+        .chain(items.iter().filter_map(also).map(str::to_owned))
         .collect();
     let way = items.iter().map(way).max();
     let what = format!(
@@ -619,6 +622,9 @@ pub(crate) fn agreed(diff: &ScopeDiff, push: &Snapshot) -> Result<(), MirrorErro
 
 /// The act that needs no zone: neither side writes the names.
 const UPDATES_OFF: &str = "switch DNS updates off in Windows, on both partners, wait for the push, then in Tenko (PATCH /dhcp/scopes/{prefix} with the whole `ddns`, `enabled` false): no names are then written for its clients";
+
+/// What makes a zone of Windows' that Tenko lacks one that takes a scope's names.
+const COPY: &str = "copy it from Windows as a secondary zone, make it primary, let Windows' DNS servers take it from Tenko and let it take DHCP updates (PATCH /dns/zones/{id} with its whole `update`, `dhcp` true)";
 
 /// The names of a scope's clients that go into a zone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -686,9 +692,9 @@ impl Closed {
             let act = "switch the reverse names off in Windows, on both partners, wait for the push, then in Tenko (PATCH /dhcp/scopes/{prefix} with the whole `ddns`, `reverse` false): no reverse names are then written for its clients. Or, when this zone is wider than the scope's network, make a primary reverse zone of that network in Tenko that takes DHCP updates (POST /dns/zones): Tenko then answers every name in it itself";
             (act.to_owned(), Way::Hand)
         } else {
-            let act = "copy it from Windows as a secondary zone, make it primary, let Windows' DNS servers take it from Tenko, let it take DHCP updates (PATCH /dns/zones/{id} with its whole `update`, `dhcp` true) and set it as the scope's `forward_zone`";
-            let act =
-                format!("{act}; or, also when Windows has no zone of that name, {UPDATES_OFF}");
+            let act = format!(
+                "{COPY}, then set it as the scope's `forward_zone`; or, also when Windows has no zone of that name, {UPDATES_OFF}"
+            );
             (act, Way::Hand)
         };
         Self {
@@ -1015,7 +1021,7 @@ mod tests {
     /// The side the act of an item names, and phrases of it. A new kind of item does not build
     /// without a row; its sample goes into [`items`].
     const fn row(item: &Unlike) -> (Side, Phrases) {
-        use Side::{Run, Tenko, Windows};
+        use Side::{Either, Run, Tenko, Windows};
         match item {
             Unlike::Family => (Run, &["takes no DHCPv6 scope"]),
             // A run takes every server the domain authorizes: another one of them is no way out.
@@ -1053,7 +1059,17 @@ mod tests {
                     "with `enabled` false",
                 ],
             ),
-            Unlike::Ddns => (Tenko, &["keep `forward_zone`, `ttl` and `refuse_foreign`"]),
+            Unlike::Ddns => (
+                Either,
+                &[
+                    "keep `forward_zone`, `ttl` and `refuse_foreign`",
+                    // By whose network it is: a guest's name never goes into the company's
+                    // zone by itself.
+                    "for guests, or clients that need no name, switch DNS updates off in Windows",
+                    "every client's name then goes there",
+                    "Copy a zone that Tenko lacks first",
+                ],
+            ),
             Unlike::Restricted => (Tenko, &["set it on Tenko's scope"]),
             Unlike::Filter(_) => (Tenko, &["one list for all its scopes"]),
             Unlike::Active => (
@@ -1252,7 +1268,7 @@ mod tests {
     fn each_act_names_its_side_and_can_be_done() {
         let items = items().into_iter().map(|item| {
             let (side, phrases) = row(&item);
-            (item.to_string(), act(&item).to_owned(), side, phrases)
+            (item.to_string(), act(&item), side, phrases)
         });
         // What an option's own code adds to its act.
         let routes: Phrases = &["with the same octets as 121"];
