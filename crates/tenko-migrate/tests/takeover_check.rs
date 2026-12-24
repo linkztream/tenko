@@ -1468,50 +1468,88 @@ async fn a_reservations_option_is_compared_for_its_own_client() {
     assert_eq!(verdict(lab.check().await), Some(differs("192.0.2.10:42")));
 }
 
-/// A value whose text on Windows is octets never reads equal to Tenko's, so its row stays
-/// when Tenko's value is right: Tenko lacking the code is refused, a value a person set is
-/// not, or nothing Tenko offers would let the takeover start.
-#[tokio::test]
-async fn an_option_windows_writes_as_octets_is_refused_only_while_tenko_lacks_it() {
-    for (code, values, ours) in [
-        (43, &["0x01", "0x02"][..], vec![1, 2]),
-        (46, &["0x8"], vec![8]),
-        // A definition of the operator's own on Windows, of an address in Tenko's catalog.
-        (150, &["0xC0", "0x00", "0x02", "0x07"], vec![192, 0, 2, 7]),
-    ] {
-        let lab = Lab::new().await;
-        lab.push(2, |snapshot| {
-            snapshot.dhcp.scopes[0].options = vec![option(code.into(), values)];
-            snapshot.dhcp.option_defs.push(IrOptionDef {
-                code: 150,
-                name: "tftp".to_owned(),
-                kind: OptionKind::U8,
-                array: true,
-                vendor_class: None,
-                description: None,
-                origin: SourceLocation::default(),
-            });
-        })
-        .await;
-        let row = format!("scope:{code}");
-        assert_eq!(verdict(lab.check().await), Some(differs(&row)));
-        lab.set(
-            OptionOwner::Scope(lab.scope),
-            vec![OptionValue::v4(code, ours)],
-        )
-        .await;
-        assert_eq!(lab.rows().await, [(row, DiffAction::Update)]);
-        assert_eq!(verdict(lab.check().await), None, "{code}");
-    }
-    // A number Windows writes in decimal is compared.
+/// The text of `octets` as Windows writes bytes: one element per octet, `0x05`.
+fn bytes(octets: &[u8]) -> Vec<String> {
+    octets
+        .iter()
+        .map(|octet| format!("0x{octet:02X}"))
+        .collect()
+}
+
+/// The scope of a lab whose push gives option `code` as `values`, defined there as bytes when
+/// it is 150: a definition of the operator's own, of an address in Tenko's catalog.
+async fn giving(code: u8, values: &[&str]) -> Lab {
     let lab = Lab::new().await;
     lab.push(2, |snapshot| {
-        snapshot.dhcp.scopes[0].options = vec![option(46, &["8"])];
+        snapshot.dhcp.scopes[0].options = vec![option(code.into(), values)];
+        snapshot.dhcp.option_defs.push(IrOptionDef {
+            code: 150,
+            name: "tftp".to_owned(),
+            kind: OptionKind::U8,
+            array: true,
+            vendor_class: None,
+            description: None,
+            origin: SourceLocation::default(),
+        });
     })
     .await;
-    let scope = OptionOwner::Scope(lab.scope);
-    lab.set(scope, vec![OptionValue::v4(46, vec![4])]).await;
-    assert_eq!(verdict(lab.check().await), Some(differs("scope:46")));
+    lab
+}
+
+/// A value whose text on Windows is octets is compared octet by octet: refused while Tenko
+/// lacks the code or holds another value, and without a row once it holds the same.
+#[tokio::test]
+async fn an_option_windows_writes_as_octets_is_compared_with_tenkos() {
+    let routes = [0, 198, 51, 100, 1, 24, 192, 0, 2, 198, 51, 100, 1];
+    for (code, right, wrong) in [
+        (19, &[1][..], &[0][..]),
+        (23, &[64], &[128]),
+        (43, &[1, 0xab, 0], &[1, 0xab]),
+        (46, &[8], &[4]),
+        (121, &routes, &routes[5..]),
+        (150, &[192, 0, 2, 7], &[192, 0, 2, 8]),
+    ] {
+        let text = bytes(right);
+        let text: Vec<&str> = text.iter().map(String::as_str).collect();
+        let lab = giving(code, &text).await;
+        let item = format!("scope:{code}");
+        let scope = OptionOwner::Scope(lab.scope);
+        assert_eq!(verdict(lab.check().await), Some(differs(&item)), "missing");
+        lab.set(scope, vec![OptionValue::v4(code, wrong.to_vec())])
+            .await;
+        assert_eq!(verdict(lab.check().await), Some(differs(&item)), "{code}");
+        lab.set(scope, vec![OptionValue::v4(code, right.to_vec())])
+            .await;
+        assert_eq!(lab.rows().await, Vec::<(String, DiffAction)>::new());
+        assert_eq!(verdict(lab.check().await), None, "{code}");
+    }
+}
+
+/// A text that cannot be read never compares equal, so its row stays when Tenko's value is
+/// right: Tenko lacking the code is refused, a value a person set is not, or nothing Tenko
+/// offers would let the takeover start.
+#[tokio::test]
+async fn an_option_that_cannot_be_read_is_refused_only_while_tenko_lacks_it() {
+    let names = b"\x04corp\x07example\x04test\0";
+    let cases: [(u8, &[&str], &[u8]); 5] = [
+        // A Word in an option that is a Byte.
+        (46, &["8"], &[8]),
+        // Windows sends one octet for the letter, Tenko two.
+        (66, &["caf\u{e9}"], "caf\u{e9}".as_bytes()),
+        // Windows sends one zero octet, which no text of Tenko's is.
+        (66, &[""], b"boot"),
+        (66, &["a.example.test", "b.example.test"], b"a.example.test"),
+        (119, &["corp.example.test"], names),
+    ];
+    for (code, values, ours) in cases {
+        let lab = giving(code, values).await;
+        let row = format!("scope:{code}");
+        assert_eq!(verdict(lab.check().await), Some(differs(&row)));
+        let set = vec![OptionValue::v4(code, ours.to_vec())];
+        lab.set(OptionOwner::Scope(lab.scope), set).await;
+        assert_eq!(lab.rows().await, [(row, DiffAction::Update)]);
+        assert_eq!(verdict(lab.check().await), None, "{values:?}");
+    }
 }
 
 /// The MAC filters that change who is served are refused: a scope restricted on one side

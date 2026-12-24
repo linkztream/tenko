@@ -151,7 +151,7 @@ Names:
 
 Answers:
 
-- An option whose value Tenko cannot compare with Windows' text: octets and routes, for example 43 and 121, and numbers that Windows writes in hexadecimal (`0x8`), for example 46. It is refused only while Tenko lacks the option; once Tenko's scope, or the reservation, holds a value the row stays in the diff and passes. A value that Tenko's server level or a shared network gives does not count for it.
+- An option whose value in Windows Tenko cannot read: a text with letters outside ASCII (Windows sends one octet for each, Tenko UTF-8, though both look the same); an empty text (Windows sends one zero octet, Tenko cannot); several strings; a search list (119) that is written as text or compressed; a value of another type than its definition. It is refused only while Tenko lacks the option; once Tenko's scope, or the reservation, holds a value the row stays in the diff and passes. A value that Tenko's server level or a shared network gives does not count for it.
 - An option below 128 that Tenko's catalog lacks (22, 24, 35 and 38): check in Windows that the type you gave it in Tenko is the same.
 - An option that only Tenko's server level, shared network or policies give, except those the table names.
 - The policies of a scope when Windows had a policy for that scope or for the whole server, also a disabled one: Tenko compares none of them.
