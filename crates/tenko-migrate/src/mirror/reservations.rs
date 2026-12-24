@@ -109,9 +109,25 @@ pub(super) struct Planned {
     pub index: Option<usize>,
     /// The interface whose option set the reservation's options compare with.
     pub interface: Option<InterfaceId>,
+    /// The run's interface holds Windows' key for the client and lacks the address alone
+    /// (cell 2): the source moved the reservation.
+    pub moved: bool,
     /// What the prepare writes for it ([`super::writes`]): only objects the run created and
     /// nobody else changed, never a person's.
     pub change: Option<Change>,
+}
+
+impl Planned {
+    /// Of a reservation the mirror no longer holds.
+    fn gone(row: Option<DiffRow>, change: Option<Change>) -> Self {
+        Self {
+            row,
+            index: None,
+            interface: None,
+            moved: false,
+            change,
+        }
+    }
 }
 
 /// A change of the run's own objects that a row stands for.
@@ -1205,6 +1221,8 @@ pub(super) fn planned(
         } else {
             class
         };
+        let moved = matches!(&class, Class::Own(own, true, _)
+            if own.1.windows_key.as_ref().map(|key| &key.0[..]) == keys[i].as_deref());
         let item = reservation.ip.to_string();
         let (row, change, again) = cx.row(view, reservation, &item, class, &mut taken)?;
         diverged |= again;
@@ -1212,6 +1230,7 @@ pub(super) fn planned(
             row,
             index: Some(i),
             interface,
+            moved,
             change,
         });
     }
@@ -1233,12 +1252,7 @@ pub(super) fn planned(
             if cx.goes(view, true, (address, interface, host))? {
                 gone.entry(host.id).or_default().insert(address.id);
             }
-            out.push(Planned {
-                row: Some(row),
-                index: None,
-                interface: None,
-                change: None,
-            });
+            out.push(Planned::gone(Some(row), None));
         }
     }
     let kept: BTreeSet<InterfaceId> = (out.iter())
@@ -1252,12 +1266,7 @@ pub(super) fn planned(
         Change::Delete(objects) => objects.iter().any(|(_, meta)| cx.here(meta)),
         _ => false,
     });
-    out.extend(deletions.into_iter().map(|change| Planned {
-        row: None,
-        index: None,
-        interface: None,
-        change: Some(change),
-    }));
+    out.extend((deletions.into_iter()).map(|change| Planned::gone(None, Some(change))));
     // R2, one gate per scope: when a write would change or delete what the current sitting
     // already wrote, no reservation of the scope is written and every row says why. So the
     // run's writes per scope and sitting are bounded by one snapshot (F163).

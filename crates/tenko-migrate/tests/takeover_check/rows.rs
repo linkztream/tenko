@@ -1551,6 +1551,84 @@ async fn a_reservation_windows_changed_says_what_to_do_with_the_runs_host() {
     lab.check().await.expect("the client's new address");
 }
 
+/// Row 10: no person can give an interface Windows' key, so a reservation Windows keys by
+/// something else than a MAC address needs a new run, but not one that Windows only moved:
+/// the run's host holds the key, and its address is a person's to move. Another key at the
+/// address, and a row an earlier build keyed as a client identifier, need the new run.
+#[tokio::test]
+async fn a_keyed_reservation_that_windows_only_moved_is_settled_by_hand() {
+    let key = |last| HexBytes(vec![0x0a, 0x1b, 0x2c, 0x3d, 0x4e, 0x5f, last]);
+    let reserved = |at: u8, last: u8| {
+        move |snapshot: &mut MirrorSnapshot| {
+            reserving(&[(at, 1)])(snapshot);
+            snapshot.dhcp.scopes[0].reservations[0].client = IrClientId {
+                mac: None,
+                client_id: Some(key(last)),
+            };
+        }
+    };
+    let lab = Lab::new().await;
+    let eth0 = prepared_reservation(&lab).await;
+    let view = lab.view().await;
+    let row = view.get_typed(&INTERFACES, &eth0).expect("read");
+    let (keyed, _) = row.expect("eth0");
+    let holding = async |windows_key, client_id| {
+        let row = Interface {
+            windows_key,
+            client_id,
+            ..keyed.clone()
+        };
+        lab.write(|batch| {
+            batch.put_typed(&INTERFACES, &eth0, &row).expect("eth0");
+        })
+        .await;
+    };
+    holding(Some(key(1)), None).await;
+    lab.push(3, reserved(10, 1)).await;
+    lab.check().await.expect("as prepared");
+
+    lab.push(4, reserved(10, 2)).await;
+    let detail = differing(lab.check().await, &["192.0.2.10"]);
+    assert!(detail.ends_with(NEW_RUN), "another key: {detail}");
+    holding(None, Some(key(2))).await;
+    let detail = differing(lab.check().await, &["192.0.2.10"]);
+    assert!(detail.ends_with(NEW_RUN), "an earlier build's: {detail}");
+
+    // The key and the address are there, and the act of a moved one would send a person to make
+    // a host by a MAC address that this client does not have.
+    holding(Some(key(1)), None).await;
+    lab.push(5, |snapshot| {
+        reserved(10, 1)(snapshot);
+        let reservation = &mut snapshot.dhcp.scopes[0].reservations[0];
+        reservation.description = Some("second floor".to_owned());
+    })
+    .await;
+    let mut address = address_of(&lab, eth0).await;
+    address.status = Status::Deprecated;
+    lab.put_address(&address).await;
+    let detail = differing(lab.check().await, &["192.0.2.10"]);
+    assert!(detail.ends_with(NEW_RUN), "not moved: {detail}");
+    address.status = Status::Active;
+    lab.put_address(&address).await;
+
+    lab.push(6, reserved(11, 1)).await;
+    let detail = by_hand(lab.check().await, &["192.0.2.11"]);
+    assert!(
+        detail.contains("create the address on that host's interface"),
+        "{detail}"
+    );
+    let old = address_of(&lab, eth0).await;
+    let new = Address {
+        id: AddressId::generate(),
+        ip: at(11),
+        meta: Meta::new(lab.stamp()),
+        ..old.clone()
+    };
+    lab.put_address(&new).await;
+    lab.delete_address(&old).await;
+    lab.check().await.expect("the client's new address");
+}
+
 /// Row 10: of several rows only those Tenko would not serve are named, a new one and a changed
 /// one each with its act; the renamed one beside them is not.
 #[tokio::test]
