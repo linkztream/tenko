@@ -53,6 +53,14 @@ The owner's decision of 2026-12-15 amends decision 5's findings. `migrate.takeov
 
 The order of the way back by hand is the order of [the takeover script's README](../../deploy/windows/takeover/README.md), "Going back by hand". It replaces the order decision 5 gives the reverse, in which the Windows service restarts only after Tenko's scopes are silent. Each Windows server is now prepared while Tenko serves, with its bindings off: the service started, the authorization added and read back, the service restarted. Then Tenko's scopes are switched off, then the bindings are turned on, and the revert is sent last, when Windows serves every scope of the window. So everything Windows can refuse is done before Tenko is silent. Unchanged: Tenko serves until Windows is ready, and Tenko serves or Windows serves, never both.
 
+## Amendment 2026-12-24: the way back by hand stops Tenko's DHCP before Windows serves
+
+This replaces, for the way back by hand, the order of the amendment of 2026-12-23 and its promise that Tenko serves until Windows is ready. [The takeover script's README](../../deploy/windows/takeover/README.md), "Going back by hand", now stops Tenko's DHCP on every node that runs it before any Windows server is turned on, so Tenko no longer answers until Windows is ready. Then each network gets one server in Tenko's settings, Tenko's DHCP starts again for the networks that did not go back, and the revert is sent last, when Windows serves every scope of the window.
+
+The reason: after that stop no act in Windows can make two servers, so one path is right from every state, while the order that kept Tenko serving needed other acts in each state, and a wrong one made both serve or neither. The price: the networks that go back have no DHCP server from the stop until Windows serves them, and Tenko's other networks have none until its DHCP starts again, 30 minutes by an estimate that is not measured.
+
+Unchanged: Tenko serves a network or Windows does, never both. The script's reverse of the DHCP window is not built yet and still starts from the order of 2026-12-23 (plan section 2.17).
+
 ## Consequences
 
 - Every name stays served through the whole switch: the flip keeps the records, the frozen names wait for the takeover, the takeover adopts them with Tenko's DHCID, and `release` handles what nothing explains. Step 10's gap is closed, for the names Windows wrote in the window too (WT-Q8).
