@@ -418,223 +418,178 @@ each zone's export of phase 2 (`tenko-backup-<zone>.dns`).
 
 ### Going back by hand
 
-Measured in the lab, each by itself, on a member server with a new DHCP Server role: steps 1, 2,
-4 and 5; the authorization, the restart and the bindings also on both servers of a failover
-pair. Not measured in the lab: step 3, the parts in Tenko, the rows of the table, and the whole
-order. What the rows say that Tenko answers is checked by tests of its server, with no Windows
-server.
+One path gives DHCP back to Windows from every state: Tenko healthy, half broken or dead, a
+request refused, a takeover stuck, rolled back or reverted, the way back begun already. **Begin
+at step 1 and take the steps in order;** each can be done again. One person does it; meanwhile
+nobody else starts a server, changes a scope or runs the script.
 
-**One rule holds for every step, also when one fails: either Tenko answers a scope or Windows
-does, never both.** A Windows server is silent when `Get-DhcpServerv4Binding` shows no binding
-as True, or when its service is disabled and stopped (`Set-Service DHCPServer -StartupType
-Disabled; Stop-Service DHCPServer`; if it does not stop, restart the server). Removing its
-authorization does not make it silent: it goes on serving until its service restarts.
+**Never two servers for one network:** they can give one address to two clients. Some minutes
+without a server are only a nuisance, so Tenko's whole DHCP stops first.
 
-"The scopes" below are every scope that is active on one of the servers you turn on
-(`Get-DhcpServerv4Scope`), since a binding turns on all of a server's scopes at once. Read the
-scopes in Tenko and the bindings on every server that holds one of them first, also when
-somebody else began. A stopped service has no binding that is True; read its scopes after
-step 1. A scope that is on in Tenko counts as off while DHCP is stopped on its node:
-`GET /api/v1/nodes/{id}/dhcp` answers 409 `dhcp.node.not_dhcp`, `serving` is false or
-`listeners` is empty. It answers again when DHCP starts, so part B disables it too. Right after
-Tenko's service started, read the node again a minute later: the API answers before DHCP does.
-A scope counts as on until the `revision` check of part B holds for the change that switched it
-off. While the API does not answer, or cannot read a scope, the scope counts as on until port 67
-of the node is closed or the node is powered off (part B). If only some scopes are on, take the
-row off / none True when no binding is True, else the row on / True, which is only for the
-servers that hold a scope that is on. Leave a network out of this when Tenko has no scope of it
-only because its prefix was renumbered since the takeover (the row `renumbered` says how to find
-that prefix): go by the other scopes. It counts as off when there are no others.
+**What it costs.** Announce 30 minutes without a DHCP server, at most 15 of them for step 2
+(estimates), and do not pause before step 4:
 
-Of a network's takeovers (`GET /api/v1/migrate/takeovers`) only the newest that is not
-`rolled_back` counts. Read them again when Tenko refuses the revert with `window` or `moved`. Go
-by the scopes and the bindings, not by the findings alone: no finding says that nobody answers
-the old network of a prefix that was renumbered while its scope is on, and when Windows serves
-that network again `migrate.mirror.scope_active` (`two_answer`) says that both can answer it,
-also where Tenko answers only the network that the prefix has now.
+- the networks that go back: from step 1 to the end of step 2;
+- every other network of Tenko: until step 4;
+- Tenko's DNS: some seconds in steps 1, 3 and 4; on a node that you power off, until step 3.
 
-Take the first row that fits, and do its acts in their order: every act keeps the rule, also
-when you stop after it. Read the table again when an act failed, when somebody else acted, when
-Tenko refuses something, and where the row says so. The names in brackets can bring you to the
-row: a refusal of the revert (`params.reason`, else the code) or a case of the finding
-`migrate.takeover.both_silent`.
+A client keeps its address until its lease ends: with a lease of one hour, at least 20 minutes
+after a server last answered; with a day, nine hours. A new or restarted device may get none.
+Windows does not know the addresses Tenko gave out since the window: it pings an address first,
+but a device that is off does not answer.
 
-| The scopes in Tenko | The bindings in Windows | Do |
-|---|---|---|
-| the DHCP module is off: every path below `/api/v1/dhcp` and `/api/v1/migrate` answers 404 `sys.route_not_found`, the revert too, and no finding speaks of a takeover. Tenko answers nobody, but its scopes are stored as they were, and those that are on answer again as soon as the module is on | any | first `dhcp shutdown` on every node of Tenko (part B), which holds also when the module is on. Only then turn on the DHCP module, and the DNS module with it ("A module", below), and read the table again. The scopes then count as off; before the stop is lifted they must be disabled, as part B says |
-| a job holds one of them: the revert, or a change of the scope, is refused with 409 `migrate.takeover.running` (`job`; `reverting`) | any | turn nothing on, in Tenko or in Windows, until the job has ended (`params.job`, else the Jobs page); where a scope is on and a binding is True, turn that binding off. Then read the table again. A revert ends by itself within about 4 minutes and a restore within 10, while Tenko's service runs. A takeover's job belongs to a window of the script: run the script again, which ends it, or cancel the job and complete the undo steps it then asks for (the Jobs page) |
-| off, but another Tenko scope that is on, in any VRF, has a network at, around or inside one of theirs (`migrate.takeover.scope_enabled`; `overlap`). It can be the scope of one of their own prefixes, renumbered since | none True | that scope answers their clients, with its own pools and options: part A, then part B, which disables it too, then part C. If it must stay on for other clients: part D |
-| the same | True | both can answer. Disable that scope now, make the `revision` check (part B) and read the table again. If it must stay on for other clients, turn the bindings off instead |
-| off, and the revert was refused because the DNS module is off (501, `modules`) | True | part B once more, since Tenko's service restarts. Then turn the module on ("A module", below), which changes nothing in who answers, and read the table again |
-| off, and their takeover reads `reverted`, or `silencing` with no job open, so that Tenko refuses to switch them on (`reverted`; `stuck`) | none True | nobody serves them, and only Windows can: part A; then part B, which first disables each of the scopes that is still on (one whose takeover reads `silencing` is off already and refuses the change) and then makes its checks; then part C, at once. Not part D |
-| the same | True | the checks of part B; step 5 on each server that is still off and through step 4; the proof of part C. For `reverted` nothing is left to do in Tenko. For `silencing` send the request of part E with `silencing` in `expect_state`: it puts back what the window changed in Tenko's data and switches no scope, and the takeover then reads `rolled_back`. When the request is refused, or its job fails, with `dhcp.scope.not_found`, leave it: Windows serves, and a prefix created again does not help, since the restore needs the network's scope too, which Tenko refuses to create |
-| on | none True | part A |
-| off (`revert_failed`, `scope_off`, `not_serving`) | none True | nobody serves: part B once more and then part C if every server is through step 4, else part D |
-| off, and the revert was refused because a prefix has another network now (`renumbered`; `params.scope` is the old network) | True | the prefix must not get its old network back while its scope is on, or that scope answers it beside Windows at once. So part B once more, and in it disable the scope of that prefix too, also when its present network is none of the scopes; its clients there then get no address from Tenko, so see first who serves them. Only then `PATCH /api/v1/prefixes/{prefix}` with `{"cidr": "<the old network>"}`, and read the table again. `{prefix}` is the prefix in `job.spec.targets` of `GET /api/v1/jobs/{id}`, `{id}` being the takeover's `job`. If it cannot have that network again, or those clients have no other server: leave it, and do the second point of part E |
-| off, and the revert was refused because no mirror is left (`no_mirror`) | True | part B once more, then the second point of part E |
-| off | True | part B once more, which changes nothing where every scope is disabled; step 5 on each server that is still off and through step 4; the proof of part C; part E. Not part A |
-| on | True | both can answer: turn the bindings off now, then part A |
+**Have at hand:** root on every node that runs Tenko's DHCP (an administrator on Windows), or
+somebody who can power it off and disconnect it; a Tenko administrator; an administrator on each
+Windows DHCP server, and an Enterprise Admin to authorize it; the printed page
+`window-<run>.txt`, whose part B has your names for step 2 (also in
+`%ProgramData%\Tenko\takeover\<domain>` on the machine that ran the script). Without it, each
+server's interfaces stand under `bound` in the newest `restore-<run>-<window>.json`, in
+`Tenko\takeover` below its Program Files folder. Until the finish has started, part A of the
+page comes first; once you begin here, this text counts, and you use only the page's names. Read
+"When nobody can serve" first.
 
-**A module.** `GET /api/v1/system/modules` shows which are on. Turn one on with `PUT` on the same
-path and the whole set, `{"modules": ["ipam", "dns", "dhcp", "discovery"]}`, or in `modules` of
-`tenko.toml` where that decides (409 `modules.pinned`). It applies when Tenko's service has
-restarted: after the `PUT` a service manager does that at once, after an edit of `tenko.toml`
-restart the service yourself.
+**One question.** Did step 4 end with its proof, does the proof still hold, and has nobody
+changed anything since? Then go to step 5. If unsure: step 1.
 
-**Two states no row makes safe.** Turn no binding on in them:
+**1. Stop Tenko's DHCP** on every node that runs it: `sudo /usr/local/sbin/tenko dhcp shutdown`,
+on Windows `& "C:\Program Files\Tenko\tenko.exe" dhcp shutdown` in an elevated PowerShell. The
+stop stays over restarts.
 
-- You cannot prove that a node of Tenko is silent: its API does not answer, its port 67 is open
-  or unknown, and nobody can power it off or disconnect it.
-- Another Tenko scope overlaps one of the scopes and must stay on, for clients that only it
-  serves. The way back is closed until those clients have another server; scopes whose takeover
-  reads `reverted` have no server but that scope until then.
+- It worked if it ends with `the service restarted` or `applies at its next start`.
+- Anything else (`already stopped`, an error, a call broken off, over a minute of waiting, then
+  Ctrl+C): a start older than the stop can still open the port later. Run it again until it says
+  `already stopped`, then `sudo systemctl restart tenko` (`Restart-Service tenko`) until that
+  ends without an error; Windows refuses it while the service starts. If it never does,
+  `sudo systemctl stop tenko` (`Stop-Service tenko`) must.
+- Only then look at port 67: `sudo ss -Hulpn 'sport = :67'` prints nothing
+  (`Get-NetUDPEndpoint -LocalPort 67` finds nothing).
+- You cannot sign in, or a proof is missing: power the node off and disconnect its network.
+  Write on it, its snapshots and its backups: "Windows serves DHCP. Start this only
+  disconnected, and do step 1 of the way back at its console first." If nobody can, do not begin
+  step 2: go to "When nobody can serve".
 
-**One state has no server.** The takeover reads `reverted` and none of the scopes' Windows
-servers can serve. Tenko refuses them from then on, also once the run is closed. A newly
-installed DHCP Server role can, with the export of phase 2 (the next section; not measured). Where
-the takeover reads `silencing`, the request of part E with `silencing` (the DNS module must be
-on) opens part D again.
+**2. Turn Windows on**, line by line in an elevated PowerShell on each server that served the
+networks:
 
-If you do not know whether a server is through step 4, do step 4 again: with the bindings off
-nobody notices it.
+```powershell
+Set-Service DHCPServer -StartupType Automatic; Start-Service DHCPServer
+Set-DhcpServerSetting -ConflictDetectionAttempts 2
+Get-DhcpServerv4Scope     # a network that goes back must read Active, else:
+# Set-DhcpServerv4Scope -ScopeId <network> -State Active
+# Enter now the exclusions and reservations made in Tenko since the window.
+Add-DhcpServerInDC -DnsName <server> -IPAddress <its address>   # "already authorized" is fine
+repadmin /syncall /AdeP   # on a domain controller
+Restart-Service DHCPServer
+Set-DhcpServerv4Binding -InterfaceAlias '<interface>' -BindingState $true   # for each interface
+```
 
-**A. Prepare each Windows server while Tenko serves.** Everything that can be refused is done
-here, since nobody serves from part B until part C.
+Only a client proves that a server serves: `ipconfig /renew` works, and `ipconfig /all` names
+the server. If no client gets an address, run the lines once more. After 15 minutes at the
+latest, each server is one of these two:
 
-1. Where the service is stopped (the DHCP window stops it, not only the finish): read
-   `Get-DhcpServerInDC` on every controller. A server that is still listed would answer beside
-   Tenko once it runs, so remove it first:
-   `Remove-DhcpServerInDC -DnsName <server> -IPAddress <address>`, then
-   `repadmin /syncall /AdeP`, until no controller lists it. The cmdlet warns that it cannot
-   start the server's authorization check, since the service is stopped. Only then start the
-   service: `Set-Service DHCPServer -StartupType Automatic; Start-Service DHCPServer`.
-   Unauthorized, it serves nobody, but its cmdlets answer.
-2. Its bindings off. Write down the interfaces that served before the window: they are under
-   `bound` in the newest `restore-<run>-<window>.json`, in `Tenko\takeover` below the server's
-   Program Files folder, and on the machine that ran the script, in
-   `%ProgramData%\Tenko\takeover\<domain>`, under `w.bindings.<server>` in `state.json` and in
-   the `Set-DhcpServerv4Binding` lines of `window-<run>.txt`. Without these files, take each
-   interface whose address lies in the network of a scope or is the one the relays send to; the
-   server itself no longer tells, since the window turned its bindings off. Then
-   `Set-DhcpServerv4Binding -InterfaceAlias '<interface>' -BindingState $false` for each
-   interface that `Get-DhcpServerv4Binding` shows as True, and check that it shows none. A list
-   with one unknown name is refused whole and changes nothing.
-3. What needs the running service:
-   - conflict detection on (`Set-DhcpServerSetting -ConflictDetectionAttempts 1`), since the
-     database is as old as the DHCP window and Tenko has given out addresses since;
-   - what was changed in Tenko since the window (reservations, exclusions, options, lease
-     times), which the database does not have either: enter it, in a failover pair on both;
-   - where the script created the DNS credential user `tenko-dhcp-dns`, which the finish
-     deleted while the server's stored DNS credential still names it, another credential with
-     `Set-DhcpServerDnsCredential`.
-4. The authorization: where `Get-DhcpServerInDC` does not list the server on a controller,
-   `Add-DhcpServerInDC -DnsName <server> -IPAddress <address>`, then
-   `repadmin /syncall /AdeP`, until every controller lists it. "Access is denied" means that
-   your account may not write the `NetServices` container of the directory, and nothing
-   changed: an account that may must do it, and Tenko must serve while you wait (part D if the
-   scopes are off and no other Windows server serves them). Then, with the bindings still off,
-   `Restart-Service DHCPServer`, and read `Get-DhcpServerv4Binding` again: none may read True,
-   else go back to step 2. While the bindings are off nothing proves the authorization:
-   `IsAuthorized` of `Get-DhcpServerSetting` can read True on an unauthorized server, and the
-   System log shows neither event 1044 nor 1046.
+- **On:** it gives an address in at least one network. A network without one waits for its relay
+  agent (add the server's address beside Tenko's) or for a test client. A server without proof
+  stays on too, unless the next point fits.
+- **Off,** only when Tenko takes all its networks back: no client in them gets an address, and
+  the list of step 5 reads `done` for each, never `reverted`.
+  `Set-Service DHCPServer -StartupType Disabled; Stop-Service DHCPServer`, until
+  `Get-Service DHCPServer` reads `Stopped` (else restart the server) or finds no such service.
+  If that is impossible, power the server off, disconnect it, and write on it now: "Before you
+  connect this, run at its console:" and that line. Never deactivate a scope instead: its
+  clients then drop their addresses.
 
-**B. Make Tenko silent**, when every server is through step 4. Do not stop between here and the
-proof of part C. Do not revert the takeover in Tenko yet, also while its mirrors are left: after
-a revert Tenko refuses to serve the scopes again, and part D is closed.
+**3. Give each network one server in Tenko's settings**, while its DHCP is still stopped. Start
+a node that you powered off as its label says, then connect it. Start Tenko's service if it does
+not run; the stop holds. If Linux refuses: `sudo systemctl reset-failed tenko`, then
+`sudo systemctl start tenko`. On the Jobs page cancel every open takeover, revert and restore
+job, and do what it then asks for. Read every scope as an administrator, on the DHCP page or
+with `tenko dhcp scope list`. *Windows' networks* are the active scopes of every Windows server
+that is not off. Compare networks, in every VRF, never names: a prefix can be renumbered. The
+first rule that fits counts:
 
-- Disable each of the scopes in Tenko (`PATCH /api/v1/dhcp/scopes/{prefix}` with
-  `{"enabled": false}`; `{prefix}` is the field `prefix` of the scope in
-  `GET /api/v1/dhcp/scopes`, not its network). One whose takeover reads `silencing` with no job
-  open is off already and refuses the change (409 `migrate.takeover.running`, `silencing`): go on
-  with the next.
-- Read every page of that list with an account that may read every network. Any other scope that
-  is on, in any VRF, with a network at, around or inside one of these would answer beside
-  Windows, and Tenko does not refuse it: disable it too. Its clients outside these networks then
-  get no answer from Tenko, so see first who serves them.
-- **The `revision` check**: Tenko's DHCP server may answer from the old setting until it has
-  taken the change in. On the node that serves the scopes the `revision` of
-  `GET /api/v1/nodes/{id}/dhcp` must be at or above that of every one of these scopes
-  (`GET /api/v1/dhcp/scopes/{prefix}`), or, for a scope that was deleted in Tenko, that of its
-  record `dhcp.scope.delete` in `GET /api/v1/audit`. If it stays behind, restart Tenko's service
-  on that node and check again. A node whose `serving` is false answers nobody.
+- A scope that equals, holds or lies inside one of Windows' networks: off; write down each that
+  you switch off (`Serve clients` on its Settings tab, or
+  `tenko dhcp scope set <PREFIX> --disabled` with the list's column PREFIX, not the network).
+- The scope of a takeover that reads `done` (step 5), also when its prefix is wider now: on
+  (`--enabled`).
+- Every other scope: as it was before you first began. Switch on again what you wrote down.
 
-If Tenko's API does not answer, or the `revision` stays behind after the restart, stop DHCP on
-the whole node instead: `sudo /usr/local/sbin/tenko dhcp shutdown` on Linux, where
-`ss -Hulpn 'sport = :67'` must then print nothing; `& "C:\Program Files\Tenko\tenko.exe" dhcp
-shutdown` on Windows, where `Get-NetUDPEndpoint -LocalPort 67` must then find nothing. This
-silences every network of that node and stays over a restart. If you cannot sign in to the node,
-or the port stays open, power the node off and disconnect its network, and run `dhcp shutdown`
-at its console before you connect it again. Before anybody lifts the stop with `dhcp start`,
-disable the scopes as above.
+Read the list again before you go on. 409 `migrate.takeover.running` with `silencing` or
+`reverted`: the scope is off and stays off. 404 `sys.route_not_found`: the DHCP module is off.
+Turn it on, and `dns` with it, in the browser console (step 5); if that answers 409, set
+`modules` in `tenko.toml` and restart the service.
 
-**C. Turn Windows on**, one server at a time, only while part B still holds.
+```js
+await fetch('/api/v1/system/modules', {method: 'PUT',
+  headers: {'Content-Type': 'application/json'},
+  body: JSON.stringify({modules: ['ipam', 'dns', 'dhcp']})})   // add 'discovery' if used
+```
 
-5. `$t = Get-Date`, then `Set-DhcpServerv4Binding -InterfaceAlias '<interface>' -BindingState
-   $true` for each interface of step 2. A minute later read
-   `Get-WinEvent -FilterHashtable @{LogName='System'; Id=1044,1046; StartTime=$t}`:
-   - Event 1044: the server serves. After the restart of step 4 it comes within a second.
-   - Event 1046, or neither event: it is not proven that the server serves. Turn its bindings
-     off again, check that none reads True, and do steps 4 and 5 once more. If event 1044 does
-     not come then either, turn the bindings off and leave them off: this server is not through
-     step 4 until the cause is found. While another Windows server serves the scopes, leave them
-     off in Tenko; when none does, do part D.
+If Tenko cannot be read or changed, leave the stop; steps 3 to 5 wait. But if a node of it runs
+and no Windows server gives an address, turn every Windows server off and take step 4: Tenko
+serves the scopes that are on.
 
-   In a failover pair, a server whose service runs with its bindings off keeps its share of
-   the clients: in load balance its partner answers them only after they have tried for some
-   seconds, so the scope is served in part until both servers log 1044. Hot standby is not
-   measured.
+**4. Start Tenko's DHCP** on each node: the command of step 1 with `start` for `shutdown`. If
+the service does not start: as in step 3. The proof is a client in each network, as in step 2: a
+Windows server serves it in Windows' networks, Tenko in the others. If Tenko answers in one of
+Windows' networks, begin again at step 1; if it answers nobody, restart its service. A network
+that still waits holds back step 5. After a renumbering `migrate.mirror.scope_active` can say
+wrongly that both answer.
 
-The proof is a client in each scope: `ipconfig /renew` works, and `ipconfig /all` names a
-Windows server of the scope. If a client gets no address, do part D. Else do part E.
+**5. Close the takeover in Tenko**, last, and only while Windows serves every network of its
+`run`, since the revert switches their scopes off. No page sends it: in a tab signed in to Tenko
+as an administrator, open the console (F12; allow pasting if it asks):
 
-**D. Let Tenko serve again**, when Windows does not. Make every server of the scopes silent, as
-the rule says, and check it. Only then switch all of the scopes on in Tenko, and any other you
-switched off for them. A prefix that has another network now is renumbered back first, but only
-when its clients in the present network have another server, since Tenko answers them no more
-after it; otherwise leave the prefix as it is, and its old network waits for Windows, from
-part A on. The node serves the scopes only while its DHCP runs with a `relay` or `direct` entry
-of `[dhcp] listen` that has an IPv4 address. A scope that was deleted is created again with
-`enabled` false, and switched on when its exclusions and options are in. Lift a `dhcp shutdown`.
-Make the `revision` check, and check that a client gets an address from Tenko. Then find the
-cause, and start over at part A.
+```js
+await (await fetch('/api/v1/migrate/takeovers?limit=1000')).json()   // id, scope, run, state
+await (await fetch('/api/v1/migrate/takeovers/<id>/revert', {method: 'POST',
+  headers: {'Content-Type': 'application/json'},
+  body: JSON.stringify({confirm: '<run>', expect_state: 'done'})})).json()
+```
 
-If Tenko refuses to switch a scope on here (409 `migrate.takeover.running`), nobody serves that
-one, while Tenko serves those you have switched on: the table has a row for each reason
-(`params.reason`), an open job, `reverted` and `silencing`.
+Of a network's takeovers the newest that is not `rolled_back` counts. `done`: send it, once for
+all networks of the window. It ends `reverted`; Tenko then keeps the scopes off. `silencing`:
+send it with `silencing`, which switches no scope. `reverted`, or none: nothing to do. No
+refusal or failed job takes a server from Windows' networks:
 
-**E. The end in Tenko**, when every scope has the proof of part C. When no takeover of them reads
-`done`, there is nothing to revert; one that reads `silencing` has its row in the table.
+- 400, 401, 403: check the line, sign in as an administrator who may change every scope of the
+  window, send it again.
+- `modules` (501): turn on the DNS module as in step 3. `job`, `moved`, `window`,
+  `jobs.step.timeout`: when the job has ended, read the list and send it again.
+- `scope_enabled`, or a scope of the window that is on: it answers beside Windows. Begin again
+  at step 1.
+- Only `no_mirror`, `renumbered`, `dhcp.scope.not_found`, or `window` again: leave it. Tenko
+  then does not keep the scopes off: tell everyone who may switch them on. To end the error in
+  the system status, delete the mirrors left and close the run
+  (`POST /api/v1/migrate/runs/{id}/close`, signed in within five minutes); this version cannot
+  take these networks over after that. After a failed revert delete the scopes too, but not one
+  whose prefix has another network now.
+- Anything else: change nothing, and find the cause.
 
-- While every scope of the DHCP window has a mirror left, its own or its partner's: revert the
-  takeover now, in an interactive session of a person who may change every scope of the window:
-  `POST /api/v1/migrate/takeovers/{id}/revert` with the run in `confirm` and `done` in
-  `expect_state` (`GET /api/v1/migrate/takeovers` lists the takeovers with their run and state).
-  Its job switches off every scope of the window, also one that Tenko still serves, and marks
-  each takeover `reverted`: send it only when Windows serves them all. From then on Tenko refuses
-  to switch the scopes on beside Windows, or to delete them. A refused request changed nothing. A
-  job that failed left the scopes off, or as they were when it was refused at its first step, and
-  its error names the same reasons. After either read the table again; after
-  `jobs.step.timeout` make the `revision` check, then send the request again. The error
-  `migrate.takeover.both_silent` ends when a recent push of every mirror shows the bindings on,
-  so leave the exporters until then. If it is gone while the error `migrate.findings.unread` is
-  shown, do not take it as ended: Tenko could not read its findings. A new window of the same
-  run can take the networks over again; this version refuses them to a new run, so close the
-  run only when Tenko is not to serve them again.
-- When a scope of the window has no mirror left, or its prefix does not get its old network
-  again, the takeover cannot be reverted, and nothing in Tenko refuses to switch the scopes on
-  beside Windows. Delete the mirrors that remain. A person closes the run
-  (`POST /api/v1/migrate/runs/{id}/close`, in a session signed in within five minutes; refused
-  while a mirror or an unserved zone of the run is left), which ends the error. Only where a
-  revert had failed or was canceled earlier the close does not end it: then delete each of these
-  scopes in Tenko (`DELETE /api/v1/dhcp/scopes/{prefix}`, audited as `dhcp.scope.delete`), but
-  not the scope of a prefix that keeps its present network: it is there for the clients of that
-  network, and it raises no such error while it is on. A delete takes with it the scope's
-  exclusions, its options, the settings of its pools and its policies. The network's prefix, its
-  ranges, its addresses and reservations, and the lease records stay in Tenko.
+Keep the exporters until `migrate.takeover.both_silent` has ended: it needs a push from every
+mirror. Last, enter in Windows the options and lease times changed in Tenko since the window,
+and, where the finish deleted the user `tenko-dhcp-dns`, another DNS credential
+(`Set-DhcpServerDnsCredential`).
 
-If a `dhcp shutdown` is still in place on a node, lift it now (`dhcp start`), since the node
-serves none of its networks until then; but only when every scope that part B names is disabled
-or deleted, also the others at, around or inside these.
+**When nobody can serve.** These states leave a network without a server for longer:
+
+- **A node of Tenko can neither be proven silent nor be powered off.** Turn every Windows server
+  off with the line of step 2. What the node still answers is all there is.
+- **A Windows server can neither be turned off nor be powered off.** Only it can answer its
+  networks; they stay off in Tenko.
+- **No Windows server serves a network, and Tenko cannot:** no node of it runs, its settings
+  cannot be changed, it has no scope of the network, the server stays on for another one, or the
+  takeover reads `reverted`, `silencing`, only `rolled_back`, or there is none. Repair a Windows
+  server, or install the role anew with the export of phase 2 (next section; not measured).
+  Leave Tenko's scope as it is: Tenko may not know which addresses Windows gave out. Tenko's
+  other networks wait for Tenko's repair: write the label of step 1 on the node, its snapshots
+  and its backups.
+- **Step 3 switches off a wider or renumbered scope.** Its clients outside Windows' networks
+  have no server. Give them a scope in Windows first, or do not begin.
+
+Measured in the lab, each alone: start, authorization, restart and bindings in step 2. Tested:
+Tenko's side of steps 1, 3 and 5. Not measured: the whole path, its minutes, port 67 as proof,
+`Set-DhcpServerv4Scope`, conflict detection, the console lines.
 
 DNS goes back as ADR 0034 decides, from the controllers' current secondary copies of Tenko's
 zones, not from the exports of phase 2, which are older than the parallel period. On the PDC
@@ -660,8 +615,8 @@ server at a time, with one restart each:
    `Disabled`; `Get-DhcpServerInDC` does not list it; the database folder, read from the
    registry since the DHCP cmdlets need the running service:
    `(Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\DHCPServer\Parameters').DatabasePath`
-   (by default `%SystemRoot%\System32\dhcp`); and the export of phase 2 where the previous
-   section says, with a copy kept off the server.
+   (by default `%SystemRoot%\System32\dhcp`); and the export of phase 2 where "After the
+   finish" says, with a copy kept off the server.
 2. `Uninstall-WindowsFeature -Name DHCP`. Right after it `Get-WindowsFeature DHCP` already
    reads not installed while the service still exists: the removal is not done yet.
 3. Restart the server (`Restart-Computer`) and wait until it is back, the other controller
