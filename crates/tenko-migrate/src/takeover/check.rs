@@ -576,6 +576,16 @@ fn act(item: &Unlike) -> &'static str {
     }
 }
 
+/// What the act of an item leaves out that is so for its code alone.
+fn also(item: &Unlike) -> Option<&'static str> {
+    match item {
+        Unlike::Option(item) if item.ends_with(":249") => Some(
+            "`249`: where Windows has no 249 of its own it answers that code with the routes of its option 121. Set 249 beside 121, where the client gets 121 in Tenko, with the same octets as 121 (PUT /dhcp/option-sets/scope:{prefix} or host:{interface} with the whole set)",
+        ),
+        _ => None,
+    }
+}
+
 /// [`reservations`], and nothing under which Tenko would answer or name a client otherwise
 /// than Windows does (`ScopeDiff::unlike`): the prepare writes no option and no filter, and
 /// nobody else would tell that a person forgot one or set what Windows does not have. A
@@ -589,7 +599,9 @@ pub(crate) fn agreed(diff: &ScopeDiff, push: &Snapshot) -> Result<(), MirrorErro
     let shown: Vec<String> = (items[..count.min(SHOWN)].iter())
         .map(ToString::to_string)
         .collect();
-    let acts: BTreeSet<&str> = items.iter().map(act).collect();
+    let acts: BTreeSet<&str> = (items.iter().map(act))
+        .chain(items.iter().filter_map(also))
+        .collect();
     let way = items.iter().map(way).max();
     let what = format!(
         "Tenko would not serve {} as Windows does, {count} settings: {}. {}",

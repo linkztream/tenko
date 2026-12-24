@@ -297,6 +297,11 @@ impl Kinds<'_> {
     }
 }
 
+/// Whether the source sets `option` for every client, not for a vendor or user class.
+fn plain(option: &IrOption) -> bool {
+    option.vendor_class.is_none() && option.user_class.is_none()
+}
+
 /// The rows of one option level. `server` follows the rule of section 2.5: a server option
 /// is created only where Tenko's server set has none of that code, a different value is
 /// the operator's decision, and Tenko's own server options stay.
@@ -351,7 +356,17 @@ fn options(
         rows.push(found);
     }
     if !server {
-        for (code, (_, shown)) in tenko.iter().filter(|(code, _)| !seen.contains(*code)) {
+        // The routes of the level's 121, which Windows answers 249 with ([`Answers::given`]).
+        let derived = |ours: &[u8]| {
+            (mirror
+                .iter()
+                .filter(|option| plain(option) && option.code == 121))
+            .any(|routes| kinds.compare(121, &routes.values, ours) == Alike::Yes)
+        };
+        for (code, (ours, shown)) in tenko.iter().filter(|(code, _)| !seen.contains(*code)) {
+            if *code == 249 && derived(ours) {
+                continue;
+            }
             rows.push(
                 row(
                     DiffKind::Option,
@@ -394,17 +409,26 @@ struct Answers<'a> {
 impl<'a> Answers<'a> {
     /// A more specific level of the source: its plain options the server does not set itself.
     fn source(&mut self, options: &'a [IrOption]) {
-        let plain = options.iter().filter(|option| {
-            option.vendor_class.is_none()
-                && option.user_class.is_none()
+        let own = options.iter().filter(|option| {
+            plain(option)
                 && !u8::try_from(option.code).is_ok_and(|code| SERVER_MANAGED_V4.contains(&code))
         });
-        (self.source).extend(plain.map(|option| (option.code, &option.values[..])));
+        (self.source).extend(own.map(|option| (option.code, &option.values[..])));
     }
 
-    /// The most specific level of Tenko's that holds `code`.
-    fn holder(&self, code: u16) -> Option<&str> {
-        let holds = |set: &[OptionValue]| set.iter().any(|value| code_of(value) == Some(code));
+    /// The option of the source that a client gets as `code`, by its own code: the one place
+    /// that says it. Windows answers 249 without one of its own, at any level, with the octets
+    /// of the 121 that the client gets (measured with 121 on the server).
+    fn given(&self, code: u16) -> Option<(u16, &'a [String])> {
+        let own = |code| self.source.get(&code).map(|values| (code, *values));
+        own(code).or_else(|| own(121).filter(|_| code == 249))
+    }
+
+    /// The most specific level of Tenko's that holds one of `codes`.
+    fn holder(&self, codes: &[u16]) -> Option<&str> {
+        let holds = |set: &[OptionValue]| {
+            (set.iter().filter_map(code_of)).any(|code| codes.contains(&code))
+        };
         let level = self.sets.iter().find(|(_, set)| holds(set));
         level.map(|(level, _)| level.as_str())
     }
@@ -412,10 +436,10 @@ impl<'a> Answers<'a> {
     /// The level that settles `code` whatever rows it has: this client's own, for a value that
     /// cannot be read and that Tenko's server or shared network gives.
     fn settled_at(&self, code: u16) -> Option<&str> {
-        let above = matches!(self.holder(code), Some("server" | "shared_network"));
+        let above = matches!(self.holder(&[code]), Some("server" | "shared_network"));
         let ours = self.levels.lookup(u8::try_from(code).ok()?)?;
-        let source = self.source.get(&code).filter(|_| above)?;
-        let unread = self.kinds.compare(code, source, ours) == Alike::Unread;
+        let (own, source) = self.given(code).filter(|_| above)?;
+        let unread = self.kinds.compare(own, source, ours) == Alike::Unread;
         unread.then_some(&*self.sets[0].0)
     }
 
@@ -429,10 +453,12 @@ impl<'a> Answers<'a> {
         let ours = u8::try_from(code)
             .ok()
             .and_then(|code| self.levels.lookup(code));
-        let vendor = code == 43 && ours.is_none() && self.holder(code).is_some();
-        match (self.source.get(&code), ours) {
-            (Some(source), Some(ours)) => self.kinds.compare(code, source, ours) == Alike::No,
-            (Some(source), None) if code == 1 => self.kinds.compare(1, source, &mask) == Alike::No,
+        let vendor = code == 43 && ours.is_none() && self.holder(&[code]).is_some();
+        match (self.given(code), ours) {
+            (Some((own, source)), Some(ours)) => self.kinds.compare(own, source, ours) == Alike::No,
+            (Some((_, source)), None) if code == 1 => {
+                self.kinds.compare(1, source, &mask) == Alike::No
+            }
             (None, Some(ours)) if code == 1 => ours != mask,
             (Some(_), None) => !vendor,
             (None, ours) => ours.is_some() || vendor,
@@ -456,7 +482,11 @@ impl<'a> Answers<'a> {
         let rest = (wrong.iter())
             .filter(|wrong| !named.iter().any(|row| code(row) == Some(**wrong)))
             .map(|code| {
-                let level = self.settled_at(*code).or_else(|| self.holder(*code));
+                // A 249 that comes from 121 is settled beside it, or at a more specific 249.
+                let own = self.given(*code).map_or(*code, |(own, _)| own);
+                let level = self
+                    .settled_at(*code)
+                    .or_else(|| self.holder(&[*code, own]));
                 format!("{}:{code}", level.unwrap_or(&self.sets[0].0))
             });
         let named = named.iter().map(|row| row.item.clone());
@@ -560,9 +590,11 @@ fn settings(
             let Some(code) = code_of(value) else {
                 return false;
             };
-            match answers.source.get(&code) {
+            match answers.given(code) {
                 Some(_) if value.space.is_vendor() => false,
-                Some(source) => answers.kinds.compare(code, source, &value.data.0) == Alike::No,
+                Some((own, source)) => {
+                    answers.kinds.compare(own, source, &value.data.0) == Alike::No
+                }
                 None if code == 1 => value.data.0 != mask,
                 None => ROUTES.contains(&code),
             }
@@ -979,10 +1011,13 @@ pub(super) fn diff_with(
             answers.source(&reservation.options);
             answers.levels.host = Some(host);
             answers.sets.insert(0, (item, host));
-            let codes: BTreeSet<u16> = (reservation.options.iter().map(|option| option.code))
+            let mut codes: BTreeSet<u16> = (reservation.options.iter().map(|option| option.code))
                 .filter(|code| answers.source.contains_key(code))
                 .chain(host.iter().filter_map(code_of))
                 .collect();
+            if codes.contains(&121) {
+                codes.insert(249);
+            }
             unlike.extend(answers.unlike(&rows[from..], codes));
         }
     }

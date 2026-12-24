@@ -1469,7 +1469,7 @@ async fn a_reservations_option_is_compared_for_its_own_client() {
 }
 
 /// The text of `octets` as Windows writes bytes: one element per octet, `0x05`.
-fn bytes(octets: &[u8]) -> Vec<String> {
+pub(crate) fn bytes(octets: &[u8]) -> Vec<String> {
     octets
         .iter()
         .map(|octet| format!("0x{octet:02X}"))
@@ -1506,7 +1506,7 @@ async fn an_option_windows_writes_as_octets_is_compared_with_tenkos() {
         (23, &[64], &[128]),
         (43, &[1, 0xab, 0], &[1, 0xab]),
         (46, &[8], &[4]),
-        (121, &routes, &routes[5..]),
+        (249, &routes, &routes[5..]),
         (150, &[192, 0, 2, 7], &[192, 0, 2, 8]),
     ] {
         let text = bytes(right);
