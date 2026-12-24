@@ -529,10 +529,10 @@ fn act(item: &Unlike) -> &'static str {
             "Tenko's scope would refuse the addresses of other networks: PATCH /dhcp/scopes/{prefix} with `authoritative` false"
         }
         Unlike::LeaseSecs => {
-            "`lease_secs` is the scope's lease time: set the default, the minimum and the maximum to Windows' one (PATCH /dhcp/scopes/{prefix} with `lease`)"
+            "`lease_secs` is the scope's lease time: set the default and the maximum to Windows' one, and the minimum no longer (PATCH /dhcp/scopes/{prefix} with `lease`)"
         }
         Unlike::PoolLeaseSecs => {
-            "`pool:lease_secs` is the lease time of a pool of the scope: set all three to Windows' one (PUT /dhcp/pools/{range} with `lease` alone: it replaces the pool's settings whole, and its classes must go too). When the pool has no `lease` of its own, `lease_secs` null on its range does it (PATCH /ranges/{id})"
+            "`pool:lease_secs` is the lease time of a pool of the scope: set the default and the maximum to Windows' one, and the minimum no longer (PUT /dhcp/pools/{range} with `lease` alone: it replaces the pool's settings whole, and its classes must go too). When the pool has no `lease` of its own, `lease_secs` null on its range does it (PATCH /ranges/{id})"
         }
         Unlike::PoolClasses => {
             "`pool:classes`: a pool of the scope admits some classes only, which Windows' range does not (PUT /dhcp/pools/{range} without `classes` and with the pool's `lease` as it is, since it replaces the pool's settings whole)"
@@ -1028,7 +1028,10 @@ mod tests {
             ),
             Unlike::Authoritative => (Tenko, &["`authoritative` false"]),
             Unlike::Pool(_) | Unlike::Exclusion(_) => (Tenko, &["PATCH /ranges/{id}"]),
-            Unlike::LeaseSecs => (Tenko, &["the default, the minimum and the maximum"]),
+            Unlike::LeaseSecs => (
+                Tenko,
+                &["set the default and the maximum to Windows' one, and the minimum no longer"],
+            ),
             Unlike::PoolLeaseSecs => (Tenko, &["PUT /dhcp/pools/{range} with `lease` alone"]),
             Unlike::PoolClasses => (Tenko, &["with the pool's `lease` as it is"]),
             Unlike::PoolOption(_) => (Tenko, &["A value Windows gives belongs on the scope"]),

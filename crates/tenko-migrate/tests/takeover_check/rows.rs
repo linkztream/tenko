@@ -9,7 +9,7 @@
 //! | Row | Given | `item` | Act, or what passes |
 //! |---|---|---|---|
 //! | 1 | a pool range or an exclusion on one side alone | `pool <first>-<last>`, `exclusion <first>-<last>` | the ranges as in Windows; a host of IPAM in the pool passes |
-//! | 2 | the default, shortest or longest lease of the scope, the pool or the range is not Windows' | `lease_secs`, `pool:lease_secs` | Windows' time; T1 and T2, and a source without a time, pass |
+//! | 2 | the default or longest lease of the scope, the pool or the range is not Windows', or the shortest is above it | `lease_secs`, `pool:lease_secs` | Windows' time; a lower shortest one, T1 and T2, and a source without a time, pass |
 //! | 3 | the pool names classes or holds an option value | `pool:classes`, `pool:<code>` | none on the pool |
 //! | 4 | the scope names classes, a server identifier or a shared network | `classes`, `server_id`, `shared_network` | none; a shared network passes with a superscope loss |
 //! | 5 | a code Windows gives reaches the client otherwise | `scope:1`, `192.0.2.10:6` | the same value; a managed code passes |
@@ -457,8 +457,8 @@ async fn a_host_of_ipam_in_the_pool_is_no_exclusion() {
 // Row 2: the lease times.
 
 /// The lease times of a scope whose clients get another time than Windows' one, one for each
-/// of the default, the shortest and the longest. The default lies between the two others, so
-/// a scope with another default has another shortest time too.
+/// of the default, the shortest and the longest. No route writes a shortest time above the
+/// default.
 fn other_times() -> [LeaseTimes; 3] {
     let windows = LeaseTimes::fixed(LONG);
     [
@@ -468,7 +468,7 @@ fn other_times() -> [LeaseTimes; 3] {
             ..windows
         },
         LeaseTimes {
-            min_secs: 3_600,
+            min_secs: 2 * LONG,
             ..windows
         },
         LeaseTimes {
@@ -478,8 +478,18 @@ fn other_times() -> [LeaseTimes; 3] {
     ]
 }
 
-/// Row 2: the scope's default, shortest and longest lease are each Windows' one time, whether
-/// the scope or Tenko's server says them. T1 and T2 are the person's list's, not refused.
+/// Windows' time, and the shorter one that a client asks for, as Windows gives it.
+fn shorter_on_request() -> LeaseTimes {
+    LeaseTimes {
+        min_secs: 3_600,
+        ..LeaseTimes::fixed(LONG)
+    }
+}
+
+/// Row 2: the scope's default and longest lease are Windows' one time and its shortest is not
+/// above it, whether the scope or Tenko's server says them. Windows gives a client the shorter
+/// time that it asks for, so a shorter one passes. T1 and T2 are the person's list's, not
+/// refused.
 #[tokio::test]
 async fn a_lease_time_of_the_scope_that_is_not_windows_is_refused() {
     let lab = Lab::new().await;
@@ -497,6 +507,9 @@ async fn a_lease_time_of_the_scope_that_is_not_windows_is_refused() {
     })
     .await;
     lab.check().await.expect("T1 and T2 are not compared");
+    lab.put_scope(|scope| scope.lease = Some(shorter_on_request()))
+        .await;
+    lab.check().await.expect("a shorter time on request");
 
     // The scope says none: Tenko's server decides.
     lab.put_scope(|scope| scope.lease = None).await;
@@ -536,6 +549,8 @@ async fn a_lease_time_of_the_pool_that_is_not_windows_is_refused() {
     }
     lab.pool(Vec::new(), Some(LeaseTimes::fixed(LONG))).await;
     lab.check().await.expect("Windows' time on the pool too");
+    lab.pool(Vec::new(), Some(shorter_on_request())).await;
+    lab.check().await.expect("a shorter time on request");
     lab.pool(Vec::new(), None).await;
     lab.check().await.expect("ready");
 
@@ -1095,6 +1110,13 @@ async fn a_policy_that_changes_nothing_windows_does_passes() {
             "Windows' lease time",
             PolicyAction {
                 lease: Some(LeaseTimes::fixed(LONG)),
+                ..PolicyAction::default()
+            },
+        ),
+        Does::act(
+            "a shorter time on request",
+            PolicyAction {
+                lease: Some(shorter_on_request()),
                 ..PolicyAction::default()
             },
         ),

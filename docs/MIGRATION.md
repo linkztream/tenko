@@ -110,7 +110,7 @@ The reserved hosts the prepare wrote outlive the run: closing a run, done or aba
 |---|---|
 | `prefix`, `authoritative` | The network is wider than a /16; or Tenko's scope would refuse the addresses of other networks |
 | `pool 192.0.2.50-192.0.2.60`, `exclusion 192.0.2.55-192.0.2.56` | The scope's ranges or exclusions are not Windows' ones |
-| `lease_secs`, `pool:lease_secs` | The default, minimum or maximum lease time of the scope, or of a pool, is not Windows' lease time |
+| `lease_secs`, `pool:lease_secs` | The default or the maximum lease time of the scope, or of a pool, is not Windows' lease time, or the minimum is longer |
 | `pool:classes`, `pool:6` | A pool admits some classes only, or has an option: Windows has no such level |
 | `classes`, `server_id`, `shared_network` | The scope admits some classes only, answers under a server identifier of its own, or is in a shared network while Windows reports no superscope |
 | `server:6`, `scope:6`, `192.0.2.10:6` (the option of a reservation) | A client gets another value of the option from Tenko, or gets it from one side alone. The most specific level counts, so an option Windows gives on the server passes when Tenko gives the same value on the scope, unless Tenko's server level holds another value of that option. Windows answers a client that asks for 249 with the routes of 121 when it has no 249 of its own, so 249 is compared with those. A value of a vendor class of Tenko's that a client would get counts as option 43. An option that only Tenko's server level or shared network gives is refused when it routes (3, 108, 121, 249), or when it is the domain (15) that chooses the zone of the names |
@@ -156,6 +156,7 @@ Answers:
 - An option that only Tenko's server level, shared network or policies give, except those the table names.
 - The policies of a scope when Windows had a policy for that scope or for the whole server, also a disabled one: Tenko compares none of them.
 - Options that Tenko's server answers by itself, 97 and 118 among them, and the times T1 and T2 (58 and 59).
+- A client that asks for a shorter lease than the scope's: Windows gives it the shorter time, Tenko as prepared the scope's, so in a small and busy network an address stays taken longer.
 - A lease time (option 51) that Windows sets on a reservation or for a class of clients: the push does not carry it, and those clients get the scope's.
 - The next server and the boot file.
 
