@@ -348,14 +348,14 @@ A. ALWAYS FIRST: RUN THE SCRIPT AGAIN. It reads both sides, decides and acts.
 B. BY HAND: RENEW FAILS IN EVERY NETWORK AND THE SCRIPT DOES NOT HELP. Start at B1.
 B1 Stop Tenko's DHCP, for EVERY network on <node>. Call first. No answer: go on
    only if renew fails in Tenko's other networks too; else change nothing, keep calling.
-   A Linux node: on <node's host name> as root (console or SSH):
-     sudo /usr/local/sbin/tenko dhcp shutdown
-   Proof: ss -Hulpn 'sport = :67' prints nothing. (If it waits over a minute: Ctrl+C.)
-   A Windows node: on <node's host name>, PowerShell as administrator:
-     & "C:\Program Files\Tenko\tenko.exe" dhcp shutdown
-   Proof: Get-NetUDPEndpoint -LocalPort 67 -ErrorAction SilentlyContinue prints nothing.
-   No login, or the proof prints a line: power the node off and disconnect its network.
-   No proof, no B2.
+   Linux, on <node's host name> as root: sudo /usr/local/sbin/tenko dhcp shutdown
+   Windows PowerShell as administrator: & "C:\Program Files\Tenko\tenko.exe" dhcp shutdown
+   It worked if it ends with "the service restarted" or "applies at its next start".
+   Else (over a minute: Ctrl+C) run it again until it says "already stopped". Then repeat
+   sudo systemctl restart tenko (Windows: Restart-Service tenko) until it shows no error.
+   If never, stop the service. Proof, only then: ss -Hulpn 'sport = :67' prints nothing.
+   Windows: Get-NetUDPEndpoint -LocalPort 67 -ErrorAction SilentlyContinue prints nothing.
+   No login or no proof, no B2: power the node off and disconnect its network.
 B2 Windows on. PowerShell as administrator, on each server named below. B2 uses each
    server's own address, not the network addresses above.
    Only where Get-Service DHCPServer shows Stopped:

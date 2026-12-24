@@ -601,6 +601,19 @@ Describe 'The restore list and the page' {
         (($lines -join ' ') -replace '\s+', ' ') | Should -Match 'ONLY with its network disconnected'
     }
 
+    It 'puts in B1 the restart of the service that a broken-off or an earlier stop needs before the proof by the port (<restart>)' -ForEach @(
+        @{ restart = 'sudo systemctl restart tenko'; proof = 'sport = :67' }
+        @{ restart = 'Restart-Service tenko'; proof = 'LocalPort 67' }
+    ) {
+        $run = Invoke-WindowRun
+        $run.Exit | Should -Be 3 -Because $run.Text
+        $page = @(Get-PageLine) -join "`n"
+        $again = $page.IndexOf('until it says "already stopped"')
+        $again | Should -BeGreaterThan $page.IndexOf('dhcp shutdown')
+        $page.IndexOf($restart) | Should -BeGreaterThan $again
+        $page.IndexOf($proof) | Should -BeGreaterThan $page.IndexOf($restart)
+    }
+
     It 'stays within 45 lines plus one per further network and two per further server, each line at most 90 characters (<case>)' -ForEach @(
         @{ case = 'one network, two servers'; two = $false }
         @{ case = 'two networks, two servers'; two = $true }

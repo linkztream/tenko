@@ -194,6 +194,27 @@ Describe 'The page of the DHCP window' {
         $b2 | Should -BeGreaterThan $proof
     }
 
+    It 'takes a stop that was broken off or stood already for the stop only after a restart of the service, on both platforms' {
+        $text = (@(Get-TkWindowPage -State (Get-PageState) -Stamp '20261216T220512Z') -join ' ') -replace '\s+', ' '
+        $b1 = $text.Substring($text.IndexOf('B1 Stop'), $text.IndexOf('B2 Windows') - $text.IndexOf('B1 Stop'))
+        # The order is what makes it safe: a start older than the stop opens port 67 after a look at it.
+        $at = -1
+        foreach ($part in @('sudo /usr/local/sbin/tenko dhcp shutdown', 'tenko.exe" dhcp shutdown', '"the service restarted" or "applies at its next start"', 'Ctrl+C', 'run it again until it says "already stopped"',
+                'sudo systemctl restart tenko', 'Restart-Service tenko', 'until it shows no error', 'stop the service', "only then: ss -Hulpn 'sport = :67' prints nothing", 'Get-NetUDPEndpoint -LocalPort 67', 'power the node off')) {
+            $next = $b1.IndexOf($part, $at + 1, [System.StringComparison]::Ordinal)
+            $next | Should -BeGreaterThan $at -Because "B1 says '$part', in this order"
+            $at = $next
+        }
+    }
+
+    It 'has in B1 the text that the form in README.md has' {
+        $form = @(Get-Content -LiteralPath (Join-Path (Join-Path $PSScriptRoot '..') 'README.md')) -replace '<node''s host name>', 'tenko1.example.test' -replace '<node>', 'tenko1'
+        $page = @(Get-TkWindowPage -State (Get-PageState) -Stamp '20261216T220512Z')
+        $b1 = @($form, $page | ForEach-Object { [regex]::Match(($_ -join "`n"), '(?ms)^B1 Stop.*?(?=^B2 Windows)').Value })
+        $b1[0] | Should -Not -BeNullOrEmpty
+        $b1[1] | Should -BeExactly $b1[0]
+    }
+
     It 'keeps its width with a node name of 15 characters, whatever machine runs the script' {
         $state = Get-PageState
         $state.Data.tenko.node = 'n' * 15
