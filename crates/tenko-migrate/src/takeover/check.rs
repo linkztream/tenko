@@ -498,7 +498,7 @@ fn decided(row: &DiffRow) -> String {
             "Tenko holds a value of a code it has no definition of: define the code with Windows' type (POST /dhcp/option-defs), or take the value away (PUT /dhcp/option-sets/{owner} with the rest of the whole set)"
         }
         DiffKind::Option => {
-            "Tenko's server level holds another value of the option than Windows' server. First give each other scope that needs Tenko's value that value of its own. Then set Windows' value on the server level; or, for one whose text from Windows cannot be read (it is not ASCII, say, or of another type than its definition), take the option off there and set Windows' value on this scope (PUT /dhcp/option-sets/server or scope:{prefix} with the whole set, since it replaces it)"
+            "Tenko's server level holds another value of the option than Windows' server, or one that Tenko cannot compare. First give each other scope that needs Tenko's value that value of its own. Then set Windows' value on the server level; or, for one whose text from Windows cannot be read (it is not ASCII, say, or of another type than its definition), take the option off there and set Windows' value on this scope (PUT /dhcp/option-sets/server or scope:{prefix} with the whole set, since it replaces it)"
         }
         DiffKind::Filter => {
             "Tenko's allow list lets a client in that Windows does not serve: delete it in Tenko (DELETE /dhcp/filters/{id}). Tenko has one list for all its scopes: when another restricted scope needs the entry, add it to the allow list in Windows, on both partners, instead, and wait for the push; the client is then served here too"
@@ -1143,7 +1143,10 @@ mod tests {
             (format!("decide {item}"), text, side, phrases)
         };
         let (option, entry) = (DiffKind::Option, "allow 00:00:5e:00:53:20");
-        let scopes: Phrases = &["each other scope that needs Tenko's value"];
+        let scopes: Phrases = &[
+            "another value of the option than Windows' server, or one that Tenko cannot compare",
+            "each other scope that needs Tenko's value",
+        ];
         // One that leaves the writing to the prepare is a person's in a run with a window.
         let ipam: Phrases = &[
             "an object of IPAM is set right in Tenko",
