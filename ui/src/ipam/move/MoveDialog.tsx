@@ -11,6 +11,7 @@ import { UtilizationMeter } from "../../grid/cells";
 import { t } from "../../i18n";
 
 export function MoveDialog(props: {
+  /** The networks to choose from; undefined while they are not read, which is not "none". */
   tree: TreeResponse | undefined;
   items: readonly DragItem[];
   onClose: () => void;
@@ -98,7 +99,7 @@ export function MoveDialog(props: {
             )}
           </For>
         </ul>
-        <Show when={networks().length === 0}>
+        <Show when={props.tree && networks().length === 0}>
           <p class="muted">{t("ipam.move.no_target")}</p>
         </Show>
         <div class="dialog-actions">

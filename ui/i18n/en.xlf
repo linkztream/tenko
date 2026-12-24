@@ -5103,12 +5103,6 @@
       <unit id="jobs.flag.cancel_requested">
         <segment><source>Cancel requested</source></segment>
       </unit>
-      <unit id="jobs.empty.title">
-        <segment><source>No jobs yet</source></segment>
-      </unit>
-      <unit id="jobs.empty.body">
-        <segment><source>Moves, imports and other bulk changes run as jobs. They appear here as soon as one starts.</source></segment>
-      </unit>
       <unit id="jobs.empty.filtered">
         <segment><source>No jobs match the filter.</source></segment>
       </unit>

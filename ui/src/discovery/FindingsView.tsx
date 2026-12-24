@@ -7,7 +7,7 @@
 // (FindingAction.tsx).
 //
 // The header's facts ("1 to act on · 5 to review · 23 info") come from the one findings store of
-// the shell (`useFindingCounts`), so they are the numbers of the rail badge and the status bar.
+// the shell (`useFindings`), so they are the numbers of the rail badge and the status bar.
 // The list follows the `findings` topic.
 //
 // Filters live in the URL: `severity` (act, review, info: a chip each, the status bar links set
@@ -34,7 +34,7 @@ import type { RowAction } from "../grid/types";
 import { t } from "../i18n";
 import { useWriteToast } from "../ipam/plan/PlanDialog";
 import { useCommands } from "../shell/commands";
-import { useFindingCounts } from "../shell/findings";
+import { useFindings } from "../shell/findings";
 import { isDecider } from "./access";
 import { getProposal, reconcileNow, rejectProposal, type Proposal, type ReconcileReport } from "./api";
 import { ReconcileReportDialog, RejectDialog } from "./dialogs";
@@ -76,7 +76,7 @@ export default function FindingsView() {
   const navigate = useNavigate();
   const [search, setSearch] = useSearchParams();
   const names = useSourceNames();
-  const counts = useFindingCounts();
+  const [counts] = useFindings();
   const writeToast = useWriteToast();
 
   const levels = () => listOf<FindingLevel>(search.severity, LEVELS);
@@ -144,11 +144,17 @@ export default function FindingsView() {
   });
 
   const filtered = () => levels().length > 0 || kinds().length > 0 || !!prefix() || query() !== "";
-  // The facts of the header: the one store's totals, the numbers of the rail and the status bar.
-  const facts = () => {
-    const total = counts()?.total;
-    if (!total) return undefined;
-    return t("discovery.findings.facts", { act: total.act, review: total.review, info: total.info });
+  // The facts of the header, one text each: the one store's totals, the numbers of the rail and the status bar.
+  const total = (level: FindingLevel) => counts.some((all) => all.total[level]);
+  const facts = () =>
+    LEVELS.flatMap((level) => {
+      const n = total(level);
+      return n === undefined ? [] : t(`discovery.findings.facts.${level}`, { count: n });
+    }).join(" · ");
+  // An empty list says that nothing is there only while the counts say so too, of the chosen severities.
+  const nothing = () => {
+    const all = counts.known()?.total;
+    return !!all && (levels().length > 0 ? levels() : LEVELS).every((level) => all[level] === 0);
   };
 
   const withQuery = (path: string) => `${path}${location.search}`;
@@ -229,7 +235,7 @@ export default function FindingsView() {
     setSearch({ [name]: next.length ? next.join(",") : undefined });
   };
 
-  const levelCount = (level: FindingLevel) => (filtered() ? undefined : counts()?.total[level]);
+  const levelCount = (level: FindingLevel) => (filtered() ? undefined : total(level));
   const target = () => (params.id ? panelTargetOf(params.id) : undefined);
   const current = () => {
     const tg = target();
@@ -278,7 +284,7 @@ export default function FindingsView() {
               pressed={kinds().includes(k)}
               onToggle={() => toggleIn("kind", kinds(), k)}
               testid={`filter-kind-${k}`}
-              count={kindCounts().get(k) ?? 0}
+              count={kindCounts().get(k)}
               more={source.hasMore()}
               tone={k === "conflict" && (kindCounts().get(k) ?? 0) > 0 ? "conflict" : undefined}
             >
@@ -329,8 +335,8 @@ export default function FindingsView() {
             rowActions={rowActions}
             empty={
               <div class="empty" data-testid="discovery-empty">
-                <h3>{filtered() ? t("discovery.empty.filtered") : t("discovery.findings.empty")}</h3>
-                <Show when={!filtered()}>
+                <h3>{!nothing() ? t("grid.empty.title") : filtered() ? t("discovery.empty.filtered") : t("discovery.findings.empty")}</h3>
+                <Show when={nothing() && !filtered()}>
                   <p>{t("discovery.findings.empty_body")}</p>
                 </Show>
               </div>

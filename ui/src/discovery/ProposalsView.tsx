@@ -27,6 +27,7 @@ import { sortParam, type RowAction, type SortState } from "../grid/types";
 import { t } from "../i18n";
 import { useWriteToast } from "../ipam/plan/PlanDialog";
 import { useCommands } from "../shell/commands";
+import { useFindings } from "../shell/findings";
 import { approveProposals, PROPOSAL_KINDS, PROPOSAL_STATES, reconcileNow, rejectProposal, rejectProposals, SEVERITIES, type ApproveRequest, type BatchDecision, type Decision, type Proposal, type ProposalKind, type ProposalSeverity, type ProposalState, type ReconcileReport } from "./api";
 import { proposalColumns } from "./columns";
 import { ApproveDialog, ApproveManyDialog, ReconcileReportDialog, RejectDialog, SkippedDialog } from "./dialogs";
@@ -228,9 +229,17 @@ export default function ProposalsView(props: { list?: boolean; children?: unknow
   ];
 
   const filtered = () => state() !== "open" || kinds().length > 0 || severities().length > 0 || levels().length > 0 || !!prefix() || subject() !== "";
+  // That there is none is said only while the findings are known (shell/known.ts): without a filter
+  // they count the open proposals and say so too; what a filter leaves out they do not count.
+  const [findings] = useFindings();
+  const nothing = () => {
+    const all = findings.known();
+    return !!all && (filtered() || all.sources.proposal === 0);
+  };
   const countText = createMemo(() => {
     const n = rows().length;
-    if (source.initial()) return undefined;
+    // A list has a revision once it was read: a first read that failed and runs again has none.
+    if (source.initial() || source.error() || source.revision() === undefined || (n === 0 && !nothing())) return undefined;
     const more = source.hasMore();
     return state() === "open" && !filtered()
       ? t("discovery.count_open", { count: n, more: more ? "yes" : "no" })
@@ -367,8 +376,8 @@ export default function ProposalsView(props: { list?: boolean; children?: unknow
             rowActions={rowActions}
             empty={
               <div class="empty" data-testid="discovery-empty">
-                <h3>{filtered() ? t("discovery.empty.filtered") : t("discovery.empty.title")}</h3>
-                <Show when={!filtered()}>
+                <h3>{!nothing() ? t("grid.empty.title") : filtered() ? t("discovery.empty.filtered") : t("discovery.empty.title")}</h3>
+                <Show when={nothing() && !filtered()}>
                   <p>{t("discovery.empty.body")}</p>
                 </Show>
               </div>

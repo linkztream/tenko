@@ -238,7 +238,7 @@ describe("findingEvidence", () => {
     );
     await setLocale("sv");
     expect(findingEvidence(unread).text).toBe(
-      "Tenko kunde inte läsa sina larm om de speglade Windows-servrarna och övertagandena. Larm kan saknas här. Nodens logg säger varför.",
+      "Tenko kunde inte läsa sina fynd om de speglade Windows-servrarna och övertagandena. Larm kan saknas här. Nodens logg säger varför.",
     );
   });
 

@@ -1,6 +1,7 @@
 // The service panels of the start page (U3, ui-plan section 5.1), from the page's `metrics`
 // stream (administrators only). Each panel has its status as a glyph and a word (the findings of
-// its area to act on, else Healthy; never a green fill) and one link to its area.
+// its area to act on, Healthy when none is known to be, else Unknown; never a green fill) and one
+// link to its area.
 //
 // DNS: the queries per second over the last 30 seconds with the p50 and p99 of the newest sample,
 // the queries chart of the last five minutes (QueriesChart.tsx), the response codes of the last
@@ -16,18 +17,17 @@
 // A panel is drawn while the newest sample has its part (a controller runs the role); otherwise the
 // Hidden line names it.
 //
-// Test ids: `dashboard-dns` and `dashboard-dhcp` (`data-status` healthy or attention), the figures
+// Test ids: `dashboard-dns` and `dashboard-dhcp` (`data-status` healthy, attention or unknown), the figures
 // `dashboard-dns-<name>` and `dashboard-dhcp-<name>` with `data-value`, `dashboard-dns-rcode` per
 // code (`data-rcode`, `data-rate`), `dashboard-dhcp-empty`.
 import { A } from "@solidjs/router";
-import { createMemo, createUniqueId, For, Show, type JSX } from "solid-js";
+import { createMemo, createUniqueId, For, Match, Show, Switch, type JSX } from "solid-js";
 import { paths } from "../app/paths";
 import { si } from "../app/format/si";
 import { EmptyState } from "../components/EmptyState";
 import { Icon } from "../components/Icon";
 import { Si } from "../components/Si";
 import { formatNumber, locale, t } from "../i18n";
-import { areaCounts, type FindingArea, type FindingCounts } from "../shell/findings";
 import type { LiveMetrics } from "./liveMetrics";
 import { blockedTotal, rateBuckets, RCODES, topLists, windowMean, windowRate, windowRatio, type MetricsDhcp, type MetricsDns } from "./metrics";
 import { QueriesChart } from "./QueriesChart";
@@ -49,24 +49,32 @@ function ms(value: number): string {
   return formatNumber(value, { maximumFractionDigits: value < 10 ? 1 : 0 });
 }
 
-/** A panel's status: a finding to act on in its area, else healthy. */
-function PanelStatus(props: { counts: FindingCounts | null; area: FindingArea }) {
-  const act = () => areaCounts(props.counts, props.area).act;
+type PanelState = "attention" | "healthy" | "unknown";
+
+/** A panel's status in words; `act` counts the findings to act on in its area. */
+function PanelStatus(props: { state: PanelState; act: number | undefined }) {
   return (
-    <Show
-      when={act() > 0}
+    <Switch
       fallback={
+        <span class="dpanel-status muted">
+          <Icon name="info" size="xs" />
+          {t("common.unknown")}
+        </span>
+      }
+    >
+      <Match when={props.state === "attention"}>
+        <span class="dpanel-status act">
+          <Icon name="conflict" size="xs" />
+          {t("dashboard.panel.attention", { count: props.act ?? 0 })}
+        </span>
+      </Match>
+      <Match when={props.state === "healthy"}>
         <span class="dpanel-status ok">
           <Icon name="check" size="xs" />
           {t("dashboard.panel.healthy")}
         </span>
-      }
-    >
-      <span class="dpanel-status act">
-        <Icon name="conflict" size="xs" />
-        {t("dashboard.panel.attention", { count: act() })}
-      </span>
-    </Show>
+      </Match>
+    </Switch>
   );
 }
 
@@ -85,13 +93,20 @@ function Figure(props: { label: string; value: string; note?: string; testid: st
   );
 }
 
-function Panel(props: { title: string; area: FindingArea; counts: FindingCounts | null; href: string; link: string; testid: string; status: string; wide?: boolean; children: JSX.Element }) {
+function Panel(props: { title: string; act: number | undefined; href: string; link: string; testid: string; wide?: boolean; children: JSX.Element }) {
   const id = createUniqueId();
+  const state = (): PanelState => (props.act === undefined ? "unknown" : props.act > 0 ? "attention" : "healthy");
   return (
-    <article class="dpanel dash-service" classList={{ wide: props.wide }} aria-labelledby={id} data-testid={props.testid} data-status={props.status}>
+    <article
+      class="dpanel dash-service"
+      classList={{ wide: props.wide }}
+      aria-labelledby={id}
+      data-testid={props.testid}
+      data-status={state()}
+    >
       <div class="dpanel-head">
         <h2 id={id}>{props.title}</h2>
-        <PanelStatus counts={props.counts} area={props.area} />
+        <PanelStatus state={state()} act={props.act} />
         <A class="dpanel-link" href={props.href} data-testid={`${props.testid}-open`}>
           {props.link}
         </A>
@@ -101,7 +116,7 @@ function Panel(props: { title: string; area: FindingArea; counts: FindingCounts 
   );
 }
 
-export function DnsPanel(props: { live: LiveMetrics; counts: FindingCounts | null }) {
+export function DnsPanel(props: { live: LiveMetrics; act: number | undefined }) {
   const history = () => props.live.history();
   const dns = (): MetricsDns | undefined => history().latest?.cluster.dns ?? undefined;
   const mean = (pick: (d: MetricsDns) => number) => windowRate(history(), pick);
@@ -111,11 +126,10 @@ export function DnsPanel(props: { live: LiveMetrics; counts: FindingCounts | nul
     const all = RCODES.reduce((sum, code) => sum + rates[code], 0);
     return { rates, all };
   });
-  const status = () => (areaCounts(props.counts, "dns").act > 0 ? "attention" : "healthy");
   return (
     <Show when={dns()}>
       {(d) => (
-        <Panel title={t("dashboard.dns.title")} area="dns" counts={props.counts} href={paths.dns()} link={t("dashboard.dns.open")} testid="dashboard-dns" status={status()} wide>
+        <Panel title={t("dashboard.dns.title")} act={props.act} href={paths.dns()} link={t("dashboard.dns.open")} testid="dashboard-dns" wide>
           <div class="dash-dns">
             <div class="dash-dns-chart">
               <div class="dash-headline" data-testid="dashboard-dns-qps" data-value={mean((x) => x.queries_per_second) ?? undefined}>
@@ -212,16 +226,15 @@ export function DnsPanel(props: { live: LiveMetrics; counts: FindingCounts | nul
   );
 }
 
-export function DhcpPanel(props: { live: LiveMetrics; counts: FindingCounts | null }) {
+export function DhcpPanel(props: { live: LiveMetrics; act: number | undefined }) {
   const history = () => props.live.history();
   const dhcp = () => history().latest?.cluster.dhcp ?? undefined;
-  const status = () => (areaCounts(props.counts, "dhcp").act > 0 ? "attention" : "healthy");
   // Means over the 30 seconds of the DNS rates, so a quiet second never reads zero.
   const mean = (pick: (x: MetricsDhcp) => number) => windowMean(history(), (s) => (s.dhcp ? pick(s.dhcp) : null)) ?? 0;
   return (
     <Show when={dhcp()}>
       {(d) => (
-        <Panel title={t("dashboard.dhcp.title")} area="dhcp" counts={props.counts} href={paths.dhcp()} link={t("dashboard.dhcp.open")} testid="dashboard-dhcp" status={status()}>
+        <Panel title={t("dashboard.dhcp.title")} act={props.act} href={paths.dhcp()} link={t("dashboard.dhcp.open")} testid="dashboard-dhcp">
           <Show
             when={d().scopes > 0}
             fallback={

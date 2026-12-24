@@ -6,6 +6,7 @@ import { t } from "../i18n";
 import { areaEnabled } from "../updates/modules";
 import { AREAS, type Area } from "./areas";
 import type { FindingCounts } from "./findings";
+import type { Reading } from "./known";
 import type * as Badges from "./railBadge";
 
 /**
@@ -13,7 +14,11 @@ import type * as Badges from "./railBadge";
  * separated by hairlines with Settings at the bottom (decision 17), each with its badge
  * (railBadge.tsx, which the shell hands in once it has loaded).
  */
-export function Rail(props: { counts: FindingCounts | null; badges?: Pick<typeof Badges, "railBadge" | "RailBadgeView"> | undefined }) {
+export function Rail(props: {
+  counts: FindingCounts | null;
+  reading?: Reading<FindingCounts> | undefined;
+  badges?: Pick<typeof Badges, "railBadge" | "RailBadgeView"> | undefined;
+}) {
   const weakened = () => {
     const banner = session()?.banner;
     return !!banner && !banner.lab && banner.weaker_than_home;
@@ -25,7 +30,7 @@ export function Rail(props: { counts: FindingCounts | null; badges?: Pick<typeof
     <nav class="rail" aria-label={t("shell.nav.label")} data-testid="rail">
       <For each={shown()}>
         {(area, index) => {
-          const badge = createMemo(() => props.badges?.railBadge(area, props.counts, weakened()) ?? null);
+          const badge = createMemo(() => props.badges?.railBadge(area, props.counts, weakened(), props.reading?.standing() === "failed") ?? null);
           return (
             <>
               <Show when={startsGroup(area, index())}>

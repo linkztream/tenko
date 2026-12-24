@@ -3,7 +3,8 @@
 // the weakened-setting dot of Settings), the status bar's counts and their links, one number on
 // the rail and the status bar after events and answers that arrive out of order, and a reload
 // when the event stream connects again. The counts come from the mock's `GET /findings/counts`
-// or from answers a test hands out one by one.
+// or from answers a test hands out one by one. The end of the file is the shell over minutes.
+import { answer, openStart, ownThePage, pass, problem, rail, reads, ROUTE, statusBar, stream } from "../app/testing/live";
 import { fireEvent, screen, waitFor, within } from "@solidjs/testing-library";
 import { http, HttpResponse } from "msw";
 import { createSignal, Show } from "solid-js";
@@ -355,5 +356,59 @@ describe("the findings store", () => {
     await new Promise((resolve) => setTimeout(resolve, 50));
     expect(screen.queryByTestId("status-findings")).toBeNull();
     expect(document.querySelectorAll("[data-testid='rail-badge']")).toHaveLength(0);
+  });
+});
+
+describe("the shell when the counts cannot be read", () => {
+  ownThePage();
+  const badge = () => rail().ipam;
+
+  it("takes a lower revision after a failed read, as of a server restored from a backup, and does not wait for the old one", async () => {
+    let next = countsOf(500, { ipam: { act: 3, review: 0, info: 0 } });
+    answer([ROUTE.counts], () => HttpResponse.json(next));
+    await openStart({ page: () => null });
+    expect(badge()).toBe("3");
+    const fail = answer([ROUTE.counts], () => new HttpResponse(null, { status: 503 }));
+    stream.event("findings", { revision: "500" });
+    await pass(1);
+    expect(statusBar()).toContain("Findings unknown");
+
+    fail();
+    next = countsOf(450, { ipam: { act: 1, review: 0, info: 0 } });
+    const before = reads(ROUTE.counts);
+    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+    await pass(1);
+    expect(badge()).toBe("1");
+    expect(statusBar()).not.toContain("Findings unknown");
+    // The revision that an event announced before the failure is not waited for.
+    await pass(5);
+    expect(reads(ROUTE.counts)).toBe(before + 1);
+    // Between good answers the order still holds: the older one is dropped.
+    next = countsOf(449, { ipam: { act: 9, review: 0, info: 0 } });
+    stream.event("findings", { revision: "450" });
+    await pass(1);
+    expect(reads(ROUTE.counts)).toBeGreaterThan(before + 1);
+    expect(badge()).toBe("1");
+  });
+
+  it("says on any page, at the next sweep of an outage, that the findings are unknown, and counts no jobs", async () => {
+    answer([ROUTE.counts], () => HttpResponse.json(countsOf(1, {})));
+    answer([ROUTE.jobs], () => HttpResponse.json({ items: [], next_cursor: null, revision: 1 }));
+    await openStart({ page: () => null });
+    expect(statusBar()).toContain("0 running");
+    expect(statusBar()).not.toContain("Findings unknown");
+    expect(Object.values(rail())).toEqual([]);
+
+    const over = answer("all", problem(503, "sys.store.stopped"));
+    await pass(30);
+    expect(statusBar()).toContain("Findings unknown");
+    expect(new Set(Object.values(rail()))).toEqual(new Set(["–"]));
+    expect(statusBar()).not.toMatch(/\d+ running/);
+
+    over();
+    await pass(30);
+    expect(statusBar()).not.toContain("Findings unknown");
+    expect(Object.values(rail())).toEqual([]);
+    expect(statusBar()).toContain("0 running");
   });
 });

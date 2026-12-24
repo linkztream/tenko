@@ -22,9 +22,17 @@
         <notes><note category="description">Accessible name of the Settings rail item with a dot: a security setting is weaker than the Home profile.</note></notes>
         <segment><source>{area}: a security setting is weaker than the Home profile</source></segment>
       </unit>
+      <unit id="shell.nav.badge.unknown">
+        <notes><note category="description">Accessible name of a rail item with a dash: the counts of the findings could not be read.</note></notes>
+        <segment><source>{area}: findings unknown</source></segment>
+      </unit>
       <unit id="shell.nav.badge.many">
         <notes><note category="description">A rail badge for more than 99 findings.</note></notes>
         <segment><source>99+</source></segment>
+      </unit>
+      <unit id="shell.status.findings.unknown">
+        <notes><note category="description">Status bar item while the counts of the findings could not be read; "Try again" stands beside it.</note></notes>
+        <segment><source>Findings unknown</source></segment>
       </unit>
       <unit id="shell.status.findings.act">
         <notes><note category="description">Status bar link: the number of findings to act on now.</note></notes>

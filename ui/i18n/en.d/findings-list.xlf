@@ -286,9 +286,17 @@
         <notes><note category="description">Tab of the Discovery area: the findings list, everything that may need a person.</note></notes>
         <segment><source>Findings</source></segment>
       </unit>
-      <unit id="discovery.findings.facts">
-        <notes><note category="description">Facts line under the Discovery title, from the counts the rail and the status bar show; {act}, {review} and {info} are the counts per severity.</note></notes>
-        <segment><source>{act, number} to act on · {review, number} to review · {info, number} info</source></segment>
+      <unit id="discovery.findings.facts.act">
+        <notes><note category="description">A part of the line of facts under the Discovery title, beside the others, from the counts the rail and the status bar show.</note></notes>
+        <segment><source>{count, number} to act on</source></segment>
+      </unit>
+      <unit id="discovery.findings.facts.review">
+        <notes><note category="description">A part of the line of facts under the Discovery title, beside the others, from the counts the rail and the status bar show.</note></notes>
+        <segment><source>{count, number} to review</source></segment>
+      </unit>
+      <unit id="discovery.findings.facts.info">
+        <notes><note category="description">A part of the line of facts under the Discovery title, beside the others, from the counts the rail and the status bar show.</note></notes>
+        <segment><source>{count, number} info</source></segment>
       </unit>
       <unit id="discovery.findings.info">
         <notes><note category="description">Explanation of the findings list behind the info button beside the Discovery title.</note></notes>

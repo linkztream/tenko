@@ -53,8 +53,12 @@ export function StatusBar(props: {
       <Show when={props.jobs}>
         {(jobs) => (
           <A class="status-jobs" href={paths.jobs()} title={t("shell.status.jobs_title")}>
-            <span class="jstate running">{t("shell.status.running", { count: jobs().running })}</span>
-            <span class="jstate waiting">{t("shell.status.waiting", { count: jobs().waiting })}</span>
+            <Show when={jobs().running !== undefined}>
+              <span class="jstate running">{t("shell.status.running", { count: jobs().running! })}</span>
+            </Show>
+            <Show when={jobs().waiting !== undefined}>
+              <span class="jstate waiting">{t("shell.status.waiting", { count: jobs().waiting! })}</span>
+            </Show>
           </A>
         )}
       </Show>

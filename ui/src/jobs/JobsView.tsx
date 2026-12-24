@@ -25,10 +25,10 @@ import { PrincipalLabel, shortId } from "../components/Principal";
 import { FilterBar, ToggleChip } from "../grid/FilterBar";
 import { GroupedGrid, type RowGroup } from "../grid/GroupedGrid";
 import { createColumnState, type ColumnState } from "../grid/prefs";
-import { createListSource } from "../grid/source";
+import { createListSource, type ListSource } from "../grid/source";
 import { formatNumber, t, tx } from "../i18n";
-import { useFindingCounts } from "../shell/findings";
-import { now } from "../shell/status";
+import { useFindings } from "../shell/findings";
+import { now, useOpenJobs } from "../shell/status";
 import { jobColumns } from "./columns";
 import { GroupPanel } from "./GroupPanel";
 import { DAY_ROWS, dayBuckets, leadRows, sharedStarter, startOfDay, waitingCount, type Day } from "./layout";
@@ -120,8 +120,10 @@ export default function JobsView() {
   const [text, setText] = createSignal("");
 
   // The jobs waiting for a person, from the one findings store: the same number as the rail badge.
-  const findings = useFindingCounts();
-  const waiting = () => waitingCount(findings());
+  const [findings] = useFindings();
+  const waiting = () => findings.some(waitingCount);
+  // Every job that is not over, whatever the filters: "nothing runs" rests on it, not on the list.
+  const [openJobs] = useOpenJobs();
 
   const view = () => parseView(params.view);
   const kind = () => one(params.kind);
@@ -233,25 +235,33 @@ export default function JobsView() {
     visible: () => columnState.visible().filter((c) => !autoHidden().has(c.id)),
   };
 
-  const loaded = () => !active.initial() && !finished.initial();
-  const nothingOpen = () => loaded() && !active.hasMore() && openRows().length === 0;
-  const calm = () => leadsWithActive(view()) && nothingOpen() && text().trim() === "" && listedDone().length > 0;
+  // A list has a revision once it was read: a first read that failed and runs again has none.
+  const read = (list: ListSource<JobSummary>) => !list.initial() && !list.error() && list.revision() !== undefined;
+  const loaded = () => read(active) && read(finished);
+  const idle = () => openJobs.known()?.items.length === 0 && openRows().length === 0;
+  // The counts may tell of a job that waits before the open jobs do: the line never contradicts the header.
+  const calm = () => leadsWithActive(view()) && loaded() && idle() && !waiting() && text().trim() === "" && listedDone().length > 0;
 
-  // The facts of the header: what runs, what waits for a person (the store's number) and how much is done.
+  // The facts of the header: what runs, what waits for a person (the store's number) and how much is
+  // done, one text each, and each from its own source: a list that cannot be read takes its own part
+  // away only. The lists say no zero: a job may have changed and no event told of it. That nothing
+  // runs is said when every open job that the shell knows waits for a person, and how many run when
+  // the last page of the open ones is in.
   const facts = () => {
-    if (!loaded()) return undefined;
     const running = openCounts().active.length;
-    const done = countText(doneRows().length, finished.hasMore());
-    const w = waiting();
-    return w === undefined ? t("jobs.facts_open", { running, finished: done }) : t("jobs.facts", { running, waiting: w, finished: done });
+    const waits = waiting();
+    const done = doneRows().length;
+    const parts: string[] = [];
+    if (read(active) && !active.hasMore() && (running > 0 || openJobs.known()?.items.every(needsPerson))) parts.push(t("jobs.facts.running", { count: running }));
+    if (waits !== undefined) parts.push(t("jobs.facts.waiting", { count: waits }));
+    if (read(finished) && done > 0) parts.push(t("jobs.facts.finished", { count: countText(done, finished.hasMore()) }));
+    return parts.join(" · ") || undefined;
   };
 
-  const chipCount = (v: JobView): { count?: number; more?: boolean } => {
-    if (v === "active") return { count: openRows().length };
-    if (v === "failed") {
-      return { count: doneRows().filter((job) => matchesView("failed", job)).length, more: finished.hasMore() };
-    }
-    return {};
+  const chipCount = (v: JobView): number | undefined => {
+    if (!loaded()) return undefined;
+    if (v === "active") return openRows().length || (idle() ? 0 : undefined);
+    return (v === "failed" && doneRows().filter((job) => matchesView(v, job)).length) || undefined;
   };
 
   const filtered = () => view() !== "active" || !!kind() || !!target() || !!group() || text().trim() !== "";
@@ -337,8 +347,8 @@ export default function JobsView() {
               pressed={view() === v}
               onToggle={() => setParams({ view: v === "active" ? undefined : v })}
               testid={`view-${v}`}
-              count={loaded() ? chipCount(v).count : undefined}
-              more={chipCount(v).more}
+              count={chipCount(v)}
+              more={v === "failed" && finished.hasMore()}
               tone={v === "active" && (waiting() ?? 0) > 0 ? "conflict" : undefined}
             >
               {t(VIEW_LABEL[v])}
@@ -404,10 +414,7 @@ export default function JobsView() {
           count={{ value: listed().length, noun: t("grid.rows", { count: listed().length }) }}
           empty={
             <div class="empty">
-              <h3>{filtered() ? t("jobs.empty.filtered") : t("jobs.empty.title")}</h3>
-              <Show when={!filtered()}>
-                <p>{t("jobs.empty.body")}</p>
-              </Show>
+              <h3>{filtered() && openJobs.known() ? t("jobs.empty.filtered") : t("grid.empty.title")}</h3>
             </div>
           }
         />

@@ -1,14 +1,17 @@
-import { fireEvent, screen, waitFor, within } from "@solidjs/testing-library";
+import { allWell, answer, calm, hold, jobs, ownThePage, pass, problem, ROUTE, stream, webPage } from "../app/testing/live";
+import { cleanup, fireEvent, screen, waitFor, within } from "@solidjs/testing-library";
 import { http, HttpResponse } from "msw";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { Principal } from "../api/types";
+import { api } from "../api/client";
+import { events } from "../api/events";
+import type { JobState, Principal } from "../api/types";
 import { findJob, jobStore, MOCK_JOB_IDS, MOCK_MOVE_GROUP, recordPastJob } from "../api/mock/job-store";
 import { MOCK_USER_IDS } from "../api/mock/fixtures";
 import { mockFindingCounts } from "../api/mock/findings-store";
 import { server } from "../api/mock/node";
 import { axeViolations } from "../app/testing/axe";
 import { renderRoute } from "../app/testing/render";
-import { signInAlex } from "../auth/account/testkit";
+import { alex, db, signInAlex } from "../auth/account/testkit";
 import { setSessionForTest } from "../auth/session";
 import { resetGroupStateForTest } from "../grid/groups";
 import { resetJobDetails } from "./data";
@@ -298,8 +301,7 @@ describe("the jobs list", () => {
 
   it("explains an empty list", async () => {
     renderList("/jobs?kind=import.nothing");
-    await waitFor(() => expect(screen.getByTestId("grid-empty")).toBeTruthy());
-    expect(screen.getByTestId("grid-empty").textContent).toContain("No jobs match the filter.");
+    await waitFor(() => expect(screen.getByTestId("grid-empty").textContent).toContain("No jobs match the filter."));
     expect(screen.queryByTestId("jobs-calm")).toBeNull();
   });
 
@@ -326,7 +328,7 @@ describe("a calm list of finished jobs", () => {
     }
     renderList();
     await listed(3);
-    expect(screen.getByTestId("jobs-calm").textContent).toBe("Nothing is running and no job waits for you. Finished jobs are below.");
+    expect((await screen.findByTestId("jobs-calm")).textContent).toBe("Nothing is running and no job waits for you. Finished jobs are below.");
     expect(groupRows().map((g) => g.dataset.id)).toEqual(["\u0001group:today", "\u0001group:yesterday"]);
     expect(within(chip("Active and needs you")).getByTestId("chip-count").textContent).toBe("0");
     await waitFor(() => expect(screen.getByTestId("page-sub").textContent).toBe("0 running · 0 waiting for you · 3 finished"));
@@ -341,6 +343,298 @@ describe("a calm list of finished jobs", () => {
     fireEvent.click(chip("Finished"));
     await listed(3);
     expect(screen.queryByTestId("jobs-calm")).toBeNull();
+  });
+});
+
+describe("what the header, the chips and the calm line do not claim", () => {
+  ownThePage();
+
+  const sub = () => screen.queryByTestId("page-sub")?.textContent ?? "";
+  const CALM = "0 running · 0 waiting for you · 3 finished";
+  const STOPPED = problem(503, "sys.store.stopped");
+  /** The number of a chip, or null for a chip without one. */
+  const number = (name: string) => within(chip(name)).queryByTestId("chip-count")?.textContent ?? null;
+  const NUMBERLESS = { active: null, failed: null };
+  const chips = () => ({ active: number("Active and needs you"), failed: number("Failed or rolled back") });
+
+  /** Nothing runs or waits, and three jobs are finished. */
+  function nothingOpen() {
+    jobStore.jobs = jobStore.jobs.filter((rec) => ![MOCK_JOB_IDS.moveWaiting, MOCK_JOB_IDS.moveQueued, MOCK_JOB_IDS.importRunning].includes(rec.job.id as never));
+  }
+
+  /** The page, six seconds after it opened. */
+  async function open() {
+    renderList();
+    await pass(6);
+  }
+
+  /** The session as the server has it now, as a page that opens now reads it. */
+  async function become(change: () => void) {
+    change();
+    setSessionForTest(await api.get("/api/v1/auth/session"));
+  }
+
+  it("leaves the waiting count out while a zero of it could not be read again", async () => {
+    jobStore.jobs = jobStore.jobs.filter((rec) => rec.job.id !== MOCK_JOB_IDS.moveWaiting);
+    await open();
+    expect(sub()).toBe("2 running · 0 waiting for you · 3 finished");
+    answer([ROUTE.counts], problem(500, "sys.store.storage"));
+    await pass(45);
+    expect(sub()).toBe("2 running · 3 finished");
+  });
+
+  it("says \"0 running\" beside the one open job, which waits for a person, while the open jobs are known", async () => {
+    jobStore.jobs = jobStore.jobs.filter((rec) => ![MOCK_JOB_IDS.moveQueued, MOCK_JOB_IDS.importRunning].includes(rec.job.id as never));
+    await open();
+    expect(sub()).toBe("0 running · 1 waiting for you · 3 finished");
+    expect(chips()).toEqual({ active: "1", failed: "1" });
+    expect(screen.queryByTestId("jobs-calm")).toBeNull();
+    const over = answer([ROUTE.jobs], STOPPED);
+    await pass(45);
+    expect(sub()).toBe("1 waiting for you · 3 finished");
+    over();
+    cleanup();
+    await become(() => (db.sessions.find((s) => s.id === db.currentSessionId)!.strength = "password"));
+    await open();
+    expect(sub()).toBe("1 waiting for you · 3 finished");
+  });
+
+  it("the calm line rests on the open jobs, and stays with \"0 running\" when only the counts of the findings cannot be read", async () => {
+    nothingOpen();
+    await open();
+    expect(screen.queryByTestId("jobs-calm")).not.toBeNull();
+    answer([ROUTE.counts], problem(500, "sys.store.storage"));
+    await pass(45);
+    expect(screen.queryByTestId("jobs-calm")).not.toBeNull();
+    expect(sub()).toBe("0 running · 3 finished");
+  });
+
+  it("the calm line goes with the first count of a job that waits, also when the event of the jobs is lost", async () => {
+    const all = jobStore.jobs;
+    nothingOpen();
+    events.start();
+    await open();
+    expect(screen.queryByTestId("jobs-calm")).not.toBeNull();
+    jobStore.jobs = all;
+    stream.event("findings");
+    await pass(1);
+    expect(sub()).toBe("0 running · 1 waiting for you · 3 finished");
+    expect(screen.queryByTestId("jobs-calm")).toBeNull();
+  });
+
+  /** From now on the server gives `make()` for every list of jobs whose states include one of `states`, until the returned function is called. */
+  function replyJobs(states: string[], make: () => Response = STOPPED): () => void {
+    let on = true;
+    server.use(http.get("/api/v1/jobs", ({ request }) => (on && states.some((s) => new URL(request.url).searchParams.get("state")?.includes(s)) ? make() : undefined)));
+    return () => {
+      on = false;
+    };
+  }
+
+  it.each([
+    ["both job lists", ["running", "succeeded"], "0 waiting for you"],
+    ["the open jobs", ["running"], "0 waiting for you · 3 finished"],
+    ["the finished jobs", ["succeeded"], "0 running · 0 waiting for you"],
+  ])("a failed read of %s gives no number of that list and no calm line", async (_, states, header) => {
+    nothingOpen();
+    replyJobs(states);
+    await open();
+    expect(document.querySelector(".grid-error")).not.toBeNull();
+    expect(sub()).toBe(header);
+    expect(screen.queryByTestId("jobs-calm")).toBeNull();
+    expect(Object.values(chips())).not.toContain("0");
+  });
+
+  it.each([
+    ["both job lists", ["running", "succeeded"], "1 waiting for you"],
+    ["the open jobs", ["running"], "1 waiting for you · 3 finished"],
+    ["the finished jobs", ["succeeded"], "2 running · 1 waiting for you"],
+  ])("a job waits for a person, and %s cannot be read again: the header keeps every number of another source", async (_, states, header) => {
+    events.start();
+    await open();
+    expect(sub()).toBe("2 running · 1 waiting for you · 3 finished");
+    replyJobs(states);
+    stream.event("jobs");
+    await pass(1);
+    expect(document.querySelector(".grid-error")).not.toBeNull();
+    expect(sub()).toBe(header);
+  });
+
+  it("open jobs of which a further page is still to come give no number of those that run", async () => {
+    allWell();
+    jobs(...Array<JobState>(250).fill("queued"));
+    // The first page of the list is answered, and the second one stays on the wire.
+    let release: (() => void) | undefined;
+    server.use(
+      http.get("/api/v1/jobs", ({ request }) => {
+        if (new URL(request.url).searchParams.get("limit") === "200") release ??= hold([ROUTE.jobs]);
+      }),
+    );
+    await open();
+    expect(rows().length).toBeGreaterThan(0);
+    expect(sub()).toBe("0 waiting for you");
+    release!();
+    await pass(1);
+    expect(sub()).toBe("250 running · 0 waiting for you");
+  });
+
+  it("a list that was never read gives no number while it is read once more", async () => {
+    events.start();
+    answer([ROUTE.jobs], STOPPED);
+    await open();
+    expect(document.querySelector(".grid-error")).not.toBeNull();
+    // The stream was reset: both lists are read from the start, and no answer has come.
+    hold([ROUTE.jobs]);
+    stream.reset();
+    await pass(1);
+    expect(document.querySelector(".grid-error")).toBeNull();
+    expect(sub()).toBe("1 waiting for you");
+  });
+
+  it("lists that were read before and cannot be read again give no number and no calm line", async () => {
+    nothingOpen();
+    events.start();
+    await open();
+    expect(sub()).toBe(CALM);
+    expect(screen.queryByTestId("jobs-calm")).not.toBeNull();
+    answer([ROUTE.jobs], STOPPED);
+    stream.event("jobs");
+    await pass(1);
+    expect(document.querySelector(".grid-error")).not.toBeNull();
+    expect(sub()).toBe("0 waiting for you");
+    expect(screen.queryByTestId("jobs-calm")).toBeNull();
+  });
+
+  it("S22c: a page of a proxy with 200 in place of both lists as Jobs opens: the header follows the jobs when the server is back", async () => {
+    const all = jobStore.jobs;
+    nothingOpen();
+    events.start();
+    const over = replyJobs(["running", "succeeded"], webPage);
+    // The counts are known before a list has answered, as for a person who comes from the start page.
+    const release = hold([ROUTE.jobs]);
+    await open();
+    expect(sub()).toBe("0 waiting for you");
+    release();
+    await pass(1);
+    expect(document.querySelector(".grid-error")).not.toBeNull();
+    expect(sub()).toBe("0 waiting for you");
+    over();
+    jobStore.jobs = all;
+    stream.event("jobs");
+    stream.event("findings");
+    await pass(1);
+    expect(sub()).toBe("2 running · 1 waiting for you · 3 finished");
+    expect(document.querySelector(".grid-error")).toBeNull();
+  });
+
+  it.each([
+    ["both job lists", ["running", "succeeded"], "0 waiting for you"],
+    ["the finished jobs", ["succeeded"], "0 running · 0 waiting for you"],
+  ])("S22c: a page of a proxy with 200 in place of %s after a reset: the calm line goes, and the header follows the jobs when the server is back", async (_, states, header) => {
+    const all = jobStore.jobs;
+    nothingOpen();
+    events.start();
+    await open();
+    expect(sub()).toBe(CALM);
+    expect(screen.queryByTestId("jobs-calm")).not.toBeNull();
+    const over = replyJobs(states, webPage);
+    stream.reset();
+    await pass(1);
+    expect(document.querySelector(".grid-error")).not.toBeNull();
+    expect(screen.queryByTestId("jobs-calm")).toBeNull();
+    expect(sub()).toBe(header);
+    over();
+    jobStore.jobs = all;
+    stream.event("jobs");
+    stream.event("findings");
+    await pass(1);
+    expect(sub()).toBe("2 running · 1 waiting for you · 3 finished");
+  });
+
+  it("an outage after the read takes the zeros and the calm line away, and its end brings them back", async () => {
+    nothingOpen();
+    await open();
+    expect(sub()).toBe(CALM);
+    expect(screen.queryByTestId("jobs-calm")).not.toBeNull();
+    const over = answer("all", STOPPED);
+    await pass(30);
+    expect(calm()).toEqual([]);
+    expect(screen.queryByTestId("jobs-calm")).toBeNull();
+    over();
+    await pass(30);
+    expect(sub()).toBe(CALM);
+    expect(screen.queryByTestId("jobs-calm")).not.toBeNull();
+  });
+
+  it("an account that reads a part of the jobs gets no zero and no calm line, and the numbers above zero", async () => {
+    await become(() => (db.sessions.find((s) => s.id === db.currentSessionId)!.strength = "password"));
+    renderList();
+    await pass(6);
+    expect(sub()).toBe("2 running · 1 waiting for you · 3 finished");
+    cleanup();
+    nothingOpen();
+    await open();
+    expect(rows()).toHaveLength(3);
+    expect(sub()).toBe("3 finished");
+    expect(screen.queryByTestId("jobs-calm")).toBeNull();
+  });
+
+  // The cases of the design note, with their numbers, as in shell/known.test.tsx.
+
+  it("J19a: an auditor, whom the server answers with no job, gets no 0 and no calm text", async () => {
+    allWell();
+    await become(() => (alex().roles = ["auditor"]));
+    await open();
+    expect(sub()).toBe("");
+    expect(chips()).toEqual(NUMBERLESS);
+    expect(calm()).toEqual([]);
+    expect(screen.getByTestId("grid-empty").textContent).toContain("Nothing to show");
+  });
+
+  it("\"No jobs match the filter\" is said only to an account that reads everything, and while the jobs are known", async () => {
+    allWell();
+    const empty = () => screen.getByTestId("grid-empty").textContent;
+    await become(() => (alex().roles = ["auditor"]));
+    renderList("/jobs?kind=import.nothing");
+    await pass(6);
+    expect(empty()).toBe("Nothing to show");
+    cleanup();
+    await become(() => (alex().roles = ["admin"]));
+    renderList("/jobs?kind=import.nothing");
+    await pass(6);
+    expect(empty()).toBe("No jobs match the filter.");
+    answer([ROUTE.jobs], STOPPED);
+    await pass(45);
+    expect(empty()).toBe("Nothing to show");
+  });
+
+  it("J21a: no open job, and then one rolls back and no event tells of it: \"0 running\", the 0 of Active and the calm line go", async () => {
+    allWell();
+    history({ today: 1, yesterday: 0, earlier: 0 });
+    await open();
+    expect(sub()).toBe("0 running · 0 waiting for you · 1 finished");
+    expect(number("Active and needs you")).toBe("0");
+    expect(screen.queryByTestId("jobs-calm")).not.toBeNull();
+    const finished = jobStore.jobs;
+    jobs("rolling_back");
+    jobStore.jobs.push(...finished);
+    await pass(45);
+    expect(sub()).not.toMatch(/(?<!\d)0 running/);
+    expect(number("Active and needs you")).not.toBe("0");
+    expect(screen.queryByTestId("jobs-calm")).toBeNull();
+  });
+
+  it("J21b: no job, and then one fails between two sweeps: neither \"No jobs yet\" nor a 0 of the finished or the failed was ever said", async () => {
+    allWell();
+    await open();
+    for (const seconds of [0, 45]) {
+      await pass(seconds);
+      expect(number("Failed or rolled back")).toBeNull();
+      expect(sub()).not.toContain("finished");
+      expect(screen.getByTestId("grid-empty").textContent).toContain("Nothing to show");
+      expect(screen.getByTestId("grid-empty").textContent).not.toContain("No jobs yet");
+      jobs("failed");
+    }
   });
 });
 

@@ -2,11 +2,14 @@
 // info), 23 identical ghost rows as one closed group that says the rule once, the default action of
 // each row calling the route its finding names, the side panel of a proposal and of a row of the
 // reconciliation view (the conflict leading with both MAC addresses), the filters in the URL, and
-// the facts of the header equal to the rail badge and the status bar after events out of order.
-import { fireEvent, screen, waitFor, within } from "@solidjs/testing-library";
+// the facts of the header equal to the rail badge and the status bar after events out of order, and
+// what the page does not say of an answer that is old or partial.
+import { alarms, allWell, answer, ownThePage, pass, ROUTE } from "../app/testing/live";
+import { cleanup, fireEvent, screen, waitFor, within } from "@solidjs/testing-library";
 import { http, HttpResponse } from "msw";
 import { createSignal } from "solid-js";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { api } from "../api/client";
 import type { ApiEvent, ConnectionState, EventStream, Topic } from "../api/events";
 import type { components } from "../api/generated/schema";
 import { HOST_IDS, IPAM_IDS } from "../api/mock/ipam/api";
@@ -16,7 +19,7 @@ import { setMockViewFindings, setMockViewRows } from "../api/mock/reconcile-view
 import { paths } from "../app/paths";
 import { axeViolations } from "../app/testing/axe";
 import { renderRoute } from "../app/testing/render";
-import { signInAlex } from "../auth/account/testkit";
+import { alex, signInAlex } from "../auth/account/testkit";
 import { setSessionForTest } from "../auth/session";
 import { resetGroupStateForTest } from "../grid/groups";
 import { applied, confirmPlan, recordWrites } from "../ipam/testkit";
@@ -150,9 +153,12 @@ describe("the findings list", () => {
   });
 
   it("says that nothing needs a decision when nothing is found", async () => {
-    server.use(http.get("*/api/v1/findings", () => HttpResponse.json({ items: [], next_cursor: null, revision: 1 })));
+    server.use(
+      http.get("*/api/v1/findings", () => HttpResponse.json({ items: [], next_cursor: null, revision: 1 })),
+      http.get("*/api/v1/findings/counts", () => HttpResponse.json(countsOf(1, ZERO))),
+    );
     renderList();
-    expect((await screen.findByTestId("discovery-empty")).textContent).toContain("Nothing needs a decision");
+    await waitFor(() => expect(screen.getByTestId("discovery-empty").textContent).toContain("Nothing needs a decision"));
   });
 });
 
@@ -345,5 +351,88 @@ describe("one count on every surface", () => {
     expect(facts()).toBe("2 to act on · 3 to review · 4 info");
     expect(rail()).toBe("5");
     expect(screen.getByTestId("status-findings-act").textContent).toBe("2 act now");
+  });
+});
+
+describe("what the header, the chips and the empty list do not claim", () => {
+  ownThePage();
+
+  const facts = () => screen.getByTestId("discovery-facts").textContent;
+  const number = (testid: string) => within(screen.getByTestId(testid)).queryByTestId("chip-count")?.textContent;
+  const chips = () => ["act", "review", "info"].map((level) => number(`filter-severity-${level}`));
+  const counted = (level: LevelCounts) => answer([ROUTE.counts], () => HttpResponse.json(countsOf(10, level)));
+  const empty = () => screen.getByTestId("discovery-empty").textContent;
+
+  /** The page, six seconds after it opened. */
+  async function open(url?: string) {
+    renderList(url);
+    await pass(6);
+  }
+
+  /** The server reads the account as an auditor, whom it answers with a part, and the page opens after that. */
+  async function asAuditor() {
+    alex().roles = ["auditor"];
+    setSessionForTest(await api.get("/api/v1/auth/session"));
+  }
+
+  it("a zero is said to an account that reads everything", async () => {
+    counted({ act: 0, review: 2, info: 3 });
+    await open();
+    expect(facts()).toBe("0 to act on · 2 to review · 3 info");
+    expect(chips()).toEqual(["0", "2", "3"]);
+  });
+
+  it("a zero is left out for an account that reads a part, and a number above zero stays", async () => {
+    await asAuditor();
+    const over = counted({ act: 0, review: 2, info: 3 });
+    await open();
+    expect(chips()).toEqual([undefined, "2", "3"]);
+    expect(facts()).toBe("2 to review · 3 info");
+    cleanup();
+    over();
+    counted({ act: 1, review: 2, info: 3 });
+    await open();
+    expect(facts()).toBe("1 to act on · 2 to review · 3 info");
+  });
+
+  // The cases of the design note, with their numbers, as in shell/known.test.tsx.
+
+  it("V19b: an auditor, whom the server answers with no finding, gets no 0 and no calm text", async () => {
+    allWell();
+    await asAuditor();
+    await open();
+    expect(facts()).toBe("");
+    expect(chips()).toEqual([undefined, undefined, undefined]);
+    expect(empty()).toContain("Nothing to show");
+    expect(empty()).not.toContain("Nothing needs a decision");
+  });
+
+  it("V20a: an empty list, and then an alarm whose event is lost: \"Nothing needs a decision\" goes", async () => {
+    allWell();
+    await open();
+    expect(empty()).toContain("Nothing needs a decision");
+    alarms(1);
+    await pass(45);
+    expect(empty()).not.toContain("Nothing needs a decision");
+    expect(empty()).toContain("Nothing to show");
+  });
+
+  it("V20b: a filter without rows, and then the counts say one: \"Nothing to show\"", async () => {
+    allWell();
+    alarms(0, 2);
+    await open(paths.discovery({ severity: "act" }));
+    // Two to review are none of the chosen severity.
+    expect(empty()).toContain("No proposal matches the filter");
+    alarms(1, 2);
+    await pass(45);
+    expect(empty()).not.toContain("No proposal matches the filter");
+    expect(empty()).toContain("Nothing to show");
+  });
+
+  it("V20c: the chip of a chosen kind without a row has no number", async () => {
+    allWell();
+    await open("/discovery?kind=conflict");
+    expect(screen.getByTestId("filter-kind-conflict").getAttribute("aria-pressed")).toBe("true");
+    expect(number("filter-kind-conflict")).toBeUndefined();
   });
 });

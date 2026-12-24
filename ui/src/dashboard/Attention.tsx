@@ -2,17 +2,21 @@
 // one row each (the glyph of the kind, the kind in a word, the subject, one line of evidence, since
 // when, and the default action), the most urgent first as the index orders them; below them one
 // line for the findings to review, counted per area, with its link to the list. When nothing is to
-// act on the strip is one "All clear" line, never two empty cards. The counts come from the one
-// findings store of the shell (U2), so the strip, the rail and the status bar never disagree; the
-// rows are read from `GET /findings?severity=act` and follow the `findings` topic.
+// act on the strip is one "All clear" line, never two empty cards. It says so only while both the
+// rows and the counts are known (shell/known.ts). When one of them could not be read, a line says
+// that and offers "Try again"; for an account that may not read every finding, or a server without
+// them, a quiet line says that a part is missing. Both stand below the findings that were read.
+// The counts come from the one findings store of the shell (U2), so the strip, the rail and the
+// status bar never disagree; the rows are read from `GET /findings?severity=act` and follow the
+// `findings` topic.
 //
 // Test ids: `dashboard-attention` (`data-state` attention or clear), `dashboard-finding` per row
 // (`data-id`, `data-kind`), `dashboard-finding-action`, `dashboard-findings-more`, `dashboard-clear`,
+// `dashboard-not-shown`, `dashboard-unread` (with "Try again"),
 // `dashboard-proposals` (the review line, `data-count`) with `dashboard-proposals-link`.
 import { A } from "@solidjs/router";
-import { createSignal, For, Show } from "solid-js";
+import { createSignal, For, Match, Show, Switch } from "solid-js";
 import { api } from "../api/client";
-import { createLiveQuery } from "../api/live";
 import { paths } from "../app/paths";
 import { isAdmin } from "../auth/session";
 import { Icon } from "../components/Icon";
@@ -20,6 +24,7 @@ import { TimeAgo } from "../grid/cells";
 import { formatList, t } from "../i18n";
 import { ClockConfirm } from "../shell/ClockConfirm";
 import type { FindingArea, FindingCounts } from "../shell/findings";
+import { createReading, type Reading, type Standing } from "../shell/known";
 import { findingAction, findingEvidence, findingGlyph, findingKindWord, findingSubject, type ClockNode, type Finding } from "./findingWords";
 
 /** Rows the strip shows; the rest are one link to the list. */
@@ -28,21 +33,19 @@ const ROWS = 5;
 /** The areas in the order of the rail, for the words of the review line. */
 const AREAS: readonly FindingArea[] = ["ipam", "dns", "dhcp", "discovery", "topology", "jobs", "connectors", "nodes", "settings"];
 
-export function Attention(props: { counts: FindingCounts | null }) {
-  const act = createLiveQuery<Finding[]>({
+export function Attention(props: { findings: Reading<FindingCounts>; counts: FindingCounts | null }) {
+  const [act, last] = createReading<{ items: Finding[]; loaded: boolean }>({
     topics: ["findings"],
-    debounceMs: 300,
-    fetch: async (signal) => {
-      try {
-        const page = await api.get("/api/v1/findings", { query: { severity: "act", limit: 50 }, signal });
-        return { value: page.items };
-      } catch {
-        // An account that may not read the findings, or a server without the index: no rows.
-        return { value: [] };
-      }
+    pause: 300,
+    keeps: true,
+    read: async (signal) => {
+      const { items, revision } = await api.get("/api/v1/findings", { query: { severity: "act", limit: 50 }, signal });
+      // Every write moves the revision: held, it would have each read draw equal rows anew.
+      return { items, loaded: revision > 0 };
     },
+    good: (page) => page.loaded && Array.isArray(page.items),
   });
-  const rows = () => act.latest() ?? [];
+  const rows = () => last()?.items ?? [];
   const actCount = () => Math.max(props.counts?.total.act ?? 0, rows().length);
   const review = () => props.counts?.total.review ?? 0;
   const reviewAreas = () =>
@@ -51,7 +54,12 @@ export function Attention(props: { counts: FindingCounts | null }) {
         t("dashboard.attention.review_in", { count: props.counts!.areas[area].review, area: t(`shell.nav.${area}`) }),
       ),
     );
-  const loaded = () => act.latest() !== undefined;
+  const clear = () => actCount() === 0 && act.known() !== undefined && props.findings.known() !== undefined;
+  const either = (standing: Standing) => [act.standing(), props.findings.standing()].includes(standing);
+  const readAgain = () => {
+    act.again();
+    props.findings.again();
+  };
   const [clock, setClock] = createSignal<ClockNode | null>(null);
 
   return (
@@ -59,20 +67,9 @@ export function Attention(props: { counts: FindingCounts | null }) {
       class="attention"
       aria-label={t("dashboard.attention.label")}
       data-testid="dashboard-attention"
-      data-state={!loaded() ? undefined : actCount() > 0 ? "attention" : "clear"}
+      data-state={!last() ? undefined : actCount() > 0 ? "attention" : clear() ? "clear" : undefined}
     >
-      <Show
-        when={actCount() > 0}
-        fallback={
-          <Show when={loaded()}>
-            <div class="attention-row clear" data-testid="dashboard-clear">
-              <Icon name="check" size="sm" class="ok-glyph" />
-              <strong class="ok-word">{t("dashboard.attention.clear")}</strong>
-              <span class="attention-text">{t("dashboard.attention.clear_text")}</span>
-            </div>
-          </Show>
-        }
-      >
+      <Show when={actCount() > 0}>
         <For each={rows().slice(0, ROWS)}>
           {(finding) => {
             const subject = () => findingSubject(finding);
@@ -117,7 +114,33 @@ export function Attention(props: { counts: FindingCounts | null }) {
           </div>
         </Show>
       </Show>
-      <Show when={clock()}>{(node) => <ClockConfirm node={node().node} nodeId={node().id} onClose={() => setClock(null)} onDone={() => act.refetch()} />}</Show>
+      <Switch>
+        <Match when={clear()}>
+          <div class="attention-row clear" data-testid="dashboard-clear">
+            <Icon name="check" size="sm" class="ok-glyph" />
+            <strong class="ok-word">{t("dashboard.attention.clear")}</strong>
+            <span class="attention-text">{t("dashboard.attention.clear_text")}</span>
+          </div>
+        </Match>
+        <Match when={either("failed")}>
+          <div class="attention-row" role="alert" data-testid="dashboard-unread">
+            <Icon name="alert" size="sm" />
+            <strong>{t("dashboard.attention.unread")}</strong>
+            <span class="attention-text">{t("dashboard.attention.unread_text")}</span>
+            <button type="button" class="btn sm attention-link" onClick={readAgain}>
+              {t("common.action.retry")}
+            </button>
+          </div>
+        </Match>
+        <Match when={either("part")}>
+          <div class="attention-row" data-testid="dashboard-not-shown">
+            <Icon name="info" size="sm" />
+            <strong>{t("dashboard.attention.not_shown")}</strong>
+            <span class="attention-text">{t("dashboard.attention.not_shown_text")}</span>
+          </div>
+        </Match>
+      </Switch>
+      <Show when={clock()}>{(node) => <ClockConfirm node={node().node} nodeId={node().id} onClose={() => setClock(null)} onDone={act.again} />}</Show>
       <Show when={review() > 0}>
         <div class="attention-row review" data-testid="dashboard-proposals" data-count={review()}>
           <Icon name="proposal" size="sm" class="review-glyph" />

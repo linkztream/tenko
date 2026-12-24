@@ -1,5 +1,5 @@
 import { useLocation, useNavigate } from "@solidjs/router";
-import { createEffect, createSignal, getOwner, lazy, on, onCleanup, onMount, runWithOwner, Show, type Accessor, type JSX } from "solid-js";
+import { createEffect, createSignal, getOwner, lazy, on, onCleanup, onMount, runWithOwner, Show, type JSX } from "solid-js";
 import { DENSITIES, setDensity, setEmphasizeHost, setTheme, cycleTheme, emphasizeHost, THEMES } from "../app/prefs";
 import { paths } from "../app/paths";
 import { hasRole, isAdmin, signOut } from "../auth/session";
@@ -19,9 +19,8 @@ import { KeySheet } from "./KeySheet";
 import { trackLazyPart } from "./lazyParts";
 import { Rail } from "./Rail";
 import { SecurityBanner } from "./SecurityBanner";
-import type { FindingCounts } from "./findings";
 import type * as FindingsUi from "./findingsShell";
-import { createShellStatus, setSelectionStatus } from "./status";
+import { inState, setSelectionStatus, useOpenJobs, useSystemStatus } from "./status";
 import { StatusBar } from "./StatusBar";
 import { TopBar } from "./TopBar";
 
@@ -41,20 +40,26 @@ export function Shell(props: { children?: JSX.Element }) {
   const [report, setReport] = createSignal(false);
   const [account, setAccount] = createSignal<HTMLElement | null>(null);
   const [notes, setNotes] = createSignal(false);
-  const status = createShellStatus();
+  const [node, system] = useSystemStatus();
+  const [openJobs] = useOpenJobs();
+  const jobs = () => {
+    const running = openJobs.some(inState("running"));
+    const waiting = openJobs.some(inState("waiting"));
+    return running === undefined && waiting === undefined ? null : { running, waiting };
+  };
   // The one store of the findings counts: the rail badges and the status bar read the same numbers.
   // It loads after the shell is up, so the first page load stays small; its counts come from a
   // read anyway.
   const owner = getOwner();
   let gone = false;
   onCleanup(() => (gone = true));
-  const [store, setStore] = createSignal<{ counts: Accessor<FindingCounts | null>; ui: typeof FindingsUi } | null>(null);
+  const [store, setStore] = createSignal<{ findings: ReturnType<typeof FindingsUi.useFindings>; ui: typeof FindingsUi } | null>(null);
   onMount(() => {
     void trackLazyPart(withPacks(["findings"], () => import("./findingsShell"))()).then((ui) => {
-      if (!gone) runWithOwner(owner, () => setStore({ counts: ui.useFindingCounts(), ui }));
+      if (!gone) runWithOwner(owner, () => setStore({ findings: ui.useFindings(), ui }));
     });
   });
-  const findings = () => store()?.counts() ?? null;
+  const counts = () => store()?.findings[1]() ?? null;
 
   // Which modules this installation runs decides which areas show (OPS-25).
   onMount(() => void loadModules());
@@ -62,7 +67,7 @@ export function Shell(props: { children?: JSX.Element }) {
   // A module change that waits for a restart shows up in the status; read the modules again.
   createEffect(
     on(
-      () => status.system()?.warnings.some((w) => w.code === RESTART_WARNING) ?? false,
+      () => system()?.warnings.some((w) => w.code === RESTART_WARNING) ?? false,
       () => void loadModules(),
       { defer: true },
     ),
@@ -210,8 +215,8 @@ export function Shell(props: { children?: JSX.Element }) {
         {t("shell.skip_to_content")}
       </a>
       <TopBar
-        system={status.system()}
-        systemError={status.systemError()}
+        system={system()}
+        systemError={node.standing() === "failed"}
         onPalette={() => setPalette("")}
         onShortcuts={() => setSheet(true)}
         onAccount={(el) => setAccount((cur) => (cur ? null : el))}
@@ -220,20 +225,20 @@ export function Shell(props: { children?: JSX.Element }) {
       {/* One grid cell for the banners: the security warnings first, then the partition state. */}
       <div class="banners">
         <SecurityBanner />
-        <ClusterBanner system={status.system()} />
+        <ClusterBanner system={system()} />
       </div>
-      <Rail counts={findings()} badges={store()?.ui} />
+      <Rail counts={counts()} reading={store()?.findings[0]} badges={store()?.ui} />
       <main class="main" id="main" tabIndex={-1}>
         <ModuleGate>{props.children}</ModuleGate>
       </main>
       <StatusBar
-        jobs={status.jobs()}
-        version={status.system()?.version}
+        jobs={jobs()}
+        version={system()?.version}
         findingsItem={
           <Show when={store()}>
             {(s) => {
               const Item = s().ui.FindingsStatus;
-              return <Item counts={findings()} />;
+              return <Item counts={counts()} reading={s().findings[0]} />;
             }}
           </Show>
         }

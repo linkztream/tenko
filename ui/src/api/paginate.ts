@@ -1,7 +1,8 @@
 // Lists of the API: `limit` (at most 1,000) and an opaque `cursor`, answered with
 // `{ items, next_cursor, revision }`. The revision is where a view subscribes to events
 // from (see events.ts), so every helper here returns it.
-import { rawRequest, type PathsWith, type Query } from "./client";
+import { rawExchange, type PathsWith, type Query } from "./client";
+import { ApiError, toProblem } from "./problem";
 import type { Page, Revision } from "./types";
 
 export const MAX_LIMIT = 1000;
@@ -26,9 +27,11 @@ function pageQuery(o: PageOptions): Query {
   };
 }
 
-/** One page of a list. */
-export function fetchPage<T>(path: PathsWith<"get">, options: PageOptions = {}): Promise<Page<T>> {
-  return rawRequest<Page<T>>("get", path, { query: pageQuery(options), path: options.path, signal: options.signal });
+/** One page of a list. An answer without a list of items is an error: the page of a proxy in Tenko's place comes with 200 too. */
+export async function fetchPage<T>(path: PathsWith<"get">, options: PageOptions = {}): Promise<Page<T>> {
+  const { value: page } = await rawExchange<Page<T> | undefined>("get", path, { query: pageQuery(options), path: options.path, signal: options.signal });
+  if (!Array.isArray(page?.items)) throw new ApiError(toProblem(200, undefined));
+  return page;
 }
 
 /** Every page of a list in order, following `next_cursor` until it is absent. */

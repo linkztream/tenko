@@ -27,7 +27,7 @@
 // question, since EventSource does not tell a 401 from a network failure.
 import { createSignal, type Accessor } from "solid-js";
 import { api } from "./client";
-import { isApiError } from "./problem";
+import { isRefusal } from "./problem";
 
 /**
  * Topics of GET /events; `admin` covers users, sessions, tokens and security settings,
@@ -115,7 +115,8 @@ async function sessionActs(): Promise<boolean> {
     const session = await api.get("/api/v1/auth/session");
     return !session.flags.password_change_required;
   } catch (err) {
-    return !(isApiError(err) && err.status === 401);
+    // Tenko's own 401: that of a proxy in its place says nothing of the session.
+    return !(isRefusal(err) && err.status === 401);
   }
 }
 

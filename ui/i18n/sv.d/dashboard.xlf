@@ -34,7 +34,21 @@
         <segment><source>All clear</source><target>Allt är i ordning</target></segment>
       </unit>
       <unit id="dashboard.attention.clear_text">
-        <segment><source>Every network is below its thresholds and no job waits for a person.</source><target>Alla nät ligger under sina trösklar och inget jobb väntar på en person.</target></segment>
+        <segment><source>No network is over its critical threshold and no job waits for a person.</source><target>Inget nät ligger över sin kritiska tröskel och inget jobb väntar på en person.</target></segment>
+      </unit>
+      <unit id="dashboard.attention.unread">
+        <notes><note category="description">The line of the strip while a request for the findings fails; "Try again" stands beside it.</note></notes>
+        <segment><source>The findings could not be read</source><target>Fynden kunde inte läsas</target></segment>
+      </unit>
+      <unit id="dashboard.attention.unread_text">
+        <segment><source>Findings to act on may be missing here.</source><target>Fynd att åtgärda kan saknas här.</target></segment>
+      </unit>
+      <unit id="dashboard.attention.not_shown">
+        <notes><note category="description">The line of the strip in place of "All clear" for an account that may not read every finding, and on a server that does not have them.</note></notes>
+        <segment><source>Not every finding is shown</source><target>Inte alla fynd visas</target></segment>
+      </unit>
+      <unit id="dashboard.attention.not_shown_text">
+        <segment><source>Your account may not read all of them, or they are not available on this server.</source><target>Ditt konto får inte läsa alla, eller så är de inte tillgängliga på den här servern.</target></segment>
       </unit>
       <unit id="dashboard.attention.more">
         <segment><source>{count, plural, one {# more to act on} other {# more to act on}}</source><target>{count, plural, one {# till att åtgärda} other {# till att åtgärda}}</target></segment>
@@ -195,12 +209,13 @@
         <notes><note category="description">Unit after a count of addresses (154 in use).</note></notes>
         <segment><source>in use</source><target>används</target></segment>
       </unit>
-      <unit id="dashboard.health.v4_context">
-        <notes><note category="description">Context of the IPv4 block: the networks and the share of the fullest in percent.</note></notes>
-        <segment><source>{count, plural, one {# prefix} other {# prefixes}} · fullest {fullest} %</source><target>{count, plural, one {# prefix} other {# prefix}} · fullast {fullest} %</target></segment>
-      </unit>
-      <unit id="dashboard.health.v6_context">
+      <unit id="dashboard.health.prefixes">
+        <notes><note category="description">How many networks there are: the context of the IPv4 and IPv6 blocks, and the totals of a VRF after the addresses in use.</note></notes>
         <segment><source>{count, plural, one {# prefix} other {# prefixes}}</source><target>{count, plural, one {# prefix} other {# prefix}}</target></segment>
+      </unit>
+      <unit id="dashboard.health.fullest">
+        <notes><note category="description">Context of the IPv4 block after the number of networks: the share of the fullest in percent.</note></notes>
+        <segment><source>fullest {percent} %</source><target>fullast {percent} %</target></segment>
       </unit>
       <unit id="dashboard.health.findings">
         <segment><source>Findings</source><target>Fynd</target></segment>
@@ -209,8 +224,13 @@
         <notes><note category="description">Unit after the count of findings (1 to act on).</note></notes>
         <segment><source>to act on</source><target>att åtgärda</target></segment>
       </unit>
-      <unit id="dashboard.health.findings_context">
-        <segment><source>{review} to review · {info} info</source><target>{review} att granska · {info} info</target></segment>
+      <unit id="dashboard.health.review">
+        <notes><note category="description">Context of the Findings block: the findings to review.</note></notes>
+        <segment><source>{count} to review</source><target>{count} att granska</target></segment>
+      </unit>
+      <unit id="dashboard.health.info">
+        <notes><note category="description">Context of the Findings block after the findings to review: the findings for information.</note></notes>
+        <segment><source>{count} info</source><target>{count} info</target></segment>
       </unit>
       <unit id="dashboard.health.jobs">
         <segment><source>Jobs</source><target>Jobb</target></segment>
@@ -490,9 +510,9 @@
       <unit id="dashboard.prefixes.no_tenant">
         <segment><source>No tenant</source><target>Ingen organisation</target></segment>
       </unit>
-      <unit id="dashboard.prefixes.totals">
-        <notes><note category="description">The in-use totals and network counts of a VRF per family; the counts of addresses carry SI suffixes.</note></notes>
-        <segment><source>IPv4 {v4} in use · {v4_count, plural, one {# prefix} other {# prefixes}} · IPv6 {v6} in use · {v6_count, plural, one {# prefix} other {# prefixes}}</source><target>IPv4 {v4} används · {v4_count, plural, one {# prefix} other {# prefix}} · IPv6 {v6} används · {v6_count, plural, one {# prefix} other {# prefix}}</target></segment>
+      <unit id="dashboard.prefixes.in_use">
+        <notes><note category="description">The addresses in use of a VRF, after the name of the family (IPv4 154 in use) and before the number of prefixes; the count carries an SI suffix.</note></notes>
+        <segment><source>{used} in use</source><target>{used} används</target></segment>
       </unit>
       <unit id="dashboard.prefixes.empty">
         <segment><source>No network in this VRF yet.</source><target>Inget nät i denna VRF ännu.</target></segment>
@@ -565,7 +585,7 @@
       </unit>
       <unit id="dashboard.finding.health.migrate.findings.unread">
         <notes><note category="description">The findings about the mirrored sources and the takeovers could not be read; the text stands where they would.</note></notes>
-        <segment><source>Tenko could not read its findings about the mirrored Windows servers and the takeovers. Alarms may be missing here. The node's log says why.</source><target>Tenko kunde inte läsa sina larm om de speglade Windows-servrarna och övertagandena. Larm kan saknas här. Nodens logg säger varför.</target></segment>
+        <segment><source>Tenko could not read its findings about the mirrored Windows servers and the takeovers. Alarms may be missing here. The node's log says why.</source><target>Tenko kunde inte läsa sina fynd om de speglade Windows-servrarna och övertagandena. Larm kan saknas här. Nodens logg säger varför.</target></segment>
       </unit>
       <unit id="dashboard.finding.health.migrate.mirror.stale">
         <notes><note category="description">Mirrored sources without a push for three intervals; {mirrors} lists their names.</note></notes>

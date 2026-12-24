@@ -4,19 +4,22 @@
 // information), the jobs running (with those waiting for you) and the connectors healthy (n of m,
 // their names) under Standard and Hardened, and the utilization alarms. The findings and the jobs
 // waiting for you are the counts of the one findings store, so they equal the strip, the rail and
-// the status bar.
+// the status bar. A zero that is not known to be one is a dash, and so are the healthy connectors
+// (shell/known.ts); a line of context leaves such a part out.
 //
 // Test ids: `dashboard-health`; `dashboard-health-v4`, `-v6`, `-findings`, `-jobs`, `-alarms` and
 // `dashboard-connectors` (each with `data-value`); `dashboard-connectors-hint` (`data-total`,
 // `data-failing`, absent until the connectors were read).
 import { createMemo, Show } from "solid-js";
-import { createLiveQuery } from "../api/live";
+import type { JobSummary, Page } from "../api/types";
 import { paths } from "../app/paths";
 import { Metric } from "../components/Metric";
 import { listConnectors, type ConnectorView } from "../connectors/api";
 import { connectorHealth } from "../connectors/model";
 import { formatList, formatNumber, t } from "../i18n";
 import type { FindingCounts } from "../shell/findings";
+import { createReading, type Reading } from "../shell/known";
+import { inState } from "../shell/status";
 import { moduleRunning } from "../updates/modules";
 import type { VrfUse } from "./utilization";
 
@@ -28,55 +31,84 @@ function count(value: bigint): number {
   return value > BigInt(Number.MAX_SAFE_INTEGER) ? Number.MAX_SAFE_INTEGER : Number(value);
 }
 
-export function HealthRow(props: {
-  vrfs: readonly VrfUse[] | undefined;
-  counts: FindingCounts | null;
-  /** Jobs running now; null while unknown. */
-  running: number | null;
-  /** The Jobs and Connectors blocks (Standard and Hardened, or Show all). */
-  operations: boolean;
-}) {
-  const ipam = () => moduleRunning("ipam");
-  const families = createMemo(() => {
-    const list = props.vrfs ?? [];
-    const v4 = list.reduce((n, v) => n + v.families.v4.used, 0n);
-    const v6 = list.reduce((n, v) => n + v.families.v6.used, 0n);
-    const v4Networks = list.reduce((n, v) => n + v.families.v4.networks, 0);
-    const v6Networks = list.reduce((n, v) => n + v.families.v6.networks, 0);
-    const fullest = list
-      .flatMap((v) => v.networks)
-      .filter((n) => !n.cidr.includes(":"))
-      .reduce((max, n) => Math.max(max, n.utilization.percent), 0);
-    return { v4, v6, v4Networks, v6Networks, fullest };
-  });
-  const alarms = createMemo(() => (props.vrfs ?? []).flatMap((v) => v.networks.filter((n) => n.level !== "normal")));
-  const critical = () => alarms().filter((n) => n.level === "critical").length;
-
-  const connectors = createLiveQuery<ConnectorView[] | null>({
-    topics: ["connectors"],
-    debounceMs: 500,
-    fetch: async (signal) => {
-      try {
-        return { value: await listConnectors(signal) };
-      } catch {
-        return { value: null };
-      }
-    },
-  });
-  const health = createMemo(() => {
-    const list = (connectors.latest() ?? []).filter((c) => c.enabled);
-    const healthy = list.filter((c) => connectorHealth(c) === "healthy");
-    return { total: list.length, healthy: healthy.length, names: list.map((c) => c.name) };
-  });
-  const names = () => {
-    const all = health().names;
+/** The connectors healthy, of the enabled ones. A component of its own: they are read only while the block is drawn. */
+function Connectors() {
+  const names = (all: string[]) => {
     if (all.length === 0) return t("dashboard.health.connectors_none");
     const shown = all.slice(0, NAMES);
     return all.length > NAMES ? t("dashboard.health.connectors_more", { names: formatList(shown), count: all.length - NAMES }) : formatList(shown);
   };
+  const [connectors] = createReading<ConnectorView[]>({ topics: ["connectors"], pause: 500, read: listConnectors, good: Array.isArray });
+  const health = createMemo(() => {
+    const list = connectors.known()?.filter((c) => c.enabled);
+    if (!list) return undefined;
+    const healthy = list.filter((c) => connectorHealth(c) === "healthy").length;
+    return { healthy, total: list.length, failing: list.length - healthy, of: `${healthy}/${list.length}`, names: names(list.map((c) => c.name)) };
+  });
+  return (
+    <Metric
+      testid="dashboard-connectors"
+      label={t("dashboard.health.connectors")}
+      value={health()?.of}
+      data={health()?.healthy}
+      unit={t("dashboard.health.healthy")}
+      href={paths.connectors()}
+      context={
+        <span
+          data-testid="dashboard-connectors-hint"
+          data-total={health()?.total}
+          data-failing={health()?.failing}
+        >
+          {health()?.names}
+        </span>
+      }
+    />
+  );
+}
 
-  const act = () => props.counts?.total.act ?? null;
-  const waiting = () => props.counts?.areas.jobs.act ?? 0;
+export function HealthRow(props: {
+  use: Reading<VrfUse[]>;
+  findings: Reading<FindingCounts>;
+  jobs: Reading<Page<JobSummary>>;
+  /** The Jobs and Connectors blocks (Standard and Hardened, or Show all). */
+  operations: boolean;
+}) {
+  const ipam = () => moduleRunning("ipam");
+  /** A number over the networks of every VRF. */
+  const total = (pick: (v: VrfUse) => number) => props.use.some((all) => all.reduce((n, v) => n + pick(v), 0));
+  const used = (family: "v4" | "v6") => props.use.some((all) => count(all.reduce((n, v) => n + v.families[family].used, 0n)));
+  const networks = (family: "v4" | "v6") => total((v) => v.families[family].networks);
+  const fullest = () =>
+    props.use.some((all) =>
+      all
+        .flatMap((v) => v.networks)
+        .filter((n) => !n.cidr.includes(":"))
+        .reduce((max, n) => Math.max(max, n.utilization.percent), 0),
+    );
+  const alarms = createMemo(() => total((v) => v.networks.filter((n) => n.level !== "normal").length));
+  const critical = createMemo(() => total((v) => v.networks.filter((n) => n.level === "critical").length));
+
+  const act = () => props.findings.some((all) => all.total.act);
+  const waiting = () => props.findings.some((all) => all.areas.jobs.act);
+
+  /** One text per part of a line of context, without the parts that are not known. */
+  const line = (...parts: (string | undefined)[]) => parts.filter((part) => part !== undefined).join(" · ");
+  const prefixes = (family: "v4" | "v6") => {
+    const n = networks(family);
+    return n === undefined ? undefined : t("dashboard.health.prefixes", { count: n });
+  };
+  const fullestText = () => {
+    const percent = fullest();
+    return percent === undefined ? undefined : t("dashboard.health.fullest", { percent: formatNumber(percent, { maximumFractionDigits: 1 }) });
+  };
+  const listed = (level: "review" | "info") => {
+    const n = props.findings.some((all) => all.total[level]);
+    return n === undefined ? undefined : t(`dashboard.health.${level}`, { count: n });
+  };
+  const alarmsText = () => {
+    if (alarms() === undefined) return undefined;
+    return alarms() === 0 ? t("dashboard.health.alarms_none") : t("dashboard.health.alarms_critical", { count: critical() ?? "–" });
+  };
 
   return (
     <section class="metric-row health-row" aria-label={t("dashboard.health.label")} data-testid="dashboard-health">
@@ -84,22 +116,18 @@ export function HealthRow(props: {
         <Metric
           testid="dashboard-health-v4"
           label={t("dashboard.health.v4")}
-          value={props.vrfs ? count(families().v4) : null}
+          value={used("v4")}
           unit={t("dashboard.health.in_use")}
           href={paths.ipam()}
-          context={
-            props.vrfs
-              ? t("dashboard.health.v4_context", { count: families().v4Networks, fullest: formatNumber(families().fullest, { maximumFractionDigits: 1 }) })
-              : undefined
-          }
+          context={line(prefixes("v4"), fullestText())}
         />
         <Metric
           testid="dashboard-health-v6"
           label={t("dashboard.health.v6")}
-          value={props.vrfs ? count(families().v6) : null}
+          value={used("v6")}
           unit={t("dashboard.health.in_use")}
           href={paths.ipam()}
-          context={props.vrfs ? t("dashboard.health.v6_context", { count: families().v6Networks }) : undefined}
+          context={prefixes("v6")}
         />
       </Show>
       <Metric
@@ -109,50 +137,28 @@ export function HealthRow(props: {
         unit={t("dashboard.health.to_act_on")}
         href={paths.discovery({ severity: "act" })}
         tone={(act() ?? 0) > 0 ? "act" : undefined}
-        context={props.counts ? t("dashboard.health.findings_context", { review: props.counts.total.review, info: props.counts.total.info }) : undefined}
+        context={line(listed("review"), listed("info"))}
       />
       <Show when={props.operations}>
         <Metric
           testid="dashboard-health-jobs"
           label={t("dashboard.health.jobs")}
-          value={props.running}
+          value={props.jobs.some(inState("running"))}
           unit={t("dashboard.health.running")}
-          href={waiting() > 0 ? paths.jobs({ state: "waiting" }) : paths.jobs()}
-          tone={waiting() > 0 ? "act" : undefined}
-          context={t("dashboard.health.jobs_context", { count: waiting() })}
+          href={waiting() ? paths.jobs({ state: "waiting" }) : paths.jobs()}
+          tone={waiting() ? "act" : undefined}
+          context={t("dashboard.health.jobs_context", { count: waiting() ?? "–" })}
         />
-        <Metric
-          testid="dashboard-connectors"
-          label={t("dashboard.health.connectors")}
-          value={connectors.latest() ? `${health().healthy}/${health().total}` : null}
-          data={connectors.latest() ? health().healthy : undefined}
-          unit={t("dashboard.health.healthy")}
-          href={paths.connectors()}
-          context={
-            <span
-              data-testid="dashboard-connectors-hint"
-              data-total={connectors.latest() ? health().total : undefined}
-              data-failing={connectors.latest() ? health().total - health().healthy : undefined}
-            >
-              {connectors.latest() ? names() : ""}
-            </span>
-          }
-        />
+        <Connectors />
       </Show>
       <Show when={ipam()}>
         <Metric
           testid="dashboard-health-alarms"
           label={t("dashboard.health.alarms")}
-          value={props.vrfs ? alarms().length : null}
+          value={alarms()}
           href={paths.ipam()}
-          tone={critical() > 0 ? "act" : undefined}
-          context={
-            props.vrfs
-              ? alarms().length === 0
-                ? t("dashboard.health.alarms_none")
-                : t("dashboard.health.alarms_critical", { count: critical() })
-              : undefined
-          }
+          tone={critical() ? "act" : undefined}
+          context={alarmsText()}
         />
       </Show>
     </section>

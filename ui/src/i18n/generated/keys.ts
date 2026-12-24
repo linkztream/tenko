@@ -1577,9 +1577,13 @@ export type MessageKey =
   | "dashboard.attention.clear_text"
   | "dashboard.attention.label"
   | "dashboard.attention.more"
+  | "dashboard.attention.not_shown"
+  | "dashboard.attention.not_shown_text"
   | "dashboard.attention.review"
   | "dashboard.attention.review_in"
   | "dashboard.attention.review_link"
+  | "dashboard.attention.unread"
+  | "dashboard.attention.unread_text"
   | "dashboard.changes.all"
   | "dashboard.changes.count"
   | "dashboard.changes.none"
@@ -1703,18 +1707,19 @@ export type MessageKey =
   | "dashboard.health.connectors_more"
   | "dashboard.health.connectors_none"
   | "dashboard.health.findings"
-  | "dashboard.health.findings_context"
+  | "dashboard.health.fullest"
   | "dashboard.health.healthy"
   | "dashboard.health.in_use"
+  | "dashboard.health.info"
   | "dashboard.health.jobs"
   | "dashboard.health.jobs_context"
   | "dashboard.health.label"
+  | "dashboard.health.prefixes"
+  | "dashboard.health.review"
   | "dashboard.health.running"
   | "dashboard.health.to_act_on"
   | "dashboard.health.v4"
-  | "dashboard.health.v4_context"
   | "dashboard.health.v6"
-  | "dashboard.health.v6_context"
   | "dashboard.hidden.admin"
   | "dashboard.hidden.controller"
   | "dashboard.hidden.dhcp"
@@ -1741,11 +1746,11 @@ export type MessageKey =
   | "dashboard.prefixes.choose"
   | "dashboard.prefixes.critical"
   | "dashboard.prefixes.empty"
+  | "dashboard.prefixes.in_use"
   | "dashboard.prefixes.meter_title"
   | "dashboard.prefixes.no_tenant"
   | "dashboard.prefixes.percent"
   | "dashboard.prefixes.title"
-  | "dashboard.prefixes.totals"
   | "dashboard.prefixes.vrf"
   | "dashboard.prefixes.warning"
   | "dashboard.security.events"
@@ -2850,7 +2855,9 @@ export type MessageKey =
   | "discovery.findings.evidence.rogue_decided"
   | "discovery.findings.evidence.utilization"
   | "discovery.findings.evidence.utilization_bare"
-  | "discovery.findings.facts"
+  | "discovery.findings.facts.act"
+  | "discovery.findings.facts.info"
+  | "discovery.findings.facts.review"
   | "discovery.findings.filter.label"
   | "discovery.findings.filter.placeholder"
   | "discovery.findings.grid"
@@ -6122,9 +6129,7 @@ export type MessageKey =
   | "jobs.duration.s"
   | "jobs.duration.took"
   | "jobs.duration.under_s"
-  | "jobs.empty.body"
   | "jobs.empty.filtered"
-  | "jobs.empty.title"
   | "jobs.error.canceled"
   | "jobs.error.invalid_transition"
   | "jobs.error.not_found"
@@ -6156,8 +6161,9 @@ export type MessageKey =
   | "jobs.fact.timeout"
   | "jobs.fact.timeout_hint"
   | "jobs.fact.when_by"
-  | "jobs.facts"
-  | "jobs.facts_open"
+  | "jobs.facts.finished"
+  | "jobs.facts.running"
+  | "jobs.facts.waiting"
   | "jobs.filter.group"
   | "jobs.filter.kind"
   | "jobs.filter.label"
@@ -8290,6 +8296,7 @@ export type MessageKey =
   | "shell.nav.badge.many"
   | "shell.nav.badge.review"
   | "shell.nav.badge.unhealthy"
+  | "shell.nav.badge.unknown"
   | "shell.nav.badge.weakened"
   | "shell.nav.cluster"
   | "shell.nav.connectors"
@@ -8352,6 +8359,7 @@ export type MessageKey =
   | "shell.status.findings.info_title"
   | "shell.status.findings.review"
   | "shell.status.findings.review_title"
+  | "shell.status.findings.unknown"
   | "shell.status.idle"
   | "shell.status.jobs_title"
   | "shell.status.last_event"
@@ -9077,19 +9085,20 @@ export interface MessageArgs {
   "dashboard.finding.health.sys.update.installer_repair": { command: string | number; version: string | number };
   "dashboard.health.alarms_critical": { count: string | number };
   "dashboard.health.connectors_more": { count: string | number; names: string | number };
-  "dashboard.health.findings_context": { info: string | number; review: string | number };
+  "dashboard.health.fullest": { percent: string | number };
+  "dashboard.health.info": { count: string | number };
   "dashboard.health.jobs_context": { count: string | number };
-  "dashboard.health.v4_context": { count: number; fullest: string | number };
-  "dashboard.health.v6_context": { count: number };
+  "dashboard.health.prefixes": { count: number };
+  "dashboard.health.review": { count: string | number };
   "dashboard.hidden.operations": { profile: string | number };
   "dashboard.modules.restart_body": { configured: string | number; running: string | number };
   "dashboard.panel.attention": { count: number };
   "dashboard.prefixes.alarm_at": { percent: string | number };
   "dashboard.prefixes.all": { count: number };
   "dashboard.prefixes.all_vrfs": { count: string | number };
+  "dashboard.prefixes.in_use": { used: string | number };
   "dashboard.prefixes.meter_title": { capacity: string | number; used: string | number };
   "dashboard.prefixes.percent": { percent: string | number };
-  "dashboard.prefixes.totals": { v4: string | number; v4_count: number; v6: string | number; v6_count: number };
   "dashboard.prefixes.vrf": { tenant: string | number; vrf: string | number };
   "dashboard.security.more": { count: string | number };
   "dashboard.security.records_context": { people: string | number; system: string | number };
@@ -9348,7 +9357,9 @@ export interface MessageArgs {
   "discovery.findings.evidence.rogue_decided": { macs: string };
   "discovery.findings.evidence.utilization": { percent: string | number; threshold: string | number };
   "discovery.findings.evidence.utilization_bare": { percent: string | number };
-  "discovery.findings.facts": { act: number; info: number; review: number };
+  "discovery.findings.facts.act": { count: number };
+  "discovery.findings.facts.info": { count: number };
+  "discovery.findings.facts.review": { count: number };
   "discovery.findings.panel.artifact": { edge: string | number; ip: string | number };
   "discovery.findings.panel.devices": { count: number };
   "discovery.findings.panel.os": { confidence: string | number; guess: string | number; source: string | number };
@@ -9989,8 +10000,9 @@ export interface MessageArgs {
   "jobs.error.query_invalid": { param: string | number; value: string | number };
   "jobs.fact.group_limit": { limit: number };
   "jobs.fact.when_by": { when: string | number; who: string | number };
-  "jobs.facts": { finished: string | number; running: number; waiting: number };
-  "jobs.facts_open": { finished: string | number; running: number };
+  "jobs.facts.finished": { count: string | number };
+  "jobs.facts.running": { count: number };
+  "jobs.facts.waiting": { count: number };
   "jobs.filter.group": { group: string | number };
   "jobs.filter.kind": { kind: string | number };
   "jobs.filter.remove": { filter: string | number };
@@ -10422,6 +10434,7 @@ export interface MessageArgs {
   "shell.nav.badge.jobs": { area: string | number; count: number };
   "shell.nav.badge.review": { area: string | number; count: number };
   "shell.nav.badge.unhealthy": { area: string | number; count: number };
+  "shell.nav.badge.unknown": { area: string | number };
   "shell.nav.badge.weakened": { area: string | number };
   "shell.nav.tooltip": { area: string | number; key: string | number };
   "shell.notfound.body": { path: string | number };
@@ -12111,9 +12124,13 @@ export const messageKeys: readonly MessageKey[] = [
   "dashboard.attention.clear_text",
   "dashboard.attention.label",
   "dashboard.attention.more",
+  "dashboard.attention.not_shown",
+  "dashboard.attention.not_shown_text",
   "dashboard.attention.review",
   "dashboard.attention.review_in",
   "dashboard.attention.review_link",
+  "dashboard.attention.unread",
+  "dashboard.attention.unread_text",
   "dashboard.changes.all",
   "dashboard.changes.count",
   "dashboard.changes.none",
@@ -12237,18 +12254,19 @@ export const messageKeys: readonly MessageKey[] = [
   "dashboard.health.connectors_more",
   "dashboard.health.connectors_none",
   "dashboard.health.findings",
-  "dashboard.health.findings_context",
+  "dashboard.health.fullest",
   "dashboard.health.healthy",
   "dashboard.health.in_use",
+  "dashboard.health.info",
   "dashboard.health.jobs",
   "dashboard.health.jobs_context",
   "dashboard.health.label",
+  "dashboard.health.prefixes",
+  "dashboard.health.review",
   "dashboard.health.running",
   "dashboard.health.to_act_on",
   "dashboard.health.v4",
-  "dashboard.health.v4_context",
   "dashboard.health.v6",
-  "dashboard.health.v6_context",
   "dashboard.hidden.admin",
   "dashboard.hidden.controller",
   "dashboard.hidden.dhcp",
@@ -12275,11 +12293,11 @@ export const messageKeys: readonly MessageKey[] = [
   "dashboard.prefixes.choose",
   "dashboard.prefixes.critical",
   "dashboard.prefixes.empty",
+  "dashboard.prefixes.in_use",
   "dashboard.prefixes.meter_title",
   "dashboard.prefixes.no_tenant",
   "dashboard.prefixes.percent",
   "dashboard.prefixes.title",
-  "dashboard.prefixes.totals",
   "dashboard.prefixes.vrf",
   "dashboard.prefixes.warning",
   "dashboard.security.events",
@@ -13384,7 +13402,9 @@ export const messageKeys: readonly MessageKey[] = [
   "discovery.findings.evidence.rogue_decided",
   "discovery.findings.evidence.utilization",
   "discovery.findings.evidence.utilization_bare",
-  "discovery.findings.facts",
+  "discovery.findings.facts.act",
+  "discovery.findings.facts.info",
+  "discovery.findings.facts.review",
   "discovery.findings.filter.label",
   "discovery.findings.filter.placeholder",
   "discovery.findings.grid",
@@ -16656,9 +16676,7 @@ export const messageKeys: readonly MessageKey[] = [
   "jobs.duration.s",
   "jobs.duration.took",
   "jobs.duration.under_s",
-  "jobs.empty.body",
   "jobs.empty.filtered",
-  "jobs.empty.title",
   "jobs.error.canceled",
   "jobs.error.invalid_transition",
   "jobs.error.not_found",
@@ -16690,8 +16708,9 @@ export const messageKeys: readonly MessageKey[] = [
   "jobs.fact.timeout",
   "jobs.fact.timeout_hint",
   "jobs.fact.when_by",
-  "jobs.facts",
-  "jobs.facts_open",
+  "jobs.facts.finished",
+  "jobs.facts.running",
+  "jobs.facts.waiting",
   "jobs.filter.group",
   "jobs.filter.kind",
   "jobs.filter.label",
@@ -18824,6 +18843,7 @@ export const messageKeys: readonly MessageKey[] = [
   "shell.nav.badge.many",
   "shell.nav.badge.review",
   "shell.nav.badge.unhealthy",
+  "shell.nav.badge.unknown",
   "shell.nav.badge.weakened",
   "shell.nav.cluster",
   "shell.nav.connectors",
@@ -18886,6 +18906,7 @@ export const messageKeys: readonly MessageKey[] = [
   "shell.status.findings.info_title",
   "shell.status.findings.review",
   "shell.status.findings.review_title",
+  "shell.status.findings.unknown",
   "shell.status.idle",
   "shell.status.jobs_title",
   "shell.status.last_event",

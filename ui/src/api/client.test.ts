@@ -409,6 +409,19 @@ describe("pagination", () => {
     expect(await outcome).toBe("AbortError");
   });
 
+  it.each([
+    ["the page of a proxy", () => new Response("<!doctype html>", { headers: { "content-type": "text/html" } })],
+    ["an empty answer", () => new Response(null, { status: 204 })],
+    ["null", () => json(null)],
+    ["an object without items", () => json({ revision: 1 })],
+    ["items that are no list", () => json({ items: "u1", next_cursor: null, revision: 1 })],
+  ])("takes %s in place of a page of a list for a bad answer, on the first page and on a later one", async (_, bad) => {
+    stubFetch(bad);
+    await expect(fetchPage("/api/v1/users")).rejects.toMatchObject({ code: CLIENT_CODES.badResponse });
+    stubFetch((call) => (call.url.includes("cursor") ? bad() : json({ items: [], next_cursor: "2", revision: 1 })));
+    await expect(fetchAll("/api/v1/users")).rejects.toMatchObject({ code: CLIENT_CODES.badResponse });
+  });
+
   it("yields pages lazily", async () => {
     const calls = pagedServer();
     const it = pages<{ id: string }>("/api/v1/users", { limit: 2 });

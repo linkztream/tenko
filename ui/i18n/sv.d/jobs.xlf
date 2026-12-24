@@ -85,13 +85,17 @@
         <notes><note category="description">Last row of the oldest day group of the jobs list when the server has older finished jobs than the ones read.</note></notes>
         <segment><source>Show older jobs</source><target>Visa äldre jobb</target></segment>
       </unit>
-      <unit id="jobs.facts">
-        <notes><note category="description">The line of facts under the title of the jobs list. running is the number of jobs that run, waiting the number that wait for a person (the number of the Jobs badge in the navigation), finished the number of finished jobs read, such as 200+.</note></notes>
-        <segment><source>{running, number} running · {waiting, number} waiting for you · {finished} finished</source><target>{running, number} körs · {waiting, number} väntar på dig · {finished} avslutade</target></segment>
+      <unit id="jobs.facts.running">
+        <notes><note category="description">A part of the line of facts under the title of the jobs list, beside the others: the number of jobs that run.</note></notes>
+        <segment><source>{count, number} running</source><target>{count, number} körs</target></segment>
       </unit>
-      <unit id="jobs.facts_open">
-        <notes><note category="description">The line of facts under the title of the jobs list when the number of jobs that wait for a person is not known. finished is the number of finished jobs read, such as 200+.</note></notes>
-        <segment><source>{running, number} running · {finished} finished</source><target>{running, number} körs · {finished} avslutade</target></segment>
+      <unit id="jobs.facts.waiting">
+        <notes><note category="description">A part of the line of facts under the title of the jobs list, beside the others: the number of jobs that wait for a person, the number of the Jobs badge in the navigation.</note></notes>
+        <segment><source>{count, number} waiting for you</source><target>{count, number} väntar på dig</target></segment>
+      </unit>
+      <unit id="jobs.facts.finished">
+        <notes><note category="description">A part of the line of facts under the title of the jobs list, beside the others: the number of finished jobs read, such as 200+.</note></notes>
+        <segment><source>{count} finished</source><target>{count} avslutade</target></segment>
       </unit>
       <unit id="jobs.calm">
         <notes><note category="description">The one line above the finished jobs when no job runs and none waits for a person.</note></notes>

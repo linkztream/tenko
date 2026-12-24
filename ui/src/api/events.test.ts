@@ -430,6 +430,25 @@ describe("the end of a stream's access, as the server answers it", () => {
     expect(FakeSource.all).toHaveLength(1);
     expect(s.state()).toBe("idle");
   });
+
+  // The case E8 of the design note of shell/known.ts.
+  it("E8: a proxy's 401, without Tenko's own code, does not stop the stream: it is back within 45 s of the proxy's end", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(() => Promise.resolve(new Response("<!doctype html><title>Sign in</title>", { status: 401, headers: { "content-type": "text/html" } }))),
+    );
+    const s = new EventStream({ createEventSource: (url) => new FakeSource(url) as unknown as EventSource, random: () => 1 });
+    s.start();
+    // The proxy refuses the stream for minutes, and the question about the session too.
+    for (let refused = 1; refused <= 8; refused += 1) {
+      FakeSource.last().fail();
+      await vi.advanceTimersByTimeAsync(45_000);
+      expect(FakeSource.all).toHaveLength(refused + 1);
+    }
+    FakeSource.last().open();
+    expect(s.state()).toBe("live");
+    s.stop();
+  });
 });
 
 describe("the end of a stream's access, across runs and flags", () => {

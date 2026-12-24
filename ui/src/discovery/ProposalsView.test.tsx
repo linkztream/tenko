@@ -1,7 +1,9 @@
-import { fireEvent, screen, waitFor, within } from "@solidjs/testing-library";
+import { allWell, answer, hold, ownThePage, pass, problem, ROUTE, stream, webPage } from "../app/testing/live";
+import { cleanup, fireEvent, screen, waitFor, within } from "@solidjs/testing-library";
 import { http, HttpResponse } from "msw";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { ANY_REVISION, api } from "../api/client";
+import { events } from "../api/events";
 import { bridgeMockEvents } from "../audit/testkit";
 import { CONNECTOR_IDS } from "../api/mock/connectors-store";
 import { ADDRESS_IDS, HOST_IDS, IPAM_IDS, ipamState } from "../api/mock/ipam/api";
@@ -11,7 +13,7 @@ import { RECONCILE_IDS, REASON_GONE, reconcileState } from "../api/mock/reconcil
 import { paths } from "../app/paths";
 import { axeViolations } from "../app/testing/axe";
 import { renderRoute } from "../app/testing/render";
-import { signInAlex } from "../auth/account/testkit";
+import { alex, signInAlex } from "../auth/account/testkit";
 import { setSessionForTest } from "../auth/session";
 import { applied, confirmPlan, recordWrites, type SentRequest } from "../ipam/testkit";
 import { approveProposal, rejectProposal } from "./api";
@@ -309,7 +311,7 @@ describe("the proposal list", () => {
     }
     renderInbox();
     const empty = await screen.findByTestId("discovery-empty");
-    expect(empty.textContent).toContain("Nothing to decide");
+    await waitFor(() => expect(empty.textContent).toContain("Nothing to decide"));
     expect(empty.textContent).toContain("The reconciler compares what connectors and probes see with IPAM.");
     expect(screen.getByTestId("page-sub").textContent).toContain("Nothing to decide");
   });
@@ -319,6 +321,111 @@ describe("the proposal list", () => {
     fireEvent.click(within(screen.getByTestId("grid-proposals")).getByRole("button", { name: /^Severity/ }));
     // Ascending: info before warning, and within a severity the order of the list is kept.
     await waitFor(() => expect(rows().map((r) => cell(r, "severity").trim().slice(0, 4))).toEqual(["Info", "Info", "Info", "Info", "Warn", "Warn", "Warn"]));
+  });
+});
+
+describe("what the header and the empty list of the proposals do not claim", () => {
+  ownThePage();
+
+  const sub = () => screen.queryByTestId("page-sub")?.textContent ?? "";
+  const empty = () => screen.queryByTestId("discovery-empty")?.textContent ?? "";
+  const FAILS = problem(500, "sys.store.storage");
+  const FILTERED = `${paths.discovery()}?q=no-such-device`;
+
+  /** The page, six seconds after it opened. */
+  async function open(url?: string) {
+    renderInbox(url);
+    await pass(6);
+  }
+
+  it.each([
+    ["the open proposals", paths.discovery()],
+    ["the proposals of a filter", FILTERED],
+  ])("%s that cannot be read are not none, nor while they are read once more", async (_, url) => {
+    allWell();
+    events.start();
+    answer([ROUTE.proposals], FAILS);
+    await open(url);
+    expect(document.querySelector(".grid-error")).not.toBeNull();
+    expect(sub()).toBe("");
+    // The stream was reset: the list is read from the start, and no answer has come.
+    hold([ROUTE.proposals]);
+    stream.reset();
+    await pass(1);
+    expect(document.querySelector(".grid-error")).toBeNull();
+    expect(sub()).toBe("");
+    expect(empty()).toBe("");
+  });
+
+  it("proposals that were read and cannot be read again have no number", async () => {
+    events.start();
+    await open();
+    expect(sub()).toBe("7 open proposals");
+    answer([ROUTE.proposals], FAILS);
+    stream.reset();
+    await pass(1);
+    expect(document.querySelector(".grid-error")).not.toBeNull();
+    expect(sub()).toBe("");
+  });
+
+  it("S22c: no proposal, and then a page of a proxy with 200 after a reset: \"Nothing to decide\" goes, and is back with the server", async () => {
+    allWell();
+    events.start();
+    await open();
+    expect(sub()).toBe("Nothing to decide");
+    const over = answer([ROUTE.proposals], webPage);
+    stream.reset();
+    await pass(1);
+    expect(document.querySelector(".grid-error")).not.toBeNull();
+    expect(sub()).toBe("");
+    over();
+    stream.reset();
+    await pass(1);
+    expect(sub()).toBe("Nothing to decide");
+  });
+
+  it("an account that reads a part gets the number of the proposals it sees, and for none no calm text and no 0", async () => {
+    alex().roles = ["auditor"];
+    setSessionForTest(await api.get("/api/v1/auth/session"));
+    await open();
+    expect(sub()).toBe("7 open proposals");
+    cleanup();
+    allWell();
+    for (const url of [paths.discovery(), FILTERED]) {
+      await open(url);
+      expect(sub()).toBe("");
+      expect(empty()).toBe("Nothing to show");
+      cleanup();
+    }
+  });
+
+  it.each([
+    ["the open proposals", paths.discovery(), "Nothing to decide", "Nothing to decide"],
+    ["the proposals of a filter", FILTERED, "0 proposals", "No proposal matches the filter"],
+  ])("%s: none is said while the findings are known, goes with them and comes back", async (_, url, header, text) => {
+    allWell();
+    await open(url);
+    expect(sub()).toBe(header);
+    expect(empty()).toContain(text);
+    const over = answer([ROUTE.counts], FAILS);
+    await pass(45);
+    expect(sub()).toBe("");
+    expect(empty()).toBe("Nothing to show");
+    over();
+    await pass(45);
+    expect(sub()).toBe(header);
+    expect(empty()).toContain(text);
+  });
+
+  it("no proposal, and then one opens whose event is lost: \"Nothing to decide\" goes", async () => {
+    const waiting = new Map(reconcileState().proposals);
+    allWell();
+    await open();
+    expect(sub()).toBe("Nothing to decide");
+    for (const [id, proposal] of waiting) reconcileState().proposals.set(id, proposal);
+    await pass(45);
+    expect(sub()).toBe("");
+    expect(empty()).toBe("Nothing to show");
   });
 });
 

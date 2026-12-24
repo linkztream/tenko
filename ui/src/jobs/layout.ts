@@ -134,10 +134,9 @@ export function sharedStarter(rows: readonly JobSummary[]): Principal | undefine
 
 /**
  * The jobs that wait for a person, from the findings store: the number of the rail's Jobs badge
- * (act and review of the jobs area), or undefined while the store has no counts.
+ * (act and review of the jobs area).
  */
-export function waitingCount(counts: FindingCounts | null): number | undefined {
-  if (!counts) return undefined;
+export function waitingCount(counts: FindingCounts): number {
   const level = areaCounts(counts, "jobs");
   return level.act + level.review;
 }

@@ -65,6 +65,16 @@ export function isApiError(err: unknown, code?: string): err is ApiError {
   return err instanceof ApiError && (code === undefined || err.is(code));
 }
 
+const REFUSED: ReadonlySet<number> = new Set([401, 403, 404, 501]);
+
+/**
+ * Whether Tenko itself answered "not for this account or not on this server", as opposed to a
+ * failed read. Without Tenko's own code the status is that of a proxy in its place.
+ */
+export function isRefusal(err: unknown): err is ApiError {
+  return isApiError(err) && err.code !== CLIENT_CODES.badResponse && REFUSED.has(err.status);
+}
+
 /** Parses a problem body; anything that is not one becomes a synthetic problem. */
 export function toProblem(status: number, body: unknown): ProblemDetails {
   if (body && typeof body === "object" && typeof (body as { code?: unknown }).code === "string") {

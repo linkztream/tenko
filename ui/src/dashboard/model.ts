@@ -82,7 +82,11 @@ export function isV6(node: Pick<TreeNode, "cidr">): boolean {
   return node.cidr.includes(":");
 }
 
-/** The addresses in use and the networks of one family, over the top-level prefixes so nothing counts twice. */
+/**
+ * The addresses in use and the networks of one family, over the top-level prefixes so nothing counts
+ * twice. An account that may not read a supernet gets the prefixes below it without it: the ones
+ * whose parent is not in the answer are its top level.
+ */
 export interface FamilyUse {
   used: bigint;
   networks: number;
@@ -98,8 +102,10 @@ function big(text: string): bigint {
 
 /** The in-use totals and the network counts of a VRF's tree per family. */
 export function familyUse(nodes: readonly TreeNode[]): { v4: FamilyUse; v6: FamilyUse } {
+  const ids = new Set(nodes.map((n) => n.id));
+  const top = (n: TreeNode) => (n.parent ? !ids.has(n.parent) : n.depth === 0);
   const sum = (v6: boolean): FamilyUse => ({
-    used: nodes.filter((n) => n.depth === 0 && isV6(n) === v6).reduce((total, n) => total + big(n.utilization.in_use), 0n),
+    used: nodes.filter((n) => top(n) && isV6(n) === v6).reduce((total, n) => total + big(n.utilization.in_use), 0n),
     networks: nodes.filter((n) => n.role === "network" && isV6(n) === v6).length,
   });
   return { v4: sum(false), v6: sum(true) };

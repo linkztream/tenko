@@ -3,10 +3,10 @@
 // and network counts per address family over the top-level prefixes, so nothing counts twice.
 // Follows the `ipam` topic (prefixes, addresses, ranges) and the alarms of the `system` topic.
 import { api } from "../api/client";
-import { createLiveQuery } from "../api/live";
 import { fetchAll } from "../api/paginate";
 import type { Tenant, TreeNode, TreeResponse, Vrf } from "../api/types";
 import { isAlarmEvent } from "../ipam/alarms";
+import { createReading } from "../shell/known";
 import { moduleRunning } from "../updates/modules";
 import { familyUse, type FamilyUse } from "./model";
 
@@ -19,17 +19,20 @@ export interface VrfUse {
 }
 
 export function useUtilization() {
-  return createLiveQuery<VrfUse[]>({
+  return createReading<VrfUse[]>({
     topics: ["ipam", "system"],
     relevant: (e) => isAlarmEvent(e) || e.objects.some((o) => o.kind === "prefix" || o.kind === "address" || o.kind === "range"),
-    debounceMs: 500,
-    fetch: async (signal) => {
+    pause: 500,
+    slow: true,
+    good: Array.isArray,
+    read: async (signal) => {
       // Without the IPAM module there are no networks to count.
-      if (!moduleRunning("ipam")) return { value: [] as VrfUse[] };
+      if (!moduleRunning("ipam")) return [];
       const [tenants, vrfs] = await Promise.all([fetchAll<Tenant>("/api/v1/tenants", { signal }), fetchAll<Vrf>("/api/v1/vrfs", { signal })]);
       const trees: TreeResponse[] = await Promise.all(vrfs.items.map((vrf) => api.get("/api/v1/prefixes/tree", { query: { vrf: vrf.id }, signal })));
-      const value = vrfs.items.map((vrf, i) => {
-        const nodes = trees[i]?.nodes ?? [];
+      // The page of a proxy in place of a tree has no nodes: the read fails here.
+      return vrfs.items.map((vrf, i) => {
+        const nodes = trees[i]!.nodes;
         return {
           vrf,
           tenant: tenants.items.find((tn) => tn.id === vrf.tenant),
@@ -37,7 +40,6 @@ export function useUtilization() {
           families: familyUse(nodes),
         };
       });
-      return { value, revision: vrfs.revision as number };
     },
   });
 }

@@ -147,6 +147,5 @@ describe("the waiting count", () => {
     }
     expect(waitingCount(counts(0, 0))).toBe(0);
     expect(railBadge(area, counts(0, 0), false)).toBeNull();
-    expect(waitingCount(null)).toBeUndefined();
   });
 });

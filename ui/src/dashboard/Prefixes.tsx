@@ -3,7 +3,9 @@
 // one 28 px row each with the prefix, its description, a meter with the alarm line at the
 // network's warning threshold and the share in use. Each row is a link to the network; the
 // selector narrows the panel to one tenant and VRF, and "All N prefixes" opens IPAM. The
-// threshold is said once in the panel's header when every row shares it (principle 7).
+// threshold is said once in the panel's header when every row shares it (principle 7). A VRF
+// without a network, and a zero in a header line, are left out while that may only be what the
+// account does not read.
 //
 // Test ids: `dashboard-utilization`, `dashboard-vrf-select`, `dashboard-prefixes-all`,
 // `dashboard-vrf` per VRF (`data-vrf`), `dashboard-prefix` per row (`data-key` the prefix,
@@ -14,12 +16,18 @@ import type { TreeNode } from "../api/types";
 import { paths } from "../app/paths";
 import { formatNumber, t } from "../i18n";
 import { siCount } from "../ipam/words";
+import type { Reading } from "../shell/known";
 import type { VrfUse } from "./utilization";
 
 /** Networks shown per VRF, the fullest first. */
 export const NETWORKS_SHOWN = 6;
 
 const ALL = "";
+
+const FAMILIES = [
+  ["v4", "IPv4"],
+  ["v6", "IPv6"],
+] as const;
 
 function vrfName(v: VrfUse): string {
   return t("dashboard.prefixes.vrf", { tenant: v.tenant?.name ?? t("dashboard.prefixes.no_tenant"), vrf: v.vrf.name });
@@ -34,11 +42,26 @@ function threshold(node: TreeNode): number | null {
   return node.alarm?.warn_pct ?? null;
 }
 
-export function Prefixes(props: { vrfs: readonly VrfUse[] }) {
+export function Prefixes(props: { use: Reading<VrfUse[]>; vrfs: readonly VrfUse[] }) {
   const selectId = createUniqueId();
   const [chosen, setChosen] = createSignal(ALL);
-  const shown = createMemo(() => (chosen() === ALL ? props.vrfs : props.vrfs.filter((v) => v.vrf.id === chosen())));
-  const total = () => props.vrfs.reduce((n, v) => n + v.networks.length, 0);
+  const vrfs = createMemo(() => props.use.known() ?? props.vrfs.filter((v) => v.networks.length > 0));
+  // Every VRF while the chosen one is not drawn: the selector has no option for it then.
+  const shown = createMemo(() => {
+    const one = vrfs().filter((v) => v.vrf.id === chosen());
+    return one.length > 0 ? one : vrfs();
+  });
+  const total = () => props.use.some((all) => all.reduce((n, v) => n + v.networks.length, 0));
+  // The totals of a VRF, one text per number, and a family without one left out.
+  const totals = (v: VrfUse) =>
+    FAMILIES.flatMap(([family, name]) => {
+      const { used, networks } = v.families[family];
+      const zeros = props.use.known() !== undefined;
+      const parts: string[] = [];
+      if (used > 0n || zeros) parts.push(t("dashboard.prefixes.in_use", { used: siCount(String(used)) }));
+      if (networks > 0 || zeros) parts.push(t("dashboard.health.prefixes", { count: networks }));
+      return parts.length > 0 ? `${name} ${parts.join(" · ")}` : [];
+    }).join(" · ");
   // The one threshold every drawn row shares, said once in the header.
   const common = createMemo(() => {
     const values = new Set(shown().flatMap((v) => v.networks.slice(0, NETWORKS_SHOWN).map(threshold)));
@@ -52,32 +75,27 @@ export function Prefixes(props: { vrfs: readonly VrfUse[] }) {
         <Show when={common() != null}>
           <span class="dpanel-note">{t("dashboard.prefixes.alarm_at", { percent: common()! })}</span>
         </Show>
-        <Show when={props.vrfs.length > 1}>
+        <Show when={vrfs().length > 1}>
           <label class="dpanel-select" for={selectId}>
             {t("dashboard.prefixes.choose")}
-            <select id={selectId} data-testid="dashboard-vrf-select" value={chosen()} onChange={(e) => setChosen(e.currentTarget.value)}>
-              <option value={ALL}>{t("dashboard.prefixes.all_vrfs", { count: props.vrfs.length })}</option>
-              <For each={props.vrfs}>{(v) => <option value={v.vrf.id}>{vrfName(v)}</option>}</For>
+            <select id={selectId} data-testid="dashboard-vrf-select" onChange={(e) => setChosen(e.currentTarget.value)}>
+              <option value={ALL}>{t("dashboard.prefixes.all_vrfs", { count: vrfs().length })}</option>
+              <For each={vrfs()}>{(v) => <option value={v.vrf.id} selected={v.vrf.id === chosen()}>{vrfName(v)}</option>}</For>
             </select>
           </label>
         </Show>
-        <A class="dpanel-link" href={paths.ipam()} data-testid="dashboard-prefixes-all">
-          {t("dashboard.prefixes.all", { count: total() })}
-        </A>
+        <Show when={total() !== undefined}>
+          <A class="dpanel-link" href={paths.ipam()} data-testid="dashboard-prefixes-all">
+            {t("dashboard.prefixes.all", { count: total()! })}
+          </A>
+        </Show>
       </div>
       <For each={shown()}>
         {(v) => (
           <section class="dash-vrf" aria-label={vrfName(v)} data-testid="dashboard-vrf" data-vrf={v.vrf.id}>
             <h3 class="dash-vrf-head">
               <span class="dash-vrf-name">{vrfName(v)}</span>
-              <span class="dash-vrf-totals">
-                {t("dashboard.prefixes.totals", {
-                  v4: siCount(String(v.families.v4.used)),
-                  v4_count: v.families.v4.networks,
-                  v6: siCount(String(v.families.v6.used)),
-                  v6_count: v.families.v6.networks,
-                })}
-              </span>
+              <span class="dash-vrf-totals">{totals(v)}</span>
             </h3>
             <Show when={v.networks.length > 0} fallback={<p class="muted dash-vrf-empty">{t("dashboard.prefixes.empty")}</p>}>
               <ul class="dash-prefix-list">

@@ -199,6 +199,18 @@ describe("familyUse", () => {
     expect(use.v6.used).toBe(7n);
   });
 
+  it("counts a prefix whose parent is not in the answer as a top-level one, at any depth, and one whose parent is in it never", () => {
+    const below = (cidr: string, depth: number, parent: string, inUse: string) => ({ ...tree(cidr, depth, "network", inUse), parent }) as TreeNode;
+    // What an account with grants gets: the supernets above the two networks are not among the nodes.
+    const use = familyUse([
+      below("192.0.2.0/24", 1, "prefix-not-in-the-answer", "120"),
+      below("192.0.2.0/25", 2, "prefix-192.0.2.0/24", "70"),
+      below("2001:db8:1::/64", 2, "prefix-not-in-the-answer", "5"),
+    ]);
+    expect(use.v4.used).toBe(120n);
+    expect(use.v6.used).toBe(5n);
+  });
+
   it("counts a number that is not an integer as zero", () => {
     expect(familyUse([tree("192.0.2.0/24", 0, "network", "n/a")]).v4.used).toBe(0n);
   });

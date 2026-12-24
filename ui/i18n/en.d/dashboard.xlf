@@ -34,7 +34,21 @@
         <segment><source>All clear</source></segment>
       </unit>
       <unit id="dashboard.attention.clear_text">
-        <segment><source>Every network is below its thresholds and no job waits for a person.</source></segment>
+        <segment><source>No network is over its critical threshold and no job waits for a person.</source></segment>
+      </unit>
+      <unit id="dashboard.attention.unread">
+        <notes><note category="description">The line of the strip while a request for the findings fails; "Try again" stands beside it.</note></notes>
+        <segment><source>The findings could not be read</source></segment>
+      </unit>
+      <unit id="dashboard.attention.unread_text">
+        <segment><source>Findings to act on may be missing here.</source></segment>
+      </unit>
+      <unit id="dashboard.attention.not_shown">
+        <notes><note category="description">The line of the strip in place of "All clear" for an account that may not read every finding, and on a server that does not have them.</note></notes>
+        <segment><source>Not every finding is shown</source></segment>
+      </unit>
+      <unit id="dashboard.attention.not_shown_text">
+        <segment><source>Your account may not read all of them, or they are not available on this server.</source></segment>
       </unit>
       <unit id="dashboard.attention.more">
         <segment><source>{count, plural, one {# more to act on} other {# more to act on}}</source></segment>
@@ -195,12 +209,13 @@
         <notes><note category="description">Unit after a count of addresses (154 in use).</note></notes>
         <segment><source>in use</source></segment>
       </unit>
-      <unit id="dashboard.health.v4_context">
-        <notes><note category="description">Context of the IPv4 block: the networks and the share of the fullest in percent.</note></notes>
-        <segment><source>{count, plural, one {# prefix} other {# prefixes}} · fullest {fullest} %</source></segment>
-      </unit>
-      <unit id="dashboard.health.v6_context">
+      <unit id="dashboard.health.prefixes">
+        <notes><note category="description">How many networks there are: the context of the IPv4 and IPv6 blocks, and the totals of a VRF after the addresses in use.</note></notes>
         <segment><source>{count, plural, one {# prefix} other {# prefixes}}</source></segment>
+      </unit>
+      <unit id="dashboard.health.fullest">
+        <notes><note category="description">Context of the IPv4 block after the number of networks: the share of the fullest in percent.</note></notes>
+        <segment><source>fullest {percent} %</source></segment>
       </unit>
       <unit id="dashboard.health.findings">
         <segment><source>Findings</source></segment>
@@ -209,8 +224,13 @@
         <notes><note category="description">Unit after the count of findings (1 to act on).</note></notes>
         <segment><source>to act on</source></segment>
       </unit>
-      <unit id="dashboard.health.findings_context">
-        <segment><source>{review} to review · {info} info</source></segment>
+      <unit id="dashboard.health.review">
+        <notes><note category="description">Context of the Findings block: the findings to review.</note></notes>
+        <segment><source>{count} to review</source></segment>
+      </unit>
+      <unit id="dashboard.health.info">
+        <notes><note category="description">Context of the Findings block after the findings to review: the findings for information.</note></notes>
+        <segment><source>{count} info</source></segment>
       </unit>
       <unit id="dashboard.health.jobs">
         <segment><source>Jobs</source></segment>
@@ -490,9 +510,9 @@
       <unit id="dashboard.prefixes.no_tenant">
         <segment><source>No tenant</source></segment>
       </unit>
-      <unit id="dashboard.prefixes.totals">
-        <notes><note category="description">The in-use totals and network counts of a VRF per family; the counts of addresses carry SI suffixes.</note></notes>
-        <segment><source>IPv4 {v4} in use · {v4_count, plural, one {# prefix} other {# prefixes}} · IPv6 {v6} in use · {v6_count, plural, one {# prefix} other {# prefixes}}</source></segment>
+      <unit id="dashboard.prefixes.in_use">
+        <notes><note category="description">The addresses in use of a VRF, after the name of the family (IPv4 154 in use) and before the number of prefixes; the count carries an SI suffix.</note></notes>
+        <segment><source>{used} in use</source></segment>
       </unit>
       <unit id="dashboard.prefixes.empty">
         <segment><source>No network in this VRF yet.</source></segment>

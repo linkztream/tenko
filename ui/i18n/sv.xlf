@@ -5103,12 +5103,6 @@
       <unit id="jobs.flag.cancel_requested">
         <segment><source>Cancel requested</source><target>Avbrott begärt</target></segment>
       </unit>
-      <unit id="jobs.empty.title">
-        <segment><source>No jobs yet</source><target>Inga jobb än</target></segment>
-      </unit>
-      <unit id="jobs.empty.body">
-        <segment><source>Moves, imports and other bulk changes run as jobs. They appear here as soon as one starts.</source><target>Flyttar, importer och andra stora ändringar körs som jobb. De dyker upp här så fort ett startar.</target></segment>
-      </unit>
       <unit id="jobs.empty.filtered">
         <segment><source>No jobs match the filter.</source><target>Inga jobb matchar filtret.</target></segment>
       </unit>

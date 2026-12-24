@@ -15,6 +15,8 @@ export interface RenderAppOptions {
   roles?: readonly string[];
   /** The modules the server reports as running and configured (default: the mock's). */
   modules?: readonly string[];
+  /** Changes the mock's state after the reset, before anything is read. */
+  prepare?: () => void;
 }
 
 /**
@@ -28,6 +30,7 @@ export async function renderApp(url: string, options: RenderAppOptions = {}) {
     mockUpdates.modules.running = [...options.modules] as never;
     mockUpdates.modules.configured = [...options.modules] as never;
   }
+  options.prepare?.();
   setSessionForTest(null, "loading");
   const history = createMemoryHistory();
   history.set({ value: url });

@@ -33,10 +33,10 @@ import { PrefixForm } from "../ipam/prefix/PrefixForm";
 import { useScope } from "../ipam/scope";
 import { formatBytes } from "../nodes/format";
 import { isCluster } from "../shell/cluster";
-import { useFindingCounts } from "../shell/findings";
+import { areaCounts, useFindings, type FindingArea } from "../shell/findings";
 import { isTyping } from "../shell/keyboard";
 import { trackLazyPart } from "../shell/lazyParts";
-import { createShellStatus } from "../shell/status";
+import { useOpenJobs, useSystemStatus } from "../shell/status";
 import { moduleRunning } from "../updates/modules";
 import { Attention } from "./Attention";
 import { Changes } from "./Changes";
@@ -105,12 +105,12 @@ function MetricsSource(props: { onLive: (live: LiveMetrics | undefined) => void 
 
 export default function Dashboard() {
   const navigate = useNavigate();
-  const status = createShellStatus();
+  const [, s] = useSystemStatus();
+  const [jobs] = useOpenJobs();
   const scope = useScope();
-  const counts = useFindingCounts();
-  const s = () => status.system();
-  const use = useUtilization();
-  const vrfs = () => use.latest();
+  const [findings, counts] = useFindings();
+  const act = (area: FindingArea) => findings.some((all) => areaCounts(all, area).act);
+  const [use, vrfs] = useUtilization();
   const admin = () => isAdmin();
   const profile = () => profileOf(session()?.profile);
 
@@ -210,15 +210,15 @@ export default function Dashboard() {
           <MetricsSource onLive={setLive} />
         </Show>
 
-        <Attention counts={counts()} />
+        <Attention findings={findings} counts={counts()} />
 
-        <HealthRow vrfs={vrfs()} counts={counts()} running={status.jobs()?.running ?? null} operations={set().operations} />
+        <HealthRow use={use} findings={findings} jobs={jobs} operations={set().operations} />
 
         <Show when={live()}>
           {(l) => (
             <div class="dash-row">
-              <DnsPanel live={l()} counts={counts()} />
-              <DhcpPanel live={l()} counts={counts()} />
+              <DnsPanel live={l()} act={act("dns")} />
+              <DhcpPanel live={l()} act={act("dhcp")} />
             </div>
           )}
         </Show>
@@ -230,7 +230,7 @@ export default function Dashboard() {
         </Show>
 
         <div class="dash-row">
-          <Show when={moduleRunning("ipam") && vrfs()}>{(list) => <Prefixes vrfs={list()} />}</Show>
+          <Show when={moduleRunning("ipam") && vrfs()}>{(list) => <Prefixes use={use} vrfs={list()} />}</Show>
           <Changes systemDefault={set().systemActivity} />
         </div>
 
