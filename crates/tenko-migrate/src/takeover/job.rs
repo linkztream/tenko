@@ -307,7 +307,8 @@ pub fn snapshots(
 }
 
 /// What step 3 adopted, its output: the notice keeps the counts and sequences in the
-/// takeover row; the commit's delta refuses a skipped item step 3 did not skip.
+/// takeover row; the commit's delta refuses a skipped item step 3 did not skip, but for the one
+/// that the silence call's table excepts.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Adopted {
     /// The counts of the pass.

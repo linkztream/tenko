@@ -26452,7 +26452,7 @@
             }
           },
           "409": {
-            "description": "The silence call's refusals, each unchanged: this node would not serve the window (`migrate.takeover.running`, `params.reason` `module`, `update` or `role`, as for the start); no notice, a record not `silencing`, a job not waiting, or a scope, zone or record changed, or another Tenko scope of any VRF switched on at or inside a window's network, which `detail` does not name (`migrate.takeover.state`); the pushes are no evidence (`migrate.takeover.no_final_push`, `params.reason`); an absent lease or a new skip (`migrate.takeover.absent`, `migrate.takeover.skips`); the engine's refusals of the commit (`jobs.step.deadline_passed`, `jobs.timeout`)",
+            "description": "The silence call's refusals, each unchanged: this node would not serve the window (`migrate.takeover.running`, `params.reason` `module`, `update` or `role`, as for the start); no notice, a record not `silencing`, a job not waiting, or a scope, zone or record changed, or another Tenko scope of any VRF switched on at or inside a window's network, which `detail` does not name (`migrate.takeover.state`); the pushes are no evidence (`migrate.takeover.no_final_push`, `params.reason`); an absent lease or a new skip (`migrate.takeover.absent`, `migrate.takeover.skips`), but for a lease that Windows gave after the adoption at an address Tenko leases to nobody, which the answer counts in `counts.leases_skipped` and the audit record `migrate.takeover.adopt` names; the engine's refusals of the commit (`jobs.step.deadline_passed`, `jobs.timeout`)",
             "content": {
               "application/problem+json": {
                 "schema": {

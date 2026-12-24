@@ -55,6 +55,7 @@
 //! | 45 | 4 | the same ending at now + 61 s | silence | 409 `migrate.takeover.absent`; nothing written |
 //! | 46 | 4 | a lease new since step 3 whose name the delta skips | silence | 409 `migrate.takeover.skips` with the list; pending |
 //! | 47 | 4 | the same skip already made by step 3 | silence | commit |
+//! | 47b | 4 | a lease new since step 3 at an address IPAM holds for no client | silence | commit, the lease counted and in the audit; at the job's own row, or reserved for another client: 409 `skips` |
 //! | 48 | 4 | `granted` twice | silence, silence | one audit, then none |
 //! | 49 | 4 | `granted` after a restart | silence | one audit again |
 //! | 50 | 4 | the newest push moves during the call | silence | `reason=moved`; pending, no scope on, no commit audit |
@@ -1615,6 +1616,26 @@ impl Lab {
         address.id
     }
 
+    /// IPAM holds `host` of scope 0: reserved for client 9, or an address of no DHCP client.
+    async fn hold(&self, host: u8, reserved: bool) {
+        let id = self.host_at(0, host, 9).await;
+        if reserved {
+            return;
+        }
+        let view = self.view().await;
+        let (address, _) = (view.get_typed(&ADDRESSES, &id).expect("read")).expect("address");
+        let interface = address.interface.expect("eth0");
+        let alone = Address {
+            interface: None,
+            ..address
+        };
+        self.write(|batch| {
+            batch.put_typed(&ADDRESSES, &id, &alone).expect("address");
+            batch.delete_typed(&INTERFACE_ADDRESSES, &(interface, id));
+        })
+        .await;
+    }
+
     /// The address row `id` and its interface's index entry deleted, as IPAM deletes one.
     async fn delete_address(&self, id: AddressId) {
         let view = self.view().await;
@@ -2433,6 +2454,65 @@ async fn a_new_skip_in_the_delta_is_refused() {
             assert!(listed, "the list names the skip: {params:?}");
             lab.assert_pending().await;
         }
+    }
+}
+
+/// Row 47b: IPAM holds an address that Windows' range has too, so Tenko leases it to nobody.
+/// When Windows gives a client that address after step 3, nobody changed anything and a
+/// refusal would mend nothing: the delta skips the lease and the window commits, the lease
+/// counted in the answer and named in the audit. The job's own row there still refuses, since
+/// the address was given away after step 3; so does an address reserved for another client.
+#[tokio::test]
+async fn a_client_windows_put_at_an_address_of_ipam_does_not_stop_the_commit() {
+    const HOST: u8 = 130;
+    for (case, own, reserved) in [
+        ("held all along", false, false),
+        ("the job's own row", true, false),
+        ("reserved for another client", false, true),
+    ] {
+        let mut lab = Lab::prepare(Setup::default()).await;
+        let ends = secs(lab.clock.now(), 3_600);
+        let client = lease(0, HOST, 1, None, ends);
+        if own {
+            lab.leases.push(client.clone());
+            lab.serving().await;
+        } else {
+            lab.hold(HOST, reserved).await;
+        }
+        lab.start(Odd::None).await;
+        if own {
+            lab.hold(HOST, reserved).await;
+        } else {
+            lab.leases.push(client);
+        }
+        lab.serving().await;
+        lab.notice().await.expect("noticed");
+        lab.quiet().await;
+        lab.quiet().await;
+        let result = lab.silence().await;
+        let code = if reserved {
+            "migrate.skip.reserved_other"
+        } else {
+            "migrate.skip.outside_pool"
+        };
+        let item = format!("{}={code}", addr(0, HOST));
+        let skipped = lab.adopt_skips().await;
+        assert_eq!(skipped.last(), Some(&item), "{case}: {skipped:?}");
+        if own || reserved {
+            let (code, status, params) = refusal(result);
+            assert_eq!((code.as_str(), status), ("migrate.takeover.skips", 409));
+            assert_eq!(params["items"], item, "{case}");
+            lab.assert_pending().await;
+            continue;
+        }
+        result.unwrap_or_else(|error| panic!("{case}: {error:?}"));
+        lab.assert_committed().await;
+        let view = lab.view().await;
+        let row = view.scan_typed(&TAKEOVERS, KeyRange::all(), 10, false);
+        let counts = row.expect("the takeover's row")[0].1.counts;
+        assert_eq!((counts.leases_adopted, counts.leases_skipped), (0, 1));
+        let rows = view.scan_typed(&LEASES, KeyRange::all(), 10, false);
+        assert!(rows.expect("leases").is_empty(), "no row holds the address");
     }
 }
 
